@@ -390,6 +390,8 @@ pub fn long_early_close(
     };
 }
 
+pub const LongFixed = struct { fixed: Repaired, label: []const u8 };
+
 /// Repairs broken long strings: tries `long_closers` first on unfinished long strings, then falls
 /// back to `long_early_close` for early-closed delimiters.
 pub fn long_strings(
@@ -397,7 +399,7 @@ pub fn long_strings(
     arena: Allocator,
     source: []const u8,
     message: []const u8,
-) Allocator.Error!?struct { fixed: Repaired, label: []const u8 } {
+) Allocator.Error!?LongFixed {
     if (std.mem.find(u8, message, "unfinished long string") != null) {
         if (try long_closers(gpa, arena, source)) |fixed| {
             return .{ .fixed = fixed, .label = "long string closers" };

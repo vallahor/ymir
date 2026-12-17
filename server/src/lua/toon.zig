@@ -503,7 +503,7 @@ fn write_float(arena: Allocator, out: *Out, f: f64) Error!void {
     try out.print(arena, "{s}{d}", .{ if (exp < 0) "e-" else "e+", @abs(exp) });
 }
 
-/// Bytes that force quotes with the comma delimiter (§7.2), and non-ASCII.
+/// Bytes that force quotes with the active delimiter (§7.2).
 fn quote_byte(c: u8, delimiter: Delimiter) bool {
     return c < 0x20 or c == ':' or c == '"' or c == '\\' or c == '[' or c == ']' or c == '{' or
         c == '}' or c == delimiter.byte();

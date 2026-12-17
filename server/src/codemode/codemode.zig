@@ -1326,8 +1326,30 @@ pub fn run(
         options,
         kept,
     );
-    const message = parser.err().message;
-    if (try repair.long_strings(gpa, arena, source, message)) |rep| {
+    var err_source = source;
+    var err_message = parser.err().message;
+    var long_rep: ?repair.LongFixed = null;
+    if (repaired.ptr != script.ptr) {
+        // `repair.escapes` rewrote a short string (e.g. after an early-closed long bracket).
+        // Parse and try long-string repair on the unmutated `script` first so `escapes` never
+        // corrupts text inside an early-closed long string or its syntax-error excerpt.
+        var raw_parser: Parser = undefined;
+        raw_parser.init(gpa);
+        defer raw_parser.deinit();
+        if (!try raw_parser.parse(script, .{})) {
+            const raw_msg = try arena.dupe(u8, raw_parser.err().message);
+            if (try repair.long_strings(gpa, arena, script, raw_msg)) |rep| {
+                long_rep = rep;
+            } else if (std.mem.find(u8, raw_msg, "invalid escape sequence") == null) {
+                err_source = script;
+                err_message = raw_msg;
+            }
+        }
+    }
+    if (long_rep == null) {
+        long_rep = try repair.long_strings(gpa, arena, err_source, err_message);
+    }
+    if (long_rep) |rep| {
         if (options.kept) |slot| {
             var resumed: ?Result = null;
             switch (try resume_module.parse_continue(gpa, arena, rep.fixed.source)) {
@@ -1401,8 +1423,8 @@ pub fn run(
         );
         return result;
     }
-    const body = if (message.len > 0) message else "the script does not parse";
-    return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), &options);
+    const body = if (err_message.len > 0) err_message else "the script does not parse";
+    return read_ahead(arena, try syntax_refusal(arena, err_source, body, catalog, null), &options);
 }
 
 const RUN_PREFETCH_MAX: usize = 16;
@@ -12557,7 +12579,7 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     try set_val(ev, out, "changed_paths", value.table_value(paths_tbl));
                     try set_val(ev, out, "written", value.bool_value(false));
                     try set_str(ev, out, "text", summary);
-                    return lib.ret1(ev, helpers.text_result(ev, out));
+                    return ret_recorded(ev, runner, helpers.text_result(ev, out));
                 }
                 if (path_v.kind == .string and expect_v.kind == .nil and
                     runner.catalog.find("claim") != null)
@@ -12589,8 +12611,13 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                             prep.mapped_notes,
                             prep.unshown_notes,
                         );
-                        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, receipt_text));
+                        return ret_recorded(
+                            ev,
+                            runner,
+                            try value.str_copy(&ev.o, ev.arena, receipt_text),
+                        );
                     }
+                    try record_last_call_value(ev, runner, out_vals);
                     return out_vals;
                 }
                 if (out_vals.len > 0 and out_vals[0].kind == .string) {
@@ -12613,8 +12640,9 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     try set_val(ev, out, "changed_paths", value.table_value(paths_tbl));
                     try set_val(ev, out, "written", value.bool_value(true));
                     try set_val(ev, out, "text", receipt_val);
-                    return lib.ret1(ev, helpers.text_result(ev, out));
+                    return ret_recorded(ev, runner, helpers.text_result(ev, out));
                 }
+                try record_last_call_value(ev, runner, out_vals);
                 return out_vals;
             }
         }

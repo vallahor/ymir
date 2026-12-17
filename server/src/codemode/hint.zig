@@ -1453,7 +1453,8 @@ test "codemode hint: a one-bracket multi-line string" {
         "x = [\nabc\n]",
         "[string \"codemode\"]:1: unexpected symbol near '['",
         &.{},
-        "a multi-line string opens with two brackets and closes with the same level: [=[ ... ]=].",
+        "a multi-line string opens with two brackets and closes with the matching delimiter: " ++
+            "[=[ ... ]=] or [=tag[ ... ]=tag].",
     );
 }
 
@@ -1480,7 +1481,8 @@ test "codemode hint: an unfinished long string names its line and closer" {
         "[string \"codemode\"]:3: unfinished long string (starting at line 1) near '<eof>'",
         &.{},
         "line 1 opens a [==[ long string that no ]==] closes, so the code ends inside it: end " ++
-            "its text with ]==] (if the text holds ]==], use one more = on both sides).",
+            "its text with ]==] (if the text holds ]==], wrap it in a tagged raw string like " ++
+            "[=raw[ ... ]=raw]).",
     );
 }
 
@@ -1500,7 +1502,7 @@ test "codemode hint: a long string closed early by its own bracket" {
         "[string \"codemode\"]:1: '}' expected near 'b'",
         &.{},
         "a long string ends at the first closing bracket of its own level (]]), so text that " ++
-            "holds that bracket needs a higher level, one more = on both sides: [=[ ... ]=]. " ++
+            "holds that bracket needs a tagged raw string, [=raw[ ... ]=raw] (or [=[ ... ]=]). " ++
             "Check the commas between table fields too.",
     );
 }
@@ -1510,7 +1512,8 @@ test "codemode hint: a line that closes its long string more often than it opens
         "x = [[%]]+)]]",
         "[string \"codemode\"]:1: unexpected symbol near ']'",
         &.{},
-        "line 1: the long string ends at its first ]], which its own text holds: use [=[ ... ]=].",
+        "line 1: the long string ends at its first ]], which its own text holds: use a tagged " ++
+            "raw string [=raw[ ... ]=raw] (or [=[ ... ]=]).",
     );
 }
 
@@ -1550,7 +1553,7 @@ test "codemode hint: JSON of a list with named keys" {
         &.{},
         "a table for JSON (json.encode, store, tool arguments) is a list {a, b} or named keys " ++
             "{k = v}, not both: put the list under a name ({items = {a, b}, k = v}) or make " ++
-            "number keys text (t[tostring(n)]).",
+            "number keys text (t[\"\" .. n]).",
     );
 }
 
@@ -1560,7 +1563,7 @@ test "codemode hint: a sparse JSON list" {
         "store: sparse JSON array",
         &.{},
         "a list for JSON has no holes (no nil between t[1] and t[#t]): fill it in order, or use " ++
-            "text keys (t[tostring(i)]) for keys such as t[i + 10].",
+            "text keys (t[\"\" .. i]) for keys such as t[i + 10].",
     );
 }
 

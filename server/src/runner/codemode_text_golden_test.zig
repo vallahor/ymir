@@ -104,6 +104,8 @@ const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
     .{ .name = "big_output", .code = "for i = 1, 3000 do print(\"line \" .. i) end" },
     .{ .name = "tool_error_caught", .code = "local ok, e = pcall(read, " ++
         "{path=\"src/none.go\"}); text(tostring(ok))" },
+    .{ .name = "tagged_raw_string", .code = "return [=edit[raw [=[inner]=] and " ++
+        "[==[deep]==] text]=edit]" },
 };
 
 /// The number of cases in the golden file.
@@ -382,8 +384,8 @@ test "codemode check: the fake provider gets the report from a configured checke
         \\ "pkg/report":"src/a.ts(2,1): error TS2322: Type 'number' is not assignable to type 'string'.\n"}
     , .{});
     const got = try run_case(arena, fixture.object,
-        \\local ok, report, items = check{paths={"pkg/src/a.ts"}}
-        \\text(tostring(ok)); text(report); text(#items)
+        \\local r = check{paths={"pkg/src/a.ts"}}
+        \\text(r.ok); text(r.report); text(#r.items)
     , "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
     try expect_check_report(got.text,
@@ -397,8 +399,8 @@ test "codemode check: the fake provider gets the report from a configured checke
     var clean_tree = fixture.object;
     try clean_tree.put(arena, "pkg/report", .{ .string = "" });
     const clean = try run_case(arena, clean_tree,
-        \\local ok, report, items = check{"pkg/src/a.ts"}
-        \\text(tostring(ok)); text(report); text(#items)
+        \\local r = check{"pkg/src/a.ts"}
+        \\text(r.ok); text(r.report); text(#r.items)
     , "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!clean.is_error);
     try expect_check_report(clean.text,
@@ -421,8 +423,8 @@ test "codemode check: a failed check shows the source at the failures once" {
         "\"pkg/report\":\"src/a.ts(2,1): error TS2322: Type 'number' is not assignable to type 'string'.\\n\"}", .{});
     // A root without a doubled separator: the check and the outcome route both see the place.
     const got = try run_configured_case(arena, fixture.object,
-        \\local ok, report = check{paths={"pkg/src/a.ts"}}
-        \\text(report)
+        \\local r = check{paths={"pkg/src/a.ts"}}
+        \\text(r.report)
     , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
     try testing.expect(!got.is_error);
     try testing.expectEqual(1, std.mem.count(u8, got.text, "Source at the failures:"));
@@ -449,10 +451,10 @@ test "codemode check: both helpers apply user and project overrides by id" {
         \\ "test-results.xml":"<testsuite tests=\"2\"><testcase name=\"one\"/><testcase name=\"two\"/></testsuite>"}
     , .{});
     const got = try run_case(arena, fixture.object,
-        \\local ok, report = check{"pkg/src/a.fixture"}
-        \\text(tostring(ok)); text(report)
+        \\local c = check{"pkg/src/a.fixture"}
+        \\text(c.ok); text(c.report)
         \\local r = tests{packages={"src/example"},names={"case"},seconds=0}
-        \\text(tostring(r.ok)); text(r.passed); text(r.failed)
+        \\text(r.ok); text(r.passed); text(r.failed)
     , "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
     try expect_check_report(got.text,
@@ -476,9 +478,9 @@ test "codemode check: format on check keeps the lines from the last commit" {
     , .{});
     const got = try run_case(arena, fixture.object,
         \\write{path="a.fixture",content="  first\n    edited\n  last\n"}
-        \\local ok, report = check{"a.fixture"}
-        \\text(tostring(ok)); text(report)
-        \\text(tostring(read{path="a.fixture", whole=true}.content == "  first\nedited\n  last\n"))
+        \\local c = check{"a.fixture"}
+        \\text(c.ok); text(c.report)
+        \\text(read{path="a.fixture", whole=true}.content == "  first\nedited\n  last\n")
     , "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
     try expect_check_report(got.text,
@@ -524,16 +526,19 @@ test "codemode check: eight units overlap and the report follows input order" {
     var tree: std.json.ObjectMap = .empty;
     try tree.put(arena, ".ymir/checks.json", .{ .string = checks });
     var code: std.ArrayList(u8) = .empty;
-    try code.appendSlice(arena, "local ok, report, items = check{paths={");
+    try code.appendSlice(arena, "local c = check{paths={");
     for (1..10) |n| {
         const file = try arena.print("{d}/a.fixture", .{n});
         try tree.put(arena, file, .{ .string = "" });
         try code.print(arena, "\"{s}\",", .{file});
     }
-    try code.appendSlice(arena, "}}; text(tostring(ok)); for _, item in ipairs(items) do text(item.message) end");
+    try code.appendSlice(arena, "}}; text(c.ok); for _, item in ipairs(c.items) do text(item.message) end");
     const got = try run_case(arena, tree, code.items, "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
-    const answer = got.text[0..(std.mem.find(u8, got.text, "\n[outcome]") orelse got.text.len)];
+    const end = std.mem.find(u8, got.text, "\n[outcome]") orelse
+        std.mem.find(u8, got.text, "\n\ntrace[") orelse
+        std.mem.find(u8, got.text, "\n[ymir guide]") orelse got.text.len;
+    const answer = got.text[0..end];
     try testing.expectEqualStrings("false\nunit 1\nunit 2\nunit 3\nunit 4\nunit 5\nunit 6\nunit 7\nunit 8\nunit 9", answer);
 }
 
@@ -548,8 +553,8 @@ test "codemode check: TypeScript does not search a package's executable folder" 
         \\ "pkg/node_modules/.bin/tsc":"#!/bin/sh\nexit 1\n"}
     , .{});
     const got = try run_case(arena, fixture.object,
-        \\local ok, report, items = check{paths={"pkg/src/a.ts"},expect="any"}
-        \\text(tostring(ok)); text(report); text(#items)
+        \\local r = check{paths={"pkg/src/a.ts"},expect="any"}
+        \\text(r.ok); text(r.report); text(#r.items)
     , "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
     try testing.expect(std.mem.startsWith(u8, got.text, "true\nno check for: pkg/src/a.ts (Settings → Code checks, "));
@@ -856,6 +861,8 @@ test "codemode description examples: each published chain runs on the real tools
         .{
             .code =
             \\local s=[==[literal ]=] here]==]; assert(s=="literal ]=] here")
+            \\local t=[=edit[nested [=[raw]=] and [==[deep]==] text]=edit]
+            \\assert(t=="nested [=[raw]=] and [==[deep]==] text")
             \\local a,b=1,2; assert(a+b==3); local n=0; for _,v in ipairs({1,2}) do n=n+v end
             \\for k,v in pairs({a=1}) do assert(k=="a" and v==1) end
             \\for line in string.lines("a\nb") do assert(type(line)=="string"); n=n+1 end
@@ -1018,12 +1025,11 @@ test "tests helper: a failure has its body, the last commit and the code of its 
         \\  'failures='..#t.failures,'path='..tostring(f.path),'line='..tostring(f.line),
         \\  'message='..tostring(f.message),'frame='..tostring(fr.path)..':'..tostring(fr.line)..
         \\  ' '..tostring(fr.symbol)..' | '..tostring(fr.text)..' | '..tostring(fr.signature),
-        \\  'commit_init='..tostring(type(f.commit)=='string' and #f.commit>8
+        \\  'commit_init='..(type(f.commit)=='string' and #f.commit>8
         \\    and f.commit:sub(-5)==' init'),
-        \\  'text_equal='..tostring((t.text:match('^(.-)\n\nSource at the failures:\n')
-        \\    or t.text)==want),
-        \\  'log='..tostring(table.concat(log,'\n'):find('names=pk.test_one,pk.b args=pk',1,true)~=nil),
-        \\  'body=['..tostring(f.body)..']'}
+        \\  'text_equal='..((t.text:match('^(.-)\n%-%-%- ') or t.text)==want),
+        \\  'log='..(table.concat(log,'\n'):find('names=pk.test_one,pk.b args=pk',1,true)~=nil),
+        \\  'body=['..(f.body or '')..']'}
         \\text(table.concat(rows,'\n')..'\n--\n'..t.text)
     , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
     errdefer std.debug.print("got: {s}\n", .{got.text});
@@ -1198,18 +1204,19 @@ test "description: Edit and check keeps the edit and runs the test only on a pas
         try testing.expect(std.mem.find(u8, got.text, "line 50\n...\n") != null);
         const tested = if (pass) "tested=true" else "tested=false";
         try testing.expect(std.mem.find(u8, got.text, tested) != null);
-        // Reading items from check's first value: both correction clauses, no older advice.
+        // check{} returns a single table {ok, report, items, text}; multi-value unpack is refused.
+        const good_out = try run_case(arena, tree,
+            \\local out=check{paths={"src/a.fixture"}}; text(#out.items)
+        , "/usr/bin:/bin:/usr/sbin:/sbin");
+        try testing.expect(!good_out.is_error);
         const misuse = try run_case(arena, tree,
-            \\local out=check{paths={"src/a.fixture"}}; text(out.items)
+            \\local ok, report = check{paths={"src/a.fixture"}}
         , "/usr/bin:/bin:/usr/sbin:/sbin");
         errdefer std.debug.print("misuse: {s}\n", .{misuse.text});
         try testing.expect(misuse.is_error);
-        const clauses = [_][]const u8{
-            "check{...} returns ok, report, items",
-            "report is text, not a table",
-        };
-        for (clauses) |clause| try testing.expect(std.mem.find(u8, misuse.text, clause) != null);
-        try testing.expect(std.mem.find(u8, misuse.text, "out.items: the diagnostics") == null);
+        try testing.expect(
+            std.mem.find(u8, misuse.text, "returns 1 table, not multiple values") != null,
+        );
     }
 }
 

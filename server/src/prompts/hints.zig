@@ -89,7 +89,7 @@ pub const codemode = struct {
         .method_args_expected = "a method takes its call: s:trim(), not " ++
             "s:trim (s.trim is the function, to test that it exists).",
         .multiline_string_open = "a multi-line string opens with two " ++
-            "brackets and closes with the same level: [=[ ... ]=].",
+            "brackets and closes with the matching delimiter: [=[ ... ]=] or [=tag[ ... ]=tag].",
         .invalid_long_string_delim = "a long string opens with [, the =s, " ++
             "then [ again: [=[ ... ]=] or [=tag[ ... ]=tag] (not [= ... ]=); " ++
             "its close matches the opener.",
@@ -97,9 +97,9 @@ pub const codemode = struct {
             "text(a .. b), or in a local, local s = a .. b.",
         .json_object_keys = "a table for JSON (json.encode, store, tool arguments) is a list " ++
             "{a, b} or named keys {k = v}, not both: put the list under a name " ++
-            "({items = {a, b}, k = v}) or make number keys text (t[tostring(n)]).",
+            "({items = {a, b}, k = v}) or make number keys text (t[\"\" .. n]).",
         .json_sparse_array = "a list for JSON has no holes (no nil between t[1] and t[#t]): " ++
-            "fill it in order, or use text keys (t[tostring(i)]) for keys such as t[i + 10].",
+            "fill it in order, or use text keys (t[\"\" .. i]) for keys such as t[i + 10].",
         .string_lines_index = "string.lines(s) is an iterator, not a table, so it cannot be " ++
             "indexed. First line: local root; for l in string.lines(r) do root = l; break end.",
         .iterator_not_table = "lines, string.lines and gmatch return an iterator (a function), " ++
@@ -229,11 +229,11 @@ pub const codemode = struct {
         "the pattern, use [=[...]=] so it stays inside the string.";
     pub const LONG_STRING_CLOSED_EARLY_FMT =
         "a long string ends at the first closing bracket of its own level (]{s}]), so " ++
-        "text that holds that bracket needs a higher level, one more = on both " ++
-        "sides: [{s}[ ... ]{s}]. Check the commas between table fields too.";
+        "text that holds that bracket needs a tagged raw string, [=raw[ ... ]=raw] " ++
+        "(or [{s}[ ... ]{s}]). Check the commas between table fields too.";
     pub const LONG_STRING_EXTRA_CLOSE_FMT =
         "line {d}: the long string ends at its first ]{s}], which its own " ++
-        "text holds: use [{s}[ ... ]{s}].";
+        "text holds: use a tagged raw string [=raw[ ... ]=raw] (or [{s}[ ... ]{s}]).";
     pub const LOCAL_MULTI_ASSIGN_FMT =
         "line {d}: one local takes the names, then the values: local a, b = x, y " ++
         "(or one local per line).";
@@ -262,7 +262,8 @@ pub const codemode = struct {
         "(the same number of = on both sides).";
     pub const LONG_UNFINISHED_FMT =
         "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: " ++
-        "end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).";
+        "end its text with ]{s}] (if the text holds ]{s}], wrap it in a tagged raw string " ++
+        "like [=raw[ ... ]=raw]).";
     pub const LONG_TAG_UNFINISHED_FMT =
         "line {d} opens a [={s}[ long string that no ]={s}] closes, so the code ends inside " ++
         "it: end its text with ]={s}] (if the text holds ]={s}], pick a distinct outer tag).";

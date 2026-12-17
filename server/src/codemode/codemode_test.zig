@@ -719,7 +719,7 @@ test "codemode: a type error that ends the run gets its note; a caught one gets 
             .text = "[script error]\nsparse JSON array\nt is a table: set at line 1\n>    4 | " ++
                 "store(\"k\", t)\n       |            ^\nhint: a list for JSON has no holes " ++
                 "(no nil between t[1] and t[#t]): fill it in order, or use text keys " ++
-                "(t[tostring(i)]) for keys such as t[i + 10].",
+                "(t[\"\" .. i]) for keys such as t[i + 10].",
         },
         // Inside pcall: no note; the error that ends the run is error()'s own, with the excerpt.
         .{
@@ -3259,8 +3259,8 @@ test "codemode: long literal hint gives the closer after a streamed effect" {
         .{
             .suffix = "edit{new=[=[test",
             .hint = "line 2 opens a [=[ long string that no ]=] closes, so the code ends " ++
-                "inside it: end its text with ]=] (if the text holds ]=], use one more = " ++
-                "on both sides).",
+                "inside it: end its text with ]=] (if the text holds ]=], wrap it in a tagged " ++
+                "raw string like [=raw[ ... ]=raw]).",
         },
         .{
             .suffix = "run{command=[=[df -m \"$HOME\"] =]",
@@ -3313,7 +3313,7 @@ test "codemode: long literal hint names the early close that exposes an unfinish
         u8,
         r.result.text,
         "\nhint: line 2: the [[ string of line 1 ends at the ]] on line 2, which its own " ++
-            "text holds: open and close it one level up, [=[ ... ]=]\n",
+            "text holds: wrap it in a tagged raw string, [=raw[ ... ]=raw]\n",
     ) != null);
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
@@ -3580,6 +3580,39 @@ test "codemode: early-closed long strings auto-repair cleanly on whole and strea
     );
     try testing.expect(
         try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), streamed_nested),
+    );
+
+    // Unambiguous early-closed [=[...]=] whose body contains quoted lines must not be mutated by
+    // repair.escapes (no stray trailing backslash injected before line breaks).
+    var r2: Run = .init();
+    defer r2.deinit();
+    const quoted_early =
+        "local s = [=[\n" ++
+        "  .a => \"raw [=[...]=], text\",\n" ++
+        "  .b => \"next line\",\n" ++
+        "]=]\nreturn s";
+    try r2.go(quoted_early, r2.opts());
+    try testing.expect(!r2.result.failed);
+    try testing.expect(std.mem.find(u8, r2.result.text, "\",\\\n") == null);
+    try testing.expect(std.mem.find(u8, r2.result.text, ".a => \"raw [=[...]=], text\",\n") != null);
+
+    // Ambiguous early-closed [=[...]=] across multiple blocks refuses without stray \ in excerpt
+    // and recommends a tagged raw string [=raw[ ... ]=raw].
+    var r3: Run = .init();
+    defer r3.deinit();
+    const ambig_early =
+        "local t = {\n" ++
+        "  {a = [=[\n" ++
+        "    .a => \"raw [=[...]=], text\",\n" ++
+        "    .b => \"next\",\n" ++
+        "  ]=]},\n" ++
+        "  {a = [=[ok]=]},\n" ++
+        "}\nreturn t";
+    try r3.go(ambig_early, r3.opts());
+    try testing.expect(r3.result.failed);
+    try testing.expect(std.mem.find(u8, r3.result.text, "\",\\") == null);
+    try testing.expect(
+        std.mem.find(u8, r3.result.text, "wrap it in a tagged raw string, [=raw[ ... ]=raw]") != null,
     );
 }
 

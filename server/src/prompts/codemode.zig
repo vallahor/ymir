@@ -284,7 +284,8 @@ const LUA_BLOCK =
     "run{}.tail falls back to text/\"\"): never write (r.tail or r.text or \"\") " ++
     "or (r.rows or {}). " ++
     "Outside pcall a nil in .. gives [err#N] and a note.\n" ++
-    "  Strings: long brackets [=[a\\.b]=] (or [==[...]==]); fmt(\"%s %d %v\", ...); " ++
+    "  Strings: raw [=[a\\.b]=] or tagged [=tag[...]=tag] (pick a distinct tag like [=edit[ " ++
+    "to nest); fmt(\"%s %d %v\", ...); " ++
     "s:trim(); string.replace(s, old, new) -> text, count; re.* takes regex (RE2-like, " ++
     "no lookaround/backrefs); string.* takes Lua patterns; text_result works with ..\n" ++
     "  Lines: lines(path) iterates a file: for l, n in lines(\"run.log\") do; s:lines() or " ++
@@ -528,6 +529,7 @@ const NOTES_LINE =
     "grep{pattern=..., path=\"dir\"} or list it first with query{from=\"files\", path=\"dir\", " ++
     "depth=1} / query{from=\"symbols\", ...} (repeated missing-path guesses trigger " ++
     "enforcement).\n" ++
+    "Forms: run/check/tests default to expect=\"ok\" (stops before the next effect if " ++
     "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run " ++
     "independent checks in one script; more: help{load=\"expect\"}); re.match(s, pat) -> " ++
     "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); " ++
@@ -609,8 +611,8 @@ pub const DIRECT_PATTERNS_EDIT =
     "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs); " ++
     "never split a <=800L file across slices.\n" ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
-    "before|after=[=[...]=]}.\n" ++
-    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=[...]=]}}, " ++
+    "before|after=[=edit[...]=edit]}.\n" ++
+    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=edit[...]=edit]}}, " ++
     "seen=true}; text(check{paths={p}}) -- lines={a,b} from a fresh read{}, or with " ++
     "seen=true from fresh check{}/compiler/diff output, or " ++
     "{\"a#tag\",\"b#tag\"} (2-hex #tag copied verbatim from fresh read{}/grep{} only, " ++
@@ -697,6 +699,7 @@ pub const DIRECT_DELEGATE_MAIN =
     "subagent.investigate|design{task,query|query_skip} | " ++
     "subagent.review{of?=...,task}|eval{of=...} (worktree); a 2nd " ++
     "concurrent raw subagent.code from main is refused: use workflow.start or " ++
+    "subagent.orchestrator. " ++
     "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children " ++
     "skip re-discovery (or query_skip). " ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
@@ -718,6 +721,8 @@ pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "subagent.code|fix|docs{task,accept={...},query|query_skip} or " ++
     "subagent.investigate|design{task,query|query_skip} " ++
     "(query={{clone=r.qid}} or query_skip; reviews go to subagent.review{of?=...,task}).\n" ++
+    "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
+    "wait{mail=true}.\n" ++ WAIT_FORMS ++ "\n" ++
     done_guidance(.orchestrator);
 
 pub const DIRECT_SUBAGENT =

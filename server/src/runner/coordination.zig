@@ -16189,9 +16189,9 @@ test "subagents filters and bulk cleanup dry run keep rows, branches and files" 
     try db_module.bell_put(db, 1, "sup:s_live", own_pid());
     const script =
         \\local function one(f, id)
-        \\  local rows, text = subagent.list(f)
-        \\  assert(#rows == 1 and rows[1].id == id and type(text) == 'string')
-        \\  return rows[1]
+        \\  local r = subagent.list(f)
+        \\  assert(#r.rows == 1 and r.rows[1].id == id and type(r.text) == 'string')
+        \\  return r.rows[1]
         \\end
         \\one({ids={'editor'}}, 'yw_source')
         \\one({state='live'}, 'yw_live')
@@ -16201,17 +16201,17 @@ test "subagents filters and bulk cleanup dry run keep rows, branches and files" 
         \\one({has_worktree=false, has_branch=false, state='failed'}, 'yw_gone')
         \\local dirt = one({has_branch=true, has_worktree=true, merged=false}, 'yw_source')
         \\assert(dirt.dirty == 'source' and dirt.ahead == 2)
-        \\local _, find_text = subagent.list{id='yw_source'}
-        \\assert(string.find(find_text, 'yw_source (editor) · done', 1, true))
+        \\local find_res = subagent.list{id='yw_source'}
+        \\assert(string.find(find_res.text, 'yw_source (editor) · done', 1, true))
         \\assert(outcome().runs[1].id == 'yw_source')
         \\one({older_than=59}, 'yw_source')
-        \\assert(#subagent.list{older_than=59.1} == 0)
+        \\assert(#subagent.list{older_than=59.1}.rows == 0)
         \\assert(one({orphans=true, id='yw_orphan'}, 'yw_orphan').orphan == 'branch')
         \\assert(one({orphans=true, id='yw_gone'}, 'yw_gone').orphan == 'row')
         \\local old = one({leftovers=true, id='yw_old_session'}, 'yw_old_session')
         \\assert(old.name == nil and old.subject == nil and old.head == nil)
-        \\assert(#subagent.list{leftovers=true, id='yw_live_session'} == 0)
-        \\assert(#subagent.list{tree='all', state='ended'} == 3)
+        \\assert(#subagent.list{leftovers=true, id='yw_live_session'}.rows == 0)
+        \\assert(#subagent.list{tree='all', state='ended'}.rows == 3)
         \\return 'subagent rows verified'
     ;
     var stop: std.atomic.Value(bool) = .init(false);

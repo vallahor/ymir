@@ -474,13 +474,19 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, main_text, "msg{to?=parent}") == null);
     try testing.expect(std.mem.find(u8, main_text, "workflow.run") == null);
     try testing.expect(std.mem.find(u8, main_text, "workflow.start") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_text,
+        "use workflow.start or subagent.orchestrator.",
+    ) != null);
     try testing.expect(std.mem.find(u8, main_text, "deliver{") == null);
     try testing.expect(std.mem.find(u8, main_text, "full?") == null);
 
-    // orchestrator: workflow.run, msg{to?=parent}, done{} examples; omits workflow.start/deliver.
+    // orchestrator: workflow.run, msg{to?=parent}, WAIT_FORMS, done{} examples; omits start/deliver.
     const orch_text = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_text, "workflow.run") != null);
     try testing.expect(std.mem.find(u8, orch_text, "msg{to?=parent") != null);
+    try testing.expect(std.mem.find(u8, orch_text, "Waits (strict;") != null);
     try testing.expect(std.mem.count(u8, orch_text, "done{") >= 2);
     try testing.expect(std.mem.find(u8, orch_text, "workflow.start") == null);
     try testing.expect(std.mem.find(u8, orch_text, "deliver{") == null);
@@ -614,6 +620,11 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(
             u8,
             desc,
+            "Forms: run/check/tests default to expect=\"ok\" (stops before the next effect if ",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
             "closed enum values (`a|b|c` sets are finite",
         ) != null);
         try testing.expect(std.mem.find(
@@ -667,6 +678,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "git{\"add\",\"-A\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "git{\"mv\",a,b}; git{\"rm\",p}") != null);
         try testing.expect(std.mem.find(u8, desc, "never from memory") != null);
+        try testing.expect(std.mem.find(u8, desc, "replace=[=edit[...]=edit]") != null);
     }
     try testing.expect(std.mem.find(
         u8,

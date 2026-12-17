@@ -68,7 +68,19 @@ pub fn hint(arena: Allocator, src: []const u8) Allocator.Error![]const u8 {
     if (at.end > src.len) return "";
     const message = try arena.dupe(u8, failure.message);
     const unfinished_quote = std.mem.find(u8, message, ": unfinished string") != null;
-    if (unfinished_quote and at.end < src.len) {
+    var slip: Slip = .{
+        .arena = arena,
+        .parser = &parser,
+        .src = src,
+        .at = at,
+        .message = message,
+    };
+    if (try scan_to(&slip)) {
+        if (try long_slip(&slip)) |text| return text;
+    } else if (!unfinished_quote) {
+        return "";
+    }
+    if (unfinished_quote) {
         if (at.kind == .string and at.end < src.len and
             (src[at.end] == '\n' or src[at.end] == '\r'))
         {
@@ -80,16 +92,6 @@ pub fn hint(arena: Allocator, src: []const u8) Allocator.Error![]const u8 {
         }
         return "";
     }
-    var slip: Slip = .{
-        .arena = arena,
-        .parser = &parser,
-        .src = src,
-        .at = at,
-        .message = message,
-    };
-    if (!try scan_to(&slip)) return "";
-    if (try long_slip(&slip)) |text| return text;
-    if (unfinished_quote) return "";
     if (try quote_slip(&slip)) |text| return text;
     if (try operator_slip(&slip)) |text| return text;
     if (try comma_slip(&slip)) |text| return text;
@@ -161,20 +163,23 @@ fn count_non_overlapping(haystack: []const u8, needle: []const u8) usize {
     return count;
 }
 
-/// A long string's text closed early: it holds the closer of its own level, so the string
+/// A long string's text closed early: it holds the closer of its own delimiter, so the string
 /// ended there.
 fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     const src = slip.src;
     const l = slip.scan.long;
     if (l.kind != .string) return null;
-    var level: usize = 0;
-    while (src[l.start + 1 + level] == '=') level += 1;
-    const delim_len = level + 2;
+    const open = Lexer.scan_long_open(src, l.start) orelse return null;
+    const delim_len = open.body - l.start;
     if (l.end < l.start + 2 * delim_len or l.end > src.len) return null;
+    const is_level0 = switch (open.delim) {
+        .level => |lvl| lvl == 0,
+        .tag => false,
+    };
     const opener = src[l.start .. l.start + delim_len];
     const close = src[l.end - delim_len .. l.end];
     const l_body = src[l.start + delim_len .. l.end - delim_len];
-    const nested_openers = if (level >= 1) count_non_overlapping(l_body, opener) else 0;
+    const nested_openers = if (!is_level0) count_non_overlapping(l_body, opener) else 0;
     const has_nested = nested_openers > 0;
     var open_count: usize = nested_openers;
 
@@ -205,23 +210,23 @@ fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         if (slip.at.start > pos) continue;
         // for [[...]], that closer belongs to index brackets
         const after = src[l.end..pos];
-        if (level == 0 and std.mem.countScalar(u8, after, '[') > std.mem.countScalar(
+        if (is_level0 and std.mem.countScalar(u8, after, '[') > std.mem.countScalar(
             u8,
             after,
             ']',
         )) return null;
         const body = src[l.start + delim_len .. pos];
-        const up = try long_eq(slip.arena, body, level + 1);
+        const tag = try safe_long_tag(slip.arena, body);
         const early = l.line + @as(
             i32,
             @intCast(std.mem.countScalar(u8, src[l.start..l.end], '\n')),
         );
         const text = try slip.arena.print(
             "line {d}: the {s} string of line {d} ends at the {s} on line {d}, which its own " ++
-                "text holds: open and close it one level up, [{s}[ ... ]{s}]",
-            .{ slip.at.line, opener, l.line, close, early, up, up },
+                "text holds: wrap it in a tagged raw string, [={s}[ ... ]={s}]",
+            .{ slip.at.line, opener, l.line, close, early, tag, tag },
         );
-        const with = try slip.arena.print("[{s}[{s}]{s}]", .{ up, body, up });
+        const with = try slip.arena.print("[={s}[{s}]={s}]", .{ tag, body, tag });
         if (try fixed(slip, l.start, end, with, text)) |proven| return proven;
     }
     return null;
@@ -491,6 +496,22 @@ fn code_point_start(byte: u8) bool {
     return byte & 0xC0 != 0x80;
 }
 
+/// A short distinct tag whose tagged closer `]=<tag>]` does not occur in `text`.
+fn safe_long_tag(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const candidates = [_][]const u8{ "raw", "edit", "code", "text", "block", "str" };
+    for (candidates) |tag| {
+        const closer = try arena.print("]={s}]", .{tag});
+        if (std.mem.find(u8, text, closer) == null) return tag;
+    }
+    var n: u32 = 1;
+    while (n <= 1024) : (n += 1) {
+        const tag = try arena.print("raw{d}", .{n});
+        const closer = try arena.print("]={s}]", .{tag});
+        if (std.mem.find(u8, text, closer) == null) return tag;
+    }
+    return "raw0";
+}
+
 /// The = signs of the lowest long string level from `min` whose closer `text` does not hold.
 fn long_eq(arena: Allocator, text: []const u8, min: usize) Allocator.Error![]const u8 {
     var level = min;
@@ -506,7 +527,6 @@ fn long_eq(arena: Allocator, text: []const u8, min: usize) Allocator.Error![]con
     @memset(signs, '=');
     return signs;
 }
-
 /// `text` with each `q` that no \ escapes escaped.
 fn escape_quote(arena: Allocator, text: []const u8, q: u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -803,9 +823,12 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
         .{
             "edit{path=\"a\", old=[=[x = t[1]=] y]=], new=\"b\"}",
             "line 1: the [=[ string of line 1 ends at the ]=] on line 1, which its own text " ++
-                "holds: open and close it one level up, [==[ ... ]==]",
+                "holds: wrap it in a tagged raw string, [=raw[ ... ]=raw]",
         },
-        .{ "x = [[a[b[1]]]]\nlocal y = 1", "one level up, [=[ ... ]=]" },
+        .{
+            "x = [[a[b[1]]]]\nlocal y = 1",
+            "wrap it in a tagged raw string, [=raw[ ... ]=raw]",
+        },
         // a missing comma
         .{
             "text(read{path='a' limit=5})",
@@ -944,16 +967,25 @@ test "codemode slip: long_slip handles leaked unbalanced closer and nested long 
     const h_brace = try hint(arena, leaked_brace);
     try testing.expectEqualStrings(
         "line 4: the [=[ string of line 1 ends at the ]=] on line 2, which its own text " ++
-            "holds: open and close it one level up, [==[ ... ]==]",
+            "holds: wrap it in a tagged raw string, [=raw[ ... ]=raw]",
         h_brace,
     );
 
-    // (b) Payload containing multiple nested [=[...]=] blocks yields the exact [==[ ... ]==] hint.
+    // (b) Payload containing multiple nested [=[...]=] blocks yields the tagged raw string hint.
     const nested = "local s = [=[ a [=[ b ]=] c [=[ d ]=] e ]=]\nreturn s";
     const h_nested = try hint(arena, nested);
     try testing.expectEqualStrings(
         "line 1: the [=[ string of line 1 ends at the ]=] on line 1, which its own text " ++
-            "holds: open and close it one level up, [==[ ... ]==]",
+            "holds: wrap it in a tagged raw string, [=raw[ ... ]=raw]",
         h_nested,
+    );
+
+    // (c) Early-closed tagged raw string names its full tag and suggests a distinct outer tag.
+    const tagged = "edit{path=\"a\", replace=[=raw[x ]=raw] y]=raw]}";
+    const h_tagged = try hint(arena, tagged);
+    try testing.expectEqualStrings(
+        "line 1: the [=raw[ string of line 1 ends at the ]=raw] on line 1, which its own text " ++
+            "holds: wrap it in a tagged raw string, [=edit[ ... ]=edit]",
+        h_tagged,
     );
 }
