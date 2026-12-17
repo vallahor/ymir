@@ -175,6 +175,7 @@ const Cut = struct {
 };
 
 const CORE_PIECES = [_][]const u8{ prompts.DIRECT_CORE_EDIT, prompts.DIRECT_CORE_RO };
+const PATTERN_PIECES = [_][]const u8{ prompts.DIRECT_PATTERNS_EDIT, prompts.DIRECT_PATTERNS_RO };
 
 /// `list`, after the compiler found each needle in each of its sources.
 fn checked_cuts(comptime list: []const Cut) []const Cut {
@@ -200,6 +201,8 @@ fn checked_cuts(comptime list: []const Cut) []const Cut {
 
 const SHELL_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- run{cmd=", .sources = &CORE_PIECES },
+    .{ .op = .drop_line, .needle = "\n- Batch runs (", .sources = &PATTERN_PIECES },
+    .{ .op = .drop_line, .needle = "\n- Independent checks (", .sources = &PATTERN_PIECES },
     .{
         .op = .replace,
         .needle = "procs{match?, regex?} -> {items={{pid,ppid,etime,rss_kb,job?,command}},text}, ",
@@ -224,6 +227,12 @@ const HTTP_CUTS = checked_cuts(&.{
 });
 const GIT_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- git{", .sources = &CORE_PIECES },
+    .{
+        .op = .replace,
+        .needle = "if a.ok and b.ok then git{\"add\", \"-A\"}; " ++
+            "git{\"commit\", \"-m\", \"Fix formatting\"} end; ",
+        .sources = &.{prompts.DIRECT_PATTERNS_EDIT},
+    },
     .{
         .op = .replace,
         .needle = "/curl/git/cat/",
@@ -686,7 +695,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
+        "plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?=\"...\"",
     ) != null);
     for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "git{\"add\",\"-A\"}") != null);
@@ -922,7 +931,11 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "order=\"col\"|\"-col\"") != null);
     try testing.expect(std.mem.find(u8, main_desc, "rows: {path,line,col?,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "cmd=\"str\"|{...}") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "plan{title, steps={\"...\"}}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan, id, text}",
+    ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "bulk find/replace:") != null);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
     try testing.expect(std.mem.find(u8, main_desc, "list of {clone=qid}") != null);
@@ -965,4 +978,138 @@ test "codemode description: structural integrity guards against prompt truncatio
         );
     }
     try testing.expect(std.mem.find(u8, main_desc, "expect=N is a top-level key") != null);
+}
+
+test "codemode description: error forms, result states and the cuts of their recipes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const forms = [_]Options{
+        .{ .form = .main },
+        .{ .form = .orchestrator },
+        .{ .form = .subagent, .report = true },
+        .{ .form = .subagent, .report = true, .can_edit = false },
+        .{ .form = .oracle },
+    };
+    // Each needle is a fact that a review or a live probe proved; a model read the opposite
+    // statement before (2026-12-17).
+    const present = [_][]const u8{
+        // try(expr): 1 expression, the failure table, and the test that is safe on a list.
+        "try(expr), for a read, a grep, a query, a helper or a fan-out",
+        "never a function with its arguments (try(f, x) throws)",
+        "{ok=false, text, error, rows={}, items={}, lines={}}",
+        "Test a failure with r.ok == false, never with `not r.ok`",
+        "try does not catch an engine limit or a host stop",
+        "A try(...) call as the last statement prints nothing: return its result",
+        "a failed check or tests call does not throw, so try changes nothing there",
+        "expect=\"any\", for run, git, check and tests: the failed result keeps exit, tail and ms",
+        "pcall(f, x) -> ok, value",
+        "return { a = try(read{path=\"src/a.zig\"}), b = try(query{from=\"runs\", limit=5}) }",
+        "return flat_map(paths, function(p) return try(filter(read{path=p}, " ++
+            "{match=\"TODO\"})) end)",
+        "function(x) return x.res.ok == false end",
+        "count_by(try(grep{pattern=\"TODO\", path=\"src\"}), \"path\", 15)",
+        "take(sort_by(try(query{from=\"files\", path=\"src\"}), \"lines\", \"desc\"), 10)",
+        // A command that still runs is not a pass.
+        "its result is ok=true, exit=-1, state=\"running\" with job=J",
+        "read r.ok as a verdict only when r.state is not \"running\"",
+        "- Batch runs (expect=\"any\"",
+        "- Independent checks (expect=\"any\"",
+        // tests{} has exit; only check{} has none.
+        "tests{packages?, names?, expect?} -> {ok,passed,failed,exit,text}",
+        "a check result has no .exit field",
+        // The rows whose fields can be absent.
+        "rows: {path,kind,depth,mtime,lang?,lines?,bytes?,ext?}",
+        "{items={{n,at,role,tool?,is_error,text}},more,text}",
+        // filter: the keyword key, and the op that matches nothing.
+        "{field={[\"in\"]={\"a\",\"b\"}}}",
+        "never one_of",
+        "sorted by key name",
+        "A call that throws (a refused edit, a missing file, an unknown argument) stops the " ++
+            "script at once",
+    };
+    const absent = [_][]const u8{
+        "no .exit field; emit .text",
+        "ok = true when exit is 0;",
+        "in key order",
+        "with no ? are never nil",
+        "local ok, r = pcall(fn, x)",
+        "|ge|in (",
+    };
+    for (forms) |opts| {
+        const desc = try build(arena, opts);
+        for (present) |needle| {
+            errdefer std.debug.print("missing in {t}: {s}\n", .{ opts.form, needle });
+            try testing.expect(std.mem.find(u8, desc, needle) != null);
+        }
+        for (absent) |needle| {
+            errdefer std.debug.print("present in {t}: {s}\n", .{ opts.form, needle });
+            try testing.expect(std.mem.find(u8, desc, needle) == null);
+        }
+        try testing.expectEqual(1, std.mem.count(u8, desc, "no .exit field"));
+    }
+
+    // The edit form commits after the 2 checks pass; a read-only form has no commit.
+    const commit = "if a.ok and b.ok then git{\"add\", \"-A\"}";
+    const edit_desc = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(std.mem.find(u8, edit_desc, commit) != null);
+    try testing.expect(std.mem.find(u8, edit_desc, "replace=\"\" deletes the range") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        edit_desc,
+        "replace=\"\\n\" leaves 1 empty line in its place",
+    ) != null);
+    for ([_]Options{
+        .{ .form = .subagent, .report = true, .can_edit = false },
+        .{ .form = .oracle },
+    }) |opts| {
+        const desc = try build(arena, opts);
+        try testing.expect(std.mem.find(u8, desc, commit) == null);
+        try testing.expect(std.mem.find(u8, desc, "return {fmt = a, check = b}") != null);
+    }
+
+    // With a capability off, no recipe keeps a call of it, and the try(expr) recipes stay.
+    for ([_]Capability{ .shell, .git }) |cap| {
+        var off: CapabilitySet = .empty;
+        off.insert(cap);
+        for ([_]bool{ true, false }) |can_edit| {
+            const desc = try build(arena, .{
+                .form = .subagent,
+                .report = true,
+                .can_edit = can_edit,
+                .disabled_caps = off,
+            });
+            for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
+            try testing.expect(has_balanced_delimiters(desc));
+            try testing.expect(std.mem.find(u8, desc, "- Independent sections (try(expr)") != null);
+            const has_checks = std.mem.find(u8, desc, "return {fmt = a, check = b}") != null;
+            try testing.expectEqual(cap == .git, has_checks);
+        }
+    }
+
+    // plan{} is in the delegation text of main: each action and each step field is in the text.
+    {
+        const desc = try build(arena, .{ .form = .main });
+        for ([_][]const u8{
+            "plan{action?=\"create\"|\"step\"|\"entry\"|\"decide\"|\"show\"|\"list\"|\"drop\"|" ++
+                "\"continuation\"",
+            "-> {plan?, id?, text}",
+            "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}",
+            "plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"",
+            "plan{action=\"entry\", step=N, kind=\"task\"|\"report\"|\"review\"|\"fix\"",
+            "plan{action=\"decide\", what=\"...\", why=\"...\"",
+        }) |needle| {
+            errdefer std.debug.print("missing: {s}\n", .{needle});
+            try testing.expect(std.mem.find(u8, desc, needle) != null);
+        }
+    }
+
+    // done{}: the pass rule of the host is in each done example set.
+    const done_desc = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(std.mem.find(
+        u8,
+        done_desc,
+        "a pass of a run that changed files needs at least 1 check with exit 0",
+    ) != null);
 }

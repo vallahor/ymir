@@ -20,12 +20,15 @@ pub fn done_guidance(profile: DoneProfile) []const u8 {
     return switch (profile) {
         .generic => "End work with done{} in codemode (flat top-level fields, never " ++
             "result={...}; host fills checks, red_green, git, not_checked):\n" ++
-            "  -- pass: done{status=\"pass\", summary=\"what changed and verified\"} " ++
-            "(if an earlier command exited non-zero and a different final check passed, " ++
-            "pass explicit checks={{cmd=\"...\", exit=0}})\n" ++
-            "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
-            "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-            "summary=\"what stops you and what you need\"}",
+            "  -- pass: done{status=\"pass\", summary=\"what changed and verified\"} (a pass of " ++
+            "a run that changed files needs at least 1 check with exit 0 and no check with " ++
+            "another exit: the host takes the checks, tests and commands that this run " ++
+            "recorded; if an earlier command exited non-zero and a different final check " ++
+            "passed, pass explicit checks={{cmd=\"...\", exit=0}}; with no passing check, use " ++
+            "status=\"issues\" with not_checked)\n" ++
+            "  -- issues/blocked: done{status=\"issues\", summary=\"...\", issues={\"...\"}, " ++
+            "not_checked={\"...\"}} | done{status=\"blocked\", summary=\"what stops you and " ++
+            "what you need\"}",
         .orchestrator => "End work with done{} in codemode after all children finish " ++
             "(flat top-level fields, never result={...}; host fills checks, red_green, " ++
             "git, not_checked):\n" ++
@@ -35,11 +38,13 @@ pub fn done_guidance(profile: DoneProfile) []const u8 {
             "summary=\"what stops you and what you need\"}",
         .task => |kind| switch (kind) {
             .code, .integrate, .docs => "End work with done{} in codemode (flat top-level " ++
-                "fields, never result={...}; host fills checks, red_green, git, " ++
-                "not_checked):\n" ++
-                "  -- pass: done{status=\"pass\", summary=\"implemented X; verified Y\"} " ++
-                "(if an earlier command exited non-zero and a different final check passed, " ++
-                "pass explicit checks={{cmd=\"...\", exit=0}})\n" ++
+                "fields, never result={...}; host fills checks, red_green, git, not_checked):\n" ++
+                "  -- pass: done{status=\"pass\", summary=\"implemented X; verified Y\"} (a " ++
+                "pass of a run that changed files needs at least 1 check with exit 0 and no " ++
+                "check with another exit: the host takes the checks, tests and commands that " ++
+                "this run recorded; if an earlier command exited non-zero and a different final " ++
+                "check passed, pass explicit checks={{cmd=\"...\", exit=0}}; with no passing " ++
+                "check, use status=\"issues\" with not_checked)\n" ++
                 "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
                 "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
                 "summary=\"what stops you and what you need\"}",
@@ -530,8 +535,9 @@ const READ_SHAPES =
 const LUA_LINE =
     "Lua: .. to join (never ++/+, never tostring()): strings, numbers and booleans join as " ++
     "they are (\"n=\" .. 3, \"ok=\" .. r.ok). nil does not join: a field with ? in its " ++
-    "shape (exit?, col?) can be nil, so test it first or write (r.exit or \"-\"). The " ++
-    "fields that a shape lists with no ? are never nil: non-nil " ++
+    "shape (exit?, col?, tool?) can be nil, and a field of a row can be nil when the row " ++
+    "has no such value (a \"dir\" row of files has no lines), so test it first or write " ++
+    "(r.exit or \"-\"). The text and list fields of a tool result are never nil: non-nil " ++
     "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`). text(r) prints r and returns " ++
     "nil: never `.. text(r)`, join `.. r.text`.\n" ++
     "2 return values, not a table: local m, why = wait{mail=true} gives m = the mail text, " ++
@@ -566,6 +572,28 @@ const NOTES_LINE =
     "of 1 of them means that you handle the failure. expect=\"any\": a failure is a normal " ++
     "result and nothing stops; use it to run independent checks in 1 script and return all " ++
     "of them. expect=\"fail\": a success is the error. More: help{load=\"expect\"}.\n" ++
+    "Errors: a call that throws stops the script. 2 forms keep the script going; select " ++
+    "the form by the tool.\n" ++
+    "  try(expr), for a read, a grep, a query, a helper or a fan-out. It takes exactly 1 " ++
+    "expression: try(read{path=\"a\"}) or try(f(x)), never a function with its arguments " ++
+    "(try(f, x) throws). When the expression succeeds, try returns its value: a tool " ++
+    "result table that has no ok field gets ok=true, and a list, a string or a number " ++
+    "comes back unchanged. When the expression throws, try returns the failure table " ++
+    "{ok=false, text, error, rows={}, items={}, lines={}}: text and error hold the whole " ++
+    "error message with its \"Next step:\" hints. Test a failure with r.ok == false, never " ++
+    "with `not r.ok`: a plain list or a string has ok == nil, so `not r.ok` is also true " ++
+    "for a success, and .ok on a number throws. flat_map reads a failure table as its " ++
+    "empty rows, so a failed item adds nothing. Reads inside try(...) and inside a `return " ++
+    "{ ... }` table still run in parallel. try does not catch an engine limit or a host " ++
+    "stop. A try(...) call as the last statement prints nothing: return its result " ++
+    "(`return try(...)`, or a field of the `return { ... }` table).\n" ++
+    "  expect=\"any\", for run, git, check and tests: the failed result keeps exit, tail " ++
+    "and ms. Do not use try on these 4: a failed run or git inside try loses exit, tail " ++
+    "and ms, and a failed check or tests call does not throw, so try changes nothing " ++
+    "there: the call still returns ok=false, and the stop rule still applies when the " ++
+    "script does not read r.ok.\n" ++
+    "  pcall(f, x) -> ok, value is the plain Lua form for a function with its arguments; " ++
+    "it also takes a refusal.\n" ++
     "Other forms: re.match(s, regex) -> the match, or its captures | nil; re.find(s, " ++
     "regex) -> start, end | nil; re.find_all(s, regex) -> list of matches; s:trim(); " ++
     "s:replace(old, new) replaces literal text; json.encode(v) -> string; json.decode(s) " ++
@@ -605,9 +633,10 @@ const CORE_QUERY =
     "desc\" are descending. limit=N is the most rows.\n" ++
     "    files: path=\"dir\" is the folder; depth=1 lists dir (its direct children only); " ++
     "glob=\"**/*.zig\" filters the names; rows: " ++
-    "{path,kind,lang,lines,bytes,ext,depth,mtime}, kind is \"file\"|\"dir\". refs: " ++
-    "where={name=\"...\"}. symbol_history: top-level symbol=\"name\" and path, not a " ++
-    "where. handoffs: where={run=ID}, full=true (full=true keeps long cells whole).\n" ++
+    "{path,kind,depth,mtime,lang?,lines?,bytes?,ext?}, kind is \"file\"|\"dir\" (a \"dir\" " ++
+    "row has no lines and no bytes). refs: where={name=\"...\"}. symbol_history: top-level " ++
+    "symbol=\"name\" and path, not a where. handoffs: where={run=ID}, full=true (full=true " ++
+    "keeps long cells whole).\n" ++
     "  Mode 2, SQLite (singular table names, db= is required): " ++
     "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
     "schema=true|sql=...|from=\"<table>\"} -> {columns,rows,count,more,text}: schema=true " ++
@@ -624,11 +653,12 @@ const CORE_QUERY =
     "agent_message|event|inbox|item|meta|policy_event|provider_request|queue|setting)\n" ++
     "- transcript{id?=\"session\", last?, limit?=50, grep?, " ++
     "role?=\"user\"|\"assistant\"|\"toolResult\", tool?} -> " ++
-    "{items={{n,at,role,tool,is_error,text}},more,text}: the messages of this session " ++
+    "{items={{n,at,role,tool?,is_error,text}},more,text}: the messages of this session " ++
     "(id=\"session\") or of the session or run with that id; last=N gives the newest N " ++
     "messages; grep=\"text\" keeps the messages that hold that literal, case-sensitive " ++
-    "text; role and tool keep 1 role or the calls of 1 tool. It is a function: there is no " ++
-    "SQL table named transcript or messages.\n";
+    "text; role and tool keep 1 role or the calls of 1 tool; item.tool is nil on a message " ++
+    "with no tool call (a user message). It is a function: there is no SQL table named " ++
+    "transcript or messages.\n";
 /// The 3 waits and the run management calls, for the roles that delegate. `starter` is the
 /// workflow call of the role: subagent.wait takes the `.run` id that it returns.
 fn wait_forms(comptime starter: []const u8) []const u8 {
@@ -640,11 +670,11 @@ fn wait_forms(comptime starter: []const u8) []const u8 {
         "call.\n" ++
         "  children: subagent.wait{ids={...}, mail?, seconds?=30} (subagent or " ++
         starter ++
-        " .run IDs) -> {[id]={id,state,phase,reason,report?,verdict?,text}, notice?, woke_by?, " ++
-        "mail?}: it returns when ANY listed run ends or after seconds (max 120); w[id].text is " ++
-        "the printable status of that run, and w[id].report is there after its end. mail=true " ++
-        "also returns on mail; woke_by is \"mail\"|\"run\"|\"timeout\" (wait{runs=...} is " ++
-        "workflow code only).\n" ++
+        " .run IDs) -> {[id]={id,state,phase?,reason?,report?,verdict?,text}, notice?, " ++
+        "woke_by?, mail?}: it returns when ANY listed run ends or after seconds (max 120); " ++
+        "w[id].text is the printable status of that run, and w[id].report is there after its " ++
+        "end. mail=true also returns on mail; woke_by is \"mail\"|\"run\"|\"timeout\" " ++
+        "(wait{runs=...} is workflow code only).\n" ++
         "  a background job or a log file: wait_for{job=J, seconds?=120} or wait_for{path, " ++
         "match, seconds?} -> {found,reason,seconds,line?,tail,text,exit?} " ++
         "(max_seconds/idle_seconds require progress regex).\n" ++
@@ -662,18 +692,22 @@ pub const DIRECT_INTRO =
     "Bounded Lua 5.4 over bare Ymir globals (no require, no shell-outs via " ++
     "os.execute/io.popen).\n" ++
     "Output: end the script with `return { key = value, ... }`: each key prints as its own " ++
-    "block under `=== key ===`, in key order. A tool result prints its .text, a table or " ++
-    "list prints as a TOON table, a string or number prints as it is, and a nil value " ++
-    "prints nothing. `return r` prints 1 value. text(a, b, ...) and print(...) are " ++
-    "side-channel emitters: they add their values to the output at once, before the " ++
-    "returned value, and they return nil; use them for a note in the middle of a script, " ++
-    "never as a value.\n" ++
+    "block under `=== key ===`, sorted by key name (alphabetical, not the order that you " ++
+    "wrote). A tool result prints its .text, a table or list prints as a TOON table, a " ++
+    "string or number prints as it is, and a nil value prints nothing. `return r` prints 1 " ++
+    "value. text(a, b, ...) and print(...) are side-channel emitters: they add their " ++
+    "values to the output at once, before the returned value, and they return nil; use " ++
+    "them for a note in the middle of a script, never as a value.\n" ++
     "Order: read-only calls (read, grep, query) can run in parallel and give the same " ++
     "results as in sequence, so put every read that you can name in 1 script. Effects (an " ++
-    "edit, a write, a command, a commit) run in script order; the 1st failed call stops " ++
-    "the script: the later lines do not run, and the writes that finished stay (no " ++
-    "rollback)." ++
-    " Minimize turns: 1 call per known edit, <=2 for multi-file.";
+    "edit, a write, a command, a commit) run in script order. A call that throws (a " ++
+    "refused edit, a missing file, an unknown argument) stops the script at once: the " ++
+    "later lines do not run, and the writes that finished stay (no rollback). A failed " ++
+    "command, check or test run does not throw: it returns ok=false, and it stops the " ++
+    "script only before the next effect, and only when the script did not read r.ok, " ++
+    "r.exit or r.tail and the call had no expect=\"any\" (the stop rule is below). " ++
+    "try(expr) and expect=\"any\" keep a script going after a failure (Errors, below). " ++
+    "Minimize turns: 1 call per known edit, <=2 for multi-file.";
 
 /// The data helpers of both recipe lists: the contract of each helper, then whole pipelines
 /// that a model copies and adapts.
@@ -685,8 +719,11 @@ const DIRECT_SHAPE =
     "new value; return tables directly for TOON output. key_or_fn is a field name, a " ++
     "nested path \"a.b\", or function(x, i). Full card: help{load=\"data\"}.\n" ++
     "  filter(xs, pred) -> list. pred: {field=value} exact | {field={op=value}} with op " ++
-    "contains|prefix|suffix|match|ne|lt|le|gt|ge|in (match is a regex) | function(x, i) -> " ++
-    "boolean. filter(r.text, {match=\"fail|warn\"}) -> the matching lines.\n" ++
+    "contains|prefix|suffix|match|ne|lt|le|gt|ge (match is a regex) | " ++
+    "{field={[\"in\"]={\"a\",\"b\"}}} for 1 value of a list (in is a Lua keyword, so the " ++
+    "key takes [\"in\"]; never one_of: an unknown op matches nothing and gives {} with no " ++
+    "error) | function(x, i) -> boolean. filter(r.text, {match=\"fail|warn\"}) -> the " ++
+    "matching lines.\n" ++
     "  first(xs, pred?) -> 1 item | nil. map(xs, key_or_fn) -> list (a nil result is left " ++
     "out). flat_map(xs, key_or_fn?) -> list with each inner list spliced in (nil and {} " ++
     "add nothing).\n" ++
@@ -709,8 +746,12 @@ const DIRECT_SHAPE =
     "  keys(tbl) -> sorted list of the keys. values(tbl) -> list. split(s, sep?=\"\\n\") " ++
     "-> list (sep is literal text). join(xs, sep?=\"\\n\") -> string. re.find_all(s, " ++
     "regex) -> list of matches.\n" ++
-    "  Fan-out/collect (no ipairs or out[#out+1] loops): flat_map(xs, function(x) local " ++
-    "ok, r = pcall(fn, x); return ok and filter(r, ...) or nil end)\n" ++
+    "  Fan-out/collect (no ipairs or out[#out+1] loops): flat_map(xs, function(x) return " ++
+    "try(filter(fn(x), ...)) end) -- a failed item adds nothing; pcall(fn, x) -> ok, value " ++
+    "stays for a function with its arguments\n" ++
+    "  With a tool call: return count_by(try(grep{pattern=\"TODO\", path=\"src\"}), " ++
+    "\"path\", 15) | return take(sort_by(try(query{from=\"files\", path=\"src\"}), " ++
+    "\"lines\", \"desc\"), 10)\n" ++
     "  Top-N/rank/slice: return count_by(r, \"kind\", 15) | return take(sort_by(r, " ++
     "\"lines\", \"desc\"), 15) | return take(r, -10)\n" ++
     "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
@@ -735,9 +776,25 @@ pub const DIRECT_PATTERNS_EDIT =
     "with=\"new\"}}, expect=N}.\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", with=\"new\"}}, " ++
     "expect=N}; return { tests = tests{names={\"...\"}} }.\n" ++
-    "- Independent checks: local c = check{expect=\"any\"}; local t = " ++
-    "tests{names={\"...\"}, expect=\"any\"}; return { check = c, tests = t } -- both run, " ++
-    "and both reports print.\n" ++
+    "- Batch runs (expect=\"any\": no failure stops the script, and each result keeps exit " ++
+    "and tail): return map(names, function(n) local r = run{cmd={\"zig\", \"build\", " ++
+    "\"test_server_unit\", \"-Dfilter=\" .. n}, expect=\"any\"}; return {filter = n, ok = " ++
+    "r.ok, exit = r.exit, tail = r.tail} end)\n" ++
+    "- Independent checks (expect=\"any\": both run, and both reports print): local a = " ++
+    "run{cmd={\"zig\", \"fmt\", \"--check\", \"src/main.zig\"}, expect=\"any\"}; local b = " ++
+    "check{paths={\"src/main.zig\"}, expect=\"any\"}; if a.ok and b.ok then git{\"add\", " ++
+    "\"-A\"}; git{\"commit\", \"-m\", \"Fix formatting\"} end; return {fmt = a, check = " ++
+    "b}\n" ++
+    "- Independent sections (try(expr): a failed part gives its error text, and the other " ++
+    "parts still print; the reads run in parallel): return { a = " ++
+    "try(read{path=\"src/a.zig\"}), b = try(query{from=\"runs\", limit=5}) }\n" ++
+    "- Fan-out that skips the failures: return flat_map(paths, function(p) return " ++
+    "try(filter(read{path=p}, {match=\"TODO\"})) end)\n" ++
+    "- Fan-out that keeps the successes and the failures (test res.ok == false, never `not " ++
+    "res.ok`): local m = map(paths, function(p) return {path=p, res=try(read{path=p})} " ++
+    "end); return { lines = flat_map(m, \"res\"), failed = map(filter(m, function(x) " ++
+    "return x.res.ok == false end), function(x) return {path=x.path, why=x.res.text} end) " ++
+    "}\n" ++
     DIRECT_SHAPE ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
 
@@ -750,9 +807,23 @@ pub const DIRECT_PATTERNS_RO =
     "whole definition; never split a <=800L file across slices.\n" ++
     "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; return { hits = " ++
     "g, files = read{qid=g.qid} }.\n" ++
-    "- Independent checks: local c = check{expect=\"any\"}; local t = " ++
-    "tests{names={\"...\"}, expect=\"any\"}; return { check = c, tests = t } -- both run, " ++
-    "and both reports print.\n" ++
+    "- Batch runs (expect=\"any\": no failure stops the script, and each result keeps exit " ++
+    "and tail): return map(names, function(n) local r = run{cmd={\"zig\", \"build\", " ++
+    "\"test_server_unit\", \"-Dfilter=\" .. n}, expect=\"any\"}; return {filter = n, ok = " ++
+    "r.ok, exit = r.exit, tail = r.tail} end)\n" ++
+    "- Independent checks (expect=\"any\": both run, and both reports print): local a = " ++
+    "run{cmd={\"zig\", \"fmt\", \"--check\", \"src/main.zig\"}, expect=\"any\"}; local b = " ++
+    "check{paths={\"src/main.zig\"}, expect=\"any\"}; return {fmt = a, check = b}\n" ++
+    "- Independent sections (try(expr): a failed part gives its error text, and the other " ++
+    "parts still print; the reads run in parallel): return { a = " ++
+    "try(read{path=\"src/a.zig\"}), b = try(query{from=\"runs\", limit=5}) }\n" ++
+    "- Fan-out that skips the failures: return flat_map(paths, function(p) return " ++
+    "try(filter(read{path=p}, {match=\"TODO\"})) end)\n" ++
+    "- Fan-out that keeps the successes and the failures (test res.ok == false, never `not " ++
+    "res.ok`): local m = map(paths, function(p) return {path=p, res=try(read{path=p})} " ++
+    "end); return { lines = flat_map(m, \"res\"), failed = map(filter(m, function(x) " ++
+    "return x.res.ok == false end), function(x) return {path=x.path, why=x.res.text} end) " ++
+    "}\n" ++
     DIRECT_SHAPE ++
     "- Recover a stopped read script: resume{run=\"rN\"}.";
 pub const DIRECT_CORE_EDIT =
@@ -782,11 +853,12 @@ pub const DIRECT_CORE_EDIT =
     "seen?, force?}. lines={a,b} with replace swaps the inclusive range a..b; line=N with " ++
     "before|after inserts and replaces nothing; line=N with replace swaps 1 line. No old " ++
     "text is passed. The new text is whole lines, and its last newline is optional " ++
-    "(replace=\"x\" equals replace=\"x\\n\"). \"N#tag\" = the line number and the 2-hex " ++
-    "tag that read{} and grep{} print; the tag also proves that the line still has that " ++
-    "content. edits={{line|lines, replace|before|after}, ...} batches several ops on 1 " ++
-    "file in 1 call: every line number is a line of the file before the call, the ops can " ++
-    "come in any order (the runtime applies them bottom-up), and their ranges must not " ++
+    "(replace=\"x\" equals replace=\"x\\n\"). replace=\"\" deletes the range; " ++
+    "replace=\"\\n\" leaves 1 empty line in its place. \"N#tag\" = the line number and the " ++
+    "2-hex tag that read{} and grep{} print; the tag also proves that the line still has " ++
+    "that content. edits={{line|lines, replace|before|after}, ...} batches several ops on " ++
+    "1 file in 1 call: every line number is a line of the file before the call, the ops " ++
+    "can come in any order (the runtime applies them bottom-up), and their ranges must not " ++
     "overlap. After an edit, the later lines of that file have new numbers: take them from " ++
     "the receipt or from a new read{}. seen=true skips the read-history check: only for " ++
     "line numbers from check{}/compiler/diff output that no read{} gave. force=true " ++
@@ -811,23 +883,28 @@ pub const DIRECT_CORE_EDIT =
     "status, log and diff stat (hunks=true adds the patches)\n" ++
     "- check{paths?={...}, expect?} -> {ok,report,items,text}: the compile and lint check " ++
     "of the project (no paths: the whole project); ok = true when clean; items = " ++
-    "{{path,line,col?,severity,message}}; report and text = the printable report. " ++
-    "tests{packages?, names?, expect?} -> {ok,passed,failed,text}: the test runner of the " ++
-    "project; names={\"...\"} selects tests by name, packages={\"...\"} by package; passed " ++
-    "and failed are counts; the result also has skipped, timed_out and " ++
-    "failures={{name,path,line,message}} (expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; " ++
-    "emit .text, not only .ok/counts, to keep verification banners: return { tests = t } " ++
-    "prints t.text)\n" ++
+    "{{path,line,col?,severity,message}}; report and text = the printable report; a check " ++
+    "result has no .exit field: read r.ok. tests{packages?, names?, expect?} -> " ++
+    "{ok,passed,failed,exit,text}: the test runner of the project; names={\"...\"} selects " ++
+    "tests by name, packages={\"...\"} by package; ok = true for a pass; passed and failed " ++
+    "are counts; exit = the exit code of the test command (exit_code is the same number); " ++
+    "the result also has skipped, timed_out and failures={{name,path?,line?,message}} " ++
+    "(expect?=\"ok\"|\"any\"|\"fail\"; emit .text, not only .ok/counts, to keep " ++
+    "verification banners: return { tests = t } prints t.text)\n" ++
     "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,text,tail,ms}: cmd = 1 command line, or an argv list; ok = true when exit is " ++
-    "0; text = the output; tail = its last 30 lines; ms = the duration; a non-zero exit " ++
-    "returns ok=false and does not throw (the stop rule is below). timeout=N seconds (max " ++
-    "3600) ends the command at N; with no timeout, a command that still runs after 45 s " ++
-    "goes on as a background job: the result then has state=\"running\" and job. " ++
-    "run{cmd=\"...\", background=true} -> {job,state,text} starts a job at once | " ++
-    "run{job=J, wait?=seconds|true, kill?} -> {state,exit?,tail,text} waits for a job or " ++
-    "ends it; state is \"running\"|\"ended\"|\"timeout\"|\"cancelled\" (ONLY builds, " ++
-    "tests, project scripts; MUST NOT shell out: no sh " ++
+    "{ok,exit,state,text,tail,ms,job?}: cmd = 1 command line, or an argv list; text = the " ++
+    "output; tail = its last 30 lines; ms = the duration. A command that ended has " ++
+    "state=\"exited\": ok = true when exit is 0, and a non-zero exit returns ok=false and " ++
+    "does not throw (the stop rule is below). A command that still runs is NOT a pass: " ++
+    "with no timeout, a command that still runs after 45 s goes on as a background job, " ++
+    "and its result is ok=true, exit=-1, state=\"running\" with job=J (the stop rule does " ++
+    "not fire on it). So the pass test is r.exit == 0; read r.ok as a verdict only when " ++
+    "r.state is not \"running\", or pass timeout=N seconds (max 3600), which ends the " ++
+    "command at N and makes no job. run{cmd=\"...\", background=true} -> the same running " ++
+    "result (ok=true, exit=-1, state=\"running\", job) at once | run{job=J, " ++
+    "wait?=seconds|true, kill?} -> {state,exit?,tail,text} waits for a job or ends it; the " ++
+    "state of a job is \"running\"|\"ended\"|\"timeout\"|\"cancelled\", and exit is there " ++
+    "after its end (ONLY builds, tests, project scripts; MUST NOT shell out: no sh " ++
     "-c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools " ++
     "above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE;
@@ -861,23 +938,28 @@ pub const DIRECT_CORE_RO =
     "(hunks=true adds the patches)\n" ++
     "- check{paths?={...}, expect?} -> {ok,report,items,text}: the compile and lint check " ++
     "of the project (no paths: the whole project); ok = true when clean; items = " ++
-    "{{path,line,col?,severity,message}}; report and text = the printable report. " ++
-    "tests{packages?, names?, expect?} -> {ok,passed,failed,text}: the test runner of the " ++
-    "project; names={\"...\"} selects tests by name, packages={\"...\"} by package; passed " ++
-    "and failed are counts; the result also has skipped, timed_out and " ++
-    "failures={{name,path,line,message}} (expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; " ++
-    "emit .text, not only .ok/counts, to keep verification banners: return { tests = t } " ++
-    "prints t.text)\n" ++
+    "{{path,line,col?,severity,message}}; report and text = the printable report; a check " ++
+    "result has no .exit field: read r.ok. tests{packages?, names?, expect?} -> " ++
+    "{ok,passed,failed,exit,text}: the test runner of the project; names={\"...\"} selects " ++
+    "tests by name, packages={\"...\"} by package; ok = true for a pass; passed and failed " ++
+    "are counts; exit = the exit code of the test command (exit_code is the same number); " ++
+    "the result also has skipped, timed_out and failures={{name,path?,line?,message}} " ++
+    "(expect?=\"ok\"|\"any\"|\"fail\"; emit .text, not only .ok/counts, to keep " ++
+    "verification banners: return { tests = t } prints t.text)\n" ++
     "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,text,tail,ms}: cmd = 1 command line, or an argv list; ok = true when exit is " ++
-    "0; text = the output; tail = its last 30 lines; ms = the duration; a non-zero exit " ++
-    "returns ok=false and does not throw (the stop rule is below). timeout=N seconds (max " ++
-    "3600) ends the command at N; with no timeout, a command that still runs after 45 s " ++
-    "goes on as a background job: the result then has state=\"running\" and job. " ++
-    "run{cmd=\"...\", background=true} -> {job,state,text} starts a job at once | " ++
-    "run{job=J, wait?=seconds|true, kill?} -> {state,exit?,tail,text} waits for a job or " ++
-    "ends it; state is \"running\"|\"ended\"|\"timeout\"|\"cancelled\" (ONLY builds, " ++
-    "tests, project scripts; MUST NOT shell out: no sh " ++
+    "{ok,exit,state,text,tail,ms,job?}: cmd = 1 command line, or an argv list; text = the " ++
+    "output; tail = its last 30 lines; ms = the duration. A command that ended has " ++
+    "state=\"exited\": ok = true when exit is 0, and a non-zero exit returns ok=false and " ++
+    "does not throw (the stop rule is below). A command that still runs is NOT a pass: " ++
+    "with no timeout, a command that still runs after 45 s goes on as a background job, " ++
+    "and its result is ok=true, exit=-1, state=\"running\" with job=J (the stop rule does " ++
+    "not fire on it). So the pass test is r.exit == 0; read r.ok as a verdict only when " ++
+    "r.state is not \"running\", or pass timeout=N seconds (max 3600), which ends the " ++
+    "command at N and makes no job. run{cmd=\"...\", background=true} -> the same running " ++
+    "result (ok=true, exit=-1, state=\"running\", job) at once | run{job=J, " ++
+    "wait?=seconds|true, kill?} -> {state,exit?,tail,text} waits for a job or ends it; the " ++
+    "state of a job is \"running\"|\"ended\"|\"timeout\"|\"cancelled\", and exit is there " ++
+    "after its end (ONLY builds, tests, project scripts; MUST NOT shell out: no sh " ++
     "-c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools " ++
     "above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE ++
@@ -926,10 +1008,34 @@ pub const DIRECT_DELEGATE_MAIN =
     "(subagent.review{of=<run_id>}; a lane workflow reviews its own diff). Deterministic " ++
     "continuation/rework: subagent.handoff{id=\"<run>\"} -> {text}, the handoff that the " ++
     "run filed.\n" ++
-    "Checklist (survives folds): plan{title, steps={\"...\"}} -> {id,text} makes the live " ++
-    "plan; its steps have the numbers 1..n / plan{step=N, " ++
-    "state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} -> {text} sets the state " ++
-    "of 1 step.\n" ++
+    "Checklist (survives folds): " ++
+    "plan{action?=\"create\"|\"step\"|\"entry\"|\"decide\"|\"show\"|\"list\"|\"drop\"|\"con" ++
+    "tinuation\", title?, summary?, steps?, step?, state?, brief?, accept?, checks?, " ++
+    "notes?, plan?} -> {plan?, id?, text}: the live plan of 1 multi-step delivery (at most " ++
+    "8 steps), kept in planner.db and shown to you again after each fold. text = the " ++
+    "receipt. With no action, the fields select it: title or steps make a plan, and step " ++
+    "updates a step. plan=N (id=N is the same key) names another plan than the open one.\n" ++
+    "  create: local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan, id, " ++
+    "text}: pl.id and pl.plan are both the number of the new plan; the steps get the " ++
+    "numbers 1..n, and step 1 is active. A step is a string, or {title=\"...\" (required), " ++
+    "summary?=\"...\", accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, " ++
+    "who?=\"...\"}: needs and uses are lists of step numbers; never the keys " ++
+    "description/acceptance/check/verify.\n" ++
+    "  update a step: plan{step=N, " ++
+    "state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?=\"...\", " ++
+    "accept?={...}, notes?=\"...\", checks?={{n=1, pass=true, note?=\"...\"}}}: brief is " ++
+    "the new text of the step (an update takes brief, never summary or title); accept is " ++
+    "the list of its criteria; checks gives the verdict of criterion n.\n" ++
+    "  add a step: plan{action=\"step\", title=\"...\", summary?=\"...\"} appends a todo " ++
+    "step; never give title together with state, brief, notes or checks.\n" ++
+    "  read: plan{action=\"show\"} prints the outline of the open plan (with step=N: the " ++
+    "detail of 1 step) | plan{action=\"list\"} prints the plans.\n" ++
+    "  record: plan{action=\"entry\", step=N, kind=\"task\"|\"report\"|\"review\"|\"fix\", " ++
+    "text=\"...\", verdict?=\"approve\"|\"changes\"} (kind=\"review\" needs verdict) | " ++
+    "plan{action=\"decide\", what=\"...\", why=\"...\", evidence=\"a sha, file:line, doc " ++
+    "or URL\", result?=\"...\"}.\n" ++
+    "  end: plan{action=\"drop\"} ends a plan that you cannot finish. " ++
+    "action=\"continuation\" is only for an explicit user request.\n" ++
     "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
     "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}} -> string, the answer.\n" ++
     "Messages: msg{to, text} -> {resumed?,text} sends text to the run with the id to; an " ++
