@@ -884,6 +884,16 @@ test "codemode description: structural integrity guards against prompt truncatio
             "use workflow.start or subagent.orchestrator.",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
+    // Guard against regressions found in the 18-model codemode audit.
+    try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);
+    try testing.expect(std.mem.find(u8, main_desc, "jsonl:{rows,items,text}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "select?, order?, limit?") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "workflow.start{name|code, args?} -> {run, text}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "-> {run, role, text}") != null);
 
     const orch_desc = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_desc, "Never poll children") != null);

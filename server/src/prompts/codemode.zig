@@ -504,7 +504,8 @@ pub const WORKFLOW_GUIDE =
 /// The result shapes of read{}, the same line in the edit and the read-only core.
 const READ_SHAPES =
     "path:{content,text,lines,total}; paths:{items={{path,content,text}}}; " ++
-    "json|jsonl:{data,json,text}; outline|symbol(s):{path,items={{name,first,last}},text}\n";
+    "json:{data,json,text}; jsonl:{rows,items,text}; " ++
+    "outline|symbol(s):{path,items={{name,first,last}},text}\n";
 /// The Lua notes, the same lines in the edit and the read-only core. text(r) prints r and
 /// returns nil, so it is never an operand of `..`.
 const LUA_LINE =
@@ -538,13 +539,14 @@ const NOTES_LINE =
 /// The query line of both cores, then the SQLite form with the names of the Ymir databases.
 const CORE_QUERY =
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|" ++
-    "\"reports\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\", db?, sql?, schema?, path?, " ++
-    "glob?, where?, limit?} -> {rows,count,qid,text} (closed arg/entity sets -- never invent " ++
-    "unlisted flags like all=true or unlisted entities; where: {col=v} exact, " ++
-    "{col={contains|like|prefix|suffix=\"...\"}}; files: depth=1 lists dir; refs: " ++
-    "where={name=\"...\"} (symbol= is for symbol_history); handoffs: where={run=ID}, " ++
-    "full=true; Ymir from= entities are plural, e.g. runs/plans/steps/events/lessons -- see " ++
-    "signature(\"query\") for the full closed list)\n" ++
+    "\"reports\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\"|\"runs\", db?, sql?, " ++
+    "schema?, path?, glob?, where?, select?, order?, limit?} -> {rows,count,qid,text} " ++
+    "(strict arg/entity sets -- never invent unlisted flags like all=true or unlisted " ++
+    "entities; where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
+    "pass select={...} for non-default cols e.g. runs.model/lessons.fix; " ++
+    "files: depth=1 lists dir; refs: where={name=\"...\"} (symbol= is for symbol_history); " ++
+    "handoffs: where={run=ID}, full=true; Ymir from= entities are plural, e.g. " ++
+    "runs/plans/steps/events/lessons -- see signature(\"query\") for the full closed list)\n" ++
     "  query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
     "schema=true|sql=...|from=\"<table>\"} (CLOSED WORLD: ONLY these 4 built-in DBs and ONLY " ++
     "these listed singular tables exist -- NOTHING else exists or is readable in these DBs; " ++
@@ -642,10 +644,11 @@ pub const DIRECT_CORE_EDIT =
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for literal text, no |)\n" ++
     CORE_QUERY ++
-    "- edit (no mix): positional on read files: edit{path, " ++
+    "- edit (no mix positional vs steps): positional on read files: edit{path, " ++
     "lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
-    "replace|before|after, edits?, seen?, force?} (no old text); multi-file/literal only: " ++
-    "edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
+    "replace|before|after, edits?, seen?, force?} (no old text; " ++
+    "edits={{line|lines, replace|before|after}} batches mixed ops bottom-up); " ++
+    "multi-file/literal only: edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
     "command line as a list, no shell (git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; " ++
@@ -653,7 +656,8 @@ pub const DIRECT_CORE_EDIT =
     "expect=\"any\" returns it, pcall(git, {...}) takes a refusal; report: git{} | " ++
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
-    "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
+    "{ok,passed,failed,text} (expect?=\"ok\"|\"any\"|\"fail\"; emit .text, not only " ++
+    ".ok/counts, to keep verification banners)\n" ++
     "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
     "{state,exit?,tail,text} (ONLY builds, " ++
@@ -672,7 +676,8 @@ pub const DIRECT_CORE_RO =
     "git{\"diff\",\"A..B\",\"--stat\"}; git{\"show\",\"REV:PATH\"}); report: git{} | " ++
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
-    "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
+    "{ok,passed,failed,text} (expect?=\"ok\"|\"any\"|\"fail\"; emit .text, not only " ++
+    ".ok/counts, to keep verification banners)\n" ++
     "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
     "{state,exit?,tail,text} (ONLY builds, " ++
@@ -692,12 +697,12 @@ pub const DIRECT_JIT =
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation (orchestrator > workflow > subagents): many steps or lanes -> " ++
     "subagent.orchestrator{task,accept={...},query|query_skip} or " ++
-    "workflow.start{name|code, args?} (native names: " ++ NATIVE_WORKFLOW_NAMES ++
+    "workflow.start{name|code, args?} -> {run, text} (native names: " ++ NATIVE_WORKFLOW_NAMES ++
     "; workflow.start{name=\"lane\", args={task=\"...\"}} is code + independent review; " ++
     "help{load=\"workflow\"} gives the args of each). " ++
     "One slice -> subagent.code|fix|docs{task,accept={...},query|query_skip} | " ++
     "subagent.investigate|design{task,query|query_skip} | " ++
-    "subagent.review{of?=...,task}|eval{of=...} (worktree); a 2nd " ++
+    "subagent.review{of?=...,task}|eval{of=...} -> {run, role, text} (worktree); a 2nd " ++
     "concurrent raw subagent.code from main is refused: use workflow.start or " ++
     "subagent.orchestrator. " ++
     "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children " ++
