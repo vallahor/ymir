@@ -117,6 +117,20 @@ pub fn entity_schema_text(arena: Allocator, from_name: []const u8) Allocator.Err
         }
         w.writeAll(" (pass select={...} for other columns)") catch return error.OutOfMemory;
     }
+    var has_boolean = false;
+    for (entity.fields) |field| {
+        if (field.kind != .boolean) continue;
+        if (!has_boolean) {
+            w.writeAll("\nboolean columns: ") catch return error.OutOfMemory;
+            has_boolean = true;
+        } else {
+            w.writeAll(", ") catch return error.OutOfMemory;
+        }
+        w.writeAll(@tagName(field.name)) catch return error.OutOfMemory;
+    }
+    if (has_boolean) {
+        w.writeAll(" (use true/false)") catch return error.OutOfMemory;
+    }
     if (entity.relations.len > 0) {
         w.writeAll("\nrelations: ") catch return error.OutOfMemory;
         for (entity.relations, 0..) |rel, i| {
@@ -1333,6 +1347,7 @@ const FieldAlias = enum {
     state,
     title,
     text,
+    is_error,
 };
 
 fn alias_field(from: From, name: []const u8) ?Field {
@@ -1340,6 +1355,10 @@ fn alias_field(from: From, name: []const u8) ?Field {
     return switch (from) {
         .runs => switch (alias) {
             .created_at => .created,
+            else => null,
+        },
+        .messages => switch (alias) {
+            .is_error => .@"error",
             else => null,
         },
         .lessons => switch (alias) {
@@ -5708,4 +5727,20 @@ test "fork btw: check_peer_read grants read access to parent session history" {
     // An unrelated session is not admitted by the /btw parent check.
     const other_access = try check_peer_read(place, arena, "s_other9", false);
     try testing.expect(other_access != .own);
+}
+test "query: entity_schema_text lists boolean columns and messages aliases is_error" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const msg_schema = (try entity_schema_text(arena, "messages")) orelse unreachable;
+    try testing.expect(std.mem.find(
+        u8,
+        msg_schema,
+        "\nboolean columns: error (use true/false)",
+    ) != null);
+    const runs_schema = (try entity_schema_text(arena, "runs")) orelse unreachable;
+    try testing.expect(std.mem.find(u8, runs_schema, "boolean columns:") == null);
+    try testing.expectEqual(@as(?Field, .@"error"), alias_field(.messages, "is_error"));
+    try testing.expectEqual(@as(?Field, null), alias_field(.runs, "is_error"));
 }

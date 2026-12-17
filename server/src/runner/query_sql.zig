@@ -291,6 +291,7 @@ const SafeFieldAlias = enum {
     created,
     created_at,
     updated_at,
+    is_error,
 };
 
 fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
@@ -339,7 +340,11 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
             else => col,
         },
         // `from` is no alias on messages: a message has a role, and only mail has a sender.
-        .messages,
+        .messages => switch (alias) {
+            .created, .created_at => "at",
+            .is_error => "error",
+            else => col,
+        },
         .events,
         .settings,
         .session_settings,
@@ -371,6 +376,7 @@ fn resolve_generic_alias(
         .created => "at",
         .created_at => "created",
         .updated_at => "updated",
+        .is_error => "error",
     };
     return table.find_column(target);
 }
@@ -3112,6 +3118,57 @@ fn with_neighbour_hint(
     );
 }
 
+const BOOLEAN_ERR_TAIL = " takes a boolean;";
+
+fn bool_hint_value(raw: Value) bool {
+    return switch (raw) {
+        .integer => |n| n != 0,
+        .float => |f| f != 0,
+        .string => |s| s.len > 0 and !std.ascii.eqlIgnoreCase(s, "false") and
+            !std.mem.eql(u8, s, "0"),
+        .object => |map| blk: {
+            if (map.get("eq")) |eq_v| break :blk bool_hint_value(eq_v);
+            if (map.get("ne")) |ne_v| break :blk !bool_hint_value(ne_v);
+            break :blk true;
+        },
+        else => true,
+    };
+}
+
+/// When `err_text` reports a non-boolean value on a boolean `where` column
+/// (e.g. `messages.error takes a boolean; got text ""`), rewrite only that filter
+/// in the caller's own query to `true`/`false`.
+fn ymir_boolean_where_next(
+    arena: Allocator,
+    from_name: []const u8,
+    obj: std.json.ObjectMap,
+    err_text: []const u8,
+) Allocator.Error!?[]const u8 {
+    const tail_at = std.mem.find(u8, err_text, BOOLEAN_ERR_TAIL) orelse return null;
+    const prefix = err_text[0..tail_at];
+    const dot = std.mem.findScalarLast(u8, prefix, '.') orelse return null;
+    const col = prefix[dot + 1 ..];
+    if (col.len == 0) return null;
+    const where_val = obj.get("where") orelse return null;
+    if (where_val != .object) return null;
+    var match_key: ?[]const u8 = if (where_val.object.contains(col)) col else null;
+    if (match_key == null) {
+        var it = where_val.object.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, map_ymir_alias(from_name, entry.key_ptr.*), col)) {
+                match_key = entry.key_ptr.*;
+                break;
+            }
+        }
+    }
+    const key = match_key orelse return null;
+    const raw_val = where_val.object.get(key) orelse return null;
+    var fixed_where = try where_val.object.clone(arena);
+    try fixed_where.put(arena, key, .{ .bool = bool_hint_value(raw_val) });
+    const fixed = try query_next.with_arg(arena, obj, "where", .{ .object = fixed_where });
+    return try query_next.render_call(arena, fixed);
+}
+
 fn wrap_ymir_error_prompt(
     arena: Allocator,
     from_name: []const u8,
@@ -3120,6 +3177,9 @@ fn wrap_ymir_error_prompt(
 ) Allocator.Error![]const u8 {
     const what = try with_neighbour_hint(arena, from_name, err_text);
     if (try ymir_column_next(arena, from_name, obj, err_text)) |next| {
+        return format_error_prompt(arena, what, next);
+    }
+    if (try ymir_boolean_where_next(arena, from_name, obj, err_text)) |next| {
         return format_error_prompt(arena, what, next);
     }
     if (try query_next.fix_enum_arg(arena, obj, "format", Query.FORMAT_NAMES)) |fixed| {

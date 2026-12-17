@@ -2178,3 +2178,64 @@ test "query_sql: sessions exposes created, event tables alias created->at, and s
     ) != null);
     try testing.expect(std.mem.find(u8, steps_bad.text, "from=\"runs\"") == null);
 }
+test "query_sql: messages schema shows boolean columns, aliases is_error, and fixes boolean Next step" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    const schema_res = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"messages\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!schema_res.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        schema_res.text,
+        "boolean columns: error (use true/false)",
+    ) != null);
+
+    // Non-boolean filter on messages.error produces a Next step with where={error=true}.
+    const bad_ne = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"messages\",\"where\":{\"error\":{\"ne\":\"\"}},\"limit\":5}",
+        .{},
+    );
+    try testing.expect(bad_ne.failed);
+    try testing.expect(std.mem.find(u8, bad_ne.text, "messages.error takes a boolean") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        bad_ne.text,
+        "Next step: query{from=\"messages\", where={error=true}, limit=5}",
+    ) != null);
+
+    // Falsy-looking filter (0) suggests false.
+    const bad_zero = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"messages\",\"where\":{\"error\":0},\"limit\":5}",
+        .{},
+    );
+    try testing.expect(bad_zero.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        bad_zero.text,
+        "Next step: query{from=\"messages\", where={error=false}, limit=5}",
+    ) != null);
+
+    // is_error aliases cleanly to messages.error.
+    const alias_ok = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"messages\",\"where\":{\"is_error\":true},\"limit\":5}",
+        .{},
+    );
+    try testing.expect(!alias_ok.failed);
+}
