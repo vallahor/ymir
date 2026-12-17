@@ -4412,6 +4412,25 @@ test "codemode resume: the report of a kept run names the statements not run by 
     );
 }
 
+test "codemode resume: resumed scripts keep data helper methods on lists" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(
+        &r,
+        &slot,
+        "local xs = {1, 2, 3, 4}\n" ++
+            "error(\"boom\")\n" ++
+            "return xs:filter(function(n) return n > 2 end):count()" ++ PAD,
+    );
+    try testing.expect(r.result.failed);
+    try testing.expect(slot.kept != null);
+    try go_kept(&r, &slot, "resume{run=\"r1\", lines={2, 2}, replace=[[local ok = true]]}");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("2", r.result.text);
+}
+
 test "codemode resume: a script that only reads keeps the run; one with effects drops it" {
     var r: Run = .init();
     defer r.deinit();

@@ -53,7 +53,9 @@ pub fn done_guidance(profile: DoneProfile) []const u8 {
             .fix => "End work with done{} in codemode (flat top-level fields, never " ++
                 "result={...}; host auto-fills checks, git, not_checked):\n" ++
                 "  -- pass: done{status=\"pass\", summary=\"fixed X\", cause=\"root cause\", " ++
-                "red_green={\"<test name>\"}, checks={{cmd=\"...\", exit=0}}}\n" ++
+                "red_green={\"<test name>\"}, checks={{cmd=\"...\", exit=0}}} " ++
+                "(red_green needs tests{names={...}} red before fix & green after, or " ++
+                "red_green_verify=true; else status=\"issues\")\n" ++
                 "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
                 "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
                 "summary=\"what stops you and what you need\"}\n" ++
@@ -587,9 +589,10 @@ const CORE_QUERY =
     "path?,glob?,where?,select?,order?,limit?,depth?,full?,of?}->{rows,count,more,qid,text} " ++
     "(no unlisted flags e.g. all=true; bad from= lists valid; rare: help{load=\"db\"}). " ++
     "continue=r.qid, from=r.qid+where, read{qid=r.qid}.\n" ++
-    "    schema=true before unknown col. where:{col=v}|{col={op=v}} " ++
+    "    from= required; schema=true before unknown col. where:{col=v}|{col={op=v}} " ++
     "(ne|gt|lt|ge|le|like|contains|icontains|prefix|suffix|not_in|null|between,[\"in\"]={...}), " ++
-    "ANDed. select={\"col\",...} REPLACES defaults (bare names, never \"runs.model\"). " ++
+    "ANDed (match col type: int/bool, not str; sessions uses updated, not created). " ++
+    "select={\"col\",...} REPLACES defaults (bare names, never \"runs.model\"). " ++
     "order=\"col\"|\"-col\"|\"col desc\"; limit=N.\n" ++
     "    path=\"dir\" scopes files/symbols/refs (default \".\"). files: recursive (files " ++
     "only); depth=1 lists dir children (files+dirs); rows:{path,mtime,kind?,depth?,lang?," ++
@@ -598,9 +601,10 @@ const CORE_QUERY =
     "keeps long cells.\n" ++
     "  Mode 2, SQLite (singular tables, db= required): " ++
     "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\",of?," ++
-    "schema=true|sql=...|from=\"<table>\"}->{columns,rows,count,more,text}. ALWAYS " ++
-    "schema=true before sql=; no tables planner/backlog/requests/transcript/messages (Mode 1). " ++
-    "Tables/limits/cap: help{load=\"db\"}.\n" ++
+    "schema=true|sql=...|from=\"<table>\"}->{columns,rows,count,more,text} (never " ++
+    "query{sql=...} w/o db=). ALWAYS schema=true before sql=; no tables " ++
+    "planner/backlog/requests/transcript/messages (Mode 1); 4000B cell cap (use " ++
+    "json_extract(c,'$.k')/substr/octet_length). Tables/limits/cap: help{load=\"db\"}.\n" ++
     "  Scope (BOTH Mode 1 & Mode 2): Ymir run/plan/session data is scoped to YOUR OWN session " ++
     "tree by default (0 rows in a fresh session with no child runs) -- this applies to Mode 1 " ++
     "runs/reports/handoffs/plans/steps/requests/events/mail/decisions/messages AND to Mode 2 " ++
@@ -759,7 +763,7 @@ pub const DIRECT_CORE_EDIT =
     "shell (git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; git{\"mv\",a,b}; " ++
     "git{\"rm\",p}; git{\"push\"}); opts after list (dir,expect=\"any\"); fail stops unless " ++
     "expect=\"any\"; pcall(git,{...}) catches refusal. Report (named keys): git{}|" ++
-    "git{staged?,hunks?,base?,range?,paths?,log?}->string (help{load=\"git\"}).\n" ++
+    "git{staged?,hunks?,base?,range?,paths?,log?}->string (no .stdout; help{load=\"git\"}).\n" ++
     CHECK_LINES ++
     RUN_LINE ++
     LUA_LINE;
@@ -773,7 +777,7 @@ pub const DIRECT_CORE_RO =
     "shell (git{\"log\",\"--oneline\",\"-n\",\"5\"}; git{\"diff\",\"A..B\",\"--stat\"}; " ++
     "git{\"show\",\"REV:PATH\"}); opts after list (dir,expect=\"any\"); fail stops unless " ++
     "expect=\"any\". Report (named keys): git{}|git{staged?,hunks?,base?,range?,paths?," ++
-    "log?}->string (help{load=\"git\"}).\n" ++
+    "log?}->string (no .stdout; help{load=\"git\"}).\n" ++
     CHECK_LINES ++
     RUN_LINE ++
     LUA_LINE ++

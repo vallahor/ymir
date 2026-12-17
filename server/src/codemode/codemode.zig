@@ -2020,6 +2020,7 @@ fn resume_run(
         if (options.explore) |state| state.finder else null,
         options.stop,
     );
+    runner.list_methods = data_helpers.list_methods(&k.ev);
     runner.read_call_num = begin_read_call(options);
     const disc_link = discovery_link(options);
     runner.discovery_generation = if (disc_link) |l| l.generation else 0;
