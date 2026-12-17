@@ -116,7 +116,7 @@ return read{path="server/src/agent/guide.zig", symbols=names}
 
 Method-call `:` dispatches data helpers directly on lists, strings, and tool results (with raw
 fields winning and no list metatable; wrap table literals in parens: `({"a","b"}):map(f)`).
-Prefer `return {k = v}` over `text(...)` + `tostring()` (never write `tostring()` — Lesson 414).
+Prefer `return {k = v}` over `text(...)` and manual string conversion (`..` joins strings, numbers, and booleans directly — Lesson 414).
 
 Wrong (dumps 139 raw grep rows or builds text manually with loops):
 
