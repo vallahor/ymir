@@ -465,7 +465,7 @@ pub fn card(topic: Topic) Card {
                 "    subagent.orchestrator{} or workflow.start{name=\"lane\", args={task=...}}. " ++
                 "A 2nd\n" ++
                 "    concurrent raw subagent.code from main is refused.\n" ++
-                "  - Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so " ++
+                "  - Scout first: run files{}/symbols{}/grep{} first and pass query={{clone=r.qid}} so " ++
                 "children\n" ++
                 "    start grounded (or name target paths in task).\n" ++
                 "  - Never poll children; completions arrive as pushed mail\n" ++
@@ -590,7 +590,7 @@ pub fn card(topic: Topic) Card {
             \\Limits & defaults:
             \\  - lessons limit: default 5, max 20; pass id=N, full=true for the full file.
             \\  - Check recorded decisions before picking defaults, backends, or wording.
-            \\  - Rows: query{from="lessons"|"backlog", where={state="open"}}.
+            \\  - Rows: db{from="lessons"|"backlog", where={state="open"}}.
             \\Recipe:
             \\  return { lessons = lessons{about="http", limit=5} }
             ,
@@ -627,7 +627,7 @@ pub fn card(topic: Topic) Card {
             \\    STRICT: a field that no row has throws and names the valid fields (the known
             \\    AST/grep/file fields path, line, lines, bytes, kind, ... do not throw).
             \\    An empty list does not throw: it gives items={} and total=0.
-            \\    On unknown rows, check keys(xs[1]) or query{from=..., schema=true} first, or use
+            \\    On unknown rows, check keys(xs[1]) or db{from=..., schema=true} first, or use
             \\    map(xs, fn) for optional fields.
             \\  sort_by(xs, key_or_fn?, "asc"|"desc"?) -> list (default "asc";
             \\    nil keys sort last; stable)
@@ -651,14 +651,14 @@ pub fn card(topic: Topic) Card {
             \\  re.find_all(s, regex) -> list of matches
             \\Chaining with `:` (the free-function form also works; names:map(f) equals
             \\map(names, f)):
-            \\  - Each list, tool result (read, grep, query, pick) and string takes the helpers as
+            \\  - Each list, tool result (read, grep, files, symbols, db, pick) and string takes the helpers as
             \\    methods. Only `:` finds a helper: a plain d.map is nil.
             \\  - A string takes filter, take, count and split.
-            \\  - On a tool result a raw field always wins: query{}.count is the integer field.
+            \\  - On a tool result a raw field always wins: files{}.count is the integer field.
             \\    Count rows with count(q) or q:filter(...):count().
             \\  - group_by, index_by and stats return a keyed table, not a list: end the chain
             \\    there.
-            \\Default query{from=...} columns (select={...} REPLACES them; name each column that
+            \\Default files{}/db{from=...} columns (select={...} REPLACES them; name each column that
             \\you read):
             \\  - files: path, mtime, lang, bytes, lines, ext (a dir row has no lines and no
             \\    bytes); kind and depth are present only with depth=
@@ -669,13 +669,13 @@ pub fn card(topic: Topic) Card {
             \\  return grep{pattern="DIRECT_", path="src"}:filter({path={contains="codemode"}})
             \\    :pick({"path","line","text"}):sort_by("line","desc"):take(10)
             \\
-            \\  return try(query{from="files", path="src"}):sort_by("lines", "desc"):take(10)
+            \\  return try(files{path="src"}):sort_by("lines", "desc"):take(10)
             \\
-            \\  return query{from="files", path="src", glob="**/*.zig"}:sum("bytes")
+            \\  return files{path="src", glob="**/*.zig"}:sum("bytes")
             \\
-            \\  return query{from="runs", limit=20}:filter({state="failed"}):first()
+            \\  return db{from="runs", limit=20}:filter({state="failed"}):first()
             \\
-            \\  return query{from="symbols", path="src/lua"}:filter({kind="fn"}):index_by("name")
+            \\  return symbols{path="src/lua"}:filter({kind="fn"}):index_by("name")
             \\
             \\  local errs = read{path="build.log"}.text:filter({match="error:|warning:"}):uniq()
             \\  return { total = errs:count(), sample = errs:take(20) }

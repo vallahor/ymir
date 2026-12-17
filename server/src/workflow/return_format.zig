@@ -203,7 +203,7 @@ fn write_phases_section(
         var id_buf: [RUN_ID_DISPLAY_MAX]u8 = undefined;
         const safe_id = sanitize_query_id(input.run_id, &id_buf);
         w.print(
-            "\nshown: {d} of {d} phases (use query{{from=\"runs\",where={{id=\"{s}\"}}}} " ++
+            "\nshown: {d} of {d} phases (use db{{from=\"runs\",where={{id=\"{s}\"}}}} " ++
                 "for full details)",
             .{ shown, input.steps.len, safe_id },
         ) catch return error.OutOfMemory;
@@ -523,7 +523,7 @@ fn format_truncation_suffix(buf: []u8, omitted: usize, safe_id: []const u8) []co
     return std.mem.print(
         buf,
         "\n...[truncated: omitted {d} bytes; inspect full details via " ++
-            "query{{from=\"runs\",where={{id=\"{s}\"}}}}]",
+            "db{{from=\"runs\",where={{id=\"{s}\"}}}}]",
         .{ omitted, safe_id },
     ) catch unreachable;
 }
@@ -688,7 +688,7 @@ test "return_format: 500 phases are capped with shown notice and never starve re
     try testing.expect(std.mem.find(u8, out, "done (500/500 phases)") != null);
     try testing.expect(std.mem.find(u8, out, "of 500 phases") != null);
     try testing.expect(
-        std.mem.find(u8, out, "query{from=\"runs\",where={id=\"yw_many500\"}}") != null,
+        std.mem.find(u8, out, "db{from=\"runs\",where={id=\"yw_many500\"}}") != null,
     );
     try testing.expect(std.mem.find(u8, out, "final_answer_present") != null);
 }
@@ -717,7 +717,7 @@ test "return_format: cap_payload preserves short payloads and truncates UTF-8 sa
         try testing.expect(std.unicode.utf8ValidateSlice(capped));
         try testing.expect(std.mem.find(u8, capped, "\n...[truncated: omitted ") != null);
         try testing.expect(
-            std.mem.find(u8, capped, "query{from=\"runs\",where={id=\"yw_utf8\"}}]") != null,
+            std.mem.find(u8, capped, "db{from=\"runs\",where={id=\"yw_utf8\"}}]") != null,
         );
     }
 }

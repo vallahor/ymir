@@ -966,7 +966,7 @@ pub fn format_block(
     }
     if (pending > shown) {
         try out.append(arena, '\n');
-        try out.print(arena, "{d} more: query{{from=\"backlog\"}}", .{pending - shown});
+        try out.print(arena, "{d} more: db{{from=\"backlog\"}}", .{pending - shown});
     }
     return out.items;
 }
@@ -1220,7 +1220,7 @@ test "backlog: the fold block is absent with no items, lists approved items and 
         \\Open user requests (verbatim, from the project db):
         \\#2 open question: Ship on Friday?
         \\#1 approved: Use SQLite?; answer: yes, do it, do not ask
-        \\1 more: query{from="backlog"}
+        \\1 more: db{from="backlog"}
     , try block_lines(t.db, arena, "p1"));
     // A done or rejected item is not in the block; with only those the block is absent.
     const finished = (try add(
@@ -1245,7 +1245,7 @@ test "backlog: the fold block is absent with no items, lists approved items and 
     }
     const capped = try block_lines(t.db, arena, "p3");
     try testing.expectEqual(@as(usize, 22), std.mem.count(u8, capped, "\n") + 1);
-    try testing.expect(std.mem.endsWith(u8, capped, "\n10 more: query{from=\"backlog\"}"));
+    try testing.expect(std.mem.endsWith(u8, capped, "\n10 more: db{from=\"backlog\"}"));
     // The byte cap: long lines are cut, and the block stays under 2 KiB.
     const long = try arena.alloc(u8, 1000);
     @memset(long, 'x');
@@ -1260,7 +1260,7 @@ test "backlog: the fold block is absent with no items, lists approved items and 
     };
     const cut = try format_block(arena, &items, 25);
     try testing.expect(cut.len <= BLOCK_BYTES_MAX + "…".len * BLOCK_ITEMS_MAX + 40);
-    try testing.expect(std.mem.endsWith(u8, cut, "more: query{from=\"backlog\"}"));
+    try testing.expect(std.mem.endsWith(u8, cut, "more: db{from=\"backlog\"}"));
     try testing.expect(std.mem.find(u8, cut, "…") != null);
 
     // Exact-line goldens for open question, [constraint], [said], and [open] request order.

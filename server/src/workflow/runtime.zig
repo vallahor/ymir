@@ -726,7 +726,7 @@ pub fn child_body(
     var cut = CHILD_BODY_BYTES_MAX;
     while (cut > 0 and (body[cut] & 0xC0) == 0x80) : (cut -= 1) {}
     return arena.print(
-        "{s}\n...[cut at {d} of {d} bytes; query{{from=\"handoffs\", where={{run=\"{s}\"}}, " ++
+        "{s}\n...[cut at {d} of {d} bytes; db{{from=\"handoffs\", where={{run=\"{s}\"}}, " ++
             "full=true}} gives the whole body]",
         .{ body[0..cut], cut, body.len, id },
     );

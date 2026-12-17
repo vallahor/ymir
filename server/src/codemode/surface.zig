@@ -42,7 +42,6 @@ pub const Helper = enum {
     grep,
     edit,
     http,
-    query,
     files,
     symbols,
     db,
@@ -54,7 +53,7 @@ pub const Helper = enum {
     pub fn has_verb(helper: Helper) bool {
         return switch (helper) {
             .subagent => true,
-            .read, .grep, .edit, .http, .query, .files, .symbols, .db, .git => false,
+            .read, .grep, .edit, .http, .files, .symbols, .db, .git => false,
         };
     }
 
@@ -66,7 +65,7 @@ pub const Helper = enum {
             .grep => std.meta.stringToEnum(GrepField, name) != null,
             .edit => std.meta.stringToEnum(EditField, name) != null,
             .http => std.meta.stringToEnum(HttpField, name) != null,
-            .query, .files, .symbols, .db, .git, .subagent => null,
+            .files, .symbols, .db, .git, .subagent => null,
         };
     }
 };
@@ -814,7 +813,7 @@ test "codemode surface: check_snippet takes each form of a call and names the fi
         "git{\"status\", \"-s\"}",
         "subagent.review{of=1}",
         "subagent.<verb>{task}",
-        "query{from=\"files\"|\"symbols\", where?, limit?}",
+        "files{path?, where?, limit?}",
     };
     for (good) |text| {
         errdefer std.debug.print("snippet: {s}\n", .{text});

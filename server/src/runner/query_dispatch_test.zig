@@ -1038,7 +1038,8 @@ test "query dispatch: safe forgiving aliases and fuzzy Error/Next step recovery"
         try testing.expect(res.failed);
         try testing.expect(std.mem.startsWith(u8, res.text, "Error: "));
         try testing.expect(std.mem.find(u8, res.text, c.expect) != null);
-        try testing.expect(std.mem.find(u8, res.text, "Next step: query{from=\"") != null);
+        try testing.expect(std.mem.find(u8, res.text, "Next step: db{from=\"") != null or
+            std.mem.find(u8, res.text, "Next step: symbols{kind=\"") != null);
     }
 }
 
@@ -1502,7 +1503,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expectEqualStrings(
         "Error: query: unknown column \"owner\" in where on files; valid columns: path, lang, " ++
             "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, depth, target\n" ++
-            "Next step: query{from=\"files\", format=\"rows\"}",
+            "Next step: files{format=\"rows\"}",
         mtime.text,
     );
 
@@ -1512,7 +1513,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expectEqualStrings(
         "Error: query: unknown column \"name\" in where on files; valid columns: path, lang, " ++
             "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, depth, target\n" ++
-            "Next step: query{from=\"files\", where={path={contains=\"app.zig\"}}}",
+            "Next step: files{where={path={contains=\"app.zig\"}}}",
         name.text,
     );
     const name_op = try fx.coord.query(
@@ -1523,14 +1524,14 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expect(std.mem.endsWith(
         u8,
         name_op.text,
-        "\nNext step: query{from=\"files\", where={path={contains=\"app\"}}, order={\"name\"}}",
+        "\nNext step: files{where={path={contains=\"app\"}}, order={\"name\"}}",
     ));
     const name_order = try fx.coord.query(arena, "{\"from\":\"files\",\"order\":[\"-name\"]}");
     try testing.expect(name_order.failed);
     try testing.expect(std.mem.endsWith(
         u8,
         name_order.text,
-        "\nNext step: query{from=\"files\", order={\"-path\"}}",
+        "\nNext step: files{order={\"-path\"}}",
     ));
 
     // A close name replaces the wrong one in order and group.
@@ -1542,7 +1543,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expect(std.mem.endsWith(
         u8,
         order.text,
-        "\nNext step: query{from=\"files\", order={\"-bytes\"}, limit=2}",
+        "\nNext step: files{order={\"-bytes\"}, limit=2}",
     ));
     const group = try fx.coord.query(arena, "{\"from\":\"files\",\"group\":[\"nope\"]}");
     try testing.expect(group.failed);
@@ -1551,7 +1552,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
         group.text,
         "Error: query: unknown column \"nope\" in group on files; valid columns: path,",
     ));
-    try testing.expect(std.mem.endsWith(u8, group.text, "\nNext step: query{from=\"files\"}"));
+    try testing.expect(std.mem.endsWith(u8, group.text, "\nNext step: files{}"));
 
     // An unknown select column stays a note.
     const select = try fx.coord.query(arena, "{\"from\":\"files\",\"select\":[\"path\",\"nope\"]}");
@@ -1573,7 +1574,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expect(std.mem.endsWith(
         u8,
         json_where.text,
-        "\nNext step: query{from=\"json\", path=\"config/settings.json\"}",
+        "\nNext step: db{from=\"json\", path=\"config/settings.json\"}",
     ));
 }
 
@@ -1588,7 +1589,7 @@ test "query dispatch: Error Next step repeats the model's own query" {
     try testing.expect(std.mem.endsWith(
         u8,
         table.text,
-        "\nNext step: query{from=\"runs\", format=\"rows\", limit=3}",
+        "\nNext step: db{from=\"runs\", format=\"rows\", limit=3}",
     ));
 
     const sql_column = try fx.coord.query(
@@ -1599,7 +1600,7 @@ test "query dispatch: Error Next step repeats the model's own query" {
     try testing.expect(std.mem.endsWith(
         u8,
         sql_column.text,
-        "\nNext step: query{from=\"runs\", format=\"rows\"}",
+        "\nNext step: db{from=\"runs\", format=\"rows\"}",
     ));
 
     const sql_field = try fx.coord.query(
@@ -1610,7 +1611,7 @@ test "query dispatch: Error Next step repeats the model's own query" {
     try testing.expect(std.mem.endsWith(
         u8,
         sql_field.text,
-        "\nNext step: query{from=\"runs\", limit=5, format=\"rows\"}",
+        "\nNext step: db{from=\"runs\", limit=5, format=\"rows\"}",
     ));
 
     const format = try fx.coord.query(arena, "{\"from\":\"runs\",\"format\":\"json\",\"limit\":2}");
@@ -1618,7 +1619,7 @@ test "query dispatch: Error Next step repeats the model's own query" {
     try testing.expect(std.mem.endsWith(
         u8,
         format.text,
-        "\nNext step: query{from=\"runs\", limit=2}",
+        "\nNext step: db{from=\"runs\", limit=2}",
     ));
 
     const logs = try fx.coord.query(arena, "{\"from\":\"logs\",\"where\":{\"level\":\"error\"}}");
@@ -1626,7 +1627,7 @@ test "query dispatch: Error Next step repeats the model's own query" {
     try testing.expect(std.mem.endsWith(
         u8,
         logs.text,
-        "\nNext step: query{from=\"logs\", where={level=\"error\"}, path=\".\"}",
+        "\nNext step: db{from=\"logs\", where={level=\"error\"}, path=\".\"}",
     ));
 
     const virtual_field = try fx.coord.query(
@@ -1637,7 +1638,7 @@ test "query dispatch: Error Next step repeats the model's own query" {
     try testing.expect(std.mem.endsWith(
         u8,
         virtual_field.text,
-        "\nNext step: query{from=\"json\", path=\"config/settings.json\", limit=5}",
+        "\nNext step: db{from=\"json\", path=\"config/settings.json\", limit=5}",
     ));
 }
 test "query dispatch: queries batch runs virtual entries as own queries keyed by name" {
@@ -1687,7 +1688,7 @@ test "query dispatch: with outside db= fails and names its one use" {
     try testing.expectEqualStrings(
         "Error: query: with holds SQL CTEs for db= queries only " ++
             "(with={name={from=..., ...}}); from=\"files\" does not take it\n" ++
-            "Next step: query{from=\"files\", limit=2}",
+            "Next step: files{limit=2}",
         files.text,
     );
 
@@ -1696,7 +1697,7 @@ test "query dispatch: with outside db= fails and names its one use" {
         "{\"from\":\"runs\",\"with\":{\"x\":{\"from\":\"run\"}}}",
     );
     try testing.expect(runs.failed);
-    try testing.expect(std.mem.endsWith(u8, runs.text, "\nNext step: query{from=\"runs\"}"));
+    try testing.expect(std.mem.endsWith(u8, runs.text, "\nNext step: db{from=\"runs\"}"));
 
     const batch = try fx.coord.query(
         arena,
@@ -1776,7 +1777,7 @@ test "query: unknown where column on an empty source fails with the column list"
     try testing.expect(toml.failed);
     try testing.expectEqualStrings(
         "Error: query: unknown column \"ky\" in where on toml; valid columns: path, line, " ++
-            "section, key, value, type\nNext step: query{from=\"toml\", path=\".\", " ++
+            "section, key, value, type\nNext step: db{from=\"toml\", path=\".\", " ++
             "where={key=\"a\"}}",
         toml.text,
     );
@@ -1790,7 +1791,7 @@ test "query: unknown where column on an empty source fails with the column list"
     try testing.expect(logs.failed);
     try testing.expectEqualStrings(
         "Error: query: unknown column \"levl\" in where on logs; valid columns: path, line, " ++
-            "level, ts, msg, norm_msg, raw, logger, code\nNext step: query{from=\"logs\", " ++
+            "level, ts, msg, norm_msg, raw, logger, code\nNext step: db{from=\"logs\", " ++
             "path=\"logs/empty.log\", where={level=\"error\"}}",
         logs.text,
     );
@@ -1808,7 +1809,7 @@ test "query: unknown where column on an empty source fails with the column list"
         diff.text,
         "Error: query: unknown column \"nope\" in where on diff; valid columns: ",
     ));
-    try testing.expect(std.mem.endsWith(u8, diff.text, "\nNext step: query{from=\"diff\"}"));
+    try testing.expect(std.mem.endsWith(u8, diff.text, "\nNext step: db{from=\"diff\"}"));
 }
 
 test "query: obs and ymir errors keep the model's own args in Next step" {
@@ -1828,7 +1829,7 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     try testing.expectEqualStrings(
         "Error: query: unknown operator \"contain\" on \"msg\" in where on logs; valid " ++
             "operators: eq, ne, in, one_of, any_of, not_in, contains, icontains, starts_with, " ++
-            "ends_with, gt, gte, lt, lte\nNext step: query{from=\"logs\", " ++
+            "ends_with, gt, gte, lt, lte\nNext step: db{from=\"logs\", " ++
             "path=\"logs/build.log\", where={msg={contains=\"error:\"}}, limit=5}",
         op.text,
     );
@@ -1843,7 +1844,7 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     try testing.expect(std.mem.endsWith(
         u8,
         agg.text,
-        "\nNext step: query{from=\"json\", path=\"config/settings.json\", limit=3}",
+        "\nNext step: db{from=\"json\", path=\"config/settings.json\", limit=3}",
     ));
     const where = try fx.coord.query(
         arena,
@@ -1853,7 +1854,7 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     try testing.expect(std.mem.endsWith(
         u8,
         where.text,
-        "\nNext step: query{from=\"json\", path=\"config/settings.json\"}",
+        "\nNext step: db{from=\"json\", path=\"config/settings.json\"}",
     ));
 
     // An unknown qid: the same query without it.
@@ -1862,7 +1863,7 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     try testing.expect(std.mem.endsWith(
         u8,
         qid.text,
-        "\nNext step: query{from=\"runs\", limit=5}",
+        "\nNext step: db{from=\"runs\", limit=5}",
     ));
 
     // A bad partial flag: the same query without it.
@@ -1874,7 +1875,7 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     try testing.expect(std.mem.endsWith(
         u8,
         partial.text,
-        "\nNext step: query{from=\"runs\", limit=2}",
+        "\nNext step: db{from=\"runs\", limit=2}",
     ));
 }
 
@@ -1940,7 +1941,7 @@ test "query: a bad relative time names the valid forms" {
     try testing.expect(runs.failed);
     try testing.expectEqualStrings(
         "Error: query: \"-1 day\" is not a time; use \"-1d\", \"-90m\", \"-30s\" or " ++
-            "\"2026-12-01\".\nNext step: query{from=\"runs\", where={ended={gt=\"-1d\"}}, " ++
+            "\"2026-12-01\".\nNext step: db{from=\"runs\", where={ended={gt=\"-1d\"}}, " ++
             "limit=5}",
         runs.text,
     );
@@ -1953,7 +1954,7 @@ test "query: a bad relative time names the valid forms" {
     try testing.expect(commits.failed);
     try testing.expectEqualStrings(
         "Error: query: \"yesterday\" is not a time; use \"-1d\", \"-90m\", \"-30s\" or " ++
-            "\"2026-12-01\".\nNext step: query{from=\"commits\", where={date={gt=\"-1d\"}}, " ++
+            "\"2026-12-01\".\nNext step: db{from=\"commits\", where={date={gt=\"-1d\"}}, " ++
             "limit=3}",
         commits.text,
     );
@@ -2104,7 +2105,7 @@ test "query: unknown on names the valid modes" {
     const expected = try std.fmt.allocPrint(
         arena,
         "Error: query: unknown on \"undr\"; valid modes: same, under, mentions.\n" ++
-            "Next step: query{{from=\"{s}\", to=\"runs\", on=\"under\", limit=5}}",
+            "Next step: db{{from=\"{s}\", to=\"runs\", on=\"under\", limit=5}}",
         .{qid},
     );
     try testing.expectEqualStrings(expected, r.text);
@@ -2120,7 +2121,7 @@ test "query: unknown on names the valid modes" {
         arena,
         "Error: query: unknown keep column \"pth\" on {s}; valid columns: path, lang, " ++
             "bytes, lines, ext, frecency, mtime\n" ++
-            "Next step: query{{from=\"{s}\", to=\"runs\", on=\"under\", keep={{\"path\"}}}}",
+            "Next step: db{{from=\"{s}\", to=\"runs\", on=\"under\", keep={{\"path\"}}}}",
         .{ qid, qid },
     );
     try testing.expectEqualStrings(keep_expected, keep.text);

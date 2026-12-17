@@ -1,7 +1,7 @@
 # Measure codemode adoption
 
 Read this when you compare runs with and without the `codemode-style` skill. The numbers come
-from `query{from="messages"}`: each `toolResult` row of a codemode call has `ops`, a list of
+from `db{from="messages"}`: each `toolResult` row of a codemode call has `ops`, a list of
 `{tool, bytes_in, bytes_out, duration_ms, outcome}`, one item per op of the script.
 
 ## Columns
@@ -51,7 +51,7 @@ Limits of this baseline:
   Version 2 prints the zero-op calls and "batched % of calls with ops".
 - "Edit, no check or tests" does not see a build that runs through `bash` in the same call.
   Version 2 adds "edit calls with nothing after the edit".
-- A worker reads only its own session tree: `query{from="messages", of=<other run>}` answers
+- A worker reads only its own session tree: `db{from="messages", of=<other run>}` answers
   "is not of your session tree". The main session or the supervisor runs the script.
 - The runs are different tasks. The baseline shows habits; it is not a speed measurement.
 
@@ -101,14 +101,14 @@ if not RUNS then
   RUNS = {}
   local to = UNTIL
   if not to then
-    to = query{from="runs", order="-created", limit=1, select={"created"}}.rows[1].created
+    to = db{from="runs", order="-created", limit=1, select={"created"}}.rows[1].created
   end
   local where = {state="done", created={gt=to - DAYS*24*3600*1000, le=to}}
   if MODEL then where.model = MODEL end
-  local q = query{from="runs", where=where, order="-created", limit=RUNS_MAX, select={"id","model"}}
+  local q = db{from="runs", where=where, order="-created", limit=RUNS_MAX, select={"id","model"}}
   for _,r in ipairs(q.rows) do RUNS[#RUNS+1]=r.id; model_of[r.id]=r.model end
 else
-  local q = query{from="runs", where={id={["in"]=RUNS}}, limit=200, select={"id","model"}}
+  local q = db{from="runs", where={id={["in"]=RUNS}}, limit=200, select={"id","model"}}
   for _,r in ipairs(q.rows) do model_of[r.id]=r.model end
 end
 local READ = {read=1,grep=1,find=1,ls=1,scout=1,lsp=1,git=1,search=1,read_lines=1,around=1,
@@ -122,7 +122,7 @@ local function new() local t={} for _,k in ipairs(KEYS) do t[k]=0 end t.outs={} 
 local function measure(id)
   local s, n, prev_read, checked = new(), 0, false, true
   for _=1,100 do
-    local q = query{from="messages", of=id, order="n", where={n={gt=n}}, limit=200,
+    local q = db{from="messages", of=id, order="n", where={n={gt=n}}, limit=200,
       select={"n","role","tool","error","stop","ops","ops_dropped"}}
     for _,r in ipairs(q.rows) do
       n = r.n

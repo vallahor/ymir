@@ -679,7 +679,7 @@ const MissingHintKind = enum {
 
 fn classify_missing_hint(hint: []const u8) MissingHintKind {
     if (hint.len == 0) return .none;
-    if (std.mem.find(u8, hint, "query{from=\"files\"") != null) return .list_query;
+    if (std.mem.find(u8, hint, "files{") != null) return .list_query;
     return .names;
 }
 
@@ -697,7 +697,7 @@ pub fn format_error(
                     "or run the query above to list it; never guess filenames.",
                 .names => "pass the existing folder above to grep{pattern=..., path=...} " ++
                     "or use a confirmed name above; never guess filenames.",
-                .none => "run query{from=\"files\", depth=1} to list workspace folders, " ++
+                .none => "run files{depth=1} to list workspace folders, " ++
                     "or omit path= to search the workspace; never guess filenames.",
             };
             break :blk std.fmt.allocPrint(
@@ -4362,7 +4362,7 @@ test "unified_grep: missing path surfaces missing.zig hints without leaking root
     try testing.expect(std.mem.find(
         u8,
         big_err,
-        "query{from=\"files\", path=\"big\", depth=1} lists them",
+        "files{path=\"big\", depth=1} lists them",
     ) != null);
     try testing.expect(std.mem.find(
         u8,

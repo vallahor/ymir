@@ -258,16 +258,6 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .{ .text = "call #4 sent", .details_json = "{\"id\":4,\"state\":\"delivered\"}" }
         else
             .{ .text = "sent", .details_json = "{\"id\":3,\"state\":\"queued\"}" },
-        .query => if (has(args, "\"from\":\"procs\"")) .{
-            .text = "procs rows",
-            .details_json = "{\"rows\":[{\"pid\":101,\"ppid\":1,\"etime\":\"01:02:03\"," ++
-                "\"rss_kb\":2048,\"job\":null,\"cmd\":\"/usr/bin/ymir --serve\"},{\"pid\":202," ++
-                "\"ppid\":101,\"etime\":\"00:05\",\"rss_kb\":512,\"job\":1,\"cmd\":\"sleep 30\"}]}",
-        } else .{
-            .text = "id\nw1",
-            .details_json = "{\"rows\":[{\"id\":\"w1\"}],\"count\":1,\"more\":false,\"text\":\"i" ++
-                "d\\nw1\"}",
-        },
         .me => .{
             .text = "w1",
             .details_json = "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"st" ++
@@ -279,7 +269,21 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .details_json = "[" ++
                 "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]",
         },
-        .db => if (has(args, "bad")) .{
+        .files, .symbols => .{
+            .text = "id\nw1",
+            .details_json = "{\"rows\":[{\"id\":\"w1\"}],\"count\":1,\"more\":false,\"text\":\"i" ++
+                "d\\nw1\"}",
+        },
+        .db => if (has(args, "\"from\":\"procs\"")) .{
+            .text = "procs rows",
+            .details_json = "{\"rows\":[{\"pid\":101,\"ppid\":1,\"etime\":\"01:02:03\"," ++
+                "\"rss_kb\":2048,\"job\":null,\"cmd\":\"/usr/bin/ymir --serve\"},{\"pid\":202," ++
+                "\"ppid\":101,\"etime\":\"00:05\",\"rss_kb\":512,\"job\":1,\"cmd\":\"sleep 30\"}]}",
+        } else if (has(args, "\"from\":")) .{
+            .text = "id\nw1",
+            .details_json = "{\"rows\":[{\"id\":\"w1\"}],\"count\":1,\"more\":false,\"text\":\"i" ++
+                "d\\nw1\"}",
+        } else if (has(args, "bad")) .{
             .text = "db: near \"bad\": syntax error",
             .failed = true,
         } else .{ .text = "n role\n1 user", .details_json = DB_ROWS },

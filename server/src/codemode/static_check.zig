@@ -339,7 +339,7 @@ fn call_problems(
                 );
             }
             const prefix = try positions.prefix(arena, line, name);
-            if (try helper_problem(arena, tree, helper, name, fields)) |problem| {
+            if (try helper_problem(arena, helper, name, fields)) |problem| {
                 try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
                 return;
             }
@@ -543,15 +543,13 @@ fn tool_of(tools: []const Tool, name: []const u8) ?Tool {
 /// required field. `expect` is a field of every call. null: none.
 fn helper_problem(
     arena: Allocator,
-    tree: *const Ast,
     helper: helpers.Helper,
     display_name: []const u8,
     fields: []const Field,
 ) Allocator.Error!?[]const u8 {
     if (helpers.ignores_unknown(helper)) return null;
     const valid = helpers.SPECS.get(helper).fields orelse return null;
-    const query_from_files = helper == .files or (helper == .query and
-        literal_string_field(tree, fields, "from", "files"));
+    const query_from_files = helper == .files;
     var have: std.StringHashMapUnmanaged(void) = .empty;
     for (fields) |field| try have.put(arena, field.key, {});
     var meant: std.ArrayList([]const u8) = .empty;
@@ -590,7 +588,7 @@ fn helper_problem(
                     "cause, answer, doc_path, verdict)",
                 .{key},
             ));
-        } else if ((helper == .query or helper == .files or helper == .symbols or helper == .db) and
+        } else if ((helper == .files or helper == .symbols or helper == .db) and
             helpers.is_query_column_hint(key))
         {
             try meant.append(arena, try arena.print(
@@ -614,21 +612,6 @@ fn helper_problem(
             try std.mem.join(arena, ", ", valid),
         },
     );
-}
-
-fn literal_string_field(
-    tree: *const Ast,
-    fields: []const Field,
-    key: []const u8,
-    expected: []const u8,
-) bool {
-    for (fields) |field| {
-        if (!std.mem.eql(u8, field.key, key)) continue;
-        const val = tree.full(field.value);
-        if (val.kind != .string) return false;
-        return std.mem.eql(u8, tree.str_text(@intCast(val.v)), expected);
-    }
-    return false;
 }
 
 /// The problems of a strict tool's literal fields, as its field check at run time raises them
@@ -1060,7 +1043,7 @@ fn check_namespace_verb_call(
                 return;
             };
             const fields = try literal_fields(arena, tree, call) orelse return;
-            if (try helper_problem(arena, tree, verb.helper(), display, fields)) |problem| {
+            if (try helper_problem(arena, verb.helper(), display, fields)) |problem| {
                 const prefix = try positions.prefix(arena, line, display);
                 try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
             }
@@ -1555,9 +1538,9 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
         try check_source(
             arena,
             &parser,
-            "query{from='files', kind='dir', depth=1} " ++
-                "query{from='files', where={name='main.zig'}} " ++
-                "query{from='procs', match='zig'} " ++
+            "files{kind='dir', depth=1} " ++
+                "files{where={name='main.zig'}} " ++
+                "db{from='procs', match='zig'} " ++
                 "procs{match='zig|sleep', regex=true} " ++
                 "subagent.list{limit=10, offset=20} " ++
                 "subagent.status{run='yw_123'} " ++
@@ -1574,18 +1557,18 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
     );
 
     // Unknown top-level query field that is a known table column hints to put it inside where.
-    const sym_kind = (try check_source(
+    const sym_col = (try check_source(
         arena,
         &parser,
-        "query{from='symbols', kind='function'}",
+        "symbols{lines=10}",
     )).?;
     try testing.expect(
-        std.mem.find(u8, sym_kind, "put column filters inside where={kind=...}") != null,
+        std.mem.find(u8, sym_col, "put column filters inside where={lines=...}") != null,
     );
     const files_name = (try check_source(
         arena,
         &parser,
-        "query{from='files', name='a.zig'}",
+        "files{name='a.zig'}",
     )).?;
     try testing.expect(
         std.mem.find(u8, files_name, "put column filters inside where={name=...}") != null,

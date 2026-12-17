@@ -1511,7 +1511,10 @@ pub fn may_have_prefetch_reads(source: []const u8) bool {
         std.mem.find(u8, source, "read(") != null or
         std.mem.find(u8, source, "grep{") != null or
         std.mem.find(u8, source, "grep(") != null or
-        std.mem.find(u8, source, "query{") != null or
+        std.mem.find(u8, source, "files{") != null or
+        std.mem.find(u8, source, "files(") != null or
+        std.mem.find(u8, source, "symbols{") != null or
+        std.mem.find(u8, source, "symbols(") != null or
         std.mem.find(u8, source, "git{") != null or
         std.mem.find(u8, source, "pr{") != null or
         std.mem.find(u8, source, "issue{") != null;
@@ -3226,6 +3229,7 @@ const OptionalField = enum {
     changed_paths,
     check,
     col,
+    columns,
     conflicts,
     content,
     count,
@@ -4722,7 +4726,7 @@ fn removed_control(ev: *Eval, name: []const u8, fields: TableId) LuaFailure!?[]c
     switch (tool) {
         .subagent => {
             if (value.raw_get_str(o, fields, "explore").kind != .nil)
-                return try ev.arena.print("{s}: explore has been removed; use query", .{name});
+                return try ev.arena.print("{s}: explore has been removed; use files{{}}, symbols{{}}, or grep{{}}", .{name});
             const action = value.raw_get_str(o, fields, "action");
             if (action.kind == .string and
                 std.meta.stringToEnum(RemovedAction, value.as_str(o, action)) != null)
@@ -5349,7 +5353,9 @@ fn record_nested(
     });
     const searched = switch (target) {
         .builtin => |kind| kind == .grep,
-        .other => |other_name| std.mem.eql(u8, other_name, "query"),
+        .other => |other_name| std.mem.eql(u8, other_name, "query") or
+            std.mem.eql(u8, other_name, "files") or
+            std.mem.eql(u8, other_name, "symbols"),
         .mcp => false,
     };
     if (searched and !result.failed) try explore_first(runner, target, args_json);
@@ -6441,7 +6447,6 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     );
     const is_read_helper = switch (helper) {
         .wait,
-        .query,
         .files,
         .symbols,
         .changes,
@@ -6499,12 +6504,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
     }
     if (helper == .claim) return lua_claim(ev, runner, fields);
-    const dispatch_helper: helpers.Helper = switch (helper) {
-        .files, .symbols => .query,
-        .db => if (helpers.db_uses_query_backend(ev, fields)) .query else .db,
-        else => helper,
-    };
-    if (helper == .db and dispatch_helper == .query) {
+    const db_uses_query = helper == .db and helpers.db_uses_query_backend(ev, fields);
+    if (db_uses_query) {
         try helpers.normalize_db_for_query(ev, fields);
     }
     const args_json = if (fields.kind == .nil) "{}" else blk: {
@@ -6551,7 +6552,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     // The pre-run check reads only literal arguments: a computed one meets the gate here.
     if (runner.options.coordination != null) {
-        if (try coordination_refusal(ev, dispatch_helper, call_json)) |refused| {
+        if (try coordination_refusal(ev, helper, call_json)) |refused| {
             return eval.throw(ev, refused);
         }
     }
@@ -6567,11 +6568,11 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     var result = if (native_wait)
         try call_wait_tools(ev, runner, call_json, wait_left_ms)
     else if (link) |coord|
-        try call_coordination(ev, runner, coord, dispatch_helper, call_json)
+        try call_coordination(ev, runner, coord, helper, call_json)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
-    else if (dispatch_helper != helper and runner.catalog.find(@tagName(dispatch_helper)) != null)
-        try call_catalog(ev, runner, @tagName(dispatch_helper), call_json, true)
+    else if ((helper == .files or helper == .symbols or db_uses_query) and runner.catalog.find("query") != null)
+        try call_catalog(ev, runner, "query", call_json, true)
     else if (helper == .subagent_wait and runner.catalog.find("wait") != null)
         // The catalog's wait takes the ids too: it serves subagent.wait{ids=...}.
         try call_catalog(ev, runner, "wait", call_json, true)
@@ -6605,11 +6606,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // db{} and transcript{} read through the db_query tool: the summary counts that call, and
     // its failure is the tool's error.
-    const db_query = helper == .db or helper == .transcript or
-        (helper == .query and fields.kind == .table and
-            value.raw_get_str(&ev.o, fields.u.t, "db").kind != .nil and
-            (value.raw_get_str(&ev.o, fields.u.t, "sql").kind != .nil or
-                value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema"))));
+    const db_query = helper == .db or helper == .transcript;
     if (db_query and runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
         runner.arena,
         .{
@@ -6821,8 +6818,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ev,
             try value.str_copy(&ev.o, ev.arena, result.details_json),
         );
-        const is_tabular = helper == .db or helper == .query or
-            helper == .files or helper == .symbols;
+        const is_tabular = helper == .db or helper == .files or helper == .symbols;
         if (details.kind == .table and is_tabular) {
             try helpers.rows_without_null(ev, details.u.t);
             try ensure_tabular_envelope(ev, details.u.t);
@@ -6878,7 +6874,6 @@ fn textual(helper: helpers.Helper) bool {
         .subagent,
         .msg,
         .db,
-        .query,
         .files,
         .symbols,
         .changes,

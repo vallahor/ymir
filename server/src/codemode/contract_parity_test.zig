@@ -30,7 +30,6 @@ const prompt_hints = @import("../prompts/hints.zig");
 const prompt_guides = @import("../prompts/guides.zig");
 const prompt_codemode = @import("../prompts/codemode.zig");
 const prompt_system = @import("../prompts/system.zig");
-const query_sql = @import("../runner/query_sql.zig");
 const workflow_root = @import("../workflow/root.zig");
 const check_tool = @import("../checks/Check.zig");
 const git_state_tool = @import("../git/state_tool.zig");
@@ -407,12 +406,6 @@ test "contract parity 4: SPECS, help.ARGUMENTS, query TopAlias, and StartVerb st
             errdefer std.debug.print("help.ARGUMENTS[{s}] field '{s}' missing in SPECS\n", .{ name, df });
             try testing.expect(ok);
         }
-    }
-
-    // 4b. Every query_sql.TopAlias is accepted by helpers.is_alias(.query, ...).
-    inline for (@typeInfo(query_sql.TopAlias).@"enum".field_names) |alias_name| {
-        errdefer std.debug.print("query_sql.TopAlias.{s} rejected by helpers.is_alias\n", .{alias_name});
-        try testing.expect(helpers.is_alias(.query, alias_name));
     }
 
     // 4c. Every active subagent start verb's StartVerb.fields() is documented in help.ARGUMENTS.
@@ -919,9 +912,8 @@ const PromptScan = struct {
 fn foreign_takes(arena: Allocator, call: surface.Call, name: []const u8) !?bool {
     switch (call.helper) {
         .read, .grep, .edit, .http => return null,
-        .git, .subagent, .query, .files, .symbols, .db => {
+        .git, .subagent, .files, .symbols, .db => {
             const key = switch (call.helper) {
-                .query => "query",
                 .files => "files",
                 .symbols => "symbols",
                 .db => "db",
@@ -935,8 +927,7 @@ fn foreign_takes(arena: Allocator, call: surface.Call, name: []const u8) !?bool 
             }
             if (call.helper == .files) return helpers.is_alias(.files, name);
             if (call.helper == .db) return helpers.is_alias(.db, name);
-            if (call.helper != .query) return false;
-            return helpers.is_alias(.query, name) or helpers.is_files_top_filter(name);
+            return false;
         },
     }
 }
@@ -951,13 +942,13 @@ fn call_problem(arena: Allocator, call: surface.Call) !?[]const u8 {
         .reserved_key => |name| try arena.print("reserved word {s} as a bare key", .{name}),
     };
     if (!call.helper.has_verb() or call.any_verb()) {
-        if (call.helper != .query) return null;
+        return null;
     } else {
         const known = switch (call.helper) {
             .git => std.meta.stringToEnum(git_ops.Verb, call.verb) != null,
             .subagent => std.meta.stringToEnum(subagent_module.Verb, call.verb) != null or
                 std.mem.eql(u8, call.verb, WORKFLOW_STAGE_VERB),
-            .read, .grep, .edit, .http, .query, .files, .symbols, .db => true,
+            .read, .grep, .edit, .http, .files, .symbols, .db => true,
         };
         if (!known) return try arena.print("unknown verb {s}", .{call.verb});
     }

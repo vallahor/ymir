@@ -128,7 +128,7 @@ const HEAD_CALLS_PRE =
     "this is not a transaction and completed effects are not rolled back.\n" ++
     "Calls: call built-ins directly as bare globals (read{}, ";
 const HEAD_CALLS_POST =
-    "grep{}, query{}, git{}, run{}, http{}, help(), continue{}, " ++
+    "grep{}, files{}, symbols{}, db{}, git{}, run{}, http{}, help(), continue{}, " ++
     "mcp.<server>.<tool>{}). IMPORTANT: {structured=true} as a second arg returns " ++
     "tool-specific fields, not a universal wrapper. Read returns {path,first,last,total," ++
     "lines}; symbol/outline/region read returns {path,items={{name,first,last,path?}}} (no " ++
@@ -171,7 +171,7 @@ const WHEN_RW =
     "  a script stopped -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
 const WHEN_READS =
     "  you know the files -> read{paths={...}} whole, in one script (one round trip)\n" ++
-    "  you know a name -> query{from=\"symbols\"|\"refs\"|\"callers\"} (AST rows, no noise)\n" ++
+    "  you know a name -> symbols{kind=\"defs\"|\"refs\"|\"callers\"} (AST rows, no noise)\n" ++
     "  you know only text -> grep{pattern, body=true} (hits plus whole definitions)\n";
 const FILES_READ =
     "  Files: MUST: put every read the next step needs in one script. read{path} returns the " ++
@@ -195,19 +195,17 @@ const FILES_WRITE =
     "edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
     "write{path, content|append}. Never guess unread lines.\n";
 const QUERY_LINE =
-    "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
-    "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
+    "  Query: files{}, symbols{}, db{} share QueryOpts (where?, select?, order?, limit?, offset?, " ++
+    "schema?, continue?, full?) -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
     "contains|icontains|like|prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|" ++
     "null|[\"not\"]=...}} (files: kind=\"dir\" lists folders; depth=1 lists direct entries; " ++
     "paths=d.qid lists their files). " ++
-    "Tables: Repo/AST " ++
-    "(files, symbols, calls, strings, comments, imports, refs, headings, code_blocks, links, " ++
-    "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
+    "db{} entities: Files (json, jsonl, sections, zon, toml, csv, env), " ++
     "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
     "symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, mail, messages, " ++
     "plans, steps, criteria, entries, lessons, settings, backlog, requests, reports, " ++
-    "sessions), SQLite (db=). Pipe/page: " ++
-    "continue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
+    "sessions), SQLite (target=). Pipe/page: " ++
+    "continue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"db\")";
 pub const HEAD_FAILURES =
     HEAD_FAILURES_TOP ++ WHEN_RW ++ FILES_READ ++ FILES_WRITE ++ QUERY_LINE;
 /// Appended to the Query line only when the agent can delegate (`subagent.code`).
@@ -216,7 +214,7 @@ pub const SCOUT_CLONE_HANDOFF =
 /// Only when a tree-sitter grammar covers a project file type.
 pub const TS_LINE =
     "  Structure: read{path=\"src/a.c\",outline=true|region={line=12}|symbols={\"A\",\"B\"}}; " ++
-    "query{from=\"refs\",path=\"src\",where={name=\"old_name\"}}; " ++
+    "symbols{kind=\"refs\",path=\"src\",name=\"old_name\"}; " ++
     "grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n";
 /// The head from the search line to the end of the `Helpers (` line.
 const SEARCH_PRE =
@@ -248,17 +246,17 @@ const SEARCH_POST =
     "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
     "text(read{paths={\"src/a.c\",\"src/b.c\"}}); huge (>800 lines): " ++
     "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})\n" ++
-    "Pipeline (symbols->callers->git_churn): local s=query{from=\"symbols\",path=\"src\"," ++
-    "where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; " ++
-    "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
+    "Pipeline (symbols->callers->git_churn): local s=symbols{path=\"src\"," ++
+    "name=\"send\"}; local c=symbols{kind=\"callers\",paths=s.qid,name=\"send\"}; " ++
+    "text(db{from=c.qid,to=\"git_churn\",window=50})\n" ++
     "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
     "text(read{paths=g.qid})\n" ++
-    "Dirs->files: local d=query{from=\"files\",where={kind=\"dir\",path={prefix=\"src\"}}}; " ++
-    "text(query{from=\"files\",paths=d.qid})\n" ++
-    "Structured files (json/zon/toml/sections): text(query{from=\"json\",path=\"config\"," ++
+    "Dirs->files: local d=files{where={kind=\"dir\",path={prefix=\"src\"}}}; " ++
+    "text(files{paths=d.qid})\n" ++
+    "Structured files (json/zon/toml/sections): text(db{from=\"json\",path=\"config\"," ++
     "where={key=\"port\"}})\n";
 const COMBOS_WRITE_1 =
-    "Explore+edit+check: local q=query{from=\"symbols\",path=\"src\",where={name=\"foo\"}}; " ++
+    "Explore+edit+check: local q=symbols{path=\"src\",name=\"foo\"}; " ++
     "local p=q.rows[1].path; text(read{path=p,symbol=\"foo\"}); " ++
     "edit{path=p,lines={a,b},replace=\"...\"}; text(check{paths={p}})\n" ++
     "Edit and check: local p=\"src/a.c\"; " ++
@@ -269,7 +267,7 @@ const COMBOS_WRITE_1 =
     "edit{path=\"src/b.c\",line=10,after=\"...\"}; " ++
     "text(check{paths={\"src/a.c\",\"src/b.c\"}})\n";
 const COMBOS_MID =
-    "Small projection: local r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; " ++
+    "Small projection: local r=symbols{kind=\"refs\",path=\"src\",name=\"main\"}; " ++
     "text(pick(r,{\"path\",\"line\"}))\n";
 const COMBOS_WRITE_2 =
     "Refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=]," ++
@@ -282,11 +280,11 @@ const SHELL_AND_LUA_PRE =
     "or any other non-Lua interpreter in run{}, blocked):\n" ++
     "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
-    "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
+    "  rg/grep/find/ls/jq/git -> grep{...}, files{...}, symbols{...}, db{from=\"json\"|" ++
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; stat/df -> stat{path=\"src/a.c\"} " ++
     "({exists,kind,size,is_dir,is_file}), disk{dir?, floor?} (raises below floor), " ++
     "disk_free{path?}; " ++
-    "sqlite3 -> query{db=\"session\"|\"project\"|\"ymir\"|\"F\"," ++
+    "sqlite3 -> db{target=\"session\"|\"project\"|\"ymir\"|\"F\"," ++
     "schema=true|sql=...|from=\"...\"}; " ++
     "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
     "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
@@ -410,10 +408,11 @@ pub const PLAN_STEP_FORM = "A step is a string or {title=\"...\" (required), " +
 /// session signature(NAME) shows it on its `Example:` line, contract(NAME) as its `example`
 /// field and line; a run without a session keeps the recorded texts.
 pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "files", "local f = files{path=\"src\", depth=1}; text(f.text)" },
     .{
-        "query",
-        "local s = query{from=\"symbols\", path=\"src\", where={name=\"send\"}}; " ++
-            "text(query{from=s.qid, to=\"callers\", callee=\"send\"})",
+        "symbols",
+        "local s = symbols{path=\"src\", name=\"send\"}; " ++
+            "text(symbols{kind=\"callers\", paths=s.qid, name=\"send\"})",
     },
     .{ "read", "text(read{path=\"src/main.zig\", lines={1,80}})" },
     .{
@@ -445,8 +444,8 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
     .{
-        "query",
-        "text(query{db=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})",
+        "db",
+        "text(db{target=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})",
     },
     .{
         "done",

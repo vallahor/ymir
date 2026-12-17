@@ -695,17 +695,20 @@ fn owner_helper_call(
         },
         .decision => coordination.plan_action(arena, helper, args_json),
         .wait => coordination.wait_helper(arena, args_json, stop),
-        .query => coordination.query_with(arena, args_json, stop, deadline_ms),
+        .files, .symbols => coordination.query_with(arena, args_json, stop, deadline_ms),
         .changes => coordination.changes_call(arena, args_json),
-        .db => db_read.db(
-            coordination.coordinator.query_place(),
-            coordination.io,
-            arena,
-            args_json,
-            stop,
-            deadline_ms,
-            coordination.db_notes,
-        ),
+        .db => if (db_json_uses_query(arena, args_json))
+            coordination.query_with(arena, args_json, stop, deadline_ms)
+        else
+            db_read.db(
+                coordination.coordinator.query_place(),
+                coordination.io,
+                arena,
+                args_json,
+                stop,
+                deadline_ms,
+                coordination.db_notes,
+            ),
         .transcript => db_read.transcript(
             coordination.coordinator.query_place(),
             coordination.io,
@@ -730,6 +733,19 @@ fn owner_helper_call(
             .{helper},
         ), .failed = true },
     };
+}
+fn db_json_uses_query(arena: Allocator, args_json: []const u8) bool {
+    const parsed = parse_args(std.json.Value, arena, args_json) catch return false;
+    if (parsed != .object) return false;
+    for ([_][]const u8{
+        "from",   "db",     "target",  "where", "select", "order",   "group", "agg",
+        "having", "format", "by",      "value", "slice",  "full",    "with",  "continue",
+        "cursor", "recall", "queries", "count", "offset", "partial", "rev",   "range",
+        "base",   "staged", "window",  "tail",  "to",     "pipe",    "on",    "keep",
+    }) |key| {
+        if (parsed.object.get(key) != null) return true;
+    }
+    return false;
 }
 
 fn transcript_capture(coordination: *Coordination) ?i64 {
@@ -796,7 +812,7 @@ fn native_data(
         .db_query => try helper_call(
             context,
             arena,
-            if (input.object.get("from") == null) .db else .query,
+            .db,
             args_json,
             stop,
         ),
@@ -3021,10 +3037,10 @@ fn unknown_table_error(
         std.ascii.eqlIgnoreCase(name, "sqlite_schema"))
     {
         return arena.print(
-            "Error: query: unknown table '{s}'. query{{}} reads typed Ymir/repo tables, not " ++
+            "Error: query: unknown table '{s}'. db{{}} reads typed Ymir/repo tables, not " ++
                 "raw SQLite catalogs.\n" ++
-                "Next step: query{{db=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
-                "schema=true}} or query{{from=\"sessions\", limit=20}}.",
+                "Next step: db{{target=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+                "schema=true}} or db{{from=\"sessions\", limit=20}}.",
             .{name},
         );
     }
@@ -3051,7 +3067,7 @@ fn unknown_table_error(
     return arena.print(
         "Error: query: unknown table '{s}'.\n" ++
             valid_tables ++
-            "Next step: query{{from=\"runs\", limit=20}} or call contract(\"query\").",
+            "Next step: db{{from=\"runs\", limit=20}} or call contract(\"db\").",
         .{name},
     );
 }
@@ -3175,7 +3191,7 @@ fn classify_batch(
             .object => |map| return .{ .split_batch = map },
             else => return .{
                 .err = "Error: query: virtual tables (file/graph/git/obs) do not support " ++
-                    "queries={} batching.\nNext step: query{from=r.qid, to=\"imports\"}",
+                    "queries={} batching.\nNext step: db{from=r.qid, to=\"imports\"}",
             },
         }
     }
@@ -3183,7 +3199,7 @@ fn classify_batch(
         return .{
             .err = "Error: query: mixed SQL and repo items in queries batch are not supported.\n" ++
                 "Next step: split SQL/Ymir queries and repo/AST queries into separate " ++
-                "query{} calls.",
+                "db{} calls.",
         };
     }
     if (saw_repo) return .{ .backend = .repo };
@@ -3232,7 +3248,7 @@ fn classify_query(
     return .{
         .err = try arena.print(
             "Error: query: missing \"from\" table (or \"continue\" / \"recall\" / " ++
-                "\"queries\"); contract(\"query\") lists the tables.\nNext step: {s}",
+                "\"queries\"); contract(\"db\") lists the tables.\nNext step: {s}",
             .{try query_next.render_call(
                 arena,
                 try query_next.without_source(arena, obj, "from", "files"),
@@ -3844,18 +3860,18 @@ fn resolve_pipeline(
         if (tv != .string or tv.string.len == 0) {
             return .{
                 .err = "Error: query: \"to\"/\"pipe\" must be a non-empty table name string.\n" ++
-                    "Next step: query{from=r.qid, to=\"imports\"} or " ++
-                    "query{from=r.qid, pipe=\"commits\"}.",
+                    "Next step: db{from=r.qid, to=\"imports\"} or " ++
+                    "db{from=r.qid, pipe=\"commits\"}.",
             };
         }
         const from_val = raw_obj.get("from") orelse return .{
             .err = "Error: query: \"to\"/\"pipe\" requires \"from\" set to a source " ++
-                "query handle.\nNext step: query{from=r.qid, to=\"imports\"}.",
+                "query handle.\nNext step: db{from=r.qid, to=\"imports\"}.",
         };
         if (from_val != .string or from_val.string.len == 0) {
             return .{
                 .err = "Error: query: \"from\" must be a source handle string when using " ++
-                    "\"to\"/\"pipe\".\nNext step: query{from=r.qid, to=\"imports\"}.",
+                    "\"to\"/\"pipe\".\nNext step: db{from=r.qid, to=\"imports\"}.",
             };
         }
         const source_id = from_val.string;
@@ -3876,7 +3892,7 @@ fn resolve_pipeline(
             .unknown => return .{
                 .err = try arena.print(
                     "Error: query: unknown source handle '{s}' for pipeline to '{s}'.\n" ++
-                        "Next step: query{{from=r.qid, to={s}}}",
+                        "Next step: db{{from=r.qid, to={s}}}",
                     .{ source_id, target, try file_query.quote_lua_string(arena, target) },
                 ),
             },
@@ -4020,7 +4036,7 @@ fn run_virtual_query(
             return .{
                 .failed = true,
                 .text = "Error: query: \"continue\" must be a qid string.\n" ++
-                    "Next step: query{continue=r.qid}",
+                    "Next step: db{continue=r.qid}",
             };
         }
         const vh = coordination.query_state.virtual_handles.get(cv.string) orelse {
@@ -4202,7 +4218,7 @@ fn run_virtual_query(
             raw_err
         else
             try arena.print(
-                "Error: {s}\nNext step: query{{from={s}, limit=20}}",
+                "Error: {s}\nNext step: db{{from={s}, limit=20}}",
                 .{
                     raw_err,
                     try file_query.quote_lua_string(
@@ -4323,7 +4339,7 @@ fn run_split_batch(
     if (entries.count() > SPLIT_BATCH_MAX) return .{
         .failed = true,
         .text = "Error: query: queries supports at most 16 named sub-queries per call.\n" ++
-            "Next step: split the queries over two query{} calls.",
+            "Next step: split the queries over two db{} calls.",
     };
     var out_text: std.Io.Writer.Allocating = .init(arena);
     var out_json: std.Io.Writer.Allocating = .init(arena);
@@ -4398,12 +4414,12 @@ pub fn query_with(
     }) catch return .{
         .failed = true,
         .text = "Error: query: invalid JSON arguments.\n" ++
-            "Next step: query{from=\"runs\", limit=20}",
+            "Next step: db{from=\"runs\", limit=20}",
     };
     if (parsed != .object) return .{
         .failed = true,
         .text = "Error: query: arguments must be a JSON object.\n" ++
-            "Next step: query{from=\"runs\", limit=20}",
+            "Next step: db{from=\"runs\", limit=20}",
     };
 
     // Normalize safe forgiving top-level aliases across all unified query backends
@@ -7126,7 +7142,7 @@ fn handoff_save(
 }
 /// What done{} adds to its line when the handoff row was not saved. The result stands.
 const HANDOFF_NOT_SAVED_FMT = " (note: the whole handoff text was not saved ({t}); " ++
-    "query{{from=\"handoffs\"}} has no row of this result and a reader gets its one " ++
+    "db{{from=\"handoffs\"}} has no row of this result and a reader gets its one " ++
     "report line)";
 
 /// Saves the handoff of run `me`. Empty when the row is saved; else the note for the done{}
@@ -7600,7 +7616,7 @@ pub fn handoff(coordination: *Coordination, arena: Allocator) (db_module.Error |
             (branch_ledger.latest_verdict_by(coordination.db, lane, id) catch null) != null)
         {
             try w.print(
-                "\nFull verdict: query{{from=\"reviews\", where={{lane=\"{s}\"}}}}",
+                "\nFull verdict: db{{from=\"reviews\", where={{lane=\"{s}\"}}}}",
                 .{lane},
             );
         }
@@ -9489,7 +9505,7 @@ test "runner coordination: db_query, search_index and lesson_store give the refe
         },
         .{
             .source = "return select(2, pcall(db_query, {}))",
-            .text = "db: give sql, as in query{db=\"project\", sql=\"SELECT id, state FROM run " ++
+            .text = "db: give sql, as in db{target=\"project\", sql=\"SELECT id, state FROM run " ++
                 "LIMIT 5\"}, or schema=true",
         },
         .{
@@ -10295,18 +10311,18 @@ test "runner coordination: procs{match} passes the field check of the procs quer
             .text = "no process holds no-such-command",
         },
         .{
-            .source = "return tostring(query{from='procs', match='no-such-command'}.count)",
+            .source = "return tostring(db{from='procs', match='no-such-command'}.count)",
             .text = "0",
         },
         // The session has no row: rss_kb is a column of the table all the same.
         .{
-            .source = "return tostring(query{from='procs', where={rss_kb={gte=1}}, " ++
+            .source = "return tostring(db{from='procs', where={rss_kb={gte=1}}, " ++
                 "order={'-rss_kb'}}.count)",
             .text = "0",
         },
         // `match` stays a field of procs only.
         .{
-            .source = "local ok, why = pcall(query, {from='logs', path='.', match='x'})\n" ++
+            .source = "local ok, why = pcall(db, {from='logs', path='.', match='x'})\n" ++
                 "return tostring(ok)..' '..tostring(tostring(why):find(" ++
                 "\"unknown field 'match'; did you mean 'path'?\", 1, true) ~= nil)",
             .text = "false true",
@@ -10362,7 +10378,7 @@ test "runner coordination: db deadline and steer" {
     // Lesson 106: use a shorter deadline so it stops the query before the per-call work limit.
     options.timeout_ms = 100;
     const slow = "local n = 0\nwhile true do\n  text(\"call \" .. n)\n" ++
-        "  pcall(query, {db=\"project\", " ++
+        "  pcall(db, {target=\"project\", " ++
         "sql=\"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c " ++
         "WHERE x < 100000000) SELECT count(*) AS n FROM c\"})\n  n = n + 1\nend";
     const started = std.Io.Timestamp.now(io, .awake);
@@ -10383,7 +10399,7 @@ test "runner coordination: db deadline and steer" {
         gpa,
         arena,
         tools_catalog,
-        "text(\"before\")\nwhile true do query{db=\"project\", sql=\"SELECT 1\"} end",
+        "text(\"before\")\nwhile true do db{target=\"project\", sql=\"SELECT 1\"} end",
         options,
     );
     try testing.expect(steer_started.untilNow(io, .awake).toMilliseconds() < 3000);
@@ -10436,8 +10452,8 @@ test "runner coordination: a db miss names the tables or columns, in db{} and db
         "answer, metadata, session, orchestrator, plan, step, cost_reported, cost_estimate";
     const mail_columns = "mail strict fields: id, at, sender, recipient, text, urgent, call, " ++
         "reply_to, read, hops, chain, delivered, failed";
-    const next = "\nNext step: query{db=\"project\", schema=true}";
-    const next_x = "\nNext step: query{db=\"x.db\", schema=true}";
+    const next = "\nNext step: db{target=\"project\", schema=true}";
+    const next_x = "\nNext step: db{target=\"x.db\", schema=true}";
     const cases = [_]struct { args: []const u8, text: []const u8 }{
         // An unknown table: the tables, the nearest one and its strict fields.
         .{
@@ -10486,9 +10502,9 @@ test "runner coordination: a db miss names the tables or columns, in db{} and db
         },
     };
     for (cases) |case| {
-        for ([_][]const u8{ "query", "db_query" }) |form| {
-            const call_args = if (std.mem.eql(u8, form, "query"))
-                try std.mem.replaceOwned(u8, arena, case.args, "name=", "db=")
+        for ([_][]const u8{ "db", "db_query" }) |form| {
+            const call_args = if (std.mem.eql(u8, form, "db"))
+                try std.mem.replaceOwned(u8, arena, case.args, "name=", "target=")
             else
                 case.args;
             const source = try std.mem.concat(arena, u8, &.{
@@ -20284,90 +20300,90 @@ fn expect_query_both(fixture: *QueryFixture, cases: []const QueryReferenceCase) 
 
 const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
     .{
-        .code = "local r=query{from=\"runs\", where={state=\"done\", plan=7}, " ++
+        .code = "local r=db{from=\"runs\", where={state=\"done\", plan=7}, " ++
             "select={\"id\",\"state\",\"cost\",\"plan.title\"}, order=\"-created\", " ++
             "limit=2}; text(fmt(\"%d %s %s %s %s\", r.count, r.rows[1].id, " ++
             "r.rows[1].state, r.rows[1].cost, r.rows[1][\"plan.title\"]))",
         .want = "1 yw_a done 0.5 Plan seven",
     },
     .{
-        .code = "local r=query{from=\"runs\", where={[\"plan.title\"]={like=\"Plan%\"}}, " ++
+        .code = "local r=db{from=\"runs\", where={[\"plan.title\"]={like=\"Plan%\"}}, " ++
             "select=\"id\"}; text(#r.rows .. \" \" .. r.rows[1].id)",
         .want = "1 yw_a",
     },
     .{
-        .code = "local r=query{from=\"runs\", where={parent=\"yw_a\"}, " ++
+        .code = "local r=db{from=\"runs\", where={parent=\"yw_a\"}, " ++
             "select={\"id\",\"parent.name\"}}; text(r.rows[1][\"parent.name\"])",
         .want = "p7-sup",
     },
     .{
-        .code = "local r=query{from=\"runs\", count=true}; text(r.rows[1].count)",
+        .code = "local r=db{from=\"runs\", count=true}; text(r.rows[1].count)",
         .want = "2",
     },
     .{
-        .code = "local r=query{from=\"runs\", group=\"state\", order=\"state\"}; " ++
+        .code = "local r=db{from=\"runs\", group=\"state\", order=\"state\"}; " ++
             "text(fmt(\"%s %d %s\", r.rows[1].state, r.rows[1].count, " ++
             "r.rows[2].state))",
         .want = "done 1 running",
     },
     .{
-        .code = "local r=query{from=\"steps\", where={plan=7, " ++
+        .code = "local r=db{from=\"steps\", where={plan=7, " ++
             "state={[\"in\"]={\"done\",\"blocked\"}}}}; text(fmt(\"%d %s %s\", " ++
             "#r.rows, r.rows[1].state, r.rows[1].who))",
         .want = "1 done yw_a",
     },
     .{
-        .code = "local r=query{from=\"steps\", where={who={null=false}, " ++
+        .code = "local r=db{from=\"steps\", where={who={null=false}, " ++
             "[\"who.state\"]=\"done\"}, select={\"n\",\"who.name\"}}; " ++
             "text(r.rows[1][\"who.name\"])",
         .want = "p7-sup",
     },
     .{
-        .code = "local r=query{from=\"messages\", of=\"s_one\", " ++
+        .code = "local r=db{from=\"messages\", of=\"s_one\", " ++
             "select={\"n\",\"role\",\"tool\",\"error\",\"input\"}, order=\"n\"}; " ++
             "text(fmt(\"%s %d %s %s\", r.rows[1].role, r.rows[1].input, " ++
             "r.rows[2].tool, r.rows[2].error))",
         .want = "assistant 3 read 1",
     },
     .{
-        .code = "local r=query{from=\"runs\", select=\"id\", limit=1}; " ++
+        .code = "local r=db{from=\"runs\", select=\"id\", limit=1}; " ++
             "text(tostring(r.more) .. \" \" .. #r.rows)",
         .want = "true 1",
     },
     .{
-        .code = "text(query{from=\"kv\"})",
+        .code = "text(db{from=\"kv\"})",
         .want = "key\tvalue\nbus\tx",
     },
 };
 
 const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     .{
-        .code = "query{from=\"run\"}",
+        .code = "db{from=\"run\"}",
         .want = "Error: query: unknown table 'run'; did you mean 'runs'?",
         .bad = true,
     },
     .{
-        .code = "query{from=\"sqlite_master\"}",
-        .want = "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\", schema=true}",
+        .code = "db{from=\"sqlite_master\"}",
+        .want = "db{target=\"project\"|\"planner\"|\"ymir\"|\"session\", schema=true}",
         .bad = true,
     },
     .{
-        .code = "query{from=\"runs\", select={\"cots\"}}",
+        .code = "db{from=\"runs\", select={\"cots\"}}",
         .want = "Error: query: all selected fields are unknown on 'runs'; did you mean 'cost'?",
         .bad = true,
     },
     .{
-        .code = "query{from=\"runs\", where={plan=\"7\"}}",
+        .code = "db{from=\"runs\", where={plan=\"7\"}}",
         .want = "query: runs.plan takes an integer; got text \"7\"",
         .bad = true,
     },
     .{
-        .code = "query{from=\"runs\", where={plan={eq=7}}}",
+        .code = "db{from=\"runs\", where={plan={eq=7}}}",
         .want = "Error: query: unknown operator 'eq' on 'plan'",
         .bad = true,
     },
     .{
-        .code = "query{from=\"runs\", sql=\"SELECT 1\"}",
+        .code = "db{from=\"runs\", sql=\"SELECT 1\"}",
         .want = "sql",
         .bad = true,
     },
@@ -20397,119 +20413,119 @@ test "query reference: helper accepts and refuses the pinned requests" {
 
 const QUERY_REFERENCE_DB = [_]QueryReferenceCase{
     .{
-        .code = "text(query{db=\"project\", sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
+        .code = "text(db{target=\"project\", sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
             "'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "= 8\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
             "body LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
+        .code = "text(db{target=\"project\", sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
             "'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
             "main.plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
             ". \\\"plan\\\"\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "local r=query{db=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
+        .code = "local r=db{target=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
             "text(r.rows[1].id .. \" \" .. r.rows[2].id .. \" \" .. r.count)",
         .want = "7 9 2",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
             "n FROM x WHERE text LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "query{db=\"project\", sql=\"SELECT * FROM session\"}",
+        .code = "db{target=\"project\", sql=\"SELECT * FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "query{db=\"project\", sql=\"SELECT count(*) AS n FROM session\"}",
+        .code = "db{target=\"project\", sql=\"SELECT count(*) AS n FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "query{db=\"project\", sql=\"SELECT count(*) FROM share\"}",
+        .code = "db{target=\"project\", sql=\"SELECT count(*) FROM share\"}",
         .want = "share is not readable here (it holds credentials)",
         .bad = true,
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "local ok, r = pcall(query, {db=\"project\", " ++
+        .code = "local ok, r = pcall(db, {target=\"project\", " ++
             "sql=\"SELECT name FROM pragma_table_list " ++
             "WHERE name = 'session'\"}); text(ok and tostring(r.count) or \"0\")",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
             "(SELECT 'sup:s_two' AS recipient)\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "IN (SELECT 7 WHERE 'src/main.odin' != '')\"}.rows[1].n)",
         .want = "1",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
             "remain WHERE remain.id > 0\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "query{db=\"s_two\", sql=\"SELECT * FROM setting\"}",
+        .code = "db{target=\"s_two\", sql=\"SELECT * FROM setting\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
-        .code = "query{db=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
+        .code = "db{target=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
@@ -20701,200 +20717,200 @@ test "query reference: session scope case 39" {
 
 const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     .{
-        .code = "text(query{from=\"runs\", where={id=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"runs\", where={id=\"yw_x\"}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"runs\", count=true}.rows[1].count)",
+        .code = "text(db{from=\"runs\", count=true}.rows[1].count)",
         .want = "2",
     },
     .{
-        .code = "text(query{from=\"events\", where={run=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"events\", where={run=\"yw_x\"}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"mail\", where={sender=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"mail\", where={sender=\"yw_x\"}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"mail\", where={recipient=\"sup:s_two\"}}.count)",
+        .code = "text(db{from=\"mail\", where={recipient=\"sup:s_two\"}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"reports\", where={run=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"reports\", where={run=\"yw_x\"}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"plans\", where={id=8}}.count)",
+        .code = "text(db{from=\"plans\", where={id=8}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"steps\", where={plan=8}}.count)",
+        .code = "text(db{from=\"steps\", where={plan=8}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"entries\", where={plan=8}}.count)",
+        .code = "text(db{from=\"entries\", where={plan=8}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"plan_runs\", where={plan=8}}.count)",
+        .code = "text(db{from=\"plan_runs\", where={plan=8}}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{from=\"steps\", where={plan=9, who=\"yw_x\"}, " ++
+        .code = "text(db{from=\"steps\", where={plan=9, who=\"yw_x\"}, " ++
             "select={\"plan\",\"who.task\"}}.rows[1][\"who.task\"] or \"hidden\")",
         .want = "hidden",
     },
     .{
-        .code = "query{from=\"messages\", of=\"s_two\"}",
+        .code = "db{from=\"messages\", of=\"s_two\"}",
         .want = "query: of=s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
-        .code = "query{from=\"session_settings\", of=\"yw_x\"}",
+        .code = "db{from=\"session_settings\", of=\"yw_x\"}",
         .want = "query: of=yw_x is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
-        .code = "text(query{db=\"project\", sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
+        .code = "text(db{target=\"project\", sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
             "'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "= 8\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
             "body LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
+        .code = "text(db{target=\"project\", sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
             "'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
             "main.plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
             ". \\\"plan\\\"\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "local r=query{db=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
+        .code = "local r=db{target=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
             "text(r.rows[1].id .. \" \" .. r.rows[2].id .. \" \" .. r.count)",
         .want = "7 9 2",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
             "n FROM x WHERE text LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "query{db=\"project\", sql=\"SELECT * FROM session\"}",
+        .code = "db{target=\"project\", sql=\"SELECT * FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "query{db=\"project\", sql=\"SELECT count(*) AS n FROM session\"}",
+        .code = "db{target=\"project\", sql=\"SELECT count(*) AS n FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "query{db=\"project\", sql=\"SELECT count(*) FROM share\"}",
+        .code = "db{target=\"project\", sql=\"SELECT count(*) FROM share\"}",
         .want = "share is not readable here (it holds credentials)",
         .bad = true,
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "local ok, r = pcall(query, {db=\"project\", " ++
+        .code = "local ok, r = pcall(db, {target=\"project\", " ++
             "sql=\"SELECT name FROM pragma_table_list " ++
             "WHERE name = 'session'\"}); text(ok and tostring(r.count) or \"0\")",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
             "(SELECT 'sup:s_two' AS recipient)\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"project\", " ++
+        .code = "text(db{target=\"project\", " ++
             "sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "IN (SELECT 7 WHERE 'src/main.odin' != '')\"}.rows[1].n)",
         .want = "1",
     },
     .{
-        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
+        .code = "text(db{target=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
             "remain WHERE remain.id > 0\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "local r=query{db=\"project\", " ++
+        .code = "local r=db{target=\"project\", " ++
             "sql=\"SELECT seq FROM sqlite_sequence WHERE name = " ++
             "'mail'\"}; text(tostring(r.rows[1] and r.rows[1].seq))",
         .want = "2",
     },
     .{
-        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
+        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
             "role=\"subagent\"}, select={\"run\",\"at\"}}; text(r.count .. \" \" .. " ++
             "tostring(r.rows[1].at))",
         .want = "1 nil",
     },
     .{
-        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}, " ++
+        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}, " ++
             "select={\"run\",\"at\"}}; text(tostring(r.rows[1].at ~= nil))",
         .want = "true",
     },
     .{
-        .code = "query{db=\"s_two\", sql=\"SELECT * FROM setting\"}",
+        .code = "db{target=\"s_two\", sql=\"SELECT * FROM setting\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
-        .code = "query{db=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
+        .code = "db{target=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
-        .code = "text(query{from=\"plans\", where={id=9}}.rows[1].title)",
+        .code = "text(db{from=\"plans\", where={id=9}}.rows[1].title)",
         .want = "Plan nine",
     },
     .{
-        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
+        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
             "role=\"subagent\"}, " ++
             "select={\"run\",\"role\",\"state\",\"step\",\"run.task\"}}; " ++
             "text(r.rows[1].role .. \" \" .. r.rows[1].state .. \" \" .. " ++
@@ -20902,117 +20918,117 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .want = "subagent running 1 nil",
     },
     .{
-        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}}; " ++
+        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}}; " ++
             "text(r.rows[1].role)",
         .want = "reviewer",
     },
     .{
-        .code = "local r=query{from=\"plan_runs\", where={run=\"yw_a\"}, order=\"plan\", " ++
+        .code = "local r=db{from=\"plan_runs\", where={run=\"yw_a\"}, order=\"plan\", " ++
             "group=\"plan\"}; text(r.rows[1].plan .. \" \" .. r.rows[2].plan)",
         .want = "7 9",
     },
     .{
-        .code = "local r=query{from=\"plan_sessions\", where={plan=9}, order=\"role\"}; " ++
+        .code = "local r=db{from=\"plan_sessions\", where={plan=9}, order=\"role\"}; " ++
             "text(r.rows[1].session .. \" \" .. r.rows[1].role .. \" \" .. " ++
             "r.rows[2].session .. \" \" .. r.rows[2].role)",
         .want = "s_two owner s_one worked",
     },
     .{
-        .code = "text(query{from=\"plan_sessions\", where={plan=7}}.rows[1].session)",
+        .code = "text(db{from=\"plan_sessions\", where={plan=7}}.rows[1].session)",
         .want = "s_one",
     },
     .{
-        .code = "text(query{from=\"entries\", where={plan=9}}.rows[1].author)",
+        .code = "text(db{from=\"entries\", where={plan=9}}.rows[1].author)",
         .want = "yw_a",
     },
     .{
-        .code = "text(query{from=\"settings\"}.scope)",
+        .code = "text(db{from=\"settings\"}.scope)",
         .want = "scope: project-wide",
     },
 };
 
 const QUERY_REFERENCE_MAIN = [_]QueryReferenceCase{
     .{
-        .code = "text(query{from=\"steps\"}.scope)",
+        .code = "text(db{from=\"steps\"}.scope)",
         .want = "scope: your session tree; plan 7 (yours)",
     },
     .{
-        .code = "text(query{from=\"steps\"}.count)",
+        .code = "text(db{from=\"steps\"}.count)",
         .want = "2",
     },
     .{
-        .code = "text(query{from=\"steps\", where={plan=9}}.scope)",
+        .code = "text(db{from=\"steps\", where={plan=9}}.scope)",
         .want = "scope: your session tree",
     },
     .{
-        .code = "text(query{from=\"steps\", where={plan=\"mine\"}}.count)",
+        .code = "text(db{from=\"steps\", where={plan=\"mine\"}}.count)",
         .want = "2",
     },
     .{
-        .code = "text(query{from=\"mail\"}.scope)",
+        .code = "text(db{from=\"mail\"}.scope)",
         .want = "to or from sup:s_one (yours)",
     },
     .{
-        .code = "text(query{from=\"mail\"}.rows[1].text)",
+        .code = "text(db{from=\"mail\"}.rows[1].text)",
         .want = "done",
     },
     .{
-        .code = "text(query{from=\"mail\"}.count)",
+        .code = "text(db{from=\"mail\"}.count)",
         .want = "1",
     },
     .{
-        .code = "text(query{from=\"mail\", where={recipient=\"yw_a\"}}.count)",
+        .code = "text(db{from=\"mail\", where={recipient=\"yw_a\"}}.count)",
         .want = "1",
     },
     .{
-        .code = "text(query{from=\"events\"}.count)",
+        .code = "text(db{from=\"events\"}.count)",
         .want = "1",
     },
     .{
-        .code = "local r=query{from=\"kv\"}; text(r.text)",
+        .code = "local r=db{from=\"kv\"}; text(r.text)",
         .want = "scope: your session tree\nkey\tvalue\nbus\tx",
     },
 };
 
 const QUERY_REFERENCE_SUBAGENT = [_]QueryReferenceCase{
     .{
-        .code = "text(query{from=\"entries\"}.scope)",
+        .code = "text(db{from=\"entries\"}.scope)",
         .want = "scope: your session tree; plan 7 step 1 (yours)",
     },
     .{
-        .code = "text(query{from=\"entries\"}.count)",
+        .code = "text(db{from=\"entries\"}.count)",
         .want = "1",
     },
     .{
-        .code = "text(query{from=\"entries\", where={plan=9}, select=\"body\"}.rows[1].body)",
+        .code = "text(db{from=\"entries\", where={plan=9}, select=\"body\"}.rows[1].body)",
         .want = "looks right",
     },
     .{
-        .code = "text(query{from=\"steps\"}.count)",
+        .code = "text(db{from=\"steps\"}.count)",
         .want = "2",
     },
     .{
-        .code = "text(query{from=\"criteria\", where={n=\"mine\"}}.count)",
+        .code = "text(db{from=\"criteria\", where={n=\"mine\"}}.count)",
         .want = "1",
     },
     .{
-        .code = "text(query{from=\"events\"}.scope)",
+        .code = "text(db{from=\"events\"}.scope)",
         .want = "run yw_a (yours)",
     },
     .{
-        .code = "text(query{from=\"mail\"}.count)",
+        .code = "text(db{from=\"mail\"}.count)",
         .want = "2",
     },
     .{
-        .code = "text(query{from=\"mail\", where={sender=\"me\"}}.rows[1].recipient)",
+        .code = "text(db{from=\"mail\", where={sender=\"me\"}}.rows[1].recipient)",
         .want = "sup:s_one",
     },
     .{
-        .code = "text(query{from=\"mail\", where={recipient=\"me\"}}.count)",
+        .code = "text(db{from=\"mail\", where={recipient=\"me\"}}.count)",
         .want = "1",
     },
     .{
-        .code = "text(query{from=\"runs\", where={id=\"me\"}}.rows[1].name)",
+        .code = "text(db{from=\"runs\", where={id=\"me\"}}.rows[1].name)",
         .want = "p7-sup",
     },
 };
@@ -21096,7 +21112,7 @@ test "query reference: named message projection checks its owner and preserves t
     try fixture.init();
     defer fixture.deinit();
     const script =
-        \\local q=query{from='messages',of='s_one',order='n',select={
+        \\local q=db{from='messages',of='s_one',order='n',select={
         \\  'ops','ops_dropped','request_start_ms','request_end_ms','first_token_ms'}}
         \\local a,b=q.rows[1],q.rows[2]; assert(#q.rows==2)
         \\assert(a.request_start_ms==10 and a.request_end_ms==13 and a.first_token_ms==11)
@@ -21190,9 +21206,9 @@ test "descendant conversation scope through transcript, db and messages" {
         for (ids, 0..) |id, i| {
             const cases = [_][]const u8{
                 "text(transcript{{id='{s}'}}.text)",
-                "text(query{{db='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
-                "text(query{{from='messages',of='{s}',select='model'}}.rows[1].model)",
-                "text(query{{from='session_settings',of='{s}',select='value'}}.rows[1].value)",
+                "text(db{{target='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
+                "text(db{{from='messages',of='{s}',select='model'}}.rows[1].model)",
+                "text(db{{from='session_settings',of='{s}',select='value'}}.rows[1].value)",
             };
             inline for (cases) |source| {
                 const code = try arena.print(source, .{id});
@@ -21289,7 +21305,7 @@ test "query reference: database classification by file" {
     );
     try testing.expect(copied.failed);
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+        "db: not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
             "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         copied.text,
     );
@@ -21301,7 +21317,7 @@ test "query reference: database classification by file" {
         const want = if (std.mem.eql(u8, name, "two_link.db"))
             "is locked by its session settings (cross_read)"
         else
-            "not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+            "not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
                 "\"ymir\", \"session\", a session or run id, or a .db file in this checkout";
         const outside = std.mem.find(u8, result.text, want) != null;
         if (!result.failed or !outside) {
@@ -21313,7 +21329,7 @@ test "query reference: database classification by file" {
         \\{"name":".ymir/local/other.db","sql":"SELECT * FROM t"}
     );
     if (!other.failed or
-        std.mem.find(u8, other.text, "query{db=...} does not read") == null)
+        std.mem.find(u8, other.text, "db{target=...} does not read") == null)
     {
         std.debug.print("other.db: {s}\n", .{other.text});
         pass = false;
@@ -23001,7 +23017,7 @@ test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route
         clock.wall,
     );
     const answer_cut = (try coord.handoff(arena)) orelse return error.MissingReport;
-    const expected_line = "Full verdict: query{from=\"reviews\", where={lane=\"yw_lane_a4\"}}";
+    const expected_line = "Full verdict: db{from=\"reviews\", where={lane=\"yw_lane_a4\"}}";
     try testing.expect(std.mem.find(u8, answer_cut, expected_line) != null);
 
     // Feed through scheduler so runs.answer and child_end mail both receive it.
@@ -24828,7 +24844,7 @@ test "runner coordination: workflow.start idempotency, revision pin, and cap" {
     try testing.expect(inline_res.text.len <= workflow_return_format.RETURN_CAP_BYTES);
     try testing.expect(std.mem.find(u8, inline_res.text, "truncated") != null);
     try testing.expect(
-        std.mem.find(u8, inline_res.text, "query{from=\"runs\",where={id=\"yw_inline_cap\"}}") !=
+        std.mem.find(u8, inline_res.text, "db{from=\"runs\",where={id=\"yw_inline_cap\"}}") !=
             null,
     );
     const parsed_done = try std.json.parseFromSliceLeaky(
@@ -26824,7 +26840,7 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     const q = try Coordination.helper_call(
         &main_coord,
         arena,
-        .query,
+        .db,
         "{\"from\":\"reports\"}",
         &stop,
     );
@@ -26970,7 +26986,7 @@ test "orch-flow rework: B1 multiple delivers and real oracle id keep all rows" {
     const q = try Coordination.helper_call(
         &main_coord,
         arena,
-        .query,
+        .db,
         "{\"from\":\"reports\"}",
         &stop,
     );
@@ -29021,7 +29037,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     const q_route = try Coordination.helper_call(
         &coord,
         arena,
-        .query,
+        .db,
         "{\"from\":\"events\",\"where\":{\"kind\":\"route_guide_fired\"}}",
         &stop,
     );
@@ -29030,7 +29046,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     const q_wf = try Coordination.helper_call(
         &coord,
         arena,
-        .query,
+        .db,
         "{\"from\":\"events\",\"where\":{\"kind\":\"workflow_resolved\"}}",
         &stop,
     );
@@ -29042,7 +29058,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     const q_ref = try Coordination.helper_call(
         &coord,
         arena,
-        .query,
+        .db,
         "{\"from\":\"events\",\"where\":{\"kind\":\"coord_refusal\"}}",
         &stop,
     );
@@ -29064,7 +29080,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     const q_auto = try Coordination.helper_call(
         &coord,
         arena,
-        .query,
+        .db,
         "{\"from\":\"events\",\"where\":{\"kind\":\"autofill_applied\"}}",
         &stop,
     );
@@ -29692,7 +29708,7 @@ test "runner coordination: a filed handoff keeps the whole summary and body in t
     @memset(large, 'z');
     try testing.expectEqualStrings(
         " (note: the whole handoff text was not saved (HandoffTooLarge); " ++
-            "query{from=\"handoffs\"} has no row of this result and a reader gets its one " ++
+            "db{from=\"handoffs\"} has no row of this result and a reader gets its one " ++
             "report line)",
         try coordination.handoff_note(arena, "yw_large", .{ .summary = large }, built),
     );

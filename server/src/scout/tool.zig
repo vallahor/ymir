@@ -661,7 +661,7 @@ pub const Scout = struct {
             try w.print("Evidence {s} (scope: ", .{id});
             try write_label(w, arena, r.scope);
             try w.print(
-                "; clone of parent {s}, not rerun). Recall: query{{recall={f}}}.\n",
+                "; clone of parent {s}, not rerun). Recall: db{{recall={f}}}.\n",
                 .{ r.short, std.json.fmt(id, .{}) },
             );
         } else {
@@ -1146,7 +1146,7 @@ fn write_evidence(
 ) (std.Io.Writer.Error || Allocator.Error)!void {
     try w.print("Evidence {s} (", .{short});
     try write_label(w, arena, scope);
-    try w.writeAll("); recall: query{recall=");
+    try w.writeAll("); recall: db{recall=");
     try render.lua_string(w, short);
     try w.writeAll("}\n");
 }

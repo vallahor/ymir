@@ -305,10 +305,10 @@ test "query_sql: db= on the state ymir.db gives the rows that db{} gives" {
     );
     try testing.expect(refused.failed);
     try testing.expectEqualStrings(
-        "Error: query: not a readable SQLite file; query{db=...} reads db=\"project\", " ++
+        "Error: query: not a readable SQLite file; db{target=...} reads db=\"project\", " ++
             "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in this " ++
             "checkout\n" ++
-            "Next step: query{db=\"ymir\", from=\"kv\", limit=20}",
+            "Next step: db{target=\"ymir\", from=\"kv\", limit=20}",
         refused.text,
     );
 }
@@ -1565,11 +1565,11 @@ test "query_sql: admission_refusal gives accurate non-repeating Next step" {
         try testing.expect(std.mem.find(u8, next_tail, "Next step:") == null);
         try testing.expect(std.mem.find(u8, next_tail, bad) == null);
         try testing.expect(
-            std.mem.find(u8, next_tail, "query{db=\"project\", schema=true}") != null,
+            std.mem.find(u8, next_tail, "db{target=\"project\", schema=true}") != null,
         );
     }
 
-    // 2. External non-.ymir .db path outside checkout: suggests sqlite3 -readonly, not query{db=}.
+    // 2. External non-.ymir .db path outside checkout: suggests sqlite3 -readonly, not db{target=}.
     {
         const bad = "/tmp/other.db";
         const req = try std.json.Stringify.valueAlloc(arena, .{
@@ -1582,11 +1582,11 @@ test "query_sql: admission_refusal gives accurate non-repeating Next step" {
             return error.TestUnexpectedResult;
         const next_tail = res.text[next_idx + "Next step:".len ..];
         try testing.expect(std.mem.find(u8, next_tail, "Next step:") == null);
-        try testing.expect(std.mem.find(u8, next_tail, "query{db=") == null);
+        try testing.expect(std.mem.find(u8, next_tail, "db{target=") == null);
         try testing.expect(std.mem.find(u8, next_tail, "sqlite3 -readonly") != null);
     }
 
-    // 3. Unregistered session.db path: suggests transcript{} / query{db="session"}, not bad path.
+    // 3. Unregistered session.db path: suggests transcript{} / db{target="session"}, not bad path.
     {
         const bad = "/tmp/other_session/session.db";
         const req = try std.json.Stringify.valueAlloc(arena, .{
@@ -1611,7 +1611,7 @@ test "query_sql: admission_refusal gives accurate non-repeating Next step" {
         }, .{});
         const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
         try testing.expect(res.failed);
-        try testing.expect(std.mem.find(u8, res.text, "query{db=\"project\"") != null);
+        try testing.expect(std.mem.find(u8, res.text, "db{target=\"project\"") != null);
         try testing.expect(std.mem.find(u8, res.text, "sqlite3 -readonly") == null);
     }
     {
@@ -1674,7 +1674,7 @@ test "query_sql: sqlite_master catalog and error prompts preserve db and list sc
         );
     }
 
-    // 1. query{db="session", from="sqlite_master"} returns only policy-allowed tables.
+    // 1. db{target="session", from="sqlite_master"} returns only policy-allowed tables.
     {
         const req =
             \\{"db":"session","from":"sqlite_master","select":["type","name"],"order":["name"]}
@@ -1686,7 +1686,7 @@ test "query_sql: sqlite_master catalog and error prompts preserve db and list sc
         try testing.expect(std.mem.find(u8, res.text, "credentials") == null);
     }
 
-    // 2. query{db="app.db", from="sqlite_schema"} hides denied tables (credentials).
+    // 2. db{target="app.db", from="sqlite_schema"} hides denied tables (credentials).
     {
         const req =
             \\{"db":"app.db","from":"sqlite_schema","where":{"type":"table"},"select":["name"]}
@@ -1718,7 +1718,7 @@ test "query_sql: sqlite_master catalog and error prompts preserve db and list sc
         try testing.expect(std.mem.find(u8, res.text, "did you mean 'event'?") != null);
         try testing.expect(std.mem.find(u8, res.text, "tables:") != null);
         try testing.expect(
-            std.mem.find(u8, res.text, "query{db=\"session\", from=\"event\", limit=20}") != null,
+            std.mem.find(u8, res.text, "db{target=\"session\", from=\"event\", limit=20}") != null,
         );
     }
 
@@ -1817,7 +1817,7 @@ test "query_sql: handoffs gives the filed handoff; full=true gives the whole bod
     try testing.expectEqualStrings(
         "Error: query: handoffs filters by run or status, not by 'session' (columns: run, " ++
             "status, summary, body, issues, not_checked, created)\n" ++
-            "Next step: query{from=\"handoffs\", where={run=\"<run id>\"}, full=true}",
+            "Next step: db{from=\"handoffs\", where={run=\"<run id>\"}, full=true}",
         refused.text,
     );
 }
@@ -2220,7 +2220,7 @@ test "query_sql: messages boolean schema, is_error alias, and boolean Next step"
     try testing.expect(std.mem.find(
         u8,
         bad_ne.text,
-        "Next step: query{from=\"messages\", where={error=true}, limit=5}",
+        "Next step: db{from=\"messages\", where={error=true}, limit=5}",
     ) != null);
 
     // Falsy-looking filter (0) suggests false.
@@ -2235,7 +2235,7 @@ test "query_sql: messages boolean schema, is_error alias, and boolean Next step"
     try testing.expect(std.mem.find(
         u8,
         bad_zero.text,
-        "Next step: query{from=\"messages\", where={error=false}, limit=5}",
+        "Next step: db{from=\"messages\", where={error=false}, limit=5}",
     ) != null);
 
     // is_error aliases cleanly to messages.error.

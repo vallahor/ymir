@@ -111,6 +111,7 @@ pub const route = struct {
         children,
         handoff,
         subagent_look,
+        query,
     };
 
     const SEVERAL_STEPS = "Several steps: workflow.start{...} (main) or workflow.run{...} " ++
@@ -146,6 +147,8 @@ pub const route = struct {
         .handoff = "handoff{} is removed. Use subagent.handoff{id=...}.",
         .subagent_look = "subagent_look{} is removed. Use " ++
             "subagent.status{id=..., activity=true|brief=true}.",
+        .query = "query{} is removed. Use files{}, symbols{}, or db{} " ++
+            "(all share QueryOpts and return {rows, count, more, qid, text}).",
     });
 
     pub const DB_UNIFIED =

@@ -200,7 +200,7 @@ const SCHEMA_HEAD = "strict fields: use only these names (entity: columns)\n";
 const SCHEMA_FILTER = "\nfilter keys: where={<column>=value} or where={<column>={op=value}}, " ++
     "with the columns above";
 
-/// The text of `query{from="<entity>", schema=true}` for each entity `from=` reads: Ymir
+/// The text of `db{from="<entity>", schema=true}` for each entity `from=` reads: Ymir
 /// entities, repository/AST tables, graph, Git, observability and structured-file tables.
 /// Null: the name is not an entity.
 pub fn entity_schema(arena: Allocator, from_name: []const u8) Allocator.Error!?[]const u8 {
@@ -248,8 +248,8 @@ pub fn entity_columns(
 /// One column of an entity in the rows of `entity_schema_result`.
 const EntityColumn = struct { entity: []const u8, column: []const u8 };
 
-/// `query{from="<entity>", schema=true}`: the `entity_schema` text, and one row per column
-/// in the shape of `query{db=..., schema=true}` (columns, rows, count, more, text).
+/// `db{from="<entity>", schema=true}`: the `entity_schema` text, and one row per column
+/// in the shape of `db{target=..., schema=true}` (columns, rows, count, more, text).
 /// Null: the name is not an entity.
 pub fn entity_schema_result(arena: Allocator, from_name: []const u8) Allocator.Error!?Result {
     const text = (try entity_schema(arena, from_name)) orelse return null;
@@ -498,7 +498,7 @@ fn ensure_error_prompt(
         return err_text;
     }
     const next = if (db_name.len > 0 and from_name.len > 0)
-        try arena.print("query{{db={s}, from={s}, limit=20}}", .{
+        try arena.print("db{{target={s}, from={s}, limit=20}}", .{
             try file_query.quote_lua_string(arena, db_name),
             try file_query.quote_lua_string(arena, from_name),
         })
@@ -512,16 +512,16 @@ fn ensure_error_prompt(
             }
         else
             "sqlite_master";
-        break :blk try arena.print("query{{db={s}, from=\"{s}\", limit=20}}", .{
+        break :blk try arena.print("db{{target={s}, from=\"{s}\", limit=20}}", .{
             try file_query.quote_lua_string(arena, db_name),
             default_tbl,
         });
     } else if (from_name.len > 0)
-        try arena.print("query{{from={s}, limit=20}}", .{
+        try arena.print("db{{from={s}, limit=20}}", .{
             try file_query.quote_lua_string(arena, from_name),
         })
     else
-        "query{from=\"runs\", limit=20}";
+        "db{from=\"runs\", limit=20}";
     if (std.mem.startsWith(u8, err_text, "Error: ")) {
         return arena.print("{s}\nNext step: {s}", .{ err_text, next });
     }
@@ -550,7 +550,7 @@ pub fn run_sql_query(
     }) catch return .{
         .failed = true,
         .text = "Error: query: invalid JSON arguments.\n" ++
-            "Next step: pass a valid Lua table to query{from=\"runs\", limit=20}.",
+            "Next step: pass a valid Lua table to db{from=\"runs\", limit=20}.",
     };
     return run_sql_query_value(place, io, arena, parsed, opts);
 }
@@ -565,7 +565,7 @@ pub fn run_sql_query_value(
     if (root != .object) return .{
         .failed = true,
         .text = "Error: query: arguments must be a JSON object.\n" ++
-            "Next step: call query{from=\"runs\", limit=20}.",
+            "Next step: call db{from=\"runs\", limit=20}.",
     };
     const obj = root.object;
     if (obj.get("queries")) |qval| {
@@ -585,12 +585,12 @@ fn run_batch(
     if (qval != .object or qval.object.count() == 0) return .{
         .failed = true,
         .text = "Error: query: queries must be a non-empty object of named query specs.\n" ++
-            "Next step: query{queries={a={from=\"runs\", limit=10}}}",
+            "Next step: db{queries={a={from=\"runs\", limit=10}}}",
     };
     if (qval.object.count() > BATCH_MAX) return .{
         .failed = true,
         .text = "Error: query: queries supports at most 16 named sub-queries per call.\n" ++
-            "Next step: query{queries={a={from=\"runs\", limit=10}}}",
+            "Next step: db{queries={a={from=\"runs\", limit=10}}}",
     };
     const keys = try sorted_object_keys(arena, qval.object);
     var out_text: Writer.Allocating = .init(arena);
@@ -672,7 +672,7 @@ fn run_single(
     if (in_batch and raw_obj.get("queries") != null) return .{
         .failed = true,
         .text = "Error: query: nested queries inside queries are not allowed.\n" ++
-            "Next step: query{queries={a={from=\"runs\", limit=10}}}",
+            "Next step: db{queries={a={from=\"runs\", limit=10}}}",
     };
 
     const partial_flag = if (raw_obj.get("partial")) |pv| switch (pv) {
@@ -730,12 +730,12 @@ fn run_single(
         if (cv != .string or cv.string.len == 0) return .{
             .failed = true,
             .text = "Error: query: continue takes a qid string (e.g. \"q1-ab\").\n" ++
-                "Next step: query{continue=r.qid}",
+                "Next step: db{continue=r.qid}",
         };
         const session = opts.session orelse return .{
             .failed = true,
             .text = "Error: query: continue requires an active query session.\n" ++
-                "Next step: query{from=\"runs\", limit=20}",
+                "Next step: db{from=\"runs\", limit=20}",
         };
         const entry = session.qids.get(cv.string) orelse return .{
             .failed = true,
@@ -756,12 +756,12 @@ fn run_single(
         }) catch return .{
             .failed = true,
             .text = "Error: query: stored qid spec is invalid.\n" ++
-                "Next step: query{from=\"runs\", limit=20}",
+                "Next step: db{from=\"runs\", limit=20}",
         };
         if (base_val != .object) return .{
             .failed = true,
             .text = "Error: query: stored qid spec is not an object.\n" ++
-                "Next step: query{from=\"runs\", limit=20}",
+                "Next step: db{from=\"runs\", limit=20}",
         };
         var merged = try clone_object(arena, base_val.object);
         const step = if (entry.returned_count > 0) entry.returned_count else entry.last_limit;
@@ -786,7 +786,7 @@ fn run_single(
                     }) catch return .{
                         .failed = true,
                         .text = "Error: query: stored qid spec is invalid.\n" ++
-                            "Next step: query{from=\"runs\", limit=20}",
+                            "Next step: db{from=\"runs\", limit=20}",
                     };
                     if (base_val == .object) {
                         effective_obj = try merge_refinement(arena, base_val.object, raw_obj);
@@ -882,7 +882,7 @@ fn run_single(
             .text = try format_error_prompt(
                 arena,
                 "query: schema is true or false",
-                "query{db=\"project\", schema=true}",
+                "db{target=\"project\", schema=true}",
             ),
         };
     }
@@ -908,7 +908,7 @@ fn run_single(
             .text = try format_error_prompt(
                 arena,
                 "query: sql must be a string",
-                "query{db=\"project\", sql=\"SELECT id, state FROM run LIMIT 5\"}",
+                "db{target=\"project\", sql=\"SELECT id, state FROM run LIMIT 5\"}",
             ),
         };
     }
@@ -918,7 +918,7 @@ fn run_single(
             .text = try format_error_prompt(
                 arena,
                 "query: args must be a list of values",
-                "query{db=\"app.db\", sql=\"SELECT * FROM items WHERE id = ?\", args={1}}",
+                "db{target=\"app.db\", sql=\"SELECT * FROM items WHERE id = ?\", args={1}}",
             ),
         };
     }
@@ -930,7 +930,7 @@ fn run_single(
                     arena,
                     "query: sql/schema requires db=\"project\"|\"planner\"|\"session\"|" ++
                         "\"ymir\"|id|path",
-                    "query{db=\"project\", schema=true}",
+                    "db{target=\"project\", schema=true}",
                 ),
             };
         }
@@ -940,7 +940,7 @@ fn run_single(
                 .text = try format_error_prompt(
                     arena,
                     "query: db must be a non-empty database name or path",
-                    "query{db=\"project\", schema=true}",
+                    "db{target=\"project\", schema=true}",
                 ),
             };
         }
@@ -954,7 +954,7 @@ fn run_single(
                 .text = try format_error_prompt(
                     arena,
                     "query: db must be a non-empty database name or path",
-                    "query{db=\"project\", from=\"run\", limit=20}",
+                    "db{target=\"project\", from=\"run\", limit=20}",
                 ),
             };
         }
@@ -965,7 +965,7 @@ fn run_single(
                 .text = try format_error_prompt(
                     arena,
                     "query: missing from, schema=true, or sql for db=",
-                    try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+                    try arena.print("db{{target={s}, schema=true}}", .{qdb}),
                 ),
             };
         }
@@ -975,7 +975,7 @@ fn run_single(
             .text = try format_error_prompt(
                 arena,
                 "query: give from=\"entity\", or db=... with schema=true or sql=\"SELECT ...\"",
-                "query{from=\"runs\", limit=20}",
+                "db{from=\"runs\", limit=20}",
             ),
         };
     }
@@ -1784,7 +1784,7 @@ const SqlBuilder = struct {
                 );
                 const k_field = try lua_table_key(b.arena, field_name);
                 const next = try b.arena.print(
-                    "query{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
+                    "db{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
                     .{ q_tbl, k_field, try lua_table_key(b.arena, sug) },
                 );
                 return b.invalid(try format_error_prompt(b.arena, msg, next));
@@ -1974,7 +1974,7 @@ const SqlBuilder = struct {
             const sug = if (dym.len > 0) dym else if (cands.len > 0) cands[0] else "runs";
             const next = if (b.db_name.len > 0)
                 try b.arena.print(
-                    "query{{db={s}, from={s}, limit=20}}",
+                    "db{{target={s}, from={s}, limit=20}}",
                     .{
                         try file_query.quote_lua_string(b.arena, b.db_name),
                         try file_query.quote_lua_string(b.arena, sug),
@@ -1982,7 +1982,7 @@ const SqlBuilder = struct {
                 )
             else
                 try b.arena.print(
-                    "query{{from={s}, limit=20}}",
+                    "db{{from={s}, limit=20}}",
                     .{try file_query.quote_lua_string(b.arena, sug)},
                 );
             return b.invalid(try format_error_prompt(b.arena, what, next));
@@ -2104,7 +2104,7 @@ const SqlBuilder = struct {
                     );
                 const next = if (b.db_name.len > 0)
                     try b.arena.print(
-                        "query{{db={s}, from={s}, select={{{s}}}}}",
+                        "db{{target={s}, from={s}, select={{{s}}}}}",
                         .{
                             try file_query.quote_lua_string(b.arena, b.db_name),
                             try file_query.quote_lua_string(b.arena, tbl_name),
@@ -2113,7 +2113,7 @@ const SqlBuilder = struct {
                     )
                 else
                     try b.arena.print(
-                        "query{{from={s}, select={{{s}}}}}",
+                        "db{{from={s}, select={{{s}}}}}",
                         .{ try file_query.quote_lua_string(b.arena, tbl_name), sample.written() },
                     );
                 return b.invalid(try format_error_prompt(b.arena, what, next));
@@ -2284,7 +2284,7 @@ fn run_raw_db(
                 .text = try format_error_prompt(
                     arena,
                     "query: do not combine from= with sql= or schema=true",
-                    try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+                    try arena.print("db{{target={s}, schema=true}}", .{qdb}),
                 ),
             };
         }
@@ -2303,7 +2303,7 @@ fn run_raw_db(
                         "query: field '{s}' cannot be combined with sql= or schema=true",
                         .{key},
                     ),
-                    try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+                    try arena.print("db{{target={s}, schema=true}}", .{qdb}),
                 ),
             };
         }
@@ -2320,7 +2320,7 @@ fn run_raw_db(
             .text = try format_error_prompt(
                 arena,
                 "query: give from=\"table\", schema=true, or sql=\"SELECT ...\" with db=",
-                try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+                try arena.print("db{{target={s}, schema=true}}", .{qdb}),
             ),
         };
     }
@@ -2600,8 +2600,8 @@ fn run_generic_db(
                 .text = try arena.print(
                     "Error: query: sqlite_master cannot be combined with data tables on this " ++
                         "database; inspect schema separately.\n" ++
-                        "Next step: query{{db={s}, schema=true}} or " ++
-                        "query{{db={s}, from=\"sqlite_master\", limit=20}}",
+                        "Next step: db{{target={s}, schema=true}} or " ++
+                        "db{{target={s}, from=\"sqlite_master\", limit=20}}",
                     .{ qdb, qdb },
                 ),
             };
@@ -2848,7 +2848,7 @@ fn normalize_where_obj(
                     .{ mapped_key, k },
                 );
             const next = try arena.print(
-                "query{{from={s}, where={{{s}=\"value\"}}}}",
+                "db{{from={s}, where={{{s}=\"value\"}}}}",
                 .{
                     try file_query.quote_lua_string(arena, tbl),
                     try lua_table_key(arena, mapped_key),
@@ -2889,7 +2889,7 @@ fn normalize_field_cond(
             const sug = if (dym.len > 0) dym else "contains";
             const tbl = if (from_name.len > 0) from_name else "runs";
             const next = try arena.print(
-                "query{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
+                "db{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
                 .{
                     try file_query.quote_lua_string(arena, tbl),
                     try lua_table_key(arena, field_name),
@@ -2913,7 +2913,7 @@ fn normalize_field_cond(
                     .{ canon, field_name, op_key },
                 );
             const next = try arena.print(
-                "query{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
+                "db{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
                 .{
                     try file_query.quote_lua_string(arena, tbl),
                     try lua_table_key(arena, field_name),
@@ -3035,11 +3035,11 @@ fn check_partial_select(
         const q_from = try file_query.quote_lua_string(arena, from_name);
         const next = if (first_dym.len > 0)
             try arena.print(
-                "query{{from={s}, select={{{s}}}}}",
+                "db{{from={s}, select={{{s}}}}}",
                 .{ q_from, try file_query.quote_lua_string(arena, first_dym) },
             )
         else
-            try arena.print("query{{from={s}, limit=20}}", .{q_from});
+            try arena.print("db{{from={s}, limit=20}}", .{q_from});
         return .{ .all_unknown = try format_error_prompt(arena, what, next) };
     }
     return .usable;
@@ -3201,9 +3201,9 @@ fn wrap_ymir_error_prompt(
             try query_next.with_arg(arena, obj, "from", .{ .string = sug_from }),
         )
     else if (from_name.len > 0 and std.meta.stringToEnum(YmirEntity, from_name) != null)
-        try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name})
+        try arena.print("db{{from=\"{s}\", limit=20}}", .{from_name})
     else
-        "query{from=\"runs\", limit=20}";
+        "db{from=\"runs\", limit=20}";
     return format_error_prompt(arena, what, next);
 }
 
@@ -3234,7 +3234,7 @@ const HANDOFF_COLUMNS = [_][]const u8{
     "run", "status", "summary", "body", "issues", "not_checked", "created",
 };
 const HANDOFF_COLUMN_NAMES = "run, status, summary, body, issues, not_checked, created";
-const HANDOFF_NEXT = "query{from=\"handoffs\", where={run=\"<run id>\"}, full=true}";
+const HANDOFF_NEXT = "db{from=\"handoffs\", where={run=\"<run id>\"}, full=true}";
 const HANDOFF_ROWS_DEFAULT: u32 = 20;
 const HANDOFF_SCOPE_LINE = "scope: " ++ Query.SCOPE_TREE_TEXT;
 
@@ -3272,7 +3272,7 @@ fn handoff_list_count(list: Value) usize {
     };
 }
 
-/// Serves query{from="handoffs"}: the filed handoffs of the caller's session tree, newest
+/// Serves db{from="handoffs"}: the filed handoffs of the caller's session tree, newest
 /// first, with where={run=..., status=...} and limit. The tree is the tree of `reports`: a
 /// handoff of another session of the project is not a row. The body is cut at
 /// `body_bytes_max` unless full=true, which gives the whole body in the rows and in the text.
@@ -3482,7 +3482,7 @@ fn admission_refusal(
     return switch (classify_refusal_target(db_name)) {
         .named_db => blk: {
             const named = named_db_stem(db_name).?;
-            const next = try arena.print("query{{db=\"{t}\", from={s}, limit=20}}", .{
+            const next = try arena.print("db{{target=\"{t}\", from={s}, limit=20}}", .{
                 named, try file_query.quote_lua_string(arena, from_name),
             });
             break :blk .{
@@ -3492,11 +3492,11 @@ fn admission_refusal(
         },
         .session_db => blk: {
             const next = if (from_name.len > 0)
-                try arena.print("transcript{{}} or query{{db=\"session\", from={s}, limit=20}}", .{
+                try arena.print("transcript{{}} or db{{target=\"session\", from={s}, limit=20}}", .{
                     try file_query.quote_lua_string(arena, from_name),
                 })
             else
-                "transcript{} or query{db=\"session\", from=\"sqlite_master\", limit=20}";
+                "transcript{} or db{target=\"session\", from=\"sqlite_master\", limit=20}";
             break :blk .{
                 .failed = true,
                 .text = try format_error_prompt(arena, refused.text, next),
@@ -3504,10 +3504,10 @@ fn admission_refusal(
         },
         .internal_ymir_db => blk: {
             const what = try arena.print(
-                "{s} (internal .ymir databases are not readable via query{{db=}} or sqlite3)",
+                "{s} (internal .ymir databases are not readable via db{{target=}} or sqlite3)",
                 .{refused.text},
             );
-            const next = "query{db=\"project\", schema=true} or transcript{}";
+            const next = "db{target=\"project\", schema=true} or transcript{}";
             break :blk .{
                 .failed = true,
                 .text = try format_error_prompt(arena, what, next),
@@ -3515,7 +3515,7 @@ fn admission_refusal(
         },
         .external_db => blk: {
             const what = try arena.print(
-                "{s} (query{{db=}} only reads named Ymir DBs and .db files inside this checkout)",
+                "{s} (db{{target=}} only reads named Ymir DBs and .db files inside this checkout)",
                 .{refused.text},
             );
             const quoted_db = try quote_sh_single(arena, db_name);
@@ -4111,7 +4111,7 @@ test "query_sql: unified raw db schema=true, sql= read-only, write refusal, miss
     );
     try testing.expect(cred_res.failed);
 
-    // 4. Declarative query{db=..., from=...} continues working unchanged.
+    // 4. Declarative db{target=..., from=...} continues working unchanged.
     const decl_res = try run_sql_query(
         place,
         io,

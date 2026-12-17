@@ -362,7 +362,7 @@ test "standalone mail: two standalone runners exchange call and reply via UDP be
     //   Turn 2: woken via UDP bell by s_beta's call ("ping-from-beta").
     //   Turn 3: while s_beta is guaranteed idle, replies to the call via msg{reply=cid}.
     const alpha_script =
-        \\local m = query{from="mail", where={sender="sup:s_beta", call=true}}
+        \\local m = db{from="mail", where={sender="sup:s_beta", call=true}}
         \\assert(#m.rows >= 1, "expected call row from sup:s_beta")
         \\local cid = m.rows[1].id
         \\local r = msg{to="sup:s_beta", reply=cid, text="pong-from-alpha"}
@@ -379,7 +379,7 @@ test "standalone mail: two standalone runners exchange call and reply via UDP be
     //   Turn 1: discovers s_alpha locally via query{from="sessions"} and sends a call.
     //   Turn 2: while idle, wakes via UDP bell on s_alpha's reply ("pong-from-alpha").
     const beta_script =
-        \\local s = query{from="sessions"}
+        \\local s = db{from="sessions"}
         \\local found = false
         \\for _, row in ipairs(s.rows) do
         \\  if row.id == "s_alpha" then found = true end

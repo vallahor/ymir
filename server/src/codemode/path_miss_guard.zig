@@ -175,14 +175,12 @@ pub fn extract_missing_folder(result_text: []const u8) ?[]const u8 {
 
 /// True when `code` runs a file/symbol discovery query or does not invoke `read`/`grep`.
 pub fn is_discovery_script(code: []const u8) bool {
-    if (std.mem.find(u8, code, "from=\"files\"") != null or
-        std.mem.find(u8, code, "from='files'") != null or
-        std.mem.find(u8, code, "from = \"files\"") != null or
-        std.mem.find(u8, code, "from = 'files'") != null or
-        std.mem.find(u8, code, "from=\"symbols\"") != null or
-        std.mem.find(u8, code, "from='symbols'") != null or
-        std.mem.find(u8, code, "from = \"symbols\"") != null or
-        std.mem.find(u8, code, "from = 'symbols'") != null)
+    if (std.mem.find(u8, code, "files{") != null or
+        std.mem.find(u8, code, "files {") != null or
+        std.mem.find(u8, code, "files(") != null or
+        std.mem.find(u8, code, "symbols{") != null or
+        std.mem.find(u8, code, "symbols {") != null or
+        std.mem.find(u8, code, "symbols(") != null)
     {
         return true;
     }
@@ -286,7 +284,7 @@ pub fn list_folder_entries(
     const joined = try std.mem.join(arena, ", ", names.items[0..take_n]);
     if (total > ENTRIES_SHOWN_MAX) {
         return arena.print(
-            "{s} (+{d} more; run query{{from=\"files\", path=\"{s}\", depth=1}})",
+            "{s} (+{d} more; run files{{path=\"{s}\", depth=1}})",
             .{ joined, total - ENTRIES_SHOWN_MAX, folder },
         );
     }
@@ -318,14 +316,14 @@ pub fn enforcement_note(
         "";
     const lock_line = if (is_lock)
         "\nEnforcement armed: further nonexistent path guesses will be blocked upfront " ++
-            "until you use an existing path or run query{from=\"files\", ...}."
+            "until you use an existing path or run files{path=..., depth=1}."
     else
         "\nOne more missing-path guess before discovery will arm an upfront block.";
     return arena.print(
         "\n[ymir enforcement] Repeated missing-path guess ({d} in a row; {d} under \"{s}\"). " ++
             "STOP guessing filenames -- leverage your context and use the real entries or " ++
             "search the folder directly.{s}\nRequired next step: grep{{pattern=\"...\", " ++
-            "path=\"{s}\"}} or query{{from=\"files\", path=\"{s}\", depth=1}}.{s}",
+            "path=\"{s}\"}} or files{{path=\"{s}\", depth=1}}.{s}",
         .{ info.misses, info.dir_misses, folder, listing, folder, folder, lock_line },
     );
 }
@@ -347,7 +345,7 @@ pub fn blocked_text(
         "[ymir enforcement: path guessing blocked]\n" ++
             "Refused before running: \"{s}\" does not exist, and this session already missed " ++
             "{d} path guesses in a row without listing.{s}\n" ++
-            "Do NOT guess another filename. Run query{{from=\"files\", path=\"{s}\", depth=1}}, " ++
+            "Do NOT guess another filename. Run files{{path=\"{s}\", depth=1}}, " ++
             "pass the existing folder path=\"{s}\" to grep{{}}, or use a confirmed path above.",
         .{ blocked.missing_path, blocked.info.misses, listing, folder, folder },
     );
@@ -402,7 +400,7 @@ test "path_miss_guard: single miss is silent, 2nd warns, 3rd locks and blocks mi
         guard.check_locked(io, root, "grep{pattern='x', path='src/lua'}") == null,
     );
     try testing.expect(
-        guard.check_locked(io, root, "query{from='files', path='src/lua', depth=1}") == null,
+        guard.check_locked(io, root, "files{path='src/lua', depth=1}") == null,
     );
 
     // A successful run clears streak and lock.

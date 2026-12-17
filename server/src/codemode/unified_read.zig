@@ -1410,7 +1410,7 @@ pub fn format_error(
         error.UnknownHandle => std.fmt.allocPrint(
             arena,
             "Error: unknown or expired handle: {s}\n" ++
-                "Next step: re-run grep{{}} or query{{}} to obtain a fresh qid.",
+                "Next step: re-run grep{{}}, files{{}}, or symbols{{}} to obtain a fresh qid.",
             .{target},
         ),
         error.MissingFile => blk: {
@@ -1423,7 +1423,7 @@ pub fn format_error(
                     arena,
                     "Error: file not found: {s}{s}\n" ++
                         "Next step: read a confirmed name above or run " ++
-                        "query{{from=\"files\", ...}}; never guess filenames.",
+                        "files{{path=..., depth=1}}; never guess filenames.",
                     .{ target, hint },
                 );
             }
@@ -1431,7 +1431,7 @@ pub fn format_error(
                 break :blk std.fmt.allocPrint(
                     arena,
                     "Error: file not found: {s}{s}\n" ++
-                        "Next step: run query{{from=\"files\", path=\"{s}\", depth=1}} " ++
+                        "Next step: run files{{path=\"{s}\", depth=1}} " ++
                         "to list matching files.",
                     .{ target, hint, parent },
                 );
@@ -1439,7 +1439,7 @@ pub fn format_error(
             break :blk std.fmt.allocPrint(
                 arena,
                 "Error: file not found: {s}{s}\n" ++
-                    "Next step: run query{{from=\"files\", depth=1}} " ++
+                    "Next step: run files{{depth=1}} " ++
                     "to list files in the workspace.",
                 .{ target, hint },
             );
@@ -1447,7 +1447,7 @@ pub fn format_error(
         error.IsDir => std.fmt.allocPrint(
             arena,
             "Error: path is a directory, not a file: {s}\n" ++
-                "Next step: run query{{from=\"files\", path=\"{s}\", depth=1}} " ++
+                "Next step: run files{{path=\"{s}\", depth=1}} " ++
                 "to list its entries.",
             .{ target, target },
         ),
@@ -2248,7 +2248,7 @@ fn run_json(
         break :blk try std.fmt.allocPrint(
             arena,
             "{s}\n[truncated JSON at {d} of {d} bytes]\n" ++
-                "Next step: query{{from=\"json\", path=\"{s}\"}} to filter keys.\n",
+                "Next step: db{{from=\"json\", path=\"{s}\"}} to filter keys.\n",
             .{ prefix, prefix.len, compact.len, loaded.display_path },
         );
     } else compact;
@@ -4175,7 +4175,7 @@ test "unified_read: directory returns IsDir with query guidance; images report m
     try testing.expectError(error.IsDir, execute(arena, &c, .{ .path = "src/sub" }));
     const dir_err = try format_error(arena, error.IsDir, "src/sub");
     try testing.expect(
-        std.mem.find(u8, dir_err, "query{from=\"files\", path=\"src/sub\", depth=1}") != null,
+        std.mem.find(u8, dir_err, "files{path=\"src/sub\", depth=1}") != null,
     );
 
     const Cases = [_]struct { path: []const u8, want: []const u8 }{

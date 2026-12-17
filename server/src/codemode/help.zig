@@ -363,9 +363,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "count", "count(text:string, pattern:string) -> integer: the matches of a Lua pattern " ++
         "(literal when it has no magic character) | count(list, pred:table|string|function) " ++
         "-> the items filter(list, pred) keeps | count(t) -> #t, or the entries of a table " ++
-        "with no item 1. count(nil) is 0. A tool result (read{}, grep{}, query{}) with a " ++
+        "with no item 1. count(nil) is 0. A tool result (read{}, grep{}, files{}, symbols{}, db{}) with a " ++
         "string counts that pattern in its text: count(read{path=p}, \"TODO\"); with no " ++
-        "pred, {k=v} or fn it is its rows, items or lines list: count(query{...}, " ++
+        "pred, {k=v} or fn it is its rows, items or lines list: count(symbols{...}, " ++
         "{kind=\"fn\"}). A string is a field test (truthy item[key], \"a.b\" is a nested " ++
         "path) only on a plain list: count(r.rows, \"error\"). plain?:boolean (the 3rd " ++
         "argument) true counts the pattern as literal text: count(s, \"a.b\", true)." },
@@ -438,7 +438,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "one row). The fields can be string arguments: pick(r, \"a\", \"b\", max?). A " ++
         "\"a.b\" field that an item does not have is a nested path (item.a.b). " ++
         "A field no item has raises with the valid ones. Debug loop: locate " ++
-        "evidence (grep{}, query{}, read{}), state a hypothesis, make the smallest " ++
+        "evidence (grep{}, files{}, symbols{}, db{}, read{}), state a hypothesis, make the smallest " ++
         "fix, check{} and tests{}, then review git{}." },
     .{ "contract", "contract(name:string) -> {name, kind:\"tool\"|\"helper\", args={source, strict?, " ++
         "lenient?, types?, variants={{fields:string[], required:string[]|nil (nil: " ++
@@ -471,128 +471,6 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "queries?:table} -> {rows, count, more, qid?, columns?, text}: query SQLite databases " ++
         "or Ymir entities (sessions, runs, reports, handoffs, plans, backlog, lessons, commits, " ++
         "procs) using shared QueryOpts or read-only SQL SELECT. Call help{db=...} first." },
-    .{ "query", "query{from?:entity|table|qid, " ++
-        "db?:\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<id>\"|\"<path.db>\", " ++
-        "schema?:boolean, sql?:string, " ++
-        "args?:any[], path?:string|qid, paths?:string[]|qid, files?:string[], glob?:string, " ++
-        "lang?:string, where?:{field=value|{eq,ne,gt,lt,ge,le,like,[\"in\"],not_in,null," ++
-        "contains," ++
-        "icontains,prefix,suffix,between,any,not}}, select?:field|field[], " ++
-        "group?:field|field[], agg?:{alias={count|sum|avg|min|max}}, having?:{...}, " ++
-        "order?:field|field[] (\"field\", \"-field\", \"+field\", \"field asc|desc\"), " ++
-        "limit?:integer, offset?:integer, " ++
-        "format?:\"table\"|\"rows\"|\"map\"|\"values\"|\"grouped\"|\"summary\", by?:field, " ++
-        "value?:field, slice?:bool, full?:bool, with?:{...}, continue?:qid, recall?:qid, " ++
-        "queries?:{...}|[{...}], match?:string, inside?:string, not_inside?:string, " ++
-        "contains?:string, literal?:string, captures?:string[], count?:true, " ++
-        "of?:session|run, project?:string, partial?:bool, rev?:string, range?:string, " ++
-        "base?:string, staged?:boolean, window?:integer, symbol?:string, from_line?:integer, " ++
-        "to_line?:integer, callee?:string, tail?:integer|bool, to?:table, pipe?:table, " ++
-        "on?:\"same\"|\"under\"|\"mentions\", keep?:column|column[]} -> " ++
-        "{rows, count, more, qid?, columns?, text}: unified query across Repo/AST, " ++
-        "structured files, dep/call graph, Git, observability, Ymir data, and SQLite DBs.\n" ++
-        "Backends & Entities:\n" ++
-        "- Repo & AST (path/paths/glob/lang/match or repo entity): files, symbols, calls, " ++
-        "strings, comments, imports, refs, headings, code_blocks, links, pairs; AST: " ++
-        "from=\"ast\", lang=\"zig\"|..., match=\"(S-expr)\", inside?, not_inside?, captures?. " ++
-        "Repo batch: queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}. symbols: line is " ++
-        "the line of the name, after its attributes or decorators; end_line is the last " ++
-        "line. files: path, lang, bytes, lines, ext, frecency, mtime (s; modified), and " ++
-        "kind (file|dir; type), ignored, tree_size, depth (1=direct children): naming one of " ++
-        "these adds folder rows; ignored=true lists ignored/hidden names (no walk into them); " ++
-        "over the byte bound gives partial_reason=file_bytes_max and files_unread.\n" ++
-        "- Structured Files (zero shell-out, confined): json, jsonl, sections, zon, toml, " ++
-        "csv, env (secret-masked). Scope via path= or files=/paths=.\n" ++
-        "- Dep & Call Graph (Tree-sitter): imports, callers (callee=). Passing " ++
-        "match/inside/not_inside/captures on imports routes to Repo/AST.\n" ++
-        "- Git & Arch: commits, diff, hunks, blame (from_line/to_line), status, branches, " ++
-        "git_coupled, git_churn, symbol_history (symbol=, window=, rev=, range=, base=).\n" ++
-        "- Observability: logs (path=/paths=, tail=), procs, diagnostics.\n" ++
-        "- Ymir entities (default, no db=): runs, events, mail, messages, settings, " ++
-        "session_settings, kv, lessons, plans, steps, criteria, entries, decisions, " ++
-        "plan_runs, plan_sessions, reports, checks, projects, sessions, branches, reviews, " ++
-        "created, backlog, requests, commitments, commitment_parts, strategies, handoffs. " ++
-        "Dot-paths traverse relations (runs: plan.title). Scope: runs, reports, handoffs, " ++
-        "plans, steps, requests, events, mail, decisions, and messages are scoped to your own " ++
-        "session tree by default (0 rows in a fresh session with no subagents); sessions is " ++
-        "machine-wide, lessons/backlog are project-wide. Pass of=\"<session_or_run_id>\" " ++
-        "(from query{from=\"sessions\"}) to read another session's tree.\n" ++
-        "- The Ymir databases (CLOSED WORLD -- ONLY these 4 built-in DBs and ONLY these listed " ++
-        "singular SQL tables exist; NOTHING else exists or is readable in these DBs; ALWAYS call " ++
-        "schema=true before any sql= and never guess column names; db=\"project\" " ++
-        "(run/event/mail/run_*), db=\"planner\", and db=\"ymir\" (queue/ask_log/usage_ledger) " ++
-        "are ALSO scoped to your own session tree by default -- pass of=\"<session_or_run_id>\" " ++
-        "to inspect another session's rows): " ++
-        "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", of?," ++
-        " schema=true|sql=...|from=\"<table>\"} (" ++
-        "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; " ++
-        "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step " ++
-        "(table is plan, not planner; backlog/requests use query{from=\"backlog\"|\"requests\"}); " ++
-        "ymir: ask_log|kv|model_price|queue|usage_ledger; " ++
-        "session/<id>: agent_message|event|inbox|item|meta|policy_event|provider_request|" ++
-        "queue|setting).\n" ++
-        "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|\"ymir\"|id|\"path.db\"): " ++
-        "declarative from=\"<table>\" (auto-FK dot-path LEFT JOINs, with={cte={...}}, " ++
-        "queries={...}), OR read-only raw SQL / schema: query{db=\"app.db\", schema=true} " ++
-        "(lists tables, columns, " ++
-        "and .ymir/notes.json notes) and query{db=\"app.db\", sql=\"SELECT ...\", args?={...}, " ++
-        "limit?=200} (max 2000; one SELECT or PRAGMA table_info; writes and credential tables/" ++
-        "columns refused; returns {columns, rows, count, more, text}).\n" ++
-        "- Cell cap: a cell past 4000B is cut. query{from=..., full=true} keeps up to 32768B " ++
-        "in each cell (slice=N keeps N, 1..4000); with sql= use substr(col,1,N) or " ++
-        "json_extract(col,'$.k').\n" ++
-        "- Subagent handoffs: query{from=\"handoffs\", where={run=\"<run>\"}, full=true} " ++
-        "gives the handoff that a run filed with done{}, whole (columns: run, status, " ++
-        "summary, body, issues, not_checked, created; where takes run or status; newest " ++
-        "first; limit 1..200). subagent.handoff{id=\"<run>\"} gives the handoff text of a " ++
-        "run; runs.answer keeps its short result.\n" ++
-        "Operators & Safe Aliases:\n" ++
-        "- Canonical keys (do not use table/filter/fields/sort): from (not table), " ++
-        "where (not filter), select (not fields), order (not sort; supports \"-field\" or " ++
-        "\"field desc\").\n" ++
-        "- Where operator aliases: one_of/any_of -> in, starts_with -> prefix, ends_with -> " ++
-        "suffix. Ymir column aliases: mail (from->sender, to->recipient, created_at->at), " ++
-        "runs (head->branch, summary->answer, created_at->created), plans/lessons/steps/" ++
-        "decisions/entries/messages/events (created_at/updated_at).\n" ++
-        "- Times: runs created/ended and mail at (ms), commits/blame/symbol_history date " ++
-        "and files mtime (s) take \"-7d\", \"-90m\", \"-30s\" (before now) or " ++
-        "\"2026-12-01\" (00:00 UTC).\n" ++
-        "Handles, Pipelines & Handoffs (qid):\n" ++
-        "- Every query returns r.qid. Page: continue=r.qid; refine: from=r.qid; reprint: " ++
-        "recall=r.qid; cross-backend pipe: query{from=r.qid, to=\"<table>\"} (or pipe=) or " ++
-        "query{from=\"<table>\", paths=r.qid}. on= matches source paths: \"same\" (default, " ++
-        "the target reads them), \"under\" (a target path, runs: worktree, holds or lies " ++
-        "in one), \"mentions\" (a target text cell names one; keeps the target's path=). " ++
-        "keep={\"commits\"} copies source columns onto each row (source_<name> when the " ++
-        "target has the name).\n" ++
-        "- Deterministic subagent handoff: subagent.code{task=..., accept={\"<check>\"}, " ++
-        "query={{clone=r.qid}}}.\n" ++
-        "Combos:\n" ++
-        "1. Symbols -> callers -> git_churn: local s=query{from=\"symbols\",path=\"src\"," ++
-        "where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; " ++
-        "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
-        "2. Structured files (json/zon/toml/sections): query{from=\"json\",path=\"config\"," ++
-        "where={key=\"port\"}}\n" ++
-        "3. Explore -> read -> edit -> check: local q=query{from=\"symbols\",path=\"src\"," ++
-        "where={name=\"foo\"}}; local p=q.rows[1].path; " ++
-        "text(read{path=p,symbol=\"foo\"}); " ++
-        "claim{paths={p}}; edit{path=p,lines={a,b},replace=...}; check{paths={p}}\n" ++
-        "4. Handoff qid: subagent.code{task=...,accept={\"<check>\"},query={{clone=r.qid}}}\n" ++
-        "5. Tail log errors: query{from=\"logs\",path=\"run.log\",tail=200," ++
-        "where={level=\"error\"}}\n" ++
-        "Ymir entity fields:\n" ++
-        "runs: id, state, plan, step, created, task, model, cost, error, answer; plan -> " ++
-        "plans, parent -> runs\n" ++
-        "events: seq, at, run, kind, text; run -> runs\n" ++
-        "mail: id, at, sender, recipient, text, reply_to, read; sender, recipient -> runs\n" ++
-        "messages (of=): n, at, role, tool, model, error, input, output\n" ++
-        "settings/session_settings/kv: key, value\n" ++
-        "lessons: id, topic, title, symptom, cause, fix, body, text\n" ++
-        "plans: id, title, state; steps: plan, n, title, state, who, brief; criteria: plan, " ++
-        "n, k, text, pass; entries: id, plan, n, kind, verdict, author, body; decisions: " ++
-        "id, plan, n, what, why, evidence, result, author, created\n" ++
-        "plan_runs: plan, step, run, role, at, state; plan_sessions: plan, session, role, " ++
-        "at; reports: run, at, status, summary; checks: run, at, kind, ok, exit, passed" },
     .{ "transcript", "transcript{id?:session or run id (\"session\": this one), " ++
         "role?:\"user\"|\"assistant\"|\"toolResult\", tool?:string, grep?:string, from?:integer, " ++
         "last?:integer, limit?:integer (50), project?:string} -> " ++
@@ -1130,54 +1008,18 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "db", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "target",  "from",     "sql",    "args",   "of",     "project", "with",
-                "queries", "rev",      "range",  "base",   "staged", "window",  "tail",
-                "name",    "where",    "select", "order",  "limit",  "offset",  "group",
-                "agg",     "having",   "count",  "format", "by",     "value",   "slice",
-                "full",    "continue", "cursor", "recall", "schema", "partial",
+                "target",     "from",     "sql",      "args",     "of",      "project",
+                "with",       "queries",  "rev",      "range",    "base",    "staged",
+                "window",     "tail",     "name",     "path",     "paths",   "files",
+                "glob",       "lang",     "id",       "match",    "pattern", "inside",
+                "not_inside", "contains", "literal",  "captures", "symbol",  "from_line",
+                "to_line",    "callee",   "to",       "pipe",     "on",      "keep",
+                "where",      "select",   "order",    "limit",    "offset",  "group",
+                "agg",        "having",   "count",    "format",   "by",      "value",
+                "slice",      "full",     "continue", "cursor",   "recall",  "schema",
+                "partial",
             },
             .required = &.{},
-        },
-    } } },
-    .{ "query", Arguments{ .variants = &.{
-        .{
-            .fields = &.{
-                "from",       "db",       "path",     "paths",     "files",
-                "glob",       "lang",     "where",    "select",    "group",
-                "agg",        "having",   "order",    "limit",     "offset",
-                "count",      "format",   "by",       "value",     "slice",
-                "full",       "with",     "continue", "cursor",    "recall",
-                "queries",    "id",       "match",    "pattern",   "inside",
-                "not_inside", "contains", "literal",  "captures",  "of",
-                "project",    "partial",  "rev",      "range",     "base",
-                "staged",     "window",   "symbol",   "from_line", "to_line",
-                "callee",     "tail",     "to",       "pipe",      "on",
-                "keep",
-            },
-            .required = &.{"from"},
-        },
-        .{
-            .fields = &.{
-                "continue", "limit",   "offset", "where", "select",
-                "order",    "format",  "full",   "slice", "by",
-                "value",    "partial",
-            },
-            .required = &.{"continue"},
-        },
-        .{
-            .fields = &.{"recall"},
-            .required = &.{"recall"},
-        },
-        .{
-            .fields = &.{
-                "queries", "db",      "path",   "paths", "glob", "lang",
-                "of",      "project", "format", "slice", "full", "partial",
-            },
-            .required = &.{"queries"},
-        },
-        .{
-            .fields = &.{ "db", "sql", "schema", "args", "limit", "project", "of", "partial" },
-            .required = null,
         },
     } } },
 
@@ -1597,13 +1439,6 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\[
         \\    {"mode":"data","optional":["total","path"],"required":["items","shown","truncated","text"],"shape":"table","when":"always"}
         \\]
-    },
-    .{
-        "query",
-        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"issues\",\"partial\",\"truncated\"," ++
-            "\"groups\",\"values\",\"map\",\"summary\",\"results\"]," ++
-            "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{
         "files",

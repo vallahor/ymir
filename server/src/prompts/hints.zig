@@ -80,7 +80,7 @@ pub const codemode = struct {
             "Next step: define functions with local function name(args) ... end.",
         .syntax_import = "Error: Lua syntax error (import is not Lua; no require/io/os).\n" ++
             "Next step: call built-in helpers " ++
-            "(query{}, read{}, stat{}, disk_free{}) directly.",
+            "(files{}, symbols{}, db{}, read{}, stat{}, disk_free{}) directly.",
         .syntax_arrow = "Error: Lua syntax error (arrow function =>).\n" ++
             "Next step: write function(x) return ... end in Lua.",
         .syntax_lua_keyword_in = "in is a Lua reserved keyword and cannot be an unquoted " ++
@@ -154,12 +154,12 @@ pub const codemode = struct {
         .claim_returns_bool = "claim{paths={...}} returns true (a boolean, not a table) and " ++
             "raises if a path is busy; call claim{paths={...}} directly.",
         .db_planner_entities = "backlog, requests, and lessons live in " ++
-            "query{from=\"backlog\"|\"requests\"|\"lessons\"}, not SQLite " ++
-            "query{db=\"planner\"} tables.",
-        .query_session_scope_empty = "query{from=\"runs\"|\"plans\"|\"reports\"|\"handoffs\"|" ++
-            "\"requests\"} and query{db=\"project\"|\"planner\"|\"ymir\"} are scoped to your " ++
+            "db{from=\"backlog\"|\"requests\"|\"lessons\"}, not SQLite " ++
+            "db{target=\"planner\"} tables.",
+        .query_session_scope_empty = "db{from=\"runs\"|\"plans\"|\"reports\"|\"handoffs\"|" ++
+            "\"requests\"} and db{target=\"project\"|\"planner\"|\"ymir\"} are scoped to your " ++
             "own session tree by default (0 rows in a fresh session with no subagents). Pass " ++
-            "of=\"<session_id>\" (from query{from=\"sessions\"}) to read another session's " ++
+            "of=\"<session_id>\" (from db{from=\"sessions\"}) to read another session's " ++
             "runs/tables, and guard empty results with if r.rows[1] then ... or r:first().",
     });
     pub const SPLIT_HINT =
@@ -333,88 +333,88 @@ pub const codemode = struct {
     pub const QUERY_STATIC = std.enums.EnumArray(QueryStatic, []const u8).init(.{
         .expired_qid = "Error: query handle (qid) is unknown or expired (qid handles are " ++
             "session-local and bounded).\n" ++
-            "Next step: local r = query{from=\"files\", path=\".\"}; " ++
-            "query{continue=r.qid} -- or query{from=r.qid, to=\"callers\"}",
+            "Next step: local r = files{path=\".\"}; " ++
+            "files{continue=r.qid} -- or db{from=r.qid, to=\"callers\"}",
         .mixed_batch = "Error: cannot mix SQL/Ymir and repo/AST items in one queries={} batch.\n" ++
-            "Next step: local a = query{from=\"runs\", limit=10}; " ++
-            "local b = query{from=\"symbols\", path=\"src\"} -- run separate query{} calls",
+            "Next step: local a = db{from=\"runs\", limit=10}; " ++
+            "local b = symbols{path=\"src\"} -- run separate calls",
         .virtual_table_batch = "Error: virtual tables do not support queries={} batching.\n" ++
-            "Next step: local d = query{from=\"diff\", base=\"main\"}; " ++
-            "query{from=d.qid, to=\"callers\"}",
+            "Next step: local d = db{from=\"diff\", base=\"main\"}; " ++
+            "db{from=d.qid, to=\"callers\"}",
         .unknown_field = "Error: unknown query field.\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", where={name=\"main\"}, " ++
+            "Next step: symbols{path=\"src\", name=\"main\", " ++
             "select={\"path\",\"name\",\"line\"}, order=\"line\", limit=20} -- " ++
-            "see contract(\"query\")",
-        .invalid_order = "Error: invalid order field or syntax in query{}.\n" ++
-            "Next step: query{from=\"runs\", order=\"-created\", limit=10} -- " ++
+            "see contract(\"symbols\")",
+        .invalid_order = "Error: invalid order field or syntax.\n" ++
+            "Next step: db{from=\"runs\", order=\"-created\", limit=10} -- " ++
             "use order=\"field\", order=\"-field\", or order={\"-field\"}; " ++
-            "see contract(\"query\")",
+            "see contract(\"db\")",
         .unknown_entity = "Error: unknown query entity.\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")",
+            "Next step: symbols{path=\"src\", limit=20} -- see contract(\"db\")",
         .unknown_operator = "Error: unknown query operator (valid: eq, ne, gt, lt, ge, le, " ++
             "like, in, not_in, null, contains, icontains, prefix, suffix, between, any, not).\n" ++
-            "Next step: query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, " ++
+            "Next step: db{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, " ++
             "limit=10}",
         .invalid_agg = "Error: invalid query aggregation (valid: count, sum, avg, min, max).\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", group=\"kind\", agg={n=\"count\"}}",
+            "Next step: symbols{path=\"src\", group=\"kind\", agg={n=\"count\"}}",
         .unknown_format = "Error: unknown query format (valid: table, rows, map, values, " ++
-            "grouped, summary).\nNext step: query{from=\"files\", path=\"src\", " ++
+            "grouped, summary).\nNext step: files{path=\"src\", " ++
             "format=\"table\", limit=20}",
-        .missing_from = "Error: query{} requires from=\"...\" (or continue=r.qid / " ++
-            "recall=r.qid / queries={...}).\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")",
+        .missing_from = "Error: db{} requires from=\"...\" (or sql=..., schema=true, " ++
+            "continue=r.qid, recall=r.qid, queries={...}).\n" ++
+            "Next step: db{from=\"runs\", limit=20} -- see contract(\"db\")",
         .invalid_ast = "Error: invalid AST query or unknown tree-sitter node kind.\n" ++
-            "Next step: query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
+            "Next step: db{from=\"ast\", path=\"src\", lang=\"zig\", " ++
             "match=\"(function_declaration name: (identifier) @name)\"} -- or use " ++
-            "from=\"symbols\"; see contract(\"query\")",
+            "symbols{path=\"src\"}; see contract(\"symbols\")",
     });
 
-    /// Format templates for query{} error hints with runtime arguments.
+    /// Format templates for query error hints with runtime arguments.
     pub const QUERY_EXPIRED_QID_FMT =
         "Error: query handle '{s}' is unknown or expired (qid handles are " ++
         "session-local and bounded).\n" ++
-        "Next step: local r = query{{from=\"files\", path=\".\"}}; " ++
-        "query{{continue=r.qid}} -- or query{{from=r.qid, to=\"callers\"}}";
+        "Next step: local r = files{{path=\".\"}}; " ++
+        "files{{continue=r.qid}} -- or db{{from=r.qid, to=\"callers\"}}";
     pub const QUERY_UNKNOWN_FIELD_USE_FMT =
         "Error: unknown query field '{s}' (use '{s}').\n" ++
-        "Next step: {s} -- see contract(\"query\")";
+        "Next step: {s} -- see contract(\"db\")";
     pub const QUERY_UNKNOWN_FIELD_CLOSEST_FMT =
         "Error: unknown query field '{s}' (closest: '{s}').\n" ++
-        "Next step: {s} -- see contract(\"query\")";
+        "Next step: {s} -- see contract(\"db\")";
     pub const QUERY_UNKNOWN_FIELD_NAME_FMT =
         "Error: unknown query field '{s}'.\n" ++
-        "Next step: query{{from=\"symbols\", path=\"src\", where={{name=\"main\"}}, " ++
+        "Next step: symbols{{path=\"src\", name=\"main\", " ++
         "select={{\"path\",\"name\",\"line\"}}, order=\"line\", limit=20}} -- " ++
-        "see contract(\"query\")";
+        "see contract(\"symbols\")";
     pub const QUERY_UNKNOWN_COLUMN_FMT =
         "Error: unknown column '{s}' on '{s}'.\n" ++
-        "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
-        "columns, or call contract(\"query\")";
+        "Next step: db{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
+        "columns, or call contract(\"db\")";
     pub const QUERY_UNKNOWN_SELECTED_COLUMNS_FMT =
         "Error: selected columns are unknown on '{s}'.\n" ++
-        "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
-        "columns, or call contract(\"query\")";
+        "Next step: db{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
+        "columns, or call contract(\"db\")";
     pub const QUERY_UNKNOWN_ENTITY_CLOSEST_FMT =
         "Error: unknown query entity '{s}' (closest: '{s}').\n" ++
-        "Next step: {s} -- see contract(\"query\")";
+        "Next step: {s} -- see contract(\"db\")";
     pub const QUERY_UNKNOWN_ENTITY_NAME_FMT =
         "Error: unknown query entity '{s}'.\n" ++
-        "Next step: query{{from=\"symbols\", path=\"src\", limit=20}} -- valid: " ++
-        "files/symbols/refs/calls/ast, json/zon/toml/sections, callers/imports, " ++
-        "commits/diff/blame/git_churn, logs/procs/diagnostics, runs/plans/steps; " ++
-        "see contract(\"query\")";
+        "Next step: symbols{{path=\"src\", limit=20}} -- valid: " ++
+        "files{{}}, symbols{{}}, or db{{from=...}} (json/zon/toml/sections, " ++
+        "commits/diff/blame/git_churn, logs/procs/diagnostics, runs/plans/steps); " ++
+        "see contract(\"db\")";
     pub const QUERY_UNKNOWN_OP_CLOSEST_FMT =
         "Error: unknown query operator '{s}' (closest: '{s}').\n" ++
-        "Next step: {s} -- see contract(\"query\")";
+        "Next step: {s} -- see contract(\"db\")";
     pub const QUERY_UNKNOWN_OP_NAME_FMT =
         "Error: unknown query operator '{s}' (valid: eq, ne, gt, lt, ge, le, like, " ++
         "in, not_in, null, contains, icontains, prefix, suffix, between, any, " ++
         "not).\n" ++
-        "Next step: query{{from=\"runs\", where={{state={{[\"in\"]={{\"running\"," ++
+        "Next step: db{{from=\"runs\", where={{state={{[\"in\"]={{\"running\"," ++
         "\"failed\"}}}}}}, limit=10}}";
     pub const QUERY_FALLBACK_FMT =
-        "Error: {s}\nNext step: query{{from=\"files\", path=\"src\", limit=20}} -- " ++
-        "see contract(\"query\")";
+        "Error: {s}\nNext step: files{{path=\"src\", limit=20}} -- " ++
+        "see contract(\"files\")";
 
     /// Example call shapes for query{} fields.
     pub const QueryFieldExample = enum {
@@ -432,37 +432,36 @@ pub const codemode = struct {
     };
 
     pub const QUERY_FIELD_EXAMPLE = std.enums.EnumArray(QueryFieldExample, []const u8).init(.{
-        .from = "query{from=\"symbols\", path=\"src\", limit=20}",
-        .where = "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
-        .select = "query{from=\"symbols\", path=\"src\", " ++
+        .from = "db{from=\"runs\", limit=20}",
+        .where = "db{from=\"runs\", where={state=\"failed\"}, limit=10}",
+        .select = "symbols{path=\"src\", " ++
             "select={\"path\",\"name\",\"line\"}, limit=20}",
-        .order = "query{from=\"runs\", order=\"-created\", limit=10}",
-        .path = "query{from=\"files\", path=\"src\", glob=\"*.zig\", limit=20}",
-        .limit = "query{from=\"files\", path=\"src\", limit=20, offset=0}",
-        .@"continue" = "local r = query{from=\"files\", path=\"src\"}; " ++
-            "query{continue=r.qid}",
-        .group = "query{from=\"symbols\", path=\"src\", group=\"kind\", " ++
+        .order = "db{from=\"runs\", order=\"-created\", limit=10}",
+        .path = "files{path=\"src\", glob=\"*.zig\", limit=20}",
+        .limit = "files{path=\"src\", limit=20, offset=0}",
+        .@"continue" = "local r = files{path=\"src\"}; " ++
+            "files{continue=r.qid}",
+        .group = "symbols{path=\"src\", group=\"kind\", " ++
             "agg={n=\"count\"}}",
-        .format = "query{from=\"files\", path=\"src\", format=\"table\", limit=20}",
-        .to = "local s = query{from=\"symbols\", path=\"src\"}; " ++
-            "query{from=s.qid, to=\"callers\"}",
-        .default = "query{from=\"symbols\", path=\"src\", limit=20}",
+        .format = "files{path=\"src\", format=\"table\", limit=20}",
+        .to = "local s = symbols{path=\"src\"}; " ++
+            "db{from=s.qid, to=\"callers\"}",
+        .default = "symbols{path=\"src\", limit=20}",
     });
 
-    /// Example call templates/literals for query{} entity groups.
-    pub const QUERY_ENTITY_REPO_FMT = "query{{from=\"{s}\", path=\"src\", limit=20}}";
+    /// Example call templates/literals for entity groups.
+    pub const QUERY_ENTITY_REPO_FMT = "db{{from=\"{s}\", path=\"src\", limit=20}}";
     pub const QUERY_ENTITY_AST =
-        "query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
+        "db{from=\"ast\", path=\"src\", lang=\"zig\", " ++
         "match=\"(function_declaration name: (identifier) @name)\"}";
-    pub const QUERY_ENTITY_FILE_FMT = "query{{from=\"{s}\", path=\"config\", limit=20}}";
-    pub const QUERY_ENTITY_GIT_WINDOW_FMT = "query{{from=\"{s}\", window=50, limit=10}}";
-    pub const QUERY_ENTITY_GIT_PATH_FMT = "query{{from=\"{s}\", path=\"src/main.zig\"}}";
+    pub const QUERY_ENTITY_FILE_FMT = "db{{from=\"{s}\", path=\"config\", limit=20}}";
+    pub const QUERY_ENTITY_GIT_WINDOW_FMT = "db{{from=\"{s}\", window=50, limit=10}}";
+    pub const QUERY_ENTITY_GIT_PATH_FMT = "db{{from=\"{s}\", path=\"src/main.zig\"}}";
     pub const QUERY_ENTITY_GIT_SYMBOL_HISTORY =
-        "query{from=\"symbol_history\", path=\"src/main.zig\", " ++
+        "db{from=\"symbol_history\", path=\"src/main.zig\", " ++
         "symbol=\"main\"}";
-    pub const QUERY_ENTITY_PLAIN_FMT = "query{{from=\"{s}\", limit=20}}";
-    pub const QUERY_ENTITY_OBS_LOGS = "query{from=\"logs\", path=\"run.log\", tail=100}";
-
+    pub const QUERY_ENTITY_PLAIN_FMT = "db{{from=\"{s}\", limit=20}}";
+    pub const QUERY_ENTITY_OBS_LOGS = "db{from=\"logs\", path=\"run.log\", tail=100}";
     /// Example call shapes for query{} operators.
     pub const QueryOpExample = enum {
         in,
@@ -483,26 +482,26 @@ pub const codemode = struct {
     };
 
     pub const QUERY_OP_EXAMPLE = std.enums.EnumArray(QueryOpExample, []const u8).init(.{
-        .in = "query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, limit=10}",
-        .not_in = "query{from=\"runs\", where={state={not_in={\"done\"}}}, limit=10}",
-        .ne = "query{from=\"runs\", where={state={ne=\"done\"}}, limit=10}",
-        .ge = "query{from=\"files\", path=\"src\", where={lines={ge=100}}, limit=20}",
-        .le = "query{from=\"files\", path=\"src\", where={lines={le=200}}, limit=20}",
-        .gt = "query{from=\"files\", path=\"src\", where={lines={gt=50}}, limit=20}",
-        .lt = "query{from=\"files\", path=\"src\", where={lines={lt=50}}, limit=20}",
-        .like = "query{from=\"files\", path=\"src\", where={path={like=\"%.zig\"}}, limit=20}",
-        .contains = "query{from=\"refs\", path=\"src\", " ++
+        .in = "db{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, limit=10}",
+        .not_in = "db{from=\"runs\", where={state={not_in={\"done\"}}}, limit=10}",
+        .ne = "db{from=\"runs\", where={state={ne=\"done\"}}, limit=10}",
+        .ge = "files{path=\"src\", where={lines={ge=100}}, limit=20}",
+        .le = "files{path=\"src\", where={lines={le=200}}, limit=20}",
+        .gt = "files{path=\"src\", where={lines={gt=50}}, limit=20}",
+        .lt = "files{path=\"src\", where={lines={lt=50}}, limit=20}",
+        .like = "files{path=\"src\", where={path={like=\"%.zig\"}}, limit=20}",
+        .contains = "symbols{kind=\"refs\", path=\"src\", " ++
             "where={text={contains=\"send\"}}, limit=20}",
-        .icontains = "query{from=\"refs\", path=\"src\", " ++
+        .icontains = "symbols{kind=\"refs\", path=\"src\", " ++
             "where={text={icontains=\"error\"}}, limit=20}",
-        .prefix = "query{from=\"symbols\", path=\"src\", " ++
+        .prefix = "symbols{path=\"src\", " ++
             "where={name={prefix=\"parse_\"}}, limit=20}",
-        .suffix = "query{from=\"files\", path=\"src\", " ++
+        .suffix = "files{path=\"src\", " ++
             "where={path={suffix=\"_test.zig\"}}, limit=20}",
-        .between = "query{from=\"files\", path=\"src\", " ++
+        .between = "files{path=\"src\", " ++
             "where={lines={between={10,100}}}, limit=20}",
-        .null = "query{from=\"runs\", where={error={[\"null\"]=false}}, limit=10}",
-        .eq = "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
+        .null = "db{from=\"runs\", where={error={[\"null\"]=false}}, limit=10}",
+        .eq = "db{from=\"runs\", where={state=\"failed\"}, limit=10}",
     });
 };
 
@@ -510,13 +509,13 @@ pub const shell = struct {
     pub const GitRead = enum { status, diff, log, show, blame };
 
     pub const GIT_READ_TEXT = std.enums.EnumArray(GitRead, []const u8).init(.{
-        .status = "hint: query{from=\"status\"} gives repo status without run{}",
-        .diff = "hint: query{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") " ++
+        .status = "hint: db{from=\"status\"} gives repo status without run{}",
+        .diff = "hint: db{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") " ++
             "gives diffs without run{}",
-        .log = "hint: query{from=\"commits\", limit=20} gives commit history without run{}",
-        .show = "hint: query{from=\"commits\", rev=...} or git{show=\"REV:PATH\"} " ++
+        .log = "hint: db{from=\"commits\", limit=20} gives commit history without run{}",
+        .show = "hint: db{from=\"commits\", rev=...} or git{show=\"REV:PATH\"} " ++
             "reads commits without run{}",
-        .blame = "hint: query{from=\"blame\", path=...} gives blame with enclosing symbols " ++
+        .blame = "hint: db{from=\"blame\", path=...} gives blame with enclosing symbols " ++
             "without run{}",
     });
 
@@ -526,11 +525,11 @@ pub const shell = struct {
     pub const NativeRead = enum { find, ls, grep, json, stat, disk, procs, sleep, read };
 
     pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{
-        .find = "hint: query{from=\"files\", path=..., glob=\"*.zig\"} lists files without run{}",
-        .ls = "hint: query{from=\"files\", path=..., depth=1} lists a directory without run{}",
-        .grep = "hint: grep{pattern=..., path=..., glob=...} (or query{from=\"refs\", ...}) " ++
+        .find = "hint: files{path=..., glob=\"*.zig\"} lists files without run{}",
+        .ls = "hint: files{path=..., depth=1} lists a directory without run{}",
+        .grep = "hint: grep{pattern=..., path=..., glob=...} (or symbols{kind=\"refs\", ...}) " ++
             "searches without run{}",
-        .json = "hint: read{path=..., json=true} or query{from=\"json\", path=...} " ++
+        .json = "hint: read{path=..., json=true} or db{from=\"json\", path=...} " ++
             "reads JSON without run{}",
         .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without run{}",
         .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without run{}",
@@ -576,7 +575,7 @@ pub const shell = struct {
     pub const NAV_HEAD_FMT = "hint: read{{path={f}, lines={{1, {d}}}}}";
     pub const NAV_TAIL_FMT = "hint: read{{path={f}, tail={d}}}";
     pub const NAV_GREP_FMT =
-        "hint: query{{from=\"refs\", path={f}, glob={f}, " ++
+        "hint: symbols{{kind=\"refs\", path={f}, glob={f}, " ++
         "where={{text={{contains=...}}}}}} finds the same without run{{}}";
 
     /// Static copy-paste Lua snippets for blocked inline Python commands.
@@ -598,7 +597,7 @@ pub const shell = struct {
 
     /// Format templates for blocked inline jq, sed, and awk commands.
     pub const INLINE_JQ_FMT =
-        "use Lua instead of jq: text(query{{from=\"json\", path={f}}})";
+        "use Lua instead of jq: text(db{{from=\"json\", path={f}}})";
     pub const INLINE_SED_RANGE_FMT =
         "use Lua instead of sed: " ++
         "text(read{{path={f}, lines={{{d}, {d}}}}})";
@@ -635,10 +634,10 @@ pub const scout_missing = struct {
     /// Suffix when the nearest existing ancestor directory (`.`) has too many entries to list.
     pub const NEAREST_MANY_FMT =
         "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
-        "query{{from=\"files\", depth=1}} lists them).";
+        "files{{depth=1}} lists them).";
     /// Suffix when a non-root nearest existing ancestor directory has too many entries to list.
     pub const NEAREST_MANY_PATH_FMT =
         "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
-        "query{{from=\"files\", path=\"{s}\", depth=1}} lists them).";
+        "files{{path=\"{s}\", depth=1}} lists them).";
     pub const NEAREST_LIST_FMT = "\nNearest folder that exists: {s}. It has: {s}.";
 };

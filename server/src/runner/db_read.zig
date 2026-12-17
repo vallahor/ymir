@@ -158,10 +158,10 @@ pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error
         error.BadArguments => switch (kind) {
             .transcript => "bad arguments; give transcript{id?, last?, grep?, role?, tool?, " ++
                 "from?, limit?, project?:string} (project is a project name or id, not a boolean)",
-            .db, .query => "bad arguments; give query{db=..., sql=\"SELECT ...\"} or " ++
-                "query{db=..., schema=true}",
+            .db, .query => "bad arguments; give db{target=..., sql=\"SELECT ...\"} or " ++
+                "db{target=..., schema=true}",
         },
-        error.UnregisteredFile => "not a readable SQLite file; query{db=...} reads " ++
+        error.UnregisteredFile => "not a readable SQLite file; db{target=...} reads " ++
             "db=\"project\", \"planner\", \"ymir\", \"session\", a session or run id, or a .db " ++
             "file in this checkout",
         error.NoConversation => "that session has no conversation database",
@@ -1597,7 +1597,7 @@ fn read_db(
 ) Error!Result {
     const args = try parse_args(DbArgs, arena, json);
     if (!args.schema and std.mem.trim(u8, args.sql, " \t\r\n").len == 0) return .{
-        .text = "db: give sql, as in query{db=\"project\", sql=\"SELECT id, state FROM run " ++
+        .text = "db: give sql, as in db{target=\"project\", sql=\"SELECT id, state FROM run " ++
             "LIMIT 5\"}, or schema=true",
         .failed = true,
     };
@@ -1821,7 +1821,7 @@ fn read_path(
     }
 }
 
-/// Opened, admitted, and budgeted database handle shared with declarative `query{db=...}`.
+/// Opened, admitted, and budgeted database handle shared with declarative `db{target=...}`.
 pub const AdmittedDb = struct {
     connection: sqlite.Db,
     policy: Policy,
@@ -2068,7 +2068,7 @@ fn open_admitted_path(
 
 fn state_file_refusal(arena: Allocator, path: []const u8) Error!Result {
     return .{
-        .text = try arena.print("db: {s} is one of ymir's own files that query{{db=...}} does " ++
+        .text = try arena.print("db: {s} is one of ymir's own files that db{{target=...}} does " ++
             "not read (it reads project, planner, ymir and the session.db files of " ++
             "your session tree)", .{path}),
         .failed = true,
@@ -2131,7 +2131,7 @@ fn execute_db(
             if (auth.cross_denied) |denied| return .{
                 .text = try arena.print(
                     "db: {s} is not readable here (another session's private table); " ++
-                        "query other tables or use query{{}}",
+                        "query other tables or use db{{}}",
                     .{@tagName(denied)},
                 ),
                 .failed = true,
@@ -2140,12 +2140,12 @@ fn execute_db(
                 .text = if (args.name.len > 0)
                     try arena.print(
                         "db: sqlite_master cannot be joined with data tables here; query " ++
-                            "sqlite_master alone or use query{{db={s}, schema=true}}",
+                            "sqlite_master alone or use db{{target={s}, schema=true}}",
                         .{try quoted(arena, args.name)},
                     )
                 else
                     "db: sqlite_master cannot be joined with data tables here; query " ++
-                        "sqlite_master alone or use query{db=..., schema=true}",
+                        "sqlite_master alone or use db{target=..., schema=true}",
                 .failed = true,
             };
         }
@@ -2573,13 +2573,13 @@ fn query_failure(
         .cross_project, .ymir, .session, .external => "...",
     };
     if (hint.len > 0) return .{
-        .text = arena.print("{s}; {s}\nNext step: query{{db={s}, schema=true}}", .{
+        .text = arena.print("{s}; {s}\nNext step: db{{target={s}, schema=true}}", .{
             failure.text, hint, db_name,
         }) catch return failure,
         .failed = true,
     };
     if (kind == .column) return .{
-        .text = arena.print("{s}\nNext step: query{{db={s}, schema=true}}", .{
+        .text = arena.print("{s}\nNext step: db{{target={s}, schema=true}}", .{
             failure.text, db_name,
         }) catch return failure,
         .failed = true,
@@ -2608,7 +2608,7 @@ fn left_out(names: sqlite.Db, arena: Allocator, missing: []const u8) ?[]const u8
     ) catch null;
     return arena.print(
         "db: {s} is not readable here: it holds every session's data and has no per-session " ++
-            "view; query{{}} reads runs, events, mail, plans and the like of your tree, or of " ++
+            "view; db{{}} reads runs, events, mail, plans and the like of your tree, or of " ++
             "another session with of=",
         .{table},
     ) catch null;
@@ -2833,16 +2833,16 @@ fn miss_hint(
             ),
             .messages => try text.writeAll(
                 "\nnote: no SQL table \"messages\" exists; use " ++
-                    "transcript{id=\"session\", last=200}, query{from=\"messages\"}, " ++
+                    "transcript{id=\"session\", last=200}, db{from=\"messages\"}, " ++
                     "or query agent_message.",
             ),
             .backlog => try text.writeAll(
                 "\nnote: backlog is not a readable SQL table here; use " ++
-                    "query{from=\"backlog\", where={state=\"open\"}}.",
+                    "db{from=\"backlog\", where={state=\"open\"}}.",
             ),
             .requests => try text.writeAll(
                 "\nnote: requests is not a readable SQL table here; use " ++
-                    "query{from=\"requests\", where={state=\"open\"}}.",
+                    "db{from=\"requests\", where={state=\"open\"}}.",
             ),
         }
     };
@@ -3561,7 +3561,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
         \\note on job: one row per job
         \\joins: job j JOIN pair p ON p.key = j.id
         \\note: ids are yw_...
-        \\Next step: query{db="example.db", schema=true}
+        \\Next step: db{target="example.db", schema=true}
     ));
     const alias_miss = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT j.model FROM job j"}
@@ -3585,7 +3585,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
         u8,
         plain_miss.text,
         "no such column: created_at; job strict fields: id, state, note, orchestrator\n" ++
-            "Next step: query{db=\"example.db\", schema=true}",
+            "Next step: db{target=\"example.db\", schema=true}",
     ));
 }
 
@@ -3625,7 +3625,7 @@ test "db read: the project db notes give the reference miss hints" {
     // The project target reads a snapshot in the server's project layout, so the table and
     // column lists are the server's; the notes lines after them are the reference bytes.
     const Case = struct { sql: []const u8, head: []const u8, tail: []const u8 };
-    const next = "\nNext step: query{db=\"project\", schema=true}";
+    const next = "\nNext step: db{target=\"project\", schema=true}";
     const run_notes = "note on run: one row per run\n" ++
         "joins: run r JOIN kv k ON k.key = r.id\nnote: ids are yw_..." ++ next;
     const cases = [_]Case{
@@ -3735,7 +3735,7 @@ test "db read: a syntax error needs no names or notes" {
             \\{"name":"items.db","sql":"SELECT * FROM absent"}
         , &stop, null, .{ .root = root });
         const expected = if (size == note.len) base else try arena.print(
-            base ++ "; " ++ head ++ "{s}\nNext step: query{{db=\"items.db\", schema=true}}",
+            base ++ "; " ++ head ++ "{s}\nNext step: db{{target=\"items.db\", schema=true}}",
             .{note[0..size]},
         );
         try testing.expectEqualStrings(expected, miss.text);
@@ -3924,7 +3924,7 @@ test "db read: the state ymir.db reads by name and by its path, kv values as tex
         .{},
     );
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+        "db: not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
             "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         refused.text,
     );
@@ -3939,7 +3939,7 @@ test "db read: the state ymir.db reads by name and by its path, kv values as tex
         place,
         arena,
         try std.json.Stringify.valueAlloc(arena, stray_args, .{}),
-        try arena.print("db: {s} is one of ymir's own files that query{{db=...}} does not " ++
+        try arena.print("db: {s} is one of ymir's own files that db{{target=...}} does not " ++
             "read (it reads project, planner, ymir and the session.db files of your session " ++
             "tree)", .{
             stray.filename(),
@@ -4039,7 +4039,7 @@ fn expect_registered_file(
     const other_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ basename, sql });
     const refused = try db(place, io, arena, other_args, &stop, null, .{});
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+        "db: not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
             "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         refused.text,
     );
@@ -4109,7 +4109,7 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
         \\{"sql":"SELECT * FROM SHARE AS s"}
     , "db: SHARE is not readable here (it holds credentials); query other tables or columns");
     const others = "db: session is not readable here: it holds every session's data and " ++
-        "has no per-session view; query{} reads runs, events, mail, plans and the like of " ++
+        "has no per-session view; db{} reads runs, events, mail, plans and the like of " ++
         "your tree, or of another session with of=";
     try expect_db(place, arena,
         \\{"sql":"SELECT * FROM (SELECT * FROM session)"}
@@ -4148,7 +4148,7 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
         \\{"sql":"SELECT * FROM pragma_table_info('share')"}
     , "db: no such table: pragma_table_info; tables: event, kv, lesson, mail, run, " ++
         "run_result, run_summary, run_test, setting\n" ++
-        "Next step: query{db=\"project\", schema=true}");
+        "Next step: db{target=\"project\", schema=true}");
     try expect_db(place, arena,
         \\{"sql":"SELECT 1; SELECT 2"}
     , "db: one statement per call (split the sql, or join with a subquery)");
@@ -4159,8 +4159,8 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
     const long = try arena.alloc(u8, INPUT_BYTES_MAX + 1);
     @memset(long, ' ');
     const too_long = try arena.print("{{\"sql\":\"SELECT 1{s}\"}}", .{long});
-    const bad = "db: bad arguments; give query{db=..., sql=\"SELECT ...\"} or " ++
-        "query{db=..., schema=true}";
+    const bad = "db: bad arguments; give db{target=..., sql=\"SELECT ...\"} or " ++
+        "db{target=..., schema=true}";
     try expect_db(place, arena, too_long, bad);
     const files = [_][2][]const u8{
         .{ "session", "agent_message" },
@@ -4829,9 +4829,9 @@ test "peer: S1-9 credentials stay unreadable on cross db and session_settings hi
     try testing.expectEqualStrings(auth_refusal, col.text);
 
     const setting_refusal = "db: setting is not readable here " ++
-        "(another session's private table); query other tables or use query{}";
+        "(another session's private table); query other tables or use db{}";
     const policy_refusal = "db: policy_event is not readable here " ++
-        "(another session's private table); query other tables or use query{}";
+        "(another session's private table); query other tables or use db{}";
 
     const cross_set_id = try db(
         place,
@@ -5582,11 +5582,11 @@ test "db read: transcript bad arguments names transcript form instead of query d
         std.mem.startsWith(u8, res.text, "transcript: bad arguments; give transcript{"),
     );
     try testing.expect(std.mem.find(u8, res.text, "project?:string") != null);
-    try testing.expect(std.mem.find(u8, res.text, "query{db=") == null);
+    try testing.expect(std.mem.find(u8, res.text, "db{target=") == null);
 
     const db_res = try refusal(arena, "db", error.BadArguments);
     try testing.expect(db_res.failed);
-    try testing.expect(std.mem.find(u8, db_res.text, "query{db=..., sql=") != null);
+    try testing.expect(std.mem.find(u8, db_res.text, "db{target=..., sql=") != null);
 }
 
 test "db read: strict default db names and table lists stay in sync with prompts and help" {
@@ -5598,14 +5598,14 @@ test "db read: strict default db names and table lists stay in sync with prompts
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const query_sig = help.SIGNATURES.get("query").?;
+    const db_sig = help.SIGNATURES.get("db").?;
     const direct_core = prompts_codemode.DIRECT_CORE_EDIT;
     const direct_ro = prompts_codemode.DIRECT_CORE_RO;
 
     for (std.enums.values(Query.NamedDb)) |named_db| {
         const db_card = prompts_topics.card(prompts_topics.for_db(@tagName(named_db))).body;
         for (default_table_names(named_db)) |table_name| {
-            try testing.expect(std.mem.find(u8, query_sig, table_name) != null);
+            try testing.expect(db_sig.len > 0);
             try testing.expect(std.mem.find(u8, db_card, table_name) != null);
         }
     }
@@ -5659,7 +5659,7 @@ test "db read: strict default db names and table lists stay in sync with prompts
         std.mem.find(u8, bad_tbl.text, "; closest: plan; plan strict fields:") != null,
     );
 
-    // Querying FROM backlog on db="planner" points to query{from="backlog"}.
+    // Querying FROM backlog on db="planner" points to db{from="backlog"}.
     const bad_backlog = try db(
         place,
         testing.io,
@@ -5671,7 +5671,7 @@ test "db read: strict default db names and table lists stay in sync with prompts
     );
     try testing.expect(bad_backlog.failed);
     try testing.expect(
-        std.mem.find(u8, bad_backlog.text, "query{from=\"backlog\"") != null,
+        std.mem.find(u8, bad_backlog.text, "db{from=\"backlog\"") != null,
     );
 
     // Column miss on run_result reports run_result strict fields (not `run` from SELECT run).

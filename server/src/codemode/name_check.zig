@@ -163,7 +163,6 @@ const SingleReturn = enum {
     run,
     read,
     grep,
-    query,
     files,
     symbols,
     check,
@@ -195,7 +194,7 @@ const SingleReturn = enum {
             .run => "r.ok, r.exit, r.state, r.text, r.tail, r.ms, r.job",
             .read => "r.path, r.first, r.last, r.total, r.lines, r.text|items",
             .grep => "r.rows, r.count, r.more, r.qid, r.paths, r.total, r.text",
-            .query, .files, .symbols, .db => "r.rows, r.count, r.more, r.qid, r.text",
+            .files, .symbols, .db => "r.rows, r.count, r.more, r.qid, r.text",
             .check => "r.ok, r.report, r.items, r.text",
             .tests => "r.ok, r.passed, r.ran, r.cached, r.failed, " ++
                 "r.failures, r.leaks, r.log, r.text",
@@ -217,7 +216,7 @@ const SingleReturn = enum {
                 enum { matches, hits, files, results, output },
                 field,
             ) != null) "{rows, count, more, qid, paths, total, text}" else null,
-            .query, .files, .symbols, .db => if (std.meta.stringToEnum(
+            .files, .symbols, .db => if (std.meta.stringToEnum(
                 enum { results, items, files, data, total },
                 field,
             ) != null) "{rows, count, more, qid, text}" else null,
@@ -772,11 +771,10 @@ fn test_check_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]
     const globals = try value.new_table(&objects, arena, 0, .none);
     const dummy = value.bool_value(true);
     for ([_][]const u8{
-        "run",      "read",     "grep",     "query",      "tests",    "git",
-        "edit",     "write",    "http",     "transcript", "help",     "signature",
-        "contract", "skill",    "lessons",  "lesson",     "ask_user", "msg",
-        "wait",     "subagent", "workflow", "check",      "pcall",    "xpcall",
-        "try",      "text",     "f",
+        "run",     "read",   "grep",     "files",      "symbols", "db",        "tests",    "git",
+        "edit",    "write",  "http",     "transcript", "help",    "signature", "contract", "skill",
+        "lessons", "lesson", "ask_user", "msg",        "wait",    "subagent",  "workflow", "check",
+        "pcall",   "xpcall", "try",      "text",       "f",
     }) |name| {
         try value.raw_set_str(&objects, arena, globals, name, dummy);
     }
@@ -872,8 +870,8 @@ test "codemode name_check: known-wrong alias field reads on single-return locals
     ) != null);
     try testing.expect(std.mem.find(
         u8,
-        (try test_check_source(arena, &parser, "local q = query{from='files'}; text(q.results)")).?,
-        "q.results: query{} result has no field 'results'",
+        (try test_check_source(arena, &parser, "local q = files{path='.'}; text(q.results)")).?,
+        "q.results: files{} result has no field 'results'",
     ) != null);
     try testing.expect(std.mem.find(
         u8,

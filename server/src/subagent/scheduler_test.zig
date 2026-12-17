@@ -2596,7 +2596,7 @@ test "subagent start: a workflow child with request=N puts the request row in it
     errdefer std.debug.print("{s}\n", .{s.actor.get(2).@"error"});
     try testing.expect(std.mem.find(u8, s.actor.get(2).@"error", try arena.print(
         "subagent start: request {d} is not an open request row; " ++
-            "query{{from=\"requests\"}} lists the rows",
+            "db{{from=\"requests\"}} lists the rows",
         .{row + 98},
     )) != null);
 }
@@ -2896,7 +2896,7 @@ test "subagents scheduler: workflow tell formats TOON and caps parent mail at 4 
     );
     try testing.expect(std.mem.find(u8, mail_text, "truncated") != null);
     try testing.expect(
-        std.mem.find(u8, mail_text, "query{from=\"runs\",where={id=\"yw_big_out\"}}") != null,
+        std.mem.find(u8, mail_text, "db{from=\"runs\",where={id=\"yw_big_out\"}}") != null,
     );
 }
 

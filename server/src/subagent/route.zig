@@ -84,6 +84,7 @@ pub const RemovedCall = enum {
     children,
     handoff,
     subagent_look,
+    query,
 
     /// Parse a bare global or `tools.<name>` removed call name.
     pub fn parse_global(name: []const u8) ?RemovedCall {
@@ -105,6 +106,7 @@ pub const RemovedCall = enum {
             children,
             handoff,
             subagent_look,
+            query,
         };
         const matched = std.meta.stringToEnum(Global, name) orelse return null;
         return switch (matched) {
@@ -125,6 +127,7 @@ pub const RemovedCall = enum {
             .children => .children,
             .handoff => .handoff,
             .subagent_look => .subagent_look,
+            .query => .query,
         };
     }
 

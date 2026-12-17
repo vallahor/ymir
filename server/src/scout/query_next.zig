@@ -12,13 +12,63 @@ const DEPTH_MAX: u32 = 8;
 /// The clauses that name a column.
 pub const Clause = enum { where, order, group, select };
 
-/// Renders `query{k=v, ...}` from `obj`, in the model's key order.
+/// Renders `files{...}`, `symbols{...}`, or `db{...}` from `obj`, in the model's key order.
 pub fn render_call(arena: Allocator, obj: ObjectMap) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    w.writeAll("query") catch return error.OutOfMemory;
-    try write_table(arena, w, obj, 0);
+    const from_str: []const u8 = if (obj.get("from")) |v|
+        (if (v == .string) v.string else "")
+    else
+        "";
+    const SymbolRoute = enum { symbols, refs, callers, imports, calls };
+    if (std.mem.eql(u8, from_str, "files")) {
+        w.writeAll("files") catch return error.OutOfMemory;
+        try write_table_root(arena, w, obj, true, null);
+    } else if (std.meta.stringToEnum(SymbolRoute, from_str)) |sym_kind| {
+        w.writeAll("symbols") catch return error.OutOfMemory;
+        const kind_override: ?[]const u8 = switch (sym_kind) {
+            .symbols => null,
+            .refs => "refs",
+            .callers => "callers",
+            .imports => "imports",
+            .calls => "calls",
+        };
+        try write_table_root(arena, w, obj, true, kind_override);
+    } else {
+        w.writeAll("db") catch return error.OutOfMemory;
+        try write_table_root(arena, w, obj, false, null);
+    }
     return out.written();
+}
+
+fn write_table_root(
+    arena: Allocator,
+    w: *std.Io.Writer,
+    obj: ObjectMap,
+    omit_from: bool,
+    kind_override: ?[]const u8,
+) Allocator.Error!void {
+    w.writeByte('{') catch return error.OutOfMemory;
+    var first = true;
+    if (kind_override) |kind| {
+        w.writeAll("kind=") catch return error.OutOfMemory;
+        try write_value(arena, w, .{ .string = kind }, 1);
+        first = false;
+    }
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .null) continue;
+        const k = entry.key_ptr.*;
+        if (omit_from and std.mem.eql(u8, k, "from")) continue;
+        if (kind_override != null and std.mem.eql(u8, k, "kind")) continue;
+        if (!first) w.writeAll(", ") catch return error.OutOfMemory;
+        first = false;
+        const out_key = if (!omit_from and std.mem.eql(u8, k, "db")) "target" else k;
+        try write_key(arena, w, out_key);
+        w.writeByte('=') catch return error.OutOfMemory;
+        try write_value(arena, w, entry.value_ptr.*, 1);
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
 }
 
 fn write_table(
@@ -590,14 +640,14 @@ test "query_next: render_call keeps the model's arguments and order" {
         .{},
     );
     try std.testing.expectEqualStrings(
-        "query{from=\"files\", where={mtime={gt=1}, ext=\"zig\"}, order={\"-mtime\", " ++
+        "files{where={mtime={gt=1}, ext=\"zig\"}, order={\"-mtime\", " ++
             "\"path\"}, format=\"rows\", limit=3}",
         try render_call(arena, parsed.object),
     );
     const no_where = try fix_column(arena, parsed.object, .where, "mtime", null);
     const no_order = try fix_column(arena, no_where, .order, "mtime", "bytes");
     try std.testing.expectEqualStrings(
-        "query{from=\"files\", where={ext=\"zig\"}, order={\"-bytes\", \"path\"}, " ++
+        "files{where={ext=\"zig\"}, order={\"-bytes\", \"path\"}, " ++
             "format=\"rows\", limit=3}",
         try render_call(arena, no_order),
     );
@@ -625,7 +675,7 @@ test "query_next: unknown_column_error rewrites flattened <col>_<op> predicates"
     try std.testing.expect(std.mem.indexOf(
         u8,
         like_err,
-        "Next step: query{from=\"files\", where={path={like=\"%bench%\"}}}",
+        "Next step: files{where={path={like=\"%bench%\"}}}",
     ) != null);
 
     const sw_parsed = try std.json.parseFromSliceLeaky(
@@ -644,7 +694,7 @@ test "query_next: unknown_column_error rewrites flattened <col>_<op> predicates"
     try std.testing.expect(std.mem.indexOf(
         u8,
         sw_err,
-        "Next step: query{from=\"files\", where={path={starts_with=\"tools/\"}, lines_gt=50}}",
+        "Next step: files{where={path={starts_with=\"tools/\"}, lines_gt=50}}",
     ) != null);
 
     // Merging when the column already has an operator object preserves both predicates.
@@ -664,6 +714,6 @@ test "query_next: unknown_column_error rewrites flattened <col>_<op> predicates"
     try std.testing.expect(std.mem.indexOf(
         u8,
         merge_err,
-        "Next step: query{from=\"files\", where={path={prefix=\"src/\", suffix=\".zig\"}}}",
+        "Next step: files{where={path={prefix=\"src/\", suffix=\".zig\"}}}",
     ) != null);
 }

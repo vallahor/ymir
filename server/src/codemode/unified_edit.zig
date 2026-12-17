@@ -525,7 +525,7 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
         const s = string_of(qv) orelse "";
         if (s.len == 0) {
             return .{ .err = "Error: edit{}: qid must be a non-empty handle string.\n" ++
-                "Next step: pass qid=r.qid from a prior query{} call." };
+                "Next step: pass qid=r.qid from a prior grep{}, files{}, or symbols{} call." };
         }
         return .{ .ok = .{ .qid = s } };
     }
@@ -957,7 +957,7 @@ fn resolve_targets(
                 .unknown => {
                     return .{ .err = try arena.print(
                         "Error: edit{{}}: unknown or expired qid \"{s}\".\n" ++
-                            "Next step: run query{{...}} again for a fresh qid, or pass " ++
+                            "Next step: run grep{{}}, files{{}}, or symbols{{}} again for a fresh qid, or pass " ++
                             "paths={{...}}.",
                         .{qid},
                     ) };

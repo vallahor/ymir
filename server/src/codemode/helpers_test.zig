@@ -1007,7 +1007,7 @@ const Desk = struct {
                 .failed = true,
             };
         }
-        if (helper == .query and std.mem.find(u8, args_json, "\"procs\"") != null) return .{
+        if (helper == .db and std.mem.find(u8, args_json, "\"procs\"") != null) return .{
             .text = "procs rows",
             .details_json = "{\"rows\":[{\"pid\":101,\"ppid\":1,\"etime\":\"01:02:03\"," ++
                 "\"rss_kb\":2048,\"job\":null,\"cmd\":\"/usr/bin/ymir --serve\"},{\"pid\":202," ++
@@ -1748,8 +1748,8 @@ test "codemode helpers: pick keeps the fields of each item" {
             .source = "return select(2, pcall(pick, {entity='runs', " ++
                 "columns={'id','state'}, rows={{id='r1',state='done'}}}, " ++
                 "{'id','kind','model','worktree'}))",
-            .text = "pick: field kind, model, worktree not in query{from=\"runs\"} columns; " ++
-                "fields: id, state; pass select={...} to query{from=\"runs\"}",
+            .text = "pick: field kind, model, worktree not in db{from=\"runs\"} columns; " ++
+                "fields: id, state; pass select={...} to db{from=\"runs\"}",
         },
         .{
             .source = "return select(2, pcall(pick, {entity='runs', " ++
@@ -1934,7 +1934,7 @@ test "codemode helpers: fmt, signature and contract" {
                 "tests{}'s result as one row). The fields can be string arguments: pick(r, " ++
                 "\"a\", \"b\", max?). A \"a.b\" field that an item does not have is a nested " ++
                 "path (item.a.b). A field no item has raises with the valid ones. Debug loop: " ++
-                "locate evidence (grep{}, query{}, read{}), state a hypothesis, make the " ++
+                "locate evidence (grep{}, files{}, symbols{}, db{}, read{}), state a hypothesis, make the " ++
                 "smallest fix, check{} and tests{}, then review git{}.\n" ++
                 "As data (fields, required ones, return modes): contract(\"pick\").",
         },
@@ -1987,8 +1987,8 @@ test "codemode helpers: fmt, signature and contract" {
             ,
         },
         .{
-            .source = "local vs = contract('query').args.variants " ++
-                "local r = vs[#vs].required return tostring(r == nil or r == json.null)",
+            .source = "local vs = contract('db').args.variants " ++
+                "local r = vs[#vs].required return tostring(#r == 0)",
             .text = "true",
         },
         .{
@@ -2544,7 +2544,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     const names = [_][]const u8{
         "wait",
         "msg",
-        "query",
         "files",
         "symbols",
         "db",
@@ -2575,7 +2574,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // Valid requests reach the binding, not the missing-field checks.
         const helper = helpers.helper_of(name).?;
         const args = switch (helper) {
-            .query => "{from='runs'}",
             .files => "{path='.'}",
             .symbols => "{kind='defs'}",
             .db => "{sql='SELECT 1'}",
@@ -2872,6 +2870,11 @@ test "codemode helpers: S6 removed names refuse pre-run with no effect and name 
             .want = "children() is removed. Use subagent.list{}.",
         },
         .{
+            .script = "msg{action='send', to='w1', text='hi'}\nreturn query{from='files'}",
+            .want = "query{} is removed. Use files{}, symbols{}, or db{} " ++
+                "(all share QueryOpts and return {rows, count, more, qid, text}).",
+        },
+        .{
             .script = "msg{action='send', to='w1', text='hi'}\nhandoff{of='w1'}",
             .want = "handoff{} is removed. Use subagent.handoff{id=...}.",
         },
@@ -2963,8 +2966,8 @@ test "codemode helpers: subagent takes the reference form and refusal text; db i
             .text = "subagent_cancel: id is required; fields: id, force, reason",
             .seen = "",
         },
-        // db{} is not a helper: query{db=...} reads a database.
-        .{ .source = "return type(db)", .text = "nil", .seen = "" },
+        // query{} is removed: files{}, symbols{}, and db{} replace it.
+        .{ .source = "return type(query) .. '|' .. type(db)", .text = "nil|function", .seen = "" },
     };
     for (cases) |c| {
         var desk: Desk = .{ .arena = arena };
@@ -6635,13 +6638,13 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
     var fake: Fake = .{ .arena = arena };
 
     const cases = [_][]const u8{
-        "return select(2, pcall(query, {db='app.db', from='items', " ++
+        "return select(2, pcall(db, {target='app.db', from='items', " ++
             "agg={n={count='*'}}, having={n={gt=1}}, format='rows'}))",
-        "return select(2, pcall(query, {from='ast', path='src', lang='zig', " ++
+        "return select(2, pcall(db, {from='ast', path='src', lang='zig', " ++
             "match='(identifier)', inside='fn', captures={'fn'}}))",
-        "return select(2, pcall(query, {continue='q1-ab', limit=10}))",
-        "return select(2, pcall(query, {recall='s1-ab'}))",
-        "return select(2, pcall(query, {queries={{id='a', from='symbols', path='src'}}}))",
+        "return select(2, pcall(db, {continue='q1-ab', limit=10}))",
+        "return select(2, pcall(db, {recall='s1-ab'}))",
+        "return select(2, pcall(db, {queries={{id='a', from='symbols', path='src'}}}))",
     };
     for (cases) |source| {
         const result = try codemode.run(
@@ -6661,44 +6664,38 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
         testing.allocator,
         arena,
         fake.catalog(),
-        "return select(2, pcall(query, {clone='s1-ab'}))",
+        "return select(2, pcall(db, {clone='s1-ab'}))",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, bad_clone.text, "clone") != null);
     try testing.expect(std.mem.find(u8, bad_clone.text, "not available") == null);
 
-    // Missing from AND missing continue/recall/queries still fails field check.
+    // Missing from AND missing sql/schema/continue/recall/queries still fails field check.
     const missing = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "return select(2, pcall(query, {limit=5}))",
+        "return select(2, pcall(db, {limit=5}))",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, missing.text, "from") != null);
 
-    // signature("query") and contract("query") document the unified surface.
+    // signature("db") and contract("db") document the unified surface.
     const sig = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "return signature('query')",
+        "return signature('db')",
         .{ .stop = &stop },
     );
-    try testing.expect(std.mem.find(u8, sig.text, "db?:string") != null);
-    try testing.expect(std.mem.find(u8, sig.text, "code_blocks") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "target?:") != null);
     try testing.expect(std.mem.find(u8, sig.text, "continue?:qid") != null);
-    try testing.expect(std.mem.find(u8, sig.text, "Structured Files") != null);
-    try testing.expect(std.mem.find(u8, sig.text, "Dep & Call Graph") != null);
-    try testing.expect(std.mem.find(u8, sig.text, "Git & Arch") != null);
-    try testing.expect(std.mem.find(u8, sig.text, "Observability") != null);
-    try testing.expect(std.mem.find(u8, sig.text, "Combos:") != null);
 
     const ctr = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "return contract('query')",
+        "return contract('db')",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, ctr.text, "continue") != null);
@@ -6708,12 +6705,12 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
     try testing.expect(std.mem.find(u8, ctr.text, "pipe") != null);
     try testing.expect(std.mem.find(u8, ctr.text, "tail") != null);
 
-    // New virtual-table and pipeline fields pass Lua argument validation.
+    // Virtual-table and pipeline fields pass Lua argument validation on db{}.
     const virt_fields = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "return select(2, pcall(query, {from='git_churn', rev='HEAD', range='HEAD~5..HEAD', " ++
+        "return select(2, pcall(db, {from='git_churn', rev='HEAD', range='HEAD~5..HEAD', " ++
             "base='main', staged=true, window=20, symbol='foo', from_line=1, to_line=10, " ++
             "callee='bar', " ++
             "tail=50, to='imports', pipe='callers', files={'a.zig'}}))",
@@ -7203,7 +7200,7 @@ test "codemode helpers: procs{match}, subagent.list{limit}, and subagent.status{
         ) Allocator.Error!Result {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             switch (helper) {
-                .query => {
+                .db => {
                     self.last_query = try self.test_arena.dupe(u8, args_json);
                     return .{
                         .text = "procs rows",

@@ -11,11 +11,12 @@ const prompts = @import("../prompts/hints.zig").codemode;
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
 pub const HELPERS = [_][]const u8{
-    "text",       "print",  "store",     "load",     "claim",
-    "check",      "tests",  "headless",  "steps",    "gate",
-    "git",        "stacks", "wait_for",  "procs",    "search",
-    "decision",   "me",     "parent",    "siblings", "query",
-    "transcript", "lines",  "signature", "outcome",  "fmt",
+    "text",     "print",  "store",      "load",     "claim",
+    "check",    "tests",  "headless",   "steps",    "gate",
+    "git",      "stacks", "wait_for",   "procs",    "search",
+    "decision", "me",     "parent",     "siblings", "files",
+    "symbols",  "db",     "transcript", "lines",    "signature",
+    "outcome",  "fmt",
 };
 
 /// Additional bare globals checked for close typos without altering the recorded HELPERS list.
@@ -425,8 +426,9 @@ pub fn hint_for(
 /// Hints for indexing non-table / multi-return helpers (`wait`, `skill`, `decision`,
 /// `subagent.list`, `agent.status`, `claim`) and for querying Ymir planner entities via `db{}`.
 fn non_table_index_hint(code: []const u8, msg: []const u8) ?[]const u8 {
-    // query{db="planner", sql="... backlog|requests|lessons ..."} or legacy db{}
+    // db{target="planner", sql="... backlog|requests|lessons ..."} or legacy db{}
     const is_db_ctx = has(code, "db{") or has(code, "db.query{") or
+        has(code, "target=\"planner\"") or has(code, "target='planner'") or
         has(code, "db=\"planner\"") or has(code, "db='planner'") or has(msg, "db_query");
     const is_db_err = has(msg, "no such table") or has(msg, "refused") or
         has(msg, "not allowed") or has(msg, "db_query");
@@ -510,7 +512,8 @@ fn non_table_index_hint(code: []const u8, msg: []const u8) ?[]const u8 {
     if (is_nil_index and (has(code, "subagent.list") or has(code, "agent.status"))) {
         return prompts.STATIC.get(.list_returns_tuple);
     }
-    if (is_nil_index and has(msg, "is empty") and has(msg, "the result of query") and
+    if (is_nil_index and has(msg, "is empty") and
+        (has(msg, "the result of db") or has(msg, "the result of query")) and
         !has(code, "of=") and !has(code, "of =") and is_session_scoped_query(code))
     {
         return prompts.STATIC.get(.query_session_scope_empty);
@@ -521,14 +524,17 @@ fn non_table_index_hint(code: []const u8, msg: []const u8) ?[]const u8 {
 /// True when `code` queries a session-tree-scoped Ymir entity or built-in DB without `of=`.
 fn is_session_scoped_query(code: []const u8) bool {
     const markers = [_][]const u8{
-        "from=\"runs\"",     "from='runs'",     "from = \"runs\"",    "from = 'runs'",
-        "from=\"plans\"",    "from='plans'",    "from=\"steps\"",     "from='steps'",
-        "from=\"reports\"",  "from='reports'",  "from=\"handoffs\"",  "from='handoffs'",
-        "from=\"requests\"", "from='requests'", "from=\"events\"",    "from='events'",
-        "from=\"mail\"",     "from='mail'",     "from=\"decisions\"", "from='decisions'",
-        "db=\"project\"",    "db='project'",    "db = \"project\"",   "db = 'project'",
-        "db=\"planner\"",    "db='planner'",    "db = \"planner\"",   "db = 'planner'",
-        "db=\"ymir\"",       "db='ymir'",       "db = \"ymir\"",      "db = 'ymir'",
+        "from=\"runs\"",      "from='runs'",      "from = \"runs\"",      "from = 'runs'",
+        "from=\"plans\"",     "from='plans'",     "from=\"steps\"",       "from='steps'",
+        "from=\"reports\"",   "from='reports'",   "from=\"handoffs\"",    "from='handoffs'",
+        "from=\"requests\"",  "from='requests'",  "from=\"events\"",      "from='events'",
+        "from=\"mail\"",      "from='mail'",      "from=\"decisions\"",   "from='decisions'",
+        "target=\"project\"", "target='project'", "target = \"project\"", "target = 'project'",
+        "target=\"planner\"", "target='planner'", "target = \"planner\"", "target = 'planner'",
+        "target=\"ymir\"",    "target='ymir'",    "target = \"ymir\"",    "target = 'ymir'",
+        "db=\"project\"",     "db='project'",     "db = \"project\"",     "db = 'project'",
+        "db=\"planner\"",     "db='planner'",     "db = \"planner\"",     "db = 'planner'",
+        "db=\"ymir\"",        "db='ymir'",        "db = \"ymir\"",        "db = 'ymir'",
     };
     for (markers) |m| {
         if (has(code, m)) return true;
@@ -1378,7 +1384,7 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
     try testing.expectEqualStrings(
         "there is no zzqqxxyyww: built-in helpers include text, print, store, load, claim, " ++
             "check, tests, headless, steps, gate, git, stacks, wait_for, procs, search, " ++
-            "decision, me, parent, siblings, query, transcript, lines, signature, outcome, " ++
+            "decision, me, parent, siblings, files, symbols, db, transcript, lines, signature, outcome, " ++
             "fmt; call help(\"...\") to search all calls.",
         try hint(
             arena,
@@ -2367,11 +2373,14 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
     const is_query_ctx = has_query_prefix(msg) or
         has(msg, "unknown query field") or has(msg, "unknown entity") or
         is_ast_query_error(msg) or
-        has(code, "query{") or has(code, "query(");
+        has(code, "files{") or has(code, "files(") or
+        has(code, "symbols{") or has(code, "symbols(") or
+        has(code, "db{") or has(code, "db(");
     if (!is_query_ctx) return null;
-    // The error already repeats the model's query with the fault fixed; a second, generic
+    // The error already repeats the model's call with the fault fixed; a second, generic
     // Next step would contradict it.
-    if (has(msg, "\nNext step: query{")) return null;
+    if (has(msg, "\nNext step: files{") or has(msg, "\nNext step: symbols{") or
+        has(msg, "\nNext step: db{") or has(msg, "\nNext step: query{")) return null;
 
     // 1. Expired / unknown qid handle.
     if (has(msg, "unknown query handle") or has(msg, "unknown qid") or
@@ -2570,7 +2579,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, mixed_hint, "Error: "));
     try testing.expect(std.mem.find(u8, mixed_hint, "Next step: ") != null);
-    try testing.expect(std.mem.find(u8, mixed_hint, "separate query{}") != null);
+    try testing.expect(std.mem.find(u8, mixed_hint, "run separate calls") != null);
 
     // Wrong entity: fuzzy match + semantic mistake + unknown fallback
     const fuzzy_entity = try hint_for(
@@ -2581,7 +2590,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, fuzzy_entity, "Error: "));
     try testing.expect(std.mem.find(u8, fuzzy_entity, "closest: 'symbols'") != null);
-    try testing.expect(std.mem.find(u8, fuzzy_entity, "Next step: query{from=\"symbols\"") != null);
+    try testing.expect(std.mem.find(u8, fuzzy_entity, "Next step: db{from=\"symbols\"") != null);
 
     const semantic_entity = try hint_for(
         arena,
@@ -2591,7 +2600,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.find(u8, semantic_entity, "closest: 'symbols'") != null);
     try testing.expect(
-        std.mem.find(u8, semantic_entity, "Next step: query{from=\"symbols\"") != null,
+        std.mem.find(u8, semantic_entity, "Next step: db{from=\"symbols\"") != null,
     );
 
     const entity_hint = try hint_for(
@@ -2601,12 +2610,12 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.startsWith(u8, entity_hint, "Error: "));
-    try testing.expect(std.mem.find(u8, entity_hint, "Next step: query{from=") != null);
-    try testing.expect(std.mem.find(u8, entity_hint, "contract(\"query\")") != null);
+    try testing.expect(std.mem.find(u8, entity_hint, "Next step: db{from=") != null);
+    try testing.expect(std.mem.find(u8, entity_hint, "contract(\"db\")") != null);
 
     // Unknown fields: table=, filter=, fields=, sort=, order_by=, and typo whre=
     const field_cases = [_]struct { bad: []const u8, want_sugg: []const u8, want_next: []const u8 }{
-        .{ .bad = "table", .want_sugg = "use 'from'", .want_next = "from=\"symbols\"" },
+        .{ .bad = "table", .want_sugg = "use 'from'", .want_next = "from=\"runs\"" },
         .{ .bad = "filter", .want_sugg = "use 'where'", .want_next = "where={state=" },
         .{ .bad = "fields", .want_sugg = "use 'select'", .want_next = "select={" },
         .{ .bad = "sort", .want_sugg = "use 'order'", .want_next = "order=\"-created\"" },
@@ -2618,7 +2627,7 @@ test "codemode hint: unified query recovery hints" {
         const got = try hint_for(arena, "query{}", msg, &.{});
         try testing.expect(std.mem.startsWith(u8, got, "Error: "));
         try testing.expect(std.mem.find(u8, got, case.want_sugg) != null);
-        try testing.expect(std.mem.find(u8, got, "Next step: query{") != null);
+        try testing.expect(std.mem.find(u8, got, "Next step: ") != null);
         try testing.expect(std.mem.find(u8, got, case.want_next) != null);
     }
 
@@ -2631,7 +2640,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, order_hint, "Error: "));
     try testing.expect(
-        std.mem.find(u8, order_hint, "Next step: query{from=\"runs\", order=\"-created\"") != null,
+        std.mem.find(u8, order_hint, "Next step: db{from=\"runs\", order=\"-created\"") != null,
     );
 
     // Bad operator: semantic mistake + fuzzy typo + generic
@@ -2643,7 +2652,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, op_neq, "Error: "));
     try testing.expect(std.mem.find(u8, op_neq, "closest: 'ne'") != null);
-    try testing.expect(std.mem.find(u8, op_neq, "Next step: query{") != null);
+    try testing.expect(std.mem.find(u8, op_neq, "Next step: db{") != null);
 
     const op_fuzzy = try hint_for(
         arena,
@@ -2662,7 +2671,7 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.startsWith(u8, missing_from, "Error: "));
-    try testing.expect(std.mem.find(u8, missing_from, "Next step: query{from=\"symbols\"") != null);
+    try testing.expect(std.mem.find(u8, missing_from, "Next step: db{from=\"runs\"") != null);
 
     const bad_ast = try hint_for(
         arena,
@@ -2671,7 +2680,7 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.startsWith(u8, bad_ast, "Error: "));
-    try testing.expect(std.mem.find(u8, bad_ast, "Next step: query{from=\"ast\"") != null);
+    try testing.expect(std.mem.find(u8, bad_ast, "Next step: db{from=\"ast\"") != null);
 
     const parse_err = try hint_for(
         arena,
@@ -2680,7 +2689,7 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.startsWith(u8, parse_err, "Error: query: limit must be 1..200"));
-    try testing.expect(std.mem.find(u8, parse_err, "Next step: query{from=") != null);
+    try testing.expect(std.mem.find(u8, parse_err, "Next step: files{path=") != null);
 
     // Ymir entity column errors route to unknown-column recovery, not QueryField.
     const ymir_cots = try hint_for(
@@ -2693,7 +2702,7 @@ test "codemode hint: unified query recovery hints" {
         std.mem.startsWith(u8, ymir_cots, "Error: unknown column 'cots' on 'runs'."),
     );
     try testing.expect(
-        std.mem.find(u8, ymir_cots, "Next step: query{from=\"runs\", limit=5}") != null,
+        std.mem.find(u8, ymir_cots, "Next step: db{from=\"runs\", limit=5}") != null,
     );
     try testing.expect(std.mem.find(u8, ymir_cots, "unknown query field") == null);
 
@@ -2707,7 +2716,7 @@ test "codemode hint: unified query recovery hints" {
         std.mem.startsWith(u8, ymir_stat, "Error: unknown column 'stat' on 'runs'."),
     );
     try testing.expect(
-        std.mem.find(u8, ymir_stat, "Next step: query{from=\"runs\", limit=5}") != null,
+        std.mem.find(u8, ymir_stat, "Next step: db{from=\"runs\", limit=5}") != null,
     );
     try testing.expect(std.mem.find(u8, ymir_stat, "unknown query field") == null);
 
@@ -2721,7 +2730,7 @@ test "codemode hint: unified query recovery hints" {
         std.mem.startsWith(u8, ymir_rel, "Error: unknown column 'nope' on 'plans'."),
     );
     try testing.expect(
-        std.mem.find(u8, ymir_rel, "Next step: query{from=\"plans\", limit=5}") != null,
+        std.mem.find(u8, ymir_rel, "Next step: db{from=\"plans\", limit=5}") != null,
     );
 
     // Related-table SQLite column error extracts target table, not 'related'.
@@ -2733,7 +2742,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, rel_col, "Error: unknown column 'foo' on 'plans'."));
     try testing.expect(
-        std.mem.find(u8, rel_col, "Next step: query{from=\"plans\", limit=5}") != null,
+        std.mem.find(u8, rel_col, "Next step: db{from=\"plans\", limit=5}") != null,
     );
     try testing.expect(std.mem.find(u8, rel_col, "'related'") == null);
 
@@ -2745,7 +2754,7 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.startsWith(u8, file_op, "Error: unknown query operator (valid: "));
-    try testing.expect(std.mem.find(u8, file_op, "Next step: query{from=\"runs\"") != null);
+    try testing.expect(std.mem.find(u8, file_op, "Next step: db{from=\"runs\"") != null);
     try testing.expect(std.mem.find(u8, file_op, "closest:") == null);
     try testing.expect(std.mem.find(u8, file_op, "'in'") == null);
 
@@ -2772,7 +2781,7 @@ test "codemode hint: unified query recovery hints" {
     for (ast_msgs) |ast_msg| {
         const got = try hint_for(arena, "", ast_msg, &.{});
         try testing.expect(std.mem.startsWith(u8, got, "Error: invalid AST query"));
-        try testing.expect(std.mem.find(u8, got, "Next step: query{from=\"ast\"") != null);
+        try testing.expect(std.mem.find(u8, got, "Next step: db{from=\"ast\"") != null);
     }
 
     // symbol_history recovery example includes required symbol=.
@@ -2796,7 +2805,7 @@ test "codemode hint: unified query recovery hints" {
     try testing.expect(
         std.mem.startsWith(u8, dep_err, "Error: dep_graph: request must be a JSON object"),
     );
-    try testing.expect(std.mem.find(u8, dep_err, "Next step: query{from=") != null);
+    try testing.expect(std.mem.find(u8, dep_err, "Next step: files{path=") != null);
 
     const having_op = try hint_for(
         arena,
@@ -2805,7 +2814,7 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.find(u8, having_op, "closest: 'ge'") != null);
-    try testing.expect(std.mem.find(u8, having_op, "Next step: query{") != null);
+    try testing.expect(std.mem.find(u8, having_op, "Next step: files{") != null);
 }
 
 test "codemode hint: syntax Error/Next step guidance and stat/disk_free typo hints" {
@@ -3156,7 +3165,7 @@ test "codemode hint: non-table helper indexing and planner db queries give targe
     try testing.expect(std.mem.find(
         u8,
         h_db,
-        "query{from=\"backlog\"|\"requests\"|\"lessons\"}",
+        "db{from=\"backlog\"|\"requests\"|\"lessons\"}",
     ) != null);
 }
 test "codemode hint: empty session-scoped query nil-index explains session tree scope and of=" {

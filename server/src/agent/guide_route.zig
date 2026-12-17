@@ -191,6 +191,9 @@ const RouteCallKind = enum {
     run,
     grep,
     query,
+    files,
+    symbols,
+    db,
     skill,
     ask_user,
 };
@@ -223,6 +226,9 @@ const CALL_KIND_MAP = std.StaticStringMap(RouteCallKind).initComptime(.{
     .{ "run", .run },
     .{ "grep", .grep },
     .{ "query", .query },
+    .{ "files", .files },
+    .{ "symbols", .symbols },
+    .{ "db", .db },
     .{ "skill", .skill },
     .{ "ask_user", .ask_user },
 });
@@ -610,7 +616,7 @@ pub fn classify_call(name: []const u8, args: ?Value) ParsedCall {
         .done => .done,
         .deliver => .deliver,
         .edit, .write => .edit_call,
-        .read, .grep, .query => .read_call,
+        .read, .grep, .query, .files, .symbols, .db => .read_call,
         .bash, .run => .exec_call,
         .skill, .ask_user => .other,
         .subagent_list, .subagent_cancel, .subagent_handoff, .subagent_cleanup => .other,

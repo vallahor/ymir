@@ -462,7 +462,7 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
         else
             try w.writeAll("disk_free{}"),
         .list_dir => |f| try w.print(
-            "query{{from=\"files\", path={f}, where={{depth=1}}}}",
+            "files{{path={f}, depth=1}}",
             .{std.json.fmt(f.path, .{})},
         ),
         .grep => |g| {
@@ -480,12 +480,12 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
         },
         .find_files => |f| {
             if (f.entry_type == .dir) {
-                try w.print("query{{from=\"files\", path={f}", .{std.json.fmt(f.path, .{})});
+                try w.print("files{{path={f}", .{std.json.fmt(f.path, .{})});
                 if (f.glob) |glob| {
                     try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
                 }
                 if (f.max_depth) |depth| {
-                    try w.print(", where={{kind=\"dir\", depth={d}}}", .{depth});
+                    try w.print(", depth={d}, where={{kind=\"dir\"}}", .{depth});
                 } else {
                     try w.writeAll(", where={kind=\"dir\"}");
                 }
@@ -1303,7 +1303,7 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     const ls_root = try classify(arena, .{ .command = "ls" });
     try testing.expectEqualStrings(".", ls_root.native.list_dir.path);
     try testing.expectEqualStrings(
-        "hint: ran natively; next time use query{from=\"files\", path=\".\", where={depth=1}}",
+        "hint: ran natively; next time use files{path=\".\", depth=1}",
         try format_native_hint(arena, ls_root.native),
     );
     const ls_dir = try classify(arena, .{ .command = "ls server/src" });
@@ -1312,7 +1312,7 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     try testing.expect(!ls_dir.native.list_dir.dirs_only);
     try testing.expectEqualStrings(
         "hint: ran natively; next time use " ++
-            "query{from=\"files\", path=\"server/src\", where={depth=1}}",
+            "files{path=\"server/src\", depth=1}",
         try format_native_hint(arena, ls_dir.native),
     );
     const ls_la = try classify(arena, .{ .command = "ls -la server/src" });
@@ -1373,8 +1373,8 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     );
     try testing.expectEqualStrings(
         "hint: ran natively; next time use " ++
-            "query{from=\"files\", path=\"server/src\", glob=\"code*\", " ++
-            "where={kind=\"dir\", depth=1}}",
+            "files{path=\"server/src\", glob=\"code*\", " ++
+            "depth=1, where={kind=\"dir\"}}",
         try format_native_hint(arena, find_dirs.native),
     );
 }
@@ -1572,7 +1572,7 @@ test "run_dispatch: ls outside project root falls back to shell while inside-roo
     );
     try testing.expectEqualStrings(".", at_root.native.list_dir.path);
     try testing.expectEqualStrings(
-        "hint: ran natively; next time use query{from=\"files\", path=\".\", where={depth=1}}",
+        "hint: ran natively; next time use files{path=\".\", depth=1}",
         try format_native_hint(arena, at_root.native),
     );
 
@@ -1584,7 +1584,7 @@ test "run_dispatch: ls outside project root falls back to shell while inside-roo
     try testing.expectEqualStrings("server/src", inside.native.list_dir.path);
     try testing.expectEqualStrings(
         "hint: ran natively; next time use " ++
-            "query{from=\"files\", path=\"server/src\", where={depth=1}}",
+            "files{path=\"server/src\", depth=1}",
         try format_native_hint(arena, inside.native),
     );
 }

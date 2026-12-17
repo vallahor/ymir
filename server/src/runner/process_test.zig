@@ -268,7 +268,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
             .lines = "file missing.md: cannot read (Not_Exist)\n" ++
                 "file .ymir/local/project.db: read refused: Blocked by a hard lock: " ++
                 "reads ymir's own state (project.db); read it with " ++
-                "query{db=\"project\", sql=\"SELECT ...\"}\n" ++
+                "db{target=\"project\", sql=\"SELECT ...\"}\n" ++
                 "signatures.subagent must be an array of names: ignored\n",
         },
         .{
@@ -494,7 +494,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     const scout_id, _ = std.mem.cutScalar(u8, scout_rows, ' ') orelse return error.MissingScout;
     try testing.expect(std.mem.startsWith(u8, scout_id, "s1-"));
     const expected_scout = try arena.print(
-        scout_head ++ "Evidence {s} (one.txt); recall: query{{recall=\"{s}\"}}\n" ++
+        scout_head ++ "Evidence {s} (one.txt); recall: db{{recall=\"{s}\"}}\n" ++
             "hit (occurrences): ok; 1 hit in 1 file\n" ++
             "  \"one.txt\"[1]{{line,text:raw}}:\n    1,one\n\n\n</scout_map>\n\n" ++
             "<start_evidence>\nReceiver checkout source data, read at this start " ++
@@ -1275,11 +1275,11 @@ test "runner process: --run query, lessons and db work without a host" {
 
     const binary = try dir.realPathFileAlloc(io, exe, arena);
     const script =
-        \\local f = query{from="files", path="src", limit=1}
+        \\local f = files{path="src", limit=1}
         \\assert(f.count == 1 and f.rows[1].path == "src/sample.zig", tostring(f.text))
-        \\local s = query{from="symbols", path="src", where={name="greet_runner"}}
+        \\local s = symbols{path="src", name="greet_runner"}
         \\assert(s.count == 1 and s.rows[1].name == "greet_runner", tostring(s.text))
-        \\local st = query{from="status", limit=5}
+        \\local st = db{from="status", limit=5}
         \\assert(type(st) == "table" and type(st.text) == "string", tostring(st))
         \\local l = lessons{limit=1}
         \\assert(type(l) == "string", tostring(l))

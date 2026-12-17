@@ -203,7 +203,7 @@ pub fn execute_json(
     if (request != .object) {
         return file_query.fail_result(
             "Error: obs_query: request must be a JSON object.\n" ++
-                "Next step: query{from=\"logs\", path=\".\"}",
+                "Next step: db{from=\"logs\", path=\".\"}",
         );
     }
     const obj = request.object;

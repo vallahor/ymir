@@ -1355,7 +1355,7 @@ test "diff lint: stale_codemode_api flags legacy codemode call shapes in literal
         "    const t = \"tools.read{path=\\\"a.zig\\\"}\";",
         &.{.stale_codemode_api},
     );
-    // Current positional/range shapes and query{offset=} stay clean.
+    // Current positional/range shapes and files{offset=} stay clean.
     try expect_hits(
         "    const ok1 = \"{\\\"path\\\":\\\"a.zig\\\",\\\"lines\\\":[1,1]," ++
             "\\\"replace\\\":\\\"b\\\"}\";",
@@ -1366,7 +1366,7 @@ test "diff lint: stale_codemode_api flags legacy codemode call shapes in literal
         &.{},
     );
     try expect_hits(
-        "    const ok3 = \"query{from=\\\"files\\\", limit=20, offset=0}\";",
+        "    const ok3 = \"files{limit=20, offset=0}\";",
         &.{},
     );
     try std.testing.expectEqual(.review, Rule.stale_codemode_api.level());

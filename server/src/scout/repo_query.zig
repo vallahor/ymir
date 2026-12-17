@@ -290,7 +290,7 @@ pub fn run_repo_query_with_options(
             .text = try format_error_prompt(
                 arena,
                 "query arguments must be a valid JSON object",
-                "query{from=\"symbols\", path=\".\", limit=20}",
+                "symbols{path=\".\", limit=20}",
             ),
             .failed = true,
         },
@@ -312,7 +312,7 @@ pub fn run_repo_query_value(
             .text = try format_error_prompt(
                 arena,
                 "query arguments must be a JSON object",
-                "query{from=\"symbols\", path=\".\", limit=20}",
+                "symbols{path=\".\", limit=20}",
             ),
             .failed = true,
         };
@@ -342,7 +342,7 @@ pub fn run_repo_query_value(
             .text = try format_error_prompt(
                 arena,
                 "queries must be a JSON array",
-                "query{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
+                "db{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
             ),
             .failed = true,
         };
@@ -501,7 +501,7 @@ fn same_roots(a: []const []const u8, b: []const []const u8) bool {
 // Recall & Continue
 // ---------------------------------------------------------------------------
 
-const DEFAULT_NEXT_STEP = "query{from=\"symbols\", path=\".\", limit=20}";
+const DEFAULT_NEXT_STEP = "symbols{path=\".\", limit=20}";
 
 fn run_recall(
     scout: *Scout,
@@ -716,7 +716,7 @@ fn run_batch(
             .text = try format_error_prompt(
                 arena,
                 "queries array must not be empty",
-                "query{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
+                "db{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
             ),
             .failed = true,
         };
@@ -726,7 +726,7 @@ fn run_batch(
             .text = try format_error_prompt(
                 arena,
                 "too many queries in one batch (max 8)",
-                "query{queries={{id=\"q1\", from=\"symbols\", path=\".\", limit=20}}}",
+                "db{queries={{id=\"q1\", from=\"symbols\", path=\".\", limit=20}}}",
             ),
             .failed = true,
         };
@@ -744,7 +744,7 @@ fn run_batch(
                 .text = try format_error_prompt(
                     arena,
                     "each entry in queries must be an object",
-                    "query{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
+                    "db{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
                 ),
                 .failed = true,
             };
@@ -885,7 +885,7 @@ fn execute_single(
             .error_text = try format_error_prompt(
                 arena,
                 "query requires \"from\" (entity name or query handle)",
-                "query{from=\"symbols\", path=\".\", limit=20}",
+                "symbols{path=\".\", limit=20}",
             ),
             .issues = issues.items,
         };
@@ -897,7 +897,7 @@ fn execute_single(
             .error_text = try format_error_prompt(
                 arena,
                 "\"from\" must be a nonempty string",
-                "query{from=\"symbols\", path=\".\", limit=20}",
+                "symbols{path=\".\", limit=20}",
             ),
             .issues = issues.items,
         };
@@ -1023,7 +1023,7 @@ fn execute_single(
                     reason,
                     try std.fmt.allocPrint(
                         arena,
-                        "query{{from=\"{s}\", path=\".\", limit=20}}",
+                        "db{{from=\"{s}\", path=\".\", limit=20}}",
                         .{from_name},
                     ),
                 ),
@@ -1045,7 +1045,7 @@ fn execute_single(
                         try std.fmt.allocPrint(arena, "query blocked: {s}", .{denied}),
                         try std.fmt.allocPrint(
                             arena,
-                            "query{{from=\"{s}\", path=\".\", limit=20}}",
+                            "db{{from=\"{s}\", path=\".\", limit=20}}",
                             .{from_name},
                         ),
                     ),
@@ -1065,7 +1065,7 @@ fn execute_single(
                     why,
                     try std.fmt.allocPrint(
                         arena,
-                        "query{{from=\"{s}\", glob=\"src/{{a,b}}/*.zig\", limit=20}}",
+                        "db{{from=\"{s}\", glob=\"src/{{a,b}}/*.zig\", limit=20}}",
                         .{from_name},
                     ),
                 ),
@@ -1490,7 +1490,7 @@ fn execute_single(
                 );
             const next = try std.fmt.allocPrint(
                 arena,
-                "query{{from=\"{s}\", select={{{s}}}}}",
+                "db{{from=\"{s}\", select={{{s}}}}}",
                 .{ from_name, sample.written() },
             );
             return .{
@@ -2037,7 +2037,7 @@ fn scan_entity(
 
     if (entity == .ast) {
         const ast_next =
-            "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}";
+            "db{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}";
         const has_match = obj.get("match") != null;
         const match_key: []const u8 = if (has_match) "match" else "pattern";
         if (obj.get("match") orelse obj.get("pattern")) |mv| {
@@ -4723,33 +4723,33 @@ fn format_issue_error(
     const sug = if (iss.did_you_mean.len > 0) iss.did_you_mean[0] else "";
     const target = if (entity_name.len > 0) entity_name else "symbols";
     switch (iss.kind) {
-        .unknown_entity => w.print("query{{from=\"{s}\", path=\".\", limit=20}}", .{
+        .unknown_entity => w.print("db{{from=\"{s}\", path=\".\", limit=20}}", .{
             if (sug.len > 0) sug else "symbols",
         }) catch return error.OutOfMemory,
         .unknown_operator => w.print(
-            "query{{from=\"{s}\", where={{name={{{s}=\"...\"}}}}}}",
+            "db{{from=\"{s}\", where={{name={{{s}=\"...\"}}}}}}",
             .{ target, if (sug.len > 0) sug else "contains" },
         ) catch return error.OutOfMemory,
-        .unknown_format => w.print("query{{from=\"{s}\", format=\"{s}\"}}", .{
+        .unknown_format => w.print("db{{from=\"{s}\", format=\"{s}\"}}", .{
             target,
             if (sug.len > 0) sug else "table",
         }) catch return error.OutOfMemory,
         .unknown_agg => w.print(
-            "query{{from=\"{s}\", group=\"kind\", agg={{n={{{s}=\"*\"}}}}}}",
+            "db{{from=\"{s}\", group=\"kind\", agg={{n={{{s}=\"*\"}}}}}}",
             .{ target, if (sug.len > 0) sug else "count" },
         ) catch return error.OutOfMemory,
         .unknown_field => w.print(
-            "query{{from=\"{s}\", {s}=\"...\", limit=20}}",
+            "db{{from=\"{s}\", {s}=\"...\", limit=20}}",
             .{ target, if (sug.len > 0) sug else "path" },
         ) catch return error.OutOfMemory,
         .unknown_column => w.print(
-            "query{{from=\"{s}\", select={{\"{s}\"}}, limit=20}}",
+            "db{{from=\"{s}\", select={{\"{s}\"}}, limit=20}}",
             .{ target, if (sug.len > 0) sug else "name" },
         ) catch return error.OutOfMemory,
-        .column_alias, .files_unread => w.print("query{{from=\"{s}\", limit=20}}", .{target}) catch
+        .column_alias, .files_unread => w.print("db{{from=\"{s}\", limit=20}}", .{target}) catch
             return error.OutOfMemory,
         .ast_query_error => w.writeAll(
-            "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}",
+            "db{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}",
         ) catch return error.OutOfMemory,
     }
     return out.written();

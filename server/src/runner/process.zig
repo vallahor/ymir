@@ -10419,7 +10419,7 @@ test "reference explore: a subagent's start notice holds the start evidence only
                 "the rows above, the rows are right, and the rows and the script below add " ++
                 "no step to it.",
             "3: add_two :: proc(n: int) -> int {",
-            "text(query{from=\"refs\",path=\"src/a\",where={name=\"add_two\"}})",
+            "text(symbols{kind=\"refs\",path=\"src/a\",name=\"add_two\"})",
             "</start_evidence>",
         }) |want| {
             errdefer std.debug.print("missing: {s}\n", .{want});
@@ -12197,10 +12197,10 @@ test "runner process: query, me, parent, subagent.list and siblings read the run
     const SCRIPT =
         \\local m, p, s = me(), parent(), siblings()
         \\local c = subagent.list{}
-        \\local q = query{from='runs', limit=1}
-        \\local all = query{from='runs'}
-        \\local done = query{from='runs', where={state='done'}, select='id'}
-        \\local steps = query{from='steps', select={'plan.title', 'n'}}
+        \\local q = db{from='runs', limit=1}
+        \\local all = db{from='runs'}
+        \\local done = db{from='runs', where={state='done'}, select='id'}
+        \\local steps = db{from='steps', select={'plan.title', 'n'}}
         \\assert(tostring(q) == q.text and #q.text > 0, 'query text')
         \\return table.concat({m.id, m.state, p.id, #c, c[1].name, c[1].plan, c[1].step,
         \\  #s, s[1].id, q.count, tostring(q.more), #q.rows, all.count, tostring(all.more),
@@ -14063,12 +14063,12 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
                 .value = "cp /dev/null ../../project.db",
             },
             .text = lock ++ "touches ymir's own state (project.db); " ++
-                "read it with query{db=\"project\", sql=\"SELECT ...\"}",
+                "read it with db{target=\"project\", sql=\"SELECT ...\"}",
         },
         .{
             .call = .{ .name = "read", .arg = "path", .value = "../../project.db" },
             .text = lock ++ "reads ymir's own state (project.db); " ++
-                "read it with query{db=\"project\", sql=\"SELECT ...\"}",
+                "read it with db{target=\"project\", sql=\"SELECT ...\"}",
         },
         // A nested call with computed arguments: the call raises the lock text.
         .{
@@ -14090,7 +14090,7 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
             .call = .{ .value = "local ok, e = pcall(read, " ++
                 "json.decode('{\"path\":\"../../project.db\"}')) text(e)" },
             .text = lock ++ "reads ymir's own state (project.db); " ++
-                "read it with query{db=\"project\", sql=\"SELECT ...\"}",
+                "read it with db{target=\"project\", sql=\"SELECT ...\"}",
         },
     };
     for (cases) |case| {

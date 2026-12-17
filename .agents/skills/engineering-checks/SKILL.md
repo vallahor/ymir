@@ -51,7 +51,7 @@ description: Plan parallel work, verify lane results, and check commits before a
   as the change, including output consumers. Run the affected tests by name. After a fix,
   rerun the failed cases to reach the assertions after the first failure.
 - **Name only callable bare globals in model-visible text.** Trigger the changed hint or
-  notice in each affected tool mode (prefer `read{}`, `edit{}`, `write{}`, `grep{}`, `query{}`,
+notice in each affected tool mode (prefer `read{}`, `edit{}`, `write{}`, `grep{}`, `files{}`, `symbols{}`, `db{}`,
   `git{}`, `pr{}`, `issue{}`, `run{}`, `help()`, `continue{}`; never emit `tools.*` prefixes).
   Resolve its call names and arguments against the active registry; exercise the calls in a
   fixture without live effects. When exact wording must match a pin, compare the rendered bytes

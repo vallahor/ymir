@@ -115,13 +115,13 @@ pub fn hint(
             if (shown.len == 0 or std.mem.eql(u8, shown, ".")) {
                 return arena.print(
                     "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
-                        "query{{from=\"files\", depth=1}} lists them).{s}",
+                        "files{{depth=1}} lists them).{s}",
                     .{ shown, count, elsewhere },
                 );
             }
             return arena.print(
                 "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
-                    "query{{from=\"files\", path=\"{s}\", depth=1}} lists them).{s}",
+                    "files{{path=\"{s}\", depth=1}} lists them).{s}",
                 .{ shown, count, shown, elsewhere },
             );
         }
@@ -433,6 +433,6 @@ test "missing: large non-root nearest folder names path= in its query hint" {
     try testing.expect(std.mem.find(
         u8,
         text,
-        "query{from=\"files\", path=\"server/src\", depth=1} lists them",
+        "files{path=\"server/src\", depth=1} lists them",
     ) != null);
 }

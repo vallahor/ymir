@@ -127,25 +127,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "target", "from", "sql", "args", "of", "where", "select", "order", "limit", "continue", "schema" },
     },
     .{
-        .name = "query",
-        .kind = .builtin,
-        .summary = "Query files, symbols, AST, git, configs, logs, Ymir state (sessions, " ++
-            "runs, events, messages, mail, plans, steps, backlog, decisions, lessons, settings; " ++
-            "of= for another session), and sqlite tables (db=); where ops: {contains|icontains|" ++
-            "like|prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|[\"not\"]=...}; " ++
-            "order=\"col\"|\"-col\"|{\"-col\"}; files supports kind=\"dir\" and paths=d.qid.",
-        .signature = "query{from, path?, paths?, glob?, where?, select?, order?, limit?, of?, db?}",
-        .example = "local r = query{from=\"sessions\", limit=10}",
-        .tags = &.{
-            "sql", "ast",    "symbols",  "files",    "dirs", "json",
-            "git", "search", "pipeline", "sessions", "ymir", "backlog",
-        },
-        .args = &.{
-            "from",   "path",  "paths", "glob", "where",
-            "select", "order", "limit", "of",   "db",
-        },
-    },
-    .{
         .name = "read",
         .kind = .builtin,
         .summary = "Read file slices, whole files, JSON/JSONL, outlines, symbols, regions, " ++
@@ -568,17 +549,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "caches", "dir" },
     },
     .{
-        .name = "query",
-        .kind = .builtin,
-        .summary = "Run one read-only SQL SELECT or schema=true on a SQLite DB via " ++
-            "query{db=..., schema=true|sql=...} (prefer query{from=...} for Ymir " ++
-            "sessions/runs/events/messages/plans/backlog).",
-        .signature = "query{db, sql?, args?, limit?, schema?, of?, project?}",
-        .example = "text(query{db=\"app.db\", schema=true})",
-        .tags = &.{ "db", "sqlite", "sql", "select", "schema" },
-        .args = &.{ "db", "sql", "args", "limit", "schema", "of", "project" },
-    },
-    .{
         .name = "pick",
         .kind = .builtin,
         .summary = "Project selected fields from a structured result or list of records.",
@@ -599,7 +569,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "sort_by(list, key?, \"asc\"|\"desc\"?) | take(list, n, off?) | sum(list, key?) | " ++
             "stats(list, key?) | first(list, pred?) | index_by(list, key) | keys(t) | " ++
             "values(t) | split(text, sep?) | join(list, sep?)",
-        .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
+        .example = "local r = symbols{path=\"src\"}; " ++
             "return r:filter({kind=\"function\"}):sort_by(\"line\", \"desc\"):take(15)",
         .tags = &.{
             "filter",   "map",      "flat_map", "partition", "or_else", "count",    "count_by",
@@ -636,7 +606,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "rules",
         .kind = .builtin,
         .summary = "Ymir routing & guardrails: When reading/searching -> " ++
-            "use read{}/grep{}/query{} (not run{}); read before edit & keep minimal diff; " ++
+            "use read{}/grep{}/files{}/symbols{}/db{} (not run{}); read before edit & keep minimal diff; " ++
             "verify with check{} then tests{} before done{}; " ++
             "privacy/safety -> no secrets, real handles, or home paths.",
         .signature = "help(\"rules\")",

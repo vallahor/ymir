@@ -261,15 +261,15 @@ pub fn execute(
         if (req.table != .diff and req.table != .hunks) {
             return file_query.fail_result(
                 "Error: git_query: \"staged\" is supported only for \"diff\" and \"hunks\".\n" ++
-                    "Next step: query{from=\"diff\", staged=true} or " ++
-                    "query{from=\"hunks\", staged=true}",
+                    "Next step: db{from=\"diff\", staged=true} or " ++
+                    "db{from=\"hunks\", staged=true}",
             );
         }
         if (req.rev.len > 0 or req.range.len > 0 or req.base.len > 0) {
             return file_query.fail_result(
                 "Error: git_query: \"staged\" cannot be combined with " ++
                     "\"rev\", \"range\", or \"base\".\n" ++
-                    "Next step: query{from=\"diff\", staged=true}",
+                    "Next step: db{from=\"diff\", staged=true}",
             );
         }
     }
@@ -1807,7 +1807,7 @@ test "git_query: TOON/fx2 rawtail, fuzzy unknown table Error/Next step, and Cont
     try testing.expect(std.mem.startsWith(u8, bad_res.error_text, "Error: "));
     try testing.expect(std.mem.find(u8, bad_res.error_text, "did you mean \"commits\"") != null);
     try testing.expect(
-        std.mem.find(u8, bad_res.error_text, "Next step: query{from=\"commits\"") != null,
+        std.mem.find(u8, bad_res.error_text, "Next step: db{from=\"commits\"") != null,
     );
 
     // 2. finish_pipeline emits rawtail subject:raw for commits and scales rows with ContextBudget.

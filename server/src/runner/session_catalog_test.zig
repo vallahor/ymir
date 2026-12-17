@@ -1004,7 +1004,7 @@ test "explore reference: the first search runs once per request and can be off" 
                 try reference_contains(result.text, " add_two (tests: src/a/a_test.odin)\n" ++
                     "3: add_two :: proc(n: int) -> int {");
                 const occurrence =
-                    "query{from=\"refs\",path=\"src/a\",where={name=\"add_two\"}}";
+                    "symbols{kind=\"refs\",path=\"src/a\",name=\"add_two\"}";
                 try reference_contains(result.text, occurrence);
                 const heading = "Definitions this request names";
                 const definition = std.mem.find(u8, result.text, heading) orelse
@@ -1738,7 +1738,7 @@ test "ledger harness reference: a fold carries only shown scout evidence" {
     } }} } };
     const note = try fold_scout.recovery(arena, store, opts);
     const line = try arena.print("the fold dropped scout context {s} (scope: src); " ++
-        "recall it with query{{recall=\"{s}\"}}", .{ id, id });
+        "recall it with db{{recall=\"{s}\"}}", .{ id, id });
     try reference_contains(note, line);
     try testing.expectEqual(1, std.mem.count(u8, note, "Hint: "));
     const run = opts.run;
@@ -2584,7 +2584,7 @@ fn ledger_tooling_case(
     const tree_line = try arena.print("Tree-sitter covers {s}:", .{tree_sitter});
     try testing.expectEqual(has_tree_sitter, std.mem.find(u8, system, tree_line) != null);
     try testing.expectEqual(has_tree_sitter, std.mem.find(u8, desc, description.TS_LINE) != null);
-    try reference_contains(desc, "Query: query{from=...");
+    try reference_contains(desc, "Query: files{}, symbols{}, db{}");
 }
 // reference: src/agent_core/tooling_test.odin:38
 test "ledger tools: tooling without a grammar or server" {

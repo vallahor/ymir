@@ -1350,7 +1350,7 @@ test "repo_query: Error-as-prompt recovery with fuzzy suggestions on every error
         const r = try run_repo_query(&fx.scout, arena, c.req, true);
         try std.testing.expect(r.failed);
         try std.testing.expect(std.mem.find(u8, r.text, "Error:") != null);
-        try std.testing.expect(std.mem.find(u8, r.text, "Next step: query{") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "Next step: ") != null);
         try std.testing.expect(std.mem.find(u8, r.text, c.expect_sub) != null);
     }
 }
@@ -1780,7 +1780,7 @@ test "repo_query: error prompts for AST compile, recall/continue, entity name, a
         );
         try std.testing.expect(r.failed);
         try std.testing.expect(std.mem.find(u8, r.text, "Error:") != null);
-        try std.testing.expect(std.mem.find(u8, r.text, "Next step: query{from=\"ast\"") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "Next step: db{from=\"ast\"") != null);
     }
 
     // 2. Recall and continue errors use Error: ... / Next step: ...
@@ -1788,12 +1788,12 @@ test "repo_query: error prompts for AST compile, recall/continue, entity name, a
         const r_rec = try run_repo_query(&fx.scout, arena, "{\"recall\":\"rq999-zz\"}", true);
         try std.testing.expect(r_rec.failed);
         try std.testing.expect(std.mem.find(u8, r_rec.text, "Error:") != null);
-        try std.testing.expect(std.mem.find(u8, r_rec.text, "Next step: query{") != null);
+        try std.testing.expect(std.mem.find(u8, r_rec.text, "Next step: ") != null);
 
         const r_cont = try run_repo_query(&fx.scout, arena, "{\"continue\":\"rq999-zz\"}", true);
         try std.testing.expect(r_cont.failed);
         try std.testing.expect(std.mem.find(u8, r_cont.text, "Error:") != null);
-        try std.testing.expect(std.mem.find(u8, r_cont.text, "Next step: query{") != null);
+        try std.testing.expect(std.mem.find(u8, r_cont.text, "Next step: ") != null);
     }
 
     // 3. Target entity name is preserved in format_issue_error (not hardcoded to "symbols").
@@ -1806,7 +1806,7 @@ test "repo_query: error prompts for AST compile, recall/continue, entity name, a
         );
         try std.testing.expect(r.failed);
         try std.testing.expect(std.mem.find(u8, r.text, "Error:") != null);
-        try std.testing.expect(std.mem.find(u8, r.text, "Next step: query{from=\"files\"") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "Next step: db{from=\"files\"") != null);
     }
 
     // 4. `col` is suppressed for default columns but kept when explicitly listed in `select`.

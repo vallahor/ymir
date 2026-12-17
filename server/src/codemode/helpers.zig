@@ -29,7 +29,6 @@ const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../subagent/red_green.zig");
 const git_ops = @import("../git/ops.zig");
-const query_sql = @import("../runner/query_sql.zig");
 const subagent_query = @import("../subagent/query.zig");
 const os_tag = @import("builtin").os.tag;
 const Eval = eval.Eval;
@@ -44,7 +43,6 @@ pub const Helper = @import("tool_names.zig").Helper;
 pub const COORDINATION = [_]Helper{
     .wait,
     .msg,
-    .query,
     .files,
     .symbols,
     .db,
@@ -122,8 +120,11 @@ const SYMBOLS_FIELDS = [_][]const u8{
     "not_inside", "captures", "rev",       "range",   "base",  "staged",
 } ++ QUERY_OPTS_FIELDS;
 const DB_FIELDS = [_][]const u8{
-    "target", "from",  "sql",  "args",   "of",     "project", "with", "queries",
-    "rev",    "range", "base", "staged", "window", "tail",    "name",
+    "target",     "from",     "sql",     "args",     "of",     "project",   "with",    "queries",
+    "rev",        "range",    "base",    "staged",   "window", "tail",      "name",    "path",
+    "paths",      "files",    "glob",    "lang",     "id",     "match",     "pattern", "inside",
+    "not_inside", "contains", "literal", "captures", "symbol", "from_line", "to_line", "callee",
+    "to",         "pipe",     "on",      "keep",
 } ++ QUERY_OPTS_FIELDS;
 /// The fields of git and git_data.
 const GIT_FIELDS = [_][]const u8{
@@ -367,25 +368,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "msg{to?, text, call?, reply?, urgent?}",
         .returns = "{resumed?, text}",
     },
-    .query = .{
-        .fields = &.{
-            "from",     "db",        "sql",     "schema",     "args",
-            "path",     "paths",     "files",   "glob",       "lang",
-            "where",    "select",    "group",   "agg",        "having",
-            "order",    "limit",     "offset",  "count",      "format",
-            "by",       "value",     "slice",   "full",       "with",
-            "continue", "cursor",    "recall",  "queries",    "id",
-            "match",    "pattern",   "inside",  "not_inside", "contains",
-            "literal",  "captures",  "of",      "project",    "partial",
-            "rev",      "range",     "base",    "staged",     "window",
-            "symbol",   "from_line", "to_line", "callee",     "tail",
-            "to",       "pipe",      "on",      "keep",
-        },
-        .aliases = @typeInfo(query_sql.TopAlias).@"enum".field_names,
-        .usage = "query{from|continue|recall|queries, db?, schema?, sql?, args?, " ++
-            "path?, where?, select?, agg?, group?, limit?}",
-        .returns = "{rows, count, more, qid?, columns?, text}",
-    },
     .files = .{
         .fields = &FILES_FIELDS,
         .aliases = &.{ "type", "modified", "dir" },
@@ -408,7 +390,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{
         .fields = &DB_FIELDS,
-        .aliases = &.{ "db", "table", "query", "q", "params", "path" },
+        .aliases = &.{ "db", "table", "query", "q", "params" },
         .usage = "db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, " ++
             "from?, sql?, args?, of?, where?, select?, order?, limit?, continue?, schema?}",
         .returns = "{rows, count, more, qid?, columns?, text}",
@@ -767,7 +749,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .subagent_handoff = null,
     .subagent_cleanup = null,
     .msg = null,
-    .query = null,
     .files = null,
     .symbols = null,
     .changes = null,
@@ -1116,8 +1097,7 @@ fn check_named_form(
             );
         }
         const k = value.as_str(&ev.o, next.k);
-        const files_top_ok = helper == .query and is_files_top_filter(k) and
-            is_query_from_files(ev, t.u.t);
+        const files_top_ok = helper == .files and is_files_top_filter(k);
         const known = if (form.custom_fields) named: {
             if (std.mem.eql(u8, k, "expect")) break :named true;
             for (fields) |field| {
@@ -1167,7 +1147,7 @@ fn check_named_form(
                 "unknown field {s} ({s})",
                 .{ k, done_unknown_field_where(k) },
             ));
-        } else if (helper == .query and is_query_column_hint(k)) {
+        } else if ((helper == .files or helper == .symbols or helper == .db) and is_query_column_hint(k)) {
             try problems.append(ev.arena, try ev.arena.print(
                 "unknown field {s} (put column filters inside where={{{s}=...}})",
                 .{ k, k },
@@ -1243,18 +1223,6 @@ const Required = struct { field: []const u8, choice: []const u8 = "" };
 fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
     return switch (helper) {
         .msg => &.{.{ .field = "text" }},
-        .query => if (get(ev, t, "continue").kind != .nil or
-            get(ev, t, "recall").kind != .nil or
-            get(ev, t, "queries").kind != .nil or
-            (get(ev, t, "db").kind != .nil and
-                (value.truthy(get(ev, t, "schema")) or get(ev, t, "sql").kind != .nil)))
-            &.{}
-        else
-            &.{.{
-                .field = "from",
-                .choice = "entity/table/qid, db=... with schema=true/sql=..., " ++
-                    "or continue=/recall=/queries=",
-            }},
         .done => &.{.{ .field = "status" }},
         // schema=true, from/table, continue/recall/queries, or sql satisfies db{}.
         .db => if (value.truthy(get(ev, t, "schema")) or
@@ -1342,11 +1310,6 @@ pub const FilesTopFilter = enum { kind, depth };
 
 pub fn is_files_top_filter(key: []const u8) bool {
     return std.meta.stringToEnum(FilesTopFilter, key) != null;
-}
-
-fn is_query_from_files(ev: *Eval, tbl: TableId) bool {
-    const from_v = get(ev, tbl, "from");
-    return from_v.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, from_v), "files");
 }
 
 /// Known query table columns that models commonly misplace at top-level instead of inside `where`.
@@ -1712,14 +1675,15 @@ pub fn db_uses_query_backend(ev: *Eval, fields: Value) bool {
         "target",   "from",   "where",  "select",  "order",  "group",  "agg",
         "having",   "format", "by",     "value",   "slice",  "full",   "with",
         "continue", "cursor", "recall", "queries", "count",  "offset", "partial",
-        "rev",      "range",  "base",   "staged",  "window", "tail",
+        "rev",      "range",  "base",   "staged",  "window", "tail",   "to",
+        "pipe",     "on",     "keep",
     }) |key| {
         if (get(ev, t, key).kind != .nil) return true;
     }
     return false;
 }
 
-/// Rewrites `db{}` target/name aliases into `query{db=...}` before dispatching through `.query`.
+/// Rewrites `db{}` target/name aliases into `db=` before dispatching to `query_with`.
 pub fn normalize_db_for_query(ev: *Eval, fields: Value) LuaFailure!void {
     if (fields.kind != .table) return;
     const t = fields.u.t;
@@ -1788,11 +1752,17 @@ fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
         }
     }
     const dest = if (db_uses_query_backend(ev, value.table_value(t))) "target" else "name";
-    for ([_][]const u8{ "db", "path" }) |alias_name| {
-        const given = get(ev, t, alias_name);
-        if (given.kind == .nil) continue;
-        if (get(ev, t, dest).kind == .nil) try put(ev, t, dest, given);
-        try put(ev, t, alias_name, NIL);
+    const db_alias = get(ev, t, "db");
+    if (db_alias.kind != .nil) {
+        if (get(ev, t, dest).kind == .nil) try put(ev, t, dest, db_alias);
+        try put(ev, t, "db", NIL);
+    }
+    if (get(ev, t, "from").kind == .nil) {
+        const path_alias = get(ev, t, "path");
+        if (path_alias.kind != .nil) {
+            if (get(ev, t, dest).kind == .nil) try put(ev, t, dest, path_alias);
+            try put(ev, t, "path", NIL);
+        }
     }
 }
 
@@ -2427,8 +2397,8 @@ fn pick_known(
             return eval.throw(
                 ev,
                 try ev.arena.print(
-                    "pick: field {s} not in query{{from=\"{s}\"}} columns; fields: {s}; " ++
-                        "pass select={{...}} to query{{from=\"{s}\"}}",
+                    "pick: field {s} not in db{{from=\"{s}\"}} columns; fields: {s}; " ++
+                        "pass select={{...}} to db{{from=\"{s}\"}}",
                     .{ unsel_list, ent, fields_list, ent },
                 ),
             );
@@ -2437,7 +2407,7 @@ fn pick_known(
             ev,
             try ev.arena.print(
                 "pick: unknown field {s}; unselected schema field {s} " ++
-                    "(pass select={{...}} to query{{from=\"{s}\"}}); fields: {s}",
+                    "(pass select={{...}} to db{{from=\"{s}\"}}); fields: {s}",
                 .{
                     try std.mem.join(ev.arena, ", ", missing.items),
                     unsel_list,
@@ -6948,7 +6918,7 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             "\"select\":[\"pid\",\"ppid\",\"etime\",\"rss_kb\",\"job\",\"cmd\"]}}",
         .{ std.json.fmt(query_match, .{}), PROCS_MAX },
     );
-    const r = try link.call(link.context, ev.arena, .query, request, c.context.stop, null);
+    const r = try link.call(link.context, ev.arena, .db, request, c.context.stop, null);
     if (r.failed) return c.failf("procs: {s}", .{r.text});
     const parsed = std.json.parseFromSliceLeaky(
         struct { rows: []const ProcRow = &.{} },

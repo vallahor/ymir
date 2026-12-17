@@ -340,7 +340,7 @@ test "scout query: body from occurrences keeps spans and evidence" {
         "```\n2: alpha :: proc() {\n3: \tmarker()\n4: }\n```\n",
         "5: beta :: proc() {\n6: \tmarker()\n",
         "Evidence s1-",
-        "; recall: query{recall=\"s1-",
+        "; recall: db{recall=\"s1-",
     }) |expected| try expect_contains(shown, expected);
     try expect_count(shown, "beta :: proc() {", 1);
 }
@@ -1545,7 +1545,7 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     try testing.expect(!first.failed);
     try testing.expectStringStartsWith(
         first.text,
-        "Evidence s1-ab (src); recall: query{recall=\"s1-ab\"}\nb (body): ok\n",
+        "Evidence s1-ab (src); recall: db{recall=\"s1-ab\"}\nb (body): ok\n",
     );
     const again = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
     try testing.expectStringStartsWith(
@@ -1601,7 +1601,7 @@ test "scout query: exact recall across edit and ownership" {
         \\{"id":"b","op":"body","from":"s"}],"view":"full"}
     , false);
     try testing.expect(!first.failed);
-    const header = "Evidence s1-ab (src); recall: query{recall=\"s1-ab\"}\n";
+    const header = "Evidence s1-ab (src); recall: db{recall=\"s1-ab\"}\n";
     try testing.expectStringStartsWith(first.text, header);
     const retained = first.text[header.len..];
     try expect_contains(retained, "return 7");
@@ -2726,7 +2726,7 @@ test "scout tool: read scope stop hides denied paths and does not offer a rerun"
     , false);
     try testing.expect(!result.failed);
     try expect_text(
-        "Evidence s1-ab (src); recall: query{recall=\"s1-ab\"}\n" ++
+        "Evidence s1-ab (src); recall: db{recall=\"s1-ab\"}\n" ++
             "o (occurrences): no_match; partial\n" ++
             "  Stopped: read scope; 0 files searched; no match here does not establish absence. " ++
             "Next: denied paths stay unread; no rerun reaches them\n",
@@ -2790,7 +2790,7 @@ test "scout tool: discovery prints a runnable retained body example" {
     try testing.expectStringStartsWith(handle, "scout:");
     try expect_text(try arena.print("{s}:t1", .{handle}), target);
     try expect_text(try arena.print(
-        "Evidence s1-ab (src); recall: query{{recall=\"s1-ab\"}}\n" ++
+        "Evidence s1-ab (src); recall: db{{recall=\"s1-ab\"}}\n" ++
             "s (symbols): ok\n  \"src/util.zig\"[1]{{lines,kind,name,target}}:\n" ++
             "    5-7,function,use,t1\n  body: scout{{path=\"src\"," ++
             "expand={{result_id=\"{s}\",targets={{\"{s}\"}},op=\"body\"}},view=\"full\"}}\n",
@@ -3342,7 +3342,7 @@ test "scout tool: investigations return fresh named evidence and metadata withou
     const listing = try fixture.scout.call(arena, listing_args, true);
     try testing.expect(!listing.failed);
     try expect_text(try arena.print(
-        "Evidence s3-ab (src); recall: query{{recall=\"s3-ab\"}}\n" ++
+        "Evidence s3-ab (src); recall: db{{recall=\"s3-ab\"}}\n" ++
             "investigation_id: {s}\nseed (symbols) [stored; not executed]\n" ++
             "body (body) [stored; not executed]\nhits (occurrences) [stored; not executed]\n",
         .{handle},

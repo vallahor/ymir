@@ -535,9 +535,9 @@ test "commitment verb: query from commitments and commitment_parts returns rows"
 
     const out = try f.run(
         \\-- Query before table exists returns 0 rows cleanly.
-        \\local q0 = query{from='commitments'}
+        \\local q0 = db{from='commitments'}
         \\assert(q0.count == 0)
-        \\local qp0 = query{from='commitment_parts'}
+        \\local qp0 = db{from='commitment_parts'}
         \\assert(qp0.count == 0)
         \\
         \\local c1 = commitment{
@@ -546,7 +546,7 @@ test "commitment verb: query from commitments and commitment_parts returns rows"
         \\commitment{id=c1.id, state='in_lane', run='yw_1', branch='ymir/yw_1'}
         \\commitment{id=c1.id, part='code', state='merged', commit='sha_code'}
         \\
-        \\local q1 = query{
+        \\local q1 = db{
         \\  from='commitments',
         \\  where={kind='fix', state_tag='in_lane'},
         \\  select={
@@ -562,7 +562,7 @@ test "commitment verb: query from commitments and commitment_parts returns rows"
         \\assert(q1.rows[1].run == 'yw_1')
         \\assert(q1.rows[1].branch == 'ymir/yw_1')
         \\
-        \\local qp1 = query{
+        \\local qp1 = db{
         \\  from='commitment_parts',
         \\  where={kind='code', state_tag='merged'},
         \\  select={'commitment', 'kind', 'state_tag', 'commit'},
@@ -628,7 +628,7 @@ test "commitment verb: subagent add with run and file with run or state are refu
         \\local exp_add = 'commitment: only main and orchestrator sessions may set run on add; '
         \\  .. 'ask your orchestrator (msg) if you need one owned'
         \\assert(msg_add == exp_add, tostring(msg_add))
-        \\assert(query{from='commitments'}.count == 0)
+        \\assert(db{from='commitments'}.count == 0)
         \\
         \\local ok_fr, msg_fr = pcall(commitment, {
         \\  file = {
@@ -638,7 +638,7 @@ test "commitment verb: subagent add with run and file with run or state are refu
         \\})
         \\assert(not ok_fr, 'subagent file with run must be refused')
         \\assert(msg_fr == 'commitment: file[2]: unknown field "run"', tostring(msg_fr))
-        \\assert(query{from='commitments'}.count == 0)
+        \\assert(db{from='commitments'}.count == 0)
         \\
         \\local ok_fs, msg_fs = pcall(commitment, {
         \\  file = {
@@ -647,7 +647,7 @@ test "commitment verb: subagent add with run and file with run or state are refu
         \\})
         \\assert(not ok_fs, 'file with state must be refused')
         \\assert(msg_fs == 'commitment: file[1]: unknown field "state"', tostring(msg_fs))
-        \\assert(query{from='commitments'}.count == 0)
+        \\assert(db{from='commitments'}.count == 0)
         \\return 'ok'
     );
     try testing.expectEqualStrings("ok", w_out);
@@ -739,7 +739,7 @@ test "commitment verb: merged, verified or dropped commitment closes its linked 
 
     const out = try f.run(
         \\local function req(id)
-        \\  local q = query{from='requests', where={id=id}, select={'id', 'state', 'done_ref'}}
+        \\  local q = db{from='requests', where={id=id}, select={'id', 'state', 'done_ref'}}
         \\  return q.rows[1]
         \\end
         \\local r1 = request{text='Fix the scroll'}
@@ -1040,11 +1040,11 @@ test "commitments S2: lane merge, open-part guard, requests view and queries wor
     // Verify queries: requests, backlog, commitments, commitment_parts all work cleanly together.
     const mid = try f.run(
         \\-- Default requests ordering puts open/in_lane rows ahead of done/rejected.
-        \\local reqs_def = query{from='requests', select={'id', 'state'}}
+        \\local reqs_def = db{from='requests', select={'id', 'state'}}
         \\assert(reqs_def.count == 4, tostring(reqs_def.count))
         \\assert(reqs_def.rows[1].id == 3 and reqs_def.rows[1].state == 'in_lane')
         \\
-        \\local reqs = query{
+        \\local reqs = db{
         \\  from='requests', select={'id', 'kind', 'state', 'done_ref'}, order='id',
         \\}
         \\assert(reqs.count == 4, tostring(reqs.count))
@@ -1055,14 +1055,14 @@ test "commitments S2: lane merge, open-part guard, requests view and queries wor
         \\assert(reqs.rows[3].id == 3 and reqs.rows[3].state == 'in_lane')
         \\assert(reqs.rows[4].id == 4 and reqs.rows[4].state == 'rejected')
         \\
-        \\local bl = query{from='backlog', select={'id', 'kind', 'state'}, order='id'}
+        \\local bl = db{from='backlog', select={'id', 'kind', 'state'}, order='id'}
         \\assert(bl.count == 5, tostring(bl.count))
         \\assert(bl.rows[5].kind == 'task' and bl.rows[5].state == 'open')
         \\
-        \\local cm = query{from='commitments', select={'id', 'state_tag'}}
+        \\local cm = db{from='commitments', select={'id', 'state_tag'}}
         \\assert(cm.count == 1 and cm.rows[1].state_tag == 'open')
         \\
-        \\local cp = query{
+        \\local cp = db{
         \\  from='commitment_parts', select={'commitment', 'kind', 'state_tag'}, order='kind',
         \\}
         \\assert(cp.count == 2)
@@ -1095,15 +1095,15 @@ test "commitments S2: lane merge, open-part guard, requests view and queries wor
     // Fold/requests view now omits all closed requests; only the open backlog task remains.
     const block_end = try backlog.block_lines(f.coord.planner_db, arena, "p1");
     try testing.expect(std.mem.find(u8, block_end, "Code and bench work") == null);
-    try testing.expect(std.mem.find(u8, block_end, "1 more: query{from=\"backlog\"}") != null);
+    try testing.expect(std.mem.find(u8, block_end, "1 more: db{from=\"backlog\"}") != null);
 
     // Verify final query states across requests, commitments, and backlog.
     const fin = try f.run(
-        \\local r3 = query{from='requests', where={id=3}, select={'state', 'done_ref'}}.rows[1]
+        \\local r3 = db{from='requests', where={id=3}, select={'state', 'done_ref'}}.rows[1]
         \\assert(r3.state == 'done' and r3.done_ref == 'sha_bench')
-        \\local c1 = query{from='commitments', where={id=1}, select={'state_tag', 'commit'}}.rows[1]
+        \\local c1 = db{from='commitments', where={id=1}, select={'state_tag', 'commit'}}.rows[1]
         \\assert(c1.state_tag == 'merged' and c1.commit == 'sha_bench')
-        \\local bl_open = query{from='backlog', where={state='open'}, select={'kind'}}
+        \\local bl_open = db{from='backlog', where={state='open'}, select={'kind'}}
         \\assert(bl_open.count == 1 and bl_open.rows[1].kind == 'task')
         \\return 'ok'
     );
@@ -1333,11 +1333,11 @@ test "commitments S3: green gate tag verifies ancestor merged commitments and cl
         std.meta.activeTag(got_parts.parts[1].state),
     );
 
-    // Tag green/F on F: query{from="commitments"} reconciles on first sight without check=true.
+    // Tag green/F on F: db{from="commitments"} reconciles on first sight without check=true.
     const green_f = try arena.print("green/{s}", .{sha_f});
     _ = try test_git_ok(arena, repo_path, &.{ "tag", green_f, sha_f });
     const q_script = try arena.print(
-        \\local row = query{{
+        \\local row = db{{
         \\  from='commitments',
         \\  where={{id={d}}},
         \\  select={{'state_tag', 'commit', 'test'}},
@@ -1561,7 +1561,7 @@ test "commitments S4: file=PATH imports queue markdown once and skips duplicates
         \\local r3 = commitment{file='./.ymir/local/runs/queue-test.md'}
         \\assert(r3.added == 0 and r3.skipped == 4, r3.text)
         \\
-        \\local q = query{from='commitments'}
+        \\local q = db{from='commitments'}
         \\assert(q.count == 4, 'expected 4 rows, got ' .. tostring(q.count))
         \\
         \\-- Own #1 so we verify moved items are still not re-imported.
@@ -1606,7 +1606,7 @@ test "commitments S4: file=PATH imports queue markdown once and skips duplicates
         \\local ok_kind, msg_kind = pcall(commitment, {file='simple.md', kind='nope'})
         \\assert(not ok_kind and msg_kind:find('invalid kind', 1, true) ~= nil, msg_kind)
         \\
-        \\local q = query{from='commitments', order='id'}
+        \\local q = db{from='commitments', order='id'}
         \\assert(q.count == 7, 'expected 7 rows, got ' .. tostring(q.count))
         \\assert(q.rows[1].state_tag == 'owned', tostring(q.rows[1].state_tag))
         \\return 'ok'

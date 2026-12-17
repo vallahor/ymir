@@ -1022,7 +1022,7 @@ fn block_targets(
         for (resolved.items[0..@min(resolved.items.len, 2)]) |x| {
             try b.print(
                 arena,
-                "text(query{{from=\"refs\",path={f},where={{name={f}}}}})\n",
+                "text(symbols{{kind=\"refs\",path={f},name={f}}})\n",
                 .{ quoted(folder_of(x.defs[0].path)), quoted(bare(x.name)) },
             );
         }
@@ -1035,7 +1035,7 @@ fn block_targets(
         q += 1;
         try b.print(
             arena,
-            "text(query{{from=\"refs\",path={f},where={{name={f}}}}})\n",
+            "text(symbols{{kind=\"refs\",path={f},name={f}}})\n",
             .{ quoted(folder_of(x.defs[0].path)), quoted(bare(x.name)) },
         );
     }
@@ -1045,7 +1045,7 @@ fn block_targets(
             q += 1;
             try b.print(
                 arena,
-                "text(query{{from=\"refs\",path={f},where={{name={f}}}}})\n",
+                "text(symbols{{kind=\"refs\",path={f},name={f}}})\n",
                 .{ quoted(path), quoted(bare(x.name)) },
             );
         }
@@ -1390,8 +1390,8 @@ test "harness explore: the first block shows the bodies, the tests, the missing 
         \\No definition under . for: missing_name
         \\
     ++ NEXT ++
-        \\text(query{from="refs",path="src/a",where={name="add_two"}})
-        \\text(query{from="refs",path="src/a/a_test.zig",where={name="add_two"}})
+        \\text(symbols{kind="refs",path="src/a",name="add_two"})
+        \\text(symbols{kind="refs",path="src/a/a_test.zig",name="add_two"})
         \\
     , text);
 }
@@ -1431,7 +1431,7 @@ test "harness explore: a nested JSON key is no second definition of a name" {
         \\1: pub fn json_named() void {}
         \\
     ++ NEXT ++
-        "text(query{from=\"refs\",path=\"src/d\",where={name=\"json_named\"}})\n", text);
+        "text(symbols{kind=\"refs\",path=\"src/d\",name=\"json_named\"})\n", text);
 }
 
 test "harness explore: a request without a known name gives no block" {
@@ -1490,7 +1490,7 @@ test "reference read and explore: handoff shows uses, tests and a callers script
     try testing.expect(std.mem.endsWith(
         u8,
         body,
-        "text(query{from=\"refs\",path=\"src/h\",where={name=\"top\"}})\n",
+        "text(symbols{kind=\"refs\",path=\"src/h\",name=\"top\"})\n",
     ));
     const first = try block(arena, &fixture.context, ".", &.{"top"}, &.{}, null, .next);
     try testing.expect(std.mem.find(u8, first, wants[1]) == null);
@@ -1518,7 +1518,7 @@ test "harness explore: the start section holds the bodies, what they use, the te
         \\4:     _ = a.add_two(1);
         \\
     ++ HANDOFF_NEXT ++
-        \\text(query{from="refs",path="src/a",where={name="add_two"}})
+        \\text(symbols{kind="refs",path="src/a",name="add_two"})
         \\
     ++ HANDOFF_END, try start_section(arena, body, true));
     // Not mapped: no mapped line.

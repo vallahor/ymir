@@ -7473,7 +7473,8 @@ test "codemode stage2a: wait_loop auto-rewait status indicators and continue{run
 test "codemode prefetch: may_have_prefetch_reads recognizes bare read globals" {
     try testing.expect(codemode.may_have_prefetch_reads("read{path=\"src/a.zig\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("grep{pattern=\"foo\"}"));
-    try testing.expect(codemode.may_have_prefetch_reads("query{from=\"files\"}"));
+    try testing.expect(codemode.may_have_prefetch_reads("files{path=\"src\"}"));
+    try testing.expect(codemode.may_have_prefetch_reads("symbols{path=\"src\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("git{hunks=true}"));
     try testing.expect(codemode.may_have_prefetch_reads("read{path=\"src/a.zig\"}"));
     try testing.expect(!codemode.may_have_prefetch_reads("local x = 1 + 2; return x"));
@@ -12579,7 +12580,7 @@ test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + d
             deadline_ms: ?i64,
         ) std.mem.Allocator.Error!Result {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (helper == .query) {
+            if (helper == .db) {
                 return query_sql.run_sql_query(self.place, self.io, alloc, args_json, .{
                     .stop = stop,
                     .deadline_ms = deadline_ms,
@@ -12607,15 +12608,15 @@ test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + d
     o.root = root;
     o.coordination = .{ .context = &desk, .call = Desk.call };
 
-    // 1. query{db=..., schema=true} lists schema + .ymir/notes.json note.
-    try r.go("local s = query{db='app.db', schema=true}\ntext(s)", o);
+    // 1. db{target=..., schema=true} lists schema + .ymir/notes.json note.
+    try r.go("local s = db{target='app.db', schema=true}\ntext(s)", o);
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "widgets");
     try expect_has(r.result.text, "inventory rows");
 
-    // 2. query{db=..., sql=..., args=...} returns {columns, rows, count, more, text}.
+    // 2. db{target=..., sql=..., args=...} returns {columns, rows, count, more, text}.
     try r.go(
-        \\local q = query{db='app.db', sql='SELECT id, label FROM widgets WHERE id = ?', args={2}}
+        \\local q = db{target='app.db', sql='SELECT id, label FROM widgets WHERE id = ?', args={2}}
         \\assert(q.count == 1 and q.columns[2] == 'label' and q.rows[1].label == 'bolt')
         \\text(q)
     , o);
@@ -12623,17 +12624,16 @@ test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + d
     try expect_has(r.result.text, "bolt");
     // A string counts a pattern in the text of the result; a match table counts its rows.
     try r.go(
-        \\local q = query{db='app.db', sql='SELECT id, label FROM widgets'}
+        \\local q = db{target='app.db', sql='SELECT id, label FROM widgets'}
         \\return table.concat({count(q), count(q, {label = 'bolt'}), count(q, 'bolt'),
         \\  count(q, 'label'), count(q.rows, 'label'), count(q.rows, 'bolt')}, ' ')
     , o);
     try testing.expectEqualStrings("2 1 0 2 2 0", r.result.text);
 
     // 3. Writes are refused via read-only SQLite authorizer.
-    try r.go("query{db='app.db', sql='INSERT INTO widgets VALUES (3, \"nut\")'}", o);
+    try r.go("db{target='app.db', sql='INSERT INTO widgets VALUES (3, \"nut\")'}", o);
     try testing.expect(r.result.failed);
     try expect_has(r.result.text, "only one SELECT");
-
     // 4. First-class db{} global routes declarative/target queries through query_sql.
     try r.go("local s = db{target='app.db', schema=true}\ntext(s)", o);
     try testing.expect(!r.result.failed);
@@ -13686,12 +13686,16 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
             @memcpy(self.last_buf[0..n], args_json[0..n]);
             self.last_len = n;
             return switch (helper) {
-                .query => .{
+                .files, .symbols => .{
                     .text = "ok-query",
                     .details_json = "{\"rows\":[{\"path\":\"src/a.zig\",\"name\":\"foo\",\"line\":10}]," ++
                         "\"count\":1,\"more\":false,\"qid\":\"q1-fa\",\"text\":\"ok-query\"}",
                 },
-                .db => .{
+                .db => if (std.mem.find(u8, args_json, "\"from\":") != null) .{
+                    .text = "ok-query",
+                    .details_json = "{\"rows\":[{\"path\":\"src/a.zig\",\"name\":\"foo\",\"line\":10}]," ++
+                        "\"count\":1,\"more\":false,\"qid\":\"q1-fa\",\"text\":\"ok-query\"}",
+                } else .{
                     .text = "ok-db",
                     .details_json = "{\"rows\":[{\"n\":42}],\"columns\":[\"n\"]}",
                 },
@@ -13726,7 +13730,7 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
     try r.go("local f = files{path='src', depth=1, limit=5}; return f.count .. '|' .. f.more .. '|' .. f.qid", o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("1|false|q1-fa", r.result.text);
-    try testing.expectEqual(@as(?cm_helpers.Helper, .query), coord.last_helper);
+    try testing.expectEqual(@as(?cm_helpers.Helper, .files), coord.last_helper);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"from\":\"files\"") != null);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"depth\":1") != null);
 
@@ -13746,7 +13750,7 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
     try testing.expect(r.result.failed);
     try expect_has(r.result.text, "unknown kind 'bogus'");
 
-    // 3. db{} routes legacy SQL to .db with count+more envelope, and declarative/target to .query.
+    // 3. db{} routes SQL and declarative/target queries through .db with count+more envelope.
     try r.go("local d = db{sql='SELECT 42 AS n'}; return d.count .. '|' .. d.more .. '|' .. d.rows[1].n", o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("1|false|42", r.result.text);
@@ -13755,7 +13759,7 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
     try r.go("local d = db{target='planner', from='backlog', where={state='open'}}; return d.count .. '|' .. d.qid", o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("1|q1-fa", r.result.text);
-    try testing.expectEqual(@as(?cm_helpers.Helper, .query), coord.last_helper);
+    try testing.expectEqual(@as(?cm_helpers.Helper, .db), coord.last_helper);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"db\":\"planner\"") != null);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"from\":\"backlog\"") != null);
 

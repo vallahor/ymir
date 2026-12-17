@@ -513,7 +513,7 @@ test "runner coordination: db{} and query{db=} read the state ymir.db that the r
     try testing.expectEqualStrings("value\n{\"version\":2}\n(1 row)", read.text);
     try testing.expect(!read.failed);
 
-    const queried = try helpers.call(helpers.context, arena, .query,
+    const queried = try helpers.call(helpers.context, arena, .db,
         \\{"db":"ymir","from":"kv","where":{"key":"state"},"select":["value"]}
     , &stop, null);
     try testing.expect(!queried.failed);

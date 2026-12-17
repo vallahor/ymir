@@ -1253,7 +1253,7 @@ fn case_consult(p: *Probe) !?[]const u8 {
 /// starts no grandchild.
 fn parent_script(p: *Probe, start: []const u8, child: []const u8) ![]const u8 {
     return p.print(
-        "local q = query{{from=\"runs\"}}\n" ++
+        "local q = db{{from=\"runs\"}}\n" ++
             "if tostring(q):find(\"parent=sup:\", 1, true) then return subagent{s} end\n{s}",
         .{ start, child },
     );

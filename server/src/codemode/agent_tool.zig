@@ -103,7 +103,7 @@ pub const NAME = @import("tool_names.zig").CODEMODE_NAME;
 
 pub const DESCRIPTION =
     "Runs one Lua 5.4 script composing Ymir's bare globals (read{}, edit{}, write{}, grep{}, " ++
-    "query{}, git{}, run{}, http{}, help(), continue{}, " ++
+    "files{}, symbols{}, db{}, git{}, run{}, http{}, help(), continue{}, " ++
     "mcp.<server>.<tool>{}). Native permissions and validation still apply; completed effects " ++
     "are not rolled back.\n" ++
     "Calls: call built-ins directly without prefixes (pass {structured=true} as a second arg " ++

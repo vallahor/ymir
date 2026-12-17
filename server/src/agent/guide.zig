@@ -746,7 +746,7 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!TrackHi
         }
         return .{};
     }
-    if (tool != .query) return .{};
+    if (tool != .query and tool != .files and tool != .symbols and tool != .db) return .{};
     guide.scouted = true;
     const at = std.mem.find(u8, call.text, "Evidence s") orelse return .{};
     const rest = call.text[at + "Evidence ".len ..];
@@ -942,7 +942,7 @@ fn hint_search(
     var files: i64 = 0;
     for (calls) |call| {
         switch (tool_of(call) orelse continue) {
-            .read, .query => return "",
+            .read, .query, .files, .symbols, .db => return "",
             .grep => {},
             else => continue,
         }
@@ -1559,6 +1559,9 @@ const Tool = enum {
     bash,
     grep,
     query,
+    files,
+    symbols,
+    db,
     codemode,
     subagent,
 };
@@ -1922,7 +1925,9 @@ fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u
     };
     const index = last orelse return "";
     for (calls[index + 1 ..]) |call|
-        if (tool_of(call) == .read or tool_of(call) == .query) return "";
+        if (tool_of(call) == .read or tool_of(call) == .query or
+            tool_of(call) == .files or tool_of(call) == .symbols or
+            tool_of(call) == .db) return "";
     const call = calls[index];
     // Structured grep already returns the enclosing definitions as item fields.
     if (call.structured) return "";

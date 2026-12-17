@@ -549,7 +549,7 @@ test "subagents requests: mail readers do not show queued requests or pending an
     _ = try requests.send(rig.db, arena, subagent.id, request, 2);
     for ([_][]const u8{
         "return db{name='project',sql='SELECT sender,recipient,text FROM mail'}.text",
-        "return query{from='mail'}.text",
+        "return db{from='mail'}.text",
         "return subagent.status{id='builder',brief=true}",
         "return wait{mail=true,seconds=0}",
         "return msg{action='read',timeout=0}",
@@ -2178,12 +2178,12 @@ test "subagents tools: msg call and reply; wait ends the turn with its kind; que
         .recipient = "yw_x",
         .text = "subagent completed",
     }, 3);
-    const rows = try rig.go("return query{from=\"mail\"}");
+    const rows = try rig.go("return db{from=\"mail\"}");
     try testing.expect(std.mem.find(u8, rows.text, "3 rows") != null);
     try testing.expect(std.mem.find(u8, rows.text, "because") != null);
     try testing.expect(std.mem.find(u8, rows.text, "why?") != null);
     try testing.expect(std.mem.find(u8, rows.text, "subagent completed") != null);
-    const internal = try rig.go("return query{from='mail', where={sender='host'}}");
+    const internal = try rig.go("return db{from='mail', where={sender='host'}}");
     try testing.expect(std.mem.find(u8, internal.text, "0 rows") != null);
     const bad = try rig.go("return query({from=\"unknown\", expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
@@ -2727,49 +2727,49 @@ test "subagents tools: query on two session trees: neither caller reads the othe
     try two_trees(&rig);
     // Both callers: the other session's rows are not there, whatever the request names.
     const hidden = [_]ScopeCase{
-        .{ .code = "text(query{from='runs', where={id='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(query{from='runs', count=true}.rows[1].count)", .want = "2" },
-        .{ .code = "text(query{from='events', where={run='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(query{from='mail', where={sender='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(query{from='mail', where={recipient='sup:s_two'}}.count)", .want = "0" },
-        .{ .code = "text(query{from='reports', where={run='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(query{from='plans', where={id=8}}.count)", .want = "0" },
-        .{ .code = "text(query{from='steps', where={plan=8}}.count)", .want = "0" },
-        .{ .code = "text(query{from='entries', where={plan=8}}.count)", .want = "0" },
-        .{ .code = "text(query{from='plan_runs', where={plan=8}}.count)", .want = "0" },
+        .{ .code = "text(db{from='runs', where={id='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(db{from='runs', count=true}.rows[1].count)", .want = "2" },
+        .{ .code = "text(db{from='events', where={run='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(db{from='mail', where={sender='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(db{from='mail', where={recipient='sup:s_two'}}.count)", .want = "0" },
+        .{ .code = "text(db{from='reports', where={run='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(db{from='plans', where={id=8}}.count)", .want = "0" },
+        .{ .code = "text(db{from='steps', where={plan=8}}.count)", .want = "0" },
+        .{ .code = "text(db{from='entries', where={plan=8}}.count)", .want = "0" },
+        .{ .code = "text(db{from='plan_runs', where={plan=8}}.count)", .want = "0" },
         .{
-            .code = "text(query{from='steps', where={plan=9, who='yw_x'}, " ++
+            .code = "text(db{from='steps', where={plan=9, who='yw_x'}, " ++
                 "select={'plan','who.task'}}.rows[1]['who.task'] or 'hidden')",
             .want = "hidden",
         },
         .{
-            .code = "query{from='messages', of='s_two'}",
+            .code = "db{from='messages', of='s_two'}",
             .want = "query: of=s_two is locked by its session settings (cross_read); " ++
                 "another session cannot read it",
             .bad = true,
         },
         .{
-            .code = "query{from='session_settings', of='yw_x'}",
+            .code = "db{from='session_settings', of='yw_x'}",
             .want = "query: of=yw_x is locked by its session settings (cross_read); " ++
                 "another session cannot read it",
             .bad = true,
         },
         // plan_runs: a run of another session has no at.
         .{
-            .code = "local r=query{from='plan_runs', " ++
+            .code = "local r=db{from='plan_runs', " ++
                 "where={plan=9, run='yw_x', role='subagent'}, " ++
                 "select={'run','at'}}; text(r.count .. ' ' .. tostring(r.rows[1].at))",
             .want = "1 nil",
         },
         .{
-            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_a'}, " ++
+            .code = "local r=db{from='plan_runs', where={plan=9, run='yw_a'}, " ++
                 "select={'run','at'}}; text(tostring(r.rows[1].at ~= nil))",
             .want = "true",
         },
         // The shared plan 9: visible, the other session's run as minimal rows only.
-        .{ .code = "text(query{from='plans', where={id=9}}.rows[1].title)", .want = "Plan nine" },
+        .{ .code = "text(db{from='plans', where={id=9}}.rows[1].title)", .want = "Plan nine" },
         .{
-            .code = "local r=query{from='plan_runs', " ++
+            .code = "local r=db{from='plan_runs', " ++
                 "where={plan=9, run='yw_x', role='subagent'}, " ++
                 "select={'run','role','state','step','run.task'}}; text(r.rows[1].role .. ' ' " ++
                 ".. r.rows[1].state .. ' ' .. r.rows[1].step .. ' ' .. " ++
@@ -2777,49 +2777,49 @@ test "subagents tools: query on two session trees: neither caller reads the othe
             .want = "subagent running 1 nil",
         },
         .{
-            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_a'}}; " ++
+            .code = "local r=db{from='plan_runs', where={plan=9, run='yw_a'}}; " ++
                 "text(r.rows[1].role)",
             .want = "reviewer",
         },
         .{
-            .code = "local r=query{from='plan_runs', where={run='yw_a'}, order='plan', " ++
+            .code = "local r=db{from='plan_runs', where={run='yw_a'}, order='plan', " ++
                 "group='plan'}; text(r.rows[1].plan .. ' ' .. r.rows[2].plan)",
             .want = "7 9",
         },
         .{
-            .code = "local r=query{from='plan_sessions', where={plan=9}, order='role'}; " ++
+            .code = "local r=db{from='plan_sessions', where={plan=9}, order='role'}; " ++
                 "text(r.rows[1].session .. ' ' .. r.rows[1].role .. ' ' .. r.rows[2].session " ++
                 ".. ' ' .. r.rows[2].role)",
             .want = "s_two owner s_one worked",
         },
         .{
-            .code = "text(query{from='plan_sessions', where={plan=7}}.rows[1].session)",
+            .code = "text(db{from='plan_sessions', where={plan=7}}.rows[1].session)",
             .want = "s_one",
         },
-        .{ .code = "text(query{from='entries', where={plan=9}}.rows[1].author)", .want = "yw_a" },
+        .{ .code = "text(db{from='entries', where={plan=9}}.rows[1].author)", .want = "yw_a" },
         // Project-wide by design.
-        .{ .code = "text(query{from='settings'}.scope)", .want = "scope: project-wide" },
+        .{ .code = "text(db{from='settings'}.scope)", .want = "scope: project-wide" },
     };
     rig.coordinator.caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = "/p", .plan = 7 };
     try expect_scope_cases(&rig, "main", &hidden);
     try expect_scope_cases(&rig, "main", &.{
         .{
-            .code = "text(query{from='steps'}.scope)",
+            .code = "text(db{from='steps'}.scope)",
             .want = "scope: your session tree; plan 7 (yours)",
         },
-        .{ .code = "text(query{from='steps'}.count)", .want = "2" },
+        .{ .code = "text(db{from='steps'}.count)", .want = "2" },
         .{
-            .code = "text(query{from='steps', where={plan=9}}.scope)",
+            .code = "text(db{from='steps', where={plan=9}}.scope)",
             .want = "scope: your session tree",
         },
-        .{ .code = "text(query{from='steps', where={plan='mine'}}.count)", .want = "2" },
-        .{ .code = "text(query{from='mail'}.scope)", .want = "to or from sup:s_one (yours)" },
-        .{ .code = "text(query{from='mail'}.rows[1].text)", .want = "done" },
-        .{ .code = "text(query{from='mail'}.count)", .want = "1" },
-        .{ .code = "text(query{from='mail', where={recipient='yw_a'}}.count)", .want = "1" },
-        .{ .code = "text(query{from='events'}.count)", .want = "1" },
+        .{ .code = "text(db{from='steps', where={plan='mine'}}.count)", .want = "2" },
+        .{ .code = "text(db{from='mail'}.scope)", .want = "to or from sup:s_one (yours)" },
+        .{ .code = "text(db{from='mail'}.rows[1].text)", .want = "done" },
+        .{ .code = "text(db{from='mail'}.count)", .want = "1" },
+        .{ .code = "text(db{from='mail', where={recipient='yw_a'}}.count)", .want = "1" },
+        .{ .code = "text(db{from='events'}.count)", .want = "1" },
         .{
-            .code = "local r=query{from='kv'}; text(r.text)",
+            .code = "local r=db{from='kv'}; text(r.text)",
             .want = "scope: your session tree\nkey\tvalue\nbus\tx",
         },
     });
@@ -2835,24 +2835,24 @@ test "subagents tools: query on two session trees: neither caller reads the othe
     try expect_scope_cases(&rig, "subagent", &hidden);
     try expect_scope_cases(&rig, "subagent", &.{
         .{
-            .code = "text(query{from='entries'}.scope)",
+            .code = "text(db{from='entries'}.scope)",
             .want = "scope: your session tree; plan 7 step 1 (yours)",
         },
-        .{ .code = "text(query{from='entries'}.count)", .want = "1" },
+        .{ .code = "text(db{from='entries'}.count)", .want = "1" },
         .{
-            .code = "text(query{from='entries', where={plan=9}, select='body'}.rows[1].body)",
+            .code = "text(db{from='entries', where={plan=9}, select='body'}.rows[1].body)",
             .want = "looks right",
         },
-        .{ .code = "text(query{from='steps'}.count)", .want = "2" },
-        .{ .code = "text(query{from='criteria', where={n='mine'}}.count)", .want = "1" },
-        .{ .code = "text(query{from='events'}.scope)", .want = "run yw_a (yours)" },
-        .{ .code = "text(query{from='mail'}.count)", .want = "2" },
+        .{ .code = "text(db{from='steps'}.count)", .want = "2" },
+        .{ .code = "text(db{from='criteria', where={n='mine'}}.count)", .want = "1" },
+        .{ .code = "text(db{from='events'}.scope)", .want = "run yw_a (yours)" },
+        .{ .code = "text(db{from='mail'}.count)", .want = "2" },
         .{
-            .code = "text(query{from='mail', where={sender='me'}}.rows[1].recipient)",
+            .code = "text(db{from='mail', where={sender='me'}}.rows[1].recipient)",
             .want = "sup:s_one",
         },
-        .{ .code = "text(query{from='mail', where={recipient='me'}}.count)", .want = "1" },
-        .{ .code = "text(query{from='runs', where={id='me'}}.rows[1].name)", .want = "p7-sup" },
+        .{ .code = "text(db{from='mail', where={recipient='me'}}.count)", .want = "1" },
+        .{ .code = "text(db{from='runs', where={id='me'}}.rows[1].name)", .want = "p7-sup" },
     });
 }
 
@@ -2969,21 +2969,11 @@ test "coordination tools: a script sees the reference names and flags; helpers k
     }
     // start and start_subagent are removed: subagent.* starts runs.
     const got = try rig.go("return type(start) .. ' ' .. type(query) .. ' ' .. " ++
+        "type(files) .. ' ' .. type(symbols) .. ' ' .. type(db) .. ' ' .. " ++
         "type(start_subagent) .. ' ' .. type(wait)");
-    try testing.expectEqualStrings("nil function nil function", got.text);
-    const calls = try rig.go("return select(2, pcall(query, {}))");
-    try testing.expectEqualStrings(
-        "query: from is required (entity/table/qid, db=... with schema=true/sql=..., " ++
-            "or continue=/recall=/queries=); " ++
-            "fields: from, db, sql, schema, args, path, paths, files, glob, lang, where, " ++
-            "select, group, agg, " ++
-            "having, order, limit, offset, count, format, by, value, slice, full, with, " ++
-            "continue, cursor, recall, queries, id, match, pattern, inside, not_inside, " ++
-            "contains, " ++
-            "literal, captures, of, project, partial, rev, range, base, staged, window, " ++
-            "symbol, from_line, to_line, callee, tail, to, pipe, on, keep",
-        calls.text,
-    );
+    try testing.expectEqualStrings("nil nil function function function nil function", got.text);
+    const calls = try rig.go("return select(2, pcall(db, {}))");
+    try testing.expect(std.mem.find(u8, calls.text, "db: from is required") != null);
 }
 
 test "coordination tools: plan, msg and claim are direct calls from a script" {
@@ -4269,14 +4259,14 @@ test "orch-role b5: specialty=review reads back role and real prompt role" {
     try testing.expect(!cancel_res.failed);
     try testing.expectEqualStrings("nil", std.mem.trim(u8, cancel_res.text, " \t\r\n"));
 
-    // N1: query{from='runs', where={agent='reviewer'}} finds old rows with legacy agent=reviewer.
+    // N1: db{from='runs', where={agent='reviewer'}} finds old rows with legacy agent=reviewer.
     try rig.db.exec(
         "INSERT INTO run (id, name, state, parent, session, created, ended, plan, step, " ++
             "data) VALUES ('yw_old_rev', 'old rev', 'done', 'sup:s1', 'sup:s1', 1, 2, '', 0, " ++
             "'{\"id\":\"yw_old_rev\",\"agent\":\"reviewer\",\"role\":\"orchestrator\"}')",
     );
     const q_rev = try rig.go(
-        "local r = query{from='runs', where={agent='reviewer'}, select={'id','agent'}}; " ++
+        "local r = db{from='runs', where={agent='reviewer'}, select={'id','agent'}}; " ++
             "return r.count .. ':' .. r.rows[1].id .. ':' .. r.rows[1].agent",
     );
     try testing.expect(!q_rev.failed);

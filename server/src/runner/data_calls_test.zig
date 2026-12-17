@@ -84,7 +84,7 @@ test "db read: native query field defaults" {
     try expect_calls(&.{
         .{
             .source = "return select(2, pcall(db_query, {sql=false}))",
-            .text = "db: give sql, as in query{db=\"project\", sql=\"SELECT id, state FROM run " ++
+            .text = "db: give sql, as in db{target=\"project\", sql=\"SELECT id, state FROM run " ++
                 "LIMIT 5\"}, or schema=true",
         },
         .{
@@ -348,10 +348,10 @@ test "quote refusal: search quotes the source and the query" {
 
 test "quote refusal: query quotes a text value of the wrong type" {
     try expect_calls(&.{.{
-        .source = "return select(2, pcall(query, {from='plans', where={id=" ++
+        .source = "return select(2, pcall(db, {from='plans', where={id=" ++
             LUA_VALUE ++ "}}))",
         .text = "Error: query: plans.id takes an integer; got text \"a\\\"b\\\\c\\x01\\x7f" ++
-            "\u{e9}\u{1f600}\u{fffd}\"\nNext step: query{from=\"plans\", limit=20}",
+            "\u{e9}\u{1f600}\u{fffd}\"\nNext step: db{from=\"plans\", limit=20}",
     }});
 }
 
@@ -389,16 +389,16 @@ test "user request: unknown state string is refused at the edge" {
                 "(use open, approved, rejected, done, blocked, queued, in_lane or dropped)",
         },
         .{
-            .source = "return select(2, pcall(query, {from='requests', where={state='bogus'}}))",
+            .source = "return select(2, pcall(db, {from='requests', where={state='bogus'}}))",
             .text = "Error: query: requests.state is one of open, approved, rejected, done, " ++
                 "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
-                "Next step: query{from=\"requests\", limit=20}",
+                "Next step: db{from=\"requests\", limit=20}",
         },
         .{
-            .source = "return select(2, pcall(query, {from='backlog', where={state='bogus'}}))",
+            .source = "return select(2, pcall(db, {from='backlog', where={state='bogus'}}))",
             .text = "Error: query: backlog.state is one of open, approved, rejected, done, " ++
                 "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
-                "Next step: query{from=\"backlog\", limit=20}",
+                "Next step: db{from=\"backlog\", limit=20}",
         },
     });
 }
@@ -475,8 +475,8 @@ test "user request: state change is persisted across a host restart" {
             gpa,
             arena,
             cat,
-            "local r = query{from='requests'}\n" ++
-                "local b = query{from='backlog'}\n" ++
+            "local r = db{from='requests'}\n" ++
+                "local b = db{from='backlog'}\n" ++
                 "return r.rows[1].state .. '|' .. r.rows[1].run .. '|' .. r.rows[1].text" ++
                 " .. '|' .. tostring(#b.rows)",
             opts,
@@ -1076,7 +1076,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
         gpa,
         arena,
         tools_catalog,
-        "local r = query{from='strategies'}; return json.encode(r.rows)",
+        "local r = db{from='strategies'}; return json.encode(r.rows)",
         options,
     );
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.text, .{});
@@ -1154,7 +1154,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
         gpa,
         arena,
         tools_catalog,
-        "local r = query{from='strategies', where={kind='fix'}}; return tostring(r.count)",
+        "local r = db{from='strategies', where={kind='fix'}}; return tostring(r.count)",
         options,
     );
     try testing.expectEqualStrings("1", filtered.text);

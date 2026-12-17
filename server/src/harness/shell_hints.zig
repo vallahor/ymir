@@ -951,7 +951,7 @@ test "reference read and explore: shell navigation hints" {
         },
         .{
             .command = "grep -rn 'foo' src --include=*.odin | head",
-            .want = "hint: query{from=\"refs\", path=\"src\", glob=\"*.odin\"",
+            .want = "hint: symbols{kind=\"refs\", path=\"src\", glob=\"*.odin\"",
         },
         .{ .command = "cat notes.txt", .want = "" },
         .{ .command = "head -5 README", .want = "" },
@@ -994,7 +994,7 @@ test "shell hints: a bash read or search of code files names its read or grep ca
         try bash_nav(arena, "tail a.go"),
     );
     try testing.expectEqualStrings(
-        "hint: query{from=\"refs\", path=\"src\", glob=\"*.zig\", where={text={contains=...}}} " ++
+        "hint: symbols{kind=\"refs\", path=\"src\", glob=\"*.zig\", where={text={contains=...}}} " ++
             "finds the same without run{}",
         try bash_nav(arena, "grep -rn --include=*.zig foo src"),
     );
@@ -1010,7 +1010,7 @@ test "shell hints: a bash command's words keep quoted blanks; a quoted separator
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const grep_hint = "hint: query{{from=\"refs\", path=\"{s}\", glob=\"{s}\", " ++
+    const grep_hint = "hint: symbols{{kind=\"refs\", path=\"{s}\", glob=\"{s}\", " ++
         "where={{text={{contains=...}}}}}} finds the same without run{{}}";
     // A quoted pattern with a blank is one word: the folder after it is the path.
     try testing.expectEqualStrings(
@@ -1358,14 +1358,14 @@ test "shell hints: read-only git commands suggest query{} helpers once per subco
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    const status_hint = "hint: query{from=\"status\"} gives repo status without run{}";
+    const status_hint = "hint: db{from=\"status\"} gives repo status without run{}";
     const diff_hint =
-        "hint: query{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") gives diffs without run{}";
-    const log_hint = "hint: query{from=\"commits\", limit=20} gives commit history without run{}";
-    const show_hint = "hint: query{from=\"commits\", rev=...} or " ++
+        "hint: db{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") gives diffs without run{}";
+    const log_hint = "hint: db{from=\"commits\", limit=20} gives commit history without run{}";
+    const show_hint = "hint: db{from=\"commits\", rev=...} or " ++
         "git{show=\"REV:PATH\"} reads commits without run{}";
     const blame_hint =
-        "hint: query{from=\"blame\", path=...} gives blame with enclosing symbols without run{}";
+        "hint: db{from=\"blame\", path=...} gives blame with enclosing symbols without run{}";
 
     const positives = [_]struct { command: []const u8, want: []const u8 }{
         .{ .command = "git status", .want = status_hint },
@@ -1509,7 +1509,7 @@ test "shell hints: inline_lua_snippet gives Lua equivalents for python, jq, sed,
 
     const jq_s = try inline_lua_snippet(arena, "jq -r '.name' package.json");
     try testing.expect(
-        std.mem.find(u8, jq_s, "query{from=\"json\", path=\"package.json\"}") != null,
+        std.mem.find(u8, jq_s, "db{from=\"json\", path=\"package.json\"}") != null,
     );
 
     const sed_r = try inline_lua_snippet(arena, "sed -n '10,20p' src/main.zig");

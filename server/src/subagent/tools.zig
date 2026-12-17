@@ -354,8 +354,8 @@ const PROC_STACK_SCHEMA =
     "ger\"}}}";
 
 const DB_QUERY_DESCRIPTION =
-    "Data side of query{db=...} and transcript{}: one read-only SELECT on a ymir database " ++
-    "as JSON rows. Use query{db=\"project\", sql=\"SELECT ...\"}.";
+    "Data side of db{target=...} and transcript{}: one read-only SELECT on a ymir database " ++
+    "as JSON rows. Use db{target=\"project\", sql=\"SELECT ...\"}.";
 const DB_QUERY_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"sql\"],\"properties\":{\"name\":{\"type\":\"str" ++
     "ing\",\"description\":\"project | session | planner | a session or run id | a .db pa" ++
@@ -1730,7 +1730,7 @@ fn start_with_options(
         if (!open) return coordinator.refuse(
             arena,
             "subagent start: request {d} is not an open request row; " ++
-                "query{{from=\"requests\"}} lists the rows",
+                "db{{from=\"requests\"}} lists the rows",
             .{request},
         );
     }
