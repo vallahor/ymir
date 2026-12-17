@@ -216,6 +216,8 @@ pub fn first_missing_literal_path(io: Io, root: []const u8, code: []const u8) ?[
         while (cursor < code.len and code[cursor] != quote and
             code[cursor] != '\n') : (cursor += 1)
         {}
+        if (cursor >= code.len or code[cursor] != quote) continue;
+        const raw = code[start..cursor];
         cursor += 1;
         // Skip string concatenation expressions like `path=dir.."file"`.
         var after = cursor;
