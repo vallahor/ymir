@@ -198,7 +198,7 @@ fn checked_cuts(comptime list: []const Cut) []const Cut {
 }
 
 const SHELL_CUTS = checked_cuts(&.{
-    .{ .op = .drop_line, .needle = "\n- run{cmd,", .sources = &CORE_PIECES },
+    .{ .op = .drop_line, .needle = "\n- run{cmd=", .sources = &CORE_PIECES },
     .{
         .op = .replace,
         .needle = "procs{match?, regex?} -> {items={{pid,ppid,etime,rss_kb,job?,command}},text}, ",
@@ -565,7 +565,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
         const git_line = "- git{\"status\",\"-s\"} | git{args={...}, dir?}";
         try testing.expect(std.mem.find(u8, desc, git_line) != null);
-        try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
+        try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?, expect?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
         try testing.expect(std.mem.find(u8, desc, "where: {col=v} exact") != null);
         try testing.expect(std.mem.find(u8, desc, "never split a <=800L file") != null);
@@ -894,6 +894,24 @@ test "codemode description: structural integrity guards against prompt truncatio
         "workflow.start{name|code, args?} -> {run, text}",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "-> {run, role, text}") != null);
+    // Guard against Round 2 feedback ambiguities staying resolved.
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "select?, order?, limit?, depth?, full?",
+    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "order=\"col\"|\"-col\"") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "rows: {path,line,col?,text}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "cmd=\"str\"|{...}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "plan{title, steps={\"...\"}}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "bulk find/replace:") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
+    try testing.expect(std.mem.find(u8, main_desc, "list of {clone=qid}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "subagent or workflow.start .run IDs",
+    ) != null);
 
     const orch_desc = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_desc, "Never poll children") != null);

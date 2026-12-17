@@ -540,10 +540,11 @@ const NOTES_LINE =
 const CORE_QUERY =
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|" ++
     "\"reports\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\"|\"runs\", db?, sql?, " ++
-    "schema?, path?, glob?, where?, select?, order?, limit?} -> {rows,count,qid,text} " ++
-    "(strict arg/entity sets -- never invent unlisted flags like all=true or unlisted " ++
-    "entities; where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
-    "pass select={...} for non-default cols e.g. runs.model/lessons.fix; " ++
+    "schema?, path?, glob?, where?, select?, order?, limit?, depth?, full?} -> " ++
+    "{rows,count,qid,text} (strict arg/entity sets -- never invent unlisted flags like all=true " ++
+    "or unlisted entities; where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
+    "select={...} for non-default cols e.g. runs.model/lessons.fix; " ++
+    "order=\"col\"|\"-col\"|\"col desc\"; " ++
     "files: depth=1 lists dir; refs: where={name=\"...\"} (symbol= is for symbol_history); " ++
     "handoffs: where={run=ID}, full=true; Ymir from= entities are plural, e.g. " ++
     "runs/plans/steps/events/lessons -- see signature(\"query\") for the full closed list)\n" ++
@@ -567,8 +568,9 @@ const WAIT_FORMS =
     "(wait{seconds=N} alone is the same) | wait_for{job=J, seconds?} or " ++
     "wait_for{path, match, seconds?} -> {found,reason,seconds,line?,tail,text,exit?} " ++
     "(max_seconds/idle_seconds require progress regex) | subagent.wait{ids={...}, seconds?} " ++
-    "-> {[id]={id,state,phase,reason,report?,text}, notice?, woke_by?, mail?} " ++
-    "(wait{runs=...} is workflow code only). Manage: subagent.status{id?} -> {...,text} | " ++
+    "(subagent or workflow.start .run IDs) -> {[id]={id,state,phase,reason,report?,text}, " ++
+    "notice?, woke_by?, mail?} (wait{runs=...} is workflow code only). " ++
+    "Manage: subagent.status{id?} -> {...,text} | " ++
     "subagent.cancel{id, force?, reason?}; workflow.patch{run, code} keeps the finished steps " ++
     "identical; workflow code has the pure data helpers (filter, map, count, sort_by, ...).";
 /// The codemode description: compact intro, fill-in-the-blank turn-saving recipes, Core 7
@@ -614,11 +616,11 @@ pub const DIRECT_PATTERNS_EDIT =
     "never split a <=800L file across slices.\n" ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
     "before|after=[=edit[...]=edit]}.\n" ++
-    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=edit[...]=edit]}}, " ++
-    "seen=true}; text(check{paths={p}}) -- lines={a,b} from a fresh read{}, or with " ++
-    "seen=true from fresh check{}/compiler/diff output, or " ++
-    "{\"a#tag\",\"b#tag\"} (2-hex #tag copied verbatim from fresh read{}/grep{} only, " ++
-    "never from memory); skip check on docs.\n" ++
+    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=edit[...]=edit]}}}; " ++
+    "text(check{paths={p}}) -- lines={a,b} or {\"a#tag\",\"b#tag\"} from a fresh read{} " ++
+    "(no seen=true needed; 2-hex #tag verifies content and must be copied verbatim from fresh " ++
+    "read{}/grep{}, never from memory); add seen=true only when lines come from " ++
+    "check{}/compiler/diff/prompt without a fresh read{}; skip check on docs.\n" ++
     "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "text(read{qid=g.qid}); bulk: edit{qid=g.qid, steps={{find=\"old\", with=\"new\"}}, " ++
     "expect=N}.\n" ++
@@ -642,23 +644,26 @@ pub const DIRECT_CORE_EDIT =
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
-    "{rows,paths,qid,total,text} (regex=false for literal text, no |)\n" ++
+    "{rows,paths,qid,total,text} (rows: {path,line,col?,text}; regex=false for literal text, " ++
+    "no |)\n" ++
     CORE_QUERY ++
     "- edit (no mix positional vs steps): positional on read files: edit{path, " ++
     "lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
     "replace|before|after, edits?, seen?, force?} (no old text; " ++
-    "edits={{line|lines, replace|before|after}} batches mixed ops bottom-up); " ++
-    "multi-file/literal only: edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
+    "edits={{line|lines, replace|before|after}} batches mixed ops bottom-up; seen=true skips " ++
+    "read-history check); bulk find/replace: edit{path|glob|qid, " ++
+    "steps={{find,with,regex?=false}}, expect=N}\n" ++
     "- write{path, content}\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
     "command line as a list, no shell (git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; " ++
     "git{\"mv\",a,b}; git{\"rm\",p}; git{\"push\"}); a failed git stops the script: " ++
     "expect=\"any\" returns it, pcall(git, {...}) takes a refusal; report: git{} | " ++
     "git{staged=true, hunks=true}\n" ++
-    "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
-    "{ok,passed,failed,text} (expect?=\"ok\"|\"any\"|\"fail\"; emit .text, not only " ++
-    ".ok/counts, to keep verification banners)\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
+    "- check{paths?={...}, expect?} -> {ok,report,items,text}; " ++
+    "tests{packages?, names?, expect?} -> {ok,passed,failed,text} " ++
+    "(expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; emit .text, not only .ok/counts, to " ++
+    "keep verification banners)\n" ++
+    "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
     "{state,exit?,tail,text} (ONLY builds, " ++
     "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
@@ -669,16 +674,18 @@ pub const DIRECT_CORE_RO =
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
-    "{rows,paths,qid,total,text} (regex=false for literal text, no |)\n" ++
+    "{rows,paths,qid,total,text} (rows: {path,line,col?,text}; regex=false for literal text, " ++
+    "no |)\n" ++
     CORE_QUERY ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
     "command line as a list, no shell (git{\"log\",\"--oneline\",\"-n\",\"5\"}; " ++
     "git{\"diff\",\"A..B\",\"--stat\"}; git{\"show\",\"REV:PATH\"}); report: git{} | " ++
     "git{staged=true, hunks=true}\n" ++
-    "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
-    "{ok,passed,failed,text} (expect?=\"ok\"|\"any\"|\"fail\"; emit .text, not only " ++
-    ".ok/counts, to keep verification banners)\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
+    "- check{paths?={...}, expect?} -> {ok,report,items,text}; " ++
+    "tests{packages?, names?, expect?} -> {ok,passed,failed,text} " ++
+    "(expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; emit .text, not only .ok/counts, to " ++
+    "keep verification banners)\n" ++
+    "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
     "{state,exit?,tail,text} (ONLY builds, " ++
     "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
@@ -705,12 +712,13 @@ pub const DIRECT_DELEGATE_MAIN =
     "subagent.review{of?=...,task}|eval{of=...} -> {run, role, text} (worktree); a 2nd " ++
     "concurrent raw subagent.code from main is refused: use workflow.start or " ++
     "subagent.orchestrator. " ++
-    "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children " ++
+    "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} " ++
+    "(list of {clone=qid}; single {clone=r.qid} also works) so children " ++
     "skip re-discovery (or query_skip). " ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
     "(subagent.review{of=<run_id>}; a lane workflow reviews its own diff). " ++
     "Deterministic continuation/rework: subagent.handoff{id=\"<run>\"}.\n" ++
-    "Checklist (survives folds): plan{title, steps} / " ++
+    "Checklist (survives folds): plan{title, steps={\"...\"}} / " ++
     "plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}. " ++
     "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
     "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}}.\n" ++
@@ -725,7 +733,8 @@ pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\nDelegation: run children via workflow.run{name|code, args?} using " ++
     "subagent.code|fix|docs{task,accept={...},query|query_skip} or " ++
     "subagent.investigate|design{task,query|query_skip} " ++
-    "(query={{clone=r.qid}} or query_skip; reviews go to subagent.review{of?=...,task}).\n" ++
+    "(query={{clone=r.qid}} list or {clone=r.qid} or query_skip; reviews go to " ++
+    "subagent.review{of?=...,task}) -> {run, role, text}.\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
     "wait{mail=true}.\n" ++ WAIT_FORMS ++ "\n" ++
     done_guidance(.orchestrator);
