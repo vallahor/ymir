@@ -604,6 +604,8 @@ const Job = struct {
     force: bool = false,
     /// No live run uses the tree: its build folders may go.
     trim: bool = false,
+    /// Set when a resume arrives while this job is in flight so build folders are kept.
+    skip_trim: std.atomic.Value(bool) = .init(false),
     path_buffer: [prep_module.PATH_MAX]u8 = undefined,
     path: []const u8 = "",
     branch_buffer: [prep_module.PATH_MAX]u8 = undefined,
@@ -757,6 +759,18 @@ pub const Cleaner = struct {
             if (branch.len != 0 and std.mem.eql(u8, job.branch, branch)) return true;
         }
         return false;
+    }
+
+    /// Prevents any in-flight cleanup job for `index` or `wt_path` from deleting build folders
+    /// when a resume arrives (for example `subagent.handoff{restart=true}`).
+    pub fn suppress_trim(cleaner: *Cleaner, index: u32, wt_path: []const u8) void {
+        for (&cleaner.jobs) |*job| {
+            if (!job.used) continue;
+            const same_path = wt_path.len != 0 and std.mem.eql(u8, job.path, wt_path);
+            if (job.index == index or same_path) {
+                job.skip_trim.store(true, .release);
+            }
+        }
     }
 
     pub fn owns(cleaner: *const Cleaner, token: Token) bool {
@@ -1178,10 +1192,22 @@ pub const Disk = union(enum) {
 
 /// A live run works in `path`: nothing in it may be deleted.
 fn tree_live(scheduler: *Scheduler, path: []const u8) bool {
-    for (scheduler.actor.entries.items) |*entry| {
-        if (!entry.run.state.terminal() and std.mem.eql(u8, entry.run.wt_path, path)) return true;
+    if (path.len == 0) return false;
+    for (scheduler.actor.entries.items, 0..) |*entry, i| {
+        const live_or_resuming = !entry.run.state.terminal() or
+            entry.run.retry_at != 0 or
+            scheduler.resume_waits(@intCast(i));
+        if (live_or_resuming and std.mem.eql(u8, entry.run.wt_path, path)) return true;
     }
-    return false;
+    var statement = scheduler.db.prepare(
+        "SELECT 1 FROM run WHERE " ++
+            "(state IN ('queued', 'running', 'sleeping') OR " ++
+            "coalesce(json_extract(data, '$.retry_at'), 0) > 0) " ++
+            "AND json_extract(data, '$.wt_path') = ?1 LIMIT 1",
+    ) catch return true;
+    defer statement.finalize();
+    statement.bind_text(1, path) catch return true;
+    return statement.step() catch true;
 }
 
 fn same_owner(current: *const Run, before: *const Run) bool {
@@ -1414,7 +1440,7 @@ fn check_facts(job: *Job) !Facts {
 /// Deletes the build folders of the job's tree when no live run uses it. A refusal of the
 /// policy deletes nothing, and the check goes on as before.
 fn trim_tree(job: *Job) void {
-    if (!job.trim) return;
+    if (!job.trim or job.skip_trim.load(.acquire)) return;
     var buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
     const worktrees = worktrees_of(&buffer, job.root) orelse return;
     _ = artifacts.trim_build_folders(
@@ -4585,4 +4611,62 @@ test "subagents cleanup: startup trim_cursor is not starved by CLEAN_MAX waiting
         Why.WAITS ++ "the branch is not merged",
         last_check.cleanup_why,
     );
+}
+
+test "subagents cleanup: tree_live honors live project.db rows and suppress_trim keeps cache" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var clock: clock_module.FakeClock = .{};
+    var s = test_scheduler(gpa, &t, &clock);
+    defer s.deinit();
+
+    var path_buf: [prep_module.PATH_MAX]u8 = undefined;
+    const wt_path = try std.mem.print(&path_buf, "{s}/{s}/yw_live_db", .{
+        root,
+        prep_module.TREES_DIR,
+    });
+    // Another host holds a live run using `wt_path` in project.db; this scheduler has no entry.
+    try db_module.run_put(t.db, gpa, &.{
+        .id = "yw_live_db",
+        .parent = "sup:s_other",
+        .state = .running,
+        .wt_path = wt_path,
+    }, "s_other", null);
+    try testing.expect(tree_live(&s, wt_path));
+
+    // An in-flight job whose trim is suppressed by an arriving resume keeps `.zig-cache`.
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees/yw_live_db/.zig-cache/h");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/worktrees/yw_live_db/build.zig",
+        .data = "// build\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/worktrees/yw_live_db/.zig-cache/h/manifest",
+        .data = "cached",
+    });
+
+    var inline_exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_exec.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.jobs[0] = .{
+        .used = true,
+        .io = io,
+        .index = 7,
+        .root = root,
+        .state = .done,
+        .trim = true,
+        .memory = cleaner.memory[0..JOB_MEMORY],
+    };
+    cleaner.jobs[0].path = copy(&cleaner.jobs[0].path_buffer, wt_path);
+    cleaner.suppress_trim(7, wt_path);
+    trim_tree(&cleaner.jobs[0]);
+    try tmp.dir.access(io, ".ymir/local/worktrees/yw_live_db/.zig-cache/h/manifest", .{});
+    cleaner.jobs[0] = .{};
 }

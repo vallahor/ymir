@@ -240,6 +240,18 @@ pub const RevisionResolver = struct {
     ) error{OutOfMemory}!?[]const u8,
 };
 
+/// Reports whether this host is the only live scheduler serving `project.db`.
+/// When another live host shares `project.db`, periodic and on-demand adoption skip
+/// live rows owned by the peer host so two hosts never race on the same subagent.
+pub const AloneCheck = struct {
+    context: *const anyopaque,
+    alone_fn: *const fn (context: *const anyopaque) bool,
+
+    pub fn alone(check: AloneCheck) bool {
+        return check.alone_fn(check.context);
+    }
+};
+
 pub const WorkflowStartMeta = struct {
     idempotency_key: []const u8 = "",
     source_revision: workflow_journal.SourceRevision = .latest,
@@ -263,7 +275,7 @@ pub const Options = struct {
     /// The limit plugins. Null: there is none, and nothing stops for usage.
     limit: ?limit_module.Hook = null,
     /// The host holds this reservation until the last cleanup job returns.
-    cleaner: ?*const cleanup_module.Cleaner = null,
+    cleaner: ?*cleanup_module.Cleaner = null,
     /// The project root folder; empty when unknown.
     project_root: []const u8 = "",
     /// The folder of planner.db, for the plan progress of an end notice; empty: none.
@@ -282,6 +294,8 @@ pub const Options = struct {
     revision_resolver: ?RevisionResolver = null,
     /// Optional host callbacks for native workflows (checks, git, approval, gate).
     native_hooks: ?NativeHooks = null,
+    /// Optional multi-host liveness check; null assumes this scheduler is alone.
+    alone: ?AloneCheck = null,
 };
 
 /// Optional host callbacks injected into `workflow_native.NativeCallbacks` for native workflows.
@@ -855,6 +869,9 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     };
     if (changes_cleanup) |index| {
         if (scheduler.options.cleaner) |cleaner| {
+            if (msg == .@"resume") {
+                cleaner.suppress_trim(index, scheduler.actor.get(index).wt_path);
+            }
             if (cleaner.reserves(index)) {
                 // A resume waits for the check; a cleanup decision cannot. A trim decides
                 // nothing: a decision goes on, and its next check waits for the trim.
@@ -1957,6 +1974,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
 fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
+    const recipient = scheduler.actor.report_to(index);
     const notice = try gpa.print(
         coord_prompts.DRIFT_NOTICE_FMT,
         .{ run.id, run.drift, text, run.id },
@@ -1966,17 +1984,18 @@ fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
         .event_kind = .urgent,
         .priority = .interrupt,
         .sender = db_module.SENDER_YMIR,
-        .recipient = run.parent,
+        .recipient = recipient,
         .text = notice,
         .urgent = true,
     }, scheduler.clock.wall_ms());
-    if (scheduler.options.ring) |r| r.ring(run.parent);
+    if (scheduler.options.ring) |r| r.ring(recipient);
 }
 
 /// Tells the parent of `index` that it said nothing for `STALL_MS` while no tool ran, as
 /// urgent mail from `ymir`, and rings it.
 fn tell_stall(scheduler: *Scheduler, index: u32) Error!void {
     const gpa = scheduler.gpa;
+    const recipient = scheduler.actor.report_to(index);
     const run = scheduler.actor.get(index);
     const notice = try gpa.print(coord_prompts.STALL_NOTICE_FMT, .{
         run.id,
@@ -1987,11 +2006,11 @@ fn tell_stall(scheduler: *Scheduler, index: u32) Error!void {
         .event_kind = .urgent,
         .priority = .interrupt,
         .sender = db_module.SENDER_YMIR,
-        .recipient = run.parent,
+        .recipient = recipient,
         .text = notice,
         .urgent = true,
     }, scheduler.clock.wall_ms());
-    if (scheduler.options.ring) |r| r.ring(run.parent);
+    if (scheduler.options.ring) |r| r.ring(recipient);
 }
 
 /// Tells the parent of `index` that the checks of its long running call showed no progress for
@@ -2001,16 +2020,16 @@ fn tell_long(scheduler: *Scheduler, index: u32) Error!void {
     const now_ms = scheduler.clock.wall_ms();
     const notice = try scheduler.actor.long_notice_text(gpa, index, now_ms);
     defer gpa.free(notice);
-    const run = scheduler.actor.get(index);
+    const recipient = scheduler.actor.report_to(index);
     _ = try db_module.mail_send(scheduler.db, .{
         .event_kind = .urgent,
         .priority = .interrupt,
         .sender = db_module.SENDER_YMIR,
-        .recipient = run.parent,
+        .recipient = recipient,
         .text = notice,
         .urgent = true,
     }, now_ms);
-    if (scheduler.options.ring) |r| r.ring(run.parent);
+    if (scheduler.options.ring) |r| r.ring(recipient);
 }
 
 /// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
@@ -2018,6 +2037,7 @@ fn tell_long(scheduler: *Scheduler, index: u32) Error!void {
 fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
+    const recipient = scheduler.actor.report_to(index);
     const answer = (try scheduler.answer_read(gpa, index)) orelse try gpa.dupe(u8, "");
     defer gpa.free(answer);
     const trimmed = std.mem.trim(u8, answer, " \t\r\n");
@@ -2027,10 +2047,10 @@ fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
         .event_kind = .notice,
         .notice_run = run.id,
         .sender = db_module.SENDER_YMIR,
-        .recipient = run.parent,
+        .recipient = recipient,
         .text = text,
     }, scheduler.clock.wall_ms());
-    if (scheduler.options.ring) |r| r.ring(run.parent);
+    if (scheduler.options.ring) |r| r.ring(recipient);
 }
 
 /// Writes the notice before latching the period, so a failed write is retried on a tick.
@@ -2044,6 +2064,7 @@ fn tell_idle(scheduler: *Scheduler, index: u32, minutes: i64) Error!void {
         entry.child_history = if (has_child) .some else .none;
     }
     if (entry.child_history != .some) return;
+    const recipient = scheduler.actor.report_to(index);
     const name = if (run.name.len > 0) run.name else "subagent";
     const text = try scheduler.gpa.print(
         coord_prompts.IDLE_NOTICE_FMT,
@@ -2054,11 +2075,11 @@ fn tell_idle(scheduler: *Scheduler, index: u32, minutes: i64) Error!void {
         .event_kind = .notice,
         .priority = .first,
         .sender = db_module.SENDER_YMIR,
-        .recipient = run.parent,
+        .recipient = recipient,
         .text = text,
     }, scheduler.clock.wall_ms());
     entry.idle_notice_sent = true;
-    if (scheduler.options.ring) |ring| ring.ring(run.parent);
+    if (scheduler.options.ring) |ring| ring.ring(recipient);
 }
 
 /// After a bell ring (or a slice): each sleeping run whose mail wait has a row wakes.
@@ -2137,11 +2158,17 @@ fn check_typed_wait(scheduler: *Scheduler, index: u32, now: i64) !void {
     try scheduler.run_effects(&effects, null);
 }
 
-/// Every `ADOPT_CHECK_MS`: adopts the live rows that no entry holds.
+/// Whether this scheduler is the only live host serving `project.db`.
+pub fn is_alone(scheduler: *const Scheduler) bool {
+    return if (scheduler.options.alone) |check| check.alone() else true;
+}
+
+/// Every `ADOPT_CHECK_MS`: adopts the live rows that no entry holds when this host is alone.
 fn adopt_due(scheduler: *Scheduler) void {
     const now = scheduler.clock.wall_ms();
     if (now < scheduler.adopt_at_ms) return;
     scheduler.adopt_at_ms = now + ADOPT_CHECK_MS;
+    if (!scheduler.is_alone()) return;
     if (scheduler.adopt()) |_| {} else |err| std.log.warn(
         "subagents: the live rows were not adopted: {t}",
         .{err},
@@ -2864,6 +2891,7 @@ fn try_failover(
 /// a resume finds it. Null: no live run has this id.
 pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     if (scheduler.actor.find(id)) |index| return index;
+    if (!scheduler.is_alone()) return null;
     _ = try scheduler.adopt();
     return scheduler.actor.find(id);
 }
@@ -2872,10 +2900,12 @@ pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {
 /// A tick does not adopt these rows or start them on its own.
 pub fn find_for_resume(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     if (try scheduler.find_or_adopt(id)) |index| return index;
+    if (!scheduler.is_alone()) return null;
     var row = try scheduler.db.prepare(
         "SELECT data FROM run WHERE id = ?1 AND state IN ('done','failed','cancelled','died') " ++
             "AND json_extract(data, '$.cleanup') <> 'deleted' " ++
             "AND ((state = 'failed' AND json_extract(data, '$.worktree') = 0) OR " ++
+            "json_extract(data, '$.cleanup') IN ('waiting', 'asked', 'approved') OR " ++
             "json_extract(data, '$.wt_ref') <> '' OR " ++
             "json_extract(data, '$.wt_saved_path') <> '' OR json_extract(data, '$.wt_restoring') = 1)",
     );
@@ -5039,6 +5069,103 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
     }
 }
 
+/// Wakes any descendant of `root_index` that is still paused by `.host_restart`, keeping
+/// manually paused children untouched. Called when a workflow is explicitly resumed or patched.
+pub fn wake_host_paused_descendants(scheduler: *Scheduler, root_index: u32) Error!void {
+    const root_id = scheduler.actor.get(root_index).id;
+    var to_wake: [64]u32 = undefined;
+    var count: usize = 0;
+    for (scheduler.actor.entries.items, 0..) |entry, i| {
+        const idx: u32 = @intCast(i);
+        if (idx == root_index or entry.gone) continue;
+        const child = &entry.run;
+        if (child.state != .sleeping or
+            child.wait_kind != .paused or
+            child.pause_cause != .host_restart) continue;
+        if (!is_actor_descendant(&scheduler.actor, idx, root_id)) continue;
+        if (count >= to_wake.len) break;
+        to_wake[count] = idx;
+        count += 1;
+    }
+    for (to_wake[0..count]) |idx| {
+        scheduler.send(.{ .@"resume" = .{
+            .run = idx,
+            .text = "",
+        } }) catch |err| switch (err) {
+            error.CleanupBusy => {},
+            else => |other| return other,
+        };
+    }
+}
+
+fn is_actor_descendant(actor: *Actor, child_index: u32, ancestor_id: []const u8) bool {
+    var parent = actor.get(child_index).parent;
+    var depth: u32 = 0;
+    while (depth < actor_module.DEPTH_MAX) : (depth += 1) {
+        if (parent.len == 0) return false;
+        if (std.mem.eql(u8, parent, ancestor_id)) return true;
+        const parent_idx = actor.find(parent) orelse return false;
+        parent = actor.get(parent_idx).parent;
+    }
+    return false;
+}
+
+/// When the nearest live ancestor (such as `main`) resumes a descendant whose direct parent and
+/// every intermediate ancestor up to `sender` have ended (terminal with no pending retry),
+/// transfers `run.parent` to `sender` so completion notices and `msg{to="parent"}` reach `sender`.
+/// Leaves `run.parent` untouched if any live or retrying intermediate still sits below `sender`.
+pub fn reparent_if_parent_ended(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    index: u32,
+    sender: []const u8,
+) Error!void {
+    if (sender.len == 0) return;
+    const run = scheduler.actor.get(index);
+    if (std.mem.eql(u8, run.parent, sender)) return;
+    if (run.parent.len == 0 or std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX)) {
+        return;
+    }
+    var cur = run.parent;
+    var reached_sender = false;
+    for (0..actor_module.DEPTH_MAX) |_| {
+        var stmt = try scheduler.db.prepare(
+            "SELECT parent, state, coalesce(json_extract(data, '$.retry_at'), 0) " ++
+                "FROM run WHERE id = ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, cur);
+        if (!try stmt.step()) return;
+        const state = std.meta.stringToEnum(run_module.State, stmt.column_text(1)) orelse return;
+        const retry_at = stmt.column_int(2);
+        if (!state.terminal() or retry_at != 0) return;
+        const parent_of_cur = stmt.column_text(0);
+        if (std.mem.eql(u8, parent_of_cur, sender)) {
+            reached_sender = true;
+            break;
+        }
+        if (parent_of_cur.len == 0 or
+            std.mem.startsWith(u8, parent_of_cur, actor_module.SESSION_PREFIX))
+        {
+            return;
+        }
+        cur = try arena.dupe(u8, parent_of_cur);
+    }
+    if (!reached_sender) return;
+    const next_parent = try scheduler.gpa.dupe(u8, sender);
+    const old_parent = run.parent;
+    run.parent = next_parent;
+    scheduler.persist(index) catch |err| {
+        run.parent = old_parent;
+        scheduler.gpa.free(next_parent);
+        return err;
+    };
+    scheduler.gpa.free(old_parent);
+    if (scheduler.options.updated) |sink| {
+        sink.publish(run, scheduler.actor.session_of(index));
+    }
+}
+
 /// The callbacks of a dry replay: every effect is refused; only the owner's mail is read.
 const DryReplayContext = struct {
     scheduler: *Scheduler,
@@ -5279,6 +5406,7 @@ pub fn patch_workflow(
     };
     gpa.free(old_code);
 
+    try scheduler.wake_host_paused_descendants(index);
     scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } }) catch |err|
         return .{ .resume_failed = err };
     return if (scheduler.resume_waits(index)) .held else .resumed;
@@ -5322,9 +5450,22 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
                 .{ run.id, err },
             );
         };
-        if (run.state == .running) scheduler.send_end(.{
-            .exited = .{ .run = index, .why = LOST },
-        });
+        if (run.state == .running) {
+            scheduler.send_end(.{
+                .exited = .{ .run = index, .why = LOST },
+            });
+        } else if (run.state == .sleeping and
+            run.wait_kind == .paused and
+            run.pause_cause == .host_restart)
+        {
+            scheduler.send(.{ .@"resume" = .{
+                .run = index,
+                .text = "",
+            } }) catch |err| switch (err) {
+                error.CleanupBusy => {},
+                else => |other| return other,
+            };
+        }
     }
     assert(taken == rows.len);
     assert(adopted <= taken);

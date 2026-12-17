@@ -6357,10 +6357,11 @@ fn is_child(coordination: *Coordination, id: []const u8) !bool {
     return statement.step();
 }
 
-/// Run `id` was started by a workflow owned by the caller (directly or via nested workflows).
+/// Run `id` is a descendant of the caller through workflow or already-ended intermediate runs.
+/// Live non-workflow intermediates (such as a running orchestrator) retain exclusive ownership.
 fn is_workflow_descendant(coordination: *Coordination, arena: Allocator, id: []const u8) !bool {
     var statement = try coordination.db.prepare(
-        "SELECT parent, json_extract(data, '$.role') FROM run WHERE id = ?1",
+        "SELECT parent FROM run WHERE id = ?1",
     );
     defer statement.finalize();
     try statement.bind_text(1, id);
@@ -6370,13 +6371,17 @@ fn is_workflow_descendant(coordination: *Coordination, arena: Allocator, id: []c
     for (0..depth_max) |_| {
         if (parent.len == 0) return false;
         var p_stmt = try coordination.db.prepare(
-            "SELECT parent, json_extract(data, '$.role') FROM run WHERE id = ?1",
+            "SELECT parent, state, json_extract(data, '$.role'), " ++
+                "coalesce(json_extract(data, '$.retry_at'), 0) FROM run WHERE id = ?1",
         );
         defer p_stmt.finalize();
         try p_stmt.bind_text(1, parent);
         if (!try p_stmt.step()) return false;
-        const role = run_module.Role.parse(p_stmt.column_text(1)) catch return false;
-        if (role != .workflow) return false;
+        const state = std.meta.stringToEnum(run_module.State, p_stmt.column_text(1)) orelse
+            return false;
+        const role = run_module.Role.parse(p_stmt.column_text(2)) catch return false;
+        const ended = state.terminal() and p_stmt.column_int(3) == 0;
+        if (role != .workflow and !ended) return false;
         const grand = try arena.dupe(u8, p_stmt.column_text(0));
         if (std.mem.eql(u8, grand, coordination.coordinator.caller.id)) return true;
         if (coordination.coordinator.caller.role == .main and
@@ -28414,6 +28419,41 @@ test "runner coordination: refused subagent.handoff restart+model does not mutat
         try testing.expect(try run_st.step());
         const stored = try run_module.Run.decode(arena, run_st.column_text(0));
         try testing.expectEqualStrings("p/sonnet", stored.model);
+    }
+
+    // Case 1b: when the intermediate orchestrator already ended, main may restart the grandchild.
+    {
+        var clock: clock_module.FakeClock = .{ .wall = 5_000 };
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "sup:s_ended", .session = "s_ended", .cwd = "/p", .role = .main },
+        });
+        defer coordination.deinit();
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_orch_end",
+            .parent = "sup:s_ended",
+            .role = .orchestrator,
+            .model = "p/sonnet",
+            .state = .done,
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        }, "s_ended", null);
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_grand_end",
+            .parent = "yw_orch_end",
+            .role = .subagent,
+            .model = "p/sonnet",
+            .state = .done,
+            .created_ms = 2_000,
+            .ended_ms = 3_000,
+        }, "s_ended", null);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try testing.expect(try coordination.is_workflow_descendant(arena, "yw_grand_end"));
     }
 
     // Case 2: role refused by .child_resume route (reviewer) refuses before .model.

@@ -5277,3 +5277,55 @@ test "plan: state alias in_progress maps cleanly to active" {
     try testing.expect(!updated.failed);
     try testing.expect(std.mem.find(u8, updated.text, ": active") != null);
 }
+
+test "subagents tools: orphaned grandchild msg resume, live parent alias, no dead copy" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+
+    // Seed an ended orchestrator under sup:s1 and an ended grandchild under that orchestrator.
+    try db_module.run_put(rig.db, gpa, &.{
+        .id = "yw_orch_done",
+        .parent = "sup:s1",
+        .role = .orchestrator,
+        .state = .done,
+        .ended_ms = 100,
+    }, "s1", null);
+    var gc: Run = .{
+        .state = .done,
+        .ended_ms = 200,
+        .cleanup = .waiting,
+    };
+    try gc.set(gpa, "id", "yw_gc_done");
+    try gc.set(gpa, "parent", "yw_orch_done");
+    try gc.set(gpa, "wt_path", "/w/yw_gc_done");
+    try rig.scheduler.actor.entries.append(gpa, .{ .run = gc, .saved = .done });
+    try rig.scheduler.persist(0);
+
+    // resolve_alias("parent") for yw_gc_done walks past ended yw_orch_done to sup:s1.
+    const resolved = (try Coordinator.resolve_alias(rig.db, arena, "yw_gc_done", .parent)).?;
+    try testing.expectEqualStrings("sup:s1", resolved);
+
+    // resumable_child lets sup:s1 resume yw_gc_done via msg{}.
+    const why = try Coordinator.resumable_child(rig.db, arena, "yw_gc_done", "sup:s1");
+    try testing.expectEqual(@as(?Coordinator.ResumeWhy, .ended), why);
+
+    const resumed = try rig.go("return msg{to='yw_gc_done', text='continue work'}.text");
+    try testing.expect(!resumed.failed);
+    try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);
+    try testing.expectEqualStrings("sup:s1", rig.scheduler.actor.get(0).parent);
+
+    // Direct message to a live child whose parent orchestrator already ended sends no [ymir copy].
+    try db_module.run_put(rig.db, gpa, &.{
+        .id = "yw_gc_live",
+        .parent = "yw_orch_done",
+        .state = .running,
+    }, "s1", null);
+    const sent = try rig.go("return msg{to='yw_gc_live', text='ping'}.text");
+    try testing.expect(!sent.failed);
+    const dead_copies = try db_module.mail_take(rig.db, gpa, "yw_orch_done", 4);
+    defer db_module.Mail.free_all(gpa, dead_copies);
+    try testing.expectEqual(@as(usize, 0), dead_copies.len);
+}

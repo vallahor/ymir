@@ -304,6 +304,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .probe = .{ .context = project, .cpu_fn = tool_cpu },
         .io = h.io,
         .pricer = if (project.ymir_db != null) project.db_pricer.pricer() else .none,
+        .alone = .{ .context = project, .alone_fn = project_is_alone },
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
@@ -499,7 +500,12 @@ fn is_alone(h: *Host, project: *const Project) bool {
         requests.SCHEDULER_BELL,
         own_pid(),
         liveness,
-    ) catch true;
+    ) catch false;
+}
+
+fn project_is_alone(context: *const anyopaque) bool {
+    const project: *const Project = @ptrCast(@alignCast(context));
+    return is_alone(project.h, project);
 }
 
 /// Whether a `request` row's `sender` or `run` belongs to this host's sessions or subagents.
@@ -660,7 +666,7 @@ fn folders_of(project: *const Project) lifetime.Folders {
 /// rows and their run folders (user decision 2026-12-04, lesson 194). A delete job holds the
 /// rows it selected, so the purge waits for its end.
 fn purge_ended(project: *Project) void {
-    if (project.h.stopping or project.delete_job != null) return;
+    if (project.h.stopping or project.delete_job != null or !is_alone(project.h, project)) return;
     const now = project.scheduler.clock.wall_ms();
     if (now - project.purge_at_ms < lifetime.CHECK_MS) return;
     project.purge_at_ms = now;

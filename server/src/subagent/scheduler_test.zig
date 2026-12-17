@@ -3032,3 +3032,63 @@ test "subagents scheduler: inline workflow idempotency returns persisted done af
         }
     }
 }
+
+test "subagents scheduler: secondary host does not adopt peer live rows until alone" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Flag = struct {
+        value: bool = false,
+        fn check(ctx: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return self.value;
+        }
+    };
+    var alone_flag: Flag = .{ .value = false };
+
+    // Peer host owns a running row and a host_restart-paused row in project.db.
+    try db_module.run_put(rig.t.db, gpa, &.{
+        .id = "yw_peer_run",
+        .parent = "sup:s_peer",
+        .state = .running,
+    }, "s_peer", null);
+    try db_module.run_put(rig.t.db, gpa, &.{
+        .id = "yw_peer_paused",
+        .parent = "sup:s_peer",
+        .state = .sleeping,
+        .wait_kind = .paused,
+        .pause_cause = .host_restart,
+    }, "s_peer", null);
+    try db_module.run_put(rig.t.db, gpa, &.{
+        .id = "yw_peer_ended",
+        .parent = "sup:s_peer",
+        .state = .done,
+        .ended_ms = 100,
+        .cleanup = .waiting,
+        .wt_path = "/w/yw_peer_ended",
+    }, "s_peer", null);
+
+    var s = rig.scheduler();
+    defer s.deinit();
+    s.options.alone = .{ .context = &alone_flag, .alone_fn = Flag.check };
+
+    // While another live host exists, tick, find_or_adopt, and find_for_resume skip peer rows.
+    rig.fake_clock.wall += ADOPT_CHECK_MS;
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.actor.entries.items.len);
+    try testing.expectEqual(@as(i64, 0), try adopted_events(rig.t.db));
+    try testing.expect((try s.find_or_adopt("yw_peer_run")) == null);
+    try testing.expect((try s.find_for_resume("yw_peer_ended")) == null);
+    try testing.expectEqual(@as(i64, 0), try adopted_events(rig.t.db));
+
+    // Once the peer host exits and this scheduler becomes alone, tick adopts live rows and
+    // find_for_resume loads ended peer rows waiting for cleanup.
+    alone_flag.value = true;
+    rig.fake_clock.wall += ADOPT_CHECK_MS;
+    try s.send(.tick);
+    try testing.expectEqual(@as(i64, 2), try adopted_events(rig.t.db));
+    const paused_idx = s.actor.find("yw_peer_paused") orelse return error.MissingRun;
+    try testing.expectEqual(run_module.State.running, s.actor.get(paused_idx).state);
+    try testing.expect((try s.find_for_resume("yw_peer_ended")) != null);
+}

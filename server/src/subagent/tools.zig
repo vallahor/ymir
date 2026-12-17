@@ -4376,6 +4376,10 @@ fn copy_to_orchestrator(
     if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return;
     const orchestrator = (try parent_of(coordinator.db, arena, recipient)) orelse return;
     if (std.mem.eql(u8, orchestrator, me)) return;
+    if (!std.mem.startsWith(u8, orchestrator, SESSION_PREFIX)) {
+        const orch_state = try run_state(coordinator.db, orchestrator);
+        if (orch_state.state.terminal()) return;
+    }
     _ = try db_module.mail_send(coordinator.db, .{
         .event_kind = .copy,
         .sender = db_module.SENDER_YMIR,
@@ -4743,9 +4747,34 @@ pub fn resolve_alias(
 ) db_module.Error!?[]const u8 {
     if (std.mem.startsWith(u8, me, SESSION_PREFIX)) return null;
     return switch (alias) {
-        .orchestrator, .parent => parent_of(db, arena, me),
+        .orchestrator, .parent => live_parent_of(db, arena, me),
         .main => main_of(db, arena, me),
     };
+}
+
+/// The nearest live ancestor of run `id` (or its direct parent when no live ancestor exists).
+/// Walks past terminal parents with no pending retry so `msg{to="parent"}` reaches `main`
+/// when an intermediate orchestrator already ended.
+fn live_parent_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error!?[]const u8 {
+    var cur = id;
+    var first: ?[]const u8 = null;
+    for (0..PARENT_CHAIN_MAX) |_| {
+        const next = (try parent_of(db, arena, cur)) orelse return first;
+        if (first == null) first = next;
+        if (std.mem.startsWith(u8, next, SESSION_PREFIX)) return next;
+        var stmt = try db.prepare(
+            "SELECT state, coalesce(json_extract(data, '$.retry_at'), 0) FROM run WHERE id = ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, next);
+        if (!try stmt.step()) return next;
+        const state = std.meta.stringToEnum(run_module.State, stmt.column_text(0)) orelse
+            return next;
+        const retry_at = stmt.column_int(1);
+        if (!state.terminal() or retry_at != 0) return next;
+        cur = next;
+    }
+    return first;
 }
 
 /// The parent of run `id`; null for a session or an unknown run.
@@ -4781,7 +4810,8 @@ pub const ResumeWhy = enum {
     }
 };
 
-/// Run `id` is a child of `parent` that ended or is paused: a send to it resumes it.
+/// Run `id` is a child (or workflow/orphaned descendant) of `parent` that ended or is paused:
+/// a plain `msg{}` to it resumes it.
 pub fn resumable_child(
     db: db_module.Db,
     arena: Allocator,
@@ -4793,10 +4823,43 @@ pub fn resumable_child(
     try statement.bind_text(1, id);
     if (!try statement.step()) return null;
     const run = try Run.decode(arena, statement.column_text(0));
-    if (!std.mem.eql(u8, run.parent, parent)) return null;
-    if (run.state.terminal()) return .ended;
-    if (run.state == .sleeping and run.wait_kind == .paused) return .paused;
+    const why: ResumeWhy = if (run.state.terminal())
+        .ended
+    else if (run.state == .sleeping and run.wait_kind == .paused)
+        .paused
+    else
+        return null;
+    if (std.mem.eql(u8, run.parent, parent)) return why;
+    if (try is_owned_descendant_of(db, arena, run.parent, parent)) return why;
     return null;
+}
+
+fn is_owned_descendant_of(
+    db: db_module.Db,
+    arena: Allocator,
+    start_parent: []const u8,
+    owner: []const u8,
+) db_module.Error!bool {
+    var cur = start_parent;
+    for (0..PARENT_CHAIN_MAX) |_| {
+        if (cur.len == 0 or std.mem.startsWith(u8, cur, SESSION_PREFIX)) return false;
+        var stmt = try db.prepare(
+            "SELECT parent, state, json_extract(data, '$.role'), " ++
+                "coalesce(json_extract(data, '$.retry_at'), 0) FROM run WHERE id = ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, cur);
+        if (!try stmt.step()) return false;
+        const state = std.meta.stringToEnum(run_module.State, stmt.column_text(1)) orelse
+            return false;
+        const role = run_module.Role.parse(stmt.column_text(2)) catch return false;
+        const ended = state.terminal() and stmt.column_int(3) == 0;
+        if (role != .workflow and !ended) return false;
+        const next = try arena.dupe(u8, stmt.column_text(0));
+        if (std.mem.eql(u8, next, owner)) return true;
+        cur = next;
+    }
+    return false;
 }
 
 /// The consultant's end as the consult result; null while it runs.

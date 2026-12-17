@@ -561,15 +561,23 @@ fn handle(
                     .reason = request.text,
                     .cause = .manual,
                 } }),
-                .@"resume" => scheduler.send(.{ .@"resume" = .{
-                    .run = index,
-                    .text = request.text,
-                } }) catch |err| switch (err) {
-                    error.CleanupBusy => return .{
-                        .ok = false,
-                        .@"error" = Scheduler.CLEANUP_BUSY,
-                    },
-                    else => |rest| return rest,
+                .@"resume" => {
+                    if (scheduler.actor.get(index).role == .workflow) {
+                        try scheduler.wake_host_paused_descendants(index);
+                    }
+                    if (!person) {
+                        try scheduler.reparent_if_parent_ended(arena, index, sender);
+                    }
+                    scheduler.send(.{ .@"resume" = .{
+                        .run = index,
+                        .text = request.text,
+                    } }) catch |err| switch (err) {
+                        error.CleanupBusy => return .{
+                            .ok = false,
+                            .@"error" = Scheduler.CLEANUP_BUSY,
+                        },
+                        else => |rest| return rest,
+                    };
                 },
                 else => unreachable,
             }
@@ -1276,6 +1284,148 @@ test "subagents requests: pause sleeps a parent with its WIP and keeps 2 live ch
     try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_p\",\"error\":\"\"}", resume_row.text);
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
     try testing.expectEqualStrings("", s.actor.get(p).@"error");
+}
+
+test "subagents requests: workflow resume wakes host_restart child and keeps manual pause" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{};
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+    var wf_run: Run = .{
+        .role = .workflow,
+        .state = .sleeping,
+        .wait_kind = .children,
+    };
+    try wf_run.set(gpa, "id", "yw_wf");
+    try wf_run.set(gpa, "parent", "sup:s1");
+    try wf_run.set(gpa, "workflow_code", "return 'done'");
+    try s.actor.entries.append(gpa, .{ .run = wf_run, .saved = .sleeping });
+    try s.persist(0);
+
+    var host_paused: Run = .{
+        .state = .sleeping,
+        .wait_kind = .paused,
+        .pause_cause = .host_restart,
+    };
+    try host_paused.set(gpa, "id", "yw_hp");
+    try host_paused.set(gpa, "parent", "yw_wf");
+    try s.actor.entries.append(gpa, .{ .run = host_paused, .saved = .sleeping });
+    try s.persist(1);
+
+    var manual_paused: Run = .{
+        .state = .sleeping,
+        .wait_kind = .paused,
+        .pause_cause = .manual,
+    };
+    try manual_paused.set(gpa, "id", "yw_mp");
+    try manual_paused.set(gpa, "parent", "yw_wf");
+    try s.actor.entries.append(gpa, .{ .run = manual_paused, .saved = .sleeping });
+    try s.persist(2);
+
+    const call_id = try send(t.db, gpa, "sup:s1", .{
+        .kind = .@"resume",
+        .id = "yw_wf",
+        .text = "resume",
+    }, 10);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var reply_row = (try db_module.reply_take(t.db, gpa, call_id)).?;
+    defer reply_row.deinit(gpa);
+    try testing.expect(std.mem.find(u8, reply_row.text, "\"ok\":true") != null);
+    try testing.expectEqual(run_module.State.running, s.actor.get(1).state);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(2).state);
+    try testing.expectEqual(run_module.PauseCause.manual, s.actor.get(2).pause_cause);
+}
+
+test "subagents requests: main resuming orphaned grandchild reparents it to main" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{};
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+    try db_module.run_put(t.db, gpa, &.{
+        .id = "yw_orch",
+        .parent = "sup:s1",
+        .role = .orchestrator,
+        .state = .done,
+        .ended_ms = 100,
+    }, "s1", null);
+
+    // Ended grandchild under yw_orch.
+    var child: Run = .{
+        .state = .done,
+        .ended_ms = 200,
+        .cleanup = .waiting,
+    };
+    try child.set(gpa, "id", "yw_gc");
+    try child.set(gpa, "parent", "yw_orch");
+    try child.set(gpa, "wt_path", "/w/yw_gc");
+    try s.actor.entries.append(gpa, .{ .run = child, .saved = .done });
+    try s.persist(0);
+
+    const call_id = try send(t.db, gpa, "sup:s1", .{
+        .kind = .@"resume",
+        .id = "yw_gc",
+        .text = "finish checks",
+    }, 300);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var reply_row = (try db_module.reply_take(t.db, gpa, call_id)).?;
+    defer reply_row.deinit(gpa);
+    try testing.expect(std.mem.find(u8, reply_row.text, "\"ok\":true") != null);
+    try testing.expectEqualStrings("sup:s1", s.actor.get(0).parent);
+    try testing.expectEqual(run_module.State.running, s.actor.get(0).state);
+
+    // Live intermediate ancestor (main -> O1 running -> O2 done -> C done) blocks reparent to main.
+    try db_module.run_put(t.db, gpa, &.{
+        .id = "yw_o1_live",
+        .parent = "sup:s1",
+        .role = .orchestrator,
+        .state = .running,
+    }, "s1", null);
+    try db_module.run_put(t.db, gpa, &.{
+        .id = "yw_o2_done",
+        .parent = "yw_o1_live",
+        .role = .orchestrator,
+        .state = .done,
+        .ended_ms = 250,
+    }, "s1", null);
+    var deep: Run = .{
+        .state = .done,
+        .ended_ms = 260,
+        .cleanup = .waiting,
+    };
+    try deep.set(gpa, "id", "yw_deep_gc");
+    try deep.set(gpa, "parent", "yw_o2_done");
+    try deep.set(gpa, "wt_path", "/w/yw_deep_gc");
+    try s.actor.entries.append(gpa, .{ .run = deep, .saved = .done });
+    try s.persist(1);
+
+    const call_id2 = try send(t.db, gpa, "sup:s1", .{
+        .kind = .@"resume",
+        .id = "yw_deep_gc",
+        .text = "check",
+    }, 310);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var reply2 = (try db_module.reply_take(t.db, gpa, call_id2)).?;
+    defer reply2.deinit(gpa);
+    try testing.expect(std.mem.find(u8, reply2.text, "\"ok\":true") != null);
+    try testing.expectEqualStrings("yw_o2_done", s.actor.get(1).parent);
 }
 
 fn run_rows(db: Db, id: []const u8) !i64 {
