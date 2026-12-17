@@ -2,6 +2,7 @@
 //! Text and argument order follow src/cm_lib/help.odin in the codemode reference.
 const std = @import("std");
 const prompts = @import("../prompts/codemode.zig");
+const topics = @import("../prompts/topics.zig");
 const policy_layers = @import("../policy/layers.zig");
 
 pub const Capability = policy_layers.Capability;
@@ -350,9 +351,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
     .{ "filter", "filter(list|str, pred:table|string|function) -> list: the items (or lines " ++
         "of a string / text tool result) that a match pattern {k=v|op, ...} or operator table " ++
-        "{contains|prefix|suffix|match|ne|lt|le|gt|ge|in=...} matches, that have a truthy field " ++
-        "\"key\" (\"a.b\" is a nested path), or that fn(item, i) accepts. Pure; a nil input " ++
-        "gives {}; a tool result is its rows, items, lines or text." },
+        "{contains|prefix|starts_with|suffix|ends_with|match|ne|lt|le|lte|gt|ge|gte|in|one_of|" ++
+        "any_of|not_in=...} matches, that have a truthy field \"key\" (\"a.b\" is a nested " ++
+        "path), or that fn(item, i) accepts. Unknown ops throw. Pure; nil gives {}." },
     .{ "map", "map(list, key_or_fn:string|function) -> list: item[key] (\"a.b\" is a nested " ++
         "path) or fn(item, i) of each item; a nil result is left out. Pure; a nil list gives " ++
         "{}; a tool result is its rows, items or lines list." },
@@ -679,9 +680,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "with response redaction and r.json auto-parse (when untruncated JSON)." },
     .{ "help", "help(query?:string, " ++
         "opts?:{kind?:\"builtin\"|\"mcp\"|\"plugin\", limit?:integer}) | " ++
-        "help{load:string|string[], full?:boolean} | help{drop:string|string[]|\"all\"} | " ++
-        "help{topics:true} -> string: fuzzy capability search and on-demand topic cards " ++
-        "(http, db, mcp, workflow, subagent, git, expect, lessons, data, waits)." },
+        "help{load:string|string[], full?:boolean} | help{db:string|string[], full?:boolean} | " ++
+        "help{drop:string|string[]|\"all\"} | help{topics:true} -> string: fuzzy capability " ++
+        "search and on-demand deduplicated topic cards (" ++ topics.VALID_NAMES_CSV ++ ")." },
     .{ "continue", "continue{run:string} -> resumes a paused wait script with locals intact " ++
         "(must be the sole statement in the script)." },
     .{ "resume", "resume{run:string, edit?, lines?|line?, replace?|before?|after?} -> " ++
@@ -937,6 +938,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "load", "full" },
             .required = &.{"load"},
+        },
+        .{
+            .fields = &.{ "db", "full" },
+            .required = &.{"db"},
         },
         .{
             .fields = &.{"drop"},

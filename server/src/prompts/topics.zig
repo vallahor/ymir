@@ -12,13 +12,19 @@ pub const CapabilitySet = policy_layers.CapabilitySet;
 pub const Topic = enum(u8) {
     http,
     db,
+    db_session,
+    db_project,
+    db_planner,
+    db_ymir,
     mcp,
     workflow,
     subagent,
+    plan,
     git,
     expect,
     lessons,
     data,
+    regex,
     waits,
 
     pub fn name(topic: Topic) []const u8 {
@@ -32,10 +38,20 @@ pub const Topic = enum(u8) {
             .mcp => .mcp,
             .workflow, .subagent => .subagent,
             .git => .git,
-            .db, .expect, .lessons, .data, .waits => null,
+            .db,
+            .db_session,
+            .db_project,
+            .db_planner,
+            .db_ymir,
+            .plan,
+            .expect,
+            .lessons,
+            .data,
+            .regex,
+            .waits,
+            => null,
         };
     }
-
     pub fn is_disabled(topic: Topic, disabled_caps: CapabilitySet) bool {
         const cap = topic.capability() orelse return false;
         return disabled_caps.contains(cap);
@@ -68,7 +84,8 @@ pub const Card = struct {
 pub const ALL = std.enums.values(Topic);
 
 pub const VALID_NAMES_CSV =
-    "http, db, mcp, workflow, subagent, git, expect, lessons, data, waits";
+    "http, db, db_session, db_project, db_planner, db_ymir, mcp, workflow, subagent, " ++
+    "plan, git, expect, lessons, data, regex, waits";
 
 const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "http", .http },
@@ -82,6 +99,23 @@ const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "db", .db },
     .{ "sqlite", .db },
     .{ "sql", .db },
+    .{ "db_session", .db_session },
+    .{ "db:session", .db_session },
+    .{ "session", .db_session },
+    .{ "session.db", .db_session },
+    .{ "transcript", .db_session },
+    .{ "db_project", .db_project },
+    .{ "db:project", .db_project },
+    .{ "project", .db_project },
+    .{ "project.db", .db_project },
+    .{ "db_planner", .db_planner },
+    .{ "db:planner", .db_planner },
+    .{ "planner", .db_planner },
+    .{ "planner.db", .db_planner },
+    .{ "db_ymir", .db_ymir },
+    .{ "db:ymir", .db_ymir },
+    .{ "ymir", .db_ymir },
+    .{ "ymir.db", .db_ymir },
     .{ "mcp", .mcp },
     .{ "workflow", .workflow },
     .{ "workflows", .workflow },
@@ -89,6 +123,9 @@ const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "subagents", .subagent },
     .{ "agent", .subagent },
     .{ "agents", .subagent },
+    .{ "plan", .plan },
+    .{ "plans", .plan },
+    .{ "checklist", .plan },
     .{ "git", .git },
     .{ "expect", .expect },
     .{ "errors", .expect },
@@ -102,6 +139,9 @@ const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "filter", .data },
     .{ "map", .data },
     .{ "toon", .data },
+    .{ "regex", .regex },
+    .{ "re", .regex },
+    .{ "patterns", .regex },
     .{ "waits", .waits },
     .{ "wait", .waits },
     .{ "wait_for", .waits },
@@ -119,6 +159,22 @@ pub fn parse(raw: []const u8) ?Topic {
     return ALIASES.get(buf[0..trimmed.len]);
 }
 
+/// Maps a `help{db="..."}` target (built-in DB name, session/run ID, or external `.db` path)
+/// to its focused DB card.
+pub fn for_db(raw: []const u8) Topic {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .db;
+    if (std.mem.startsWith(u8, trimmed, "s_") or std.mem.startsWith(u8, trimmed, "yw_")) {
+        return .db_session;
+    }
+    if (parse(trimmed)) |topic| {
+        return switch (topic) {
+            .db, .db_session, .db_project, .db_planner, .db_ymir => topic,
+            else => .db,
+        };
+    }
+    return .db;
+}
 /// Returns the pure-data card for `topic` (exhaustive switch over `Topic`).
 pub fn card(topic: Topic) Card {
     return switch (topic) {
@@ -149,87 +205,188 @@ pub fn card(topic: Topic) Card {
         },
         .db => .{
             .topic = .db,
-            .title = "SQLite read-only queries (query{db=..., schema=true|sql=...})",
-            .summary = "SQLite tables and limits, the rare query entities, and transcript{}.",
+            .title = "SQLite & Ymir DB queries (query{db=...}, rare entities, scope & limits)",
+            .summary = "SQLite mode, built-in DB cards (help{db=...}), rare entities, and limits.",
             .body =
-            \\SQLite mode (db= is required; the table names are singular):
+            \\SQLite mode (db= is required; table names are singular; NEVER call query{sql=...} w/o db=):
             \\  query{db="project"|"planner"|"ymir"|"session"|"<session_or_run_id>"|"path.db",
             \\        schema?=true, sql?, from?, args?, limit?=200, project?, of?}
             \\  -> {columns, rows={{col=val}}, count, more, text}
-            \\  - schema=true prints the tables and the columns of that DB (and .ymir/notes.json).
-            \\  - sql="SELECT ..." runs 1 read-only SELECT; args={...} fills its ? marks.
-            \\  - from="<table>" takes where/select/order/limit as the entity mode does, on 1
-            \\    table.
-            \\Strict built-in databases & SQL tables (CLOSED WORLD -- ONLY these 4 built-in DBs and
-            \\ONLY these listed singular tables exist; NOTHING else exists or is readable in these
-            \\DBs; ALWAYS call schema=true before sql= and NEVER guess column names):
-            \\  - db="project": event(seq,at,run,kind,text) | kv(key,value) | lesson | mail |
-            \\    run(id,parent,name,state,created,ended,data,session) | run_result |
-            \\    run_summary | run_test | setting
-            \\  - db="planner": criterion | decision | entry | link | plan | plan_seq |
-            \\    run_verdict | step (table is "plan", not "planner"/"plans"; use
-            \\    query{from="backlog"|"requests"} for backlog/requests)
-            \\  - db="ymir": ask_log | kv | model_price | queue | usage_ledger
-            \\  - db="session" or "<session_or_run_id>": agent_message(n,at,data,ctx_window) |
-            \\    event(seq,type,turn,item,author,at,data) | inbox | item(id,seq,kind,data) |
-            \\    meta | policy_event | provider_request | queue | setting (no "transcript" or
-            \\    "messages" table; use transcript{})
-            \\Session-tree scope & cross-session (of=) -- applies to BOTH SQLite & Entity modes:
-            \\  - Scoped to YOUR OWN session tree by default (returns 0 rows in a fresh session
-            \\    with no subagents):
-            \\    * SQLite: db="project" (run, event, run_result, run_test, run_summary, mail),
-            \\      db="planner" (plan, step, criterion, decision, entry, link, run_verdict),
-            \\      db="ymir" (queue, ask_log, usage_ledger).
-            \\    * Entities: runs, reports, handoffs, plans, steps, requests, events, mail,
-            \\      decisions, messages.
-            \\  - Unscoped without of=: from="sessions" (machine-wide), from="lessons",
-            \\    from="backlog", and db="project" lesson/setting.
-            \\  - To read another session's runs/plans/tables, get IDs from query{from="sessions"}
-            \\    and pass of="<session_or_run_id>" on either mode (query{from="runs", of=sid} or
-            \\    query{db="project", of=sid, sql=...}), or query{db="<session_or_run_id>", sql=...}
-            \\    for that session/run's session.db.
-            \\  - Guard empty results before indexing (if r.rows[1] then ... or r:first()).
-            \\Limits & defaults:
-            \\  - limit: default 200, max 2000.
-            \\  - Read-only SELECT or PRAGMA table_info only; credential columns are refused.
-            \\  - Cells past 4000 bytes are cut: query{from=..., full=true} keeps up to 32768
-            \\    bytes per cell (slice=N keeps N, 1..4000); with sql= use
-            \\    json_extract(col,'$.k') or substr(col,1,N) before json.decode.
-            \\Entity mode (plural names, no db=). Prefer it for Ymir data:
-            \\  query{from="<entity>", where?, select?, order?, limit?, of?}
-            \\  -> {rows, count, more, qid, text}
-            \\  - Hot entities: files, symbols, refs, callers, commits, requests, reports,
-            \\    sessions, handoffs, backlog, lessons, runs, plans, steps.
-            \\  - Rare entities: events, mail, decisions (Ymir data); imports, calls (code);
-            \\    diff, hunks, blame, status, branches, symbol_history (version history);
-            \\    json, jsonl, toml, csv, logs (files).
-            \\  - symbol_history takes top-level symbol="name" and path, not a where.
-            \\  - query{from="<entity>", schema=true} prints the columns of an entity;
-            \\    signature("query") gives each argument. An unknown from= throws and names each
-            \\    valid entity.
-            \\  - query{from="handoffs", where={run="<run id>"}, full=true}: the handoff that a
-            \\    run filed with done{}, whole (where: run, status; newest first).
-            \\transcript (a function, not a SQL table):
-            \\  transcript{id?="session", last?, limit?=50, grep?,
-            \\             role?="user"|"assistant"|"toolResult", tool?}
-            \\  -> {items={{n,at,role,tool?,is_error,text}}, more, text}
-            \\  - id="session" is this session; another id is the session or the run with that id.
-            \\  - grep="text" keeps the messages that hold that literal, case-sensitive text.
-            \\  - role keeps 1 role; tool keeps the calls of 1 tool.
-            \\  - role, tool and grep filter first; last=N then gives the newest N of the matches.
-            \\  - item.tool is nil on a message with no tool call (a user message).
-            \\Recipes:
+            \\  - schema=true prints tables and columns of that DB (ALWAYS call before sql= on unknown DB).
+            \\  - sql="SELECT ..." runs 1 read-only SELECT (or PRAGMA table_info); args={...} binds ?.
+            \\  - from="<table>" accepts where/select/order/limit on 1 table just like entity mode.
+            \\Load a focused DB card (exact tables, scope, optimized SQL snippets; auto-deduped):
+            \\  - help{db="session"} (or help{load="db_session"}): session.db, agent_message, transcript{}.
+            \\  - help{db="project"} (or help{load="db_project"}): project.db, runs, reports, handoffs, of=.
+            \\  - help{db="planner"} (or help{load="db_planner"}): planner.db, plans, steps, backlog/requests.
+            \\  - help{db="ymir"}    (or help{load="db_ymir"}):    ymir.db, usage_ledger, ask_log, model_price.
+            \\Limits & 4000-byte cell cap:
+            \\  - limit: default 200, max 2000; credential columns are refused.
+            \\  - Cells past 4000 bytes are cut (breaks json.decode!):
+            \\    * Entity mode: pass full=true (keeps up to 32768B/cell) or slice=N (1..4000).
+            \\    * SQL mode: extract inside SQL with json_extract(col,'$.k'), json_each(...),
+            \\      substr(col,1,300), or octet_length(col) so each row stays small in 1 query.
+            \\Session-tree scope (BOTH SQLite & Entity modes):
+            \\  - Scoped to YOUR OWN session tree by default (0 rows in a fresh session with no children).
+            \\  - Unscoped: query{from="sessions"} (machine-wide), lessons, backlog, project lesson/setting.
+            \\  - Cross-session: list IDs via query{from="sessions"}, then pass of="<session_or_run_id>"
+            \\    on either mode, or db="<session_or_run_id>" for its session.db.
+            \\  - Guard empty results before indexing: if r.rows[1] then ... or r:first().
+            \\Rare entity names (Mode 1, plural, no db=):
+            \\  - Ymir data: sessions, runs, reports, handoffs, plans, steps, backlog, requests, lessons,
+            \\    events, mail, decisions, messages.
+            \\  - Code & git: imports, calls, diff, hunks, blame, status, branches, symbol_history
+            \\    (symbol_history takes top-level symbol="name" and path, not where).
+            \\  - Structured files & ops: json, jsonl, toml, csv, logs, procs, diagnostics.
+            \\External DB recipe (1 call: schema + bounded query):
             \\  local s = query{db="app.db", schema=true}
             \\  local r = query{db="app.db",
             \\    sql="SELECT id, json_extract(meta,'$.tag') AS tag FROM items LIMIT ?", args={20}}
             \\  return { schema = s, rows = r }
+            ,
+        },
+        .db_session => .{
+            .topic = .db_session,
+            .title = "Session DB & transcript{} (db=\"session\" | \"<session_or_run_id>\")",
+            .summary = "session.db tables, transcript{}, and optimized json_each/substr SQL recipes.",
+            .body =
+            \\Strict tables of db="session" or db="<session_or_run_id>" (CLOSED WORLD -- NO "transcript"
+            \\or "messages" SQL table; use agent_message in SQL or call transcript{}):
+            \\  - agent_message(n, at, data, ctx_window) -- data is JSON ({role, content:[...], isError})
+            \\  - provider_request -- per-turn API request/usage/latency telemetry
+            \\  - event(seq, type, turn, item, author, at, data)
+            \\  - item(id, seq, kind, data) | inbox | meta | policy_event | queue | setting
+            \\transcript{} function (simplest way to read messages; NOT a SQL table):
+            \\  transcript{id?="session", last?, limit?=50, grep?, role?="user"|"assistant"|"toolResult",
+            \\             tool?} -> {items={{n,at,role,tool?,is_error,text}}, more, text}
+            \\  - id="session" is this session; pass a session or run ID for another.
+            \\  - role, tool, and grep (literal, case-sensitive) filter first; last=N takes newest N.
+            \\  - item.tool is nil on messages without a tool call.
+            \\Avoid 4000-byte cell truncation on agent_message.data:
+            \\  NEVER SELECT raw `data` and json.decode it in Lua (cells >4000B are truncated!).
+            \\  Always filter and slice inside SQL using json_extract() + json_each() + substr().
+            \\Optimized recipes (1 query, zero overflow):
+            \\  -- 1) Recent tool errors from a session or run's session.db:
+            \\  return query{
+            \\    db = "session", -- or "<session_or_run_id>"
+            \\    sql = [=[
+            \\      SELECT m.n, substr(json_extract(c.value, '$.text'), 1, 300) AS err
+            \\      FROM agent_message m, json_each(m.data, '$.content') c
+            \\      WHERE json_extract(m.data, '$.role') = 'toolResult'
+            \\        AND json_extract(m.data, '$.isError') = 1
+            \\      ORDER BY m.n DESC LIMIT 20
+            \\    ]=],
+            \\  }
             \\
+            \\  -- 2) Last tool call code sent by an assistant:
+            \\  return query{
+            \\    db = "<run_id>",
+            \\    sql = [=[
+            \\      SELECT m.n, substr(json_extract(c.value, '$.arguments.code'), 1, 2000) AS code
+            \\      FROM agent_message m, json_each(m.data, '$.content') c
+            \\      WHERE json_extract(m.data, '$.role') = 'assistant'
+            \\        AND json_extract(c.value, '$.type') = 'toolCall'
+            \\      ORDER BY m.n DESC LIMIT 5
+            \\    ]=],
+            \\  }
+            \\
+            \\  -- 3) Quick transcript slice (auto-formatted, no SQL needed):
+            \\  return { errs = transcript{id="session", role="toolResult", grep="[script error]", last=15} }
+            ,
+        },
+        .db_project => .{
+            .topic = .db_project,
+            .title = "Project DB & Ymir entities (db=\"project\", runs, reports, handoffs, of=)",
+            .summary = "project.db tables, session-tree scoping with of=, and optimized run/handoff queries.",
+            .body =
+            \\Strict tables of db="project" (CLOSED WORLD; singular table names):
+            \\  - run(id, parent, name, state, created, ended, data, session)
+            \\  - run_result | run_summary | run_test
+            \\  - event(seq, at, run, kind, text) | mail | kv(key, value)
+            \\  - lesson | setting (unscoped project-wide)
+            \\Prefer entity mode (plural, no db=) for typed columns & auto-joins:
+            \\  - runs, reports, handoffs, sessions, lessons, events, mail.
+            \\  - query{from="<entity>", schema=true} prints exact columns & defaults.
+            \\  - sessions uses column `updated` (not `created`); match column types (int/bool, not str).
+            \\Session-tree scope & cross-session (of=):
+            \\  - run/event/mail/run_* (and entities runs/reports/handoffs/events/mail) are scoped to YOUR
+            \\    OWN session tree by default (0 rows in a fresh session with no subagents).
+            \\  - To read another session, get IDs with query{from="sessions"} then pass of=sid on either
+            \\    entity mode (query{from="runs", of=sid}) or SQL (query{db="project", of=sid, sql=...}).
+            \\Optimized recipes (zero overflow, 1 turn):
+            \\  -- 1) Full untruncated handoff of 1 run (keeps up to 32 KiB, no 4000B cut):
+            \\  return query{from="handoffs", where={run="<run_id>"}, full=true}
+            \\
+            \\  -- 2) Cross-session runs in 1 script (guard empty rows with :first()):
             \\  local ss = query{from="sessions", order="-updated", limit=5}
             \\  local sid = ss:first() and ss.rows[1].id
-            \\  return { runs = sid and query{from="runs", of=sid, order="-created", limit=5} or nil }
+            \\  return {
+            \\    sessions = ss,
+            \\    runs = sid and query{from="runs", of=sid, order="-created", limit=15} or nil,
+            \\  }
             \\
-            \\  return { edits = transcript{last=5, role="assistant", tool="edit"} }
+            \\  -- 3) Aggregate runs by state in SQL without transferring large data blobs:
+            \\  return query{
+            \\    db = "project", of = sid,
+            \\    sql = "SELECT state, COUNT(*) AS n FROM run GROUP BY state ORDER BY n DESC",
+            \\  }
+            ,
+        },
+        .db_planner => .{
+            .topic = .db_planner,
+            .title = "Planner DB (db=\"planner\", plans, steps, backlog, requests)",
+            .summary = "planner.db tables, backlog/requests entity rule, and optimized plan queries.",
+            .body =
+            \\Strict tables of db="planner" (CLOSED WORLD; singular table names):
+            \\  - plan | step | criterion | decision | entry | link | plan_seq | run_verdict
+            \\  - Table is "plan", NEVER "planner" or "plans".
+            \\  - NO "backlog" or "requests" SQL table here: use entity mode
+            \\    query{from="backlog", where={state="open"}} and query{from="requests"}.
+            \\Scope:
+            \\  - planner.db tables (and entities plans/steps/decisions/requests) are scoped to YOUR OWN
+            \\    session tree by default; pass of="<session_id>" for another session.
+            \\  - query{from="backlog"} is project-wide (unscoped).
+            \\Optimized recipes:
+            \\  -- 1) Open backlog filtered by tag + open plans in 1 script:
+            \\  return {
+            \\    backlog = query{from="backlog", where={state="open", text={contains="[ui]"}}, limit=30},
+            \\    plans = query{from="plans", order="-id", limit=10},
+            \\  }
             \\
+            \\  -- 2) Plan step summary in SQL (compact columns, no blob bloat):
+            \\  return query{
+            \\    db = "planner",
+            \\    sql = "SELECT plan_id, seq, state, substr(title, 1, 80) AS title FROM step ORDER BY plan_id DESC, seq LIMIT 40",
+            \\  }
+            ,
+        },
+        .db_ymir => .{
+            .topic = .db_ymir,
+            .title = "Ymir global DB (db=\"ymir\", usage_ledger, ask_log, model_price, queue)",
+            .summary = "ymir.db tables, scoping, and optimized cost/token aggregation recipes.",
+            .body =
+            \\Strict tables of db="ymir" (CLOSED WORLD; singular table names):
+            \\  - usage_ledger | ask_log | model_price | queue | kv
+            \\  - ALWAYS check query{db="ymir", schema=true} before using unfamiliar columns.
+            \\Scope:
+            \\  - queue, ask_log, and usage_ledger are scoped to YOUR OWN session tree by default; pass
+            \\    of="<session_id>" to inspect another session's ledger.
+            \\Optimized recipes (aggregate in SQL instead of fetching hundreds of rows):
+            \\  -- 1) Discover exact columns + inspect pricing table:
+            \\  return {
+            \\    schema = query{db="ymir", schema=true},
+            \\    prices = query{db="ymir", from="model_price", limit=30},
+            \\  }
+            \\
+            \\  -- 2) Aggregate token usage by model in SQL:
+            \\  return query{
+            \\    db = "ymir",
+            \\    sql = [=[
+            \\      SELECT model, COUNT(*) AS calls,
+            \\             SUM(input_tokens) AS inp, SUM(output_tokens) AS outp
+            \\      FROM usage_ledger GROUP BY model ORDER BY calls DESC LIMIT 20
+            \\    ]=],
+            \\  }
             ,
         },
         .mcp => .{
@@ -620,6 +777,75 @@ pub fn card(topic: Topic) Card {
             \\
             ,
         },
+        .plan => .{
+            .topic = .plan,
+            .title = "Live plan checklist (plan{})",
+            .summary = "All plan{} actions (create, step, entry, decide, show, list, drop, continuation).",
+            .body =
+            \\plan{action?="create"|"step"|"entry"|"decide"|"show"|"list"|"drop"|"continuation",
+            \\     title?, summary?, steps?, step?, state?, brief?, accept?, checks?, notes?,
+            \\     plan?, id?} -> {plan?, id?, text}
+            \\  - Keeps 1 live plan per multi-step delivery (<=8 steps) in planner.db; survives folds.
+            \\  - Without action=: title or steps creates a plan; step=N updates a step.
+            \\  - plan=N (alias id=N) selects a plan other than the open one.
+            \\Actions:
+            \\  - create: local pl = plan{title="...", summary?="...", steps={...}} -> {plan, id, text}
+            \\    Step 1 starts active (do not re-activate it).
+            \\    A step is a string or {title="..." (required), summary?="...", accept?={"..."},
+            \\    needs?={1}, uses?={1}, who?="..."} (never description/acceptance/check/verify).
+            \\  - update: plan{step=N, state?="todo"|"active"|"done"|"skipped"|"blocked", brief?="...",
+            \\    accept?={...}, notes?="...", checks?={{n=1, pass=true, note?="..."}}}
+            \\    (brief replaces step text; never pass summary or title on an update).
+            \\  - add step: plan{action="step", title="...", summary?="..."} appends a todo step
+            \\    (never combine title with state, brief, notes, or checks).
+            \\  - read: plan{action="show", step?} | plan{action="list"}.
+            \\  - record:
+            \\    plan{action="entry", step=N, kind="task"|"report"|"review"|"fix", text="...",
+            \\         verdict?="approve"|"changes"} (kind="review" requires verdict)
+            \\    plan{action="decide", what="...", why="...", evidence="sha, file:line, or URL",
+            \\         result?="..."}
+            \\  - end: plan{action="drop", plan?} ends an unfinished plan.
+            \\    action="continuation" is ONLY for an explicit user request.
+            \\Recipes:
+            \\  local pl = plan{
+            \\    title = "Fix auth timeout",
+            \\    steps = {
+            \\      {title = "Inspect client retry loop", accept = {"Root cause identified"}},
+            \\      {title = "Patch retry and add test", accept = {"check and unit test pass"}, needs = {1}},
+            \\    },
+            \\  }
+            \\  return { plan = pl }
+            \\
+            \\  plan{step=1, state="done", checks={{n=1, pass=true, note="Found missing deadline"}}}
+            \\  return { next = plan{step=2, state="active"} }
+            ,
+        },
+        .regex => .{
+            .topic = .regex,
+            .title = "Regex (re.*) vs Lua % patterns",
+            .summary = "Linear-time RE2-like regex syntax, inline flags, re.* signatures, and Lua % patterns.",
+            .body =
+            \\Regex (linear-time RE2-like, write in [=[...]=] or [=tag[...]=tag]):
+            \\  Used by: grep{}, filter({match=...}), and re.*.
+            \\  Syntax: \d \w \s \b (?:...) *? +? {n,m}; # is literal (comment only with x flag in re.*).
+            \\  Flags: combined inline (?i)(?m)(?x)(?im) or flags="im" (b=bytes).
+            \\  Unsupported (throws): (?s) dotall (use [\s\S]), lookaround (?=...), backrefs (\1), \x;
+            \\  max 9 capture groups.
+            \\re.* functions:
+            \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive)
+            \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil
+            \\  - re.find_all(s, pat, flags?) -> list (0 groups: matches; 1 group: cap 1; >=2: tables)
+            \\  - re.gsub(s, pat, repl, n?, flags?) -> str, count (repl: %0-%9 str, table, or fn)
+            \\  - re.gmatch(s, pat, flags?) -> iterator
+            \\Lua % patterns (NOT regex):
+            \\  Used by: string.find/match/gmatch/gsub and count(str, pat).
+            \\  Literal search: s:find("x", 1, true), count(s, "\n", true), s:replace(old, new).
+            \\Recipes:
+            \\  local ids = re.find_all(r.text, [=[yw_([0-9a-f]+)]=])
+            \\  local cleaned = re.gsub(line, [=[(?i)\b(warn|error):\s*]=], "")
+            \\  return { ids = ids:uniq(), cleaned = cleaned }
+            ,
+        },
     };
 }
 
@@ -635,6 +861,13 @@ test "topics: every enum variant parses canonically and has non-empty card" {
     }
     try testing.expectEqual(@as(?Topic, .http), parse("HTTPS"));
     try testing.expectEqual(@as(?Topic, .db), parse("sqlite"));
+    try testing.expectEqual(@as(?Topic, .db_session), for_db("session"));
+    try testing.expectEqual(@as(?Topic, .db_session), for_db("s_1234"));
+    try testing.expectEqual(@as(?Topic, .db_session), for_db("yw_abcd"));
+    try testing.expectEqual(@as(?Topic, .db_project), for_db("project.db"));
+    try testing.expectEqual(@as(?Topic, .db_planner), for_db("planner"));
+    try testing.expectEqual(@as(?Topic, .db_ymir), for_db("ymir"));
+    try testing.expectEqual(@as(?Topic, .db), for_db("external/app.db"));
     try testing.expectEqual(@as(?Topic, null), parse("nonexistent"));
 }
 
@@ -642,7 +875,6 @@ test "topics: every native workflow is in the prompts and in the workflow help" 
     const testing = std.testing;
     const NativeWorkflow = @import("../subagent/run.zig").NativeWorkflow;
     const help = @import("../codemode/help.zig");
-    const system = @import("system.zig");
     const signature = help.SIGNATURES.get("workflow.start") orelse return error.SignatureMissing;
     const workflow_body = card(.workflow).body;
     var names = std.mem.splitSequence(u8, prompts.NATIVE_WORKFLOW_NAMES, ", ");
@@ -656,9 +888,7 @@ test "topics: every native workflow is in the prompts and in the workflow help" 
     }
     try testing.expect(names.next() == null);
     const list = "native names: " ++ prompts.NATIVE_WORKFLOW_NAMES;
-    for ([_][]const u8{ prompts.DIRECT_DELEGATE_MAIN, system.PROMPT_MAIN }) |prompt| {
-        try testing.expect(std.mem.find(u8, prompt, list) != null);
-    }
+    try testing.expect(std.mem.find(u8, prompts.DIRECT_DELEGATE_MAIN, list) != null);
     for ([_]Topic{ .workflow, .subagent }) |topic| {
         try testing.expect(std.mem.find(u8, card(topic).body, prompts.HIERARCHY) != null);
     }

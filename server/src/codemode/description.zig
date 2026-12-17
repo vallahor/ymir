@@ -205,7 +205,7 @@ const SHELL_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- Independent checks (", .sources = &PATTERN_PIECES },
     .{
         .op = .replace,
-        .needle = "procs{match?, regex?} -> {items={{pid,ppid,etime,rss_kb,job?,command}},text}, ",
+        .needle = ", query{from=\"procs\"}",
         .sources = &.{prompts.DIRECT_JIT},
     },
 });
@@ -217,13 +217,8 @@ const WRITE_CUTS = checked_cuts(&.{
     },
 });
 const HTTP_CUTS = checked_cuts(&.{
-    .{ .op = .replace, .needle = "help{load=\"http\"}|", .sources = &.{prompts.DIRECT_JIT} },
-    .{
-        .op = .replace,
-        .needle = ", http{}, and Lua",
-        .with = " and Lua",
-        .sources = &CORE_PIECES,
-    },
+    .{ .op = .replace, .needle = " | help{load=\"http\"}", .sources = &.{prompts.DIRECT_JIT} },
+    .{ .op = .replace, .needle = ", http", .sources = &.{prompts.DIRECT_JIT} },
 });
 const GIT_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- git{", .sources = &CORE_PIECES },
@@ -233,14 +228,8 @@ const GIT_CUTS = checked_cuts(&.{
             "git{\"commit\", \"-m\", \"Fix formatting\"} end; ",
         .sources = &.{prompts.DIRECT_PATTERNS_EDIT},
     },
-    .{
-        .op = .replace,
-        .needle = "/curl/git/cat/",
-        .with = "/curl/cat/",
-        .sources = &CORE_PIECES,
-    },
+    .{ .op = .replace, .needle = "git, ", .sources = &.{prompts.DIRECT_JIT} },
 });
-
 /// The cuts of one capability. The switch has no `else`: a new capability does not compile
 /// before its cuts are decided.
 fn cuts(cap: Capability) []const Cut {
@@ -487,7 +476,7 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(
         u8,
         main_text,
-        "use workflow.start or subagent.orchestrator.",
+        "2nd concurrent raw subagent.code from main is refused",
     ) != null);
     try testing.expect(std.mem.find(u8, main_text, "deliver{") == null);
     try testing.expect(std.mem.find(u8, main_text, "full?") != null);
@@ -496,11 +485,10 @@ test "codemode description: strict role and capability segmentation (decision 39
     const orch_text = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_text, "workflow.run") != null);
     try testing.expect(std.mem.find(u8, orch_text, "msg{to?=parent") != null);
-    try testing.expect(std.mem.find(u8, orch_text, "Waits (strict;") != null);
+    try testing.expect(std.mem.find(u8, orch_text, "Waits (3 distinct calls;") != null);
     try testing.expect(std.mem.count(u8, orch_text, "done{") >= 2);
     try testing.expect(std.mem.find(u8, orch_text, "workflow.start") == null);
     try testing.expect(std.mem.find(u8, orch_text, "deliver{") == null);
-
     // subagent with report=true: includes done{} examples; omits deliver{}.
     const sub_text = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.count(u8, sub_text, "done{") >= 2);
@@ -573,169 +561,95 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
-        const git_line = "- git{\"status\",\"-s\"}|git{args={...},dir?}";
+        const git_line = "- git{\"status\",\"-s\"} | git{args={...}, dir?}";
         try testing.expect(std.mem.find(u8, desc, git_line) != null);
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "tests{packages?,names?,seconds?,expect?}",
+            "tests{packages?, names?, seconds?, expect?}",
         ) != null);
-        try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
-        try testing.expect(std.mem.find(u8, desc, "where:{col=v}|{col={op=v}}") != null);
+        try testing.expect(std.mem.find(u8, desc, "depth=1 lists direct children") != null);
+        try testing.expect(std.mem.find(u8, desc, "where: {col=v} | {col={op=v}}") != null);
         try testing.expect(std.mem.find(u8, desc, "never split <=800L") != null);
         try testing.expect(
             std.mem.find(u8, desc, "regex?=true") != null and
-                std.mem.find(u8, desc, "regex=false literal, no |") != null,
+                std.mem.find(u8, desc, "regex=false is literal") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "expect?=\"ok\"|\"any\"") != null);
-        try testing.expect(std.mem.find(u8, desc, "strict (absent from all rows throws") != null);
-        try testing.expect(std.mem.find(u8, desc, "Closed world (discover, never guess)") != null);
-        try testing.expect(std.mem.find(u8, desc, "emit .text, not only .ok/counts") != null);
-        try testing.expect(std.mem.find(u8, desc, "Fan-out/collect") != null);
+        try testing.expect(std.mem.find(u8, desc, "strict (missing field throws") != null);
+        try testing.expect(std.mem.find(u8, desc, "Closed world:") != null);
+        try testing.expect(std.mem.find(u8, desc, "return {tests=t} to emit .text banners") != null);
+        try testing.expect(std.mem.find(u8, desc, "Fan-out skip fail:") != null);
         try testing.expect(std.mem.find(u8, desc, "`:` calls data helpers") != null);
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "paths={\"a\",\"b\"}|qid=g.qid->" ++
+            "paths={\"a\",\"b\"} | qid=g.qid -> " ++
                 "{items={{path,content,text,total,first,last}},paths,text}",
         ) != null);
-        try testing.expect(std.mem.find(u8, desc, "\"backlog\"|\"lessons\"") != null);
-        try testing.expect(std.mem.find(u8, desc, "skill{load=\"name\"}->string") != null);
+        try testing.expect(std.mem.find(u8, desc, "skill{load=\"name\"} -> string") != null);
         try testing.expect(std.mem.find(u8, desc, "local m, why = wait{mail=true") != null);
-        try testing.expect(std.mem.find(u8, desc, "2 return values (not table)") != null);
-        try testing.expect(std.mem.find(u8, desc, "stat{path}->{path,exists,") != null);
-        try testing.expect(
-            std.mem.find(u8, desc, "procs{match?, regex?} -> {items=") != null,
-        );
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "disk_free{path?}->{path,free_bytes,total_bytes,text}",
-        ) != null);
-        // The run{} rule keeps its markers: without ONLY and MUST NOT, models shelled out
-        // through run{} (sh -c, cat, ls, curl) instead of the built-ins.
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/",
-        ) != null);
-        try testing.expect(std.mem.find(u8, desc, "jq/sqlite3/sleep or py/node/rb/pl") != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "Discovery (load topics 1st): help{load=",
-        ) != null);
+        try testing.expect(std.mem.find(u8, desc, "2 return values, not table") != null);
+        try testing.expect(std.mem.find(u8, desc, "stat{path}") != null);
+        try testing.expect(std.mem.find(u8, desc, "query{from=\"procs\"}") != null);
+        try testing.expect(std.mem.find(u8, desc, "disk_free{path?}") != null);
+        try testing.expect(std.mem.find(u8, desc, "On-demand help{}") != null);
+        try testing.expect(std.mem.find(u8, desc, "help{db=\"session\"") != null);
+        try testing.expect(std.mem.find(u8, desc, "help{load=\"db\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "contract(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "Minimize turns: 1 call per known edit") != null);
         try testing.expect(
             std.mem.find(u8, desc, "never ++/+, never tostring()") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
-        try testing.expect(std.mem.find(u8, desc, "schema?,path?,glob?,where?") != null);
-        try testing.expect(
-            std.mem.find(u8, desc, "Mode 1, entities (plural, no db=)") != null,
-        );
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "Mode 2, SQLite (singular tables, db= required)",
-        ) != null);
-        try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
+        try testing.expect(std.mem.find(u8, desc, "schema?, path?, glob?, where?") != null);
+        try testing.expect(std.mem.find(u8, desc, "help(\"word\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "[=tag[") != null);
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "Stop rule: run/check/tests default expect=\"ok\"",
+            "Failed run/check/tests default expect=\"ok\"",
         ) != null);
+        try testing.expect(std.mem.find(u8, desc, "finite a|b|c enums") != null);
+        try testing.expect(std.mem.find(u8, desc, "expect?=\"ok\"|\"any\"|\"fail\"") != null);
+        try testing.expect(std.mem.find(u8, desc, "help{load=\"regex\"}") != null);
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "finite a|b|c enums",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "role?=\"user\"|\"assistant\"|\"toolResult\"",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "expect?=\"ok\"|\"any\"|\"fail\"",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "Tables/limits/cap: help{load=\"db\"}",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "ALWAYS schema=true before sql=",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "Scope (BOTH Mode 1 & Mode 2): Ymir run/plan/session data is scoped to YOUR OWN",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "of=\"<session_or_run_id>\"",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "guard empty results with if r.rows[1] then ... or r:first()",
+            "guard empty with if r.rows[1] then ... or r:first()",
         ) != null);
     }
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "plan{step=N,state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\",brief?=\"...\"",
+        "plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?=\"...\"",
     ) != null);
     for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "git{\"add\",\"-A\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "git{\"mv\",a,b}; git{\"rm\",p}") != null);
-        try testing.expect(std.mem.find(u8, desc, "never memory") != null);
         try testing.expect(std.mem.find(u8, desc, "replace=[=edit[...]=edit]") != null);
     }
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "{task,accept={...},query|query_skip}",
+        "{task, accept={...}, query|query_skip}",
     ) != null);
     try testing.expect(std.mem.find(u8, direct_main, "Never poll children") != null);
-    try testing.expect(std.mem.find(u8, direct_main, "No duplicate child work") != null);
-    try testing.expect(std.mem.find(
-        u8,
-        direct_main,
-        "review delegated code diffs before merge",
-    ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        direct_main,
-        "(subagent.review{of=<run_id>}; lane self-reviews)",
-    ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        direct_main,
-        "workflow.start{name=\"lane\",args={task=\"...\",kind?,name?,model?,effort?," ++
-            "worktree?}}=code+independent review",
-    ) != null);
+    try testing.expect(std.mem.find(u8, direct_main, "help{load=\"plan\"}") != null);
     try testing.expect(std.mem.find(u8, direct_main, "ask_user{questions=") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "subagent.orchestrator{task,accept={...},query|query_skip}|" ++
-            "workflow.start{name|code,args?}",
+        "subagent.orchestrator{task, accept={...}, query|query_skip} | " ++
+            "workflow.start{name|code, args?}",
     ) != null);
     try testing.expect(std.mem.find(u8, direct_main, "query={{clone=r.qid}}") != null);
     try testing.expect(std.mem.find(u8, direct_main, "subagent.handoff{id=\"<run>\"}") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_orch,
-        "{task,accept={...},query|query_skip}",
+        "{task, accept={...}, query|query_skip}",
     ) != null);
 }
 test "codemode description: capability projection preserves empty cache-hit" {
@@ -763,8 +677,7 @@ test "codemode description: capability projection preserves empty cache-hit" {
     });
     try testing.expect(direct_no_http.len < base_main.len);
     try testing.expect(std.mem.find(u8, direct_no_http, "http") == null);
-    try testing.expect(std.mem.find(u8, direct_no_http, "help(\"topic\")") != null);
-
+    try testing.expect(std.mem.find(u8, direct_no_http, "help(\"word\")") != null);
     // 3. Disabling .shell, .write, .git, .subagent, .mcp omits each surface and shrinks further.
     var all_disabled: CapabilitySet = .empty;
     for (std.enums.values(Capability)) |cap| all_disabled.insert(cap);
@@ -891,66 +804,45 @@ test "codemode description: structural integrity guards against prompt truncatio
         // Edit recipes must teach tagged [=edit[...]=edit], never legacy [=[...]=].
         try testing.expect(std.mem.find(u8, desc, "replace=[=[") == null);
         try testing.expect(std.mem.find(u8, desc, "before|after=[=[") == null);
-        // Top rules block retains its full stop rule opening.
+        // Top rules block retains its stop rule opening.
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "Stop rule: run/check/tests default expect=\"ok\"",
+            "Failed run/check/tests default expect=\"ok\"",
         ) != null);
     }
 
     // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
     const main_desc = try build(arena, .{ .form = .main });
-    try testing.expect(main_desc.len >= 13_000 and main_desc.len <= 16_500);
+    try testing.expect(main_desc.len >= 9_500 and main_desc.len <= 14_000);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "2nd concurrent raw subagent.code from main refused: " ++
-            "use workflow.start or subagent.orchestrator.",
+        "2nd concurrent raw subagent.code from main is refused",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
-    // Guard against regressions found in the 18-model codemode audit.
+    // Guard against regressions found in the codemode audits.
     try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);
-    try testing.expect(std.mem.find(
-        u8,
-        main_desc,
-        "jsonl=true->{rows,items,text}",
-    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "jsonl=true -> {rows,items,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "no r.jsonl") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "select?,order?,limit?") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "select?, order?, limit?") != null);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "workflow.start{name|code,args?}->{run,text}",
+        "workflow.start{name|code, args?} -> {run,text}",
     ) != null);
-    try testing.expect(std.mem.find(u8, main_desc, "->{run,role,text}") != null);
-    // Guard against Round 2 feedback ambiguities staying resolved.
-    try testing.expect(std.mem.find(
-        u8,
-        main_desc,
-        "select?,order?,limit?,depth?,full?",
-    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "-> {run,role,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "order=\"col\"|\"-col\"") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "rows:{path,line,col?,text}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "rows: {path,line,col?,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "cmd=\"str\"|{...}") != null);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "local pl=plan{title=\"...\",summary?=\"...\",steps={...}}->{plan,id,text}",
+        "local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan,id,text}",
     ) != null);
-    try testing.expect(std.mem.find(u8, main_desc, "bulk find/replace:") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "bulk:") != null);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "list of {clone=qid}") != null);
-    try testing.expect(std.mem.find(
-        u8,
-        main_desc,
-        "subagent/workflow.start .run IDs",
-    ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        main_desc,
-        "w[id].state: \"ended\" or live \"running\"|\"waiting\"|\"timeout\"",
-    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "workflow.start or subagent .run IDs") != null);
 
     const orch_desc = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_desc, "Never poll children") != null);
@@ -962,15 +854,15 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         orch_desc,
-        "Waits (strict; help{load=\"waits\"})",
+        "Waits (3 distinct calls; full fields/progress: help{load=\"waits\"})",
     ) != null);
-    try testing.expect(std.mem.find(u8, orch_desc, "subagent/workflow.run .run IDs") != null);
+    try testing.expect(std.mem.find(u8, orch_desc, "workflow.run or subagent .run IDs") != null);
 
     // The output model: return { ... } is the primary form, text() and print() are side channels,
     // and no recipe wraps a tool call in text().
     for (forms) |opts| {
         const desc = try build(arena, opts);
-        try testing.expect(std.mem.find(u8, desc, "`return {k=v,...}`") != null);
+        try testing.expect(std.mem.find(u8, desc, "`return { k = v, ... }`") != null);
         try testing.expect(std.mem.find(u8, desc, "side-channel") != null);
         for ([_][]const u8{ "text(read{", "text(check{", "text(tests{", "text(grep{" }) |call| {
             try testing.expect(std.mem.find(u8, desc, call) == null);
@@ -981,7 +873,7 @@ test "codemode description: structural integrity guards against prompt truncatio
             "select={\"col\",...} REPLACES defaults",
         ) != null);
         try testing.expect(
-            std.mem.find(u8, desc, "p.items[1].name, p[1]==nil") != null,
+            std.mem.find(u8, desc, "p.items[1].name, p[1] == nil") != null,
         );
     }
     try testing.expect(std.mem.find(u8, main_desc, "top-level expect=N") != null);
@@ -999,80 +891,45 @@ test "codemode description: error forms, result states and the cuts of their rec
         .{ .form = .subagent, .report = true, .can_edit = false },
         .{ .form = .oracle },
     };
-    // Each needle is a fact that a review or a live probe proved; a model read the opposite
-    // statement before (2026-12-17).
     const present = [_][]const u8{
-        // try(expr): 1 expression, the failure table, and the test that is safe on a list.
-        "try(expr) wraps ANY throwing call",
-        "1 expr, never try(f,x)",
-        "{ok=false,text,error,rows={},items={},lines={}}",
-        "Test r.ok==false, never not r.ok",
-        "Uncaught: engine limit/host stop",
-        "last-stmt try(...) prints nothing (return it)",
-        "check/tests don't throw",
-        "expect=\"any\" on run/git/check/tests keeps fields (run:exit,tail,ms; git:exit,text; " ++
-            "check/tests:ok,text)",
-        "pcall(f,x)->ok,val",
-        "return {a=try(read{path=\"src/a.zig\"}),b=try(read{path=\"src/b.zig\"})}",
-        "never {\"a\",\"b\"}:map(f) (syntax err)",
-        "re.find(s,pat,init?,flags?)->start,end,caps...|nil (1-based incl)",
-        "re.match(s,pat,init?,flags?)->match|caps|nil",
-        "re.find_all(s,pat,flags?)->list (0: match, 1: group 1, >=2: table)",
-        "re.gsub(s,pat,repl,n?,flags?)->str,n",
-        "combined inline flags (?i)(?m)(?x)(?im) or flags=\"im\"",
-        ":sort_by(\"line\",\"desc\"):take(10):pick({\"path\",\"line\",\"text\"})",
-        "return paths:flat_map(function(p) return try(grep{pattern=\"TODO\",path=p}) end)" ++
-            ":count_by(\"path\",15)",
-        // Round 7 micro-omission fixes: full helper sigs, empty pick, nil-last both orders,
-        // plain list variable chaining, outline unwrap, count(str,pat) required pat.
-        "any plain list var, string, or tool result",
-        "read{paths|qid|outline|symbol|symbols}->.items",
-        "keeps named+path&line if present",
-        "empty->{items={},total=0} (never throws)",
-        "nil last in asc&desc, stable",
-        "count(str,pat) Lua % pat (pat required on str)",
-        "uniq(xs,key_or_fn?), sum(xs,key_or_fn?), keys(tbl)(sorted), values(tbl)",
-        "group_by(xs,key_or_fn?)->{[key]=list}, index_by(xs,key_or_fn)->{[key]=item}",
-        "stats(xs,key_or_fn?)->{count,sum,min?,max?,avg?}",
-        // A command that still runs is not a pass.
+        "Wrap throwing calls with try(expr)",
+        "1 expr, never try(f, x)",
+        "{ok=false, text, error, rows={}, items={}, lines={}}",
+        "test r.ok == false (never `not r.ok`",
+        "Pass expect=\"any\" on run/git/check/tests",
+        "pcall(f, x) -> ok, val",
+        "return { a = try(read{path=\"src/a.zig\"}), b = try(read{path=\"src/b.zig\"}) }",
+        "parenthesize literals: ({\"a\",\"b\"}):map(f)",
+        ":sort_by(\"line\", \"desc\"):take(10):pick({\"path\",\"line\",\"text\"})",
+        "return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", path=p}) end)" ++
+            ":count_by(\"path\", 15)",
+        "on any list, string, or tool result",
+        "read{paths|qid|outline|symbol(s)} -> .items",
+        "keeps named fields + path & line if present",
+        "empty -> items={}, total=0",
+        "nil last, stable",
+        "count(s, pat) Lua %",
+        ":uniq(key_or_fn?), :sum(key_or_fn?), keys(tbl) (sorted), values(tbl)",
+        ":group_by(key_or_fn?) -> {[k]=list}, :index_by(key_or_fn) -> {[k]=item}",
+        ":stats(key_or_fn?) -> {count,sum,min?,max?,avg?}",
         "ok=true, exit=-1, state=\"running\", job=J",
-        "r.ok verdict only if r.state~=\"running\"",
+        "never r.ok alone unless r.state ~= \"running\"",
         "- Batch runs (expect=\"any\"",
-        "- Independent checks (expect=\"any\"",
-        // tests{} has exit; only check{} has none.
-        "tests{packages?,names?,seconds?,expect?}->{ok,passed,failed,exit,text}",
+        "- Independent checks (gate on a.exit == 0)",
+        "tests{packages?, names?, seconds?, expect?} -> {ok,passed,failed,exit,text}",
         "no .exit field",
-        // The rows whose fields can be absent.
         "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?}",
-        "kind/depth only w/ depth=",
-        "{items={{n,at,role,tool?,is_error,text}},more,text}",
-        // filter: the keyword key, and the op that matches nothing.
-        "{k={[\"in\"]={\"a\",\"b\"}}}",
-        "never one_of",
+        "[\"in\"]|one_of|any_of={...}; unknown op throws",
         "sorted === k === blocks",
-        "Throws stop at once",
-        // The values that have no ok field, and the call that loses its fields in try.
-        "only plain list has ok==nil",
+        "only plain lists have ok == nil",
         ".ok on str/num throws",
-        "run loses exit,tail,ms",
-        // A run with no timeout passes on exit 0, not on ok.
-        "never r.ok alone",
-        // Round 5 objection fixes & regex/handoffs/symbol contracts.
-        "custom Zig Lua 5.4",
+        "Bounded Lua 5.4 over bare Ymir globals",
         "VM extensions:",
-        "unwrapped by helpers -> :pick last",
-        "non-callable fields like q.count or r.first fall back to helper",
+        "put :pick last",
+        "non-callable fields like q.count fall back to helper",
         "with BOTH ] brackets",
-        "path=\"dir\" scopes files/symbols/refs",
-        "files: recursive (files only)",
-        "timeout->state=\"timed_out\", ok=false, timed_out=true, non-zero exit",
-        "project's configured checks (no paths: whole project)",
-        "names={\"...\"} runner-defined filters",
-        "do NOT parallelize across calls",
-        "Regex vs Lua patterns:",
-        "(?s) dotall (use [\\s\\S])",
-        "single exact run ID",
-        "symbol(s) need exact def names in file",
+        "symbol(s) need exact def names",
+        "help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"}",
     };
     const absent = [_][]const u8{
         "no .exit field; emit .text",
@@ -1114,7 +971,7 @@ test "codemode description: error forms, result states and the cuts of their rec
     }) |opts| {
         const desc = try build(arena, opts);
         try testing.expect(std.mem.find(u8, desc, commit) == null);
-        try testing.expect(std.mem.find(u8, desc, "return {fmt=a,check=b}") != null);
+        try testing.expect(std.mem.find(u8, desc, "return { fmt = a, check = b }") != null);
     }
 
     // With a capability off, no recipe keeps a call of it, and the try(expr) recipes stay.
@@ -1130,23 +987,21 @@ test "codemode description: error forms, result states and the cuts of their rec
             });
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
-            try testing.expect(std.mem.find(u8, desc, "- Independent sections (try(expr)") != null);
-            const has_checks = std.mem.find(u8, desc, "return {fmt=a,check=b}") != null;
+            try testing.expect(std.mem.find(u8, desc, "- Parallel try:") != null);
+            const has_checks = std.mem.find(u8, desc, "return { fmt = a, check = b }") != null;
             try testing.expectEqual(cap == .git, has_checks);
         }
     }
 
-    // plan{} is in the delegation text of main: each action and each step field is in the text.
+    // plan{} create/update/show are on main; full actions live behind help{load="plan"}.
     {
         const desc = try build(arena, .{ .form = .main });
         for ([_][]const u8{
-            "plan{action?=\"create\"|\"step\"|\"entry\"|\"decide\"|\"show\"|\"list\"|\"drop\"|" ++
-                "\"continuation\"",
-            "->{plan?,id?,text}",
+            "help{load=\"plan\"}",
+            "-> {plan,id,text}",
             "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}",
-            "plan{step=N,state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"",
-            "plan{action=\"entry\",step=N,kind=\"task\"|\"report\"|\"review\"|\"fix\"",
-            "plan{action=\"decide\",what=\"...\",why=\"...\"",
+            "plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"",
+            "plan{action=\"show\", step?}",
         }) |needle| {
             errdefer std.debug.print("missing: {s}\n", .{needle});
             try testing.expect(std.mem.find(u8, desc, needle) != null);

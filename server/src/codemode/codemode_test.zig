@@ -12009,8 +12009,8 @@ test "codemode topics: help load/drop/topics dedup, reload, fold, and help(\"htt
         \\local reloaded = help{load="http"}
         \\assert(reloaded:find("<codemode_topic name=\"http\"", 1, true))
         \\local ok, err = pcall(help, {load="nope"})
-        \\assert(not ok and tostring(err):find("unknown topic", 1, true))
-        \\assert(tostring(err):find("http, db, mcp", 1, true))
+        \\assert(not ok and ("" .. err):find("unknown topic", 1, true))
+        \\assert(("" .. err):find("http, db, db_session", 1, true))
         \\return "r3-ok"
     , opts);
     errdefer std.debug.print("r3 err: {s}\n", .{r3.text});
@@ -12025,11 +12025,30 @@ test "codemode topics: help load/drop/topics dedup, reload, fold, and help(\"htt
         \\local h = help("http")
         \\assert(h:find("<codemode_topic name=\"http\"", 1, true))
         \\assert(h:find("4194304", 1, true))
+        \\local d1 = help{db="session"}
+        \\assert(d1:find("<codemode_topic name=\"db_session\"", 1, true))
+        \\assert(d1:find("json_each", 1, true))
+        \\local d2 = help{db="app.db"}
+        \\assert(d2:find("<codemode_topic name=\"db\"", 1, true))
         \\return "r4-ok"
     , opts);
     errdefer std.debug.print("r4 err: {s}\n", .{r4.text});
     try testing.expect(!r4.failed);
     try testing.expectEqualStrings("r4-ok", r4.text);
+
+    // 5. Repeat help{db="session"} in a later run returns the compact dedup reference.
+    const r5 = try codemode.run(gpa, arena, fake.catalog(),
+        \\local dup = help{db="session"}
+        \\assert(dup:find("already loaded earlier in this session", 1, true))
+        \\assert(not dup:find("<codemode_topic", 1, true))
+        \\local proj = help{db={"project", "session"}}
+        \\assert(proj:find("<codemode_topic name=\"db_project\"", 1, true))
+        \\assert(proj:find("already loaded earlier in this session", 1, true))
+        \\return "r5-ok"
+    , opts);
+    errdefer std.debug.print("r5 err: {s}\n", .{r5.text});
+    try testing.expect(!r5.failed);
+    try testing.expectEqualStrings("r5-ok", r5.text);
 }
 
 test "codemode data helpers: a script shapes rows to a TOON table, with help and signature" {

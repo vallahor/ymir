@@ -625,9 +625,9 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
     try testing.expect(std.mem.find(
         u8,
         HEAD_MAIN,
-        "Delegate work with many steps or lanes via subagent.orchestrator{}",
+        "Delegate multi-step work via subagent.orchestrator{}",
     ) != null);
-    try testing.expect(std.mem.find(u8, HEAD_MAIN, "Do not duplicate child work") != null);
+    try testing.expect(std.mem.find(u8, HEAD_MAIN, "do not duplicate child work") != null);
     try testing.expect(std.mem.find(
         u8,
         HEAD_MAIN,

@@ -143,16 +143,14 @@ return {
 ### CM6. Push filters into `query{}` and keep errors visible
 
 Push `where`, `select`, `order`, and `limit` into `query{}` instead of fetching unfiltered tables.
-Never mix Mode 1 entities (`from="files"|"symbols"|...`) with Mode 2 SQLite (`db=...`, `sql=...`).
-Always call `schema=true` before querying unknown columns or tables. Never hide failures or exit
-codes to save bytes. Remember that BOTH Mode 1 Ymir entities (`runs`, `plans`, `steps`, `reports`,
-`handoffs`, `requests`, `events`, `mail`, `decisions`, `messages`) AND Mode 2 built-in DBs
-(`db="project"` `run`/`event`/`mail`/`run_*`, `db="planner"`, `db="ymir"` `queue`/`ask_log`/
-`usage_ledger`) are scoped to your own session tree by default (0 rows in a fresh session with no
-subagents): list IDs via `query{from="sessions"}` and pass `of="<session_or_run_id>"` to read
-another session's tree, and always guard empty results (`if r.rows[1] then ...` or `r:first()`)
-before indexing `r.rows[1].col`.
-```lua
+For Ymir internal DBs (`session`, `project`, `planner`, `ymir`) or SQLite queries (`query{db=...}`),
+call `help{db="session"|"project"|"planner"|"ymir"}` (or `help{load="db"}`) first to load exact
+tables, `of=` scoping, the 4000B cell-cap rule, and optimized SQL recipes (auto-deduped per session).
+Always call `schema=true` before querying unknown columns or tables, and guard empty results
+(`if r.rows[1] then ...` or `r:first()`) before indexing `r.rows[1].col`.
+In `filter()`, operators align with `query{}` (`contains`, `prefix`/`starts_with`,
+`suffix`/`ends_with`, `match`, `ne`, `lt`, `le`/`lte`, `gt`, `ge`/`gte`, `["in"]`/`one_of`/`any_of`,
+`not_in`); unknown operators throw instead of silently returning `{}`.
 return {
   big = query{
     from = "files",
@@ -234,4 +232,5 @@ and `wait_for{job=J}` instead of `sh -c`, `rg`, `find`, `cat`, `git`, `curl`, `s
 ### CM12. Discover closed-world contracts before guessing
 
 Never guess column names, tool args, or enum variants. Check `query{..., schema=true}`,
-`help{load="..."}`, `signature("name")`, or `contract("name")` in the same call as initial reads.
+`help{db="session"|"project"|"planner"|"ymir"}`, `help{load="..."}`, `signature("name")`, or
+`contract("name")` in the same call as initial reads (repeat topic loads auto-dedup per session).

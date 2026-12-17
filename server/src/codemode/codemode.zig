@@ -16001,6 +16001,45 @@ fn parse_topic_list(ev: *Eval, v: Value, verb: []const u8) LuaFailure![]const to
     return out.items;
 }
 
+fn parse_db_topic_list(ev: *Eval, v: Value) LuaFailure![]const topics.Topic {
+    var out: std.ArrayList(topics.Topic) = .empty;
+    switch (v.kind) {
+        .string => {
+            try out.append(ev.arena, topics.for_db(value.as_str(&ev.o, v)));
+        },
+        .table => {
+            const raw_n = value.raw_len(&ev.o, v.u.t);
+            if (raw_n <= 0) {
+                return eval.throw_at_caller(
+                    ev,
+                    "help: db list is empty (e.g. help{db=\"session\"} or help{db={\"project\",\"session\"}})",
+                );
+            }
+            const n: usize = @intCast(raw_n);
+            for (1..n + 1) |i| {
+                const elem = value.raw_get(&ev.o, v.u.t, value.int_value(@intCast(i)));
+                if (elem.kind != .string) {
+                    return eval.throw_at_caller(ev, "help: db entries must be database name strings");
+                }
+                const topic = topics.for_db(value.as_str(&ev.o, elem));
+                var dup = false;
+                for (out.items) |existing| {
+                    if (existing == topic) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) try out.append(ev.arena, topic);
+            }
+        },
+        else => return eval.throw_at_caller(
+            ev,
+            "help: db expects a database name string or list (e.g. help{db=\"session\"})",
+        ),
+    }
+    return out.items;
+}
+
 fn parse_help_request(ev: *Eval, args: []const Value) LuaFailure!HelpRequest {
     const a0 = lib.arg(args, 0);
     const a1 = lib.arg(args, 1);
@@ -16008,22 +16047,33 @@ fn parse_help_request(ev: *Eval, args: []const Value) LuaFailure!HelpRequest {
     if (a0.kind == .table) {
         const tbl = a0.u.t;
         const load_v = value.raw_get_str(&ev.o, tbl, "load");
+        const db_v = value.raw_get_str(&ev.o, tbl, "db");
         const drop_v = value.raw_get_str(&ev.o, tbl, "drop");
         const topics_v = value.raw_get_str(&ev.o, tbl, "topics");
         const list_v = value.raw_get_str(&ev.o, tbl, "list");
         const full_v = value.raw_get_str(&ev.o, tbl, "full");
 
         const want_load = load_v.kind != .nil;
+        const want_db = db_v.kind != .nil;
         const want_drop = drop_v.kind != .nil;
         const want_list = (topics_v.kind == .bool and topics_v.u.b) or
             (list_v.kind == .bool and list_v.u.b);
 
-        if (want_load and want_drop) {
-            return eval.throw_at_caller(ev, "help: pass either load= or drop=, not both");
+        if ((want_load or want_db) and want_drop) {
+            return eval.throw_at_caller(ev, "help: pass either load=/db= or drop=, not both");
+        }
+        if (want_load and want_db) {
+            return eval.throw_at_caller(ev, "help: pass either load= or db=, not both");
         }
         if (want_load) {
             return .{ .load_topics = .{
                 .items = try parse_topic_list(ev, load_v, "load"),
+                .full = full_v.kind == .bool and full_v.u.b,
+            } };
+        }
+        if (want_db) {
+            return .{ .load_topics = .{
+                .items = try parse_db_topic_list(ev, db_v),
                 .full = full_v.kind == .bool and full_v.u.b,
             } };
         }
@@ -16053,8 +16103,8 @@ fn parse_help_request(ev: *Eval, args: []const Value) LuaFailure!HelpRequest {
     } else if (a0.kind != .nil) {
         return eval.throw_at_caller(
             ev,
-            "help: pass help(\"keyword\"), help(), help{load=\"http\"}, help{topics=true}, " ++
-                "or help{query=\"...\", kind?=\"mcp\", limit?=5}",
+            "help: pass help(\"keyword\"), help(), help{load=\"db\"}, help{db=\"session\"}, " ++
+                "help{topics=true}, or help{query=\"...\", kind?=\"mcp\", limit?=5}",
         );
     }
 

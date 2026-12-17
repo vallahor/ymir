@@ -5599,21 +5599,21 @@ test "db read: strict default db names and table lists stay in sync with prompts
     const arena = arena_state.allocator();
 
     const query_sig = help.SIGNATURES.get("query").?;
-    const db_card = prompts_topics.card(.db).body;
     const direct_core = prompts_codemode.DIRECT_CORE_EDIT;
     const direct_ro = prompts_codemode.DIRECT_CORE_RO;
 
     for (std.enums.values(Query.NamedDb)) |named_db| {
+        const db_card = prompts_topics.card(prompts_topics.for_db(@tagName(named_db))).body;
         for (default_table_names(named_db)) |table_name| {
             try testing.expect(std.mem.find(u8, query_sig, table_name) != null);
             try testing.expect(std.mem.find(u8, db_card, table_name) != null);
         }
     }
-    // The cores name the card that holds the tables.
+    // The cores point to help{db=...} and help{load="db"} for DB tables and optimized SQL.
     for ([_][]const u8{ direct_core, direct_ro }) |core| {
         try testing.expect(std.mem.find(u8, core, "help{load=\"db\"}") != null);
+        try testing.expect(std.mem.find(u8, core, "help{db=\"session\"") != null);
     }
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project = try fixture_db(tmp.dir, arena, "project.db");

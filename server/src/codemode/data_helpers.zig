@@ -409,15 +409,26 @@ pub fn predicate_arg(
 const FilterOp = enum {
     contains,
     prefix,
+    starts_with,
     suffix,
+    ends_with,
     match,
     ne,
     lt,
     le,
+    lte,
     gt,
     ge,
+    gte,
     in,
+    one_of,
+    any_of,
+    not_in,
 };
+
+const FILTER_OP_LIST =
+    "contains, prefix, starts_with, suffix, ends_with, match, " ++
+    "ne, lt, le, lte, gt, ge, gte, in, one_of, any_of, not_in";
 
 fn is_op_table(ev: *Eval, t: TableId) Error!bool {
     var key = NIL;
@@ -433,6 +444,25 @@ fn is_op_table(ev: *Eval, t: TableId) Error!bool {
         key = entry.k;
     }
     return false;
+}
+
+/// If `t` is a non-empty string-keyed table (no integer keys) containing an unknown key, returns
+/// that key name so `compile_predicate` can reject typoed filter operators instead of returning {}.
+fn unknown_op_key(ev: *Eval, t: TableId) Error!?[]const u8 {
+    var key = NIL;
+    var bad: ?[]const u8 = null;
+    var count: u32 = 0;
+    for (0..KEYS_MAX + 1) |_| {
+        const entry = value.table_next(&ev.o, t, key) orelse
+            return eval.throw_at_caller(ev, "the filter operator table changed during the call");
+        if (entry.k.kind == .nil) return if (count > 0) bad else null;
+        if (entry.k.kind != .string) return null;
+        const name = value.as_str(&ev.o, entry.k);
+        if (bad == null and std.meta.stringToEnum(FilterOp, name) == null) bad = name;
+        count += 1;
+        key = entry.k;
+    }
+    return null;
 }
 
 fn as_number(v: Value) ?f64 {
@@ -490,6 +520,7 @@ pub const CompiledOp = union(enum) {
     gt: Value,
     ge: Value,
     in: []const Value,
+    not_in: []const Value,
 
     fn deinit(self: *CompiledOp) void {
         switch (self.*) {
@@ -541,6 +572,22 @@ pub const CompiledPredicate = union(enum) {
     }
 };
 
+fn compile_list_op(ev: *Eval, v: Value, op_name: []const u8) Error![]const Value {
+    if (v.kind != .table) {
+        const msg = try ev.arena.print("filter: {{{s} = {{...}}}} expects a list", .{op_name});
+        return eval.throw_at_caller(ev, msg);
+    }
+    const list_n = try table_meta.tlen(ev, v.u.t);
+    if (list_n > ITEMS_MAX) return too_many(ev, "filter", list_n);
+    const count: usize = if (list_n > 0) @intCast(list_n) else 0;
+    const elems = try ev.arena.alloc(Value, count);
+    var j: i64 = 1;
+    while (j <= list_n) : (j += 1) {
+        elems[@intCast(j - 1)] = try table_meta.tget(ev, v.u.t, j);
+    }
+    return elems;
+}
+
 fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
     var ops: std.ArrayList(CompiledOp) = .empty;
     errdefer for (ops.items) |*op| op.deinit();
@@ -549,31 +596,20 @@ fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
         const entry = value.table_next(&ev.o, ops_tbl, key) orelse
             return eval.throw_at_caller(ev, "the filter operator table changed during the call");
         if (entry.k.kind == .nil) return ops.items;
-        const op = std.meta.stringToEnum(FilterOp, value.as_str(&ev.o, entry.k)).?;
+        const raw_name = value.as_str(&ev.o, entry.k);
+        const op = std.meta.stringToEnum(FilterOp, raw_name).?;
         const compiled: CompiledOp = switch (op) {
             .contains => .{ .contains = entry.v },
-            .prefix => .{ .prefix = entry.v },
-            .suffix => .{ .suffix = entry.v },
+            .prefix, .starts_with => .{ .prefix = entry.v },
+            .suffix, .ends_with => .{ .suffix = entry.v },
             .match => .{ .match = .{ .pat = entry.v } },
             .ne => .{ .ne = entry.v },
             .lt => .{ .lt = entry.v },
-            .le => .{ .le = entry.v },
+            .le, .lte => .{ .le = entry.v },
             .gt => .{ .gt = entry.v },
-            .ge => .{ .ge = entry.v },
-            .in => blk: {
-                if (entry.v.kind != .table) {
-                    return eval.throw_at_caller(ev, "filter: {[\"in\"] = {...}} expects a list");
-                }
-                const list_n = try table_meta.tlen(ev, entry.v.u.t);
-                if (list_n > ITEMS_MAX) return too_many(ev, "filter", list_n);
-                const count: usize = if (list_n > 0) @intCast(list_n) else 0;
-                const elems = try ev.arena.alloc(Value, count);
-                var j: i64 = 1;
-                while (j <= list_n) : (j += 1) {
-                    elems[@intCast(j - 1)] = try table_meta.tget(ev, entry.v.u.t, j);
-                }
-                break :blk .{ .in = elems };
-            },
+            .ge, .gte => .{ .ge = entry.v },
+            .in, .one_of, .any_of => .{ .in = try compile_list_op(ev, entry.v, raw_name) },
+            .not_in => .{ .not_in = try compile_list_op(ev, entry.v, raw_name) },
         };
         try ops.append(ev.arena, compiled);
         key = entry.k;
@@ -608,11 +644,19 @@ pub fn compile_predicate(ev: *Eval, predicate: Predicate) Error!CompiledPredicat
                     try key_of(ev, .filter, entry.k)
                 else
                     null;
-                const check: @FieldType(CompiledClause, "check") = if (entry.v.kind == .table and
-                    try is_op_table(ev, entry.v.u.t))
-                    .{ .ops = try compile_op_table(ev, entry.v.u.t) }
-                else
-                    .{ .equal = entry.v };
+                const check: @FieldType(CompiledClause, "check") = if (entry.v.kind == .table) blk_v: {
+                    if (try is_op_table(ev, entry.v.u.t)) {
+                        break :blk_v .{ .ops = try compile_op_table(ev, entry.v.u.t) };
+                    }
+                    if (try unknown_op_key(ev, entry.v.u.t)) |bad| {
+                        const msg = try ev.arena.print(
+                            "filter: unknown operator \"{s}\" (valid: " ++ FILTER_OP_LIST ++ ")",
+                            .{bad},
+                        );
+                        return eval.throw_at_caller(ev, msg);
+                    }
+                    break :blk_v .{ .equal = entry.v };
+                } else .{ .equal = entry.v };
                 try clauses.append(ev.arena, .{
                     .key_val = entry.k,
                     .key = parsed_key,
@@ -711,6 +755,12 @@ fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
                 }
                 break :blk false;
             },
+            .not_in => |elems| blk: {
+                for (elems) |elem| {
+                    if (value.raw_equal(&ev.o, got, elem)) break :blk false;
+                }
+                break :blk true;
+            },
         };
         if (!ok) return false;
     }
@@ -739,6 +789,14 @@ pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) E
                     }
                 }
                 break :blk false;
+            },
+            .not_in => |elems| blk: {
+                for (elems) |elem| {
+                    if (elem.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, elem))) {
+                        break :blk false;
+                    }
+                }
+                break :blk true;
             },
         };
         if (!ok) return false;
@@ -2400,6 +2458,32 @@ test "data helpers: take accepts strings and filter/take hint on function (strin
     );
 }
 
+test "data helpers: filter aliases (one_of, any_of, not_in, gte, lte, starts_with, ends_with) and unknown op error" {
+    try expect_output(
+        \\local rows = {
+        \\  {name = "alpha", n = 10},
+        \\  {name = "beta", n = 20},
+        \\  {name = "gamma", n = 30},
+        \\}
+        \\print(join(map(filter(rows, {name = {one_of = {"alpha", "gamma"}}}), "name"), ","))
+        \\print(join(map(filter(rows, {name = {any_of = {"beta"}}}), "name"), ","))
+        \\print(join(map(filter(rows, {name = {not_in = {"beta"}}}), "name"), ","))
+        \\print(join(map(filter(rows, {n = {gte = 20, lte = 30}}), "name"), ","))
+        \\print(join(map(filter(rows, {name = {starts_with = "al"}}), "name"), ","))
+        \\print(join(map(filter(rows, {name = {ends_with = "ma"}}), "name"), ","))
+        \\local ok, err = pcall(filter, rows, {name = {bogus_op = "x"}})
+        \\print(ok, err:find("unknown operator", 1, true) ~= nil)
+    ,
+        \\alpha,gamma
+        \\beta
+        \\alpha,gamma
+        \\beta,gamma
+        \\alpha
+        \\gamma
+        \\false true
+        \\
+    );
+}
 test {
     _ = pipe;
 }

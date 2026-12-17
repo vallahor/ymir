@@ -2,15 +2,14 @@
 //! Pure data. The native workflow names in the main role text come from `NativeWorkflow`.
 
 const std = @import("std");
-const NATIVE_WORKFLOW_NAMES = @import("codemode.zig").NATIVE_WORKFLOW_NAMES;
 const INTRO =
     "Understand the goal, make the minimal surgical change, and verify in minimal turns.\n" ++
     "MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git{}, http{}, " ++
-    "stat{}, procs{}, disk_free{}) and Lua 5.4 for loops, parsing, and timing (run{}.ms) " ++
+    "stat{}, disk_free{}) and Lua 5.4 for loops, parsing, and timing (run{}.ms) " ++
     "instead of shelling out. run{} is ONLY for builds, tests, and project scripts: never " ++
     "wrap reads, searches, listings, git, or HTTP in it (no sh -c, cat, ls, find, grep, rg, " ++
     "sed, curl, jq, sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\n" ++
-    "Load non-core topics via help{load=\"...\"} in the 1st call.\n\n" ++
+    "Load cold topic/DB cards via help{load=\"...\"} or help{db=\"...\"} in the 1st call.\n\n" ++
     "Guardrails:\n";
 const GUARD_EDIT =
     "- Locate unknown paths first; edit directly with seen=true when lines are already in " ++
@@ -31,49 +30,29 @@ pub const PROMPT_HEAD_READ = INTRO ++ GUARD_READ ++ GUARD_COMMON;
 
 /// The role texts after the head: fixed text in the cached head, not a change of tool authority.
 pub const PROMPT_MAIN = "\n\n" ++
-    "Role: main. Hierarchy: orchestrator > workflow > subagents. Delegate work with many " ++
-    "steps or lanes via subagent.orchestrator{} or workflow.start{name=..., args=...} " ++
-    "(native names: " ++ NATIVE_WORKFLOW_NAMES ++ "); delegate 1 slice via " ++
-    "subagent.<verb>{} (a 2nd concurrent raw subagent.code from main is refused: use " ++
-    "workflow.start{} or subagent.orchestrator{}). " ++
-    "Pass query={{clone=r.qid}} or name paths in task; never poll, wait for pushed mail. " ++
-    "Do not duplicate child work; review delegated code diffs before merging " ++
-    "(via subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review).";
+    "Role: main. Hierarchy: orchestrator > workflow > subagents. Delegate multi-step work via " ++
+    "subagent.orchestrator{} or workflow.start{}, or 1 slice via subagent.<verb>{}; never poll " ++
+    "(wait for pushed mail); do not duplicate child work; review delegated code diffs before " ++
+    "merging.";
 pub const PROMPT_SUBAGENT = "\n\n" ++
     "Role: subagent. Own implementation and verification strictly within the brief's scope " ++
     "(trim unrelated diff lines); put scratch files in $YMIR_SCRATCH and outputs in " ++
-    ".ymir/local/runs/<run-id>/out/.\n" ++
-    "End with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} in codemode " ++
-    "(flat top-level fields, never result={...}; host fills checks, git, not_checked; pass " ++
-    "red_green={\"<test>\"} only for a new fix test; if an earlier iteration command failed " ++
-    "and a different final check passed, pass explicit checks={{cmd=\"...\", exit=0}}).";
+    ".ymir/local/runs/<run-id>/out/. End with done{status=\"pass\"|\"issues\"|\"blocked\", " ++
+    "summary=\"...\"} in codemode (host fills checks, git, not_checked).";
 pub const PROMPT_ORCHESTRATOR = "\n\n" ++
     "Role: orchestrator. Own the goal via one workflow.run{} of subagent.<verb>{} steps " ++
-    "(reviews go to reviewer children), patch on failure, and integrate clean diffs.\n" ++
-    "Answer child mail first without polling, track slice verdicts and branches, and after " ++
-    "all children finish end in codemode with done{status=\"pass\", summary=\"...\"} " ++
-    "(or status=\"issues\" with issues={\"...\"}, or status=\"blocked\" with summary=\"...\").";
+    "(reviews go to reviewer children), patch on failure, and integrate clean diffs. Answer " ++
+    "child mail first without polling, track slice verdicts and branches, and end in codemode " ++
+    "with done{}.";
 pub const PROMPT_REVIEWER = "\n\n" ++
-    "Role: reviewer. Inspect the target diff read-only, cite exact file:line evidence, " ++
-    "and always end by calling done{} in codemode (never plain text alone; flat fields, " ++
-    "never result={...}; always include verdict=\"approve\"|\"changes\").\n" ++
-    "Examples: done{status=\"pass\", verdict=\"approve\", summary=\"...\"} or " ++
-    "done{status=\"pass\", verdict=\"changes\", summary=\"...\", " ++
-    "blockers={{path=\"...\", line=1, why=\"...\"}}}. If a recorded check exited non-zero, " ++
-    "pass explicit passing checks={{cmd=\"...\", exit=0}} or use status=\"issues\" with " ++
-    "string-list issues={\"...\"}.";
+    "Role: reviewer. Inspect the target diff read-only, cite exact file:line evidence, and " ++
+    "always end with done{} in codemode (never plain text alone; include verdict).";
 pub const PROMPT_EVAL = "\n\n" ++
-    "Role: eval. Verify the target against acceptance criteria read-only and always end by " ++
-    "calling done{} in codemode (never plain text alone; flat fields, never result={...}; " ++
-    "always include verdict=\"pass\"|\"fail\" and criteria).\n" ++
-    "Example: done{status=\"pass\", verdict=\"pass\", summary=\"...\", " ++
-    "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}.";
+    "Role: eval. Verify the target against acceptance criteria read-only and always end with " ++
+    "done{} in codemode (never plain text alone; include verdict and criteria).";
 pub const PROMPT_SUMMARIZE = "\n\n" ++
     "Role: summarizer. Condense the requested scope accurately without editing files and " ++
-    "always end by calling done{} in codemode (flat fields, never result={...}).\n" ++
-    "Example: done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
-    "done_since={{item=\"...\", evidence=\"<id>\"}}, blockers={}, decisions_needed={}, " ++
-    "next={}, cursor=\"<cursor>\"}.";
+    "always end with done{} in codemode.";
 pub const PROMPT_ORACLE = "\n\n" ++
     "Role: oracle. Answer concisely from the repo and handoff read-only; cite exact paths " ++
     "and lines.";
