@@ -472,7 +472,8 @@ pub fn card(topic: Topic) Card {
             \\    An empty list does not throw: it gives items={} and total=0.
             \\    On unknown rows, check keys(xs[1]) or query{from=..., schema=true} first, or use
             \\    map(xs, fn) for optional fields.
-            \\  sort_by(xs, key_or_fn?, "asc"|"desc"?) -> list (default "asc")
+            \\  sort_by(xs, key_or_fn?, "asc"|"desc"?) -> list (default "asc";
+            \\    nil keys sort last; stable)
             \\  take(xs, n) -> the first n | take(xs, -n) -> the last n |
             \\    take(xs, n, offset) -> n items from item offset (1-based)
             \\  count(xs) -> integer | count(xs, pred) -> the number of matches | count(nil) -> 0
@@ -564,9 +565,11 @@ pub fn card(topic: Topic) Card {
             \\  - subagent.wait{ids={"r1","r2"}, mail?=false, seconds?=30} ->
             \\      {[id]={id, state, phase?, reason?, report?, verdict?, text},
             \\       notice?, woke_by?, mail?}
-            \\    It returns when ANY listed run ends, or after seconds (max 120). w[id].text is
-            \\    the printable status; w[id].report is there after the end of that run.
-            \\    mail=true also returns on mail; woke_by is "mail"|"run"|"timeout".
+            \\    It returns as soon as ANY listed run ends, or after seconds (max 120); to
+            \\    wait for multiple runs, inspect which IDs are still live and call
+            \\    subagent.wait again on the remaining IDs. w[id].text is the printable
+            \\    status; w[id].report is there after the end of that run. mail=true also
+            \\    returns on mail; woke_by is "mail"|"run"|"timeout".
             \\  - run{cmd, background=true} -> {ok=true, exit=-1, state="running", job, text},
             \\    at once.
             \\    A run{} with no timeout that still runs after 45 s returns the same job result:
