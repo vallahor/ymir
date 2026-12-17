@@ -239,6 +239,8 @@ pub const Eval = struct {
     /// t:k(...) when t[k] is nil: the embedder's method of a table (codemode: the list
     /// helpers, so {"a"}:map(f) is map({"a"}, f)). t.k stays nil. null: nil.
     on_table_method: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
+    /// True while t:k(...) looks up k: an embedder gives methods there that t.k does not give.
+    in_method_lookup: bool = false,
     cs: CallStack = .{},
     ret: []const Value = &.{},
     /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).
@@ -1677,6 +1679,9 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]cons
             .self => {
                 const obj = r[a + 1];
                 const k = eval_ast.name_key(ev.cur(), b);
+                const prev_method = ev.in_method_lookup;
+                ev.in_method_lookup = true;
+                defer ev.in_method_lookup = prev_method;
                 var v = try index_key(ev, obj, k, site_at(lines, datas, src));
                 if (v.kind == .nil and obj.kind == .table) {
                     if (ev.on_table_method) |on_method| {

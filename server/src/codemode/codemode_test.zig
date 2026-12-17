@@ -12087,6 +12087,44 @@ test "codemode data helpers: a script shapes rows to a TOON table, with help and
     try testing.expectEqualStrings("data-ok", r.result.text);
 }
 
+test "codemode method chaining: lists, strings and tool data take the data helpers as methods" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local xs = {{name = "a", line = 1, kind = "fn"}, {name = "b", line = 3},
+        \\  {name = "c", line = 5, kind = "fn"}, {name = "d", line = 7, kind = "fn"}}
+        \\local top2 = filter(xs, {kind = "fn"}):sort_by("line", "desc"):take(2)
+        \\assert(top2:map("name"):join(",") == "d,c")
+        \\assert(map(xs, "name"):count() == 4)
+        \\assert(take(sort_by(filter(xs, {kind = "fn"}), "line", "desc"), 2)[1].name == "d")
+        \\assert(take(xs, 1).count == nil and take(xs, 1).map == nil)
+        \\local f = try(filter(xs, {kind = "fn"}):take(3))
+        \\assert(f.ok == nil and #f == 3)
+        \\local s = "ok 1\nfail 2\nwarn 3\nok 4\nfail 5"
+        \\assert(s:filter({match = "fail|warn"}):take(-2):join(" / ") == "warn 3 / fail 5")
+        \\assert(s:count("fail") == 2 and ("a\nb"):count("a") == 1)
+        \\assert(("a,b,c"):split(","):take(2):join("|") == "a|b")
+        \\local r = pick(xs, {"name", "line", "kind"})
+        \\r.count = 5
+        \\assert(r.count == 5)
+        \\local top = r:filter({kind = "fn"}):pick({"name", "line"}):sort_by("line", "desc"):take(2)
+        \\assert(top[1].name == "d" and top[2].name == "c" and top.ok == nil)
+        \\local n = 0
+        \\for _ in pairs(top) do n = n + 1 end
+        \\assert(n == 2 and #top == 2)
+        \\local ok = pcall(function() return r.first end)
+        \\assert(not ok)
+        \\assert(r.map == nil and r:map("name"):join(",") == "a,b,c,d")
+        \\local names = {"a", "b"}
+        \\assert(names:map(function(x) return x .. "!" end):join(",") == "a!,b!")
+        \\local d = {x = 1}
+        \\assert(d.map == nil)
+        \\return "chain-ok"
+    , r.opts());
+    try testing.expectEqualStrings("chain-ok", r.result.text);
+    try testing.expect(!r.result.failed);
+}
+
 test "codemode http: r.json auto-parse and truncation hint on cut body" {
     const http_egress_mod = @import("http_egress.zig");
     const gpa = testing.allocator;

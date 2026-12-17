@@ -3343,7 +3343,7 @@ fn text_table_miss(ev: *Eval, t: TableId, k: Value) LuaFailure!Value {
     const key = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
     if (key.len == 0 or key[0] == '_') return NIL;
     if (is_optional_result_field(key)) return NIL;
-    if (list_method(ev, key)) |m| return m;
+    if (ev.in_method_lookup) if (list_method(ev, key)) |m| return m;
     return eval.throw(ev, try ev.arena.print(
         "this result has no field {s}; its fields: {s}.\n" ++
             "Next step: read one of these fields, or print the result with text(r).",
@@ -3659,10 +3659,9 @@ fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Valu
         };
     }
     if (lib_value.kind != .nil) return lib_value;
-    const field = std.meta.stringToEnum(recent_text.Field, key) orelse
-        return text_method(ev, key) orelse NIL;
-    const call = recent orelse
-        return text_method(ev, key) orelse recent_text.no_field(ev, key);
+    if (ev.in_method_lookup) if (text_method(ev, key)) |m| return m;
+    const field = std.meta.stringToEnum(recent_text.Field, key) orelse return NIL;
+    const call = recent orelse return recent_text.no_field(ev, key);
     const got = switch (call.tool) {
         .bash => try recent_text.bash_field(ev, s, field),
         .find, .ls => try recent_text.list_field(ev, s, field),
@@ -9313,77 +9312,6 @@ test "codemode: an accepted report keeps its receipt after the deadline" {
     try testing.expectEqual(0, store.values.count());
     const last_line = std.mem.findScalarLast(u8, result.text, '\n') orelse 0;
     try testing.expectEqualStrings("\nreport filed: issues · s", result.text[last_line..]);
-}
-
-test "codemode method chaining: lists, strings and tool data take the data helpers as methods" {
-    const Empty = struct {
-        fn list(_: *anyopaque) []const Tool {
-            return &.{};
-        }
-        fn start(
-            _: *anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: catalog_module.StartOptions,
-            _: *const std.atomic.Value(bool),
-        ) catalog_module.StartError!catalog_module.CallId {
-            unreachable;
-        }
-        fn wait(_: *anyopaque, _: catalog_module.CallId, _: Allocator) Allocator.Error!Result {
-            unreachable;
-        }
-    };
-    const gpa = std.testing.allocator;
-    var memory: std.heap.ArenaAllocator = .init(gpa);
-    defer memory.deinit();
-    var empty: u8 = 0;
-    const stop: std.atomic.Value(bool) = .init(false);
-    const catalog: Catalog = .{ .context = &empty, .vtable = &.{
-        .list = Empty.list,
-        .start = Empty.start,
-        .wait = Empty.wait,
-    } };
-    const prelude =
-        \\local xs = {{name = "a", line = 1, kind = "fn"}, {name = "b", line = 3},
-        \\  {name = "c", line = 5, kind = "fn"}, {name = "d", line = 7, kind = "fn"}}
-        \\
-    ;
-    const checked = try run(gpa, memory.allocator(), catalog, prelude ++
-        \\local top2 = filter(xs, {kind = "fn"}):sort_by("line", "desc"):take(2)
-        \\assert(top2:map("name"):join(",") == "d,c")
-        \\assert(map(xs, "name"):count() == 4)
-        \\assert(take(sort_by(filter(xs, {kind = "fn"}), "line", "desc"), 2)[1].name == "d")
-        \\local f = try(filter(xs, {kind = "fn"}):take(3))
-        \\assert(f.ok == nil and #f == 3)
-        \\local s = "ok 1\nfail 2\nwarn 3\nok 4\nfail 5"
-        \\assert(s:filter({match = "fail|warn"}):take(-2):join(" / ") == "warn 3 / fail 5")
-        \\assert(s:count("fail") == 2)
-        \\assert(("a,b,c"):split(","):take(2):join("|") == "a|b")
-        \\local r = pick(xs, {"name", "line", "kind"})
-        \\r.count = 5
-        \\assert(r.count == 5)
-        \\local top = r:filter({kind = "fn"}):pick({"name", "line"}):sort_by("line", "desc"):take(2)
-        \\assert(top[1].name == "d" and top[2].name == "c" and top.ok == nil)
-        \\local n = 0
-        \\for _ in pairs(top) do n = n + 1 end
-        \\assert(n == 2 and #top == 2)
-        \\local names = {"a", "b"}
-        \\assert(names:map(function(x) return x .. "!" end):join(",") == "a!,b!")
-        \\local d = {x = 1}
-        \\assert(d.map == nil)
-        \\assert(r:map("name"):join(",") == "a,b,c,d")
-        \\return "chain-ok"
-    , .{ .stop = &stop });
-    try std.testing.expect(!checked.failed);
-    try std.testing.expectEqualStrings("chain-ok", checked.text);
-    // A list with methods prints as the same list without them.
-    const chained = try run(gpa, memory.allocator(), catalog, prelude ++
-        \\return filter(xs, {kind = "fn"}):take(2)
-    , .{ .stop = &stop });
-    const plain = try run(gpa, memory.allocator(), catalog, prelude ++
-        \\return {xs[1], xs[3]}
-    , .{ .stop = &stop });
-    try std.testing.expectEqualStrings(plain.text, chained.text);
 }
 
 // reference: src/codemode/owner_tools_test.odin:12

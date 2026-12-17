@@ -1601,6 +1601,7 @@ fn setup_env(ev: *Eval) LuaError!void {
     // The data helpers of codemode scripts (filter, map, count, ...): pure built-ins with no
     // journal step, so a replay gives the same values.
     try data_helpers.register(ev);
+    ev.on_table_method = data_helpers.table_method;
 
     // state table (read-only readers, not journaled)
     const state_tbl = try lua_value.new_table(&ev.o, ev.arena, 0, .none);

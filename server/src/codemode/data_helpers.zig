@@ -62,21 +62,18 @@ comptime {
 /// The characters that make a Lua pattern more than a literal text.
 const PATTERN_MAGIC = "^$()%.[]*+-?";
 
-/// The helpers a list takes as methods: `xs:fn(...)` is `fn(xs, ...)`. `keys`, `values` and
-/// `split` give lists but take no list, so they are no methods.
+/// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
+/// `keys`, `values` and `split` take no list, so they are no methods.
 pub const METHOD_NAMES = [_][]const u8{
     "filter",  "map",  "flat_map", "count", "count_by", "uniq",     "group_by",
     "sort_by", "take", "sum",      "stats", "first",    "index_by", "join",
 };
 
-/// Sets the helpers as globals of `ev`. Each helper keeps the list metatable (its native's
-/// first value): the lists it gives read a missing key from the table of methods, so pairs,
-/// ipairs, # and the raw items stay as they are.
+/// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
+/// first value (list_methods); a result list has no metatable.
 pub fn register(ev: *Eval) Error!void {
     const methods = try value.new_table(&ev.o, ev.arena, 0, .none);
-    const list_mt = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try value.raw_set_str(&ev.o, ev.arena, list_mt, "__index", value.table_value(methods));
-    const vals = try ev.arena.dupe(Value, &.{value.table_value(list_mt)});
+    const vals = try ev.arena.dupe(Value, &.{value.table_value(methods)});
     for (HELPER_NAMES, BUILTINS) |name, builtin| {
         const f = try lib.builtin(ev, name, builtin);
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
@@ -90,15 +87,23 @@ fn is_method(name: []const u8) bool {
     return false;
 }
 
-/// The table of list methods `register` made, read off the global `filter` (null when the
-/// global is not the helper). An embedder adds its own list helpers (pick) to it at setup.
+/// The table of methods `register` made, read off the global `filter` at setup (null when the
+/// global is not the helper). An embedder adds its own list helpers (pick) to it.
 pub fn list_methods(ev: *Eval) ?TableId {
     const f = value.raw_get_str(&ev.o, ev.globals, "filter");
     if (f.kind != .function) return null;
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))];
-    if (vals.len == 0 or vals[0].kind != .table) return null;
-    const index = value.raw_get_str(&ev.o, vals[0].u.t, "__index");
-    return if (index.kind == .table) index.u.t else null;
+    return if (vals.len > 0 and vals[0].kind == .table) vals[0].u.t else null;
+}
+
+/// t:KEY(...) of a table with no KEY (Eval.on_table_method): the helper KEY of `list_methods`,
+/// nil for any other name.
+pub fn table_method(ev: *Eval, t: TableId, k: Value) Error!Value {
+    _ = t;
+    if (k.kind != .string) return NIL;
+    const methods = list_methods(ev) orelse return NIL;
+    const m = value.raw_get(&ev.o, methods, k);
+    return if (m.kind == .function) m else NIL;
 }
 
 // ---- arguments
@@ -568,15 +573,8 @@ fn matches(
 /// A result list and its length.
 const Out = struct { t: TableId, n: i64 = 0 };
 
-/// An empty result list of the helper `f`: its metatable is the list metatable that `register`
-/// keeps on the helper, so the list takes the helpers as methods (xs:filter(...):take(3)).
-fn new_out(ev: *Eval, f: FuncId) Error!Out {
-    const t = try value.new_table(&ev.o, ev.arena, 0, .array);
-    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    if (vals.len > 0 and vals[0].kind == .table) {
-        ev.o.tables.items(.mt)[@backingInt(t)] = vals[0].u.t;
-    }
-    return .{ .t = t };
+fn new_out(ev: *Eval) Error!Out {
+    return .{ .t = try value.new_table(&ev.o, ev.arena, 0, .array) };
 }
 
 /// Appends v; a nil is not stored, so the list stays dense.
@@ -603,10 +601,9 @@ fn filter_text_lines(
     text: Value,
     predicate: Predicate,
     rx_cache: *regex.Cache,
-    f: FuncId,
 ) Error![]const Value {
     const name = "filter";
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     var at: usize = 0;
     var line_no: i64 = 1;
     // Bounded by ITEMS_MAX; each iteration advances past `\n` or breaks at end.
@@ -633,16 +630,17 @@ fn filter_text_lines(
 /// pattern `{k=v|op}` or operator table `{contains|prefix|suffix|match|ne|lt|le|gt|ge|in}` matches,
 /// that have a truthy field of a string key, or that a callback accepts.
 fn lib_filter(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "filter";
     try eval.check_stop(ev, 0);
     const source = arg(args, 0);
     const predicate = try predicate_arg(ev, args, 1, .filter, false);
     var rx_cache = regex.Cache.init(ev.arena);
     defer rx_cache.deinit();
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     switch (source.kind) {
         .nil => return ret_out(ev, out),
-        .string => return filter_text_lines(ev, source, predicate, &rx_cache, f),
+        .string => return filter_text_lines(ev, source, predicate, &rx_cache),
         .table => {},
         .int, .float => {
             @branchHint(.cold);
@@ -672,7 +670,7 @@ fn lib_filter(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         value.raw_get(&ev.o, source.u.t, value.int_value(1)).kind == .nil)
     {
         const text = try string_pattern.as_text(ev, source);
-        if (text.kind == .string) return filter_text_lines(ev, text, predicate, &rx_cache, f);
+        if (text.kind == .string) return filter_text_lines(ev, text, predicate, &rx_cache);
     }
     const n = try table_meta.tlen(ev, unwrapped);
     if (n < 0) return negative_length(ev, 0, .filter);
@@ -688,11 +686,12 @@ fn lib_filter(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 /// map(list, key_or_fn): `item[key]` or `fn(item, i)` of each item; a nil is left out.
 fn lib_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "map";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .map);
     const selector = try selector_arg(ev, args, 1, .map, false);
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     var i: i64 = 1;
     while (i <= l.n) : (i += 1) {
@@ -713,11 +712,12 @@ fn has_entries(ev: *const Eval, t: TableId) bool {
 /// spliced in (omitting key_or_fn flattens one level). A plain table with no item 1 that has
 /// fields is one object and is appended whole; an empty table or empty tool result adds nothing.
 fn lib_flat_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "flat_map";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .flat_map);
     const selector = try selector_arg(ev, args, 1, .flat_map, true);
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     var i: i64 = 1;
     while (i <= l.n) : (i += 1) {
@@ -905,11 +905,12 @@ fn lib_count(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// uniq(list, key_or_fn?): the first item of each distinct value (or `item[key]`, or
 /// `fn(item, i)`), in the order of the input. An item with a nil or NaN key is left out.
 fn lib_uniq(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "uniq";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .uniq);
     const selector = try selector_arg(ev, args, 1, .uniq, true);
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     const seen = try value.new_table(&ev.o, ev.arena, 0, .none);
     var i: i64 = 1;
@@ -953,6 +954,7 @@ fn bucket_desc(_: void, a: Bucket, b: Bucket) bool {
 /// count_by(list, key_or_fn?, top?): frequency table `{{key=..., count=n}, ...}` sorted by
 /// count descending (ties keep first-seen order), optionally limited to `top` rows.
 fn lib_count_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "count_by";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .count_by);
@@ -973,7 +975,7 @@ fn lib_count_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         },
         else => return usage_error(ev, args, top_idx, .count_by, "a non-negative integer"),
     };
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     const seen = try value.new_table(&ev.o, ev.arena, 0, .none);
     var buckets: std.ArrayList(Bucket) = .empty;
@@ -1100,12 +1102,13 @@ fn order_arg(ev: *Eval, args: []const Value, i: usize) Error!bool {
 /// true). Numbers come before strings, a nil key is last, and items with equal keys keep the
 /// order of the input.
 fn lib_sort_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "sort_by";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .sort_by);
     const selector = try selector_arg(ev, args, 1, .sort_by, true);
     const desc = try order_arg(ev, args, 2);
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     var entries: std.ArrayList(Entry) = .empty;
     try entries.ensureTotalCapacity(ev.arena, @intCast(l.n));
@@ -1125,10 +1128,11 @@ fn lib_sort_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// keys(t): the keys of t, numbers in rising order, then strings in byte order, then any other
 /// key in the table's order.
 fn lib_keys(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "keys";
     try eval.check_stop(ev, 0);
     const source = arg(args, 0);
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     switch (source.kind) {
         .nil => return ret_out(ev, out),
         .table => {},
@@ -1156,11 +1160,12 @@ fn lib_keys(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// split(text, sep?): the parts of text between each literal `sep` (default "\n"). Two
 /// separators in a row, or one at an end, give an empty part; text with no separator is one part.
 fn lib_split(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "split";
     try eval.check_stop(ev, 0);
     const text = try string_pattern.as_text(ev, arg(args, 0));
     const sep = arg(args, 1);
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     switch (text.kind) {
         .nil, .string => {},
         else => return usage_error(ev, args, 0, .split, "a string"),
@@ -1250,6 +1255,7 @@ fn lib_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// takes up to `n` items starting at 1-based `offset` (default 1). For `n < 0`, takes the last
 /// `-n` items (`offset` must be omitted).
 fn lib_take(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "take";
     try eval.check_stop(ev, 0);
     const first_val = arg(args, 0);
@@ -1273,7 +1279,7 @@ fn lib_take(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         },
         else => return usage_error(ev, args, 2, .take, "a positive integer"),
     };
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     if (n == 0 or l.n == 0) return ret_out(ev, out);
     var start: i64 = 1;
@@ -1483,10 +1489,11 @@ fn lib_index_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 /// values(t): the values of `t`, in the deterministic `keys(t)` order.
 fn lib_values(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
     const name = "values";
     try eval.check_stop(ev, 0);
     const source = arg(args, 0);
-    var out = try new_out(ev, f);
+    var out = try new_out(ev);
     switch (source.kind) {
         .nil => return ret_out(ev, out),
         .table => {},
