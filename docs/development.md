@@ -43,7 +43,19 @@ multi-model codemode prompt and helper fine-tuning.
   Zig functions bound into the evaluator; a small Lua connector file is allowed only when a plugin
   need has no other way. Never add a C Lua VM, or `io`, `os`, `require`, or FFI for plugins: a
   plugin's only effects are harness API calls through the policy check.
-- **No `tostring()` in codemode:** never write `tostring()` in codemode prompts, examples, helper docs, scripts, or new/edited Lua test snippets (except tests specifically verifying VM `tostring` compatibility). Return tables directly for TOON rendering or inspect fields directly so scripts stay simple for models (user decision 2026-12-16, lesson 414).
+- **No `tostring()` in codemode:** never write `tostring()` in codemode prompts, examples, helper
+  docs, scripts, or new/edited Lua test snippets (except tests specifically verifying VM `tostring`
+  compatibility). Return tables directly for TOON rendering or inspect fields directly so scripts
+  stay simple for models (user decision 2026-12-16, lesson 414).
+- **Codemode contracts & anti-regression ([docs/codemode-fine-tuning.md](codemode-fine-tuning.md)):**
+  - Priority order is **CORRECTNESS > SPEED > TOKENS** with no arbitrary prompt bloat cap
+    (lessons 409, 426). Keep closed-world signatures, finite enums, and return fields (`->{...}`)
+    inline; move only cold topics to `help{load="..."}`.
+  - Keep `:` data-helper dispatch method-call-only (`OP_SELF`, raw fields win, no list metatable)
+    and keep `try(expr)` preserving parallel `read`/`grep` batches.
+  - Prefer a Zig VM/runtime fix over a prompt warning when models hit the same trap; update
+    `.agents/skills/codemode-style/SKILL.md` and `contract_parity_test.zig` in the same commit
+    whenever a codemode contract changes. Never use `gemini-4-carbon` in probes/audits (lesson 427).
 
 ### Closed sets are enums
 

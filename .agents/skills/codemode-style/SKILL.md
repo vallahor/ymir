@@ -1,151 +1,96 @@
 ---
 name: codemode-style
 description: >-
-  Style guide for codemode scripts: all the reads you can name in one call, composable
-  query{}/grep{} piped into read{}/edit{}, whole definitions by name, follow-up reads selected
-  in Lua, bounded output, exact old/new edits with a check in the same call, tests once, read
-  outcomes, no shell for a read, git, or a wait. Load it for a task with more than a few tool
-  calls, and when a report shows single-read calls or shell reads.
+  Style guide for codemode scripts: parallel batched reads, composable query{}/grep{} piped via qid,
+  whole definitions by symbol name, chained data helpers (:filter/:map/:count_by/:pick) with zero
+  manual loops, try(expr) for independent fallible ops, positional line/#tag edits with check{} in
+  the same call, return {k=v} sections, and no shell for reads, git, or waits.
 ---
 
 # Codemode style
 
-The codemode tool description says what each call does. This guide says which call to write.
-It does not repeat signatures: `help("topic")`, `signature(name)`, and `contract(name)` answer
-in the call.
+The codemode tool description gives every closed-world signature and return shape (`->{...}`). This
+guide says which script shape to write. Query cold topics inline with `help{load="..."}`,
+`help("topic")`, `signature(name)`, and `contract(name)`.
 
-Goal: fewer calls, each with a richer answer. A call is a round trip of the model: it waits
-for the first token and reads the whole context again. An operation inside a script costs
-milliseconds.
+Priority order (Lesson 409, Lesson 426): **CORRECTNESS > SPEED > TOKENS**.
+Goal: fewer calls, each with a richer, bounded answer. A call is a full model round trip; an op
+inside Lua costs milliseconds.
 
-How to read the rules:
+## Read and discover
 
-- Terms: a *call* is one use of the codemode tool (one model response). A *script* is the Lua
-  of one call. An *op* is one tool or helper that a script runs.
-- Ids: each rule has one (CM3). Cite the id in a report, a review or a brief.
-- Levels are in the verb. "Never" and "no": a break is a fault. A plain imperative: follow it,
-  or name the rule and the reason in the report. "Prefer": a default.
-- Each rule has the same parts in the same order: the rule, a **Wrong** and a **Right** script
-  on the same case, the **Exception** (a closed list), **Why** (the measured cost), and
-  **Count** (the column of `references/measure.md` that shows a break).
-- Each Right script ran in this repository on 2026-12-05, except where the rule says "not run".
-  Each quoted message is the text that this harness printed.
+### CM1. Put every read and grep you can name in one script
 
-The form (imperative title, a marked pair of examples, a closed list of exceptions, the reason
-last, a named check) follows the Google Rust style guide,
-<https://google.github.io/styleguide/rustguide.html>. The text and the scripts are ours.
-
-Evidence, by name:
-
-- *Baseline*: 34 finished runs of claude-opus-5-5 from the 2 days before 2026-12-05,
-  2169 codemode calls (`references/measure.md`).
-- *Bench*: three runs of one task in this harness against a 12-call reference run (run
-  yw_3cdc3293d765f56f): 14 to 18 calls a run, 1.6 to 3.3 s to the first token of each call,
-  585,000 to 873,000 cached tokens read again per run.
-
-## Read
-
-<a id="cm1"></a>
-
-### CM1. Put every read that you can name in one script
+Consecutive `read{}` and `grep{}` calls (including inside `return {...}` and `try(...)`) run in
+parallel automatically. Do reads first; `query{}`, effects, and helper callbacks end the parallel
+batch.
 
 Wrong (3 calls):
 
 ```lua
 -- call 1
-text(read{path="server/src/agent/guide.zig", symbols={"pick", "GUIDE_HINT_MAX"}})
+return {a = read{path="server/src/agent/guide.zig", symbols={"pick", "GUIDE_HINT_MAX"}}}
 -- call 2
-text(read{path="server/src/codemode/description.zig", symbol="build"})
+return {b = read{path="server/src/codemode/description.zig", symbol="build"}}
 -- call 3
-text(grep{pattern="GUIDE_HINT_MAX", path="server/src/agent", glob="*.zig"})
+return {g = grep{pattern="GUIDE_HINT_MAX", path="server/src/agent", glob="*.zig"}}
 ```
 
-Right (1 call; the three reads start together):
+Right (1 call; all three run in parallel):
 
 ```lua
-text(read{path="server/src/agent/guide.zig", symbols={"pick", "GUIDE_HINT_MAX"}})
-text(read{path="server/src/codemode/description.zig", symbol="build"})
-text(grep{pattern="GUIDE_HINT_MAX", path="server/src/agent", glob="*.zig"})
+return {
+  a = read{path="server/src/agent/guide.zig", symbols={"pick", "GUIDE_HINT_MAX"}},
+  b = read{path="server/src/codemode/description.zig", symbol="build"},
+  g = grep{pattern="GUIDE_HINT_MAX", path="server/src/agent", glob="*.zig"},
+}
 ```
 
-Exception: a read whose target you can choose only after you reason about an earlier result.
-A target that code can choose is [CM4](#cm4).
+### CM2. Pipe `grep{}` and `query{}` directly into `read{qid=...}` or `edit{qid=...}`
 
-Why: the two extra calls cost 3 to 7 s and two more reads of the context (Bench). Baseline: 189
-read-only calls came directly after a read-only call.
-
-Count: read-after-read calls; ops per call.
-
-<a id="cm2"></a>
-
-### CM2. Pipe `query{}` / `grep{}` directly into `read{}` for unknown locations
-
-Wrong (call 1 gives lines; call 2 must read the code around them):
+Wrong (call 1 prints hits; call 2 reads the files):
 
 ```lua
-text(grep{pattern="GUIDE_HINT_MAX", path="server/src/agent"})
+return {hits = grep{pattern="GUIDE_HINT_MAX", path="server/src/agent"}}
 ```
 
-Right (discover and read the matching code in one script via `qid`):
+Right (discover and read matching files in one script via `qid`):
 
 ```lua
 local g = grep{pattern="GUIDE_HINT_MAX", path="server/src/agent"}
-text(read{paths=g.qid})
+return {hits = g, files = read{qid=g.qid}}
 ```
 
-Or use `query{}` for AST/symbol pipelines:
+For bulk literal/regex edits across discovered files:
 
 ```lua
-local s = query{from="symbols", path="server/src/agent", where={name="pick"}}
-local c = query{from=s.qid, to="callers", callee="pick"}
-text(c.text)
+local g = grep{pattern="OLD_SYM", path="server/src"}
+return edit{qid=g.qid, steps={{find="OLD_SYM", with="NEW_SYM"}}, expect=g.total}
 ```
 
-Exception: a known path, symbol or line goes to `read{}` ([CM3](#cm3)). A count or file list
-goes to `grep{path="...", glob="..."}` (omit `pattern` to list/find files). Evidence already
-supplied as a `qid` comes first via `query{recall=qid}` or `read{paths=qid}`.
+### CM3. Read a definition whole, or read <=800L files whole once
 
-Why: piping `qid` into `read{paths=g.qid}` or `query{from=s.qid, ...}` eliminates follow-up
-round trips and keeps output structured and bounded.
-
-Count: read-after-read calls; grep ops.
-
-<a id="cm3"></a>
-
-### CM3. Read a definition whole, by name
-
-Wrong (a range that ends inside the function, then a second call for the rest):
+Wrong (arbitrary partial slices that cut a function in half):
 
 ```lua
-text(read{path="server/src/agent/guide.zig", lines={745, 784}})
+return read{path="server/src/agent/guide.zig", lines={745, 784}}
 ```
 
-Right:
+Right (whole symbols by exact name after `outline=true`/`grep{}`, or full read for <=800L files):
 
 ```lua
-text(read{path="server/src/agent/guide.zig", symbols={"hint_edits", "pick"}})
+return {
+  defs = read{path="server/src/agent/guide.zig", symbols={"hint_edits", "pick"}},
+  small = read{path="server/src/codemode/discovery.zig"},
+}
 ```
 
-Exception: a file type with no grammar (the prompt lists the covered types): read one range that
-holds the whole unit. A file that you will edit in several places: read it whole, once
-(`read{path=p, whole=true}`).
+### CM4. Select follow-up reads in Lua with data helpers (never manual `for`/`ipairs` loops)
 
-Why: Bench: 3 to 4 calls of each run were a second range of a file already read ("split
-read"). The opposite fault is in the same runs: a 23 KB file read whole for an edit of two call
-lines and one helper.
-
-Count: single-read calls.
-
-<a id="cm4"></a>
-
-### CM4. Select the follow-up reads in Lua
-
-Wrong: print the grep hits, read them yourself, then send a second call for the functions.
-
-Right (one call: query the symbols or grep hits, then read the definitions that hold them):
+Wrong (manual `for` loop and `out[#out+1]` boilerplate):
 
 ```lua
-local q = query{from="refs", path="server/src/agent", where={text={contains="GUIDE_HINT_MAX"}}}
+local q = query{from="refs", path="server/src/agent", where={name="GUIDE_HINT_MAX"}}
 local seen, names = {}, {}
 for _, row in ipairs(q.rows) do
   if row.enclosing and not seen[row.enclosing] then
@@ -153,240 +98,132 @@ for _, row in ipairs(q.rows) do
     names[#names + 1] = row.enclosing
   end
 end
-text(read{path="server/src/agent/guide.zig", symbols=names})
+return read{path="server/src/agent/guide.zig", symbols=names}
 ```
 
-Why: "read the functions that hold the hits" is a choice that code can make. The same holds for
-"read the first failure" ([CM8](#cm8)) and "read the lines around each match".
-
-Count: read-after-read calls.
-
-## Output
-
-<a id="cm5"></a>
-
-### CM5. Process a structured result in Lua; print the answer, not the data
-
-Wrong (2916 bytes come back to answer "which files call it most"):
+Right (method-chained data helpers; auto-unwraps `q.rows`, skips nils):
 
 ```lua
-text(grep{pattern="run{", path="server/src/agent", glob="*.zig"})
+local names = query{from="refs", path="server/src/agent", where={name="GUIDE_HINT_MAX"}}
+  :map("enclosing")
+  :uniq()
+return read{path="server/src/agent/guide.zig", symbols=names}
 ```
 
-Right (3 lines come back, with the flag that says if the list is complete):
+## Shape and bound output
+
+### CM5. Chain `:` data helpers and return structured sections (`return {k = v}`)
+
+Method-call `:` dispatches data helpers directly on lists, strings, and tool results (with raw
+fields winning and no list metatable; wrap table literals in parens: `({"a","b"}):map(f)`).
+Prefer `return {k = v}` over `text(...)` + `tostring()` (never write `tostring()` — Lesson 414).
+
+Wrong (dumps 139 raw grep rows or builds text manually with loops):
 
 ```lua
-local r = grep{pattern="run{", path="server/src/agent", glob="*.zig"}
-local count, files = {}, {}
-for _, row in ipairs(r.rows) do
-  if not count[row.path] then count[row.path] = 0; files[#files + 1] = row.path end
-  count[row.path] = count[row.path] + 1
-end
-table.sort(files, function(a, b) return count[a] > count[b] end)
-for i = 1, math.min(3, #files) do text(count[files[i]] .. " " .. files[i]) end
-text("hits " .. #r.rows .. ", truncated " .. r.truncated)
+return grep{pattern="DIRECT_", path="server/src"}
 ```
 
-Exception: source that you will edit or cite is not data to reduce: print it whole ([CM3](#cm3)).
-
-Why: Bench: a grep with 139 hits returned 9582 bytes, and 9 rows were used. Every byte of a
-result is read again in each later call.
-
-Count: out bytes p50; calls over 16 KB.
-
-<a id="cm6"></a>
-
-### CM6. Bound what a call prints
-
-Wrong: `text(run{cmd="zig build test 2>&1"})` (a whole log), or a loop that prints each hit.
-
-Right (a count without the content; a loop with a limit; the cut said):
+Right (filter, sort, bound, project via `:pick` last; or aggregate with `:count_by`):
 
 ```lua
-local n = read({path="server/src/agent/guide.zig", limit=1}, {structured=true}).total
-text("guide.zig: " .. n .. " lines")
-local g = grep{pattern="GUIDE_HINT_MAX", path="server/src/agent"}
-for i = 1, math.min(5, #g.rows) do text(g.rows[i].path .. ":" .. g.rows[i].line) end
-if #g.rows > 5 then text("(" .. #g.rows - 5 .. " more)") end
+return {
+  top = grep{pattern="DIRECT_", path="server/src"}
+    :filter({path={contains="codemode"}})
+    :sort_by("line", "desc")
+    :take(10)
+    :pick({"path", "line", "text"}),
+  by_file = grep{pattern="DIRECT_", path="server/src"}:count_by("path", 10),
+}
 ```
 
-Keep failures, exit codes, completeness flags and log paths in the output. Never hide a failure
-to save bytes. A read stops at 51,200 bytes and says "read on with lines="; ask for the symbol
-or the range, do not print the file in parts.
+### CM6. Push filters into `query{}` and keep errors visible
 
-Why: Baseline: 77 calls returned more than 16 KB.
+Push `where`, `select`, `order`, and `limit` into `query{}` instead of fetching unfiltered tables.
+Never mix Mode 1 entities (`from="files"|"symbols"|...`) with Mode 2 SQLite (`db=...`, `sql=...`).
+Always call `schema=true` before querying unknown columns or tables. Never hide failures or exit
+codes to save bytes.
 
-Count: calls over 16 KB.
+```lua
+return {
+  big = query{
+    from = "files",
+    path = "server/src",
+    where = {lines = {gt = 500}},
+    select = {"path", "lines"},
+    order = "-lines",
+    limit = 10,
+  },
+}
+```
 
 ## Edit and verify
 
-<a id="cm7"></a>
+### CM7. Edit by positional `lines`/`line` + `#tag` with raw `[=edit[...]=edit]` brackets
 
-### CM7. Edit by line position; put all edits of a file in one `edits` list
-
-Wrong (guessing text or sending separate edit calls for the same file):
-
-```lua
-edit{path=p, lines={10, 10}, replace="limit = 8"}
-edit{path=p, lines={24, 24}, replace="retry = 3"}
-```
-
-Right (inclusive line numbers from a read of this session; the list is checked before a write):
+Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges). Use
+`line=N, before|after=[=edit[...]=edit]` for pure insertions, and `lines={a,b}, replace=...` for
+replacements. Pass `seen=true` only when lines came from `check{}`/compiler/diff output.
 
 ```lua
-edit{path=p, edits={
-  {lines={10, 10}, replace="limit = 8"},
-  {lines={24, 24}, replace="retry = 3"},
-}}
+edit{
+  path = p,
+  edits = {
+    {lines = {"10#a1", "10#a1"}, replace = [=edit[    const limit: u32 = 8;]=edit]},
+    {line = "24#b2", after = [=edit[    const retry_max: u32 = 3;]=edit]},
+  },
+}
 ```
 
-Exception: the same change in many files goes to multi-file `edit{glob|paths|qid, find, with,
-steps?, expect=N}`, where N comes from the scope, not from a first dry run.
+### CM8. Run `check{}` in the editing call; run narrow tests once after the final edit
 
-Why: a refused edit writes nothing and costs a call. Use inclusive line numbers from a read in
-this session (or `line=N, before|after=...` for inserts); never edit lines you did not read.
+Wrong: edit in call 1, run full tests in call 2, hit a syntax error.
 
-Count: error %.
-
-<a id="cm8"></a>
-
-### CM8. Check in the call that edits; run the tests once, after the last edit
-
-Wrong: call 1 edits, call 2 runs the tests for 30 s and finds a compile error.
-
-Right (edit, then the type check, and stop on a problem):
+Right (edit + `check{}` in one call; skip `check{}` on docs/copy):
 
 ```lua
-edit{path=p, edits={{lines={10, 10}, replace="limit = 8"}}}
-local ok, report = check{paths={p}}
-text(report)
-if not ok then return end
+edit{path = p, edits = {{lines = {10, 10}, replace = [=edit[    const limit: u32 = 8;]=edit]}}}
+return {check = check{paths = {p}}}
 ```
 
-Right, after the last edit (not run here: the brief of this skill did not allow a build; the
-form is from `help("tests")` and the guide text of this harness):
+After the final edit, run narrow tests once (return the tool result so `.text` is emitted):
 
 ```lua
-local r = tests{names={"<the new test>"}}
-text(r.text)
-if not r.ok then return end
+return {tests = tests{names = {"<narrow filter>"}}}
 ```
 
-`r.text` has the counts and each failure with its code, so no second call reads the failure.
+## Failures and recovery
 
-When `check` answers "no check for: <path>", the project has no checker for that file type: run
-the project's type check as a step, `steps{{"check", "zig build check"}}`, in the same script.
+### CM9. Use `try(expr)` for throwing ops and `expect="any"` for `run`/`git`/`check`/`tests`
 
-Why: Bench: the check answered in under 1 s; the tests took 15 to 31 s. Baseline: 194 of 196
-calls with an edit had no `check` or `tests` op (a build through shell in the same call is not
-in that number; the column "edit calls with nothing after the edit" counts it).
-
-Count: edit calls with nothing after the edit; tests before check.
-
-## Failures
-
-<a id="cm9"></a>
-
-### CM9. Read the outcome of each call that can fail
-
-Wrong (the pipe hides the exit of the build; the script goes on with a failed build):
+- Wrap independent throwing calls (`read`, `grep`, `query`, `edit`, helpers) in `try(expr)` and
+  test `r.ok == false` (never `not r.ok`).
+- Never wrap `run`, `git`, `check`, or `tests` in `try()` — pass `expect="any"` so `exit`, `tail`,
+  `ms`, and `ok` stay intact. Check `r.exit == 0` for `run`/`git` and `r.ok` for `check`/`tests`.
 
 ```lua
-text(run{cmd="zig build check 2>&1 | tail -5"})
+local a = run{cmd = {"zig", "fmt", "--check", p}, expect = "any"}
+local b = check{paths = {p}, expect = "any"}
+if a.exit == 0 and b.ok then
+  git{"add", p}
+end
+return {fmt = a, check = b, optional = try(read{path = "optional.txt"})}
 ```
 
-Right (the exit is a field; the script reads it and decides):
+### CM10. Use `resume{run="rN", ...}` after a partial failure
 
-```lua
-local r = run({cmd="zig build check"}, {structured=true})
-if r.exit ~= 0 then text("exit " .. r.exit .. ": " .. r.tail) return end
-```
+When a script throws partway, completed writes stand. Send `resume{run="rN", ...}` as the sole
+statement (never wrapped in `text(...)`) to replace only the failed statement while keeping locals.
 
-- A structured failure that the script does not read (`r.ok`, `r.exit`) stops the run before
-  the next call with effects: "run failed (expected ok)".
-- An expected failure: `edit({...}, {expect="fail"})` gives the error as the value.
-- `pcall` is only for a read that may miss: `local ok, err = pcall(read, {path=p})`. The miss
-  names close paths ("Close names there: guide.zig"). Never wrap a write in `pcall`.
-- `steps{{"fmt", "..."}, {"test", "..."}}` stops at the first failure and names the step.
+## Native tools and discovery
 
-Count: error %.
+### CM11. Never shell out for reads, searches, git, HTTP, or sleeps
 
-<a id="cm10"></a>
+`run{}` is strictly for builds, tests, and project scripts. Use `read{}`, `grep{}`, `query{}`,
+`git{args}` (argv, no shell), `http{}`, `stat{}`, `procs{}`, `disk_free{}`, `wait{mail=true}`,
+and `wait_for{job=J}` instead of `sh -c`, `rg`, `find`, `cat`, `git`, `curl`, `sqlite3`, or `sleep`.
 
-### CM10. After a failed or paused script, send only what did not run
+### CM12. Discover closed-world contracts before guessing
 
-The failure report lists the statements that ran ("edits in place: ... a retry must not redo
-them") and those that did not ("not_run"). The effects that ran stand. Wrong: send the whole
-script again (a second write, a second commit). Right: a script with only the failed statement,
-fixed, and the statements after it. When the report offers `resume{run="r1", code=[[...]]}`,
-use it: it runs your code in place of the failed statement, then the statements after it with
-the kept locals. For a paused wait script, send
-`continue{run="r1"}` to resume with locals intact instead of rewriting the wait loop.
-
-Why: Bench: one refused helper at the start of a script cost 2 calls, 28.8 s and 3703 output
-tokens over three runs, because the edits after it were sent again whole (4418 and 3248 bytes
-of code).
-
-Count: error %.
-
-## Shell, Git, Forge, and Waits
-
-<a id="cm11"></a>
-
-### CM11. Use no shell for a read, a search, git, GitHub, or a wait
-
-Wrong:
-
-```lua
-text(run{cmd="grep -rn GUIDE_HINT_MAX server/src/agent | head -20"})
-```
-
-Right (the definition and each use with the function that holds it):
-
-```lua
-text(query{from="refs", path="server/src/agent", where={name="GUIDE_HINT_MAX"}})
-```
-
-Use native typed globals for Git and GitHub instead of `git`/`gh` in `run{}`:
-
-```lua
-text(git{staged=true, hunks=true})
-text(pr.list{state="open"})
-text(issue.get{number=42})
-```
-
-Wait for a producer by its job, not with `sleep`:
-
-```lua
-local j = run({cmd="sleep 2; echo BUILD DONE", background=true}, {structured=true}).job
-local w = wait_for{job=j, match="DONE", seconds=30}
-text(w.text)
-```
-
-Exception: builds, project scripts, and external programs with no codemode global.
-
-Why: a shell read has no structure, no enclosing definition, no bound, and no hint when the
-path is wrong. Baseline: 752 shell ops; 348 of them ended in under 1 s in a call with no edit.
-
-Count: short bash ops.
-
-<a id="cm12"></a>
-
-### CM12. Ask for the contract with `help()`; do not guess a field
-
-Wrong: `query{from="mail", order="-created"}`, then a second call with another guess.
-
-Right (in the same call as the first reads, before the first use of a helper):
-
-```lua
-text(help("wait_for"))
-```
-
-A wrong field stops the script before any effect and names the valid fields ("query: unknown
-field created in mail; fields: id, at, sender, ..."). Read that list; do not try a third name.
-
-Lua faults seen in this harness: `text(...)` returns nil, so write `text(f(x).text)`. There is
-no `+=`, and Lua has no `continue` statement (use `continue{run="rN"}` only to resume a paused
-wait script).
-
-Count: error %.
+Never guess column names, tool args, or enum variants. Check `query{..., schema=true}`,
+`help{load="..."}`, `signature("name")`, or `contract("name")` in the same call as initial reads.

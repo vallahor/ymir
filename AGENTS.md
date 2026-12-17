@@ -13,7 +13,7 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).
 - `docs/architecture/model-text.md`: result formats a model reads (fx2/TOON); cite it before changing any output.
-- `docs/development.md`: full coding, handoff, review, build, gate, and worktree/cache reference.
+- `docs/development.md` & `docs/codemode-fine-tuning.md`: coding, review, gate, and codemode fine-tuning/anti-regression rules.
 - `docs/testing.md`: testing policy, capability placement, contract tests, and test hygiene.
 - `docs/gate.md`: `zig build gate`, `zig build run -- gui|tui|server`, and `zig-out/bin/` layout.
 - `docs/lessons/decisions/`: recorded user decisions (read titles and cite before picking a
@@ -25,7 +25,7 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in
   `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
-- **Single Zig Lua evaluator:** codemode, scripts, and plugins share one native Zig Lua 5.4 VM; no C Lua VM, `@embedFile` Lua preludes, `require`, or FFI. Never write `tostring()` in prompts, examples, scripts, or new/edited Lua test snippets (lesson 414).
+- **Single Zig Lua evaluator & codemode contracts:** codemode, scripts, and plugins share one native Zig Lua 5.4 VM; no C Lua VM, `@embedFile` Lua preludes, `require`, or FFI. Never write `tostring()` in prompts, examples, scripts, or new/edited Lua test snippets (lesson 414). Preserve closed-world `->{...}` contracts (correctness > speed > tokens, no bloat cap, lesson 426), method-call-only `:` helpers (no list metatable), `try(expr)`, and sync `.agents/skills/codemode-style/SKILL.md` on contract changes; never use `gemini-4-carbon` in tests/audits (lesson 427).
 - **Closed sets are enums:** store and pass Zig enums inside the server and compare with `switch`,
   not `std.mem.eql`; convert strings only at edges (`std.meta.stringToEnum` / `StaticStringMap`),
   rejecting unknown values as errors.

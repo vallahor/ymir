@@ -123,20 +123,18 @@ local specs = {
   {name="probe-opus55-med",   model="claude-subscription/claude-opus-5-5",   effort="medium"},
   {name="probe-neon-med",     model="antigravity/gemini-4-neon",             effort="medium"},
 }
-local runs = {}
-for _, s in ipairs(specs) do
-  local r = subagent.investigate{
+local runs = specs:map(function(s)
+  return subagent.investigate{
     name = s.name,
     model = s.model,
     effort = s.effort,
     worktree = false,
     task = task,
     query_skip = "pure read-only prompt codegen probe",
-  }
-  runs[#runs + 1] = r.run
-end
+  }.run
+end)
 wait{runs = runs}
-return table.concat(runs, " | ")
+return runs:join(" | ")
 ]==]
 
 local w = workflow.start{code = wcode, args = {task = prompt_ref .. "\n\n" .. eval_tasks}}
@@ -160,7 +158,7 @@ local runs = {
   {id = "yw_...", label = "OPUS 5.5 MED"},
   {id = "yw_...", label = "NEON MED"},
 }
-for _, item in ipairs(runs) do
+return runs:map(function(item)
   local r = query{
     db = ".ymir/local/runs/" .. item.id .. "/session.db",
     sql = [=[
@@ -172,9 +170,8 @@ for _, item in ipairs(runs) do
       LIMIT 1
     ]=],
   }
-  text("================ " .. item.label .. " (" .. item.id .. ") ================")
-  if #r.rows > 0 and r.rows[1].code then text(r.rows[1].code) end
-end
+  return {label = item.label, id = item.id, code = (#r.rows > 0) and r.rows[1].code or nil}
+end)
 ```
 
 If a model emitted its code blocks in assistant text instead of inside `done{summary=...}`,
@@ -220,12 +217,54 @@ output), 11 rounds tested 55 tasks (`A`–`AY`) across 54+ model runs (`sonnet-5
 | 8 | v3.5 | 5 (incl. `low`) | AF–AJ | ~$0.40 | 24/25 | Caught `search{in=}` Lua keyword trap on `low`/`med` -> add `scope=` alias + document `["in"]` |
 | 9 | v3.6 | 5 (incl. `low`) | AK–AO | ~$0.88 | 25/25 | Large-codebase stress (15.8kL multi-hunk `#tag` edits, spills, 3-lane parallel code+review); caught critical runtime gap: `workflow/runtime.zig:setup_env` did not register `data_helpers` |
 | 10 | v3.7 | 5 (incl. `low`) | AP–AT | ~$0.42 | 25/25 | Heavy HTTP truncation retry (4 MiB), MCP hyphenated tools, orchestrator role, git impact analytics; caught compression regressions (`sort_by` boolean dir, omitted `"a.b"`) and MCP optional-field fallback vs strict `__index` |
-| 11 | v3.8 | 5 (incl. `low`) | AU–AY | ~$0.40 | running | System/logs/JSONL diagnostics, rich coordination (`plan`/`backlog`/`claim`/`msg`/`ask_user`), AST call-graph `having`/`agg`, `resume{}` + `pcall(git)` rollback, Lua 5.4 sharp edges (`json.array{}`, `plain=true`, `:replace()`, `store`/`load`) |
+| 11 | v3.8 | 5 (incl. `low`) | AU–AY | ~$0.40 | 25/25 | System/logs/JSONL diagnostics, rich coordination (`plan`/`backlog`/`claim`/`msg`/`ask_user`), AST call-graph `having`/`agg`, `resume{}` + `pcall(git)` rollback, Lua 5.4 sharp edges (`json.array{}`, `plain=true`, `:replace()`, `store`/`load`) |
+| Wave 2 | v4 (`24d314ad1`..`a107b59d3`) | Multi-model + real tasks | Chaining, `try`, contracts | — | Locked | Added VM `try(expr)`, `:` method-call data helpers (no list metatable, raw fields win), full closed-world return contracts `->{...}`, Lesson 426 (no arbitrary bloat cap), Lesson 427 (omit `gemini-4-carbon`), literal `#` in regex outside `(?x)`, compressed main prompt to 14.9 KB while tightening contracts |
 
-**Result:** Rounds 3–10 achieved **189/190 clean scripts** across 5 models (including `sonnet-5-5`
+**Result:** Rounds 3–11 achieved **214/215 clean scripts** across 5 models (including `sonnet-5-5`
 `low`), with zero `git.<verb>`, zero `tostring()`, zero `ipairs(r)` bugs, zero shell-outs, and
 zero manual filter/sort/format `for` loops — while surfacing high-impact runtime bugs before code
-merged.
+merged. Wave 2 eliminated remaining `pcall` boilerplate via `try(expr)` and nested helper calls via
+`:` method chaining while shrinking the main codemode prompt to 14.9 KB without dropping contracts.
+
+## Proven fine-tuning techniques (anti-regression checklist)
+
+Keep these techniques intact across `server/src/prompts/codemode.zig`, `server/src/codemode/`,
+`server/src/lua/`, `.agents/skills/codemode-style/SKILL.md`, and `docs/development.md` so future
+edits do not reintroduce solved failure modes:
+
+1. **Closed-world contracts (`->{...}` + finite enums):** Every core tool declares its exact input
+   arguments, finite enum values (`a|b|c`), and return fields inline; cold details live in
+   `help{load="..."}` cards. Never drop return fields or optional-field notes to save prompt bytes.
+2. **No arbitrary prompt bloat caps (Lesson 409, Lesson 426):** Priority order is strictly
+   **CORRECTNESS > SPEED > TOKENS**. Compress prose and repetition (as in `a107b59d3`, 14.9 KB),
+   never drop tool contracts, return shapes, or empirically proven trap guards.
+3. **Prefer VM/runtime fixes over prompt warnings (3-bucket rule):** When multiple models stumble on
+   the same pattern, make the runtime handle it cleanly:
+   - **`try(expr)` as a VM primitive (`24d314ad1`):** Returns the value (adding `ok=true` if absent)
+     or `{ok=false, text, error, rows={}, items={}, lines={}}` on throw, keeping consecutive
+     `try(read/grep)` in parallel batches without `pcall` boilerplate.
+   - **Method-call-only `:` helper dispatch (`10b48b5c7`, `bbb5ce9c0`, `59ad3c5a5`):** Dispatch data
+     helpers via `OP_SELF` (`Eval.on_table_method`) on lists, strings, and tool results with **raw
+     fields winning** (`d.map = nil` stays `nil`, `q.count` shadows `:count`) and **no list
+     metatable** so table identity and TOON serialization stay pure.
+   - **Auto-unwrap + smart disambiguation:** Helpers auto-unwrap `read`/`grep`/`query`/`try`-fail
+     results; `count()` disambiguates text vs rows; `pick()` returns a strict receipt; `show_sections`
+     renders mixed values in `return {k = v}`; `data_helpers` is registered in both codemode and
+     workflow VMs.
+   - **Regex & raw-string ergonomics:** Match literal `#` outside `(?x)` mode (`1f2f65808`),
+     recommend `[=tag[...]=tag]` raw brackets, and ban `tostring()` (Lesson 414, `diff_lint`).
+4. **Targeted inline negation guards:** Keep concise `never ...` guards exclusively for empirically
+   observed model hallucinations (`never one_of`, `never tostring()`, `never try()` on
+   `run`/`git`/`check`/`tests`, `test r.ok==false, never not r.ok`, `({"a","b"}):map(f)` parens on
+   table literals, `never ipairs(r)`).
+5. **One-line copy-and-adapt recipes:** Keep compact 1-line recipes for the top multi-step patterns
+   (Batch reads, Edit+Verify, Hits->files, Batch runs, Independent checks, Independent sections with
+   `try(expr)`, Fan-out/collect, Chained pipelines).
+6. **Canary-tier probes + natural human-style tasks + Fable 5.2 review:** Include a weak/fast canary
+   (`sonnet-5-5` `low`) in multi-model probes, **never use `gemini-4-carbon`** (Lesson 427), run
+   natural unguided tasks in throwaway worktrees after 100% synthetic pass (Lesson 416), and gate
+   code changes with `claude-fable-5-2` `high` review plus `contract_parity_test` and `diff_lint`.
+
 ### Real defects caught and how they were fixed
 
 1. **`ipairs(r)` on a tool result (`sonnet-5-5` `low`, Round 1 Task A)**
@@ -496,6 +535,12 @@ Once prompt/ergonomics fine-tuning stabilizes with diminishing returns, branch i
 - **Do not leak local paths in goldens or debug hooks:** Never leave temporary dump paths or
   hardcoded local home directories in code, tests, or regenerated fixtures. `zig build diff_lint`
   enforces `local_path_leak` as a hard failure.
+- **Do not use `gemini-4-carbon` in probe or audit runs (Lesson 427):** Omit `gemini-4-carbon`
+  from every test, probe, and audit model matrix.
+- **Keep `codemode-style` skill and prompts in sync:** Whenever a codemode signature, helper, or
+  error form changes in `server/src/prompts/codemode.zig`, update
+  `.agents/skills/codemode-style/SKILL.md` in the same commit so agents loading the skill never
+  receive stale forms (`old/new`, `ipairs` loops, `db{}`, `{structured=true}`).
 - **Do not run codegen probes as a substitute for execution benches:** Once prompt/helper changes
   land in code, always run `zig build check`, affected `-Dfilter` server tests (0 memory leaks),
   `zig build diff_lint` (0 path leaks / 0 fail), an independent Fable 5.2 `high` review, and an
