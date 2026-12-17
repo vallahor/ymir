@@ -12098,7 +12098,13 @@ test "codemode method chaining: lists, strings and tool data take the data helpe
         \\assert(("a,b,c"):split(","):take(2):join("|") == "a|b")
         \\local r = pick(xs, {"name", "line", "kind"})
         \\r.count = 5
-        \\assert(r.count == 5 and count(r) == 4 and r:filter({kind = "fn"}):count() == 3)
+        \\assert(r.count == 5 and count(r) == 4 and r:count() == 4 and r:count({kind = "fn"}) == 3)
+        \\assert(r:filter({kind = "fn"}):count() == 3)
+        \\local ok_nonhelper = pcall(function() local t = {foo = 42}; return t:foo() end)
+        \\assert(not ok_nonhelper)
+        \\local callable_tbl = setmetatable({}, {__call = function(_, self) return self.x + 1 end})
+        \\local obj = {x = 10, count = callable_tbl}
+        \\assert(obj:count() == 11)
         \\local top = r:filter({kind = "fn"}):pick({"name", "line"}):sort_by("line", "desc"):take(2)
         \\assert(top[1].name == "d" and top[2].name == "c" and top.ok == nil)
         \\local n = 0

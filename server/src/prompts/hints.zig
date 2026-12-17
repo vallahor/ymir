@@ -267,6 +267,9 @@ pub const codemode = struct {
     pub const LONG_TAG_UNFINISHED_FMT =
         "line {d} opens a [={s}[ long string that no ]={s}] closes, so the code ends inside " ++
         "it: end its text with ]={s}] (if the text holds ]={s}], pick a distinct outer tag).";
+    pub const LONG_TAG_SLIP_FMT =
+        "line {d}: {s} does not close the [={s}[ string of line {d}: close it with ]={s}] " ++
+        "(both ] brackets, e.g. ]={s}]}} inside a table).";
     pub const SYNTAX_LUA_KEYWORD_KEY_FMT =
         "{s} is a Lua reserved keyword and cannot be an unquoted table key: " ++
         "quote it as [\"{s}\"]=....";

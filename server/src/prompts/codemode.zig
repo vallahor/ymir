@@ -15,69 +15,82 @@ pub const DoneProfile = union(enum) {
     task: TaskKind,
 };
 
+/// Shared `done{}` validation rules shown across reporting profiles so pass/issues/checks
+/// refusals never surprise an agent.
+const DONE_CHECKS_RULE =
+    "a pass of a run that changed files needs at least 1 check with exit 0, and status=\"pass\" " ++
+    "fails if any recorded check/tests/run exited non-zero: pass explicit passing " ++
+    "checks={{cmd=\"...\", exit=0}} if an earlier or unrelated command failed, else use " ++
+    "status=\"issues\"; issues={\"...\"} and not_checked={\"...\"} take plain string lists " ++
+    "(never tables).";
 /// Concise copy-ready `done{}` examples for agents that must finish with `done{}`.
 pub fn done_guidance(profile: DoneProfile) []const u8 {
     return switch (profile) {
         .generic => "End work with done{} in codemode (flat top-level fields, never " ++
-            "result={...}; host fills checks, red_green, git, not_checked):\n" ++
-            "  -- pass: done{status=\"pass\", summary=\"what changed and verified\"} (a pass of " ++
-            "a run that changed files needs at least 1 check with exit 0 and no check with " ++
-            "another exit: the host takes the checks, tests and commands that this run " ++
-            "recorded; if an earlier command exited non-zero and a different final check " ++
-            "passed, pass explicit checks={{cmd=\"...\", exit=0}}; with no passing check, use " ++
-            "status=\"issues\" with not_checked)\n" ++
+            "result={...}; host auto-fills checks, red_green, git, not_checked):\n" ++
+            "  -- pass: done{status=\"pass\", summary=\"what changed and verified\"}\n" ++
             "  -- issues/blocked: done{status=\"issues\", summary=\"...\", issues={\"...\"}, " ++
             "not_checked={\"...\"}} | done{status=\"blocked\", summary=\"what stops you and " ++
-            "what you need\"}",
+            "what you need\"}\n" ++
+            "  -- rules: " ++ DONE_CHECKS_RULE,
         .orchestrator => "End work with done{} in codemode after all children finish " ++
-            "(flat top-level fields, never result={...}; host fills checks, red_green, " ++
+            "(flat top-level fields, never result={...}; host auto-fills checks, red_green, " ++
             "git, not_checked):\n" ++
             "  -- pass: done{status=\"pass\", summary=\"slices merged, verdicts, checks\"}\n" ++
             "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
-            "issues={\"...\"}} | done{status=\"blocked\", " ++
-            "summary=\"what stops you and what you need\"}",
+            "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
+            "summary=\"what stops you and what you need\"}\n" ++
+            "  -- rules: " ++ DONE_CHECKS_RULE,
         .task => |kind| switch (kind) {
             .code, .integrate, .docs => "End work with done{} in codemode (flat top-level " ++
-                "fields, never result={...}; host fills checks, red_green, git, not_checked):\n" ++
-                "  -- pass: done{status=\"pass\", summary=\"implemented X; verified Y\"} (a " ++
-                "pass of a run that changed files needs at least 1 check with exit 0 and no " ++
-                "check with another exit: the host takes the checks, tests and commands that " ++
-                "this run recorded; if an earlier command exited non-zero and a different final " ++
-                "check passed, pass explicit checks={{cmd=\"...\", exit=0}}; with no passing " ++
-                "check, use status=\"issues\" with not_checked)\n" ++
+                "fields, never result={...}; host auto-fills checks, red_green, git, " ++
+                "not_checked):\n" ++
+                "  -- pass: done{status=\"pass\", summary=\"implemented X; verified Y\"}\n" ++
                 "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
                 "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-                "summary=\"what stops you and what you need\"}",
+                "summary=\"what stops you and what you need\"}\n" ++
+                "  -- rules: " ++ DONE_CHECKS_RULE,
             .fix => "End work with done{} in codemode (flat top-level fields, never " ++
-                "result={...}; host fills checks, git, not_checked):\n" ++
+                "result={...}; host auto-fills checks, git, not_checked):\n" ++
                 "  -- pass: done{status=\"pass\", summary=\"fixed X\", cause=\"root cause\", " ++
                 "red_green={\"<test name>\"}, checks={{cmd=\"...\", exit=0}}}\n" ++
                 "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
                 "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-                "summary=\"what stops you and what you need\"}",
+                "summary=\"what stops you and what you need\"}\n" ++
+                "  -- rules: " ++ DONE_CHECKS_RULE,
             .review => "End review with done{} in codemode (never plain text alone; flat " ++
                 "top-level fields, never result={...}; always include " ++
-                "verdict=\"approve\"|\"changes\"):\n" ++
+                "verdict=\"approve\"|\"changes\"; host auto-fills recorded checks):\n" ++
                 "  -- approve: done{status=\"pass\", verdict=\"approve\", " ++
                 "summary=\"verified diff; no blockers\", " ++
                 "notes={{text=\"...\", owner=\"reviewer\"}}}\n" ++
                 "  -- changes: done{status=\"pass\", verdict=\"changes\", " ++
                 "summary=\"1 blocker\", " ++
                 "blockers={{path=\"src/a.zig\", line=12, why=\"...\"}}}\n" ++
-                "  -- blocked: done{status=\"blocked\", summary=\"what stopped the review\"}",
+                "  -- issues (when a check exited non-zero): done{status=\"issues\", " ++
+                "verdict=\"approve\"|\"changes\", summary=\"...\", issues={\"...\"}, " ++
+                "not_checked={\"...\"}}\n" ++
+                "  -- blocked: done{status=\"blocked\", summary=\"what stopped the review\"}\n" ++
+                "  -- rules: " ++ DONE_CHECKS_RULE,
             .investigate => "End work with done{} in codemode (flat top-level fields, " ++
-                "never result={...}):\n" ++
+                "never result={...}; host auto-fills recorded checks):\n" ++
                 "  -- pass: done{status=\"pass\", summary=\"short answer\", " ++
                 "answer=\"full answer\", " ++
                 "findings={{path=\"src/a.zig\", line=12, claim=\"...\", evidence=\"...\"}}}\n" ++
-                "  -- blocked: done{status=\"blocked\", summary=\"what stops you\"}",
+                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
+                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
+                "summary=\"what stops you\"}\n" ++
+                "  -- rules: " ++ DONE_CHECKS_RULE,
             .design => "End work with done{} in codemode (flat top-level fields, " ++
-                "never result={...}):\n" ++
+                "never result={...}; host auto-fills recorded checks):\n" ++
                 "  -- pass: done{status=\"pass\", summary=\"wrote design doc\", " ++
                 "doc_path=\"docs/x.md\", " ++
                 "slices={{title=\"slice 1\", accept=\"check passes\", " ++
                 "files={\"src/a.zig\"}}}}\n" ++
-                "  -- blocked: done{status=\"blocked\", summary=\"what stops you\"}",
+                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
+                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
+                "summary=\"what stops you\"}\n" ++
+                "  -- rules: " ++ DONE_CHECKS_RULE,
             .eval => "End eval with done{} in codemode (never plain text alone; flat " ++
                 "top-level fields, never result={...}; always include " ++
                 "verdict=\"pass\"|\"fail\" and criteria):\n" ++
@@ -89,12 +102,16 @@ pub fn done_guidance(profile: DoneProfile) []const u8 {
                 "summary=\"1 criterion failed\", " ++
                 "criteria={{text=\"criterion 1\", verdict=\"fail\", " ++
                 "evidence={path=\"src/a.zig\", line=12}}}, " ++
-                "rework={{criterion=\"1\", hint=\"...\"}}}",
+                "rework={{criterion=\"1\", hint=\"...\"}}\n" ++
+                "  -- issues/blocked: done{status=\"issues\", verdict=\"fail\", summary=\"...\", " ++
+                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
+                "summary=\"what stopped eval\"} (issues/not_checked take string lists)",
             .summarize => "End summary with done{} in codemode (flat top-level fields, " ++
                 "never result={...}):\n" ++
                 "  -- pass: done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
                 "done_since={{item=\"...\", evidence=\"<item id>\"}}, blockers={}, " ++
-                "decisions_needed={}, next={}, cursor=\"<cursor>\"}",
+                "decisions_needed={}, next={}, cursor=\"<cursor>\"}\n" ++
+                "  -- blocked: done{status=\"blocked\", summary=\"what stopped summary\"}",
         },
     };
 }
@@ -608,11 +625,13 @@ fn wait_forms(comptime starter: []const u8) []const u8 {
 pub const DIRECT_INTRO =
     "Engine & VM: custom Zig Lua 5.4, bare Ymir globals (no require/os.execute/io.popen). VM " ++
     "extensions: (a) `:` calls data helpers on any plain list var, string, or tool result " ++
-    "(d.map=nil; raw fields win: q.count shadows :count -> q.count/count(q)); table literals " ++
-    "need parens: ({\"a\",\"b\"}):map(f), never {\"a\",\"b\"}:map(f) (syntax err). (b) " ++
-    "try(expr). (c) .. joins str/num/bool (\"ok=\"..r.ok; never ++/+, never tostring(); nil " ++
-    "fails). (d) [=[...]=] & [=tag[...]=tag] raw (no \\ escapes, 1st \\n dropped; closing tag " ++
-    "not in text; never [[...]] around ]]). Parallel: consecutive read/grep run in parallel " ++
+    "(d.map=nil; callable fields win, non-callable fields like q.count or r.first fall back to " ++
+    "helper: q:count() & q:count(pred) work); table literals need parens: ({\"a\",\"b\"}):map(f), " ++
+    "never {\"a\",\"b\"}:map(f) (syntax err). (b) try(expr). (c) .. joins str/num/bool " ++
+    "(\"ok=\"..r.ok; never ++/+, never tostring(); nil fails). (d) raw strings [=[...]=] & " ++
+    "[=tag[...]=tag] (open [=tag[, close ]=tag] with BOTH ] brackets -- in tables: " ++
+    "{replace=[=e[...]=e]}, never {replace=[=e[...]=e}; no \\ escapes, 1st \\n dropped; closing " ++
+    "tag not in text; never [[...]] around ]]). Parallel: consecutive read/grep run in parallel " ++
     "(in return{...}/try(...)); query{}, effects, map/flat_map callbacks end batch (do NOT " ++
     "parallelize across calls)--reads first; effects in order. Minimize turns: 1 " ++
     "call per known edit, <=2 for multi-file.\n" ++

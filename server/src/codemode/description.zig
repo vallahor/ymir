@@ -816,6 +816,9 @@ test "codemode description: tailored done{} examples go only to agents that use 
     try testing.expect(std.mem.find(u8, rev, "verdict=\"approve\"") != null);
     try testing.expect(std.mem.find(u8, rev, "verdict=\"changes\"") != null);
     try testing.expect(std.mem.find(u8, rev, "blockers={{path=") != null);
+    try testing.expect(std.mem.find(u8, rev, "status=\"issues\"") != null);
+    try testing.expect(std.mem.find(u8, rev, "issues={\"...\"}") != null);
+    try testing.expect(std.mem.find(u8, rev, "checks={{cmd=\"...\", exit=0}}") != null);
 }
 
 fn has_balanced_delimiters(text: []const u8) bool {
@@ -1043,7 +1046,8 @@ test "codemode description: error forms, result states and the cuts of their rec
         "custom Zig Lua 5.4",
         "VM extensions:",
         "unwrapped by helpers -> :pick last",
-        "q.count shadows :count",
+        "non-callable fields like q.count or r.first fall back to helper",
+        "with BOTH ] brackets",
         "path=\"dir\" scopes files/symbols/refs",
         "files: recursive (files only)",
         "timeout->state=\"timed_out\", ok=false, timed_out=true, non-zero exit",
@@ -1134,11 +1138,26 @@ test "codemode description: error forms, result states and the cuts of their rec
         }
     }
 
-    // done{}: the pass rule of the host is in each done example set.
-    const done_desc = try build(arena, .{ .form = .subagent, .report = true });
-    try testing.expect(std.mem.find(
-        u8,
-        done_desc,
-        "a pass of a run that changed files needs at least 1 check with exit 0",
-    ) != null);
+    // done{}: the pass rule of the host is in each done example set, including review.
+    for ([_]Options{
+        .{ .form = .subagent, .report = true },
+        .{ .form = .subagent, .report = true, .done_profile = .{ .task = .review } },
+    }) |opts| {
+        const done_desc = try build(arena, opts);
+        try testing.expect(std.mem.find(
+            u8,
+            done_desc,
+            "a pass of a run that changed files needs at least 1 check with exit 0",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            done_desc,
+            "exited non-zero",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            done_desc,
+            "plain string lists",
+        ) != null);
+    }
 }

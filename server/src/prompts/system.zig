@@ -59,7 +59,9 @@ pub const PROMPT_REVIEWER = "\n\n" ++
     "never result={...}; always include verdict=\"approve\"|\"changes\").\n" ++
     "Examples: done{status=\"pass\", verdict=\"approve\", summary=\"...\"} or " ++
     "done{status=\"pass\", verdict=\"changes\", summary=\"...\", " ++
-    "blockers={{path=\"...\", line=1, why=\"...\"}}}.";
+    "blockers={{path=\"...\", line=1, why=\"...\"}}}. If a recorded check exited non-zero, " ++
+    "pass explicit passing checks={{cmd=\"...\", exit=0}} or use status=\"issues\" with " ++
+    "string-list issues={\"...\"}.";
 pub const PROMPT_EVAL = "\n\n" ++
     "Role: eval. Verify the target against acceptance criteria read-only and always end by " ++
     "calling done{} in codemode (never plain text alone; flat fields, never result={...}; " ++

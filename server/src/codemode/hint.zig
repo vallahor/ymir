@@ -1056,6 +1056,52 @@ pub fn long_slip(s: []const u8, body: usize, n: usize) ?Span {
     }
     return null;
 }
+/// The first closer-like token after `body` for a tagged long string `[=tag[...]=tag]` that no
+/// matching `]=tag]` ends: `]=tag` missing its final `]` before `}`, `)`, `,`, `;`, newline or
+/// EOF; `=tag]` missing its first `]`; or `]=other]` with a different tag.
+pub fn long_tag_slip(s: []const u8, body: usize, tag: []const u8) ?Span {
+    assert(tag.len > 0);
+    var i = body;
+    while (i < s.len) : (i += 1) {
+        switch (s[i]) {
+            '[' => if (Lexer.scan_long_open(s, i)) |open| {
+                switch (open.delim) {
+                    .level => |lvl| if (lvl >= 1) return null,
+                    .tag => return null,
+                }
+            },
+            ']' => {
+                if (i + 1 >= s.len or s[i + 1] != '=') continue;
+                var j = i + 2;
+                while (j < s.len and (std.ascii.isAlphanumeric(s[j]) or s[j] == '_')) j += 1;
+                const seen = s[i + 2 .. j];
+                if (seen.len == 0) continue;
+                if (j < s.len and s[j] == ']') {
+                    if (!std.mem.eql(u8, seen, tag)) return .{ .start = i, .end = j + 1 };
+                } else if (std.mem.eql(u8, seen, tag)) {
+                    if (j == s.len or s[j] == '}' or s[j] == ')' or s[j] == ',' or
+                        s[j] == ';' or s[j] == '\n' or s[j] == '\r')
+                    {
+                        return .{ .start = i, .end = j };
+                    }
+                }
+                i = j - 1;
+            },
+            '=' => {
+                if (i > body and (s[i - 1] == ']' or s[i - 1] == '=')) continue;
+                const end = i + 1 + tag.len;
+                if (end < s.len and
+                    std.mem.eql(u8, s[i + 1 .. end], tag) and
+                    s[end] == ']')
+                {
+                    return .{ .start = i, .end = end + 1 };
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
 
 /// The hint for an unfinished long string: the line and the closer to write; "": none found.
 pub fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
@@ -1083,6 +1129,19 @@ pub fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 
         },
         .tag => |tag| {
             const name = tag.slice();
+            if (long_tag_slip(code, open.body, name)) |slip| {
+                return arena.print(
+                    prompts.LONG_TAG_SLIP_FMT,
+                    .{
+                        line_at(code, slip.start),
+                        code[slip.start..slip.end],
+                        name,
+                        line_at(code, open.open),
+                        name,
+                        name,
+                    },
+                );
+            }
             return arena.print(
                 prompts.LONG_TAG_UNFINISHED_FMT,
                 .{ line_at(code, open.open), name, name, name, name },
@@ -3093,5 +3152,31 @@ test "codemode hint: lua_skip and long_hint handle tagged raw strings" {
     );
     try testing.expect(
         std.mem.find(u8, h, "opens a [=wf[ long string that no ]=wf] closes") != null,
+    );
+
+    const h_drop = try hint(
+        arena,
+        "edit{path=\"a.zig\",line=1,after=[=e[\nfoo\n}]=e}\n",
+        "[string \"codemode\"]:4: unfinished long string (starting at line 1) near <eof>",
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            h_drop,
+            "line 3: ]=e does not close the [=e[ string of line 1: close it with ]=e]",
+        ) != null,
+    );
+
+    const h_mismatch = try hint(
+        arena,
+        "local s = [=edit[\nhello\n]=ed]\n",
+        "[string \"codemode\"]:4: unfinished long string (starting at line 1) near <eof>",
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            h_mismatch,
+            "line 3: ]=ed] does not close the [=edit[ string of line 1: close it with ]=edit]",
+        ) != null,
     );
 }

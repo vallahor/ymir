@@ -443,7 +443,10 @@ pub fn exec_pipe(
         if (ev.on_table_method == null) return null;
         if (base.kind == .table) {
             if (meta.table_mt(ev, base.u.t) != .none) return null;
-            if (value.raw_get_str(&ev.o, base.u.t, @tagName(stages[0].stage)).kind != .nil) {
+            const raw = value.raw_get_str(&ev.o, base.u.t, @tagName(stages[0].stage));
+            if (raw.kind != .nil and
+                (raw.kind == .function or meta.metamethod(ev, raw, .call).kind != .nil))
+            {
                 return null;
             }
         } else if (base.kind == .string) {
@@ -921,6 +924,9 @@ test "data helpers pipe: raw shadowing, global override, and callbacks stay exac
         \\-- 10) Final-stage callback mutating source table does not interleave with earlier stage
         \\local q2 = {1,2,3,4,5,6}
         \\print(q2:take(3):map(function(x) q2[2] = nil; q2[3] = nil; return x end):join(","))
+        \\-- 11) Non-callable raw field falls back to data helper in both single and fused calls
+        \\local nc = { filter = "not a fn", count = 99, {v=1}, {v=2}, {v=3} }
+        \\print(nc.filter .. "," .. nc.count .. "," .. nc:count() .. "," .. nc:filter({v={ge=2}}):count())
     ,
         \\shadow
         \\4,2
@@ -936,6 +942,7 @@ test "data helpers pipe: raw shadowing, global override, and callbacks stay exac
         \\2
         \\4
         \\1,2,3
+        \\not a fn,99,3,2
         \\
     );
 }

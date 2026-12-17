@@ -117,10 +117,11 @@ pub const DESCRIPTION =
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"," ++
     "\"description\":\"Lua 5.4 code. Write regex, backslashes a" ++
-    "nd multi-line text in long brackets: [=[usage\\\\.input]=" ++
-    "] or tagged [=tag[...]=tag] (100% raw; pick a distinct tag like " ++
-    "[=edit[ or [=wf[ to nest instead of counting =s; avoid [[...]]" ++
-    " around ]]).\"}},\"required\":[\"code\"]}";
+    "nd multi-line text in raw long brackets: [=[usage\\\\.input]=" ++
+    "] or tagged [=tag[...]=tag] (100% raw; always close with BOTH " ++
+    "brackets ]=tag], e.g. {replace=[=e[...]=e]} never " ++
+    "{replace=[=e[...]=e}; pick a distinct tag like [=edit[ or " ++
+    "[=wf[ to nest; avoid [[...]] around ]]).\"}},\"required\":[\"code\"]}";
 
 /// The text of a call whose arguments are not `{code}` (with an optional `language` of "lua").
 pub const ARGS_ERROR = "codemode takes one argument: code, the Lua source as a string";

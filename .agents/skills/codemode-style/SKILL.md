@@ -114,8 +114,11 @@ return read{path="server/src/agent/guide.zig", symbols=names}
 
 ### CM5. Chain `:` data helpers and return structured sections (`return {k = v}`)
 
-Method-call `:` dispatches data helpers directly on lists, strings, and tool results (with raw
-fields winning and no list metatable; wrap table literals in parens: `({"a","b"}):map(f)`).
+Method-call `:` dispatches data helpers directly on lists, strings, and tool results (with callable
+fields winning and no list metatable; non-callable data fields like `q.count` or `r.first` fall back
+to the helper so `q:count()` and `q:count(pred)` work; wrap table literals in parens:
+`({"a","b"}):map(f)`). For multi-line/raw strings, always close `[=tag[` with BOTH `]` brackets
+(`{replace=[=e[...]=e]}`, never `{replace=[=e[...]=e}`).
 Prefer `return {k = v}` over `text(...)` and manual string conversion (`..` joins strings, numbers, and booleans directly — Lesson 414).
 
 Wrong (dumps 139 raw grep rows or builds text manually with loops):

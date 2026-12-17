@@ -236,8 +236,8 @@ pub const Eval = struct {
     /// the table nor the string metatable's __index gives k (codemode: an error that names the
     /// fields a text result has). null: nil.
     on_text_table_miss: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
-    /// t:k(...) when t[k] is nil: the embedder's method of a table (codemode: the list
-    /// helpers, so {"a"}:map(f) is map({"a"}, f)). t.k stays nil. null: nil.
+    /// t:k(...) when t[k] is nil or non-callable (no function or `__call`): the embedder's method
+    /// of a table (codemode: the list helpers, so {"a"}:map(f) and q:count() work). t.k stays raw.
     on_table_method: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
     /// Cached table of data-helper methods registered by `data_helpers.register`.
     list_methods: TableId = .none,
@@ -1689,18 +1689,12 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]cons
                 try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(pos), x);
             },
             .self => {
-                const obj = r[a + 1];
-                const k = eval_ast.name_key(ev.cur(), b);
-                const prev_method = ev.in_method_lookup;
-                ev.in_method_lookup = true;
-                defer ev.in_method_lookup = prev_method;
-                var v = try index_key(ev, obj, k, site_at(lines, datas, src));
-                if (v.kind == .nil and obj.kind == .table) {
-                    if (ev.on_table_method) |on_method| {
-                        v = try on_method(ev, obj.u.t, value.str_value(k.s));
-                    }
-                }
-                regs_of(ev)[a] = v;
+                regs_of(ev)[a] = try lookup_method(
+                    ev,
+                    r[a + 1],
+                    b,
+                    site_at(lines, datas, src),
+                );
             },
             .call => try ir_call(ev, a, b, c, src, lines[src]),
             .ret => {
@@ -1847,6 +1841,27 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]cons
     return null;
 }
 
+/// Resolves `obj:name(...)`: uses `obj[name]` when callable (function or `__call`), otherwise
+/// falls back to `Eval.on_table_method` for tables so non-callable data fields like `q.count` or
+/// `r.first` do not block data-helper method calls. Non-helper fields keep their original value.
+fn lookup_method(ev: *Eval, obj: Value, name_idx: u32, site: Site) Error!Value {
+    const k = eval_ast.name_key(ev.cur(), name_idx);
+    const prev_method = ev.in_method_lookup;
+    ev.in_method_lookup = true;
+    defer ev.in_method_lookup = prev_method;
+    var v = try index_key(ev, obj, k, site);
+    if (obj.kind == .table) {
+        const callable = v.kind == .function or meta.metamethod(ev, v, .call).kind != .nil;
+        if (!callable) {
+            if (ev.on_table_method) |on_method| {
+                const m = try on_method(ev, obj.u.t, value.str_value(k.s));
+                if (m.kind != .nil) v = m;
+            }
+        }
+    }
+    return v;
+}
+
 pub const PipeStageDesc = struct {
     stage: ir.PipeStage,
     arg_count: u8,
@@ -1924,19 +1939,8 @@ fn run_pipe(
         const site = site_at(lines, datas, st.src);
         const callee = if (si == 0 and first_is_global)
             first_callee
-        else blk: {
-            const k = eval_ast.name_key(ev.cur(), st.name);
-            const prev_method = ev.in_method_lookup;
-            ev.in_method_lookup = true;
-            defer ev.in_method_lookup = prev_method;
-            var v = try index_key(ev, cur, k, site);
-            if (v.kind == .nil and cur.kind == .table) {
-                if (ev.on_table_method) |on_method| {
-                    v = try on_method(ev, cur.u.t, value.str_value(k.s));
-                }
-            }
-            break :blk v;
-        };
+        else
+            try lookup_method(ev, cur, st.name, site);
         call_buf[0] = cur;
         for (0..st.arg_count) |j| call_buf[1 + j] = arg_vals[arg_off + j];
         arg_off += st.arg_count;
