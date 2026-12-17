@@ -501,247 +501,473 @@ pub const WORKFLOW_GUIDE =
     \\return w.runs[1].result .. "; " .. w.runs[2].result
     ;
 
-/// The result shapes of read{}, the same line in the edit and the read-only core.
+/// The result shapes of read{}, the same lines in the edit and the read-only core: one line
+/// for each mode, with the exact fields of its result.
 const READ_SHAPES =
-    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}; " ++
-    "json:{data,json,text}; jsonl:{rows,items,text}; " ++
-    "outline|symbol(s):{path,items={{name,first,last}},text}\n";
+    "a table; its fields depend on the mode, and every mode has .text, the printable " ++
+    "form:\n" ++
+    "  read{path=\"a\"} -> {path,content,text,lines,total,first,last}: content = the raw " ++
+    "file text (1 string); lines = the list of the raw line strings (the lines= argument " ++
+    "is the range to read; the .lines field is the result); total = the line count of the " ++
+    "file; first/last = the range shown; text = the numbered view with the N#tag line refs " ++
+    "that an edit takes. A whole file up to 800 lines (a very large file is cut earlier, " ++
+    "with a notice); for more, pass lines={a,b} (1-based, inclusive) or tail=N (the last N " ++
+    "lines, max 2000).\n" ++
+    "  read{paths={\"a\",\"b\"}} | read{qid=g.qid} -> " ++
+    "{items={{path,content,text,total,first,last}},paths,text}: 1 item per file, up to 400 " ++
+    "lines each.\n" ++
+    "  read{path=\"f.json\", json=true} -> {data,json,text}: data = the decoded value " ++
+    "(r.data.key).\n" ++
+    "  read{path=\"f.jsonl\", jsonl=true} -> {rows,items,text}: rows and items are the " ++
+    "same list, at the top level of the result, with 1 decoded object per non-blank line " ++
+    "(r.rows[1].key; there is no r.jsonl field).\n" ++
+    "  read{path=\"a.zig\", outline=true} | read{path=\"a.zig\", symbol=\"name\"} | " ++
+    "read{path=\"a.zig\", symbols={\"a\",\"b\"}} -> " ++
+    "{path,items={{name,first,last}},total,text}: outline lists the definitions of the " ++
+    "file with their line ranges; symbol and symbols put the whole definitions in text.\n";
 /// The Lua notes, the same lines in the edit and the read-only core. text(r) prints r and
 /// returns nil, so it is never an operand of `..`.
 const LUA_LINE =
-    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`). text(r) prints r and returns nil: never `.. text(r)`, join " ++
-    "`.. r.text`. wait->str|nil,why; skill->str " ++
-    "(local m,why=wait{mail=true}). Raw [=[...]=] or tagged [=tag[...]=tag] for " ++
-    "multiline/code/regex (100% raw, no \\ escapes; pick any distinct tag like " ++
-    "[=edit[ or [=wf[ to nest; avoid [[...]] on ]]).";
-/// The rules that both cores end with: discovery first, the result of a handled failure, and
-/// the forms that models got wrong most.
+    "Lua: .. to join (never ++/+, never tostring()): strings, numbers and booleans join as " ++
+    "they are (\"n=\" .. 3, \"ok=\" .. r.ok). nil does not join: a field with ? in its " ++
+    "shape (exit?, col?) can be nil, so test it first or write (r.exit or \"-\"). The " ++
+    "fields that a shape lists with no ? are never nil: non-nil " ++
+    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`). text(r) prints r and returns " ++
+    "nil: never `.. text(r)`, join `.. r.text`.\n" ++
+    "2 return values, not a table: local m, why = wait{mail=true} gives m = the mail text, " ++
+    "or m = nil and why = the reason. skill{load=\"name\"} returns a string.\n" ++
+    "Long strings: [=[...]=] or tagged [=tag[...]=tag] hold multiline text, code and regex " ++
+    "100% raw: no \\ escapes, quotes and newlines stay as written, and 1 newline right " ++
+    "after the opener is dropped. The closer repeats the tag of the opener: [=edit[ opens, " ++
+    "]=edit] closes. Pick a tag that the text does not hold (like [=edit[ or [=wf[), so " ++
+    "brackets inside the text are safe; avoid [[...]] when the text holds ]].";
+/// The rules that both cores end with: discovery first, how to read a signature, the stop rule
+/// of a failed call, and the forms that models got wrong most.
 const NOTES_LINE =
-    "\nStrict API -- discover, never guess (closed world: NOTHING exists beyond what is listed " ++
-    "or discovered): every built-in accepts ONLY its documented args, closed enum values " ++
-    "(`a|b|c` sets are finite -- no aliases or unlisted words exist), exact listed built-in " ++
-    "DB/table names (NO other built-in DBs or readable tables exist), and exact columns/return " ++
-    "fields returned by schema=true/signature/contract (unknown args/values/tables/columns " ++
-    "throw). Before using any unlisted option, enum value, table, column, or complex recipe, " ++
-    "call signature(\"name\"), contract(\"name\"), help{load=\"<topic>\"}, " ++
-    "query{db=..., schema=true}, or grep{}. Leverage your context to make decisions directly; " ++
-    "NEVER guess unverified file paths, filenames, or symbols -- pass an existing folder to " ++
-    "grep{pattern=..., path=\"dir\"} or list it first with query{from=\"files\", path=\"dir\", " ++
-    "depth=1} / query{from=\"symbols\", ...} (repeated missing-path guesses trigger " ++
-    "enforcement).\n" ++
-    "Forms: run/check/tests default to expect=\"ok\" (stops before the next effect if " ++
-    "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run " ++
-    "independent checks in one script; more: help{load=\"expect\"}); re.match(s, pat) -> " ++
-    "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); " ++
-    "json.array{} is an empty JSON array; io/os/setmetatable work, never shell out " ++
-    "(os.execute/io.popen).";
-/// The query line of both cores, then the SQLite form with the names of the Ymir databases.
+    "\n" ++
+    "Strict API -- discover, never guess (closed world: NOTHING exists beyond what is " ++
+    "listed or discovered): every built-in accepts ONLY its documented args, closed enum " ++
+    "values (`a|b|c` sets are finite -- no aliases or unlisted words exist), exact listed " ++
+    "built-in DB/table names (NO other built-in DBs or readable tables exist), and exact " ++
+    "columns/return fields returned by schema=true/signature/contract (unknown " ++
+    "args/values/tables/columns throw). Before using any unlisted option, enum value, " ++
+    "table, column, or complex recipe, call signature(\"name\"), contract(\"name\"), " ++
+    "help{load=\"<topic>\"}, query{db=..., schema=true}, or grep{}. Leverage your context " ++
+    "to make decisions directly; NEVER guess unverified file paths, filenames, or symbols " ++
+    "-- pass an existing folder to grep{pattern=..., path=\"dir\"} or list it first with " ++
+    "query{from=\"files\", path=\"dir\", depth=1} / query{from=\"symbols\", ...} (repeated " ++
+    "missing-path guesses trigger enforcement).\n" ++
+    "How to read a signature: `a?` is optional; `a?=v` is optional with the default v; " ++
+    "`a|b` means give exactly 1 of them; `{{...}}` is a list of tables; `-> {a,b?}` names " ++
+    "the exact fields of the result table (b? can be nil).\n" ++
+    "Stop rule: run/check/tests default to expect=\"ok\": a failed call (ok=false) still " ++
+    "returns its result, and the script stops before the next effect (an edit, a write, a " ++
+    "command) unless the script read r.ok, r.exit or r.tail of that result first; a read " ++
+    "of 1 of them means that you handle the failure. expect=\"any\": a failure is a normal " ++
+    "result and nothing stops; use it to run independent checks in 1 script and return all " ++
+    "of them. expect=\"fail\": a success is the error. More: help{load=\"expect\"}.\n" ++
+    "Other forms: re.match(s, regex) -> the match, or its captures | nil; re.find(s, " ++
+    "regex) -> start, end | nil; re.find_all(s, regex) -> list of matches; s:trim(); " ++
+    "s:replace(old, new) replaces literal text; json.encode(v) -> string; json.decode(s) " ++
+    "-> value; json.array{} is an empty JSON array; io/os/setmetatable work, never shell " ++
+    "out (os.execute/io.popen).";
+/// The query lines of both cores: the entity mode, then the SQLite mode with the names of the
+/// Ymir databases, then transcript{}.
 const CORE_QUERY =
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|" ++
-    "\"reports\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\"|\"runs\", db?, sql?, " ++
-    "schema?, path?, glob?, where?, select?, order?, limit?, depth?, full?} -> " ++
-    "{rows,count,qid,text} (strict arg/entity sets -- never invent unlisted flags like all=true " ++
-    "or unlisted entities; where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
-    "select={...} for non-default cols e.g. runs.model/lessons.fix; " ++
-    "order=\"col\"|\"-col\"|\"col desc\"; " ++
-    "files: depth=1 lists dir; refs: where={name=\"...\"} (symbol= is for symbol_history); " ++
-    "handoffs: where={run=ID}, full=true; Ymir from= entities are plural, e.g. " ++
-    "runs/plans/steps/events/lessons -- see signature(\"query\") for the full closed list)\n" ++
-    "  query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
-    "schema=true|sql=...|from=\"<table>\"} (CLOSED WORLD: ONLY these 4 built-in DBs and ONLY " ++
-    "these listed singular tables exist -- NOTHING else exists or is readable in these DBs; " ++
+    "- query has 2 modes; never mix their names. rows = a list of row tables keyed by " ++
+    "column name (r.rows[1].path); count = the number of rows; more = true when rows " ++
+    "remain.\n" ++
+    "  Mode 1, entities (plural names, no db=): " ++
+    "query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|\"repor" ++
+    "ts\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\"|\"runs\", schema?, path?, " ++
+    "glob?, where?, select?, order?, limit?, depth?, full?} -> {rows,count,more,qid,text} " ++
+    "(strict arg/entity sets -- never invent unlisted flags like all=true or unlisted " ++
+    "entities). qid = a handle of the result: query{continue=r.qid} gives the next page, " ++
+    "query{from=r.qid, where=...} refines it, read{qid=r.qid} reads its files. The same " ++
+    "closed set also has \"plans\"|\"steps\"|\"events\"|\"mail\"|\"decisions\" (Ymir " ++
+    "data), \"imports\"|\"calls\" (code), " ++
+    "\"diff\"|\"hunks\"|\"blame\"|\"status\"|\"branches\"|\"symbol_history\" (version " ++
+    "history) and \"json\"|\"jsonl\"|\"toml\"|\"csv\"|\"logs\" (files); " ++
+    "signature(\"query\") gives the full closed list, and an unknown name throws with the " ++
+    "valid names.\n" ++
+    "    schema=true: query{from=\"runs\", schema=true} prints every column, the default " ++
+    "columns and the relations of the entity; call it before a select or a where on " ++
+    "columns that you do not know.\n" ++
+    "    where: {col=v} exact; {col={op=v}} with op " ++
+    "ne|gt|lt|ge|le|like|contains|icontains|prefix|suffix|not_in|null|between, and " ++
+    "[\"in\"]={...} (in is a Lua keyword); every key must hold: where={state=\"open\", " ++
+    "text={contains=\"[ui]\"}}.\n" ++
+    "    select={\"col\", ...} REPLACES the default columns: the rows then hold ONLY the " ++
+    "selected columns, so name every column that you read later " ++
+    "(select={\"id\",\"model\"}, then r.rows[1].model). Column names are bare: " ++
+    "select={\"model\"}, never \"runs.model\".\n" ++
+    "    order=\"col\"|\"-col\"|\"col desc\": \"col\" is ascending; \"-col\" and \"col " ++
+    "desc\" are descending. limit=N is the most rows.\n" ++
+    "    files: path=\"dir\" is the folder; depth=1 lists dir (its direct children only); " ++
+    "glob=\"**/*.zig\" filters the names; rows: " ++
+    "{path,kind,lang,lines,bytes,ext,depth,mtime}, kind is \"file\"|\"dir\". refs: " ++
+    "where={name=\"...\"}. symbol_history: top-level symbol=\"name\" and path, not a " ++
+    "where. handoffs: where={run=ID}, full=true (full=true keeps long cells whole).\n" ++
+    "  Mode 2, SQLite (singular table names, db= is required): " ++
+    "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
+    "schema=true|sql=...|from=\"<table>\"} -> {columns,rows,count,more,text}: schema=true " ++
+    "prints the tables and the columns of that DB; sql=\"SELECT ...\" runs 1 read-only " ++
+    "SELECT (limit?=200, max 2000); from=\"<table>\" takes where/select/order/limit as " ++
+    "Mode 1 does, on 1 table (CLOSED WORLD: ONLY these 4 built-in DBs and ONLY these " ++
+    "listed singular tables exist -- NOTHING else exists or is readable in these DBs; " ++
     "ALWAYS call schema=true before any sql= and use ONLY its exact columns, never guess " ++
-    "column names -- " ++
-    "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; " ++
-    "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step [no planner/backlog/" ++
-    "requests table]; " ++
-    "ymir: ask_log|kv|model_price|queue|usage_ledger; " ++
-    "session: agent_message|event|inbox|item|meta|policy_event|provider_request|queue|setting; " ++
-    "schema=true also works with from=\"<entity>\"); " ++
-    "transcript{id?=\"session\", last?, grep?, role?=\"user\"|\"assistant\"|\"toolResult\", " ++
-    "tool?} reads session/run messages (items have n, role, tool, is_error, text; there is no " ++
-    "SQL table named transcript or messages)\n";
-/// The 3 waits and the run management calls, for the roles that delegate.
-const WAIT_FORMS =
-    "Waits (strict; card: help{load=\"waits\"}): wait{mail=true, seconds?} -> str|nil,why " ++
-    "(wait{seconds=N} alone is the same) | wait_for{job=J, seconds?} or " ++
-    "wait_for{path, match, seconds?} -> {found,reason,seconds,line?,tail,text,exit?} " ++
-    "(max_seconds/idle_seconds require progress regex) | subagent.wait{ids={...}, seconds?} " ++
-    "(subagent or workflow.start .run IDs) -> {[id]={id,state,phase,reason,report?,text}, " ++
-    "notice?, woke_by?, mail?} (wait{runs=...} is workflow code only). " ++
-    "Manage: subagent.status{id?} -> {...,text} | " ++
-    "subagent.cancel{id, force?, reason?}; workflow.patch{run, code} keeps the finished steps " ++
-    "identical; workflow code has the pure data helpers (filter, map, count, sort_by, ...).";
-/// The codemode description: compact intro, fill-in-the-blank turn-saving recipes, Core 7
-/// signatures, 1-line JIT discovery pointer, and compact role tails.
+    "column names -- project: " ++
+    "event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; planner: " ++
+    "criterion|decision|entry|link|plan|plan_seq|run_verdict|step [no table has the name " ++
+    "planner, backlog or requests: use Mode 1 from=\"backlog\"|\"requests\"]; ymir: " ++
+    "ask_log|kv|model_price|queue|usage_ledger; session: " ++
+    "agent_message|event|inbox|item|meta|policy_event|provider_request|queue|setting)\n" ++
+    "- transcript{id?=\"session\", last?, limit?=50, grep?, " ++
+    "role?=\"user\"|\"assistant\"|\"toolResult\", tool?} -> " ++
+    "{items={{n,at,role,tool,is_error,text}},more,text}: the messages of this session " ++
+    "(id=\"session\") or of the session or run with that id; last=N gives the newest N " ++
+    "messages; grep=\"text\" keeps the messages that hold that literal, case-sensitive " ++
+    "text; role and tool keep 1 role or the calls of 1 tool. It is a function: there is no " ++
+    "SQL table named transcript or messages.\n";
+/// The 3 waits and the run management calls, for the roles that delegate. `starter` is the
+/// workflow call of the role: subagent.wait takes the `.run` id that it returns.
+fn wait_forms(comptime starter: []const u8) []const u8 {
+    return "Waits (strict; card: help{load=\"waits\"}): 3 different calls; select by what you " ++
+        "wait for.\n" ++
+        "  mail: local m, why = wait{mail=true, seconds?=30} -> 2 values, never a table: m = " ++
+        "the mail text, or m = nil and why = the reason. It returns when mail comes (the end " ++
+        "of a child is mail) or after seconds (max 120); wait{seconds=N} alone is the same " ++
+        "call.\n" ++
+        "  children: subagent.wait{ids={...}, mail?, seconds?=30} (subagent or " ++
+        starter ++
+        " .run IDs) -> {[id]={id,state,phase,reason,report?,verdict?,text}, notice?, woke_by?, " ++
+        "mail?}: it returns when ANY listed run ends or after seconds (max 120); w[id].text is " ++
+        "the printable status of that run, and w[id].report is there after its end. mail=true " ++
+        "also returns on mail; woke_by is \"mail\"|\"run\"|\"timeout\" (wait{runs=...} is " ++
+        "workflow code only).\n" ++
+        "  a background job or a log file: wait_for{job=J, seconds?=120} or wait_for{path, " ++
+        "match, seconds?} -> {found,reason,seconds,line?,tail,text,exit?} " ++
+        "(max_seconds/idle_seconds require progress regex).\n" ++
+        "Never poll children (completions arrive as pushed mail): do not call a wait or " ++
+        "subagent.status in a loop to watch a child. Do your own work, and call a wait only " ++
+        "when no work is left before a child ends.\n" ++
+        "Manage: subagent.status{id?} -> {...,text} (the status of 1 run, or the live runs " ++
+        "with no id) | subagent.cancel{id, force?, reason?} -> {text}; workflow.patch{run, " ++
+        "code} keeps the finished steps identical; workflow code has the pure data helpers " ++
+        "(filter, map, count, sort_by, ...).";
+}
+/// The codemode description: the output and order model, fill-in-the-blank turn-saving recipes,
+/// the contracts of the core tools, the discovery pointer, and the role tails.
 pub const DIRECT_INTRO =
     "Bounded Lua 5.4 over bare Ymir globals (no require, no shell-outs via " ++
-    "os.execute/io.popen; emit via text()/print()/return).\n" ++
-    "Reads parallelize; effects run in order, stop on error, and do not roll back. " ++
-    "Minimize turns: 1 call per known edit, <=2 for multi-file.";
+    "os.execute/io.popen).\n" ++
+    "Output: end the script with `return { key = value, ... }`: each key prints as its own " ++
+    "block under `=== key ===`, in key order. A tool result prints its .text, a table or " ++
+    "list prints as a TOON table, a string or number prints as it is, and a nil value " ++
+    "prints nothing. `return r` prints 1 value. text(a, b, ...) and print(...) are " ++
+    "side-channel emitters: they add their values to the output at once, before the " ++
+    "returned value, and they return nil; use them for a note in the middle of a script, " ++
+    "never as a value.\n" ++
+    "Order: read-only calls (read, grep, query) can run in parallel and give the same " ++
+    "results as in sequence, so put every read that you can name in 1 script. Effects (an " ++
+    "edit, a write, a command, a commit) run in script order; the 1st failed call stops " ++
+    "the script: the later lines do not run, and the writes that finished stay (no " ++
+    "rollback)." ++
+    " Minimize turns: 1 call per known edit, <=2 for multi-file.";
 
-/// The data helper recipes of both recipe lists: whole pipelines that a model copies and adapts.
+/// The data helpers of both recipe lists: the contract of each helper, then whole pipelines
+/// that a model copies and adapts.
 const DIRECT_SHAPE =
     "- Data helpers (REQUIRED -- NEVER write manual for/ipairs/pairs/gmatch loops or " ++
-    "`out[#out+1]=...` accumulators to filter, map, collect/flatten, count, rank, slice, sum, " ++
-    "deduplicate, index, or format rows/lines; return tables directly for TOON output; tool " ++
-    "results unwrap to rows/items/lines; \"a.b\" is a nested path; full card: " ++
-    "help{load=\"data\"}):\n" ++
-    "  Filter+pick+first: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}) | " ++
-    "first(r, {name=\"main\"}) -- pick is strict (throws on unknown keys: check keys(xs[1])/" ++
-    "schema=true first, or use map)\n" ++
-    "  Fan-out/collect (no ipairs or out[#out+1] loops): flat_map(xs, function(x) " ++
-    "local ok, r = pcall(fn, x); return ok and filter(r, ...) or nil end) -- tool results " ++
-    "unwrap; nil/{} skips\n" ++
-    "  Top-N/rank/slice: return count_by(r, \"key\"|fn, 15) | count_by(xs, 15) | " ++
-    "take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
-    "  Sum/stats/lookup: sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | " ++
-    "keys(tbl) | values(tbl)\n" ++
-    "  Text/strings (no gmatch/ipairs): filter(r.text, {match=\"fail|warn\"}) | " ++
-    "filter(r, {path={contains=\"test\"}}) | re.find_all(s, pat) | split(s, sep?) | " ++
-    "join(xs, \", \")\n" ++
-    "  Sections: return {a = read{path=\"x\"}, b = query{from=\"files\", limit=10}}\n" ++
+    "`out[#out+1]=...` accumulators to filter, map, collect/flatten, count, rank, slice, " ++
+    "sum, deduplicate, index, or format rows/lines). xs is a list or a tool result: a tool " ++
+    "result unwraps to its rows/items/lines, a string to its lines. Each helper returns a " ++
+    "new value; return tables directly for TOON output. key_or_fn is a field name, a " ++
+    "nested path \"a.b\", or function(x, i). Full card: help{load=\"data\"}.\n" ++
+    "  filter(xs, pred) -> list. pred: {field=value} exact | {field={op=value}} with op " ++
+    "contains|prefix|suffix|match|ne|lt|le|gt|ge|in (match is a regex) | function(x, i) -> " ++
+    "boolean. filter(r.text, {match=\"fail|warn\"}) -> the matching lines.\n" ++
+    "  first(xs, pred?) -> 1 item | nil. map(xs, key_or_fn) -> list (a nil result is left " ++
+    "out). flat_map(xs, key_or_fn?) -> list with each inner list spliced in (nil and {} " ++
+    "add nothing).\n" ++
+    "  pick(xs, {\"name\",\"line\"}) -> {items,total,text}: a printable result, not a " ++
+    "plain list: p.items[1].name is a field, p[1] is nil; items hold only the named " ++
+    "fields, plus path and line when the row has them; the other helpers unwrap it -- pick " ++
+    "is strict: a field that no row has throws and names the valid fields, so check " ++
+    "keys(xs[1]) or schema=true first, or use map.\n" ++
+    "  sort_by(xs, key_or_fn?, \"asc\"|\"desc\"?) -> list (default \"asc\"). take(xs, n) " ++
+    "-> the first n; take(xs, -n) -> the last n; take(xs, n, offset) -> n items from item " ++
+    "offset (1-based).\n" ++
+    "  count(xs) -> integer; count(xs, pred) -> the number of matches; count(str, pat) " ++
+    "counts a Lua pattern; count(str, s, true) counts the literal text s.\n" ++
+    "  count_by(xs, key_or_fn?, top?) -> list of {key,count}, highest count first; " ++
+    "count_by(names, 15) counts the values of a plain list.\n" ++
+    "  group_by(xs, key_or_fn) -> {[key]=list}. index_by(xs, key_or_fn) -> {[key]=item} " ++
+    "(the last item wins). uniq(xs, key_or_fn?) -> list with the first item of each key.\n" ++
+    "  sum(xs, key_or_fn?) -> number. stats(xs, key_or_fn?) -> {count,sum,min?,max?,avg?} " ++
+    "(an empty list gives only count=0 and sum=0).\n" ++
+    "  keys(tbl) -> sorted list of the keys. values(tbl) -> list. split(s, sep?=\"\\n\") " ++
+    "-> list (sep is literal text). join(xs, sep?=\"\\n\") -> string. re.find_all(s, " ++
+    "regex) -> list of matches.\n" ++
+    "  Fan-out/collect (no ipairs or out[#out+1] loops): flat_map(xs, function(x) local " ++
+    "ok, r = pcall(fn, x); return ok and filter(r, ...) or nil end)\n" ++
+    "  Top-N/rank/slice: return count_by(r, \"kind\", 15) | return take(sort_by(r, " ++
+    "\"lines\", \"desc\"), 15) | return take(r, -10)\n" ++
     "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
     "\"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) return {n=i, " ++
-    "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n" ++
-    "  More: count(rows, {isError=true}) | count(str|result, pat, plain?) | " ++
-    "uniq(rows, \"path\") | group_by(rows, \"kind\") | map(xs, \"a.b\") | " ++
-    "flat_map(xs, key_or_fn?)\n";
+    "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n";
 pub const DIRECT_PATTERNS_EDIT =
-    "\nRecipes (1 call):\n" ++
-    "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++
-    "read{paths={\"a\",\"b\"}} (<=400L each) or " ++
-    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs); " ++
-    "never split a <=800L file across slices.\n" ++
+    "\n" ++
+    "Recipes (1 call each):\n" ++
+    "- Batch reads: return { a = read{path=\"a\"}, rest = read{paths={\"b\",\"c\"}}, hits " ++
+    "= grep{pattern=\"sym\", path=\"src\", body=true} } -- read{path} is a whole file " ++
+    "(<=800L, omit lines), read{paths} is <=400L each, body=true gives each hit with its " ++
+    "whole definition; never split a <=800L file across slices.\n" ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
     "before|after=[=edit[...]=edit]}.\n" ++
-    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=edit[...]=edit]}}}; " ++
-    "text(check{paths={p}}) -- lines={a,b} or {\"a#tag\",\"b#tag\"} from a fresh read{} " ++
-    "(no seen=true needed; 2-hex #tag verifies content and must be copied verbatim from fresh " ++
-    "read{}/grep{}, never from memory); add seen=true only when lines come from " ++
+    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=edit[...]=edit]}}}; return " ++
+    "{ check = check{paths={p}} } -- lines={a,b} or {\"a#tag\",\"b#tag\"} from a fresh " ++
+    "read{} (no seen=true needed; 2-hex #tag verifies content and must be copied verbatim " ++
+    "from fresh read{}/grep{}, never from memory); add seen=true only when lines come from " ++
     "check{}/compiler/diff/prompt without a fresh read{}; skip check on docs.\n" ++
-    "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
-    "text(read{qid=g.qid}); bulk: edit{qid=g.qid, steps={{find=\"old\", with=\"new\"}}, " ++
-    "expect=N}.\n" ++
-    "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
-    "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
+    "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; return { hits = " ++
+    "g, files = read{qid=g.qid} }; bulk: edit{qid=g.qid, steps={{find=\"old\", " ++
+    "with=\"new\"}}, expect=N}.\n" ++
+    "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", with=\"new\"}}, " ++
+    "expect=N}; return { tests = tests{names={\"...\"}} }.\n" ++
+    "- Independent checks: local c = check{expect=\"any\"}; local t = " ++
+    "tests{names={\"...\"}, expect=\"any\"}; return { check = c, tests = t } -- both run, " ++
+    "and both reports print.\n" ++
     DIRECT_SHAPE ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
 
 pub const DIRECT_PATTERNS_RO =
-    "\nRecipes (1 call):\n" ++
-    "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++
-    "read{paths={\"a\",\"b\"}} (<=400L each) or " ++
-    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs); " ++
-    "never split a <=800L file across slices.\n" ++
-    "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
-    "text(read{qid=g.qid}).\n" ++
+    "\n" ++
+    "Recipes (1 call each):\n" ++
+    "- Batch reads: return { a = read{path=\"a\"}, rest = read{paths={\"b\",\"c\"}}, hits " ++
+    "= grep{pattern=\"sym\", path=\"src\", body=true} } -- read{path} is a whole file " ++
+    "(<=800L, omit lines), read{paths} is <=400L each, body=true gives each hit with its " ++
+    "whole definition; never split a <=800L file across slices.\n" ++
+    "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; return { hits = " ++
+    "g, files = read{qid=g.qid} }.\n" ++
+    "- Independent checks: local c = check{expect=\"any\"}; local t = " ++
+    "tests{names={\"...\"}, expect=\"any\"}; return { check = c, tests = t } -- both run, " ++
+    "and both reports print.\n" ++
     DIRECT_SHAPE ++
     "- Recover a stopped read script: resume{run=\"rN\"}.";
 pub const DIRECT_CORE_EDIT =
-    "\nCore 7:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
+    "\n" ++
+    "Core tools (call -> result; a result is a table with .text unless its line says " ++
+    "string):\n" ++
+    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} " ++
+    "-> " ++
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
-    "{rows,paths,qid,total,text} (rows: {path,line,col?,text}; regex=false for literal text, " ++
-    "no |)\n" ++
+    "{rows,paths,qid,total,text} (rows: {path,line,col?,text}; regex=false for literal " ++
+    "text, no |): pattern is a regex by default (\"a|b\" matches a or b); with regex=false " ++
+    "it is literal text and | is a plain character; patterns={\"a\",\"b\"} matches any of " ++
+    "them; path = the folder or the 1 file to search; glob=\"*.zig\" filters the file " ++
+    "names; context=N adds N lines around each hit to text; body=true adds the whole " ++
+    "definition around each hit. rows = 1 row per hit (line is a number, text is the " ++
+    "matching line); paths = the files with a hit; total = the number of hits (no hit: " ++
+    "rows={} and total=0, not an error); qid = a handle of the hit files " ++
+    "(read{qid=g.qid}).\n" ++
     CORE_QUERY ++
-    "- edit (no mix positional vs steps): positional on read files: edit{path, " ++
-    "lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
-    "replace|before|after, edits?, seen?, force?} (no old text; " ++
-    "edits={{line|lines, replace|before|after}} batches mixed ops bottom-up; seen=true skips " ++
-    "read-history check); bulk find/replace: edit{path|glob|qid, " ++
-    "steps={{find,with,regex?=false}}, expect=N}\n" ++
-    "- write{path, content}\n" ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
-    "command line as a list, no shell (git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; " ++
-    "git{\"mv\",a,b}; git{\"rm\",p}; git{\"push\"}); a failed git stops the script: " ++
-    "expect=\"any\" returns it, pcall(git, {...}) takes a refusal; report: git{} | " ++
-    "git{staged=true, hunks=true}\n" ++
-    "- check{paths?={...}, expect?} -> {ok,report,items,text}; " ++
-    "tests{packages?, names?, expect?} -> {ok,passed,failed,text} " ++
-    "(expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; emit .text, not only .ok/counts, to " ++
-    "keep verification banners)\n" ++
+    "- edit has 2 forms; never mix their keys in 1 call (no mix positional vs steps). Both " ++
+    "return {ok,text,files_changed,edits_applied,changed_paths}: text = the receipt, with " ++
+    "the changed lines and their new N#tag refs. A refused edit throws and writes no " ++
+    "file.\n" ++
+    "  positional, on lines of a file that this session read: edit{path, " ++
+    "lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, edits?, " ++
+    "seen?, force?}. lines={a,b} with replace swaps the inclusive range a..b; line=N with " ++
+    "before|after inserts and replaces nothing; line=N with replace swaps 1 line. No old " ++
+    "text is passed. The new text is whole lines, and its last newline is optional " ++
+    "(replace=\"x\" equals replace=\"x\\n\"). \"N#tag\" = the line number and the 2-hex " ++
+    "tag that read{} and grep{} print; the tag also proves that the line still has that " ++
+    "content. edits={{line|lines, replace|before|after}, ...} batches several ops on 1 " ++
+    "file in 1 call: every line number is a line of the file before the call, the ops can " ++
+    "come in any order (the runtime applies them bottom-up), and their ranges must not " ++
+    "overlap. After an edit, the later lines of that file have new numbers: take them from " ++
+    "the receipt or from a new read{}. seen=true skips the read-history check: only for " ++
+    "line numbers from check{}/compiler/diff output that no read{} gave. force=true " ++
+    "accepts an edit that the syntax guard refuses.\n" ++
+    "  bulk find/replace: edit{path|glob|qid, steps={{find,with,regex?=false}}, expect=N, " ++
+    "dry?}. find is literal text unless its step has regex=true; with is the new text; " ++
+    "every match in every target file changes. expect=N is a top-level key, not a key of a " ++
+    "step: N = the total number of changes of all steps in all files; with another total " ++
+    "the call throws and writes no file. dry=true shows the changes and writes nothing.\n" ++
+    "- write{path, content} -> string (the receipt, e.g. \"Created p (5 lines)\"; not a " ++
+    "table): makes the file or replaces the whole file. write{path, append=\"text\"} adds " ++
+    "to its end.\n" ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the " ++
+    "git command line as a list of strings with the subcommand first, no shell " ++
+    "(git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; git{\"mv\",a,b}; git{\"rm\",p}; " ++
+    "git{\"push\"}); named options can follow the list in the same table: " ++
+    "git{\"log\",\"--oneline\",\"-n\",\"5\", dir=\"sub/repo\", expect=\"any\"}; dir = the " ++
+    "repository folder (default: the working directory); a failed git stops the script: " ++
+    "expect=\"any\" returns it as {ok=false,exit,text} and the script goes on, pcall(git, " ++
+    "{...}) takes a refusal; report (named keys only, no list): git{} | git{staged=true, " ++
+    "hunks=true} | git{base?, range?=\"A..B\", paths?={...}, log?=5} -> string: branch, " ++
+    "status, log and diff stat (hunks=true adds the patches)\n" ++
+    "- check{paths?={...}, expect?} -> {ok,report,items,text}: the compile and lint check " ++
+    "of the project (no paths: the whole project); ok = true when clean; items = " ++
+    "{{path,line,col?,severity,message}}; report and text = the printable report. " ++
+    "tests{packages?, names?, expect?} -> {ok,passed,failed,text}: the test runner of the " ++
+    "project; names={\"...\"} selects tests by name, packages={\"...\"} by package; passed " ++
+    "and failed are counts; the result also has skipped, timed_out and " ++
+    "failures={{name,path,line,message}} (expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; " ++
+    "emit .text, not only .ok/counts, to keep verification banners: return { tests = t } " ++
+    "prints t.text)\n" ++
     "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
-    "{state,exit?,tail,text} (ONLY builds, " ++
-    "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
-    "sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
+    "{ok,exit,text,tail,ms}: cmd = 1 command line, or an argv list; ok = true when exit is " ++
+    "0; text = the output; tail = its last 30 lines; ms = the duration; a non-zero exit " ++
+    "returns ok=false and does not throw (the stop rule is below). timeout=N seconds (max " ++
+    "3600) ends the command at N; with no timeout, a command that still runs after 45 s " ++
+    "goes on as a background job: the result then has state=\"running\" and job. " ++
+    "run{cmd=\"...\", background=true} -> {job,state,text} starts a job at once | " ++
+    "run{job=J, wait?=seconds|true, kill?} -> {state,exit?,tail,text} waits for a job or " ++
+    "ends it; state is \"running\"|\"ended\"|\"timeout\"|\"cancelled\" (ONLY builds, " ++
+    "tests, project scripts; MUST NOT shell out: no sh " ++
+    "-c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools " ++
+    "above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE;
 pub const DIRECT_CORE_RO =
-    "\nCore read tools:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
+    "\n" ++
+    "Core read tools (call -> result; a result is a table with .text unless its line says " ++
+    "string):\n" ++
+    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} " ++
+    "-> " ++
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
-    "{rows,paths,qid,total,text} (rows: {path,line,col?,text}; regex=false for literal text, " ++
-    "no |)\n" ++
+    "{rows,paths,qid,total,text} (rows: {path,line,col?,text}; regex=false for literal " ++
+    "text, no |): pattern is a regex by default (\"a|b\" matches a or b); with regex=false " ++
+    "it is literal text and | is a plain character; patterns={\"a\",\"b\"} matches any of " ++
+    "them; path = the folder or the 1 file to search; glob=\"*.zig\" filters the file " ++
+    "names; context=N adds N lines around each hit to text; body=true adds the whole " ++
+    "definition around each hit. rows = 1 row per hit (line is a number, text is the " ++
+    "matching line); paths = the files with a hit; total = the number of hits (no hit: " ++
+    "rows={} and total=0, not an error); qid = a handle of the hit files " ++
+    "(read{qid=g.qid}).\n" ++
     CORE_QUERY ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
-    "command line as a list, no shell (git{\"log\",\"--oneline\",\"-n\",\"5\"}; " ++
-    "git{\"diff\",\"A..B\",\"--stat\"}; git{\"show\",\"REV:PATH\"}); report: git{} | " ++
-    "git{staged=true, hunks=true}\n" ++
-    "- check{paths?={...}, expect?} -> {ok,report,items,text}; " ++
-    "tests{packages?, names?, expect?} -> {ok,passed,failed,text} " ++
-    "(expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; emit .text, not only .ok/counts, to " ++
-    "keep verification banners)\n" ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the " ++
+    "git command line as a list of strings with the subcommand first, no shell " ++
+    "(git{\"log\",\"--oneline\",\"-n\",\"5\"}; git{\"diff\",\"A..B\",\"--stat\"}; " ++
+    "git{\"show\",\"REV:PATH\"}); named options can follow the list in the same table: " ++
+    "git{\"log\",\"--oneline\",\"-n\",\"5\", dir=\"sub/repo\", expect=\"any\"}; dir = the " ++
+    "repository folder (default: the working directory); a failed git stops the script: " ++
+    "expect=\"any\" returns it as {ok=false,exit,text} and the script goes on; report " ++
+    "(named keys only, no list): git{} | git{staged=true, hunks=true} | git{base?, " ++
+    "range?=\"A..B\", paths?={...}, log?=5} -> string: branch, status, log and diff stat " ++
+    "(hunks=true adds the patches)\n" ++
+    "- check{paths?={...}, expect?} -> {ok,report,items,text}: the compile and lint check " ++
+    "of the project (no paths: the whole project); ok = true when clean; items = " ++
+    "{{path,line,col?,severity,message}}; report and text = the printable report. " ++
+    "tests{packages?, names?, expect?} -> {ok,passed,failed,text}: the test runner of the " ++
+    "project; names={\"...\"} selects tests by name, packages={\"...\"} by package; passed " ++
+    "and failed are counts; the result also has skipped, timed_out and " ++
+    "failures={{name,path,line,message}} (expect?=\"ok\"|\"any\"|\"fail\"; no .exit field; " ++
+    "emit .text, not only .ok/counts, to keep verification banners: return { tests = t } " ++
+    "prints t.text)\n" ++
     "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
-    "{state,exit?,tail,text} (ONLY builds, " ++
-    "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
-    "sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
+    "{ok,exit,text,tail,ms}: cmd = 1 command line, or an argv list; ok = true when exit is " ++
+    "0; text = the output; tail = its last 30 lines; ms = the duration; a non-zero exit " ++
+    "returns ok=false and does not throw (the stop rule is below). timeout=N seconds (max " ++
+    "3600) ends the command at N; with no timeout, a command that still runs after 45 s " ++
+    "goes on as a background job: the result then has state=\"running\" and job. " ++
+    "run{cmd=\"...\", background=true} -> {job,state,text} starts a job at once | " ++
+    "run{job=J, wait?=seconds|true, kill?} -> {state,exit?,tail,text} waits for a job or " ++
+    "ends it; state is \"running\"|\"ended\"|\"timeout\"|\"cancelled\" (ONLY builds, " ++
+    "tests, project scripts; MUST NOT shell out: no sh " ++
+    "-c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools " ++
+    "above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE ++
-    "\nRead-only role: edits, writes and git writes are refused, also through a shell, io or " ++
+    "\n" ++
+    "Read-only role: edits, writes and git writes are refused, also through a shell, io or " ++
     "os; report the change that is needed.";
 pub const DIRECT_JIT =
-    "\nMore: stat{path} -> {path,exists,kind?,size?,is_file,is_dir,mtime_ns?,text}, " ++
+    "\n" ++
+    "More: stat{path} -> {path,exists,kind?,size?,is_file,is_dir,mtime_ns?,text} (a " ++
+    "missing path gives exists=false, not an error), " ++
     "procs{match?, regex?} -> {items={{pid,ppid,etime,rss_kb,job?,command}},text}, " ++
-    "disk_free{path?} -> {path,free_bytes,total_bytes,text}, " ++
-    "wait{seconds=N} -> str|nil,why; " ++
-    "load topics 1st (skill cards): help{load=\"http\"}|help{topics=true}|help(\"topic\")|" ++
-    "signature(\"name\")|contract(\"name\") " ++
-    "(always-on cards: db, expect, data, waits, lessons).";
+    "disk_free{path?} -> {path,free_bytes,total_bytes,text}, wait{seconds=N} -> " ++
+    "str|nil,why (waits for mail for N seconds at most; default 30, max 120).\n" ++
+    "Discovery: load topics 1st (skill cards): " ++
+    "help{load=\"http\"}|" ++
+    "help{topics=true}|help(\"topic\")|signature(\"name\")|contract(\"name\") (always-on " ++
+    "cards: db, expect, data, waits, lessons). help{topics=true} lists the topic cards; " ++
+    "help{load=\"<topic>\"} prints 1 card with its signatures, limits and recipes; " ++
+    "help(\"topic\") searches the tools by words; signature(\"name\") gives the call form, " ++
+    "every field and the result of 1 tool or helper; contract(\"name\") gives the same as " ++
+    "data.";
 pub const DIRECT_DELEGATE_MAIN =
-    "\nDelegation (orchestrator > workflow > subagents): many steps or lanes -> " ++
-    "subagent.orchestrator{task,accept={...},query|query_skip} or " ++
-    "workflow.start{name|code, args?} -> {run, text} (native names: " ++ NATIVE_WORKFLOW_NAMES ++
+    "\n" ++
+    "Delegation (orchestrator > workflow > subagents). Each start call returns at once " ++
+    "with the id of the new run in .run (a string); the run works on its own, and its end " ++
+    "comes to you as mail. task is the whole brief of the child: write all that it must " ++
+    "know.\n" ++
+    "Many steps or lanes -> subagent.orchestrator{task,accept={...},query|query_skip} or " ++
+    "workflow.start{name|code, args?} -> {run, text} (name = a workflow by its name, code " ++
+    "= inline workflow Lua, args = the table that the workflow reads; native names: " ++
+    NATIVE_WORKFLOW_NAMES ++
     "; workflow.start{name=\"lane\", args={task=\"...\"}} is code + independent review; " ++
-    "help{load=\"workflow\"} gives the args of each). " ++
-    "One slice -> subagent.code|fix|docs{task,accept={...},query|query_skip} | " ++
-    "subagent.investigate|design{task,query|query_skip} | " ++
-    "subagent.review{of?=...,task}|eval{of=...} -> {run, role, text} (worktree); a 2nd " ++
+    "help{load=\"workflow\"} gives the args of each).\n" ++
+    "One slice -> subagent.code|fix|docs{task,accept={...},query|query_skip} (they change " ++
+    "files; accept = the list of the checks or criteria that prove the work, e.g. " ++
+    "accept={\"zig build check\"}) | subagent.investigate|design{task,query|query_skip} " ++
+    "(an answer or a design; no accept) | subagent.review{of?=...,task}|eval{of=...} (of = " ++
+    "the run id of the finished child to judge) -> {run, role, text} (worktree); a 2nd " ++
     "concurrent raw subagent.code from main is refused: use workflow.start or " ++
-    "subagent.orchestrator. " ++
-    "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} " ++
-    "(list of {clone=qid}; single {clone=r.qid} also works) so children " ++
-    "skip re-discovery (or query_skip). " ++
+    "subagent.orchestrator.\n" ++
+    "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} (list of " ++
+    "{clone=qid}; single {clone=r.qid} also works) so children skip re-discovery; with no " ++
+    "result to pass, give query_skip=\"why\" (a short reason). Optional on each start: " ++
+    "name?, model?, effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\".\n" ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
-    "(subagent.review{of=<run_id>}; a lane workflow reviews its own diff). " ++
-    "Deterministic continuation/rework: subagent.handoff{id=\"<run>\"}.\n" ++
-    "Checklist (survives folds): plan{title, steps={\"...\"}} / " ++
-    "plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}. " ++
+    "(subagent.review{of=<run_id>}; a lane workflow reviews its own diff). Deterministic " ++
+    "continuation/rework: subagent.handoff{id=\"<run>\"} -> {text}, the handoff that the " ++
+    "run filed.\n" ++
+    "Checklist (survives folds): plan{title, steps={\"...\"}} -> {id,text} makes the live " ++
+    "plan; its steps have the numbers 1..n / plan{step=N, " ++
+    "state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} -> {text} sets the state " ++
+    "of 1 step.\n" ++
     "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
-    "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}}.\n" ++
-    "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.\n" ++
-    WAIT_FORMS;
+    "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}} -> string, the answer.\n" ++
+    "Messages: msg{to, text} -> {resumed?,text} sends text to the run with the id to; an " ++
+    "ended child of yours starts again with that text (resumed = its id).\n" ++
+    wait_forms("workflow.start");
 pub const DIRECT_MAIN_RESTRICTED =
-    "\nCoordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
-    "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}}; " ++
-    "wait{mail=true}.";
+    "\n" ++
+    "Coordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
+    "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}} -> string, the answer; " ++
+    "local m, why = wait{mail=true, seconds?=30} -> 2 values, never a table: m = the mail " ++
+    "text, or m = nil and why = the reason (it waits for seconds at most, max 120).";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
-    "\nDelegation: run children via workflow.run{name|code, args?} using " ++
-    "subagent.code|fix|docs{task,accept={...},query|query_skip} or " ++
-    "subagent.investigate|design{task,query|query_skip} " ++
-    "(query={{clone=r.qid}} list or {clone=r.qid} or query_skip; reviews go to " ++
-    "subagent.review{of?=...,task}) -> {run, role, text}.\n" ++
-    "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
-    "wait{mail=true}.\n" ++ WAIT_FORMS ++ "\n" ++
+    "\n" ++
+    "Delegation: each start call returns at once with the id of the new run in .run (a " ++
+    "string); the run works on its own, and its end comes to you as mail. task is the " ++
+    "whole brief of the child: write all that it must know. Run children via " ++
+    "workflow.run{name|code, args?} -> {run, text} (name = a workflow by its name, code = " ++
+    "inline workflow Lua, args = the table that the workflow reads) using " ++
+    "subagent.code|fix|docs{task,accept={...},query|query_skip} (they change files; accept " ++
+    "= the list of the checks or criteria that prove the work) or " ++
+    "subagent.investigate|design{task,query|query_skip} (an answer or a design; no accept) " ++
+    "(query={{clone=r.qid}} list or {clone=r.qid}, or query_skip=\"why\" with no result to " ++
+    "pass; reviews go to subagent.review{of?=...,task}, of = the run id of the finished " ++
+    "child to judge) -> {run, role, text}.\n" ++
+    "Messages: msg{to?=parent, text} -> {resumed?,text} sends text to your parent, or to " ++
+    "the run with the id to; an ended child of yours starts again with that text (resumed " ++
+    "= its id).\n" ++
+    wait_forms("workflow.run") ++
+    "\n" ++
     done_guidance(.orchestrator);
 
 pub const DIRECT_SUBAGENT =
-    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";
+    "\n" ++
+    "Coordination: msg{to?=parent, text} -> {resumed?,text} sends text to your parent run " ++
+    "(to=\"<run id>\" sends it to that run). local m, why = wait{mail=true, seconds?=30} " ++
+    "-> 2 values, never a table: m = the mail text, or m = nil and why = the reason (it " ++
+    "waits for seconds at most, max 120).";
 
 pub const DIRECT_SUBAGENT_REPORT = DIRECT_SUBAGENT ++ "\n" ++ done_guidance(.generic);
-pub const DIRECT_ORACLE =
-    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";
+pub const DIRECT_ORACLE = DIRECT_SUBAGENT;

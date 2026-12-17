@@ -1,8 +1,9 @@
 //! The codemode tool description that the model reads: the four agent forms (main, orchestrator,
 //! subagent, oracle), built from fixed pieces in one order (docs 03b section 1).
 //!
-//! The bench numbers and the payload ceilings were measured with these bytes, so a change of a
-//! text is a hypothesis to measure before it ships.
+//! The order of the goals of these texts is correctness, then speed, then tokens (user decision
+//! 2026-12-17): a text gives each argument, default and result shape in full, and no part of it
+//! is cut to save bytes.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
@@ -480,9 +481,9 @@ test "codemode description: strict role and capability segmentation (decision 39
         "use workflow.start or subagent.orchestrator.",
     ) != null);
     try testing.expect(std.mem.find(u8, main_text, "deliver{") == null);
-    try testing.expect(std.mem.find(u8, main_text, "full?") == null);
+    try testing.expect(std.mem.find(u8, main_text, "full?") != null);
 
-    // orchestrator: workflow.run, msg{to?=parent}, WAIT_FORMS, done{} examples; omits start/deliver.
+    // orchestrator: workflow.run, msg{to?=parent}, wait_forms, done{} examples; no start/deliver.
     const orch_text = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_text, "workflow.run") != null);
     try testing.expect(std.mem.find(u8, orch_text, "msg{to?=parent") != null);
@@ -579,12 +580,16 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "emit .text, not only .ok/counts") != null);
         try testing.expect(std.mem.find(u8, desc, "Fan-out/collect") != null);
         try testing.expect(std.mem.find(u8, desc, "Nested JSONL+count") != null);
-        try testing.expect(
-            std.mem.find(u8, desc, "paths:{items={{path,content,text}}}") != null,
-        );
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "read{paths={\"a\",\"b\"}} | read{qid=g.qid} -> " ++
+                "{items={{path,content,text,total,first,last}},paths,text}",
+        ) != null);
         try testing.expect(std.mem.find(u8, desc, "\"backlog\"|\"lessons\"") != null);
-        try testing.expect(std.mem.find(u8, desc, "wait->str|nil,why; skill->str") != null);
-        try testing.expect(std.mem.find(u8, desc, "local m,why=wait{mail=true}") != null);
+        try testing.expect(std.mem.find(u8, desc, "skill{load=\"name\"} returns a string") != null);
+        try testing.expect(std.mem.find(u8, desc, "local m, why = wait{mail=true}") != null);
+        try testing.expect(std.mem.find(u8, desc, "2 return values, not a table") != null);
         try testing.expect(std.mem.find(u8, desc, "stat{path} -> {path,exists,") != null);
         try testing.expect(
             std.mem.find(u8, desc, "procs{match?, regex?} -> {items=") != null,
@@ -613,14 +618,23 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             std.mem.find(u8, desc, ".. to join (never ++/+, never tostring())") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
-        try testing.expect(std.mem.find(u8, desc, "db?, sql?, schema?, path?") != null);
+        try testing.expect(std.mem.find(u8, desc, "schema?, path?, glob?, where?") != null);
+        try testing.expect(
+            std.mem.find(u8, desc, "Mode 1, entities (plural names, no db=)") != null,
+        );
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "Mode 2, SQLite (singular table names, db= is required)",
+        ) != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "[=tag[") != null);
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "Forms: run/check/tests default to expect=\"ok\" (stops before the next effect if ",
+            "Stop rule: run/check/tests default to expect=\"ok\": a failed call (ok=false) " ++
+                "still returns its result, and the script stops before the next effect",
         ) != null);
         try testing.expect(std.mem.find(
             u8,
@@ -867,11 +881,11 @@ test "codemode description: structural integrity guards against prompt truncatio
         // Edit recipes must teach tagged [=edit[...]=edit], never legacy [=[...]=].
         try testing.expect(std.mem.find(u8, desc, "replace=[=[") == null);
         try testing.expect(std.mem.find(u8, desc, "before|after=[=[") == null);
-        // NOTES_LINE must retain its full Forms opening (guards against truncated paren lines).
+        // NOTES_LINE must retain its full stop rule opening (guards against truncated lines).
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "Forms: run/check/tests default to expect=\"ok\"",
+            "Stop rule: run/check/tests default to expect=\"ok\"",
         ) != null);
     }
 
@@ -886,7 +900,12 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
     // Guard against regressions found in the 18-model codemode audit.
     try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "jsonl:{rows,items,text}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "read{path=\"f.jsonl\", jsonl=true} -> {rows,items,text}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "there is no r.jsonl field") != null);
     try testing.expect(std.mem.find(u8, main_desc, "select?, order?, limit?") != null);
     try testing.expect(std.mem.find(
         u8,
@@ -918,11 +937,32 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         orch_desc,
-        "msg{to?=parent, text}; wait{mail=true}.",
+        "msg{to?=parent, text} -> {resumed?,text}",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
         orch_desc,
         "Waits (strict; card: help{load=\"waits\"})",
     ) != null);
+    try testing.expect(std.mem.find(u8, orch_desc, "subagent or workflow.run .run IDs") != null);
+
+    // The output model: return { ... } is the primary form, text() and print() are side channels,
+    // and no recipe wraps a tool call in text().
+    for (forms) |opts| {
+        const desc = try build(arena, opts);
+        try testing.expect(std.mem.find(u8, desc, "`return { key = value, ... }`") != null);
+        try testing.expect(std.mem.find(u8, desc, "side-channel emitters") != null);
+        for ([_][]const u8{ "text(read{", "text(check{", "text(tests{", "text(grep{" }) |call| {
+            try testing.expect(std.mem.find(u8, desc, call) == null);
+        }
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "select={\"col\", ...} REPLACES the default columns",
+        ) != null);
+        try testing.expect(
+            std.mem.find(u8, desc, "p.items[1].name is a field, p[1] is nil") != null,
+        );
+    }
+    try testing.expect(std.mem.find(u8, main_desc, "expect=N is a top-level key") != null);
 }
