@@ -331,9 +331,9 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
     return defined;
 }
 
-pub const ProtectedCall = enum { pcall, xpcall };
+pub const ProtectedCall = enum { pcall, xpcall, @"try" };
 
-/// The nodes under the arguments of a pcall or xpcall call, function bodies included.
+/// The nodes under the arguments of a pcall, xpcall or try call, function bodies included.
 pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
     const count = tree.nodes.len;
     const protected = try arena.alloc(bool, count);
@@ -782,7 +782,7 @@ fn test_check_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]
         "edit",     "write",    "http",     "transcript", "help",     "signature",
         "contract", "skill",    "lessons",  "lesson",     "ask_user", "msg",
         "wait",     "subagent", "workflow", "check",      "pcall",    "xpcall",
-        "text",     "f",
+        "try",      "text",     "f",
     }) |name| {
         try value.raw_set_str(&objects, arena, globals, name, dummy);
     }
@@ -824,6 +824,33 @@ test "codemode name_check: multi-return unpacking of single-return built-ins" {
         &parser,
         "run = f; local a, b = run{}",
     ));
+}
+
+test "codemode name_check: the expression of try(expr) is a protected one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    const bare = "local r = read{path='a'}; return r.body";
+    try testing.expect(try test_check_source(arena, &parser, bare) != null);
+    const guarded = "local r = read{path='a'}; return try(r.body)";
+    try testing.expectEqual(@as(?[]const u8, null), try test_check_source(arena, &parser, guarded));
+
+    try testing.expect(try parser.parse("try(read{path='a'}) read{path='b'}", .{}));
+    const protected = try protected_of(arena, &parser.ast);
+    var calls: u32 = 0;
+    var kept: u32 = 0;
+    for (parser.ast.nodes.items(.kind), protected) |kind, is_protected| {
+        if (kind != .call) continue;
+        calls += 1;
+        kept += @intFromBool(is_protected);
+    }
+    // the read under try, not the try call and not the second read
+    try testing.expectEqual(@as(u32, 3), calls);
+    try testing.expectEqual(@as(u32, 1), kept);
 }
 
 test "codemode name_check: known-wrong alias field reads on single-return locals" {

@@ -24,7 +24,7 @@ const GREP_LIMIT = 5000;
 const Tool = enum { read, grep, git_state, code_outline, search_index };
 const Helper = enum { git };
 const ArgvKey = enum { args };
-const Global = enum { text, _ENV };
+const Global = enum { text, @"try", _ENV };
 const Target = union(enum) {
     native: Tool,
     helper: Helper,
@@ -67,6 +67,14 @@ pub fn sites(arena: Allocator, ast: *const Ast, catalog: ?Catalog) Allocator.Err
                     if (item == .array or item == .object) scalar = null;
                 }
                 try scan.locals.put(arena, variable.name, scalar);
+            },
+            // The values of a return are the last calls of the straight-line prefix.
+            .return_stmt => {
+                for (ast.span_ids(node.list)) |expr| {
+                    _ = try scan.visit(arena, ast, catalog, expr, .{});
+                    if (scan.stopped) break;
+                }
+                break;
             },
             else => break,
         }
@@ -217,7 +225,8 @@ const Scan = struct {
             if (std.meta.stringToEnum(Tool, name)) |tool| return .{ .native = tool };
             const global = std.meta.stringToEnum(Global, name) orelse return .barrier;
             return switch (global) {
-                .text => .transparent,
+                // text(x) and try(expr) run their argument's calls in order and add none.
+                .text, .@"try" => .transparent,
                 else => .barrier,
             };
         }

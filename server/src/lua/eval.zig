@@ -173,6 +173,14 @@ pub const Eval = struct {
     /// pairs' iterator and ipairs' step function.
     next_fn: Value = NIL,
     ipairs_step: Value = NIL,
+    /// The base library's `try` (lib.zig `lib_try`): a `try(expr)` call site is a protected
+    /// expression only while the global `try` holds this value (`try_region`).
+    try_fn: Value = NIL,
+    /// An embedder's result shape of `try(expr)`: the value for an error, and for a value
+    /// (codemode's failure table, and its `ok` of a tool result). Null: `try_failure`, and the
+    /// value as it is.
+    on_try_error: ?*const fn (ev: *Eval, err: Value) Error!Value = null,
+    on_try_value: ?*const fn (ev: *Eval, v: Value) Error!Value = null,
     /// The handlers of the xpcalls in progress, innermost last (xpcall.zig).
     msgh: std.ArrayList(xpcall.Msgh) = .empty,
     err: Value = NIL,
@@ -840,7 +848,7 @@ pub fn call_function_at_prelude(
         try set_local(ev, &vars[v], if (i < args.len) args[i] else NIL, true);
     }
     ev.ret = &.{};
-    const ran = run_ir(ev, code_ir, 0, false) catch |e| {
+    const ran = run_ir(ev, code_ir, 0, false, NO_STOP) catch |e| {
         @branchHint(.cold);
         // xpcall.zig: the handler runs while this function's frame is there
         if (e == error.LuaError and ev.msgh.items.len > 0) try xpcall.msgh_raise(ev);
@@ -1478,7 +1486,7 @@ fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
     var next = start;
     for (start..f.top_pcs.len) |_| {
         if (next >= f.top_pcs.len) break;
-        const out = (run_ir(ev, f, f.top_pcs[next], true) catch |err| {
+        const out = (run_ir(ev, f, f.top_pcs[next], true, NO_STOP) catch |err| {
             if (err != error.LuaError) return err;
             if (ev.unsupported or ev.exit_code != null) return err;
             if (ev.stmt_index < next) return err;
@@ -1583,8 +1591,9 @@ inline fn site_at(lines: []const i32, datas: []const ast.Data, src: NodeId) Site
 
 /// Runs the running frame's function from its IR at `start`: its returned values, valid until
 /// the next push of the value stack, or null at the end of the instructions (a streamed batch's
-/// end). `chunk`: the main chunk's run (`exec_chunk`, `stream_run`).
-fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
+/// end) and at the `try_leave` at pc `stop` (`try_region`; NO_STOP: none). `chunk`: the main
+/// chunk's run (`exec_chunk`, `stream_run`).
+fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]const Value {
     const cs = &ev.cs;
     const entry_vtop = cs.vtop;
     defer cs.vtop = entry_vtop;
@@ -1788,9 +1797,105 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 }
                 try close.tbc_close_last(ev, n);
             },
+            .try_enter => {
+                const callee = try eval_global(ev, src);
+                const own = callee.kind == .function and ev.try_fn.kind == .function and
+                    callee.u.func == ev.try_fn.u.func;
+                if (own) {
+                    try tick(ev, lines[src]);
+                    const v = try try_region(ev, f, a, pc, b, chunk);
+                    if (c == ir.OPEN) {
+                        // above the value stack's top, as a call's results
+                        const out = try vals_result(ev, 1);
+                        out[0] = v;
+                        ev.open = out;
+                    } else {
+                        for (regs_of(ev)[a..][0..c], 0..) |*x, i| x.* = if (i == 0) v else NIL;
+                    }
+                    pc = b + 2; // past the `try_leave` and the ordinary call
+                } else {
+                    // the script's own `try`: the ordinary call of this value
+                    regs_of(ev)[a] = callee;
+                }
+            },
+            .try_leave => if (pc - 1 == stop) return null,
         }
     }
     return null;
+}
+
+/// No `try_leave` stops the run (`run_ir`).
+const NO_STOP: u32 = std.math.maxInt(u32);
+
+/// `try(expr)` (ir.zig `try_enter` at R[a]): the expression's instructions from `start` to the
+/// `try_leave` at pc `leave` run in the running frame as pcall runs a function. An error closes
+/// the `<close>` values of the calls it left and gives the failure value; the engine's own
+/// limits and a stopped run pass, as through pcall. The expression is one host recursion
+/// level, counted as a call's.
+fn try_region(ev: *Eval, f: ir.Fn, a: u32, start: u32, leave: u32, chunk: bool) Error!Value {
+    const cs = &ev.cs;
+    assert(start <= leave);
+    assert(f.tags[leave] == .try_leave);
+    try check_stop(ev, 0);
+    if (ev.depth >= CALL_DEPTH_MAX) {
+        @branchHint(.cold);
+        return rt_error(ev, current_line(ev), "stack overflow");
+    }
+    const nframes = cs.frames.len;
+    const depth = ev.depth;
+    const tbase = cs.tbc.items.len;
+    const line = cs.line;
+    ev.depth += 1;
+    ev.protected += 1;
+    const end = run_ir(ev, f, start, chunk, leave) catch |e| {
+        ev.protected -= 1;
+        ev.depth -= 1;
+        // the engine's own limits are not Lua errors
+        if (e != error.LuaError or ev.unsupported) return e;
+        try check_stop(ev, 0);
+        assert(cs.frames.len == nframes);
+        assert(ev.depth == depth);
+        var err = ev.err;
+        ev.err = NIL;
+        if (cs.tbc.items.len > tbase) {
+            err = (try close.tbc_close(ev, tbase, err, true)).err;
+            if (ev.unsupported) return error.LuaError;
+            ev.err = NIL;
+        }
+        cs.line = line;
+        if (ev.on_try_error) |shape| return shape(ev, err);
+        return try_failure(ev, err);
+    };
+    ev.protected -= 1;
+    ev.depth -= 1;
+    // an expression has no return and no end of the instructions before its `try_leave`
+    assert(end == null);
+    try check_stop(ev, 0);
+    const open = f.b[leave] & ir.ARGS_OPEN != 0;
+    const v = if (!open) regs_of(ev)[a + 1] else if (ev.open.len > 0) ev.open[0] else NIL;
+    return try_value(ev, v);
+}
+
+/// The value `try(expr)` gives for the value `v` of its expression.
+pub fn try_value(ev: *Eval, v: Value) Error!Value {
+    if (ev.on_try_value) |shape| return shape(ev, v);
+    return v;
+}
+
+/// The failure value of `try(expr)` with no embedder shape: `ok = false`, the error value in
+/// `error`, its message in `text` ("" for an error value that is not a string), and empty
+/// `rows`, `items` and `lines`, so a script reads `.ok` and walks a list with no type check.
+fn try_failure(ev: *Eval, err: Value) Error!Value {
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const text = if (err.kind == .string) err else try value.str_copy(&ev.o, ev.arena, "");
+    try value.raw_set_str(&ev.o, ev.arena, t, "ok", value.FALSE);
+    try value.raw_set_str(&ev.o, ev.arena, t, "text", text);
+    try value.raw_set_str(&ev.o, ev.arena, t, "error", err);
+    for ([_][]const u8{ "rows", "items", "lines" }) |key| {
+        const list = try value.new_table(&ev.o, ev.arena, 0, .none);
+        try value.raw_set_str(&ev.o, ev.arena, t, key, value.table_value(list));
+    }
+    return value.table_value(t);
 }
 
 /// A call instruction: the function in R[a], the arguments after it and the open list.

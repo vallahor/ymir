@@ -119,6 +119,16 @@ pub const Tag = enum(u8) {
     /// A backward goto in a streamed main block: the values of the `<close>` vars
     /// extra[b+1 ..][0..extra[b]] that went to the `<close>` list close (close.zig `tbc_goto`).
     close_vars,
+    /// `try(expr)` with the base library's `try` (lib.zig `lib_try`) in the global of node src:
+    /// the instructions to the `try_leave` at pc b are the expression, and they run as a
+    /// protected call in this frame (eval.zig `try_region`). Its first value, or the failure
+    /// value of an error, is the call's c results at R[a ..] (as `call`), then pc = b + 2. A
+    /// global that holds another value goes to R[a]: the instructions run as the arguments of
+    /// the ordinary call at b + 1.
+    try_enter,
+    /// The end of a `try(expr)` expression (b: the argument count bits of its call). The
+    /// protected run of `try_enter` stops here; the ordinary call passes it.
+    try_leave,
 };
 
 pub const Inst = struct {
@@ -129,6 +139,8 @@ pub const Inst = struct {
     src: NodeId = 0,
 };
 
+/// The global whose one-argument call is `try(expr)`.
+const TRY_NAME = "try";
 /// A call's results are the open list; a call's argument count bits.
 pub const OPEN: u32 = std.math.maxInt(u32);
 pub const ARGS_OPEN: u32 = 1 << 31;
@@ -475,6 +487,16 @@ const Lower = struct {
         };
     }
 
+    /// `try(expr)` in the source: a call of the global `try` (no `_ENV` expression) with one
+    /// argument. A local, a parameter or an upvalue of that name is not a global node.
+    fn try_site(l: *const Lower, id: NodeId) bool {
+        if (l.kind(id) != .call) return false;
+        if (l.kids(id, .list).len != 1) return false;
+        const callee = l.data(id).lhs;
+        if (l.kind(callee) != .global or l.data(callee).lhs != 0) return false;
+        return std.mem.eql(u8, eval_ast.name_text(l.c, l.data(callee).rhs), TRY_NAME);
+    }
+
     /// A call. dst null: the results go nowhere or to the open list (want OPEN). want > 1:
     /// dst is the first of `want` registers at the top.
     fn call(l: *Lower, id: NodeId, dst: ?u32, want: u32, tail: bool) Fail!void {
@@ -490,10 +512,16 @@ const Lower = struct {
             base = l.alloc(1);
         }
         var nargs: u32 = 0;
+        // `try(expr)`: `try_enter` reads the global when it runs; the argument's instructions
+        // are the protected expression.
+        const guarded = l.try_site(id);
+        var enter: u32 = 0;
         if (l.kind(id) == .method_call) {
             try l.expr(d.lhs, l.alloc(1));
             _ = try l.emit(.self, base, eval_ast.field(l.c, id, .name), 0, id);
             nargs = 1;
+        } else if (guarded) {
+            enter = try l.emit(.try_enter, base, 0, want, d.lhs);
         } else {
             try l.expr(d.lhs, base);
         }
@@ -508,6 +536,11 @@ const Lower = struct {
             assert(r == base + 1 + nargs);
             try l.expr(e, r);
             nargs += 1;
+        }
+        if (guarded) {
+            assert(nargs + @intFromBool(flags & ARGS_OPEN != 0) == 1);
+            const leave = try l.emit(.try_leave, base, nargs | (flags & ARGS_OPEN), 0, id);
+            l.insts.items(.b)[enter] = leave;
         }
         _ = try l.emit(.call, base, nargs | flags, want, id);
         l.top = mark;
@@ -1077,7 +1110,7 @@ test "lua ir: every function of a chunk is lowered" {
         for (f.tags, f.a, f.b, f.c) |t, a, b, cc| {
             const target: ?u32 = switch (t) {
                 .jump, .loop => a,
-                .jump_if, .jump_if_not, .for_prep, .for_loop => b,
+                .jump_if, .jump_if_not, .for_prep, .for_loop, .try_enter => b,
                 .gfor_call => cc,
                 else => null,
             };

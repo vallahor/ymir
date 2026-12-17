@@ -3127,6 +3127,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_string_field = string_field;
     ev.on_text_table_miss = text_table_miss;
     ev.on_soft_concat = record_soft_concat;
+    ev.on_try_error = try_error;
+    ev.on_try_value = try_value;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
     try io_lib.setup(ev);
     try os_lib.setup(ev);
@@ -7717,6 +7719,43 @@ fn expect_success(ev: *Eval, out: []const Value) LuaFailure![]const Value {
         },
         else => return out,
     }
+}
+
+/// `try(expr)` whose expression raised an error: the failure table of expect="any". `text` and
+/// `error` hold the whole message, its "Next step:" lines too. An error value that is no string
+/// stays in `error`, and `text` says what it is. The run's record of a failed tool stays, as
+/// under pcall: an `error(r.error, 0)` later is still that tool's error.
+fn try_error(ev: *Eval, err: Value) LuaFailure!Value {
+    if (err.kind == .string) return expect_failure(ev, err, null);
+    const reads_as_text = switch (err.kind) {
+        .int, .float => true,
+        .table => ev.o.tables.items(.meta)[@backingInt(err.u.t)] == .text,
+        else => false,
+    };
+    const text = if (reads_as_text)
+        try lua_meta.tostring_value(ev, err)
+    else
+        try value.str_copy(&ev.o, ev.arena, try ev.arena.print(
+            "(error object is a {s} value)",
+            .{value.type_name(err)},
+        ));
+    const out = try expect_failure(ev, text, null);
+    if (err.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, out.u.t, "error", err);
+    return out;
+}
+
+/// `try(expr)` whose expression gave `v`: a tool result (a table that reads as its text) with
+/// no `ok` gets `ok = true`, as under expect="any". Any other value is the script's own (a list
+/// a data helper made, a number, a string) and stays as it is, with no `ok`.
+fn try_value(ev: *Eval, v: Value) LuaFailure!Value {
+    if (v.kind != .table) return v;
+    const index = @backingInt(v.u.t);
+    if (ev.o.tables.items(.meta)[index] != .text) return v;
+    const mt = ev.o.tables.items(.mt)[index];
+    if (mt != .none and mt != ev.string_mt) return v;
+    if (value.raw_get_str(&ev.o, v.u.t, "ok").kind != .nil) return v;
+    try value.raw_set_str(&ev.o, ev.arena, v.u.t, "ok", value.bool_value(true));
+    return v;
 }
 
 /// The call's value as its form asks, and its outcome.

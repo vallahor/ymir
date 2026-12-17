@@ -404,7 +404,9 @@ const Walk = struct {
         if (target != 0) return walk.body(target);
         if (callee.kind == .global and callee.a == 0) {
             const name = ast.name_text(callee.name);
-            if (std.meta.stringToEnum(ProtectedCall, name) != null) {
+            if (std.meta.stringToEnum(ProtectedCall, name)) |protected| {
+                // try(expr) runs nothing of its own: the calls of expr are walked as they are.
+                if (protected == .@"try") return;
                 // pcall(f, ...) runs f: f's class is the call's.
                 if (args.len == 0) return;
                 const first = ast.full(args[0]);

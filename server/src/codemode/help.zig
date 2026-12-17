@@ -593,6 +593,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "load", "load(key:string) -> the value store(key, value) kept, or nil. Not Lua's load: there " ++
         "is no code loading." },
     .{ "outcome", "outcome() -> {ms, exit?, killed?, ...} | nil: the facts of the last finished call." },
+    .{ "try", "try(expr) -> the value of expr, or when expr raises an error {ok=false, text, " ++
+        "error, rows={}, items={}, lines={}} (the table of expect=\"any\"; text and error are " ++
+        "the whole message with its Next step lines): runs one expression as a protected one, " ++
+        "so one failed call does not end the script: return {a = try(read{path=\"a\"}), " ++
+        "b = try(read{path=\"b\"})}. A tool result that passed gets ok=true; a value of the " ++
+        "script (a list, a number, a string) stays as it is and has no ok; a call that " ++
+        "returns text stays a string (expect=\"any\" gives it an ok). flat_map skips a " ++
+        "failure: flat_map(paths, function(p) return " ++
+        "try(read{path=p}) end). expr runs only inside try; try(f, x) is an error: write " ++
+        "try(f(x)), or pcall(f, x) for (ok, value)." },
     .{ "lines", "lines(path) -> iterator: for l, n in lines(path) do gives each line of a " ++
         "file and its number. For a string use s:lines() or string.lines(s)." },
     .{ "string.lines", "string.lines(s:string) -> iterator of one line each (s:lines() too): for l in " ++
@@ -1326,6 +1336,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
+    .{ "try", Arguments{ .variants = &.{
+        .{ .fields = &.{"expr"}, .required = &.{"expr"} },
+    } } },
     .{ "wait", Arguments{ .variants = &.{
         .{
             .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg", "job" },
@@ -1698,6 +1711,13 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "ask_user",
         TOOL_RETURNS_JSON,
+    },
+    .{
+        "try",
+        "[{\"mode\":\"value\",\"shape\":\"values\",\"values\":[" ++
+            "{\"name\":\"value\",\"type\":\"any\"}],\"when\":\"expr gives a value\"}," ++
+            "{\"mode\":\"failure\",\"optional\":[],\"required\":[\"ok\",\"text\",\"error\"," ++
+            "\"rows\",\"items\",\"lines\"],\"shape\":\"table\",\"when\":\"expr raises an error\"}]",
     },
     .{
         "skill",

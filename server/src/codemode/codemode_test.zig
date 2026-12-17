@@ -6682,6 +6682,24 @@ test "codemode run prefetch: parallelizes independent reads, stops at writes, dr
     );
     try testing.expect(res3.failed);
     try testing.expectEqual(@as(usize, 0), p3.starts.items.len);
+
+    // The reads under try(expr) of a returned table start together; the failed one gives its
+    // failure table and takes no call from the other.
+    var p4: Probe = .{ .gpa = testing.allocator };
+    defer p4.deinit();
+    const res4 = try codemode.run(
+        testing.allocator,
+        arena,
+        p4.catalog(),
+        "return { a = try(read{path=\"a.zig\"}), b = try(read{path=\"b.zig\", fail=true})," ++
+            " c = try(read{path=\"c.zig\"}) }",
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("{s}\n", .{res4.text});
+    try testing.expect(!res4.failed);
+    try testing.expectEqual(@as(u32, 3), p4.max_in_flight);
+    try testing.expectEqual(@as(u32, 0), p4.in_flight);
+    try testing.expectEqual(@as(usize, 3), p4.starts.items.len);
 }
 
 const stage2a_vault = @import("../vault/root.zig");
@@ -7958,6 +7976,109 @@ test "codemode: expect any gives one result shape: ok on a pass, a failure table
         "false\n0\nstring string\nfalse\n0\ntrue\ntrue",
         result.text,
     );
+}
+
+test "codemode try: a failed call gives the failure table and the script goes on" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha x\nbeta y\n" });
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try run_session_cm(arena, session.tools(), &stop,
+        \\local a = try(read{path='a.txt'})
+        \\text(type(a), a.ok)
+        \\local b = try(read{path='nope.txt'})
+        \\text(type(b), b.ok, #b.rows + #b.items + #b.lines, b.error == b.text)
+        \\text(b.text)
+        \\local t = { a = try(read{path='a.txt'}), b = try(read{path='nope.txt'}) }
+        \\text(t.a.ok, t.b.ok, t.b.error == b.error)
+        \\local paths = {'a.txt', 'nope.txt'}
+        \\local xs = flat_map(paths, function(p) return try(read{path=p}) end)
+        \\text(#xs, xs.ok)
+        \\local ys = flat_map(paths, function(p)
+        \\  return try(filter(read{path=p}, {contains='alpha'}))
+        \\end)
+        \\text(#ys, ys.ok, ys[1])
+        \\local m = map(paths, function(p) return {path=p, res=try(read{path=p})} end)
+        \\local bad = filter(m, function(x) return not x.res.ok end)
+        \\text(#bad, bad[1].path, #flat_map(m, 'res'))
+        \\local g = try(grep{pattern='alpha', path='.'})
+        \\text(type(g), g.ok)
+        \\local e = try(error({code=7}))
+        \\text(e.ok, e.error.code, e.text)
+        \\text(try(error()).text, try(1 + 1), try('s'), #try({1, 2}), try({1, 2}).ok)
+        \\local miss = try(a.output).text
+        \\text(miss:find('has no field output', 1, true) ~= nil,
+        \\  miss:find('\nNext step: read one of these fields', 1, true) ~= nil)
+        \\text(type(try(fmt('%d', 5))))
+    );
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(
+        \\table true
+        \\table false 0 true
+        \\cannot read nope.txt: Not_Exist
+        \\Nearest folder that exists: .. It has: a.txt.
+        \\true false true
+        \\2 nil
+        \\1 nil alpha x
+        \\1 nope.txt 2
+        \\table true
+        \\false 7 (error object is a table value)
+        \\(error object is a nil value) 2 s 2 nil
+        \\true true
+        \\string
+    , result.text);
+}
+
+test "codemode try: a caught write failure does not fail the run, and the next call runs" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local w = try(write{path="x", fail=true})
+        \\print(w.ok, w.text)
+        \\write{path="a.txt", content="1"}
+    , r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try expect_has(r.result.text, "false write {\"fail\":true,\"path\":\"x\"}");
+}
+
+test "codemode prefetch: the reads under try(expr) of a returned table are sites" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: @import("../lua/parser.zig") = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    const prefetch = @import("prefetch.zig");
+
+    const both = "return { a = try(read{path=\"a.zig\"}), b = try(read{path=\"b.zig\"}) }";
+    try testing.expect(try parser.parse(both, .{ .preserve_expressions = true }));
+    const sites = try prefetch.sites(arena, &parser.ast, null);
+    try testing.expectEqual(@as(usize, 2), sites.len);
+    try testing.expectEqualStrings("{\"path\":\"a.zig\"}", sites[0].args);
+    try testing.expectEqualStrings("{\"path\":\"b.zig\"}", sites[1].args);
+
+    // A local of the name is the script's function: its call ends the scan.
+    const own = "local try = f\nlocal a = try(read{path=\"a.zig\"})\n" ++
+        "local b = read{path=\"b.zig\"}";
+    try testing.expect(try parser.parse(own, .{ .preserve_expressions = true }));
+    try testing.expectEqual(@as(usize, 1), (try prefetch.sites(arena, &parser.ast, null)).len);
 }
 
 /// The tree of the grep route tests: one word in two letter cases, two extensions and three

@@ -161,6 +161,8 @@ pub fn setup(ev: *Eval) Error!void {
     };
     for (base) |b| try set_fn(ev, g, b[0], b[1]);
     ev.next_fn = value.raw_get_str(&ev.o, g, "next");
+    ev.try_fn = try builtin(ev, "try", lib_try);
+    try value.raw_set_str(&ev.o, ev.arena, g, "try", ev.try_fn);
     ev.ipairs_step = try builtin(ev, "ipairs", ipairs_step);
     const console = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, g, "console", value.table_value(console));
@@ -549,6 +551,20 @@ fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     @memmove(out[1..], r);
     out[0] = value.TRUE;
     return out;
+}
+
+/// The global `try`. A call site `try(expr)` does not call it: it runs the expression as a
+/// protected one (eval.zig `try_region`) while the global holds this function. A call that
+/// reaches it has its values already (`local t = try; t(v)`): one value gives what a
+/// `try(expr)` that did not fail gives; no value, or more than one, is an error, because
+/// `try(f, x)` would run nothing.
+fn lib_try(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    if (args.len != 1) return eval.throw(
+        ev,
+        "try(expr) takes one expression: try(f(x)), not try(f, x); pcall(f, x) calls a function",
+    );
+    return ret1(ev, try eval.try_value(ev, args[0]));
 }
 
 const testing = std.testing;

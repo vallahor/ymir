@@ -952,3 +952,107 @@ test "deep recursion stops at the call depth" {
         1,
     );
 }
+
+test "try(expr) runs its expression protected and gives the value or the failure table" {
+    try expect_run(
+        \\local n = 0
+        \\local function boom(x) n = n + 1 error("bad " .. x, 0) end
+        \\local function two() return 7, 8 end
+        \\local r = try(boom("a"))
+        \\print(r.ok, r.error, r.text, #r.rows, #r.items, #r.lines, n)
+        \\print(try(1 + 2), try("s"), try(nil), try(false), try(two()))
+        \\local a, b = try(two())
+        \\print(a, b, #{try(two())}, try(("x"):rep(3)))
+        \\local up = 10
+        \\local function va(...) return try(select("#", ...)), try(...), try(up + n) end
+        \\print(va(4, 5))
+        \\local e = try(error({code = 1}))
+        \\print(e.ok, e.error.code, e.text == "", try(error()).error, try(error(false)).error)
+        \\local C = setmetatable({}, {__close = function(_, err) print("close", err) end})
+        \\local function h() local c <close> = C; error("e", 0) end
+        \\print(try(h()).error)
+        \\local function tail() return try(error("t", 0)) end
+        \\print(tail().error, try(try(error("in", 0)).error .. "!"))
+        \\try(error("dropped", 0))
+        \\print(try({}).ok, try(boom) == boom, n)
+    ,
+        \\false bad a bad a 0 0 0 1
+        \\3 s nil false 7
+        \\7 nil 1 xxx
+        \\2 4 11
+        \\false 1 true nil false
+        \\close e
+        \\e
+        \\t in!
+        \\nil true 1
+        \\
+    , 0);
+    // after a `try`, an error outside it ends the run
+    try expect_run("local r = try(error('a', 0)) error('b' .. r.error, 0)", "error: ba\n", 1);
+}
+
+test "try is a name: a local, a changed global and a call with its values are ordinary calls" {
+    const one_expression = "try(expr) takes one expression: try(f(x)), not try(f, x); " ++
+        "pcall(f, x) calls a function";
+    try expect_run(
+        \\do local try = function(a, b) return "mine", a, b end print(try(1)) end
+        \\local function p(try) return try(2) end
+        \\print(p(function(v) return v * 2 end))
+        \\local keep = try
+        \\try = function(v) return "global", v end
+        \\print(try(3))
+        \\print(pcall(function() return try(error("eager", 0)) end))
+        \\try = keep
+        \\print(try(error("y", 0)).ok, keep(5))
+        \\print(pcall(keep))
+        \\print(pcall(function() return try(print, 1) end))
+    ,
+        \\mine 1 nil
+        \\4
+        \\global 3
+        \\false eager
+        \\false 5
+        \\
+    ++ "false " ++ one_expression ++ "\nfalse " ++ one_expression ++ "\n", 0);
+}
+
+const StopHost = struct {
+    polls: u32 = 0,
+
+    fn out(_: *anyopaque, _: host.Kind, _: []const u8) std.Io.Writer.Error!void {}
+
+    fn stop(ctx: *anyopaque) bool {
+        const s: *StopHost = @ptrCast(@alignCast(ctx));
+        s.polls += 1;
+        return s.polls > 2;
+    }
+};
+
+test "try(expr) does not catch the memory limit or a stopped run" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    const grow =
+        \\local t = {}
+        \\local function fill() while true do t[#t + 1] = string.rep('x', 1 << 16) .. #t end end
+        \\local r = try(fill())
+        \\print('caught', r.ok)
+    ;
+    const end = try run(testing.allocator, w.host(), grow, .{ .mem_limit = 1 << 20 });
+    try testing.expect(end == .failed);
+    try testing.expectEqualStrings("error: not enough memory\n", out.written());
+
+    var stop_host: StopHost = .{};
+    const spin =
+        \\local function spin() while true do end end
+        \\local r = try(spin())
+        \\print('caught', r.ok)
+    ;
+    const stopped = try run(
+        testing.allocator,
+        .{ .ctx = &stop_host, .vtable = &.{ .out = StopHost.out, .stop = StopHost.stop } },
+        spin,
+        .{},
+    );
+    try testing.expect(stopped == .stopped);
+}
