@@ -219,6 +219,101 @@ pub fn build_body(
     try w.writeByte('}');
 }
 
+pub const WsCreateOptions = struct {
+    stream_id: []const u8 = "main",
+    previous_response_id: []const u8 = "",
+    input_from: usize = 0,
+    generate: bool = true,
+};
+
+/// Writes a `response.create` client event JSON frame for OpenAI Responses WebSocket v2.
+/// Omits transport-specific HTTP fields (`stream`, `background`), supports incremental `input`
+/// via `input_from` + `previous_response_id`, and supports `generate: false` prewarm.
+pub fn build_ws_create_body(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    opts: WsCreateOptions,
+) BuildError!void {
+    try w.writeAll("{\"type\":\"response.create\",\"stream_id\":");
+    try codec.write_string(w, opts.stream_id);
+    try w.writeAll(",\"model\":");
+    try codec.write_string(w, request.model);
+    try w.writeAll(",\"store\":false");
+    if (!opts.generate) try w.writeAll(",\"generate\":false");
+    if (opts.previous_response_id.len > 0) {
+        try w.writeAll(",\"previous_response_id\":");
+        try codec.write_string(w, opts.previous_response_id);
+    }
+    try w.writeAll(",\"instructions\":\"");
+    if (request.system.is_empty()) {
+        try w.writeAll(INSTRUCTIONS_DEFAULT);
+    } else {
+        try codec.write_string_inner(w, request.system.head);
+        try codec.write_string_inner(w, request.system.tail);
+    }
+    try w.writeAll("\",\"input\":[");
+    const target = types.Producer.from_parts(descriptor.id, request.model);
+    var count: u32 = 0;
+    const from = @min(opts.input_from, request.messages.len);
+    for (request.messages[from..]) |message| {
+        for (message.blocks) |block| {
+            try write_item(
+                w,
+                scratch,
+                message.role,
+                message.mid_system,
+                message.producer,
+                target,
+                block,
+                &count,
+            );
+        }
+    }
+    try w.writeAll("],\"tools\":[");
+    for (request.tools, 0..) |tool, index| {
+        if (index > 0) try w.writeByte(',');
+        try w.writeAll("{\"type\":\"function\",\"name\":");
+        try codec.write_string(w, tool.name);
+        try w.writeAll(",\"description\":");
+        try codec.write_string(w, tool.description);
+        try w.writeAll(",\"parameters\":");
+        try w.writeAll(tool.schema);
+        try w.writeAll(",\"strict\":false}");
+    }
+    try w.writeAll("],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"include\":[\"reaso" ++
+        "ning.encrypted_content\"]");
+    if (request.cache_key.len > 0 and !descriptor.quirks.no_cache_key) {
+        try w.writeAll(",\"prompt_cache_key\":");
+        try codec.write_string(w, request.cache_key);
+    }
+    if (!descriptor.quirks.no_max_output) {
+        if (request.max_output) |max_output|
+            try w.print(",\"max_output_tokens\":{d}", .{max_output});
+    }
+    if (request.speed == .fast and !descriptor.quirks.no_fast_mode) {
+        try w.writeAll(",\"service_tier\":\"priority\"");
+    }
+    if (request.context_management.responses_compact_threshold > 0 and
+        !descriptor.quirks.no_context_management)
+    {
+        try w.print(
+            ",\"context_management\":[{{\"type\":\"compaction\",\"compact_threshold\":{d}}}]",
+            .{request.context_management.responses_compact_threshold},
+        );
+    }
+    switch (resolve_reasoning(request.model, request.thinking, request.effort)) {
+        .omit => {},
+        .summary_auto => try w.writeAll(",\"reasoning\":{\"summary\":\"auto\"}"),
+        .effort => |level| try w.print(
+            ",\"reasoning\":{{\"effort\":\"{t}\",\"summary\":\"auto\"}}",
+            .{level},
+        ),
+    }
+    try w.writeByte('}');
+}
+
 /// Writes the request body for standalone `POST /responses/compact` (stateless, no `stream`/`store`).
 pub fn build_compact_body(
     w: *Writer,

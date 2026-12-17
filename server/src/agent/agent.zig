@@ -24,6 +24,7 @@ const Writer = std.Io.Writer;
 const seam = @import("../runner/agent.zig");
 const types = @import("../providers/types.zig");
 const transport = @import("../providers/transport.zig");
+const responses_ws = @import("../providers/responses_ws.zig");
 const adapter = @import("../providers/adapter.zig");
 pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
@@ -266,6 +267,8 @@ offered_tools_arena: std.heap.ArenaAllocator,
 offered_tools: []types.ToolSchema = &.{},
 inline_tools_active: bool = false,
 /// The session's live scout records; the tools and the fold use these on the same thread.
+/// Persistent OpenAI Responses WebSocket v2 connection for this session (closed on deinit).
+ws_session: responses_ws.Session = .{},
 fold_scout_store: ?*const ScoutStore = null,
 watch_scout: ?*@import("../scout/tool.zig").Scout = null,
 /// The session's syntax finder, with the grammars available in this checkout.
@@ -850,6 +853,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
 
 pub fn deinit(native: *Native) void {
     _ = native.end_task();
+    native.ws_session.close(&native.client, native.io);
     native.ping_round_end();
     native.detached.cancel(native.io);
     native.client.deinit();
@@ -1213,6 +1217,7 @@ pub fn use_model(native: *Native, pick: ModelPick) void {
     native.config.credential = pick.credential;
     native.config.model = pick.model;
     if (previous.matches_target(next) != true) native.history.model_changed();
+    if (previous.matches_target(next) != true) native.ws_session.reset_chain();
     native.keepwarm = .{ .enabled = native.config.keepwarm and pick.descriptor.flags.keepwarm };
     native.effort.up = false;
     if (native.rewrite == .none) native.rewrite = .rewind;
@@ -1536,6 +1541,7 @@ pub fn invalidate_history(native: *Native) void {
     native.skill_fold_floor = null;
     native.deferred_fold_due = false;
     native.history_loaded = false;
+    native.ws_session.reset_chain();
 }
 
 /// Reads the history from the log before the first request. A refusal leaves the history
@@ -2891,6 +2897,14 @@ fn call_once(
             collect.last_request = time;
         }
     }
+    var effective_opts = call_options;
+    if (collect.lines != null and
+        native.config.descriptor.wire == .responses and
+        native.config.descriptor.flags.responses_websocket and
+        effective_opts.responses_ws == null)
+    {
+        effective_opts.responses_ws = &native.ws_session;
+    }
     return transport.call_measured(
         &native.client,
         &native.detached,
@@ -2901,7 +2915,7 @@ fn call_once(
         credential,
         abort,
         collect.sink(),
-        call_options,
+        effective_opts,
         &times,
     );
 }
@@ -3887,6 +3901,7 @@ fn fold_run(
         span_rows,
     );
     try native.history.fold(note, keep, retained);
+    native.ws_session.reset_chain();
     // Message 0 now carries `access_raw` (or 0 bytes when off); keep `access_known` in sync so
     // the post-fold turn stays cached and does not emit a duplicate turn delta.
     native.access_known.clearRetainingCapacity();
@@ -4017,6 +4032,7 @@ fn try_server_compaction(
     native.fold_bytes = summary_text.len;
     native.clear_context_tokens();
     native.fold_noticed = false;
+    native.ws_session.reset_chain();
     const tokens_after = fold.scale_tokens(
         fold.tokens(try native.context_view(arena, false)),
         ratio,
@@ -4772,6 +4788,7 @@ fn rewind_after(native: *Native) TurnError!void {
             const kept_blocks = messages[at - 1].blocks.len;
             // `messages` and `dropped` point into the old arena: no use after this.
             try native.history.truncate(at);
+            native.ws_session.reset_chain();
             native.fold_bare = @min(native.fold_bare, @as(u32, @intCast(at)));
             if (native.log.append_fn != null) {
                 native.message_rows.shrinkRetainingCapacity(

@@ -464,7 +464,7 @@ pub const Sink = struct {
     /// The next attempt starts, after the wait.
     attempt_again: ?*const fn (context: *anyopaque) void = null,
 
-    fn send(sink: Sink, event: Event) void {
+    pub fn send(sink: Sink, event: Event) void {
         sink.function(sink.context, event);
     }
 };
@@ -551,6 +551,7 @@ pub const Wait = struct {
 
 const provider_hook = @import("../plugin/provider_hook.zig");
 
+const responses_ws = @import("responses_ws.zig");
 /// One retained hook result for a request and its login resend.
 pub const HookRequest = struct {
     arena: std.mem.Allocator,
@@ -578,6 +579,8 @@ pub const Options = struct {
     call_body: []const u8 = "",
     /// `YMIR_HTTP_LOG`: one line per attempt goes to this file. Empty: off.
     http_log: []const u8 = "",
+    /// Persistent OpenAI Responses WebSocket v2 session; null disables WebSocket mode.
+    responses_ws: ?*responses_ws.Session = null,
 };
 
 /// What happened, for the caller's stats. The events went to the sink.
@@ -801,6 +804,49 @@ pub fn call_measured(
     const entered = std.Io.Timestamp.now(io, .awake);
     const sent = try request_for(request, descriptor, options.mode);
     var refused = lookups.refused(io, descriptor.id, sent.model);
+    // Attempt OpenAI Responses WebSocket v2 when enabled on descriptor & session; falls back
+    // seamlessly to HTTP SSE on upgrade refusal (e.g. HTTP 426) or connect error before events.
+    if (descriptor.wire == .responses and
+        descriptor.flags.responses_websocket and
+        options.mode == .normal and
+        options.provider == null and
+        options.hook_request == null)
+    {
+        if (options.responses_ws) |ws| {
+            if (!ws.fallback_http) {
+                if (responses_ws.call_turn(
+                    ws,
+                    client,
+                    detached,
+                    lookups,
+                    gpa,
+                    &sent,
+                    descriptor,
+                    credential,
+                    refused,
+                    abort,
+                    sink,
+                    options.base_url,
+                )) |ws_outcome| {
+                    return ws_outcome;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Cancelled => {
+                        var outcome: Outcome = .{};
+                        _ = cancel_early(sink, &outcome);
+                        return outcome;
+                    },
+                    error.UpgradeFallback, error.ConnectFailed => {
+                        ws.fallback_http = true;
+                    },
+                    else => {
+                        // Mid-turn protocol/socket drop falls back cleanly to HTTP SSE on next attempt.
+                        ws.close(client, io);
+                    },
+                }
+            }
+        }
+    }
     var body = try adapter.body_alloc_refused(gpa, &sent, descriptor, refused);
     defer gpa.free(body);
     var target = descriptor.*;

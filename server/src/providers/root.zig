@@ -9,6 +9,7 @@ pub const tool_args = @import("tool_args.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const chat = @import("chat.zig");
 pub const responses = @import("responses.zig");
+pub const responses_ws = @import("responses_ws.zig");
 pub const adapter = @import("adapter.zig");
 pub const recover = @import("recover.zig");
 pub const transport = @import("transport.zig");
@@ -27,6 +28,7 @@ test {
         anthropic,
         chat,
         responses,
+        responses_ws,
         adapter,
         recover,
         transport,
