@@ -811,3 +811,90 @@ test "codemode description: tailored done{} examples go only to agents that use 
     try testing.expect(std.mem.find(u8, rev, "verdict=\"changes\"") != null);
     try testing.expect(std.mem.find(u8, rev, "blockers={{path=") != null);
 }
+
+fn has_balanced_delimiters(text: []const u8) bool {
+    var parens: i32 = 0;
+    var braces: i32 = 0;
+    for (text) |c| {
+        switch (c) {
+            '(' => parens += 1,
+            ')' => {
+                parens -= 1;
+                if (parens < 0) return false;
+            },
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                if (braces < 0) return false;
+            },
+            else => {},
+        }
+    }
+    return parens == 0 and braces == 0;
+}
+
+fn has_forbidden_lua_tostring(text: []const u8) bool {
+    const needle = "to" ++ "string(";
+    const never = "never ";
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, needle)) |start| : (from = start + 1) {
+        if (start >= never.len and
+            std.ascii.eqlIgnoreCase(text[start - never.len .. start], never))
+        {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+test "codemode description: structural integrity guards against prompt truncation and regressions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const forms = [_]Options{
+        .{ .form = .main },
+        .{ .form = .orchestrator },
+        .{ .form = .subagent, .report = true },
+        .{ .form = .subagent, .report = false },
+        .{ .form = .oracle },
+    };
+    for (forms) |opts| {
+        const desc = try build(arena, opts);
+        try testing.expect(has_balanced_delimiters(desc));
+        try testing.expect(!has_forbidden_lua_tostring(desc));
+        // Edit recipes must teach tagged [=edit[...]=edit], never legacy [=[...]=].
+        try testing.expect(std.mem.find(u8, desc, "replace=[=[") == null);
+        try testing.expect(std.mem.find(u8, desc, "before|after=[=[") == null);
+        // NOTES_LINE must retain its full Forms opening (guards against truncated paren lines).
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "Forms: run/check/tests default to expect=\"ok\"",
+        ) != null);
+    }
+
+    // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
+    const main_desc = try build(arena, .{ .form = .main });
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "a 2nd concurrent raw subagent.code from main is refused: " ++
+            "use workflow.start or subagent.orchestrator.",
+    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
+
+    const orch_desc = try build(arena, .{ .form = .orchestrator });
+    try testing.expect(std.mem.find(u8, orch_desc, "Never poll children") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        orch_desc,
+        "msg{to?=parent, text}; wait{mail=true}.",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        orch_desc,
+        "Waits (strict; card: help{load=\"waits\"})",
+    ) != null);
+}

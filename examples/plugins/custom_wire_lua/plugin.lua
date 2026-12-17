@@ -79,7 +79,7 @@ local function stream(input, config)
       events[#events + 1] = {type = "stop", delta = state.next_tool > 0 and "toolUse" or "stop"}
       state.stopped = true
     else
-      error("custom-wire: unknown NDJSON record kind " .. tostring(kind))
+      error("custom-wire: unknown NDJSON record kind " .. (kind or "nil"))
     end
   end
   assert(not input.final or state.stopped, "custom-wire: stream ended without a terminal record")

@@ -109,6 +109,14 @@ pub fn entity_schema_text(arena: Allocator, from_name: []const u8) Allocator.Err
         if (i != 0) w.writeAll(", ") catch return error.OutOfMemory;
         w.writeAll(@tagName(field.name)) catch return error.OutOfMemory;
     }
+    if (entity.shown.len > 0 and entity.shown.len < entity.fields.len) {
+        w.writeAll("\ndefault columns: ") catch return error.OutOfMemory;
+        for (entity.shown, 0..) |shown_field, i| {
+            if (i != 0) w.writeAll(", ") catch return error.OutOfMemory;
+            w.writeAll(@tagName(shown_field)) catch return error.OutOfMemory;
+        }
+        w.writeAll(" (pass select={...} for other columns)") catch return error.OutOfMemory;
+    }
     if (entity.relations.len > 0) {
         w.writeAll("\nrelations: ") catch return error.OutOfMemory;
         for (entity.relations, 0..) |rel, i| {
@@ -1432,6 +1440,15 @@ pub fn field_names_of(arena: Allocator, from_name: []const u8) Allocator.Error!?
     return names;
 }
 
+/// True when `from_name` is a known Ymir query entity that declares `field_name` in its schema.
+pub fn entity_has_field(from_name: []const u8, field_name: []const u8) bool {
+    const from = std.meta.stringToEnum(From, from_name) orelse return false;
+    const field = std.meta.stringToEnum(Field, field_name) orelse return false;
+    for (entities.get(from).fields) |col| {
+        if (col.name == field) return true;
+    }
+    return false;
+}
 fn entity_field_names(builder: *Builder) Allocator.Error![]const []const u8 {
     const entity = entities.get(builder.from);
     const names = try builder.arena.alloc([]const u8, entity.fields.len);
@@ -4111,6 +4128,9 @@ pub fn render_formatted(
             try meta_extra.writer.writeAll("null");
         }
         try meta_extra.writer.print(",\"project\":{f}}},", .{std.json.fmt(src.project, .{})});
+    }
+    if (source) |src_from| {
+        try meta_extra.writer.print("\"entity\":{f},", .{std.json.fmt(@tagName(src_from), .{})});
     }
     if (opts.qid.len != 0) {
         try meta_extra.writer.print("\"qid\":{f},", .{std.json.fmt(opts.qid, .{})});

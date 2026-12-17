@@ -1065,7 +1065,15 @@ const SharedUi = struct {
     vt: *std.Build.Module,
 };
 
-const SERVER_LINT_PATHS = [_][]const u8{ "server", "shared", "tools", "build.zig" };
+const SERVER_LINT_PATHS = [_][]const u8{
+    "server",
+    "shared",
+    "tools",
+    "build.zig",
+    ".agents/skills",
+    ".ymir/workflows",
+    "examples",
+};
 const TUI_LINT_PATHS = [_][]const u8{ "ui/client", "ui/tui" };
 const GUI_UI_LINT_PATHS = [_][]const u8{ "ui/client", "ui/ymui", "ui/app", "ui/gui" };
 const GUI_TOOL_LINT_PATHS = [_][]const u8{

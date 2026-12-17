@@ -30,8 +30,8 @@ const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../subagent/red_green.zig");
 const git_ops = @import("../git/ops.zig");
 const query_sql = @import("../runner/query_sql.zig");
+const subagent_query = @import("../subagent/query.zig");
 const os_tag = @import("builtin").os.tag;
-
 const Eval = eval.Eval;
 const Value = value.Value;
 const TableId = value.TableId;
@@ -2063,6 +2063,7 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     }
     if (shown_count > 0) try pick_known(
         ev,
+        if (result) r.u.t else null,
         if (single) r.u.t else all,
         single,
         shown_count,
@@ -2170,9 +2171,12 @@ fn item_keys(ev: *Eval, t: TableId, keys: *std.ArrayList([]const u8)) LuaFailure
 }
 
 /// A field that no shown item has and no result kind keeps is an error that lists the fields
-/// the items have.
+/// the items have. For `query{from=...}` results (`columns` + `entity`), selected SQL columns are
+/// accepted even when all values are nil, and valid schema columns omitted from the default
+/// projection name `select={...}`.
 fn pick_known(
     ev: *Eval,
+    outer: ?TableId,
     all: TableId,
     single: bool,
     count: i64,
@@ -2184,13 +2188,35 @@ fn pick_known(
         const item = if (single) value.table_value(all) else at(ev, all, i);
         try item_keys(ev, item.u.t, &keys);
     }
+    var entity_name: ?[]const u8 = null;
+    if (outer) |tbl| {
+        const cols = get(ev, tbl, "columns");
+        if (is_table(ev, cols)) {
+            const col_n = value.raw_len(&ev.o, cols.u.t);
+            var ci: i64 = 1;
+            while (ci <= col_n) : (ci += 1) {
+                const col = at(ev, cols.u.t, ci);
+                if (col.kind == .string) try keys.append(ev.arena, value.as_str(&ev.o, col));
+            }
+        }
+        const ent = get(ev, tbl, "entity");
+        if (ent.kind == .string) entity_name = value.as_str(&ev.o, ent);
+    }
     var missing: std.ArrayList([]const u8) = .empty;
+    var unselected: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
-        if (contains(&PICK_KNOWN, field) or contains(keys.items, field)) continue;
+        if (contains(keys.items, field)) continue;
+        if (entity_name == null and contains(&PICK_KNOWN, field)) continue;
         if (pick_path_found(ev, all, single, count, field)) continue;
+        if (entity_name) |ent| {
+            if (subagent_query.entity_has_field(ent, field)) {
+                if (!contains(unselected.items, field)) try unselected.append(ev.arena, field);
+                continue;
+            }
+        }
         if (!contains(missing.items, field)) try missing.append(ev.arena, field);
     }
-    if (missing.items.len == 0) return;
+    if (missing.items.len == 0 and unselected.items.len == 0) return;
     // The keys the rows have come first; the kept fields of an AST or grep row (a row with
     // path, line or symbol) come after them, only for such rows.
     var names: std.ArrayList([]const u8) = .empty;
@@ -2198,23 +2224,50 @@ fn pick_known(
         if (!contains(names.items, k)) try names.append(ev.arena, k);
     }
     std.mem.sort([]const u8, names.items, {}, text_less);
-    const ast_like = contains(keys.items, "path") or contains(keys.items, "line") or
-        contains(keys.items, "symbol");
+    const ast_like = entity_name == null and (contains(keys.items, "path") or
+        contains(keys.items, "line") or contains(keys.items, "symbol"));
     if (ast_like) for (PICK_KNOWN) |k| {
         if (!contains(names.items, k)) try names.append(ev.arena, k);
     };
+    const fields_list = try std.mem.join(ev.arena, ", ", names.items);
+    if (unselected.items.len > 0) {
+        const ent = entity_name.?;
+        const unsel_list = try std.mem.join(ev.arena, ", ", unselected.items);
+        if (missing.items.len == 0) {
+            return eval.throw(
+                ev,
+                try ev.arena.print(
+                    "pick: field {s} not in query{{from=\"{s}\"}} columns; fields: {s}; " ++
+                        "pass select={{...}} to query{{from=\"{s}\"}}",
+                    .{ unsel_list, ent, fields_list, ent },
+                ),
+            );
+        }
+        return eval.throw(
+            ev,
+            try ev.arena.print(
+                "pick: unknown field {s}; unselected schema field {s} " ++
+                    "(pass select={{...}} to query{{from=\"{s}\"}}); fields: {s}",
+                .{
+                    try std.mem.join(ev.arena, ", ", missing.items),
+                    unsel_list,
+                    ent,
+                    fields_list,
+                },
+            ),
+        );
+    }
     return eval.throw(
         ev,
         try ev.arena.print(
             "pick: unknown field {s}; fields: {s}",
             .{
                 try std.mem.join(ev.arena, ", ", missing.items),
-                try std.mem.join(ev.arena, ", ", names.items),
+                fields_list,
             },
         ),
     );
 }
-
 fn contains(list: []const []const u8, s: []const u8) bool {
     for (list) |x| {
         if (std.mem.eql(u8, x, s)) return true;

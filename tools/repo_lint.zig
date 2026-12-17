@@ -12,6 +12,8 @@
 //! - `direct_process_spawn` (fail): direct `std.process.spawn`, `std.process.run`, or
 //!   `common.run` in `tools/` or `*_test.zig` outside the named allowlist (route through
 //!   `shared/safe_root.zig` isolated-spawn helpers).
+//! - `lua_tostring` (fail): Lua `tostring(` in `server/src/prompts/`, `.agents/skills/`,
+//!   `.ymir/workflows/`, or `examples/` (lesson 414; `"never tostring("` prose is allowed).
 //! - `camel_case_fn` (review): camelCase Zig function declarations (non-failing; `extern fn`
 //!   foreign ABI declarations are skipped).
 //!
@@ -27,11 +29,17 @@ pub const Rule = enum {
     embed_lua,
     forbidden_word,
     direct_process_spawn,
+    lua_tostring,
     camel_case_fn,
 
     pub fn level(rule: Rule) Level {
         return switch (rule) {
-            .script_file, .embed_lua, .forbidden_word, .direct_process_spawn => .fail,
+            .script_file,
+            .embed_lua,
+            .forbidden_word,
+            .direct_process_spawn,
+            .lua_tostring,
+            => .fail,
             .camel_case_fn => .review,
         };
     }
@@ -93,12 +101,18 @@ const ALLOWED_DIRECT_PROCESS_FILES = [_][]const u8{
     "tools/verify_table.zig",
 };
 const SKILLS_PREFIX = ".agents/skills/";
+const PROMPTS_PREFIX = "server/src/prompts/";
+const LUA_TOSTRING_SCRIPT_PREFIXES = [_][]const u8{
+    ".ymir/workflows/",
+    "examples/",
+};
+const LUA_TOSTRING_NEEDLE = "to" ++ "string(";
+const NEVER_PREFIX = "never ";
 const GIT_LIST_BYTES_MAX = 16 * 1024 * 1024;
 const SOURCE_BYTES_MAX = 16 * 1024 * 1024;
 const TRACKED_FILES_MAX = 200_000;
 const GIT_SECONDS_MAX = 120;
 const EMBED_FILE_BUILTIN = "@embedFile";
-
 const CliFlag = enum {
     quiet,
     end_flags,
@@ -248,7 +262,7 @@ pub const Report = struct {
         try out.print(
             "repo_lint: {d} fail, {d} review " ++
                 "(script_file={d} embed_lua={d} forbidden_word={d} " ++
-                "direct_process_spawn={d} camel_case_fn={d})\n",
+                "direct_process_spawn={d} lua_tostring={d} camel_case_fn={d})\n",
             .{
                 self.fail_total(),
                 self.review_total(),
@@ -256,6 +270,7 @@ pub const Report = struct {
                 self.counts.get(.embed_lua),
                 self.counts.get(.forbidden_word),
                 self.counts.get(.direct_process_spawn),
+                self.counts.get(.lua_tostring),
                 self.counts.get(.camel_case_fn),
             },
         );
@@ -288,6 +303,33 @@ fn is_embed_lua_allowed(path: []const u8) bool {
     return false;
 }
 
+fn is_lua_tostring_zig_path(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, PROMPTS_PREFIX);
+}
+
+fn is_lua_tostring_script_path(path: []const u8) bool {
+    if (!ends_with_ignore_case(path, ".lua")) return false;
+    for (LUA_TOSTRING_SCRIPT_PREFIXES) |prefix| {
+        if (std.mem.startsWith(u8, path, prefix)) return true;
+    }
+    return false;
+}
+
+fn has_lua_tostring(text: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, LUA_TOSTRING_NEEDLE)) |start| : (from = start + 1) {
+        const left_ok = start == 0 or !(std.ascii.isAlphanumeric(text[start - 1]) or
+            text[start - 1] == '_');
+        if (!left_ok) continue;
+        if (start >= NEVER_PREFIX.len and
+            std.ascii.eqlIgnoreCase(text[start - NEVER_PREFIX.len .. start], NEVER_PREFIX))
+        {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
 fn needs_isolated_process_check(path: []const u8) bool {
     const in_scope = std.mem.startsWith(u8, path, "tools/") or
         std.mem.endsWith(u8, path, "_test.zig");
@@ -424,6 +466,7 @@ pub fn scan_zig_source(
 
     const check_embed = !is_embed_lua_allowed(path);
     const check_spawn = needs_isolated_process_check(path);
+    const check_tostring = is_lua_tostring_zig_path(path);
     var tokenizer: std.zig.Tokenizer = .init(src);
     var prev_end: usize = 0;
     var line: u32 = 1;
@@ -480,9 +523,28 @@ pub fn scan_zig_source(
                         }
                     }
                 }
+                if (check_tostring and has_lua_tostring(tok_text)) {
+                    try result.hits.append(gpa, .{
+                        .rule = .lua_tostring,
+                        .line = tok_line,
+                        .detail = "forbidden Lua tostring call in prompts (lesson 414)",
+                    });
+                }
                 embed_state = .idle;
                 spawn_state = .idle;
                 fn_state = if (fn_state == .after_extern) .after_extern_abi else .idle;
+            },
+            .multiline_string_literal_line => {
+                if (check_tostring and has_lua_tostring(tok_text)) {
+                    try result.hits.append(gpa, .{
+                        .rule = .lua_tostring,
+                        .line = tok_line,
+                        .detail = "forbidden Lua tostring call in prompts (lesson 414)",
+                    });
+                }
+                embed_state = .idle;
+                fn_state = .idle;
+                spawn_state = .idle;
             },
             .keyword_extern => {
                 embed_state = .idle;
@@ -569,6 +631,27 @@ pub fn scan_skill_source(
     return out;
 }
 
+pub fn scan_text_tostring(
+    gpa: std.mem.Allocator,
+    src: []const u8,
+) std.mem.Allocator.Error!std.ArrayList(Hit) {
+    var out: std.ArrayList(Hit) = .empty;
+    errdefer out.deinit(gpa);
+
+    var line_num: u32 = 1;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |raw_line| : (line_num += 1) {
+        const clean = std.mem.trimEnd(u8, raw_line, "\r");
+        if (has_lua_tostring(clean)) {
+            try out.append(gpa, .{
+                .rule = .lua_tostring,
+                .line = line_num,
+                .detail = "forbidden Lua tostring call (lesson 414)",
+            });
+        }
+    }
+    return out;
+}
 fn git_ls_files(init: std.process.Init, paths: []const []const u8) ![]u8 {
     const argv = try build_git_argv(init.arena.allocator(), paths);
     const result = try std.process.run(init.gpa, init.io, .{
@@ -651,6 +734,22 @@ fn lint_tracked_path(
         var hits = try scan_skill_source(init.gpa, src);
         defer hits.deinit(init.gpa);
         try report.apply_forbidden(out, path, hits.items, allow_forbidden_budget(path));
+        var ts_hits = try scan_text_tostring(init.gpa, src);
+        defer ts_hits.deinit(init.gpa);
+        for (ts_hits.items) |hit| {
+            try report.emit(out, path, hit.rule, hit.line, hit.detail);
+        }
+        return;
+    }
+
+    if (is_lua_tostring_script_path(path)) {
+        const src = try read_tracked_file_z(init, path) orelse return;
+        defer init.gpa.free(src);
+        var ts_hits = try scan_text_tostring(init.gpa, src);
+        defer ts_hits.deinit(init.gpa);
+        for (ts_hits.items) |hit| {
+            try report.emit(out, path, hit.rule, hit.line, hit.detail);
+        }
     }
 }
 
@@ -985,4 +1084,37 @@ test "repo_lint: parse_args and build_git_argv handle flags and optional path sc
 
     try std.testing.expectError(error.Usage, parse_args(arena, &.{ "repo_lint", "--bogus" }));
     try std.testing.expectError(error.Usage, parse_args(arena, &.{ "repo_lint", "" }));
+}
+
+test "repo_lint: lua_tostring fails in prompts, skills, and workflow/example Lua" {
+    const gpa = std.testing.allocator;
+    const prompt_bad = "const s = \"text(" ++ LUA_TOSTRING_NEEDLE ++ "n))\";\n";
+    var bad_scan = try scan_zig_source(gpa, "server/src/prompts/hints.zig", prompt_bad);
+    defer bad_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), bad_scan.hits.items.len);
+    try std.testing.expectEqual(Rule.lua_tostring, bad_scan.hits.items[0].rule);
+
+    // Prohibition prose and non-prompt Zig files stay clean.
+    const prompt_ok = "const s = \"never " ++ LUA_TOSTRING_NEEDLE ++ ") or never " ++
+        LUA_TOSTRING_NEEDLE ++ "x)\";\n";
+    var ok_scan = try scan_zig_source(gpa, "server/src/prompts/codemode.zig", prompt_ok);
+    defer ok_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), ok_scan.hits.items.len);
+
+    const zig_fn_ok = "fn f() void { _ = " ++ LUA_TOSTRING_NEEDLE ++ "ev, v); }\n";
+    var fn_scan = try scan_zig_source(gpa, "server/src/prompts/codemode.zig", zig_fn_ok);
+    defer fn_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), fn_scan.hits.items.len);
+
+    var skill_hits = try scan_text_tostring(
+        gpa,
+        "never " ++ LUA_TOSTRING_NEEDLE ++ ")\nlocal x = " ++ LUA_TOSTRING_NEEDLE ++ "y)\n",
+    );
+    defer skill_hits.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), skill_hits.items.len);
+    try std.testing.expectEqual(@as(u32, 2), skill_hits.items[0].line);
+    try std.testing.expect(is_lua_tostring_script_path("examples/plugins/a/plugin.lua"));
+    try std.testing.expect(is_lua_tostring_script_path(".ymir/workflows/lane.lua"));
+    try std.testing.expect(!is_lua_tostring_script_path("server/tests/parity/a.lua"));
+    try std.testing.expectEqual(Level.fail, Rule.lua_tostring.level());
 }

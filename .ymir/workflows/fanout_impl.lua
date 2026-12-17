@@ -4,7 +4,7 @@ if #slices == 0 then return { ok = false, error = "args.slices is required" } en
 local ids = {}
 for i, slice in ipairs(slices) do
   local tbl = type(slice) == "table"
-  local task = tbl and slice.task or tostring(slice)
+  local task = tbl and slice.task or ("" .. slice)
   local name = (tbl and slice.name) or ("slice-" .. i)
   local sq = (tbl and slice.query) or args.query
   local skip = (tbl and slice.query_skip) or args.query_skip or "workflow blueprint"

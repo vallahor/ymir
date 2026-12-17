@@ -52,10 +52,17 @@ const Rule = enum {
     /// Privacy: a hardcoded local user home path (`/Users/<name>/`, `/home/<name>/`, or
     /// `<drive>:\Users\<name>\`) outside synthetic test placeholders.
     local_path_leak,
+    /// Lesson 414: Lua `tostring(` in codemode prompts, examples, scripts, or new test snippets.
+    lua_tostring,
 
     fn level(rule: Rule) Level {
         return switch (rule) {
-            .line_long, .catch_empty, .dead_coordination_cli, .local_path_leak => .fail,
+            .line_long,
+            .catch_empty,
+            .dead_coordination_cli,
+            .local_path_leak,
+            .lua_tostring,
+            => .fail,
             .any_error,
             .any_type,
             .error_set_inferred,
@@ -152,9 +159,11 @@ fn scan_line(line: []const u8) Hits {
                 if (before[1] == .keyword_test) hits.insert(.inline_test_large_file);
                 if (has_stale_codemode_api(text)) hits.insert(.stale_codemode_api);
                 if (has_dead_coordination_cli(text)) hits.insert(.dead_coordination_cli);
+                if (has_lua_tostring(text)) hits.insert(.lua_tostring);
             },
             .multiline_string_literal_line => {
                 if (has_dead_coordination_cli(text)) hits.insert(.dead_coordination_cli);
+                if (has_lua_tostring(text)) hits.insert(.lua_tostring);
             },
             else => {},
         }
@@ -220,6 +229,24 @@ fn has_dead_coordination_cli(literal: []const u8) bool {
                 !is_word_byte(form[form.len - 1]) or !is_word_byte(literal[end]);
             if (left_ok and right_ok) return true;
         }
+    }
+    return false;
+}
+const LUA_TOSTRING_NEEDLE = "to" ++ "string(";
+const NEVER_PREFIX = "never ";
+
+/// True when a Zig string literal holds a Lua `tostring(` call (outside `"never tostring("`).
+fn has_lua_tostring(literal: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, literal, from, LUA_TOSTRING_NEEDLE)) |start| : (from = start + 1) {
+        const left_ok = start == 0 or !is_word_byte(literal[start - 1]);
+        if (!left_ok) continue;
+        if (start >= NEVER_PREFIX.len and
+            std.ascii.eqlIgnoreCase(literal[start - NEVER_PREFIX.len .. start], NEVER_PREFIX))
+        {
+            continue;
+        }
+        return true;
     }
     return false;
 }
@@ -376,6 +403,10 @@ const Report = struct {
         // A test may name a dead form, and so may a tool that finds one.
         if (in_test or !std.mem.startsWith(u8, path, "server/")) {
             found.remove(.dead_coordination_cli);
+        }
+        // Only the Lua 5.4 VM core tests standard Lua `tostring()` semantics itself.
+        if (std.mem.startsWith(u8, path, "server/src/lua/")) {
+            found.remove(.lua_tostring);
         }
         var hits = found.iterator();
         while (hits.next()) |rule| {
@@ -1412,4 +1443,31 @@ test "diff lint: local_path_leak fails on hardcoded user home paths" {
     try expect_hits("    const fmt_ok = \"/Users/{s}/project\";", &.{});
     try expect_hits("    const env_ok = \"/home/$USER/project\";", &.{});
     try std.testing.expectEqual(.fail, Rule.local_path_leak.level());
+}
+test "diff lint: lua_tostring fails on newly added Lua tostring calls in string literals" {
+    try expect_hits("    const s = \"return " ++ LUA_TOSTRING_NEEDLE ++ "x)\";", &.{.lua_tostring});
+    try expect_hits("        \\\\text(" ++ LUA_TOSTRING_NEEDLE ++ "n))", &.{.lua_tostring});
+    // Zig function calls, prohibition prose, and comments stay clean.
+    try expect_hits("    const s = try " ++ LUA_TOSTRING_NEEDLE ++ "ev, val);", &.{});
+    try expect_hits("    const p = \"never " ++ LUA_TOSTRING_NEEDLE ++ ")\";", &.{});
+    try expect_hits("    const p2 = \"never " ++ LUA_TOSTRING_NEEDLE ++ "x)\";", &.{});
+    try expect_hits("    // do not call " ++ LUA_TOSTRING_NEEDLE ++ "x)", &.{});
+    try std.testing.expectEqual(.fail, Rule.lua_tostring.level());
+
+    var report: Report = .{};
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try scan_diff(&report, &out.writer, "diff --git a/server/src/codemode/foo_test.zig " ++
+        "b/server/src/codemode/foo_test.zig\n" ++
+        "--- a/server/src/codemode/foo_test.zig\n" ++
+        "+++ b/server/src/codemode/foo_test.zig\n" ++
+        "@@ -1,0 +2,1 @@\n" ++
+        "+    const code = \"return " ++ LUA_TOSTRING_NEEDLE ++ "1)\";\n" ++
+        "diff --git a/server/src/lua/lib_test.zig b/server/src/lua/lib_test.zig\n" ++
+        "--- a/server/src/lua/lib_test.zig\n" ++
+        "+++ b/server/src/lua/lib_test.zig\n" ++
+        "@@ -1,0 +2,1 @@\n" ++
+        "+    const code = \"return " ++ LUA_TOSTRING_NEEDLE ++ "1)\";\n", null);
+    try std.testing.expectEqual(1, report.counts.get(.lua_tostring));
+    try std.testing.expect(std.mem.find(u8, out.written(), "foo_test.zig:2: lua_tostring") != null);
 }

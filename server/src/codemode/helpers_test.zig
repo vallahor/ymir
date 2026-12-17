@@ -1737,6 +1737,25 @@ test "codemode helpers: pick keeps the fields of each item" {
             .source = "return select(2, pcall(pick, {{a={b=1}}}, 'a.zz'))",
             .text = "pick: unknown field a.zz; fields: a",
         },
+        // query{from=...} results: selected SQL columns are valid even when every row has nil,
+        // unselected schema columns suggest select={...}, and bogus names stay unknown.
+        .{
+            .source = "local r = pick({entity='runs', columns={'id','worktree'}, " ++
+                "rows={{id='r1'}}}, {'id','worktree'}) return json.encode(r.items)",
+            .text = "[{\"id\":\"r1\"}]",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {entity='runs', " ++
+                "columns={'id','state'}, rows={{id='r1',state='done'}}}, " ++
+                "{'id','kind','model','worktree'}))",
+            .text = "pick: field kind, model, worktree not in query{from=\"runs\"} columns; " ++
+                "fields: id, state; pass select={...} to query{from=\"runs\"}",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {entity='runs', " ++
+                "columns={'id','state'}, rows={{id='r1',state='done'}}}, {'zz'}))",
+            .text = "pick: unknown field zz; fields: id, state",
+        },
     });
 }
 
