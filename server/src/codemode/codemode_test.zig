@@ -9899,6 +9899,7 @@ test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, 
 }
 test "codemode dispatch: unit normalized key equality and unambiguous resolution" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     try testing.expect(codemode.normalized_key_eql("resolve-library-id", "ResolveLibraryId"));

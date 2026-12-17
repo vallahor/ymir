@@ -284,7 +284,7 @@ The index gives the same numbers as the file tools:
 4. Give it a default column list and pass its rows through `server/src/scout/file_query.zig:run_pipeline`. The
    pipeline gives `where`, `group`, `agg`, `order`, `limit`, the column check and the TOON text.
 5. Keep within `Bounds`: set `truncated` (or a `Partial` reason) when a cap stops the read.
-6. Update the contract text: the table lists in `server/src/codemode/description.zig:HEAD_FAILURES`,
+6. Update the contract text: the table lists in `server/src/prompts/codemode.zig:QUERY_LINE`,
    `server/src/codemode/help.zig:SIGNATURES`, `server/src/codemode/hint.zig:QUERY_ENTITY_NAMES` and
    `server/src/runner/coordination.zig:unknown_table_error`.
 7. Update the goldens that show the contract text

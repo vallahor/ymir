@@ -3321,6 +3321,7 @@ test "host: ephemeral host runs while global state lock is held and cleans up it
     const state = try paths.real_path(gpa, io, base);
     defer gpa.free(state);
     const shared_dir = try paths.join(gpa, .native, &.{ state, "run", "host" });
+    defer gpa.free(shared_dir);
     try std.Io.Dir.cwd().createDirPath(io, shared_dir);
     const shared_lock_path = try paths.join(gpa, .native, &.{ shared_dir, host.STATE_LOCK_FILE });
     defer gpa.free(shared_lock_path);

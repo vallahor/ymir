@@ -866,7 +866,7 @@ fn tui_screen(ctx: *Ctx, vars: Vars) Fatal!void {
     defer h.deinit(ctx.gpa);
     const screen: Screen = .{ .ctx = ctx, .h = h };
     const started: Io.Timestamp = .now(ctx.io, .awake);
-    if (!try screen.wait_for("tui: the prompt and idle footer show", "| idle")) return;
+    if (!try screen.wait_for("tui: the prompt and idle footer show", "Ask anything")) return;
     try screen.send("/new\r");
     const empty = try h.wait_text(ctx.gpa, ctx.io, "SMOKE-DONE", .gone, SCREEN_MS);
     try ctx.check("tui: /new opens an empty chat", empty == .done, try ctx.arena.print("{s}{s}", .{
@@ -874,18 +874,27 @@ fn tui_screen(ctx: *Ctx, vars: Vars) Fatal!void {
     }));
     if (empty != .done) return;
     try screen.send("/settings\r");
-    if (!try screen.wait_for("tui: /settings opens", "Settings / Model")) return;
-    try screen.send("\t\t\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\r");
-    if (!try screen.wait_for("tui: settings set access mode", "| auto |")) return;
+    if (!try screen.wait_for("tui: /settings opens", "[1 General]")) return;
+    if (!try screen.wait_for("tui: settings shows access mode", "Access mode")) return;
+    try screen.send("\x1b");
+    const closed = try h.wait_text(ctx.gpa, ctx.io, "[1 General]", .gone, SCREEN_MS);
+    try ctx.check("tui: settings closes with Esc", closed == .done, try ctx.arena.print("{s}{s}", .{
+        wait_text(closed), try screen.shot(),
+    }));
+    if (closed != .done) return;
+    if (!try screen.wait_for("tui: footer shows access mode", "auto")) return;
     const prompt = "Read the greeting from the screen.";
     try screen.send(prompt);
     if (!try screen.wait_for("tui: the prompt accepts text", "> " ++ prompt)) return;
     try screen.send("\r");
-    if (!try screen.wait_for("tui: the chat shows the sent prompt", "You: " ++ prompt)) return;
+    if (!try screen.wait_for("tui: the chat shows the sent prompt", "▎ " ++ prompt)) return;
     _ = try screen.wait_for("tui: the read tool line shows the file", "✓ read greet.py");
-    _ = try screen.wait_for("tui: the assistant reply shows", "Assistant: SMOKE-DONE");
+    _ = try screen.wait_for("tui: the assistant reply shows", "SMOKE-DONE");
     _ = try screen.wait_for("tui: the end of the long reply shows", "SMOKE-END");
-    _ = try screen.wait_for("tui: the turn ends", "| idle");
+    const settled = try h.wait_text(ctx.gpa, ctx.io, "  running", .gone, SCREEN_MS);
+    try ctx.check("tui: the turn ends", settled == .done, try ctx.arena.print("{s}{s}", .{
+        wait_text(settled), try screen.shot(),
+    }));
     const capture = ctx.environ.get("YMIR_SMOKE_CAPTURE");
     if (capture != null and std.mem.eql(u8, capture.?, "1")) {
         try ctx.out.print("BEGIN TUI SCREEN\n{s}\nEND TUI SCREEN\n", .{try screen.text()});

@@ -215,7 +215,7 @@ fn run_in_root(
     var cwd = try Io.Dir.openDirAbsolute(io, project, .{});
     defer cwd.close(io);
     try Io.Dir.cwd().copyFile(".gitignore", cwd, ".gitignore", io, .{});
-    try stage_inputs(io, project);
+    try stage_inputs(arena, io, project);
 
     // Do not give child processes the runner's state DB, credentials, git overrides or home caches.
     var extra_buf: [7]safe_root.EnvPair = undefined;
@@ -269,7 +269,7 @@ fn run_in_root(
 
 // These tests read their inputs relative to cwd. Stage the working bytes, not a stale HEAD,
 // and do not link the real checkout into a mutable test cwd.
-fn stage_inputs(io: Io, project: []const u8) !void {
+fn stage_inputs(arena: Allocator, io: Io, project: []const u8) !void {
     var dest = try Io.Dir.openDirAbsolute(io, project, .{});
     defer dest.close(io);
     for ([_][]const u8{
@@ -280,6 +280,16 @@ fn stage_inputs(io: Io, project: []const u8) !void {
         "server/src/codemode/testdata/registry_pilot.lua",
         "server/src/codemode/testdata/registry_pilot.expected",
     }) |path| try Io.Dir.cwd().copyFile(path, dest, path, io, .{ .make_path = true });
+    // Zig 0.18 Options.addOptionPath emits relative `.zig-cache/o/<hash>/...` paths for fixture
+    // binaries. Link the checkout's read-only `.zig-cache/o` directory so tests running in the
+    // isolated shard cwd resolve fixture binaries without sharing `.zig-cache/tmp`.
+    if (Io.Dir.cwd().realPathFileAlloc(io, ".zig-cache/o", arena)) |cache_o| {
+        try dest.createDirPath(io, ".zig-cache");
+        try dest.symLink(io, cache_o, ".zig-cache/o", .{ .is_directory = true });
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 }
 
 fn expect_header(client: std.zig.Client, tag: Message.Tag) !u32 {

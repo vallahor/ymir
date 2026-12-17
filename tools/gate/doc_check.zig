@@ -185,7 +185,6 @@ pub const DOCS = [_]Doc{
         .path = "THIRD_PARTY.md",
         .headings = &.{
             "Shipped in the binaries or beside them",
-            "Used by the build only",
             "Flags",
         },
     },
