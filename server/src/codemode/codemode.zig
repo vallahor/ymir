@@ -3133,6 +3133,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.on_text_table_miss = text_table_miss;
+    ev.on_table_method = table_method;
     ev.on_soft_concat = record_soft_concat;
     ev.on_try_error = try_error;
     ev.on_try_value = try_value;
@@ -3355,6 +3356,13 @@ fn list_method(ev: *Eval, key: []const u8) ?Value {
     const methods = runner_of(ev).list_methods orelse return null;
     const m = value.raw_get_str(&ev.o, methods, key);
     return if (m.kind == .function) m else null;
+}
+
+/// t:KEY(...) of a table with no KEY (Eval.on_table_method): the list helper KEY, so a plain
+/// list and a tool result take the helpers as methods; nil for any other name.
+fn table_method(ev: *Eval, _: TableId, k: Value) LuaFailure!Value {
+    if (k.kind != .string) return NIL;
+    return list_method(ev, value.as_str(&ev.o, k)) orelse NIL;
 }
 
 /// The helpers a string takes as methods: s:filter(...), s:take(-3), s:count(p), s:split(",").
@@ -9359,6 +9367,11 @@ test "codemode method chaining: lists, strings and tool data take the data helpe
         \\local n = 0
         \\for _ in pairs(top) do n = n + 1 end
         \\assert(n == 2 and #top == 2)
+        \\local names = {"a", "b"}
+        \\assert(names:map(function(x) return x .. "!" end):join(",") == "a!,b!")
+        \\local d = {x = 1}
+        \\assert(d.map == nil)
+        \\assert(r:map("name"):join(",") == "a,b,c,d")
         \\return "chain-ok"
     , .{ .stop = &stop });
     try std.testing.expect(!checked.failed);

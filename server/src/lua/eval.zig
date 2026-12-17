@@ -236,6 +236,9 @@ pub const Eval = struct {
     /// the table nor the string metatable's __index gives k (codemode: an error that names the
     /// fields a text result has). null: nil.
     on_text_table_miss: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
+    /// t:k(...) when t[k] is nil: the embedder's method of a table (codemode: the list
+    /// helpers, so {"a"}:map(f) is map({"a"}, f)). t.k stays nil. null: nil.
+    on_table_method: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
     cs: CallStack = .{},
     ret: []const Value = &.{},
     /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).
@@ -1672,12 +1675,14 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]cons
                 try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(pos), x);
             },
             .self => {
-                const v = try index_key(
-                    ev,
-                    r[a + 1],
-                    eval_ast.name_key(ev.cur(), b),
-                    site_at(lines, datas, src),
-                );
+                const obj = r[a + 1];
+                const k = eval_ast.name_key(ev.cur(), b);
+                var v = try index_key(ev, obj, k, site_at(lines, datas, src));
+                if (v.kind == .nil and obj.kind == .table) {
+                    if (ev.on_table_method) |on_method| {
+                        v = try on_method(ev, obj.u.t, value.str_value(k.s));
+                    }
+                }
                 regs_of(ev)[a] = v;
             },
             .call => try ir_call(ev, a, b, c, src, lines[src]),
