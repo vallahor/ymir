@@ -407,6 +407,8 @@ pub fn card(topic: Topic) Card {
                 "  - A wrong args type or value is refused; args has no accept key: name the " ++
                 "checks in task.\n" ++
                 "  - File path must stay inside the workspace (64 KiB cap).\n" ++
+                "  - Project/user workflows under .ymir/workflows/ or ~/.ymir/workflows/ " ++
+                "support declarative .zon stage graphs (agent/check/gate/parallel) or .lua.\n" ++
                 "  - Completion arrives as pushed mail (no polling; in-script:\n" ++
                 "    local m = wait{mail=true} -> {woke, text, why?}).\n" ++
                 "  - wait{runs={...}} is a call of workflow code only; a codemode script uses\n" ++

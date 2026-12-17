@@ -18,6 +18,7 @@ const journal = @import("journal.zig");
 const native = @import("native.zig");
 const project_workflows = @import("project_workflows.zig");
 const runtime = @import("runtime.zig");
+const zon_workflow = @import("zon_workflow.zig");
 
 const Run = run_module.Run;
 
@@ -6481,4 +6482,116 @@ test "workflow scheduler: allows parallel live native lane workflows" {
     const idx2 = try s.start(wf2);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(idx1).state);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(idx2).state);
+}
+test "workflow zon: executes draft -> review -> rework -> approve loop through durable runtime" {
+    const gpa = testing.allocator;
+    const zon_src =
+        \\.{
+        \\    .name = "feature",
+        \\    .max_revisions = 2,
+        \\    .entry = "draft",
+        \\    .stages = .{
+        \\        .{
+        \\            .id = "draft",
+        \\            .kind = .agent,
+        \\            .role = .code,
+        \\            .task = "Implement {task}\nFeedback: {feedback}",
+        \\            .on_ok = "review",
+        \\        },
+        \\        .{
+        \\            .id = "review",
+        \\            .kind = .agent,
+        \\            .role = .review,
+        \\            .of = "draft",
+        \\            .task = "Review {task}",
+        \\            .on_ok = "done",
+        \\            .on_fail = "draft",
+        \\        },
+        \\    },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, zon_src, ".ymir/workflows/feature.zon");
+    defer compiled.deinit(gpa);
+    const code = switch (compiled) {
+        .ok => |c| c,
+        .invalid => return error.TestUnexpectedResult,
+    };
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    var wf = try make_workflow("yw_00000000000009f4", "sup:s1", "zon-feature", code);
+    try wf.set(gpa, "cwd", EXAMPLE_PROJECT);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"add zon parser\"}");
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    _ = try prepare_child_at(&s, "yw_00000000000009f4", EXAMPLE_WORKTREE);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // 1. Draft round 1 completes -> spawns review targeting draft.
+    const draft1_id = rig.runners.spawned.items[0];
+    const draft1_idx = s.actor.find(draft1_id).?;
+    try s.send(.{ .report = .{ .run = draft1_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = draft1_idx, .end = .{ .done = "draft v1" } } });
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    // 2. Review round 1 requests changes -> loops back to draft with feedback injected.
+    const rev1_id = rig.runners.spawned.items[1];
+    const rev1_idx = s.actor.find(rev1_id).?;
+    try testing.expectEqualStrings(draft1_id, s.actor.get(rev1_idx).of);
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        draft1_id,
+        rev1_id,
+        .changes,
+        "handle empty stages",
+        10_100,
+    );
+    try s.send(.{ .report = .{ .run = rev1_idx, .status = .issues } });
+    try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "handle empty stages" } } });
+    _ = try prepare_child_at(&s, "yw_00000000000009f4", EXAMPLE_WORKTREE);
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+
+    // 3. Rework draft round 2 receives feedback -> completes -> spawns review round 2.
+    const draft2_id = rig.runners.spawned.items[2];
+    const draft2_idx = s.actor.find(draft2_id).?;
+    try testing.expect(std.mem.find(u8, s.actor.get(draft2_idx).task, "handle empty stages") != null);
+    try s.send(.{ .report = .{ .run = draft2_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = draft2_idx, .end = .{ .done = "draft v2" } } });
+    try testing.expectEqual(@as(usize, 4), rig.runners.spawned.items.len);
+
+    // 4. Review round 2 approves -> workflow completes cleanly.
+    const rev2_id = rig.runners.spawned.items[3];
+    const rev2_idx = s.actor.find(rev2_id).?;
+    try testing.expectEqualStrings(draft2_id, s.actor.get(rev2_idx).of);
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        draft2_id,
+        rev2_id,
+        .approve,
+        "looks good",
+        10_200,
+    );
+    try s.send(.{ .report = .{ .run = rev2_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = rev2_idx, .end = .{ .done = "looks good" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        parse_arena.allocator(),
+        s.actor.get(wf_idx).result,
+        .{},
+    );
+    try testing.expect(parsed == .object);
+    try testing.expect(parsed.object.get("ok").?.bool);
+    try testing.expectEqualStrings("done", parsed.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 1), parsed.object.get("revisions").?.integer);
+    try testing.expectEqualStrings("looks good", parsed.object.get("output").?.string);
+    const runs_obj = parsed.object.get("runs").?.object;
+    try testing.expectEqualStrings(draft2_id, runs_obj.get("draft").?.string);
+    try testing.expectEqualStrings(rev2_id, runs_obj.get("review").?.string);
 }

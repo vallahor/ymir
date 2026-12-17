@@ -483,8 +483,8 @@ pub const WORKFLOW_GUIDE =
     "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
     "summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
     "sleep{ms}, decide{question, options?}, state.mail{}." ++
-    "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
-    "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
+    "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.{zon,lua}, " ++
+    "2. ~/.ymir/workflows/<name>.{zon,lua}, 3. built-in native workflows." ++
     "\nReplay rule: a program must call the same steps in the same order; " ++
     "reads of state are not steps." ++
     "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++

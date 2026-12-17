@@ -8,6 +8,7 @@ pub const native_lane = @import("native_lane.zig");
 pub const native_strategies = @import("native_strategies.zig");
 pub const native_integrate = @import("native_integrate.zig");
 pub const project_workflows = @import("project_workflows.zig");
+pub const zon_workflow = @import("zon_workflow.zig");
 pub const return_format = @import("return_format.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
@@ -17,6 +18,7 @@ test {
     _ = journal;
     _ = runtime;
     _ = project_workflows;
+    _ = zon_workflow;
     _ = return_format;
     _ = native;
     _ = native_lane;

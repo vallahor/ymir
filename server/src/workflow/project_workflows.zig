@@ -1,8 +1,8 @@
 //! 3-tier workflow discovery and loading:
-//! `<workspace>/.ymir/workflows/<name>.lua` > `<home>/.ymir/workflows/<name>.lua` > native.
+//! `<workspace>/.ymir/workflows/<name>.{zon,lua}` > `<home>/.ymir/workflows/<name>.{zon,lua}` > native.
 //!
-//! Workflows are executable Lua programs validated with the native Zig Lua 5.4 parser
-//! without executing them. Skills remain `.md` files and are refused as workflow names.
+//! Workflows are declarative `.zon` blueprints (compiled to deterministic Lua) or executable Lua
+//! programs validated without executing them. Skills remain `.md` files and are refused.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -12,13 +12,21 @@ const Parser = @import("../lua/parser.zig");
 const paths = @import("../platform/paths.zig");
 const run_module = @import("../subagent/run.zig");
 const native = @import("native.zig");
+const zon_workflow = @import("zon_workflow.zig");
 
 /// Workspace- or home-relative folder that stores saved Lua workflows.
 pub const WORKFLOWS_REL_DIR = ".ymir/workflows";
 /// Display prefix for user-tier workflows under `<home>/.ymir/workflows/`.
 pub const USER_WORKFLOWS_DISPLAY_DIR = "~/.ymir/workflows";
-/// File extension required for saved project workflows.
+/// File extensions supported for saved project workflows.
 pub const WORKFLOW_EXT = ".lua";
+pub const WORKFLOW_ZON_EXT = ".zon";
+
+/// Source format of a saved project or user workflow file.
+pub const WorkflowFormat = enum {
+    lua,
+    zon,
+};
 /// Maximum length in bytes for a workflow name.
 pub const NAME_MAX: usize = 64;
 /// Maximum number of project workflow entries returned by `list_project_workflows`.
@@ -35,15 +43,16 @@ pub const RefusalKind = enum {
     empty_file,
     too_large,
     syntax_error,
+    ambiguous_format,
     io_error,
 };
 
-/// A validated project workflow loaded from `.ymir/workflows/<name>.lua`.
+/// A validated project workflow loaded from `.ymir/workflows/<name>.{lua,zon}`.
 pub const LoadedWorkflow = struct {
     name: []u8,
     path: []u8,
     code: []u8,
-
+    format: WorkflowFormat = .lua,
     pub fn deinit(self: *LoadedWorkflow, gpa: Allocator) void {
         gpa.free(self.name);
         gpa.free(self.path);
@@ -63,13 +72,13 @@ pub const Refusal = struct {
     }
 };
 
-/// A validated and confined `.ymir/workflows/<name>.lua` path resolved without reading bytes.
+/// A validated and confined `.ymir/workflows/<name>.{lua,zon}` path resolved without reading bytes.
 pub const ResolvedProjectPath = struct {
     name: []u8,
     rel_path: []u8,
     real_ws: [:0]u8,
     real_target: [:0]u8,
-
+    format: WorkflowFormat = .lua,
     pub fn deinit(self: *ResolvedProjectPath, gpa: Allocator) void {
         gpa.free(self.name);
         gpa.free(self.rel_path);
@@ -273,7 +282,139 @@ fn resolve_confined_workflow_path(
         return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
     }
 
-    const filename = try gpa.print("{s}{s}", .{ name, WORKFLOW_EXT });
+    var lua_cand = try resolve_confined_candidate(
+        gpa,
+        io,
+        cwd,
+        real_root,
+        real_workflows_dir,
+        root_label,
+        display_dir,
+        name,
+        .lua,
+        tier,
+    );
+    switch (lua_cand) {
+        .refused => |ref| {
+            gpa.free(real_root);
+            return .{ .refused = ref };
+        },
+        .ok, .not_found => {},
+    }
+    errdefer lua_cand.deinit(gpa);
+
+    var zon_cand = try resolve_confined_candidate(
+        gpa,
+        io,
+        cwd,
+        real_root,
+        real_workflows_dir,
+        root_label,
+        display_dir,
+        name,
+        .zon,
+        tier,
+    );
+    switch (zon_cand) {
+        .refused => |ref| {
+            lua_cand.deinit(gpa);
+            gpa.free(real_root);
+            return .{ .refused = ref };
+        },
+        .ok, .not_found => {},
+    }
+    errdefer zon_cand.deinit(gpa);
+
+    if (lua_cand == .ok and zon_cand == .ok) {
+        lua_cand.deinit(gpa);
+        zon_cand.deinit(gpa);
+        const detail = try gpa.print(
+            "workflow \"{s}\" has both .lua and .zon files under {s}",
+            .{ name, display_dir },
+        );
+        gpa.free(real_root);
+        return .{ .refused = .{ .kind = .ambiguous_format, .detail = detail } };
+    }
+
+    const picked = if (lua_cand == .ok) blk: {
+        const p = lua_cand.ok;
+        lua_cand = .not_found;
+        break :blk p;
+    } else if (zon_cand == .ok) blk: {
+        const p = zon_cand.ok;
+        zon_cand = .not_found;
+        break :blk p;
+    } else {
+        gpa.free(real_root);
+        return .not_found;
+    };
+    errdefer {
+        gpa.free(picked.rel_path);
+        gpa.free(picked.real_target);
+    }
+
+    const owned_name = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned_name);
+
+    return .{ .ok = .{
+        .name = owned_name,
+        .rel_path = picked.rel_path,
+        .real_ws = real_root,
+        .real_target = picked.real_target,
+        .format = picked.format,
+    } };
+}
+
+const ConfinedCandidate = struct {
+    rel_path: []u8,
+    real_target: [:0]u8,
+    format: WorkflowFormat,
+};
+
+const CandidateResult = union(enum) {
+    ok: ConfinedCandidate,
+    not_found,
+    refused: Refusal,
+
+    fn deinit(self: *CandidateResult, gpa: Allocator) void {
+        switch (self.*) {
+            .ok => |cand| {
+                gpa.free(cand.rel_path);
+                gpa.free(cand.real_target);
+            },
+            .not_found => {},
+            .refused => |*ref| ref.deinit(gpa),
+        }
+        self.* = .not_found;
+    }
+};
+
+fn ext_for_format(format: WorkflowFormat) []const u8 {
+    return switch (format) {
+        .lua => WORKFLOW_EXT,
+        .zon => WORKFLOW_ZON_EXT,
+    };
+}
+
+fn format_from_path(path: []const u8) WorkflowFormat {
+    if (std.mem.endsWith(u8, path, WORKFLOW_ZON_EXT)) return .zon;
+    return .lua;
+}
+
+fn resolve_confined_candidate(
+    gpa: Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    real_root: [:0]const u8,
+    real_workflows_dir: [:0]const u8,
+    root_label: []const u8,
+    display_dir: []const u8,
+    name: []const u8,
+    format: WorkflowFormat,
+    tier: WorkflowTier,
+) error{OutOfMemory}!CandidateResult {
+    const ext = ext_for_format(format);
+    const filename = try gpa.print("{s}{s}", .{ name, ext });
     defer gpa.free(filename);
 
     const joined = try std.fs.path.join(gpa, &.{ real_workflows_dir, filename });
@@ -287,10 +428,8 @@ fn resolve_confined_workflow_path(
                     "workflow file is a dangling symlink under {s}",
                     .{display_dir},
                 );
-                gpa.free(real_root);
                 return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
             }
-            gpa.free(real_root);
             return .not_found;
         },
         error.SymLinkLoop => {
@@ -298,18 +437,15 @@ fn resolve_confined_workflow_path(
                 "workflow file is a symlink loop under {s}",
                 .{display_dir},
             );
-            gpa.free(real_root);
             return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
         },
         else => {
             const detail = try gpa.print("cannot stat workflow file: {s}", .{@errorName(err)});
-            gpa.free(real_root);
             return .{ .refused = .{ .kind = .io_error, .detail = detail } };
         },
     };
     if (st.kind != .file) {
         const detail = try gpa.dupe(u8, "workflow path is not a regular file");
-        gpa.free(real_root);
         return .{ .refused = .{ .kind = .io_error, .detail = detail } };
     }
 
@@ -321,10 +457,8 @@ fn resolve_confined_workflow_path(
                     "workflow file is a dangling symlink under {s}",
                     .{display_dir},
                 );
-                gpa.free(real_root);
                 return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
             }
-            gpa.free(real_root);
             return .not_found;
         },
         error.SymLinkLoop => {
@@ -332,12 +466,10 @@ fn resolve_confined_workflow_path(
                 "workflow file is a symlink loop under {s}",
                 .{display_dir},
             );
-            gpa.free(real_root);
             return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
         },
         else => {
             const detail = try gpa.print("cannot resolve workflow file: {s}", .{@errorName(err)});
-            gpa.free(real_root);
             return .{ .refused = .{ .kind = .io_error, .detail = detail } };
         },
     };
@@ -346,7 +478,6 @@ fn resolve_confined_workflow_path(
     if (!is_strictly_inside(real_target, real_workflows_dir)) {
         const detail = try gpa.print("workflow file resolves outside {s}", .{display_dir});
         gpa.free(real_target);
-        gpa.free(real_root);
         return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
     }
     if (!is_strictly_inside(real_target, real_root)) {
@@ -359,21 +490,14 @@ fn resolve_confined_workflow_path(
             .user => .symlink_escape,
         };
         gpa.free(real_target);
-        gpa.free(real_root);
         return .{ .refused = .{ .kind = kind, .detail = detail } };
     }
 
-    const owned_name = try gpa.dupe(u8, name);
-    errdefer gpa.free(owned_name);
-
-    const rel_path = try gpa.print("{s}/{s}{s}", .{ display_dir, name, WORKFLOW_EXT });
-    errdefer gpa.free(rel_path);
-
+    const rel_path = try gpa.print("{s}/{s}{s}", .{ display_dir, name, ext });
     return .{ .ok = .{
-        .name = owned_name,
         .rel_path = rel_path,
-        .real_ws = real_root,
         .real_target = real_target,
+        .format = format,
     } };
 }
 
@@ -432,7 +556,8 @@ pub fn read_and_validate_workflow(
             try gpa.print("cannot read workflow file: {s}", .{@errorName(err)}),
         ),
     };
-    errdefer gpa.free(code);
+    var owned_code: ?[]u8 = code;
+    errdefer if (owned_code) |buf| gpa.free(buf);
 
     if (code.len > run_module.WORKFLOW_CODE_MAX) {
         const detail = try gpa.print(
@@ -440,18 +565,42 @@ pub fn read_and_validate_workflow(
             .{run_module.WORKFLOW_CODE_MAX},
         );
         gpa.free(code);
+        owned_code = null;
         return make_refused(gpa, .too_large, detail);
     }
 
     if (std.mem.trim(u8, code, " \t\r\n").len == 0) {
         const detail = try gpa.dupe(u8, "workflow file is empty");
         gpa.free(code);
+        owned_code = null;
         return make_refused(gpa, .empty_file, detail);
     }
 
-    if (try validate_lua_syntax(gpa, code)) |diag| {
-        gpa.free(code);
-        return make_refused(gpa, .syntax_error, diag);
+    const format = format_from_path(rel_path);
+    switch (format) {
+        .lua => {
+            if (try validate_lua_syntax(gpa, code)) |diag| {
+                gpa.free(code);
+                owned_code = null;
+                return make_refused(gpa, .syntax_error, diag);
+            }
+        },
+        .zon => {
+            const compiled = try zon_workflow.parse_and_compile(gpa, code, rel_path);
+            gpa.free(code);
+            owned_code = null;
+            switch (compiled) {
+                .invalid => |diag| return make_refused(gpa, .syntax_error, diag),
+                .ok => |lua_code| {
+                    owned_code = lua_code;
+                    if (try validate_lua_syntax(gpa, lua_code)) |diag| {
+                        gpa.free(lua_code);
+                        owned_code = null;
+                        return make_refused(gpa, .syntax_error, diag);
+                    }
+                },
+            }
+        },
     }
 
     const owned_name = try gpa.dupe(u8, name);
@@ -460,10 +609,14 @@ pub fn read_and_validate_workflow(
     const owned_path = try gpa.dupe(u8, rel_path);
     errdefer gpa.free(owned_path);
 
+    const final_code = owned_code.?;
+    owned_code = null;
+
     return .{ .ok = .{
         .name = owned_name,
         .path = owned_path,
-        .code = code,
+        .code = final_code,
+        .format = format,
     } };
 }
 
@@ -599,8 +752,12 @@ fn append_workflows_in_root(
             else => continue,
         }
 
-        if (!std.mem.endsWith(u8, entry.name, WORKFLOW_EXT)) continue;
-        const stem = entry.name[0 .. entry.name.len - WORKFLOW_EXT.len];
+        const stem: []const u8 = if (std.mem.endsWith(u8, entry.name, WORKFLOW_EXT))
+            entry.name[0 .. entry.name.len - WORKFLOW_EXT.len]
+        else if (std.mem.endsWith(u8, entry.name, WORKFLOW_ZON_EXT))
+            entry.name[0 .. entry.name.len - WORKFLOW_ZON_EXT.len]
+        else
+            continue;
         if (validate_name(stem) != null) continue;
 
         if (entry.kind == .sym_link) {
@@ -645,6 +802,7 @@ pub fn list_project_workflows(
 
     try append_workflows_in_root(gpa, io, workspace, &names);
     std.mem.sort([]u8, names.items, {}, less_than_bytes);
+    dedup_sorted_names(gpa, &names);
     return names.toOwnedSlice(gpa);
 }
 
@@ -736,6 +894,7 @@ fn name_refusal_detail(
         .empty_file,
         .too_large,
         .syntax_error,
+        .ambiguous_format,
         .io_error,
         => unreachable,
     };
@@ -1458,6 +1617,84 @@ test "project_workflows: list_workflows does not leak under allocation failure" 
         ws,
         home,
     });
+}
+test "project_workflows: loads, validates, resolves, and lists declarative .zon workflows" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    try create_file(
+        tmp.dir,
+        io,
+        "ws/.ymir/workflows/feature.zon",
+        \\.{
+        \\    .name = "feature",
+        \\    .max_revisions = 2,
+        \\    .stages = .{
+        \\        .{ .id = "draft", .kind = .agent, .role = .code, .task = "{task}", .on_ok = "verify" },
+        \\        .{ .id = "verify", .kind = .check, .of = "draft", .on_ok = "done", .on_fail = "draft" },
+        \\    },
+        \\}
+        ,
+    );
+    try create_file(tmp.dir, io, "home/.ymir/workflows/feature.lua", "return 'user'\n");
+    try create_file(
+        tmp.dir,
+        io,
+        "ws/.ymir/workflows/broken.zon",
+        ".{ .unknown_key = 1, .stages = .{ .{ .id = \"a\", .kind = .check } } }",
+    );
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/dup.lua", "return 1\n");
+    try create_file(
+        tmp.dir,
+        io,
+        "ws/.ymir/workflows/dup.zon",
+        ".{ .stages = .{ .{ .id = \"a\", .kind = .check } } }",
+    );
+
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home);
+
+    // Tier 1 .zon overrides tier 2 .lua and compiles to valid Lua.
+    var resolved = try resolve_workflow(gpa, io, ws, home, "feature");
+    defer resolved.deinit(gpa);
+    switch (resolved) {
+        .project_lua => |wf| {
+            try testing.expectEqual(WorkflowFormat.zon, wf.format);
+            try testing.expectEqualStrings(".ymir/workflows/feature.zon", wf.path);
+            try testing.expect(std.mem.find(u8, wf.code, "subagent.code") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Malformed .zon fails closed without falling back.
+    var bad = try resolve_workflow(gpa, io, ws, home, "broken");
+    defer bad.deinit(gpa);
+    switch (bad) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.syntax_error, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Both .lua and .zon in the same tier fail closed as ambiguous_format.
+    var dup = try resolve_workflow(gpa, io, ws, home, "dup");
+    defer dup.deinit(gpa);
+    switch (dup) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.ambiguous_format, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Listing includes .zon workflows and deduplicates stems.
+    const listed = try list_project_workflows(gpa, io, ws);
+    defer free_workflow_list(gpa, listed);
+    try testing.expectEqual(@as(usize, 3), listed.len);
+    try testing.expectEqualStrings("broken", listed[0]);
+    try testing.expectEqualStrings("dup", listed[1]);
+    try testing.expectEqualStrings("feature", listed[2]);
 }
 
 test {
