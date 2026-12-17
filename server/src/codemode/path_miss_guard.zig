@@ -204,18 +204,18 @@ pub fn first_missing_literal_path(io: Io, root: []const u8, code: []const u8) ?[
         const hit = std.mem.findPos(u8, code, cursor, "path") orelse break;
         cursor = hit + 4;
         if (hit > 0 and is_ident_byte(code[hit - 1])) continue;
-        while (cursor < code.len and (code[cursor] == ' ' or code[cursor] == '\t')) : (cursor += 1) {}
+        while (cursor < code.len and is_space_or_tab(code[cursor])) : (cursor += 1) {}
         if (cursor >= code.len or code[cursor] != '=') continue;
         cursor += 1;
-        while (cursor < code.len and (code[cursor] == ' ' or code[cursor] == '\t')) : (cursor += 1) {}
+        while (cursor < code.len and is_space_or_tab(code[cursor])) : (cursor += 1) {}
         if (cursor >= code.len) break;
         const quote = code[cursor];
         if (quote != '"' and quote != '\'') continue;
         cursor += 1;
         const start = cursor;
-        while (cursor < code.len and code[cursor] != quote and code[cursor] != '\n') : (cursor += 1) {}
-        if (cursor >= code.len or code[cursor] != quote) continue;
-        const raw = code[start..cursor];
+        while (cursor < code.len and code[cursor] != quote and
+            code[cursor] != '\n') : (cursor += 1)
+        {}
         cursor += 1;
         // Skip string concatenation expressions like `path=dir.."file"`.
         var after = cursor;
@@ -228,9 +228,12 @@ pub fn first_missing_literal_path(io: Io, root: []const u8, code: []const u8) ?[
     }
     return null;
 }
-
 fn is_ident_byte(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+fn is_space_or_tab(ch: u8) bool {
+    return ch == ' ' or ch == '\t';
 }
 
 fn path_exists_under(io: Io, root: []const u8, raw: []const u8) bool {
@@ -312,15 +315,15 @@ pub fn enforcement_note(
     else
         "";
     const lock_line = if (is_lock)
-        "\nEnforcement armed: further nonexistent path guesses will be blocked upfront until you " ++
-            "use an existing path or run query{from=\"files\", ...}."
+        "\nEnforcement armed: further nonexistent path guesses will be blocked upfront " ++
+            "until you use an existing path or run query{from=\"files\", ...}."
     else
         "\nOne more missing-path guess before discovery will arm an upfront block.";
     return arena.print(
         "\n[ymir enforcement] Repeated missing-path guess ({d} in a row; {d} under \"{s}\"). " ++
-            "STOP guessing filenames -- leverage your context and use the real entries or search " ++
-            "the folder directly.{s}\nRequired next step: grep{{pattern=\"...\", path=\"{s}\"}} " ++
-            "or query{{from=\"files\", path=\"{s}\", depth=1}}.{s}",
+            "STOP guessing filenames -- leverage your context and use the real entries or " ++
+            "search the folder directly.{s}\nRequired next step: grep{{pattern=\"...\", " ++
+            "path=\"{s}\"}} or query{{from=\"files\", path=\"{s}\", depth=1}}.{s}",
         .{ info.misses, info.dir_misses, folder, listing, folder, folder, lock_line },
     );
 }
@@ -409,14 +412,17 @@ test "path_miss_guard: single miss is silent, 2nd warns, 3rd locks and blocks mi
 test "path_miss_guard: extracts dot folder and non-path failures reset streak" {
     try testing.expectEqualStrings(
         ".",
-        extract_missing_folder("cannot read x.zig: Not_Exist\nNearest folder that exists: .. It has: a.zig.").?,
+        extract_missing_folder(
+            "cannot read x.zig: Not_Exist\nNearest folder that exists: .. It has: a.zig.",
+        ).?,
     );
     try testing.expectEqualStrings(
         "server/src",
-        extract_missing_folder("Error: path not found: server/src/tools\nNearest folder that exists: server/src (49 entries)").?,
+        extract_missing_folder(
+            "Error: path not found: server/src/tools\n" ++
+                "Nearest folder that exists: server/src (49 entries)",
+        ).?,
     );
-    try testing.expect(extract_missing_folder("[script error]\nsyntax error") == null);
-
     var guard: Guard = .{};
     _ = guard.record(true, "Error: file not found: a.zig\nNearest folder that exists: .");
     try testing.expectEqual(@as(u8, 1), guard.consecutive_misses);

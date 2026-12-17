@@ -712,8 +712,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "json.object(t?) -> t; json.null." },
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
         "env?:table, timeout?:integer, background?:boolean, job?:string, " ++
-        "wait?:integer|boolean, kill?:boolean, status_only?:boolean, expect?:\"ok\"|\"any\"|\"fail\", " ++
-        "always?:boolean} -> text (or {ok, exit, text, tail, spill, ms, " ++
+        "wait?:integer|boolean, kill?:boolean, status_only?:boolean, " ++
+        "expect?:\"ok\"|\"any\"|\"fail\", " ++
         "timed_out, job, state} with {structured=true}). Native fast-path for unambiguous " ++
         "reads; OS-neutral shell fallback for builds/tests." },
     .{ "signature", "signature(name:string) -> string: the call form of a tool or helper, its fields and " ++

@@ -8862,14 +8862,16 @@ test "codemode read: sparse grep does not punch holes in read and truncated dedu
     try expect_has(r_retry.text, "  3#e7\tgamma\n");
 }
 
-test "codemode: spill rolls back signature dedup, http GET json=true hints, and path guard enforces" {
+test "codemode: spill rolls back signature dedup, http GET json=true, and path guard" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
     const io = testing.io;
     try tree.tmp.dir.createDirPath(io, "src/lua");
-    try tree.tmp.dir.writeFile(io, .{ .sub_path = "src/lua/lib_string.zig", .data = "pub fn x() void {}\n" });
-
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "src/lua/lib_string.zig",
+        .data = "pub fn x() void {}\n",
+    });
     // 1. Truncated/spilled call rolls back discovery dedup so signature("http") returns full again.
     const s1 = try tree.run("text(signature('http'))");
     try testing.expect(!s1.is_error);
@@ -8885,7 +8887,7 @@ test "codemode: spill rolls back signature dedup, http GET json=true hints, and 
     try testing.expect(h.is_error);
     try expect_has(h.text, "already parses JSON responses into r.json");
 
-    // 3. Repeated missing-path guesses escalate on 2nd miss, lock on 3rd, block 4th, and unlock on discovery.
+    // 3. Repeated missing-path guesses escalate on 2nd, lock on 3rd, block 4th, unlock on dir.
     const m1 = try tree.run("grep{pattern='x', path='src/lua/str_lib.zig'}");
     try testing.expect(m1.is_error);
     try testing.expect(std.mem.find(u8, m1.text, "[ymir enforcement]") == null);
