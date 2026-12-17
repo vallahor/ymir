@@ -99,7 +99,7 @@ disabled_caps_now: std.atomic.Value(u8) = .init(0),
 /// that cannot edit has no write). Set once, before the first run.
 role_caps: codemode.CapabilitySet = .empty,
 
-pub const NAME = "codemode";
+pub const NAME = @import("tool_names.zig").CODEMODE_NAME;
 
 pub const DESCRIPTION =
     "Runs one Lua 5.4 script composing Ymir's bare globals (read{}, edit{}, write{}, grep{}, " ++

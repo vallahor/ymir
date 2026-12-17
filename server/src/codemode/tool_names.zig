@@ -129,3 +129,19 @@ pub const SubagentName = enum {
     read_link,
     workflow,
 };
+
+/// The tool name of codemode as exposed to the model and transcripts.
+pub const CODEMODE_NAME = "codemode";
+
+/// The result text of a call that a cancel stopped while it ran.
+pub const INTERRUPTED = "interrupted";
+
+/// The scheduling lane of a tool call in a native agent batch.
+pub const Lane = enum {
+    /// Native reads wait only for earlier writes or edits.
+    read,
+    /// Writes and edits: one at a time, in call order, inside a write batch.
+    write,
+    /// Shell commands: one at a time, in call order.
+    bash,
+};

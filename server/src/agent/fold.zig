@@ -7,7 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const files = @import("../harness/files.zig");
-const AgentTool = @import("../codemode/agent_tool.zig");
+const CODEMODE_NAME = @import("../codemode/tool_names.zig").CODEMODE_NAME;
 const prompts = @import("../prompts/system.zig");
 const Allocator = std.mem.Allocator;
 
@@ -793,7 +793,7 @@ pub fn codemode_digest(
     for (span, 0..) |message, index| {
         if (message.role != .assistant) continue;
         for (message.blocks) |block| {
-            if (block != .tool_call or !std.mem.eql(u8, block.tool_call.name, AgentTool.NAME))
+            if (block != .tool_call or !std.mem.eql(u8, block.tool_call.name, CODEMODE_NAME))
                 continue;
             const result = result_of(span[index + 1 ..], block.tool_call.id) orelse continue;
             if (result.is_error) {
@@ -1488,7 +1488,7 @@ const Span = struct {
         const call = try span.arena.alloc(types.Block, 1);
         call[0] = .{ .tool_call = .{
             .id = id,
-            .name = AgentTool.NAME,
+            .name = CODEMODE_NAME,
             .args_json = try std.json.Stringify.valueAlloc(span.arena, .{ .code = code }, .{}),
         } };
         const parts = try span.arena.alloc(types.ResultPart, 1);

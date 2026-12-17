@@ -9219,6 +9219,16 @@ test "agent core: the tool payload stays under its ceilings" {
     try testing.expect(Native.TOOL_PAYLOAD_CEILING <= Native.TOOL_PAYLOAD_DEFAULT_CEILING);
 }
 
+test "harness catalog: the tool payload stays under its ceilings" {
+    const harness_catalog = @import("../harness/catalog.zig");
+    // Each request also sends the agent's own checkpoint and rewind schemas.
+    const payload = Native.tool_payload(
+        &harness_catalog.SCHEMAS,
+    ) + Native.tool_payload(&@import("rewind.zig").SCHEMAS);
+    try testing.expect(payload <= Native.TOOL_PAYLOAD_CEILING);
+    try testing.expect(payload <= Native.TOOL_PAYLOAD_DEFAULT_CEILING);
+}
+
 test "agent core: metrics: fake prompt to first event and to completion" {
     const RUNS = 21;
     const replies: [RUNS]fake.Reply = @splat(.{ .script = .{ .text = "PONG" } });

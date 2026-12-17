@@ -1531,6 +1531,43 @@ const DIAG_DEFAULT_COLS: []const []const u8 = &.{
     "source", "path", "line", "col", "severity", "code", "message",
 };
 
+const DiagKey = struct {
+    source: DiagSource,
+    path: []const u8,
+    line: i64,
+    col: i64,
+    severity: DiagSeverity,
+    code: []const u8,
+    message: []const u8,
+};
+
+const DiagKeyContext = struct {
+    pub fn hash(_: DiagKeyContext, key: DiagKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const src: u8 = @backingInt(key.source);
+        const sev: u8 = @backingInt(key.severity);
+        hasher.update(&[_]u8{ src, sev });
+        hasher.update(key.path);
+        hasher.update(&[_]u8{0});
+        hasher.update(std.mem.asBytes(&key.line));
+        hasher.update(std.mem.asBytes(&key.col));
+        hasher.update(key.code);
+        hasher.update(&[_]u8{0});
+        hasher.update(key.message);
+        return hasher.final();
+    }
+
+    pub fn eql(_: DiagKeyContext, a: DiagKey, b: DiagKey) bool {
+        return a.source == b.source and
+            a.line == b.line and
+            a.col == b.col and
+            a.severity == b.severity and
+            std.mem.eql(u8, a.path, b.path) and
+            std.mem.eql(u8, a.code, b.code) and
+            std.mem.eql(u8, a.message, b.message);
+    }
+};
+
 fn execute_diagnostics(
     arena: Allocator,
     ctx: ObsContext,
@@ -1538,9 +1575,21 @@ fn execute_diagnostics(
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
     var merged: std.ArrayList(DiagItem) = .empty;
+    var seen: std.HashMapUnmanaged(DiagKey, void, DiagKeyContext, 80) = .empty;
     var scan_truncated = false;
 
     for (ctx.diagnostics) |item| {
+        const key: DiagKey = .{
+            .source = item.source,
+            .path = item.path,
+            .line = item.line,
+            .col = item.col,
+            .severity = item.severity,
+            .code = item.code,
+            .message = item.message,
+        };
+        const entry = try seen.getOrPut(arena, key);
+        if (entry.found_existing) continue;
         if (merged.items.len >= bounds.rows_max) {
             scan_truncated = true;
             break;
@@ -1548,13 +1597,24 @@ fn execute_diagnostics(
         try merged.append(arena, item);
     }
     for (ctx.check_items) |ci| {
+        const item = diag_from_check_item(ci);
+        const key: DiagKey = .{
+            .source = item.source,
+            .path = item.path,
+            .line = item.line,
+            .col = item.col,
+            .severity = item.severity,
+            .code = item.code,
+            .message = item.message,
+        };
+        const entry = try seen.getOrPut(arena, key);
+        if (entry.found_existing) continue;
         if (merged.items.len >= bounds.rows_max) {
             scan_truncated = true;
             break;
         }
-        try merged.append(arena, diag_from_check_item(ci));
+        try merged.append(arena, item);
     }
-
     // Default ordering: severity (`error` first), then `path`, then `line`, then `col`.
     std.mem.sort(DiagItem, merged.items, {}, struct {
         fn less_than(_: void, a: DiagItem, b: DiagItem) bool {
@@ -1704,4 +1764,49 @@ test "obs_query: TOON/fx2 omits noisy col while preserving rows and scales with 
         try testing.expect(std.mem.find(u8, huge.text, hdr) != null);
         try testing.expect(std.mem.find(u8, huge.text, "\"src/b.zig\"[20]:\n") != null);
     }
+}
+
+test "obs_query: diagnostics deduplicates identical items across diagnostics and check_items" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dup_diag: DiagItem = .{
+        .source = .check,
+        .path = "src/a.zig",
+        .line = 12,
+        .col = 5,
+        .severity = .@"error",
+        .code = "",
+        .message = "use of undeclared identifier 'raw'",
+    };
+    const dup_item: check_items_mod.Item = .{
+        .path = "src/a.zig",
+        .line = 12,
+        .col = 5,
+        .severity = "error",
+        .message = "use of undeclared identifier 'raw'",
+        .source = "zig",
+    };
+    const unique_item: check_items_mod.Item = .{
+        .path = "src/a.zig",
+        .line = 20,
+        .col = 1,
+        .severity = "warning",
+        .message = "unused local",
+        .source = "zig",
+    };
+    const res = try execute(
+        testing.io,
+        arena,
+        .{
+            .diagnostics = &.{ dup_diag, dup_diag },
+            .check_items = &.{ dup_item, unique_item },
+        },
+        .{ .table = .diagnostics },
+        DEFAULT_BOUNDS,
+    );
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 2), res.rows.len);
 }

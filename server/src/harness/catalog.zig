@@ -6,7 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
-const agent_tools = @import("../agent/tools.zig");
+const tool_names = @import("../codemode/tool_names.zig");
 const write_target_module = @import("../platform/write_target.zig");
 const WriteTarget = write_target_module.WriteTarget;
 
@@ -209,7 +209,7 @@ pub fn schemas_for(version: ?PowerShellVersion) *const [KIND_COUNT]types.ToolSch
 }
 
 /// The result text of a call that a cancel stopped (01 section 6.9).
-pub const INTERRUPTED = agent_tools.INTERRUPTED;
+pub const INTERRUPTED = tool_names.INTERRUPTED;
 
 /// Bash help shown to a Lua script. The provider has its own description.
 pub const SCRIPT_BASH_DESCRIPTION = "Run bash -c in the project; capped output, " ++
@@ -391,7 +391,7 @@ pub fn tool_of(kind: Kind) *const Tool {
 
 /// The lane of a call in the native agent's batch order (D11): reads run together, writes in
 /// a batch, bash alone.
-pub fn lane_of(kind: Kind) agent_tools.Lane {
+pub fn lane_of(kind: Kind) tool_names.Lane {
     return switch (kind) {
         .read, .grep, .find, .ls => .read,
         .write, .edit => .write,
@@ -400,7 +400,6 @@ pub fn lane_of(kind: Kind) agent_tools.Lane {
 }
 
 const testing = std.testing;
-const agent_module = @import("../agent/agent.zig");
 
 test "harness catalog: names, lanes and effects agree" {
     for (TOOLS, 0..) |tool, index| {
@@ -408,9 +407,9 @@ test "harness catalog: names, lanes and effects agree" {
         try testing.expectEqual(index, @backingInt(kind));
         const lane = lane_of(kind);
         switch (tool.effect) {
-            .read => try testing.expectEqual(agent_tools.Lane.read, lane),
-            .write => try testing.expectEqual(agent_tools.Lane.write, lane),
-            .process => try testing.expectEqual(agent_tools.Lane.bash, lane),
+            .read => try testing.expectEqual(tool_names.Lane.read, lane),
+            .write => try testing.expectEqual(tool_names.Lane.write, lane),
+            .process => try testing.expectEqual(tool_names.Lane.bash, lane),
             .agents => return error.TestUnexpectedResult,
         }
         // Each schema is one JSON object.
@@ -423,15 +422,6 @@ test "harness catalog: names, lanes and effects agree" {
         defer parsed.deinit();
         try testing.expect(parsed.value == .object);
     }
-}
-
-test "harness catalog: the tool payload stays under its ceilings" {
-    // Each request also sends the agent's own checkpoint and rewind schemas.
-    const payload = agent_module.tool_payload(
-        &SCHEMAS,
-    ) + agent_module.tool_payload(&@import("../agent/rewind.zig").SCHEMAS);
-    try testing.expect(payload <= agent_module.TOOL_PAYLOAD_CEILING);
-    try testing.expect(payload <= agent_module.TOOL_PAYLOAD_DEFAULT_CEILING);
 }
 
 test "tool_renamed: every old ymir_* name has its new name; other names have none" {

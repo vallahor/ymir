@@ -18,6 +18,7 @@ const shell_hygiene = @import("../policy/shell_hygiene.zig");
 const bash_facts = @import("bash_facts.zig");
 const ChangedFiles = @import("changed_files.zig");
 const bash_known = @import("bash_known.zig");
+const zig_build_noise = @import("zig_build_noise.zig");
 const Harness = @import("harness.zig");
 const TestReuse = Harness.TestReuse;
 const proc_stacks = @import("../platform/proc_stacks.zig");
@@ -450,6 +451,29 @@ fn measured(text: []const u8, binary: bool) Procs.CleanText {
     };
 }
 
+fn compact_zig_build_err(
+    arena: std.mem.Allocator,
+    err: *Procs.CleanText,
+) error{OutOfMemory}!void {
+    if (err.head.len == err.bytes) {
+        const compacted = try zig_build_noise.compact(arena, err.head);
+        if (compacted.ptr == err.head.ptr) return;
+        err.head = compacted;
+        err.tail = compacted;
+        err.bytes = compacted.len;
+        err.newlines = std.mem.count(u8, compacted, "\n");
+        err.ends_line = std.mem.endsWith(u8, compacted, "\n");
+        err.display = null;
+        return;
+    }
+    const head = try zig_build_noise.compact(arena, err.head);
+    const tail = try zig_build_noise.compact(arena, err.tail);
+    if (head.ptr == err.head.ptr and tail.ptr == err.tail.ptr) return;
+    err.head = head;
+    err.tail = tail;
+    err.display = null;
+}
+
 /// Render the captured streams. Counts describe the model text, not the saved file, which
 /// can be masked, short or absent. Binary streams contribute their rendered notes instead.
 fn script_output(
@@ -651,12 +675,14 @@ fn command_end(
     if (finished.group_full) return files.fail(arena, "bash ended the new background processes: " ++
         "this run already keeps 64 live process groups", .{});
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
-    const streams = try Streams.read(arena, spill, call_id, finished);
+    var streams = try Streams.read(arena, spill, call_id, finished);
+    if (presentation != .user and !finished.end.success() and !streams.err.binary) {
+        try compact_zig_build_err(arena, &streams.err);
+    }
     const script = if (presentation == .script)
         try script_output(arena, spill, call_id, finished, streams)
     else
         null;
-    // A direct call shows the paths under the session's folder relative.
     const relative_base = if (presentation == .direct) base else "";
     const preview = if (script) |cut| cut.preview else try direct_output(
         arena,

@@ -4,7 +4,7 @@ const Allocator = std.mem.Allocator;
 const wire = @import("custom_wire.zig");
 const invoke = @import("invoke.zig");
 const types = @import("../providers/types.zig");
-const transcript = @import("../agent/transcript.zig");
+const block_json = @import("../providers/block_json.zig");
 const codec = @import("../wire/codec.zig");
 
 pub const Entry = enum(u32) { _ };
@@ -160,7 +160,7 @@ fn write_response(
     try out.writeAll("{\"message\":{\"role\":\"assistant\",\"content\":[");
     for (blocks, 0..) |block, index| {
         if (index > 0) try out.writeByte(',');
-        try transcript.write_block(out, block);
+        try block_json.write_block(out, block);
     }
     try out.writeAll("]},\"tools\":[");
     for (tools, 0..) |tool, index| {

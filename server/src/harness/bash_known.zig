@@ -70,6 +70,7 @@ pub const ErrLine = struct {
     line: u32,
     col: u32,
     text: []const u8,
+    count: u32 = 1,
 };
 
 /// What known_block reads besides the call's own facts.
@@ -905,6 +906,7 @@ fn write_check(
         if (try sources.enclosing(arena, full, e.line)) |d| try w.print(" in {s}", .{d.name});
         try w.writeAll(": ");
         try write_one_line(w, e.text, 200);
+        if (e.count > 1) try w.print(" (×{d})", .{e.count});
         try w.writeByte('\n');
         if (e.line >= 1 and e.line <= lines.len) {
             try w.writeAll("  | ");
@@ -945,9 +947,13 @@ fn check_items(arena: Allocator, output: []const u8) Allocator.Error![]const Err
             if (n.used == 0) continue;
             var col: u32 = 0;
             if (n.used < rest.len and rest[n.used] == ':') col = digits(rest[n.used + 1 ..]).n;
-            try out.append(arena, .{ .file = p, .line = n.n, .col = col, .text = head });
+            try append_unique_err(arena, &out, .{
+                .file = p,
+                .line = n.n,
+                .col = col,
+                .text = head,
+            });
             head = "";
-            if (out.items.len >= ERRORS_MAX) break;
         } else if (l.len > 0 and l[0] != ' ' and l[0] != '|' and
             !std.mem.startsWith(u8, t, "help:") and !std.mem.startsWith(u8, t, "note:"))
         {
@@ -978,13 +984,12 @@ fn check_items(arena: Allocator, output: []const u8) Allocator.Error![]const Err
         const col = if (colon) |c| f[0][c + 1 ..] else "";
         const n = digits(ln);
         if (n.used == 0) continue;
-        try out.append(arena, .{
+        try append_unique_err(arena, &out, .{
             .file = file,
             .line = n.n,
             .col = digits(col).n,
             .text = try std.mem.join(arena, " ", f[1..]),
         });
-        if (out.items.len >= ERRORS_MAX) break;
     }
     return out.items;
 }
@@ -1065,9 +1070,12 @@ fn parse_err_line(l: []const u8) ?ErrLine {
 /// and a partial input line are each bounded, including a line without a delimiter.
 pub const DiagnosticLines = struct {
     const LINE_BYTES_MAX = 4096;
+    const SEEN_MAX = ERRORS_MAX * 2;
     line: std.ArrayList(u8) = .empty,
     pending: std.ArrayList(u8) = .empty,
     kept: std.ArrayList(u8) = .empty,
+    seen: [SEEN_MAX]u64 = undefined,
+    seen_len: u32 = 0,
     errors: u32 = 0,
     warnings: u32 = 0,
 
@@ -1100,10 +1108,19 @@ pub const DiagnosticLines = struct {
         }
         const loc = parse_err_line(line) orelse return;
         const pending = loc.text.len == 0;
-        if (is_warning(if (pending) d.pending.items else loc.text)) {
+        const msg = if (pending) d.pending.items else loc.text;
+        const key = err_line_hash(loc.file, loc.line, loc.col, msg);
+        for (d.seen[0..d.seen_len]) |prev| {
+            if (prev == key) return;
+        }
+        if (is_warning(msg)) {
             if (d.warnings >= ERRORS_MAX) return;
             d.warnings += 1;
         } else d.errors += 1;
+        if (d.seen_len < SEEN_MAX) {
+            d.seen[d.seen_len] = key;
+            d.seen_len += 1;
+        }
         if (pending) {
             try d.kept.appendSlice(gpa, d.pending.items);
             try d.kept.append(gpa, '\n');
@@ -1119,8 +1136,40 @@ pub const DiagnosticLines = struct {
     }
 };
 
-/// The error locations in `text`, errors before warnings, at most ERRORS_MAX. For the
-/// `[errors: n]` lines of a failed bash call and the check block.
+fn err_line_hash(file: []const u8, line: u32, col: u32, text: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(file);
+    hasher.update(&[_]u8{0});
+    hasher.update(std.mem.asBytes(&line));
+    hasher.update(std.mem.asBytes(&col));
+    hasher.update(text);
+    return hasher.final();
+}
+
+fn same_err_line(a: ErrLine, b: ErrLine) bool {
+    return a.line == b.line and
+        a.col == b.col and
+        std.mem.eql(u8, a.file, b.file) and
+        std.mem.eql(u8, a.text, b.text);
+}
+
+fn append_unique_err(
+    arena: Allocator,
+    list: *std.ArrayList(ErrLine),
+    entry: ErrLine,
+) Allocator.Error!void {
+    assert(list.items.len <= ERRORS_MAX);
+    for (list.items) |*existing| {
+        if (same_err_line(existing.*, entry)) {
+            existing.count +|= 1;
+            return;
+        }
+    }
+    if (list.items.len < ERRORS_MAX) try list.append(arena, entry);
+}
+
+/// The error locations in `text`, deduplicated with repeat counts, errors before warnings, at
+/// most ERRORS_MAX. For the `[errors: n]` lines of a failed bash call and the check block.
 pub fn error_lines(arena: Allocator, text: []const u8) Allocator.Error![]const ErrLine {
     var errs: std.ArrayList(ErrLine) = .empty;
     var warns: std.ArrayList(ErrLine) = .empty;
@@ -1132,8 +1181,11 @@ pub fn error_lines(arena: Allocator, text: []const u8) Allocator.Error![]const E
         if (std.mem.startsWith(u8, l, "error") or std.mem.startsWith(u8, l, "warning")) pending = l;
         var e = parse_err_line(l) orelse continue;
         if (e.text.len == 0) e.text = pending;
-        if (is_warning(e.text)) try warns.append(arena, e) else try errs.append(arena, e);
-        if (errs.items.len >= ERRORS_MAX) break;
+        if (is_warning(e.text)) {
+            try append_unique_err(arena, &warns, e);
+        } else {
+            try append_unique_err(arena, &errs, e);
+        }
     }
     try errs.appendSlice(arena, warns.items);
     return errs.items[0..@min(errs.items.len, ERRORS_MAX)];
@@ -1145,9 +1197,12 @@ pub fn write_errors(w: *Writer, known: []const u8, errs: []const ErrLine) Writer
     if (known.len > 0) return w.writeAll(known);
     if (errs.len == 0) return;
     try w.print("[errors: {d}]\n", .{errs.len});
-    for (errs) |e| try w.print("  {s}:{d}:{d} {s}\n", .{ e.file, e.line, e.col, e.text });
+    for (errs) |e| {
+        try w.print("  {s}:{d}:{d} {s}", .{ e.file, e.line, e.col, e.text });
+        if (e.count > 1) try w.print(" (×{d})", .{e.count});
+        try w.writeByte('\n');
+    }
 }
-
 /// The members of the details' `"errors"` array: `{"file","line","col","text"}` each, comma
 /// separated, without the brackets.
 pub fn write_errors_json(w: *Writer, errs: []const ErrLine) Writer.Error!void {
@@ -1823,4 +1878,40 @@ test "bash known: quoted flag values with spaces do not leak into tests{packages
     );
     try testing.expect(std.mem.find(u8, b, "packages={\"helpers:\"") == null);
     try testing.expect(std.mem.find(u8, b, "; tests{} gives every frame") != null);
+}
+
+test "bash known: deduplicates repeated diagnostics with repeat counts without starving slots" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output: std.ArrayList(u8) = .empty;
+    for (0..25) |_| {
+        try output.appendSlice(arena, "src/dup.zig:10:5: error: undeclared 'x'\n");
+    }
+    try output.appendSlice(arena, "src/other.zig:4:2: error: type mismatch\n");
+
+    const errs = try error_lines(arena, output.items);
+    try testing.expectEqual(@as(usize, 2), errs.len);
+    try testing.expectEqual(@as(u32, 25), errs[0].count);
+    try testing.expectEqualStrings("src/other.zig", errs[1].file);
+    try testing.expectEqual(@as(u32, 1), errs[1].count);
+
+    var rendered: Writer.Allocating = .init(arena);
+    try write_errors(&rendered.writer, "", errs);
+    try testing.expectEqualStrings(
+        "[errors: 2]\n" ++
+            "  src/dup.zig:10:5 error: undeclared 'x' (×25)\n" ++
+            "  src/other.zig:4:2 error: type mismatch\n",
+        rendered.written(),
+    );
+
+    // Streaming DiagnosticLines also deduplicates so duplicates never starve ERRORS_MAX.
+    var stream: DiagnosticLines = .{};
+    defer stream.deinit(testing.allocator);
+    try stream.feed(testing.allocator, output.items, true);
+    try testing.expectEqual(@as(u32, 2), stream.errors);
+    const streamed = try error_lines(arena, stream.kept.items);
+    try testing.expectEqual(@as(usize, 2), streamed.len);
+    try testing.expectEqualStrings("src/other.zig", streamed[1].file);
 }

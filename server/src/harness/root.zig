@@ -47,4 +47,5 @@ test {
     _ = @import("bash_known.zig");
     _ = @import("build_gate.zig");
     _ = @import("failure_lines.zig");
+    _ = @import("zig_build_noise.zig");
 }

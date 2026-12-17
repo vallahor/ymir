@@ -2275,3 +2275,67 @@ test "reference test_read_skeleton_callees" {
         }
     }
 }
+
+test "definitions cache: a warm ranged read and grep keep the uncached output; edits reparse" {
+    const t = std.testing;
+    const Trees = @import("../syntax/tree_finder.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(t.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", arena);
+    const initial = "fn one() void {\n    return;\n}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.zig", .data = initial });
+    const stamp = (try tmp.dir.statFile(t.io, "a.zig", .{})).mtime;
+    var trees: Trees = .{ .io = t.io };
+    defer trees.deinit();
+    var ctx: files.Context = .{ .io = t.io, .root = root, .finder = trees.finder() };
+    // A distinct vtable delegates to the same syntax parser, without the cache.
+    var direct = ctx.finder.?.vtable.*;
+    direct.calls = null;
+    ctx.finder.?.vtable = &direct;
+    const range = files.Args.parse(arena, "{\"path\":\"a.zig\",\"offset\":2,\"limit\":1}");
+    const grep_args = files.Args.parse(
+        arena,
+        "{\"path\":\"a.zig\",\"pattern\":\"return\",\"expand\":\"definition\"}",
+    );
+    const plain = try files.read(arena, &ctx, range, false);
+    try t.expectEqualStrings("[in one 1-3]", plain.nav);
+    const expected = try files.grep(arena, &ctx, grep_args, false, .{
+        .stop = .{ .io = t.io },
+    });
+    try t.expect(std.mem.find(u8, expected.text, "[in one ") != null);
+    ctx.finder = trees.finder();
+    _ = try files.read(arena, &ctx, range, false);
+    var second: Trees = .{ .io = t.io };
+    defer second.deinit();
+    ctx.finder = second.finder();
+    const hit = try files.read(arena, &ctx, range, false);
+    try t.expectEqualStrings(plain.text, hit.text);
+    try t.expectEqualStrings(plain.nav, hit.nav);
+    // A production read seeded the definitions: a second finder needs no parser.
+    try t.expectEqual(0, second.idle_count);
+    const expanded = try files.grep(arena, &ctx, grep_args, false, .{
+        .stop = .{ .io = t.io },
+    });
+    try t.expectEqualStrings(expected.text, expanded.text);
+    try t.expectEqualStrings(expected.details_json, expanded.details_json);
+    // Grep separately tests whether this file can supply references.
+    for ([_][]const u8{ "two", "six", "longer" }, 0..) |name, i| {
+        const path = if (i == 1) "replacement" else "a.zig";
+        const modified = try arena.print("fn {s}() void {{\n    return;\n}}\n", .{name});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = modified });
+        const file = try tmp.dir.openFile(t.io, path, .{ .mode = .read_write });
+        try file.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = stamp } });
+        file.close(t.io);
+        if (i == 1) try tmp.dir.rename(path, tmp.dir, "a.zig", t.io);
+        const changed = try files.read(arena, &ctx, range, false);
+        try t.expectEqualStrings(try arena.print("[in {s} 1-3]", .{name}), changed.nav);
+        const changed_grep = try files.grep(arena, &ctx, grep_args, false, .{
+            .stop = .{ .io = t.io },
+        });
+        const owner = try arena.print("[in {s} ", .{name});
+        try t.expect(std.mem.find(u8, changed_grep.text, owner) != null);
+    }
+}

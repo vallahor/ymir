@@ -235,15 +235,62 @@ pub fn attach_snippets(
 }
 
 /// The items of `text`, in the arena; they point into `text`.
+const ItemKey = struct {
+    path: []const u8,
+    line: ?i64,
+    col: ?i64,
+    severity: []const u8,
+    message: []const u8,
+};
+
+const ItemKeyContext = struct {
+    pub fn hash(_: ItemKeyContext, key: ItemKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(key.path);
+        hasher.update(&[_]u8{0});
+        const line_tag: u8 = @intFromBool(key.line != null);
+        const line_val: i64 = key.line orelse 0;
+        const col_tag: u8 = @intFromBool(key.col != null);
+        const col_val: i64 = key.col orelse 0;
+        hasher.update(&[_]u8{ line_tag, col_tag });
+        hasher.update(std.mem.asBytes(&line_val));
+        hasher.update(std.mem.asBytes(&col_val));
+        hasher.update(key.severity);
+        hasher.update(&[_]u8{0});
+        hasher.update(key.message);
+        return hasher.final();
+    }
+
+    pub fn eql(_: ItemKeyContext, a: ItemKey, b: ItemKey) bool {
+        return a.line == b.line and
+            a.col == b.col and
+            std.mem.eql(u8, a.path, b.path) and
+            std.mem.eql(u8, a.severity, b.severity) and
+            std.mem.eql(u8, a.message, b.message);
+    }
+};
+
 pub fn parse(arena: Allocator, text: []const u8) Allocator.Error![]const Item {
     var items: std.ArrayList(Item) = .empty;
+    var seen: std.HashMapUnmanaged(ItemKey, void, ItemKeyContext, 80) = .empty;
     var source: []const u8 = "";
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         if (items.items.len == ITEMS_MAX) break;
         const l = std.mem.trimEnd(u8, raw, "\r");
         if (source_of(l)) |who| source = who;
-        if (item_of(l, source)) |it| try items.append(arena, it);
+        if (item_of(l, source)) |it| {
+            const key: ItemKey = .{
+                .path = it.path,
+                .line = it.line,
+                .col = it.col,
+                .severity = it.severity,
+                .message = it.message,
+            };
+            const entry = try seen.getOrPut(arena, key);
+            if (entry.found_existing) continue;
+            try items.append(arena, it);
+        }
     }
     assert(items.items.len <= ITEMS_MAX);
     return items.items;
@@ -362,6 +409,22 @@ test "check_items: items, sources, symbols and the lines that are no item" {
     try std.testing.expectEqualStrings("ruff", items[2].source);
     try std.testing.expectEqual(@as(?i64, null), items[3].line);
     try std.testing.expectEqualStrings("big", items[3].message);
+}
+
+test "check_items: parse deduplicates repeated diagnostics across units" {
+    const text =
+        \\zig a: 1 errors, 0 warnings
+        \\src/a.zig:12:5: [in fn run] error: undeclared 'x'
+        \\zig b: 1 errors, 0 warnings
+        \\src/a.zig:12:5: [in fn run] error: undeclared 'x'
+        \\src/a.zig:14:1: error: distinct
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const items = try parse(arena.allocator(), text);
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqual(@as(?i64, 12), items[0].line);
+    try std.testing.expectEqual(@as(?i64, 14), items[1].line);
 }
 
 test "check_items: attach_snippets appends bounded context for project failures" {

@@ -32,14 +32,7 @@ pub const CALLS_MAX: u32 = 64;
 /// another tool is refused (every tool stays callable in a script).
 pub const Mode = enum(u8) { all, codemode };
 
-pub const Lane = enum {
-    /// Native reads wait only for earlier writes or edits.
-    read,
-    /// Writes and edits: one at a time, in call order, inside a write batch.
-    write,
-    /// Shell commands: one at a time, in call order.
-    bash,
-};
+pub const Lane = @import("../codemode/tool_names.zig").Lane;
 
 pub const Call = struct {
     id: []const u8,
@@ -107,7 +100,7 @@ pub const Result = struct {
 };
 
 /// The result text of a call that the cancel stopped while it ran.
-pub const INTERRUPTED = "interrupted";
+pub const INTERRUPTED = @import("../codemode/tool_names.zig").INTERRUPTED;
 
 pub const Tools = struct {
     context: *anyopaque,

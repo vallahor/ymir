@@ -28,6 +28,37 @@ const Diagnostic = struct {
     col: u32,
     severity: Severity,
     message: []const u8,
+    count: u32 = 1,
+};
+
+const DiagnosticKey = struct {
+    file: []const u8,
+    line: u32,
+    col: u32,
+    severity: Severity,
+    message: []const u8,
+};
+
+const DiagnosticKeyContext = struct {
+    pub fn hash(_: DiagnosticKeyContext, key: DiagnosticKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(key.file);
+        hasher.update(&[_]u8{0});
+        hasher.update(std.mem.asBytes(&key.line));
+        hasher.update(std.mem.asBytes(&key.col));
+        const sev: u8 = @backingInt(key.severity);
+        hasher.update(&[_]u8{sev});
+        hasher.update(key.message);
+        return hasher.final();
+    }
+
+    pub fn eql(_: DiagnosticKeyContext, a: DiagnosticKey, b: DiagnosticKey) bool {
+        return a.line == b.line and
+            a.col == b.col and
+            a.severity == b.severity and
+            std.mem.eql(u8, a.file, b.file) and
+            std.mem.eql(u8, a.message, b.message);
+    }
 };
 
 pub const State = struct {
@@ -74,6 +105,7 @@ pub const Unit = struct {
 
 pub fn unit(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: Unit) Allocator.Error!void {
     var diagnostics: std.MultiArrayList(Diagnostic) = .empty;
+    var seen: std.HashMapUnmanaged(DiagnosticKey, u32, DiagnosticKeyContext, 80) = .empty;
     var lines = std.mem.splitScalar(u8, job.text, '\n');
     var crashed = false;
     var errors: usize = 0;
@@ -81,6 +113,19 @@ pub fn unit(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: Un
     var lint = job.code == 1;
     while (lines.next()) |line| {
         if (parse_line(line)) |diagnostic| {
+            const key: DiagnosticKey = .{
+                .file = diagnostic.file,
+                .line = diagnostic.line,
+                .col = diagnostic.col,
+                .severity = diagnostic.severity,
+                .message = diagnostic.message,
+            };
+            const entry = try seen.getOrPut(arena, key);
+            if (entry.found_existing) {
+                diagnostics.items(.count)[entry.value_ptr.*] +|= 1;
+                continue;
+            }
+            entry.value_ptr.* = @intCast(diagnostics.len);
             try diagnostics.append(arena, diagnostic);
             errors += @intFromBool(diagnostic.severity == .@"error");
             warnings += @intFromBool(diagnostic.severity == .warning);
@@ -165,7 +210,9 @@ fn write_line(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: 
             }
         }
     }
-    try writer.print(arena, " {t}: {s}\n", .{ diagnostic.severity, diagnostic.message });
+    try writer.print(arena, " {t}: {s}", .{ diagnostic.severity, diagnostic.message });
+    if (diagnostic.count > 1) try writer.print(arena, " (×{d})", .{diagnostic.count});
+    try writer.append(arena, '\n');
 }
 
 fn enclosing(arena: Allocator, state: *State, job: Unit, file: []const u8, line: u32) Allocator.Error!?Finder.Def {
@@ -660,4 +707,37 @@ fn contains_any(text: []const u8, words: []const []const u8) bool {
         if (std.mem.find(u8, text, word) != null) return true;
     }
     return false;
+}
+
+test "checks report: deduplicates identical diagnostics across targets with repeat count" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out: std.ArrayList(u8) = .empty;
+    var state: State = .{};
+    const dup = "src/a.zig:12:5: error: use of undeclared identifier 'raw'\n";
+    const text = dup ++ dup ++ dup ++ "src/b.zig:3:1: warning: unused local\n";
+    try unit(arena, &out, &state, .{
+        .label = "zig",
+        .id = "zig",
+        .cwd = "/repo",
+        .root = "/repo",
+        .argv = &.{ "zig", "build", "check" },
+        .text = text,
+        .code = 1,
+        .seconds = 0.5,
+        .single = true,
+        .io = testing.io,
+        .finder = null,
+        .gate = .{},
+    });
+    try testing.expectEqual(@as(usize, 2), state.diagnostics);
+    try testing.expectEqualStrings(
+        "zig: 1 errors, 1 warnings, 0 other (exit 1, 0.5 s)\n" ++
+            "src/a.zig:12:5: error: use of undeclared identifier 'raw' (×3)\n" ++
+            "src/b.zig:3:1: warning: unused local\n",
+        out.items,
+    );
 }
