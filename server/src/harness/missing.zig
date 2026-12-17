@@ -252,11 +252,32 @@ fn closeness(arena: std.mem.Allocator, s: []const u8, w: []const u8) error{OutOf
     }
     const near_max: u32 = @max(2, @as(u32, @intCast(@min(w.len / 3, NAME_BYTES_MAX))));
     if (distance <= near_max) return distance;
-    // A guess usually names the topic right: "app_planner" finds app_plan_popup.
+    // A guess usually names the topic right: "app_planner" finds app_plan_popup,
+    // and "str_lib" finds "lib_string" by matching 3+ byte `_`/`-` tokens against `s` tokens.
+    var token_hits: u32 = 0;
     var words = std.mem.tokenizeAny(u8, w, "_-");
     while (words.next()) |topic| {
-        if (topic.len >= 4 and std.mem.find(u8, s, topic[0..4]) != null)
-            return distance + TOPIC_RANK;
+        if (topic.len >= 4 and std.mem.find(u8, s, topic[0..4]) != null) {
+            token_hits += 1;
+            continue;
+        }
+        if (topic.len >= 3 and (std.mem.findAny(u8, w, "_-") != null or
+            std.mem.findAny(u8, s, "_-") != null))
+        {
+            var s_words = std.mem.tokenizeAny(u8, s, "_-");
+            while (s_words.next()) |st| {
+                if (std.mem.startsWith(u8, st, topic) or
+                    (st.len >= 3 and std.mem.startsWith(u8, topic, st)))
+                {
+                    token_hits += 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (token_hits > 0) {
+        const bonus: u32 = @min(token_hits - 1, 8) * 10;
+        return TOPIC_RANK + distance -| bonus;
     }
     return null;
 }
@@ -303,6 +324,15 @@ test "missing: a near spelling, a topic word and a far name" {
     try testing.expect((try closeness(arena, "app_plan_popup", "app_planner")).? <= 2);
     try testing.expect((try closeness(arena, "planner_popup", "app_planx_window")).? >= TOPIC_RANK);
     try testing.expectEqual(@as(?u32, null), try closeness(arena, "a", "none"));
+}
+
+test "missing: 3-byte token prefixes match swapped compounds like str_lib -> lib_string" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hit_lib_string = try closeness(arena, "lib_string", "str_lib");
+    try testing.expect(hit_lib_string != null);
+    try testing.expect(try closeness(arena, "recent_text", "text_meta") != null);
 }
 
 test "missing: a name that starts with a dot has an empty stem; short names are close to it" {

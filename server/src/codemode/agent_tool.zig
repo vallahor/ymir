@@ -25,6 +25,7 @@ const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
 const trim = @import("trim.zig");
 const loop_brake = @import("loop_brake.zig");
+const path_miss_guard = @import("path_miss_guard.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const spill_file = @import("../harness/spill.zig");
 const resume_module = @import("resume.zig");
@@ -504,7 +505,7 @@ fn stream_mode(tool: *AgentTool) Stream.Mode {
     const store = &tool.session_store;
     store.mutex.lockUncancelable(tool.io);
     defer store.mutex.unlock(tool.io);
-    return if (store.brake.armed(now_ms(tool.io))) .reads else .on;
+    return if (store.brake.armed(now_ms(tool.io)) or store.path_guard.locked) .reads else .on;
 }
 
 fn files(tool: *AgentTool) ?trace_module.Files {
@@ -776,8 +777,11 @@ fn run_script(
                 .is_error = true,
             };
             const result = cut orelse return refused;
-            tool.note_run(brake_key, result);
-            return tool.stream_result(arena, call, s, result);
+            const noted = tool.note_run(arena, brake_key, result) catch return .{
+                .text = OUT_OF_MEMORY,
+                .is_error = true,
+            };
+            return tool.stream_result(arena, call, s, noted);
         }
         // `on` mode: the statements ran while the arguments streamed; take that run.
         if (s.config.mode == .on) {
@@ -792,14 +796,21 @@ fn run_script(
                 .is_error = true,
             };
             if (done) |result| {
-                tool.note_run(brake_key, result);
-                return tool.stream_result(arena, call, s, result);
+                const noted = tool.note_run(arena, brake_key, result) catch return .{
+                    .text = OUT_OF_MEMORY,
+                    .is_error = true,
+                };
+                return tool.stream_result(arena, call, s, noted);
             }
         }
     }
     // Only the direct entry selects a language from the arguments.
     _ = args.selected_language() orelse return .{ .text = LUA_ONLY, .is_error = true };
     if (braked) |refused| return refused;
+    if (tool.path_guard_refusal(arena, args.code) catch return .{
+        .text = OUT_OF_MEMORY,
+        .is_error = true,
+    }) |refused| return refused;
     var rewind: seam.RewindCatalog = undefined;
     const catalog = if (call.rewind) |owner| joined: {
         rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return .{
@@ -850,11 +861,14 @@ fn run_script(
         .bash_preferred = tool.bash_preference(),
         .disabled_caps = tool.disabled_caps(),
     }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
-    tool.note_run(brake_key, result);
+    const noted = tool.note_run(arena, brake_key, result) catch return .{
+        .text = OUT_OF_MEMORY,
+        .is_error = true,
+    };
     return tool.result_with_details(
         arena,
         call.id,
-        result,
+        noted,
         started.untilNow(tool.io, .awake).toMilliseconds(),
     ) catch .{ .text = OUT_OF_MEMORY, .is_error = true };
 }
@@ -898,15 +912,48 @@ fn brake_refusal(
     };
 }
 
-/// Notes a finished run in the session's loop brake. The run's text stays as it is: exact
-/// results of a repeated script do not change; only the next identical call is refused.
-fn note_run(tool: *AgentTool, key: u64, result: codemode.Result) void {
+/// Upfront refusal when the session's path-miss guard is locked and `code` guesses another
+/// literal nonexistent path without running a discovery query.
+fn path_guard_refusal(
+    tool: *AgentTool,
+    arena: Allocator,
+    code: []const u8,
+) Allocator.Error!?agent_tools.Result {
     const store = &tool.session_store;
-    store.mutex.lockUncancelable(tool.io);
-    defer store.mutex.unlock(tool.io);
-    _ = store.brake.record(key, codemode.brake_outcome(result), now_ms(tool.io));
+    const blocked = blk: {
+        store.mutex.lockUncancelable(tool.io);
+        defer store.mutex.unlock(tool.io);
+        break :blk store.path_guard.check_locked(tool.io, tool.root(), code);
+    };
+    const info = blocked orelse return null;
+    return .{
+        .text = try path_miss_guard.blocked_text(arena, tool.io, tool.root(), info),
+        .is_error = true,
+    };
 }
 
+/// Notes a finished run in the session's loop brake and path-miss guard. When repeated missing-path
+/// guesses cross WARN_AT or LOCK_AT, appends an enforcement note with the folder's real entries.
+fn note_run(
+    tool: *AgentTool,
+    arena: Allocator,
+    key: u64,
+    result: codemode.Result,
+) Allocator.Error!codemode.Result {
+    const store = &tool.session_store;
+    const verdict = blk: {
+        store.mutex.lockUncancelable(tool.io);
+        defer store.mutex.unlock(tool.io);
+        _ = store.brake.record(key, codemode.brake_outcome(result), now_ms(tool.io));
+        break :blk store.path_guard.record(result.failed, result.text);
+    };
+    if (verdict == .none) return result;
+    const note = try path_miss_guard.enforcement_note(arena, tool.io, tool.root(), verdict);
+    if (note.len == 0) return result;
+    var updated = result;
+    updated.text = try std.mem.concat(arena, u8, &.{ result.text, note });
+    return updated;
+}
 fn now_ms(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }

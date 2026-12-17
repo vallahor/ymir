@@ -99,7 +99,7 @@ const Helper = enum {
             .uniq => "uniq(list, \"key\"|fn?)",
             .group_by => "group_by(list, \"key\"|fn?)",
             .sort_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
-            .take => "take(list, n, offset?)",
+            .take => "take(list|str, n, offset?)",
             .sum => "sum(list, \"key\"|fn?)",
             .stats => "stats(list, \"key\"|fn?)",
             .first => "first(list, {k=v|op}|op|\"key\"|fn?)",
@@ -207,6 +207,16 @@ fn list_arg(ev: *Eval, args: []const Value, i: usize, helper: Helper) Error!?Lis
                 "{s}: argument {d} is number, not a table " ++
                     "(on read{{}}/run{{}}, .lines is a line count; " ++
                     "pass r directly or split(r.text, \"\\n\"))",
+                .{ helper.usage(), i + 1 },
+            );
+            return eval.throw_at_caller(ev, msg);
+        },
+        .function => {
+            @branchHint(.cold);
+            const msg = try ev.arena.print(
+                "{s}: argument {d} is function, not a table " ++
+                    "(on results without a lines field, r.lines is the string.lines " ++
+                    "iterator method; pass r.text or split(r.text, \"\\n\"))",
                 .{ helper.usage(), i + 1 },
             );
             return eval.throw_at_caller(ev, msg);
@@ -572,6 +582,26 @@ fn lib_filter(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         .nil => return ret_out(ev, out),
         .string => return filter_text_lines(ev, source, predicate, &rx_cache),
         .table => {},
+        .int, .float => {
+            @branchHint(.cold);
+            const msg = try ev.arena.print(
+                "{s}: argument 1 is number, not a table or a string " ++
+                    "(on read{{}}/run{{}}, .lines is a line count; " ++
+                    "pass r directly or r.text)",
+                .{Helper.filter.usage()},
+            );
+            return eval.throw_at_caller(ev, msg);
+        },
+        .function => {
+            @branchHint(.cold);
+            const msg = try ev.arena.print(
+                "{s}: argument 1 is function, not a table or a string " ++
+                    "(on results without a lines field, r.lines is the string.lines " ++
+                    "iterator method; pass r.text or split(r.text, \"\\n\"))",
+                .{Helper.filter.usage()},
+            );
+            return eval.throw_at_caller(ev, msg);
+        },
         else => return usage_error(ev, args, 0, .filter, "a table or a string"),
     }
     const unwrapped = try unwrap_result(ev, source.u.t);
@@ -1168,7 +1198,11 @@ fn lib_take(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const name = "take";
     try eval.check_stop(ev, 0);
-    const list = try list_arg(ev, args, 0, .take);
+    const first_val = arg(args, 0);
+    const list: ?List = if (first_val.kind == .string) blk: {
+        const lines_tbl = try split_lines_table(ev, value.as_str(&ev.o, first_val));
+        break :blk .{ .t = lines_tbl, .n = value.raw_len(&ev.o, lines_tbl) };
+    } else try list_arg(ev, args, 0, .take);
     const n_val = arg(args, 1);
     if (n_val.kind != .int) return usage_error(ev, args, 1, .take, "an integer");
     const n = n_val.u.i;
@@ -1730,7 +1764,8 @@ test "data helpers: argument errors" {
     const cases = [_]struct { script: []const u8, message: []const u8 }{
         .{
             .script = "print(pcall(filter, 5, {}))",
-            .message = filter_usage ++ "argument 1 is number, not a table or a string",
+            .message = filter_usage ++ "argument 1 is number, not a table or a string " ++
+                "(on read{}/run{}, .lines is a line count; pass r directly or r.text)",
         },
         .{
             .script = "print(pcall(filter, {}))",
@@ -1978,6 +2013,26 @@ test "data helpers: take unwraps tool results whose lines field is a count and h
         \\print(ok, err:find("line count", 1, true) ~= nil)
     ,
         \\b,c
+        \\false true
+        \\
+    );
+}
+
+test "data helpers: take accepts strings and filter/take hint on function (string.lines)" {
+    try expect_output(
+        \\print(join(take("l1\nl2\nl3\nl4", 2), ","))
+        \\print(join(take("l1\nl2\nl3\nl4", -2), ","))
+        \\print(join(take("l1\nl2\nl3\nl4", 2, 2), ","))
+        \\local f = function() end
+        \\local ok1, e1 = pcall(filter, f, {match = "x"})
+        \\local ok2, e2 = pcall(take, f, 2)
+        \\print(ok1, e1:find("string.lines", 1, true) ~= nil)
+        \\print(ok2, e2:find("string.lines", 1, true) ~= nil)
+    ,
+        \\l1,l2
+        \\l3,l4
+        \\l2,l3
+        \\false true
         \\false true
         \\
     );

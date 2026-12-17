@@ -284,7 +284,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
             "kill=true: its state, exit and output tail; status_only=true requires job, reads " ++
             "its state and keeps it (kill=true still ends it).",
         .schema_json =
-        \\{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"},"background":{"type":"boolean"},"job":{"type":"string"},"wait":{"type":"number"},"kill":{"type":"boolean"},"status_only":{"type":"boolean"}}}
+        \\{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"},"background":{"type":"boolean"},"job":{"type":"string"},"wait":{"type":["number","boolean"]},"kill":{"type":"boolean"},"status_only":{"type":"boolean"}}}
         ,
         .effect = .process,
         .fields = &.{ "command", "timeout", "background", "job", "wait", "kill", "status_only" },

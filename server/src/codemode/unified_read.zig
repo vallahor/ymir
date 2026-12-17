@@ -1422,7 +1422,8 @@ pub fn format_error(
                 break :blk std.fmt.allocPrint(
                     arena,
                     "Error: file not found: {s}{s}\n" ++
-                        "Next step: read a path made from the folder and the names above.",
+                        "Next step: read a confirmed name above or run " ++
+                        "query{{from=\"files\", ...}}; never guess filenames.",
                     .{ target, hint },
                 );
             }

@@ -29,6 +29,8 @@ pub const PROMOTE_S_DEFAULT: u32 = bash_facts.PROMOTE_S_DEFAULT;
 pub const TIMEOUT_S_MAX: u32 = 3600;
 /// The longest wait on a job in one call: stays under the 5-minute prompt cache lifetime.
 pub const WAIT_S_MAX: u32 = 270;
+/// Default wait duration in seconds when `run{job=..., wait=true}` passes a boolean.
+pub const DEFAULT_JOB_WAIT_S: u32 = 60;
 comptime {
     // A command's own time limit ends it before a wait with no limit gives up.
     assert(@as(u64, TIMEOUT_S_MAX) * std.time.ns_per_s < Procs.WAIT_NS_MAX);
@@ -1473,7 +1475,8 @@ fn run_job(
 ) error{OutOfMemory}!Result {
     const number = job_number_of(given) orelse return unknown_job(arena, shells, given);
     const job = shells.find_job(number) orelse return unknown_job(arena, shells, given);
-    const wait_s = args.number("wait") orelse 0;
+    const wait_s: f64 = args.number("wait") orelse
+        if (args.boolean("wait")) @as(f64, @floatFromInt(DEFAULT_JOB_WAIT_S)) else 0;
     var done = false;
     switch (job) {
         .slot => |id| {

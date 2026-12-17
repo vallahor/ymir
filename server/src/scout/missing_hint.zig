@@ -175,10 +175,30 @@ fn closeness(arena: Allocator, s: []const u8, w: []const u8) Allocator.Error!?u3
     }
     const near_max: u32 = @max(2, @as(u32, @intCast(@min(w.len / 3, NAME_BYTES_MAX))));
     if (distance <= near_max) return distance;
+    var token_hits: u32 = 0;
     var words = std.mem.tokenizeAny(u8, w, "_-");
     while (words.next()) |topic| {
-        if (topic.len >= 4 and std.mem.find(u8, s, topic[0..4]) != null)
-            return distance + TOPIC_RANK;
+        if (topic.len >= 4 and std.mem.find(u8, s, topic[0..4]) != null) {
+            token_hits += 1;
+            continue;
+        }
+        if (topic.len >= 3 and (std.mem.findAny(u8, w, "_-") != null or
+            std.mem.findAny(u8, s, "_-") != null))
+        {
+            var s_words = std.mem.tokenizeAny(u8, s, "_-");
+            while (s_words.next()) |st| {
+                if (std.mem.startsWith(u8, st, topic) or
+                    (st.len >= 3 and std.mem.startsWith(u8, topic, st)))
+                {
+                    token_hits += 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (token_hits > 0) {
+        const bonus: u32 = @min(token_hits - 1, 8) * 10;
+        return TOPIC_RANK + distance -| bonus;
     }
     return null;
 }

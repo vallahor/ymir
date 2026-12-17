@@ -503,7 +503,7 @@ pub const WORKFLOW_GUIDE =
 /// The result shapes of read{}, the same line in the edit and the read-only core.
 const READ_SHAPES =
     "path:{content,text,lines,total}; paths:{items={{path,content,text}}}; " ++
-    "outline|symbol(s):{path,items={{name,first,last}},text}\n";
+    "json|jsonl:{data,json,text}; outline|symbol(s):{path,items={{name,first,last}},text}\n";
 /// The Lua notes, the same lines in the edit and the read-only core. text(r) prints r and
 /// returns nil, so it is never an operand of `..`.
 const LUA_LINE =
@@ -523,7 +523,11 @@ const NOTES_LINE =
     "fields returned by schema=true/signature/contract (unknown args/values/tables/columns " ++
     "throw). Before using any unlisted option, enum value, table, column, or complex recipe, " ++
     "call signature(\"name\"), contract(\"name\"), help{load=\"<topic>\"}, " ++
-    "query{db=..., schema=true}, or grep{}.\n" ++
+    "query{db=..., schema=true}, or grep{}. Leverage your context to make decisions directly; " ++
+    "NEVER guess unverified file paths, filenames, or symbols -- pass an existing folder to " ++
+    "grep{pattern=..., path=\"dir\"} or list it first with query{from=\"files\", path=\"dir\", " ++
+    "depth=1} / query{from=\"symbols\", ...} (repeated missing-path guesses trigger " ++
+    "enforcement).\n" ++
     "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run " ++
     "independent checks in one script; more: help{load=\"expect\"}); re.match(s, pat) -> " ++
     "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); " ++
@@ -561,8 +565,8 @@ const WAIT_FORMS =
     "(max_seconds/idle_seconds require progress regex) | subagent.wait{ids={...}, seconds?} " ++
     "-> {[id]={id,state,phase,reason,report?,text}, notice?, woke_by?, mail?} " ++
     "(wait{runs=...} is workflow code only). Manage: subagent.status{id?} -> {...,text} | " ++
-    "subagent.cancel{id}; workflow.patch{run, code} keeps the finished steps identical; " ++
-    "workflow code has the pure data helpers (filter, map, count, sort_by, ...).";
+    "subagent.cancel{id, force?, reason?}; workflow.patch{run, code} keeps the finished steps " ++
+    "identical; workflow code has the pure data helpers (filter, map, count, sort_by, ...).";
 /// The codemode description: compact intro, fill-in-the-blank turn-saving recipes, Core 7
 /// signatures, 1-line JIT discovery pointer, and compact role tails.
 pub const DIRECT_INTRO =
@@ -649,7 +653,8 @@ pub const DIRECT_CORE_EDIT =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
     "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,text,tail,ms} | run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, " ++
+    "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
+    "{state,exit?,tail,text} (ONLY builds, " ++
     "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
     "sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE;
@@ -667,7 +672,8 @@ pub const DIRECT_CORE_RO =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
     "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,text,tail,ms} | run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, " ++
+    "{ok,exit,text,tail,ms} | run{job=J, wait?=seconds|true, kill?} -> " ++
+    "{state,exit?,tail,text} (ONLY builds, " ++
     "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
     "sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE ++

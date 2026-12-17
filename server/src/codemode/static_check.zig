@@ -1800,3 +1800,32 @@ test "codemode static check: every parent action is a call the check takes" {
         try testing.expect(std.mem.find(u8, problem, "unknown field zzqqxx") != null);
     }
 }
+
+test "codemode static check: run{job=..., wait=true} accepts boolean or number wait" {
+    const harness_catalog = @import("../harness/catalog.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    const bash_spec = harness_catalog.tool_of(.bash);
+    const specs = [_]Tool{.{
+        .name = bash_spec.name,
+        .description = bash_spec.description,
+        .schema_json = bash_spec.schema_json,
+        .effect = .process,
+        .strict = true,
+    }};
+    try testing.expect(try parser.parse("run{job='b1', wait=true}", .{}));
+    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &specs));
+
+    try testing.expect(try parser.parse("run{job='b1', wait=30}", .{}));
+    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &specs));
+
+    try testing.expect(try parser.parse("run{job='b1', wait={}}", .{}));
+    const bad = (try check(arena, &parser.ast, &specs)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad, "wait must be") != null);
+}

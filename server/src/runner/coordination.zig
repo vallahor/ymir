@@ -5470,7 +5470,11 @@ fn subagent_cancel(
     const state = found.state orelse return refused(arena, "no subagent {s}", .{
         try std.json.Stringify.valueAlloc(arena, args.id, .{}),
     });
-    if (!(coordination.is_child(found.id) catch |err| return failed(arena, "subagent.cancel", err)))
+    const owns_cancel = (coordination.is_child(found.id) catch |err|
+        return failed(arena, "subagent.cancel", err)) or
+        (coordination.is_workflow_descendant(arena, found.id) catch |err|
+            return failed(arena, "subagent.cancel", err));
+    if (!owns_cancel)
         return .{ .text = try arena.print(
             "subagent.cancel: {s} is not a run you started",
             .{found.id},
@@ -6099,7 +6103,11 @@ fn subagent_control(
         return refused(arena, "subagent: no subagent {s}", .{id});
     };
     if (args.cancel) {
-        if (!(coordination.is_child(found.id) catch |err| return failed(arena, "subagent", err)))
+        const owns_cancel = (coordination.is_child(found.id) catch |err|
+            return failed(arena, "subagent", err)) or
+            (coordination.is_workflow_descendant(arena, found.id) catch |err|
+                return failed(arena, "subagent", err));
+        if (!owns_cancel)
             return .{ .text = try arena.print(
                 "subagent cancel: {s} is not a run you started",
                 .{found.id},

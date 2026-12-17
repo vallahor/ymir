@@ -8861,6 +8861,54 @@ test "codemode read: sparse grep does not punch holes in read and truncated dedu
     try expect_has(r_retry.text, "  1#10\talpha\n");
     try expect_has(r_retry.text, "  3#e7\tgamma\n");
 }
+
+test "codemode: spill rolls back signature dedup, http GET json=true hints, and path guard enforces" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.createDirPath(io, "src/lua");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "src/lua/lib_string.zig", .data = "pub fn x() void {}\n" });
+
+    // 1. Truncated/spilled call rolls back discovery dedup so signature("http") returns full again.
+    const s1 = try tree.run("text(signature('http'))");
+    try testing.expect(!s1.is_error);
+    try expect_has(s1.text, "http{url:string");
+    tree.session.codemode.invalidate_latest_read_dedup();
+    const s2 = try tree.run("text(signature('http'))");
+    try testing.expect(!s2.is_error);
+    try testing.expect(std.mem.find(u8, s2.text, "unchanged;") == null);
+    try expect_has(s2.text, "http{url:string");
+
+    // 2. http{url=..., json=true} on GET explains auto r.json instead of body-not-allowed.
+    const h = try tree.run("http{url='https://example.com/data', json=true}");
+    try testing.expect(h.is_error);
+    try expect_has(h.text, "already parses JSON responses into r.json");
+
+    // 3. Repeated missing-path guesses escalate on 2nd miss, lock on 3rd, block 4th, and unlock on discovery.
+    const m1 = try tree.run("grep{pattern='x', path='src/lua/str_lib.zig'}");
+    try testing.expect(m1.is_error);
+    try testing.expect(std.mem.find(u8, m1.text, "[ymir enforcement]") == null);
+    try expect_has(m1.text, "lib_string.zig");
+
+    const m2 = try tree.run("grep{pattern='x', path='src/lua/string_lib.zig'}");
+    try testing.expect(m2.is_error);
+    try expect_has(m2.text, "[ymir enforcement]");
+    try expect_has(m2.text, "lib_string.zig");
+
+    const m3 = try tree.run("grep{pattern='x', path='src/lua/str_helper.zig'}");
+    try testing.expect(m3.is_error);
+    try expect_has(m3.text, "Enforcement armed:");
+
+    const m4 = try tree.run("grep{pattern='x', path='src/lua/str_again.zig'}");
+    try testing.expect(m4.is_error);
+    try expect_has(m4.text, "[ymir enforcement: path guessing blocked]");
+
+    // Existing folder grep passes even while locked and unlocks the guard.
+    const ok_dir = try tree.run("text(grep{pattern='pub fn x', path='src/lua'})");
+    try testing.expect(!ok_dir.is_error);
+    try expect_has(ok_dir.text, "lib_string.zig");
+}
 test "codemode read: a script that fails rolls back the read dedup of its reads" {
     var tree: GrepTree = undefined;
     try tree.init();

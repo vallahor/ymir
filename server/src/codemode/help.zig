@@ -382,8 +382,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "-> list: a new list in the order of item[key], fn(item, i) or the item itself; " ++
         "\"desc\" or true is descending. Numbers come before strings, a nil key is last, equal " ++
         "keys keep the order of the input." },
-    .{ "take", "take(list, n:integer, offset?:integer (1)) -> list: first n items starting " ++
-        "at offset, or last -n items when n < 0. Pure; nil gives {}; tool results unwrap." },
+    .{ "take", "take(list|str, n:integer, offset?:integer (1)) -> list: first n items/lines " ++
+        "starting at offset, or last -n when n < 0. Pure; nil gives {}; tool results unwrap." },
     .{ "sum", "sum(list, key_or_fn?:string|function) -> number: sums numbers (or item[key], " ++
         "or fn(item, i)), skipping nil. Pure; nil/empty gives 0; tool results unwrap." },
     .{ "stats", "stats(list, key_or_fn?:string|function) -> {count, sum, min?, max?, avg?}: " ++
@@ -711,8 +711,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "json", "json.encode(v) -> string; json.decode(s) -> value; json.array(t?) -> t; " ++
         "json.object(t?) -> t; json.null." },
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
-        "env?:table, timeout?:integer, background?:boolean, job?:string, wait?:integer, " ++
-        "kill?:boolean, status_only?:boolean, expect?:\"ok\"|\"any\"|\"fail\", " ++
+        "env?:table, timeout?:integer, background?:boolean, job?:string, " ++
+        "wait?:integer|boolean, kill?:boolean, status_only?:boolean, expect?:\"ok\"|\"any\"|\"fail\", " ++
         "always?:boolean} -> text (or {ok, exit, text, tail, spill, ms, " ++
         "timed_out, job, state} with {structured=true}). Native fast-path for unambiguous " ++
         "reads; OS-neutral shell fallback for builds/tests." },

@@ -72,6 +72,7 @@ pub const NameMatch = name_check.NameMatch;
 const executed = @import("executed.zig");
 const hint_module = @import("hint.zig");
 const loop_brake = @import("loop_brake.zig");
+const path_miss_guard = @import("path_miss_guard.zig");
 const discovery = @import("discovery.zig");
 const topics = @import("../prompts/topics.zig");
 const recent_text = @import("recent_text.zig");
@@ -1040,6 +1041,8 @@ pub const SessionStore = struct {
     values: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The loop brake of the session's codemode calls (loop_brake.zig).
     brake: loop_brake.Brake = .{},
+    /// Session-scoped enforcement against repeated blind missing-path guesses.
+    path_guard: path_miss_guard.Guard = .{},
     /// The signature(), contract(), and topic texts the session's runs gave (discovery.zig).
     discovery: discovery.DiscoveryDedup = .{},
     /// On-demand codemode topics currently loaded in the session context (`help{load=...}`).
@@ -1052,18 +1055,20 @@ pub const SessionStore = struct {
         store.mutex.lockUncancelable(io);
         defer store.mutex.unlock(io);
         store.brake.reset();
+        store.path_guard.reset();
         store.discovery.reset_on_fold();
         store.loaded_topics = .empty;
         store.read_history.reset_on_fold();
     }
-    /// Rolls back `read{}` dedup entries recorded during the latest call (used when that call's
-    /// output was truncated or spilled so a subsequent `read{}` does not hide unseen lines).
+    /// Rolls back `read{}` and discovery (`signature`/`contract`/`help`) dedup entries recorded
+    /// during the latest call (used when output was truncated/spilled so unseen text is not
+    /// hidden behind "unchanged").
     pub fn invalidate_latest_read_dedup(store: *SessionStore, io: std.Io) void {
         store.mutex.lockUncancelable(io);
         defer store.mutex.unlock(io);
         store.read_history.invalidate_dedup_call(store.read_history.call_seq);
+        store.discovery.invalidate_generation(store.discovery.generation);
     }
-
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
         var entries = store.values.iterator();
         while (entries.next()) |entry| {
@@ -1106,12 +1111,18 @@ fn begin_read_call(options: Options) u32 {
 /// A failed run may stop before the model gets the text of its reads: the dedup entries of
 /// this call go, so a later read{} shows those lines again rather than "unchanged".
 fn rollback_failed_reads(runner: *Runner, result: Result) void {
-    if (!result.failed or runner.read_call_num == 0) return;
+    if (!result.failed) return;
+    if (runner.read_call_num == 0 and runner.discovery_generation == 0) return;
     const store = runner.options.session_store orelse return;
     const io = runner.options.io orelse return;
     store.mutex.lockUncancelable(io);
     defer store.mutex.unlock(io);
-    store.read_history.invalidate_dedup_call(runner.read_call_num);
+    if (runner.read_call_num != 0) {
+        store.read_history.invalidate_dedup_call(runner.read_call_num);
+    }
+    if (runner.discovery_generation != 0) {
+        store.discovery.invalidate_generation(runner.discovery_generation);
+    }
 }
 fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!void {
     if (raw_path.len == 0) return;
@@ -13744,7 +13755,13 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                     break;
                 }
             }
-            if (!is_consumed) try set_val(ev, bash_args, k, entry.v);
+            if (!is_consumed) {
+                if (std.mem.eql(u8, k, "wait") and entry.v.kind == .bool) {
+                    if (value.truthy(entry.v)) try set_val(ev, bash_args, k, value.int_value(60));
+                } else {
+                    try set_val(ev, bash_args, k, entry.v);
+                }
+            }
         }
         if ((has_cwd or has_env) and final_cmd_opt == null) {
             return eval.throw_at_caller(ev, "run: cwd/dir and env require cmd or argv");
@@ -14427,6 +14444,16 @@ fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     const json_v = value.raw_get_str(&ev.o, tbl, "json");
     if (bk_v.kind == .string) body_kind = value.as_str(&ev.o, bk_v);
     if (json_v.kind != .nil) {
+        if (json_v.kind == .bool and (std.ascii.eqlIgnoreCase(method_str, "GET") or
+            std.ascii.eqlIgnoreCase(method_str, "HEAD")))
+        {
+            return eval.throw_at_caller(
+                ev,
+                "Error: http{} already parses JSON responses into r.json automatically; " ++
+                    "`json={...}` is only for POST/PUT/PATCH request bodies.\n" ++
+                    "Next step: omit `json=true` and read `r.json` on the result.",
+            );
+        }
         body_kind = "json";
         body_content = try ev.arena.dupe(u8, try json.encode(ev, &.{json_v}));
     } else if (body_v.kind == .string) {

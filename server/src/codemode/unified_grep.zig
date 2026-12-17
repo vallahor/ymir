@@ -662,11 +662,12 @@ pub fn format_error(
         error.MissingPath => blk: {
             const hint = last_error_detail.take(error.MissingPath, target_path) orelse "";
             const next_step = switch (classify_missing_hint(hint)) {
-                .list_query => "run the query above to list that folder, then retry grep{} " ++
-                    "on an existing path.",
-                .names => "retry grep{} with a path made from the folder and the names above.",
+                .list_query => "pass the existing folder above to grep{pattern=..., path=...} " ++
+                    "or run the query above to list it; never guess filenames.",
+                .names => "pass the existing folder above to grep{pattern=..., path=...} " ++
+                    "or use a confirmed name above; never guess filenames.",
                 .none => "run query{from=\"files\", depth=1} to list workspace folders, " ++
-                    "or omit path= to search the workspace.",
+                    "or omit path= to search the workspace; never guess filenames.",
             };
             break :blk std.fmt.allocPrint(
                 arena,
@@ -4156,7 +4157,8 @@ test "unified_grep: missing path surfaces missing.zig hints without leaking root
     try testing.expect(std.mem.find(
         u8,
         err_text,
-        "Next step: retry grep{} with a path made from the folder and the names above.",
+        "Next step: pass the existing folder above to grep{pattern=..., path=...} " ++
+            "or use a confirmed name above; never guess filenames.",
     ) != null);
     try testing.expect(std.mem.find(u8, err_text, "with no pattern") == null);
     try testing.expect(std.mem.find(u8, err_text, root_abs) == null);
@@ -4181,7 +4183,8 @@ test "unified_grep: missing path surfaces missing.zig hints without leaking root
     try testing.expect(std.mem.find(
         u8,
         big_err,
-        "Next step: run the query above to list that folder",
+        "Next step: pass the existing folder above to grep{pattern=..., path=...} " ++
+            "or run the query above to list it; never guess filenames.",
     ) != null);
 }
 

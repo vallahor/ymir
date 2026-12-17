@@ -78,6 +78,19 @@ pub const DiscoveryDedup = struct {
         }
     }
 
+    /// Clears all entries recorded during `generation` (e.g. after a failed or truncated/spilled
+    /// response so the model can fetch the full text again instead of seeing "unchanged").
+    pub fn invalidate_generation(dedup: *DiscoveryDedup, generation: u32) void {
+        if (generation == 0) return;
+        for (0..dedup.len) |i| {
+            if (dedup.generations[i] == generation) {
+                dedup.keys[i] = 0;
+                dedup.contents[i] = 0;
+                dedup.generations[i] = 0;
+            }
+        }
+    }
+
     /// A fold dropped the earlier texts: all lookups are full again.
     pub fn reset_on_fold(dedup: *DiscoveryDedup) void {
         dedup.* = .{ .generation = dedup.generation };
@@ -118,7 +131,21 @@ pub fn compact_ref(arena: Allocator, kind: Lookup, name: []const u8) Allocator.E
         .{ @tagName(kind), name, @tagName(kind), name },
     );
 }
+test "discovery: invalidate_generation rolls back spilled lookups without clearing older ones" {
+    var dedup: DiscoveryDedup = .{};
+    const g1 = dedup.begin_run();
+    try std.testing.expectEqual(Verdict.full, dedup.lookup(.signature, "read", "sig-read", g1));
+    const g2 = dedup.begin_run();
+    try std.testing.expectEqual(Verdict.full, dedup.lookup(.signature, "http", "sig-http", g2));
+    dedup.invalidate_generation(g2);
+    const g3 = dedup.begin_run();
+    // g1 entry remains seen; g2 entry was invalidated and returns full again.
+    try std.testing.expectEqual(Verdict.seen, dedup.lookup(.signature, "read", "sig-read", g3));
+    try std.testing.expectEqual(Verdict.full, dedup.lookup(.signature, "http", "sig-http", g3));
+}
+
 test {
     _ = @import("capability_search.zig");
     _ = @import("http_egress.zig");
+    _ = @import("path_miss_guard.zig");
 }
