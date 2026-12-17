@@ -151,6 +151,12 @@ Always call `schema=true` before querying unknown columns or tables, and guard e
 In `filter()`, operators align with `query{}` (`contains`, `prefix`/`starts_with`,
 `suffix`/`ends_with`, `match`, `ne`, `lt`, `le`/`lte`, `gt`, `ge`/`gte`, `["in"]`/`one_of`/`any_of`,
 `not_in`); unknown operators throw instead of silently returning `{}`.
+Use `:partition(pred?) -> {ok, err}` to split `try()` failures (`ok == false` into `err`) or predicate
+matches in one pass; `:pick({...})` supports both `p[1]` and `p.items[1]` and chains with any helper.
+`git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}`; `run{}` sets
+`ok = true` only when `exit == 0` (`state="running"` has `ok=false`); `wait{mail=true}` returns
+a table `{woke, text, why?}`.
+```lua
 return {
   big = query{
     from = "files",

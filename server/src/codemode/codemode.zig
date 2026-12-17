@@ -6611,7 +6611,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     {
         return slice_limited_result(ev, runner.waited_ms);
     }
-    // wait{mail=true} that no mail ended: nil and the text.
+    // wait{mail=true} timeout: always return a text_result table `{woke=false,
+    // outcome="timeout", why=..., text=...}` (no `ok=false` so expect="ok" does not stop).
     if (helper == .wait and std.mem.eql(
         u8,
         result.details_json,
@@ -6619,9 +6620,16 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     )) {
         try record_auto_note(runner, ev, result.text);
         if (ev.protected == 0) try record_last_call_text(runner, result.text);
-        return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
+        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+        const reason = try value.str_copy(&ev.o, ev.arena, result.text);
+        try value.raw_set_str(&ev.o, ev.arena, out, "woke", value.bool_value(false));
+        try value.raw_set_str(&ev.o, ev.arena, out, "outcome", try value.str_copy(&ev.o, ev.arena, "timeout"));
+        try value.raw_set_str(&ev.o, ev.arena, out, "why", reason);
+        try value.raw_set_str(&ev.o, ev.arena, out, "text", reason);
+        return lib.ret1(ev, helpers.text_result(ev, out));
     }
-    if (helper == .wait and !wait_for_runs(ev, fields)) {
+    const is_mail_wait = helper == .wait and !wait_for_runs(ev, fields);
+    if (is_mail_wait) {
         try record_auto_note(runner, ev, result.text);
     }
     switch (helper) {
@@ -6650,6 +6658,18 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (details.kind == .table and (helper == .db or helper == .query)) {
             try helpers.rows_without_null(ev, details.u.t);
         }
+        if (details.kind == .table and is_mail_wait) {
+            try value.raw_set_str(&ev.o, ev.arena, details.u.t, "woke", value.bool_value(true));
+            const text_field = value.raw_get_str(&ev.o, details.u.t, "text");
+            if (text_field.kind == .nil) try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                details.u.t,
+                "text",
+                try value.str_copy(&ev.o, ev.arena, result.text),
+            );
+            return lib.ret1(ev, helpers.text_result(ev, details.u.t));
+        }
         if (details.kind == .table and textual(helper)) {
             if (helper == .plan) {
                 // plan{id=pl.id, step=1, ...} names the plan that this call made or changed.
@@ -6670,6 +6690,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             return lib.ret1(ev, helpers.text_result(ev, details.u.t));
         }
         return lib.ret1(ev, details);
+    }
+    if (is_mail_wait) {
+        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+        const body = try value.str_copy(&ev.o, ev.arena, result.text);
+        try value.raw_set_str(&ev.o, ev.arena, out, "woke", value.bool_value(true));
+        try value.raw_set_str(&ev.o, ev.arena, out, "text", body);
+        return lib.ret1(ev, helpers.text_result(ev, out));
     }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
 }
@@ -8008,12 +8035,13 @@ fn completed_bash(
         state = try value.str_copy(store, arena, state_str);
     }
     try value.raw_set_str(store, arena, out, "state", state);
+    const is_running = state.kind == .string and std.mem.eql(u8, value.as_str(store, state), "running");
     var tail = value.raw_get_str(store, metadata, "tail");
     if (tail.kind == .nil) {
         tail = try value.str_copy(store, arena, "");
     }
     try value.raw_set_str(store, arena, out, "tail", tail);
-    try value.raw_set_str(store, arena, out, "ok", value.bool_value(ok));
+    try value.raw_set_str(store, arena, out, "ok", value.bool_value(ok and !is_running));
     try value.raw_set_str(store, arena, out, "timed_out", value.bool_value(timed_out));
     try value.raw_set_str(store, arena, out, "metadata", value.table_value(metadata));
     return bash_result(ev, out);

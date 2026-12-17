@@ -251,46 +251,37 @@ pub fn card(topic: Topic) Card {
             .summary = "session.db tables, transcript{}, and optimized json_each/substr SQL recipes.",
             .body =
             \\Strict tables of db="session" or db="<session_or_run_id>" (CLOSED WORLD -- NO "transcript"
-            \\or "messages" SQL table; use agent_message in SQL or call transcript{}):
-            \\  - agent_message(n, at, data, ctx_window) -- data is JSON ({role, content:[...], isError})
-            \\  - provider_request -- per-turn API request/usage/latency telemetry
-            \\  - event(seq, type, turn, item, author, at, data)
-            \\  - item(id, seq, kind, data) | inbox | meta | policy_event | queue | setting
-            \\transcript{} function (simplest way to read messages; NOT a SQL table):
+            \\or "messages" SQL table; use agent_message/item in SQL or call transcript{}):
+            \\  - agent_message(n, at, data, ctx_window) -- data JSON ({role, content:[...], isError})
+            \\  - item(id, seq, kind, data) -- tool_call/agent_message/reasoning/user_message
+            \\  - event(seq, type, turn, item, author, at, data) | provider_request
+            \\  - inbox | meta | policy_event | queue | setting
+            \\transcript{} (simplest message reader; NOT a SQL table):
             \\  transcript{id?="session", last?, limit?=50, grep?, role?="user"|"assistant"|"toolResult",
             \\             tool?} -> {items={{n,at,role,tool?,is_error,text}}, more, text}
-            \\  - id="session" is this session; pass a session or run ID for another.
-            \\  - role, tool, and grep (literal, case-sensitive) filter first; last=N takes newest N.
-            \\  - item.tool is nil on messages without a tool call.
-            \\Avoid 4000-byte cell truncation on agent_message.data:
-            \\  NEVER SELECT raw `data` and json.decode it in Lua (cells >4000B are truncated!).
-            \\  Always filter and slice inside SQL using json_extract() + json_each() + substr().
-            \\Optimized recipes (1 query, zero overflow):
-            \\  -- 1) Recent tool errors from a session or run's session.db:
-            \\  return query{
-            \\    db = "session", -- or "<session_or_run_id>"
-            \\    sql = [=[
-            \\      SELECT m.n, substr(json_extract(c.value, '$.text'), 1, 300) AS err
-            \\      FROM agent_message m, json_each(m.data, '$.content') c
-            \\      WHERE json_extract(m.data, '$.role') = 'toolResult'
-            \\        AND json_extract(m.data, '$.isError') = 1
-            \\      ORDER BY m.n DESC LIMIT 20
-            \\    ]=],
-            \\  }
-            \\
-            \\  -- 2) Last tool call code sent by an assistant:
-            \\  return query{
-            \\    db = "<run_id>",
-            \\    sql = [=[
-            \\      SELECT m.n, substr(json_extract(c.value, '$.arguments.code'), 1, 2000) AS code
-            \\      FROM agent_message m, json_each(m.data, '$.content') c
-            \\      WHERE json_extract(m.data, '$.role') = 'assistant'
-            \\        AND json_extract(c.value, '$.type') = 'toolCall'
-            \\      ORDER BY m.n DESC LIMIT 5
-            \\    ]=],
-            \\  }
-            \\
-            \\  -- 3) Quick transcript slice (auto-formatted, no SQL needed):
+            \\Cell limits: cells >4000B are truncated in results, and cells >1 MiB throw on scan/LIKE.
+            \\  NEVER SELECT raw `data`; filter with `octet_length(data) < 500000` and slice in SQL via
+            \\  json_extract() + json_each() + substr().
+            \\Optimized recipes:
+            \\  -- 1) Tool errors from agent_message (1 query, zero overflow):
+            \\  return query{db="session", sql=[=[
+            \\    SELECT m.n, substr(json_extract(c.value, '$.text'), 1, 300) AS err
+            \\    FROM agent_message m, json_each(m.data, '$.content') c
+            \\    WHERE octet_length(m.data) < 500000
+            \\      AND json_extract(m.data, '$.role') = 'toolResult'
+            \\      AND json_extract(m.data, '$.isError') = 1
+            \\    ORDER BY m.n DESC LIMIT 20
+            \\  ]=]}
+            \\  -- 2) Recent codemode tool_call scripts/errors from item:
+            \\  return query{db="<run_id>", sql=[=[
+            \\    SELECT seq, json_extract(data, '$.status') AS st,
+            \\           substr(json_extract(data, '$.data.args.code'), 1, 200) AS code
+            \\    FROM item
+            \\    WHERE kind = 'tool_call' AND octet_length(data) < 500000
+            \\      AND json_extract(data, '$.data.tool') = 'codemode'
+            \\    ORDER BY seq DESC LIMIT 15
+            \\  ]=]}
+            \\  -- 3) Quick transcript slice (no SQL needed):
             \\  return { errs = transcript{id="session", role="toolResult", grep="[script error]", last=15} }
             ,
         },
@@ -301,35 +292,21 @@ pub fn card(topic: Topic) Card {
             .body =
             \\Strict tables of db="project" (CLOSED WORLD; singular table names):
             \\  - run(id, parent, name, state, created, ended, data, session)
-            \\  - run_result | run_summary | run_test
-            \\  - event(seq, at, run, kind, text) | mail | kv(key, value)
+            \\  - run_result | run_summary | run_test | event(seq, at, run, kind, text) | mail | kv
             \\  - lesson | setting (unscoped project-wide)
-            \\Prefer entity mode (plural, no db=) for typed columns & auto-joins:
-            \\  - runs, reports, handoffs, sessions, lessons, events, mail.
-            \\  - query{from="<entity>", schema=true} prints exact columns & defaults.
-            \\  - sessions uses column `updated` (not `created`); match column types (int/bool, not str).
-            \\Session-tree scope & cross-session (of=):
-            \\  - run/event/mail/run_* (and entities runs/reports/handoffs/events/mail) are scoped to YOUR
-            \\    OWN session tree by default (0 rows in a fresh session with no subagents).
-            \\  - To read another session, get IDs with query{from="sessions"} then pass of=sid on either
-            \\    entity mode (query{from="runs", of=sid}) or SQL (query{db="project", of=sid, sql=...}).
-            \\Optimized recipes (zero overflow, 1 turn):
-            \\  -- 1) Full untruncated handoff of 1 run (keeps up to 32 KiB, no 4000B cut):
+            \\Entity mode (plural, no db=): runs, reports, handoffs, sessions, lessons, events, mail.
+            \\  - query{from="<entity>", schema=true} shows exact cols; sessions uses `updated` (not `created`).
+            \\Scope (BOTH entity & SQL): scoped to YOUR OWN session tree by default (0 rows if fresh).
+            \\  Pass of=sid (from query{from="sessions"}) on entity mode or query{db="project", of=sid, sql=...}.
+            \\Optimized recipes:
+            \\  -- 1) Full untruncated handoff (up to 32 KiB):
             \\  return query{from="handoffs", where={run="<run_id>"}, full=true}
-            \\
-            \\  -- 2) Cross-session runs in 1 script (guard empty rows with :first()):
+            \\  -- 2) Cross-session runs (guard empty rows with :first()):
             \\  local ss = query{from="sessions", order="-updated", limit=5}
             \\  local sid = ss:first() and ss.rows[1].id
-            \\  return {
-            \\    sessions = ss,
-            \\    runs = sid and query{from="runs", of=sid, order="-created", limit=15} or nil,
-            \\  }
-            \\
-            \\  -- 3) Aggregate runs by state in SQL without transferring large data blobs:
-            \\  return query{
-            \\    db = "project", of = sid,
-            \\    sql = "SELECT state, COUNT(*) AS n FROM run GROUP BY state ORDER BY n DESC",
-            \\  }
+            \\  return { sessions = ss, runs = sid and query{from="runs", of=sid, order="-created", limit=15} or nil }
+            \\  -- 3) Aggregate runs by state without reading data blobs:
+            \\  return query{db="project", of=sid, sql="SELECT state, COUNT(*) AS n FROM run GROUP BY state ORDER BY n DESC"}
             ,
         },
         .db_planner => .{
@@ -431,7 +408,7 @@ pub fn card(topic: Topic) Card {
                 "checks in task.\n" ++
                 "  - File path must stay inside the workspace (64 KiB cap).\n" ++
                 "  - Completion arrives as pushed mail (no polling; in-script:\n" ++
-                "    local m, why = wait{mail=true} -> str | nil, why).\n" ++
+                "    local m = wait{mail=true} -> {woke, text, why?}).\n" ++
                 "  - wait{runs={...}} is a call of workflow code only; a codemode script uses\n" ++
                 "    subagent.wait{ids={...}} or wait{mail=true}.\n" ++
                 "  - workflow.patch keeps the finished steps as they are: change only later " ++
@@ -492,7 +469,7 @@ pub fn card(topic: Topic) Card {
                 "children\n" ++
                 "    start grounded (or name target paths in task).\n" ++
                 "  - Never poll children; completions arrive as pushed mail\n" ++
-                "    (in-script: local m, why = wait{mail=true} -> str | nil, why).\n" ++
+                "    (in-script: local m = wait{mail=true} -> {woke, text, why?}).\n" ++
                 "  - Waits: subagent.wait{ids={...}} for named runs, wait{mail=true} or bare\n" ++
                 "    wait{seconds=N} for mail, wait_for{job=...} for a background run{}.\n" ++
                 "Recipe (1 slice):\n" ++
@@ -517,12 +494,10 @@ pub fn card(topic: Topic) Card {
             \\  - dir = the repository folder (default: the working directory).
             \\  - A failed git stops the script. expect="any" returns it as
             \\    {ok=false, exit, text}, and the script goes on.
-            \\Report mode (named keys only, no list) -> string, not a table:
+            \\Report mode (named keys only, no list) -> same {ok, exit, text, stdout, stderr, ...} table:
             \\  git{}: branch, status, log and diff stat of the worktree.
-            \\  git{staged=true, hunks=true}: staged=true reports the index; hunks=true adds the
-            \\    patches.
-            \\  git{base?, range?="A..B", paths?={...}, log?=5}: the report against a base or
-            \\    for a range, for the named paths, with N log lines.
+            \\  git{staged=true, hunks=true}: staged=true reports the index; hunks=true adds the patches.
+            \\  git{base?, range?="A..B", paths?={...}, log?=5}: report against base or range.
             \\  git{rev="HEAD"}; git{show="REV:PATH"}
             \\Gotchas:
             \\  - Do not wrap git in try(...): use expect="any".
@@ -631,18 +606,19 @@ pub fn card(topic: Topic) Card {
             \\  filter(xs, pred) -> list
             \\    pred: {field=value} exact | {field={op=value}} | function(x, i) -> boolean |
             \\      a bare {op=value} on a string or a list of strings
-            \\    op: contains|prefix|suffix|match|ne|lt|le|gt|ge (match is a regex)
-            \\    1 value of a list: {field={["in"]={"a","b"}}} (in is a Lua keyword, so the key
-            \\      takes ["in"]; never one_of: an unknown op matches nothing and gives {} with no
-            \\      error)
+            \\    op: contains|prefix|starts_with|suffix|ends_with|match|ne|lt|le|lte|gt|ge|gte|not_in
+            \\      (match is a regex; unknown op throws)
+            \\    1 value of a list: {field={["in"]={"a","b"}}} or one_of/any_of={"a","b"}
             \\    strings: filter(r.text, {match="fail|warn"}) | filter(names, {contains="TODO"})
             \\  first(xs, pred?) -> 1 item | nil
             \\  map(xs, key_or_fn) -> list (a nil result is left out)
             \\  flat_map(xs, key_or_fn?) -> list: each inner list is spliced in; nil, {} and a
             \\    try(...) failure table add nothing
-            \\  pick(xs, {"name","line"}, max?) -> {items, total, text}: a printable result, NOT a
-            \\    plain list (p.items[1].name is a field; p[1] is nil). The other helpers
-            \\    unwrap it.
+            \\  partition(xs, pred?) -> {ok=list, err=list}: without pred, splits try(...) failure tables
+            \\    (item.ok == false) into err and rest into ok; with pred, splits matches into ok and
+            \\    non-matches into err
+            \\  pick(xs, {"name","line"}, max?) -> list+receipt ({[1..n], items, total, text}):
+            \\    p[1].name and p.items[1].name both work; chains with any helper.
             \\    STRICT: a field that no row has throws and names the valid fields (the known
             \\    AST/grep/file fields path, line, lines, bytes, kind, ... do not throw).
             \\    An empty list does not throw: it gives items={} and total=0.
@@ -735,9 +711,9 @@ pub fn card(topic: Topic) Card {
             \\call a wait only when no work is left. Do not call a wait or subagent.status in a
             \\loop.
             \\Signatures & return fields (strict -- unknown args or fields throw):
-            \\  - local m, why = wait{mail=true, seconds?=30} -> 2 values, NOT a table: m = the
-            \\    mail text, or m = nil and why = the reason. Max 120 s. wait{seconds=N} is the
-            \\    same call.
+            \\  - local m = wait{mail=true, seconds?=30} -> {woke, text, why?, outcome?}:
+            \\    always a table; m.woke is true when mail arrived, false on timeout. Max 120 s.
+            \\    wait{seconds=N} is the same call.
             \\  - subagent.wait{ids={"r1","r2"}, mail?=false, seconds?=30} ->
             \\      {[id]={id, state, phase?, reason?, report?, verdict?, text},
             \\       notice?, woke_by?, mail?}
@@ -746,11 +722,10 @@ pub fn card(topic: Topic) Card {
             \\    subagent.wait again on the remaining IDs. w[id].text is the printable
             \\    status; w[id].report is there after the end of that run. mail=true also
             \\    returns on mail; woke_by is "mail"|"run"|"timeout".
-            \\  - run{cmd, background=true} -> {ok=true, exit=-1, state="running", job, text},
-            \\    at once.
+            \\  - run{cmd, background=true} -> {ok=false, exit=-1, state="running", job, text},
+            \\    at once (does not abort script).
             \\    A run{} with no timeout that still runs after 45 s returns the same job result:
-            \\    not a pass. timeout=N seconds (max 3600) ends the command at N and makes no job.
-            \\  - run{job="b1", wait?=60|true, kill?=false} -> {state, exit?, tail, text}
+            \\    ok=false, state="running". timeout=N seconds (max 3600) ends the command at N and makes no job.
             \\    state is "running"|"ended"|"timeout"|"cancelled"; exit is there after the end.
             \\  - wait_for{job="b1", seconds?=120, every?=2, match?, regex?, fail?,
             \\      progress?, idle_seconds?, max_seconds?} ->
@@ -772,8 +747,8 @@ pub fn card(topic: Topic) Card {
             \\  local w = subagent.wait{ids={a.run, b.run}, seconds=120}
             \\  return { a = w[a.run].state, b = w[b.run].state, woke_by = w.woke_by }
             \\
-            \\  local m, why = wait{mail=true, seconds=60}
-            \\  return { mail = m, why = why }
+            \\  local m = wait{mail=true, seconds=60}
+            \\  return { woke = m.woke, text = m.text }
             \\
             ,
         },

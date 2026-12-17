@@ -217,12 +217,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
         "with the text (resumed is its id; bare call auto-outputs receipt)." },
-    .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> string | (nil, reason), not " ++
-        "a table (bare wait{mail=true} auto-outputs mail or timeout reason; or local m, why = " ++
-        "wait{mail=true}; text(m or why); untimed, default 30, max 120); call=N: only the " ++
-        "answer to your call #N. wait{seconds=N} with no ids waits for mail too. To wait " ++
-        "for subagents, use subagent.wait{ids={...}, seconds?}; runs= is a field of the " ++
-        "wait{} of workflow code only. A job or a log: wait_for{job=...}." },
+    .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> {woke:boolean, text, " ++
+        "why?, outcome?} (always a table; bare wait{mail=true} auto-outputs mail or " ++
+        "timeout reason; untimed, default 30, max 120); call=N: only the answer to your call #N. " ++
+        "wait{seconds=N} with no ids waits for mail too. To wait for subagents, use " ++
+        "subagent.wait{ids={...}, seconds?}; runs= is a field of the wait{} of workflow code " ++
+        "only. A job or a log: wait_for{job=...}." },
     .{ "changes", "changes{since?:cursor|ms, limit?:integer (max 50)} -> " ++
         "{items, cursor, cut, text}: commits, ended child runs, mail and checks in your " ++
         "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++
@@ -312,10 +312,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "dir=\"sub/repo\"}. git has no verb methods.\n" ++
         "Report form: git{base?:ref, rev?:ref, range?:\"A..B\", staged?:boolean, dir?:string, " ++
         "paths?:string[], names?:string[], hunks?:boolean, log?:integer (5), files?:boolean, " ++
-        "context?:integer (3), audit?:boolean} -> text: branch, status, log, diff stat, " ++
-        "diff --check, hunks (staged=true: index-only git diff --cached; hunks=true: patches; " ++
-        "paths={\"src/a.c\"} scopes it). show=\"REV:PATH\" (from?:integer, symbols?:boolean); " ++
-        "blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}." },
+        "context?:integer (3), audit?:boolean} -> {ok, exit, text, stdout, stderr, ...}: branch, " ++
+        "status, log, diff stat, diff --check, hunks (staged=true: index-only git diff --cached; " ++
+        "hunks=true: patches; paths={\"src/a.c\"} scopes it). show=\"REV:PATH\" (from?:integer, " ++
+        "symbols?:boolean); blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}." },
     .{ "search", "search{query:string (q=, text=), [\"in\"]?|scope?:\"lessons\"|\"plans\"|" ++
         "\"reports\" or a list (all; in is a Lua keyword: write [\"in\"]= or scope=), " ++
         "limit?:integer (8; k=, n=)} -> {items={{source, path, line, title, snippet, " ++
@@ -393,6 +393,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "or first item matching pred (same forms as filter). Pure; nil gives nil." },
     .{ "index_by", "index_by(list, key_or_fn:string|function) -> table: lookup map " ++
         "{[key] = item} (last wins; nil/NaN keys skipped). Pure; nil gives {}." },
+    .{ "partition", "partition(list, pred?:table|string|function) -> {ok=list, err=list}: " ++
+        "without pred, splits try(...) failure tables (item.ok == false) into err and everything " ++
+        "else into ok; with pred (same forms as filter), splits matches into ok and rest into " ++
+        "err. Pure; nil gives {ok={}, err={}}." },
     .{ "keys", "keys(t:table) -> list: the keys of t, numbers in rising order, then strings in " ++
         "byte order, then any other key. keys(nil) is {}." },
     .{ "values", "values(t:table) -> list: the values of t in deterministic keys(t) order. " ++
@@ -1495,8 +1499,9 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\    {"mode":"data","optional":["truncated"],
         \\     "required":["ok","exit","text","stdout","stderr"],
         \\     "shape":"table","when":"args (a git command line)"},
-        \\    {"mode":"text","shape":"string","when":"default"},
-        \\    {"mode":"data","optional":["branch","head","upstream","base","fork","ahead","behind","rev","message","status","log","diff","check","hunks","blame","show","symbols","audit","history"],"required":["text"],"shape":"table","when":"structured=true"}
+        \\    {"mode":"data","optional":["branch","head","upstream","base","fork","ahead","behind","rev","message","status","log","diff","check","hunks","blame","show","symbols","audit","history"],
+        \\     "required":["ok","exit","text","stdout","stderr"],
+        \\     "shape":"table","when":"report form (default or structured=true)"}
         \\]
     },
     .{

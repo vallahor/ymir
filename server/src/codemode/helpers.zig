@@ -8239,8 +8239,8 @@ fn git_list(ev: *Eval, t: TableId, name: []const u8) LuaFailure![]const []const 
 }
 
 /// Every form but blame, audit and symbols: one call of the host tool git_state with the
-/// checked fields. git{} gives the field text of its JSON result; structured=true the decoded
-/// table.
+/// checked fields. Always returns a text_result table with `{ok, exit, text, stdout, stderr}`
+/// (plus any structured fields from git_state) so report mode and argv mode share one return shape.
 fn git_tool(c: Call, t: TableId) LuaFailure![]const Value {
     const ev = c.ev;
     const r = try c.call_tool("git_state", value.table_value(t), true);
@@ -8248,10 +8248,21 @@ fn git_tool(c: Call, t: TableId) LuaFailure![]const Value {
     // The tool's refusal is the whole message: it takes no script position.
     if (!value.truthy(try get_field(ev, r, "ok"))) return eval.throw(ev, text);
     const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, text));
-    if (!is_table(ev, decoded)) return lib.ret1(ev, decoded);
-    // As every data helper: text() of the table shows its text.
-    if (c.structured) return lib.ret1(ev, text_result(ev, decoded.u.t));
-    return lib.ret1(ev, try get_field(ev, decoded, "text"));
+    const out = if (is_table(ev, decoded)) decoded.u.t else try new_table(ev);
+    const report_v = if (is_table(ev, decoded))
+        try get_field(ev, decoded, "text")
+    else
+        decoded;
+    const report_s = if (report_v.kind == .string)
+        try text_of(ev, report_v)
+    else
+        text;
+    try put(ev, out, "ok", value.TRUE);
+    try put(ev, out, "exit", value.int_value(0));
+    try put_text(ev, out, "text", report_s);
+    try put_text(ev, out, "stdout", report_s);
+    try put_text(ev, out, "stderr", "");
+    return lib.ret1(ev, text_result(ev, out));
 }
 
 /// git{...} gives text; git({...}, {structured=true}) also exposes the report's records.
@@ -8338,15 +8349,15 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     if ((try get_field(ev, r, "spill")).kind == .string) {
         return c.failf("{s}: incomplete git report", .{c.name()});
     }
-    const out = if (c.structured) try new_table(ev) else null;
-    const report = try git_answer(c, t, output, names.items, out);
-    if (out) |table| {
-        try put_text(ev, table, "text", report);
-        try put_text(ev, table, "stdout", report);
-        try put_text(ev, table, "command", command);
-        return lib.ret1(ev, text_result(ev, table));
-    }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, report));
+    const table = try new_table(ev);
+    const report = try git_answer(c, t, output, names.items, if (c.structured) table else null);
+    try put(ev, table, "ok", value.TRUE);
+    try put(ev, table, "exit", value.int_value(0));
+    try put_text(ev, table, "text", report);
+    try put_text(ev, table, "stdout", report);
+    try put_text(ev, table, "stderr", "");
+    if (c.structured) try put_text(ev, table, "command", command);
+    return lib.ret1(ev, text_result(ev, table));
 }
 
 /// The keys of the table of `git{args={...}}` and of its short form `git{"status", "-s"}`.

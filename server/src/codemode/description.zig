@@ -228,6 +228,11 @@ const GIT_CUTS = checked_cuts(&.{
             "git{\"commit\", \"-m\", \"Fix formatting\"} end; ",
         .sources = &.{prompts.DIRECT_PATTERNS_EDIT},
     },
+    .{
+        .op = .replace,
+        .needle = ", diff = git{staged=true, hunks=true}",
+        .sources = &.{prompts.DIRECT_PATTERNS_RO},
+    },
     .{ .op = .replace, .needle = "git, ", .sources = &.{prompts.DIRECT_JIT} },
 });
 /// The cuts of one capability. The switch has no `else`: a new capability does not compile
@@ -588,8 +593,8 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
                 "{items={{path,content,text,total,first,last}},paths,text}",
         ) != null);
         try testing.expect(std.mem.find(u8, desc, "skill{load=\"name\"} -> string") != null);
-        try testing.expect(std.mem.find(u8, desc, "local m, why = wait{mail=true") != null);
-        try testing.expect(std.mem.find(u8, desc, "2 return values, not table") != null);
+        try testing.expect(std.mem.find(u8, desc, "local m = wait{mail=true") != null);
+        try testing.expect(std.mem.find(u8, desc, "-> {woke,text,why?}") != null);
         try testing.expect(std.mem.find(u8, desc, "stat{path}") != null);
         try testing.expect(std.mem.find(u8, desc, "query{from=\"procs\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "disk_free{path?}") != null);
@@ -623,12 +628,12 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?=\"...\"",
+        "plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", notes?",
     ) != null);
     for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "git{\"add\",\"-A\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "git{\"mv\",a,b}; git{\"rm\",p}") != null);
-        try testing.expect(std.mem.find(u8, desc, "replace=[=edit[...]=edit]") != null);
+        try testing.expect(std.mem.find(u8, desc, "replace=[=e[...]=e]") != null);
     }
     try testing.expect(std.mem.find(
         u8,
@@ -873,7 +878,7 @@ test "codemode description: structural integrity guards against prompt truncatio
             "select={\"col\",...} REPLACES defaults",
         ) != null);
         try testing.expect(
-            std.mem.find(u8, desc, "p.items[1].name, p[1] == nil") != null,
+            std.mem.find(u8, desc, "list+receipt ({[1..n], items, total, text})") != null,
         );
     }
     try testing.expect(std.mem.find(u8, main_desc, "top-level expect=N") != null);
@@ -906,14 +911,14 @@ test "codemode description: error forms, result states and the cuts of their rec
         "on any list, string, or tool result",
         "read{paths|qid|outline|symbol(s)} -> .items",
         "keeps named fields + path & line if present",
-        "empty -> items={}, total=0",
+        "empty -> total=0",
         "nil last, stable",
         "count(s, pat) Lua %",
         ":uniq(key_or_fn?), :sum(key_or_fn?), keys(tbl) (sorted), values(tbl)",
         ":group_by(key_or_fn?) -> {[k]=list}, :index_by(key_or_fn) -> {[k]=item}",
         ":stats(key_or_fn?) -> {count,sum,min?,max?,avg?}",
-        "ok=true, exit=-1, state=\"running\", job=J",
-        "never r.ok alone unless r.state ~= \"running\"",
+        "ok=false, exit=-1, state=\"running\", job=J",
+        "ok is true only when exit == 0",
         "- Batch runs (expect=\"any\"",
         "- Independent checks (gate on a.exit == 0)",
         "tests{packages?, names?, seconds?, expect?} -> {ok,passed,failed,exit,text}",
@@ -925,7 +930,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         ".ok on str/num throws",
         "Bounded Lua 5.4 over bare Ymir globals",
         "VM extensions:",
-        "put :pick last",
+        ":partition(pred?) -> {ok,err}",
         "non-callable fields like q.count fall back to helper",
         "with BOTH ] brackets",
         "symbol(s) need exact def names",

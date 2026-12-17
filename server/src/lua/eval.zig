@@ -607,6 +607,10 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
             if (t.u.t == ev.watch) watched(ev, k);
             const v = value.raw_get(&ev.o, t.u.t, k);
             if (v.kind != .nil) return v;
+            if (k.kind == .int and ev.o.tables.items(.meta)[@backingInt(t.u.t)] == .text) {
+                const items = value.raw_get_str(&ev.o, t.u.t, "items");
+                if (items.kind == .table) return value.raw_get(&ev.o, items.u.t, k);
+            }
             if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(
                 ev,
                 t,

@@ -527,12 +527,12 @@ pub const WORKFLOW_GUIDE =
 
 /// The read{} line of both cores: 1 line per mode with exact result fields.
 const READ_SHAPES =
-    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
-    "table (each mode has .text):\n" ++
+    "- read{path|paths|qid, lines?={a,b}|{{a,b},{c,d}}, tail?, json?|jsonl?, symbol?|symbols?, " ++
+    "outline?} -> table (each mode has .text):\n" ++
     "  path -> {path,content,text,lines,total,first,last}: content = raw file string; .lines = " ++
-    "list of raw lines (argument lines={a,b} is 1-based inclusive range); text = N#tag refs " ++
-    "for edits. Whole file up to 800 lines (huge files cut with notice); for more use " ++
-    "lines={a,b} or tail=N (max 2000).\n" ++
+    "list of raw lines (lines={a,b} is 1-based inclusive; lines={{a,b},{c,d}} reads multiple " ++
+    "ranges in 1 call); text = N#tag refs for edits. Whole file up to 800 lines (huge files cut " ++
+    "with notice); for more use lines or tail=N (max 2000).\n" ++
     "  paths={\"a\",\"b\"} | qid=g.qid -> {items={{path,content,text,total,first,last}},paths," ++
     "text} (up to 400 lines each).\n" ++
     "  json=true -> {data,json,text} (r.data.key); jsonl=true -> {rows,items,text} (1 decoded " ++
@@ -559,11 +559,10 @@ const CHECK_LINES =
 /// The run{} line of both cores. Kept as 1 line so SHELL_CUTS drops it whole.
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,state,text,tail,ms,job?} (tail = last 30 lines): ended commands have " ++
-    "state=\"exited\", ok=(exit==0) (no throw). Without timeout, >45s becomes a background " ++
-    "job: ok=true, exit=-1, state=\"running\", job=J (NOT a pass). Test pass with " ++
-    "r.exit == 0 (never r.ok alone unless r.state ~= \"running\"), or pass timeout=N (<=3600s, " ++
-    "no job; timeout gives state=\"timed_out\", ok=false). Manage jobs: " ++
+    "{ok,exit,state,text,tail,ms,job?} (tail = last 30 lines): ok is true only when exit == 0 " ++
+    "(no throw). Without timeout, >45s becomes a background job: ok=false, exit=-1, " ++
+    "state=\"running\", job=J (does not abort script); pass timeout=N (<=3600s) for no job " ++
+    "(timeout -> state=\"timed_out\", ok=false). Manage jobs: " ++
     "run{job=J, wait?=seconds|true, kill?} -> {state,exit?,tail,text}; bg/log waits: " ++
     "help{load=\"waits\"}.\n";
 /// Lua & pattern notes of both cores (full regex syntax lives in help{load="regex"}).
@@ -595,7 +594,7 @@ const CORE_QUERY =
 /// The 3 waits and run management calls for roles that delegate.
 fn wait_forms(comptime starter: []const u8) []const u8 {
     return "Waits (3 distinct calls; full fields/progress: help{load=\"waits\"}): " ++
-        "mail: local m, why = wait{mail=true, seconds?=30} (2 return values, not table; <=120s; " ++
+        "mail: local m = wait{mail=true, seconds?=30} -> {woke,text,why?} (<=120s; " ++
         "child end = mail). children: subagent.wait{ids={...}, mail?, seconds?=30} (" ++
         starter ++ " or subagent .run IDs) -> {[id]={state,report?,verdict?,text}, woke_by?}. " ++
         "job/log: wait_for{job=J, seconds?=120} | wait_for{path, match, seconds?}. Never poll " ++
@@ -642,10 +641,12 @@ const DIRECT_SHAPE =
     "  :filter(pred) -> list. pred: {k=v} | {k={op=v}} (ANDed; contains|prefix|starts_with|" ++
     "suffix|ends_with|match|ne|lt|le|lte|gt|ge|gte|not_in, [\"in\"]|one_of|any_of={...}; " ++
     "unknown op throws) | bare {op=v} on strings ({match=\"fail|warn\"}) | fn(x, i).\n" ++
-    "-> spliced list (skips nil/{}/try-fail).\n" ++
-    "  :pick({\"name\",\"line\"}) -> {items,total,text}: printable receipt (p.items[1].name, " ++
-    "p[1] == nil); keeps named fields + path & line if present; strict (missing field throws; " ++
-    "empty -> items={}, total=0); put :pick last.\n" ++
+    "  :map(key_or_fn) -> list. :flat_map(key_or_fn?) -> spliced list (skips nil/{}/try-fail). " ++
+    ":partition(pred?) -> {ok,err} (no pred: splits try() ok==false into err; with pred: matches " ++
+    "into ok, rest into err).\n" ++
+    "  :pick({\"name\",\"line\"}) -> list+receipt ({[1..n], items, total, text}): keeps named " ++
+    "fields + path & line if present; strict (missing field throws; empty -> total=0); chains " ++
+    "with any helper.\n" ++
     "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?) (nil last, stable). :take(n|-n) or :take(n, " ++
     "offset) (1-based). :count(pred?) (on str: count(s, pat) Lua %, count(s, lit, true) " ++
     "literal). :count_by(key_or_fn?, top?) -> {{key,count}} desc. :uniq(key_or_fn?), " ++
@@ -657,8 +658,9 @@ const DIRECT_SHAPE =
     ":filter({path={contains=\"codemode\"}}):sort_by(\"line\", \"desc\"):take(10)" ++
     ":pick({\"path\",\"line\",\"text\"})\n";
 const RECIPE_READS =
-    "- Batch reads: return { a = read{path=\"a\"}, rest = read{paths={\"b\",\"c\"}}, " ++
-    "hits = grep{pattern=\"sym\", path=\"src\", body=true} } -- never split <=800L files.\n";
+    "- Batch reads (1 call): return { a = read{path=\"a\"}, slices = read{path=\"big.zig\", " ++
+    "lines={{1,80},{300,380}}}, rest = read{paths={\"b\",\"c\"}}, out = read{path=\"c\", " ++
+    "outline=true}, hits = grep{pattern=\"sym\", path=\"src\", body=true} } -- never split <=800L.\n";
 /// The batch-run recipe of both recipe lists. Prefix `\n- Batch runs (` matches SHELL_CUTS.
 const RECIPE_RUNS =
     "- Batch runs (expect=\"any\", timeout=N -> no job): return names:map(function(n) " ++
@@ -670,9 +672,8 @@ const RECIPE_TRY =
     "- Parallel try: return { a = try(read{path=\"src/a.zig\"}), b = try(read{path=\"src/b.zig\"}) }\n" ++
     "- Fan-out skip fail: return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", " ++
     "path=p}) end):count_by(\"path\", 15)\n" ++
-    "- Fan-out keep fail: local m = paths:map(function(p) return {path=p, res=try(read{path=p})} " ++
-    "end); return { ok = m:flat_map(\"res\"), bad = m:filter(function(x) return x.res.ok == false " ++
-    "end):map(function(x) return {path=x.path, err=x.res.text} end) }\n";
+    "- Fan-out keep fail: local p = paths:map(function(p) return try(read{path=p}) end)" ++
+    ":partition(); return { ok = p.ok:map(\"path\"), bad = p.err:map(\"error\") }\n";
 
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =
@@ -680,8 +681,9 @@ pub const DIRECT_PATTERNS_EDIT =
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=edit[...]=edit]}.\n" ++
-    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=edit[...]=edit]}}}; " ++
-    "return { check = check{paths={p}} } -- fresh read{}/grep{} lines/\"N#tag\"; skip check on docs.\n" ++
+    "- Multi-edit+Verify (1 call): edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, " ++
+    "{line=c, after=[=e[...]=e]}}}; edit{path=p2, line=d, replace=[=e[...]=e]}; " ++
+    "return { check = check{paths={p1,p2}} } -- fresh read{}/grep{} lines/\"N#tag\"; skip on docs.\n" ++
     "- Hits->files & bulk: local g = grep{pattern=\"sym\", path=\"src\"}; return { hits = g, " ++
     "files = read{qid=g.qid} } | edit{glob=\"src/**/*.zig\", steps={{find=\"old\", with=\"new\"}}, " ++
     "expect=N}; return { tests = tests{names={\"...\"}} }\n" ++
@@ -698,8 +700,8 @@ pub const DIRECT_PATTERNS_RO =
     "\n" ++
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
-    "- Hits->files: local g = grep{pattern=\"sym\", path=\"src\"}; return { hits = g, " ++
-    "files = read{qid=g.qid} }.\n" ++
+    "- Hits->files & batch diff (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "return { hits = g, files = read{qid=g.qid}, diff = git{staged=true, hunks=true} }.\n" ++
     RECIPE_RUNS ++
     "- Independent checks (gate on a.exit == 0): local a = run{cmd={\"zig\",\"fmt\",\"--check\"," ++
     "\"src/main.zig\"}, expect=\"any\"}; local b = check{paths={\"src/main.zig\"}, expect=\"any\"}; " ++
@@ -724,11 +726,10 @@ pub const DIRECT_CORE_EDIT =
     "every match across files; top-level expect=N = total changes (mismatch throws, no write).\n" ++
     "- write{path, content} -> string receipt (not table; creates/replaces); " ++
     "write{path, append=\"text\"}.\n" ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: argv list, " ++
-    "no shell (git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; git{\"mv\",a,b}; git{\"rm\",p}; " ++
-    "git{\"push\"}); named opts follow list: git{\"log\",\"-n\",\"5\", dir=\"sub\", expect=\"any\"}. " ++
-    "Report mode (named keys, no list): git{} | git{staged?, hunks?, base?, range?} -> string " ++
-    "(no .stdout; help{load=\"git\"}).\n" ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} | git{staged?, hunks?, base?, range?} " ++
+    "-> {ok,exit,text,stdout,stderr}: argv list with no shell (git{\"add\",\"-A\"}; " ++
+    "git{\"commit\",\"-m\",MSG}; git{\"mv\",a,b}; git{\"rm\",p}; git{\"push\"}; named opts follow " ++
+    "list: dir, expect=\"any\") or named-key report mode (help{load=\"git\"}).\n" ++
     CHECK_LINES ++
     RUN_LINE ++
     LUA_LINE;
@@ -738,10 +739,10 @@ pub const DIRECT_CORE_RO =
     READ_SHAPES ++
     GREP_LINE ++
     CORE_QUERY ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: argv list, " ++
-    "no shell (git{\"log\",\"--oneline\",\"-n\",\"5\"}; git{\"diff\",\"A..B\",\"--stat\"}; " ++
-    "git{\"show\",\"REV:PATH\"}); named opts follow list (dir, expect=\"any\"). Report mode: " ++
-    "git{} | git{staged?, hunks?, base?, range?} -> string (no .stdout; help{load=\"git\"}).\n" ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} | git{staged?, hunks?, base?, range?} " ++
+    "-> {ok,exit,text,stdout,stderr}: argv list with no shell (git{\"log\",\"--oneline\",\"-n\"," ++
+    "\"5\"}; git{\"diff\",\"A..B\",\"--stat\"}; git{\"show\",\"REV:PATH\"}; opts: dir, " ++
+    "expect=\"any\") or named-key report mode (help{load=\"git\"}).\n" ++
     CHECK_LINES ++
     RUN_LINE ++
     LUA_LINE ++
@@ -771,12 +772,11 @@ pub const DIRECT_DELEGATE_MAIN =
     "Scout first: query={{clone=r.qid}} | query_skip=\"why\". Opts: name?, model?, " ++
     "effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\". Handoff: subagent.handoff{id=\"<run>\"} -> " ++
     "{text} (details: help{load=\"subagent\"}).\n" ++
-    "Plan (survives folds, <=8 steps; full actions: help{load=\"plan\"}): " ++
+    "Plan (survives folds, <=8 steps; full schema/actions: help{load=\"plan\"}): " ++
     "create: local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan,id,text} " ++
     "(step 1 starts active; " ++ PLAN_STEP_FORM ++ " Never description/acceptance/check/verify). " ++
-    "update: plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", " ++
-    "brief?=\"...\", accept?={...}, notes?=\"...\", checks?={{n=1, pass=true, note?=\"...\"}}} " ++
-    "(never summary/title on update). show: plan{action=\"show\", step?}.\n" ++
+    "update: plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", notes?, " ++
+    "checks?} (never summary/title). show: plan{action=\"show\", step?}.\n" ++
     "Ask: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, kind?=\"choice\"|" ++
     "\"confirm\"|\"number\"|\"rank\"|\"text\"}}} -> string. " ++
     "Msg: msg{to, text} -> {resumed?,text} (resumes ended child).\n" ++
@@ -785,7 +785,7 @@ pub const DIRECT_MAIN_RESTRICTED =
     "\n" ++
     "Coordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
     "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}} -> string; " ++
-    "local m, why = wait{mail=true, seconds?=30} (2 return values, not table).";
+    "local m = wait{mail=true, seconds?=30} -> {woke,text,why?}.";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\n" ++
@@ -803,7 +803,7 @@ pub const DIRECT_DELEGATE_ORCHESTRATOR =
 pub const DIRECT_SUBAGENT =
     "\n" ++
     "Session: msg{to?=parent, text} -> {resumed?,text} | " ++
-    "local m, why = wait{mail=true, seconds?=30} (2 return values, not table) | " ++
+    "local m = wait{mail=true, seconds?=30} -> {woke,text,why?} | " ++
     "wait_for{job=J, seconds?=120} (help{load=\"waits\"}).";
 pub const DIRECT_SUBAGENT_REPORT = DIRECT_SUBAGENT ++ "\n" ++ done_guidance(.generic);
 pub const DIRECT_ORACLE = DIRECT_SUBAGENT;

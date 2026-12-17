@@ -7335,3 +7335,28 @@ test "codemode helpers: subagent.cleanup accepts run alias for ids" {
     try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"ids\":[\"yw_explicit\"]") != null);
     try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"run\"") == null);
 }
+test "codemode unified returns: pick supports p[1] + chaining and git report returns table" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = &GIT_TOOLS };
+    const r = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\local p = ({{name="b", n=2}, {name="a", n=1}}):pick({"name", "n"})
+        \\local first_name = p[1].name
+        \\local sorted_first = p:sort_by("n"):first().name
+        \\local encoded = json.encode(p)
+        \\local g = git{base="main"}
+        \\return first_name .. "|" .. sorted_first .. "|" .. g.ok .. "|" .. g.exit .. "|" ..
+        \\  (g.stdout == g.text) .. "|" .. (g:find("git_state", 1, true) ~= nil) .. "|" ..
+        \\  (encoded:find("\"items\"", 1, true) ~= nil)
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("unified returns err: {s}\n", .{r.text});
+    try testing.expect(!r.failed);
+    try testing.expectEqualStrings("b|a|true|0|true|true|true", r.text);
+}

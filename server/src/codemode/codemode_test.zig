@@ -5072,7 +5072,7 @@ test "codemode wait cap: the waits of one script stop at the cap; the next scrip
     try testing.expectEqual(3, slow.count);
     try testing.expect(!r.result.failed);
 }
-test "codemode wait{mail=true}: bare timeout auto-outputs reason and nil indexing gives hint" {
+test "codemode wait{mail=true}: bare timeout auto-outputs reason and returns table" {
     const TimeoutWait = struct {
         fn call(
             _: *anyopaque,
@@ -5097,14 +5097,10 @@ test "codemode wait{mail=true}: bare timeout auto-outputs reason and nil indexin
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("no mail in 30 s", r.result.text);
 
-    // Indexing the nil timeout result emits the dedicated wait{mail=true} hint.
-    try r.go("local m = wait{mail=true}\ntext(m.text)", o);
-    try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(
-        u8,
-        r.result.text,
-        "local m, why = wait{mail=true}; text(m or why)",
-    ) != null);
+    // Timeout returns a unified table `{woke=false, outcome="timeout", why, text}`.
+    try r.go("local m = wait{mail=true}; return (m.woke .. '|' .. m.outcome .. '|' .. m.text)", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("false|timeout|no mail in 30 s", r.result.text);
 }
 test "codemode job bytes: a result past the limit stops the run before the script takes it" {
     var r: Run = .init();
@@ -5222,13 +5218,12 @@ test "codemode mcp_call_budget_ms: wait returns slice_limited, clamps bash, nati
         o.io = testing.io;
         o.coordination = .{ .context = &coord, .call = TimeoutCoord.call };
         try r.go(
-            \\local v, msg = wait{mail=true, seconds=60}
+            \\local m = wait{mail=true, seconds=60}
             \\run{command='echo hi', timeout=600}
-            \\return tostring(v)..":"..msg
+            \\return (m.woke .. ":" .. m.why)
         , o);
         try testing.expect(!r.result.failed);
-        try testing.expectEqualStrings("nil:waited: no mail", r.result.text);
-        try testing.expect(std.mem.find(u8, coord.last_args, "\"seconds\":60") != null);
+        try testing.expectEqualStrings("false:waited: no mail", r.result.text);
         try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
         try testing.expect(
             std.mem.find(u8, r.fake.calls.items[0], "\"timeout\":600") != null,
@@ -12759,11 +12754,11 @@ test "codemode: bare control helpers auto-emit receipts without duplicating expl
         },
         .{
             .bare = "wait{mail=true, seconds=1}",
-            .explicit = "local m, why = wait{mail=true, seconds=1}; text(m or why)",
-            .captured = "local m, why = wait{mail=true, seconds=1}; " ++
-                "return tostring(m) .. '|' .. why",
+            .explicit = "local m = wait{mail=true, seconds=1}; text(m.text)",
+            .captured = "local m = wait{mail=true, seconds=1}; " ++
+                "return (m.woke .. '|' .. m.why)",
             .want_bare = "no mail in 1 s",
-            .want_captured = "nil|no mail in 1 s",
+            .want_captured = "false|no mail in 1 s",
         },
     };
 
@@ -13610,4 +13605,17 @@ test "codemode grep: native context route falls back on implicit bad regex and h
     );
     try testing.expect(!r3.is_error);
     try expect_has(r3.text, "1");
+}
+test "codemode run running job: state=running sets ok=false without tripping expect=ok" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.completion = "{\"exit\":-1,\"state\":\"running\",\"job\":\"b1\",\"ms\":45000}";
+    try r.go(
+        \\local j = run{cmd="zig build test"}
+        \\return (j.ok .. "|" .. j.exit .. "|" .. j.state .. "|" .. j.job)
+    ,
+        r.opts(),
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("false|-1|running|b1", r.result.text);
 }

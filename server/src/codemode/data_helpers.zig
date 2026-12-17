@@ -46,15 +46,15 @@ pub const KEYS_MAX: u32 = 256;
 pub const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "filter",   "map",     "flat_map", "count", "count_by", "uniq",
-    "group_by", "sort_by", "take",     "sum",   "stats",    "first",
-    "index_by", "keys",    "values",   "split", "join",
+    "filter",   "map",     "flat_map", "partition", "count", "count_by", "uniq",
+    "group_by", "sort_by", "take",     "sum",       "stats", "first",    "index_by",
+    "keys",     "values",  "split",    "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
-    lib_filter,   lib_map,     lib_flat_map, lib_count, lib_count_by, lib_uniq,
-    lib_group_by, lib_sort_by, lib_take,     lib_sum,   lib_stats,    lib_first,
-    lib_index_by, lib_keys,    lib_values,   lib_split, lib_join,
+    lib_filter,   lib_map,     lib_flat_map, lib_partition, lib_count, lib_count_by, lib_uniq,
+    lib_group_by, lib_sort_by, lib_take,     lib_sum,       lib_stats, lib_first,    lib_index_by,
+    lib_keys,     lib_values,  lib_split,    lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -66,10 +66,10 @@ const PATTERN_MAGIC = "^$()%.[]*+-?";
 /// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
 /// `keys`, `values` and `split` take no list, so they are no methods.
 pub const METHOD_NAMES = [_][]const u8{
-    "filter",  "map",  "flat_map", "count", "count_by", "uniq",     "group_by",
-    "sort_by", "take", "sum",      "stats", "first",    "index_by", "join",
+    "filter",   "map",     "flat_map", "partition", "count", "count_by", "uniq",
+    "group_by", "sort_by", "take",     "sum",       "stats", "first",    "index_by",
+    "join",
 };
-
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
 pub fn register(ev: *Eval) Error!void {
@@ -117,6 +117,7 @@ pub const Helper = enum {
     filter,
     map,
     flat_map,
+    partition,
     count,
     count_by,
     uniq,
@@ -137,6 +138,7 @@ pub const Helper = enum {
             .filter => "filter(list|str, {k=v|op}|op|\"key\"|fn)",
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn?)",
+            .partition => "partition(list, pred?)",
             .count => "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?)",
             .count_by => "count_by(list, \"key\"|fn?, top?)",
             .uniq => "uniq(list, \"key\"|fn?)",
@@ -992,6 +994,61 @@ fn lib_filter(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         if (try matches_compiled(ev, &compiled, item, i)) try push(ev, &out, name, item);
     }
     return ret_out(ev, out);
+}
+/// partition(list, pred?): splits list into `{ok = {...}, err = {...}}`.
+/// Without `pred`, separates `try(...)` failure tables (`item.ok == false`) into `err` and
+/// everything else into `ok`. With `pred` (same forms as `filter`), matching items go to `ok`
+/// and non-matching items go to `err`.
+fn lib_partition(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "partition";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .partition);
+    const has_pred = arg(args, 1).kind != .nil;
+    const raw_pred: Predicate = if (has_pred)
+        try predicate_arg(ev, args, 1, .partition, false)
+    else
+        .all;
+    var ok_out = try new_out(ev);
+    var err_out = try new_out(ev);
+    if (list) |l| {
+        if (l.n > 0) {
+            const has_mt = meta.table_mt(ev, l.t) != .none;
+            if (has_pred) {
+                var compiled = try compile_predicate(ev, raw_pred);
+                defer compiled.deinit();
+                var i: i64 = 1;
+                while (i <= l.n) : (i += 1) {
+                    try eval.tick(ev, 0);
+                    const item = try fast_get(ev, l.t, has_mt, i);
+                    if (try matches_compiled(ev, &compiled, item, i)) {
+                        try push(ev, &ok_out, name, item);
+                    } else {
+                        try push(ev, &err_out, name, item);
+                    }
+                }
+            } else {
+                var i: i64 = 1;
+                while (i <= l.n) : (i += 1) {
+                    try eval.tick(ev, 0);
+                    const item = try fast_get(ev, l.t, has_mt, i);
+                    const is_err = item.kind == .table and blk: {
+                        const ok_v = value.raw_get_str(&ev.o, item.u.t, "ok");
+                        break :blk ok_v.kind == .bool and !ok_v.u.b;
+                    };
+                    if (is_err) {
+                        try push(ev, &err_out, name, item);
+                    } else {
+                        try push(ev, &ok_out, name, item);
+                    }
+                }
+            }
+        }
+    }
+    const res = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try value.raw_set_str(&ev.o, ev.arena, res, "ok", value.table_value(ok_out.t));
+    try value.raw_set_str(&ev.o, ev.arena, res, "err", value.table_value(err_out.t));
+    return lib.ret1(ev, value.table_value(res));
 }
 
 /// map(list, key_or_fn): `item[key]` or `fn(item, i)` of each item; a nil is left out.
@@ -1892,6 +1949,7 @@ fn test_result(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 fn register_for_test(ev: *Eval) Error!void {
     try register(ev);
+    ev.on_table_method = table_method;
     try lib.set_fn(ev, ev.globals, "result", test_result);
 }
 
@@ -2481,6 +2539,27 @@ test "data helpers: filter aliases (one_of, any_of, not_in, gte, lte, starts_wit
         \\alpha
         \\gamma
         \\false true
+        \\
+    );
+}
+test "data helpers: partition splits try results and predicate matches" {
+    try expect_output(
+        \\local items = {
+        \\  {ok = true, path = "a.zig"},
+        \\  {ok = false, error = "missing"},
+        \\  {path = "b.zig"},
+        \\  {ok = false, error = "denied"},
+        \\}
+        \\local p = items:partition()
+        \\print(#p.ok .. "," .. #p.err .. "," .. p.ok[1].path .. "," .. p.ok[2].path .. "," .. p.err[1].error)
+        \\local by_n = ({{n = 1}, {n = 10}, {n = 2}, {n = 20}}):partition({n = {gte = 10}})
+        \\print(#by_n.ok .. "," .. #by_n.err .. "," .. by_n.ok[1].n .. "," .. by_n.err[2].n)
+        \\local empty = partition(nil)
+        \\print(#empty.ok .. "," .. #empty.err)
+    ,
+        \\2,2,a.zig,b.zig,missing
+        \\2,2,10,2
+        \\0,0
         \\
     );
 }
