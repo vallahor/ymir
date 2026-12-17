@@ -139,6 +139,7 @@ pub const GrepField = enum {
     max,
     limit,
     context,
+    lines,
     expand,
     body,
     literal,
@@ -151,7 +152,7 @@ pub const GrepField = enum {
     pub fn class(field: GrepField) FieldClass {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => .advertised,
-            .case, .count, .depth, .max, .limit, .context => .advertised,
+            .case, .count, .depth, .max, .limit, .context, .lines => .advertised,
             .expand, .body => .advertised,
             .literal => .alias,
             .ignoreCase, .in, .list => .legacy,
@@ -165,7 +166,7 @@ pub const GrepField = enum {
         return switch (field) {
             .expand, .ignoreCase, .in, .list => true,
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => false,
-            .case, .count, .depth, .max, .limit, .context => false,
+            .case, .count, .depth, .max, .limit, .context, .lines => false,
             .body, .literal, .expect, .always => false,
         };
     }
@@ -174,7 +175,7 @@ pub const GrepField = enum {
     fn is_request(field: GrepField) bool {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => true,
-            .case, .count, .depth, .max, .limit, .context => true,
+            .case, .count, .depth, .max, .limit, .context, .lines => true,
             .expand, .body => false,
             .literal, .ignoreCase, .in, .list, .expect, .always => false,
         };
@@ -738,7 +739,7 @@ test "codemode surface: the derived field lists keep the order that the field er
 
     const grep_request = [_][]const u8{
         "pattern", "patterns", "path",  "paths", "glob",  "ext",     "regex",
-        "case",    "count",    "depth", "max",   "limit", "context",
+        "case",    "count",    "depth", "max",   "limit", "context", "lines",
     };
     const grep_fields = grep_request ++ [_][]const u8{ "expand", "body" };
     try expect_names(&grep_request, &GREP_REQUEST_FIELDS);

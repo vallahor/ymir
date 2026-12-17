@@ -396,12 +396,33 @@ fn eval_order(ev: *const Eval, op: FilterOp, got: Value, want: Value) bool {
 fn eval_regex_match(ev: *Eval, s: []const u8, pat: []const u8, cache: *regex.Cache) Error!bool {
     var out: std.ArrayList(i64) = .empty;
     defer out.deinit(ev.arena);
-    _ = regex.exec_cached(ev.arena, s, pat, "", 0, 1, &out, false, 32, -1, cache) catch |err| {
-        const msg = try ev.arena.print(
-            "filter: invalid match regex \"{s}\": {t}; use {{contains=\"...\"}} for literal " ++
-                "match, or \\\\ (not Lua %) for regex escapes",
-            .{ pat, err },
-        );
+    _ = regex.exec_cached_options(
+        ev.arena,
+        s,
+        pat,
+        "",
+        0,
+        1,
+        &out,
+        false,
+        32,
+        -1,
+        cache,
+        .{ .hash_comments = false },
+    ) catch |err| {
+        const extra = regex.pattern_mistake_hint(pat);
+        const msg = if (extra) |hint|
+            try ev.arena.print(
+                "filter: invalid match regex \"{s}\": {t} ({s}); use {{contains=\"...\"}} for " ++
+                    "literal match",
+                .{ pat, err, hint },
+            )
+        else
+            try ev.arena.print(
+                "filter: invalid match regex \"{s}\": {t}; use {{contains=\"...\"}} for literal " ++
+                    "match, or \\\\ (not Lua %) for regex escapes",
+                .{ pat, err },
+            );
         return eval.throw_at_caller(ev, msg);
     };
     return out.items.len > 0;
@@ -1831,8 +1852,8 @@ test "data helpers: argument errors" {
         },
         .{
             .script = "print(pcall(filter, {'a'}, {match = '['}))",
-            .message = "filter: invalid match regex \"[\": BadRegex; use {contains=\"...\"} " ++
-                "for literal match, or \\\\ (not Lua %) for regex escapes",
+            .message = "filter: invalid match regex \"[\": BadRegex (unclosed '[' or '(' - " ++
+                "escape literal brackets); use {contains=\"...\"} for literal match",
         },
     };
     for (cases) |case| {

@@ -367,6 +367,7 @@ pub fn list_sessions(
                     .title = null,
                     .project = masked_project,
                     .status = null,
+                    .created = null,
                     .updated = null,
                     .locked = true,
                 });
@@ -376,6 +377,7 @@ pub fn list_sessions(
                     .title = try peer.mask_text(arena, row.title, &known),
                     .project = masked_project,
                     .status = session_index.status_of(h, row.id),
+                    .created = row.created,
                     .updated = row.last_active,
                     .locked = false,
                 });

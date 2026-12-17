@@ -288,6 +288,7 @@ const SafeFieldAlias = enum {
     head,
     summary,
     text,
+    created,
     created_at,
     updated_at,
 };
@@ -299,7 +300,7 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
         .mail => switch (alias) {
             .from => "sender",
             .to => "recipient",
-            .created_at => "at",
+            .created, .created_at => "at",
             else => col,
         },
         .runs => switch (alias) {
@@ -308,13 +309,23 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
             .created_at => "created",
             else => col,
         },
-        .created => col,
-        .plans, .lessons, .backlog, .commitments, .requests => switch (alias) {
+        .created => switch (alias) {
+            .created => "created_at",
+            else => col,
+        },
+        .plans,
+        .lessons,
+        .backlog,
+        .commitments,
+        .commitment_parts,
+        .requests,
+        .sessions,
+        => switch (alias) {
             .created_at => "created",
             .updated_at => "updated",
             else => col,
         },
-        .decisions => switch (alias) {
+        .decisions, .handoffs => switch (alias) {
             .created_at => "created",
             else => col,
         },
@@ -323,21 +334,23 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
             .text => "body",
             else => col,
         },
-        .steps, .sessions => switch (alias) {
+        .steps => switch (alias) {
             .updated_at => "updated",
             else => col,
         },
-        // `from` is no alias here: a message has a role, and only mail has a sender.
-        .messages => switch (alias) {
-            .created_at => "at",
-            else => col,
-        },
-        .events => switch (alias) {
-            .created_at => "at",
-            else => col,
-        },
-        .handoffs => switch (alias) {
-            .created_at => "created",
+        // `from` is no alias on messages: a message has a role, and only mail has a sender.
+        .messages,
+        .events,
+        .settings,
+        .session_settings,
+        .plan_runs,
+        .plan_sessions,
+        .reports,
+        .checks,
+        .branches,
+        .reviews,
+        => switch (alias) {
+            .created, .created_at => "at",
             else => col,
         },
         else => col,
@@ -355,6 +368,7 @@ fn resolve_generic_alias(
         .head => "branch",
         .summary => "answer",
         .text => "body",
+        .created => "at",
         .created_at => "created",
         .updated_at => "updated",
     };
@@ -3056,8 +3070,27 @@ fn ymir_column_next(
 
 const UNKNOWN_FIELD_LEAD = "unknown field ";
 
-/// `err_text`, with the entity that has the unknown field it names when another entity has
-/// that field: the error then says where the field lives.
+const TemporalField = enum { created, created_at, updated, updated_at, at, ended };
+
+/// The entity's own temporal column when `column` is a temporal name that the entity does not
+/// have (e.g. `created` on `steps`, which tracks `updated`).
+fn own_temporal_column(
+    arena: Allocator,
+    from_name: []const u8,
+    column: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (std.meta.stringToEnum(TemporalField, column) == null) return null;
+    const fields = try Query.field_names_of(arena, from_name) orelse return null;
+    for ([_][]const u8{ "updated", "created", "at", "created_at", "ended" }) |candidate| {
+        for (fields) |field| {
+            if (std.mem.eql(u8, field, candidate)) return field;
+        }
+    }
+    return null;
+}
+
+/// `err_text`, with the entity's own temporal column or the neighbour entity that has the unknown
+/// field when another entity has that field: the error then says where the field lives.
 fn with_neighbour_hint(
     arena: Allocator,
     from_name: []const u8,
@@ -3066,6 +3099,12 @@ fn with_neighbour_hint(
     const lead = std.mem.find(u8, err_text, UNKNOWN_FIELD_LEAD) orelse return err_text;
     const rest = err_text[lead + UNKNOWN_FIELD_LEAD.len ..];
     const column = rest[0 .. std.mem.find(u8, rest, " in ") orelse return err_text];
+    if (try own_temporal_column(arena, from_name, column)) |own_col| {
+        return arena.print(
+            "{s} ('{s}' is not on from=\"{s}\"; use '{s}' instead)",
+            .{ err_text, column, from_name, own_col },
+        );
+    }
     const neighbour = try neighbour_entity_of(arena, from_name, column) orelse return err_text;
     return arena.print(
         "{s} ('{s}' is a field of from=\"{t}\", not of from=\"{s}\")",

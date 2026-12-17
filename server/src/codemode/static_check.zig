@@ -821,6 +821,7 @@ pub const BareGrepField = enum {
     count,
     depth,
     context,
+    lines,
     expand,
     body,
     path,

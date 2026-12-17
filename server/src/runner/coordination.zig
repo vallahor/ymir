@@ -14988,11 +14988,13 @@ const LocalProjectMatch = enum { found, unregistered, state_root };
 const LocalSessionEntry = struct {
     id: []const u8,
     title: []const u8,
+    created: i64 = 0,
     last_active: i64,
 };
 
 const LocalSessionHead = struct {
     title: []const u8,
+    created: i64 = 0,
     last_active: i64,
 };
 
@@ -15234,7 +15236,8 @@ fn local_read_session_head(
     };
     defer sdb.close();
     var meta = sdb.prepare(
-        \\SELECT title, MAX(created, COALESCE((SELECT at FROM event ORDER BY seq DESC LIMIT 1), 0))
+        \\SELECT title, created,
+        \\ MAX(created, COALESCE((SELECT at FROM event ORDER BY seq DESC LIMIT 1), 0))
         \\ FROM meta WHERE k = 0
     ) catch return null;
     defer meta.finalize();
@@ -15246,7 +15249,8 @@ fn local_read_session_head(
         "";
     return .{
         .title = title,
-        .last_active = @max(0, meta.column_int(1)),
+        .created = @max(0, meta.column_int(1)),
+        .last_active = @max(0, meta.column_int(2)),
     };
 }
 
@@ -15274,7 +15278,7 @@ fn local_peer_sessions(
     // 1. User sessions from project.db `session` table.
     {
         var stmt = coordination.db.prepare(std.fmt.comptimePrint(
-            \\SELECT id, title, last_active FROM session
+            \\SELECT id, title, created, last_active FROM session
             \\ WHERE kind = 'user' AND substr(id, 1, 2) NOT IN ('b_', 'o_')
             \\ AND length(id) <= {d} AND last_active >= 0
             \\ ORDER BY last_active DESC, id DESC LIMIT {d}
@@ -15286,7 +15290,8 @@ fn local_peer_sessions(
                 if (seen.contains(raw_id)) continue;
                 const sid = try arena.dupe(u8, raw_id);
                 var title: []const u8 = try arena.dupe(u8, s.column_text(1));
-                const last_active = @max(0, s.column_int(2));
+                const created = @max(0, s.column_int(2));
+                const last_active = @max(0, s.column_int(3));
                 if (title.len == 0 and coordination.root.len > 0) {
                     if (try local_read_session_head(arena, coordination.root, sid)) |head| {
                         if (head.title.len > 0) title = head.title;
@@ -15295,6 +15300,7 @@ fn local_peer_sessions(
                 try entries.append(arena, .{
                     .id = sid,
                     .title = title,
+                    .created = created,
                     .last_active = last_active,
                 });
             }
@@ -15321,10 +15327,12 @@ fn local_peer_sessions(
                     if (seen.contains(raw_id)) continue;
                     const sid = try arena.dupe(u8, raw_id);
                     var title: []const u8 = "";
+                    var created: i64 = 0;
                     var last_active: i64 = 0;
                     if (coordination.root.len > 0) {
                         if (try local_read_session_head(arena, coordination.root, sid)) |head| {
                             title = head.title;
+                            created = head.created;
                             last_active = head.last_active;
                         }
                     }
@@ -15332,6 +15340,7 @@ fn local_peer_sessions(
                     try entries.append(arena, .{
                         .id = sid,
                         .title = title,
+                        .created = created,
                         .last_active = last_active,
                     });
                 }
@@ -15366,6 +15375,7 @@ fn local_peer_sessions(
                 try entries.append(arena, .{
                     .id = sid,
                     .title = head.title,
+                    .created = head.created,
                     .last_active = head.last_active,
                 });
             }
@@ -15415,6 +15425,7 @@ fn local_peer_sessions(
                 .title = null,
                 .project = masked_project,
                 .status = null,
+                .created = null,
                 .updated = null,
                 .locked = true,
             });
@@ -15428,6 +15439,7 @@ fn local_peer_sessions(
                 .title = try peer.mask_text(arena, entry.title, &known),
                 .project = masked_project,
                 .status = status,
+                .created = entry.created,
                 .updated = entry.last_active,
                 .locked = false,
             });

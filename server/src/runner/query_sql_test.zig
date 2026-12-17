@@ -1353,7 +1353,7 @@ test "query_sql: timestamp aliases on decisions, entries, events, requests, sess
         try testing.expectEqual(@as(i64, 1), d.object.get("count").?.integer);
     }
 
-    // sessions: updated_at -> updated works, created_at is NOT aliased
+    // sessions: both updated_at -> updated and created_at -> created work
     {
         const r_ok = try query_sql.run_sql_query(
             f.place(),
@@ -1363,14 +1363,14 @@ test "query_sql: timestamp aliases on decisions, entries, events, requests, sess
             .{},
         );
         try testing.expect(!r_ok.failed);
-        const r_bad = try query_sql.run_sql_query(
+        const r_created = try query_sql.run_sql_query(
             f.place(),
             testing.io,
             arena,
             "{\"from\":\"sessions\",\"where\":{\"created_at\":{\"ge\":0}}}",
             .{},
         );
-        try testing.expect(r_bad.failed);
+        try testing.expect(!r_created.failed);
     }
 
     // projects: neither created_at nor updated_at is aliased
@@ -2113,4 +2113,68 @@ test "query_sql: schema=true names the fields and filter keys of every from= ent
     try testing.expect(std.mem.endsWith(u8, lessons.text, filter));
     // Not an entity: no schema text.
     try testing.expectEqual(null, try query_sql.entity_schema(arena, "nope"));
+}
+
+test "query_sql: sessions exposes created, event tables alias created->at, and steps hints updated" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // sessions schema includes created and accepts order="-created".
+    const sess_schema = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"sessions\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!sess_schema.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        sess_schema.text,
+        "sessions: id, title, project, status, created, updated, locked",
+    ) != null);
+
+    const sess_ordered = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"sessions\",\"limit\":5,\"order\":\"-created\"}",
+        .{},
+    );
+    try testing.expect(!sess_ordered.failed);
+
+    // Event/timestamp entities alias created -> at.
+    try f.project.exec(
+        \\CREATE TABLE event (seq INTEGER PRIMARY KEY, at INTEGER, run TEXT, kind TEXT, text TEXT);
+        \\CREATE TABLE mail (
+        \\  id INTEGER PRIMARY KEY, at INTEGER, sender TEXT, recipient TEXT, text TEXT,
+        \\  urgent INTEGER, call TEXT, reply_to INTEGER, read INTEGER, delivered INTEGER
+        \\);
+        \\CREATE TABLE run_result (run TEXT, at INTEGER, data TEXT);
+        \\CREATE TABLE run_test (run TEXT, at INTEGER, data TEXT);
+    );
+    for ([_][]const u8{ "events", "mail", "messages", "reports", "checks" }) |entity| {
+        const args = try arena.print(
+            "{{\"from\":\"{s}\",\"limit\":2,\"order\":\"-created\"}}",
+            .{entity},
+        );
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, args, .{});
+        try testing.expect(!res.failed);
+    }
+    const steps_bad = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"steps\",\"order\":\"-created\"}",
+        .{},
+    );
+    try testing.expect(steps_bad.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        steps_bad.text,
+        "('created' is not on from=\"steps\"; use 'updated' instead)",
+    ) != null);
+    try testing.expect(std.mem.find(u8, steps_bad.text, "from=\"runs\"") == null);
 }

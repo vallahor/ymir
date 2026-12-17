@@ -118,8 +118,19 @@ const RequestField = enum {
     max,
     limit,
     context,
+    lines,
     expect,
     always,
+};
+
+/// Inclusive 1-based line range filter (`lines={first, last}`).
+pub const LineRange = struct {
+    first: u32,
+    last: u32,
+
+    pub fn contains(self: LineRange, line_num: u32) bool {
+        return line_num >= self.first and line_num <= self.last;
+    }
 };
 /// Typed error set for unified `grep{}` execution and request parsing.
 pub const GrepError = Allocator.Error || error{
@@ -149,6 +160,7 @@ pub const GrepRequest = struct {
     depth: ?u32 = null,
     max: ?u32 = null,
     context: u32 = 0,
+    lines: ?LineRange = null,
     /// Resolves the closed `GrepMode` from the request fields.
     pub fn resolve_mode(self: GrepRequest) GrepMode {
         if (self.patterns.len > 0) return if (self.count) .count else .content;
@@ -344,7 +356,7 @@ const InvalidRequestDetail = union(enum) {
     out_of_range: struct { field: RequestField, min: u32, max: u32, got: i64 },
     mutually_exclusive: struct { a: RequestField, b: RequestField },
     count_without_pattern,
-
+    invalid_lines,
     fn format(self: InvalidRequestDetail, buf: []u8) []const u8 {
         return switch (self) {
             .invalid_json => "malformed JSON",
@@ -385,6 +397,7 @@ const InvalidRequestDetail = union(enum) {
                 .{ @tagName(me.a), @tagName(me.b) },
             ) catch "mutually exclusive fields",
             .count_without_pattern => "count=true requires pattern or patterns",
+            .invalid_lines => "lines must be {first, last} with 1 <= first <= last",
         };
     }
 };
@@ -532,6 +545,24 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                 else
                     @intCast(v.integer);
             },
+            .lines => {
+                if (v != .array) return fail_invalid(.invalid_lines);
+                const items = v.array.items;
+                if (items.len != 1 and items.len != 2) return fail_invalid(.invalid_lines);
+                if (items[0] != .integer) return fail_invalid(.invalid_lines);
+                const raw_first = items[0].integer;
+                const raw_last = if (items.len == 2) blk: {
+                    if (items[1] != .integer) return fail_invalid(.invalid_lines);
+                    break :blk items[1].integer;
+                } else raw_first;
+                if (raw_first < 1 or raw_last < raw_first or raw_last > std.math.maxInt(u32)) {
+                    return fail_invalid(.invalid_lines);
+                }
+                req.lines = .{
+                    .first = @intCast(raw_first),
+                    .last = @intCast(raw_last),
+                };
+            },
             .expect, .always => {},
         }
     }
@@ -595,7 +626,7 @@ const LastErrorDetail = struct {
 
     fn take(self: *LastErrorDetail, err: GrepError, target: []const u8) ?[]const u8 {
         if (!self.valid or self.err != err) return null;
-        if (err != error.InvalidRequest) {
+        if (err != error.InvalidRequest and err != error.InvalidRegex) {
             const tlen = @min(target.len, self.target_buf.len);
             if (self.target_len != tlen) return null;
             if (!std.mem.eql(u8, self.target_buf[0..tlen], target[0..tlen])) return null;
@@ -681,19 +712,29 @@ pub fn format_error(
                 "Next step: use case=\"sensitive\"|\"insensitive\"|\"smart\".",
             .{},
         ),
-        error.InvalidRegex => std.fmt.allocPrint(
-            arena,
-            "Error: invalid regex pattern.\n" ++
-                "Next step: fix the pattern or pass regex=false for literal matching.",
-            .{},
-        ),
+        error.InvalidRegex => blk: {
+            if (last_error_detail.take(error.InvalidRegex, target_path)) |msg| {
+                break :blk std.fmt.allocPrint(
+                    arena,
+                    "Error: invalid regex pattern ({s}).\n" ++
+                        "Next step: fix the pattern or pass regex=false for literal matching.",
+                    .{msg},
+                );
+            }
+            break :blk std.fmt.allocPrint(
+                arena,
+                "Error: invalid regex pattern.\n" ++
+                    "Next step: fix the pattern or pass regex=false for literal matching.",
+                .{},
+            );
+        },
         error.InvalidRequest => blk: {
             if (last_error_detail.take(error.InvalidRequest, target_path)) |msg| {
                 break :blk std.fmt.allocPrint(
                     arena,
                     "Error: invalid grep request arguments. {s}.\n" ++
                         "Next step: pass pattern?, patterns?, path?, paths?, glob?, ext?, " ++
-                        "regex?, case?, count?, depth?, limit?/max?, context?.",
+                        "regex?, case?, count?, depth?, limit?/max?, context?, lines?.",
                     .{msg},
                 );
             }
@@ -701,7 +742,7 @@ pub fn format_error(
                 arena,
                 "Error: invalid grep request arguments.\n" ++
                     "Next step: pass pattern?, patterns?, path?, paths?, glob?, ext?, regex?, " ++
-                    "case?, count?, depth?, limit?/max?, context?.",
+                    "case?, count?, depth?, limit?/max?, context?, lines?.",
                 .{},
             );
         },
@@ -787,6 +828,7 @@ pub fn execute(
     defer regex_cache.deinit();
     var effective_req = req;
     var regex_fallback = false;
+    var fallback_pattern: []const u8 = "";
     if (effective_req.patterns.len > 0) {
         if (effective_req.regex) {
             for (effective_req.patterns) |pat| {
@@ -795,6 +837,8 @@ pub fn execute(
                     error.InvalidRegex => if (!effective_req.regex_explicit) {
                         effective_req.regex = false;
                         regex_fallback = true;
+                        fallback_pattern = pat;
+                        last_error_detail.clear();
                         break;
                     } else return error.InvalidRegex,
                     else => return err,
@@ -812,11 +856,12 @@ pub fn execute(
             error.InvalidRegex => if (!effective_req.regex_explicit) {
                 effective_req.regex = false;
                 regex_fallback = true;
+                fallback_pattern = effective_req.pattern.?;
+                last_error_detail.clear();
             } else return error.InvalidRegex,
             else => return err,
         };
     }
-
     const candidates = try filter_readable(arena, ctx, if (effective_req.paths.len > 0)
         try collect_candidates_multi(arena, ctx, root_dir, effective_req)
     else
@@ -869,6 +914,7 @@ pub fn execute(
                     try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ignore_case),
                     matcher,
                     ignore_case,
+                    effective_req.lines,
                     &regex_cache,
                     max_rows,
                     out_budget,
@@ -907,6 +953,17 @@ pub fn execute(
         }
     }
     if (regex_fallback) {
+        if (result.total == 0) {
+            if (regex.pattern_mistake_hint(fallback_pattern)) |hint| {
+                result.text = try std.mem.concat(arena, u8, &.{
+                    "note: invalid regex, searched literally\nhint: ",
+                    hint,
+                    "; or pass regex=false with unescaped text\n",
+                    result.text,
+                });
+                return result;
+            }
+        }
         result.text = try std.mem.concat(
             arena,
             u8,
@@ -1051,6 +1108,7 @@ fn run_multi_pattern(
                 narrowed,
                 matcher,
                 ic,
+                sub_req.lines,
                 regex_cache,
                 max_rows,
                 per_budget,
@@ -1193,6 +1251,41 @@ fn has_ascii_upper(text: []const u8) bool {
     return false;
 }
 
+/// Returns a concrete hint for a recognized regex mistake, or null.
+pub fn pattern_mistake_hint(pattern: []const u8) ?[]const u8 {
+    return regex.pattern_mistake_hint(pattern);
+}
+
+/// Returns true when `pattern` compiles as a grep regex (with literal `#`).
+pub fn is_valid_regex(
+    arena: Allocator,
+    pattern: []const u8,
+    ignore_case: bool,
+) Allocator.Error!bool {
+    var cache: regex.Cache = .init(arena);
+    defer cache.deinit();
+    var offsets: std.ArrayList(i64) = .empty;
+    defer offsets.deinit(arena);
+    _ = regex.exec_cached_options(
+        arena,
+        "",
+        pattern,
+        if (ignore_case) "i" else "",
+        0,
+        1,
+        &offsets,
+        false,
+        regex.INTS_MAX,
+        -1,
+        &cache,
+        .{ .hash_comments = false },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return true;
+}
+
 fn validate_regex(
     arena: Allocator,
     pattern: []const u8,
@@ -1201,7 +1294,7 @@ fn validate_regex(
 ) GrepError!void {
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
-    _ = regex.exec_cached(
+    _ = regex.exec_cached_options(
         arena,
         "",
         pattern,
@@ -1213,9 +1306,23 @@ fn validate_regex(
         regex.INTS_MAX,
         -1,
         cache,
+        .{ .hash_comments = false },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidRegex,
+        error.Lookaround => {
+            last_error_detail.set(
+                error.InvalidRegex,
+                "",
+                "lookaround (?=...) / (?<=...) is not supported",
+            );
+            return error.InvalidRegex;
+        },
+        else => {
+            if (regex.pattern_mistake_hint(pattern)) |hint| {
+                last_error_detail.set(error.InvalidRegex, "", hint);
+            }
+            return error.InvalidRegex;
+        },
     };
 }
 
@@ -1727,6 +1834,7 @@ fn scan_content_shard(
     matcher: Matcher,
     ignore_case: bool,
     ctx_lines: u32,
+    line_range: ?LineRange,
     max_rows: u32,
 ) void {
     scan_content_shard_inner(
@@ -1738,6 +1846,7 @@ fn scan_content_shard(
         matcher,
         ignore_case,
         ctx_lines,
+        line_range,
         max_rows,
     ) catch |err| {
         shard.err = err;
@@ -1753,6 +1862,7 @@ fn scan_content_shard_inner(
     matcher: Matcher,
     ignore_case: bool,
     ctx_lines: u32,
+    line_range: ?LineRange,
     max_rows: u32,
 ) GrepError!void {
     const keep = shard.keep_arena.allocator();
@@ -1783,11 +1893,15 @@ fn scan_content_shard_inner(
             var line_num: u32 = 1;
             var counted_to: usize = 0;
             while (scanner.next()) |hit| {
+                line_num += @intCast(std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"));
+                counted_to = hit.line_start;
+                if (line_range) |range| {
+                    if (line_num < range.first) continue;
+                    if (line_num > range.last) break;
+                }
                 file_hits_count +|= 1;
                 if (collected_hits >= max_rows) continue;
                 collected_hits += 1;
-                line_num += @intCast(std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"));
-                counted_to = hit.line_start;
                 const before = if (ctx_lines > 0)
                     try collect_context_around(
                         keep,
@@ -1823,7 +1937,13 @@ fn scan_content_shard_inner(
         } else {
             if (!matcher.may_match(bytes, ignore_case)) continue;
             const lines = try line_finder.split_lines(file_arena, bytes);
-            for (lines, 0..) |line_text, idx| {
+            const start_idx: usize = if (line_range) |r|
+                @min(lines.len, @as(usize, r.first - 1))
+            else
+                0;
+            const end_idx: usize = if (line_range) |r| @min(lines.len, @as(usize, r.last)) else lines.len;
+            for (start_idx..end_idx) |idx| {
+                const line_text = lines[idx];
                 if ((idx & 255) == 0) try check_limits(ctx);
                 defer _ = match_arena_state.reset(.retain_capacity);
                 const col = (try match_line(
@@ -1877,6 +1997,7 @@ fn run_content_mode_parallel(
     matcher: Matcher,
     ignore_case: bool,
     ctx_lines: u32,
+    line_range: ?LineRange,
     max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
@@ -1907,6 +2028,7 @@ fn run_content_mode_parallel(
             matcher,
             ignore_case,
             ctx_lines,
+            line_range,
             max_rows,
         }) catch |err| switch (err) {
             error.ConcurrencyUnavailable => {
@@ -1919,6 +2041,7 @@ fn run_content_mode_parallel(
                     matcher,
                     ignore_case,
                     ctx_lines,
+                    line_range,
                     max_rows,
                 );
                 continue;
@@ -1934,6 +2057,7 @@ fn run_content_mode_parallel(
         matcher,
         ignore_case,
         ctx_lines,
+        line_range,
         max_rows,
     );
     jobs.await(ctx.io) catch |err| switch (err) {
@@ -2042,6 +2166,7 @@ fn run_content_mode(
 ) GrepError!GrepResult {
     const pattern = req.pattern.?;
     const ctx_lines = @min(req.context, CONTEXT_MAX);
+    const line_range = req.lines;
     if (candidates.len >= PARALLEL_FILES_MIN) {
         return run_content_mode_parallel(
             arena,
@@ -2053,11 +2178,11 @@ fn run_content_mode(
             matcher,
             ignore_case,
             ctx_lines,
+            line_range,
             max_rows,
             out_budget,
         );
     }
-
     var rows: std.ArrayList(ContentRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
     var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
@@ -2085,6 +2210,12 @@ fn run_content_mode(
             var line_num: u32 = 1;
             var counted_to: usize = 0;
             while (scanner.next()) |hit| {
+                line_num += @intCast(std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"));
+                counted_to = hit.line_start;
+                if (line_range) |range| {
+                    if (line_num < range.first) continue;
+                    if (line_num > range.last) break;
+                }
                 total_hits +|= 1;
                 const seen = try seen_paths.getOrPut(arena, cand.rel_path);
                 if (!seen.found_existing) {
@@ -2100,9 +2231,6 @@ fn run_content_mode(
                     defs_computed = true;
                     entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
                 }
-
-                line_num += @intCast(std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"));
-                counted_to = hit.line_start;
 
                 var sym_name: ?[]const u8 = null;
                 var sym_kind: ?[]const u8 = null;
@@ -2165,8 +2293,14 @@ fn run_content_mode(
         if (!matcher.may_match(bytes, ignore_case)) continue;
 
         const lines = try line_finder.split_lines(file_arena, bytes);
+        const start_idx: usize = if (line_range) |r|
+            @min(lines.len, @as(usize, r.first - 1))
+        else
+            0;
+        const end_idx: usize = if (line_range) |r| @min(lines.len, @as(usize, r.last)) else lines.len;
 
-        for (lines, 0..) |line_text, idx| {
+        for (start_idx..end_idx) |idx| {
+            const line_text = lines[idx];
             if ((idx & 255) == 0) try check_limits(ctx);
             defer _ = match_arena_state.reset(.retain_capacity);
             const col_opt = try match_line(
@@ -2278,6 +2412,7 @@ fn scan_count_shard(
     slice: []const CandidateFile,
     matcher: Matcher,
     ignore_case: bool,
+    line_range: ?LineRange,
 ) void {
     scan_count_shard_inner(
         shard,
@@ -2287,6 +2422,7 @@ fn scan_count_shard(
         slice,
         matcher,
         ignore_case,
+        line_range,
     ) catch |err| {
         shard.err = err;
     };
@@ -2300,6 +2436,7 @@ fn scan_count_shard_inner(
     slice: []const CandidateFile,
     matcher: Matcher,
     ignore_case: bool,
+    line_range: ?LineRange,
 ) GrepError!void {
     const keep = shard.keep_arena.allocator();
     var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
@@ -2322,11 +2459,31 @@ fn scan_count_shard_inner(
         var file_hits: u32 = 0;
         if (matcher.can_scan_file()) {
             var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
-            while (scanner.next() != null) file_hits += 1;
+            if (line_range) |range| {
+                var line_num: u32 = 1;
+                var counted_to: usize = 0;
+                while (scanner.next()) |hit| {
+                    line_num += @intCast(
+                        std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"),
+                    );
+                    counted_to = hit.line_start;
+                    if (line_num < range.first) continue;
+                    if (line_num > range.last) break;
+                    file_hits += 1;
+                }
+            } else {
+                while (scanner.next() != null) file_hits += 1;
+            }
         } else {
             if (!matcher.may_match(bytes, ignore_case)) continue;
             const lines = try line_finder.split_lines(file_arena, bytes);
-            for (lines, 0..) |line_text, idx| {
+            const start_idx: usize = if (line_range) |r|
+                @min(lines.len, @as(usize, r.first - 1))
+            else
+                0;
+            const end_idx: usize = if (line_range) |r| @min(lines.len, @as(usize, r.last)) else lines.len;
+            for (start_idx..end_idx) |idx| {
+                const line_text = lines[idx];
                 if ((idx & 255) == 0) try check_limits(ctx);
                 defer _ = match_arena_state.reset(.retain_capacity);
                 const col_opt = try match_line(
@@ -2353,6 +2510,7 @@ fn run_count_mode_parallel(
     candidates: []const CandidateFile,
     matcher: Matcher,
     ignore_case: bool,
+    line_range: ?LineRange,
     max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
@@ -2382,6 +2540,7 @@ fn run_count_mode_parallel(
             slice,
             matcher,
             ignore_case,
+            line_range,
         }) catch |err| switch (err) {
             error.ConcurrencyUnavailable => {
                 scan_count_shard(
@@ -2392,6 +2551,7 @@ fn run_count_mode_parallel(
                     slice,
                     matcher,
                     ignore_case,
+                    line_range,
                 );
                 continue;
             },
@@ -2405,6 +2565,7 @@ fn run_count_mode_parallel(
         first_slice,
         matcher,
         ignore_case,
+        line_range,
     );
     jobs.await(ctx.io) catch |err| switch (err) {
         error.Canceled => {
@@ -2458,6 +2619,7 @@ fn run_count_mode(
     candidates: []const CandidateFile,
     matcher: Matcher,
     ignore_case: bool,
+    line_range: ?LineRange,
     regex_cache: *regex.Cache,
     max_rows: u32,
     out_budget: usize,
@@ -2471,6 +2633,7 @@ fn run_count_mode(
             candidates,
             matcher,
             ignore_case,
+            line_range,
             max_rows,
             out_budget,
         );
@@ -2495,13 +2658,33 @@ fn run_count_mode(
         var file_hits: u32 = 0;
         if (matcher.can_scan_file()) {
             var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
-            while (scanner.next() != null) file_hits += 1;
+            if (line_range) |range| {
+                var line_num: u32 = 1;
+                var counted_to: usize = 0;
+                while (scanner.next()) |hit| {
+                    line_num += @intCast(
+                        std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"),
+                    );
+                    counted_to = hit.line_start;
+                    if (line_num < range.first) continue;
+                    if (line_num > range.last) break;
+                    file_hits += 1;
+                }
+            } else {
+                while (scanner.next() != null) file_hits += 1;
+            }
         } else {
             // A file with none of the literals has no matching line: skip the split and the lines.
             if (!matcher.may_match(bytes, ignore_case)) continue;
 
             const lines = try line_finder.split_lines(file_arena, bytes);
-            for (lines, 0..) |line_text, idx| {
+            const start_idx: usize = if (line_range) |r|
+                @min(lines.len, @as(usize, r.first - 1))
+            else
+                0;
+            const end_idx: usize = if (line_range) |r| @min(lines.len, @as(usize, r.last)) else lines.len;
+            for (start_idx..end_idx) |idx| {
+                const line_text = lines[idx];
                 if ((idx & 255) == 0) try check_limits(ctx);
                 defer _ = match_arena_state.reset(.retain_capacity);
                 const col_opt = try match_line(
@@ -2926,7 +3109,7 @@ fn match_line(
     };
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
-    _ = regex.exec_cached(
+    _ = regex.exec_cached_options(
         arena,
         line_text,
         pattern,
@@ -2938,6 +3121,7 @@ fn match_line(
         regex.INTS_MAX,
         -1,
         cache,
+        .{ .hash_comments = false },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooLong,
@@ -4675,4 +4859,98 @@ test "unified_grep: context accepts up to CONTEXT_MAX and clamps larger values" 
         error.InvalidRequest,
         parse_request_json(arena, "{\"pattern\":\"x\",\"context\":-1}"),
     );
+}
+
+test "unified_grep: literal hash in regex, mistake hints, and lines={first, last} filter" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "doc.md",
+        .data =
+        \\intro line
+        \\## Heading Two
+        \\- **WP1** item
+        \\plain line
+        \\#r match here
+        \\## Heading Six
+        \\
+        ,
+    });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root_abs };
+
+    // Hash '#' is matched literally in regex (not stripped as a regex comment).
+    const hash_req = try parse_request_json(
+        arena,
+        "{\"pattern\":\"^- \\\\*\\\\*WP|^## \",\"path\":\"doc.md\"}",
+    );
+    const hash_res = try execute(arena, &ctx, hash_req);
+    try testing.expectEqual(@as(u32, 3), hash_res.total);
+
+    const hash_only = try parse_request_json(
+        arena,
+        "{\"pattern\":\"#r[ .]\",\"path\":\"doc.md\",\"regex\":true}",
+    );
+    const hash_only_res = try execute(arena, &ctx, hash_only);
+    try testing.expectEqual(@as(u32, 1), hash_only_res.total);
+    try testing.expectEqual(@as(u32, 5), hash_only_res.rows.content[0].line);
+
+    // lines={first, last} filters both content (literal & regex) and count modes inclusively.
+    const range_lit = try parse_request_json(
+        arena,
+        "{\"pattern\":\"Heading\",\"path\":\"doc.md\",\"lines\":[2,4]}",
+    );
+    const range_lit_res = try execute(arena, &ctx, range_lit);
+    try testing.expectEqual(@as(u32, 1), range_lit_res.total);
+    try testing.expectEqual(@as(u32, 2), range_lit_res.rows.content[0].line);
+
+    const range_re = try parse_request_json(
+        arena,
+        "{\"pattern\":\"^## \",\"path\":\"doc.md\",\"lines\":[3,6]}",
+    );
+    const range_re_res = try execute(arena, &ctx, range_re);
+    try testing.expectEqual(@as(u32, 1), range_re_res.total);
+    try testing.expectEqual(@as(u32, 6), range_re_res.rows.content[0].line);
+
+    const range_cnt = try parse_request_json(
+        arena,
+        "{\"pattern\":\"Heading\",\"path\":\"doc.md\",\"count\":true,\"lines\":[1,3]}",
+    );
+    const range_cnt_res = try execute(arena, &ctx, range_cnt);
+    try testing.expectEqual(@as(u32, 1), range_cnt_res.total);
+
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"pattern\":\"x\",\"lines\":[5,2]}"),
+    );
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"pattern\":\"x\",\"lines\":[0,3]}"),
+    );
+
+    // Implicit double-escaped bracket fallback emits an actionable hint when 0 matches occur.
+    const dbl_req = try parse_request_json(
+        arena,
+        "{\"pattern\":\"\\\\\\\\[errors:\",\"path\":\"doc.md\"}",
+    );
+    const dbl_res = try execute(arena, &ctx, dbl_req);
+    try testing.expectEqual(@as(u32, 0), dbl_res.total);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        dbl_res.text,
+        "note: invalid regex, searched literally\nhint: ",
+    ));
+
+    // Explicit invalid regex includes concrete mistake diagnosis in format_error.
+    const bad_braces = try parse_request_json(
+        arena,
+        "{\"pattern\":\":{d}:{d}\",\"path\":\"doc.md\",\"regex\":true}",
+    );
+    try testing.expectError(error.InvalidRegex, execute(arena, &ctx, bad_braces));
+    const err_msg = try format_error(arena, error.InvalidRegex, "doc.md");
+    try testing.expect(std.mem.find(u8, err_msg, "escape literal braces") != null);
 }

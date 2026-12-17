@@ -12841,15 +12841,30 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
         try set_val(ev, changed, name, field);
         given = true;
     }
-    if (!given) return .{ .fields = fields, .count = false };
-    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(changed)}));
-    const request = unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return eval.throw_at_caller(
-            ev,
-            try unified_grep.format_error(ev.arena, err, ""),
-        ),
-    };
+    const saw_regex = value.raw_get_str(&ev.o, fields, "regex").kind != .nil;
+    const saw_literal = value.raw_get_str(&ev.o, fields, "literal").kind != .nil;
+    const pattern_val = value.raw_get_str(&ev.o, fields, "pattern");
+    const pat = if (pattern_val.kind == .string) value.as_str(&ev.o, pattern_val) else "";
+    var implicit_fallback = false;
+    if (!saw_regex and !saw_literal and pat.len > 0) {
+        if (!try unified_grep.is_valid_regex(ev.arena, pat, false)) {
+            implicit_fallback = true;
+        }
+    }
+    if (!given and !implicit_fallback) return .{ .fields = fields, .count = false };
+    const request: unified_grep.GrepRequest = if (given) blk: {
+        const encoded = try ev.arena.dupe(
+            u8,
+            try json.encode(ev, &.{value.table_value(changed)}),
+        );
+        break :blk unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return eval.throw_at_caller(
+                ev,
+                try unified_grep.format_error(ev.arena, err, ""),
+            ),
+        };
+    } else .{};
     const kind = ev.o.tables.items(.meta)[@backingInt(fields)];
     const copy = try value.new_table(&ev.o, ev.arena, 0, kind);
     var key = NIL;
@@ -12868,22 +12883,29 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
         try set_val(ev, copy, "limit", value.raw_get_str(&ev.o, fields, "max"));
     }
     if (!request.count) try value.raw_set_str(&ev.o, ev.arena, copy, "count", NIL);
-    if (!request.regex) try set_val(ev, copy, "literal", value.bool_value(true));
+    if (!request.regex or implicit_fallback) {
+        try set_val(ev, copy, "literal", value.bool_value(true));
+    }
     if (value.raw_get_str(&ev.o, fields, "case").kind != .nil) {
-        const pattern = value.raw_get_str(&ev.o, fields, "pattern");
-        const ignore_case = unified_grep.resolve_ignore_case(
-            request.case,
-            if (pattern.kind == .string) value.as_str(&ev.o, pattern) else "",
-        );
+        const ignore_case = unified_grep.resolve_ignore_case(request.case, pat);
         try set_val(ev, copy, "ignoreCase", value.bool_value(ignore_case));
     }
-    return .{ .fields = copy, .count = request.count };
+    return .{
+        .fields = copy,
+        .count = request.count,
+        .regex_fallback = implicit_fallback,
+        .fallback_pattern = if (implicit_fallback) pat else "",
+    };
 }
 
 /// The fields of a grep{} for the native search. `count`: the call counts, and `fields` is
 /// then a table of its own.
-const NativeGrep = struct { fields: TableId, count: bool };
-
+const NativeGrep = struct {
+    fields: TableId,
+    count: bool,
+    regex_fallback: bool = false,
+    fallback_pattern: []const u8 = "",
+};
 /// The count of the native search as the other route gives one: a result that prints as its
 /// text, with a qid that names its paths. A value with no count in it (a failed call that
 /// the script expects, a text that the script asked for) stays as it is.
@@ -13025,7 +13047,32 @@ fn native_grep_call(
     }
     const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
     try record_native_grep_shown(ev, runner, fields_tbl, out, false);
-    return lib.arg(out, 0);
+    const got = lib.arg(out, 0);
+    if (native.regex_fallback and got.kind == .string) {
+        const body = value.as_str(&ev.o, got);
+        const trimmed = std.mem.trim(u8, body, " \r\n");
+        const no_hits = std.mem.eql(u8, trimmed, "No matches.") or
+            std.mem.eql(u8, trimmed, "No matches");
+        const prefixed = if (no_hits) blk: {
+            if (unified_grep.pattern_mistake_hint(native.fallback_pattern)) |hint| {
+                break :blk try std.mem.concat(ev.arena, u8, &.{
+                    "note: invalid regex, searched literally\nhint: ",
+                    hint,
+                    "; or pass regex=false with unescaped text\n",
+                    body,
+                });
+            }
+            break :blk try std.mem.concat(ev.arena, u8, &.{
+                "note: invalid regex, searched literally\n",
+                body,
+            });
+        } else try std.mem.concat(ev.arena, u8, &.{
+            "note: invalid regex, searched literally\n",
+            body,
+        });
+        return try value.str_copy(&ev.o, ev.arena, prefixed);
+    }
+    return got;
 }
 
 /// The fields of a unified grep request by name: a Lua key is text only at this edge.

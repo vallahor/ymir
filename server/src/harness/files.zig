@@ -3604,19 +3604,61 @@ const NativeScanThread = struct {
     kept: std.heap.ArenaAllocator,
 };
 
+const GrepLineRange = struct {
+    first: u32,
+    last: u32,
+
+    fn contains(self: GrepLineRange, line_num: u32) bool {
+        return line_num >= self.first and line_num <= self.last;
+    }
+};
+
+fn parse_grep_line_range(args: Args) error{InvalidLines}!?GrepLineRange {
+    const val = args.get("lines") orelse return null;
+    if (val == .null) return null;
+    if (val != .array) return error.InvalidLines;
+    const items = val.array.items;
+    if (items.len != 1 and items.len != 2) return error.InvalidLines;
+    if (items[0] != .integer) return error.InvalidLines;
+    const raw_first = items[0].integer;
+    const raw_last = if (items.len == 2) blk: {
+        if (items[1] != .integer) return error.InvalidLines;
+        break :blk items[1].integer;
+    } else raw_first;
+    if (raw_first < 1 or raw_last < raw_first or raw_last > std.math.maxInt(u32)) {
+        return error.InvalidLines;
+    }
+    return .{
+        .first = @intCast(raw_first),
+        .last = @intCast(raw_last),
+    };
+}
+
+fn filter_matches_by_line_range(matches: *std.ArrayList(Match), range: GrepLineRange) void {
+    var write_idx: usize = 0;
+    for (matches.items) |m| {
+        const line_num: u32 = m.index + 1;
+        if (range.contains(line_num)) {
+            matches.items[write_idx] = m;
+            write_idx += 1;
+        }
+    }
+    matches.items.len = write_idx;
+}
+
 const NativeScanShared = struct {
     arena: std.mem.Allocator,
     context: *const Context,
     full: []const u8,
     candidates: []const []const u8,
     template_matcher: *const Matcher,
+    line_range: ?GrepLineRange = null,
     stop: Stop,
     slots: []NativeScanSlot,
     next_index: std.atomic.Value(usize) = .init(0),
     min_error_index: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     oom: std.atomic.Value(bool) = .init(false),
     stop_kind: std.atomic.Value(u8) = .init(@backingInt(NativeStopKind.none)),
-
     fn record_stop(shared: *NativeScanShared, err: error{ Canceled, Timeout }) void {
         const value: u8 = @backingInt(switch (err) {
             error.Canceled => NativeStopKind.canceled,
@@ -3739,6 +3781,9 @@ const NativeScanShared = struct {
                         shared.oom.store(true, .release);
                         return;
                     };
+                }
+                if (shared.line_range) |range| {
+                    filter_matches_by_line_range(&matches, range);
                 }
                 if (matches.items.len == 0) continue;
 
@@ -4741,6 +4786,9 @@ pub fn grep(
         return fail(arena, "context must be an integer from 0 to 4294967295", .{});
     }
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
+    const line_range = parse_grep_line_range(args) catch {
+        return fail(arena, "lines must be [first, last] with 1 <= first <= last", .{});
+    };
     const requested_limit = search_limit(args, 0, SHOWN_MAX) orelse
         return fail(arena, LIMIT_INVALID, .{});
     const pattern = args.string("pattern") orelse "";
@@ -4970,10 +5018,10 @@ pub fn grep(
             .full = full,
             .candidates = candidates,
             .template_matcher = &matcher,
+            .line_range = line_range,
             .stop = search.stop,
             .slots = slots,
         };
-
         var pool_threads: [NATIVE_GREP_THREADS_MAX]NativeScanThread = undefined;
         for (0..thread_count) |w| {
             pool_threads[w] = .{
@@ -5122,6 +5170,7 @@ pub fn grep(
             for (rows, 0..) |row, index| {
                 try lines.append(scratch, row.value);
                 if (!row.matched) continue;
+                if (line_range) |range| if (!range.contains(row.line)) continue;
                 try matches.append(scratch, .{
                     .index = @intCast(index),
                     .column = @intCast(matcher.find(arena, row.value) orelse 0),
@@ -5133,6 +5182,9 @@ pub fn grep(
                 try scan_lines_literal(scratch, bytes, needle, &source, &matches);
             } else {
                 try scan_lines_matcher(arena, scratch, bytes, &matcher, &source, &matches);
+            }
+            if (line_range) |range| {
+                filter_matches_by_line_range(&matches, range);
             }
             lines = source;
         } else if (form == .body or (run.auto_bodies != null and !run.auto_targets.rejected)) {

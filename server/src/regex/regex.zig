@@ -119,6 +119,85 @@ pub fn exec(
     );
 }
 
+/// Options for `exec_cached_options` beyond the flag string.
+pub const ExecOptions = struct {
+    /// When false, `#` is matched literally rather than starting a regex comment.
+    hash_comments: bool = true,
+};
+
+/// Closed set of common LLM regex syntax mistakes for actionable error/fallback hints.
+pub const PatternMistake = enum {
+    none,
+    double_escape_in_raw,
+    lua_percent_escape,
+    format_braces,
+    unclosed_delimiter,
+};
+
+/// Classifies common regex mistakes made in Lua scripts so callers can give a concrete fix hint.
+pub fn classify_pattern_mistake(pattern: []const u8) PatternMistake {
+    if (std.mem.find(u8, pattern, "\\\\[") != null or
+        std.mem.find(u8, pattern, "\\\\(") != null or
+        std.mem.find(u8, pattern, "\\\\{") != null)
+    {
+        return .double_escape_in_raw;
+    }
+    var i: usize = 0;
+    while (i + 1 < pattern.len) : (i += 1) {
+        if (pattern[i] == '%') {
+            switch (pattern[i + 1]) {
+                '(', ')', '[', ']', 'd', 's', 'w', 'a', 'l', 'u', 'p', 'x' => {
+                    return .lua_percent_escape;
+                },
+                else => {},
+            }
+        }
+    }
+    i = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (pattern[i] == '{' and i + 1 < pattern.len) {
+            const next = pattern[i + 1];
+            if (!std.ascii.isDigit(next) and next != ',') return .format_braces;
+        }
+    }
+    var in_class = false;
+    var paren_depth: i32 = 0;
+    i = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (in_class) {
+            if (pattern[i] == ']') in_class = false;
+            continue;
+        }
+        switch (pattern[i]) {
+            '[' => in_class = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth -= 1,
+            else => {},
+        }
+    }
+    if (in_class or paren_depth != 0) return .unclosed_delimiter;
+    return .none;
+}
+
+/// Human-readable hint for a recognized regex mistake, or null when no specific pattern matched.
+pub fn pattern_mistake_hint(pattern: []const u8) ?[]const u8 {
+    return switch (classify_pattern_mistake(pattern)) {
+        .none => null,
+        .double_escape_in_raw => "in raw Lua strings [=[...]=], use single \\, e.g. \\[ not \\\\[",
+        .lua_percent_escape => "use \\ instead of Lua % for regex escapes",
+        .format_braces => "escape literal braces as \\{...\\}; quantifiers need digits like {2,4}",
+        .unclosed_delimiter => "unclosed '[' or '(' - escape literal brackets",
+    };
+}
+
 /// `exec` with optional request-owned compiled programs. Each scan has its own VM state.
 pub fn exec_cached(
     gpa: Allocator,
@@ -133,6 +212,37 @@ pub fn exec_cached(
     last: isize,
     cache: ?*Cache,
 ) (ExecError || Allocator.Error)!usize {
+    return exec_cached_options(
+        gpa,
+        s,
+        pattern_in,
+        flag_text_in,
+        init,
+        max_matches,
+        out,
+        strict,
+        out_max,
+        last,
+        cache,
+        .{},
+    );
+}
+
+/// `exec_cached` with explicit engine options (e.g. `.hash_comments = false` for grep/filter).
+pub fn exec_cached_options(
+    gpa: Allocator,
+    s: []const u8,
+    pattern_in: []const u8,
+    flag_text_in: []const u8,
+    init: isize,
+    max_matches: usize,
+    out: *std.ArrayList(i64),
+    strict: bool,
+    out_max: usize,
+    last: isize,
+    cache: ?*Cache,
+    options: ExecOptions,
+) (ExecError || Allocator.Error)!usize {
     if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
     if (init < 0 or init > s.len) return error.InitPastEnd;
     var pattern = pattern_in;
@@ -146,7 +256,7 @@ pub fn exec_cached(
             }
         }
     }
-    var flags: pike.Flags = .{};
+    var flags: pike.Flags = .{ .hash_comments = options.hash_comments };
     var multiline = false;
     for ([_][]const u8{ flag_text_in, inline_flags }) |text| {
         for (text) |c| switch (c) {

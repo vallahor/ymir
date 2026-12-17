@@ -647,8 +647,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
         "ext?:string, regex?:boolean, literal?:boolean, case?:\"sensitive\"|\"insensitive\"|" ++
         "\"smart\", count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
-        "context?:integer, expand?:\"none\"|\"definition\", body?:boolean} -> {rows, paths, " ++
-        "groups?, qid, mode, total, truncated, text} (text only when context, expand, or body " ++
+        "context?:integer, lines?:[integer,integer], expand?:\"none\"|\"definition\", " ++
+        "body?:boolean} -> {rows, paths, " ++
         "is set). Omit pattern to list files. Pipes via r.qid into read{paths=r.qid} and " ++
         "edit{paths=r.qid, find=..., with=...}." },
     .{ "http", "http{url:string, " ++
@@ -905,8 +905,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{
                 "pattern", "patterns", "path",  "glob", "ext",     "regex", "literal",
-                "case",    "count",    "limit", "max",  "context", "depth", "expand",
-                "body",
+                "case",    "count",    "limit", "max",  "context", "lines", "depth",
+                "expand",  "body",
             },
             .required = &.{},
         },

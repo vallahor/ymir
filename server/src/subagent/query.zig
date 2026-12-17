@@ -692,6 +692,7 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .title, .kind = .text },
             .{ .name = .project, .kind = .text },
             .{ .name = .status, .kind = .text },
+            .{ .name = .created, .kind = .integer },
             .{ .name = .updated, .kind = .integer },
             .{ .name = .locked, .kind = .boolean },
         },
@@ -2921,17 +2922,21 @@ fn query_temp_sessions(
     defer db.close();
     try db.exec(
         "CREATE TEMP TABLE sessions(" ++
-            "id TEXT, title TEXT, project TEXT, status TEXT, updated INTEGER, locked INTEGER)",
+            "id TEXT, title TEXT, project TEXT, status TEXT, " ++
+            "created INTEGER, updated INTEGER, locked INTEGER)",
     );
-    var ins = try db.prepare("INSERT INTO temp.sessions VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+    var ins = try db.prepare(
+        "INSERT INTO temp.sessions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    );
     defer ins.finalize();
     for (rows) |row| {
         try ins.bind_text(1, row.id);
         if (row.title) |t| try ins.bind_text(2, t) else try ins.bind_null(2);
         try ins.bind_text(3, row.project);
         if (row.status) |s| try ins.bind_text(4, @tagName(s)) else try ins.bind_null(4);
-        if (row.updated) |u| try ins.bind_int(5, u) else try ins.bind_null(5);
-        try ins.bind_int(6, @intFromBool(row.locked));
+        if (row.created) |c| try ins.bind_int(5, c) else try ins.bind_null(5);
+        if (row.updated) |u| try ins.bind_int(6, u) else try ins.bind_null(6);
+        try ins.bind_int(7, @intFromBool(row.locked));
         _ = try ins.step();
         ins.reset();
     }

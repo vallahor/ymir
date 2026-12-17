@@ -303,6 +303,8 @@ pub const TOOLS = [KIND_COUNT]Tool{
             "\"literal\":{\"type\":\"boolean\",\"description\":\"plain text, not regex\"}," ++
             "\"context\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295," ++
             "\"description\":\"lines around each match (0)\"}," ++
+            "\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}," ++
+            "\"description\":\"inclusive [first, last] 1-based line range\"}," ++
             "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295," ++
             "\"description\":\"max output lines (100)\"}," ++
             "\"expand\":{\"type\":\"string\",\"enum\":[\"definition\",\"none\"]}," ++
@@ -316,6 +318,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
             "ignoreCase",
             "limit",
             "context",
+            "lines",
             "body",
             "expand",
         },

@@ -77,6 +77,7 @@ pub const SessionRow = struct {
     title: ?[]const u8 = null,
     project: []const u8,
     status: ?protocol.SessionStatus = null,
+    created: ?i64 = null,
     updated: ?i64 = null,
     locked: bool = false,
 };

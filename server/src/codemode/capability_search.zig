@@ -178,14 +178,14 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Search literal or regex patterns across files, or omit pattern to list/find " ++
             "files; returns {rows, paths, qid, total, text}.",
         .signature = "grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-            "depth?, context?, expand?, body?}",
+            "depth?, context?, lines?, expand?, body?}",
         .example = "local g = grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"}; " ++
             "text(read{paths=g.qid})",
         .tags = &.{ "search", "rg", "find", "ls", "list", "match", "regex", "text", "files" },
         .args = &.{
             "pattern", "patterns", "path",  "glob", "ext",     "regex", "literal",
-            "case",    "count",    "limit", "max",  "context", "depth", "expand",
-            "body",
+            "case",    "count",    "limit", "max",  "context", "lines", "depth",
+            "expand",  "body",
         },
     },
     .{

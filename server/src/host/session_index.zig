@@ -207,7 +207,7 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
     assert(limit <= LIMIT_MAX + 1);
     // A row that no cursor can name (a negative time, a longer id) is not listed.
     var statement = try db.prepare(std.fmt.comptimePrint(
-        \\SELECT id, title, parent, last_active, last_seq FROM session
+        \\SELECT id, title, parent, created, last_active, last_seq FROM session
         \\ WHERE kind = 'user' AND substr(id, 1, 2) NOT IN ('b_', 'o_')
         \\ AND length(id) <= {d} AND last_active >= 0
         \\ AND (?1 IS NULL OR last_active < ?1 OR (last_active = ?1 AND id < ?2))
@@ -236,8 +236,9 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
             .id = try arena.dupe(u8, statement.column_text(0)),
             .title = try arena.dupe(u8, statement.column_text(1)),
             .parent = try arena.dupe(u8, statement.column_text(2)),
-            .last_active = statement.column_int(3),
-            .last_seq = @max(0, statement.column_int(4)),
+            .created = @max(0, statement.column_int(3)),
+            .last_active = statement.column_int(4),
+            .last_seq = @max(0, statement.column_int(5)),
         });
     }
     return .{ .rows = rows.items, .more = more };

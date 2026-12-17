@@ -7855,7 +7855,7 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
             .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
                 "field zz; fields: pattern, patterns, path, paths, glob, ext, regex, case, " ++
-                "count, depth, max, limit, context, expand, body",
+                "count, depth, max, limit, context, lines, expand, body",
         },
         .{
             .code = "text(stat{pth='a.txt'})",
@@ -13318,4 +13318,67 @@ test "codemode resume: kept read error points resume to the failed read, not the
 
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[local bad = read{path=\"c.txt\"}]]}");
     try testing.expect(!r.result.failed);
+}
+
+test "codemode grep: native context route falls back on implicit bad regex and honors lines range" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "sample.zig",
+        .data =
+        \\const a = 1;
+        \\const fmt = ":{d}:{d}";
+        \\const b = 2;
+        \\const c = "target";
+        \\const d = "target";
+        \\const e = "target";
+        \\
+        ,
+    });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root_abs, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    // Implicit bad regex with context=1 falls back to literal matching instead of exit 2.
+    const r1 = try run_session_cm(
+        arena,
+        tools,
+        &stop,
+        "local g = grep{pattern=':{d}:{d}', path='sample.zig', context=1}\nreturn g.text",
+    );
+    try testing.expect(!r1.is_error);
+    try expect_has(r1.text, "note: invalid regex, searched literally\n");
+    try expect_has(r1.text, ":{d}:{d}");
+
+    // Native context route honors lines={4, 5} inclusive range.
+    const r2 = try run_session_cm(
+        arena,
+        tools,
+        &stop,
+        "local g = grep{pattern='target', path='sample.zig', context=1, lines={4, 5}}\n" ++
+            "return g.text",
+    );
+    try testing.expect(!r2.is_error);
+    try expect_has(r2.text, "const c = \"target\"");
+    try expect_has(r2.text, "const d = \"target\"");
+    try testing.expect(std.mem.find(u8, r2.text, "6:") == null);
+
+    // filter(..., {match=...}) treats '#' literally (not as a regex comment).
+    const r3 = try run_session_cm(
+        arena,
+        tools,
+        &stop,
+        "local xs = {'## keep', 'plain', '# other'}\nreturn #filter(xs, {match='^## '})",
+    );
+    try testing.expect(!r3.is_error);
+    try expect_has(r3.text, "1");
 }

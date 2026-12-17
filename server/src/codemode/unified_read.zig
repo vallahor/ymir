@@ -2635,7 +2635,7 @@ fn run_tail(
         if (req.match_regex) {
             var offsets: std.ArrayList(i64) = .empty;
             defer offsets.deinit(arena);
-            _ = regex.exec_cached(
+            _ = regex.exec_cached_options(
                 arena,
                 "",
                 pat,
@@ -2647,6 +2647,7 @@ fn run_tail(
                 regex.INTS_MAX,
                 -1,
                 &regex_cache,
+                .{ .hash_comments = false },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidRegex,
@@ -2726,7 +2727,7 @@ fn run_match(
     if (req.match_regex) {
         var offsets: std.ArrayList(i64) = .empty;
         defer offsets.deinit(arena);
-        _ = regex.exec_cached(
+        _ = regex.exec_cached_options(
             arena,
             "",
             pat,
@@ -2738,6 +2739,7 @@ fn run_match(
             regex.INTS_MAX,
             -1,
             &regex_cache,
+            .{ .hash_comments = false },
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidRegex,
@@ -2810,7 +2812,7 @@ fn tail_line_matches(
     if (!use_regex) return std.mem.find(u8, line_text, pattern) != null;
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
-    _ = regex.exec_cached(
+    _ = regex.exec_cached_options(
         arena,
         line_text,
         pattern,
@@ -2822,6 +2824,7 @@ fn tail_line_matches(
         regex.INTS_MAX,
         -1,
         cache,
+        .{ .hash_comments = false },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooLong,
