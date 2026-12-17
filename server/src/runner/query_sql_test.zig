@@ -2178,7 +2178,7 @@ test "query_sql: sessions exposes created, event tables alias created->at, and s
     ) != null);
     try testing.expect(std.mem.find(u8, steps_bad.text, "from=\"runs\"") == null);
 }
-test "query_sql: messages schema shows boolean columns, aliases is_error, and fixes boolean Next step" {
+test "query_sql: messages boolean schema, is_error alias, and boolean Next step" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -2198,6 +2198,15 @@ test "query_sql: messages schema shows boolean columns, aliases is_error, and fi
         "boolean columns: error (use true/false)",
     ) != null);
 
+    const runs_schema = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"runs\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!runs_schema.failed);
+    try testing.expect(std.mem.find(u8, runs_schema.text, "boolean columns:") == null);
     // Non-boolean filter on messages.error produces a Next step with where={error=true}.
     const bad_ne = try query_sql.run_sql_query(
         f.place(),

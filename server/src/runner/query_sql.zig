@@ -3125,7 +3125,7 @@ fn bool_hint_value(raw: Value) bool {
         .integer => |n| n != 0,
         .float => |f| f != 0,
         .string => |s| s.len > 0 and !std.ascii.eqlIgnoreCase(s, "false") and
-            !std.mem.eql(u8, s, "0"),
+            !(s.len == 1 and s[0] == '0'),
         .object => |map| blk: {
             if (map.get("eq")) |eq_v| break :blk bool_hint_value(eq_v);
             if (map.get("ne")) |ne_v| break :blk !bool_hint_value(ne_v);

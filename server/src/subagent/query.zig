@@ -5728,19 +5728,3 @@ test "fork btw: check_peer_read grants read access to parent session history" {
     const other_access = try check_peer_read(place, arena, "s_other9", false);
     try testing.expect(other_access != .own);
 }
-test "query: entity_schema_text lists boolean columns and messages aliases is_error" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const msg_schema = (try entity_schema_text(arena, "messages")) orelse unreachable;
-    try testing.expect(std.mem.find(
-        u8,
-        msg_schema,
-        "\nboolean columns: error (use true/false)",
-    ) != null);
-    const runs_schema = (try entity_schema_text(arena, "runs")) orelse unreachable;
-    try testing.expect(std.mem.find(u8, runs_schema, "boolean columns:") == null);
-    try testing.expectEqual(@as(?Field, .@"error"), alias_field(.messages, "is_error"));
-    try testing.expectEqual(@as(?Field, null), alias_field(.runs, "is_error"));
-}
