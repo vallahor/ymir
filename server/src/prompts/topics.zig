@@ -174,6 +174,21 @@ pub fn card(topic: Topic) Card {
             \\    event(seq,type,turn,item,author,at,data) | inbox | item(id,seq,kind,data) |
             \\    meta | policy_event | provider_request | queue | setting (no "transcript" or
             \\    "messages" table; use transcript{})
+            \\Session-tree scope & cross-session (of=) -- applies to BOTH SQLite & Entity modes:
+            \\  - Scoped to YOUR OWN session tree by default (returns 0 rows in a fresh session
+            \\    with no subagents):
+            \\    * SQLite: db="project" (run, event, run_result, run_test, run_summary, mail),
+            \\      db="planner" (plan, step, criterion, decision, entry, link, run_verdict),
+            \\      db="ymir" (queue, ask_log, usage_ledger).
+            \\    * Entities: runs, reports, handoffs, plans, steps, requests, events, mail,
+            \\      decisions, messages.
+            \\  - Unscoped without of=: from="sessions" (machine-wide), from="lessons",
+            \\    from="backlog", and db="project" lesson/setting.
+            \\  - To read another session's runs/plans/tables, get IDs from query{from="sessions"}
+            \\    and pass of="<session_or_run_id>" on either mode (query{from="runs", of=sid} or
+            \\    query{db="project", of=sid, sql=...}), or query{db="<session_or_run_id>", sql=...}
+            \\    for that session/run's session.db.
+            \\  - Guard empty results before indexing (if r.rows[1] then ... or r:first()).
             \\Limits & defaults:
             \\  - limit: default 200, max 2000.
             \\  - Read-only SELECT or PRAGMA table_info only; credential columns are refused.
@@ -181,7 +196,7 @@ pub fn card(topic: Topic) Card {
             \\    bytes per cell (slice=N keeps N, 1..4000); with sql= use
             \\    json_extract(col,'$.k') or substr(col,1,N) before json.decode.
             \\Entity mode (plural names, no db=). Prefer it for Ymir data:
-            \\  query{from="<entity>", where?, select?, order?, limit?}
+            \\  query{from="<entity>", where?, select?, order?, limit?, of?}
             \\  -> {rows, count, more, qid, text}
             \\  - Hot entities: files, symbols, refs, callers, commits, requests, reports,
             \\    sessions, handoffs, backlog, lessons, runs, plans, steps.
@@ -208,6 +223,10 @@ pub fn card(topic: Topic) Card {
             \\  local r = query{db="app.db",
             \\    sql="SELECT id, json_extract(meta,'$.tag') AS tag FROM items LIMIT ?", args={20}}
             \\  return { schema = s, rows = r }
+            \\
+            \\  local ss = query{from="sessions", order="-updated", limit=5}
+            \\  local sid = ss:first() and ss.rows[1].id
+            \\  return { runs = sid and query{from="runs", of=sid, order="-created", limit=5} or nil }
             \\
             \\  return { edits = transcript{last=5, role="assistant", tool="edit"} }
             \\

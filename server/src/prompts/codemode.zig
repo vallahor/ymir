@@ -578,13 +578,14 @@ const LUA_LINE =
     "re.gmatch(s,pat,flags?)->iter. string.find/match/gmatch/gsub & count(str,pat) take Lua " ++
     "% patterns; literal: s:find(\"x\",1,true), count(s,\"\\n\",true).";
 const CORE_QUERY =
-    "- query: 2 modes (never mix). rows keyed by col (r.rows[1].path); count=page rows (not " ++
-    "total); more=rows remain.\n" ++
+    "- query: 2 modes (never mix). rows keyed by col (r.rows[1].path; guard empty results with " ++
+    "if r.rows[1] then ... or r:first() before indexing); count=page rows (not total); " ++
+    "more=rows remain.\n" ++
     "  Mode 1, entities (plural, no db=): " ++
     "query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|\"reports" ++
     "\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\"|\"runs\"|\"plans\"|\"steps\",schema?," ++
-    "path?,glob?,where?,select?,order?,limit?,depth?,full?}->{rows,count,more,qid,text} (no " ++
-    "unlisted flags e.g. all=true; bad from= lists valid; rare: help{load=\"db\"}). " ++
+    "path?,glob?,where?,select?,order?,limit?,depth?,full?,of?}->{rows,count,more,qid,text} " ++
+    "(no unlisted flags e.g. all=true; bad from= lists valid; rare: help{load=\"db\"}). " ++
     "continue=r.qid, from=r.qid+where, read{qid=r.qid}.\n" ++
     "    schema=true before unknown col. where:{col=v}|{col={op=v}} " ++
     "(ne|gt|lt|ge|le|like|contains|icontains|prefix|suffix|not_in|null|between,[\"in\"]={...}), " ++
@@ -596,10 +597,19 @@ const CORE_QUERY =
     "where={name=\"...\"}. handoffs: where={run=\"<id>\"} (single exact run ID), full=true " ++
     "keeps long cells.\n" ++
     "  Mode 2, SQLite (singular tables, db= required): " ++
-    "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\"," ++
+    "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\",of?," ++
     "schema=true|sql=...|from=\"<table>\"}->{columns,rows,count,more,text}. ALWAYS " ++
     "schema=true before sql=; no tables planner/backlog/requests/transcript/messages (Mode 1). " ++
     "Tables/limits/cap: help{load=\"db\"}.\n" ++
+    "  Scope (BOTH Mode 1 & Mode 2): Ymir run/plan/session data is scoped to YOUR OWN session " ++
+    "tree by default (0 rows in a fresh session with no child runs) -- this applies to Mode 1 " ++
+    "runs/reports/handoffs/plans/steps/requests/events/mail/decisions/messages AND to Mode 2 " ++
+    "db=\"project\" (run/event/mail/run_*), db=\"planner\", and db=\"ymir\" " ++
+    "(queue/ask_log/usage_ledger). Unscoped without of=: sessions (machine-wide), lessons, " ++
+    "backlog, and db=\"project\" lesson/setting. To read another session's runs or tables, " ++
+    "list IDs with query{from=\"sessions\"} then pass of=\"<session_or_run_id>\" on Mode 1 or " ++
+    "Mode 2 (e.g. query{from=\"runs\",of=sid} or query{db=\"project\",of=sid,sql=...}), or " ++
+    "db=\"<session_or_run_id>\" for its session.db.\n" ++
     "- transcript{id?=\"session\",last?,limit?=50,grep?,role?=\"user\"|\"assistant\"|" ++
     "\"toolResult\",tool?}->{items={{n,at,role,tool?,is_error,text}},more,text}: fn (not " ++
     "table); filters first, last=N newest.\n";

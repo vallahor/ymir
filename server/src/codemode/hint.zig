@@ -510,7 +510,30 @@ fn non_table_index_hint(code: []const u8, msg: []const u8) ?[]const u8 {
     if (is_nil_index and (has(code, "subagent.list") or has(code, "agent.status"))) {
         return prompts.STATIC.get(.list_returns_tuple);
     }
+    if (is_nil_index and has(msg, "is empty") and has(msg, "the result of query") and
+        !has(code, "of=") and !has(code, "of =") and is_session_scoped_query(code))
+    {
+        return prompts.STATIC.get(.query_session_scope_empty);
+    }
     return null;
+}
+
+/// True when `code` queries a session-tree-scoped Ymir entity or built-in DB without `of=`.
+fn is_session_scoped_query(code: []const u8) bool {
+    const markers = [_][]const u8{
+        "from=\"runs\"",     "from='runs'",     "from = \"runs\"",    "from = 'runs'",
+        "from=\"plans\"",    "from='plans'",    "from=\"steps\"",     "from='steps'",
+        "from=\"reports\"",  "from='reports'",  "from=\"handoffs\"",  "from='handoffs'",
+        "from=\"requests\"", "from='requests'", "from=\"events\"",    "from='events'",
+        "from=\"mail\"",     "from='mail'",     "from=\"decisions\"", "from='decisions'",
+        "db=\"project\"",    "db='project'",    "db = \"project\"",   "db = 'project'",
+        "db=\"planner\"",    "db='planner'",    "db = \"planner\"",   "db = 'planner'",
+        "db=\"ymir\"",       "db='ymir'",       "db = \"ymir\"",      "db = 'ymir'",
+    };
+    for (markers) |m| {
+        if (has(code, m)) return true;
+    }
+    return false;
 }
 
 fn is_ident_char(c: u8) bool {
@@ -3135,6 +3158,47 @@ test "codemode hint: non-table helper indexing and planner db queries give targe
         h_db,
         "query{from=\"backlog\"|\"requests\"|\"lessons\"}",
     ) != null);
+}
+test "codemode hint: empty session-scoped query nil-index explains session tree scope and of=" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const empty_msg =
+        "[string \"codemode\"]:2: attempt to index a nil value (field '?')\n" ++
+        "rs.rows[1] is nil: rs.rows has no entry 1; rs.rows is empty\n" ++
+        "rs is a text result: the result of query at line 1";
+
+    const h_runs = try hint(
+        arena,
+        "local rs=query{from=\"runs\",order=\"-created\",limit=3}\nlocal id=rs.rows[1].id",
+        empty_msg,
+    );
+    try testing.expect(std.mem.find(u8, h_runs, "scoped to your own session tree") != null);
+    try testing.expect(std.mem.find(u8, h_runs, "of=\"<session_id>\"") != null);
+
+    const h_proj = try hint(
+        arena,
+        "local rs=query{db=\"project\",sql=\"SELECT id FROM run LIMIT 3\"}\n" ++
+            "local id=rs.rows[1].id",
+        empty_msg,
+    );
+    try testing.expect(std.mem.find(u8, h_proj, "scoped to your own session tree") != null);
+
+    // Already passing of= or querying repo files must not trigger the session-scope hint.
+    const h_with_of = try hint(
+        arena,
+        "local rs=query{from=\"runs\",of=\"s_abc\",limit=3}\nlocal id=rs.rows[1].id",
+        empty_msg,
+    );
+    try testing.expect(std.mem.find(u8, h_with_of, "scoped to your own session tree") == null);
+
+    const h_files = try hint(
+        arena,
+        "local rs=query{from=\"files\",path=\"src\"}\nlocal p=rs.rows[1].path",
+        empty_msg,
+    );
+    try testing.expect(std.mem.find(u8, h_files, "scoped to your own session tree") == null);
 }
 
 test "codemode hint: lua_skip and long_hint handle tagged raw strings" {

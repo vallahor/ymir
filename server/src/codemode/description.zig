@@ -673,6 +673,21 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             desc,
             "ALWAYS schema=true before sql=",
         ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "Scope (BOTH Mode 1 & Mode 2): Ymir run/plan/session data is scoped to YOUR OWN",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "of=\"<session_or_run_id>\"",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "guard empty results with if r.rows[1] then ... or r:first()",
+        ) != null);
     }
     try testing.expect(std.mem.find(
         u8,
@@ -886,7 +901,7 @@ test "codemode description: structural integrity guards against prompt truncatio
 
     // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
     const main_desc = try build(arena, .{ .form = .main });
-    try testing.expect(main_desc.len >= 13_000 and main_desc.len <= 15_500);
+    try testing.expect(main_desc.len >= 13_000 and main_desc.len <= 16_500);
     try testing.expect(std.mem.find(
         u8,
         main_desc,

@@ -47,6 +47,7 @@ pub const codemode = struct {
         list_returns_tuple,
         claim_returns_bool,
         db_planner_entities,
+        query_session_scope_empty,
     };
 
     pub const STATIC = std.enums.EnumArray(Static, []const u8).init(.{
@@ -155,6 +156,11 @@ pub const codemode = struct {
         .db_planner_entities = "backlog, requests, and lessons live in " ++
             "query{from=\"backlog\"|\"requests\"|\"lessons\"}, not SQLite " ++
             "query{db=\"planner\"} tables.",
+        .query_session_scope_empty = "query{from=\"runs\"|\"plans\"|\"reports\"|\"handoffs\"|" ++
+            "\"requests\"} and query{db=\"project\"|\"planner\"|\"ymir\"} are scoped to your " ++
+            "own session tree by default (0 rows in a fresh session with no subagents). Pass " ++
+            "of=\"<session_id>\" (from query{from=\"sessions\"}) to read another session's " ++
+            "runs/tables, and guard empty results with if r.rows[1] then ... or r:first().",
     });
     pub const SPLIT_HINT =
         "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++

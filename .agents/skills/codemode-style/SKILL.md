@@ -145,8 +145,13 @@ return {
 Push `where`, `select`, `order`, and `limit` into `query{}` instead of fetching unfiltered tables.
 Never mix Mode 1 entities (`from="files"|"symbols"|...`) with Mode 2 SQLite (`db=...`, `sql=...`).
 Always call `schema=true` before querying unknown columns or tables. Never hide failures or exit
-codes to save bytes.
-
+codes to save bytes. Remember that BOTH Mode 1 Ymir entities (`runs`, `plans`, `steps`, `reports`,
+`handoffs`, `requests`, `events`, `mail`, `decisions`, `messages`) AND Mode 2 built-in DBs
+(`db="project"` `run`/`event`/`mail`/`run_*`, `db="planner"`, `db="ymir"` `queue`/`ask_log`/
+`usage_ledger`) are scoped to your own session tree by default (0 rows in a fresh session with no
+subagents): list IDs via `query{from="sessions"}` and pass `of="<session_or_run_id>"` to read
+another session's tree, and always guard empty results (`if r.rows[1] then ...` or `r:first()`)
+before indexing `r.rows[1].col`.
 ```lua
 return {
   big = query{

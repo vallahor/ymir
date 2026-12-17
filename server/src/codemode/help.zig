@@ -477,13 +477,19 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "session_settings, kv, lessons, plans, steps, criteria, entries, decisions, " ++
         "plan_runs, plan_sessions, reports, checks, projects, sessions, branches, reviews, " ++
         "created, backlog, requests, commitments, commitment_parts, strategies, handoffs. " ++
-        "Dot-paths " ++
-        "traverse relations (runs: plan.title); of= reads another session/run.\n" ++
+        "Dot-paths traverse relations (runs: plan.title). Scope: runs, reports, handoffs, " ++
+        "plans, steps, requests, events, mail, decisions, and messages are scoped to your own " ++
+        "session tree by default (0 rows in a fresh session with no subagents); sessions is " ++
+        "machine-wide, lessons/backlog are project-wide. Pass of=\"<session_or_run_id>\" " ++
+        "(from query{from=\"sessions\"}) to read another session's tree.\n" ++
         "- The Ymir databases (CLOSED WORLD -- ONLY these 4 built-in DBs and ONLY these listed " ++
         "singular SQL tables exist; NOTHING else exists or is readable in these DBs; ALWAYS call " ++
-        "schema=true before any sql= and never guess column names): " ++
-        "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
-        "schema=true|sql=...|from=\"<table>\"} (" ++
+        "schema=true before any sql= and never guess column names; db=\"project\" " ++
+        "(run/event/mail/run_*), db=\"planner\", and db=\"ymir\" (queue/ask_log/usage_ledger) " ++
+        "are ALSO scoped to your own session tree by default -- pass of=\"<session_or_run_id>\" " ++
+        "to inspect another session's rows): " ++
+        "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", of?," ++
+        " schema=true|sql=...|from=\"<table>\"} (" ++
         "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; " ++
         "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step " ++
         "(table is plan, not planner; backlog/requests use query{from=\"backlog\"|\"requests\"}); " ++
