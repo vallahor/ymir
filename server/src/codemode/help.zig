@@ -397,6 +397,13 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "without pred, splits try(...) failure tables (item.ok == false) into err and everything " ++
         "else into ok; with pred (same forms as filter), splits matches into ok and rest into " ++
         "err. Pure; nil gives {ok={}, err={}}." },
+    .{ "or_else", "or_else(val, fallback_or_fn) -> val|fallback: returns val unless val is nil " ++
+        "or a failure table (val.ok == false); otherwise returns fallback (or calls fallback(val) " ++
+        "when fallback is a function). Chains as r:or_else(fallback)." },
+    .{ "retry", "retry{attempts:integer (1..10), fn:function(attempt), delay_ms?:integer (0..5000)} " ++
+        "-> result: calls fn(attempt) up to attempts times, retrying when fn throws or returns a " ++
+        "table with ok == false. Returns first non-failure result, final ok == false table, or " ++
+        "rethrows final error." },
     .{ "keys", "keys(t:table) -> list: the keys of t, numbers in rising order, then strings in " ++
         "byte order, then any other key. keys(nil) is {}." },
     .{ "values", "values(t:table) -> list: the values of t in deterministic keys(t) order. " ++
@@ -975,6 +982,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "body",      "skeleton", "callees", "callers",
             },
             .required = &.{},
+        },
+    } } },
+    .{ "retry", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "attempts", "fn", "delay_ms" },
+            .required = &.{ "attempts", "fn" },
         },
     } } },
     .{ "request", Arguments{ .variants = &.{
@@ -1736,6 +1749,11 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
             "{\"name\":\"value\",\"type\":\"any\"}],\"when\":\"expr gives a value\"}," ++
             "{\"mode\":\"failure\",\"optional\":[],\"required\":[\"ok\",\"text\",\"error\"," ++
             "\"rows\",\"items\",\"lines\"],\"shape\":\"table\",\"when\":\"expr raises an error\"}]",
+    },
+    .{
+        "retry",
+        "[{\"mode\":\"value\",\"shape\":\"values\",\"values\":[" ++
+            "{\"name\":\"value\",\"type\":\"any\"}],\"when\":\"fn returns a non-failure value or final ok=false table\"}]",
     },
     .{
         "skill",

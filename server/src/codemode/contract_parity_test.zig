@@ -168,9 +168,9 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
-        \\  filter=true, map=true, flat_map=true, partition=true, count=true, count_by=true,
-        \\  uniq=true, group_by=true, sort_by=true, take=true, sum=true, stats=true, first=true,
-        \\  index_by=true, keys=true, values=true, split=true, join=true,
+        \\  filter=true, map=true, flat_map=true, partition=true, or_else=true, count=true,
+        \\  count_by=true, uniq=true, group_by=true, sort_by=true, take=true, sum=true, stats=true,
+        \\  first=true, index_by=true, keys=true, values=true, split=true, join=true,
         \\}
         \\local namespaces = { "git", "subagent", "agent", "workflow" }
         \\local checked = 0
@@ -543,7 +543,7 @@ test "contract parity 6: callable globals and namespace verbs accept expect=any 
         \\  -- standalone whole-script forms & stat/disk_free/non-table tools
         \\  continue=true, resume=true, bash=true, find=true, git_state=true,
         \\  -- side-effectful/wait helpers tested via pcall safely without blocking
-        \\  wait=true, wait_for=true, gate=true, steps=true, tests=true, headless=true,
+        \\  wait=true, wait_for=true, retry=true, gate=true, steps=true, tests=true, headless=true,
         \\  procs=true, stacks=true, remove=true, disk=true, disk_free=true, stat=true,
         \\}
         \\local checked = 0

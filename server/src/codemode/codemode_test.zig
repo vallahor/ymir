@@ -13619,3 +13619,41 @@ test "codemode run running job: state=running sets ok=false without tripping exp
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("false|-1|running|b1", r.result.text);
 }
+test "codemode retry: retries throws and ok=false up to bounded attempts" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local n1 = 0
+        \\local v1 = retry{attempts = 3, fn = function(attempt)
+        \\  n1 = attempt
+        \\  if attempt < 3 then error("transient-" .. attempt) end
+        \\  return {ok = true, hit = attempt}
+        \\end}
+        \\local n2 = 0
+        \\local v2 = retry{attempts = 3, delay_ms = 0, fn = function(attempt)
+        \\  n2 = attempt
+        \\  if attempt < 2 then return {ok = false, error = "flaky"} end
+        \\  return {ok = true, hit = attempt}
+        \\end}
+        \\local v3 = try(retry{attempts = 2, fn = function(attempt)
+        \\  error("boom-" .. attempt)
+        \\end}):or_else(function(e) return {recovered = e.error} end)
+        \\local v4 = retry{attempts = 2, fn = function(attempt)
+        \\  return {ok = false, tries = attempt}
+        \\end}:or_else(function(e) return {fallback_tries = e.tries} end)
+        \\local bad_field_ok, bad_field_err = pcall(retry, {attempts = 2, fn = function() end, extra = 1})
+        \\local bad_n_ok = pcall(retry, {attempts = 11, fn = function() end})
+        \\local bad_delay_ok = pcall(retry, {attempts = 1, delay_ms = 5001, fn = function() end})
+        \\return (
+        \\  v1.hit .. "|" .. n1 .. "|" .. v2.hit .. "|" .. n2 .. "|" ..
+        \\  (v3.recovered:find("boom-2", 1, true) ~= nil) .. "|" ..
+        \\  v4.fallback_tries .. "|" ..
+        \\  (not bad_field_ok and bad_field_err:find("unknown field", 1, true) ~= nil) .. "|" ..
+        \\  (not bad_n_ok) .. "|" .. (not bad_delay_ok)
+        \\)
+    ,
+        r.opts(),
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("3|3|2|2|true|2|true|true|true", r.result.text);
+}

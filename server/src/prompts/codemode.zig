@@ -626,8 +626,8 @@ pub const DIRECT_INTRO =
     "have ok == nil; .ok on str/num throws). Failed run/check/tests default expect=\"ok\" " ++
     "(returns ok=false and stops before next effect unless you read r.ok/r.exit/r.tail). " ++
     "Pass expect=\"any\" on run/git/check/tests to continue with fields intact (never try() " ++
-    "those 4; expect=\"fail\"/dry: help{load=\"expect\"}). pcall(f, x) -> ok, val catches " ++
-    "refusals.\n" ++
+    "those 4; expect=\"fail\"/dry: help{load=\"expect\"}). retry{attempts=N, fn=fn, delay_ms?=0} " ++
+    "retries throws/ok==false (1..10). pcall(f, x) -> ok, val catches refusals.\n" ++
     "Closed world: only listed args, finite a|b|c enums, and discovered paths/cols/tables " ++
     "exist (else throws). Sig: a? optional, a?=v default, a|b pick 1, {{...}} list, ->{a,b?}.";
 
@@ -643,7 +643,7 @@ const DIRECT_SHAPE =
     "unknown op throws) | bare {op=v} on strings ({match=\"fail|warn\"}) | fn(x, i).\n" ++
     "  :map(key_or_fn) -> list. :flat_map(key_or_fn?) -> spliced list (skips nil/{}/try-fail). " ++
     ":partition(pred?) -> {ok,err} (no pred: splits try() ok==false into err; with pred: matches " ++
-    "into ok, rest into err).\n" ++
+    "into ok, rest into err). :or_else(val|fn) recovers nil/ok==false lazily.\n" ++
     "  :pick({\"name\",\"line\"}) -> list+receipt ({[1..n], items, total, text}): keeps named " ++
     "fields + path & line if present; strict (missing field throws; empty -> total=0); chains " ++
     "with any helper.\n" ++

@@ -242,6 +242,16 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "expect", "always", "dry" },
     },
     .{
+        .name = "retry",
+        .kind = .builtin,
+        .summary = "Retry a flaky call up to attempts (1..10) on Lua throw or ok == false, " ++
+            "with optional delay_ms (0..5000).",
+        .signature = "retry{attempts, fn=function(attempt) ... end, delay_ms?=0}",
+        .example = "local r = retry{attempts=3, fn=function() return tests{names={\"flaky\"}, expect=\"any\"} end}",
+        .tags = &.{ "retry", "flaky", "backoff", "attempts", "delay_ms", "error", "recover" },
+        .args = &.{ "attempts", "fn", "delay_ms" },
+    },
+    .{
         .name = "run",
         .kind = .builtin,
         .summary = "Run builds, tests, and project scripts (native fast-path for unambiguous " ++
@@ -548,21 +558,22 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "filter",
         .kind = .builtin,
         .summary = "Data helpers that shape rows for a TOON table without a manual loop: " ++
-            "filter, map, flat_map, partition, count, count_by, uniq, group_by, sort_by, take, " ++
-            "sum, stats, first, index_by, keys, values, split, join.",
+            "filter, map, flat_map, partition, or_else, count, count_by, uniq, group_by, " ++
+            "sort_by, take, sum, stats, first, index_by, keys, values, split, join.",
         .signature = "filter(list|str, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn?)" ++
-            " | partition(list, pred?) | count(list, pred?) | count_by(list, key?, top?) | " ++
-            "uniq(list, key?) | group_by(list, key?) | sort_by(list, key?, \"asc\"|\"desc\"?) | " ++
-            "take(list, n, off?) | sum(list, key?) | stats(list, key?) | first(list, pred?) | " ++
-            "index_by(list, key) | keys(t) | values(t) | split(text, sep?) | join(list, sep?)",
+            " | partition(list, pred?) | or_else(val, fallback|fn) | count(list, pred?) | " ++
+            "count_by(list, key?, top?) | uniq(list, key?) | group_by(list, key?) | " ++
+            "sort_by(list, key?, \"asc\"|\"desc\"?) | take(list, n, off?) | sum(list, key?) | " ++
+            "stats(list, key?) | first(list, pred?) | index_by(list, key) | keys(t) | " ++
+            "values(t) | split(text, sep?) | join(list, sep?)",
         .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
             "return r:filter({kind=\"function\"}):sort_by(\"line\", \"desc\"):take(15)",
         .tags = &.{
-            "filter",   "map",     "flat_map", "partition", "count", "count_by", "uniq",
-            "group_by", "sort_by", "take",     "sum",       "stats", "first",    "index_by",
-            "keys",     "values",  "split",    "join",      "data",  "rows",     "shape",
-            "dedup",    "sort",    "group",    "rank",      "top",   "pipeline", "toon",
-            "table",    "either",  "errors",
+            "filter",   "map",      "flat_map", "partition", "or_else", "count",    "count_by",
+            "uniq",     "group_by", "sort_by",  "take",      "sum",     "stats",    "first",
+            "index_by", "keys",     "values",   "split",     "join",    "data",     "rows",
+            "shape",    "dedup",    "sort",     "group",     "rank",    "top",      "pipeline",
+            "toon",     "table",    "either",   "errors",    "recover", "fallback",
         },
     },
     .{

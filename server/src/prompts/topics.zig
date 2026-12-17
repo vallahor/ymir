@@ -553,6 +553,9 @@ pub fn card(topic: Topic) Card {
             \\     exit, tail and ms, and a failed check or tests call does not throw.
             \\   - pcall(f, x) -> ok, value is the plain Lua form for a function with its
             \\     arguments; it also takes a refusal.
+            \\   - retry{attempts=N, fn=function(attempt) ... end, delay_ms?=0}: retries throws or
+            \\     ok == false tables up to N (1..10) times (delay_ms 0..5000). Composes with try()
+            \\     and :or_else(fallback|fn).
             \\3. edit{path|glob|qid, steps={...}, expect=N}: the bulk edit writes ONLY when the
             \\   total number of changes equals N. With another total, it throws and writes no
             \\   file. dry=true shows the changes and writes nothing (also on subagent.cleanup).
@@ -617,6 +620,8 @@ pub fn card(topic: Topic) Card {
             \\  partition(xs, pred?) -> {ok=list, err=list}: without pred, splits try(...) failure tables
             \\    (item.ok == false) into err and rest into ok; with pred, splits matches into ok and
             \\    non-matches into err
+            \\  or_else(val, fallback|fn) -> val|fallback: returns val unless val is nil or a failure
+            \\    table (val.ok == false); otherwise returns fallback (or calls fallback(val) lazily)
             \\  pick(xs, {"name","line"}, max?) -> list+receipt ({[1..n], items, total, text}):
             \\    p[1].name and p.items[1].name both work; chains with any helper.
             \\    STRICT: a field that no row has throws and names the valid fields (the known

@@ -21,6 +21,7 @@ const eval_ast = @import("../lua/eval_ast.zig");
 const Lexer = @import("../lua/lexer.zig");
 const lua_meta = @import("../lua/meta.zig");
 const lua_host = @import("../lua/host.zig");
+const lua_close = @import("../lua/close.zig");
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
 const lib = @import("../lua/lib.zig");
@@ -3059,6 +3060,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try lib.set_fn(ev, ev.globals, "http", lua_http);
     try lib.set_fn(ev, ev.globals, "help", lua_help);
     try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
+    try lib.set_fn(ev, ev.globals, "retry", lua_retry);
     for (helpers.COORDINATION) |helper| {
         if (runner.catalog.find(@tagName(helper))) |t| {
             if (t.nested_refusal != null) continue;
@@ -6016,6 +6018,158 @@ fn lua_outcome(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     const details = runner_of(ev).last_details orelse return lib.ret1(ev, NIL);
     if (details.len == 0) return lib.ret1(ev, value.table_value(ev.json_null));
     return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, details)));
+}
+const RETRY_ATTEMPTS_MAX: i64 = 10;
+const RETRY_DELAY_MS_MAX: i64 = 5_000;
+const RETRY_SLEEP_SLICE_MS: i64 = 50;
+
+const RetryField = enum {
+    attempts,
+    @"fn",
+    delay_ms,
+};
+
+fn retry_sleep_ms(runner: *Runner, total_ms: i64) bool {
+    assert(total_ms >= 0);
+    if (total_ms == 0) return true;
+    const io = runner.options.io orelse return true;
+    var remaining = total_ms;
+    while (remaining > 0) {
+        if (runner.options.stop.load(.acquire) or runner.clock.passed()) return false;
+        const step = @min(remaining, RETRY_SLEEP_SLICE_MS);
+        io.sleep(.fromMilliseconds(step), .awake) catch |err| switch (err) {
+            error.Canceled => return false,
+        };
+        remaining -= step;
+    }
+    return !runner.options.stop.load(.acquire) and !runner.clock.passed();
+}
+
+/// retry{attempts=N, fn=function(attempt) ... end, delay_ms?=N}: calls `fn(attempt)` up to
+/// `attempts` (1..10) times, retrying when `fn` raises a Lua error or returns a failure table
+/// (`ok == false`). Returns the first non-failure result, the last `ok == false` table, or
+/// rethrows the last Lua error.
+fn lua_retry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const arg0 = lib.arg(args, 0);
+    if (arg0.kind != .table) {
+        return eval.throw_at_caller(
+            ev,
+            "Error: retry{attempts=N, fn=function(attempt) ... end, delay_ms?=N}: " ++
+                "argument must be a table.",
+        );
+    }
+    const tbl = arg0.u.t;
+    var key = NIL;
+    while (value.table_next(&ev.o, tbl, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) {
+            return eval.throw_at_caller(
+                ev,
+                "Error: retry{}: all keys must be strings (fields: attempts, fn, delay_ms).",
+            );
+        }
+        const field_name = value.as_str(&ev.o, next.k);
+        if (std.meta.stringToEnum(RetryField, field_name) == null) {
+            const msg = try ev.arena.print(
+                "Error: retry{{}}: unknown field `{s}` (fields: attempts, fn, delay_ms).",
+                .{field_name},
+            );
+            return eval.throw_at_caller(ev, msg);
+        }
+    }
+
+    const attempts_v = value.raw_get_str(&ev.o, tbl, "attempts");
+    const attempts = lua_exact_int(attempts_v) orelse return eval.throw_at_caller(
+        ev,
+        "Error: retry{}: `attempts` must be an integer between 1 and 10.",
+    );
+    if (attempts < 1 or attempts > RETRY_ATTEMPTS_MAX) {
+        return eval.throw_at_caller(
+            ev,
+            "Error: retry{}: `attempts` must be between 1 and 10.",
+        );
+    }
+
+    const fn_v = value.raw_get_str(&ev.o, tbl, "fn");
+    if (fn_v.kind == .nil) {
+        return eval.throw_at_caller(ev, "Error: retry{}: missing required field `fn`.");
+    }
+
+    var delay_ms: i64 = 0;
+    const delay_v = value.raw_get_str(&ev.o, tbl, "delay_ms");
+    if (delay_v.kind != .nil) {
+        const parsed = lua_exact_int(delay_v) orelse return eval.throw_at_caller(
+            ev,
+            "Error: retry{}: `delay_ms` must be an integer between 0 and 5000.",
+        );
+        if (parsed < 0 or parsed > RETRY_DELAY_MS_MAX) {
+            return eval.throw_at_caller(
+                ev,
+                "Error: retry{}: `delay_ms` must be between 0 and 5000.",
+            );
+        }
+        delay_ms = parsed;
+    }
+
+    const runner = runner_of(ev);
+    var attempt: i64 = 1;
+    while (attempt <= attempts) : (attempt += 1) {
+        try eval.check_stop(ev, 0);
+        const attempt_args = [_]Value{value.int_value(attempt)};
+        const target = try lua_meta.call_target(ev, fn_v, &attempt_args) orelse {
+            return eval.throw_at_caller(
+                ev,
+                "Error: retry{}: `fn` must be a function.",
+            );
+        };
+        const nframes = ev.cs.frames.len;
+        const depth = ev.depth;
+        const tbase = ev.cs.tbc.items.len;
+        ev.protected += 1;
+        const res = eval.call_function(ev, target.f, target.args) catch |err_code| {
+            ev.protected -= 1;
+            if (err_code != error.LuaError or ev.unsupported) return err_code;
+            try eval.check_stop(ev, 0);
+            assert(ev.cs.frames.len == nframes);
+            assert(ev.depth == depth);
+            var err_val = ev.err;
+            ev.err = NIL;
+            if (ev.cs.tbc.items.len > tbase) {
+                err_val = (try lua_close.tbc_close(ev, tbase, err_val, true)).err;
+                if (ev.unsupported) return error.LuaError;
+                ev.err = NIL;
+            }
+            if (attempt == attempts) {
+                ev.err = err_val;
+                return error.LuaError;
+            }
+            if (!retry_sleep_ms(runner, delay_ms)) {
+                try eval.check_stop(ev, 0);
+                ev.err = err_val;
+                return error.LuaError;
+            }
+            continue;
+        };
+        ev.protected -= 1;
+        try eval.check_stop(ev, 0);
+
+        const first = if (res.len > 0) res[0] else NIL;
+        const is_failed = first.kind == .table and blk: {
+            const ok_v = value.raw_get_str(&ev.o, first.u.t, "ok");
+            break :blk ok_v.kind == .bool and !ok_v.u.b;
+        };
+        if (!is_failed or attempt == attempts) {
+            return res;
+        }
+        if (!retry_sleep_ms(runner, delay_ms)) {
+            try eval.check_stop(ev, 0);
+            return res;
+        }
+    }
+    unreachable;
 }
 
 /// The key store and load use: a key over STORE_KEY_MAX bytes is its prefix and its FNV-1a hash.

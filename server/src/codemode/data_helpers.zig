@@ -46,15 +46,15 @@ pub const KEYS_MAX: u32 = 256;
 pub const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "filter",   "map",     "flat_map", "partition", "count", "count_by", "uniq",
-    "group_by", "sort_by", "take",     "sum",       "stats", "first",    "index_by",
-    "keys",     "values",  "split",    "join",
+    "filter",   "map",     "flat_map", "partition", "or_else", "count", "count_by", "uniq",
+    "group_by", "sort_by", "take",     "sum",       "stats",   "first", "index_by", "keys",
+    "values",   "split",   "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
-    lib_filter,   lib_map,     lib_flat_map, lib_partition, lib_count, lib_count_by, lib_uniq,
-    lib_group_by, lib_sort_by, lib_take,     lib_sum,       lib_stats, lib_first,    lib_index_by,
-    lib_keys,     lib_values,  lib_split,    lib_join,
+    lib_filter,   lib_map,      lib_flat_map, lib_partition, lib_or_else, lib_count, lib_count_by,
+    lib_uniq,     lib_group_by, lib_sort_by,  lib_take,      lib_sum,     lib_stats, lib_first,
+    lib_index_by, lib_keys,     lib_values,   lib_split,     lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -66,9 +66,8 @@ const PATTERN_MAGIC = "^$()%.[]*+-?";
 /// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
 /// `keys`, `values` and `split` take no list, so they are no methods.
 pub const METHOD_NAMES = [_][]const u8{
-    "filter",   "map",     "flat_map", "partition", "count", "count_by", "uniq",
-    "group_by", "sort_by", "take",     "sum",       "stats", "first",    "index_by",
-    "join",
+    "filter",   "map",     "flat_map", "partition", "or_else", "count", "count_by", "uniq",
+    "group_by", "sort_by", "take",     "sum",       "stats",   "first", "index_by", "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -118,6 +117,7 @@ pub const Helper = enum {
     map,
     flat_map,
     partition,
+    or_else,
     count,
     count_by,
     uniq,
@@ -139,6 +139,7 @@ pub const Helper = enum {
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn?)",
             .partition => "partition(list, pred?)",
+            .or_else => "or_else(val, fallback_or_fn)",
             .count => "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?)",
             .count_by => "count_by(list, \"key\"|fn?, top?)",
             .uniq => "uniq(list, \"key\"|fn?)",
@@ -1049,6 +1050,30 @@ fn lib_partition(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     try value.raw_set_str(&ev.o, ev.arena, res, "ok", value.table_value(ok_out.t));
     try value.raw_set_str(&ev.o, ev.arena, res, "err", value.table_value(err_out.t));
     return lib.ret1(ev, value.table_value(res));
+}
+/// or_else(val, fallback_or_fn): returns `val` unless `val` is `nil` or a failure table
+/// (`val.ok == false`, e.g. from `try(...)` or `expect="any"`). On failure/nil, returns
+/// `fallback_or_fn` directly, or calls `fallback_or_fn(val)` when it is a function.
+fn lib_or_else(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    if (args.len < 2) return usage_error(ev, args, 1, .or_else, "fallback value or function");
+    const v = args[0];
+    const fallback = args[1];
+    const is_failed = switch (v.kind) {
+        .nil => true,
+        .table => blk: {
+            const ok_v = value.raw_get_str(&ev.o, v.u.t, "ok");
+            break :blk ok_v.kind == .bool and !ok_v.u.b;
+        },
+        else => false,
+    };
+    if (!is_failed) return lib.ret1(ev, v);
+    if (fallback.kind == .function) {
+        const res = try eval.call_function(ev, fallback.u.func, &.{v});
+        return lib.ret1(ev, if (res.len > 0) res[0] else NIL);
+    }
+    return lib.ret1(ev, fallback);
 }
 
 /// map(list, key_or_fn): `item[key]` or `fn(item, i)` of each item; a nil is left out.
@@ -2560,6 +2585,30 @@ test "data helpers: partition splits try results and predicate matches" {
         \\2,2,a.zig,b.zig,missing
         \\2,2,10,2
         \\0,0
+        \\
+    );
+}
+test "data helpers: or_else recovers nil and ok=false with value or lazy fn" {
+    try expect_output(
+        \\local ok_tbl = {ok = true, data = "live"}
+        \\local err_tbl = {ok = false, error = "enoent"}
+        \\local plain = {name = "keep"}
+        \\local calls = 0
+        \\local r1 = ok_tbl:or_else(function() calls = calls + 1; return {data = "fb"} end)
+        \\local r2 = err_tbl:or_else({data = "default"})
+        \\local r3 = err_tbl:or_else(function(e) calls = calls + 1; return {why = e.error} end)
+        \\local r4 = plain:or_else({name = "unused"})
+        \\local r5 = or_else(nil, "empty")
+        \\local r6 = or_else(nil, function(v) return v == nil and "lazy_nil" or "other" end)
+        \\local r7 = or_else(false, "not_nil")
+        \\print(r1.data .. "," .. r2.data .. "," .. r3.why .. "," .. r4.name .. "," .. calls)
+        \\print(r5 .. "," .. r6 .. "," .. r7)
+        \\local ok_err, msg = pcall(or_else, err_tbl)
+        \\print(ok_err, msg:find("or_else(val, fallback_or_fn)", 1, true) ~= nil)
+    ,
+        \\live,default,enoent,keep,1
+        \\empty,lazy_nil,false
+        \\false true
         \\
     );
 }
