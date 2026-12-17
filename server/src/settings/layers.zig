@@ -2165,7 +2165,9 @@ test "settings merge: thinking_display defaults to omitted and accepts summarize
     const gpa = testing.allocator;
     var stack = empty_stack();
     try testing.expectEqual(ThinkingDisplay.omitted, try thinking_display(gpa, &stack));
-    stack.set(.global, .{ .members = &.{.{ .key = "thinking_display", .value = "\"summarized\"" }} });
+    stack.set(.global, .{
+        .members = &.{.{ .key = "thinking_display", .value = "\"summarized\"" }},
+    });
     try testing.expectEqual(ThinkingDisplay.summarized, try thinking_display(gpa, &stack));
     stack.set(.session, .{ .members = &.{.{ .key = "thinking_display", .value = "\"updates\"" }} });
     try testing.expectEqual(ThinkingDisplay.updates, try thinking_display(gpa, &stack));

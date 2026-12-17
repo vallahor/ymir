@@ -3145,7 +3145,13 @@ test "providers golden: fast mode emits speed or service_tier, beta header, and 
     defer gpa.free(opus55_body);
     try testing.expect(std.mem.find(u8, opus55_body, "\"speed\":\"fast\"") != null);
     var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
-    const opus55_hdrs = try adapter.headers(arena, &hdr_buf, &opus55_fast, &anth, .{ .secret = "k" });
+    const opus55_hdrs = try adapter.headers(
+        arena,
+        &hdr_buf,
+        &opus55_fast,
+        &anth,
+        .{ .secret = "k" },
+    );
     for (opus55_hdrs) |h| {
         try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
     }
@@ -3178,7 +3184,12 @@ test "providers golden: fast mode emits speed or service_tier, beta header, and 
 
     // Refused fast_mode drops both body field and beta header.
     const refused_fast: recover.Features = .initOne(.fast_mode);
-    const opus5_refused_body = try adapter.body_alloc_refused(gpa, &opus5_fast, &anth, refused_fast);
+    const opus5_refused_body = try adapter.body_alloc_refused(
+        gpa,
+        &opus5_fast,
+        &anth,
+        refused_fast,
+    );
     defer gpa.free(opus5_refused_body);
     try testing.expect(std.mem.find(u8, opus5_refused_body, "\"speed\"") == null);
     const opus5_refused_hdrs = try adapter.headers_refused(
@@ -3209,7 +3220,7 @@ test "providers golden: fast mode emits speed or service_tier, beta header, and 
     try testing.expect(std.mem.find(u8, resp_refused, "\"service_tier\"") == null);
 }
 
-test "providers golden: thinking_display defaults to omitted and toggles summarized/updates with beta" {
+test "providers golden: thinking_display defaults to omitted and toggles modes with beta" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -3251,11 +3262,18 @@ test "providers golden: thinking_display defaults to omitted and toggles summari
     const ref_body = try adapter.body_alloc_refused(gpa, &upd_req, &anth, refused);
     defer gpa.free(ref_body);
     try testing.expect(std.mem.find(u8, ref_body, "\"display\"") == null);
-    const ref_hdrs = try adapter.headers_refused(arena, &hdr_buf, &upd_req, &anth, .{ .secret = "k" }, refused);
+    const ref_hdrs = try adapter.headers_refused(
+        arena,
+        &hdr_buf,
+        &upd_req,
+        &anth,
+        .{ .secret = "k" },
+        refused,
+    );
     for (ref_hdrs) |h| try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
 }
 
-test "providers golden: mid_system and inline-tools-2026-09-15 serialize tool_addition/tool_removal and recover on refusal" {
+test "providers golden: mid_system and inline tools serialize additions/removals and recover" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -3266,12 +3284,14 @@ test "providers golden: mid_system and inline-tools-2026-09-15 serialize tool_ad
     const base_tools = [_]types.ToolSchema{.{
         .name = "read",
         .description = "Read file",
-        .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        .schema = "{\"type\":\"object\",\"properties\":" ++
+            "{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
     }};
     const extra_tool: types.ToolSchema = .{
         .name = "db_query",
         .description = "Query DB",
-        .schema = "{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}",
+        .schema = "{\"type\":\"object\",\"properties\":" ++
+            "{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}",
     };
     const msgs = [_]types.Message{
         .{ .role = .user, .blocks = &.{.{ .text = "start" }} },
@@ -3294,8 +3314,17 @@ test "providers golden: mid_system and inline-tools-2026-09-15 serialize tool_ad
 
     const body = try adapter.body_alloc(gpa, &req, &anth);
     defer gpa.free(body);
-    try testing.expect(std.mem.find(u8, body, "\"role\":\"system\",\"content\":[{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":{\"name\":\"db_query\"") != null);
-    try testing.expect(std.mem.find(u8, body, "{\"type\":\"tool_removal\",\"tool\":{\"type\":\"tool_reference\",\"name\":\"read\"}}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        body,
+        "\"role\":\"system\",\"content\":[{\"type\":\"tool_addition\"," ++
+            "\"tool\":{\"type\":\"tool_definition\",\"definition\":{\"name\":\"db_query\"",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        body,
+        "{\"type\":\"tool_removal\",\"tool\":{\"type\":\"tool_reference\",\"name\":\"read\"}}",
+    ) != null);
 
     var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
     const hdrs = try adapter.headers(arena, &hdr_buf, &req, &anth, .{ .secret = "k" });
@@ -3315,7 +3344,14 @@ test "providers golden: mid_system and inline-tools-2026-09-15 serialize tool_ad
     defer gpa.free(ref_body);
     try testing.expect(std.mem.find(u8, ref_body, "tool_addition") == null);
     try testing.expect(std.mem.find(u8, ref_body, "tool_removal") == null);
-    const ref_hdrs = try adapter.headers_refused(arena, &hdr_buf, &req, &anth, .{ .secret = "k" }, refused);
+    const ref_hdrs = try adapter.headers_refused(
+        arena,
+        &hdr_buf,
+        &req,
+        &anth,
+        .{ .secret = "k" },
+        refused,
+    );
     for (ref_hdrs) |h| try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
 
     // Claude Sonnet 5 does not support mid-conversation system/inline tools.
@@ -3331,17 +3367,20 @@ test "providers golden: mid_system and inline-tools-2026-09-15 serialize tool_ad
     resp_req.model = "gpt-6.3-astra";
     const resp_body = try adapter.body_alloc(gpa, &resp_req, &chatgpt);
     defer gpa.free(resp_body);
-    try testing.expect(std.mem.find(u8, resp_body, "\"type\":\"additional_tools\",\"role\":\"developer\"") != null);
+    try testing.expect(
+        std.mem.find(u8, resp_body, "\"type\":\"additional_tools\",\"role\":\"developer\"") != null,
+    );
 }
 
-test "providers golden: Anthropic context_management and compact-2026-09-04 serialize, parse, and isolate" {
+test "providers golden: Anthropic context_management and compaction serialize, parse, isolate" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const anth = descriptor.find("anthropic").?.*;
 
-    // 1. context_management edits emit clear_thinking_20251015 before clear_tool_uses_20250919 + beta.
+    // 1. context_management edits emit clear_thinking_20251015 before
+    // clear_tool_uses_20250919 + beta.
     const cm_req: Request = .{
         .model = "claude-opus-5-5",
         .context_management = .{
@@ -3353,7 +3392,17 @@ test "providers golden: Anthropic context_management and compact-2026-09-04 seri
     };
     const cm_body = try adapter.body_alloc(gpa, &cm_req, &anth);
     defer gpa.free(cm_body);
-    try testing.expect(std.mem.find(u8, cm_body, "\"context_management\":{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":{\"type\":\"thinking_turns\",\"value\":2}},{\"type\":\"clear_tool_uses_20250919\",\"trigger\":{\"type\":\"input_tokens\",\"value\":80000},\"keep\":{\"type\":\"tool_uses\",\"value\":4},\"clear_at_least\":{\"type\":\"input_tokens\",\"value\":5000}}]}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        cm_body,
+        "\"context_management\":{\"edits\":[" ++
+            "{\"type\":\"clear_thinking_20251015\"," ++
+            "\"keep\":{\"type\":\"thinking_turns\",\"value\":2}}," ++
+            "{\"type\":\"clear_tool_uses_20250919\"," ++
+            "\"trigger\":{\"type\":\"input_tokens\",\"value\":80000}," ++
+            "\"keep\":{\"type\":\"tool_uses\",\"value\":4}," ++
+            "\"clear_at_least\":{\"type\":\"input_tokens\",\"value\":5000}}]}",
+    ) != null);
     var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
     const cm_hdrs = try adapter.headers(arena, &hdr_buf, &cm_req, &anth, .{ .secret = "k" });
     var saw_cm_beta = false;
@@ -3364,25 +3413,33 @@ test "providers golden: Anthropic context_management and compact-2026-09-04 seri
     }
     try testing.expect(saw_cm_beta);
 
-    // 2. On-demand compaction emits compaction object + compact-2026-09-04 beta and omits context_management.
+    // 2. On-demand compaction emits compaction object + compact-2026-09-04 beta
+    // and omits context_management.
     var comp_req = cm_req;
     comp_req.compaction = .{ .instructions = "Keep decisions." };
     const comp_body = try adapter.body_alloc(gpa, &comp_req, &anth);
     defer gpa.free(comp_body);
-    try testing.expect(std.mem.find(u8, comp_body, "\"compaction\":{\"type\":\"summarize\",\"instructions\":\"Keep decisions.\"}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        comp_body,
+        "\"compaction\":{\"type\":\"summarize\",\"instructions\":\"Keep decisions.\"}",
+    ) != null);
     try testing.expect(std.mem.find(u8, comp_body, "context_management") == null);
     const comp_hdrs = try adapter.headers(arena, &hdr_buf, &comp_req, &anth, .{ .secret = "k" });
     var saw_comp_beta = false;
     for (comp_hdrs) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
             try testing.expect(std.mem.find(u8, h.value, anthropic.COMPACT_BETA) != null);
-            try testing.expect(std.mem.find(u8, h.value, anthropic.CONTEXT_MANAGEMENT_BETA) == null);
+            try testing.expect(
+                std.mem.find(u8, h.value, anthropic.CONTEXT_MANAGEMENT_BETA) == null,
+            );
             saw_comp_beta = true;
         }
     }
     try testing.expect(saw_comp_beta);
 
-    // 3. Round-tripping a signed compaction block re-emits type:"compaction" + compact-2026-09-04 beta.
+    // 3. Round-tripping a signed compaction block re-emits type:"compaction" +
+    // compact-2026-09-04 beta.
     const producer = types.Producer.from_parts("anthropic", "claude-opus-5-5");
     const rt_msgs = [_]types.Message{
         .{
@@ -3395,7 +3452,11 @@ test "providers golden: Anthropic context_management and compact-2026-09-04 seri
     const rt_req: Request = .{ .model = "claude-opus-5-5", .messages = &rt_msgs };
     const rt_body = try adapter.body_alloc(gpa, &rt_req, &anth);
     defer gpa.free(rt_body);
-    try testing.expect(std.mem.find(u8, rt_body, "{\"type\":\"compaction\",\"content\":\"Summary.\",\"signature\":\"EuYBCkQY\"}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        rt_body,
+        "{\"type\":\"compaction\",\"content\":\"Summary.\",\"signature\":\"EuYBCkQY\"}",
+    ) != null);
     try testing.expect(anthropic.needs_compaction_beta(&rt_req, .empty));
 
     // 4. SSE parser handles compaction block start/delta/signature and stop_reason:"compaction".
@@ -3404,10 +3465,14 @@ test "providers golden: Anthropic context_management and compact-2026-09-04 seri
     var state: stream_mod.State = .init(gpa);
     defer state.deinit();
     const frames = [_][]const u8{
-        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}",
-        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Summary.\"}}",
-        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"Sig123\"}}",
-        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"output_tokens\":10}}",
+        "{\"type\":\"content_block_start\",\"index\":0," ++
+            "\"content_block\":{\"type\":\"compaction\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0," ++
+            "\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Summary.\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0," ++
+            "\"delta\":{\"type\":\"signature_delta\",\"signature\":\"Sig123\"}}",
+        "{\"type\":\"message_delta\"," ++
+            "\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"output_tokens\":10}}",
     };
     for (frames) |frame| {
         try state.begin();
@@ -3417,7 +3482,7 @@ test "providers golden: Anthropic context_management and compact-2026-09-04 seri
     try testing.expect(std.mem.find(u8, out.written(), "stop end_turn") != null);
 }
 
-test "providers golden: Responses context_management, compaction SSE, and /responses/compact round-trip" {
+test "providers golden: Responses context_management, compaction SSE, and compact round-trip" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -3431,8 +3496,17 @@ test "providers golden: Responses context_management, compaction SSE, and /respo
     };
     const cm_body = try adapter.body_alloc(gpa, &cm_req, &chatgpt);
     defer gpa.free(cm_body);
-    try testing.expect(std.mem.find(u8, cm_body, "\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":120000}]") != null);
-    const ref_body = try adapter.body_alloc_refused(gpa, &cm_req, &chatgpt, .initOne(.context_management));
+    try testing.expect(std.mem.find(
+        u8,
+        cm_body,
+        "\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":120000}]",
+    ) != null);
+    const ref_body = try adapter.body_alloc_refused(
+        gpa,
+        &cm_req,
+        &chatgpt,
+        .initOne(.context_management),
+    );
     defer gpa.free(ref_body);
     try testing.expect(std.mem.find(u8, ref_body, "context_management") == null);
 
@@ -3442,16 +3516,23 @@ test "providers golden: Responses context_management, compaction SSE, and /respo
     try testing.expect(std.mem.endsWith(u8, ep, "/responses/compact"));
 
     const msgs = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = "Build it." }} }};
-    const req: Request = .{ .model = "gpt-6.3-astra", .system = .{ .head = "Be brief." }, .messages = &msgs };
+    const req: Request = .{
+        .model = "gpt-6.3-astra",
+        .system = .{ .head = "Be brief." },
+        .messages = &msgs,
+    };
     var body_out: std.Io.Writer.Allocating = .init(gpa);
     defer body_out.deinit();
     try responses.build_compact_body(&body_out.writer, arena, &req, &chatgpt);
-    try testing.expect(std.mem.find(u8, body_out.written(), "\"instructions\":\"Be brief.\"") != null);
+    try testing.expect(
+        std.mem.find(u8, body_out.written(), "\"instructions\":\"Be brief.\"") != null,
+    );
     try testing.expect(std.mem.find(u8, body_out.written(), "\"stream\"") == null);
 
     const parsed = try responses.parse_compact_response(
         arena,
-        "{\"id\":\"cmp_1\",\"output\":[{\"type\":\"compaction\",\"id\":\"c_1\",\"encrypted_content\":\"ENC_BLOB\"}]}",
+        "{\"id\":\"cmp_1\",\"output\":[" ++
+            "{\"type\":\"compaction\",\"id\":\"c_1\",\"encrypted_content\":\"ENC_BLOB\"}]}",
     );
     try testing.expectEqualStrings("cmp_1", parsed.id);
     try testing.expectEqual(@as(usize, 1), parsed.blocks.len);
@@ -3466,5 +3547,9 @@ test "providers golden: Responses context_management, compaction SSE, and /respo
     const replay_req: Request = .{ .model = "gpt-6.3-astra", .messages = &replay_msgs };
     const replay_body = try adapter.body_alloc(gpa, &replay_req, &chatgpt);
     defer gpa.free(replay_body);
-    try testing.expect(std.mem.find(u8, replay_body, "{\"type\":\"compaction\",\"id\":\"c_1\",\"encrypted_content\":\"ENC_BLOB\"}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        replay_body,
+        "{\"type\":\"compaction\",\"id\":\"c_1\",\"encrypted_content\":\"ENC_BLOB\"}",
+    ) != null);
 }

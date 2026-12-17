@@ -27,10 +27,10 @@ const Event = types.Event;
 
 pub const WS_BETA_HEADER = "responses_websockets=2026-02-06";
 /// OpenAI closes WebSocket connections at 60 minutes; reconnect slightly ahead of the limit.
-pub const CONNECTION_MAX_MS: i64 = 58 * 60 * 1000;
+pub const CONNECTION_MAX_NS: i96 = 58 * 60 * std.time.ns_per_s;
 pub const FRAME_BYTES_MAX: u32 = 4 << 20;
 pub const HEAD_BYTES_MAX: u32 = 64 << 10;
-pub const FRAMES_PER_TURN_MAX: u32 = 65_536;
+pub const FRAMES_PER_TURN_MAX: u32 = 1_048_576;
 const CONTROL_BYTES_MAX: usize = 125;
 const LINE_BYTES_MAX: usize = 512;
 const KEY_BYTES: usize = 16;
@@ -89,7 +89,9 @@ const Opcode = enum {
 /// Persistent per-session WebSocket state for OpenAI Responses v2.
 pub const Session = struct {
     conn: ?*Connection = null,
-    connected_at_ms: i64 = 0,
+    connected_at_ns: i96 = 0,
+    auth_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = @splat(0),
+    has_auth_digest: bool = false,
     url_buf: [adapter.URL_BYTES_MAX]u8 = undefined,
     url_len: usize = 0,
     model_buf: [256]u8 = undefined,
@@ -104,7 +106,8 @@ pub const Session = struct {
     sticky_val_len: usize = 0,
     sent_messages: u32 = 0,
     sent_prefix_digest: u64 = 0,
-    /// Set after upgrade rejection (e.g. HTTP 426) so the session uses HTTP SSE without retry churn.
+    /// Set after upgrade rejection (HTTP 426/404/405/501) so the session uses HTTP SSE
+    /// without retry churn.
     fallback_http: bool = false,
 
     pub fn previous_response_id(session: *const Session) []const u8 {
@@ -119,7 +122,8 @@ pub const Session = struct {
         return session.url_buf[0..session.url_len];
     }
 
-    /// Drops `previous_response_id` chaining state (called on fold, rewind, model change, or error).
+    /// Drops `previous_response_id` chaining state
+    /// (called on fold, rewind, model change, or error).
     pub fn reset_chain(session: *Session) void {
         session.prev_id_len = 0;
         session.sent_messages = 0;
@@ -127,14 +131,18 @@ pub const Session = struct {
     }
 
     /// Closes any open WebSocket connection and resets chain state.
+    /// Callers with an active `abort.attach` MUST call `detach_and_close` instead.
     pub fn close(session: *Session, client: *std.http.Client, io: Io) void {
         if (session.conn) |conn| {
-            send_frame(io, conn, .close, &CLOSE_NORMAL) catch {};
+            send_frame(io, conn, .close, &CLOSE_NORMAL) catch |err| {
+                std.log.debug("responses_ws close frame failed: {}", .{err});
+            };
             conn.closing = true;
             client.connection_pool.release(conn, io);
             session.conn = null;
         }
-        session.connected_at_ms = 0;
+        session.connected_at_ns = 0;
+        session.has_auth_digest = false;
         session.url_len = 0;
         session.reset_chain();
     }
@@ -258,6 +266,26 @@ fn fnv_bytes(seed: u64, bytes: []const u8) u64 {
 
 /// Sends a warmup `response.create` with `"generate":false` to prepare connection-local state
 /// and capture a `previous_response_id` for the upcoming turn.
+fn detach_and_close(
+    session: *Session,
+    abort: *transport.Abort,
+    attached: *bool,
+    client: *std.http.Client,
+    io: Io,
+) void {
+    if (attached.*) {
+        abort.detach(io);
+        attached.* = false;
+    }
+    session.close(client, io);
+}
+
+fn secret_digest(secret: []const u8) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    var out: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(secret, &out, .{});
+    return out;
+}
+
 pub fn prewarm(
     session: *Session,
     client: *std.http.Client,
@@ -271,9 +299,21 @@ pub fn prewarm(
     base_url_override: ?[]const u8,
 ) WsError!void {
     if (session.fallback_http) return error.UpgradeFallback;
+    const timeouts: transport.Timeouts = .{};
     var target = descriptor.*;
     if (base_url_override) |base| target.base_url = base;
-    try ensure_connected(session, client, detached, lookups, gpa, request, &target, credential, abort);
+    try ensure_connected(
+        session,
+        client,
+        detached,
+        lookups,
+        gpa,
+        request,
+        &target,
+        credential,
+        abort,
+        timeouts,
+    );
 
     const conn = session.conn.?;
     const io = client.io;
@@ -295,33 +335,56 @@ pub fn prewarm(
         },
     ) catch return error.OutOfMemory;
 
+    var attached = true;
     abort.attach(io, conn.stream_reader.stream);
-    defer abort.detach(io);
+    var in_flight = false;
+    errdefer if (in_flight) detach_and_close(session, abort, &attached, client, io);
+    defer if (attached) abort.detach(io);
+
+    var watch: transport.Watch = .{
+        .abort = abort,
+        .timeouts = timeouts,
+        .start = Io.Timestamp.now(io, .awake),
+    };
+    var watch_future = io.concurrent(transport.Watch.run, .{ &watch, io }) catch
+        return error.OutOfMemory;
+    defer watch.stop(io, &watch_future);
+
+    in_flight = true;
     send_frame(io, conn, .text, payload_out.written()) catch {
-        session.close(client, io);
+        detach_and_close(session, abort, &attached, client, io);
         return if (abort.is_set()) error.Cancelled else error.SendFailed;
     };
+    watch.sent.set(io);
 
     const msg_buf = try gpa.alloc(u8, FRAME_BYTES_MAX);
     defer gpa.free(msg_buf);
     var response_id_buf: [256]u8 = undefined;
     var response_id_len: usize = 0;
+    var got_first = false;
 
     for (0..FRAMES_PER_TURN_MAX) |_| {
         if (abort.is_set()) {
-            session.close(client, io);
+            detach_and_close(session, abort, &attached, client, io);
             return error.Cancelled;
         }
         const frame = read_text_message(io, conn, msg_buf) catch |err| {
-            session.close(client, io);
+            detach_and_close(session, abort, &attached, client, io);
             return if (abort.is_set()) error.Cancelled else err;
         };
+        if (!got_first) {
+            got_first = true;
+            watch.answered.set(io);
+        }
+        watch.progress(io);
+        _ = scratch.reset(.retain_capacity);
         const meta = inspect_frame(scratch.allocator(), frame);
         if (meta.response_id.len > 0 and meta.response_id.len <= response_id_buf.len) {
             @memcpy(response_id_buf[0..meta.response_id.len], meta.response_id);
             response_id_len = meta.response_id.len;
         }
         if (meta.terminal) {
+            in_flight = false;
             if (meta.ok and response_id_len > 0) {
                 session.set_model(request.model);
                 session.set_prev_id(response_id_buf[0..response_id_len]);
@@ -331,15 +394,15 @@ pub fn prewarm(
             return;
         }
     }
-    session.close(client, io);
+    detach_and_close(session, abort, &attached, client, io);
     return error.Protocol;
 }
 
 /// Runs one Responses turn over the persistent WebSocket connection, streaming normalized events
-/// to `sink`. Automatically chains incremental `input` when prefix matches, retries once with full
-/// input on `previous_response_not_found` or connection limit, and returns `error.UpgradeFallback`
-/// (before emitting any events) if the endpoint rejects WebSocket upgrade so the caller falls back
-/// seamlessly to HTTP SSE.
+/// to `sink`. Chains incremental `input` when prefix matches (skipping the assistant output
+/// already held by `previous_response_id`), retries once on `previous_response_not_found` or
+/// connection limit, returns an error ONLY before emitting any events to `sink` so the caller can
+/// fall back to HTTP SSE, and returns a failed `Outcome` if a fault occurs after events started.
 pub fn call_turn(
     session: *Session,
     client: *std.http.Client,
@@ -351,6 +414,7 @@ pub fn call_turn(
     credential: adapter.Credential,
     refused: recover.Features,
     abort: *transport.Abort,
+    timeouts: transport.Timeouts,
     sink: transport.Sink,
     base_url_override: ?[]const u8,
 ) WsError!transport.Outcome {
@@ -368,7 +432,18 @@ pub fn call_turn(
     // `previous_response_not_found` or `websocket_connection_limit_reached`.
     var attempt: u32 = 0;
     while (attempt < 2) : (attempt += 1) {
-        try ensure_connected(session, client, detached, lookups, gpa, request, &target, credential, abort);
+        try ensure_connected(
+            session,
+            client,
+            detached,
+            lookups,
+            gpa,
+            request,
+            &target,
+            credential,
+            abort,
+            timeouts,
+        );
         const conn = session.conn.?;
 
         const can_chain = attempt == 0 and
@@ -379,7 +454,16 @@ pub fn call_turn(
         if (!can_chain) session.reset_chain();
 
         const prev_id = if (can_chain) session.previous_response_id() else "";
-        const input_from: usize = if (can_chain) session.sent_messages else 0;
+        var input_from: usize = if (can_chain) session.sent_messages else 0;
+        // Skip the assistant output produced by `previous_response_id`: the server already holds it.
+        if (can_chain) {
+            while (input_from < request.messages.len and
+                request.messages[input_from].role == .assistant and
+                !request.messages[input_from].mid_system)
+            {
+                input_from += 1;
+            }
+        }
         const stream_id = session.stream_id_for(request.cache_key);
 
         var payload_out: Io.Writer.Allocating = .init(gpa);
@@ -399,22 +483,36 @@ pub fn call_turn(
             },
         ) catch return error.OutOfMemory;
 
+        var attached = true;
         abort.attach(io, conn.stream_reader.stream);
-        defer abort.detach(io);
+        var in_flight = false;
+        errdefer if (in_flight) detach_and_close(session, abort, &attached, client, io);
+        defer if (attached) abort.detach(io);
 
+        var watch: transport.Watch = .{
+            .abort = abort,
+            .timeouts = timeouts,
+            .start = Io.Timestamp.now(io, .awake),
+        };
+        var watch_future = io.concurrent(transport.Watch.run, .{ &watch, io }) catch
+            return error.OutOfMemory;
+        defer watch.stop(io, &watch_future);
+
+        in_flight = true;
         send_frame(io, conn, .text, payload_out.written()) catch {
-            session.close(client, io);
+            detach_and_close(session, abort, &attached, client, io);
             if (abort.is_set()) return error.Cancelled;
             if (attempt == 0) continue;
             return error.SendFailed;
         };
+        watch.sent.set(io);
 
         var parser: stream_mod.State = .init(gpa);
         defer parser.deinit();
         const msg_buf = try gpa.alloc(u8, FRAME_BYTES_MAX);
         defer gpa.free(msg_buf);
 
-        var emitted_content = false;
+        var emitted = false;
         var first_frame_ns: u64 = 0;
         var first_delta_ns: u64 = 0;
         var response_id_buf: [256]u8 = undefined;
@@ -424,26 +522,68 @@ pub fn call_turn(
 
         for (0..FRAMES_PER_TURN_MAX) |_| {
             if (abort.is_set()) {
-                session.close(client, io);
+                detach_and_close(session, abort, &attached, client, io);
+                if (!emitted) return error.Cancelled;
                 sink.send(.{ .stop = .cancelled });
                 return .{
                     .attempts = attempt + 1,
                     .cancelled = true,
                     .status = 101,
                     .body_bytes = @intCast(payload_out.written().len),
+                    .first_frame_ns = first_frame_ns,
+                    .first_delta_ns = first_delta_ns,
+                    .first_data_ns = first_delta_ns,
                     .total_ns = elapsed_ns(io, entered),
                 };
             }
             const frame = read_text_message(io, conn, msg_buf) catch |err| {
-                session.close(client, io);
-                if (abort.is_set()) return error.Cancelled;
-                if (!emitted_content and attempt == 0) {
-                    reconnect_and_retry = true;
-                    break;
+                detach_and_close(session, abort, &attached, client, io);
+                if (abort.is_set()) {
+                    if (!emitted) return error.Cancelled;
+                    sink.send(.{ .stop = .cancelled });
+                    return .{
+                        .attempts = attempt + 1,
+                        .cancelled = true,
+                        .status = 101,
+                        .body_bytes = @intCast(payload_out.written().len),
+                        .first_frame_ns = first_frame_ns,
+                        .first_delta_ns = first_delta_ns,
+                        .first_data_ns = first_delta_ns,
+                        .total_ns = elapsed_ns(io, entered),
+                    };
                 }
-                return err;
+                if (!emitted) {
+                    if (attempt == 0 and watch.fired() == .none) {
+                        reconnect_and_retry = true;
+                        break;
+                    }
+                    return err;
+                }
+                const err_msg: []const u8 = if (watch.fired() != .none)
+                    "WebSocket stream timed out mid-response"
+                else
+                    "WebSocket connection closed mid-response";
+                sink.send(.{ .@"error" = .{
+                    .class = .transient,
+                    .message = err_msg,
+                    .status = 101,
+                } });
+                return .{
+                    .attempts = attempt + 1,
+                    .failed = true,
+                    .status = 101,
+                    .body_bytes = @intCast(payload_out.written().len),
+                    .first_frame_ns = first_frame_ns,
+                    .first_delta_ns = first_delta_ns,
+                    .first_data_ns = first_delta_ns,
+                    .total_ns = elapsed_ns(io, entered),
+                };
             };
-            if (first_frame_ns == 0) first_frame_ns = elapsed_ns(io, entered);
+            if (first_frame_ns == 0) {
+                first_frame_ns = elapsed_ns(io, entered);
+                watch.answered.set(io);
+            }
+            watch.progress(io);
 
             _ = scratch.reset(.retain_capacity);
             const meta = inspect_frame(scratch.allocator(), frame);
@@ -451,31 +591,55 @@ pub fn call_turn(
                 @memcpy(response_id_buf[0..meta.response_id.len], meta.response_id);
                 response_id_len = meta.response_id.len;
             }
-            if (!emitted_content and attempt == 0) {
+            if (!emitted and attempt == 0) {
                 if (meta.prev_not_found and can_chain) {
+                    in_flight = false;
                     session.reset_chain();
                     retry_full = true;
                     break;
                 }
                 if (meta.conn_limit_reached) {
-                    session.close(client, io);
+                    detach_and_close(session, abort, &attached, client, io);
+                    in_flight = false;
                     reconnect_and_retry = true;
                     break;
                 }
             }
+            // Pre-content error/failed frame: fall back to HTTP SSE so recover.Series,
+            // refusal_of (e.g. service_tier/context_management), and rotation run normally.
+            if (!emitted and meta.terminal and !meta.ok) {
+                in_flight = false;
+                session.reset_chain();
+                return error.Protocol;
+            }
 
             try parser.begin();
             responses.parse(&parser, frame) catch {
-                session.close(client, io);
-                return error.Protocol;
+                detach_and_close(session, abort, &attached, client, io);
+                if (!emitted) return error.Protocol;
+                sink.send(.{ .@"error" = .{
+                    .class = .transient,
+                    .message = "WebSocket protocol parse error mid-response",
+                    .status = 101,
+                } });
+                return .{
+                    .attempts = attempt + 1,
+                    .failed = true,
+                    .status = 101,
+                    .body_bytes = @intCast(payload_out.written().len),
+                    .first_frame_ns = first_frame_ns,
+                    .first_delta_ns = first_delta_ns,
+                    .first_data_ns = first_delta_ns,
+                    .total_ns = elapsed_ns(io, entered),
+                };
             };
             var ended = false;
             var failed = false;
             for (parser.events.items) |ev| {
-                if (ev.is_content()) {
-                    emitted_content = true;
-                    if (first_delta_ns == 0) first_delta_ns = elapsed_ns(io, entered);
+                if (ev.is_content() and first_delta_ns == 0) {
+                    first_delta_ns = elapsed_ns(io, entered);
                 }
+                emitted = true;
                 sink.send(ev);
                 switch (ev) {
                     .stop => ended = true,
@@ -487,6 +651,7 @@ pub fn call_turn(
                 }
             }
             if (ended) {
+                in_flight = false;
                 if (!failed and response_id_len > 0) {
                     session.set_model(request.model);
                     session.set_prev_id(response_id_buf[0..response_id_len]);
@@ -508,8 +673,23 @@ pub fn call_turn(
             }
         }
         if (retry_full or reconnect_and_retry) continue;
-        session.close(client, io);
-        return error.Protocol;
+        detach_and_close(session, abort, &attached, client, io);
+        if (!emitted) return error.Protocol;
+        sink.send(.{ .@"error" = .{
+            .class = .transient,
+            .message = "WebSocket frame limit reached mid-response",
+            .status = 101,
+        } });
+        return .{
+            .attempts = attempt + 1,
+            .failed = true,
+            .status = 101,
+            .body_bytes = @intCast(payload_out.written().len),
+            .first_frame_ns = first_frame_ns,
+            .first_delta_ns = first_delta_ns,
+            .first_data_ns = first_delta_ns,
+            .total_ns = elapsed_ns(io, entered),
+        };
     }
     return error.ReceiveFailed;
 }
@@ -522,29 +702,48 @@ const FrameMeta = struct {
     conn_limit_reached: bool = false,
 };
 
+const FrameEventKind = enum {
+    @"response.completed",
+    @"response.failed",
+    @"response.incomplete",
+    @"error",
+};
+
+const WsErrCode = enum {
+    previous_response_not_found,
+    websocket_connection_limit_reached,
+};
+
 fn inspect_frame(arena: Allocator, frame: []const u8) FrameMeta {
     var doc = Document.parse(arena, std.mem.trim(u8, frame, " \t\r\n")) catch return .{};
     defer doc.deinit(arena);
     if (doc.tag(.root) != .object) return .{};
-    const kind = stream_mod.string(&doc, stream_mod.get(&doc, .root, "type"));
+    const kind_str = stream_mod.string(&doc, stream_mod.get(&doc, .root, "type"));
     var meta: FrameMeta = .{};
     if (stream_mod.get(&doc, .root, "response")) |resp| {
         const rid = stream_mod.string(&doc, stream_mod.get(&doc, resp, "id"));
         if (rid.len > 0) meta.response_id = arena.dupe(u8, rid) catch "";
     }
-    if (std.mem.eql(u8, kind, "response.completed")) {
-        meta.terminal = true;
-        meta.ok = true;
-    } else if (std.mem.eql(u8, kind, "response.failed") or std.mem.eql(u8, kind, "response.incomplete")) {
-        meta.terminal = true;
-        meta.ok = false;
-    } else if (std.mem.eql(u8, kind, "error")) {
-        meta.terminal = true;
-        meta.ok = false;
-        const err_obj = stream_mod.get(&doc, .root, "error");
-        const code = stream_mod.string(&doc, stream_mod.get(&doc, err_obj, "code"));
-        if (std.mem.eql(u8, code, "previous_response_not_found")) meta.prev_not_found = true;
-        if (std.mem.eql(u8, code, "websocket_connection_limit_reached")) meta.conn_limit_reached = true;
+    const kind = std.meta.stringToEnum(FrameEventKind, kind_str) orelse return meta;
+    switch (kind) {
+        .@"response.completed" => {
+            meta.terminal = true;
+            meta.ok = true;
+        },
+        .@"response.failed", .@"response.incomplete" => {
+            meta.terminal = true;
+            meta.ok = false;
+        },
+        .@"error" => {
+            meta.terminal = true;
+            meta.ok = false;
+            const err_obj = stream_mod.get(&doc, .root, "error");
+            const code_str = stream_mod.string(&doc, stream_mod.get(&doc, err_obj, "code"));
+            if (std.meta.stringToEnum(WsErrCode, code_str)) |code| switch (code) {
+                .previous_response_not_found => meta.prev_not_found = true,
+                .websocket_connection_limit_reached => meta.conn_limit_reached = true,
+            };
+        },
     }
     return meta;
 }
@@ -559,15 +758,19 @@ fn ensure_connected(
     descriptor: *const Descriptor,
     credential: adapter.Credential,
     abort: *transport.Abort,
+    timeouts: transport.Timeouts,
 ) WsError!void {
     const io = client.io;
     var url_buf: [adapter.URL_BYTES_MAX]u8 = undefined;
     const endpoint = adapter.url(&url_buf, descriptor) catch return error.UrlTooLong;
-    const now_ms: i64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+    const now_ns = Io.Timestamp.now(io, .awake).nanoseconds;
+    const digest = secret_digest(credential.secret);
     if (session.conn != null) {
         const same_url = std.mem.eql(u8, session.url(), endpoint);
-        const expired = now_ms - session.connected_at_ms >= CONNECTION_MAX_MS;
-        if (same_url and !expired) return;
+        const same_auth = session.has_auth_digest and
+            std.mem.eql(u8, &session.auth_digest, &digest);
+        const expired = now_ns - session.connected_at_ns >= CONNECTION_MAX_NS;
+        if (same_url and same_auth and !expired) return;
         session.close(client, io);
     }
 
@@ -588,7 +791,9 @@ fn ensure_connected(
         .cancelled => return error.Cancelled,
         .failed => return error.ConnectFailed,
     };
+    var attached = false;
     errdefer {
+        if (attached) abort.detach(io);
         conn.closing = true;
         client.connection_pool.release(conn, io);
     }
@@ -601,7 +806,13 @@ fn ensure_connected(
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
-    const base_hdrs = adapter.headers(scratch.allocator(), &hdr_buf, request, descriptor, credential) catch
+    const base_hdrs = adapter.headers(
+        scratch.allocator(),
+        &hdr_buf,
+        request,
+        descriptor,
+        credential,
+    ) catch
         return error.OutOfMemory;
 
     var key_bytes: [KEY_BYTES]u8 = undefined;
@@ -610,12 +821,26 @@ fn ensure_connected(
     _ = std.base64.standard.Encoder.encode(&key, &key_bytes);
 
     abort.attach(io, conn.stream_reader.stream);
-    defer abort.detach(io);
+    attached = true;
+    defer if (attached) {
+        abort.detach(io);
+        attached = false;
+    };
+
+    var watch: transport.Watch = .{
+        .abort = abort,
+        .timeouts = timeouts,
+        .start = Io.Timestamp.now(io, .awake),
+    };
+    var watch_future = io.concurrent(transport.Watch.run, .{ &watch, io }) catch
+        return error.OutOfMemory;
+    defer watch.stop(io, &watch_future);
 
     write_upgrade(conn.writer(), host_hdr, path, &key, base_hdrs, session) catch
         return if (abort.is_set()) error.Cancelled else error.ConnectFailed;
     conn.flush() catch
         return if (abort.is_set()) error.Cancelled else error.ConnectFailed;
+    watch.sent.set(io);
 
     const expected_accept = accept_of(&key);
     read_upgrade(conn.reader(), &expected_accept, session) catch |err| switch (err) {
@@ -625,15 +850,19 @@ fn ensure_connected(
         },
         else => return if (abort.is_set()) error.Cancelled else error.ConnectFailed,
     };
+    watch.answered.set(io);
 
     session.conn = conn;
-    session.connected_at_ms = now_ms;
+    session.connected_at_ns = now_ns;
+    session.auth_digest = digest;
+    session.has_auth_digest = true;
     session.set_url(endpoint);
 }
 
 fn host_header_of(buf: []u8, uri: std.Uri) error{UrlTooLong}![]const u8 {
     const raw_host = if (uri.host) |h| h.percent_encoded else return error.UrlTooLong;
-    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https") or std.ascii.eqlIgnoreCase(uri.scheme, "wss");
+    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https") or
+        std.ascii.eqlIgnoreCase(uri.scheme, "wss");
     const default_port: u16 = if (tls) 443 else 80;
     if (uri.port) |p| {
         if (p != default_port) {
@@ -688,7 +917,14 @@ fn accept_of(key: *const [KEY_TEXT_BYTES]u8) [ACCEPT_TEXT_BYTES]u8 {
     return accept;
 }
 
-const UpgradeReadError = error{ ReadFailed, EndOfStream, HeadLimit, UpgradeFallback, BadAccept };
+const UpgradeReadError = error{
+    ReadFailed,
+    EndOfStream,
+    HeadLimit,
+    UpgradeFallback,
+    BadStatus,
+    BadAccept,
+};
 
 fn read_upgrade(
     reader: *Io.Reader,
@@ -715,7 +951,12 @@ fn read_upgrade(
             continue;
         }
         if (text.len == 0) {
-            if (status_code != 101) return error.UpgradeFallback;
+            if (status_code == 426 or status_code == 404 or
+                status_code == 405 or status_code == 501)
+            {
+                return error.UpgradeFallback;
+            }
+            if (status_code != 101) return error.BadStatus;
             if (!accepted) return error.BadAccept;
             return;
         }
@@ -743,7 +984,10 @@ fn parse_status_code(line: []const u8) u16 {
 
 const FrameHead = struct { fin: bool, opcode: Opcode, length: u64 };
 
-fn read_head(reader: *Io.Reader, fragmented: bool) error{ ReadFailed, EndOfStream, Protocol }!FrameHead {
+fn read_head(
+    reader: *Io.Reader,
+    fragmented: bool,
+) error{ ReadFailed, EndOfStream, Protocol }!FrameHead {
     const bytes = (try reader.takeArray(2)).*;
     if (bytes[0] & 0x70 != 0) return error.Protocol;
     if (bytes[1] & 0x80 != 0) return error.Protocol;
@@ -789,7 +1033,9 @@ fn read_text_message(io: Io, conn: *Connection, buf: []u8) WsError![]const u8 {
                 .ping => try send_frame(io, conn, .pong, ctrl[0..length]),
                 .pong => {},
                 .close => {
-                    send_frame(io, conn, .close, &CLOSE_NORMAL) catch {};
+                    send_frame(io, conn, .close, &CLOSE_NORMAL) catch |err| {
+                        std.log.debug("responses_ws close ack failed: {}", .{err});
+                    };
                     return error.ReceiveFailed;
                 },
                 else => unreachable,
@@ -875,7 +1121,8 @@ const MockWsServer = struct {
         multi_turn,
         /// Prewarm (generate=false -> resp_warm) followed by turn 1 chaining resp_warm.
         prewarm_then_turn,
-        /// First chained turn fails with previous_response_not_found, retry without prev_id succeeds.
+        /// First chained turn fails with previous_response_not_found;
+        /// retry without prev_id succeeds.
         prev_not_found_recovery,
         /// Returns HTTP 426 Upgrade Required on GET upgrade, then HTTP 200 SSE on POST fallback.
         http_426_fallback,
@@ -930,7 +1177,8 @@ const MockWsServer = struct {
         while (head.items.len < 8192) {
             const b = reader.takeByte() catch return;
             try head.append(self.gpa, b);
-            if (head.items.len >= 4 and std.mem.eql(u8, head.items[head.items.len - 4 ..], "\r\n\r\n")) break;
+            if (head.items.len >= 4 and
+                std.mem.eql(u8, head.items[head.items.len - 4 ..], "\r\n\r\n")) break;
         }
 
         if (std.mem.startsWith(u8, head.items, "POST ")) {
@@ -953,9 +1201,12 @@ const MockWsServer = struct {
 
             const sse =
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"from-http\"}\n\n" ++
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
+                "data: {\"type\":\"response.completed\",\"response\":" ++
+                "{\"id\":\"resp_http\",\"status\":\"completed\"," ++
+                "\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
             try writer.print(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ++
+                    "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
                 .{ sse.len, sse },
             );
             try writer.flush();
@@ -965,7 +1216,8 @@ const MockWsServer = struct {
         if (self.mode == .http_426_fallback) {
             const msg = "Upgrade Required";
             try writer.print(
-                "HTTP/1.1 426 Upgrade Required\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                "HTTP/1.1 426 Upgrade Required\r\n" ++
+                    "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
                 .{ msg.len, msg },
             );
             try writer.flush();
@@ -1001,7 +1253,11 @@ const MockWsServer = struct {
             const opcode = b[0] & 0x0f;
             const masked = (b[1] & 0x80) != 0;
             var len: u64 = b[1] & 0x7f;
-            if (len == 126) len = try reader.takeInt(u16, .big) else if (len == 127) len = try reader.takeInt(u64, .big);
+            if (len == 126) {
+                len = try reader.takeInt(u16, .big);
+            } else if (len == 127) {
+                len = try reader.takeInt(u64, .big);
+            }
             var mask: [4]u8 = .{ 0, 0, 0, 0 };
             if (masked) mask = (try reader.takeArray(4)).*;
             const payload = try self.gpa.alloc(u8, @intCast(len));
@@ -1024,7 +1280,12 @@ const MockWsServer = struct {
             turn += 1;
 
             if (self.mode == .prewarm_then_turn and turn == 1) {
-                try write_server_frame(writer, 0x1, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_warm\",\"status\":\"completed\"}}");
+                try write_server_frame(
+                    writer,
+                    0x1,
+                    "{\"type\":\"response.completed\"," ++
+                        "\"response\":{\"id\":\"resp_warm\",\"status\":\"completed\"}}",
+                );
                 try writer.flush();
                 continue;
             }
@@ -1033,7 +1294,9 @@ const MockWsServer = struct {
                 try write_server_frame(
                     writer,
                     0x1,
-                    "{\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_error\",\"code\":\"previous_response_not_found\",\"message\":\"not found\"}}",
+                    "{\"type\":\"error\",\"status\":400,\"error\":" ++
+                        "{\"type\":\"invalid_request_error\"," ++
+                        "\"code\":\"previous_response_not_found\",\"message\":\"not found\"}}",
                 );
                 try writer.flush();
                 continue;
@@ -1050,7 +1313,9 @@ const MockWsServer = struct {
             var ev2_buf: [256]u8 = undefined;
             const ev2 = std.fmt.bufPrint(
                 &ev2_buf,
-                "{{\"type\":\"response.completed\",\"response\":{{\"id\":\"{s}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":3}}}}}}",
+                "{{\"type\":\"response.completed\",\"response\":" ++
+                    "{{\"id\":\"{s}\",\"status\":\"completed\"," ++
+                    "\"usage\":{{\"input_tokens\":10,\"output_tokens\":3}}}}}}",
                 .{resp_id},
             ) catch unreachable;
             try write_server_frame(writer, 0x1, ev1);
@@ -1074,6 +1339,7 @@ fn write_server_frame(w: *Io.Writer, opcode: u8, payload: []const u8) !void {
 const TestCollector = struct {
     text: std.ArrayList(u8) = .empty,
     gpa: Allocator,
+    oom: bool = false,
 
     fn sink(self: *TestCollector) transport.Sink {
         return .{ .context = self, .function = take };
@@ -1081,11 +1347,15 @@ const TestCollector = struct {
 
     fn take(ctx: *anyopaque, ev: Event) void {
         const self: *TestCollector = @ptrCast(@alignCast(ctx));
-        if (ev == .text_delta) self.text.appendSlice(self.gpa, ev.text_delta) catch {};
+        if (ev == .text_delta) {
+            self.text.appendSlice(self.gpa, ev.text_delta) catch {
+                self.oom = true;
+            };
+        }
     }
 };
 
-test "responses_ws: persistent socket chains previous_response_id incrementally and resets on fold" {
+test "responses_ws: persistent socket chains previous_response_id and resets on fold" {
     const gpa = testing.allocator;
     const io = testing.io;
     const srv = try MockWsServer.start(gpa, io, .multi_turn);
@@ -1115,13 +1385,28 @@ test "responses_ws: persistent socket chains previous_response_id incrementally 
     const req1: Request = .{ .model = "gpt-6.3-astra", .messages = &msgs1, .cache_key = "sess_1" };
     var col1: TestCollector = .{ .gpa = gpa };
     defer col1.text.deinit(gpa);
-    const out1 = try call_turn(&session, &client, &detached, &lookups, gpa, &req1, &desc, .{ .secret = "k" }, .empty, &abort, col1.sink(), null);
+    const out1 = try call_turn(
+        &session,
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &req1,
+        &desc,
+        .{ .secret = "k" },
+        .empty,
+        &abort,
+        .{},
+        col1.sink(),
+        null,
+    );
     try testing.expect(!out1.failed);
     try testing.expectEqualStrings("turn-1", col1.text.items);
     try testing.expectEqualStrings("resp_1", session.previous_response_id());
     try testing.expectEqualStrings("sticky-42", session.sticky_val_buf[0..session.sticky_val_len]);
 
-    // Turn 2: appends assistant + user -> sends ONLY new messages + previous_response_id:"resp_1" over SAME socket!
+    // Turn 2: appends assistant + user -> sends ONLY new messages +
+    // previous_response_id:"resp_1" over SAME socket!
     const msgs2 = [_]types.Message{
         msgs1[0],
         .{ .role = .assistant, .blocks = &.{.{ .text = "turn-1" }} },
@@ -1130,7 +1415,21 @@ test "responses_ws: persistent socket chains previous_response_id incrementally 
     const req2: Request = .{ .model = "gpt-6.3-astra", .messages = &msgs2, .cache_key = "sess_1" };
     var col2: TestCollector = .{ .gpa = gpa };
     defer col2.text.deinit(gpa);
-    const out2 = try call_turn(&session, &client, &detached, &lookups, gpa, &req2, &desc, .{ .secret = "k" }, .empty, &abort, col2.sink(), null);
+    const out2 = try call_turn(
+        &session,
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &req2,
+        &desc,
+        .{ .secret = "k" },
+        .empty,
+        &abort,
+        .{},
+        col2.sink(),
+        null,
+    );
     try testing.expect(!out2.failed);
     try testing.expectEqualStrings("turn-2", col2.text.items);
     try testing.expectEqualStrings("resp_2", session.previous_response_id());
@@ -1140,7 +1439,21 @@ test "responses_ws: persistent socket chains previous_response_id incrementally 
     const req3: Request = .{ .model = "gpt-6.3-astra", .messages = &msgs3, .cache_key = "sess_1" };
     var col3: TestCollector = .{ .gpa = gpa };
     defer col3.text.deinit(gpa);
-    const out3 = try call_turn(&session, &client, &detached, &lookups, gpa, &req3, &desc, .{ .secret = "k" }, .empty, &abort, col3.sink(), null);
+    const out3 = try call_turn(
+        &session,
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &req3,
+        &desc,
+        .{ .secret = "k" },
+        .empty,
+        &abort,
+        .{},
+        col3.sink(),
+        null,
+    );
     try testing.expect(!out3.failed);
     try testing.expectEqualStrings("turn-3", col3.text.items);
 
@@ -1148,11 +1461,16 @@ test "responses_ws: persistent socket chains previous_response_id incrementally 
     try testing.expectEqual(@as(u32, 1), srv.connections.load(.acquire));
     try testing.expectEqual(@as(usize, 3), srv.received.items.len);
     // Verify wire payloads:
-    try testing.expect(std.mem.find(u8, srv.received.items[0], "\"type\":\"response.create\"") != null);
+    try testing.expect(
+        std.mem.find(u8, srv.received.items[0], "\"type\":\"response.create\"") != null,
+    );
     try testing.expect(std.mem.find(u8, srv.received.items[0], "\"stream\"") == null);
     try testing.expect(std.mem.find(u8, srv.received.items[0], "previous_response_id") == null);
-    try testing.expect(std.mem.find(u8, srv.received.items[1], "\"previous_response_id\":\"resp_1\"") != null);
+    try testing.expect(
+        std.mem.find(u8, srv.received.items[1], "\"previous_response_id\":\"resp_1\"") != null,
+    );
     try testing.expect(std.mem.find(u8, srv.received.items[1], "first question") == null);
+    try testing.expect(std.mem.find(u8, srv.received.items[1], "turn-1") == null);
     try testing.expect(std.mem.find(u8, srv.received.items[1], "second question") != null);
     try testing.expect(std.mem.find(u8, srv.received.items[2], "previous_response_id") == null);
     try testing.expect(std.mem.find(u8, srv.received.items[2], "folded summary") != null);
@@ -1183,21 +1501,59 @@ test "responses_ws: prewarm generate=false chains into turn 1" {
         .flags = .{ .responses_websocket = true },
     };
 
-    const warm_req: Request = .{ .model = "gpt-6.3-astra", .system = .{ .head = "System." }, .cache_key = "s_warm" };
-    try prewarm(&session, &client, &detached, &lookups, gpa, &warm_req, &desc, .{ .secret = "k" }, &abort, null);
+    const warm_req: Request = .{
+        .model = "gpt-6.3-astra",
+        .system = .{ .head = "System." },
+        .cache_key = "s_warm",
+    };
+    try prewarm(
+        &session,
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &warm_req,
+        &desc,
+        .{ .secret = "k" },
+        &abort,
+        null,
+    );
     try testing.expectEqualStrings("resp_warm", session.previous_response_id());
 
-    const msgs = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = "hello after warmup" }} }};
-    const req1: Request = .{ .model = "gpt-6.3-astra", .system = .{ .head = "System." }, .messages = &msgs, .cache_key = "s_warm" };
+    const msgs = [_]types.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "hello after warmup" }} },
+    };
+    const req1: Request = .{
+        .model = "gpt-6.3-astra",
+        .system = .{ .head = "System." },
+        .messages = &msgs,
+        .cache_key = "s_warm",
+    };
     var col: TestCollector = .{ .gpa = gpa };
     defer col.text.deinit(gpa);
-    const out = try call_turn(&session, &client, &detached, &lookups, gpa, &req1, &desc, .{ .secret = "k" }, .empty, &abort, col.sink(), null);
+    const out = try call_turn(
+        &session,
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &req1,
+        &desc,
+        .{ .secret = "k" },
+        .empty,
+        &abort,
+        .{},
+        col.sink(),
+        null,
+    );
     try testing.expect(!out.failed);
     session.close(&client, io);
 
     try testing.expectEqual(@as(usize, 2), srv.received.items.len);
     try testing.expect(std.mem.find(u8, srv.received.items[0], "\"generate\":false") != null);
-    try testing.expect(std.mem.find(u8, srv.received.items[1], "\"previous_response_id\":\"resp_warm\"") != null);
+    try testing.expect(
+        std.mem.find(u8, srv.received.items[1], "\"previous_response_id\":\"resp_warm\"") != null,
+    );
     try testing.expect(std.mem.find(u8, srv.received.items[1], "hello after warmup") != null);
 }
 
@@ -1230,19 +1586,52 @@ test "responses_ws: previous_response_not_found resets chain and replays full in
     const req1: Request = .{ .model = "gpt-6.3-astra", .messages = &msgs1, .cache_key = "s_rec" };
     var col1: TestCollector = .{ .gpa = gpa };
     defer col1.text.deinit(gpa);
-    _ = try call_turn(&session, &client, &detached, &lookups, gpa, &req1, &desc, .{ .secret = "k" }, .empty, &abort, col1.sink(), null);
+    _ = try call_turn(
+        &session,
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &req1,
+        &desc,
+        .{ .secret = "k" },
+        .empty,
+        &abort,
+        .{},
+        col1.sink(),
+        null,
+    );
 
-    const msgs2 = [_]types.Message{ msgs1[0], .{ .role = .user, .blocks = &.{.{ .text = "msg-2" }} } };
+    const msgs2 = [_]types.Message{
+        msgs1[0],
+        .{ .role = .user, .blocks = &.{.{ .text = "msg-2" }} },
+    };
     const req2: Request = .{ .model = "gpt-6.3-astra", .messages = &msgs2, .cache_key = "s_rec" };
     var col2: TestCollector = .{ .gpa = gpa };
     defer col2.text.deinit(gpa);
-    const out2 = try call_turn(&session, &client, &detached, &lookups, gpa, &req2, &desc, .{ .secret = "k" }, .empty, &abort, col2.sink(), null);
+    const out2 = try call_turn(
+        &session,
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &req2,
+        &desc,
+        .{ .secret = "k" },
+        .empty,
+        &abort,
+        .{},
+        col2.sink(),
+        null,
+    );
     try testing.expect(!out2.failed);
     try testing.expectEqualStrings("turn-3", col2.text.items);
     session.close(&client, io);
 
     try testing.expectEqual(@as(usize, 3), srv.received.items.len);
-    try testing.expect(std.mem.find(u8, srv.received.items[1], "\"previous_response_id\":\"resp_1\"") != null);
+    try testing.expect(
+        std.mem.find(u8, srv.received.items[1], "\"previous_response_id\":\"resp_1\"") != null,
+    );
     try testing.expect(std.mem.find(u8, srv.received.items[2], "previous_response_id") == null);
     try testing.expect(std.mem.find(u8, srv.received.items[2], "msg-1") != null);
     try testing.expect(std.mem.find(u8, srv.received.items[2], "msg-2") != null);

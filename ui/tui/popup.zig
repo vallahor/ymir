@@ -3619,10 +3619,10 @@ pub const SettingsOverlay = struct {
     };
 
     pub const ModelRow = enum(u8) {
-        thinking_display,
         model,
         provider,
         thinking,
+        thinking_display,
         effort_escalate,
         fast_mode,
         tools_mode,

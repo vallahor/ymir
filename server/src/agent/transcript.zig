@@ -701,7 +701,15 @@ const Reader = struct {
             const item = try reader.block() orelse return reader.fail(.not_json);
             switch (item) {
                 .text, .skill_text => {},
-                .image, .thinking, .redacted_thinking, .tool_call, .tool_result, .tool_addition, .tool_removal, .compaction => {
+                .image,
+                .thinking,
+                .redacted_thinking,
+                .tool_call,
+                .tool_result,
+                .tool_addition,
+                .tool_removal,
+                .compaction,
+                => {
                     return reader.fail(.not_json);
                 },
             }

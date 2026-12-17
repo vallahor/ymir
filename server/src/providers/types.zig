@@ -592,7 +592,8 @@ pub const Effort = enum { low, medium, high, xhigh };
 /// Output inference speed tier. Standard is the default; fast opts into higher output throughput
 /// where the provider and model support it.
 pub const Speed = enum(u8) { standard, fast };
-/// How thinking content is returned by providers that support display modes (setting `thinking_display`).
+/// How thinking content is returned by providers that support display modes
+/// (setting `thinking_display`).
 pub const ThinkingDisplay = enum(u8) { omitted, summarized, updates };
 
 /// Closed set of reasoning effort levels supported by a model or template.
@@ -659,7 +660,8 @@ pub const ContextManagement = struct {
     clear_tool_uses_trigger: u32 = 0,
     clear_tool_uses_keep: u32 = 6,
     clear_tool_uses_at_least: u32 = 5_000,
-    /// Anthropic `clear_thinking_20251015`: thinking turns to keep (0 = off, `maxInt(u32)` = "all").
+    /// Anthropic `clear_thinking_20251015`: thinking turns to keep
+    /// (0 = off, `maxInt(u32)` = "all").
     clear_thinking_keep_turns: u32 = 0,
     /// OpenAI Responses `[{"type":"compaction","compact_threshold":N}]` (0 = off).
     responses_compact_threshold: u32 = 0,
@@ -835,7 +837,13 @@ pub const Event = union(enum) {
         try w.writeAll(@tagName(event));
         switch (event) {
             .thinking_start, .compaction_start => {},
-            .text_delta, .thinking_delta, .signature, .redacted_thinking, .compaction_delta, .compaction_item => |text| {
+            .text_delta,
+            .thinking_delta,
+            .signature,
+            .redacted_thinking,
+            .compaction_delta,
+            .compaction_item,
+            => |text| {
                 try w.writeByte(' ');
                 try codec.write_string(w, text);
             },

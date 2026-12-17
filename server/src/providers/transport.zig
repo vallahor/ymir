@@ -724,11 +724,23 @@ pub fn call_responses_compact(
     var body_out: std.Io.Writer.Allocating = .init(gpa);
     defer body_out.deinit();
     var scratch: std.heap.ArenaAllocator = .init(gpa);
-    responses.build_compact_body(&body_out.writer, scratch.allocator(), request, &target) catch |err| switch (err) {
+    defer scratch.deinit();
+    responses.build_compact_body(
+        &body_out.writer,
+        scratch.allocator(),
+        request,
+        &target,
+    ) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
-    const raw_hdrs = try adapter.headers(scratch.allocator(), &hdr_buf, request, &target, credential);
+    const raw_hdrs = try adapter.headers(
+        scratch.allocator(),
+        &hdr_buf,
+        request,
+        &target,
+        credential,
+    );
     var extra_hdrs_buf: [adapter.HEADERS_MAX + 1]std.http.Header = undefined;
     var extra_count: usize = 0;
     for (raw_hdrs) |h| {
@@ -825,6 +837,7 @@ pub fn call_measured(
                     credential,
                     refused,
                     abort,
+                    options.timeouts,
                     sink,
                     options.base_url,
                 )) |ws_outcome| {
@@ -836,11 +849,12 @@ pub fn call_measured(
                         _ = cancel_early(sink, &outcome);
                         return outcome;
                     },
-                    error.UpgradeFallback, error.ConnectFailed => {
+                    error.UpgradeFallback => {
                         ws.fallback_http = true;
                     },
                     else => {
-                        // Mid-turn protocol/socket drop falls back cleanly to HTTP SSE on next attempt.
+                        // Pre-content error or transient connect failure falls back cleanly
+                        // to HTTP SSE on this turn without permanently disabling WS.
                         ws.close(client, io);
                     },
                 }
@@ -868,7 +882,14 @@ pub fn call_measured(
         const arena = retained.arena;
         const mapped = retained.mapped orelse first: {
             var buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
-            const headers = try adapter.headers_refused(arena, &buffer, &sent, &target, credential, refused);
+            const headers = try adapter.headers_refused(
+                arena,
+                &buffer,
+                &sent,
+                &target,
+                credential,
+                refused,
+            );
             const first = provider_hook.request(link, arena, .{
                 .url = url,
                 .headers = headers,
@@ -893,10 +914,14 @@ pub fn call_measured(
         };
         url = mapped.url;
         mapped_body = try hook_memory.allocator().dupe(u8, mapped.body);
-        mapped_headers = mapped.headers;
+        var hdrs = mapped.headers;
         if (!std.mem.eql(u8, retained.secret, credential.secret)) {
-            mapped_headers = try renew_headers(arena, mapped.headers, credential.secret);
+            hdrs = try renew_headers(arena, hdrs, credential.secret);
         }
+        if (descriptor.wire == .anthropic) {
+            hdrs = try merge_anthropic_betas(arena, hdrs, &sent, refused);
+        }
+        mapped_headers = hdrs;
     }
     if (options.mode != .ping) telemetry.replace(io, .call_body, options.call_body, mapped_body);
     const uri = try std.Uri.parse(url);
@@ -997,10 +1022,45 @@ pub fn call_measured(
                         try adapter.body_alloc_refused(gpa, &sent, descriptor, refused);
                     gpa.free(body);
                     body = without;
-                    mapped_body = body;
-                    outcome.body_bytes = @intCast(@min(body.len, std.math.maxInt(u32)));
+                    if (options.provider) |link| {
+                        const hook_arena = if (options.hook_request) |r|
+                            r.arena
+                        else
+                            hook_memory.allocator();
+                        var raw_url_buf: [adapter.URL_BYTES_MAX]u8 = undefined;
+                        const base_url = try adapter.url(&raw_url_buf, &target);
+                        var hbuf: [adapter.HEADERS_MAX]adapter.Header = undefined;
+                        const raw_hdrs = try adapter.headers_refused(
+                            hook_arena,
+                            &hbuf,
+                            &sent,
+                            &target,
+                            credential,
+                            refused,
+                        );
+                        const remapped = provider_hook.request(link, hook_arena, .{
+                            .url = base_url,
+                            .headers = raw_hdrs,
+                            .body = body,
+                            .model = sent.model,
+                            .credential = credential.secret,
+                        }) catch break :refusal;
+                        if (options.hook_request) |r| {
+                            r.secret = credential.secret;
+                            r.mapped = remapped;
+                        }
+                        url = remapped.url;
+                        mapped_body = try hook_memory.allocator().dupe(u8, remapped.body);
+                        mapped_headers = if (descriptor.wire == .anthropic)
+                            try merge_anthropic_betas(hook_arena, remapped.headers, &sent, refused)
+                        else
+                            remapped.headers;
+                    } else {
+                        mapped_body = body;
+                    }
+                    outcome.body_bytes = @intCast(@min(mapped_body.len, std.math.maxInt(u32)));
                     if (options.mode != .ping) {
-                        telemetry.replace(io, .call_body, options.call_body, body);
+                        telemetry.replace(io, .call_body, options.call_body, mapped_body);
                     }
                     continue;
                 }
@@ -1064,8 +1124,8 @@ pub fn call_measured(
 }
 
 /// The feature that `failure` refuses (`recover.first_refusal` on the features its whole body
-/// names), when the call can send its request again without it: not a hooked request (its body
-/// is the hook's), and the recipient has not started work from the answer.
+/// names), when the call can send its request again without it and the recipient has not started
+/// work from the answer.
 fn refusal_of(
     options: Options,
     sink: Sink,
@@ -1073,13 +1133,71 @@ fn refusal_of(
     outcome: *const Outcome,
     refused: recover.Features,
 ) ?recover.Feature {
-    if (options.provider != null) return null;
+    if (options.provider != null and outcome.first_frame_ns != 0) return null;
     const feature = recover.first_refusal(failure.status, outcome.refusals, refused) orelse
         return null;
     if (sink.can_retry) |can_retry| {
         if (!can_retry(sink.context, false)) return null;
     }
     return feature;
+}
+
+/// Ensures host-requested dynamic Anthropic betas (such as `context-management-2025-06-27`,
+/// `fast-mode-2026-02-01`, `inline-tools-2026-09-15`, `compact-2026-09-04`, or
+/// `thinking-display-updates-2026-08-18`) remain present in `anthropic-beta` after a provider
+/// plugin rewrites request headers.
+fn merge_anthropic_betas(
+    arena: std.mem.Allocator,
+    headers: []const adapter.Header,
+    request: *const Request,
+    refused: recover.Features,
+) std.mem.Allocator.Error![]const adapter.Header {
+    var dyn_buf: [6][]const u8 = undefined;
+    const required = adapter.dynamic_anthropic_betas(&dyn_buf, request, refused);
+    if (required.len == 0) return headers;
+
+    var beta_idx: ?usize = null;
+    for (headers, 0..) |h, i| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+            beta_idx = i;
+            break;
+        }
+    }
+    const existing = if (beta_idx) |idx| headers[idx].value else "";
+    var missing_buf: [6][]const u8 = undefined;
+    var missing: std.ArrayList([]const u8) = .initBuffer(&missing_buf);
+    for (required) |token| {
+        if (!csv_has_token(existing, token)) missing.appendAssumeCapacity(token);
+    }
+    if (missing.items.len == 0) return headers;
+
+    var combined: std.Io.Writer.Allocating = .init(arena);
+    if (existing.len > 0) combined.writer.writeAll(existing) catch return error.OutOfMemory;
+    for (missing.items, 0..) |token, i| {
+        if (existing.len > 0 or i > 0) {
+            combined.writer.writeByte(',') catch return error.OutOfMemory;
+        }
+        combined.writer.writeAll(token) catch return error.OutOfMemory;
+    }
+    const merged_value = combined.written();
+
+    if (beta_idx) |idx| {
+        const out = try arena.dupe(adapter.Header, headers);
+        out[idx] = .{ .name = headers[idx].name, .value = merged_value };
+        return out;
+    }
+    const out = try arena.alloc(adapter.Header, headers.len + 1);
+    @memcpy(out[0..headers.len], headers);
+    out[headers.len] = .{ .name = "anthropic-beta", .value = merged_value };
+    return out;
+}
+
+fn csv_has_token(csv: []const u8, needle: []const u8) bool {
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t"), needle)) return true;
+    }
+    return false;
 }
 
 /// The end of a failed call: the series' `retry_end` when it retried or hit a usage limit,
@@ -1287,7 +1405,14 @@ fn attempt(
     const io = client.io;
     var header_buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
     const headers = mapped_headers orelse
-        try adapter.headers_refused(arena, &header_buffer, request, descriptor, credential, refused);
+        try adapter.headers_refused(
+            arena,
+            &header_buffer,
+            request,
+            descriptor,
+            credential,
+            refused,
+        );
     const attempt_start = std.Io.Timestamp.now(io, .awake);
     var http: telemetry.Http = .{ .origin = try log_origin(arena, url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
@@ -1545,7 +1670,7 @@ pub const Timeouts = struct {
 /// wait of the task ends. When a limit passes first, the task notes which one and cuts the
 /// socket (`Abort.cut`); the attempt reads the cut as that timeout. The attempt owns the
 /// watch on its stack and awaits the task before it returns.
-const Watch = struct {
+pub const Watch = struct {
     abort: *Abort,
     timeouts: Timeouts,
     start: std.Io.Timestamp,
@@ -1558,17 +1683,17 @@ const Watch = struct {
     /// Milliseconds from the attempt's start to the cut.
     fired_ms: u64 = 0,
 
-    const Limit = enum(u8) { none, first_byte, idle, total };
+    pub const Limit = enum(u8) { none, first_byte, idle, total };
 
-    fn progress(watch: *Watch, io: std.Io) void {
+    pub fn progress(watch: *Watch, io: std.Io) void {
         watch.last_progress_ns.store(elapsed(io, watch.start), .monotonic);
     }
 
-    fn fired(watch: *const Watch) Limit {
+    pub fn fired(watch: *const Watch) Limit {
         return watch.limit.load(.acquire);
     }
 
-    fn run(watch: *Watch, io: std.Io) void {
+    pub fn run(watch: *Watch, io: std.Io) void {
         const total_at = watch.start.addDuration(.fromMilliseconds(watch.timeouts.total_ms));
         if (!watch.wait_until(io, &watch.sent, total_at)) return watch.fire(io, .total);
         if (watch.ended.isSet()) return;
@@ -1610,7 +1735,7 @@ const Watch = struct {
         watch.abort.cut(io);
     }
 
-    fn stop(watch: *Watch, io: std.Io, future: *std.Io.Future(void)) void {
+    pub fn stop(watch: *Watch, io: std.Io, future: *std.Io.Future(void)) void {
         watch.ended.set(io);
         watch.answered.set(io);
         watch.sent.set(io);
@@ -2417,4 +2542,71 @@ test "transport: a Claude Code call gets the tool's own name; other providers ke
     const text: Event = .{ .text_delta = "mcp__ymir__bash" };
     const kept = named(text, &request, subscription);
     try testing.expectEqualStrings("mcp__ymir__bash", kept.text_delta);
+}
+
+test "transport: plugin beta merge preserves dynamic Anthropic betas and allows pre-frame 400" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const req: Request = .{
+        .model = "claude-opus-5",
+        .speed = .fast,
+        .context_management = .{
+            .clear_tool_uses_trigger = 80_000,
+            .clear_tool_uses_keep = 3,
+            .clear_tool_uses_at_least = 5_000,
+        },
+    };
+    const plugin_hdrs = [_]adapter.Header{
+        .{ .name = "authorization", .value = "Bearer tok" },
+        .{ .name = "anthropic-beta", .value = "claude-code-20250219,oauth-2025-04-20" },
+    };
+    const merged = try merge_anthropic_betas(arena, &plugin_hdrs, &req, .empty);
+    try testing.expectEqual(@as(usize, 2), merged.len);
+    try testing.expect(std.mem.find(u8, merged[1].value, "claude-code-20250219") != null);
+    try testing.expect(std.mem.find(u8, merged[1].value, "fast-mode-2026-02-01") != null);
+    try testing.expect(std.mem.find(u8, merged[1].value, "context-management-2025-06-27") != null);
+
+    // Refused features are omitted when re-merging.
+    var refused: recover.Features = .empty;
+    refused.insert(.context_management);
+    const merged2 = try merge_anthropic_betas(arena, &plugin_hdrs, &req, refused);
+    try testing.expect(std.mem.find(u8, merged2[1].value, "fast-mode-2026-02-01") != null);
+    try testing.expect(std.mem.find(u8, merged2[1].value, "context-management-2025-06-27") == null);
+
+    // Pre-frame 400 refusal recovery is enabled for plugin-backed providers, blocked mid-stream.
+    var dummy: u8 = 0;
+    const dummy_link: provider_hook.Link = .{
+        .context = &dummy,
+        .owner = .{ .entry = @fromBackingInt(@intCast(0)), .generation = 0 },
+        .invoke_fn = struct {
+            fn f(
+                _: *anyopaque,
+                _: std.mem.Allocator,
+                _: provider_hook.Owner,
+                _: provider_hook.Phase,
+                _: []const u8,
+            ) provider_hook.Error![]const u8 {
+                return "";
+            }
+        }.f,
+    };
+    const opts: Options = .{ .provider = dummy_link };
+    const sink: Sink = .{ .context = &dummy, .function = struct {
+        fn e(_: *anyopaque, _: Event) void {}
+    }.e };
+    var refusals: recover.Features = .empty;
+    refusals.insert(.context_management);
+    const failure: types.Failure = .{ .class = .permanent, .message = "400", .status = 400 };
+    const pre_frame: Outcome = .{ .refusals = refusals, .first_frame_ns = 0 };
+    try testing.expectEqual(
+        @as(?recover.Feature, .context_management),
+        refusal_of(opts, sink, failure, &pre_frame, .empty),
+    );
+    const mid_stream: Outcome = .{ .refusals = refusals, .first_frame_ns = 42 };
+    try testing.expectEqual(
+        @as(?recover.Feature, null),
+        refusal_of(opts, sink, failure, &mid_stream, .empty),
+    );
 }

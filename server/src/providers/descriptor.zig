@@ -70,7 +70,8 @@ pub const Flags = struct {
     effort_cache_safe: CacheSafe = .unknown,
     /// The host may keep the prompt cache warm with ping calls.
     keepwarm: bool = false,
-    /// The endpoint supports OpenAI Responses WebSocket Mode v2 (`responses_websockets=2026-02-06`).
+    /// The endpoint supports OpenAI Responses WebSocket Mode v2
+    /// (`responses_websockets=2026-02-06`).
     responses_websocket: bool = false,
 };
 
@@ -128,7 +129,11 @@ pub const test_chatgpt_direct: Descriptor = .{
     .wire = .responses,
     .key_env = "CHATGPT_ACCESS_TOKEN",
     .quirks = .{ .session_header = true, .login_refusal_text = true },
-    .flags = .{ .thinking_in_history = true, .effort_cache_safe = .yes, .responses_websocket = true },
+    .flags = .{
+        .thinking_in_history = true,
+        .effort_cache_safe = .yes,
+        .responses_websocket = true,
+    },
 };
 
 /// The built-in providers: every official route that ymir's own agent calls over HTTP.

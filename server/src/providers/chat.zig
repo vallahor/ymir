@@ -383,7 +383,8 @@ pub fn build_body(
                     try write_tool_message(w, result, has_image and !images);
                 }
                 const only_results = message.blocks.len > 0 and !other;
-                if (!only_results) {
+                const empty_mid_sys = message.mid_system and !has_chat_user_content(message);
+                if (!only_results and !empty_mid_sys) {
                     try flush_images(w, &count, request, &pending);
                     try separator(w, &count);
                     try write_user(w, message, images);
@@ -419,6 +420,17 @@ fn write_image_part(w: *Writer, image: types.Image) Writer.Error!void {
     try w.writeAll("{\"type\":\"image_url\",\"image_url\":{\"url\":");
     try write_data_url(w, image);
     try w.writeAll("}}");
+}
+
+fn has_chat_user_content(message: types.Message) bool {
+    for (message.blocks) |block| {
+        switch (block.wire_text()) {
+            .text => |t| if (t.len > 0) return true,
+            .image => return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn write_user(w: *Writer, message: types.Message, images: bool) Writer.Error!void {
@@ -471,6 +483,9 @@ fn write_assistant(
     for (message.blocks) |block| {
         switch (block) {
             .text => |text| try codec.write_string_inner(w, text),
+            .compaction => |comp| if (comp.content.len > 0) {
+                try codec.write_string_inner(w, comp.content);
+            },
             else => {},
         }
     }

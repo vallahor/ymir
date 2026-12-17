@@ -182,17 +182,17 @@ pub fn headers_refused(
     return list.items;
 }
 
-/// Comma-joined `anthropic-beta` header values needed by `request`, omitting refused betas.
-fn anthropic_beta_header(
-    arena: std.mem.Allocator,
+/// Dynamic `anthropic-beta` tokens required by `request` (excluding `CLAUDE_CODE_BETA`),
+/// omitting features in `refused`. Returned slice lives inside `out`.
+pub fn dynamic_anthropic_betas(
+    out: *[6][]const u8,
     request: *const Request,
-    descriptor: *const Descriptor,
     refused: recover.Features,
-) std.mem.Allocator.Error![]const u8 {
-    var parts_buf: [8][]const u8 = undefined;
-    var parts: std.ArrayList([]const u8) = .initBuffer(&parts_buf);
-    if (descriptor.quirks.claude_code) parts.appendAssumeCapacity(CLAUDE_CODE_BETA);
-    if (request.speed == .fast and !refused.contains(.fast_mode) and anthropic.fast_needs_beta(request.model)) {
+) []const []const u8 {
+    var parts: std.ArrayList([]const u8) = .initBuffer(out);
+    if (request.speed == .fast and !refused.contains(.fast_mode) and
+        anthropic.fast_needs_beta(request.model))
+    {
         parts.appendAssumeCapacity(anthropic.FAST_MODE_BETA);
     }
     if (anthropic.needs_inline_tools_beta(request, refused)) {
@@ -206,6 +206,23 @@ fn anthropic_beta_header(
     }
     if (anthropic.needs_context_management_beta(request, refused)) {
         parts.appendAssumeCapacity(anthropic.CONTEXT_MANAGEMENT_BETA);
+    }
+    return parts.items;
+}
+
+/// Comma-joined `anthropic-beta` header values needed by `request`, omitting refused betas.
+fn anthropic_beta_header(
+    arena: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    refused: recover.Features,
+) std.mem.Allocator.Error![]const u8 {
+    var parts_buf: [8][]const u8 = undefined;
+    var parts: std.ArrayList([]const u8) = .initBuffer(&parts_buf);
+    if (descriptor.quirks.claude_code) parts.appendAssumeCapacity(CLAUDE_CODE_BETA);
+    var dyn_buf: [6][]const u8 = undefined;
+    for (dynamic_anthropic_betas(&dyn_buf, request, refused)) |beta| {
+        parts.appendAssumeCapacity(beta);
     }
     if (parts.items.len == 0) return "";
     if (parts.items.len == 1) return parts.items[0];

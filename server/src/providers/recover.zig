@@ -1074,7 +1074,11 @@ test "recover: a 400 that names thinking display refuses thinking_display" {
     const none: Features = .empty;
     try testing.expectEqual(
         Feature.thinking_display,
-        refused_feature(400, "HTTP 400: Invalid beta header thinking-display-updates-2026-08-18.", none).?,
+        refused_feature(
+            400,
+            "HTTP 400: Invalid beta header thinking-display-updates-2026-08-18.",
+            none,
+        ).?,
     );
     try testing.expectEqual(
         Feature.thinking_display,
@@ -1082,7 +1086,11 @@ test "recover: a 400 that names thinking display refuses thinking_display" {
     );
     try testing.expectEqual(
         @as(?Feature, null),
-        refused_feature(400, "HTTP 400: thinking.display unsupported.", Features.initOne(.thinking_display)),
+        refused_feature(
+            400,
+            "HTTP 400: thinking.display unsupported.",
+            Features.initOne(.thinking_display),
+        ),
     );
 }
 
@@ -1098,7 +1106,11 @@ test "recover: a 400 that names inline tools refuses inline_tools" {
     );
     try testing.expectEqual(
         @as(?Feature, null),
-        refused_feature(400, "HTTP 400: tool_addition unsupported.", Features.initOne(.inline_tools)),
+        refused_feature(
+            400,
+            "HTTP 400: tool_addition unsupported.",
+            Features.initOne(.inline_tools),
+        ),
     );
 }
 
@@ -1106,7 +1118,11 @@ test "recover: a 400 that names context_management or compaction refuses them" {
     const none: Features = .empty;
     try testing.expectEqual(
         Feature.context_management,
-        refused_feature(400, "HTTP 400: Invalid context_management edit clear_tool_uses_20250919.", none).?,
+        refused_feature(
+            400,
+            "HTTP 400: Invalid context_management edit clear_tool_uses_20250919.",
+            none,
+        ).?,
     );
     try testing.expectEqual(
         Feature.compaction,
@@ -1114,6 +1130,10 @@ test "recover: a 400 that names context_management or compaction refuses them" {
     );
     try testing.expectEqual(
         @as(?Feature, null),
-        refused_feature(400, "HTTP 400: context_management unsupported.", Features.initOne(.context_management)),
+        refused_feature(
+            400,
+            "HTTP 400: context_management unsupported.",
+            Features.initOne(.context_management),
+        ),
     );
 }

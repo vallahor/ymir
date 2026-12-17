@@ -2191,7 +2191,9 @@ fn append_user_text(native: *Native, text: []const u8) TurnError!void {
 fn append_user_block(native: *Native, block: types.Block) TurnError!void {
     const messages = native.history.items();
     const note: usize = @intFromBool(native.history.has_fold);
-    if (messages.len > note and messages[messages.len - 1].role == .user and !messages[messages.len - 1].mid_system) {
+    if (messages.len > note and messages[messages.len - 1].role == .user and
+        !messages[messages.len - 1].mid_system)
+    {
         try native.history.add_to_last(block);
     } else {
         try native.history.append(.{ .role = .user, .blocks = &.{block} });
@@ -2273,7 +2275,11 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         .tooling = tool_now,
     };
     const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
-    const refused = native.lookups.refused(native.io, native.config.descriptor.id, native.config.model);
+    const refused = native.lookups.refused(
+        native.io,
+        native.config.descriptor.id,
+        native.config.model,
+    );
     const can_inline_tools = held != null and
         held.?.tools.len > 0 and
         native.config.descriptor.wire == .anthropic and
@@ -2481,7 +2487,9 @@ fn context_management_for(
                 thinking_mode == .adaptive) 2 else 0,
         } else .{},
         .responses => .{
-            .responses_compact_threshold = @intCast(@max(@as(u64, 64_000), (trigger_tokens * 85) / 100)),
+            .responses_compact_threshold = @intCast(
+                @max(@as(u64, 64_000), (trigger_tokens * 85) / 100),
+            ),
         },
         .chat, .custom => .{},
     };
@@ -3968,7 +3976,9 @@ fn try_server_compaction(
         if (collect.oom) return error.OutOfMemory;
         _ = native.count_usage(collect.usage, .summary);
         if (native.stopped()) return null;
-        const ok = if (outcome) |result| !result.cancelled and !result.failed else |err| switch (err) {
+        const ok = if (outcome) |result|
+            !result.cancelled and !result.failed
+        else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => false,
         };
@@ -3978,34 +3988,6 @@ fn try_server_compaction(
         comp_blocks = collect.compactions.items;
         summary_text = comp_blocks[0].compaction.content;
         preserve_kept_thinking = true;
-    } else if (desc.wire == .responses and native.config.window >= 100_000 and desc.base_url.len > 0) {
-        const paired = try fold.pair_calls(arena, span);
-        const sent: types.Request = .{
-            .model = native.config.model,
-            .messages = paired,
-        };
-        const cred = native.config.credential;
-        const compacted = transport.call_responses_compact(
-            &native.client,
-            native.gpa,
-            arena,
-            &sent,
-            desc,
-            cred,
-            native.config.transport.base_url,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-        if (compacted.blocks.len == 0) return null;
-        var has_comp = false;
-        for (compacted.blocks) |b| if (b == .compaction) {
-            has_comp = true;
-            break;
-        };
-        if (!has_comp) return null;
-        comp_blocks = compacted.blocks;
-        summary_text = "[server compacted context]";
     } else return null;
 
     native.fold_id = try fold.span_id(arena, span);
@@ -6065,7 +6047,11 @@ const Collect = struct {
         const subscription = native.config.descriptor.auth == .subscription and
             native.config.descriptor.wire == .anthropic and native.options(.normal).provider != null;
         const name = if (subscription)
-            @import("../providers/anthropic.zig").tool_name_of_request(.claude_code, sent, wire_name)
+            @import("../providers/anthropic.zig").tool_name_of_request(
+                .claude_code,
+                sent,
+                wire_name,
+            )
         else
             wire_name;
         if (!std.mem.eql(u8, name, CODEMODE_NAME)) return;
@@ -8243,7 +8229,8 @@ test "agent: resume keeps pinned system tail stable and mid-session tool deltas 
     const base_tools = [_]types.ToolSchema{.{
         .name = "read",
         .description = "Read a file",
-        .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        .schema = "{\"type\":\"object\",\"properties\":" ++
+            "{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
     }};
     const parts = native.config.parts;
     var tail: Writer.Allocating = .init(arena);
@@ -8283,7 +8270,8 @@ test "agent: resume keeps pinned system tail stable and mid-session tool deltas 
         .{
             .name = "db_query",
             .description = "Query DB",
-            .schema = "{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}",
+            .schema = "{\"type\":\"object\",\"properties\":" ++
+                "{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}",
         },
     };
     const DynTools = struct {
@@ -8295,7 +8283,12 @@ test "agent: resume keeps pinned system tail stable and mid-session tool deltas 
         fn lane(_: *anyopaque, _: @import("../harness/catalog.zig").Kind) tools_module.Lane {
             return .read;
         }
-        fn run(_: *anyopaque, _: Allocator, _: tools_module.Call, _: *const std.atomic.Value(bool)) tools_module.Result {
+        fn run(
+            _: *anyopaque,
+            _: Allocator,
+            _: tools_module.Call,
+            _: *const std.atomic.Value(bool),
+        ) tools_module.Result {
             return .{ .text = "ok" };
         }
         const vt: Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run };
@@ -8316,7 +8309,8 @@ test "agent: resume keeps pinned system tail stable and mid-session tool deltas 
     try testing.expect(std.mem.find(u8, req.system.tail, "deny exec rm *") != null);
     try testing.expect(std.mem.find(u8, req.system.tail, "deny exec curl *") == null);
 
-    // 3.2: top-level tools stayed frozen at [read], while db_query went out as a mid_system tool_addition.
+    // 3.2: top-level tools stayed frozen at [read], while db_query went out
+    // as a mid_system tool_addition.
     try testing.expectEqual(@as(usize, 1), req.tools.len);
     try testing.expectEqualStrings("read", req.tools[0].name);
     var saw_policy_notice = false;
@@ -8325,7 +8319,8 @@ test "agent: resume keeps pinned system tail stable and mid-session tool deltas 
         for (m.blocks) |b| {
             if (b == .text and std.mem.find(u8, b.text, "deny exec curl *") != null)
                 saw_policy_notice = true;
-            if (m.mid_system and b == .tool_addition and std.mem.eql(u8, b.tool_addition.name, "db_query"))
+            if (m.mid_system and b == .tool_addition and
+                std.mem.eql(u8, b.tool_addition.name, "db_query"))
                 saw_tool_addition = true;
         }
     }

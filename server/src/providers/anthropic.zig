@@ -112,7 +112,8 @@ pub fn needs_inline_tools_beta(request: *const Request, refused: recover.Feature
     return false;
 }
 
-/// The model supports `context-management-2025-06-27` (`clear_tool_uses_20250919`, `clear_thinking_20251015`).
+/// The model supports `context-management-2025-06-27`
+/// (`clear_tool_uses_20250919`, `clear_thinking_20251015`).
 pub fn supports_context_management(model: []const u8) bool {
     return current(model);
 }
@@ -149,7 +150,8 @@ pub fn has_compaction_block(request: *const Request) bool {
     return false;
 }
 
-/// True when the request needs `compact-2026-09-04` (asking for a summary or carrying a signed block).
+/// True when the request needs `compact-2026-09-04`
+/// (asking for a summary or carrying a signed block).
 pub fn needs_compaction_beta(request: *const Request, refused: recover.Features) bool {
     if (refused.contains(.compaction) or !supports_compaction(request.model)) return false;
     return request.compaction != null or has_compaction_block(request);
@@ -157,8 +159,10 @@ pub fn needs_compaction_beta(request: *const Request, refused: recover.Features)
 
 /// True when the request needs `context-management-2025-06-27` (never combined with `compaction`).
 pub fn needs_context_management_beta(request: *const Request, refused: recover.Features) bool {
-    if (refused.contains(.context_management) or !supports_context_management(request.model)) return false;
-    if (request.compaction != null) return false;
+    if (refused.contains(.context_management) or !supports_context_management(request.model)) {
+        return false;
+    }
+    if (request.compaction != null or has_compaction_block(request)) return false;
     const cm = request.context_management;
     return cm.clear_tool_uses_trigger > 0 or cm.clear_thinking_keep_turns > 0;
 }
@@ -221,12 +225,24 @@ fn sent(
             message.producer.compatible_for(target),
         .tool_addition, .tool_removal => message.mid_system and inline_tools_ok,
         .compaction => |comp| blk: {
-            if (message.role != .assistant or message.mid_system or !compaction_ok) break :blk false;
-            if (!message.producer.compatible_for(target)) break :blk false;
-            const sig = std.mem.trim(u8, comp.signature, " \t\r\n");
-            break :blk sig.len > 0 and sig[0] != '{';
+            if (message.role != .assistant or message.mid_system) break :blk false;
+            if (native_compaction(comp, message.producer, target, compaction_ok)) {
+                break :blk true;
+            }
+            break :blk comp.content.len > 0;
         },
     };
+}
+
+fn native_compaction(
+    comp: types.CompactionBlock,
+    producer: types.Producer,
+    target: types.Producer,
+    compaction_ok: bool,
+) bool {
+    if (!compaction_ok or !producer.compatible_for(target)) return false;
+    const sig = std.mem.trim(u8, comp.signature, " \t\r\n");
+    return sig.len > 0 and sig[0] != '{';
 }
 
 fn is_non_markable(block: Block) bool {
@@ -396,7 +412,8 @@ fn write_context_management(w: *Writer, cm: types.ContextManagement) Writer.Erro
             try w.writeAll("{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}");
         } else {
             try w.print(
-                "{{\"type\":\"clear_thinking_20251015\",\"keep\":{{\"type\":\"thinking_turns\",\"value\":{d}}}}}",
+                "{{\"type\":\"clear_thinking_20251015\"," ++
+                    "\"keep\":{{\"type\":\"thinking_turns\",\"value\":{d}}}}}",
                 .{cm.clear_thinking_keep_turns},
             );
         }
@@ -405,7 +422,8 @@ fn write_context_management(w: *Writer, cm: types.ContextManagement) Writer.Erro
     if (cm.clear_tool_uses_trigger > 0) {
         if (count > 0) try w.writeByte(',');
         try w.print(
-            "{{\"type\":\"clear_tool_uses_20250919\",\"trigger\":{{\"type\":\"input_tokens\",\"value\":{d}}}," ++
+            "{{\"type\":\"clear_tool_uses_20250919\"," ++
+                "\"trigger\":{{\"type\":\"input_tokens\",\"value\":{d}}}," ++
                 "\"keep\":{{\"type\":\"tool_uses\",\"value\":{d}}}," ++
                 "\"clear_at_least\":{{\"type\":\"input_tokens\",\"value\":{d}}}}}",
             .{ cm.clear_tool_uses_trigger, cm.clear_tool_uses_keep, cm.clear_tool_uses_at_least },
@@ -523,7 +541,8 @@ fn write_messages(
 ) BuildError!void {
     // Lay out the turns first: one message per role turn, so the marks can name a part.
     const mid_sys_ok = supports_mid_system(request.model);
-    const inline_tools_ok = supports_inline_tools(request.model) and !refused.contains(.inline_tools);
+    const inline_tools_ok = supports_inline_tools(request.model) and
+        !refused.contains(.inline_tools);
     const compaction_ok = supports_compaction(request.model) and !refused.contains(.compaction);
     const model_strict = current(request.model) and !refused.contains(.strict_tools);
     var parts: std.ArrayList(Part) = .empty;
@@ -600,6 +619,10 @@ fn write_messages(
             const blk = message.blocks[part.block];
             var marked = last_turn and offset == turn.count - 1 and !is_non_markable(blk);
             if (std.mem.findScalar(u32, marks[0..mark_count], part_index) != null) marked = true;
+            const native_comp = if (blk == .compaction)
+                native_compaction(blk.compaction, message.producer, target, compaction_ok)
+            else
+                false;
             try write_block(
                 w,
                 scratch,
@@ -608,6 +631,7 @@ fn write_messages(
                 identity,
                 request.model,
                 model_strict,
+                native_comp,
             );
         }
         try w.writeAll("]}");
@@ -638,6 +662,7 @@ fn write_block(
     identity: Identity,
     model: []const u8,
     model_strict: bool,
+    native_comp: bool,
 ) BuildError!void {
     switch (block.wire_text()) {
         .skill_text => unreachable,
@@ -657,10 +682,15 @@ fn write_block(
             try codec.write_string(w, data);
         },
         .compaction => |comp| {
-            try w.writeAll("{\"type\":\"compaction\",\"content\":");
-            try codec.write_string(w, comp.content);
-            try w.writeAll(",\"signature\":");
-            try codec.write_string(w, comp.signature);
+            if (native_comp) {
+                try w.writeAll("{\"type\":\"compaction\",\"content\":");
+                try codec.write_string(w, comp.content);
+                try w.writeAll(",\"signature\":");
+                try codec.write_string(w, comp.signature);
+            } else {
+                try w.writeAll("{\"type\":\"text\",\"text\":");
+                try codec.write_string(w, comp.content);
+            }
         },
         .tool_call => |call| {
             try w.writeAll("{\"type\":\"tool_use\",\"id\":");
@@ -691,12 +721,18 @@ fn write_block(
             if (result.is_error) try w.writeAll(",\"is_error\":true");
         },
         .tool_addition => |tool| {
-            try w.writeAll("{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":");
+            try w.writeAll(
+                "{\"type\":\"tool_addition\"," ++
+                    "\"tool\":{\"type\":\"tool_definition\",\"definition\":",
+            );
             _ = try write_tool_definition(w, scratch, tool, identity, model, model_strict, "");
             try w.writeByte('}');
         },
         .tool_removal => |name| {
-            try w.writeAll("{\"type\":\"tool_removal\",\"tool\":{\"type\":\"tool_reference\",\"name\":");
+            try w.writeAll(
+                "{\"type\":\"tool_removal\"," ++
+                    "\"tool\":{\"type\":\"tool_reference\",\"name\":",
+            );
             try write_tool_name(w, name, identity);
             try w.writeByte('}');
         },

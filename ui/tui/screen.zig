@@ -3947,7 +3947,10 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             mrow.label(),
                             label_w,
                             if (ov.general.fast_mode) "on" else "off",
-                            if (ov.general.fast_mode) lines.palette.warning else lines.palette.muted,
+                            if (ov.general.fast_mode)
+                                lines.palette.warning
+                            else
+                                lines.palette.muted,
                             ov.general.fast_mode,
                             format_layer_meta(&mbuf, ov.general.fast_mode_layer),
                         ),
@@ -3958,7 +3961,10 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             mrow.label(),
                             label_w,
                             ov.general.thinking_display.wire_str(),
-                            if (ov.general.thinking_display == .omitted) lines.palette.muted else lines.palette.accent,
+                            if (ov.general.thinking_display == .omitted)
+                                lines.palette.muted
+                            else
+                                lines.palette.accent,
                             ov.general.thinking_display != .omitted,
                             format_layer_meta(&mbuf, ov.general.thinking_display_layer),
                         ),

@@ -161,11 +161,13 @@ pub fn build_body(
     try w.writeAll("\",\"input\":[");
     const target = types.Producer.from_parts(descriptor.id, request.model);
     var count: u32 = 0;
-    for (request.messages) |message| {
+    for (request.messages, 0..) |message, msg_idx| {
         for (message.blocks) |block| {
             try write_item(
                 w,
                 scratch,
+                request.messages,
+                msg_idx,
                 message.role,
                 message.mid_system,
                 message.producer,
@@ -257,11 +259,13 @@ pub fn build_ws_create_body(
     const target = types.Producer.from_parts(descriptor.id, request.model);
     var count: u32 = 0;
     const from = @min(opts.input_from, request.messages.len);
-    for (request.messages[from..]) |message| {
+    for (request.messages[from..], from..) |message, msg_idx| {
         for (message.blocks) |block| {
             try write_item(
                 w,
                 scratch,
+                request.messages,
+                msg_idx,
                 message.role,
                 message.mid_system,
                 message.producer,
@@ -314,7 +318,8 @@ pub fn build_ws_create_body(
     try w.writeByte('}');
 }
 
-/// Writes the request body for standalone `POST /responses/compact` (stateless, no `stream`/`store`).
+/// Writes the request body for standalone `POST /responses/compact`
+/// (stateless, no `stream`/`store`).
 pub fn build_compact_body(
     w: *Writer,
     scratch: std.mem.Allocator,
@@ -332,11 +337,13 @@ pub fn build_compact_body(
     try w.writeAll(",\"input\":[");
     const target = types.Producer.from_parts(descriptor.id, request.model);
     var count: u32 = 0;
-    for (request.messages) |message| {
+    for (request.messages, 0..) |message, msg_idx| {
         for (message.blocks) |block| {
             try write_item(
                 w,
                 scratch,
+                request.messages,
+                msg_idx,
                 message.role,
                 message.mid_system,
                 message.producer,
@@ -371,36 +378,44 @@ pub fn parse_compact_response(
     const output = stream.get(&doc, .root, "output") orelse return .{ .id = id };
     if (doc.tag(output) != .array) return error.InvalidJson;
     var list: std.ArrayList(types.Block) = .empty;
+    const CompactItemKind = enum { compaction, message };
     for (0..doc.len(output)) |idx| {
         const item = doc.element(output, @intCast(idx));
         if (doc.tag(item) != .object) continue;
         const kind_str = stream.string(&doc, stream.get(&doc, item, "type"));
-        if (std.mem.eql(u8, kind_str, "compaction")) {
-            const encrypted = stream.string(&doc, stream.get(&doc, item, "encrypted_content"));
-            const item_id = stream.string(&doc, stream.get(&doc, item, "id"));
-            var raw: std.Io.Writer.Allocating = .init(arena);
-            raw.writer.writeAll("{\"type\":\"compaction\"") catch return error.OutOfMemory;
-            if (item_id.len > 0) {
-                raw.writer.writeAll(",\"id\":") catch return error.OutOfMemory;
-                codec.write_string(&raw.writer, item_id) catch return error.OutOfMemory;
-            }
-            raw.writer.writeAll(",\"encrypted_content\":") catch return error.OutOfMemory;
-            codec.write_string(&raw.writer, encrypted) catch return error.OutOfMemory;
-            raw.writer.writeByte('}') catch return error.OutOfMemory;
-            try list.append(arena, .{ .compaction = .{
-                .content = "",
-                .signature = raw.written(),
-            } });
-        } else if (std.mem.eql(u8, kind_str, "message")) {
-            const content = stream.get(&doc, item, "content") orelse continue;
-            if (doc.tag(content) != .array) continue;
-            for (0..doc.len(content)) |ci| {
-                const part = doc.element(content, @intCast(ci));
-                const txt = stream.string(&doc, stream.get(&doc, part, "text"));
-                if (txt.len > 0) {
-                    try list.append(arena, .{ .text = try arena.dupe(u8, txt) });
+        const item_kind = std.meta.stringToEnum(CompactItemKind, kind_str) orelse continue;
+        switch (item_kind) {
+            .compaction => {
+                const encrypted = stream.string(
+                    &doc,
+                    stream.get(&doc, item, "encrypted_content"),
+                );
+                const item_id = stream.string(&doc, stream.get(&doc, item, "id"));
+                var raw: std.Io.Writer.Allocating = .init(arena);
+                raw.writer.writeAll("{\"type\":\"compaction\"") catch return error.OutOfMemory;
+                if (item_id.len > 0) {
+                    raw.writer.writeAll(",\"id\":") catch return error.OutOfMemory;
+                    codec.write_string(&raw.writer, item_id) catch return error.OutOfMemory;
                 }
-            }
+                raw.writer.writeAll(",\"encrypted_content\":") catch return error.OutOfMemory;
+                codec.write_string(&raw.writer, encrypted) catch return error.OutOfMemory;
+                raw.writer.writeByte('}') catch return error.OutOfMemory;
+                try list.append(arena, .{ .compaction = .{
+                    .content = "",
+                    .signature = raw.written(),
+                } });
+            },
+            .message => {
+                const content = stream.get(&doc, item, "content") orelse continue;
+                if (doc.tag(content) != .array) continue;
+                for (0..doc.len(content)) |ci| {
+                    const part = doc.element(content, @intCast(ci));
+                    const txt = stream.string(&doc, stream.get(&doc, part, "text"));
+                    if (txt.len > 0) {
+                        try list.append(arena, .{ .text = try arena.dupe(u8, txt) });
+                    }
+                }
+            },
         }
     }
     return .{ .id = id, .blocks = list.items };
@@ -431,9 +446,21 @@ fn reasoning_item(scratch: std.mem.Allocator, signature: []const u8) std.mem.All
         stream.string(&doc, stream.get(&doc, .root, "type")),
     ) == .reasoning;
 }
+fn tool_removed_later(messages: []const types.Message, after: usize, name: []const u8) bool {
+    for (messages[after + 1 ..]) |msg| {
+        if (!msg.mid_system) continue;
+        for (msg.blocks) |b| {
+            if (b == .tool_removal and std.mem.eql(u8, b.tool_removal, name)) return true;
+        }
+    }
+    return false;
+}
+
 fn write_item(
     w: *Writer,
     scratch: std.mem.Allocator,
+    all_messages: []const types.Message,
+    msg_idx: usize,
     role: types.Role,
     mid_system: bool,
     producer: types.Producer,
@@ -451,15 +478,27 @@ fn write_item(
         },
         .compaction => |comp| {
             const raw = std.mem.trim(u8, comp.signature, " \t\r\n");
-            if (raw.len == 0 or raw[0] != '{' or !producer.compatible_for(target)) return;
+            if (raw.len > 0 and raw[0] == '{' and producer.compatible_for(target)) {
+                try separator(w, count);
+                try w.writeAll(raw);
+                return;
+            }
+            if (comp.content.len == 0) return;
             try separator(w, count);
-            try w.writeAll(raw);
+            try w.writeAll(
+                "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
+            );
+            try codec.write_string(w, comp.content);
+            try w.writeAll("}]}");
         },
         .redacted_thinking, .tool_removal => {},
         .tool_addition => |tool| {
-            if (!mid_system) return;
+            if (!mid_system or tool_removed_later(all_messages, msg_idx, tool.name)) return;
             try separator(w, count);
-            try w.writeAll("{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[{\"type\":\"function\",\"name\":");
+            try w.writeAll(
+                "{\"type\":\"additional_tools\",\"role\":\"developer\"," ++
+                    "\"tools\":[{\"type\":\"function\",\"name\":",
+            );
             try codec.write_string(w, tool.name);
             try w.writeAll(",\"description\":");
             try codec.write_string(w, tool.description);

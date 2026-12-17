@@ -236,7 +236,15 @@ pub fn strip_thinking(
         var count: usize = 0;
         for (blocks) |block| switch (block) {
             .thinking, .redacted_thinking => {},
-            .text, .skill_text, .tool_call, .tool_result, .image, .tool_addition, .tool_removal, .compaction => {
+            .text,
+            .skill_text,
+            .tool_call,
+            .tool_result,
+            .image,
+            .tool_addition,
+            .tool_removal,
+            .compaction,
+            => {
                 trimmed[count] = block;
                 count += 1;
             },

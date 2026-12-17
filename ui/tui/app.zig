@@ -1751,7 +1751,10 @@ fn set_thinking_display(app: *App, client: *Client, arena: Allocator, arg: []con
     app.settings_overlay.general.thinking_display = next_val;
     app.settings_overlay.general.thinking_display_layer = .session;
     var note: [NOTICE_BYTES_MAX]u8 = undefined;
-    app.set_notice(std.mem.print(&note, "Thinking display: {s}", .{next_val.wire_str()}) catch "Thinking display updated");
+    app.set_notice(
+        std.mem.print(&note, "Thinking display: {s}", .{next_val.wire_str()}) catch
+            "Thinking display updated",
+    );
 }
 fn export_session(app: *App, client: *Client, arena: Allocator) Error!void {
     if (app.session_len == 0) {

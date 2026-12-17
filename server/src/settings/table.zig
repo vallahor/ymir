@@ -486,7 +486,8 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .default = "\"omitted\"",
             .layers = ALL,
             .effect = "How thinking blocks are displayed on providers that support it: " ++
-                "omitted (fastest, signatures only), summarized, or updates (short progress notes).",
+                "omitted (fastest, signatures only), summarized, or updates " ++
+                "(short progress notes).",
         },
         .session_start = .{
             .kind = .choice,
