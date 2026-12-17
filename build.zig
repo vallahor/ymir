@@ -2084,7 +2084,8 @@ fn add_macos_app(b: *std.Build, opt: UiOptions, gui_exe: *std.Build.Step.Compile
     const macos_sign = b.option(
         []const u8,
         "macos_sign",
-        "macOS: codesign identity for zig build macos_app (Apple Development, Developer ID, or '-')",
+        "macOS: codesign identity for zig build macos_app " ++
+            "(Apple Development, Developer ID, or '-')",
     );
     if (opt.target.result.os.tag != .macos or b.graph.host.result.os.tag != .macos) {
         macos_app.dependOn(&b.addFail("macos_app requires a macOS host and target").step);

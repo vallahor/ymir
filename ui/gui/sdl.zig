@@ -55,9 +55,22 @@ pub const SDL_GPUCopyPass = opaque {};
 pub const SDL_FunctionPointer = ?*const fn () callconv(.c) void;
 pub const SDL_EventFilter = ?*const fn (?*anyopaque, *SDL_Event) callconv(.c) bool;
 pub const SDL_MainThreadCallback = ?*const fn (?*anyopaque) callconv(.c) void;
-pub const SDL_HitTest = ?*const fn (*SDL_Window, *const SDL_Point, ?*anyopaque) callconv(.c) SDL_HitTestResult;
-pub const SDL_AudioStreamCallback = ?*const fn (?*anyopaque, ?*SDL_AudioStream, c_int, c_int) callconv(.c) void;
-pub const SDL_DialogFileCallback = ?*const fn (?*anyopaque, [*c]const [*c]const u8, c_int) callconv(.c) void;
+pub const SDL_HitTest = ?*const fn (
+    *SDL_Window,
+    *const SDL_Point,
+    ?*anyopaque,
+) callconv(.c) SDL_HitTestResult;
+pub const SDL_AudioStreamCallback = ?*const fn (
+    ?*anyopaque,
+    ?*SDL_AudioStream,
+    c_int,
+    c_int,
+) callconv(.c) void;
+pub const SDL_DialogFileCallback = ?*const fn (
+    ?*anyopaque,
+    [*c]const [*c]const u8,
+    c_int,
+) callconv(.c) void;
 
 // ---- Geometry & surfaces ----
 
@@ -801,7 +814,11 @@ pub extern "c" fn SDL_GetClipboardData(mime_type: [*:0]const u8, size: *usize) ?
 pub extern "c" fn SDL_GetModState() SDL_Keymod;
 pub extern "c" fn SDL_StartTextInput(window: ?*SDL_Window) bool;
 pub extern "c" fn SDL_StopTextInput(window: ?*SDL_Window) bool;
-pub extern "c" fn SDL_SetTextInputArea(window: ?*SDL_Window, rect: ?*const SDL_Rect, cursor: c_int) bool;
+pub extern "c" fn SDL_SetTextInputArea(
+    window: ?*SDL_Window,
+    rect: ?*const SDL_Rect,
+    cursor: c_int,
+) bool;
 pub extern "c" fn SDL_ShowOpenFileDialog(
     callback: SDL_DialogFileCallback,
     userdata: ?*anyopaque,
