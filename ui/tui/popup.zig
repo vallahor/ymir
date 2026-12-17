@@ -776,6 +776,7 @@ pub const Command = enum {
     mode,
     thinking,
     fast,
+    thinking_display,
     theme,
     @"export",
     copy,
@@ -876,6 +877,12 @@ pub const Command = enum {
         .fast = .{
             .name = "/fast",
             .description = "Toggle fast output mode (higher token cost): /fast [on|off]",
+            .method = .@"settings/write",
+            .argument = .optional,
+        },
+        .thinking_display = .{
+            .name = "/thinking-display",
+            .description = "Toggle thinking display (omitted|summarized|updates)",
             .method = .@"settings/write",
             .argument = .optional,
         },
@@ -3499,6 +3506,28 @@ pub const SettingsOverlay = struct {
         }
     };
 
+    pub const ThinkingDisplay = enum(u8) {
+        omitted,
+        summarized,
+        updates,
+
+        pub fn parse(text: []const u8) ?ThinkingDisplay {
+            return std.meta.stringToEnum(ThinkingDisplay, text);
+        }
+
+        pub fn wire_str(val: ThinkingDisplay) []const u8 {
+            return @tagName(val);
+        }
+
+        pub fn next(val: ThinkingDisplay) ThinkingDisplay {
+            return switch (val) {
+                .omitted => .summarized,
+                .summarized => .updates,
+                .updates => .omitted,
+            };
+        }
+    };
+
     pub const KeepAwake = enum(u8) {
         when_working,
         never,
@@ -3590,6 +3619,7 @@ pub const SettingsOverlay = struct {
     };
 
     pub const ModelRow = enum(u8) {
+        thinking_display,
         model,
         provider,
         thinking,
@@ -3602,6 +3632,7 @@ pub const SettingsOverlay = struct {
         pub fn label(row: ModelRow) []const u8 {
             return switch (row) {
                 .model => "Model",
+                .thinking_display => "Thinking display",
                 .provider => "Provider",
                 .thinking => "Thinking effort",
                 .effort_escalate => "Effort escalate",
@@ -3728,6 +3759,8 @@ pub const SettingsOverlay = struct {
         effort_escalate_layer: AccessPopup.Layer = .default,
         fast_mode: bool = false,
         fast_mode_layer: AccessPopup.Layer = .default,
+        thinking_display: ThinkingDisplay = .omitted,
+        thinking_display_layer: AccessPopup.Layer = .default,
         test_reuse: AccessPopup.PolicySwitch = .on,
         test_reuse_layer: AccessPopup.Layer = .default,
         keep_awake: KeepAwake = .when_working,
@@ -3951,6 +3984,7 @@ pub const SettingsOverlay = struct {
             model,
             fallback,
             tools_mode,
+            thinking_display,
             codemode_stream,
             codemode_preferred,
             effort_escalate,
@@ -3994,6 +4028,12 @@ pub const SettingsOverlay = struct {
                     self.general.fast_mode_layer = eff_layer;
                 },
                 else => {},
+            },
+            .thinking_display => if (setting.value == .string) {
+                if (ThinkingDisplay.parse(setting.value.string)) |v| {
+                    self.general.thinking_display = v;
+                    self.general.thinking_display_layer = eff_layer;
+                }
             },
             .test_reuse => if (setting.value == .string) {
                 if (AccessPopup.PolicySwitch.parse(setting.value.string)) |v| {

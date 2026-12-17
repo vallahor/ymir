@@ -177,6 +177,7 @@ pub const Field = enum {
     thinking,
     effort_escalate,
     fast_mode,
+    thinking_display,
     mode,
     search,
     theme,
@@ -190,7 +191,7 @@ pub const Field = enum {
     fn section(field: Field) Section {
         return switch (field) {
             .model, .fallback, .fast_mode => .inference,
-            .thinking, .effort_escalate => .reasoning,
+            .thinking, .thinking_display, .effort_escalate => .reasoning,
             .mode => .permissions,
             .session_start => .defaults,
             .roots_file => .libraries,
@@ -207,6 +208,7 @@ pub const Field = enum {
             .thinking => "Thinking", // src/i18n/i18n.odin:2064 (set_thinking)
             .effort_escalate => "Increase effort after a failure",
             .fast_mode => "Fast mode",
+            .thinking_display => "Thinking display",
             .mode => "Approval mode",
             .search => "Search with",
             .session_start => "Starting folder",
@@ -233,6 +235,8 @@ pub const Field = enum {
                 "effort level up: on where the prompt cache keeps, force always, off never.",
             .fast_mode => "Request faster output inference on providers and models " ++
                 "that support it (higher token pricing when enabled).",
+            .thinking_display => "How thinking blocks are returned on supporting providers: " ++
+                "omitted (fastest, signatures only), summarized, or updates (progress notes).",
             .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
                 "not a read inside the workspace, auto and full allow all.",
             // src/i18n/i18n.odin:2037 (srch_tool_note)

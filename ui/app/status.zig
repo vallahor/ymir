@@ -137,6 +137,11 @@ pub const SETTINGS = [_]Setting{
         .values = &.{ "true", "false" },
     },
     .{
+        .key = "thinking_display",
+        .about = "how thinking blocks are displayed (omitted, summarized, updates)",
+        .values = &.{ "omitted", "summarized", "updates" },
+    },
+    .{
         .key = "search",
         .about = "where grep and find look for files first",
         .values = &.{ "fff", "rg", "builtin" },

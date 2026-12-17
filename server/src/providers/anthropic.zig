@@ -14,6 +14,7 @@ const Writer = std.Io.Writer;
 
 pub const VERSION = "2023-06-01";
 pub const FAST_MODE_BETA = "fast-mode-2026-02-01";
+pub const THINKING_UPDATES_BETA = "thinking-display-updates-2026-08-18";
 
 /// The most tools sent strict: strict tools cut the first byte from a median of 2,524 ms to
 /// 899 ms, and the API takes 20 at most.
@@ -49,7 +50,7 @@ pub fn window(model: []const u8) u32 {
     return if (adaptive(model)) 1_000_000 else 200_000;
 }
 
-/// The model takes strict tools, `eager_input_streaming` and `display:"summarized"`.
+/// The model takes strict tools, `eager_input_streaming` and `thinking.display`.
 pub fn current(model: []const u8) bool {
     const older = [_][]const u8{ "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5" };
     return adaptive(model) or has_prefix_in(model, &older);
@@ -183,8 +184,14 @@ fn write_tool_name(w: *Writer, name: []const u8, identity: Identity) Writer.Erro
 /// Whether a body may send strict tools: `refused` after the model refused them with a 400
 /// (`recover.refused_feature`).
 pub const StrictTools = enum { offered, refused };
-/// Whether a body may send `speed: "fast"`: `refused` after the model refused it with a 400.
-pub const FastMode = enum { offered, refused };
+
+/// Whether the request needs the `thinking-display-updates-2026-08-18` beta header.
+pub fn needs_thinking_updates_beta(request: *const Request, refused: recover.Features) bool {
+    return current(request.model) and
+        request.thinking != .off and
+        request.thinking_display == .updates and
+        !refused.contains(.thinking_display);
+}
 
 /// Writes the request body in one pass, in a fixed member order: the same request gives the
 /// same bytes. `scratch` holds the turn layout and the strict schemas.
@@ -194,11 +201,11 @@ pub fn build_body(
     request: *const Request,
     identity: Identity,
     target: types.Producer,
-    strict_tools: StrictTools,
-    fast_mode: FastMode,
+    refused: recover.Features,
 ) BuildError!void {
     const model = request.model;
     const is_adaptive = adaptive(model);
+    const strict_tools: StrictTools = if (refused.contains(.strict_tools)) .refused else .offered;
     const budget: u32 = if (is_adaptive or request.thinking == .off)
         0
     else
@@ -212,10 +219,17 @@ pub fn build_body(
     try w.writeAll("{\"model\":");
     try codec.write_string(w, model);
     try w.print(",\"max_tokens\":{d},\"stream\":true", .{max_tokens});
-    if (request.speed == .fast and fast_mode == .offered and supports_fast(model)) {
+    if (request.speed == .fast and !refused.contains(.fast_mode) and supports_fast(model)) {
         try w.writeAll(",\"speed\":\"fast\"");
     }
-    const display = if (current(model)) ",\"display\":\"summarized\"" else "";
+    const display: []const u8 = if (current(model) and !refused.contains(.thinking_display))
+        switch (request.thinking_display) {
+            .omitted => ",\"display\":\"omitted\"",
+            .summarized => ",\"display\":\"summarized\"",
+            .updates => ",\"display\":\"updates\"",
+        }
+    else
+        "";
     if (is_adaptive and request.thinking == .adaptive) {
         try w.print(",\"thinking\":{{\"type\":\"adaptive\"{s}}}", .{display});
         if (request.effort) |effort|

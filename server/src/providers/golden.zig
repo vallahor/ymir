@@ -1216,8 +1216,7 @@ fn anthropic_tools_body(
         &request,
         .api,
         target,
-        strict_tools,
-        .offered,
+        if (strict_tools == .refused) .initOne(.strict_tools) else .empty,
     );
     return out.toOwnedSlice();
 }
@@ -1315,7 +1314,7 @@ test "providers golden 6: adaptive thinking, budget models and side calls off" {
     const adaptive = try fixture_body(gpa, claude, 0, "claude-opus-4-7");
     defer gpa.free(adaptive);
     try testing.expect(
-        contains(adaptive, "\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}"),
+        contains(adaptive, "\"thinking\":{\"type\":\"adaptive\",\"display\":\"omitted\"}"),
     );
     try testing.expect(!contains(adaptive, "budget_tokens"));
     const budget = try fixture_body(gpa, claude, 0, "claude-sonnet-4-5");
@@ -3207,4 +3206,50 @@ test "providers golden: fast mode emits speed or service_tier, beta header, and 
     const resp_refused = try adapter.body_alloc_refused(gpa, &resp_fast, &chatgpt, refused_fast);
     defer gpa.free(resp_refused);
     try testing.expect(std.mem.find(u8, resp_refused, "\"service_tier\"") == null);
+}
+
+test "providers golden: thinking_display defaults to omitted and toggles summarized/updates with beta" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const anth = descriptor.find("anthropic").?.*;
+
+    // Default is omitted without extra beta headers.
+    const def_req: Request = .{ .model = "claude-opus-5-5" };
+    const def_body = try adapter.body_alloc(gpa, &def_req, &anth);
+    defer gpa.free(def_body);
+    try testing.expect(std.mem.find(u8, def_body, "\"display\":\"omitted\"") != null);
+    var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
+    const def_hdrs = try adapter.headers(arena, &hdr_buf, &def_req, &anth, .{ .secret = "k" });
+    for (def_hdrs) |h| try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
+
+    // Summarized emits display:"summarized" without beta header.
+    const sum_req: Request = .{ .model = "claude-opus-5-5", .thinking_display = .summarized };
+    const sum_body = try adapter.body_alloc(gpa, &sum_req, &anth);
+    defer gpa.free(sum_body);
+    try testing.expect(std.mem.find(u8, sum_body, "\"display\":\"summarized\"") != null);
+
+    // Updates emits display:"updates" and sends thinking-display-updates-2026-08-18 beta header.
+    const upd_req: Request = .{ .model = "claude-opus-5-5", .thinking_display = .updates };
+    const upd_body = try adapter.body_alloc(gpa, &upd_req, &anth);
+    defer gpa.free(upd_body);
+    try testing.expect(std.mem.find(u8, upd_body, "\"display\":\"updates\"") != null);
+    const upd_hdrs = try adapter.headers(arena, &hdr_buf, &upd_req, &anth, .{ .secret = "k" });
+    var saw_beta = false;
+    for (upd_hdrs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+            try testing.expectEqualStrings(anthropic.THINKING_UPDATES_BETA, h.value);
+            saw_beta = true;
+        }
+    }
+    try testing.expect(saw_beta);
+
+    // Refused thinking_display omits both display field and updates beta header.
+    const refused: recover.Features = .initOne(.thinking_display);
+    const ref_body = try adapter.body_alloc_refused(gpa, &upd_req, &anth, refused);
+    defer gpa.free(ref_body);
+    try testing.expect(std.mem.find(u8, ref_body, "\"display\"") == null);
+    const ref_hdrs = try adapter.headers_refused(arena, &hdr_buf, &upd_req, &anth, .{ .secret = "k" }, refused);
+    for (ref_hdrs) |h| try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
 }

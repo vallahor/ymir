@@ -243,7 +243,7 @@ fn retryable(status: u16, lower: []const u8) bool {
 
 /// An optional request feature that a model can refuse with a 400: its requests then go without
 /// it (`refused_feature`).
-pub const Feature = enum { prompt_cache_key, strict_tools, fast_mode };
+pub const Feature = enum { prompt_cache_key, strict_tools, fast_mode, thinking_display };
 pub const Features = std.EnumSet(Feature);
 
 /// The words of a 400 that refuses strict tools: strict mode, its grammar or the union types of a
@@ -254,14 +254,22 @@ const STRICT_TEXTS = [_][]const u8{ "strict", "grammar", "union types" };
 const CACHE_KEY_TEXT = "prompt_cache_key";
 /// The words of a 400 that refuses fast mode (`speed` or `service_tier`), in any case.
 const FAST_MODE_TEXTS = [_][]const u8{ "service_tier", "fast-mode", "fast mode", "\"speed\"" };
+/// The words of a 400 that refuses a thinking display mode or its beta header, in any case.
+const THINKING_DISPLAY_TEXTS = [_][]const u8{
+    "thinking-display-updates",
+    "thinking.display",
+    "\"display\"",
+};
 
 /// The longest word of a refusal, in bytes: a `Scan` keeps one byte less of the bytes before a
 /// chunk, so a word cut between two chunks is found.
-const REFUSAL_TEXT_BYTES_MAX = CACHE_KEY_TEXT.len;
+const REFUSAL_TEXT_BYTES_MAX = 32;
 
 comptime {
+    assert(CACHE_KEY_TEXT.len <= REFUSAL_TEXT_BYTES_MAX);
     for (STRICT_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
     for (FAST_MODE_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
+    for (THINKING_DISPLAY_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
 }
 
 /// The error body bytes that a `Scan` reads for the refused features. The text of a longer body
@@ -285,6 +293,9 @@ pub fn named_features(text: []const u8) Features {
     for (FAST_MODE_TEXTS) |needle| {
         if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.fast_mode);
     }
+    for (THINKING_DISPLAY_TEXTS) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.thinking_display);
+    }
     return named;
 }
 
@@ -296,6 +307,7 @@ pub fn first_refusal(status: u16, named: Features, refused: Features) ?Feature {
     if (open.contains(.prompt_cache_key)) return .prompt_cache_key;
     if (open.contains(.strict_tools)) return .strict_tools;
     if (open.contains(.fast_mode)) return .fast_mode;
+    if (open.contains(.thinking_display)) return .thinking_display;
     return null;
 }
 
@@ -1011,5 +1023,21 @@ test "recover: a 400 that names service_tier or fast mode refuses fast_mode" {
     try testing.expectEqual(
         @as(?Feature, null),
         refused_feature(400, "HTTP 400: Fast mode is not supported.", Features.initOne(.fast_mode)),
+    );
+}
+
+test "recover: a 400 that names thinking display refuses thinking_display" {
+    const none: Features = .empty;
+    try testing.expectEqual(
+        Feature.thinking_display,
+        refused_feature(400, "HTTP 400: Invalid beta header thinking-display-updates-2026-08-18.", none).?,
+    );
+    try testing.expectEqual(
+        Feature.thinking_display,
+        refused_feature(400, "HTTP 400: thinking.display value is not supported.", none).?,
+    );
+    try testing.expectEqual(
+        @as(?Feature, null),
+        refused_feature(400, "HTTP 400: thinking.display unsupported.", Features.initOne(.thinking_display)),
     );
 }

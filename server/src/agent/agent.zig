@@ -214,6 +214,7 @@ active_route: ?ModelRoute = null,
 thinking_level: std.atomic.Value(thinking_module.Level),
 tools_mode: std.atomic.Value(tools_module.Mode),
 speed: std.atomic.Value(types.Speed),
+thinking_display: std.atomic.Value(types.ThinkingDisplay),
 /// Operational notice toggles (cache_misses, cache_warming, compaction_costs, reasoning_drops).
 notice_toggles: notice_nonce.Toggles = .{},
 /// The fold trigger in force (`Config.fold_at`): a settings change sets it from the
@@ -605,6 +606,8 @@ pub const Config = struct {
     effort_escalate: effort_escalate.Mode = .off,
     /// Inference output speed tier (setting `fast_mode`, off by default).
     speed: types.Speed = .standard,
+    /// How thinking blocks are displayed on supporting providers (setting `thinking_display`).
+    thinking_display: types.ThinkingDisplay = .omitted,
     /// `YMIR_RUN_STATS`: a `call_stats` line per request and a `run_stats` line per turn go to
     /// this file. Empty: off.
     run_stats: []const u8 = "",
@@ -820,6 +823,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .thinking_level = .init(config.thinking),
         .tools_mode = .init(config.tools_mode),
         .speed = .init(config.speed),
+        .thinking_display = .init(config.thinking_display),
         .sent_tools_mode = config.tools_mode,
         .notice_toggles = config.notices,
         .fold_at = .init(config.fold_at),
@@ -1292,6 +1296,10 @@ pub fn set_effort_escalate(native: *Native, mode: effort_escalate.Mode) void {
 /// The `fast_mode` setting in force from the next request (any thread).
 pub fn set_speed(native: *Native, speed: types.Speed) void {
     native.speed.store(speed, .release);
+}
+/// The `thinking_display` setting in force from the next request (any thread).
+pub fn set_thinking_display(native: *Native, display: types.ThinkingDisplay) void {
+    native.thinking_display.store(display, .release);
 }
 
 /// The `thinking` setting in force from the next request (any thread).
@@ -2337,6 +2345,7 @@ fn request_of(
             &native.effort,
         ),
         .speed = native.speed.load(.acquire),
+        .thinking_display = native.thinking_display.load(.acquire),
         .cache_key = native.config.session,
     };
 }
@@ -6874,7 +6883,7 @@ fn excerpt_request_body(native: *Native, arena: Allocator) ![]const u8 {
     };
     var out: std.Io.Writer.Allocating = .init(arena);
     const target = types.Producer.from_parts("claude-subscription", sent.model);
-    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, target, .offered, .offered);
+    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, target, .empty);
     return out.written();
 }
 

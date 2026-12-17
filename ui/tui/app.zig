@@ -47,6 +47,7 @@ const ALL_SETTINGS_KEYS: []const []const u8 = &.{
     "codemode_preferred",
     "effort_escalate",
     "fast_mode",
+    "thinking_display",
     "search",
     "test_reuse",
     "keep_awake",
@@ -1547,6 +1548,7 @@ fn run_command(
         .mode => try app.set_mode(client, arena, argument),
         .thinking => try app.set_thinking(client, arena, argument),
         .fast => try app.set_fast_mode(client, arena, argument),
+        .thinking_display => try app.set_thinking_display(client, arena, argument),
         .theme => try app.set_theme(client, arena, argument),
         .@"export" => try app.export_session(client, arena),
         .copy => return app.copy_reply(),
@@ -1731,6 +1733,25 @@ fn set_fast_mode(app: *App, client: *Client, arena: Allocator, arg: []const u8) 
     app.settings_overlay.general.fast_mode = next_val;
     app.settings_overlay.general.fast_mode_layer = .session;
     app.set_notice(if (next_val) "Fast mode: on (higher token pricing)" else "Fast mode: off");
+}
+/// `/thinking-display [omitted|summarized|updates]` toggles or sets session thinking display.
+fn set_thinking_display(app: *App, client: *Client, arena: Allocator, arg: []const u8) Error!void {
+    const TD = popup.SettingsOverlay.ThinkingDisplay;
+    const next_val: TD = if (arg.len == 0)
+        if (app.settings_overlay.general.thinking_display == .omitted) .summarized else .omitted
+    else
+        TD.parse(arg) orelse {
+            app.set_notice("Use /thinking-display [omitted|summarized|updates]");
+            return;
+        };
+    if (app.session_len == 0) try app.create(client, arena);
+    try app.write_wire_setting(client, arena, .session, "thinking_display", .{
+        .string = next_val.wire_str(),
+    });
+    app.settings_overlay.general.thinking_display = next_val;
+    app.settings_overlay.general.thinking_display_layer = .session;
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Thinking display: {s}", .{next_val.wire_str()}) catch "Thinking display updated");
 }
 fn export_session(app: *App, client: *Client, arena: Allocator) Error!void {
     if (app.session_len == 0) {
@@ -3475,6 +3496,12 @@ fn cycle_model_setting(
         .fast_mode => {
             try app.write_wire_setting(client, arena, .session, "fast_mode", .{
                 .bool = !g.fast_mode,
+            });
+        },
+        .thinking_display => {
+            const next_val = g.thinking_display.next();
+            try app.write_wire_setting(client, arena, .session, "thinking_display", .{
+                .string = next_val.wire_str(),
             });
         },
         .tools_mode => {

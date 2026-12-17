@@ -182,6 +182,7 @@ pub const VerbModelKey = enum {
 /// The `effort` of a `verb_models` entry.
 pub const VerbEffort = enum { low, medium, high, xhigh };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
+pub const THINKING_DISPLAY_VALUES = [_][]const u8{ "omitted", "summarized", "updates" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
 /// The tags of `backends.Order` (search/backends.zig; layers.zig checks that they agree).
 pub const SEARCH_VALUES = [_][]const u8{ "fff", "rg", "builtin" };
@@ -268,6 +269,7 @@ pub const Key = enum(u8) {
     codemode_preferred,
     effort_escalate,
     fast_mode,
+    thinking_display,
     session_start,
     start_subagent_context,
     claim_policy,
@@ -477,6 +479,14 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = ALL,
             .effect = "Request faster output inference on providers and models that support it " ++
                 "(higher token pricing when enabled).",
+        },
+        .thinking_display = .{
+            .kind = .choice,
+            .choices = &THINKING_DISPLAY_VALUES,
+            .default = "\"omitted\"",
+            .layers = ALL,
+            .effect = "How thinking blocks are displayed on providers that support it: " ++
+                "omitted (fastest, signatures only), summarized, or updates (short progress notes).",
         },
         .session_start = .{
             .kind = .choice,

@@ -1473,6 +1473,7 @@ pub fn run(
         .secrets_refresh = secrets.refresher(),
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
         .speed = if (try settings_layers.fast_mode(arena, &loaded.stack)) .fast else .standard,
+        .thinking_display = try settings_layers.thinking_display(arena, &loaded.stack),
         .transport = .{ .call_body = bench_files.call_body, .http_log = bench_files.http_log },
         .run_stats = bench_files.run_stats,
         .thinking = try settings_layers.thinking_level_with_parent(
@@ -3574,6 +3575,7 @@ const PolicyFeed = struct {
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         const fast = try settings_layers.fast_mode(scratch.allocator(), stack);
+        const thinking_disp = try settings_layers.thinking_display(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
         const roots_setting = try settings_layers.library_roots_file(scratch.allocator(), stack);
         // A hand-edited file that the shells did not protect at start stays out of use.
@@ -3621,6 +3623,7 @@ const PolicyFeed = struct {
         feed.models.set_access_block(block);
         feed.models.set_effort_escalate(effort);
         feed.models.set_speed(if (fast) .fast else .standard);
+        feed.models.set_thinking_display(thinking_disp);
         feed.models.set_thinking(thinking);
         feed.models.set_fold_at(context_settings.at);
         feed.models.set_fold_keep(context_settings.keep);
@@ -4715,6 +4718,11 @@ const Models = struct {
     fn set_speed(models: *Models, speed: provider_types.Speed) void {
         models.base.speed = speed;
         if (models.native_ready) models.native.set_speed(speed);
+    }
+    /// The `thinking_display` setting in force from now on.
+    fn set_thinking_display(models: *Models, display: provider_types.ThinkingDisplay) void {
+        models.base.thinking_display = display;
+        if (models.native_ready) models.native.set_thinking_display(display);
     }
 
     /// The code tooling block in force from now on (copied).

@@ -16,6 +16,7 @@ const StreamMode = @import("../codemode/stream.zig").Mode;
 const EffortMode = @import("../agent/effort_escalate.zig").Mode;
 const ToolsMode = @import("../agent/tools.zig").Mode;
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
+const ThinkingDisplay = @import("../providers/types.zig").ThinkingDisplay;
 const notice_module = @import("../agent/notice.zig");
 pub const NoticeCategory = notice_module.Category;
 pub const NoticeToggles = notice_module.Toggles;
@@ -1448,6 +1449,22 @@ pub fn effort_escalate(
     return std.meta.stringToEnum(EffortMode, plain_string(merged.value.?).?).?;
 }
 
+/// The `thinking_display` setting (omitted by default).
+pub fn thinking_display(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!ThinkingDisplay {
+    const merged = try merge(gpa, stack, @tagName(table.Key.thinking_display));
+    return std.meta.stringToEnum(ThinkingDisplay, plain_string(merged.value.?).?).?;
+}
+
+comptime {
+    assert(table.THINKING_DISPLAY_VALUES.len == std.enums.values(ThinkingDisplay).len);
+    for (table.THINKING_DISPLAY_VALUES) |value| {
+        assert(std.meta.stringToEnum(ThinkingDisplay, value) != null);
+    }
+}
+
 comptime {
     assert(table.EFFORT_ESCALATE_VALUES.len == std.enums.values(EffortMode).len);
     for (table.EFFORT_ESCALATE_VALUES) |text|
@@ -1674,6 +1691,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         => null,
         .effort_escalate,
         .fast_mode,
+        .thinking_display,
         .session_start,
         .start_subagent_context,
         .claim_policy,
@@ -2140,6 +2158,20 @@ test "settings merge: fast_mode is false unless a layer sets true" {
     try testing.expectEqual(
         WriteCheck.bad_value,
         try write_check(gpa, .session, "fast_mode", "\"fast\""),
+    );
+}
+
+test "settings merge: thinking_display defaults to omitted and accepts summarized or updates" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expectEqual(ThinkingDisplay.omitted, try thinking_display(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "thinking_display", .value = "\"summarized\"" }} });
+    try testing.expectEqual(ThinkingDisplay.summarized, try thinking_display(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "thinking_display", .value = "\"updates\"" }} });
+    try testing.expectEqual(ThinkingDisplay.updates, try thinking_display(gpa, &stack));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "thinking_display", "\"raw\""),
     );
 }
 test "settings merge: claude attribution is inherit unless global or project local sets it" {

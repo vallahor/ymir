@@ -51,8 +51,7 @@ pub fn build_body(
             request,
             if (descriptor.quirks.claude_code) .claude_code else .api,
             types.Producer.from_parts(descriptor.id, request.model),
-            if (refused.contains(.strict_tools)) .refused else .offered,
-            if (refused.contains(.fast_mode)) .refused else .offered,
+            refused,
         ),
         .responses => {
             // The body goes without the key; the session header stays (`headers`).
@@ -157,25 +156,41 @@ pub fn headers_refused(
         if (account.len > 0)
             list.appendAssumeCapacity(.{ .name = "ChatGPT-Account-Id", .value = account });
     }
-    const fast_beta = descriptor.wire == .anthropic and
-        request.speed == .fast and
-        !refused.contains(.fast_mode) and
-        anthropic.fast_needs_beta(request.model);
-    if (descriptor.quirks.claude_code) {
-        const beta = if (fast_beta)
-            CLAUDE_CODE_BETA ++ "," ++ anthropic.FAST_MODE_BETA
-        else
-            CLAUDE_CODE_BETA;
-        list.appendAssumeCapacity(.{ .name = "anthropic-beta", .value = beta });
-        list.appendAssumeCapacity(.{ .name = "x-app", .value = "cli" });
-        list.appendAssumeCapacity(.{ .name = "user-agent", .value = CLAUDE_CODE_USER_AGENT });
-    } else if (fast_beta) {
-        list.appendAssumeCapacity(.{ .name = "anthropic-beta", .value = anthropic.FAST_MODE_BETA });
+    if (descriptor.wire == .anthropic) {
+        const beta = try anthropic_beta_header(arena, request, descriptor, refused);
+        if (beta.len > 0) {
+            list.appendAssumeCapacity(.{ .name = "anthropic-beta", .value = beta });
+        }
+        if (descriptor.quirks.claude_code) {
+            list.appendAssumeCapacity(.{ .name = "x-app", .value = "cli" });
+            list.appendAssumeCapacity(.{ .name = "user-agent", .value = CLAUDE_CODE_USER_AGENT });
+        }
     }
     if (descriptor.quirks.session_header and request.cache_key.len > 0) {
         list.appendAssumeCapacity(.{ .name = "session_id", .value = request.cache_key });
     }
     return list.items;
+}
+
+/// Comma-joined `anthropic-beta` header values needed by `request`, omitting refused betas.
+fn anthropic_beta_header(
+    arena: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    refused: recover.Features,
+) std.mem.Allocator.Error![]const u8 {
+    var parts_buf: [8][]const u8 = undefined;
+    var parts: std.ArrayList([]const u8) = .initBuffer(&parts_buf);
+    if (descriptor.quirks.claude_code) parts.appendAssumeCapacity(CLAUDE_CODE_BETA);
+    if (request.speed == .fast and !refused.contains(.fast_mode) and anthropic.fast_needs_beta(request.model)) {
+        parts.appendAssumeCapacity(anthropic.FAST_MODE_BETA);
+    }
+    if (anthropic.needs_thinking_updates_beta(request, refused)) {
+        parts.appendAssumeCapacity(anthropic.THINKING_UPDATES_BETA);
+    }
+    if (parts.items.len == 0) return "";
+    if (parts.items.len == 1) return parts.items[0];
+    return std.mem.join(arena, ",", parts.items);
 }
 
 /// The ChatGPT account id in a login token (a JWT): the payload's

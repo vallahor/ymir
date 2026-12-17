@@ -575,6 +575,8 @@ pub const Effort = enum { low, medium, high, xhigh };
 /// Output inference speed tier. Standard is the default; fast opts into higher output throughput
 /// where the provider and model support it.
 pub const Speed = enum(u8) { standard, fast };
+/// How thinking content is returned by providers that support display modes (setting `thinking_display`).
+pub const ThinkingDisplay = enum(u8) { omitted, summarized, updates };
 
 /// Closed set of reasoning effort levels supported by a model or template.
 pub const EffortSet = std.EnumSet(Effort);
@@ -644,6 +646,7 @@ pub const Request = struct {
     thinking: ThinkingMode = .adaptive,
     effort: ?Effort = null,
     speed: Speed = .standard,
+    thinking_display: ThinkingDisplay = .omitted,
     /// Indices of messages that get a cache breakpoint after them (explicit-cache wires use
     /// at most `CACHE_MARKS_MAX`).
     cache_marks: []const u32 = &.{},

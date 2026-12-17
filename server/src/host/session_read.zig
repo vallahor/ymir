@@ -37,6 +37,7 @@ const SNAPSHOT_SETTING_KEYS = [_][]const u8{
     "codemode_preferred",
     "effort_escalate",
     "fast_mode",
+    "thinking_display",
     "search",
     "theme",
     "backend",

@@ -3951,6 +3951,17 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             ov.general.fast_mode,
                             format_layer_meta(&mbuf, ov.general.fast_mode_layer),
                         ),
+                        .thinking_display => try put_kv_row(
+                            lines,
+                            margin,
+                            row_state,
+                            mrow.label(),
+                            label_w,
+                            ov.general.thinking_display.wire_str(),
+                            if (ov.general.thinking_display == .omitted) lines.palette.muted else lines.palette.accent,
+                            ov.general.thinking_display != .omitted,
+                            format_layer_meta(&mbuf, ov.general.thinking_display_layer),
+                        ),
                         .tools_mode => {
                             const all = app.tools_mode_all();
                             try put_kv_row(
