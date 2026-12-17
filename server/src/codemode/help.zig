@@ -460,9 +460,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "symbol?:string, callee?:string, where?:table, select?:field|field[], " ++
         "order?:field|field[], limit?:integer, offset?:integer, group?:field|field[], " ++
         "agg?:table, having?:table, continue?:qid, recall?:qid, schema?:boolean, " ++
-        "full?:boolean} -> {rows, count, more, qid, text}: query symbol definitions, " ++
-        "references, callers, imports, or calls using shared QueryOpts. Parallel-safe with " ++
-        "read{}/grep{}." },
+        "full?:boolean} -> {rows, count, more, qid, text}: AST symbol query (parallel-safe, " ++
+        "skips comment/string noise). Columns: defs={path,line,end_line,name,kind,enclosing," ++
+        "signature,text}, refs={path,line,name,enclosing,kind,text}, callers={path,line," ++
+        "enclosing,callee,snippet}, imports={path,line,target,kind,resolved_path}, calls={path," ++
+        "line,callee,enclosing,text}. Pipe r.qid into read{qid=r.qid} or edit{qid=r.qid, ...}." },
     .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<path.db>\", " ++
         "from?:table|entity|qid, sql?:string, args?:any[], of?:session|run, project?:string, " ++
         "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
@@ -568,13 +570,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "seen?:boolean|\"lint\", force?:boolean, dry?:boolean} | edit{path:string, " ++
         "edits:{{lines:{a,b}, replace:string, seen?:boolean|\"lint\"} | {line:integer, " ++
         "before|after|replace:string, seen?:boolean|\"lint\"}, ...}, seen?:boolean|\"lint\", " ++
-        "force?:boolean, dry?:boolean} | edit{glob|paths|qid, find:string, with:string, " ++
+        "force?:boolean, dry?:boolean} | edit{path|paths|glob|qid, find:string, with:string, " ++
         "mode?:\"replace\"|\"steps\", regex?:boolean, kinds?:string[], expect?:integer, " ++
-        "force?:boolean, dry?:boolean} | edit{glob|paths|qid, " ++
-        "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, " ++
+        "force?:boolean, dry?:boolean} | edit{path|paths|glob|qid, " ++
+        "steps:{{find,with,regex?,kinds?}|{insert,before|after,last?,unless?}|{delete,...}}, " ++
         "mode?:\"replace\"|\"steps\", expect?:integer, force?:boolean, dry?:boolean} -> " ++
-        "mode, text}. Atomic per call; positional edits use inclusive line numbers from read{}; " ++
-        "force=true accepts an edit that the syntax guard refuses." },
+        "{ok, mode, files_changed, edits_applied, changed_paths, text}. Atomic per call; " ++
+        "positional edits use inclusive lines from read{} (<=64/call); bulk replaces every match " ++
+        "(single find/with needs no steps; expect? is optional & top-level only -- omit or preview " ++
+        "with dry=true; skips files >1 MiB); force=true accepts syntax-guard refusals." },
     .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
         "ext?:string, regex?:boolean, literal?:boolean, case?:\"sensitive\"|\"insensitive\"|" ++
         "\"smart\", count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
@@ -582,7 +586,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "body?:boolean, where?:table, select?:field|field[], order?:string} -> " ++
         "{rows, count, more, qid, paths, total, text}: text/regex search with shared " ++
         "QueryOpts (where, select, order, limit). Pipes via r.qid into read{qid=r.qid} and " ++
-        "edit{qid=r.qid, steps=...}." },
+        "edit{qid=r.qid, find=..., with=...}." },
     .{ "http", "http{url:string, " ++
         "method?:\"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|\"HEAD\", " ++
         "headers?:table, query?:table, body?:string, json?:any, " ++

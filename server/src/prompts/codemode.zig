@@ -411,15 +411,19 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "files", "local f = files{path=\"src\", depth=1}; text(f.text)" },
     .{
         "symbols",
-        "local s = symbols{path=\"src\", name=\"send\"}; " ++
-            "text(symbols{kind=\"callers\", paths=s.qid, name=\"send\"})",
+        "local s = symbols{path=\"src\", name=\"send\"}; local d = s.rows[1]; " ++
+            "return {def=d, callers=symbols{kind=\"callers\", name=\"send\", path=\"src\"}}",
     },
     .{ "read", "text(read{path=\"src/main.zig\", lines={1,80}})" },
     .{
         "grep",
         "local r = grep{pattern=\"fn main\", path=\"src\"}; text(r.text)",
     },
-    .{ "edit", "edit{path=\"src/main.zig\", lines={10, 12}, replace=\"new line\"}" },
+    .{
+        "edit",
+        "edit{path=\"src/main.zig\", lines={10, 12}, replace=\"new line\"}; " ++
+            "edit{path=\"src/a.zig\", find=\"old\", with=\"new\", kinds={\"code\"}}",
+    },
     .{ "write", "write{path=\"notes.txt\", content=\"text\"}" },
     .{
         "run",
@@ -586,8 +590,10 @@ const CORE_QUERY =
     "recursive file/dir listing (parallel-safe); depth=1 lists direct children; " ++
     "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes).\n" ++
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, glob?, " ++
-    "lang?, ...QueryOpts} -> {rows,count,more,qid,text}: symbol defs, refs, callers, " ++
-    "imports, or calls (parallel-safe).\n" ++
+    "lang?, ...QueryOpts} -> {rows,count,more,qid,text}: AST symbol query (parallel-safe, skips " ++
+    "comment/string noise); defs:{path,line,end_line,name,kind,enclosing,signature,text}, " ++
+    "refs:{path,line,name,enclosing,kind,text}, callers:{path,line,enclosing,callee,snippet}, " ++
+    "imports:{path,line,target,kind,resolved_path}, calls:{path,line,callee,enclosing,text}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
     "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite & Ymir entities " ++
     "(sessions, runs, reports, handoffs, plans, backlog, lessons, commits, procs; of= scope, " ++
@@ -664,6 +670,11 @@ const RECIPE_READS =
     "- Batch reads (1 call): return { a = read{path=\"a\"}, slices = read{path=\"big.zig\", " ++
     "lines={{1,80},{300,380}}}, rest = read{paths={\"b\",\"c\"}}, out = read{path=\"c\", " ++
     "outline=true}, hits = grep{pattern=\"sym\", path=\"src\", body=true} } -- never split <=800L.\n";
+const RECIPE_SYMBOLS =
+    "- AST jump & callers (symbols{} > grep/read): local s = symbols{path=\"src\", " ++
+    "name=\"fn_name\"}; local d = s.rows[1]; return { def = d, code = d and " ++
+    "read{path=d.path, lines={d.line, d.end_line}}, callers = symbols{kind=\"callers\", " ++
+    "name=\"fn_name\", path=\"src\"}:pick({\"path\",\"line\",\"enclosing\",\"snippet\"}) }\n";
 /// The batch-run recipe of both recipe lists. Prefix `\n- Batch runs (` matches SHELL_CUTS.
 const RECIPE_RUNS =
     "- Batch runs (expect=\"any\", timeout=N -> no job): return names:map(function(n) " ++
@@ -683,13 +694,18 @@ pub const DIRECT_PATTERNS_EDIT =
     "\n" ++
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
+    RECIPE_SYMBOLS ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=edit[...]=edit]}.\n" ++
     "- Multi-edit+Verify (1 call): edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, " ++
     "{line=c, after=[=e[...]=e]}}}; edit{path=p2, line=d, replace=[=e[...]=e]}; " ++
     "return { check = check{paths={p1,p2}} } -- fresh read{}/grep{} lines/\"N#tag\"; skip on docs.\n" ++
-    "- Hits->files & bulk: local g = grep{pattern=\"sym\", path=\"src\"}; return { hits = g, " ++
-    "files = read{qid=g.qid} } | edit{glob=\"src/**/*.zig\", steps={{find=\"old\", with=\"new\"}}, " ++
-    "expect=N}; return { tests = tests{names={\"...\"}} }\n" ++
+    "- Hits->files (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "return { hits = g, files = read{qid=g.qid} }\n" ++
+    "- Bulk replace-all & AST rename: edit{path=\"src/a.zig\", find=\"old\", with=\"new\"} " ++
+    "(all matches in 1 file; omit expect unless guarding an exact count, or pass dry=true to " ++
+    "preview) | local refs = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", glob=\"*.zig\"}; " ++
+    "edit{qid=refs.qid, find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, kinds={\"code\"}}; " ++
+    "return { check = check{paths=refs:uniq(\"path\"):map(\"path\")} }\n" ++
     RECIPE_RUNS ++
     "- Independent checks (gate on a.exit == 0): local a = run{cmd={\"zig\",\"fmt\",\"--check\"," ++
     "\"src/main.zig\"}, expect=\"any\"}; local b = check{paths={\"src/main.zig\"}, expect=\"any\"}; " ++
@@ -703,6 +719,7 @@ pub const DIRECT_PATTERNS_RO =
     "\n" ++
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
+    RECIPE_SYMBOLS ++
     "- Hits->files & batch diff (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "return { hits = g, files = read{qid=g.qid}, diff = git{staged=true, hunks=true} }.\n" ++
     RECIPE_RUNS ++
@@ -725,8 +742,14 @@ pub const DIRECT_CORE_EDIT =
     "no old text; replace=\"\" deletes; replace=\"\\n\" leaves 1 empty line. edits={{...}} " ++
     "batches disjoint pre-call ops in any order (applied bottom-up); later lines renumber. " ++
     "seen=true skips read check (check{}/compiler/diff lines only).\n" ++
-    "  bulk: edit{path|glob|qid, steps={{find, with, regex?=false}}, expect=N, dry?}: replaces " ++
-    "every match across files; top-level expect=N = total changes (mismatch throws, no write).\n" ++
+    "  bulk (<=1 MiB/file; larger files use positional edits={...}, <=64/call):\n" ++
+    "    replace-all: edit{path|paths|glob|qid, find=\"old\", with=\"new\", regex?=false, " ++
+    "kinds?={\"code\"|\"comment\"|\"string\"}, expect?, dry?}: replaces every match of find with " ++
+    "with (single pattern -- no steps needed).\n" ++
+    "    multi-step: edit{path|paths|glob|qid, steps={{find, with, regex?, kinds?}|" ++
+    "{insert, after?|before?, last?, unless?}|{delete}}, expect?, dry?}: sequential passes.\n" ++
+    "    expect?=N is optional & top-level only (never inside steps); omit expect unless " ++
+    "guarding an exact known count (never guess -- use dry=true to preview counts first).\n" ++
     "- write{path, content} -> string receipt (not table; creates/replaces); " ++
     "write{path, append=\"text\"}.\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} | git{staged?, hunks?, base?, range?} " ++

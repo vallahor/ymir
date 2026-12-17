@@ -822,7 +822,8 @@ test "codemode description: structural integrity guards against prompt truncatio
 
     // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
     const main_desc = try build(arena, .{ .form = .main });
-    try testing.expect(main_desc.len >= 9_500 and main_desc.len <= 14_000);
+    // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
+    try testing.expect(main_desc.len >= 9_500 and main_desc.len <= 16_000);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
@@ -848,7 +849,7 @@ test "codemode description: structural integrity guards against prompt truncatio
         main_desc,
         "local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan,id,text}",
     ) != null);
-    try testing.expect(std.mem.find(u8, main_desc, "bulk:") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "bulk (<=1 MiB/file") != null);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
     try testing.expect(std.mem.find(u8, main_desc, "workflow.start or subagent .run IDs") != null);
 
@@ -884,7 +885,12 @@ test "codemode description: structural integrity guards against prompt truncatio
             std.mem.find(u8, desc, "list+receipt ({[1..n], items, total, text})") != null,
         );
     }
-    try testing.expect(std.mem.find(u8, main_desc, "top-level expect=N") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "top-level only") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "single pattern -- no steps needed") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "omit expect unless guarding") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "AST jump & callers (symbols{} > grep/read)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "callers:{path,line,enclosing,callee,snippet}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "kinds={\"code\"}") != null);
 }
 
 test "codemode description: error forms, result states and the cuts of their recipes" {

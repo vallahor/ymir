@@ -107,11 +107,11 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "symbols",
         .kind = .builtin,
-        .summary = "Query symbol definitions, references, callers, imports, or calls using shared " ++
-            "QueryOpts (kind=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\"). " ++
+        .summary = "AST query for symbol definitions (line..end_line), references, callers " ++
+            "(snippet), imports (target/resolved_path), or calls without comment/string noise. " ++
             "Returns {rows, count, more, qid, text}.",
         .signature = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, where?, select?, order?, limit?, continue?, schema?}",
-        .example = "local r = symbols{kind=\"refs\", name=\"parse\", path=\"src\"}",
+        .example = "local r = symbols{kind=\"callers\", name=\"parse\", path=\"src\"}",
         .tags = &.{ "symbols", "defs", "refs", "callers", "imports", "calls", "ast" },
         .args = &.{ "kind", "path", "name", "glob", "lang", "where", "select", "order", "limit", "continue", "schema" },
     },
@@ -149,19 +149,21 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "edit",
         .kind = .builtin,
         .summary = "Edit files by line range (optional N#tag anchor), insert before/after, " ++
-            "apply bottom-up edits={...} (seen=\"lint\"|true, force=true), or multi-file regex.",
+            "bottom-up edits={...} (<=64/call), or bulk replace-all (find/with, kinds, optional " ++
+            "top-level expect?, dry=true; <=1 MiB/file).",
         .signature = "edit{path, lines={a,b}, replace=..., seen?, force?} | " ++
             "edit{path, line=N, before|after=..., seen?, force?} | " ++
-            "edit{path, edits={{...}}, seen?, force?} | edit{glob|paths|qid, find, with, expect?}",
-        .example = "edit{path=\"src/a.zig\", lines={\"10#a3\",\"12#f1\"}, " ++
-            "replace=\"const x = 2;\"}",
+            "edit{path, edits={{...}}, seen?, force?} | " ++
+            "edit{path|paths|glob|qid, find, with, regex?, kinds?, expect?, dry?}",
+        .example = "edit{path=\"src/a.zig\", find=\"old\", with=\"new\", kinds={\"code\"}}",
         .tags = &.{
             "replace",    "lines",   "line", "before", "after", "regex", "patch", "modify",
-            "substitute", "rewrite", "sed",  "seen",   "lint",  "force", "tag",
+            "substitute", "rewrite", "sed",  "seen",   "lint",  "force", "tag",   "bulk",
         },
         .args = &.{
-            "path", "lines", "line", "replace", "before", "after", "edits", "seen", "force",
-            "glob", "paths", "qid",  "find",    "with",   "steps",
+            "path", "lines", "line", "replace", "before", "after", "edits", "seen",  "force",
+            "glob", "paths", "qid",  "find",    "with",   "steps", "regex", "kinds", "expect",
+            "dry",
         },
     },
     .{

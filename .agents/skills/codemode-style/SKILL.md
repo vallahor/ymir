@@ -61,11 +61,59 @@ local g = grep{pattern="GUIDE_HINT_MAX", path="server/src/agent"}
 return {hits = g, files = read{qid=g.qid}}
 ```
 
-For bulk literal/regex edits across discovered files:
+For bulk literal/regex replace-all across discovered files (use direct `find`/`with` for a single
+pattern; `expect?` is optional — never guess a count):
 
 ```lua
 local g = grep{pattern="OLD_SYM", path="server/src"}
-return edit{qid=g.qid, steps={{find="OLD_SYM", with="NEW_SYM"}}, expect=g.total}
+return edit{qid=g.qid, find="OLD_SYM", with="NEW_SYM"}
+```
+
+### CM2b. Prefer `symbols{}` (AST) over `grep{}`/`read{}` for defs, callers, refs, and imports
+
+`symbols{}` parses ASTs and skips comment/string noise. Columns by `kind`:
+- `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text`
+- `refs`: `path, line, name, enclosing, kind, text`
+- `callers`: `path, line, enclosing, callee, snippet`
+- `imports`: `path, line, target, kind, resolved_path`
+- `calls`: `path, line, callee, enclosing, text`
+
+Jump straight to a definition's exact lines and inspect real callers in 1 call:
+
+```lua
+local s = symbols{path="server/src", name="render_call"}
+local d = s.rows[1]
+return {
+  def = d,
+  code = d and read{path=d.path, lines={d.line, d.end_line}},
+  callers = symbols{kind="callers", name="render_call", path="server/src"}
+    :pick({"path", "line", "enclosing", "snippet"}),
+}
+```
+
+Surgical AST-scoped rename (`symbols{kind="refs"}` -> `edit{qid=...}` with `kinds={"code"}`):
+
+```lua
+local refs = symbols{kind="refs", name="old_helper", path="server/src", glob="*.zig"}
+return {
+  edited = edit{
+    qid = refs.qid,
+    find = [=[\bold_helper\b]=],
+    with = "new_helper",
+    regex = true,
+    kinds = {"code"},
+  },
+  check = check{paths = refs:uniq("path"):map("path")},
+}
+```
+
+Module-boundary import audit (`kind="imports"`):
+
+```lua
+return {
+  violations = symbols{kind="imports", path="ui/ymui", where={target={contains="sdl"}}},
+  top_imports = symbols{kind="imports", path="server/src/codemode"}:count_by("target", 15),
+}
 ```
 
 ### CM3. Read a definition whole, or read <=800L files whole once
@@ -185,6 +233,31 @@ edit{
     {lines = {"10#a1", "10#a1"}, replace = [=edit[    const limit: u32 = 8;]=edit]},
     {line = "24#b2", after = [=edit[    const retry_max: u32 = 3;]=edit]},
   },
+}
+```
+### CM7b. Bulk replace-all (`edit{}` with `find`/`with` or `steps`)
+
+- **Single pattern replace-all (no `steps` needed):** replaces every occurrence of `find` with `with`
+  in one file (`path=`) or many (`paths=`/`glob=`/`qid=`). Add `kinds={"code"}` to skip comments and
+  strings via Tree-sitter.
+- **`expect?` is optional and top-level only (never inside `steps`):** omit `expect` unless you need
+  an exact-count guard from a known count (never guess a number — use `dry=true` to preview exact
+  counts without writing).
+- **Large files (`>1 MiB`):** bulk edit skips files over 1 MiB; use positional `edit{path, edits={...}}`
+  (at most 64 edits per call).
+
+```lua
+-- Replace every match in one file (no steps wrapper, no guessed expect):
+edit{path="server/src/a.zig", find="old_name", with="new_name", kinds={"code"}}
+
+-- Preview multi-step counts first with dry=true, then apply:
+local plan = edit{
+  path = "server/src/a.zig",
+  steps = {
+    {find = "old_a", with = "new_a"},
+    {find = "old_b", with = "new_b"},
+  },
+  dry = true,
 }
 ```
 
