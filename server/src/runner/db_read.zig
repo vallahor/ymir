@@ -5607,9 +5607,11 @@ test "db read: strict default db names and table lists stay in sync with prompts
         for (default_table_names(named_db)) |table_name| {
             try testing.expect(std.mem.find(u8, query_sig, table_name) != null);
             try testing.expect(std.mem.find(u8, db_card, table_name) != null);
-            try testing.expect(std.mem.find(u8, direct_core, table_name) != null);
-            try testing.expect(std.mem.find(u8, direct_ro, table_name) != null);
         }
+    }
+    // The cores name the card that holds the tables.
+    for ([_][]const u8{ direct_core, direct_ro }) |core| {
+        try testing.expect(std.mem.find(u8, core, "help{load=\"db\"}") != null);
     }
 
     var tmp = testing.tmpDir(.{});

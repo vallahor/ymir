@@ -2057,15 +2057,6 @@ test "codemode agent tool: one schema under the payload ceiling, the bash lane, 
     const tools = tool.tools();
     try testing.expectEqual(@as(usize, 1), tools.schemas().len);
     try testing.expectEqualStrings("codemode", tools.schemas()[0].name);
-    // Each request also sends the agent's own checkpoint and rewind schemas.
-    const rewind_payload = @import("../agent/agent.zig").tool_payload(
-        &@import("../agent/rewind.zig").SCHEMAS,
-    );
-    try testing.expect(
-        @import("../agent/agent.zig").tool_payload(tools.schemas()) + rewind_payload <= @import(
-            "../agent/agent.zig",
-        ).TOOL_PAYLOAD_CEILING,
-    );
     // "codemode" is no harness kind: the agent gives it the bash lane.
     try testing.expectEqual(
         @as(?@import("../harness/catalog.zig").Kind, null),

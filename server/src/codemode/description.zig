@@ -229,7 +229,7 @@ const GIT_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- git{", .sources = &CORE_PIECES },
     .{
         .op = .replace,
-        .needle = "if a.ok and b.ok then git{\"add\", \"-A\"}; " ++
+        .needle = "if a.exit == 0 and b.ok then git{\"add\", \"-A\"}; " ++
             "git{\"commit\", \"-m\", \"Fix formatting\"} end; ",
         .sources = &.{prompts.DIRECT_PATTERNS_EDIT},
     },
@@ -588,7 +588,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "Strict API -- discover, never guess") != null);
         try testing.expect(std.mem.find(u8, desc, "emit .text, not only .ok/counts") != null);
         try testing.expect(std.mem.find(u8, desc, "Fan-out/collect") != null);
-        try testing.expect(std.mem.find(u8, desc, "Nested JSONL+count") != null);
+        try testing.expect(std.mem.find(u8, desc, "Chaining with `:`") != null);
         try testing.expect(std.mem.find(
             u8,
             desc,
@@ -663,33 +663,12 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "CLOSED WORLD: ONLY these 4 built-in DBs and ONLY these listed singular tables exist",
+            "Tables, limits and the cell cap: help{load=\"db\"}",
         ) != null);
         try testing.expect(std.mem.find(
             u8,
             desc,
             "ALWAYS call schema=true before any sql=",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "ymir: ask_log|kv|model_price|queue|usage_ledger",
-        ) != null);
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "session: agent_message|event|inbox|item|meta|policy_event|provider_request|queue|" ++
-                "setting",
         ) != null);
     }
     try testing.expect(std.mem.find(
@@ -1005,11 +984,12 @@ test "codemode description: error forms, result states and the cuts of their rec
         "a failed check or tests call does not throw, so try changes nothing there",
         "expect=\"any\", for run, git, check and tests: the failed result keeps exit, tail and ms",
         "pcall(f, x) -> ok, value",
-        "return { a = try(read{path=\"src/a.zig\"}), b = try(query{from=\"runs\", limit=5}) }",
+        "return { a = try(read{path=\"src/a.zig\"}), b = try(read{path=\"src/b.zig\"}) }",
         "return flat_map(paths, function(p) return try(filter(read{path=p}, " ++
             "{match=\"TODO\"})) end)",
         "function(x) return x.res.ok == false end",
-        "count_by(try(grep{pattern=\"TODO\", path=\"src\"}), \"path\", 15)",
+        "return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", path=p}) end)" ++
+            ":count_by(\"path\", 15)",
         "take(sort_by(try(query{from=\"files\", path=\"src\"}), \"lines\", \"desc\"), 10)",
         // A command that still runs is not a pass.
         "its result is ok=true, exit=-1, state=\"running\" with job=J",
@@ -1020,7 +1000,8 @@ test "codemode description: error forms, result states and the cuts of their rec
         "tests{packages?, names?, expect?} -> {ok,passed,failed,exit,text}",
         "a check result has no .exit field",
         // The rows whose fields can be absent.
-        "rows: {path,kind,depth,mtime,lang?,lines?,bytes?,ext?}",
+        "rows: {path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?}",
+        "kind and depth are present only with depth=",
         "{items={{n,at,role,tool?,is_error,text}},more,text}",
         // filter: the keyword key, and the op that matches nothing.
         "{field={[\"in\"]={\"a\",\"b\"}}}",
@@ -1028,6 +1009,12 @@ test "codemode description: error forms, result states and the cuts of their rec
         "sorted by key name",
         "A call that throws (a refused edit, a missing file, an unknown argument) stops the " ++
             "script at once",
+        // The values that have no ok field, and the call that loses its fields in try.
+        "only a plain list has ok == nil",
+        ".ok on a string or a number throws",
+        "a failed run inside try loses exit, tail and ms",
+        // A run with no timeout passes on exit 0, not on ok.
+        "never r.ok alone",
     };
     const absent = [_][]const u8{
         "no .exit field; emit .text",
@@ -1036,6 +1023,9 @@ test "codemode description: error forms, result states and the cuts of their rec
         "with no ? are never nil",
         "local ok, r = pcall(fn, x)",
         "|ge|in (",
+        "a plain list or a string has ok == nil",
+        "a failed run or git inside try",
+        "if a.ok and b.ok",
     };
     for (forms) |opts| {
         const desc = try build(arena, opts);
@@ -1051,7 +1041,7 @@ test "codemode description: error forms, result states and the cuts of their rec
     }
 
     // The edit form commits after the 2 checks pass; a read-only form has no commit.
-    const commit = "if a.ok and b.ok then git{\"add\", \"-A\"}";
+    const commit = "if a.exit == 0 and b.ok then git{\"add\", \"-A\"}";
     const edit_desc = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.find(u8, edit_desc, commit) != null);
     try testing.expect(std.mem.find(u8, edit_desc, "replace=\"\" deletes the range") != null);
