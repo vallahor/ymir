@@ -86,6 +86,117 @@ pub const Cache = struct {
     }
 };
 
+/// A compiled regex + reusable Pike VM for repeated boolean matching across many subjects
+/// without re-validating syntax or re-allocating VM buffers per row.
+pub const Matcher = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator.State,
+    pattern: []const u8,
+    base_flags: pike.Flags,
+    multiline: bool,
+    unicode_prog: ?pike.Program = null,
+    unicode_vm: ?pike.Machine = null,
+    byte_prog: ?pike.Program = null,
+    byte_vm: ?pike.Machine = null,
+
+    pub fn compile(
+        gpa: Allocator,
+        pattern_in: []const u8,
+        options: ExecOptions,
+    ) (ExecError || Allocator.Error)!Matcher {
+        if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
+        const split = split_inline_flags(pattern_in);
+        const pattern = split.pattern;
+        var flags: pike.Flags = .{ .hash_comments = options.hash_comments };
+        var multiline = false;
+        for (split.flags) |c| switch (c) {
+            'i' => flags.case_insensitive = true,
+            'x' => flags.ignore_whitespace = true,
+            'b' => flags.unicode = false,
+            'm' => multiline = true,
+            else => return error.UnknownFlag,
+        };
+        try check_syntax(pattern);
+        if (!std.unicode.utf8ValidateSlice(pattern)) flags.unicode = false;
+
+        var mem: std.heap.ArenaAllocator = .init(gpa);
+        errdefer mem.deinit();
+        const arena = mem.allocator();
+        const key = try arena.dupe(u8, pattern);
+        const prog = try compile_program(arena, key, flags);
+        var vm = try pike.Machine.init(gpa, &prog, RUN_BYTES);
+        errdefer vm.deinit(gpa);
+
+        var matcher: Matcher = .{
+            .gpa = gpa,
+            .arena = mem.state,
+            .pattern = key,
+            .base_flags = flags,
+            .multiline = multiline,
+        };
+        if (flags.unicode) {
+            matcher.unicode_prog = prog;
+            matcher.unicode_vm = vm;
+        } else {
+            matcher.byte_prog = prog;
+            matcher.byte_vm = vm;
+        }
+        return matcher;
+    }
+
+    pub fn deinit(matcher: *Matcher) void {
+        if (matcher.unicode_vm) |*vm| vm.deinit(matcher.gpa);
+        if (matcher.byte_vm) |*vm| vm.deinit(matcher.gpa);
+        matcher.arena.promote(matcher.gpa).deinit();
+        matcher.* = undefined;
+    }
+
+    fn ensure_byte(matcher: *Matcher) (ExecError || Allocator.Error)!void {
+        if (matcher.byte_prog != null) return;
+        var byte_flags = matcher.base_flags;
+        byte_flags.unicode = false;
+        var mem = matcher.arena.promote(matcher.gpa);
+        const prog = compile_program(mem.allocator(), matcher.pattern, byte_flags) catch |err| {
+            matcher.arena = mem.state;
+            return err;
+        };
+        matcher.arena = mem.state;
+        const vm = try pike.Machine.init(matcher.gpa, &prog, RUN_BYTES);
+        matcher.byte_prog = prog;
+        matcher.byte_vm = vm;
+    }
+
+    pub fn is_match(matcher: *Matcher, s: []const u8) (ExecError || Allocator.Error)!bool {
+        const use_unicode = matcher.base_flags.unicode and std.unicode.utf8ValidateSlice(s);
+        if (!use_unicode) try matcher.ensure_byte();
+        const prog = if (use_unicode) &matcher.unicode_prog.? else &matcher.byte_prog.?;
+        const vm = if (use_unicode) &matcher.unicode_vm.? else &matcher.byte_vm.?;
+        const ops = prog.ops;
+        var cells: usize = 0;
+        var line_start: usize = 0;
+        while (line_start <= s.len) {
+            var line_end = s.len;
+            if (matcher.multiline) {
+                if (std.mem.findScalar(u8, s[line_start..], '\n')) |nl| {
+                    line_end = line_start + nl;
+                }
+            }
+            const seg = s[line_start..line_end];
+            if ((seg.len + 1) * ops > RUN_CELLS) return error.SubjectTooLarge;
+            const r = pike.run(matcher.gpa, vm, prog, seg, 0, use_unicode) catch |e| switch (e) {
+                error.Over => return error.MemoryLimit,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (r.matched) return true;
+            cells += (r.stop + 1) * ops;
+            if (cells > CALL_CELLS) return error.WorkLimit;
+            if (!matcher.multiline) break;
+            line_start = line_end + 1;
+        }
+        return false;
+    }
+};
+
 /// The matches of pattern in s from byte init (0-based), at most
 /// max_matches. out gets, per match, the byte offsets (start, end; -1 when a group did not
 /// take part) of the whole match and of each group. flags: i (ignore case), x (ignore spaces),

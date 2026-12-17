@@ -239,6 +239,18 @@ pub const Eval = struct {
     /// t:k(...) when t[k] is nil: the embedder's method of a table (codemode: the list
     /// helpers, so {"a"}:map(f) is map({"a"}, f)). t.k stays nil. null: nil.
     on_table_method: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
+    /// Cached table of data-helper methods registered by `data_helpers.register`.
+    list_methods: TableId = .none,
+    /// Embedder hook for compiled data-helper chains (`ir.Tag.pipe`). Returning null falls back
+    /// to standard unfused method/global calls.
+    on_pipe: ?*const fn (
+        ev: *Eval,
+        base: Value,
+        first_is_global: bool,
+        first_callee: Value,
+        stages: []const PipeStageDesc,
+        args: []const Value,
+    ) Error!?Value = null,
     /// True while t:k(...) looks up k: an embedder gives methods there that t.k does not give.
     in_method_lookup: bool = false,
     cs: CallStack = .{},
@@ -1829,9 +1841,133 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]cons
                 }
             },
             .try_leave => if (pc - 1 == stop) return null,
+            .pipe => try run_pipe(ev, &f, a, b, c, lines, datas),
         }
     }
     return null;
+}
+
+pub const PipeStageDesc = struct {
+    stage: ir.PipeStage,
+    arg_count: u8,
+    name: u32,
+    src: NodeId,
+    line: i32,
+};
+
+fn run_pipe(
+    ev: *Eval,
+    f: *const ir.Fn,
+    a: u32,
+    b: u32,
+    want: u32,
+    lines: []const i32,
+    datas: []const ast.Data,
+) Error!void {
+    const stage_count = f.extra[b];
+    assert(stage_count >= 2 and stage_count <= ir.PIPE_STAGES_MAX);
+    const flags = f.extra[b + 1];
+    const first_is_global = (flags & 1) != 0;
+    const is_tail = (flags & 2) != 0;
+
+    var stages: [ir.PIPE_STAGES_MAX]PipeStageDesc = undefined;
+    var total_args: usize = 0;
+    var pos: usize = b + 2;
+    for (0..stage_count) |i| {
+        const packed_meta = f.extra[pos];
+        const arg_count: u8 = @intCast(packed_meta & 0xff);
+        const src = f.extra[pos + 2];
+        stages[i] = .{
+            .stage = @fromBackingInt(@intCast(@as(u8, @intCast(packed_meta >> 8)))),
+            .arg_count = arg_count,
+            .name = f.extra[pos + 1],
+            .src = src,
+            .line = lines[src],
+        };
+        total_args += arg_count;
+        pos += 3;
+    }
+
+    const r = regs_of(ev);
+    const first_callee = if (first_is_global) r[a] else NIL;
+    const base_val = r[a + 1];
+    var arg_vals: [ir.PIPE_STAGES_MAX * ir.PIPE_ARGS_MAX]Value = undefined;
+    for (0..total_args) |i| arg_vals[i] = r[a + 2 + i];
+
+    if (ev.cs.top != .none) ev.cs.line = stages[0].line;
+    ev.call_discard = want == 0;
+    if (ev.on_pipe) |hook| {
+        if (try hook(
+            ev,
+            base_val,
+            first_is_global,
+            first_callee,
+            stages[0..stage_count],
+            arg_vals[0..total_args],
+        )) |res| {
+            if (want == ir.OPEN) {
+                const out = try vals_result(ev, 1);
+                out[0] = res;
+                ev.open = out;
+                return;
+            }
+            for (regs_of(ev)[a..][0..want], 0..) |*x, i| x.* = if (i == 0) res else NIL;
+            return;
+        }
+    }
+
+    // Fallback: execute each stage as an ordinary Lua global/method call.
+    var cur = base_val;
+    var arg_off: usize = 0;
+    var call_buf: [ir.PIPE_ARGS_MAX + 1]Value = undefined;
+    for (stages[0..stage_count], 0..) |st, si| {
+        const site = site_at(lines, datas, st.src);
+        const callee = if (si == 0 and first_is_global)
+            first_callee
+        else blk: {
+            const k = eval_ast.name_key(ev.cur(), st.name);
+            const prev_method = ev.in_method_lookup;
+            ev.in_method_lookup = true;
+            defer ev.in_method_lookup = prev_method;
+            var v = try index_key(ev, cur, k, site);
+            if (v.kind == .nil and cur.kind == .table) {
+                if (ev.on_table_method) |on_method| {
+                    v = try on_method(ev, cur.u.t, value.str_value(k.s));
+                }
+            }
+            break :blk v;
+        };
+        call_buf[0] = cur;
+        for (0..st.arg_count) |j| call_buf[1 + j] = arg_vals[arg_off + j];
+        arg_off += st.arg_count;
+        const call_args = call_buf[0 .. 1 + st.arg_count];
+        if (ev.cs.top != .none) ev.cs.line = st.line;
+        try tick(ev, st.line);
+        const is_last = si == stage_count - 1;
+        ev.lua_call = true;
+        ev.call_site = st.src;
+        ev.call_discard = is_last and want == 0;
+        ev.tail_call = is_last and is_tail;
+        const results = blk: {
+            if (callee.kind == .function) {
+                break :blk try call_function(ev, callee.u.func, call_args);
+            }
+            const t = try meta.call_target(ev, callee, call_args) orelse
+                return call_error(ev, st.src, callee);
+            break :blk try call_function(ev, t.f, t.args);
+        };
+        if (is_last) {
+            if (want == ir.OPEN) {
+                ev.open = results;
+                return;
+            }
+            for (regs_of(ev)[a..][0..want], 0..) |*x, i| {
+                x.* = if (i < results.len) results[i] else NIL;
+            }
+            return;
+        }
+        cur = if (results.len > 0) results[0] else NIL;
+    }
 }
 
 /// No `try_leave` stops the run (`run_ir`).

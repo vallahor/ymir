@@ -520,6 +520,23 @@ pub fn build(b: *std.Build) void {
         "bench_lua_parse",
         "Run the Lua parse bench (REPS and FILE... after --)",
     ).dependOn(&parse_bench_run.step);
+    const data_helpers_bench_mod = b.createModule(.{
+        .root_source_file = b.path("server/src/data_helpers_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const data_helpers_bench = b.addExecutable(.{
+        .name = "data-helpers-bench",
+        .root_module = data_helpers_bench_mod,
+    });
+    const data_helpers_bench_run = b.addRunArtifact(data_helpers_bench);
+    data_helpers_bench_run.addPassthruArgs();
+    data_helpers_bench_run.setCwd(b.path("."));
+    b.step(
+        "bench_data_helpers",
+        "Run the codemode data_helpers bench (REPS and ROWS after --)",
+    ).dependOn(&data_helpers_bench_run.step);
     // The subagent list bench: the read behind subagents/list on a project.db of many runs.
     const subagent_list_bench = b.addExecutable(.{
         .name = "subagent-list-bench",

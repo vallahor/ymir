@@ -129,7 +129,31 @@ pub const Tag = enum(u8) {
     /// The end of a `try(expr)` expression (b: the argument count bits of its call). The
     /// protected run of `try_enter` stops here; the ordinary call passes it.
     try_leave,
+    /// Fused data-helper pipeline (`xs:filter(...):map(...):take(n)` or `filter(xs, ...):take(n)`).
+    /// R[a] gets c results (or OPEN); R[a+1] is base; R[a+2..] are stage args packed in order.
+    /// `extra[b]` holds stage_count, flags (bit 0: first_is_global, bit 1: tail), then 3 words per
+    /// stage: `(stage_tag << 8) | arg_count`, name StrId, call NodeId. Falls back to unfused calls
+    /// when `ev.on_pipe` is null or declines.
+    pipe,
 };
+
+/// Data helpers eligible for compile-time pipeline fusion (`Tag.pipe`).
+pub const PipeStage = enum(u8) {
+    filter,
+    map,
+    take,
+    first,
+    count,
+    sort_by,
+    count_by,
+    uniq,
+    sum,
+    stats,
+    join,
+};
+
+pub const PIPE_STAGES_MAX: usize = 8;
+pub const PIPE_ARGS_MAX: usize = 3;
 
 pub const Inst = struct {
     tag: Tag,
@@ -497,9 +521,151 @@ const Lower = struct {
         return std.mem.eql(u8, eval_ast.name_text(l.c, l.data(callee).rhs), TRY_NAME);
     }
 
+    /// Side-effect-free expression check for pipeline stage arguments (depth-bounded).
+    /// `allow_local` is only true for stage 0: later stages cannot read locals upfront because
+    /// earlier callbacks or custom methods may mutate captured locals before the later stage runs.
+    fn is_pure_expr(l: *const Lower, id: NodeId, depth: u32, allow_local: bool) bool {
+        if (depth >= 16) return false;
+        const d = l.data(id);
+        return switch (l.kind(id)) {
+            .nil, .true, .false, .int, .float, .string, .function => true,
+            .local => allow_local,
+            .paren => l.is_pure_expr(d.lhs, depth + 1, allow_local),
+            .unary => l.c.nodes.items(.op)[id] == .neg and
+                (l.kind(d.lhs) == .int or l.kind(d.lhs) == .float),
+            .table => blk: {
+                const vals = l.kids(id, .list);
+                const keys = l.kids(id, .list2);
+                for (vals, keys, 0..) |v, k, i| {
+                    if (k == 0 and i == vals.len - 1 and l.is_multi(v)) break :blk false;
+                    if (k != 0 and !l.is_pure_expr(k, depth + 1, allow_local)) break :blk false;
+                    if (!l.is_pure_expr(v, depth + 1, allow_local)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    const CollectedStage = struct {
+        stage: PipeStage,
+        name: u32,
+        call_node: NodeId,
+        args: []const NodeId,
+    };
+
+    /// Recognizes a chain of 2..PIPE_STAGES_MAX fusible helper calls and emits one `Tag.pipe`.
+    fn try_pipe(l: *Lower, id: NodeId, dst: ?u32, want: u32, tail: bool) Fail!bool {
+        if (l.kind(id) != .method_call) return false;
+        var rev_stages: [PIPE_STAGES_MAX]CollectedStage = undefined;
+        var count: usize = 0;
+        var cur: NodeId = id;
+        var base_expr: NodeId = 0;
+        var first_is_global = false;
+        var first_global_node: NodeId = 0;
+
+        while (true) {
+            if (count >= PIPE_STAGES_MAX) return false;
+            if (l.kind(cur) == .method_call) {
+                const name_id = eval_ast.field(l.c, cur, .name);
+                const name = eval_ast.name_text(l.c, name_id);
+                const st = std.meta.stringToEnum(PipeStage, name) orelse break;
+                const args = l.kids(cur, .list);
+                if (args.len > PIPE_ARGS_MAX) return false;
+                if (args.len > 0 and l.is_multi(args[args.len - 1])) return false;
+                rev_stages[count] = .{
+                    .stage = st,
+                    .name = name_id,
+                    .call_node = cur,
+                    .args = args,
+                };
+                count += 1;
+                cur = l.data(cur).lhs;
+                while (l.kind(cur) == .paren) cur = l.data(cur).lhs;
+                continue;
+            }
+            if (l.kind(cur) == .call and count >= 1) {
+                const callee = l.data(cur).lhs;
+                if (l.kind(callee) == .global and l.data(callee).lhs == 0) {
+                    const name_id = l.data(callee).rhs;
+                    const name = eval_ast.name_text(l.c, name_id);
+                    if (std.meta.stringToEnum(PipeStage, name)) |st| {
+                        const args = l.kids(cur, .list);
+                        if (args.len >= 1 and args.len <= PIPE_ARGS_MAX + 1 and
+                            !l.is_multi(args[args.len - 1]))
+                        {
+                            rev_stages[count] = .{
+                                .stage = st,
+                                .name = name_id,
+                                .call_node = cur,
+                                .args = args[1..],
+                            };
+                            count += 1;
+                            base_expr = args[0];
+                            first_is_global = true;
+                            first_global_node = callee;
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if (count < 2) return false;
+        if (!first_is_global) base_expr = cur;
+        // Stage 0 args may read locals (no side effects or errors before lookup). Later stages
+        // must be pure literals/closures so callbacks or custom methods cannot invalidate them.
+        for (rev_stages[count - 1].args) |e| {
+            if (!l.is_pure_expr(e, 0, true)) return false;
+        }
+        for (rev_stages[0 .. count - 1]) |s| {
+            for (s.args) |e| {
+                if (!l.is_pure_expr(e, 0, false)) return false;
+            }
+        }
+
+        const mark = l.top;
+        var base: u32 = undefined;
+        if (dst != null and dst.? >= l.nslots and want != OPEN and dst.? + @max(want, 1) == l.top) {
+            base = dst.?;
+            l.top = base + 1;
+        } else {
+            if (want > 1 and want != OPEN) assert(dst == null);
+            base = l.alloc(1);
+        }
+        if (first_is_global) try l.expr(first_global_node, base);
+        try l.expr(base_expr, l.alloc(1));
+
+        const extra_idx: u32 = @intCast(l.extra.items.len);
+        const flags: u32 = @as(u32, @intFromBool(first_is_global)) |
+            (@as(u32, @intFromBool(tail)) << 1);
+        try l.extra.append(l.arena, @intCast(count));
+        try l.extra.append(l.arena, flags);
+        var idx = count;
+        while (idx > 0) {
+            idx -= 1;
+            const s = rev_stages[idx];
+            for (s.args) |e| {
+                try l.expr(e, l.alloc(1));
+            }
+            const stage_bits = @as(u32, @backingInt(s.stage)) << 8;
+            const packed_meta = stage_bits | @as(u32, @intCast(s.args.len));
+            try l.extra.append(l.arena, packed_meta);
+            try l.extra.append(l.arena, s.name);
+            try l.extra.append(l.arena, s.call_node);
+        }
+        _ = try l.emit(.pipe, base, extra_idx, want, id);
+        l.top = mark;
+        if (dst) |r| {
+            if (r != base and want == 1) _ = try l.emit(.move, r, base, 0, id);
+        }
+        return true;
+    }
+
     /// A call. dst null: the results go nowhere or to the open list (want OPEN). want > 1:
     /// dst is the first of `want` registers at the top.
     fn call(l: *Lower, id: NodeId, dst: ?u32, want: u32, tail: bool) Fail!void {
+        if (try l.try_pipe(id, dst, want, tail)) return;
         const d = l.data(id);
         const list = l.kids(id, .list);
         const mark = l.top;
