@@ -631,7 +631,9 @@ test "reconnect receiver: a late prompt reply leaves the draft and does not send
     try s.frames(titles);
     try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
     try testing.expectEqual(late + 1, s.client.next_id);
-    try testing.expectEqualStrings("submit failed: Timeout", s.app.composer.notice());
+    try io.sleep(.fromMilliseconds(65), .awake);
+    _ = try link.drain_async(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try testing.expectEqualStrings("turn/start failed: Timeout", s.app.composer.notice());
     s.reset();
     try write_reply(s.peer.?, late, "{\"item\":\"prompt\",\"seq\":8,\"queued\":false}");
     _ = try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT);

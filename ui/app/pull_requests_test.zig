@@ -48,6 +48,7 @@ const Screen = struct {
     fn init(s: *Screen, project: bool) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
+        try s.app.set_current("main");
         s.ctx = try ymui.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.renderer = .init(gpa, .pixels(.{ .width = 1400, .height = 330 }, 1));

@@ -3628,7 +3628,7 @@ fn cancel_pending_dialogs(app: *App, client: *Client, arena: Allocator) Error!vo
     for (pending.slice()) |entry| {
         const session = try arena.dupe(u8, entry.session());
         const request = try arena.dupe(u8, entry.request());
-        var decision_obj: std.json.ObjectMap = .{};
+        var decision_obj: std.json.ObjectMap = .empty;
         try decision_obj.put(arena, "cancelled", .{ .bool = true });
         const params: wire.Params(.@"request/respond") = .{
             .session = session,
@@ -3700,7 +3700,7 @@ fn pin_draft_settings(
         mode_setting_name(m)
     else
         null;
-    var values: std.json.ObjectMap = .{};
+    var values: std.json.ObjectMap = .empty;
     if (model.len != 0) try values.put(arena, "model", .{ .string = model });
     if (!thinking_ro and level.len != 0) {
         try values.put(arena, "thinking", .{ .string = level });
@@ -4032,7 +4032,7 @@ pub fn edit_context(
     current: wire.Value,
     edit: schema_file.ContextEdit,
 ) Allocator.Error!wire.Value {
-    var object: std.json.ObjectMap = .{};
+    var object: std.json.ObjectMap = .empty;
     if (current == .object) object = try current.object.clone(arena);
     errdefer object.deinit(arena);
     const key = @tagName(edit.limit);
@@ -4515,10 +4515,10 @@ fn write_sandbox(
             if (!rev.scope.allows_secret_grants()) return;
             const list = app.sandbox_view.grants.getPtr(rev.scope);
             if (rev.index >= list.count) return;
-            var arr = std.json.Array.init(arena);
+            var arr: std.json.Array = .empty;
             for (list.slice(), 0..) |grant, idx| {
                 if (idx == rev.index) continue;
-                try arr.append(.{ .string = try arena.dupe(u8, grant.slice()) });
+                try arr.append(arena, .{ .string = try arena.dupe(u8, grant.slice()) });
             }
             const val: wire.Value = if (arr.items.len == 0) .null else .{ .array = arr };
             const params: wire.Params(.@"settings/write") = .{
@@ -4537,10 +4537,10 @@ fn write_sandbox(
             if (!rev.scope.allows_secret_grants()) return;
             const list = app.sandbox_view.policy_grants.getPtr(rev.scope);
             if (rev.index >= list.count) return;
-            var arr = std.json.Array.init(arena);
+            var arr: std.json.Array = .empty;
             for (list.slice(), 0..) |grant, idx| {
                 if (idx == rev.index) continue;
-                try arr.append(.{ .string = try arena.dupe(u8, grant.slice()) });
+                try arr.append(arena, .{ .string = try arena.dupe(u8, grant.slice()) });
             }
             const val: wire.Value = if (arr.items.len == 0) .null else .{ .array = arr };
             const params: wire.Params(.@"settings/write") = .{

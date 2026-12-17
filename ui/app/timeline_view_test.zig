@@ -6024,42 +6024,43 @@ const LONG_REPLY_BASELINE_S1 =
     \\text 40,305.5 48x16 role=ui color=text "quoted"
     \\text 96,305.5 32x16 role=bold color=strong "note"
     \\border 24,347.25 592x1 color=border kind=thin radius=none width=0,0,1,0
-    \\scissor_start 24,368.5 592x79
-    \\rectangle 24,368.5 592x79 color=title_bar radius=card tag=markdown_fence
-    \\text 38,374.5 16x16 role=ui color=muted "▯" icon=file
-    \\text 38,396.5 144x16 role=mono color=text "const answer = 42;"
-    \\text 38,416 112x16 role=mono color=text "return answer;"
+    \\scissor_start 24,368.5 592x85
+    \\rectangle 24,368.5 592x85 color=title_bar radius=card tag=markdown_fence
+    \\text 38,377.5 16x16 role=ui color=muted "▯" icon=file
+    \\text 38,402.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 38,422 112x16 role=mono color=text "return answer;"
     \\scissor_end 0,0 0x0
-    \\rectangle 24,457.5 164x100.5 color=surface radius=round
-    \\scissor_start 24,457.5 90x33.5
-    \\text 36,466.25 32x16 role=bold color=text "Name"
+    \\rectangle 238,463.5 164x100.5 color=surface radius=round
+    \\rectangle 238,463.5 164x33.5 color=raised radius=round
+    \\scissor_start 238,463.5 90x33.5
+    \\text 250,472.25 32x16 role=bold color=text "Name"
     \\scissor_end 0,0 0x0
-    \\scissor_start 114,457.5 74x33.5
-    \\text 126,466.25 40x16 role=bold color=text "Value"
+    \\scissor_start 328,463.5 74x33.5
+    \\text 340,472.25 40x16 role=bold color=text "Value"
     \\scissor_end 0,0 0x0
-    \\scissor_start 24,491 90x33.5
-    \\text 36,499.75 40x16 role=ui color=text "alpha"
+    \\scissor_start 238,497 90x33.5
+    \\text 250,505.75 40x16 role=ui color=text "alpha"
     \\scissor_end 0,0 0x0
-    \\scissor_start 114,491 74x33.5
-    \\rectangle 126,499 42x17.5 color=text radius=chip
-    \\text 131,499.75 32x16 role=mono color=text "code"
+    \\scissor_start 328,497 74x33.5
+    \\rectangle 340,505 42x17.5 color=text radius=chip
+    \\text 345,505.75 32x16 role=mono color=text "code"
     \\scissor_end 0,0 0x0
-    \\scissor_start 24,524.5 90x33.5
-    \\text 36,533.25 32x16 role=bold color=strong "beta"
+    \\scissor_start 238,530.5 90x33.5
+    \\text 250,539.25 32x16 role=bold color=strong "beta"
     \\scissor_end 0,0 0x0
-    \\scissor_start 114,524.5 74x33.5
-    \\text 126,533.25 24x16 role=ui color=text "two"
+    \\scissor_start 328,530.5 74x33.5
+    \\text 340,539.25 24x16 role=ui color=text "two"
     \\scissor_end 0,0 0x0
-    \\border 24,457.5 164x100.5 color=border kind=thin radius=round width=1,1,1,1
-    \\scissor_end 0,0 0x0
-    \\scissor_start 24,16 592x1180
-    \\rectangle 114,457.5 1x100.5 color=border radius=none
+    \\border 238,463.5 164x100.5 color=border kind=thin radius=round width=1,1,1,1
     \\scissor_end 0,0 0x0
     \\scissor_start 24,16 592x1180
-    \\rectangle 24,491 164x1 color=border radius=none
+    \\rectangle 328,463.5 1x100.5 color=border radius=none
     \\scissor_end 0,0 0x0
     \\scissor_start 24,16 592x1180
-    \\rectangle 24,524.5 164x1 color=border radius=none
+    \\rectangle 238,497 164x1 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 24,16 592x1180
+    \\rectangle 238,530.5 164x1 color=border radius=none
     \\scissor_end 0,0 0x0
     \\
 ;
@@ -6098,42 +6099,43 @@ const LONG_REPLY_BASELINE_S2 =
     \\text 64,611 48x16 role=ui color=text "quoted"
     \\text 120,611 32x16 role=bold color=strong "note"
     \\border 48,694.5 1184x2 color=border kind=thin radius=none width=0,0,2,0
-    \\scissor_start 48,737 1184x158
-    \\rectangle 48,737 1184x158 color=title_bar radius=card tag=markdown_fence
-    \\text 76,749 32x32 role=ui color=muted "▯" icon=file
-    \\text 76,793 144x16 role=mono color=text "const answer = 42;"
-    \\text 76,832 112x16 role=mono color=text "return answer;"
+    \\scissor_start 48,737 1184x170
+    \\rectangle 48,737 1184x170 color=title_bar radius=card tag=markdown_fence
+    \\text 76,755 32x32 role=ui color=muted "▯" icon=file
+    \\text 76,805 144x16 role=mono color=text "const answer = 42;"
+    \\text 76,844 112x16 role=mono color=text "return answer;"
     \\scissor_end 0,0 0x0
-    \\rectangle 48,915 216x201 color=surface radius=round
-    \\scissor_start 48,915 114x67
-    \\text 72,940.5 32x16 role=bold color=text "Name"
+    \\rectangle 532,927 216x201 color=surface radius=round
+    \\rectangle 532,927 216x67 color=raised radius=round
+    \\scissor_start 532,927 114x67
+    \\text 556,952.5 32x16 role=bold color=text "Name"
     \\scissor_end 0,0 0x0
-    \\scissor_start 162,915 102x67
-    \\text 186,940.5 40x16 role=bold color=text "Value"
+    \\scissor_start 646,927 102x67
+    \\text 670,952.5 40x16 role=bold color=text "Value"
     \\scissor_end 0,0 0x0
-    \\scissor_start 48,982 114x67
-    \\text 72,1007.5 40x16 role=ui color=text "alpha"
+    \\scissor_start 532,994 114x67
+    \\text 556,1019.5 40x16 role=ui color=text "alpha"
     \\scissor_end 0,0 0x0
-    \\scissor_start 162,982 102x67
-    \\rectangle 186,998 52x35 color=text radius=chip
-    \\text 196,1007.5 32x16 role=mono color=text "code"
+    \\scissor_start 646,994 102x67
+    \\rectangle 670,1010 52x35 color=text radius=chip
+    \\text 680,1019.5 32x16 role=mono color=text "code"
     \\scissor_end 0,0 0x0
-    \\scissor_start 48,1049 114x67
-    \\text 72,1074.5 32x16 role=bold color=strong "beta"
+    \\scissor_start 532,1061 114x67
+    \\text 556,1086.5 32x16 role=bold color=strong "beta"
     \\scissor_end 0,0 0x0
-    \\scissor_start 162,1049 102x67
-    \\text 186,1074.5 24x16 role=ui color=text "two"
+    \\scissor_start 646,1061 102x67
+    \\text 670,1086.5 24x16 role=ui color=text "two"
     \\scissor_end 0,0 0x0
-    \\border 48,915 216x201 color=border kind=thin radius=round width=2,2,2,2
-    \\scissor_end 0,0 0x0
-    \\scissor_start 48,32 1184x2360
-    \\rectangle 162,915 2x201 color=border radius=none
+    \\border 532,927 216x201 color=border kind=thin radius=round width=2,2,2,2
     \\scissor_end 0,0 0x0
     \\scissor_start 48,32 1184x2360
-    \\rectangle 48,982 216x2 color=border radius=none
+    \\rectangle 646,927 2x201 color=border radius=none
     \\scissor_end 0,0 0x0
     \\scissor_start 48,32 1184x2360
-    \\rectangle 48,1049 216x2 color=border radius=none
+    \\rectangle 532,994 216x2 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 48,32 1184x2360
+    \\rectangle 532,1061 216x2 color=border radius=none
     \\scissor_end 0,0 0x0
     \\
 ;

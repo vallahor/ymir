@@ -1,7 +1,7 @@
 //! Bounded encoded image storage and an LRU of decoded RGBA textures.
 const std = @import("std");
 const ymui = @import("ymui");
-const wuffs = @import("wuffs_c");
+const stb = @import("stb_png");
 const ImageStore = @This();
 const assert = std.debug.assert;
 
@@ -322,77 +322,38 @@ pub fn decode(
     bytes: []const u8,
 ) std.mem.Allocator.Error!Decoded {
     if (bytes.len > limits.encoded_bytes_max) return .{ .failed = .encoded_limit };
-    const decoder = if (std.mem.startsWith(u8, bytes, PNG_MAGIC))
-        wuffs.wuffs_png__decoder__alloc_as__wuffs_base__image_decoder()
-    else if (std.mem.startsWith(u8, bytes, JPEG_MAGIC))
-        wuffs.wuffs_jpeg__decoder__alloc_as__wuffs_base__image_decoder()
-    else
+    if (!std.mem.startsWith(u8, bytes, PNG_MAGIC) and
+        !std.mem.startsWith(u8, bytes, JPEG_MAGIC))
+    {
         return .{ .failed = .format };
-    const handle = decoder orelse return error.OutOfMemory;
-    defer std.c.free(handle);
-    var input: wuffs.wuffs_base__io_buffer = .{
-        .data = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len },
-        .meta = .{ .wi = bytes.len, .ri = 0, .pos = 0, .closed = true },
-    };
-    var config: wuffs.wuffs_base__image_config = undefined;
-    const header = wuffs.wuffs_base__image_decoder__decode_image_config(handle, &config, &input);
-    if (header.repr != null) return .{ .failed = .decode };
-    const width = wuffs.wuffs_base__pixel_config__width(&config.pixcfg);
-    const height = wuffs.wuffs_base__pixel_config__height(&config.pixcfg);
-    if (width == 0 or width > limits.width_max or height == 0 or height > limits.height_max) {
+    }
+    const len: c_int = std.math.cast(c_int, bytes.len) orelse return .{ .failed = .encoded_limit };
+    var w_raw: c_int = 0;
+    var h_raw: c_int = 0;
+    var comp: c_int = 0;
+    if (stb.stbi_info_from_memory(bytes.ptr, len, &w_raw, &h_raw, &comp) == 0) {
+        return .{ .failed = .decode };
+    }
+    if (w_raw <= 0 or h_raw <= 0) return .{ .failed = .dimension_limit };
+    const width: u32 = @intCast(w_raw);
+    const height: u32 = @intCast(h_raw);
+    if (width > limits.width_max or height > limits.height_max) {
         return .{ .failed = .dimension_limit };
     }
     const area = @as(u64, width) * height;
     const bytes_max = @min(limits.decoded_bytes_max, limits.texture_bytes_max);
     if (area > @divFloor(bytes_max, 4)) return .{ .failed = .decoded_limit };
-    const work_len = wuffs.wuffs_base__image_decoder__workbuf_len(handle).max_incl;
-    if (work_len > limits.work_bytes_max) return .{ .failed = .work_limit };
-    const work = try gpa.alloc(u8, @intCast(work_len));
-    defer gpa.free(work);
-    const pixels = try gpa.alloc(u8, @intCast(area * 4));
-    errdefer gpa.free(pixels);
-    if (!decode_pixels(handle, &input, width, height, work, pixels)) {
-        gpa.free(pixels);
+    const decoded = stb.stbi_load_from_memory(bytes.ptr, len, &w_raw, &h_raw, &comp, 4) orelse {
         return .{ .failed = .decode };
-    }
+    };
+    defer stb.stbi_image_free(decoded);
+    const total: usize = @intCast(area * 4);
+    const pixels = try gpa.alloc(u8, total);
+    @memcpy(pixels, decoded[0..total]);
     return .{ .ready = .{
         .dimensions = .{ .width = width, .height = height },
         .texture = .{ .rgba = pixels },
     } };
-}
-
-fn decode_pixels(
-    handle: *wuffs.wuffs_base__image_decoder,
-    input: *wuffs.wuffs_base__io_buffer,
-    width: u32,
-    height: u32,
-    work: []u8,
-    pixels: []u8,
-) bool {
-    var config: wuffs.wuffs_base__pixel_config = undefined;
-    wuffs.wuffs_base__pixel_config__set(
-        &config,
-        wuffs.WUFFS_BASE__PIXEL_FORMAT__RGBA_NONPREMUL,
-        wuffs.WUFFS_BASE__PIXEL_SUBSAMPLING__NONE,
-        width,
-        height,
-    );
-    var output: wuffs.wuffs_base__pixel_buffer = undefined;
-    const status = wuffs.wuffs_base__pixel_buffer__set_from_slice(
-        &output,
-        &config,
-        wuffs.wuffs_base__make_slice_u8(pixels.ptr, pixels.len),
-    );
-    if (status.repr != null) return false;
-    const frame = wuffs.wuffs_base__image_decoder__decode_frame(
-        handle,
-        &output,
-        input,
-        wuffs.WUFFS_BASE__PIXEL_BLEND__SRC,
-        wuffs.wuffs_base__make_slice_u8(work.ptr, work.len),
-        null,
-    );
-    return frame.repr == null;
 }
 
 test {

@@ -158,6 +158,34 @@
             .version = "1.1.2",
             .paths = .{ "src", "queries" },
         },
+        .clay = .{
+            .url = "https://github.com/nicbarker/clay/archive/e6cc36941ab2af5d81107617039d6f527a1c660b.tar.gz",
+            .hash = "N-V-__8AAJD1dwCrm4WaLcFFKlMrXQwYNnAXSMjKC_4L1L9O",
+            .version = "0.0.0",
+            .paths = .{ "clay.h", "LICENSE.md" },
+            .lazy = true,
+        },
+        .stb = .{
+            .url = "https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz",
+            .hash = "N-V-__8AAMNjVQBtQqFTqLXf4ajZ6COgMe1AG_STJHG4jkdj",
+            .version = "0.0.0",
+            .paths = .{ "stb_truetype.h", "LICENSE" },
+            .lazy = true,
+        },
+        .font_sans = .{
+            .url = "https://github.com/adobe-fonts/source-sans/releases/download/3.052R/TTF-source-sans-3.052R.zip",
+            .hash = "N-V-__8AALjoTgB0ZNeHpKOEezpqcOcrZVI4fWCsrHf826jZ",
+            .version = "3.52.0",
+            .paths = .{"TTF"},
+            .lazy = true,
+        },
+        .font_mono = .{
+            .url = "https://github.com/adobe-fonts/source-code-pro/releases/download/2.042R-u%2F1.062R-i%2F1.026R-vf/TTF-source-code-pro-2.042R-u_1.062R-i.zip",
+            .hash = "N-V-__8AALzGJwBGhuMVOb_oFwRfAFlD6eIbcwnZoMTJYwig",
+            .version = "2.42.0",
+            .paths = .{"SourceCodePro-Regular.ttf"},
+            .lazy = true,
+        },
         // fff 0.11.0, the file finder library that ymir-server loads from beside its binary: one
         // npm package per target (build.zig fff_library). Only the default install fetches one.
         .fff_darwin_arm64 = .{

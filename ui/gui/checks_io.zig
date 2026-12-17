@@ -165,9 +165,9 @@ pub fn set_flag(
 
     const kind_key = kind.wire_key();
     var arr: std.json.Array = if (root.get(kind_key)) |existing|
-        if (existing == .array) existing.array else std.json.Array.init(arena)
+        if (existing == .array) existing.array else .empty
     else
-        std.json.Array.init(arena);
+        .empty;
 
     var found_idx: ?usize = null;
     for (arr.items, 0..) |item, idx| {
@@ -189,7 +189,7 @@ pub fn set_flag(
         const id_copy = arena.dupe(u8, id) catch return "out of memory";
         obj.put(arena, "id", .{ .string = id_copy }) catch return "out of memory";
         obj.put(arena, key.wire_key(), .{ .bool = value }) catch return "out of memory";
-        arr.append(.{ .object = obj }) catch return "out of memory";
+        arr.append(arena, .{ .object = obj }) catch return "out of memory";
     }
 
     root.put(arena, kind_key, .{ .array = arr }) catch return "out of memory";

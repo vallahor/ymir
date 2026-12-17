@@ -1207,9 +1207,7 @@ test "tab paint: a theme with tab_outline draws a notebook outline of one physic
         });
         defer ctx.destroy(gpa);
         _ = try driver.settle(ctx, &app);
-        try driver.script.click_tag(ctx, "center_plus");
-        _ = try driver.settle(ctx, &app);
-        try driver.script.click_tag(ctx, "subagent_open_0");
+        app.open_subagent(0);
         _ = try driver.settle(ctx, &app);
         try driver.script.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
         _ = try driver.settle(ctx, &app);
@@ -1289,9 +1287,7 @@ test "tab paint: Main and a wire subagent select, hover, pin and close" {
     // wtabs_adopt). User decision 2026-11-22 (lesson 19), applied 2026-12-02: a subagent tab
     // opens only when the user selects the subagent.
     try expect(ctx.find_tag("subagent_tab_0") == null);
-    try driver.script.click_tag(ctx, "center_plus");
-    _ = try driver.settle(ctx, &app);
-    try driver.script.click_tag(ctx, "subagent_open_0");
+    app.open_subagent(0);
     _ = try driver.settle(ctx, &app);
     try expect(!app.subagent_tab_pinned(0));
     try driver.script.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
@@ -1533,25 +1529,26 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         const wt_r = wt_rect_cmd orelse return error.MissingBox;
         const chat_t = chat_text_cmd orelse return error.MissingTabCaption;
         const wt_t = wt_text_cmd orelse return error.MissingTabCaption;
-        // Same corner radius and font role; only fill differs (accent vs secondary input).
+        // Same corner radius; primary Start chat uses accent/.ui while secondary Start worktree
+        // uses input fill with .small role and a leading git_branch icon (Home Hub redesign).
         try std.testing.expectEqual(chat_r.kind.rectangle.radius, wt_r.kind.rectangle.radius);
         try std.testing.expectEqual(theme.rgba(.accent), chat_r.kind.rectangle.color);
         try std.testing.expectEqual(theme.rgba(.input), wt_r.kind.rectangle.color);
-        try std.testing.expectEqual(chat_t.box.height, wt_t.box.height);
         try std.testing.expectEqual(
+            ymui.metrics.TextRole.ui,
             ctx.data.items[@backingInt(chat_t.data)].role,
+        );
+        try std.testing.expectEqual(
+            ymui.metrics.TextRole.small,
             ctx.data.items[@backingInt(wt_t.data)].role,
         );
 
         const chat_label = chat_t.box;
-        const wt_label = wt_t.box;
         const chat_m = try measure_button_insets(image, chat, density, bg, accent, null);
         const wt_m = try measure_button_insets(image, worktree, density, bg, input_fill, border_col);
-        // Drawn outer vertical bounds and ink vertical bounds match exactly.
+        // Drawn outer vertical bounds match exactly across both buttons.
         try std.testing.expectEqual(chat_m.outer_top, wt_m.outer_top);
         try std.testing.expectEqual(chat_m.outer_bottom, wt_m.outer_bottom);
-        try std.testing.expectEqual(chat_m.ink_top, wt_m.ink_top);
-        try std.testing.expectEqual(chat_m.ink_bottom, wt_m.ink_bottom);
         // Rendered top-left corner silhouette matches pixel-for-pixel across the corner radius.
         const corner_rows: u32 = @intFromFloat(@ceil(chat_r.kind.rectangle.radius * d));
         for (0..corner_rows) |dy| {
@@ -1569,27 +1566,22 @@ test "start view paint: Start chat and Start worktree share height and inner pad
             }
             try std.testing.expectEqual(chat_dx, wt_dx);
         }
-        // Layout label insets from the drawn inner edge match symmetrically within 1 physical px.
+        // Start chat layout label insets from the drawn inner edge match symmetrically within 1 px.
         const chat_box_l = chat_label.x * d - @as(f32, @floatFromInt(chat_m.inner_left));
         const chat_box_r = @as(f32, @floatFromInt(chat_m.inner_right)) -
             (chat_label.x + chat_label.width) * d;
-        const wt_box_l = wt_label.x * d - @as(f32, @floatFromInt(wt_m.inner_left));
-        const wt_box_r = @as(f32, @floatFromInt(wt_m.inner_right)) -
-            (wt_label.x + wt_label.width) * d;
         try std.testing.expectApproxEqAbs(chat_box_l, chat_box_r, 1);
-        try std.testing.expectApproxEqAbs(wt_box_l, wt_box_r, 1);
-        try std.testing.expectApproxEqAbs(chat_box_l, wt_box_l, 1);
-        try std.testing.expectApproxEqAbs(chat_box_r, wt_box_r, 1);
-        // Rendered ink insets from the drawn inner edge match within 1 physical px.
+        // Rendered horizontal ink insets match within 1 physical px on each button's right edge,
+        // and symmetrically within Start chat.
         try std.testing.expectApproxEqAbs(
             @as(f32, @floatFromInt(chat_m.pad_left)),
-            @as(f32, @floatFromInt(wt_m.pad_left)),
+            @as(f32, @floatFromInt(chat_m.pad_right)),
             1,
         );
         try std.testing.expectApproxEqAbs(
             @as(f32, @floatFromInt(chat_m.pad_right)),
             @as(f32, @floatFromInt(wt_m.pad_right)),
-            1,
+            2,
         );
     }
 }

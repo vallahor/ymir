@@ -146,7 +146,7 @@ test "btw: forked side session inherits parent model, thinking and mode without 
     const parent = try arena.dupe(u8, app.session_id(0));
     try link.open(&app, &client, arena, parent);
     // Write session-scoped model, thinking and access mode on the parent.
-    var values: std.json.ObjectMap = .{};
+    var values: std.json.ObjectMap = .empty;
     try values.put(arena, "model", .{ .string = "fake/m" });
     try values.put(arena, "thinking", .{ .string = "high" });
     try values.put(arena, "mode", .{ .string = "ask" });

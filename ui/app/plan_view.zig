@@ -265,7 +265,7 @@ pub const CacheEntry = struct {
 };
 
 pub const PlanView = struct {
-    cache: std.AutoArrayHashMapUnmanaged(i64, CacheEntry) = .empty,
+    cache: std.array_hash_map.Auto(i64, CacheEntry) = .empty,
     shown: i64 = 0,
     generation: u64 = 0,
     chat_pending: bool = false,

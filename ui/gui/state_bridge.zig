@@ -744,6 +744,7 @@ test "GUI state: pane widths and hidden choice reach the first frame after reope
     var app: App = .init(gpa);
     defer app.deinit();
     try restore(&app, &reopened, "/project");
+    try app.set_current("main");
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var frame: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 900 }, 1));

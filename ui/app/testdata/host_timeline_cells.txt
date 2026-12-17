@@ -38,8 +38,8 @@ scissor_end 0,0 0x0
 scissor_start 4,13 5x1
 text 5,13 3x1 role=small color=muted "m ▾"
 scissor_end 0,0 0x0
-scissor_start 66,13 8x1
-text 67,13 6x1 role=small color=muted "Auto ▾"
+scissor_start 60,13 14x1
+text 61,13 12x1 role=small color=faint_text "Policy off ▾"
 scissor_end 0,0 0x0
 scissor_start 75,13 1x1
 text 75,13 1x1 role=ui color=muted "♪" icon=mic

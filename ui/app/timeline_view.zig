@@ -5977,7 +5977,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var vbar_changed = needs_vbar != view.has_vbar;
     if (vbar_changed) {
         if (view.last_list != .none and rows_now > 0 and
-            !view.restore_top and !view.follow_requested)
+            !view.restore_top and !view.follow_requested and
+            !(finding and view.find.go))
         {
             view.restore_scroll_anchor();
         }
@@ -6037,7 +6038,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else null;
     const force = (finding and view.find.go) or goto_force or unseen_jump != null or
         resize_top != null;
-    const find_target: ?u32 = if (finding and view.find.go)
+    const find_target: ?u32 = if (finding and view.find.go and !vbar_changed)
         view.find.reveal(view, ctx, timeline)
     else
         null;

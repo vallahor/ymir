@@ -109,7 +109,7 @@ pub const Settings = struct {
         settings: *const Settings,
         arena: std.mem.Allocator,
     ) std.mem.Allocator.Error!wire.Value {
-        var rows: std.json.ObjectMap = .{};
+        var rows: std.json.ObjectMap = .empty;
         errdefer rows.deinit(arena);
         for (settings.models[0..settings.count], settings.modes[0..settings.count]) |*model, m| {
             try rows.put(arena, try arena.dupe(u8, model.name()), m.value());
@@ -126,7 +126,7 @@ pub fn apply(arena: std.mem.Allocator, current: wire.Value, edit: Edit) ApplyErr
         .default => |mode| return if (mode) |m| m.value() else .null,
         .model => |model| model,
     };
-    var rows: std.json.ObjectMap = .{};
+    var rows: std.json.ObjectMap = .empty;
     switch (current) {
         .null => {},
         .object => |source| {

@@ -339,7 +339,8 @@ pub fn fence_icon(info: []const u8) FileIcon {
     var extension: [32]u8 = undefined;
     if (lang.len == 0 or lang.len >= extension.len) return .default;
     extension[0] = '.';
-    const lower_lang = std.ascii.lowerString(extension[1..], lang);
+    std.ascii.lowerString(extension[1 .. lang.len + 1], lang);
+    const lower_lang = extension[1 .. lang.len + 1];
     if (std.meta.stringToEnum(FileIcon, lower_lang)) |icon| return icon;
     const aliases = comptime std.StaticStringMap(FileIcon).initComptime(.{
         .{ "c#", .csharp }, .{ "bash", .shell }, .{ "shellscript", .shell },

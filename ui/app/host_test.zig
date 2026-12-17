@@ -247,7 +247,7 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
         });
         defer gpa.free(run.stdout);
         defer gpa.free(run.stderr);
-        try testing.expect(run.term.success());
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
     }
 
     var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
@@ -980,7 +980,7 @@ fn git_in(
     });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
-    if (!result.term.success()) return error.GitFailed;
+    if (result.term != .exited or result.term.exited != 0) return error.GitFailed;
 }
 
 // The old app's lesson docs/lessons/subagent-view/sidebar-git-counts.md: its check is that the

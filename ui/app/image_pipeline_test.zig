@@ -681,6 +681,7 @@ test "image pipeline: preview pinch and Cmd/Ctrl wheel zoom clamp cleanly in App
     var app: App = .init(gpa);
     defer app.deinit();
 
+    try app.set_current("main");
     try load_snapshot(
         &app.timeline,
         gpa,

@@ -819,7 +819,7 @@ const Runner = struct {
             .stderr_limit = .limited(16 * 1024),
         }) catch null;
         if (cmd) |ran| {
-            if (ran.term.success()) {
+            if (ran.term == .exited and ran.term.exited == 0) {
                 var root_dir = std.Io.Dir.cwd().openDir(runner.io, runner.project_root, .{}) catch null;
                 defer if (root_dir) |*d| d.close(runner.io);
                 var it = std.mem.splitScalar(u8, ran.stdout, 0);
@@ -2595,7 +2595,7 @@ const Runner = struct {
             .write_setting => |chosen| {
                 if (chosen == .context) {
                     const settings = app.palette.schema.context orelse return;
-                    var object: std.json.ObjectMap = .{};
+                    var object: std.json.ObjectMap = .empty;
                     if (settings.at) |at| try object.put(arena, "at", .{ .integer = at });
                     if (settings.keep) |keep| try object.put(arena, "keep", .{ .integer = keep });
                     const value = try link.edit_context(

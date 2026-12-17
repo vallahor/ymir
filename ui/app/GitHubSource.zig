@@ -79,7 +79,7 @@ fn discover(service: *Source, io: Io, scratch: Allocator) void {
             defer std.crypto.secureZero(u8, run.stdout);
             defer std.crypto.secureZero(u8, run.stderr);
             const value = trim(run.stdout);
-            if (run.term.success() and gh.token_ok(value)) {
+            if (run.term == .exited and run.term.exited == 0 and gh.token_ok(value)) {
                 service.keep_token(value, .keychain);
                 return;
             }
@@ -215,7 +215,7 @@ fn read_origin(service: *Source, io: Io, scratch: Allocator) gh.RemoteError![]co
         .stderr_limit = .limited(CONTROL_BYTES_MAX),
         .timeout = timeout(io, TIMEOUT_MS),
     }) catch return error.NoRemote;
-    if (!cmd.term.success()) return error.NoRemote;
+    if (cmd.term != .exited or cmd.term.exited != 0) return error.NoRemote;
     return cmd.stdout;
 }
 
@@ -516,7 +516,7 @@ fn pipe_run(
     const term = child.wait(io) catch return error.ProcessFailed;
     const bytes = reader.toOwnedSlice(0) catch return error.ProcessFailed;
     if (bytes.len > limit) return error.OutputTooLarge;
-    return .{ bytes, term.success() };
+    return .{ bytes, term == .exited and term.exited == 0 };
 }
 
 fn timeout(io: Io, ms: u32) Io.Timeout {

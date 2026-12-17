@@ -155,7 +155,8 @@ const KEY_WORD_BYTES_MAX = 64;
 pub fn parse_key(word: []const u8) error{UnknownKey}!KeySpec {
     if (word.len == 0 or word.len > KEY_WORD_BYTES_MAX) return error.UnknownKey;
     var buffer: [KEY_WORD_BYTES_MAX]u8 = undefined;
-    const lower = std.ascii.lowerString(&buffer, word);
+    std.ascii.lowerString(buffer[0..word.len], word);
+    const lower = buffer[0..word.len];
     var mods: Mods = .none;
     var parts = std.mem.splitScalar(u8, lower, '+');
     var last: []const u8 = parts.first();
@@ -176,7 +177,8 @@ pub fn parse_key(word: []const u8) error{UnknownKey}!KeySpec {
 pub fn parse_modifiers(word: []const u8) ?Mods {
     if (word.len == 0 or word.len > KEY_WORD_BYTES_MAX) return null;
     var buffer: [KEY_WORD_BYTES_MAX]u8 = undefined;
-    const lower = std.ascii.lowerString(&buffer, word);
+    std.ascii.lowerString(buffer[0..word.len], word);
+    const lower = buffer[0..word.len];
     var mods: Mods = .none;
     var parts = std.mem.splitScalar(u8, lower, '+');
     while (parts.next()) |part| mods = mods.join(modifier_names.get(part) orelse return null);
@@ -337,7 +339,8 @@ pub fn parse_icon(text: []const u8) error{UnknownIcon}!?IconId {
     if (std.mem.findScalar(u8, name, ' ') != null) return null;
     if (name.len > ICON_NAME_BYTES_MAX) return error.UnknownIcon;
     var buffer: [ICON_NAME_BYTES_MAX]u8 = undefined;
-    return std.meta.stringToEnum(IconId, std.ascii.lowerString(&buffer, name)) orelse
+    std.ascii.lowerString(buffer[0..name.len], name);
+    return std.meta.stringToEnum(IconId, buffer[0..name.len]) orelse
         error.UnknownIcon;
 }
 

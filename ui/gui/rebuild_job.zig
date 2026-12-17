@@ -87,7 +87,7 @@ pub fn run_zig_build(gpa: Allocator, io: std.Io, folder: []const u8) RunError!Ou
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     const output = try std.mem.concat(gpa, u8, &.{ result.stdout, result.stderr });
-    return .{ .success = result.term.success(), .output = output };
+    return .{ .success = result.term == .exited and result.term.exited == 0, .output = output };
 }
 
 const testing = std.testing;

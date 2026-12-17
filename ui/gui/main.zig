@@ -909,7 +909,7 @@ fn finder_reveal(io: std.Io, arena: std.mem.Allocator, path: []const u8) void {
         std.log.warn("Cannot start Finder: {t}", .{err});
         return;
     };
-    if (!result.term.success()) std.log.warn("Finder did not reveal {s}", .{path});
+    if (result.term != .exited or result.term.exited != 0) std.log.warn("Finder did not reveal {s}", .{path});
 }
 
 /// Scans `<state_dir>/crashes` for unseen `.txt` crash files on startup and posts a toast

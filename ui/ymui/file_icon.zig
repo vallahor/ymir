@@ -67,7 +67,8 @@ pub const FileIcon = enum(u8) {
         const name = std.fs.path.basenameWindows(path);
         var lower: [255]u8 = undefined;
         if (name.len > lower.len) return .default;
-        const base = std.ascii.lowerString(&lower, name);
+        std.ascii.lowerString(lower[0..name.len], name);
+        const base = lower[0..name.len];
         if (NAMES.get(base)) |kind| return kind;
         if (std.mem.startsWith(u8, base, "dockerfile.")) return .docker;
         if (std.mem.startsWith(u8, base, ".eslintrc")) return .eslint;

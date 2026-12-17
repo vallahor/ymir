@@ -57,7 +57,8 @@ fn write_error(
 ) std.Io.Writer.Error!void {
     try err_out.print("ymir: main returned error.{t}\n", .{err});
     if (trace) |item| {
-        try std.debug.writeErrorReturnTrace(item, .{ .writer = err_out, .mode = .no_color });
+        var term: std.Io.Terminal = .{ .writer = err_out, .mode = .no_color, .style = .{} };
+        try std.debug.writeErrorReturnTrace(item, &term);
     } else {
         try err_out.writeAll("ymir: this build keeps no error return trace\n");
     }

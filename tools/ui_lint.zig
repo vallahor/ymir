@@ -159,7 +159,7 @@ fn run(init: std.process.Init) !u8 {
     var dir = try std.Io.Dir.cwd().openDir(init.io, args[1], .{ .iterate = true });
     defer dir.close(init.io);
     var walk = try dir.walk(init.gpa);
-    defer walk.deinit();
+    defer walk.deinit(init.io);
     var seen: [ALLOW.len]bool = @splat(false);
     var failed = false;
     var buffer: [4096]u8 = undefined;
