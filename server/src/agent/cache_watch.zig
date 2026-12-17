@@ -435,6 +435,7 @@ fn block_digest(seed: u64, block: types.Block) u64 {
         .image => |image| field(field(h, image.media_type), image.data),
         .tool_addition => |tool| field(field(field(h, tool.name), tool.description), tool.schema),
         .tool_removal => |name| field(h, name),
+        .compaction => |comp| field(field(h, comp.content), comp.signature),
     };
 }
 

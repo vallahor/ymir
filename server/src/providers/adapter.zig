@@ -58,6 +58,7 @@ pub fn build_body(
             var target = descriptor.*;
             if (refused.contains(.prompt_cache_key)) target.quirks.no_cache_key = true;
             if (refused.contains(.fast_mode)) target.quirks.no_fast_mode = true;
+            if (refused.contains(.context_management)) target.quirks.no_context_management = true;
             try responses.build_body(w, scratch, request, &target);
         },
         .chat => try chat.build_body(w, scratch, request, descriptor),
@@ -101,6 +102,15 @@ pub fn url(buffer: []u8, descriptor: *const Descriptor) error{UrlTooLong}![]cons
         .{ descriptor.base_url, descriptor_mod.path_of(descriptor.wire) },
     ) catch
         error.UrlTooLong;
+}
+
+/// The standalone Responses compaction endpoint (`{base_url}/responses/compact`).
+pub fn compact_url(buffer: []u8, descriptor: *const Descriptor) error{UrlTooLong}![]const u8 {
+    return std.mem.print(
+        buffer,
+        "{s}{s}/compact",
+        .{ descriptor.base_url, descriptor_mod.path_of(.responses) },
+    ) catch error.UrlTooLong;
 }
 
 /// The betas of the Claude subscription login: Claude Code's requests and OAuth tokens.
@@ -190,6 +200,12 @@ fn anthropic_beta_header(
     }
     if (anthropic.needs_thinking_updates_beta(request, refused)) {
         parts.appendAssumeCapacity(anthropic.THINKING_UPDATES_BETA);
+    }
+    if (anthropic.needs_compaction_beta(request, refused)) {
+        parts.appendAssumeCapacity(anthropic.COMPACT_BETA);
+    }
+    if (anthropic.needs_context_management_beta(request, refused)) {
+        parts.appendAssumeCapacity(anthropic.CONTEXT_MANAGEMENT_BETA);
     }
     if (parts.items.len == 0) return "";
     if (parts.items.len == 1) return parts.items[0];

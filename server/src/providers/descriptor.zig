@@ -43,6 +43,8 @@ pub const Quirks = struct {
     no_cache_key: bool = false,
     /// Responses: the model refuses `service_tier`.
     no_fast_mode: bool = false,
+    /// Responses: the model refuses `context_management`.
+    no_context_management: bool = false,
     /// Responses over the ChatGPT login of a plugin: `OpenAI-Beta`, `originator` and
     /// `ChatGPT-Account-Id` (from the token).
     codex_headers: bool = false,

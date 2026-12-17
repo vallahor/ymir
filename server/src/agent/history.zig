@@ -164,6 +164,42 @@ pub fn fold(
     history.reasoning_from = @intCast(1 + (history.reasoning_from -| keep_from));
 }
 
+/// Replaces messages before `keep_from` with a server-signed compaction assistant message,
+/// keeping recent turns (and their thinking blocks when supported) intact.
+pub fn fold_compaction(
+    history: *History,
+    compaction_blocks: []const Block,
+    producer: types.Producer,
+    keep_from: usize,
+    skills: []const types.FoldSkill,
+) error{OutOfMemory}!void {
+    assert(keep_from <= history.messages.items.len);
+    assert(compaction_blocks.len > 0);
+    var next: std.heap.ArenaAllocator = .init(history.gpa);
+    errdefer next.deinit();
+    const arena = next.allocator();
+    const kept = history.messages.items[keep_from..];
+    var list: std.ArrayList(Message) = .empty;
+    errdefer list.deinit(history.gpa);
+    try list.ensureTotalCapacity(history.gpa, kept.len + 1);
+    const cloned_blocks = try clone_blocks(arena, compaction_blocks);
+    list.appendAssumeCapacity(.{
+        .role = .assistant,
+        .blocks = cloned_blocks,
+        .producer = producer,
+    });
+    for (kept) |message| list.appendAssumeCapacity(try clone_message(arena, message));
+    const fold_skills = try clone_fold_skills(arena, skills);
+    history.release_results();
+    history.messages.deinit(history.gpa);
+    history.arena.deinit();
+    history.messages = list;
+    history.arena = next;
+    history.fold_skills = fold_skills;
+    history.has_fold = true;
+    history.reasoning_from = @intCast(1 + (history.reasoning_from -| keep_from));
+}
+
 /// The messages from `from` on leave the history (a rewind). As with a fold, the kept
 /// messages move to a new arena, so the memory of the others goes back at once.
 pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
@@ -337,6 +373,10 @@ fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block 
             .strict = tool.strict,
             .route_name = try arena.dupe(u8, tool.route_name),
             .codemode_only = tool.codemode_only,
+        } },
+        .compaction => |comp| .{ .compaction = .{
+            .content = try arena.dupe(u8, comp.content),
+            .signature = try arena.dupe(u8, comp.signature),
         } },
         .tool_removal => |name| .{ .tool_removal = try arena.dupe(u8, name) },
     };

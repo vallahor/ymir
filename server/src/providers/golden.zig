@@ -14,6 +14,7 @@ const descriptor = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
 const recover = @import("recover.zig");
 const anthropic = @import("anthropic.zig");
+const stream_mod = @import("stream.zig");
 const chat = @import("chat.zig");
 const responses = @import("responses.zig");
 const transport = @import("transport.zig");
@@ -3331,4 +3332,139 @@ test "providers golden: mid_system and inline-tools-2026-09-15 serialize tool_ad
     const resp_body = try adapter.body_alloc(gpa, &resp_req, &chatgpt);
     defer gpa.free(resp_body);
     try testing.expect(std.mem.find(u8, resp_body, "\"type\":\"additional_tools\",\"role\":\"developer\"") != null);
+}
+
+test "providers golden: Anthropic context_management and compact-2026-09-04 serialize, parse, and isolate" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const anth = descriptor.find("anthropic").?.*;
+
+    // 1. context_management edits emit clear_thinking_20251015 before clear_tool_uses_20250919 + beta.
+    const cm_req: Request = .{
+        .model = "claude-opus-5-5",
+        .context_management = .{
+            .clear_tool_uses_trigger = 80_000,
+            .clear_tool_uses_keep = 4,
+            .clear_tool_uses_at_least = 5_000,
+            .clear_thinking_keep_turns = 2,
+        },
+    };
+    const cm_body = try adapter.body_alloc(gpa, &cm_req, &anth);
+    defer gpa.free(cm_body);
+    try testing.expect(std.mem.find(u8, cm_body, "\"context_management\":{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":{\"type\":\"thinking_turns\",\"value\":2}},{\"type\":\"clear_tool_uses_20250919\",\"trigger\":{\"type\":\"input_tokens\",\"value\":80000},\"keep\":{\"type\":\"tool_uses\",\"value\":4},\"clear_at_least\":{\"type\":\"input_tokens\",\"value\":5000}}]}") != null);
+    var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
+    const cm_hdrs = try adapter.headers(arena, &hdr_buf, &cm_req, &anth, .{ .secret = "k" });
+    var saw_cm_beta = false;
+    for (cm_hdrs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta") and
+            std.mem.find(u8, h.value, anthropic.CONTEXT_MANAGEMENT_BETA) != null)
+            saw_cm_beta = true;
+    }
+    try testing.expect(saw_cm_beta);
+
+    // 2. On-demand compaction emits compaction object + compact-2026-09-04 beta and omits context_management.
+    var comp_req = cm_req;
+    comp_req.compaction = .{ .instructions = "Keep decisions." };
+    const comp_body = try adapter.body_alloc(gpa, &comp_req, &anth);
+    defer gpa.free(comp_body);
+    try testing.expect(std.mem.find(u8, comp_body, "\"compaction\":{\"type\":\"summarize\",\"instructions\":\"Keep decisions.\"}") != null);
+    try testing.expect(std.mem.find(u8, comp_body, "context_management") == null);
+    const comp_hdrs = try adapter.headers(arena, &hdr_buf, &comp_req, &anth, .{ .secret = "k" });
+    var saw_comp_beta = false;
+    for (comp_hdrs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+            try testing.expect(std.mem.find(u8, h.value, anthropic.COMPACT_BETA) != null);
+            try testing.expect(std.mem.find(u8, h.value, anthropic.CONTEXT_MANAGEMENT_BETA) == null);
+            saw_comp_beta = true;
+        }
+    }
+    try testing.expect(saw_comp_beta);
+
+    // 3. Round-tripping a signed compaction block re-emits type:"compaction" + compact-2026-09-04 beta.
+    const producer = types.Producer.from_parts("anthropic", "claude-opus-5-5");
+    const rt_msgs = [_]types.Message{
+        .{
+            .role = .assistant,
+            .producer = producer,
+            .blocks = &.{.{ .compaction = .{ .content = "Summary.", .signature = "EuYBCkQY" } }},
+        },
+        .{ .role = .user, .blocks = &.{.{ .text = "Next step." }} },
+    };
+    const rt_req: Request = .{ .model = "claude-opus-5-5", .messages = &rt_msgs };
+    const rt_body = try adapter.body_alloc(gpa, &rt_req, &anth);
+    defer gpa.free(rt_body);
+    try testing.expect(std.mem.find(u8, rt_body, "{\"type\":\"compaction\",\"content\":\"Summary.\",\"signature\":\"EuYBCkQY\"}") != null);
+    try testing.expect(anthropic.needs_compaction_beta(&rt_req, .empty));
+
+    // 4. SSE parser handles compaction block start/delta/signature and stop_reason:"compaction".
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var state: stream_mod.State = .init(gpa);
+    defer state.deinit();
+    const frames = [_][]const u8{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Summary.\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"Sig123\"}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"output_tokens\":10}}",
+    };
+    for (frames) |frame| {
+        try state.begin();
+        try anthropic.parse(&state, frame);
+        for (state.events.items) |ev| try out.writer.print("{f}\n", .{ev});
+    }
+    try testing.expect(std.mem.find(u8, out.written(), "stop end_turn") != null);
+}
+
+test "providers golden: Responses context_management, compaction SSE, and /responses/compact round-trip" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chatgpt = descriptor.test_chatgpt_direct;
+
+    // 1. context_management compact_threshold serialized and dropped on refusal.
+    const cm_req: Request = .{
+        .model = "gpt-6.3-astra",
+        .context_management = .{ .responses_compact_threshold = 120_000 },
+    };
+    const cm_body = try adapter.body_alloc(gpa, &cm_req, &chatgpt);
+    defer gpa.free(cm_body);
+    try testing.expect(std.mem.find(u8, cm_body, "\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":120000}]") != null);
+    const ref_body = try adapter.body_alloc_refused(gpa, &cm_req, &chatgpt, .initOne(.context_management));
+    defer gpa.free(ref_body);
+    try testing.expect(std.mem.find(u8, ref_body, "context_management") == null);
+
+    // 2. Standalone /responses/compact request body & response parsing + replay.
+    var url_buf: [adapter.URL_BYTES_MAX]u8 = undefined;
+    const ep = try adapter.compact_url(&url_buf, &chatgpt);
+    try testing.expect(std.mem.endsWith(u8, ep, "/responses/compact"));
+
+    const msgs = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = "Build it." }} }};
+    const req: Request = .{ .model = "gpt-6.3-astra", .system = .{ .head = "Be brief." }, .messages = &msgs };
+    var body_out: std.Io.Writer.Allocating = .init(gpa);
+    defer body_out.deinit();
+    try responses.build_compact_body(&body_out.writer, arena, &req, &chatgpt);
+    try testing.expect(std.mem.find(u8, body_out.written(), "\"instructions\":\"Be brief.\"") != null);
+    try testing.expect(std.mem.find(u8, body_out.written(), "\"stream\"") == null);
+
+    const parsed = try responses.parse_compact_response(
+        arena,
+        "{\"id\":\"cmp_1\",\"output\":[{\"type\":\"compaction\",\"id\":\"c_1\",\"encrypted_content\":\"ENC_BLOB\"}]}",
+    );
+    try testing.expectEqualStrings("cmp_1", parsed.id);
+    try testing.expectEqual(@as(usize, 1), parsed.blocks.len);
+    try testing.expect(parsed.blocks[0] == .compaction);
+
+    // Replaying the compaction block writes the opaque compaction item verbatim into input.
+    const producer = types.Producer.from_parts(chatgpt.id, "gpt-6.3-astra");
+    const replay_msgs = [_]types.Message{
+        .{ .role = .assistant, .producer = producer, .blocks = parsed.blocks },
+        .{ .role = .user, .blocks = &.{.{ .text = "Continue." }} },
+    };
+    const replay_req: Request = .{ .model = "gpt-6.3-astra", .messages = &replay_msgs };
+    const replay_body = try adapter.body_alloc(gpa, &replay_req, &chatgpt);
+    defer gpa.free(replay_body);
+    try testing.expect(std.mem.find(u8, replay_body, "{\"type\":\"compaction\",\"id\":\"c_1\",\"encrypted_content\":\"ENC_BLOB\"}") != null);
 }

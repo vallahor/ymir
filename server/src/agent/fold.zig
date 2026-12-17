@@ -236,7 +236,7 @@ pub fn strip_thinking(
         var count: usize = 0;
         for (blocks) |block| switch (block) {
             .thinking, .redacted_thinking => {},
-            .text, .skill_text, .tool_call, .tool_result, .image, .tool_addition, .tool_removal => {
+            .text, .skill_text, .tool_call, .tool_result, .image, .tool_addition, .tool_removal, .compaction => {
                 trimmed[count] = block;
                 count += 1;
             },
@@ -350,6 +350,9 @@ fn message_tokens(message: Message) u64 {
         .tool_addition => |tool| {
             bytes += tool.name.len + tool.description.len + tool.schema.len;
         },
+        .compaction => |comp| {
+            bytes += comp.content.len + comp.signature.len / 4;
+        },
         .image => {
             bytes += 6_000;
         },
@@ -449,6 +452,7 @@ fn render_block(w: *Writer, block: types.Block) Writer.Error!void {
         .text => |text| try w.print("{s}\n", .{text}),
         .skill_text => |skill| try w.print("{s}\n", .{skill.text}),
         .thinking, .redacted_thinking, .tool_addition, .tool_removal => {},
+        .compaction => |comp| if (comp.content.len > 0) try w.writeAll(comp.content),
         .image => try w.writeAll("[image]\n"),
         .tool_call => |call| try w.print("→ {s} {s}\n", .{ call.name, call.args_json }),
         .tool_result => unreachable,
@@ -644,7 +648,7 @@ fn write_rule_summary(
                     },
                 }
             },
-            .image, .thinking, .redacted_thinking, .tool_addition, .tool_removal => {},
+            .image, .thinking, .redacted_thinking, .tool_addition, .tool_removal, .compaction => {},
         };
         const value = std.mem.trim(u8, joined.items, SPACE);
         if (value.len == 0) continue;

@@ -249,6 +249,8 @@ pub const Feature = enum {
     fast_mode,
     thinking_display,
     inline_tools,
+    context_management,
+    compaction,
 };
 pub const Features = std.EnumSet(Feature);
 
@@ -274,6 +276,19 @@ const INLINE_TOOLS_TEXTS = [_][]const u8{
     "tool_definition",
     "tool_reference",
 };
+/// The words of a 400 that refuses server-side context editing, in any case.
+const CONTEXT_MANAGEMENT_TEXTS = [_][]const u8{
+    "context_management",
+    "context-management",
+    "clear_tool_uses",
+    "clear_thinking",
+};
+/// The words of a 400 that refuses server-side compaction, in any case.
+const COMPACTION_TEXTS = [_][]const u8{
+    "compact-2026-09-04",
+    "\"compaction\"",
+    "compaction_block",
+};
 
 /// The longest word of a refusal, in bytes: a `Scan` keeps one byte less of the bytes before a
 /// chunk, so a word cut between two chunks is found.
@@ -285,6 +300,8 @@ comptime {
     for (FAST_MODE_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
     for (THINKING_DISPLAY_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
     for (INLINE_TOOLS_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
+    for (CONTEXT_MANAGEMENT_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
+    for (COMPACTION_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
 }
 
 /// The error body bytes that a `Scan` reads for the refused features. The text of a longer body
@@ -314,6 +331,12 @@ pub fn named_features(text: []const u8) Features {
     for (INLINE_TOOLS_TEXTS) |needle| {
         if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.inline_tools);
     }
+    for (CONTEXT_MANAGEMENT_TEXTS) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.context_management);
+    }
+    for (COMPACTION_TEXTS) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.compaction);
+    }
     return named;
 }
 
@@ -327,6 +350,8 @@ pub fn first_refusal(status: u16, named: Features, refused: Features) ?Feature {
     if (open.contains(.fast_mode)) return .fast_mode;
     if (open.contains(.thinking_display)) return .thinking_display;
     if (open.contains(.inline_tools)) return .inline_tools;
+    if (open.contains(.context_management)) return .context_management;
+    if (open.contains(.compaction)) return .compaction;
     return null;
 }
 
@@ -1074,5 +1099,21 @@ test "recover: a 400 that names inline tools refuses inline_tools" {
     try testing.expectEqual(
         @as(?Feature, null),
         refused_feature(400, "HTTP 400: tool_addition unsupported.", Features.initOne(.inline_tools)),
+    );
+}
+
+test "recover: a 400 that names context_management or compaction refuses them" {
+    const none: Features = .empty;
+    try testing.expectEqual(
+        Feature.context_management,
+        refused_feature(400, "HTTP 400: Invalid context_management edit clear_tool_uses_20250919.", none).?,
+    );
+    try testing.expectEqual(
+        Feature.compaction,
+        refused_feature(400, "HTTP 400: Invalid beta header compact-2026-09-04.", none).?,
+    );
+    try testing.expectEqual(
+        @as(?Feature, null),
+        refused_feature(400, "HTTP 400: context_management unsupported.", Features.initOne(.context_management)),
     );
 }

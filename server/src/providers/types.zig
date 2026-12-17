@@ -95,6 +95,15 @@ pub const SkillProvenance = struct {
     pub const Action = enum { load, again };
 };
 
+/// Server-signed or server-encrypted compaction block (Anthropic `compact-2026-09-04` or
+/// OpenAI Responses `type: "compaction"`).
+pub const CompactionBlock = struct {
+    /// Human-readable summary (Anthropic) or empty (opaque Responses compaction item).
+    content: []const u8 = "",
+    /// Anthropic signature or raw JSON Responses compaction item (`{...}`).
+    signature: []const u8 = "",
+};
+
 pub const Block = union(enum) {
     text: []const u8,
     /// The wire sees ordinary text; the transcript and fold also keep its origin.
@@ -108,6 +117,8 @@ pub const Block = union(enum) {
     tool_addition: ToolSchema,
     /// Mid-conversation tool removal by name without mutating top-level `tools` (`inline-tools`).
     tool_removal: []const u8,
+    /// Server-side compaction block carrying a signed summary or opaque encrypted state.
+    compaction: CompactionBlock,
 
     pub fn wire_text(block: Block) Block {
         return if (block == .skill_text) .{ .text = block.skill_text.text } else block;
@@ -641,6 +652,24 @@ pub const System = struct {
     }
 };
 
+/// Server-side context editing and auto-compaction controls (Anthropic `context_management`
+/// and OpenAI Responses `context_management`). Zero fields omit the edit.
+pub const ContextManagement = struct {
+    /// Anthropic `clear_tool_uses_20250919`: trigger input tokens (0 = off).
+    clear_tool_uses_trigger: u32 = 0,
+    clear_tool_uses_keep: u32 = 6,
+    clear_tool_uses_at_least: u32 = 5_000,
+    /// Anthropic `clear_thinking_20251015`: thinking turns to keep (0 = off, `maxInt(u32)` = "all").
+    clear_thinking_keep_turns: u32 = 0,
+    /// OpenAI Responses `[{"type":"compaction","compact_threshold":N}]` (0 = off).
+    responses_compact_threshold: u32 = 0,
+};
+
+/// Explicit on-demand server compaction request (Anthropic `compact-2026-09-04`).
+pub const CompactionRequest = struct {
+    instructions: []const u8 = "",
+};
+
 pub const Request = struct {
     /// The provider's model id (no `provider/` part).
     model: []const u8,
@@ -660,6 +689,8 @@ pub const Request = struct {
     cache_long: bool = false,
     /// The session key: implicit-cache wires route one key to one cache.
     cache_key: []const u8 = "",
+    context_management: ContextManagement = .{},
+    compaction: ?CompactionRequest = null,
 };
 
 /// The most message breakpoints a request sets (the last block takes one more).
@@ -771,6 +802,11 @@ pub const Event = union(enum) {
     thinking_delta: []const u8,
     signature: []const u8,
     redacted_thinking: []const u8,
+    /// A server-side compaction block starts (Anthropic `compact-2026-09-04`).
+    compaction_start,
+    compaction_delta: []const u8,
+    /// A complete raw JSON compaction item (OpenAI Responses `type: "compaction"`).
+    compaction_item: []const u8,
     tool_start: ToolStart,
     tool_args_delta: ToolArgs,
     /// The final argument text of a call, once.
@@ -787,6 +823,7 @@ pub const Event = union(enum) {
     pub fn is_content(event: Event) bool {
         return switch (event) {
             .text_delta, .thinking_start, .thinking_delta, .signature, .redacted_thinking => true,
+            .compaction_start, .compaction_delta, .compaction_item => true,
             .tool_start, .tool_args_delta, .tool_end => true,
             .usage, .stop, .@"error", .retry_start, .retry_end => false,
         };
@@ -797,8 +834,8 @@ pub const Event = union(enum) {
         const codec = @import("../wire/codec.zig");
         try w.writeAll(@tagName(event));
         switch (event) {
-            .thinking_start => {},
-            .text_delta, .thinking_delta, .signature, .redacted_thinking => |text| {
+            .thinking_start, .compaction_start => {},
+            .text_delta, .thinking_delta, .signature, .redacted_thinking, .compaction_delta, .compaction_item => |text| {
                 try w.writeByte(' ');
                 try codec.write_string(w, text);
             },

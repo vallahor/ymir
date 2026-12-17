@@ -694,6 +694,59 @@ pub fn call(
     );
 }
 
+const responses = @import("responses.zig");
+pub const CompactCallError = std.mem.Allocator.Error || error{
+    UrlTooLong,
+    TooManyParts,
+    HttpFailed,
+    Non200,
+    InvalidJson,
+};
+
+/// Executes a standalone `POST /responses/compact` request and parses the compacted output items.
+pub fn call_responses_compact(
+    client: *std.http.Client,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    credential: adapter.Credential,
+    base_url_override: ?[]const u8,
+) CompactCallError!responses.CompactResponse {
+    var target = descriptor.*;
+    if (base_url_override) |base| target.base_url = base;
+    var url_buf: [adapter.URL_BYTES_MAX]u8 = undefined;
+    const compact_endpoint = try adapter.compact_url(&url_buf, &target);
+
+    var body_out: std.Io.Writer.Allocating = .init(gpa);
+    defer body_out.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    responses.build_compact_body(&body_out.writer, scratch.allocator(), request, &target) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
+    const raw_hdrs = try adapter.headers(scratch.allocator(), &hdr_buf, request, &target, credential);
+    var extra_hdrs_buf: [adapter.HEADERS_MAX + 1]std.http.Header = undefined;
+    var extra_count: usize = 0;
+    for (raw_hdrs) |h| {
+        extra_hdrs_buf[extra_count] = .{ .name = h.name, .value = h.value };
+        extra_count += 1;
+    }
+    var resp_out: std.Io.Writer.Allocating = .init(arena);
+    const result = client.fetch(.{
+        .location = .{ .url = compact_endpoint },
+        .method = .POST,
+        .payload = body_out.written(),
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+        },
+        .extra_headers = extra_hdrs_buf[0..extra_count],
+        .response_writer = &resp_out.writer,
+    }) catch return error.HttpFailed;
+    if (result.status != .ok) return error.Non200;
+    return responses.parse_compact_response(arena, resp_out.written());
+}
+
 /// History uses monotonic offsets from one wall timestamp, independent of HTTP profiling.
 const HistoryTimer = struct {
     clock: Clock,
@@ -1566,9 +1619,11 @@ fn named(event: Event, request: *const Request, descriptor: *const Descriptor) E
 /// A piece of the answer's text, thinking, signature or tool arguments.
 fn is_delta(event: Event) bool {
     return switch (event) {
-        .text_delta, .thinking_delta, .signature, .tool_args_delta => true,
+        .text_delta, .thinking_delta, .signature, .compaction_delta, .tool_args_delta => true,
         .thinking_start,
         .redacted_thinking,
+        .compaction_start,
+        .compaction_item,
         .tool_start,
         .tool_end,
         .usage,

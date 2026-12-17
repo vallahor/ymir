@@ -2446,6 +2446,7 @@ fn request_of(
         .speed = native.speed.load(.acquire),
         .thinking_display = native.thinking_display.load(.acquire),
         .cache_key = native.config.session,
+        .context_management = native.context_management_for(sent.thinking),
     };
 }
 
@@ -2454,6 +2455,30 @@ fn thinking_now(native: *const Native) thinking_module.Level {
     const configured_level = native.thinking_level.load(.acquire);
     const routed_level = if (native.active_route) |route| route.thinking else null;
     return routed_level orelse configured_level;
+}
+
+/// Server-side context editing / compaction parameters for `request_of`.
+fn context_management_for(
+    native: *const Native,
+    thinking_mode: types.ThinkingMode,
+) types.ContextManagement {
+    const window = native.config.window;
+    if (window < 100_000) return .{};
+    const trigger_tokens = fold.trigger(window, native.fold_at.load(.acquire));
+    if (trigger_tokens == 0) return .{};
+    return switch (native.config.descriptor.wire) {
+        .anthropic => if (anthropic_wire.supports_context_management(native.config.model)) .{
+            .clear_tool_uses_trigger = @intCast(@max(@as(u64, 30_000), (trigger_tokens * 7) / 10)),
+            .clear_tool_uses_keep = 6,
+            .clear_tool_uses_at_least = 5_000,
+            .clear_thinking_keep_turns = if (anthropic_wire.adaptive(native.config.model) and
+                thinking_mode == .adaptive) 2 else 0,
+        } else .{},
+        .responses => .{
+            .responses_compact_threshold = @intCast(@max(@as(u64, 64_000), (trigger_tokens * 85) / 100)),
+        },
+        .chat, .custom => .{},
+    };
 }
 
 /// Digests `sent` for the run's cache diagnostics and names why its cached prefix changed.
@@ -3767,6 +3792,21 @@ fn fold_run(
         },
     } else "";
     const digest = try fold.codemode_digest(arena, span, prior.prev);
+    // Try provider-native server-side compaction first when supported (Anthropic signed
+    // compaction preserves kept thinking blocks across the fold boundary; Responses uses
+    // standalone `/responses/compact`). Falls back seamlessly to client-side summarization.
+    if (try native.try_server_compaction(
+        arena,
+        span,
+        keep,
+        cut,
+        from_index,
+        span_rows,
+        instructions,
+        tokens_before,
+        ratio,
+        messages,
+    )) |server_comp| return server_comp;
     const ask = try fold.request_text(arena, span, prior.rest, before.text, instructions);
     const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
     const sent: types.Request = .{
@@ -3872,6 +3912,118 @@ fn fold_run(
     native.run_stats.ctx_freed += @intCast(@max(tokens_before - tokens_after, 0));
     return .{
         .summary = note,
+        .tokens_before = tokens_before,
+        .tokens_after = tokens_after,
+        .reduction_kind = .history_summary,
+    };
+}
+
+fn try_server_compaction(
+    native: *Native,
+    arena: Allocator,
+    span: []const types.Message,
+    keep: usize,
+    cut: FoldCut,
+    from_index: usize,
+    span_rows: []const i64,
+    instructions: []const u8,
+    tokens_before: i64,
+    ratio: f64,
+    messages: []const types.Message,
+) Allocator.Error!?seam.Compaction {
+    if (native.abort.load(.acquire) or span.len == 0) return null;
+    const desc = native.config.descriptor;
+    const refused = native.lookups.refused(native.io, desc.id, native.config.model);
+    if (refused.contains(.compaction)) return null;
+
+    var comp_blocks: []const types.Block = &.{};
+    var summary_text: []const u8 = "";
+    var preserve_kept_thinking = false;
+
+    if (desc.wire == .anthropic and anthropic_wire.supports_compaction(native.config.model)) {
+        const paired = try fold.pair_calls(arena, span);
+        const sent: types.Request = .{
+            .model = native.config.model,
+            .messages = paired,
+            .max_output = 4_096,
+            .compaction = .{ .instructions = instructions },
+        };
+        var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
+        const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
+        if (collect.oom) return error.OutOfMemory;
+        _ = native.count_usage(collect.usage, .summary);
+        if (native.stopped()) return null;
+        const ok = if (outcome) |result| !result.cancelled and !result.failed else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        };
+        if (!ok or collect.failure != null) return null;
+        try collect.end_compaction();
+        if (collect.compactions.items.len == 0) return null;
+        comp_blocks = collect.compactions.items;
+        summary_text = comp_blocks[0].compaction.content;
+        preserve_kept_thinking = true;
+    } else if (desc.wire == .responses and native.config.window >= 100_000 and desc.base_url.len > 0) {
+        const paired = try fold.pair_calls(arena, span);
+        const sent: types.Request = .{
+            .model = native.config.model,
+            .messages = paired,
+        };
+        const cred = native.config.credential;
+        const compacted = transport.call_responses_compact(
+            &native.client,
+            native.gpa,
+            arena,
+            &sent,
+            desc,
+            cred,
+            native.config.transport.base_url,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (compacted.blocks.len == 0) return null;
+        var has_comp = false;
+        for (compacted.blocks) |b| if (b == .compaction) {
+            has_comp = true;
+            break;
+        };
+        if (!has_comp) return null;
+        comp_blocks = compacted.blocks;
+        summary_text = "[server compacted context]";
+    } else return null;
+
+    native.fold_id = try fold.span_id(arena, span);
+    const retained = try fold.retain_skills(
+        arena,
+        native.history.fold_skills,
+        messages[from_index..keep],
+        span_rows,
+    );
+    const producer = types.Producer.from_parts(desc.id, native.config.model);
+    try native.history.fold_compaction(comp_blocks, producer, keep, retained);
+    native.skill_fold_floor = cut.keep_row;
+    // Signed Anthropic compaction keeps thinking blocks valid in kept recent turns.
+    native.fold_bare = if (preserve_kept_thinking) 0 else @intCast(1 + (cut.bare -| keep));
+    native.fold_cache_row = cut.cache_row;
+    native.tools.folded();
+    if (native.watch_scout) |receiver| if (receiver.watches) |w| w.folded();
+    native.rewind.folded();
+    native.notes.vtable.folded(native.notes.context);
+    try native.save_fold(keep, cut.keep_row);
+    native.folds += 1;
+    native.run_stats.folds += 1;
+    native.rewrite = .fold;
+    native.fold_bytes = summary_text.len;
+    native.clear_context_tokens();
+    native.fold_noticed = false;
+    const tokens_after = fold.scale_tokens(
+        fold.tokens(try native.context_view(arena, false)),
+        ratio,
+    );
+    native.run_stats.ctx_freed += @intCast(@max(tokens_before - tokens_after, 0));
+    return .{
+        .summary = summary_text,
         .tokens_before = tokens_before,
         .tokens_after = tokens_after,
         .reduction_kind = .history_summary,
@@ -5693,6 +5845,10 @@ const Collect = struct {
     thought: std.ArrayList(u8) = .empty,
     signature: []const u8 = "",
     in_thinking: bool = false,
+    compactions: std.ArrayList(types.Block) = .empty,
+    compaction_text: std.ArrayList(u8) = .empty,
+    compaction_sig: []const u8 = "",
+    in_compaction: bool = false,
     /// The bytes of all thinking deltas.
     thinking_bytes: u64 = 0,
     calls: [CALLS_MAX]Pending = undefined,
@@ -5984,7 +6140,10 @@ const Collect = struct {
                 if (open_message) collect.started = true;
                 try collect.watch(collect.text.items, false);
             },
-            .thinking_start => try collect.end_thinking(),
+            .thinking_start => {
+                try collect.end_compaction();
+                try collect.end_thinking();
+            },
             .thinking_delta => |text| {
                 collect.thinking_bytes += text.len;
                 collect.in_thinking = true;
@@ -5993,12 +6152,29 @@ const Collect = struct {
                 try collect.native.push_stream_text(.thinking, text, false);
             },
             .signature => |text| {
-                collect.in_thinking = true;
-                collect.signature = try arena.dupe(u8, text);
+                if (collect.in_compaction) {
+                    collect.compaction_sig = try arena.dupe(u8, text);
+                } else {
+                    collect.in_thinking = true;
+                    collect.signature = try arena.dupe(u8, text);
+                }
             },
             .redacted_thinking => |data| try collect.thinking.append(
                 arena,
                 .{ .redacted_thinking = try arena.dupe(u8, data) },
+            ),
+            .compaction_start => {
+                try collect.end_thinking();
+                try collect.end_compaction();
+                collect.in_compaction = true;
+            },
+            .compaction_delta => |text| {
+                collect.in_compaction = true;
+                try collect.compaction_text.appendSlice(arena, text);
+            },
+            .compaction_item => |raw_item| try collect.compactions.append(
+                arena,
+                .{ .compaction = .{ .content = "", .signature = try arena.dupe(u8, raw_item) } },
             ),
             .tool_start => |start| {
                 if (collect.call_count == CALLS_MAX) {
@@ -6105,6 +6281,10 @@ const Collect = struct {
         collect.thought.clearRetainingCapacity();
         collect.signature = "";
         collect.in_thinking = false;
+        collect.compactions.clearRetainingCapacity();
+        collect.compaction_text.clearRetainingCapacity();
+        collect.compaction_sig = "";
+        collect.in_compaction = false;
         collect.call_count = 0;
         collect.pushed.clearRetainingCapacity();
         collect.mismatch = false;
@@ -6125,10 +6305,25 @@ const Collect = struct {
         collect.in_thinking = false;
     }
 
+    fn end_compaction(collect: *Collect) error{OutOfMemory}!void {
+        if (!collect.in_compaction) return;
+        if (collect.compaction_sig.len > 0 or collect.compaction_text.items.len > 0) {
+            try collect.compactions.append(collect.arena, .{ .compaction = .{
+                .content = try collect.arena.dupe(u8, collect.compaction_text.items),
+                .signature = collect.compaction_sig,
+            } });
+        }
+        collect.compaction_text.clearRetainingCapacity();
+        collect.compaction_sig = "";
+        collect.in_compaction = false;
+    }
+
     /// The answer's blocks: thinking, text, tool calls.
     fn blocks(collect: *Collect, arena: Allocator) error{OutOfMemory}![]types.Block {
         try collect.end_thinking();
+        try collect.end_compaction();
         var out: std.ArrayList(types.Block) = .empty;
+        for (collect.compactions.items) |block| try out.append(arena, block);
         const keep_thinking = collect.native.config.descriptor.flags.thinking_in_history;
         for (collect.thinking.items) |block| {
             const signed = block == .redacted_thinking or block.thinking.signature.len > 0;

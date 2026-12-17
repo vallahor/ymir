@@ -200,6 +200,14 @@ pub fn build_body(
     if (request.speed == .fast and !descriptor.quirks.no_fast_mode) {
         try w.writeAll(",\"service_tier\":\"priority\"");
     }
+    if (request.context_management.responses_compact_threshold > 0 and
+        !descriptor.quirks.no_context_management)
+    {
+        try w.print(
+            ",\"context_management\":[{{\"type\":\"compaction\",\"compact_threshold\":{d}}}]",
+            .{request.context_management.responses_compact_threshold},
+        );
+    }
     switch (resolve_reasoning(request.model, request.thinking, request.effort)) {
         .omit => {},
         .summary_auto => try w.writeAll(",\"reasoning\":{\"summary\":\"auto\"}"),
@@ -209,6 +217,98 @@ pub fn build_body(
         ),
     }
     try w.writeByte('}');
+}
+
+/// Writes the request body for standalone `POST /responses/compact` (stateless, no `stream`/`store`).
+pub fn build_compact_body(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+) BuildError!void {
+    try w.writeAll("{\"model\":");
+    try codec.write_string(w, request.model);
+    if (!request.system.is_empty()) {
+        try w.writeAll(",\"instructions\":\"");
+        try codec.write_string_inner(w, request.system.head);
+        try codec.write_string_inner(w, request.system.tail);
+        try w.writeByte('"');
+    }
+    try w.writeAll(",\"input\":[");
+    const target = types.Producer.from_parts(descriptor.id, request.model);
+    var count: u32 = 0;
+    for (request.messages) |message| {
+        for (message.blocks) |block| {
+            try write_item(
+                w,
+                scratch,
+                message.role,
+                message.mid_system,
+                message.producer,
+                target,
+                block,
+                &count,
+            );
+        }
+    }
+    try w.writeAll("]}");
+}
+
+pub const CompactResponse = struct {
+    id: []const u8 = "",
+    blocks: []const types.Block = &.{},
+};
+
+/// Parses a `POST /responses/compact` JSON response into `types.Block` items, preserving opaque
+/// `type: "compaction"` items verbatim in `.compaction.signature` for replay into the next `input`.
+pub fn parse_compact_response(
+    arena: std.mem.Allocator,
+    body: []const u8,
+) error{ OutOfMemory, InvalidJson }!CompactResponse {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    var doc = Document.parse(arena, trimmed) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    defer doc.deinit(arena);
+    if (doc.tag(.root) != .object) return error.InvalidJson;
+    const id = try arena.dupe(u8, stream.string(&doc, stream.get(&doc, .root, "id")));
+    const output = stream.get(&doc, .root, "output") orelse return .{ .id = id };
+    if (doc.tag(output) != .array) return error.InvalidJson;
+    var list: std.ArrayList(types.Block) = .empty;
+    for (0..doc.len(output)) |idx| {
+        const item = doc.element(output, @intCast(idx));
+        if (doc.tag(item) != .object) continue;
+        const kind_str = stream.string(&doc, stream.get(&doc, item, "type"));
+        if (std.mem.eql(u8, kind_str, "compaction")) {
+            const encrypted = stream.string(&doc, stream.get(&doc, item, "encrypted_content"));
+            const item_id = stream.string(&doc, stream.get(&doc, item, "id"));
+            var raw: std.Io.Writer.Allocating = .init(arena);
+            raw.writer.writeAll("{\"type\":\"compaction\"") catch return error.OutOfMemory;
+            if (item_id.len > 0) {
+                raw.writer.writeAll(",\"id\":") catch return error.OutOfMemory;
+                codec.write_string(&raw.writer, item_id) catch return error.OutOfMemory;
+            }
+            raw.writer.writeAll(",\"encrypted_content\":") catch return error.OutOfMemory;
+            codec.write_string(&raw.writer, encrypted) catch return error.OutOfMemory;
+            raw.writer.writeByte('}') catch return error.OutOfMemory;
+            try list.append(arena, .{ .compaction = .{
+                .content = "",
+                .signature = raw.written(),
+            } });
+        } else if (std.mem.eql(u8, kind_str, "message")) {
+            const content = stream.get(&doc, item, "content") orelse continue;
+            if (doc.tag(content) != .array) continue;
+            for (0..doc.len(content)) |ci| {
+                const part = doc.element(content, @intCast(ci));
+                const txt = stream.string(&doc, stream.get(&doc, part, "text"));
+                if (txt.len > 0) {
+                    try list.append(arena, .{ .text = try arena.dupe(u8, txt) });
+                }
+            }
+        }
+    }
+    return .{ .id = id, .blocks = list.items };
 }
 
 fn separator(w: *Writer, count: *u32) Writer.Error!void {
@@ -253,6 +353,12 @@ fn write_item(
                 !try reasoning_item(scratch, thinking.signature)) return;
             try separator(w, count);
             try w.writeAll(std.mem.trim(u8, thinking.signature, " \t\r\n"));
+        },
+        .compaction => |comp| {
+            const raw = std.mem.trim(u8, comp.signature, " \t\r\n");
+            if (raw.len == 0 or raw[0] != '{' or !producer.compatible_for(target)) return;
+            try separator(w, count);
+            try w.writeAll(raw);
         },
         .redacted_thinking, .tool_removal => {},
         .tool_addition => |tool| {
@@ -373,7 +479,7 @@ const EventKind = enum {
 };
 
 /// The output item types that the stream reads.
-const ItemKind = enum { reasoning, function_call };
+const ItemKind = enum { reasoning, function_call, compaction };
 const IncompleteReason = enum { max_output_tokens, content_filter };
 
 /// One SSE frame's data into events. A stream needs a terminal event.
@@ -422,6 +528,7 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                     try state.emit(.thinking_start);
                 },
                 .function_call => try tool_item(state, &doc, item, false),
+                .compaction => {},
             }
         },
         .@"response.function_call_arguments.delta" => {
@@ -457,6 +564,12 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                     const found = members.members(frame, &list) catch return;
                     const raw = members.find(found, "item") orelse return;
                     try state.emit(.{ .signature = try state.arena().dupe(u8, raw.value) });
+                },
+                .compaction => {
+                    var list: [32]members.Member = undefined;
+                    const found = members.members(frame, &list) catch return;
+                    const raw = members.find(found, "item") orelse return;
+                    try state.emit(.{ .compaction_item = try state.arena().dupe(u8, raw.value) });
                 },
             }
         },

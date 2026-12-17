@@ -61,6 +61,13 @@ pub fn write_block(w: *Writer, block: Block) Writer.Error!void {
             try codec.write_string(w, name);
             try w.writeByte('}');
         },
+        .compaction => |comp| {
+            try w.writeAll("{\"type\":\"compaction\",\"content\":");
+            try codec.write_string(w, comp.content);
+            try w.writeAll(",\"signature\":");
+            try codec.write_string(w, comp.signature);
+            try w.writeByte('}');
+        },
     }
 }
 

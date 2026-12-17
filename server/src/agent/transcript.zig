@@ -559,6 +559,7 @@ const BlockKey = enum {
     arguments,
     data,
     mime_type,
+    content,
 };
 
 const BLOCK_KEYS = std.StaticStringMap(BlockKey).initComptime(.{
@@ -575,16 +576,18 @@ const BLOCK_KEYS = std.StaticStringMap(BlockKey).initComptime(.{
     .{ "arguments", .arguments },
     .{ "data", .data },
     .{ "mimeType", .mime_type },
+    .{ "content", .content },
 });
 
 /// The block types the reader keeps; blocks of another type are left out.
-const BlockType = enum { text, image, tool_call, thinking };
+const BlockType = enum { text, image, tool_call, thinking, compaction };
 
 const BLOCK_TYPES = std.StaticStringMap(BlockType).initComptime(.{
     .{ "text", .text },
     .{ "image", .image },
     .{ "toolCall", .tool_call },
     .{ "thinking", .thinking },
+    .{ "compaction", .compaction },
 });
 
 /// A cursor over one row's JSON text. Strings without escapes point into the text.
@@ -698,7 +701,7 @@ const Reader = struct {
             const item = try reader.block() orelse return reader.fail(.not_json);
             switch (item) {
                 .text, .skill_text => {},
-                .image, .thinking, .redacted_thinking, .tool_call, .tool_result, .tool_addition, .tool_removal => {
+                .image, .thinking, .redacted_thinking, .tool_call, .tool_result, .tool_addition, .tool_removal, .compaction => {
                     return reader.fail(.not_json);
                 },
             }
@@ -723,6 +726,7 @@ const Reader = struct {
         var arguments: []const u8 = "";
         var data: []const u8 = "";
         var mime: []const u8 = "";
+        var content_text: []const u8 = "";
         var first = true;
         var pass: usize = 0;
         while (pass <= reader.text.len) : (pass += 1) {
@@ -754,6 +758,7 @@ const Reader = struct {
                     try reader.value(),
                 .data => data = try reader.string(),
                 .mime_type => mime = try reader.string(),
+                .content => content_text = try reader.string(),
             }
         } else return reader.fail(.not_json);
         return switch (kind orelse return null) {
@@ -773,6 +778,10 @@ const Reader = struct {
                     signature
                 else
                     thinking_signature } },
+            .compaction => .{ .compaction = .{
+                .content = content_text,
+                .signature = signature,
+            } },
         };
     }
 };

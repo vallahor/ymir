@@ -137,7 +137,7 @@ pub fn response(
                 break;
             } else return error.HookMismatch;
         },
-        .tool_result, .image, .skill_text, .tool_addition, .tool_removal => return error.HookMismatch,
+        .tool_result, .image, .skill_text, .tool_addition, .tool_removal, .compaction => return error.HookMismatch,
     };
 }
 

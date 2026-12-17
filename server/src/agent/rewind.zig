@@ -549,6 +549,7 @@ pub fn notice(
             .skill_text => |skill| skill.text.len,
             .thinking => |thinking| thinking.text.len,
             .redacted_thinking, .image, .tool_addition, .tool_removal => 0,
+            .compaction => |comp| comp.content.len,
             .tool_call => |tool_call| tool_call.args_json.len,
             .tool_result => |result| parts: {
                 var sum: usize = 0;

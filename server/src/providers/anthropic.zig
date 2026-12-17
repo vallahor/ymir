@@ -16,6 +16,8 @@ pub const VERSION = "2023-06-01";
 pub const FAST_MODE_BETA = "fast-mode-2026-02-01";
 pub const THINKING_UPDATES_BETA = "thinking-display-updates-2026-08-18";
 pub const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
+pub const CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27";
+pub const COMPACT_BETA = "compact-2026-09-04";
 
 /// The most tools sent strict: strict tools cut the first byte from a median of 2,524 ms to
 /// 899 ms, and the API takes 20 at most.
@@ -110,6 +112,57 @@ pub fn needs_inline_tools_beta(request: *const Request, refused: recover.Feature
     return false;
 }
 
+/// The model supports `context-management-2025-06-27` (`clear_tool_uses_20250919`, `clear_thinking_20251015`).
+pub fn supports_context_management(model: []const u8) bool {
+    return current(model);
+}
+
+/// The model supports on-demand signed compaction (`compact-2026-09-04`).
+pub fn supports_compaction(model: []const u8) bool {
+    const supported = [_][]const u8{
+        "claude-fable-5",
+        "claude-mythos-5",
+        "claude-mythos-preview",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+    };
+    return has_prefix_in(model, &supported);
+}
+
+/// True when `request.messages` carries an Anthropic signed compaction block.
+pub fn has_compaction_block(request: *const Request) bool {
+    for (request.messages) |message| {
+        if (message.role != .assistant or message.mid_system) continue;
+        for (message.blocks) |block| {
+            if (block != .compaction) continue;
+            const sig = std.mem.trim(u8, block.compaction.signature, " \t\r\n");
+            if (sig.len > 0 and sig[0] != '{') return true;
+        }
+    }
+    return false;
+}
+
+/// True when the request needs `compact-2026-09-04` (asking for a summary or carrying a signed block).
+pub fn needs_compaction_beta(request: *const Request, refused: recover.Features) bool {
+    if (refused.contains(.compaction) or !supports_compaction(request.model)) return false;
+    return request.compaction != null or has_compaction_block(request);
+}
+
+/// True when the request needs `context-management-2025-06-27` (never combined with `compaction`).
+pub fn needs_context_management_beta(request: *const Request, refused: recover.Features) bool {
+    if (refused.contains(.context_management) or !supports_context_management(request.model)) return false;
+    if (request.compaction != null) return false;
+    const cm = request.context_management;
+    return cm.clear_tool_uses_trigger > 0 or cm.clear_thinking_keep_turns > 0;
+}
+
 /// The effort the API uses when a request sends none: high on adaptive models; a budget
 /// model's default budget is medium's (`BUDGET_DEFAULT`).
 pub fn effort_default(model: []const u8) types.Effort {
@@ -153,6 +206,7 @@ fn sent(
     target: types.Producer,
     block: Block,
     inline_tools_ok: bool,
+    compaction_ok: bool,
 ) bool {
     return switch (block) {
         .text => |text| text.len > 0,
@@ -166,12 +220,18 @@ fn sent(
         .redacted_thinking => message.role == .assistant and !message.mid_system and
             message.producer.compatible_for(target),
         .tool_addition, .tool_removal => message.mid_system and inline_tools_ok,
+        .compaction => |comp| blk: {
+            if (message.role != .assistant or message.mid_system or !compaction_ok) break :blk false;
+            if (!message.producer.compatible_for(target)) break :blk false;
+            const sig = std.mem.trim(u8, comp.signature, " \t\r\n");
+            break :blk sig.len > 0 and sig[0] != '{';
+        },
     };
 }
 
 fn is_non_markable(block: Block) bool {
     return switch (block) {
-        .thinking, .redacted_thinking, .tool_addition, .tool_removal => true,
+        .thinking, .redacted_thinking, .tool_addition, .tool_removal, .compaction => true,
         else => false,
     };
 }
@@ -311,7 +371,47 @@ pub fn build_body(
     try write_system(w, request.system, cache, identity);
     try write_tools(w, scratch, request, cache, identity, strict_tools);
     try write_messages(w, scratch, request, cache, identity, target, refused);
+    if (request.compaction) |comp_req| {
+        if (!refused.contains(.compaction) and supports_compaction(model)) {
+            try w.writeAll(",\"compaction\":{\"type\":\"summarize\"");
+            if (comp_req.instructions.len > 0) {
+                try w.writeAll(",\"instructions\":");
+                try codec.write_string(w, comp_req.instructions);
+            }
+            try w.writeByte('}');
+        }
+    } else if (needs_context_management_beta(request, refused)) {
+        try write_context_management(w, request.context_management);
+    }
     try w.writeByte('}');
+}
+
+fn write_context_management(w: *Writer, cm: types.ContextManagement) Writer.Error!void {
+    try w.writeAll(",\"context_management\":{\"edits\":[");
+    var count: u32 = 0;
+    // Anthropic requires clear_thinking_20251015 to come before clear_tool_uses_20250919.
+    if (cm.clear_thinking_keep_turns > 0) {
+        if (count > 0) try w.writeByte(',');
+        if (cm.clear_thinking_keep_turns == std.math.maxInt(u32)) {
+            try w.writeAll("{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}");
+        } else {
+            try w.print(
+                "{{\"type\":\"clear_thinking_20251015\",\"keep\":{{\"type\":\"thinking_turns\",\"value\":{d}}}}}",
+                .{cm.clear_thinking_keep_turns},
+            );
+        }
+        count += 1;
+    }
+    if (cm.clear_tool_uses_trigger > 0) {
+        if (count > 0) try w.writeByte(',');
+        try w.print(
+            "{{\"type\":\"clear_tool_uses_20250919\",\"trigger\":{{\"type\":\"input_tokens\",\"value\":{d}}}," ++
+                "\"keep\":{{\"type\":\"tool_uses\",\"value\":{d}}}," ++
+                "\"clear_at_least\":{{\"type\":\"input_tokens\",\"value\":{d}}}}}",
+            .{ cm.clear_tool_uses_trigger, cm.clear_tool_uses_keep, cm.clear_tool_uses_at_least },
+        );
+    }
+    try w.writeAll("]}");
 }
 
 fn write_system(
@@ -424,6 +524,7 @@ fn write_messages(
     // Lay out the turns first: one message per role turn, so the marks can name a part.
     const mid_sys_ok = supports_mid_system(request.model);
     const inline_tools_ok = supports_inline_tools(request.model) and !refused.contains(.inline_tools);
+    const compaction_ok = supports_compaction(request.model) and !refused.contains(.compaction);
     const model_strict = current(request.model) and !refused.contains(.strict_tools);
     var parts: std.ArrayList(Part) = .empty;
     defer parts.deinit(scratch);
@@ -442,7 +543,7 @@ fn write_messages(
         if (message.blocks.len > PARTS_MAX - parts.items.len) return error.TooManyParts;
         const before_parts = parts.items.len;
         for (message.blocks, 0..) |block, block_index| {
-            if (!sent(message, target, block, inline_tools_ok)) continue;
+            if (!sent(message, target, block, inline_tools_ok, compaction_ok)) continue;
             try parts.append(
                 scratch,
                 .{ .message = @intCast(message_index), .block = @intCast(block_index) },
@@ -554,6 +655,12 @@ fn write_block(
         .redacted_thinking => |data| {
             try w.writeAll("{\"type\":\"redacted_thinking\",\"data\":");
             try codec.write_string(w, data);
+        },
+        .compaction => |comp| {
+            try w.writeAll("{\"type\":\"compaction\",\"content\":");
+            try codec.write_string(w, comp.content);
+            try w.writeAll(",\"signature\":");
+            try codec.write_string(w, comp.signature);
         },
         .tool_call => |call| {
             try w.writeAll("{\"type\":\"tool_use\",\"id\":");
@@ -769,6 +876,7 @@ const StopType = enum {
     tool_use,
     max_tokens,
     model_context_window_exceeded,
+    compaction,
     refusal,
     sensitive,
 };
@@ -784,11 +892,16 @@ const EventType = enum {
 };
 
 /// The content block types that start an event.
-const BlockType = enum { tool_use, thinking, redacted_thinking };
+const BlockType = enum { tool_use, thinking, redacted_thinking, compaction };
 
 /// The delta types that carry content.
-const DeltaType = enum { text_delta, thinking_delta, signature_delta, input_json_delta };
-
+const DeltaType = enum {
+    text_delta,
+    thinking_delta,
+    signature_delta,
+    input_json_delta,
+    compaction_delta,
+};
 /// The `type` member of a node as one of the enum's tags; null for another text.
 fn type_of(comptime T: type, doc: *const Document, node: ?Document.Index) ?T {
     return std.meta.stringToEnum(T, stream.string(doc, stream.get(doc, node, "type")));
@@ -820,6 +933,13 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                 .redacted_thinking => try state.emit(
                     .{ .redacted_thinking = stream.string(&doc, stream.get(&doc, block, "data")) },
                 ),
+                .compaction => {
+                    try state.emit(.compaction_start);
+                    const content = stream.string(&doc, stream.get(&doc, block, "content"));
+                    if (content.len > 0) try state.emit(.{ .compaction_delta = content });
+                    const sig = stream.string(&doc, stream.get(&doc, block, "signature"));
+                    if (sig.len > 0) try state.emit(.{ .signature = sig });
+                },
             }
         },
         .content_block_delta => {
@@ -833,6 +953,10 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                 .thinking_delta => {
                     const text = stream.string(&doc, stream.get(&doc, delta, "thinking"));
                     if (text.len > 0) try state.emit(.{ .thinking_delta = text });
+                },
+                .compaction_delta => {
+                    const text = stream.string(&doc, stream.get(&doc, delta, "content"));
+                    if (text.len > 0) try state.emit(.{ .compaction_delta = text });
                 },
                 .signature_delta => try state.emit(
                     .{ .signature = stream.string(&doc, stream.get(&doc, delta, "signature")) },
@@ -897,7 +1021,7 @@ fn message_delta(state: *stream.State, doc: *const Document) stream.Error!void {
             .permanent,
             "sensitive: the provider stopped the answer (content flagged by its safety filters)",
         ),
-        .end_turn => .end_turn,
+        .end_turn, .compaction => .end_turn,
     };
     try state.tool_end_all();
     try state.emit(.{ .stop = stop });
