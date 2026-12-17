@@ -188,7 +188,7 @@ pub const Lookups = struct {
     }
 
     /// The features that `provider/model` refused.
-    fn refused(
+    pub fn refused(
         lookups: *Lookups,
         io: std.Io,
         provider: []const u8,
@@ -1556,7 +1556,7 @@ fn named(event: Event, request: *const Request, descriptor: *const Descriptor) E
     switch (event) {
         .tool_start => |start| {
             var out = start;
-            out.name = anthropic.tool_name_of(.claude_code, request.tools, start.name);
+            out.name = anthropic.tool_name_of_request(.claude_code, request, start.name);
             return .{ .tool_start = out };
         },
         else => return event,

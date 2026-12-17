@@ -422,12 +422,13 @@ fn write_image_part(w: *Writer, image: types.Image) Writer.Error!void {
 }
 
 fn write_user(w: *Writer, message: types.Message, images: bool) Writer.Error!void {
+    const role_str: []const u8 = if (message.mid_system) "system" else "user";
     var has_image = false;
     for (message.blocks) |block| {
         if (block == .image) has_image = true;
     }
     if (!has_image or !images) {
-        try w.writeAll("{\"role\":\"user\",\"content\":\"");
+        try w.print("{{\"role\":\"{s}\",\"content\":\"", .{role_str});
         for (message.blocks) |block| {
             switch (block.wire_text()) {
                 .text => |text| try codec.write_string_inner(w, text),
@@ -438,7 +439,7 @@ fn write_user(w: *Writer, message: types.Message, images: bool) Writer.Error!voi
         try w.writeAll("\"}");
         return;
     }
-    try w.writeAll("{\"role\":\"user\",\"content\":[");
+    try w.print("{{\"role\":\"{s}\",\"content\":[", .{role_str});
     var parts: u32 = 0;
     for (message.blocks) |block| {
         switch (block.wire_text()) {

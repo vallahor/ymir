@@ -270,6 +270,8 @@ pub fn clone_message(arena: std.mem.Allocator, message: Message) error{OutOfMemo
     return .{
         .role = message.role,
         .blocks = try clone_blocks(arena, message.blocks),
+        .cache = message.cache,
+        .mid_system = message.mid_system,
         .producer = message.producer,
     };
 }
@@ -327,6 +329,16 @@ fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block 
             } };
         },
         .image => |image| .{ .image = try clone_image(arena, image) },
+        .tool_addition => |tool| .{ .tool_addition = .{
+            .guide_role = tool.guide_role,
+            .name = try arena.dupe(u8, tool.name),
+            .description = try arena.dupe(u8, tool.description),
+            .schema = try arena.dupe(u8, tool.schema),
+            .strict = tool.strict,
+            .route_name = try arena.dupe(u8, tool.route_name),
+            .codemode_only = tool.codemode_only,
+        } },
+        .tool_removal => |name| .{ .tool_removal = try arena.dupe(u8, name) },
     };
 }
 

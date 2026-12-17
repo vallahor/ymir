@@ -261,6 +261,10 @@ tooling: tooling_module.Block = .{},
 tooling_source: ?tooling_module.Source = null,
 tooling_checked_ns: ?u64 = null,
 tooling_has_block: bool = false,
+/// Active tool catalog known to the model since the last pin adoption (for inline tool deltas).
+offered_tools_arena: std.heap.ArenaAllocator,
+offered_tools: []types.ToolSchema = &.{},
+inline_tools_active: bool = false,
 /// The session's live scout records; the tools and the fold use these on the same thread.
 fold_scout_store: ?*const ScoutStore = null,
 watch_scout: ?*@import("../scout/tool.zig").Scout = null,
@@ -832,6 +836,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .payload_arena = .init(gpa),
         .request_arena = .init(gpa),
         .rules = .init(gpa),
+        .offered_tools_arena = .init(gpa),
     };
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
     native.guide.pieces = config.outcome;
@@ -863,6 +868,7 @@ pub fn deinit(native: *Native) void {
     native.policy_known.deinit(native.gpa);
     native.access_known.deinit(native.gpa);
     native.tooling.deinit(native.gpa);
+    native.offered_tools_arena.deinit();
     native.payload_arena.deinit();
     if (native.compact_instructions.len > 0) native.gpa.free(native.compact_instructions);
     native.request_arena.deinit();
@@ -1449,6 +1455,66 @@ fn tooling_notice(native: *Native, arena: Allocator, pin: *const prompt.Pin) Tur
     try native.append_user_text(change);
     try native.save(true);
     try native.push_text(.notice, change);
+}
+
+fn copy_offered_tools(native: *Native, tools: []const types.ToolSchema) error{OutOfMemory}!void {
+    _ = native.offered_tools_arena.reset(.retain_capacity);
+    const a = native.offered_tools_arena.allocator();
+    const out = try a.alloc(types.ToolSchema, tools.len);
+    for (tools, out) |tool, *dst| {
+        dst.* = .{
+            .guide_role = tool.guide_role,
+            .name = try a.dupe(u8, tool.name),
+            .description = try a.dupe(u8, tool.description),
+            .schema = try a.dupe(u8, tool.schema),
+            .strict = tool.strict,
+            .route_name = try a.dupe(u8, tool.route_name),
+            .codemode_only = tool.codemode_only,
+        };
+    }
+    native.offered_tools = out;
+}
+
+/// Emits mid-conversation `tool_addition` / `tool_removal` blocks in a `role: "system"` message
+/// when the live tool catalog changed while keeping the top-level pinned `tools` frozen.
+fn inline_tools_notice(native: *Native, arena: Allocator, pin: *const prompt.Pin) TurnError!void {
+    if (!native.inline_tools_active) return;
+    if (native.offered_tools.len == 0 and pin.tools.len > 0) {
+        try native.copy_offered_tools(pin.tools);
+    }
+    const offered = native.tools.schemas();
+    const mode = native.tools_mode.load(.acquire);
+    const fresh = try filter_provider_schemas(arena, schemas_for(offered, mode));
+    if (prompt.same_tools(native.offered_tools, fresh)) return;
+
+    var blocks: std.ArrayList(types.Block) = .empty;
+    defer blocks.deinit(arena);
+    for (fresh) |tool| {
+        const prev = for (native.offered_tools) |cand| {
+            if (std.mem.eql(u8, cand.name, tool.name)) break cand;
+        } else null;
+        if (prev == null or
+            !std.mem.eql(u8, prev.?.schema, tool.schema) or
+            !std.mem.eql(u8, prev.?.description, tool.description))
+        {
+            try blocks.append(arena, .{ .tool_addition = tool });
+        }
+    }
+    for (native.offered_tools) |prev| {
+        const still_present = for (fresh) |tool| {
+            if (std.mem.eql(u8, tool.name, prev.name)) break true;
+        } else false;
+        if (!still_present) {
+            try blocks.append(arena, .{ .tool_removal = prev.name });
+        }
+    }
+    try native.copy_offered_tools(fresh);
+    if (blocks.items.len == 0) return;
+    try native.history.append(.{
+        .role = .user,
+        .mid_system = true,
+        .blocks = blocks.items,
+    });
 }
 
 // The log
@@ -2119,7 +2185,7 @@ fn append_user_text(native: *Native, text: []const u8) TurnError!void {
 fn append_user_block(native: *Native, block: types.Block) TurnError!void {
     const messages = native.history.items();
     const note: usize = @intFromBool(native.history.has_fold);
-    if (messages.len > note and messages[messages.len - 1].role == .user) {
+    if (messages.len > note and messages[messages.len - 1].role == .user and !messages[messages.len - 1].mid_system) {
         try native.history.add_to_last(block);
     } else {
         try native.history.append(.{ .role = .user, .blocks = &.{block} });
@@ -2182,6 +2248,12 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     )) mode else .all;
     const schemas = own;
     const level = native.thinking_now();
+    const pol_now = try native.policy_current(arena);
+    const tool_now = blk: {
+        native.lock();
+        defer native.unlock();
+        break :blk try arena.dupe(u8, native.tooling.now.items);
+    };
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
         .thinking = if (level == .adaptive) "" else @tagName(level),
@@ -2191,13 +2263,22 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         .tail = tail.written(),
         .tools = schemas,
         .preferred = prompt.preferred_of(schemas),
+        .policy = pol_now,
+        .tooling = tool_now,
     };
+    const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
+    const refused = native.lookups.refused(native.io, native.config.descriptor.id, native.config.model);
+    const can_inline_tools = held != null and
+        held.?.tools.len > 0 and
+        native.config.descriptor.wire == .anthropic and
+        anthropic_wire.supports_inline_tools(native.config.model) and
+        !refused.contains(.inline_tools);
     const facts: prompt.Facts = .{
         .rewrite = native.rewrite,
         .fold_bytes = native.fold_bytes,
         .cold = native.pin_cold_now(),
+        .inline_tools = can_inline_tools,
     };
-    const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
     native.pin_why = prompt.decide(held, fresh, facts);
     native.pin_cold = facts.cold;
     native.pin_cause = if (native.pin_why) |why|
@@ -2205,27 +2286,45 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     else
         .{};
     const adopts = native.pin_why != null;
-    if (adopts or !native.policy_pinned) {
-        // The fresh block goes out with a fresh prefix; the model knows it from then on.
-        const now = try native.policy_current(arena);
-        native.policy_sent.clearRetainingCapacity();
-        try native.policy_sent.appendSlice(native.gpa, now);
-        native.policy_known.clearRetainingCapacity();
-        try native.policy_known.appendSlice(native.gpa, now);
-        native.policy_pinned = true;
-        native.lock();
-        defer native.unlock();
-        try native.tooling.adopt(native.gpa);
-    }
+    native.inline_tools_active = can_inline_tools and !adopts;
     if (adopts) {
+        // The fresh block goes out with a fresh prefix; the model knows it from then on.
+        native.policy_sent.clearRetainingCapacity();
+        try native.policy_sent.appendSlice(native.gpa, pol_now);
+        native.policy_known.clearRetainingCapacity();
+        try native.policy_known.appendSlice(native.gpa, pol_now);
+        native.policy_pinned = true;
+        {
+            native.lock();
+            defer native.unlock();
+            try native.tooling.adopt(native.gpa);
+        }
         const next = try prompt.Pin.of(native.gpa, fresh);
         if (native.pin) |*pin| pin.deinit();
         native.pin = next;
+        try native.copy_offered_tools(native.pin.?.tools);
         if (native.pins.put_fn) |put| {
             var record: Writer.Allocating = .init(arena);
             if (native.pin.?.write_record(&record.writer)) {
                 put(native.pins.context, key, record.written());
             } else |_| {}
+        }
+    } else if (!native.policy_pinned) {
+        // Resumed session with a valid stored pin: restore pinned tail blocks so `system.tail`
+        // stays byte-identical to the cached prefix; any offline deltas go out as inline notices.
+        const pinned = held.?;
+        native.policy_sent.clearRetainingCapacity();
+        try native.policy_sent.appendSlice(native.gpa, pinned.policy);
+        native.policy_known.clearRetainingCapacity();
+        try native.policy_known.appendSlice(native.gpa, pinned.policy);
+        native.policy_pinned = true;
+        {
+            native.lock();
+            defer native.unlock();
+            try native.tooling.restore_sent(native.gpa, pinned.tooling);
+        }
+        if (native.offered_tools.len == 0 and pinned.tools.len > 0) {
+            try native.copy_offered_tools(pinned.tools);
         }
     }
     native.rewrite = .none;
@@ -2919,6 +3018,7 @@ fn request_answer(
     try native.policy_notice(arena);
     try native.access_notice(arena);
     try native.tooling_notice(arena, pin);
+    try native.inline_tools_notice(arena, pin);
     var sent = try native.request_of(arena, pin, reminder);
     sent.cache_long = native.cache_long_due();
     const extra = try native.request_context(arena, &sent);
@@ -5792,7 +5892,7 @@ const Collect = struct {
         const subscription = native.config.descriptor.auth == .subscription and
             native.config.descriptor.wire == .anthropic and native.options(.normal).provider != null;
         const name = if (subscription)
-            @import("../providers/anthropic.zig").tool_name_of(.claude_code, sent.tools, wire_name)
+            @import("../providers/anthropic.zig").tool_name_of_request(.claude_code, sent, wire_name)
         else
             wire_name;
         if (!std.mem.eql(u8, name, CODEMODE_NAME)) return;
@@ -7917,4 +8017,106 @@ test "agent: batch_needs_guide_print ensures print for multi-call batches with c
     try testing.expect(batch_needs_guide_print(&two_cm, true));
     const direct_bash = [_]Slot{make_slot("bash")};
     try testing.expect(batch_needs_guide_print(&direct_bash, true));
+}
+
+test "agent: resume keeps pinned system tail stable and mid-session tool deltas use inline-tools" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+
+    // 1. Seed a stored pin (simulating session resume with an earlier policy/tooling tail).
+    const base_tools = [_]types.ToolSchema{.{
+        .name = "read",
+        .description = "Read a file",
+        .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+    }};
+    const parts = native.config.parts;
+    var tail: Writer.Allocating = .init(arena);
+    try prompt.write_tail(&tail.writer, parts);
+    const old_policy = "\n<security_policy>\ndeny exec rm *\n</security_policy>\n";
+    const new_policy = "\n<security_policy>\ndeny exec curl *\n</security_policy>\n";
+    var saved_pin = try prompt.Pin.of(testing.allocator, .{
+        .model = "claude-opus-5-5",
+        .thinking = "",
+        .user = prompt.user_digest(parts),
+        .parts = prompt.user_parts_of(parts),
+        .head = native.config.head,
+        .tail = tail.written(),
+        .tools = &base_tools,
+        .preferred = false,
+        .policy = old_policy,
+        .tooling = "",
+    });
+    defer saved_pin.deinit();
+    var rec: Writer.Allocating = .init(arena);
+    try saved_pin.write_record(&rec.writer);
+    const Store = struct {
+        val: []const u8,
+        fn get(ctx: ?*anyopaque, gpa: Allocator, _: []const u8) ?[]u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            return gpa.dupe(u8, s.val) catch null;
+        }
+    };
+    var store: Store = .{ .val = rec.written() };
+    native.pins = .{ .context = &store, .get_fn = Store.get };
+    native.config.model = "claude-opus-5-5";
+    native.config.descriptor = @import("../providers/descriptor.zig").find("anthropic").?;
+
+    // Offline policy changed before resume, and tool catalog added `db_query`.
+    const updated_tools = [_]types.ToolSchema{
+        base_tools[0],
+        .{
+            .name = "db_query",
+            .description = "Query DB",
+            .schema = "{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}",
+        },
+    };
+    const DynTools = struct {
+        list: []const types.ToolSchema,
+        fn schemas(ctx: *anyopaque) []const types.ToolSchema {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return s.list;
+        }
+        fn lane(_: *anyopaque, _: @import("../harness/catalog.zig").Kind) tools_module.Lane {
+            return .read;
+        }
+        fn run(_: *anyopaque, _: Allocator, _: tools_module.Call, _: *const std.atomic.Value(bool)) tools_module.Result {
+            return .{ .text = "ok" };
+        }
+        const vt: Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run };
+    };
+    var dyn: DynTools = .{ .list = &updated_tools };
+    native.tools = .{ .context = &dyn, .vtable = &DynTools.vt };
+    native.set_policy_block(new_policy);
+    try native.history.append_text(.user, "Continue work.");
+
+    const pin = try native.prefix(arena);
+    // Neither policy change nor tool addition broke the pin on Claude Opus 5.5!
+    try testing.expectEqual(@as(?prompt.Why, null), native.pin_why);
+    try native.policy_notice(arena);
+    try native.inline_tools_notice(arena, pin);
+    const req = try native.request_of(arena, pin, null);
+
+    // 3.1: system.tail stays frozen at old_policy, while new_policy arrived as an inline notice.
+    try testing.expect(std.mem.find(u8, req.system.tail, "deny exec rm *") != null);
+    try testing.expect(std.mem.find(u8, req.system.tail, "deny exec curl *") == null);
+
+    // 3.2: top-level tools stayed frozen at [read], while db_query went out as a mid_system tool_addition.
+    try testing.expectEqual(@as(usize, 1), req.tools.len);
+    try testing.expectEqualStrings("read", req.tools[0].name);
+    var saw_policy_notice = false;
+    var saw_tool_addition = false;
+    for (req.messages) |m| {
+        for (m.blocks) |b| {
+            if (b == .text and std.mem.find(u8, b.text, "deny exec curl *") != null)
+                saw_policy_notice = true;
+            if (m.mid_system and b == .tool_addition and std.mem.eql(u8, b.tool_addition.name, "db_query"))
+                saw_tool_addition = true;
+        }
+    }
+    try testing.expect(saw_policy_notice);
+    try testing.expect(saw_tool_addition);
 }

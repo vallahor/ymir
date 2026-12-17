@@ -288,9 +288,11 @@ pub const Record = struct {
     head: []const u8,
     /// The digest of each user part in hex, in `UserPart` order; empty: not known.
     parts: []const []const u8 = &.{},
+    policy: []const u8 = "",
+    tooling: []const u8 = "",
     tools: []const PinTool,
 
-    pub const omit_empty = .{ "thinking", "parts" };
+    pub const omit_empty = .{ "thinking", "parts", "policy", "tooling" };
 };
 
 /// The prefix of one request as assembly builds it.
@@ -305,6 +307,9 @@ pub const Prefix = struct {
     tools: []const types.ToolSchema,
     /// The codemode preference the descriptions were built with (`preferred_of`).
     preferred: bool = false,
+    /// Policy and tooling tail blocks pinned at adoption time so resume keeps `system.tail` stable.
+    policy: []const u8 = "",
+    tooling: []const u8 = "",
 };
 
 /// The codemode preference the tool descriptions were built with: the codemode description starts
@@ -329,6 +334,8 @@ pub const Pin = struct {
     tail: []const u8 = "",
     tools: []types.ToolSchema = &.{},
     preferred: bool = false,
+    policy: []const u8 = "",
+    tooling: []const u8 = "",
 
     pub fn deinit(pin: *Pin) void {
         pin.arena.deinit();
@@ -348,6 +355,8 @@ pub const Pin = struct {
         pin.preferred = prefix.preferred;
         pin.head = try arena.dupe(u8, prefix.head);
         pin.tail = try arena.dupe(u8, prefix.tail);
+        pin.policy = try arena.dupe(u8, prefix.policy);
+        pin.tooling = try arena.dupe(u8, prefix.tooling);
         pin.tools = try arena.alloc(types.ToolSchema, prefix.tools.len);
         for (prefix.tools, pin.tools) |tool, *out| out.* = .{
             .name = try arena.dupe(u8, tool.name),
@@ -385,6 +394,8 @@ pub const Pin = struct {
             .system = pin.tail,
             .head = pin.head,
             .parts = if (pin.parts != null) &part_texts else &.{},
+            .policy = pin.policy,
+            .tooling = pin.tooling,
             .tools = tools_buffer[0..pin.tools.len],
         });
     }
@@ -430,6 +441,8 @@ pub const Pin = struct {
             .tail = record.system,
             .tools = tools_buffer[0..record.tools.len],
             .preferred = record.preferred,
+            .policy = record.policy,
+            .tooling = record.tooling,
         });
         pin.parts = parts_of_record(record.parts);
         return pin;
@@ -458,12 +471,14 @@ pub const Facts = struct {
     fold_bytes: u64 = 0,
     /// The last use of the cache is older than 9/10 of its life (`cache_watch.pin_cold`).
     cold: bool = false,
+    /// Mid-conversation inline tool deltas are active; keep top-level `tools` frozen.
+    inline_tools: bool = false,
 };
 
 /// Null: keep sending the pin. Else why the fresh prefix is adopted.
 pub fn decide(pin: ?*const Pin, fresh: Prefix, facts: Facts) ?Why {
     const held = pin orelse return .new;
-    if (!same_tools(held.tools, fresh.tools)) return .tools;
+    if (!facts.inline_tools and !same_tools(held.tools, fresh.tools)) return .tools;
     if (!std.mem.eql(u8, &held.user, &fresh.user) or held.preferred != fresh.preferred)
         return .user;
     if (!std.mem.eql(u8, held.model, fresh.model)) return .model;
@@ -504,7 +519,7 @@ pub fn adoption_cause(pin: ?*const Pin, why: Why, fresh: Prefix, facts: Facts) c
 }
 
 /// The same tool names and schemas, in any order; descriptions are code text.
-fn same_tools(pinned: []const types.ToolSchema, fresh: []const types.ToolSchema) bool {
+pub fn same_tools(pinned: []const types.ToolSchema, fresh: []const types.ToolSchema) bool {
     assert(pinned.len <= PIN_TOOLS_MAX);
     if (pinned.len != fresh.len) return false;
     for (fresh) |tool| {

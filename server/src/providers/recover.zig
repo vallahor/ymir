@@ -243,7 +243,13 @@ fn retryable(status: u16, lower: []const u8) bool {
 
 /// An optional request feature that a model can refuse with a 400: its requests then go without
 /// it (`refused_feature`).
-pub const Feature = enum { prompt_cache_key, strict_tools, fast_mode, thinking_display };
+pub const Feature = enum {
+    prompt_cache_key,
+    strict_tools,
+    fast_mode,
+    thinking_display,
+    inline_tools,
+};
 pub const Features = std.EnumSet(Feature);
 
 /// The words of a 400 that refuses strict tools: strict mode, its grammar or the union types of a
@@ -260,6 +266,14 @@ const THINKING_DISPLAY_TEXTS = [_][]const u8{
     "thinking.display",
     "\"display\"",
 };
+/// The words of a 400 that refuses mid-conversation inline tool changes, in any case.
+const INLINE_TOOLS_TEXTS = [_][]const u8{
+    "inline-tools",
+    "tool_addition",
+    "tool_removal",
+    "tool_definition",
+    "tool_reference",
+};
 
 /// The longest word of a refusal, in bytes: a `Scan` keeps one byte less of the bytes before a
 /// chunk, so a word cut between two chunks is found.
@@ -270,6 +284,7 @@ comptime {
     for (STRICT_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
     for (FAST_MODE_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
     for (THINKING_DISPLAY_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
+    for (INLINE_TOOLS_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
 }
 
 /// The error body bytes that a `Scan` reads for the refused features. The text of a longer body
@@ -296,6 +311,9 @@ pub fn named_features(text: []const u8) Features {
     for (THINKING_DISPLAY_TEXTS) |needle| {
         if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.thinking_display);
     }
+    for (INLINE_TOOLS_TEXTS) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.inline_tools);
+    }
     return named;
 }
 
@@ -308,6 +326,7 @@ pub fn first_refusal(status: u16, named: Features, refused: Features) ?Feature {
     if (open.contains(.strict_tools)) return .strict_tools;
     if (open.contains(.fast_mode)) return .fast_mode;
     if (open.contains(.thinking_display)) return .thinking_display;
+    if (open.contains(.inline_tools)) return .inline_tools;
     return null;
 }
 
@@ -1039,5 +1058,21 @@ test "recover: a 400 that names thinking display refuses thinking_display" {
     try testing.expectEqual(
         @as(?Feature, null),
         refused_feature(400, "HTTP 400: thinking.display unsupported.", Features.initOne(.thinking_display)),
+    );
+}
+
+test "recover: a 400 that names inline tools refuses inline_tools" {
+    const none: Features = .empty;
+    try testing.expectEqual(
+        Feature.inline_tools,
+        refused_feature(400, "HTTP 400: Invalid beta inline-tools-2026-09-15.", none).?,
+    );
+    try testing.expectEqual(
+        Feature.inline_tools,
+        refused_feature(400, "HTTP 400: Unknown block type tool_addition.", none).?,
+    );
+    try testing.expectEqual(
+        @as(?Feature, null),
+        refused_feature(400, "HTTP 400: tool_addition unsupported.", Features.initOne(.inline_tools)),
     );
 }

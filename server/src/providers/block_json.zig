@@ -47,6 +47,20 @@ pub fn write_block(w: *Writer, block: Block) Writer.Error!void {
         },
         // The callers write each result as a row of its own.
         .tool_result => unreachable,
+        .tool_addition => |tool| {
+            try w.writeAll("{\"type\":\"toolAddition\",\"name\":");
+            try codec.write_string(w, tool.name);
+            try w.writeAll(",\"description\":");
+            try codec.write_string(w, tool.description);
+            try w.writeAll(",\"schema\":");
+            try codec.write_string(w, tool.schema);
+            try w.writeByte('}');
+        },
+        .tool_removal => |name| {
+            try w.writeAll("{\"type\":\"toolRemoval\",\"name\":");
+            try codec.write_string(w, name);
+            try w.writeByte('}');
+        },
     }
 }
 

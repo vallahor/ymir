@@ -409,6 +409,7 @@ pub fn field(seed: u64, text: []const u8) u64 {
 fn message_digest(seed: u64, message: types.Message, wire: Wire) u64 {
     var h = scalar(seed, @backingInt(message.role));
     if (wire == .anthropic) h = scalar(h, @intFromBool(message.cache));
+    h = scalar(h, @intFromBool(message.mid_system));
     h = scalar(h, message.blocks.len);
     for (message.blocks) |block| h = block_digest(h, block.wire_text());
     return h;
@@ -432,6 +433,8 @@ fn block_digest(seed: u64, block: types.Block) u64 {
             break :result r;
         },
         .image => |image| field(field(h, image.media_type), image.data),
+        .tool_addition => |tool| field(field(field(h, tool.name), tool.description), tool.schema),
+        .tool_removal => |name| field(h, name),
     };
 }
 

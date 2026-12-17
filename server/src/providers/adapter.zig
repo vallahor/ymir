@@ -185,6 +185,9 @@ fn anthropic_beta_header(
     if (request.speed == .fast and !refused.contains(.fast_mode) and anthropic.fast_needs_beta(request.model)) {
         parts.appendAssumeCapacity(anthropic.FAST_MODE_BETA);
     }
+    if (anthropic.needs_inline_tools_beta(request, refused)) {
+        parts.appendAssumeCapacity(anthropic.INLINE_TOOLS_BETA);
+    }
     if (anthropic.needs_thinking_updates_beta(request, refused)) {
         parts.appendAssumeCapacity(anthropic.THINKING_UPDATES_BETA);
     }

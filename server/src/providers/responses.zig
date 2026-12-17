@@ -163,7 +163,16 @@ pub fn build_body(
     var count: u32 = 0;
     for (request.messages) |message| {
         for (message.blocks) |block| {
-            try write_item(w, scratch, message.role, message.producer, target, block, &count);
+            try write_item(
+                w,
+                scratch,
+                message.role,
+                message.mid_system,
+                message.producer,
+                target,
+                block,
+                &count,
+            );
         }
     }
     try w.writeAll("],\"tools\":[");
@@ -227,11 +236,11 @@ fn reasoning_item(scratch: std.mem.Allocator, signature: []const u8) std.mem.All
         stream.string(&doc, stream.get(&doc, .root, "type")),
     ) == .reasoning;
 }
-
 fn write_item(
     w: *Writer,
     scratch: std.mem.Allocator,
     role: types.Role,
+    mid_system: bool,
     producer: types.Producer,
     target: types.Producer,
     block: types.Block,
@@ -240,14 +249,23 @@ fn write_item(
     switch (block.wire_text()) {
         .skill_text => unreachable,
         .thinking => |thinking| {
-            // The encrypted reasoning item goes back byte for byte as it came: a re-encode
-            // would move its members. Thinking of another provider or model family is dropped.
             if (role != .assistant or !producer.compatible_for(target) or
                 !try reasoning_item(scratch, thinking.signature)) return;
             try separator(w, count);
             try w.writeAll(std.mem.trim(u8, thinking.signature, " \t\r\n"));
         },
-        .redacted_thinking => {},
+        .redacted_thinking, .tool_removal => {},
+        .tool_addition => |tool| {
+            if (!mid_system) return;
+            try separator(w, count);
+            try w.writeAll("{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[{\"type\":\"function\",\"name\":");
+            try codec.write_string(w, tool.name);
+            try w.writeAll(",\"description\":");
+            try codec.write_string(w, tool.description);
+            try w.writeAll(",\"parameters\":");
+            try w.writeAll(tool.schema);
+            try w.writeAll(",\"strict\":false}]}");
+        },
         .tool_call => |call| {
             if (role != .assistant) return;
             try separator(w, count);
@@ -261,7 +279,11 @@ fn write_item(
         },
         .text => |text| {
             try separator(w, count);
-            if (role == .assistant) {
+            if (mid_system) {
+                try w.writeAll(
+                    "{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":",
+                );
+            } else if (role == .assistant) {
                 try w.writeAll(
                     "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
                 );
@@ -272,7 +294,7 @@ fn write_item(
             try w.writeAll("}]}");
         },
         .image => |image| {
-            if (role != .user) return;
+            if (role != .user or mid_system) return;
             try separator(w, count);
             try w.writeAll(
                 "{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":",
@@ -281,7 +303,7 @@ fn write_item(
             try w.writeAll("}]}");
         },
         .tool_result => |result| {
-            if (role != .user) return;
+            if (role != .user or mid_system) return;
             try separator(w, count);
             try write_result(w, result);
         },

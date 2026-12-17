@@ -313,6 +313,16 @@ pub const Block = struct {
         assert(std.mem.eql(u8, block.sent.items, block.known.items));
     }
 
+    /// Restores the pinned `sent` and `known` text on session resume without overwriting `now`,
+    /// keeping the cached system tail unchanged while allowing `notice` to emit any offline delta.
+    pub fn restore_sent(block: *Block, gpa: Allocator, text: []const u8) Allocator.Error!void {
+        block.sent.clearRetainingCapacity();
+        try block.sent.appendSlice(gpa, text);
+        block.known.clearRetainingCapacity();
+        try block.known.appendSlice(gpa, text);
+        assert(std.mem.eql(u8, block.sent.items, block.known.items));
+    }
+
     /// The notice for a block the model does not know yet, in `arena`; null: none. `sent` is the
     /// codemode description the request sends: the pin keeps it on a tooling change, so a tool
     /// that covers a type now and whose codemode line `sent` lacks comes with that line.

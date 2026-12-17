@@ -3253,3 +3253,82 @@ test "providers golden: thinking_display defaults to omitted and toggles summari
     const ref_hdrs = try adapter.headers_refused(arena, &hdr_buf, &upd_req, &anth, .{ .secret = "k" }, refused);
     for (ref_hdrs) |h| try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
 }
+
+test "providers golden: mid_system and inline-tools-2026-09-15 serialize tool_addition/tool_removal and recover on refusal" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const anth = descriptor.find("anthropic").?.*;
+    const chatgpt = descriptor.test_chatgpt_direct;
+
+    const base_tools = [_]types.ToolSchema{.{
+        .name = "read",
+        .description = "Read file",
+        .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+    }};
+    const extra_tool: types.ToolSchema = .{
+        .name = "db_query",
+        .description = "Query DB",
+        .schema = "{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}",
+    };
+    const msgs = [_]types.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "start" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = "ok" }} },
+        .{
+            .role = .user,
+            .mid_system = true,
+            .blocks = &.{
+                .{ .tool_addition = extra_tool },
+                .{ .tool_removal = "read" },
+            },
+        },
+        .{ .role = .user, .blocks = &.{.{ .text = "run db_query" }} },
+    };
+    const req: Request = .{
+        .model = "claude-opus-5-5",
+        .tools = &base_tools,
+        .messages = &msgs,
+    };
+
+    const body = try adapter.body_alloc(gpa, &req, &anth);
+    defer gpa.free(body);
+    try testing.expect(std.mem.find(u8, body, "\"role\":\"system\",\"content\":[{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":{\"name\":\"db_query\"") != null);
+    try testing.expect(std.mem.find(u8, body, "{\"type\":\"tool_removal\",\"tool\":{\"type\":\"tool_reference\",\"name\":\"read\"}}") != null);
+
+    var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
+    const hdrs = try adapter.headers(arena, &hdr_buf, &req, &anth, .{ .secret = "k" });
+    var saw_inline_beta = false;
+    for (hdrs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta") and
+            std.mem.find(u8, h.value, anthropic.INLINE_TOOLS_BETA) != null)
+        {
+            saw_inline_beta = true;
+        }
+    }
+    try testing.expect(saw_inline_beta);
+
+    // Refused inline_tools drops tool_addition/tool_removal and beta header cleanly.
+    const refused: recover.Features = .initOne(.inline_tools);
+    const ref_body = try adapter.body_alloc_refused(gpa, &req, &anth, refused);
+    defer gpa.free(ref_body);
+    try testing.expect(std.mem.find(u8, ref_body, "tool_addition") == null);
+    try testing.expect(std.mem.find(u8, ref_body, "tool_removal") == null);
+    const ref_hdrs = try adapter.headers_refused(arena, &hdr_buf, &req, &anth, .{ .secret = "k" }, refused);
+    for (ref_hdrs) |h| try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
+
+    // Claude Sonnet 5 does not support mid-conversation system/inline tools.
+    var s5_req = req;
+    s5_req.model = "claude-sonnet-5";
+    const s5_body = try adapter.body_alloc(gpa, &s5_req, &anth);
+    defer gpa.free(s5_body);
+    try testing.expect(std.mem.find(u8, s5_body, "\"role\":\"system\"") == null);
+    try testing.expect(std.mem.find(u8, s5_body, "tool_addition") == null);
+
+    // Responses wire maps mid_system tool_addition to developer additional_tools.
+    var resp_req = req;
+    resp_req.model = "gpt-6.3-astra";
+    const resp_body = try adapter.body_alloc(gpa, &resp_req, &chatgpt);
+    defer gpa.free(resp_body);
+    try testing.expect(std.mem.find(u8, resp_body, "\"type\":\"additional_tools\",\"role\":\"developer\"") != null);
+}

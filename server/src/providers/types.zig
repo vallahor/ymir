@@ -104,6 +104,10 @@ pub const Block = union(enum) {
     tool_call: ToolCall,
     tool_result: ToolResult,
     image: Image,
+    /// Mid-conversation tool definition added without mutating top-level `tools` (`inline-tools`).
+    tool_addition: ToolSchema,
+    /// Mid-conversation tool removal by name without mutating top-level `tools` (`inline-tools`).
+    tool_removal: []const u8,
 
     pub fn wire_text(block: Block) Block {
         return if (block == .skill_text) .{ .text = block.skill_text.text } else block;
@@ -562,6 +566,8 @@ pub const Message = struct {
     blocks: []const Block,
     /// The provider may cache through this message in the projected request.
     cache: bool = false,
+    /// Emit as a mid-conversation `role: "system"` (or developer) message when supported.
+    mid_system: bool = false,
     /// The provider and model family that produced this assistant message.
     producer: Producer = .unrecorded,
 };

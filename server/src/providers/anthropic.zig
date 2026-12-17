@@ -15,6 +15,7 @@ const Writer = std.Io.Writer;
 pub const VERSION = "2023-06-01";
 pub const FAST_MODE_BETA = "fast-mode-2026-02-01";
 pub const THINKING_UPDATES_BETA = "thinking-display-updates-2026-08-18";
+pub const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
 
 /// The most tools sent strict: strict tools cut the first byte from a median of 2,524 ms to
 /// 899 ms, and the API takes 20 at most.
@@ -72,6 +73,43 @@ pub fn fast_needs_beta(model: []const u8) bool {
         !std.mem.startsWith(u8, model, "claude-opus-5-5");
 }
 
+/// The model supports mid-conversation `role: "system"` messages and inline tool changes.
+/// Claude Sonnet 5 does not support mid-conversation system messages.
+pub fn supports_mid_system(model: []const u8) bool {
+    if (std.mem.startsWith(u8, model, "claude-sonnet-5") and
+        !std.mem.startsWith(u8, model, "claude-sonnet-5-5"))
+    {
+        return false;
+    }
+    const supported = [_][]const u8{
+        "claude-fable-5",
+        "claude-mythos-5",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+    };
+    return has_prefix_in(model, &supported);
+}
+
+/// The model supports `inline-tools-2026-09-15` (`tool_addition` / `tool_removal` blocks).
+pub fn supports_inline_tools(model: []const u8) bool {
+    return supports_mid_system(model);
+}
+
+/// Whether `request` carries mid-conversation tool changes that need `inline-tools-2026-09-15`.
+pub fn needs_inline_tools_beta(request: *const Request, refused: recover.Features) bool {
+    if (refused.contains(.inline_tools) or !supports_inline_tools(request.model)) return false;
+    for (request.messages) |message| {
+        if (!message.mid_system) continue;
+        for (message.blocks) |block| {
+            if (block == .tool_addition or block == .tool_removal) return true;
+        }
+    }
+    return false;
+}
+
 /// The effort the API uses when a request sends none: high on adaptive models; a budget
 /// model's default budget is medium's (`BUDGET_DEFAULT`).
 pub fn effort_default(model: []const u8) types.Effort {
@@ -99,40 +137,69 @@ pub const BuildError = Writer.Error || std.mem.Allocator.Error || error{TooManyP
 const CACHE_SHORT = ",\"cache_control\":{\"type\":\"ephemeral\"}";
 const CACHE_LONG = ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}";
 
-/// One content block of a turn: a block of a message, or the `(empty)` text of an empty turn.
+/// One content block of a turn: a block of a message.
 const Part = struct {
     message: u32,
     block: u32,
-    const EMPTY: u32 = std.math.maxInt(u32);
 };
 
-const Turn = struct { user: bool, first: u32, count: u32 };
+const WireRole = enum { user, assistant, system };
+const Turn = struct { role: WireRole, first: u32, count: u32 };
 
-/// Whether a block goes on the wire, and as which part.
+/// Whether `block` is sent for `message`. Thinking blocks carry a signature that only the wire
+/// that produced them can verify; foreign thinking is omitted so a model switch stays valid.
 fn sent(
-    role: types.Role,
-    producer: types.Producer,
+    message: types.Message,
     target: types.Producer,
     block: Block,
+    inline_tools_ok: bool,
 ) bool {
     return switch (block) {
         .text => |text| text.len > 0,
         .skill_text => |skill| skill.text.len > 0,
-        .image => role == .user,
-        .tool_result => role == .user,
-        .tool_call => role == .assistant,
-        .thinking => |thinking| role == .assistant and
-            producer.compatible_for(target) and
+        .image => message.role == .user and !message.mid_system,
+        .tool_result => message.role == .user and !message.mid_system,
+        .tool_call => message.role == .assistant and !message.mid_system,
+        .thinking => |thinking| message.role == .assistant and !message.mid_system and
+            message.producer.compatible_for(target) and
             thinking.signer() == .anthropic,
-        .redacted_thinking => role == .assistant and producer.compatible_for(target),
+        .redacted_thinking => message.role == .assistant and !message.mid_system and
+            message.producer.compatible_for(target),
+        .tool_addition, .tool_removal => message.mid_system and inline_tools_ok,
     };
 }
 
-fn is_thinking(block: Block) bool {
+fn is_non_markable(block: Block) bool {
     return switch (block) {
-        .thinking, .redacted_thinking => true,
+        .thinking, .redacted_thinking, .tool_addition, .tool_removal => true,
         else => false,
     };
+}
+
+/// Maps a wire tool name back to a tool offered in `request.tools` or in an inline `tool_addition`.
+pub fn tool_name_of_request(
+    identity: Identity,
+    request: *const Request,
+    wire: []const u8,
+) []const u8 {
+    if (identity == .api) return wire;
+    const direct = tool_name_of(identity, request.tools, wire);
+    if (!std.mem.eql(u8, direct, wire)) return direct;
+    for (request.messages) |message| {
+        for (message.blocks) |block| {
+            if (block != .tool_addition) continue;
+            const name = block.tool_addition.name;
+            if (std.mem.startsWith(u8, name, MCP_PREFIX)) {
+                if (std.mem.eql(u8, wire, name)) return name;
+            } else if (wire.len == CLAUDE_CODE_TOOL_PREFIX.len + name.len and
+                std.mem.startsWith(u8, wire, CLAUDE_CODE_TOOL_PREFIX) and
+                std.mem.endsWith(u8, wire, name))
+            {
+                return name;
+            }
+        }
+    }
+    return wire;
 }
 
 /// Who the body says the caller is: the API caller, or Claude Code (the Claude subscription
@@ -243,7 +310,7 @@ pub fn build_body(
     const cache = if (request.cache_long) CACHE_LONG else CACHE_SHORT;
     try write_system(w, request.system, cache, identity);
     try write_tools(w, scratch, request, cache, identity, strict_tools);
-    try write_messages(w, scratch, request, cache, identity, target);
+    try write_messages(w, scratch, request, cache, identity, target, refused);
     try w.writeByte('}');
 }
 
@@ -284,6 +351,35 @@ fn write_system(
     try w.writeByte(']');
 }
 
+fn write_tool_definition(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    tool: types.ToolSchema,
+    identity: Identity,
+    model: []const u8,
+    allow_strict: bool,
+    cache_suffix: []const u8,
+) BuildError!bool {
+    const eager = if (current(model)) "\"eager_input_streaming\":true," else "";
+    var schema = tool.schema;
+    var strict = false;
+    if (allow_strict and tool.strict) {
+        if (try strict_schema(scratch, tool.schema)) |out| {
+            schema = out;
+            strict = true;
+        }
+    }
+    try w.writeAll("{\"name\":");
+    try write_tool_name(w, tool.name, identity);
+    try w.writeAll(",\"description\":");
+    try codec.write_string(w, tool.description);
+    try w.print(",{s}{s}\"input_schema\":", .{ eager, if (strict) "\"strict\":true," else "" });
+    try w.writeAll(schema);
+    if (cache_suffix.len > 0) try w.writeAll(cache_suffix);
+    try w.writeByte('}');
+    return strict;
+}
+
 fn write_tools(
     w: *Writer,
     scratch: std.mem.Allocator,
@@ -295,31 +391,23 @@ fn write_tools(
     if (request.tools.len == 0) return;
     const system_none = request.system.is_empty() and identity == .api;
     const model_strict = current(request.model) and strict_tools == .offered;
-    const eager = if (current(request.model)) "\"eager_input_streaming\":true," else "";
     var strict_count: u32 = 0;
     try w.writeAll(",\"tools\":[");
     for (request.tools, 0..) |tool, index| {
         if (index > 0) try w.writeByte(',');
-        var schema = tool.schema;
-        var strict = false;
-        if (model_strict and tool.strict and strict_count < STRICT_TOOLS_MAX) {
-            if (try strict_schema(scratch, tool.schema)) |out| {
-                schema = out;
-                strict = true;
-                strict_count += 1;
-            }
-        }
+        const suffix = if (index == request.tools.len - 1 and system_none) cache else "";
+        const used_strict = try write_tool_definition(
+            w,
+            scratch,
+            tool,
+            identity,
+            request.model,
+            model_strict and strict_count < STRICT_TOOLS_MAX,
+            suffix,
+        );
+        if (used_strict) strict_count += 1;
         assert(strict_count <= STRICT_TOOLS_MAX);
         assert(strict_count <= index + 1);
-        try w.writeAll("{\"name\":");
-        try write_tool_name(w, tool.name, identity);
-        try w.writeAll(",\"description\":");
-        try codec.write_string(w, tool.description);
-        try w.print(",{s}{s}\"input_schema\":", .{ eager, if (strict) "\"strict\":true," else "" });
-        try w.writeAll(schema);
-        // With no system the last tool ends the stable prefix.
-        if (index == request.tools.len - 1 and system_none) try w.writeAll(cache);
-        try w.writeByte('}');
     }
     try w.writeByte(']');
 }
@@ -331,8 +419,12 @@ fn write_messages(
     cache: []const u8,
     identity: Identity,
     target: types.Producer,
+    refused: recover.Features,
 ) BuildError!void {
     // Lay out the turns first: one message per role turn, so the marks can name a part.
+    const mid_sys_ok = supports_mid_system(request.model);
+    const inline_tools_ok = supports_inline_tools(request.model) and !refused.contains(.inline_tools);
+    const model_strict = current(request.model) and !refused.contains(.strict_tools);
     var parts: std.ArrayList(Part) = .empty;
     defer parts.deinit(scratch);
     var turns: std.ArrayList(Turn) = .empty;
@@ -341,23 +433,33 @@ fn write_messages(
     var mark_count: u32 = 0;
     if (request.messages.len > PARTS_MAX) return error.TooManyParts;
     for (request.messages, 0..) |message, message_index| {
-        const user = message.role == .user;
-        if (turns.items.len == 0 or turns.items[turns.items.len - 1].user != user) {
-            try turns.append(
-                scratch,
-                .{ .user = user, .first = @intCast(parts.items.len), .count = 0 },
-            );
-        }
-        const turn = &turns.items[turns.items.len - 1];
+        const wire_role: WireRole = if (message.mid_system and mid_sys_ok)
+            .system
+        else if (message.role == .user)
+            .user
+        else
+            .assistant;
         if (message.blocks.len > PARTS_MAX - parts.items.len) return error.TooManyParts;
+        const before_parts = parts.items.len;
         for (message.blocks, 0..) |block, block_index| {
-            if (!sent(message.role, message.producer, target, block)) continue;
+            if (!sent(message, target, block, inline_tools_ok)) continue;
             try parts.append(
                 scratch,
                 .{ .message = @intCast(message_index), .block = @intCast(block_index) },
             );
-            turn.count += 1;
         }
+        const added = parts.items.len - before_parts;
+        // Skip empty mid_system turns (for example, when inline tools were refused).
+        if (message.mid_system and added == 0) continue;
+        if (turns.items.len == 0 or turns.items[turns.items.len - 1].role != wire_role) {
+            try turns.append(
+                scratch,
+                .{ .role = wire_role, .first = @intCast(before_parts), .count = @intCast(added) },
+            );
+        } else {
+            turns.items[turns.items.len - 1].count += @intCast(added);
+        }
+        const turn = &turns.items[turns.items.len - 1];
         const marked = message.cache or std.mem.findScalar(
             u32,
             request.cache_marks,
@@ -365,8 +467,8 @@ fn write_messages(
         ) != null;
         if (marked and mark_count < types.CACHE_MARKS_MAX and turn.count > 0) {
             const last = parts.items[parts.items.len - 1];
-            // A breakpoint on a thinking block is refused.
-            if (!is_thinking(request.messages[last.message].blocks[last.block])) {
+            // A breakpoint on a thinking or inline-tool block is refused.
+            if (!is_non_markable(request.messages[last.message].blocks[last.block])) {
                 marks[mark_count] = @intCast(parts.items.len - 1);
                 mark_count += 1;
             }
@@ -377,10 +479,11 @@ fn write_messages(
     try w.writeAll(",\"messages\":[");
     for (turns.items, 0..) |turn, turn_index| {
         if (turn_index > 0) try w.writeByte(',');
-        try w.writeAll(if (turn.user)
-            "{\"role\":\"user\",\"content\":["
-        else
-            "{\"role\":\"assistant\",\"content\":[");
+        try w.writeAll(switch (turn.role) {
+            .user => "{\"role\":\"user\",\"content\":[",
+            .assistant => "{\"role\":\"assistant\",\"content\":[",
+            .system => "{\"role\":\"system\",\"content\":[",
+        });
         const last_turn = turn_index == turns.items.len - 1;
         if (turn.count == 0) {
             try w.writeAll("{\"type\":\"text\",\"text\":\"(empty)\"");
@@ -393,9 +496,18 @@ fn write_messages(
             assert(part_index < parts.items.len);
             const part = parts.items[part_index];
             const message = request.messages[part.message];
-            var marked = last_turn and offset == turn.count - 1;
+            const blk = message.blocks[part.block];
+            var marked = last_turn and offset == turn.count - 1 and !is_non_markable(blk);
             if (std.mem.findScalar(u32, marks[0..mark_count], part_index) != null) marked = true;
-            try write_block(w, message.blocks[part.block], if (marked) cache else "", identity);
+            try write_block(
+                w,
+                scratch,
+                blk,
+                if (marked) cache else "",
+                identity,
+                request.model,
+                model_strict,
+            );
         }
         try w.writeAll("]}");
     }
@@ -419,10 +531,13 @@ pub fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
 /// One content block; `cache` goes before its closing brace.
 fn write_block(
     w: *Writer,
+    scratch: std.mem.Allocator,
     block: Block,
     cache: []const u8,
     identity: Identity,
-) Writer.Error!void {
+    model: []const u8,
+    model_strict: bool,
+) BuildError!void {
     switch (block.wire_text()) {
         .skill_text => unreachable,
         .text => |text| {
@@ -467,6 +582,16 @@ fn write_block(
                 try w.writeAll("{\"type\":\"text\",\"text\":\"(no output)\"}");
             try w.writeByte(']');
             if (result.is_error) try w.writeAll(",\"is_error\":true");
+        },
+        .tool_addition => |tool| {
+            try w.writeAll("{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":");
+            _ = try write_tool_definition(w, scratch, tool, identity, model, model_strict, "");
+            try w.writeByte('}');
+        },
+        .tool_removal => |name| {
+            try w.writeAll("{\"type\":\"tool_removal\",\"tool\":{\"type\":\"tool_reference\",\"name\":");
+            try write_tool_name(w, name, identity);
+            try w.writeByte('}');
         },
     }
     try w.writeAll(cache);

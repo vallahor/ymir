@@ -236,7 +236,7 @@ pub fn strip_thinking(
         var count: usize = 0;
         for (blocks) |block| switch (block) {
             .thinking, .redacted_thinking => {},
-            .text, .skill_text, .tool_call, .tool_result, .image => {
+            .text, .skill_text, .tool_call, .tool_result, .image, .tool_addition, .tool_removal => {
                 trimmed[count] = block;
                 count += 1;
             },
@@ -315,7 +315,12 @@ fn append_user_without_results(
         blocks[next] = block;
         next += 1;
     }
-    try out.append(arena, .{ .role = .user, .blocks = blocks, .cache = message.cache });
+    try out.append(arena, .{
+        .role = .user,
+        .blocks = blocks,
+        .cache = message.cache,
+        .mid_system = message.mid_system,
+    });
 }
 
 /// The reference estimates model-visible content at four bytes per token, plus message cost.
@@ -341,7 +346,10 @@ fn message_tokens(message: Message) u64 {
         .thinking => |value| {
             bytes += value.text.len;
         },
-        .redacted_thinking => {},
+        .redacted_thinking, .tool_removal => {},
+        .tool_addition => |tool| {
+            bytes += tool.name.len + tool.description.len + tool.schema.len;
+        },
         .image => {
             bytes += 6_000;
         },
@@ -440,7 +448,7 @@ fn render_block(w: *Writer, block: types.Block) Writer.Error!void {
     switch (block) {
         .text => |text| try w.print("{s}\n", .{text}),
         .skill_text => |skill| try w.print("{s}\n", .{skill.text}),
-        .thinking, .redacted_thinking => {},
+        .thinking, .redacted_thinking, .tool_addition, .tool_removal => {},
         .image => try w.writeAll("[image]\n"),
         .tool_call => |call| try w.print("→ {s} {s}\n", .{ call.name, call.args_json }),
         .tool_result => unreachable,
@@ -636,7 +644,7 @@ fn write_rule_summary(
                     },
                 }
             },
-            .image, .thinking, .redacted_thinking => {},
+            .image, .thinking, .redacted_thinking, .tool_addition, .tool_removal => {},
         };
         const value = std.mem.trim(u8, joined.items, SPACE);
         if (value.len == 0) continue;
