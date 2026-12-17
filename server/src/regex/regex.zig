@@ -121,7 +121,8 @@ pub fn exec(
 
 /// Options for `exec_cached_options` beyond the flag string.
 pub const ExecOptions = struct {
-    /// When false, `#` is matched literally rather than starting a regex comment.
+    /// When false, `#` is matched literally rather than starting a regex comment. `exec_cached`
+    /// sets it from the pattern and the flags: comments only in x mode.
     hash_comments: bool = true,
 };
 
@@ -198,7 +199,8 @@ pub fn pattern_mistake_hint(pattern: []const u8) ?[]const u8 {
     };
 }
 
-/// `exec` with optional request-owned compiled programs. Each scan has its own VM state.
+/// `exec` with optional request-owned compiled programs. Each scan has its own VM state. `#`
+/// starts a comment only in x mode (`hash_comments_enabled`).
 pub fn exec_cached(
     gpa: Allocator,
     s: []const u8,
@@ -224,8 +226,32 @@ pub fn exec_cached(
         out_max,
         last,
         cache,
-        .{},
+        .{ .hash_comments = hash_comments_enabled(pattern_in, flag_text_in) },
     );
+}
+
+const InlineFlags = struct {
+    flags: []const u8,
+    pattern: []const u8,
+};
+
+fn split_inline_flags(pattern: []const u8) InlineFlags {
+    if (std.mem.startsWith(u8, pattern, "(?")) {
+        if (std.mem.findScalar(u8, pattern, ')')) |close| {
+            if (close > 2 and std.mem.trimStart(u8, pattern[2..close], "imx").len == 0) {
+                return .{ .flags = pattern[2..close], .pattern = pattern[close + 1 ..] };
+            }
+        }
+    }
+    return .{ .flags = "", .pattern = pattern };
+}
+
+/// True when `x` (verbose / ignore-whitespace) mode is active in `flags` or a leading inline
+/// `(?...x...)` prefix. Without `x`, `#` is a literal byte rather than a line comment.
+pub fn hash_comments_enabled(pattern: []const u8, flags: []const u8) bool {
+    if (std.mem.findScalar(u8, flags, 'x') != null) return true;
+    const split = split_inline_flags(pattern);
+    return std.mem.findScalar(u8, split.flags, 'x') != null;
 }
 
 /// `exec_cached` with explicit engine options (e.g. `.hash_comments = false` for grep/filter).
@@ -245,17 +271,10 @@ pub fn exec_cached_options(
 ) (ExecError || Allocator.Error)!usize {
     if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
     if (init < 0 or init > s.len) return error.InitPastEnd;
-    var pattern = pattern_in;
     // (?i), (?m), (?x) or a mix at the start, as RE2 writes them: the same as the flags argument
-    var inline_flags: []const u8 = "";
-    if (std.mem.startsWith(u8, pattern, "(?")) {
-        if (std.mem.findScalar(u8, pattern, ')')) |close| {
-            if (close > 2 and std.mem.trimStart(u8, pattern[2..close], "imx").len == 0) {
-                inline_flags = pattern[2..close];
-                pattern = pattern[close + 1 ..];
-            }
-        }
-    }
+    const split = split_inline_flags(pattern_in);
+    const inline_flags = split.flags;
+    const pattern = split.pattern;
     var flags: pike.Flags = .{ .hash_comments = options.hash_comments };
     var multiline = false;
     for ([_][]const u8{ flag_text_in, inline_flags }) |text| {

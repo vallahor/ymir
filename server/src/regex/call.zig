@@ -794,3 +794,76 @@ test "describe_with_pattern includes bounded pattern snippet on bad regex errors
     try testing.expect(std.mem.startsWith(u8, utf8_msg, &utf8_prefix));
     try testing.expect(std.mem.startsWith(u8, utf8_msg, &utf8_prefix));
 }
+
+test "regex call: literal '#' matches by default and acts as a comment only with x flag" {
+    // Literal '#' in re.find without x flag (including leading inline (?i)) must match, not fail.
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        try run(
+            testing.allocator,
+            .{
+                .op = 'f',
+                .pattern = "(?i)##\\s*(?:feedback|note)",
+                .s = "## Feedback",
+            },
+            &res,
+            null,
+        );
+        try testing.expectEqual(@as(usize, 2), res.ints.items.len);
+        try testing.expectEqual(@as(i64, 0), res.ints.items[0]);
+        try testing.expectEqual(@as(i64, 11), res.ints.items[1]);
+    }
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        try run(
+            testing.allocator,
+            .{
+                .op = 'g',
+                .n = "10",
+                .pattern = "## Feedback",
+                .s = "intro\n## Feedback\n## Feedback\n",
+            },
+            &res,
+            null,
+        );
+        try testing.expectEqual(@as(usize, 4), res.ints.items.len);
+    }
+    // With x flag (either in flags or inline (?x)), '#' starts a comment to end of line.
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        try run(
+            testing.allocator,
+            .{
+                .op = 'f',
+                .flags = "x",
+                .pattern = "foo # match foo\nbar",
+                .s = "foobar",
+            },
+            &res,
+            null,
+        );
+        try testing.expectEqual(@as(usize, 2), res.ints.items.len);
+        try testing.expectEqual(@as(i64, 0), res.ints.items[0]);
+        try testing.expectEqual(@as(i64, 6), res.ints.items[1]);
+    }
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        try run(
+            testing.allocator,
+            .{
+                .op = 'f',
+                .pattern = "(?ix)foo # inline verbose comment\nbar",
+                .s = "FOOBAR",
+            },
+            &res,
+            null,
+        );
+        try testing.expectEqual(@as(usize, 2), res.ints.items.len);
+        try testing.expectEqual(@as(i64, 0), res.ints.items[0]);
+        try testing.expectEqual(@as(i64, 6), res.ints.items[1]);
+    }
+}
