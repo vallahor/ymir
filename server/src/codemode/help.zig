@@ -448,6 +448,29 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "helper's own check, and the result of each mode; an unknown part says unknown. " ++
         "tostring gives one line per part." },
 
+    .{ "files", "files{path?:string, paths?:string[]|qid, glob?:string, lang?:string, " ++
+        "depth?:integer (1=direct children), ignored?:boolean, ext?:string, kind?:string, " ++
+        "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
+        "offset?:integer, group?:field|field[], agg?:table, having?:table, format?:string, " ++
+        "continue?:qid, recall?:qid, schema?:boolean, full?:boolean} -> " ++
+        "{rows, count, more, qid, text}: list and filter repo files and directories using " ++
+        "shared QueryOpts. Parallel-safe with read{}/grep{}. Pipe r.qid into read{qid=r.qid}." },
+    .{ "symbols", "symbols{kind?:\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
+        "path?:string, paths?:string[]|qid, name?:string, glob?:string, lang?:string, " ++
+        "symbol?:string, callee?:string, where?:table, select?:field|field[], " ++
+        "order?:field|field[], limit?:integer, offset?:integer, group?:field|field[], " ++
+        "agg?:table, having?:table, continue?:qid, recall?:qid, schema?:boolean, " ++
+        "full?:boolean} -> {rows, count, more, qid, text}: query symbol definitions, " ++
+        "references, callers, imports, or calls using shared QueryOpts. Parallel-safe with " ++
+        "read{}/grep{}." },
+    .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<path.db>\", " ++
+        "from?:table|entity|qid, sql?:string, args?:any[], of?:session|run, project?:string, " ++
+        "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
+        "offset?:integer, group?:field|field[], agg?:table, having?:table, format?:string, " ++
+        "continue?:qid, recall?:qid, schema?:boolean, full?:boolean, with?:table, " ++
+        "queries?:table} -> {rows, count, more, qid?, columns?, text}: query SQLite databases " ++
+        "or Ymir entities (sessions, runs, reports, handoffs, plans, backlog, lessons, commits, " ++
+        "procs) using shared QueryOpts or read-only SQL SELECT. Call help{db=...} first." },
     .{ "query", "query{from?:entity|table|qid, " ++
         "db?:\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<id>\"|\"<path.db>\", " ++
         "schema?:boolean, sql?:string, " ++
@@ -678,9 +701,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "ext?:string, regex?:boolean, literal?:boolean, case?:\"sensitive\"|\"insensitive\"|" ++
         "\"smart\", count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
         "context?:integer, lines?:[integer,integer], expand?:\"none\"|\"definition\", " ++
-        "body?:boolean} -> {rows, paths, " ++
-        "is set). Omit pattern to list files. Pipes via r.qid into read{paths=r.qid} and " ++
-        "edit{paths=r.qid, find=..., with=...}." },
+        "body?:boolean, where?:table, select?:field|field[], order?:string} -> " ++
+        "{rows, count, more, qid, paths, total, text}: text/regex search with shared " ++
+        "QueryOpts (where, select, order, limit). Pipes via r.qid into read{qid=r.qid} and " ++
+        "edit{qid=r.qid, steps=...}." },
     .{ "http", "http{url:string, " ++
         "method?:\"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|\"HEAD\", " ++
         "headers?:table, query?:table, body?:string, json?:any, " ++
@@ -934,9 +958,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "grep", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "pattern", "patterns", "path",  "glob", "ext",     "regex", "literal",
-                "case",    "count",    "limit", "max",  "context", "lines", "depth",
-                "expand",  "body",
+                "pattern", "patterns", "path",  "glob",   "ext",     "regex", "literal",
+                "case",    "count",    "limit", "max",    "context", "lines", "depth",
+                "expand",  "body",     "where", "select", "order",
             },
             .required = &.{},
         },
@@ -1074,6 +1098,44 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "procs", Arguments{ .variants = &.{
         .{
             .fields = &.{ "match", "regex" },
+            .required = &.{},
+        },
+    } } },
+    .{ "files", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "path",   "paths",   "glob",  "lang",  "depth",    "ignored", "ext",
+                "kind",   "lines",   "bytes", "mtime", "where",    "select",  "order",
+                "limit",  "offset",  "group", "agg",   "having",   "count",   "format",
+                "by",     "value",   "slice", "full",  "continue", "cursor",  "recall",
+                "schema", "partial",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "symbols", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "kind",       "path",     "paths",     "glob",    "lang",   "name",
+                "symbol",     "callee",   "from_line", "to_line", "match",  "inside",
+                "not_inside", "captures", "rev",       "range",   "base",   "staged",
+                "where",      "select",   "order",     "limit",   "offset", "group",
+                "agg",        "having",   "count",     "format",  "by",     "value",
+                "slice",      "full",     "continue",  "cursor",  "recall", "schema",
+                "partial",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "db", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "target",  "from",     "sql",    "args",   "of",     "project", "with",
+                "queries", "rev",      "range",  "base",   "staged", "window",  "tail",
+                "name",    "where",    "select", "order",  "limit",  "offset",  "group",
+                "agg",     "having",   "count",  "format", "by",     "value",   "slice",
+                "full",    "continue", "cursor", "recall", "schema", "partial",
+            },
             .required = &.{},
         },
     } } },
@@ -1520,7 +1582,7 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "grep",
         \\[
-        \\    {"mode":"data","optional":["groups","qid","total","truncated"],"required":["rows","paths","mode","text"],"shape":"table","when":"default (without context, expand, or body)"},
+        \\    {"mode":"data","optional":["groups","qid","total","truncated"],"required":["rows","count","more","paths","mode","text"],"shape":"table","when":"default (without context, expand, or body)"},
         \\    {"mode":"text","shape":"string","when":"with context, expand, or body"},
         \\    {"item":{"optional":["col","symbol","kind","last","def","before","after"],
         \\      "required":["path","line","text"]},"mode":"lines",
@@ -1540,6 +1602,24 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "query",
         "[{\"mode\":\"data\",\"optional\":[\"qid\",\"issues\",\"partial\",\"truncated\"," ++
             "\"groups\",\"values\",\"map\",\"summary\",\"results\"]," ++
+            "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "files",
+        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"issues\",\"partial\",\"truncated\"]," ++
+            "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "symbols",
+        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"issues\",\"partial\",\"truncated\"]," ++
+            "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "db",
+        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"columns\",\"issues\",\"partial\",\"truncated\"]," ++
             "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },

@@ -550,8 +550,8 @@ fn helper_problem(
 ) Allocator.Error!?[]const u8 {
     if (helpers.ignores_unknown(helper)) return null;
     const valid = helpers.SPECS.get(helper).fields orelse return null;
-    const query_from_files = helper == .query and
-        literal_string_field(tree, fields, "from", "files");
+    const query_from_files = helper == .files or (helper == .query and
+        literal_string_field(tree, fields, "from", "files"));
     var have: std.StringHashMapUnmanaged(void) = .empty;
     for (fields) |field| try have.put(arena, field.key, {});
     var meant: std.ArrayList([]const u8) = .empty;
@@ -590,7 +590,9 @@ fn helper_problem(
                     "cause, answer, doc_path, verdict)",
                 .{key},
             ));
-        } else if (helper == .query and helpers.is_query_column_hint(key)) {
+        } else if ((helper == .query or helper == .files or helper == .symbols or helper == .db) and
+            helpers.is_query_column_hint(key))
+        {
             try meant.append(arena, try arena.print(
                 "unknown field {s} (put column filters inside where={{{s}=...}})",
                 .{ key, key },

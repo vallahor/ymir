@@ -6442,6 +6442,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const is_read_helper = switch (helper) {
         .wait,
         .query,
+        .files,
+        .symbols,
         .changes,
         .me,
         .parent,
@@ -6497,6 +6499,14 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
     }
     if (helper == .claim) return lua_claim(ev, runner, fields);
+    const dispatch_helper: helpers.Helper = switch (helper) {
+        .files, .symbols => .query,
+        .db => if (helpers.db_uses_query_backend(ev, fields)) .query else .db,
+        else => helper,
+    };
+    if (helper == .db and dispatch_helper == .query) {
+        try helpers.normalize_db_for_query(ev, fields);
+    }
     const args_json = if (fields.kind == .nil) "{}" else blk: {
         const copy = try args_value(ev, fields, 0);
         if (helper == .plan and fields.kind == .table and copy.kind == .table) {
@@ -6541,7 +6551,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     // The pre-run check reads only literal arguments: a computed one meets the gate here.
     if (runner.options.coordination != null) {
-        if (try coordination_refusal(ev, helper, call_json)) |refused| {
+        if (try coordination_refusal(ev, dispatch_helper, call_json)) |refused| {
             return eval.throw(ev, refused);
         }
     }
@@ -6557,9 +6567,11 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     var result = if (native_wait)
         try call_wait_tools(ev, runner, call_json, wait_left_ms)
     else if (link) |coord|
-        try call_coordination(ev, runner, coord, helper, call_json)
+        try call_coordination(ev, runner, coord, dispatch_helper, call_json)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
+    else if (dispatch_helper != helper and runner.catalog.find(@tagName(dispatch_helper)) != null)
+        try call_catalog(ev, runner, @tagName(dispatch_helper), call_json, true)
     else if (helper == .subagent_wait and runner.catalog.find("wait") != null)
         // The catalog's wait takes the ids too: it serves subagent.wait{ids=...}.
         try call_catalog(ev, runner, "wait", call_json, true)
@@ -6809,8 +6821,11 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ev,
             try value.str_copy(&ev.o, ev.arena, result.details_json),
         );
-        if (details.kind == .table and (helper == .db or helper == .query)) {
+        const is_tabular = helper == .db or helper == .query or
+            helper == .files or helper == .symbols;
+        if (details.kind == .table and is_tabular) {
             try helpers.rows_without_null(ev, details.u.t);
+            try ensure_tabular_envelope(ev, details.u.t);
         }
         if (details.kind == .table and is_mail_wait) {
             try value.raw_set_str(&ev.o, ev.arena, details.u.t, "woke", value.bool_value(true));
@@ -6864,11 +6879,29 @@ fn textual(helper: helpers.Helper) bool {
         .msg,
         .db,
         .query,
+        .files,
+        .symbols,
         .changes,
         .transcript,
         => true,
         else => false,
     };
+}
+fn ensure_tabular_envelope(ev: *Eval, tbl: TableId) LuaFailure!void {
+    var rows = value.raw_get_str(&ev.o, tbl, "rows");
+    if (rows.kind == .nil) {
+        const empty = try value.new_table(&ev.o, ev.arena, 0, .array);
+        rows = value.table_value(empty);
+        try value.raw_set_str(&ev.o, ev.arena, tbl, "rows", rows);
+    }
+    if (value.raw_get_str(&ev.o, tbl, "count").kind == .nil and rows.kind == .table) {
+        const len = value.raw_len(&ev.o, rows.u.t);
+        try value.raw_set_str(&ev.o, ev.arena, tbl, "count", value.int_value(len));
+    }
+    if (value.raw_get_str(&ev.o, tbl, "more").kind == .nil) {
+        const trunc = value.truthy(value.raw_get_str(&ev.o, tbl, "truncated"));
+        try value.raw_set_str(&ev.o, ev.arena, tbl, "more", value.bool_value(trunc));
+    }
 }
 
 /// Non-empty ids requests a run wait (with optional mail wake-up); empty ids without mail
@@ -13227,6 +13260,13 @@ fn native_count_result(ev: *Eval, given: Value, spec_json: []const u8) LuaFailur
         paths,
     );
     try set_str(ev, counted, "qid", qid);
+    try set_val(ev, counted, "count", value.int_value(@intCast(returned)));
+    try set_val(
+        ev,
+        counted,
+        "more",
+        value.bool_value(value.truthy(value.raw_get_str(o, counted, "truncated"))),
+    );
     return helpers.checked_result(ev, counted, .grep_count);
 }
 
@@ -13503,6 +13543,43 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
     } else if (given.kind != .table) {
         return eval.throw_at_caller(ev, "grep: expected a table of options or a pattern string");
     }
+    var q_where = NIL;
+    var q_order = NIL;
+    var q_select = NIL;
+    var q_limit = NIL;
+    if (fields_val.kind == .table) {
+        const t = fields_val.u.t;
+        q_where = value.raw_get_str(&ev.o, t, "where");
+        q_order = value.raw_get_str(&ev.o, t, "order");
+        q_select = value.raw_get_str(&ev.o, t, "select");
+        if (q_where.kind != .nil or q_order.kind != .nil or q_select.kind != .nil) {
+            const stripped = try value.new_table(&ev.o, ev.arena, 0, .object);
+            var k = NIL;
+            while (value.table_next(&ev.o, t, k)) |next| {
+                if (next.k.kind == .nil) break;
+                k = next.k;
+                if (next.k.kind == .string) {
+                    const ks = value.as_str(&ev.o, next.k);
+                    if (std.mem.eql(u8, ks, "where") or std.mem.eql(u8, ks, "order") or
+                        std.mem.eql(u8, ks, "select"))
+                    {
+                        continue;
+                    }
+                    // Hold back limit until after where/order so rows aren't cut prematurely.
+                    if ((q_where.kind != .nil or q_order.kind != .nil) and
+                        (std.mem.eql(u8, ks, "limit") or std.mem.eql(u8, ks, "max")))
+                    {
+                        q_limit = next.v;
+                        continue;
+                    }
+                }
+                try value.raw_set(&ev.o, ev.arena, stripped, next.k, next.v);
+            }
+            fields_val = value.table_value(stripped);
+        }
+    }
+    const has_query_opts = q_where.kind != .nil or q_order.kind != .nil or
+        q_select.kind != .nil or q_limit.kind != .nil;
     const has_multi_paths = value.raw_get_str(&ev.o, fields_val.u.t, "paths").kind != .nil;
     const has_pattern = value.raw_get_str(&ev.o, fields_val.u.t, "pattern").kind != .nil;
     const patterns_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
@@ -13539,14 +13616,22 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
                 if (!asked) try set_val(ev, native.fields, "structured", value.TRUE);
                 const spec = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
                 const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
-                return lib.ret1(ev, try native_count_result(ev, lib.arg(out, 0), spec));
+                const counted = try native_count_result(ev, lib.arg(out, 0), spec);
+                if (has_query_opts and counted.kind == .table) {
+                    try apply_grep_query_opts(ev, counted.u.t, q_where, q_order, q_select, q_limit);
+                }
+                return lib.ret1(ev, counted);
             }
         } else if (grep_fn.kind == .function and each) {
             native_text = try run_native_grep_each(ev, runner, grep_fn, fields_val.u.t, args);
         }
     }
     if (native_text) |shown| {
-        return lib.ret1(ev, try native_grep_table(ev, fields_val.u.t, shown, func));
+        const tbl_val = try native_grep_table(ev, fields_val.u.t, shown, func);
+        if (has_query_opts and tbl_val.kind == .table) {
+            try apply_grep_query_opts(ev, tbl_val.u.t, q_where, q_order, q_select, q_limit);
+        }
+        return lib.ret1(ev, tbl_val);
     }
     // The other route has no `body`: strip it, so strict request validation does not reject
     // it as an unknown field.
@@ -13574,12 +13659,167 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
         ev.err = NIL;
         return lib.ret1(ev, try expect_failure(ev, message, null));
     };
+    if (has_query_opts and out.len > 0 and out[0].kind == .table) {
+        try apply_grep_query_opts(ev, out[0].u.t, q_where, q_order, q_select, q_limit);
+    }
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "grep", null, form, out);
     }
     try record_last_call_value(ev, runner, out);
     if (enabled and form.expect != .ok) return expect_success(ev, out);
     return out;
+}
+
+fn apply_grep_query_opts(
+    ev: *Eval,
+    tbl: TableId,
+    where_v: Value,
+    order_v: Value,
+    select_v: Value,
+    limit_v: Value,
+) LuaFailure!void {
+    const rows_v = value.raw_get_str(&ev.o, tbl, "rows");
+    if (rows_v.kind != .table) return;
+    var current = rows_v.u.t;
+
+    // 1. WHERE: reuse data_helpers compiled predicate engine.
+    if (where_v.kind != .nil) {
+        const pred = try data_helpers.predicate_arg(ev, &.{where_v}, 0, .filter, false);
+        var compiled = try data_helpers.compile_predicate(ev, pred);
+        defer compiled.deinit();
+        const len = value.raw_len(&ev.o, current);
+        const out_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+        var kept: usize = 0;
+        var idx: i64 = 1;
+        while (idx <= len) : (idx += 1) {
+            const item = value.raw_get(&ev.o, current, value.int_value(idx));
+            if (try data_helpers.matches_compiled(ev, &compiled, item, idx)) {
+                kept += 1;
+                try set_idx(ev, out_tbl, kept, item);
+            }
+        }
+        current = out_tbl;
+    }
+
+    // 2. ORDER: "col", "+col", "-col", "col asc", "col desc".
+    if (order_v.kind != .nil) {
+        if (order_v.kind != .string) {
+            return eval.throw_at_caller(ev, "grep: order must be a string (e.g. \"line\" or \"-line\")");
+        }
+        var spec = std.mem.trim(u8, value.as_str(&ev.o, order_v), " \t");
+        var desc = false;
+        if (std.mem.startsWith(u8, spec, "-")) {
+            desc = true;
+            spec = spec[1..];
+        } else if (std.mem.startsWith(u8, spec, "+")) {
+            spec = spec[1..];
+        } else if (std.mem.endsWith(u8, spec, " desc")) {
+            desc = true;
+            spec = std.mem.trimEnd(u8, spec[0 .. spec.len - 5], " \t");
+        } else if (std.mem.endsWith(u8, spec, " asc")) {
+            spec = std.mem.trimEnd(u8, spec[0 .. spec.len - 4], " \t");
+        }
+        if (spec.len == 0) {
+            return eval.throw_at_caller(ev, "grep: order column name cannot be empty");
+        }
+        const key_val = try value.str_copy(&ev.o, ev.arena, spec);
+        const sel = try data_helpers.selector_arg(ev, &.{key_val}, 0, .sort_by, false);
+        const len: usize = @intCast(@max(0, value.raw_len(&ev.o, current)));
+        const entries = try ev.arena.alloc(data_helpers.Entry, len);
+        for (0..len) |i| {
+            const item = value.raw_get(&ev.o, current, value.int_value(@intCast(i + 1)));
+            const key = try data_helpers.select(ev, sel, item, @intCast(i + 1));
+            entries[i] = .{ .item = item, .key = key, .class = data_helpers.key_class(key) };
+        }
+        const sort_order: data_helpers.Order = .{ .o = &ev.o, .desc = desc };
+        std.mem.sort(data_helpers.Entry, entries, sort_order, data_helpers.entry_less);
+        const sorted = try value.new_table(&ev.o, ev.arena, @intCast(len), .array);
+        for (entries, 0..) |entry, i| {
+            try set_idx(ev, sorted, i + 1, entry.item);
+        }
+        current = sorted;
+    }
+
+    // 3. LIMIT (held back when where/order ran).
+    var trimmed_by_limit = false;
+    if (limit_v.kind != .nil) {
+        const lim = eval.to_integer_strict(&ev.o, limit_v) orelse {
+            return eval.throw_at_caller(ev, "grep: limit must be an integer");
+        };
+        if (lim < 0) return eval.throw_at_caller(ev, "grep: limit must be >= 0");
+        const len = value.raw_len(&ev.o, current);
+        if (len > lim) {
+            trimmed_by_limit = true;
+            const cut = try value.new_table(&ev.o, ev.arena, @intCast(lim), .array);
+            var idx: i64 = 1;
+            while (idx <= lim) : (idx += 1) {
+                const item = value.raw_get(&ev.o, current, value.int_value(idx));
+                try value.raw_set(&ev.o, ev.arena, cut, value.int_value(idx), item);
+            }
+            current = cut;
+        }
+    }
+
+    // Rebuild unique paths before SELECT might drop `path`.
+    const final_len = value.raw_len(&ev.o, current);
+    const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var p_idx: usize = 0;
+    var r_idx: i64 = 1;
+    while (r_idx <= final_len) : (r_idx += 1) {
+        const row = value.raw_get(&ev.o, current, value.int_value(r_idx));
+        if (row.kind != .table) continue;
+        const pv = value.raw_get_str(&ev.o, row.u.t, "path");
+        if (pv.kind != .string) continue;
+        const ps = value.as_str(&ev.o, pv);
+        const gop = try seen_paths.getOrPut(ev.arena, ps);
+        if (!gop.found_existing) {
+            p_idx += 1;
+            try set_idx(ev, paths_tbl, p_idx, pv);
+        }
+    }
+
+    // 4. SELECT: string or list of column names.
+    if (select_v.kind != .nil) {
+        var cols: std.ArrayList([]const u8) = .empty;
+        if (select_v.kind == .string) {
+            try cols.append(ev.arena, value.as_str(&ev.o, select_v));
+        } else if (select_v.kind == .table) {
+            const clen = value.raw_len(&ev.o, select_v.u.t);
+            var ci: i64 = 1;
+            while (ci <= clen) : (ci += 1) {
+                const cv = value.raw_get(&ev.o, select_v.u.t, value.int_value(ci));
+                if (cv.kind != .string) {
+                    return eval.throw_at_caller(ev, "grep: select must be a string or list of column names");
+                }
+                try cols.append(ev.arena, value.as_str(&ev.o, cv));
+            }
+        } else {
+            return eval.throw_at_caller(ev, "grep: select must be a string or list of column names");
+        }
+        const projected = try value.new_table(&ev.o, ev.arena, @intCast(final_len), .array);
+        var pi: i64 = 1;
+        while (pi <= final_len) : (pi += 1) {
+            const row = value.raw_get(&ev.o, current, value.int_value(pi));
+            if (row.kind != .table) {
+                try value.raw_set(&ev.o, ev.arena, projected, value.int_value(pi), row);
+                continue;
+            }
+            const dst = try value.new_table(&ev.o, ev.arena, 0, .object);
+            for (cols.items) |col| {
+                const val = value.raw_get_str(&ev.o, row.u.t, col);
+                if (val.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, dst, col, val);
+            }
+            try value.raw_set(&ev.o, ev.arena, projected, value.int_value(pi), value.table_value(dst));
+        }
+        current = projected;
+    }
+
+    try set_val(ev, tbl, "rows", value.table_value(current));
+    try set_val(ev, tbl, "count", value.int_value(final_len));
+    const prev_more = value.truthy(value.raw_get_str(&ev.o, tbl, "more"));
+    try set_val(ev, tbl, "more", value.bool_value(prev_more or trimmed_by_limit));
+    try set_val(ev, tbl, "paths", value.table_value(paths_tbl));
 }
 
 /// The per-file read filter of a grep scan (`capability.ReadFilter`).
@@ -13763,6 +14003,8 @@ fn grep_result_to_lua(
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "mode", @tagName(res.mode));
     try set_str(ev, out, "qid", qid);
+    try set_val(ev, out, "count", value.int_value(@intCast(res.rows.len())));
+    try set_val(ev, out, "more", value.bool_value(res.truncated));
     try set_val(ev, out, "total", value.int_value(@intCast(res.total)));
     try set_val(ev, out, "truncated", value.bool_value(res.truncated));
     try set_str(ev, out, "text", res.text);

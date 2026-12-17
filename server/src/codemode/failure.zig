@@ -859,8 +859,9 @@ const SITE_TEXT_KEPT: usize = 97;
 
 /// Bare globals and helpers that make one call each: a site of their own name.
 const ONE_CALL = std.StaticStringMap(void).initComptime(.{
-    .{"read"},  .{"write"}, .{"edit"},  .{"grep"}, .{"run"},
-    .{"query"}, .{"git"},   .{"skill"}, .{"http"}, .{"ask_user"},
+    .{"read"},  .{"write"}, .{"edit"},     .{"grep"}, .{"run"},
+    .{"query"}, .{"files"}, .{"symbols"},  .{"db"},   .{"git"},
+    .{"skill"}, .{"http"},  .{"ask_user"},
 });
 /// The words after which the order of the calls cannot be told from the source: a branch, a
 /// loop, a function, or a helper that makes many calls.

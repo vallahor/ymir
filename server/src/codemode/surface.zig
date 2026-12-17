@@ -43,6 +43,9 @@ pub const Helper = enum {
     edit,
     http,
     query,
+    files,
+    symbols,
+    db,
     git,
     subagent,
 
@@ -51,7 +54,7 @@ pub const Helper = enum {
     pub fn has_verb(helper: Helper) bool {
         return switch (helper) {
             .subagent => true,
-            .read, .grep, .edit, .http, .query, .git => false,
+            .read, .grep, .edit, .http, .query, .files, .symbols, .db, .git => false,
         };
     }
 
@@ -63,7 +66,7 @@ pub const Helper = enum {
             .grep => std.meta.stringToEnum(GrepField, name) != null,
             .edit => std.meta.stringToEnum(EditField, name) != null,
             .http => std.meta.stringToEnum(HttpField, name) != null,
-            .query, .git, .subagent => null,
+            .query, .files, .symbols, .db, .git, .subagent => null,
         };
     }
 };
@@ -142,6 +145,9 @@ pub const GrepField = enum {
     lines,
     expand,
     body,
+    where,
+    select,
+    order,
     literal,
     ignoreCase,
     in,
@@ -153,7 +159,7 @@ pub const GrepField = enum {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => .advertised,
             .case, .count, .depth, .max, .limit, .context, .lines => .advertised,
-            .expand, .body => .advertised,
+            .expand, .body, .where, .select, .order => .advertised,
             .literal => .alias,
             .ignoreCase, .in, .list => .legacy,
             .expect, .always => .option,
@@ -167,7 +173,7 @@ pub const GrepField = enum {
             .expand, .ignoreCase, .in, .list => true,
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => false,
             .case, .count, .depth, .max, .limit, .context, .lines => false,
-            .body, .literal, .expect, .always => false,
+            .body, .where, .select, .order, .literal, .expect, .always => false,
         };
     }
 
@@ -176,7 +182,7 @@ pub const GrepField = enum {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => true,
             .case, .count, .depth, .max, .limit, .context, .lines => true,
-            .expand, .body => false,
+            .expand, .body, .where, .select, .order => false,
             .literal, .ignoreCase, .in, .list, .expect, .always => false,
         };
     }
@@ -313,7 +319,7 @@ comptime {
     // `stringToEnum` sorts the keyword set for each field name.
     @setEvalBranchQuota(200_000);
     for (.{ ReadField, GrepField, EditField, HttpField }) |Field| refuse_reserved_fields(Field);
-    assert(GREP_FIELDS.len == GREP_REQUEST_FIELDS.len + 2);
+    assert(GREP_FIELDS.len == GREP_REQUEST_FIELDS.len + 5);
     assert(READ_ACCEPTED.len == @typeInfo(ReadField).@"enum".field_names.len);
 }
 
@@ -327,6 +333,8 @@ pub const ResultKey = enum {
     total,
     items,
     rows,
+    count,
+    more,
     paths,
     qid,
     data,
@@ -380,8 +388,8 @@ pub fn result_keys(shape: Shape) []const ResultKey {
         .read_json => &.{ .text, .data, .total },
         .read_jsonl => &.{ .text, .rows, .items, .total },
         .read_batch => &.{ .text, .items, .paths },
-        .grep_result => &.{ .text, .rows, .paths, .total, .qid },
-        .grep_count => &.{ .text, .rows, .paths, .qid },
+        .grep_result => &.{ .text, .rows, .count, .more, .paths, .total, .qid },
+        .grep_count => &.{ .text, .rows, .count, .more, .paths, .qid },
         .grep_text => &.{.text},
         .failure => &.{ .ok, .text, .@"error" },
     };

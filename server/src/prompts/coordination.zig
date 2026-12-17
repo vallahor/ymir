@@ -149,9 +149,8 @@ pub const route = struct {
     });
 
     pub const DB_UNIFIED =
-        "db{} is unified into query{}. Use query{db=..., sql=...} or " ++
-        "query{db=..., schema=true} (for Ymir data use " ++
-        "query{from=\"backlog\"|\"lessons\"|\"plans\"|...}).";
+        "db is a function, not a table. Use db{target=..., sql=...}, " ++
+        "db{target=..., schema=true}, or db{from=\"backlog\"|\"lessons\"|\"plans\"|...}.";
 
     pub const SUBAGENT_STARTS_NOTHING =
         "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.";

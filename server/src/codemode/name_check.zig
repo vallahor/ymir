@@ -164,6 +164,8 @@ const SingleReturn = enum {
     read,
     grep,
     query,
+    files,
+    symbols,
     check,
     tests,
     git,
@@ -192,8 +194,8 @@ const SingleReturn = enum {
         return switch (self) {
             .run => "r.ok, r.exit, r.state, r.text, r.tail, r.ms, r.job",
             .read => "r.path, r.first, r.last, r.total, r.lines, r.text|items",
-            .grep => "r.rows, r.paths, r.qid, r.total, r.text",
-            .query => "r.rows, r.count, r.more, r.qid, r.text",
+            .grep => "r.rows, r.count, r.more, r.qid, r.paths, r.total, r.text",
+            .query, .files, .symbols, .db => "r.rows, r.count, r.more, r.qid, r.text",
             .check => "r.ok, r.report, r.items, r.text",
             .tests => "r.ok, r.passed, r.ran, r.cached, r.failed, " ++
                 "r.failures, r.leaks, r.log, r.text",
@@ -214,8 +216,8 @@ const SingleReturn = enum {
             .grep => if (std.meta.stringToEnum(
                 enum { matches, hits, files, results, output },
                 field,
-            ) != null) "{rows, paths, qid, total, text}" else null,
-            .query => if (std.meta.stringToEnum(
+            ) != null) "{rows, count, more, qid, paths, total, text}" else null,
+            .query, .files, .symbols, .db => if (std.meta.stringToEnum(
                 enum { results, items, files, data, total },
                 field,
             ) != null) "{rows, count, more, qid, text}" else null,
@@ -394,12 +396,6 @@ fn call_problem(
         if (defined.has(name)) return null;
         const existing = value.raw_get_str(reach.objects, reach.globals, name);
         if (existing.kind != .nil and existing.kind != .table) return null;
-        if (existing.kind == .nil and std.mem.eql(u8, name, "db")) {
-            return try arena.print(
-                "[string \"codemode\"]:{d}: {s}",
-                .{ node.line, coord_prompts.route.DB_UNIFIED },
-            );
-        }
         if (route.RemovedCall.parse_global(name)) |removed| {
             return try arena.print(
                 "[string \"codemode\"]:{d}: {s}",
@@ -445,12 +441,10 @@ fn call_problem(
             const gname = tree.name_text(table.name);
             const field = tree.str_text(@intCast(callee.v));
             if (std.mem.eql(u8, gname, "db") and !defined.has("db")) {
-                if (value.raw_get_str(reach.objects, reach.globals, "db").kind == .nil) {
-                    return try arena.print(
-                        "[string \"codemode\"]:{d}: {s}",
-                        .{ node.line, coord_prompts.route.DB_UNIFIED },
-                    );
-                }
+                return try arena.print(
+                    "[string \"codemode\"]:{d}: {s}",
+                    .{ node.line, coord_prompts.route.DB_UNIFIED },
+                );
             }
             if (std.mem.eql(u8, gname, "subagent") and !defined.has("subagent")) {
                 if (route.RemovedCall.parse_subagent_field(field)) |removed| {
@@ -964,13 +958,10 @@ test "codemode name_check: function indexing, non-callable tables, and missing f
         @as(?[]const u8, null),
         try check(arena, &parser.ast, &objects, globals, &.{}),
     );
-    // Removed `db{}` and `db.query{}` refuse pre-run with the unified query{} redirect.
-    try testing.expect(try parser.parse("db{sql='SELECT 1'}", .{}));
-    const e_db = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
-    try testing.expect(std.mem.find(u8, e_db, "db{} is unified into query{}") != null);
+    // Dot-call `db.query{}` refuses pre-run with direct `db{...}` hint.
     try testing.expect(try parser.parse("db.query{sql='SELECT 1'}", .{}));
     const e_dbq = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
-    try testing.expect(std.mem.find(u8, e_dbq, "db{} is unified into query{}") != null);
+    try testing.expect(std.mem.find(u8, e_dbq, "db is a function") != null);
     // Script-mutated table field (`workflow.custom = ...; workflow.custom()`) is not refused.
     try testing.expect(
         try parser.parse("workflow.custom = function() end; workflow.custom()", .{}),

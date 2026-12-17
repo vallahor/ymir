@@ -94,6 +94,39 @@ pub fn has_builtin(name: []const u8) bool {
 /// Canonical built-in capability catalog with zero `tools.` prefixes in snippets.
 pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
+        .name = "files",
+        .kind = .builtin,
+        .summary = "List and filter workspace files and directories using shared QueryOpts " ++
+            "(where, select, order, limit, continue, schema); depth=1 lists direct children. " ++
+            "Returns {rows, count, more, qid, text}.",
+        .signature = "files{path?, glob?, depth?, where?, select?, order?, limit?, continue?, schema?}",
+        .example = "local f = files{path=\"src\", depth=1}",
+        .tags = &.{ "files", "dirs", "list", "find", "ls", "glob", "tree" },
+        .args = &.{ "path", "paths", "glob", "depth", "where", "select", "order", "limit", "continue", "schema" },
+    },
+    .{
+        .name = "symbols",
+        .kind = .builtin,
+        .summary = "Query symbol definitions, references, callers, imports, or calls using shared " ++
+            "QueryOpts (kind=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\"). " ++
+            "Returns {rows, count, more, qid, text}.",
+        .signature = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, where?, select?, order?, limit?, continue?, schema?}",
+        .example = "local r = symbols{kind=\"refs\", name=\"parse\", path=\"src\"}",
+        .tags = &.{ "symbols", "defs", "refs", "callers", "imports", "calls", "ast" },
+        .args = &.{ "kind", "path", "name", "glob", "lang", "where", "select", "order", "limit", "continue", "schema" },
+    },
+    .{
+        .name = "db",
+        .kind = .builtin,
+        .summary = "Query SQLite databases (target=\"session\"|\"project\"|\"planner\"|\"ymir\"|path) " ++
+            "and Ymir entities (sessions, runs, reports, handoffs, plans, backlog, lessons, commits, procs) " ++
+            "using shared QueryOpts or read-only SQL SELECT. Returns {rows, count, more, qid?, columns?, text}.",
+        .signature = "db{target?, from?, sql?, args?, of?, where?, select?, order?, limit?, continue?, schema?}",
+        .example = "local r = db{from=\"backlog\", where={state=\"open\"}, limit=20}",
+        .tags = &.{ "db", "sqlite", "sql", "select", "schema", "sessions", "runs", "backlog", "plans", "commits", "procs" },
+        .args = &.{ "target", "from", "sql", "args", "of", "where", "select", "order", "limit", "continue", "schema" },
+    },
+    .{
         .name = "query",
         .kind = .builtin,
         .summary = "Query files, symbols, AST, git, configs, logs, Ymir state (sessions, " ++

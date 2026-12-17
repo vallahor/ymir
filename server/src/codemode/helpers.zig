@@ -45,6 +45,9 @@ pub const COORDINATION = [_]Helper{
     .wait,
     .msg,
     .query,
+    .files,
+    .symbols,
+    .db,
     .changes,
     .me,
     .parent,
@@ -103,6 +106,25 @@ const SUBAGENT_CLEANUP_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{
     "filters", "dry", "expect", "discard",
 };
 
+const QUERY_OPTS_FIELDS = [_][]const u8{
+    "where",  "select", "order",  "limit",   "offset",
+    "group",  "agg",    "having", "count",   "format",
+    "by",     "value",  "slice",  "full",    "continue",
+    "cursor", "recall", "schema", "partial",
+};
+const FILES_FIELDS = [_][]const u8{
+    "path", "paths", "glob",  "lang",  "depth", "ignored",
+    "ext",  "kind",  "lines", "bytes", "mtime",
+} ++ QUERY_OPTS_FIELDS;
+const SYMBOLS_FIELDS = [_][]const u8{
+    "kind",       "path",     "paths",     "glob",    "lang",  "name",
+    "symbol",     "callee",   "from_line", "to_line", "match", "inside",
+    "not_inside", "captures", "rev",       "range",   "base",  "staged",
+} ++ QUERY_OPTS_FIELDS;
+const DB_FIELDS = [_][]const u8{
+    "target", "from",  "sql",  "args",   "of",     "project", "with", "queries",
+    "rev",    "range", "base", "staged", "window", "tail",    "name",
+} ++ QUERY_OPTS_FIELDS;
 /// The fields of git and git_data.
 const GIT_FIELDS = [_][]const u8{
     "base",
@@ -364,6 +386,18 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "path?, where?, select?, agg?, group?, limit?}",
         .returns = "{rows, count, more, qid?, columns?, text}",
     },
+    .files = .{
+        .fields = &FILES_FIELDS,
+        .aliases = &.{ "type", "modified", "dir" },
+        .usage = "files{path?, glob?, depth?, where?, select?, order?, limit?, continue?, schema?}",
+        .returns = "{rows, count, more, qid, text}",
+    },
+    .symbols = .{
+        .fields = &SYMBOLS_FIELDS,
+        .usage = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
+            "path?, name?, glob?, lang?, where?, select?, order?, limit?, continue?, schema?}",
+        .returns = "{rows, count, more, qid, text}",
+    },
     .changes = .{
         .fields = &.{ "since", "limit" },
         .usage = "changes{since?, limit?}",
@@ -373,10 +407,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{
-        .fields = &.{ "name", "sql", "args", "limit", "schema", "project" },
-        .aliases = &.{ "query", "q", "db", "params", "path" },
-        .usage = "db{name?, sql}",
-        .returns = "{rows, columns, text}",
+        .fields = &DB_FIELDS,
+        .aliases = &.{ "db", "table", "query", "q", "params", "path" },
+        .usage = "db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, " ++
+            "from?, sql?, args?, of?, where?, select?, order?, limit?, continue?, schema?}",
+        .returns = "{rows, count, more, qid?, columns?, text}",
     },
     .transcript = .{
         .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
@@ -733,6 +768,8 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .subagent_cleanup = null,
     .msg = null,
     .query = null,
+    .files = null,
+    .symbols = null,
     .changes = null,
     .me = null,
     .parent = null,
@@ -1219,11 +1256,19 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
                     "or continue=/recall=/queries=",
             }},
         .done => &.{.{ .field = "status" }},
-        // schema=true lists the tables and needs no query.
-        .db => if (value.truthy(get(ev, t, "schema")))
+        // schema=true, from/table, continue/recall/queries, or sql satisfies db{}.
+        .db => if (value.truthy(get(ev, t, "schema")) or
+            get(ev, t, "sql").kind != .nil or
+            get(ev, t, "from").kind != .nil or
+            get(ev, t, "continue").kind != .nil or
+            get(ev, t, "recall").kind != .nil or
+            get(ev, t, "queries").kind != .nil)
             &.{}
         else
-            &.{.{ .field = "sql", .choice = "one SELECT, or schema=true" }},
+            &.{.{
+                .field = "from",
+                .choice = "table/entity/qid, sql=SELECT, schema=true, or continue=/recall=",
+            }},
         else => &.{},
     };
 }
@@ -1479,8 +1524,43 @@ pub fn coordination_fields_noted(
         .decision => return .{ .value = try reference_coordination_fields(ev, helper, given) },
         else => {},
     }
+    if (helper == .files) switch (given.kind) {
+        .nil => {
+            const out = try new_table(ev);
+            try put_text(ev, out, "from", "files");
+            return .{ .value = value.table_value(out) };
+        },
+        .string => {
+            const out = try new_table(ev);
+            try put_text(ev, out, "from", "files");
+            try put(ev, out, "path", given);
+            return .{ .value = value.table_value(out) };
+        },
+        else => {},
+    };
+    if (helper == .symbols) switch (given.kind) {
+        .nil => {
+            const out = try new_table(ev);
+            try put_text(ev, out, "from", "symbols");
+            return .{ .value = value.table_value(out) };
+        },
+        .string => {
+            const out = try new_table(ev);
+            try put_text(ev, out, "from", "symbols");
+            const w = try new_table(ev);
+            try put(ev, w, "name", given);
+            try put(ev, out, "where", value.table_value(w));
+            return .{ .value = value.table_value(out) };
+        },
+        else => {},
+    };
     if (helper == .db) switch (given.kind) {
         .nil => return eval.throw(ev, DB_NEEDS_SQL),
+        .string => {
+            const out = try new_table(ev);
+            try put(ev, out, "sql", given);
+            return .{ .value = value.table_value(out) };
+        },
         .bool => return eval.throw(ev, if (value.truthy(given))
             "attempt to index a boolean value (local 'a')"
         else
@@ -1550,7 +1630,109 @@ pub fn coordination_fields_noted(
     }
     const named = try check_named_noted(ev, helper, input, ev.builtin_lua);
     if (helper == .transcript) try transcript_args(ev, named.table);
+    if (helper == .files) try normalize_files_args(ev, named.table);
+    if (helper == .symbols) try normalize_symbols_args(ev, named.table);
     return .{ .value = value.table_value(named.table), .note = named.note };
+}
+
+const SymbolsKind = enum { defs, refs, callers, imports, calls };
+
+fn normalize_files_args(ev: *Eval, t: TableId) LuaFailure!void {
+    const dir_alias = get(ev, t, "dir");
+    if (dir_alias.kind != .nil) {
+        if (get(ev, t, "path").kind == .nil) try put(ev, t, "path", dir_alias);
+        try put(ev, t, "dir", NIL);
+    }
+    if (get(ev, t, "continue").kind == .nil and get(ev, t, "recall").kind == .nil) {
+        try put_text(ev, t, "from", "files");
+    }
+}
+
+fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
+    const kind_val = get(ev, t, "kind");
+    const kind: SymbolsKind = if (kind_val.kind == .nil) .defs else blk: {
+        if (kind_val.kind != .string) {
+            return eval.throw_at_caller(
+                ev,
+                "symbols: kind must be one of defs, refs, callers, imports, or calls",
+            );
+        }
+        const raw = value.as_str(&ev.o, kind_val);
+        break :blk std.meta.stringToEnum(SymbolsKind, raw) orelse return eval.throw_at_caller(
+            ev,
+            try ev.arena.print(
+                "symbols: unknown kind '{s}' (expected defs, refs, callers, imports, or calls)",
+                .{raw},
+            ),
+        );
+    };
+    try put(ev, t, "kind", NIL);
+    if (get(ev, t, "continue").kind == .nil and get(ev, t, "recall").kind == .nil) {
+        const entity: []const u8 = switch (kind) {
+            .defs => "symbols",
+            .refs => "refs",
+            .callers => "callers",
+            .imports => "imports",
+            .calls => "calls",
+        };
+        try put_text(ev, t, "from", entity);
+    }
+    const name_val = get(ev, t, "name");
+    if (name_val.kind != .nil) {
+        try put(ev, t, "name", NIL);
+        switch (kind) {
+            .callers => {
+                if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", name_val);
+            },
+            .imports => try merge_where_field(ev, t, "target", name_val),
+            .defs, .refs, .calls => try merge_where_field(ev, t, "name", name_val),
+        }
+    }
+}
+
+fn merge_where_field(ev: *Eval, t: TableId, col: []const u8, val: Value) LuaFailure!void {
+    const existing = get(ev, t, "where");
+    if (existing.kind == .table) {
+        if (get(ev, existing.u.t, col).kind == .nil) try put(ev, existing.u.t, col, val);
+        return;
+    }
+    if (existing.kind == .nil) {
+        const w = try new_table(ev);
+        try put(ev, w, col, val);
+        try put(ev, t, "where", value.table_value(w));
+    }
+}
+
+/// True when a `db{...}` call uses declarative query features or `target=` and routes through
+/// `query_sql` (instead of legacy raw-SQL `db_read.db`).
+pub fn db_uses_query_backend(ev: *Eval, fields: Value) bool {
+    if (fields.kind != .table) return false;
+    const t = fields.u.t;
+    for ([_][]const u8{
+        "target",   "from",   "where",  "select",  "order",  "group",  "agg",
+        "having",   "format", "by",     "value",   "slice",  "full",   "with",
+        "continue", "cursor", "recall", "queries", "count",  "offset", "partial",
+        "rev",      "range",  "base",   "staged",  "window", "tail",
+    }) |key| {
+        if (get(ev, t, key).kind != .nil) return true;
+    }
+    return false;
+}
+
+/// Rewrites `db{}` target/name aliases into `query{db=...}` before dispatching through `.query`.
+pub fn normalize_db_for_query(ev: *Eval, fields: Value) LuaFailure!void {
+    if (fields.kind != .table) return;
+    const t = fields.u.t;
+    const target = get(ev, t, "target");
+    if (target.kind != .nil) {
+        if (get(ev, t, "db").kind == .nil) try put(ev, t, "db", target);
+        try put(ev, t, "target", NIL);
+    }
+    const name = get(ev, t, "name");
+    if (name.kind != .nil) {
+        if (get(ev, t, "db").kind == .nil) try put(ev, t, "db", name);
+        try put(ev, t, "name", NIL);
+    }
 }
 
 /// transcript's row count is `last or limit`: a number or a numeric string, else the arithmetic
@@ -1582,10 +1764,11 @@ fn transcript_args(ev: *Eval, t: TableId) LuaFailure!void {
     try put(ev, t, key, if (number.kind == .float) num_value(number.u.f) else number);
 }
 
-const DB_NEEDS_SQL = "db: sql is required (one SELECT, or schema=true); " ++
-    "fields: name, sql, args, limit, schema, project";
+const DB_NEEDS_SQL = "db: from, sql, schema=true, or continue is required; " ++
+    "fields: target, from, sql, args, where, select, order, limit, schema, continue";
 
-/// db{"SELECT ..."} gives sql; query= and q= are sql, db= is name, params= is args.
+/// db{"SELECT ..."} gives sql; query= and q= are sql, table= is from, params= is args,
+/// db=/path= map to name (or target when declarative query fields are present).
 fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
     if (at(ev, t, 1).kind != .nil and get(ev, t, "sql").kind == .nil) {
         try put(ev, t, "sql", at(ev, t, 1));
@@ -1593,7 +1776,7 @@ fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
     }
     const aliases = [_]struct { field: []const u8, names: []const []const u8 }{
         .{ .field = "sql", .names = &.{ "query", "q" } },
-        .{ .field = "name", .names = &.{ "db", "path" } },
+        .{ .field = "from", .names = &.{"table"} },
         .{ .field = "args", .names = &.{"params"} },
     };
     for (aliases) |alias| {
@@ -1603,6 +1786,13 @@ fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
             if (get(ev, t, alias.field).kind == .nil) try put(ev, t, alias.field, given);
             try put(ev, t, name, NIL);
         }
+    }
+    const dest = if (db_uses_query_backend(ev, value.table_value(t))) "target" else "name";
+    for ([_][]const u8{ "db", "path" }) |alias_name| {
+        const given = get(ev, t, alias_name);
+        if (given.kind == .nil) continue;
+        if (get(ev, t, dest).kind == .nil) try put(ev, t, dest, given);
+        try put(ev, t, alias_name, NIL);
     }
 }
 

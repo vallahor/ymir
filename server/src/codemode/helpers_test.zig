@@ -2545,6 +2545,9 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "wait",
         "msg",
         "query",
+        "files",
+        "symbols",
+        "db",
         "changes",
         "me",
         "parent",
@@ -2573,6 +2576,9 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         const helper = helpers.helper_of(name).?;
         const args = switch (helper) {
             .query => "{from='runs'}",
+            .files => "{path='.'}",
+            .symbols => "{kind='defs'}",
+            .db => "{sql='SELECT 1'}",
             .decision => "{what='x',why='x',evidence='x'}",
             .done => "{status='pass'}",
             .workflow => "{code='return 1'}",

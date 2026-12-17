@@ -24,7 +24,7 @@ const GREP_LIMIT = 5000;
 const Tool = enum { read, grep, git_state, code_outline, search_index };
 const Helper = enum { git };
 const ArgvKey = enum { args };
-const Global = enum { text, @"try", _ENV };
+const Global = enum { text, @"try", files, symbols, _ENV };
 const Target = union(enum) {
     native: Tool,
     helper: Helper,
@@ -226,7 +226,8 @@ const Scan = struct {
             const global = std.meta.stringToEnum(Global, name) orelse return .barrier;
             return switch (global) {
                 // text(x) and try(expr) run their argument's calls in order and add none.
-                .text, .@"try" => .transparent,
+                // text(x), try(expr), and read-only files/symbols do not block read prefetch.
+                .text, .@"try", .files, .symbols => .transparent,
                 else => .barrier,
             };
         }

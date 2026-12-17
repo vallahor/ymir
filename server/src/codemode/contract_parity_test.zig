@@ -919,9 +919,12 @@ const PromptScan = struct {
 fn foreign_takes(arena: Allocator, call: surface.Call, name: []const u8) !?bool {
     switch (call.helper) {
         .read, .grep, .edit, .http => return null,
-        .git, .subagent, .query => {
+        .git, .subagent, .query, .files, .symbols, .db => {
             const key = switch (call.helper) {
                 .query => "query",
+                .files => "files",
+                .symbols => "symbols",
+                .db => "db",
                 .git => "git",
                 else => try arena.print("subagent.{s}", .{call.verb}),
             };
@@ -930,6 +933,8 @@ fn foreign_takes(arena: Allocator, call: surface.Call, name: []const u8) !?bool 
             for (arguments.variants) |variant| {
                 if (has_field(variant.fields, name)) return true;
             }
+            if (call.helper == .files) return helpers.is_alias(.files, name);
+            if (call.helper == .db) return helpers.is_alias(.db, name);
             if (call.helper != .query) return false;
             return helpers.is_alias(.query, name) or helpers.is_files_top_filter(name);
         },
@@ -952,7 +957,7 @@ fn call_problem(arena: Allocator, call: surface.Call) !?[]const u8 {
             .git => std.meta.stringToEnum(git_ops.Verb, call.verb) != null,
             .subagent => std.meta.stringToEnum(subagent_module.Verb, call.verb) != null or
                 std.mem.eql(u8, call.verb, WORKFLOW_STAGE_VERB),
-            .read, .grep, .edit, .http, .query => true,
+            .read, .grep, .edit, .http, .query, .files, .symbols, .db => true,
         };
         if (!known) return try arena.print("unknown verb {s}", .{call.verb});
     }
@@ -1166,15 +1171,15 @@ const RouteCase = struct {
 const FILE_RESULT = [_]surface.ResultKey{ .text, .content, .lines, .total };
 const DEFINITION_RESULT = [_]surface.ResultKey{ .text, .items, .total };
 const BATCH_RESULT = [_]surface.ResultKey{ .text, .items, .paths };
-const GREP_RESULT = [_]surface.ResultKey{ .text, .rows, .paths, .total, .qid };
+const GREP_RESULT = [_]surface.ResultKey{ .text, .rows, .count, .more, .paths, .total, .qid };
 
 /// What Lua's type() gives for the value of a contract key.
 fn lua_type(key: surface.ResultKey) []const u8 {
     return switch (key) {
         .text, .content, .qid, .@"error" => "string",
         .lines, .items, .rows, .paths, .data => "table",
-        .total => "number",
-        .ok => "boolean",
+        .total, .count => "number",
+        .ok, .more => "boolean",
     };
 }
 

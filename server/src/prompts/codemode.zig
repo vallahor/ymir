@@ -542,12 +542,12 @@ const READ_SHAPES =
     "= whole definitions.\n";
 /// The grep{} line of both cores.
 const GREP_LINE =
-    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
-    "{rows,paths,qid,total,text} (rows: {path,line,col?,text}): pattern is RE2 regex by " ++
-    "default (\"a|b\" matches either); regex=false is literal (| is plain); patterns={\"a\"," ++
-    "\"b\"} matches any. path = dir or 1 file; glob=\"*.zig\"; context=N; body=true includes " ++
-    "whole definition; qid = hit files for read{qid=g.qid}. Zero hits: rows={}, total=0 " ++
-    "(not an error).\n";
+    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?, ...QueryOpts} -> " ++
+    "{rows,count,more,qid,paths,total,text} (rows: {path,line,col?,text}): pattern is RE2 " ++
+    "regex by default (\"a|b\" matches either); regex=false is literal (| is plain); " ++
+    "patterns={\"a\",\"b\"} matches any. path = dir or 1 file; glob=\"*.zig\"; context=N; " ++
+    "body=true includes whole definition; qid = hit files for read{qid=g.qid}. Zero hits: " ++
+    "rows={}, count=0, total=0 (not an error).\n";
 /// The check{} and tests{} lines of both cores.
 const CHECK_LINES =
     "- check{paths?={...}, expect?} -> {ok,report,items,text}: project compile/lint checks " ++
@@ -576,21 +576,24 @@ const LUA_LINE =
     "count(s, \"\\n\", true)). Full regex flags & re.* API: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
 const CORE_QUERY =
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", schema?, path?, " ++
-    "glob?, where?, select?, order?, limit?, depth?, full?} -> {rows,count,more,qid,text}:\n" ++
-    "  rows keyed by col (guard empty with if r.rows[1] then ... or r:first()); count = page " ++
-    "rows; more = rows remain. Paginate: query{continue=r.qid}; refine: query{from=r.qid, " ++
-    "where=...}; read hits: read{qid=r.qid}. Call schema=true before unknown cols.\n" ++
+    "Shared QueryOpts (grep, files, symbols, db; where?, select?, order?, limit?, offset?, " ++
+    "schema?, continue?, full?) -> {rows,count,more,qid,text}:\n" ++
     "  where: {col=v} | {col={op=v}} (ne|gt|lt|ge|le|like|contains|icontains|prefix|suffix|" ++
-    "not_in|null|between, [\"in\"]|one_of={...}), ANDed (match col type). select={\"col\",...} " ++
-    "REPLACES defaults (bare names). order=\"col\"|\"-col\"; limit=N.\n" ++
-    "  files: path=\"dir\" (default \".\"), recursive; depth=1 lists direct children (files+" ++
-    "dirs); rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes). " ++
-    "refs: where={name=\"...\"}.\n" ++
-    "  SQLite, Ymir DBs & transcript (query{db=...}, sessions, runs, reports, handoffs, " ++
-    "plans, backlog, lessons, of= scope, 4000B cell cap): call " ++
-    "help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} or help{load=\"db\"} FIRST for " ++
-    "exact tables and optimized SQL recipes (auto-deduped per session).\n";
+    "not_in|null|between, [\"in\"]|one_of={...}, ANDed); select={\"col\",...} REPLACES " ++
+    "defaults; order=\"col\"|\"-col\"; limit=N; offset=N; schema=true (call before unknown " ++
+    "cols); continue=r.qid (next page); full=true; guard empty with if r.rows[1] then ... or " ++
+    "r:first(); read hits: read{qid=r.qid}.\n" ++
+    "- files{path?=\".\", glob?, depth?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
+    "recursive file/dir listing (parallel-safe); depth=1 lists direct children; " ++
+    "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes).\n" ++
+    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, glob?, " ++
+    "lang?, ...QueryOpts} -> {rows,count,more,qid,text}: symbol defs, refs, callers, " ++
+    "imports, or calls (parallel-safe).\n" ++
+    "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
+    "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite & Ymir entities " ++
+    "(sessions, runs, reports, handoffs, plans, backlog, lessons, commits, procs; of= scope, " ++
+    "4000B cell cap). Call help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} or " ++
+    "help{load=\"db\"} FIRST for exact tables and SQL recipes (auto-deduped per session).\n";
 /// The 3 waits and run management calls for roles that delegate.
 fn wait_forms(comptime starter: []const u8) []const u8 {
     return "Waits (3 distinct calls; full fields/progress: help{load=\"waits\"}): " ++
@@ -613,11 +616,12 @@ pub const DIRECT_INTRO =
     "++/+, never tostring(); nil fails). (d) Raw strings [=[...]=] or [=tag[...]=tag] " ++
     "(close with BOTH ] brackets: {replace=[=e[...]=e]}; no \\ escapes, 1st \\n dropped; " ++
     "never [[...]] around ]]).\n" ++
-    "Order & Output: consecutive read{} and grep{} calls run in parallel (including inside " ++
-    "return {...} and try(...)) until query{}, an effect, or a helper callback -- put all " ++
-    "reads/greps first; effects run in order. End with `return { k = v, ... }`: prints sorted " ++
-    "=== k === blocks (tool -> .text, table/list -> TOON, nil omitted). text()/print() emit " ++
-    "side-channel and return nil (join .. r.text, never .. text(r)). Minimize turns: 1 call " ++
+    "Order & Output: consecutive read{}, grep{}, files{}, and symbols{} calls run in " ++
+    "parallel (including inside return {...} and try(...)) until db{}, an effect, or a " ++
+    "helper callback -- put all reads/searches first; effects run in order. End with " ++
+    "`return { k = v, ... }`: prints sorted === k === blocks (tool -> .text, table/list -> " ++
+    "TOON, nil omitted). text()/print() emit side-channel and return nil (join .. r.text, " ++
+    "never .. text(r)). Minimize turns: 1 call " ++
     "per known edit, <=2 for multi-file.\n" ++
     "Errors & Stop rule: throws (missing file, refused edit, bad arg) stop at once (writes " ++
     "stay; resume{run=\"rN\", ...}). Wrap throwing calls with try(expr) (1 expr, never " ++
@@ -636,7 +640,7 @@ const DIRECT_SHAPE =
     "- Data helpers (REQUIRED -- NEVER write for/ipairs/pairs/gmatch loops or out[#out+1]=...; " ++
     "full card: help{load=\"data\"}). Always prefer `:` method chains (`xs:filter(...):map(...)" ++
     ":sort_by(...):take(10)`); free-function form (`map(xs, f)`) also works. Auto-unwrap xs: " ++
-    "read{path} -> .lines, read{paths|qid|outline|symbol(s)} -> .items, grep/query/read{jsonl} " ++
+    "read{path} -> .lines, read{paths|qid|outline|symbol(s)} -> .items, grep/files/symbols/db/read{jsonl} " ++
     "-> .rows, string -> lines, try-fail -> {}. key_or_fn = \"field\" | \"a.b\" | fn(x, i).\n" ++
     "  :filter(pred) -> list. pred: {k=v} | {k={op=v}} (ANDed; contains|prefix|starts_with|" ++
     "suffix|ends_with|match|ne|lt|le|lte|gt|ge|gte|not_in, [\"in\"]|one_of|any_of={...}; " ++
@@ -751,7 +755,7 @@ pub const DIRECT_CORE_RO =
     "the needed change.";
 pub const DIRECT_JIT =
     "\n" ++
-    "More: stat{path}, disk_free{path?}, query{from=\"procs\"} (details: signature(\"name\")).\n" ++
+    "More: stat{path}, disk_free{path?}, db{from=\"procs\"} (details: signature(\"name\")).\n" ++
     "On-demand help{} -> string (auto-deduped per session; repeat says already loaded): " ++
     "help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | " ++
     "help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\"). " ++

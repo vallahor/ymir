@@ -1,7 +1,7 @@
 ---
 name: codemode-style
 description: >-
-  Style guide for codemode scripts: parallel batched reads, composable query{}/grep{} piped via qid,
+  Style guide for codemode scripts: parallel batched reads, composable grep{}/files{}/symbols{}/db{} piped via qid,
   whole definitions by symbol name, chained data helpers (:filter/:map/:count_by/:pick) with zero
   manual loops, try(expr) for independent fallible ops, positional line/#tag edits with check{} in
   the same call, return {k=v} sections, and no shell for reads, git, or waits.
@@ -21,8 +21,8 @@ inside Lua costs milliseconds.
 
 ### CM1. Put every read and grep you can name in one script
 
-Consecutive `read{}` and `grep{}` calls (including inside `return {...}` and `try(...)`) run in
-parallel automatically. Do reads first; `query{}`, effects, and helper callbacks end the parallel
+Consecutive `read{}`, `grep{}`, `files{}`, and `symbols{}` calls (including inside `return {...}` and `try(...)`) run in
+parallel automatically. Do reads/searches first; `db{}`, effects, and helper callbacks end the parallel
 batch.
 
 Wrong (3 calls):
@@ -46,7 +46,7 @@ return {
 }
 ```
 
-### CM2. Pipe `grep{}` and `query{}` directly into `read{qid=...}` or `edit{qid=...}`
+### CM2. Pipe `grep{}`, `files{}`, and `symbols{}` directly into `read{qid=...}` or `edit{qid=...}`
 
 Wrong (call 1 prints hits; call 2 reads the files):
 
@@ -90,7 +90,7 @@ return {
 Wrong (manual `for` loop and `out[#out+1]` boilerplate):
 
 ```lua
-local q = query{from="refs", path="server/src/agent", where={name="GUIDE_HINT_MAX"}}
+local q = symbols{kind="refs", path="server/src/agent", name="GUIDE_HINT_MAX"}
 local seen, names = {}, {}
 for _, row in ipairs(q.rows) do
   if row.enclosing and not seen[row.enclosing] then
@@ -104,7 +104,7 @@ return read{path="server/src/agent/guide.zig", symbols=names}
 Right (method-chained data helpers; auto-unwraps `q.rows`, skips nils):
 
 ```lua
-local names = query{from="refs", path="server/src/agent", where={name="GUIDE_HINT_MAX"}}
+local names = symbols{kind="refs", path="server/src/agent", name="GUIDE_HINT_MAX"}
   :map("enclosing")
   :uniq()
 return read{path="server/src/agent/guide.zig", symbols=names}
@@ -140,15 +140,15 @@ return {
 }
 ```
 
-### CM6. Push filters into `query{}` and keep errors visible
+### CM6. Push shared QueryOpts (`where`, `select`, `order`, `limit`) into `grep{}`, `files{}`, `symbols{}`, and `db{}`
 
-Push `where`, `select`, `order`, and `limit` into `query{}` instead of fetching unfiltered tables.
-For Ymir internal DBs (`session`, `project`, `planner`, `ymir`) or SQLite queries (`query{db=...}`),
+Push `where`, `select`, `order`, and `limit` directly into `grep{}`, `files{}`, `symbols{}`, and `db{}` instead of fetching unfiltered tables; all four return the unified `{rows, count, more, qid, text}` shape.
+For Ymir internal DBs (`session`, `project`, `planner`, `ymir`) or SQLite queries (`db{target=...}`),
 call `help{db="session"|"project"|"planner"|"ymir"}` (or `help{load="db"}`) first to load exact
 tables, `of=` scoping, the 4000B cell-cap rule, and optimized SQL recipes (auto-deduped per session).
 Always call `schema=true` before querying unknown columns or tables, and guard empty results
 (`if r.rows[1] then ...` or `r:first()`) before indexing `r.rows[1].col`.
-In `filter()`, operators align with `query{}` (`contains`, `prefix`/`starts_with`,
+In `filter()`, operators align with `where` (`contains`, `prefix`/`starts_with`,
 `suffix`/`ends_with`, `match`, `ne`, `lt`, `le`/`lte`, `gt`, `ge`/`gte`, `["in"]`/`one_of`/`any_of`,
 `not_in`); unknown operators throw instead of silently returning `{}`.
 Use `:partition(pred?) -> {ok, err}` to split `try()` failures (`ok == false` into `err`) or predicate
@@ -160,8 +160,7 @@ matches in one pass, `:or_else(val|fn)` to recover `nil`/`ok == false` lazily, a
 a table `{woke, text, why?}`.
 ```lua
 return {
-  big = query{
-    from = "files",
+  big = files{
     path = "server/src",
     where = {lines = {gt = 500}},
     select = {"path", "lines"},
@@ -210,7 +209,7 @@ return {tests = tests{names = {"<narrow filter>"}}}
 
 ### CM9. Use `try(expr)` for throwing ops and `expect="any"` for `run`/`git`/`check`/`tests`
 
-- Wrap independent throwing calls (`read`, `grep`, `query`, `edit`, helpers) in `try(expr)` and
+- Wrap independent throwing calls (`read`, `grep`, `files`, `symbols`, `db`, `edit`, helpers) in `try(expr)` and
   test `r.ok == false` (never `not r.ok`).
 - Never wrap `run`, `git`, `check`, or `tests` in `try()` — pass `expect="any"` so `exit`, `tail`,
   `ms`, and `ok` stay intact. Check `r.exit == 0` for `run`/`git` and `r.ok` for `check`/`tests`.
@@ -233,12 +232,12 @@ statement (never wrapped in `text(...)`) to replace only the failed statement wh
 
 ### CM11. Never shell out for reads, searches, git, HTTP, or sleeps
 
-`run{}` is strictly for builds, tests, and project scripts. Use `read{}`, `grep{}`, `query{}`,
+`run{}` is strictly for builds, tests, and project scripts. Use `read{}`, `grep{}`, `files{}`, `symbols{}`, `db{}`,
 `git{args}` (argv, no shell), `http{}`, `stat{}`, `procs{}`, `disk_free{}`, `wait{mail=true}`,
 and `wait_for{job=J}` instead of `sh -c`, `rg`, `find`, `cat`, `git`, `curl`, `sqlite3`, or `sleep`.
 
 ### CM12. Discover closed-world contracts before guessing
 
-Never guess column names, tool args, or enum variants. Check `query{..., schema=true}`,
+Never guess column names, tool args, or enum variants. Check `db{..., schema=true}` / `files{schema=true}`,
 `help{db="session"|"project"|"planner"|"ymir"}`, `help{load="..."}`, `signature("name")`, or
 `contract("name")` in the same call as initial reads (repeat topic loads auto-dedup per session).

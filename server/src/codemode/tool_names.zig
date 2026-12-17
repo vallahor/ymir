@@ -90,6 +90,8 @@ pub const Helper = enum {
     subagent_cleanup,
     msg,
     query,
+    files,
+    symbols,
     changes,
     me,
     parent,

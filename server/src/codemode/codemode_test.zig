@@ -11829,17 +11829,16 @@ test "codemode callable namespaces: db{} redirect, http verbs, and built-in func
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // 1. Removed db{}, db.query{}, and db.schema{} refuse pre-run with query{} redirect.
+    // 1. Dot-calls db.query{} and db.schema{} refuse pre-run with direct db{} hint.
     var r: Run = .init();
     defer r.deinit();
     for ([_][]const u8{
-        "db{sql = 'SELECT 1'}",
         "db.query{sql = 'SELECT 1'}",
         "db.schema{name = 'ymir'}",
     }) |snippet| {
         try r.go(snippet, r.opts());
         try testing.expect(r.result.failed);
-        try testing.expect(std.mem.find(u8, r.result.text, "db{} is unified into query{}") != null);
+        try testing.expect(std.mem.find(u8, r.result.text, "db is a function") != null);
     }
     // 2. http.get / http.post / http.request verbs work and inject method.
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -12628,20 +12627,24 @@ test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + d
         \\return table.concat({count(q), count(q, {label = 'bolt'}), count(q, 'bolt'),
         \\  count(q, 'label'), count(q.rows, 'label'), count(q.rows, 'bolt')}, ' ')
     , o);
-    try testing.expectEqualStrings("2 1 1 1 2 0", r.result.text);
+    try testing.expectEqualStrings("2 1 0 2 2 0", r.result.text);
 
     // 3. Writes are refused via read-only SQLite authorizer.
     try r.go("query{db='app.db', sql='INSERT INTO widgets VALUES (3, \"nut\")'}", o);
     try testing.expect(r.result.failed);
     try expect_has(r.result.text, "only one SELECT");
 
-    // 4. Removed db{} global refuses pre-run with unified query{} hint.
-    try r.go("db{name='app.db', schema=true}", o);
-    try testing.expect(r.result.failed);
-    try expect_has(
-        r.result.text,
-        "db{} is unified into query{}. Use query{db=..., sql=...} or query{db=..., schema=true}",
-    );
+    // 4. First-class db{} global routes declarative/target queries through query_sql.
+    try r.go("local s = db{target='app.db', schema=true}\ntext(s)", o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "widgets");
+    try r.go(
+        \\local q = db{target='app.db', sql='SELECT id, label FROM widgets WHERE id = ?', args={2}}
+        \\assert(q.count == 1 and q.more == false and q.rows[1].label == 'bolt')
+        \\return q.rows[1].label .. "|" .. q.count .. "|" .. q.more
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("bolt|1|false", r.result.text);
 }
 
 test "codemode: bare control helpers auto-emit receipts without duplicating explicit text()" {
@@ -13656,4 +13659,119 @@ test "codemode retry: retries throws and ok=false up to bounded attempts" {
     );
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("3|3|2|2|true|2|true|true|true", r.result.text);
+}
+
+test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts + envelope" {
+    const cm_helpers = @import("helpers.zig");
+    const FakeCoord = struct {
+        last_helper: ?cm_helpers.Helper = null,
+        last_buf: [512]u8 = undefined,
+        last_len: usize = 0,
+
+        fn last_args(self: *const @This()) []const u8 {
+            return self.last_buf[0..self.last_len];
+        }
+
+        fn call(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            helper: cm_helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_helper = helper;
+            const n = @min(args_json.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], args_json[0..n]);
+            self.last_len = n;
+            return switch (helper) {
+                .query => .{
+                    .text = "ok-query",
+                    .details_json = "{\"rows\":[{\"path\":\"src/a.zig\",\"name\":\"foo\",\"line\":10}]," ++
+                        "\"count\":1,\"more\":false,\"qid\":\"q1-fa\",\"text\":\"ok-query\"}",
+                },
+                .db => .{
+                    .text = "ok-db",
+                    .details_json = "{\"rows\":[{\"n\":42}],\"columns\":[\"n\"]}",
+                },
+                else => .{ .text = "unsupported", .failed = true },
+            };
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/a.zig",
+        .data = "const alpha = 1;\nconst beta = 2;\nconst alpha_two = 3;\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/b.zig",
+        .data = "const alpha_b = 4;\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    var coord: FakeCoord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.io = io;
+    o.root = root;
+    o.coordination = .{ .context = &coord, .call = FakeCoord.call };
+
+    // 1. files{} injects from="files", returns {rows,count,more,qid,text}.
+    try r.go("local f = files{path='src', depth=1, limit=5}; return f.count .. '|' .. f.more .. '|' .. f.qid", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("1|false|q1-fa", r.result.text);
+    try testing.expectEqual(@as(?cm_helpers.Helper, .query), coord.last_helper);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"from\":\"files\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"depth\":1") != null);
+
+    // 2. symbols{} maps kind -> from and name -> where.name / callee / where.target, rejects unknown kind.
+    try r.go("local s = symbols{kind='callers', name='parse', path='src'}; return s.count .. '|' .. s.qid", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("1|q1-fa", r.result.text);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"from\":\"callers\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"callee\":\"parse\"") != null);
+
+    try r.go("local s = symbols{kind='refs', name='alpha', path='src'}; return s.count", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"from\":\"refs\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"name\":\"alpha\"") != null);
+
+    try r.go("symbols{kind='bogus'}", o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "unknown kind 'bogus'");
+
+    // 3. db{} routes legacy SQL to .db with count+more envelope, and declarative/target to .query.
+    try r.go("local d = db{sql='SELECT 42 AS n'}; return d.count .. '|' .. d.more .. '|' .. d.rows[1].n", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("1|false|42", r.result.text);
+    try testing.expectEqual(@as(?cm_helpers.Helper, .db), coord.last_helper);
+
+    try r.go("local d = db{target='planner', from='backlog', where={state='open'}}; return d.count .. '|' .. d.qid", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("1|q1-fa", r.result.text);
+    try testing.expectEqual(@as(?cm_helpers.Helper, .query), coord.last_helper);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"db\":\"planner\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"from\":\"backlog\"") != null);
+
+    // 4. grep{} returns unified {rows,count,more,qid,paths,total,text} and applies where/order/limit/select.
+    try r.go(
+        \\local g = grep{
+        \\  pattern = "alpha",
+        \\  path = "src",
+        \\  where = {path = {contains = "a.zig"}},
+        \\  order = "-line",
+        \\  limit = 1,
+        \\  select = {"path", "line"},
+        \\}
+        \\return (g.count .. "|" .. g.more .. "|" .. (g.qid ~= "") .. "|" ..
+        \\  g.rows[1].path .. ":" .. g.rows[1].line .. "|" .. (g.rows[1].text == nil))
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("1|true|true|src/a.zig:3|true", r.result.text);
 }

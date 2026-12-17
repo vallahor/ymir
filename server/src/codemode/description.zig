@@ -205,7 +205,7 @@ const SHELL_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- Independent checks (", .sources = &PATTERN_PIECES },
     .{
         .op = .replace,
-        .needle = ", query{from=\"procs\"}",
+        .needle = ", db{from=\"procs\"}",
         .sources = &.{prompts.DIRECT_JIT},
     },
 });
@@ -596,7 +596,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "local m = wait{mail=true") != null);
         try testing.expect(std.mem.find(u8, desc, "-> {woke,text,why?}") != null);
         try testing.expect(std.mem.find(u8, desc, "stat{path}") != null);
-        try testing.expect(std.mem.find(u8, desc, "query{from=\"procs\"}") != null);
+        try testing.expect(std.mem.find(u8, desc, "db{from=\"procs\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "disk_free{path?}") != null);
         try testing.expect(std.mem.find(u8, desc, "On-demand help{}") != null);
         try testing.expect(std.mem.find(u8, desc, "help{db=\"session\"") != null);
@@ -607,7 +607,10 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             std.mem.find(u8, desc, "never ++/+, never tostring()") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
-        try testing.expect(std.mem.find(u8, desc, "schema?, path?, glob?, where?") != null);
+        try testing.expect(std.mem.find(u8, desc, "Shared QueryOpts (grep, files, symbols, db") != null);
+        try testing.expect(std.mem.find(u8, desc, "- files{path?=\".\", glob?, depth?") != null);
+        try testing.expect(std.mem.find(u8, desc, "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"") != null);
+        try testing.expect(std.mem.find(u8, desc, "- db{target?=\"session\"|\"project\"") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"word\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "[=tag[") != null);

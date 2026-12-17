@@ -205,13 +205,13 @@ pub fn card(topic: Topic) Card {
         },
         .db => .{
             .topic = .db,
-            .title = "SQLite & Ymir DB queries (query{db=...}, rare entities, scope & limits)",
-            .summary = "SQLite mode, built-in DB cards (help{db=...}), rare entities, and limits.",
+            .title = "SQLite & Ymir DB queries (db{target=..., from=..., sql=...}, scope & limits)",
+            .summary = "SQLite mode, built-in DB cards (help{db=...}), Ymir entities, and limits.",
             .body =
-            \\SQLite mode (db= is required; table names are singular; NEVER call query{sql=...} w/o db=):
-            \\  query{db="project"|"planner"|"ymir"|"session"|"<session_or_run_id>"|"path.db",
-            \\        schema?=true, sql?, from?, args?, limit?=200, project?, of?}
-            \\  -> {columns, rows={{col=val}}, count, more, text}
+            \\SQLite mode (target= is required for SQLite DBs; table names are singular):
+            \\  db{target="project"|"planner"|"ymir"|"session"|"<session_or_run_id>"|"path.db",
+            \\     schema?=true, sql?, from?, args?, limit?=200, project?, of?}
+            \\  -> {rows={{col=val}}, count, more, qid?, columns?, text}
             \\  - schema=true prints tables and columns of that DB (ALWAYS call before sql= on unknown DB).
             \\  - sql="SELECT ..." runs 1 read-only SELECT (or PRAGMA table_info); args={...} binds ?.
             \\  - from="<table>" accepts where/select/order/limit on 1 table just like entity mode.
@@ -228,19 +228,17 @@ pub fn card(topic: Topic) Card {
             \\      substr(col,1,300), or octet_length(col) so each row stays small in 1 query.
             \\Session-tree scope (BOTH SQLite & Entity modes):
             \\  - Scoped to YOUR OWN session tree by default (0 rows in a fresh session with no children).
-            \\  - Unscoped: query{from="sessions"} (machine-wide), lessons, backlog, project lesson/setting.
-            \\  - Cross-session: list IDs via query{from="sessions"}, then pass of="<session_or_run_id>"
-            \\    on either mode, or db="<session_or_run_id>" for its session.db.
+            \\  - Unscoped: db{from="sessions"} (machine-wide), lessons, backlog, project lesson/setting.
+            \\  - Cross-session: list IDs via db{from="sessions"}, then pass of="<session_or_run_id>"
+            \\    on either mode, or target="<session_or_run_id>" for its session.db.
             \\  - Guard empty results before indexing: if r.rows[1] then ... or r:first().
-            \\Rare entity names (Mode 1, plural, no db=):
+            \\Entity names (from=, plural, no target=):
             \\  - Ymir data: sessions, runs, reports, handoffs, plans, steps, backlog, requests, lessons,
             \\    events, mail, decisions, messages.
-            \\  - Code & git: imports, calls, diff, hunks, blame, status, branches, symbol_history
-            \\    (symbol_history takes top-level symbol="name" and path, not where).
-            \\  - Structured files & ops: json, jsonl, toml, csv, logs, procs, diagnostics.
+            \\  - Git & ops: commits, diff, hunks, blame, status, branches, procs, diagnostics, logs.
             \\External DB recipe (1 call: schema + bounded query):
-            \\  local s = query{db="app.db", schema=true}
-            \\  local r = query{db="app.db",
+            \\  local s = db{target="app.db", schema=true}
+            \\  local r = db{target="app.db",
             \\    sql="SELECT id, json_extract(meta,'$.tag') AS tag FROM items LIMIT ?", args={20}}
             \\  return { schema = s, rows = r }
             ,
@@ -264,7 +262,7 @@ pub fn card(topic: Topic) Card {
             \\  json_extract() + json_each() + substr().
             \\Optimized recipes:
             \\  -- 1) Tool errors from agent_message (1 query, zero overflow):
-            \\  return query{db="session", sql=[=[
+            \\  return db{target="session", sql=[=[
             \\    SELECT m.n, substr(json_extract(c.value, '$.text'), 1, 300) AS err
             \\    FROM agent_message m, json_each(m.data, '$.content') c
             \\    WHERE octet_length(m.data) < 500000
@@ -273,7 +271,7 @@ pub fn card(topic: Topic) Card {
             \\    ORDER BY m.n DESC LIMIT 20
             \\  ]=]}
             \\  -- 2) Recent codemode tool_call scripts/errors from item:
-            \\  return query{db="<run_id>", sql=[=[
+            \\  return db{target="<run_id>", sql=[=[
             \\    SELECT seq, json_extract(data, '$.status') AS st,
             \\           substr(json_extract(data, '$.data.args.code'), 1, 200) AS code
             \\    FROM item
@@ -294,19 +292,19 @@ pub fn card(topic: Topic) Card {
             \\  - run(id, parent, name, state, created, ended, data, session)
             \\  - run_result | run_summary | run_test | event(seq, at, run, kind, text) | mail | kv
             \\  - lesson | setting (unscoped project-wide)
-            \\Entity mode (plural, no db=): runs, reports, handoffs, sessions, lessons, events, mail.
-            \\  - query{from="<entity>", schema=true} shows exact cols; sessions uses `updated` (not `created`).
+            \\Entity mode (plural, no target=): runs, reports, handoffs, sessions, lessons, events, mail.
+            \\  - db{from="<entity>", schema=true} shows exact cols; sessions uses `updated` (not `created`).
             \\Scope (BOTH entity & SQL): scoped to YOUR OWN session tree by default (0 rows if fresh).
-            \\  Pass of=sid (from query{from="sessions"}) on entity mode or query{db="project", of=sid, sql=...}.
+            \\  Pass of=sid (from db{from="sessions"}) on entity mode or db{target="project", of=sid, sql=...}.
             \\Optimized recipes:
             \\  -- 1) Full untruncated handoff (up to 32 KiB):
-            \\  return query{from="handoffs", where={run="<run_id>"}, full=true}
+            \\  return db{from="handoffs", where={run="<run_id>"}, full=true}
             \\  -- 2) Cross-session runs (guard empty rows with :first()):
-            \\  local ss = query{from="sessions", order="-updated", limit=5}
+            \\  local ss = db{from="sessions", order="-updated", limit=5}
             \\  local sid = ss:first() and ss.rows[1].id
-            \\  return { sessions = ss, runs = sid and query{from="runs", of=sid, order="-created", limit=15} or nil }
+            \\  return { sessions = ss, runs = sid and db{from="runs", of=sid, order="-created", limit=15} or nil }
             \\  -- 3) Aggregate runs by state without reading data blobs:
-            \\  return query{db="project", of=sid, sql="SELECT state, COUNT(*) AS n FROM run GROUP BY state ORDER BY n DESC"}
+            \\  return db{target="project", of=sid, sql="SELECT state, COUNT(*) AS n FROM run GROUP BY state ORDER BY n DESC"}
             ,
         },
         .db_planner => .{
@@ -318,21 +316,21 @@ pub fn card(topic: Topic) Card {
             \\  - plan | step | criterion | decision | entry | link | plan_seq | run_verdict
             \\  - Table is "plan", NEVER "planner" or "plans".
             \\  - NO "backlog" or "requests" SQL table here: use entity mode
-            \\    query{from="backlog", where={state="open"}} and query{from="requests"}.
+            \\    db{from="backlog", where={state="open"}} and db{from="requests"}.
             \\Scope:
             \\  - planner.db tables (and entities plans/steps/decisions/requests) are scoped to YOUR OWN
             \\    session tree by default; pass of="<session_id>" for another session.
-            \\  - query{from="backlog"} is project-wide (unscoped).
+            \\  - db{from="backlog"} is project-wide (unscoped).
             \\Optimized recipes:
             \\  -- 1) Open backlog filtered by tag + open plans in 1 script:
             \\  return {
-            \\    backlog = query{from="backlog", where={state="open", text={contains="[ui]"}}, limit=30},
-            \\    plans = query{from="plans", order="-id", limit=10},
+            \\    backlog = db{from="backlog", where={state="open", text={contains="[ui]"}}, limit=30},
+            \\    plans = db{from="plans", order="-id", limit=10},
             \\  }
             \\
             \\  -- 2) Plan step summary in SQL (compact columns, no blob bloat):
-            \\  return query{
-            \\    db = "planner",
+            \\  return db{
+            \\    target = "planner",
             \\    sql = "SELECT plan_id, seq, state, substr(title, 1, 80) AS title FROM step ORDER BY plan_id DESC, seq LIMIT 40",
             \\  }
             ,
@@ -344,20 +342,20 @@ pub fn card(topic: Topic) Card {
             .body =
             \\Strict tables of db="ymir" (CLOSED WORLD; singular table names):
             \\  - usage_ledger | ask_log | model_price | queue | kv
-            \\  - ALWAYS check query{db="ymir", schema=true} before using unfamiliar columns.
+            \\  - ALWAYS check db{target="ymir", schema=true} before using unfamiliar columns.
             \\Scope:
             \\  - queue, ask_log, and usage_ledger are scoped to YOUR OWN session tree by default; pass
             \\    of="<session_id>" to inspect another session's ledger.
             \\Optimized recipes (aggregate in SQL instead of fetching hundreds of rows):
             \\  -- 1) Discover exact columns + inspect pricing table:
             \\  return {
-            \\    schema = query{db="ymir", schema=true},
-            \\    prices = query{db="ymir", from="model_price", limit=30},
+            \\    schema = db{target="ymir", schema=true},
+            \\    prices = db{target="ymir", from="model_price", limit=30},
             \\  }
             \\
             \\  -- 2) Aggregate token usage by model in SQL:
-            \\  return query{
-            \\    db = "ymir",
+            \\  return db{
+            \\    target = "ymir",
             \\    sql = [=[
             \\      SELECT model, COUNT(*) AS calls,
             \\             SUM(input_tokens) AS inp, SUM(output_tokens) AS outp
