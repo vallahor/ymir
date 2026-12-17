@@ -769,7 +769,7 @@ pub fn call_measured(
         const arena = retained.arena;
         const mapped = retained.mapped orelse first: {
             var buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
-            const headers = try adapter.headers(arena, &buffer, &sent, &target, credential);
+            const headers = try adapter.headers_refused(arena, &buffer, &sent, &target, credential, refused);
             const first = provider_hook.request(link, arena, .{
                 .url = url,
                 .headers = headers,
@@ -851,6 +851,7 @@ pub fn call_measured(
             options.http_log,
             mapped_body,
             mapped_headers,
+            refused,
             abort,
             sink,
             attempt_start,
@@ -1176,6 +1177,7 @@ fn attempt(
     http_log: []const u8,
     body: []u8,
     mapped_headers: ?[]const adapter.Header,
+    refused: recover.Features,
     abort: *Abort,
     sink: Sink,
     start: std.Io.Timestamp,
@@ -1186,7 +1188,7 @@ fn attempt(
     const io = client.io;
     var header_buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
     const headers = mapped_headers orelse
-        try adapter.headers(arena, &header_buffer, request, descriptor, credential);
+        try adapter.headers_refused(arena, &header_buffer, request, descriptor, credential, refused);
     const attempt_start = std.Io.Timestamp.now(io, .awake);
     var http: telemetry.Http = .{ .origin = try log_origin(arena, url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);

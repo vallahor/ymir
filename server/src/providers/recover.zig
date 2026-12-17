@@ -243,7 +243,7 @@ fn retryable(status: u16, lower: []const u8) bool {
 
 /// An optional request feature that a model can refuse with a 400: its requests then go without
 /// it (`refused_feature`).
-pub const Feature = enum { prompt_cache_key, strict_tools };
+pub const Feature = enum { prompt_cache_key, strict_tools, fast_mode };
 pub const Features = std.EnumSet(Feature);
 
 /// The words of a 400 that refuses strict tools: strict mode, its grammar or the union types of a
@@ -252,6 +252,8 @@ const STRICT_TEXTS = [_][]const u8{ "strict", "grammar", "union types" };
 
 /// The words of a 400 that refuses the cache key, case-sensitive.
 const CACHE_KEY_TEXT = "prompt_cache_key";
+/// The words of a 400 that refuses fast mode (`speed` or `service_tier`), in any case.
+const FAST_MODE_TEXTS = [_][]const u8{ "service_tier", "fast-mode", "fast mode", "\"speed\"" };
 
 /// The longest word of a refusal, in bytes: a `Scan` keeps one byte less of the bytes before a
 /// chunk, so a word cut between two chunks is found.
@@ -259,6 +261,7 @@ const REFUSAL_TEXT_BYTES_MAX = CACHE_KEY_TEXT.len;
 
 comptime {
     for (STRICT_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
+    for (FAST_MODE_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
 }
 
 /// The error body bytes that a `Scan` reads for the refused features. The text of a longer body
@@ -279,6 +282,9 @@ pub fn named_features(text: []const u8) Features {
     for (STRICT_TEXTS) |needle| {
         if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.strict_tools);
     }
+    for (FAST_MODE_TEXTS) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.fast_mode);
+    }
     return named;
 }
 
@@ -289,6 +295,7 @@ pub fn first_refusal(status: u16, named: Features, refused: Features) ?Feature {
     const open = named.differenceWith(refused);
     if (open.contains(.prompt_cache_key)) return .prompt_cache_key;
     if (open.contains(.strict_tools)) return .strict_tools;
+    if (open.contains(.fast_mode)) return .fast_mode;
     return null;
 }
 
@@ -989,4 +996,20 @@ test "recover: expanded transient classes cover malformed, upstream SSE, 525, an
     try testing.expect(is_transient_text("rate-increase limit"));
     try testing.expect(!is_transient_text("request_too_large: body too big"));
     try testing.expect(!is_transient_text("context length exceeded: too many tokens"));
+}
+
+test "recover: a 400 that names service_tier or fast mode refuses fast_mode" {
+    const none: Features = .empty;
+    try testing.expectEqual(
+        Feature.fast_mode,
+        refused_feature(400, "HTTP 400: Unknown parameter: 'service_tier'.", none).?,
+    );
+    try testing.expectEqual(
+        Feature.fast_mode,
+        refused_feature(400, "HTTP 400: Fast mode is not supported for this model.", none).?,
+    );
+    try testing.expectEqual(
+        @as(?Feature, null),
+        refused_feature(400, "HTTP 400: Fast mode is not supported.", Features.initOne(.fast_mode)),
+    );
 }

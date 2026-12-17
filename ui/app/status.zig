@@ -131,6 +131,12 @@ pub const SETTINGS = [_]Setting{
         .values = &.{ "off", "on", "force" },
     },
     .{
+        .key = "fast_mode",
+        .about = "request faster output inference where supported (higher cost)",
+        .type = .boolean,
+        .values = &.{ "true", "false" },
+    },
+    .{
         .key = "search",
         .about = "where grep and find look for files first",
         .values = &.{ "fff", "rg", "builtin" },

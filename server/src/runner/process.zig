@@ -25,6 +25,7 @@ const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
+const provider_types = @import("../providers/types.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const provider_keys = @import("provider_keys.zig");
 const provider_check = @import("provider_check.zig");
@@ -1471,6 +1472,7 @@ pub fn run(
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
+        .speed = if (try settings_layers.fast_mode(arena, &loaded.stack)) .fast else .standard,
         .transport = .{ .call_body = bench_files.call_body, .http_log = bench_files.http_log },
         .run_stats = bench_files.run_stats,
         .thinking = try settings_layers.thinking_level_with_parent(
@@ -3571,6 +3573,7 @@ const PolicyFeed = struct {
         const auto_download = try settings_layers.auto_download(scratch.allocator(), stack);
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
+        const fast = try settings_layers.fast_mode(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
         const roots_setting = try settings_layers.library_roots_file(scratch.allocator(), stack);
         // A hand-edited file that the shells did not protect at start stays out of use.
@@ -3617,6 +3620,7 @@ const PolicyFeed = struct {
         if (feed.session_tools) |st| st.apply(feed.gate.io, stack, &feed.gate.policy, os_level);
         feed.models.set_access_block(block);
         feed.models.set_effort_escalate(effort);
+        feed.models.set_speed(if (fast) .fast else .standard);
         feed.models.set_thinking(thinking);
         feed.models.set_fold_at(context_settings.at);
         feed.models.set_fold_keep(context_settings.keep);
@@ -4706,6 +4710,11 @@ const Models = struct {
     fn set_effort_escalate(models: *Models, mode: Native.effort_escalate.Mode) void {
         models.base.effort_escalate = mode;
         if (models.native_ready) models.native.set_effort_escalate(mode);
+    }
+    /// The `fast_mode` setting in force from now on.
+    fn set_speed(models: *Models, speed: provider_types.Speed) void {
+        models.base.speed = speed;
+        if (models.native_ready) models.native.set_speed(speed);
     }
 
     /// The code tooling block in force from now on (copied).

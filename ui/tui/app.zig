@@ -46,6 +46,7 @@ const ALL_SETTINGS_KEYS: []const []const u8 = &.{
     "codemode_stream",
     "codemode_preferred",
     "effort_escalate",
+    "fast_mode",
     "search",
     "test_reuse",
     "keep_awake",
@@ -1545,6 +1546,7 @@ fn run_command(
         .session => try app.show_session(client, arena),
         .mode => try app.set_mode(client, arena, argument),
         .thinking => try app.set_thinking(client, arena, argument),
+        .fast => try app.set_fast_mode(client, arena, argument),
         .theme => try app.set_theme(client, arena, argument),
         .@"export" => try app.export_session(client, arena),
         .copy => return app.copy_reply(),
@@ -1711,6 +1713,24 @@ fn set_thinking(app: *App, client: *Client, arena: Allocator, name: []const u8) 
         "Thinking {s} not available; options: {s}",
         .{ name, lw.buffered() },
     ) catch "Invalid thinking level");
+}
+/// `/fast [on|off]` toggles or sets session fast mode (higher output throughput and pricing).
+fn set_fast_mode(app: *App, client: *Client, arena: Allocator, arg: []const u8) Error!void {
+    const Arg = enum { on, off, true, false, fast, standard };
+    const next_val: bool = if (arg.len == 0)
+        !app.settings_overlay.general.fast_mode
+    else switch (std.meta.stringToEnum(Arg, arg) orelse {
+        app.set_notice("Use /fast [on|off]");
+        return;
+    }) {
+        .on, .true, .fast => true,
+        .off, .false, .standard => false,
+    };
+    if (app.session_len == 0) try app.create(client, arena);
+    try app.write_wire_setting(client, arena, .session, "fast_mode", .{ .bool = next_val });
+    app.settings_overlay.general.fast_mode = next_val;
+    app.settings_overlay.general.fast_mode_layer = .session;
+    app.set_notice(if (next_val) "Fast mode: on (higher token pricing)" else "Fast mode: off");
 }
 fn export_session(app: *App, client: *Client, arena: Allocator) Error!void {
     if (app.session_len == 0) {
@@ -3450,6 +3470,11 @@ fn cycle_model_setting(
             const next_val = g.effort_escalate.next();
             try app.write_wire_setting(client, arena, .session, "effort_escalate", .{
                 .string = next_val.wire_str(),
+            });
+        },
+        .fast_mode => {
+            try app.write_wire_setting(client, arena, .session, "fast_mode", .{
+                .bool = !g.fast_mode,
             });
         },
         .tools_mode => {

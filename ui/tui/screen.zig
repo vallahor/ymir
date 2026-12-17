@@ -3940,6 +3940,17 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             false,
                             format_layer_meta(&mbuf, ov.general.effort_escalate_layer),
                         ),
+                        .fast_mode => try put_kv_row(
+                            lines,
+                            margin,
+                            row_state,
+                            mrow.label(),
+                            label_w,
+                            if (ov.general.fast_mode) "on" else "off",
+                            if (ov.general.fast_mode) lines.palette.warning else lines.palette.muted,
+                            ov.general.fast_mode,
+                            format_layer_meta(&mbuf, ov.general.fast_mode_layer),
+                        ),
                         .tools_mode => {
                             const all = app.tools_mode_all();
                             try put_kv_row(

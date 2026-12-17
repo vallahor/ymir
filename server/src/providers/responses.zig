@@ -188,6 +188,9 @@ pub fn build_body(
         if (request.max_output) |max_output|
             try w.print(",\"max_output_tokens\":{d}", .{max_output});
     }
+    if (request.speed == .fast and !descriptor.quirks.no_fast_mode) {
+        try w.writeAll(",\"service_tier\":\"priority\"");
+    }
     switch (resolve_reasoning(request.model, request.thinking, request.effort)) {
         .omit => {},
         .summary_auto => try w.writeAll(",\"reasoning\":{\"summary\":\"auto\"}"),

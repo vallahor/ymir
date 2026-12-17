@@ -1217,6 +1217,7 @@ fn anthropic_tools_body(
         .api,
         target,
         strict_tools,
+        .offered,
     );
     return out.toOwnedSlice();
 }
@@ -3120,4 +3121,90 @@ test "providers transport: a cancel during the connect returns at once and the d
     try testing.expectEqualStrings("stop cancelled\n", collector.out.written());
     try testing.expectEqual(@as(usize, 0), client.connection_pool.free_len);
     try testing.expect(client.connection_pool.used.first == null);
+}
+
+test "providers golden: fast mode emits speed or service_tier, beta header, and respects refusal" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const anth = descriptor.find("anthropic").?.*;
+    const cc = descriptor.test_claude_subscription;
+    const chatgpt = descriptor.test_chatgpt_direct;
+
+    // Standard mode emits neither speed nor fast-mode beta header.
+    const std_req: Request = .{ .model = "claude-opus-5-5" };
+    const std_body = try adapter.body_alloc(gpa, &std_req, &anth);
+    defer gpa.free(std_body);
+    try testing.expect(std.mem.find(u8, std_body, "\"speed\"") == null);
+
+    // Opus 5.5 fast mode is GA: emits speed:"fast" with no beta header.
+    const opus55_fast: Request = .{ .model = "claude-opus-5-5", .speed = .fast };
+    const opus55_body = try adapter.body_alloc(gpa, &opus55_fast, &anth);
+    defer gpa.free(opus55_body);
+    try testing.expect(std.mem.find(u8, opus55_body, "\"speed\":\"fast\"") != null);
+    var hdr_buf: [adapter.HEADERS_MAX]adapter.Header = undefined;
+    const opus55_hdrs = try adapter.headers(arena, &hdr_buf, &opus55_fast, &anth, .{ .secret = "k" });
+    for (opus55_hdrs) |h| {
+        try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
+    }
+
+    // Opus 5 fast mode needs fast-mode-2026-02-01 beta header on both API and subscription.
+    const opus5_fast: Request = .{ .model = "claude-opus-5", .speed = .fast };
+    const opus5_body = try adapter.body_alloc(gpa, &opus5_fast, &anth);
+    defer gpa.free(opus5_body);
+    try testing.expect(std.mem.find(u8, opus5_body, "\"speed\":\"fast\"") != null);
+    const opus5_hdrs = try adapter.headers(arena, &hdr_buf, &opus5_fast, &anth, .{ .secret = "k" });
+    var saw_beta = false;
+    for (opus5_hdrs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+            try testing.expectEqualStrings(anthropic.FAST_MODE_BETA, h.value);
+            saw_beta = true;
+        }
+    }
+    try testing.expect(saw_beta);
+
+    const cc_hdrs = try adapter.headers(arena, &hdr_buf, &opus5_fast, &cc, .{ .secret = "tok" });
+    var saw_cc_beta = false;
+    for (cc_hdrs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+            try testing.expect(std.mem.find(u8, h.value, anthropic.FAST_MODE_BETA) != null);
+            try testing.expect(std.mem.find(u8, h.value, adapter.CLAUDE_CODE_BETA) != null);
+            saw_cc_beta = true;
+        }
+    }
+    try testing.expect(saw_cc_beta);
+
+    // Refused fast_mode drops both body field and beta header.
+    const refused_fast: recover.Features = .initOne(.fast_mode);
+    const opus5_refused_body = try adapter.body_alloc_refused(gpa, &opus5_fast, &anth, refused_fast);
+    defer gpa.free(opus5_refused_body);
+    try testing.expect(std.mem.find(u8, opus5_refused_body, "\"speed\"") == null);
+    const opus5_refused_hdrs = try adapter.headers_refused(
+        arena,
+        &hdr_buf,
+        &opus5_fast,
+        &anth,
+        .{ .secret = "k" },
+        refused_fast,
+    );
+    for (opus5_refused_hdrs) |h| {
+        try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
+    }
+
+    // Unsupported Claude model omits speed:"fast".
+    const haiku_fast: Request = .{ .model = "claude-haiku-5-5", .speed = .fast };
+    const haiku_body = try adapter.body_alloc(gpa, &haiku_fast, &anth);
+    defer gpa.free(haiku_body);
+    try testing.expect(std.mem.find(u8, haiku_body, "\"speed\"") == null);
+
+    // Responses wire emits service_tier:"priority" when fast, omits when refused or standard.
+    const resp_fast: Request = .{ .model = "gpt-6.3-astra", .speed = .fast };
+    const resp_body = try adapter.body_alloc(gpa, &resp_fast, &chatgpt);
+    defer gpa.free(resp_body);
+    try testing.expect(std.mem.find(u8, resp_body, "\"service_tier\":\"priority\"") != null);
+    const resp_refused = try adapter.body_alloc_refused(gpa, &resp_fast, &chatgpt, refused_fast);
+    defer gpa.free(resp_refused);
+    try testing.expect(std.mem.find(u8, resp_refused, "\"service_tier\"") == null);
 }

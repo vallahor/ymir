@@ -1379,6 +1379,16 @@ pub fn codemode_preferred(
     // merge gives only true or false.
     return !std.mem.eql(u8, std.mem.trim(u8, merged.value.?, &std.ascii.whitespace), "false");
 }
+/// The `fast_mode` setting: false unless the layer in force sets true.
+pub fn fast_mode(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!bool {
+    const BoolWord = enum { true, false };
+    const merged = try merge(gpa, stack, @tagName(table.Key.fast_mode));
+    const word = std.mem.trim(u8, merged.value.?, &std.ascii.whitespace);
+    return (std.meta.stringToEnum(BoolWord, word) orelse .false) == .true;
+}
 
 /// The `handoff_on_resume` setting: true unless the layer in force sets false.
 pub fn handoff_on_resume(
@@ -1663,6 +1673,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .codemode_preferred,
         => null,
         .effort_escalate,
+        .fast_mode,
         .session_start,
         .start_subagent_context,
         .claim_policy,
@@ -2118,6 +2129,19 @@ test "settings merge: effort escalate is off unless a layer sets a known value" 
     }
 }
 
+test "settings merge: fast_mode is false unless a layer sets true" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expect(!try fast_mode(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "fast_mode", .value = "true" }} });
+    try testing.expect(try fast_mode(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "fast_mode", .value = "false" }} });
+    try testing.expect(!try fast_mode(gpa, &stack));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "fast_mode", "\"fast\""),
+    );
+}
 test "settings merge: claude attribution is inherit unless global or project local sets it" {
     const gpa = testing.allocator;
     var stack = empty_stack();

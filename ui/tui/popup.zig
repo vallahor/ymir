@@ -775,6 +775,7 @@ pub const Command = enum {
     session,
     mode,
     thinking,
+    fast,
     theme,
     @"export",
     copy,
@@ -869,6 +870,12 @@ pub const Command = enum {
         .thinking = .{
             .name = "/thinking",
             .description = "Set thinking effort: /thinking <level>",
+            .method = .@"settings/write",
+            .argument = .optional,
+        },
+        .fast = .{
+            .name = "/fast",
+            .description = "Toggle fast output mode (higher token cost): /fast [on|off]",
             .method = .@"settings/write",
             .argument = .optional,
         },
@@ -3587,6 +3594,7 @@ pub const SettingsOverlay = struct {
         provider,
         thinking,
         effort_escalate,
+        fast_mode,
         tools_mode,
         codemode_preferred,
         fallback,
@@ -3597,6 +3605,7 @@ pub const SettingsOverlay = struct {
                 .provider => "Provider",
                 .thinking => "Thinking effort",
                 .effort_escalate => "Effort escalate",
+                .fast_mode => "Fast mode",
                 .tools_mode => "Tools mode",
                 .codemode_preferred => "Prefer codemode",
                 .fallback => "Fallback model",
@@ -3717,6 +3726,8 @@ pub const SettingsOverlay = struct {
         codemode_preferred_layer: AccessPopup.Layer = .default,
         effort_escalate: EffortEscalate = .off,
         effort_escalate_layer: AccessPopup.Layer = .default,
+        fast_mode: bool = false,
+        fast_mode_layer: AccessPopup.Layer = .default,
         test_reuse: AccessPopup.PolicySwitch = .on,
         test_reuse_layer: AccessPopup.Layer = .default,
         keep_awake: KeepAwake = .when_working,
@@ -3943,6 +3954,7 @@ pub const SettingsOverlay = struct {
             codemode_stream,
             codemode_preferred,
             effort_escalate,
+            fast_mode,
             search,
             test_reuse,
             keep_awake,
@@ -3975,6 +3987,13 @@ pub const SettingsOverlay = struct {
                     self.general.effort_escalate = v;
                     self.general.effort_escalate_layer = eff_layer;
                 }
+            },
+            .fast_mode => switch (setting.value) {
+                .bool => |b| {
+                    self.general.fast_mode = b;
+                    self.general.fast_mode_layer = eff_layer;
+                },
+                else => {},
             },
             .test_reuse => if (setting.value == .string) {
                 if (AccessPopup.PolicySwitch.parse(setting.value.string)) |v| {

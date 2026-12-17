@@ -52,11 +52,13 @@ pub fn build_body(
             if (descriptor.quirks.claude_code) .claude_code else .api,
             types.Producer.from_parts(descriptor.id, request.model),
             if (refused.contains(.strict_tools)) .refused else .offered,
+            if (refused.contains(.fast_mode)) .refused else .offered,
         ),
         .responses => {
             // The body goes without the key; the session header stays (`headers`).
             var target = descriptor.*;
             if (refused.contains(.prompt_cache_key)) target.quirks.no_cache_key = true;
+            if (refused.contains(.fast_mode)) target.quirks.no_fast_mode = true;
             try responses.build_body(w, scratch, request, &target);
         },
         .chat => try chat.build_body(w, scratch, request, descriptor),
@@ -117,6 +119,18 @@ pub fn headers(
     descriptor: *const Descriptor,
     credential: Credential,
 ) std.mem.Allocator.Error![]const Header {
+    return headers_refused(arena, out, request, descriptor, credential, .empty);
+}
+
+/// The provider headers without betas of features that the model refused.
+pub fn headers_refused(
+    arena: std.mem.Allocator,
+    out: *[HEADERS_MAX]Header,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    credential: Credential,
+    refused: recover.Features,
+) std.mem.Allocator.Error![]const Header {
     var list: std.ArrayList(Header) = .initBuffer(out);
     const secret = credential.secret;
     switch (descriptor.auth) {
@@ -143,10 +157,20 @@ pub fn headers(
         if (account.len > 0)
             list.appendAssumeCapacity(.{ .name = "ChatGPT-Account-Id", .value = account });
     }
+    const fast_beta = descriptor.wire == .anthropic and
+        request.speed == .fast and
+        !refused.contains(.fast_mode) and
+        anthropic.fast_needs_beta(request.model);
     if (descriptor.quirks.claude_code) {
-        list.appendAssumeCapacity(.{ .name = "anthropic-beta", .value = CLAUDE_CODE_BETA });
+        const beta = if (fast_beta)
+            CLAUDE_CODE_BETA ++ "," ++ anthropic.FAST_MODE_BETA
+        else
+            CLAUDE_CODE_BETA;
+        list.appendAssumeCapacity(.{ .name = "anthropic-beta", .value = beta });
         list.appendAssumeCapacity(.{ .name = "x-app", .value = "cli" });
         list.appendAssumeCapacity(.{ .name = "user-agent", .value = CLAUDE_CODE_USER_AGENT });
+    } else if (fast_beta) {
+        list.appendAssumeCapacity(.{ .name = "anthropic-beta", .value = anthropic.FAST_MODE_BETA });
     }
     if (descriptor.quirks.session_header and request.cache_key.len > 0) {
         list.appendAssumeCapacity(.{ .name = "session_id", .value = request.cache_key });

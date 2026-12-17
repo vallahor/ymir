@@ -13,6 +13,7 @@ const Block = types.Block;
 const Writer = std.Io.Writer;
 
 pub const VERSION = "2023-06-01";
+pub const FAST_MODE_BETA = "fast-mode-2026-02-01";
 
 /// The most tools sent strict: strict tools cut the first byte from a median of 2,524 ms to
 /// 899 ms, and the API takes 20 at most.
@@ -52,6 +53,22 @@ pub fn window(model: []const u8) u32 {
 pub fn current(model: []const u8) bool {
     const older = [_][]const u8{ "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5" };
     return adaptive(model) or has_prefix_in(model, &older);
+}
+/// The model accepts `speed: "fast"` on the Messages API.
+pub fn supports_fast(model: []const u8) bool {
+    const supported = [_][]const u8{
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+        "claude-opus-5",
+    };
+    return has_prefix_in(model, &supported);
+}
+
+/// The model requires the `fast-mode-2026-02-01` beta header alongside `speed: "fast"`.
+pub fn fast_needs_beta(model: []const u8) bool {
+    return std.mem.startsWith(u8, model, "claude-opus-5") and
+        !std.mem.startsWith(u8, model, "claude-opus-5-5");
 }
 
 /// The effort the API uses when a request sends none: high on adaptive models; a budget
@@ -166,6 +183,8 @@ fn write_tool_name(w: *Writer, name: []const u8, identity: Identity) Writer.Erro
 /// Whether a body may send strict tools: `refused` after the model refused them with a 400
 /// (`recover.refused_feature`).
 pub const StrictTools = enum { offered, refused };
+/// Whether a body may send `speed: "fast"`: `refused` after the model refused it with a 400.
+pub const FastMode = enum { offered, refused };
 
 /// Writes the request body in one pass, in a fixed member order: the same request gives the
 /// same bytes. `scratch` holds the turn layout and the strict schemas.
@@ -176,6 +195,7 @@ pub fn build_body(
     identity: Identity,
     target: types.Producer,
     strict_tools: StrictTools,
+    fast_mode: FastMode,
 ) BuildError!void {
     const model = request.model;
     const is_adaptive = adaptive(model);
@@ -192,6 +212,9 @@ pub fn build_body(
     try w.writeAll("{\"model\":");
     try codec.write_string(w, model);
     try w.print(",\"max_tokens\":{d},\"stream\":true", .{max_tokens});
+    if (request.speed == .fast and fast_mode == .offered and supports_fast(model)) {
+        try w.writeAll(",\"speed\":\"fast\"");
+    }
     const display = if (current(model)) ",\"display\":\"summarized\"" else "";
     if (is_adaptive and request.thinking == .adaptive) {
         try w.print(",\"thinking\":{{\"type\":\"adaptive\"{s}}}", .{display});

@@ -176,6 +176,7 @@ pub const Field = enum {
     fallback,
     thinking,
     effort_escalate,
+    fast_mode,
     mode,
     search,
     theme,
@@ -188,7 +189,7 @@ pub const Field = enum {
 
     fn section(field: Field) Section {
         return switch (field) {
-            .model, .fallback => .inference,
+            .model, .fallback, .fast_mode => .inference,
             .thinking, .effort_escalate => .reasoning,
             .mode => .permissions,
             .session_start => .defaults,
@@ -205,6 +206,7 @@ pub const Field = enum {
             .fallback => "Fallback model",
             .thinking => "Thinking", // src/i18n/i18n.odin:2064 (set_thinking)
             .effort_escalate => "Increase effort after a failure",
+            .fast_mode => "Fast mode",
             .mode => "Approval mode",
             .search => "Search with",
             .session_start => "Starting folder",
@@ -229,6 +231,8 @@ pub const Field = enum {
                 "session's own.",
             .effort_escalate => "After a structured failure, send the next request one " ++
                 "effort level up: on where the prompt cache keeps, force always, off never.",
+            .fast_mode => "Request faster output inference on providers and models " ++
+                "that support it (higher token pricing when enabled).",
             .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
                 "not a read inside the workspace, auto and full allow all.",
             // src/i18n/i18n.odin:2037 (srch_tool_note)

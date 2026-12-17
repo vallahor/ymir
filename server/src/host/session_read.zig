@@ -36,6 +36,7 @@ const SNAPSHOT_SETTING_KEYS = [_][]const u8{
     "codemode_stream",
     "codemode_preferred",
     "effort_escalate",
+    "fast_mode",
     "search",
     "theme",
     "backend",

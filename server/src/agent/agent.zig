@@ -213,6 +213,7 @@ active_route: ?ModelRoute = null,
 /// runner's thread; the next request reads them.
 thinking_level: std.atomic.Value(thinking_module.Level),
 tools_mode: std.atomic.Value(tools_module.Mode),
+speed: std.atomic.Value(types.Speed),
 /// Operational notice toggles (cache_misses, cache_warming, compaction_costs, reasoning_drops).
 notice_toggles: notice_nonce.Toggles = .{},
 /// The fold trigger in force (`Config.fold_at`): a settings change sets it from the
@@ -602,6 +603,8 @@ pub const Config = struct {
     secrets_refresh: secret_mask.Refresh = .none,
     /// The effort escalation after a structured failure (setting `effort_escalate`).
     effort_escalate: effort_escalate.Mode = .off,
+    /// Inference output speed tier (setting `fast_mode`, off by default).
+    speed: types.Speed = .standard,
     /// `YMIR_RUN_STATS`: a `call_stats` line per request and a `run_stats` line per turn go to
     /// this file. Empty: off.
     run_stats: []const u8 = "",
@@ -816,6 +819,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .effort = .init(config.effort_escalate),
         .thinking_level = .init(config.thinking),
         .tools_mode = .init(config.tools_mode),
+        .speed = .init(config.speed),
         .sent_tools_mode = config.tools_mode,
         .notice_toggles = config.notices,
         .fold_at = .init(config.fold_at),
@@ -1284,6 +1288,10 @@ pub fn set_access_block(native: *Native, text: []const u8) void {
 /// The `effort_escalate` setting in force from now on (any thread).
 pub fn set_effort_escalate(native: *Native, mode: effort_escalate.Mode) void {
     native.effort.set_mode(mode);
+}
+/// The `fast_mode` setting in force from the next request (any thread).
+pub fn set_speed(native: *Native, speed: types.Speed) void {
+    native.speed.store(speed, .release);
 }
 
 /// The `thinking` setting in force from the next request (any thread).
@@ -2328,6 +2336,7 @@ fn request_of(
             level,
             &native.effort,
         ),
+        .speed = native.speed.load(.acquire),
         .cache_key = native.config.session,
     };
 }
@@ -6865,7 +6874,7 @@ fn excerpt_request_body(native: *Native, arena: Allocator) ![]const u8 {
     };
     var out: std.Io.Writer.Allocating = .init(arena);
     const target = types.Producer.from_parts("claude-subscription", sent.model);
-    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, target, .offered);
+    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, target, .offered, .offered);
     return out.written();
 }
 

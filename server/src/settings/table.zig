@@ -267,6 +267,7 @@ pub const Key = enum(u8) {
     codemode_stream,
     codemode_preferred,
     effort_escalate,
+    fast_mode,
     session_start,
     start_subagent_context,
     claim_policy,
@@ -469,6 +470,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = ALL,
             .effect = "After a structured failure, send the next request one effort level up: " ++
                 "on where the prompt cache keeps, force always, off never.",
+        },
+        .fast_mode = .{
+            .kind = .boolean,
+            .default = "false",
+            .layers = ALL,
+            .effect = "Request faster output inference on providers and models that support it " ++
+                "(higher token pricing when enabled).",
         },
         .session_start = .{
             .kind = .choice,
