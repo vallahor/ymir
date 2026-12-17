@@ -52,6 +52,19 @@ pub const CLAUDE_MCP_TOOL_TIMEOUT_MS = "86400000";
 
 /// Maximum MCP output tokens passed to Claude Code; exceeds codemode's output bound.
 pub const CLAUDE_MAX_MCP_OUTPUT_TOKENS = "200000";
+/// Maximum MCP tool description length kept by Claude Code before it silently truncates.
+pub const CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES: u32 = 4_096;
+
+/// Compact MCP `tools/list` description used when a product's MCP tool-description cap moves the
+/// full codemode contract into `system.md`.
+pub const MCP_SYSTEM_POINTER_DESCRIPTION =
+    "Run a Lua 5.4 script in Ymir's native codemode VM. Follow the full codemode API contract, " ++
+    "data helpers, recipes, tool signatures, query scope rules, and delegation rules in " ++
+    "`<codemode_contract>` inside the system prompt.";
+
+comptime {
+    std.debug.assert(MCP_SYSTEM_POINTER_DESCRIPTION.len <= CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES);
+}
 
 /// ACP `clientInfo.name` sent to `agy` 1.5+.
 pub const CLIENT_NAME = "ymir";
@@ -153,6 +166,10 @@ pub const CLAUDE_CODE: Descriptor = .{
         "~/.cache/claude",
     },
     .levers = Levers.ALL,
+    // Claude Code CLI silently truncates MCP tool descriptions at 4,096 chars.
+    // Embedding the full contract in `system.md` (`--system-prompt-file`, no 4 KB cap) preserves
+    // all Core tools, query/edit/tests/plan docs while keeping the MCP description compact.
+    .mcp_max_tool_description_bytes = CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES,
 };
 
 /// Antigravity `agy` backend descriptor (`antigravity`, verified against `agy` 1.5.20).
@@ -397,6 +414,9 @@ pub const FileRenderContext = struct {
     system_prompt: []const u8 = "",
     /// Ymir's rules block (appended to `system_md` when `rules_place == .system`).
     rules_block: []const u8 = "",
+    /// Full codemode tool description (embedded into `system.md` when the descriptor's
+    /// `mcp_max_tool_description_bytes` cap is exceeded).
+    codemode_description: []const u8 = "",
 };
 
 /// Renders one session-folder file template into `arena`.
@@ -425,20 +445,72 @@ pub fn render_template(
     };
 }
 
+/// Reports whether `full_description` exceeds `desc.mcp_max_tool_description_bytes` and must move
+/// from MCP `tools/list` into `system.md`.
+pub fn embeds_codemode_in_system(desc: *const Descriptor, full_description: []const u8) bool {
+    return desc.mcp_max_tool_description_bytes > 0 and
+        full_description.len > desc.mcp_max_tool_description_bytes;
+}
+
+/// Returns the description advertised over MCP `tools/list` for `desc`.
+/// When `desc.mcp_max_tool_description_bytes > 0` and `full_description` exceeds that ceiling,
+/// returns `MCP_SYSTEM_POINTER_DESCRIPTION` so the product does not truncate the contract.
+pub fn effective_mcp_description(desc: *const Descriptor, full_description: []const u8) []const u8 {
+    if (embeds_codemode_in_system(desc, full_description)) {
+        std.debug.assert(
+            MCP_SYSTEM_POINTER_DESCRIPTION.len <= desc.mcp_max_tool_description_bytes,
+        );
+        return MCP_SYSTEM_POINTER_DESCRIPTION;
+    }
+    return full_description;
+}
+
 /// Renders all files declared in `desc.files` into `arena`.
 pub fn render_files(
     arena: Allocator,
     desc: *const Descriptor,
     ctx: FileRenderContext,
 ) Allocator.Error![]SessionFile {
+    const embed_contract = embeds_codemode_in_system(desc, ctx.codemode_description);
+    var effective_ctx = ctx;
+    if (embed_contract) {
+        effective_ctx.system_prompt = try embed_codemode_contract(
+            arena,
+            ctx.system_prompt,
+            desc.tool_name,
+            ctx.codemode_description,
+        );
+    }
     const out = try arena.alloc(SessionFile, desc.files.len);
     for (desc.files, 0..) |spec, i| {
         out[i] = .{
             .path = spec.path,
-            .content = try render_template(arena, spec.template, desc.rules_place, ctx),
+            .content = try render_template(arena, spec.template, desc.rules_place, effective_ctx),
         };
     }
     return out;
+}
+
+fn embed_codemode_contract(
+    arena: Allocator,
+    base_system: []const u8,
+    tool_name: []const u8,
+    contract: []const u8,
+) Allocator.Error![]u8 {
+    std.debug.assert(tool_name.len > 0);
+    std.debug.assert(contract.len > 0);
+    if (base_system.len == 0) {
+        return std.fmt.allocPrint(
+            arena,
+            "<codemode_contract tool=\"{s}\">\n{s}\n</codemode_contract>",
+            .{ tool_name, contract },
+        );
+    }
+    return std.fmt.allocPrint(
+        arena,
+        "{s}\n\n<codemode_contract tool=\"{s}\">\n{s}\n</codemode_contract>",
+        .{ base_system, tool_name, contract },
+    );
 }
 
 fn render_claude_mcp_json(
@@ -661,6 +733,10 @@ test "backend_products: claude-code and antigravity pass L0 validation" {
     try testing.expectEqualStrings("claude auth login", CLAUDE_CODE.login_hint);
     try testing.expectEqual(@as(usize, 5), CLAUDE_CODE.levels.len);
     try testing.expectEqual(@as(usize, 5), CLAUDE_CODE.sandbox_trees.len);
+    try testing.expectEqual(
+        CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES,
+        CLAUDE_CODE.mcp_max_tool_description_bytes,
+    );
 
     try testing.expectEqual(descriptor.Wire.acp, ANTIGRAVITY.wire);
     try testing.expectEqualStrings("mcp_ymir_codemode", ANTIGRAVITY.tool_name);
@@ -879,7 +955,11 @@ test "backend_products: file rendering for claude-code and antigravity" {
             "mainAgent: true\n" ++
             "---\n" ++
             "# System Prompt\n" ++
-            "Ymir system text.\n",
+            "Ymir system text.\n" ++
+            "Do not write scratch or temporary files under <appDataDir> or " ++
+            "antigravity-cli/brain/ " ++
+            "(they live inside Ymir's protected state folder and are blocked by policy); keep " ++
+            "temporary data in Lua variables or store()/load().\n",
         agy_files[0].content,
     );
     // Rules block must NOT be baked into ymir.md (rules_place == .every_prompt).
@@ -1292,4 +1372,50 @@ test "backend_products: agy_extra_env isolated storage survives env_drop and pre
     );
     try testing.expectEqualStrings("1", env_get_value(built_iso, "AGY_ACP_FORCE_FILE_STORAGE").?);
     try testing.expect(!env_has_key(built_iso, "AGY_ACP_INHERITED"));
+}
+test "backend_products: claude-code moves oversized codemode contract into system.md" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Short description stays on MCP tools/list and is not duplicated in system.md.
+    const short_desc = "Short codemode contract.";
+    try testing.expect(!embeds_codemode_in_system(&CLAUDE_CODE, short_desc));
+    try testing.expectEqualStrings(short_desc, effective_mcp_description(&CLAUDE_CODE, short_desc));
+    const short_files = try render_files(arena, &CLAUDE_CODE, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/sock/server.sock",
+        .system_prompt = "Base system.",
+        .codemode_description = short_desc,
+    });
+    try testing.expectEqualStrings("Base system.", short_files[1].content);
+
+    // Oversized description (> 4096 B) switches MCP to compact pointer and embeds full contract.
+    const big_len = CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES + 128;
+    const big_desc = try arena.alloc(u8, big_len);
+    @memset(big_desc, 'x');
+    const marker = "TAIL_CONTRACT_MARKER";
+    @memcpy(big_desc[big_len - marker.len ..], marker);
+
+    try testing.expect(embeds_codemode_in_system(&CLAUDE_CODE, big_desc));
+    const mcp_desc = effective_mcp_description(&CLAUDE_CODE, big_desc);
+    try testing.expectEqualStrings(MCP_SYSTEM_POINTER_DESCRIPTION, mcp_desc);
+    try testing.expect(mcp_desc.len <= CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES);
+
+    const claude_files = try render_files(arena, &CLAUDE_CODE, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/sock/server.sock",
+        .system_prompt = "Base system.",
+        .rules_block = "<rules>Keep it short.</rules>",
+        .codemode_description = big_desc,
+    });
+    const sys_md = claude_files[1].content;
+    const header = "<codemode_contract tool=\"mcp__ymir__codemode\">";
+    try testing.expect(std.mem.find(u8, sys_md, header) != null);
+    try testing.expect(std.mem.find(u8, sys_md, marker) != null);
+    try testing.expect(std.mem.find(u8, sys_md, "<rules>Keep it short.</rules>") != null);
+
+    // Antigravity has no 4 KB tool-description cap, so it keeps the full description on MCP.
+    try testing.expect(!embeds_codemode_in_system(&ANTIGRAVITY, big_desc));
+    try testing.expectEqualStrings(big_desc, effective_mcp_description(&ANTIGRAVITY, big_desc));
 }

@@ -2629,7 +2629,10 @@ fn resolve_max_response_bytes_cb(
 
 fn mcp_config(self: *BackendDriver) McpServer.Config {
     return .{
-        .codemode_description = self.config.codemode_description,
+        .codemode_description = products.effective_mcp_description(
+            self.desc,
+            self.config.codemode_description,
+        ),
         .codemode_schema = self.config.codemode_schema,
         .call_filters = self.desc.call_filters,
         .ctx = self,
@@ -3320,6 +3323,7 @@ const ChildThreadState = struct {
             .mcp_http_token = mcp_http_token,
             .system_prompt = self.driver.config.system_prompt,
             .rules_block = self.driver.config.rules_block,
+            .codemode_description = self.driver.config.codemode_description,
         }) catch return;
 
         const app_data_dir = if (self.driver.config.product == .antigravity and

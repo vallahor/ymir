@@ -257,6 +257,11 @@ pub const Descriptor = struct {
     /// When `> 0`, the dynamic `ContextBudget` cap for the active model's `context_window` is
     /// clamped to `@min(dynamic_cap, mcp_max_response_bytes)`.
     mcp_max_response_bytes: u32 = 0,
+    /// Transport ceiling in bytes for an MCP tool's `description` (`0` = unlimited).
+    /// When `> 0` and the codemode description exceeds this limit, `render_files` embeds the
+    /// full codemode contract inside `system.md` (which is not truncated) and MCP `tools/list`
+    /// serves a compact pointer description under the ceiling.
+    mcp_max_tool_description_bytes: u32 = 0,
 };
 
 pub const ValidateError = error{InvalidDescriptor};

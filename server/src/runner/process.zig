@@ -16058,7 +16058,18 @@ test "runner process: a bridged backend gets the native codemode description and
         const tools_list = parsed.value.object.get("result").?.object.get("tools").?.array;
         try testing.expectEqual(1, tools_list.items.len);
         const sent = tools_list.items[0].object.get("description").?.string;
-        try testing.expectEqualStrings(native_text, sent);
+        const expected_mcp = backend_products.effective_mcp_description(driver.desc, native_text);
+        try testing.expectEqualStrings(expected_mcp, sent);
+        if (backend_products.embeds_codemode_in_system(driver.desc, native_text)) {
+            try testing.expect(sent.len <= driver.desc.mcp_max_tool_description_bytes);
+            const rendered = try backend_products.render_files(arena, driver.desc, .{
+                .ymir_server_exe = "/usr/local/bin/ymir-server",
+                .mcp_socket = "/tmp/sock/server.sock",
+                .system_prompt = driver.config.system_prompt,
+                .codemode_description = driver.config.codemode_description,
+            });
+            try testing.expect(std.mem.find(u8, rendered[1].content, native_text) != null);
+        }
 
         const system = driver.config.system_prompt;
         try testing.expectEqualStrings(native_system, system);
