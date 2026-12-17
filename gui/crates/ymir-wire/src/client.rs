@@ -957,6 +957,7 @@ impl<T: Transport> Client<T> {
             Pending::Initialize => {
                 self.ready = true;
                 self.error = None;
+                self.transport.attached();
                 if let Err(error) = self.transport.send_line(INITIALIZED_LINE) {
                     self.error = Some(error.to_string());
                     return true;

@@ -41,6 +41,13 @@ pub trait Transport {
     fn send_line(&mut self, line: &str) -> Result<(), TransportError>;
     /// The next state change or line, or `None` when nothing waits.
     fn poll(&mut self) -> Option<Inbound>;
+    /// The host answered `initialize` on the current link. A transport that connects again uses
+    /// it to reset its backoff.
+    fn attached(&mut self) {}
+    /// The server binary that this transport starts its host from, for the status line.
+    fn server(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

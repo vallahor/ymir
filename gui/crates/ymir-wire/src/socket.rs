@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -66,6 +66,10 @@ struct Link {
     /// Counts the links; the current one's number.
     generation: AtomicU64,
     connected: AtomicBool,
+    /// The host answered `initialize` on the current link: the link proved the host works.
+    attached: AtomicBool,
+    /// The process id of the last private host the I/O thread started; 0 before the first.
+    host_pid: AtomicU32,
 }
 
 impl SocketTransport {
@@ -102,6 +106,11 @@ impl SocketTransport {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The process id of the last private host the I/O thread started.
+    pub fn host_pid(&self) -> Option<u32> {
+        Some(self.link.host_pid.load(Ordering::Acquire)).filter(|&pid| pid != 0)
     }
 
     /// Gives `reason` as the only state `poll` reads: no I/O thread runs.
@@ -156,6 +165,19 @@ impl Transport for SocketTransport {
             .map_err(|_| TransportError::Closed)
     }
 
+    /// Marks the link the UI knows of as attached, when it is still the current one.
+    fn attached(&mut self) {
+        if self.link.connected.load(Ordering::Acquire)
+            && self.delivered == self.link.generation.load(Ordering::Acquire)
+        {
+            self.link.attached.store(true, Ordering::Release);
+        }
+    }
+
+    fn server(&self) -> Option<&Path> {
+        self.host.as_ref().map(|spec| spec.server.as_path())
+    }
+
     fn poll(&mut self) -> Option<Inbound> {
         let inbound = self.inbound.as_ref()?.try_recv().ok()?;
         if let Inbound::State(ConnectionState::Connected { generation }) = inbound {
@@ -194,6 +216,7 @@ impl Io {
         }
         self.host = None;
         let host = Host::start(spec)?;
+        self.link.host_pid.store(host.id(), Ordering::Release);
         self.path = host.socket().to_path_buf();
         self.host = Some(host);
         Ok(())
@@ -207,12 +230,13 @@ impl Io {
             }
             let reason = match self.start_host().and_then(|()| self.connect()) {
                 Ok(Ended::Dropped) => return,
-                Ok(Ended::Lost(reason)) => {
-                    wait = BACKOFF_FIRST;
-                    reason
-                }
-                Err(reason) => reason,
+                Ok(Ended::Lost(reason)) | Err(reason) => reason,
             };
+            // Only a link whose `initialize` got its reply resets the backoff: a host that fails
+            // on accept or on `initialize` is started again ever more slowly.
+            if self.link.attached.swap(false, Ordering::AcqRel) {
+                wait = BACKOFF_FIRST;
+            }
             if !self.emit(Inbound::State(ConnectionState::Disconnected { reason })) {
                 return;
             }
@@ -367,19 +391,12 @@ mod link {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::host::tests::env;
 
     #[test]
     fn the_socket_path_follows_the_state_folder() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_owned())
-            }
-        };
         assert_eq!(default_socket_path(env(&[])), None);
         if cfg!(unix) {
             assert_eq!(
@@ -405,7 +422,7 @@ mod tests {
     }
 
     /// A wake that sends on the returned channel, for a test that waits on the I/O thread.
-    fn wake_channel() -> (Wake, Receiver<()>) {
+    pub(crate) fn wake_channel() -> (Wake, Receiver<()>) {
         let (tx, rx) = channel::<()>();
         let tx = std::sync::Mutex::new(tx);
         let wake: Wake = Arc::new(move || {

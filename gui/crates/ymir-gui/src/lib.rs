@@ -124,9 +124,16 @@ impl<T: Transport> State<T> {
         if self.offline {
             return "Scene".into();
         }
+        // The server a private host runs from; a start-up error names it in its reason.
+        let server = self
+            .client
+            .transport()
+            .server()
+            .map(|path| format!(" · {}", path.display()))
+            .unwrap_or_default();
         match self.client.state() {
-            ConnectionState::Connecting => "Connecting…".into(),
-            ConnectionState::Connected { .. } => "Connected".into(),
+            ConnectionState::Connecting => format!("Connecting…{server}"),
+            ConnectionState::Connected { .. } => format!("Connected{server}"),
             ConnectionState::Disconnected { reason } => format!("Disconnected: {reason}"),
         }
     }
