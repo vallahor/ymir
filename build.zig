@@ -416,7 +416,7 @@ pub fn build(b: *std.Build) void {
     bench_arm.has_side_effects = true;
     b.step("bench_arm", "Make a bench arm dir (DIR, or --clean DIR, after --)")
         .dependOn(&bench_arm.step);
-    add_gui_rs(b);
+    add_gui_rs(b, install_server);
     // `zig build bench_orchestration -- plan|score|compare ...`: orchestration fine-tuning
     // benchmark harness (A0-A4, T1-T4).
     const bench_orchestration = b.addRunArtifact(tool_exe(b, "orchestration_bench"));
@@ -1122,8 +1122,9 @@ fn add_client_check(opt: UiOptions, step: *std.Build.Step) void {
 /// with `gui/` as its working directory so `gui/rust-toolchain.toml` applies.
 /// `gui_rs` builds it, `run_gui_rs -- ARGS` runs it from the repo root (Rune's `--list-scenes`,
 /// `--scene NAME`, `--snap FILE.png`), `gui_rs_check` runs rustfmt and clippy, and
-/// `gui_rs_test` runs its tests.
-fn add_gui_rs(b: *std.Build) void {
+/// `gui_rs_test` runs its tests. `run_gui_rs` installs ymir-server first: the GUI finds it in
+/// `zig-out/bin` under the repo root and starts its private host from it.
+fn add_gui_rs(b: *std.Build, install_server: *std.Build.Step.InstallArtifact) void {
     const cargo_build = gui_rs_cargo(b, &.{ "cargo", "build", "--locked", "--workspace" });
     b.step("gui_rs", "Build the Rust GUI in gui/").dependOn(&cargo_build.step);
 
@@ -1133,6 +1134,7 @@ fn add_gui_rs(b: *std.Build) void {
     run.addPassthruArgs();
     run.has_side_effects = true;
     run.step.dependOn(&cargo_build.step);
+    run.step.dependOn(&install_server.step);
     b.step("run_gui_rs", "Run the Rust GUI (pass args after --)").dependOn(&run.step);
 
     const format = gui_rs_cargo(b, &.{ "cargo", "fmt", "--all", "--check" });

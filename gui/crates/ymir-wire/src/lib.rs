@@ -10,6 +10,7 @@ pub mod client;
 pub mod fake;
 pub mod find;
 pub mod fixtures;
+pub mod host;
 pub mod jsonrpc;
 pub mod mention;
 pub mod palette;
@@ -27,6 +28,7 @@ pub mod vcs;
 
 pub use client::Client;
 pub use fake::FakeHost;
+pub use host::{Host, HostMode, HostSpec, host_transport};
 pub use jsonrpc::{
     DecodeError, EncodeError, ErrorData, Incoming, MESSAGE_BYTES_MAX, PROTOCOL_VERSION, Request,
     RpcError, decode_line, decode_request, encode_error, encode_notification, encode_request,

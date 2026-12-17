@@ -8,22 +8,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+use crate::host::{Host, HostSpec};
 use crate::transport::{ConnectionState, Inbound, Transport, TransportError, Wake};
 
 pub const STATE_ENV: &str = "YMIR_STATE_DIR";
 pub const BACKOFF_FIRST: Duration = Duration::from_millis(100);
 pub const BACKOFF_MAX: Duration = Duration::from_millis(2000);
 
-/// The host socket of the state layout: `STATE/run/host/server.sock`. STATE is `YMIR_STATE_DIR`,
-/// else `~/.ymir` (macOS, Linux) or `%LOCALAPPDATA%\ymir` (Windows). `var` reads the environment.
-pub fn default_socket_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// The state folder: `YMIR_STATE_DIR`, else `~/.ymir` (macOS, Linux) or `%LOCALAPPDATA%\ymir`
+/// (Windows). `var` reads the environment.
+pub fn state_dir(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let nonempty = |name: &str| var(name).filter(|value| !value.is_empty());
-    let state = match nonempty(STATE_ENV) {
+    Some(match nonempty(STATE_ENV) {
         Some(state) => PathBuf::from(state),
         None if cfg!(windows) => PathBuf::from(nonempty("LOCALAPPDATA")?).join("ymir"),
         None => PathBuf::from(nonempty("HOME")?).join(".ymir"),
-    };
-    Some(state.join("run").join("host").join("server.sock"))
+    })
+}
+
+/// The shared host socket of the state folder `state`: `STATE/run/host/server.sock`.
+pub fn shared_socket(state: &Path) -> PathBuf {
+    state.join("run").join("host").join("server.sock")
+}
+
+/// The shared host socket of the state layout (`state_dir`).
+pub fn default_socket_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    state_dir(var).map(|state| shared_socket(&state))
 }
 
 /// The next wait after `wait`: doubled, at most `BACKOFF_MAX`.
@@ -46,6 +56,8 @@ pub struct SocketTransport {
     delivered: u64,
     /// Why this transport cannot connect; `start` reports it.
     unavailable: Option<String>,
+    /// The private host the I/O thread starts; `None` connects to `path`.
+    host: Option<HostSpec>,
 }
 
 /// What the UI thread and the I/O thread share about the current link.
@@ -67,6 +79,7 @@ impl SocketTransport {
             link: Arc::new(Link::default()),
             delivered: 0,
             unavailable: None,
+            host: None,
         }
     }
 
@@ -74,6 +87,15 @@ impl SocketTransport {
     pub fn unavailable(reason: String) -> SocketTransport {
         SocketTransport {
             unavailable: Some(reason),
+            ..SocketTransport::new(PathBuf::new())
+        }
+    }
+
+    /// A transport whose I/O thread starts a private host from `spec`, connects to the socket of
+    /// its ready line, and starts a new host when that one has ended.
+    pub fn ephemeral(spec: HostSpec) -> SocketTransport {
+        SocketTransport {
+            host: Some(spec),
             ..SocketTransport::new(PathBuf::new())
         }
     }
@@ -105,6 +127,8 @@ impl Transport for SocketTransport {
         self.inbound = Some(inbound);
         let io = Io {
             path: self.path.clone(),
+            spec: self.host.clone(),
+            host: None,
             inbound: inbound_tx,
             outbound,
             wake: Arc::clone(&wake),
@@ -141,9 +165,11 @@ impl Transport for SocketTransport {
     }
 }
 
-/// The I/O thread's half.
+/// The I/O thread's half. It owns the private host: the host ends when the thread does.
 struct Io {
     path: PathBuf,
+    spec: Option<HostSpec>,
+    host: Option<Host>,
     inbound: Sender<Inbound>,
     outbound: Receiver<Outbound>,
     wake: Wake,
@@ -158,13 +184,28 @@ impl Io {
         sent
     }
 
-    fn run(self) {
+    /// Starts the private host when there is none that runs, and connects to its socket.
+    fn start_host(&mut self) -> Result<(), String> {
+        let Some(spec) = &self.spec else {
+            return Ok(());
+        };
+        if self.host.as_mut().is_some_and(Host::alive) {
+            return Ok(());
+        }
+        self.host = None;
+        let host = Host::start(spec)?;
+        self.path = host.socket().to_path_buf();
+        self.host = Some(host);
+        Ok(())
+    }
+
+    fn run(mut self) {
         let mut wait = BACKOFF_FIRST;
         loop {
             if !self.emit(Inbound::State(ConnectionState::Connecting)) {
                 return;
             }
-            let reason = match self.connect() {
+            let reason = match self.start_host().and_then(|()| self.connect()) {
                 Ok(Ended::Dropped) => return,
                 Ok(Ended::Lost(reason)) => {
                     wait = BACKOFF_FIRST;

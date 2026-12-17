@@ -19,13 +19,13 @@ pub mod timeline_find;
 pub mod scenes;
 
 use std::marker::PhantomData;
+use std::path::Path;
 
 use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, hairline, row, text};
 use rune_kit::{Kit, Markdown, Toolbar};
-use ymir_wire::socket::STATE_ENV;
 use ymir_wire::{
     Client, ConnectionState, ItemKind, ItemStatus, Row, Session, SocketTransport, Transport,
-    default_socket_path,
+    host_transport,
 };
 
 pub const TITLE: &str = "Ymir";
@@ -498,25 +498,19 @@ pub fn app_with<T: Transport + 'static>(init: fn() -> State<T>) -> App<State<T>>
         .on_key_capture(keys::key_capture::<T>)
 }
 
-/// The state of the binary: a client of the host socket of the state folder, for the project of
-/// the working folder.
+/// The state of the binary: a client of the host that `YMIR_HOST_MODE` picks (a private host by
+/// default), for the project of the working folder.
 fn connect() -> State<SocketTransport> {
-    let transport = match default_socket_path(rune::env::var) {
-        Some(path) => SocketTransport::new(path),
-        None => {
-            let home = if cfg!(windows) {
-                "LOCALAPPDATA"
-            } else {
-                "HOME"
-            };
-            SocketTransport::unavailable(format!(
-                "no state folder for the host socket: set {STATE_ENV} or {home}"
-            ))
-        }
-    };
-    let root = std::env::current_dir()
+    let project = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
         .ok()
-        .map(|folder| folder.display().to_string());
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let transport = host_transport(
+        rune::env::var,
+        exe_dir.as_deref(),
+        project.as_deref().unwrap_or(Path::new(".")),
+    );
+    let root = project.map(|folder| folder.display().to_string());
     State::new(Client::new(transport, root))
 }
 
