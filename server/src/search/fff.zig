@@ -946,6 +946,7 @@ test "fff: a missing file, a file that is not a library and a library without ff
 }
 
 test "fff: a library whose index does not open fails cleanly and the next candidate is tried" {
+    if (test_options.fake_fff.len == 0) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1318,6 +1319,7 @@ test "fff: ai_mode defaults true and falls back cleanly to ai_mode=false on reje
 }
 
 test "fff: optional 0.11.0 AI symbols degrade and populate metadata" {
+    if (test_options.fake_fff.len == 0) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

@@ -1064,8 +1064,8 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             // The wrapper checks also pin the result type. The public git helpers call the
             // host tool git_state.
             for ([_][]const u8{
-                "g2 true string git_state result 6",
-                "g4 true string git_state result 7",
+                "g2 true table git_state result 6",
+                "g4 true table git_state result 7",
                 "l5 true table table | [1,2]",
                 "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
             }) |want| try testing.expect(has(text, want));

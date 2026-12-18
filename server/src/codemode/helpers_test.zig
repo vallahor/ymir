@@ -2815,7 +2815,7 @@ test "codemode helpers: an empty mail wait that changed nothing has no trace" {
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
             .source = "text(pcall(wait, {timeout = 1}))",
-            .text = "true nil No mail after 1 s.",
+            .text = "true No mail after 1 s.",
         },
     };
     for (cases) |c| {
@@ -4063,7 +4063,7 @@ test "codemode helpers: git audit returns classified hunks" {
             .text = "true",
         },
         .{
-            .source = "return git{audit=true,paths={'absent'}} == ''",
+            .source = "return git{audit=true,paths={'absent'}}.text == ''",
             .text = "true",
         },
     }, 1..) |case, i| {
@@ -4481,17 +4481,17 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
         .{
             .source = "return select(2, pcall(search, {}))",
             .text = "search: query is required (q= and text= work too); fields: query, q, text, " ++
-                "in, limit, k, n",
+                "in, scope, limit, k, n",
         },
         .{
             .source = "return select(2, pcall(search, {text='', limit=2}))",
             .text = "search: query is required (q= and text= work too); fields: query, q, text, " ++
-                "in, limit, k, n",
+                "in, scope, limit, k, n",
         },
         .{
             .source = "return select(2, pcall(search, {zz=1}))",
             .text = "search: query is required (q= and text= work too); fields: query, q, text, " ++
-                "in, limit, k, n",
+                "in, scope, limit, k, n",
             .calls = "",
         },
         .{
@@ -7311,4 +7311,112 @@ test "codemode unified returns: pick supports p[1] + chaining and git report ret
     errdefer std.debug.print("unified returns err: {s}\n", .{r.text});
     try testing.expect(!r.failed);
     try testing.expectEqualStrings("b|a|true|0|true|true|true", r.text);
+}
+
+test "codemode helpers: wait_for job falls back to read_file for own spill in isolated worktree" {
+    const spill_path = "/private/tmp/yr_demo/0/work/.ymir/local/spill/j_wt.log";
+    const Mock = struct {
+        arena: Allocator,
+        last: Result = .{ .text = "" },
+        const VTABLE: catalog_module.Catalog.VTable = .{
+            .list = list,
+            .start = start,
+            .wait = wait,
+        };
+
+        fn catalog(self: *@This()) catalog_module.Catalog {
+            return .{ .context = self, .vtable = &VTABLE };
+        }
+
+        fn list(_: *anyopaque) []const Tool {
+            return &TOOLS;
+        }
+
+        fn start(
+            ctx: *anyopaque,
+            name: []const u8,
+            args: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!CallId {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, name, "bash")) {
+                if (std.mem.find(u8, args, "\"status_only\":true") != null) {
+                    self.last = .{
+                        .text = "ended",
+                        .details_json = "{\"job\":\"j_wt\",\"state\":\"ended\",\"exit\":0," ++
+                            "\"ms\":1000,\"spill\":\"" ++ spill_path ++ "\"}",
+                    };
+                } else {
+                    self.last = .{
+                        .text = "private project: /private/tmp/yr_demo/0/work",
+                        .details_json = "{\"exit\":1}",
+                    };
+                }
+                return @fromBackingInt(1);
+            }
+            if (std.mem.eql(u8, name, "read")) {
+                if (std.mem.find(u8, args, spill_path) != null) {
+                    self.last = .{
+                        .text = "ready line\n",
+                        .details_json = try std.json.Stringify.valueAlloc(
+                            self.arena,
+                            .{ .content = "boot\nready line\n" },
+                            .{},
+                        ),
+                    };
+                } else {
+                    self.last = .{
+                        .text = "private project: /private/tmp/yr_demo/0/work",
+                        .failed = true,
+                    };
+                }
+                return @fromBackingInt(1);
+            }
+            self.last = .{ .text = "unexpected tool", .failed = true };
+            return @fromBackingInt(1);
+        }
+
+        fn wait(ctx: *anyopaque, _: CallId, _: Allocator) Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.last;
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+    var mock: Mock = .{ .arena = arena };
+
+    // Owned job spill path falls back to authorized read_file when bash refuses worktree path.
+    const ok_res = try codemode.run(
+        testing.allocator,
+        arena,
+        mock.catalog(),
+        \\local r = wait_for{job="j_wt", match="ready line", seconds=5}
+        \\return r.found .. "|" .. r.reason .. "|" .. r.line
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("wait_for worktree spill err: {s}\n", .{ok_res.text});
+    try testing.expect(!ok_res.failed);
+    try testing.expectEqualStrings("true|matched|ready line", ok_res.text);
+
+    // Explicit caller path does NOT fall back when bash refuses it.
+    const blocked_res = try codemode.run(
+        testing.allocator,
+        arena,
+        mock.catalog(),
+        \\local ok, err = pcall(wait_for, {
+        \\  job="j_wt", path="/private/tmp/yr_demo/0/work/secret", match="ready", seconds=5,
+        \\})
+        \\local hit = err:find("cannot read producer log: private project:", 1, true) ~= nil
+        \\return ok .. "|" .. hit
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("wait_for explicit path err: {s}\n", .{blocked_res.text});
+    try testing.expect(!blocked_res.failed);
+    try testing.expectEqualStrings("false|true", blocked_res.text);
 }

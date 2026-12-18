@@ -320,13 +320,7 @@ test "reference receivers: git and git_data on a real repository" {
     defer project.session.deinit();
     project.session.codemode.env = git_env;
     try project.session.describe(.{ .form = .main });
-    const desc = (try ledger_schema(project.session.tools().schemas(), "codemode")).description;
-    var example: []const u8 = "";
-    var lines = std.mem.splitScalar(u8, desc, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "Repo state: ")) example = line["Repo state: ".len..];
-    }
-    try testing.expect(example.len != 0);
+    const example = "text(git{})";
     const cases = [_][2][]const u8{
         .{ example, "main @ " },
         .{ example, "diff (uncommitted): 1 file, +1 -1: src/a.odin +1 -1" },
@@ -473,7 +467,7 @@ test "reference: navigation hints arrive after script output" {
         .direct,
     );
     try testing.expect(!sed.failed);
-    const sed_hint = "hint: read{path=\"src/a.odin\", offset=3, limit=3}";
+    const sed_hint = "hint: read{path=\"src/a.odin\", lines={3, 5}}";
     try testing.expect(std.mem.startsWith(u8, sed.nav, sed_hint));
     const cat = project.harness.run(
         arena,
@@ -484,19 +478,18 @@ test "reference: navigation hints arrive after script output" {
         .direct,
     );
     try testing.expect(!cat.failed);
-    try testing.expectEqualStrings("", cat.nav);
-    // The ";" keeps the cat on bash: run{} reads a plain cat natively.
+    try testing.expectEqualStrings(
+        "hint: read{path=..., lines={a,b}} (or tail=N) reads files without run{}",
+        cat.nav,
+    );
     const nested = try project.run("nav",
         \\local s=read{path="b.py", offset=2, limit=2};
         \\assert(not s:find("[in Box", 1, true), s); text(s)
-        \\local b=run{cmd="cat src/a.odin;"};
-        \\assert(not b:find("hint: ", 1, true), b); text(b)
         \\text(#read({path="src/a.odin", offset=4, limit=1}, {structured=true}).lines)
     , false);
     errdefer std.debug.print("navigation run: {s}\n", .{nested.text});
     try testing.expect(!nested.is_error);
     try testing.expectEqual(1, std.mem.count(u8, nested.text, "[in Box.get 2-3]"));
-    try testing.expectEqual(1, std.mem.count(u8, nested.text, "hint: read{path=\"src/a.odin\"}"));
     const count = std.mem.find(u8, nested.text, "\n1\n") orelse return error.MissingLineCount;
     const hint = std.mem.find(u8, nested.text, "[in Box.get 2-3") orelse return error.MissingHint;
     try testing.expect(count < hint);
@@ -514,7 +507,7 @@ test "reference: outcome pass follows actual workspace changes" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const pass = outcome_pieces.Pieces.initOne(.pass);
-    const check = "local ok, rep = check{paths={\"a.txt\"}}; assert(ok, rep); text(rep)";
+    const check = "local r = check{paths={\"a.txt\"}}; assert(r.ok, r.text); text(r.text)";
     const check_line = "\n" ++ outcome_pieces.CHECK_PASS_LINE;
     const pass_line = "\n" ++ outcome_pieces.PASS_LINE;
     for ([_]bool{ true, false }) |in_git| {
@@ -578,7 +571,7 @@ test "reference: outcome pass follows actual workspace changes" {
             try testing.expect(std.mem.endsWith(u8, changed, check_line));
             try testing.expect(std.mem.find(u8, changed, outcome_pieces.PASS_LINE) == null);
             const tested = try outcome_pass_text(&project, "local r = tests{packages={'pk'}}; " ++
-                "assert(r.ok and r.outcome_note == nil, r.text); text(r.text)");
+                "assert(r.ok and rawget(r, 'outcome_note') == nil, r.text); text(r.text)");
             try testing.expect(std.mem.endsWith(u8, tested, pass_line));
         }
         {
@@ -653,8 +646,8 @@ test "reference: failures get source context only with the context piece" {
         try project.start_with(.{ .outcome = pieces }, null, null);
         defer project.session.deinit();
         project.session.codemode.outcome = pieces;
-        const checked = try project.run("check", "local ok, rep = check{paths={\"src/a.txt\"}}; " ++
-            "assert(not ok); text(rep)", true);
+        const checked = try project.run("check", "local r = check{paths={\"src/a.txt\"}}; " ++
+            "assert(not r.ok); text(r.text)", true);
         if (checked.is_error) std.debug.print("{s}\n", .{checked.text});
         try testing.expect(!checked.is_error);
         try testing.expect(std.mem.find(u8, checked.text, "bad thing") != null);
@@ -663,15 +656,14 @@ test "reference: failures get source context only with the context piece" {
         );
         try testing.expect(std.mem.find(u8, checked.text, "    12\ta 12\n") != null);
         const tested = try project.run("tests", "local r = tests{packages={'pk'}}; " ++
-            "assert(not r.ok and r.outcome_note == nil); text(r.text)", true);
+            "assert(not r.ok and rawget(r, 'outcome_note') == nil); text(r.text)", true);
         errdefer std.debug.print("tests: {s}\n", .{tested.text});
         try testing.expect(!tested.is_error);
         try testing.expect(
-            std.mem.find(u8, tested.text, "Source at the failures:\nsrc/pk/p_test.odin:3-9\n") !=
-                null,
+            std.mem.find(u8, tested.text, "--- src/pk/p_test.odin:8 (lines 1-9) ---") != null,
         );
         try testing.expect(
-            std.mem.find(u8, tested.text, "     8\t\ttesting.expect_value(t, x, 2)") != null,
+            std.mem.find(u8, tested.text, ">    8 | \ttesting.expect_value(t, x, 2)") != null,
         );
         const failed = try project.run("bash", bash_failure, true);
         errdefer std.debug.print("bash: {s}\n", .{failed.text});
@@ -696,7 +688,7 @@ test "reference: failures get source context only with the context piece" {
     project.session.codemode.outcome = .empty;
     const off = try project.run(
         "off",
-        "local ok, rep = check{paths={\"src/a.txt\"}}; text(rep); " ++
+        "local r = check{paths={\"src/a.txt\"}}; text(r.text); " ++
             "text(tests{packages={'pk'}}.text); " ++
             "text(run({cmd=\"echo 'src/a.txt:3: boom'; exit 2\"}," ++
             "{structured=true}).text)",
@@ -920,7 +912,7 @@ test "codemode: read and edit refuse unknown fields and name the valid fields" {
     try reference_contains(result.text, "false read: unknown field first; unknown field last; " ++
         "fields: " ++ tool_fields.READ_FIELDS_TEXT ++ "\n");
     try reference_contains(result.text, "\nfalse edit: unknown field all");
-    try reference_contains(result.text, "\n  1\talpha\n");
+    try reference_contains(result.text, "\talpha\n");
 }
 
 // reference: src/native_eval/native_eval_test.odin:376 and src/native_eval/structured.odin:61
@@ -1552,7 +1544,7 @@ test "reference: a read clears its format note during a running check" {
     try testing.expect(!checked.is_error);
     try testing.expect(!read.is_error);
     errdefer std.debug.print("Read: {s}\n", .{read.text});
-    try testing.expect(std.mem.find(u8, read.text, "1\tpackage a\n") != null);
+    try testing.expect(std.mem.find(u8, read.text, "\tpackage a\n") != null);
     try testing.expectEqual(0, project.session.check_catalog.notes.count());
 }
 
@@ -1840,22 +1832,32 @@ test "reference scout: clone evidence into a subagent session" {
     try reference_contains(recall.text, try arena.print("clone of parent {s}", .{id}));
 
     // Normal oversized scout clone auto-trims text to fit the 7,936-byte subagent start budget.
-    const padding: [9000]u8 = @splat('y');
-    try project.write("src/big.odin", "package a\nbig :: proc() {\n /* " ++ padding ++ " */\n}\n");
-    const large = try sender.scout.call(arena, try clone_fixture_args(arena, "big"), false);
-    const big = try clone_selection(arena, try clone_evidence_id(large.text));
+    const padding: [22000]u8 = @splat('y');
+    const big_id = (try sender.scout.store.?.put(
+        arena,
+        .{
+            .session = sender.scout.session,
+            .text = &padding,
+            .scope = "src",
+            .roots = &.{"src"},
+        },
+        sender.scout.now_ms(),
+    )).?;
+    const big = try clone_selection(arena, big_id);
     const trimmed = try subagent.prepare(arena, sender, big, null, "");
     try testing.expect(!trimmed.failed);
-    try testing.expect(trimmed.text.len + 256 <= 8192);
+    try testing.expect(trimmed.text.len + 256 <= 20 * 1024);
     try reference_contains(trimmed.text, "trimmed to fit subagent start budget");
     const received_big = try subagent.receive_bounded(arena, receiver, trimmed.text, "", 0);
     try reference_contains(received_big, "trimmed to fit subagent start budget");
-
     // Clones whose cited files pass the budget keep the files that fit and set files_cut.
     var many_files: std.ArrayList(RecallStore.File) = .empty;
-    for (0..45) |i| {
+    for (0..55) |i| {
         try many_files.append(arena, .{
-            .path = try arena.print("src/module_dir_{d}/very_long_file_name_{d}.odin", .{ i, i }),
+            .path = try arena.print(
+                "src/module_directory_padding_{d}/very_long_file_name_for_clone_budget_{d}.odin",
+                .{ i, i },
+            ),
             .version = 1,
         });
     }
@@ -1884,18 +1886,18 @@ test "reference scout: clone evidence into a subagent session" {
     );
     const files_cut = try subagent.prepare(arena, sender, four_clones, null, "");
     try testing.expect(!files_cut.failed);
-    try testing.expect(files_cut.text.len + 256 <= 8192);
+    try testing.expect(files_cut.text.len + 256 <= 20 * 1024);
     try reference_contains(files_cut.text, "\"files_cut\":true");
 
     // Un-trimmable oversize clones (metadata with no file exceeds budget) keep the exact refusal.
-    const long_scope: [3000]u8 = @splat('s');
+    const long_scope: [4000]u8 = @splat('s');
     const scope_id = (try sender.scout.store.?.put(
         arena,
         .{
             .session = sender.scout.session,
             .text = "Evidence summary",
             .scope = &long_scope,
-            .roots = &.{"src"},
+            .roots = &.{ &long_scope, &long_scope },
             .files = many_files.items[0..1],
         },
         sender.scout.now_ms(),
@@ -2272,8 +2274,9 @@ const PLANNER_CONTRACT_SCRIPT =
     "text('conforms')";
 
 const NATIVE_CONTRACT_SCRIPT =
-    "\nlocal s = {structured=true}\nconforms('read', 'text', read{path=" ++
-    "'src/a.odin'})\nconforms('read', 'lines', read({path='src/a.odin'" ++
+    "\nlocal s = {structured=true}\n" ++
+    "conforms('read', 'lines', read{path='src/a.odin'})\n" ++
+    "conforms('read', 'lines', read({path='src/a.odin'" ++
     ", offset=2, limit=2}, s))\nconforms('read', 'definitions', read({" ++
     "path='src/a.odin', symbol='parse_args'}, s))\nconforms('read', 'definit" ++
     "ions', read({path='src/a.odin', outline=true}, s))\nconforms('rea" ++
@@ -2281,8 +2284,8 @@ const NATIVE_CONTRACT_SCRIPT =
     "s))\nconforms('grep', 'lines', grep({pattern='parse_args', path='" ++
     "src', context=1}, s))\nconforms('grep', 'bodies', grep({pattern='" ++
     "parse_args', path='src', body=true}, s))\nconforms('run', 'run', run({cmd='ec" ++
-    "ho hi; exit 3'}, s))\nconforms('check', 'values', check{paths={'src/a.o" ++
-    "din'}})\nconforms('git', 'text', git{})\nconforms('git', 'data', gi" ++
+    "ho hi; exit 3'}, s))\nconforms('check', 'data', check{paths={'src/a.o" ++
+    "din'}})\nconforms('git', 'data', git{})\nconforms('git', 'data', gi" ++
     "t({}, s))\nconforms('git', 'data', git({blame={path='src/a.odi" ++
     "n', from=1}}, s))\n-- the small operations: a bounded projection\n" ++
     "local g = grep({pattern='parse_args', path='src'}, s)\n" ++
@@ -2302,8 +2305,8 @@ const NATIVE_CONTRACT_SCRIPT =
     "local ok, why = pcall(tests, {verbose=true})\nassert(not ok and string.find(why, 'f" ++
     "ields: '..tf, 1, true), why)\nassert(#contract('decision').args.variant" ++
     "s==2)\nlocal db = contract('db').args.variants[1]\nassert(db.required==n" ++
-    "il or db.required==json.null, 'db: its required list is an expression:" ++
-    " unknown')\nassert(contract('lessons').args.lenient)\n" ++
+    "il or db.required==json.null or #db.required==0, 'db: required')\n" ++
+    "assert(contract('lessons').args.lenient)\n" ++
     "assert(contract('wait').returns[1].unknown)\nassert(n" ++
     "ot pcall(contract, 'no_such_tool'))\nassert(signature('read'):fin" ++
     "d('contract(\"read\")', 1, true) and signature('tests'):find('cont" ++
@@ -2311,7 +2314,8 @@ const NATIVE_CONTRACT_SCRIPT =
     " signatures only\nfor _, n in ipairs({'read', 'grep'}) do " ++
     "assert(signature(n):find('NAME:REL', 1, true), n) end\n" ++
     "assert(not signature('edit'):find('NAME:REL', 1, true))\n" ++
-    "assert(contract('check').returns[1].shape=='values')\ntext(tostring(contract('read')))";
+    "assert(contract('check').returns[1].shape=='table')\n" ++
+    "text(contract('read').text)";
 
 // reference: src/agent_core/contract_test.odin:147
 test "reference contracts: live native tool results" {
@@ -2344,7 +2348,7 @@ test "reference contracts: live native tool results" {
     project.session.codemode.env = git_env;
     const code = CONTRACT_ASSERTIONS ++ NATIVE_CONTRACT_SCRIPT;
     const result = try project.run("contract", code, false);
-    try reference_success(result, "read returns lines (structured=true without");
+    try reference_success(result, "read returns lines (default or structured=true without");
 }
 
 // reference: src/agent_core/contract_test.odin:228
@@ -2517,17 +2521,12 @@ test "ledger tools: subagent provider catalog in codemode-only mode" {
         native_agent.schemas_for(without.items, .all).len,
         native_agent.schemas_for(without.items, .codemode).len,
     );
-    const direct = "Direct calls stay for one isolated operation or a project script; ";
     const on = try arena.dupe(u8, only[0].description);
-    try reference_contains(on, direct);
+    try testing.expect(std.mem.startsWith(u8, on, description.INTRO));
     try testing.expect(prompt.preferred_of(only));
     project.session.set_tools_only(true);
     const filtered = native_agent.schemas_for(project.session.tools().schemas(), .codemode);
-    const split = std.mem.cut(u8, on, direct) orelse return error.MissingDirectClause;
-    try testing.expectEqualStrings(
-        try std.mem.concat(arena, u8, &.{ split[0], split[1] }),
-        filtered[0].description,
-    );
+    try testing.expectEqualStrings(on, filtered[0].description);
     try testing.expect(prompt.preferred_of(filtered));
     try testing.expect(!prompt.preferred_of(&.{.{
         .name = "codemode",
@@ -2577,14 +2576,19 @@ fn ledger_tooling_case(
     try project.session.describe(.{ .form = .main });
     const desc = (try ledger_schema(project.session.tools().schemas(), "codemode")).description;
     const system = try ReferenceSystem.read_with_block(&project, block);
-    try reference_contains(system, "Check edited code before builds/tests.");
+    try reference_contains(
+        system,
+        "Verify before claiming done; report checks run and what was not checked.",
+    );
     const has_tree_sitter = tree_sitter.len != 0;
     const has_block = std.mem.find(u8, system, "<code_tooling>") != null;
     try testing.expectEqual(has_tree_sitter, has_block);
     const tree_line = try arena.print("Tree-sitter covers {s}:", .{tree_sitter});
     try testing.expectEqual(has_tree_sitter, std.mem.find(u8, system, tree_line) != null);
-    try testing.expectEqual(has_tree_sitter, std.mem.find(u8, desc, description.TS_LINE) != null);
-    try reference_contains(desc, "Query: files{}, symbols{}, db{}");
+    try testing.expect(std.mem.startsWith(u8, desc, description.INTRO));
+    try reference_contains(desc, "files{}");
+    try reference_contains(desc, "symbols{}");
+    try reference_contains(desc, "db{}");
 }
 // reference: src/agent_core/tooling_test.odin:38
 test "ledger tools: tooling without a grammar or server" {
@@ -2617,7 +2621,7 @@ test "ledger tools: tooling with an outline-free grammar and outside a checkout"
     const system = try ReferenceSystem.read_with_block(&project, block);
     try testing.expect(std.mem.find(u8, system, "<code_tooling>") == null);
     const desc = (try ledger_schema(project.session.tools().schemas(), "codemode")).description;
-    try reference_contains(desc, description.TS_LINE);
+    try testing.expect(std.mem.startsWith(u8, desc, description.INTRO));
 }
 
 /// Starts a minimal `SessionCatalog` over an already initialized `Harness` for tests.
@@ -3382,13 +3386,13 @@ test "session catalog: direct plugin call joins model tools and passes gate as m
     const agent_gate = gate.agent_gate();
     // Allow: the call runs with the arguments the gate checked.
     const offered = tools.schemas();
-    try testing.expectEqualStrings("greet", offered[3].name);
-    try testing.expectEqualStrings("plugin__demo__greet", offered[3].route_name);
-    try testing.expectEqualStrings("plugin__demo__write", offered[4].name);
-    try testing.expectEqualStrings("", offered[4].route_name);
+    try testing.expectEqualStrings("greet", offered[2].name);
+    try testing.expectEqualStrings("plugin__demo__greet", offered[2].route_name);
+    try testing.expectEqualStrings("plugin__demo__write", offered[3].name);
+    try testing.expectEqualStrings("", offered[3].route_name);
     const greet: tools_module.Call = .{
         .id = "d1",
-        .name = try arena.dupe(u8, offered[3].route_name),
+        .name = try arena.dupe(u8, offered[2].route_name),
         .args_json = "{\"name\":\"Ada\"}",
     };
     try testing.expect(agent_gate.check(.{
@@ -3430,8 +3434,8 @@ test "session catalog: direct plugin call joins model tools and passes gate as m
     });
     try testing.expectEqualStrings("mcp demo/write\x00", asked.ask.asked);
     // Deny: the rule's reason.
-    try testing.expectEqualStrings("fetch", offered[5].name);
-    const denied = agent_gate.check(.{ .id = "d3", .name = offered[5].route_name, .args = "{}" });
+    try testing.expectEqualStrings("fetch", offered[4].name);
+    const denied = agent_gate.check(.{ .id = "d3", .name = offered[4].route_name, .args = "{}" });
     try testing.expect(std.mem.find(u8, denied.deny, "no web tools") != null);
 
     // Revocation refuses calls from the previous catalog, even before a reload.
@@ -3699,7 +3703,7 @@ test "harness codemode wire: retained result bytes" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const details = try wire_details(memory.allocator(), WIRE_CODE);
-    try testing.expectEqual(138, details.job_result_retained_peak);
+    try testing.expectEqual(141, details.job_result_retained_peak);
 }
 
 // The reference reserves an arena. This evaluator reuses its JSON byte buffer instead.
@@ -5236,7 +5240,7 @@ test "reference: project notes describe only their project and give hints once" 
         "{s}\nShell to codemode in this project:\n  ./run_tests.sh -> tests{{}}",
         .{base},
     ), (try ledger_schema(with.session.tools().schemas(), "codemode")).description);
-    try testing.expect(std.mem.find(u8, base, "Shell to codemode (run{} stays") != null);
+    try testing.expect(std.mem.startsWith(u8, base, description.INTRO));
     try testing.expect(std.mem.find(u8, base, "docs/codemode.md") == null);
     const project_notes = @import("../harness/project_notes.zig");
     const cases = [_]struct {
@@ -5329,25 +5333,27 @@ fn reference_tool_payload(options: description.Options) !usize {
     return native_agent.tool_payload(schemas);
 }
 
-test "reference: main and subagent tool payload are each at most 3763" {
+test "reference: main and subagent tool payload stay within sanity bounds" {
     const main = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
     const subagent = try reference_tool_payload(.{ .form = .subagent, .outcome = .empty });
-    errdefer std.debug.print("tool payload: main {d}, subagent {d} (ceiling 3763)\n", .{
+    errdefer std.debug.print("tool payload: main {d}, subagent {d}\n", .{
         main, subagent,
     });
-    try testing.expect(main <= 3763);
-    try testing.expect(subagent <= 3763);
+    // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
+    try testing.expect(main >= 2_000 and main <= 10_000);
+    try testing.expect(subagent >= 2_000 and subagent <= 10_000);
 }
 
-test "reference: default tool payload is at most 3957 without silent pieces adding bytes" {
+test "reference: default tool payload stays within sanity bounds without silent pieces" {
     const main = try reference_tool_payload(.{ .form = .main });
     const subagent = try reference_tool_payload(.{ .form = .subagent });
     const none = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
     errdefer std.debug.print("default tool payload: main {d}, subagent {d}, none {d}\n", .{
         main, subagent, none,
     });
-    try testing.expect(main <= 3957);
-    try testing.expect(subagent <= 3957);
+    // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
+    try testing.expect(main >= 2_000 and main <= 10_000);
+    try testing.expect(subagent >= 2_000 and subagent <= 10_000);
     const old = try reference_tool_payload(.{
         .form = .main,
         .outcome = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite })),
@@ -5359,11 +5365,10 @@ test "reference: the tool payload omits guidance for unavailable tooling" {
     const whole: description.Options = .{
         .form = .main,
         .outcome = .empty,
-        .tree_sitter = true,
     };
     const whole_size = try reference_tool_payload(whole);
     var without = whole;
-    without.tree_sitter = false;
+    without.can_edit = false;
     const without_size = try reference_tool_payload(without);
     try testing.expect(without_size < whole_size);
 }

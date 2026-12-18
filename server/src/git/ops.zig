@@ -3318,6 +3318,49 @@ fn validate_fields(arena: Allocator, in: Input) Allocator.Error!Validation {
     }
 }
 
+const WORKTREE_STASH_REFUSAL =
+    "Error: git.stash: mutating stash operations are refused in a linked git worktree " ++
+    "because refs/stash is shared across all worktrees and can cause cross-worktree " ++
+    "stash pops.\n" ++
+    "Next step: commit to a temporary branch, use git{\"stash\", \"list\"} / " ++
+    "git{\"stash\", \"show\"}, or run stash from the main worktree.";
+
+/// Returns true when `dir` resides inside a linked git worktree (its nearest `.git` entry is a
+/// regular file pointing to `gitdir: .../worktrees/...`). Returns false for the main worktree
+/// (`.git` is a directory), submodules (`.../modules/...`), or paths outside a git checkout.
+fn is_linked_worktree(io: Io, dir: []const u8) bool {
+    if (dir.len == 0) return false;
+    var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const real_len = Io.Dir.cwd().realPathFile(io, dir, &real_buf) catch return false;
+    var cur: []const u8 = real_buf[0..real_len];
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var content_buf: [4096]u8 = undefined;
+    var depth: usize = 0;
+    while (depth < 64) : (depth += 1) {
+        const dot_git = std.fmt.bufPrint(&path_buf, "{s}/.git", .{
+            std.mem.trimEnd(u8, cur, "/\\"),
+        }) catch return false;
+        const st = Io.Dir.cwd().statFile(io, dot_git, .{}) catch {
+            const parent = std.fs.path.dirname(cur) orelse return false;
+            if (std.mem.eql(u8, parent, cur)) return false;
+            cur = parent;
+            continue;
+        };
+        if (st.kind == .directory) return false;
+        if (st.kind != .file) return false;
+        const f = Io.Dir.cwd().openFile(io, dot_git, .{}) catch return false;
+        defer f.close(io);
+        var reader = f.reader(io, &.{});
+        const n = reader.interface.readSliceShort(&content_buf) catch return false;
+        const text = std.mem.trim(u8, content_buf[0..n], " \t\r\n");
+        if (!std.mem.startsWith(u8, text, "gitdir:")) return false;
+        const target = std.mem.trim(u8, text["gitdir:".len..], " \t");
+        return std.mem.find(u8, target, "/worktrees/") != null or
+            std.mem.find(u8, target, "\\worktrees\\") != null;
+    }
+    return false;
+}
+
 /// Executes a validated `Plan` directly via `git/run.zig` (no shell) and parses its structured
 /// result.
 pub fn execute(
@@ -3328,6 +3371,15 @@ pub fn execute(
     plan: Plan,
     in: Input,
 ) Allocator.Error!OpResult {
+    if (plan.verb == .stash and plan.mutating and is_linked_worktree(io, dir)) {
+        return .{
+            .ok = false,
+            .exit = -1,
+            .action = plan.action,
+            .stderr = WORKTREE_STASH_REFUSAL,
+            .text = WORKTREE_STASH_REFUSAL,
+        };
+    }
     const timeout_ms: i64 = if (plan.verb.is_network())
         git_run.NETWORK_TIMEOUT_MS
     else
@@ -4945,6 +4997,15 @@ pub fn execute_args(
         given
     else
         try std.fs.path.join(arena, &.{ cwd, given });
+    if (policy.subcommand == .stash and policy.risk != .read_only and
+        is_linked_worktree(io, run_dir))
+    {
+        return .{
+            .subcommand = policy.name,
+            .text = WORKTREE_STASH_REFUSAL,
+            .stderr = WORKTREE_STASH_REFUSAL,
+        };
+    }
     const timeout_ms: i64 = if (policy.network) git_run.NETWORK_TIMEOUT_MS else git_run.TIMEOUT_MS;
     const cap = try git_run.run_captured(
         arena,
@@ -5745,4 +5806,108 @@ test "git ops: a long output is cut at the line limit with a note" {
             "r.stdout for every line.",
         long.text,
     );
+}
+
+test "git ops: mutating stash is refused in linked worktrees, allowed in main" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const main_dir = try std.fs.path.join(arena, &.{ base, "main" });
+    const wt_dir = try std.fs.path.join(arena, &.{ base, "wt" });
+    try tmp.dir.createDirPath(io, "main");
+
+    // Initialize main repo with one commit and create a linked worktree.
+    const setup_cmds = [_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "config", "user.name", "Test" },
+        &.{ "config", "user.email", "t@example.com" },
+    };
+    for (setup_cmds) |argv| {
+        const cap = try git_run.run_captured(arena, io, null, main_dir, argv, 4096, 10_000);
+        try testing.expect(cap.success);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "main/a.txt", .data = "one\n" });
+    const commit_cmds = [_][]const []const u8{
+        &.{ "add", "a.txt" },
+        &.{ "commit", "-qm", "init" },
+        &.{ "worktree", "add", "-q", "-b", "wt-branch", wt_dir },
+    };
+    for (commit_cmds) |argv| {
+        const cap = try git_run.run_captured(arena, io, null, main_dir, argv, 4096, 10_000);
+        try testing.expect(cap.success);
+    }
+    try tmp.dir.createDirPath(io, "wt/sub");
+    const wt_sub = try std.fs.path.join(arena, &.{ wt_dir, "sub" });
+    try tmp.dir.symLink(io, wt_sub, "wt_link", .{ .is_directory = true });
+    const wt_link = try std.fs.path.join(arena, &.{ base, "wt_link" });
+
+    try testing.expect(!is_linked_worktree(io, main_dir));
+    try testing.expect(is_linked_worktree(io, wt_dir));
+    try testing.expect(is_linked_worktree(io, wt_sub));
+    try testing.expect(is_linked_worktree(io, wt_link));
+    // Main repo: mutating stash push and pop succeed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "main/a.txt", .data = "two\n" });
+    const push_in: Input = .{ .verb = .stash, .action = "push", .message = "wip" };
+    const push_plan = (try validate(arena, push_in)).ok;
+    const main_push = try execute(arena, io, null, main_dir, push_plan, push_in);
+    try testing.expect(main_push.ok);
+
+    // Linked worktree: mutating typed stash actions are refused in both root and subdir.
+    for ([_][]const u8{ "push", "pop", "apply", "drop" }) |act| {
+        const in: Input = .{ .verb = .stash, .action = act };
+        const plan = (try validate(arena, in)).ok;
+        for ([_][]const u8{ wt_dir, wt_sub }) |d| {
+            const res = try execute(arena, io, null, d, plan, in);
+            try testing.expect(!res.ok);
+            try testing.expectEqual(-1, res.exit);
+            try testing.expect(std.mem.find(u8, res.text, "linked git worktree") != null);
+        }
+    }
+
+    // Linked worktree: mutating execute_args stash forms (push/pop/apply/drop/clear) are refused.
+    for ([_][]const []const u8{
+        &.{"stash"},
+        &.{ "stash", "push" },
+        &.{ "stash", "pop" },
+        &.{ "stash", "apply" },
+        &.{ "stash", "drop" },
+        &.{ "stash", "clear" },
+    }) |argv| {
+        const res = try execute_args(arena, io, null, wt_dir, null, argv);
+        try testing.expect(!res.ok);
+        try testing.expect(std.mem.find(u8, res.text, "linked git worktree") != null);
+    }
+    // Relative subdir and symlink into linked worktree are also refused.
+    for ([_][2]?[]const u8{
+        .{ wt_dir, "sub" },
+        .{ wt_link, null },
+    }) |pair| {
+        const res = try execute_args(arena, io, null, pair[0].?, pair[1], &.{ "stash", "push" });
+        try testing.expect(!res.ok);
+        try testing.expect(std.mem.find(u8, res.text, "linked git worktree") != null);
+    }
+
+    // Linked worktree: read-only stash list and show are still allowed.
+    const list_in: Input = .{ .verb = .stash, .action = "list" };
+    const list_plan = (try validate(arena, list_in)).ok;
+    const wt_list = try execute(arena, io, null, wt_dir, list_plan, list_in);
+    try testing.expect(wt_list.ok);
+    const show_in: Input = .{ .verb = .stash, .action = "show" };
+    const show_plan = (try validate(arena, show_in)).ok;
+    const wt_show = try execute(arena, io, null, wt_dir, show_plan, show_in);
+    try testing.expect(wt_show.ok);
+    const args_list = try execute_args(arena, io, null, wt_dir, null, &.{ "stash", "list" });
+    try testing.expect(args_list.ok);
+
+    // Main repo: pop cleans up the stash.
+    const pop_in: Input = .{ .verb = .stash, .action = "pop" };
+    const pop_plan = (try validate(arena, pop_in)).ok;
+    const main_pop = try execute(arena, io, null, main_dir, pop_plan, pop_in);
+    try testing.expect(main_pop.ok);
 }

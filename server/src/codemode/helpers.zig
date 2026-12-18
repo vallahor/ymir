@@ -6662,8 +6662,11 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
     const needs_log = match_text != null or fail_text != null or progress_text != null or
         given.kind != .nil;
     var path: ?[]const u8 = null;
+    var raw_path: ?[]const u8 = null;
+    var from_job_spill = false;
     if (needs_log) {
-        const path_value = if (given.kind == .string and given.n > 0) given else try get_field(
+        const has_given = given.kind == .string and given.n > 0;
+        const path_value = if (has_given) given else try get_field(
             ev,
             job,
             "spill",
@@ -6671,7 +6674,10 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
         if (path_value.kind != .string or path_value.n == 0) return c.fail(
             "wait_for: job has no output path; give path explicitly",
         );
-        path = try quote(ev.arena, try text_of(ev, path_value));
+        const raw = try text_of(ev, path_value);
+        raw_path = raw;
+        from_job_spill = !has_given;
+        path = try quote(ev.arena, raw);
     }
     var elapsed: f64 = 0;
     var deadline = secs;
@@ -6687,14 +6693,16 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
         var log: []const u8 = "";
         var state: JobState = undefined;
         if (needs_log) {
-            log = try job_log(c, path.?, max_secs, elapsed);
+            log = try job_log(c, path.?, raw_path.?, from_job_spill, max_secs, elapsed);
             const observed = try job_status(c, id, null);
             elapsed = @max(elapsed, try seconds_since(c, observed, start_ms));
             const was_running = try job_state_of(c, job) == .running;
             job = observed;
             state = try job_state_of(c, job);
             // One more read after an end that raced the first one.
-            if (was_running and state != .running) log = try job_log(c, path.?, max_secs, elapsed);
+            if (was_running and state != .running) {
+                log = try job_log(c, path.?, raw_path.?, from_job_spill, max_secs, elapsed);
+            }
             // A line still being written is no match and no progress.
             if (state == .running) log = log[0..if (std.mem.findScalarLast(
                 u8,
@@ -6770,8 +6778,9 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
             if (!needs_log) {
                 const spill_val = try get_field(ev, job, "spill");
                 if (spill_val.kind == .string and spill_val.n > 0) {
-                    const spill_path = try quote(ev.arena, try text_of(ev, spill_val));
-                    log = try job_log(c, spill_path, max_secs, elapsed);
+                    const raw_spill = try text_of(ev, spill_val);
+                    const spill_path = try quote(ev.arena, raw_spill);
+                    log = try job_log(c, spill_path, raw_spill, true, max_secs, elapsed);
                 }
             }
             const why = @tagName(outcome);
@@ -6860,7 +6869,18 @@ fn seconds_since(c: Call, job: Value, start_ms: f64) LuaFailure!f64 {
 }
 
 /// The last WAIT_WINDOW_BYTES of the log at `path` (a shell word). A cut first line is dropped.
-fn job_log(c: Call, path: []const u8, max_secs: f64, elapsed: f64) LuaFailure![]const u8 {
+/// When `from_job_spill` is true (the path came from the owned job's own `spill` field), a bash
+/// refusal (e.g. `.ymir` / private project lock inside an isolated worktree) falls back to the
+/// authorized `read_file` channel so the job's own spill log remains readable without bypassing
+/// read policy for arbitrary caller-supplied paths.
+fn job_log(
+    c: Call,
+    path: []const u8,
+    raw_path: []const u8,
+    from_job_spill: bool,
+    max_secs: f64,
+    elapsed: f64,
+) LuaFailure![]const u8 {
     const ev = c.ev;
     // FIFOs, devices and folders are refused; the time limit also bounds a race after the test.
     const command = try ev.arena.print(
@@ -6877,15 +6897,31 @@ fn job_log(c: Call, path: []const u8, max_secs: f64, elapsed: f64) LuaFailure![]
     try put(ev, bash_args, "timeout", num_value(timeout));
     const r = try c.call_tool("bash", value.table_value(bash_args), true);
     const exit = try get_field(ev, r, "exit");
-    if (exit.kind != .int or exit.u.i != 0) return c.failf(
-        "wait_for: cannot read producer log: {s}",
-        .{try text_of(ev, try get_field(ev, r, "text"))},
-    );
-    var log = try text_of(ev, either(try get_field(ev, r, "output"), try get_field(ev, r, "text")));
-    const spill = try get_field(ev, r, "spill");
-    if (spill.kind == .string) {
-        const file = try c.context.read_file(ev, try text_of(ev, spill));
-        if (file.err.len == 0 and !file.binary) log = file.content;
+    var log: []const u8 = "";
+    if (exit.kind != .int or exit.u.i != 0) {
+        if (from_job_spill) {
+            const file = try c.context.read_file(ev, raw_path);
+            if (file.err.len == 0 and !file.binary) {
+                log = file.content;
+            } else {
+                return c.failf(
+                    "wait_for: cannot read producer log: {s}",
+                    .{try text_of(ev, try get_field(ev, r, "text"))},
+                );
+            }
+        } else {
+            return c.failf(
+                "wait_for: cannot read producer log: {s}",
+                .{try text_of(ev, try get_field(ev, r, "text"))},
+            );
+        }
+    } else {
+        log = try text_of(ev, either(try get_field(ev, r, "output"), try get_field(ev, r, "text")));
+        const spill = try get_field(ev, r, "spill");
+        if (spill.kind == .string) {
+            const file = try c.context.read_file(ev, try text_of(ev, spill));
+            if (file.err.len == 0 and !file.binary) log = file.content;
+        }
     }
     if (log.len > WAIT_WINDOW_BYTES) {
         log = log[log.len -| WAIT_WINDOW_BYTES..];
@@ -8972,28 +9008,33 @@ fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     }
     const runs = try blame_parse(arena, r.output);
     const text = try blame_text(arena, path, range, runs);
-    if (!c.structured) return lib.ret1(ev, try value.str_copy(&ev.o, arena, text));
     const out = try new_table(ev);
-    const items = try new_list(ev);
-    const section = try git_section(c, out, "blame", items);
-    try put_text(ev, section, "path", path);
-    try put(ev, section, "line", value.int_value(range.from));
-    try put(ev, section, "last", value.int_value(range.to));
-    try put(ev, section, "total", value.int_value(range.want));
-    try put_text(ev, section, "symbol", range.symbol);
-    try put_text(ev, section, "kind", range.kind);
-    for (runs, 1..) |run, n| {
-        const row = try new_table(ev);
-        try put_text(ev, row, "path", path);
-        try put(ev, row, "line", value.int_value(run.line));
-        try put(ev, row, "last", value.int_value(run.last));
-        try put_text(ev, row, "commit", run.commit);
-        try put_text(ev, row, "author", run.author);
-        try put_text(ev, row, "date", run.date);
-        try put_text(ev, row, "subject", run.subject);
-        try set_at(ev, items, @intCast(n), value.table_value(row));
+    if (c.structured) {
+        const items = try new_list(ev);
+        const section = try git_section(c, out, "blame", items);
+        try put_text(ev, section, "path", path);
+        try put(ev, section, "line", value.int_value(range.from));
+        try put(ev, section, "last", value.int_value(range.to));
+        try put(ev, section, "total", value.int_value(range.want));
+        try put_text(ev, section, "symbol", range.symbol);
+        try put_text(ev, section, "kind", range.kind);
+        for (runs, 1..) |run, n| {
+            const row = try new_table(ev);
+            try put_text(ev, row, "path", path);
+            try put(ev, row, "line", value.int_value(run.line));
+            try put(ev, row, "last", value.int_value(run.last));
+            try put_text(ev, row, "commit", run.commit);
+            try put_text(ev, row, "author", run.author);
+            try put_text(ev, row, "date", run.date);
+            try put_text(ev, row, "subject", run.subject);
+            try set_at(ev, items, @intCast(n), value.table_value(row));
+        }
     }
+    try put(ev, out, "ok", value.TRUE);
+    try put(ev, out, "exit", value.int_value(0));
     try put_text(ev, out, "text", text);
+    try put_text(ev, out, "stdout", text);
+    try put_text(ev, out, "stderr", "");
     return lib.ret1(ev, text_result(ev, out));
 }
 

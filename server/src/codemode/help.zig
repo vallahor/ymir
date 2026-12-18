@@ -1518,9 +1518,12 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\    {"mode":"text","shape":"string","when":"with context, expand, or body"},
         \\    {"item":{"optional":["col","symbol","kind","last","def","before","after"],
         \\      "required":["path","line","text"]},"mode":"lines",
-        \\      "optional":["total","paths","note"],"required":["items","rows","truncated"],
+        \\      "optional":["total","paths","note"],"required":["items","rows","truncated","text"],
         \\      "shape":"table","when":"structured=true"},
-        \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],"required":["name","kind","first","last"]},"mode":"bodies","optional":["more","outside","note"],"required":["items"],"shape":"table","when":"structured=true with body=true"}
+        \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],
+        \\      "required":["name","kind","first","last"]},"mode":"bodies",
+        \\      "optional":["more","outside","note"],"required":["items","text"],
+        \\      "shape":"table","when":"structured=true with body=true"}
         \\]
     },
 
@@ -1550,13 +1553,27 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{
         "read",
-        \\[
-        \\    {"mode":"text","shape":"string","when":"default (plain page/symbol/outline)"},
-        \\    {"mode":"unified","optional":["content","lines","data","json","rows","paths","entries"],"required":["mode","truncated","text"],"shape":"table","when":"unified options (whole, lines, json, jsonl, tail, match, paths, qid, region table)"},
-        \\    {"mode":"lines","optional":["total","next","note"],"required":["path","first","last","lines"],"shape":"table","when":"structured=true without symbol, symbols, kinds, body, outline or region"},
-        \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],"required":["name","kind","first","last"]},"mode":"definitions","optional":["note"],"required":["path","items"],"shape":"table","when":"structured=true with symbol, outline or region"},
-        \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],"required":["name","kind","first","last"]},"mode":"bodies","optional":["more","ambiguous","missing","note"],"required":["path","items"],"shape":"table","when":"structured=true with symbols, or kinds and body=true"}
-        \\]
+        "[" ++
+            "{\"mode\":\"lines\",\"optional\":[\"total\",\"next\",\"note\"]," ++
+            "\"required\":[\"path\",\"first\",\"last\",\"lines\",\"content\",\"text\"]," ++
+            "\"shape\":\"table\"," ++
+            "\"when\":\"default or structured=true without symbol, symbols, kinds, body, " ++
+            "outline or region\"}," ++
+            "{\"mode\":\"unified\",\"optional\":[\"path\",\"first\",\"last\",\"total\"," ++
+            "\"content\",\"lines\",\"data\",\"json\",\"rows\",\"items\",\"paths\",\"entries\"]," ++
+            "\"required\":[\"mode\",\"truncated\",\"text\"],\"shape\":\"table\"," ++
+            "\"when\":\"unified options (whole, lines, json, jsonl, tail, match, paths, qid)\"}," ++
+            "{\"item\":{\"optional\":[\"line\",\"label\",\"signature\",\"parent\",\"depth\"," ++
+            "\"path\",\"text\"],\"required\":[\"name\",\"kind\",\"first\",\"last\"]}," ++
+            "\"mode\":\"definitions\",\"optional\":[\"note\"]," ++
+            "\"required\":[\"path\",\"items\",\"text\"],\"shape\":\"table\"," ++
+            "\"when\":\"structured=true with symbol, outline or region\"}," ++
+            "{\"item\":{\"optional\":[\"line\",\"label\",\"signature\",\"parent\",\"depth\"," ++
+            "\"path\",\"text\"],\"required\":[\"name\",\"kind\",\"first\",\"last\"]}," ++
+            "\"mode\":\"bodies\",\"optional\":[\"more\",\"ambiguous\",\"missing\",\"note\"]," ++
+            "\"required\":[\"path\",\"items\",\"text\"],\"shape\":\"table\"," ++
+            "\"when\":\"structured=true with symbols, or kinds and body=true\"}" ++
+            "]",
     },
     .{
         "run",
