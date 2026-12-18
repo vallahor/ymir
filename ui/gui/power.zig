@@ -46,9 +46,14 @@ fn linux_low_power_profile(io: std.Io) bool {
     return is_low_power_profile(text);
 }
 
+/// The platform profiles that save power; any other profile keeps the battery state.
+const LOW_POWER_PROFILES: std.StaticStringMap(void) = .initComptime(.{
+    .{ "low-power", {} },
+    .{ "quiet", {} },
+});
+
 fn is_low_power_profile(text: []const u8) bool {
-    const profile = std.mem.trim(u8, text, " \t\r\n");
-    return std.mem.eql(u8, profile, "low-power") or std.mem.eql(u8, profile, "quiet");
+    return LOW_POWER_PROFILES.has(std.mem.trim(u8, text, " \t\r\n"));
 }
 
 /// `NSProcessInfo.lowPowerModeEnabled` (macOS 12 and later).

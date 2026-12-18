@@ -8,7 +8,11 @@ const Fonts = font.Fonts;
 const Atlas = font.Atlas;
 
 fn inside(area: font.Area) bool {
-    return area.x + area.width <= font.ATLAS_SIDE and area.y + area.height <= font.ATLAS_SIDE;
+    const side: u32 = switch (area.kind) {
+        .alpha => font.ATLAS_SIDE,
+        .color => font.COLOR_ATLAS_SIDE,
+    };
+    return @as(u32, area.x) + area.width <= side and @as(u32, area.y) + area.height <= side;
 }
 
 test "gui font: each role has its face and size, at the physical size" {
@@ -285,10 +289,14 @@ test "gui font: a full entry table empties the least recently used page, not the
 }
 
 test "gui font: 1000 turns of mixed text keep the atlas and upload only dirty boxes" {
-    const fonts: Fonts = try .init();
+    // The OS faces draw CJK and color emoji; the bundled faces alone give only tofu boxes.
+    var fonts: Fonts = try .init_system();
+    defer fonts.deinit();
+    const native = fonts.native != null;
     var atlas: Atlas = try .init(gpa);
     defer atlas.deinit(gpa);
     const sizes = [_]u16{ 13, 14, 16, 20, 28 };
+    var color_glyphs: u32 = 0;
     for (0..1000) |turn| {
         // Each turn: ASCII prose, a run of CJK ideographs, and emoji, at a turn-dependent size.
         const pixels = sizes[turn % sizes.len];
@@ -297,8 +305,11 @@ test "gui font: 1000 turns of mixed text keep the atlas and upload only dirty bo
             const cjk: u21 = @intCast(0x4e00 + (turn * 13 + i) % 3000);
             const emoji: u21 = @intCast(0x1f600 + (turn + i) % 80);
             for ([_]u21{ ascii, cjk, emoji }) |codepoint| {
-                const entry = atlas.glyph(&fonts, fonts.glyph(.sans, codepoint), pixels);
+                const item = fonts.glyph(.sans, codepoint);
+                if (native and codepoint != ascii) try std.testing.expect(item != .tofu);
+                const entry = atlas.glyph(&fonts, item, pixels);
                 try std.testing.expect(inside(entry.area));
+                if (entry.area.kind == .color) color_glyphs += 1;
             }
         }
         // The window uploads each frame.
@@ -307,6 +318,11 @@ test "gui font: 1000 turns of mixed text keep the atlas and upload only dirty bo
     }
     try std.testing.expectEqual(0, atlas.resets);
     try std.testing.expect(atlas.page_count <= font.ATLAS_PAGES_MAX);
+    if (native) {
+        // Thousands of distinct ideographs at five sizes do not fit one page.
+        try std.testing.expect(atlas.page_count > 1);
+        try std.testing.expect(color_glyphs > 0);
+    }
     // One new glyph sends a box much smaller than its page.
     const entry = atlas.glyph(&fonts, fonts.glyph(.sans, 'Q'), 33);
     try std.testing.expect(!entry.area.is_empty());

@@ -20,7 +20,10 @@ pub fn next_window_state(state: WindowState, event: WindowEvent) WindowState {
         .minimized => .minimized,
         // A minimized or hidden window that is also covered stays minimized or hidden.
         .occluded => if (state == .visible) .occluded else state,
-        .shown, .exposed, .restored => .visible,
+        // An expose shows only a covered window again; a minimized or hidden one waits for
+        // restore or show.
+        .exposed => if (state == .occluded) .visible else state,
+        .shown, .restored => .visible,
     };
 }
 

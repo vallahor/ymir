@@ -59,9 +59,9 @@ test "cache recovery: failed image submission after clear restores target and in
     ) orelse return error.Texture;
     defer sdl.SDL_DestroyTexture(foreign);
     {
-        const owned = r.atlas_texture;
-        r.atlas_texture = foreign;
-        defer r.atlas_texture = owned;
+        const owned = r.atlas_textures[0];
+        r.atlas_textures[0] = foreign;
+        defer r.atlas_textures[0] = owned;
         r.observing = true;
         defer r.observing = false;
         try testing.expectError(error.SdlFailed, text_frame(&r, 240));

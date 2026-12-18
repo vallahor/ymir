@@ -1417,7 +1417,8 @@ pub const Atlas = struct {
     }
 
     /// The entry of `key`, and its page counts as used now.
-    fn lookup(atlas: *Atlas, key: Key) ?Entry {
+    /// The entry of `key`, if cached; marks its page as used now.
+    pub fn lookup(atlas: *Atlas, key: Key) ?Entry {
         const entry = atlas.entries.get(key) orelse return null;
         atlas.touch(entry.area);
         return entry;
