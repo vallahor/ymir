@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const event = @import("event.zig");
+const levi = @import("levi");
 
 pub const Unit = enum(u8) { cell, pixel };
 
@@ -374,6 +375,16 @@ pub const Metrics = struct {
         const lines = @floor(@max(0, extent) / metrics.line);
         return @intFromFloat(@min(lines, std.math.maxInt(u16)));
     }
+    /// Converts frame metrics into a pure Levi layout environment (`scale_factor` and `rem_px`).
+    pub fn to_layout_env(metrics: *const Metrics) levi.LayoutEnv {
+        return switch (metrics.unit) {
+            .cell => .{ .scale_factor = 1.0, .rem_px = 1.0 },
+            .pixel => .{
+                .scale_factor = if (metrics.density > 0) metrics.density else 1.0,
+                .rem_px = 16.0 * (metrics.line / 20.0),
+            },
+        };
+    }
 };
 
 test "ymui metrics: a complete label reserves its last device pixel" {
@@ -430,4 +441,18 @@ test "ymui metrics: a rect holds its left and top edges only" {
     try std.testing.expect(!rect.contains(.{ .x = 3, .y = 1 }));
     try std.testing.expect(!rect.contains(.{ .x = 1, .y = 3 }));
     try std.testing.expect(!rect.contains(.{ .x = 0.5, .y = 1 }));
+}
+test "ymui metrics: to_layout_env maps GUI pixels and TUI cells" {
+    const cells = Metrics.cells(80, 24).to_layout_env();
+    try std.testing.expectEqual(@as(f32, 1.0), cells.scale_factor);
+    try std.testing.expectEqual(@as(f32, 1.0), cells.rem_px);
+
+    const gui1_m = Metrics.pixels(.{ .width = 800, .height = 600 }, 1.0).with_density(2.0);
+    const gui1 = gui1_m.to_layout_env();
+    try std.testing.expectEqual(@as(f32, 2.0), gui1.scale_factor);
+    try std.testing.expectEqual(@as(f32, 16.0), gui1.rem_px);
+
+    const gui15 = Metrics.pixels(.{ .width = 800, .height = 600 }, 1.5).to_layout_env();
+    try std.testing.expectEqual(@as(f32, 1.0), gui15.scale_factor);
+    try std.testing.expectEqual(@as(f32, 24.0), gui15.rem_px);
 }

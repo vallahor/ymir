@@ -1,0 +1,1610 @@
+//! Pre-allocated phase-aligned SoA LayoutStore, FixedPools, Layer 1 MeasureCache,
+//! Layer 2 NodeCache, ScopeTable, and SolverScratch.
+//! Steady-state frame methods take NO `std.mem.Allocator` (0 allocations/frame).
+//! Pure L2: imports only `std` and `style.zig`.
+
+const std = @import("std");
+const st = @import("style.zig");
+
+pub const LayoutEnv = st.LayoutEnv;
+pub const Style = st.Style;
+pub const HotStyle = st.HotStyle;
+pub const BoxCold = st.BoxCold;
+pub const GridCold = st.GridCold;
+pub const OverflowSizes = st.OverflowSizes;
+pub const DecodedStyle = st.DecodedStyle;
+pub const ColdIndex = st.ColdIndex;
+pub const GridIndex = st.GridIndex;
+pub const OverflowIndex = st.OverflowIndex;
+
+pub const INITIAL_WORK_STACK_CAP: usize = 256;
+pub const MAX_WORK_STACK_CAP: usize = 4096;
+
+pub const StoreError = error{
+    CapacityExceeded,
+};
+
+pub const SlotId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+
+    pub inline fn idx(self: SlotId) usize {
+        return @backingInt(self);
+    }
+
+    pub inline fn from_u32(v: u32) SlotId {
+        return @fromBackingInt(@intCast(v));
+    }
+};
+
+/// 8-byte hot topology and dirty flags (8 nodes per 64-byte cache line).
+pub const SlotMeta = extern struct {
+    child_start: u32 = 0,
+    /// Bits 0..26: child_len; Bit 27: HAS_ESCAPING_OOF; Bit 28: HAS_MEASURE;
+    /// Bit 29: DIRTY; Bit 30: MUTATED_THIS_FRAME; Bit 31: DISPLAY_NONE.
+    len_and_flags: u32 = 0,
+
+    pub const LEN_MASK: u32 = 0x07FF_FFFF;
+    pub const FLAG_ESCAPING_OOF: u32 = 1 << 27;
+    pub const FLAG_HAS_MEASURE: u32 = 1 << 28;
+    pub const FLAG_DIRTY: u32 = 1 << 29;
+    pub const FLAG_MUTATED: u32 = 1 << 30;
+    pub const FLAG_DISPLAY_NONE: u32 = 1 << 31;
+
+    pub inline fn child_len(self: SlotMeta) u32 {
+        return self.len_and_flags & LEN_MASK;
+    }
+
+    pub inline fn set_child_len(self: *SlotMeta, n: u32) void {
+        std.debug.assert(n <= LEN_MASK);
+        self.len_and_flags = (self.len_and_flags & ~LEN_MASK) | n;
+    }
+
+    pub inline fn has_flag(self: SlotMeta, flag: u32) bool {
+        return (self.len_and_flags & flag) != 0;
+    }
+
+    pub inline fn set_flag(self: *SlotMeta, flag: u32, on: bool) void {
+        if (on) {
+            self.len_and_flags |= flag;
+        } else {
+            self.len_and_flags &= ~flag;
+        }
+    }
+
+    pub inline fn is_dirty(self: SlotMeta) bool {
+        return self.has_flag(FLAG_DIRTY);
+    }
+
+    pub inline fn is_mutated(self: SlotMeta) bool {
+        return self.has_flag(FLAG_MUTATED);
+    }
+
+    pub inline fn is_display_none(self: SlotMeta) bool {
+        return self.has_flag(FLAG_DISPLAY_NONE);
+    }
+
+    pub inline fn has_measure(self: SlotMeta) bool {
+        return self.has_flag(FLAG_HAS_MEASURE);
+    }
+
+    pub inline fn has_escaping_oof(self: SlotMeta) bool {
+        return self.has_flag(FLAG_ESCAPING_OOF);
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(SlotMeta) == 8);
+}
+
+/// 32-byte hot resolved geometry (2 nodes per 64-byte cache line).
+pub const BoxRect = extern struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+    /// [left, top, right, bottom] = padding + border (in layout units).
+    inset: [4]f32 = .{ 0, 0, 0, 0 },
+
+    pub fn contains(box: BoxRect, px: f32, py: f32) bool {
+        std.debug.assert(box.width >= 0);
+        std.debug.assert(box.height >= 0);
+        return px >= box.x and px < box.x + box.width and
+            py >= box.y and py < box.y + box.height;
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(BoxRect) == 32);
+}
+
+/// 16-byte auxiliary output (read only for scroll containers, baseline, and snapping).
+pub const BoxExtra = extern struct {
+    content_width: f32 = 0,
+    content_height: f32 = 0,
+    first_baseline: f32 = std.math.nan(f32),
+    flags: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(BoxExtra) == 16);
+}
+
+// --- Solver I/O & Leaf Measure Contract ---
+
+pub const RunMode = enum(u1) { compute_size, perform_layout };
+
+pub const AvailableSpace = union(enum(u2)) {
+    definite: f32,
+    min_content,
+    max_content,
+
+    pub fn into_option(self: AvailableSpace) ?f32 {
+        return switch (self) {
+            .definite => |v| v,
+            .min_content, .max_content => null,
+        };
+    }
+
+    pub fn sub_or_zero(self: AvailableSpace, delta: f32) AvailableSpace {
+        return switch (self) {
+            .definite => |v| .{ .definite = @max(0, v - delta) },
+            .min_content => .min_content,
+            .max_content => .max_content,
+        };
+    }
+};
+
+pub const LayoutInput = struct {
+    known_width: ?f32 = null,
+    known_height: ?f32 = null,
+    parent_width: ?f32 = null,
+    parent_height: ?f32 = null,
+    avail_width: AvailableSpace = .max_content,
+    avail_height: AvailableSpace = .max_content,
+    run_mode: RunMode = .perform_layout,
+};
+
+pub const LayoutOutput = struct {
+    width: f32 = 0,
+    height: f32 = 0,
+    content_width: f32 = 0,
+    content_height: f32 = 0,
+    first_baseline: f32 = std.math.nan(f32),
+};
+
+pub const MeasureKey = extern struct {
+    id: u64 = 0,
+    content_version: u64 = 0,
+    font_key: u32 = 0,
+    _pad: u32 = 0,
+
+    pub fn is_active(self: MeasureKey) bool {
+        return self.id != 0 or self.content_version != 0 or self.font_key != 0;
+    }
+
+    pub fn eql(a: MeasureKey, b: MeasureKey) bool {
+        return a.id == b.id and a.content_version == b.content_version and
+            a.font_key == b.font_key;
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(MeasureKey) == 24);
+}
+
+pub const MeasureRequest = struct {
+    key: MeasureKey,
+    known_width: ?f32,
+    known_height: ?f32,
+    avail_width: AvailableSpace,
+    avail_height: AvailableSpace,
+    run_mode: RunMode,
+};
+
+pub const MeasureInput = MeasureRequest;
+
+pub const MeasureResult = extern struct {
+    width: f32 = 0,
+    height: f32 = 0,
+    min_content_width: f32 = 0,
+    max_content_width: f32 = 0,
+    /// Distance from content-box top to first text baseline; NaN when non-textual.
+    first_baseline: f32 = std.math.nan(f32),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(MeasureResult) == 20);
+}
+
+pub const MeasureFn = *const fn (ptr: *anyopaque, req: MeasureRequest) MeasureResult;
+
+pub const MeasureCtx = struct {
+    ptr: *anyopaque,
+    measure_fn: MeasureFn,
+
+    pub inline fn call(self: MeasureCtx, req: MeasureRequest) MeasureResult {
+        return self.measure_fn(self.ptr, req);
+    }
+};
+
+// --- FixedPool: Pre-Allocated Pool with LIFO Freelist (0 allocs/frame) ---
+
+pub fn FixedPool(comptime T: type) type {
+    return struct {
+        items: []T,
+        free_list: []u32,
+        next_fresh: u32 = 0,
+        free_len: u32 = 0,
+
+        pub fn init(gpa: std.mem.Allocator, cap: u32) std.mem.Allocator.Error!@This() {
+            const items = try gpa.alloc(T, cap);
+            errdefer gpa.free(items);
+            const free_list = try gpa.alloc(u32, cap);
+            return .{ .items = items, .free_list = free_list };
+        }
+
+        pub fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+            gpa.free(self.items);
+            gpa.free(self.free_list);
+            self.* = undefined;
+        }
+
+        pub fn acquire(self: *@This()) StoreError!u32 {
+            if (self.free_len > 0) {
+                self.free_len -= 1;
+                return self.free_list[self.free_len];
+            }
+            if (self.next_fresh >= self.items.len) return error.CapacityExceeded;
+            const id = self.next_fresh;
+            self.next_fresh += 1;
+            return id;
+        }
+
+        pub fn release(self: *@This(), id: u32) void {
+            std.debug.assert(id < self.next_fresh);
+            std.debug.assert(self.free_len < self.free_list.len);
+            self.free_list[self.free_len] = id;
+            self.free_len += 1;
+        }
+
+        pub fn reset(self: *@This()) void {
+            self.next_fresh = 0;
+            self.free_len = 0;
+        }
+
+        pub fn active_count(self: *const @This()) u32 {
+            return self.next_fresh - self.free_len;
+        }
+
+        pub fn memory_bytes(self: *const @This()) usize {
+            return self.items.len * @sizeOf(T) + self.free_list.len * @sizeOf(u32);
+        }
+    };
+}
+
+// --- Layer 1: Keyed Measure Cache ---
+
+pub const MeasureCacheKey = extern struct {
+    id: u64 = 0,
+    content_version: u64 = 0,
+    known_width_bits: u32 = 0,
+    known_height_bits: u32 = 0,
+    avail_width_bits: u32 = 0,
+    font_key: u32 = 0,
+    scale_bits: u32 = 0,
+    avail_kind_flags: u32 = 0,
+
+    pub fn make(req: MeasureRequest, scale_factor: f32) MeasureCacheKey {
+        const kw_bits: u32 = if (req.known_width) |v| f32_canon_bits(v) else 0;
+        const kh_bits: u32 = if (req.known_height) |v| f32_canon_bits(v) else 0;
+        const aw_bits: u32 = switch (req.avail_width) {
+            .definite => |v| f32_canon_bits(v),
+            .min_content, .max_content => 0,
+        };
+        const aw_tag: u32 = @backingInt(req.avail_width);
+        const ah_tag: u32 = @backingInt(req.avail_height);
+        const kw_flag: u32 = if (req.known_width != null) 1 else 0;
+        const kh_flag: u32 = if (req.known_height != null) 1 else 0;
+        const rm_flag: u32 = @backingInt(req.run_mode);
+        const flags: u32 = 1 | (kw_flag << 1) | (kh_flag << 2) |
+            (aw_tag << 3) | (ah_tag << 5) | (rm_flag << 7);
+        return .{
+            .id = req.key.id,
+            .content_version = req.key.content_version,
+            .known_width_bits = kw_bits,
+            .known_height_bits = kh_bits,
+            .avail_width_bits = aw_bits,
+            .font_key = req.key.font_key,
+            .scale_bits = f32_canon_bits(scale_factor),
+            .avail_kind_flags = flags,
+        };
+    }
+
+    pub fn hash(self: MeasureCacheKey) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&self));
+    }
+
+    pub fn eql(a: MeasureCacheKey, b: MeasureCacheKey) bool {
+        return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(MeasureCacheKey) == 40);
+}
+
+pub inline fn f32_canon_bits(v: f32) u32 {
+    if (v == 0) return 0;
+    return @bitCast(v);
+}
+
+pub const MeasureCache = struct {
+    keys: []MeasureCacheKey,
+    vals: []MeasureResult,
+    index: []u16,
+    mask: usize,
+    ring_head: u32 = 0,
+    count: u32 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+
+    const EMPTY: u16 = std.math.maxInt(u16);
+
+    pub fn init(gpa: std.mem.Allocator, cap_pow2: u16) std.mem.Allocator.Error!MeasureCache {
+        std.debug.assert(cap_pow2 > 0 and std.math.isPowerOfTwo(cap_pow2));
+        std.debug.assert(cap_pow2 < EMPTY);
+        const table_len: usize = @as(usize, cap_pow2) * 2;
+        const keys = try gpa.alloc(MeasureCacheKey, cap_pow2);
+        errdefer gpa.free(keys);
+        const vals = try gpa.alloc(MeasureResult, cap_pow2);
+        errdefer gpa.free(vals);
+        const index = try gpa.alloc(u16, table_len);
+        @memset(keys, .{});
+        @memset(vals, .{});
+        @memset(index, EMPTY);
+        return .{
+            .keys = keys,
+            .vals = vals,
+            .index = index,
+            .mask = table_len - 1,
+        };
+    }
+
+    pub fn deinit(self: *MeasureCache, gpa: std.mem.Allocator) void {
+        gpa.free(self.keys);
+        gpa.free(self.vals);
+        gpa.free(self.index);
+        self.* = undefined;
+    }
+
+    pub fn clear(self: *MeasureCache) void {
+        @memset(self.index, EMPTY);
+        self.ring_head = 0;
+        self.count = 0;
+    }
+
+    pub fn lookup(self: *MeasureCache, key: MeasureCacheKey) ?MeasureResult {
+        if (self.count == 0) {
+            self.misses += 1;
+            return null;
+        }
+        const h = key.hash();
+        var pos: usize = @intCast(h & self.mask);
+        while (true) {
+            const slot = self.index[pos];
+            if (slot == EMPTY) {
+                self.misses += 1;
+                return null;
+            }
+            if (self.keys[slot].eql(key)) {
+                self.hits += 1;
+                return self.vals[slot];
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    pub fn insert(self: *MeasureCache, key: MeasureCacheKey, val: MeasureResult) void {
+        const cap: u32 = @intCast(self.keys.len);
+        const ring_slot: u16 = @intCast(self.ring_head);
+        if (self.count == cap) {
+            self.remove_entry(ring_slot);
+        } else {
+            self.count += 1;
+        }
+        self.keys[ring_slot] = key;
+        self.vals[ring_slot] = val;
+        self.ring_head = (self.ring_head + 1) & (cap - 1);
+
+        var pos: usize = @intCast(key.hash() & self.mask);
+        while (self.index[pos] != EMPTY) {
+            pos = (pos + 1) & self.mask;
+        }
+        self.index[pos] = ring_slot;
+    }
+
+    fn remove_entry(self: *MeasureCache, target_slot: u16) void {
+        const old_key = self.keys[target_slot];
+        var pos: usize = @intCast(old_key.hash() & self.mask);
+        while (true) {
+            const cur = self.index[pos];
+            if (cur == EMPTY) return;
+            if (cur == target_slot) break;
+            pos = (pos + 1) & self.mask;
+        }
+        // Backward-shift deletion preserving linear-probe invariants.
+        var hole = pos;
+        var scan = (pos + 1) & self.mask;
+        while (true) {
+            const next_slot = self.index[scan];
+            if (next_slot == EMPTY) {
+                self.index[hole] = EMPTY;
+                return;
+            }
+            const home: usize = @intCast(self.keys[next_slot].hash() & self.mask);
+            const dist_scan = (scan -% home) & self.mask;
+            const dist_hole = (hole -% home) & self.mask;
+            if (dist_hole < dist_scan) {
+                self.index[hole] = next_slot;
+                hole = scan;
+            }
+            scan = (scan + 1) & self.mask;
+        }
+    }
+
+    pub fn memory_bytes(self: *const MeasureCache) usize {
+        return self.keys.len * @sizeOf(MeasureCacheKey) +
+            self.vals.len * @sizeOf(MeasureResult) +
+            self.index.len * @sizeOf(u16);
+    }
+};
+
+// --- Layer 2: Per-Node Layout Cache (56 bytes inline + overflow pool) ---
+
+pub const CacheBucketKey = extern struct {
+    known_w_bits: u32 = 0,
+    known_h_bits: u32 = 0,
+    avail_w_bits: u32 = 0,
+    avail_h_bits: u32 = 0,
+    parent_w_bits: u32 = 0,
+    parent_h_bits: u32 = 0,
+    flags: u32 = 0,
+
+    pub fn make(input: LayoutInput) CacheBucketKey {
+        const aw_bits: u32 = switch (input.avail_width) {
+            .definite => |v| f32_canon_bits(v),
+            .min_content, .max_content => 0,
+        };
+        const ah_bits: u32 = switch (input.avail_height) {
+            .definite => |v| f32_canon_bits(v),
+            .min_content, .max_content => 0,
+        };
+        const kw_f: u32 = if (input.known_width != null) 1 else 0;
+        const kh_f: u32 = if (input.known_height != null) 1 else 0;
+        const pw_f: u32 = if (input.parent_width != null) 1 else 0;
+        const ph_f: u32 = if (input.parent_height != null) 1 else 0;
+        const aw_t: u32 = @backingInt(input.avail_width);
+        const ah_t: u32 = @backingInt(input.avail_height);
+        const rm_f: u32 = @backingInt(input.run_mode);
+        const flags: u32 = 1 | (kw_f << 1) | (kh_f << 2) | (pw_f << 3) | (ph_f << 4) |
+            (aw_t << 5) | (ah_t << 7) | (rm_f << 9);
+        return .{
+            .known_w_bits = if (input.known_width) |v| f32_canon_bits(v) else 0,
+            .known_h_bits = if (input.known_height) |v| f32_canon_bits(v) else 0,
+            .avail_w_bits = aw_bits,
+            .avail_h_bits = ah_bits,
+            .parent_w_bits = if (input.parent_width) |v| f32_canon_bits(v) else 0,
+            .parent_h_bits = if (input.parent_height) |v| f32_canon_bits(v) else 0,
+            .flags = flags,
+        };
+    }
+
+    pub fn eql(a: CacheBucketKey, b: CacheBucketKey) bool {
+        return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+    }
+
+    pub fn hash64(self: CacheBucketKey) u64 {
+        return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, std.mem.asBytes(&self));
+    }
+};
+
+pub const CompactEntry = extern struct {
+    key_hash: u64 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+    first_baseline: f32 = std.math.nan(f32),
+    flags: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(CompactEntry) == 24);
+}
+
+/// 56-byte inline per-node layout cache: 1 final_layout entry + 1 inline measure entry +
+/// optional overflow slab index for up to 8 additional measure buckets.
+pub const NodeCache = extern struct {
+    final_entry: CompactEntry = .{},
+    m0: CompactEntry = .{},
+    overflow_idx: u32 = NONE,
+    _pad: u32 = 0,
+
+    pub const NONE: u32 = std.math.maxInt(u32);
+    pub const VALID: u32 = 1;
+};
+
+comptime {
+    std.debug.assert(@sizeOf(NodeCache) == 56);
+}
+
+pub const CacheOverflowEntry = extern struct {
+    key: CacheBucketKey = .{},
+    width: f32 = 0,
+    height: f32 = 0,
+    first_baseline: f32 = std.math.nan(f32),
+    valid: u32 = 0,
+};
+
+pub const CacheOverflowSlab = extern struct {
+    entries: [8]CacheOverflowEntry = @splat(.{}),
+    next_evict: u8 = 0,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+};
+
+// --- ScopeTable: Id-path -> SlotId reuse across frames ---
+
+pub const ScopeEntry = struct {
+    id_path: u64 = 0,
+    occupied: bool = false,
+    requested: u16 = 0,
+    count: u16 = 0,
+    inline_slots: [4]SlotId = .{ .none, .none, .none, .none },
+    spill_start: u32 = 0,
+    spill_cap: u16 = 0,
+};
+
+pub const ScopeTable = struct {
+    entries: []ScopeEntry,
+    mask: usize,
+    active_scopes: []u32,
+    active_len: u32 = 0,
+    spill_slots: []SlotId,
+    spill_len: u32 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, slot_cap: u32) std.mem.Allocator.Error!ScopeTable {
+        const min_cap = @max(@as(usize, 64), @as(usize, slot_cap) * 2);
+        const cap_pow2 = std.math.ceilPowerOfTwo(usize, min_cap) catch
+            return error.OutOfMemory;
+        const entries = try gpa.alloc(ScopeEntry, cap_pow2);
+        errdefer gpa.free(entries);
+        const active_scopes = try gpa.alloc(u32, slot_cap);
+        errdefer gpa.free(active_scopes);
+        const spill_slots = try gpa.alloc(SlotId, slot_cap);
+        @memset(entries, .{});
+        @memset(spill_slots, .none);
+        return .{
+            .entries = entries,
+            .mask = cap_pow2 - 1,
+            .active_scopes = active_scopes,
+            .spill_slots = spill_slots,
+        };
+    }
+
+    pub fn deinit(self: *ScopeTable, gpa: std.mem.Allocator) void {
+        gpa.free(self.entries);
+        gpa.free(self.active_scopes);
+        gpa.free(self.spill_slots);
+        self.* = undefined;
+    }
+
+    pub fn reset_frame_cursors(self: *ScopeTable) void {
+        for (self.active_scopes[0..self.active_len]) |idx| {
+            self.entries[idx].requested = 0;
+        }
+    }
+
+    pub fn get_or_create(self: *ScopeTable, id_path: u64) StoreError!*ScopeEntry {
+        const start: usize = @intCast(mix_u64(id_path) & self.mask);
+        var pos = start;
+        var probes: usize = 0;
+        while (probes <= self.mask) : (probes += 1) {
+            const e = &self.entries[pos];
+            if (!e.occupied) {
+                if (self.active_len >= self.active_scopes.len) return error.CapacityExceeded;
+                e.* = .{ .id_path = id_path, .occupied = true };
+                self.active_scopes[self.active_len] = @intCast(pos);
+                self.active_len += 1;
+                return e;
+            }
+            if (e.id_path == id_path) return e;
+            pos = (pos + 1) & self.mask;
+        }
+        return error.CapacityExceeded;
+    }
+
+    pub fn slot_at(self: *const ScopeTable, entry: *const ScopeEntry, ordinal: u16) SlotId {
+        if (ordinal < 4) return entry.inline_slots[ordinal];
+        return self.spill_slots[entry.spill_start + (ordinal - 4)];
+    }
+
+    pub fn push_slot(self: *ScopeTable, entry: *ScopeEntry, slot: SlotId) StoreError!void {
+        const ord = entry.count;
+        if (ord < 4) {
+            entry.inline_slots[ord] = slot;
+            entry.count += 1;
+            return;
+        }
+        const spill_idx = ord - 4;
+        if (spill_idx >= entry.spill_cap) {
+            const new_cap: u16 = if (entry.spill_cap == 0) 8 else entry.spill_cap * 2;
+            if (self.spill_len + new_cap > self.spill_slots.len) return error.CapacityExceeded;
+            const new_start = self.spill_len;
+            self.spill_len += new_cap;
+            if (entry.spill_cap > 0) {
+                @memcpy(
+                    self.spill_slots[new_start .. new_start + entry.spill_cap],
+                    self.spill_slots[entry.spill_start .. entry.spill_start + entry.spill_cap],
+                );
+            }
+            entry.spill_start = new_start;
+            entry.spill_cap = new_cap;
+        }
+        self.spill_slots[entry.spill_start + spill_idx] = slot;
+        entry.count += 1;
+    }
+
+    pub fn memory_bytes(self: *const ScopeTable) usize {
+        return self.entries.len * @sizeOf(ScopeEntry) +
+            self.active_scopes.len * @sizeOf(u32) +
+            self.spill_slots.len * @sizeOf(SlotId);
+    }
+};
+
+inline fn mix_u64(x_in: u64) u64 {
+    var x = x_in ^ 0x9e3779b97f4a7c15;
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    return x ^ (x >> 31);
+}
+
+// --- Solver Scratch Data Structures (Explicit Iterative Stack, Zero Recursion) ---
+
+pub const FlexItem = struct {
+    slot: SlotId = .none,
+    order: i16 = 0,
+    align_self: st.AlignItems = .stretch,
+    overflow_main: st.Overflow = .visible,
+    overflow_cross: st.Overflow = .visible,
+    main_auto_start: bool = false,
+    main_auto_end: bool = false,
+    cross_auto_start: bool = false,
+    cross_auto_end: bool = false,
+    cross_is_auto: bool = true,
+    frozen: bool = false,
+    needs_base_measure: bool = false,
+    needs_min_content: bool = false,
+    needs_cross_measure: bool = false,
+    basis_is_min_content: bool = false,
+    margin_main_start: f32 = 0,
+    margin_main_end: f32 = 0,
+    margin_cross_start: f32 = 0,
+    margin_cross_end: f32 = 0,
+    flex_grow: f32 = 0,
+    flex_shrink: f32 = 1,
+    flex_base_size: f32 = 0,
+    hyp_main_size: f32 = 0,
+    target_main_size: f32 = 0,
+    min_main: f32 = 0,
+    max_main: f32 = std.math.inf(f32),
+    min_cross: f32 = 0,
+    max_cross: f32 = std.math.inf(f32),
+    definite_cross: ?f32 = null,
+    hyp_cross_size: f32 = 0,
+    target_cross_size: f32 = 0,
+    main_inset: f32 = 0,
+    cross_inset: f32 = 0,
+    aspect_ratio: ?f32 = null,
+    box_sizing: st.BoxSizing = .border_box,
+    first_baseline: f32 = std.math.nan(f32),
+    pos_x: f32 = 0,
+    pos_y: f32 = 0,
+};
+
+pub const FlexLine = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+    cross_size: f32 = 0,
+    cross_offset: f32 = 0,
+    max_ascent: f32 = 0,
+    max_descent: f32 = 0,
+};
+
+pub const OofPending = struct {
+    slot: SlotId = .none,
+    parent_offset_x: f32 = 0,
+    parent_offset_y: f32 = 0,
+    static_local_x: f32 = 0,
+    static_local_y: f32 = 0,
+};
+
+pub const FlexStage = enum(u8) {
+    measure_base,
+    measure_min_content,
+    measure_cross,
+    perform_children,
+};
+
+pub const FlexState = struct {
+    stage: FlexStage = .measure_base,
+    item_cursor: u32 = 0,
+    items_start: u32 = 0,
+    items_end: u32 = 0,
+    lines_start: u32 = 0,
+    lines_end: u32 = 0,
+    is_row: bool = true,
+    is_reverse: bool = false,
+    is_wrap: bool = false,
+    is_wrap_reverse: bool = false,
+    inset: [4]f32 = .{ 0, 0, 0, 0 },
+    border: [4]f32 = .{ 0, 0, 0, 0 },
+    gap_main: f32 = 0,
+    gap_cross: f32 = 0,
+    definite_main: ?f32 = null,
+    definite_cross: ?f32 = null,
+    min_main: f32 = 0,
+    max_main: f32 = std.math.inf(f32),
+    min_cross: f32 = 0,
+    max_cross: f32 = std.math.inf(f32),
+    avail_main: AvailableSpace = .max_content,
+    avail_cross: AvailableSpace = .max_content,
+    container_inner_main: f32 = 0,
+    container_inner_cross: f32 = 0,
+    final_w: f32 = 0,
+    final_h: f32 = 0,
+    content_w: f32 = 0,
+    content_h: f32 = 0,
+    first_baseline: f32 = std.math.nan(f32),
+    justify_content: st.JustifyContent = .flex_start,
+    align_items: st.AlignItems = .stretch,
+    align_content: st.AlignContent = .stretch,
+    child_oof_base: u32 = 0,
+    contain_size: bool = false,
+    style_main_is_min: bool = false,
+    style_main_is_max: bool = false,
+};
+
+pub const BlockStage = enum(u8) {
+    measure_children,
+    layout_children,
+};
+
+pub const BlockState = struct {
+    stage: BlockStage = .layout_children,
+    child_cursor: u32 = 0,
+    inset: [4]f32 = .{ 0, 0, 0, 0 },
+    border: [4]f32 = .{ 0, 0, 0, 0 },
+    definite_w: ?f32 = null,
+    definite_h: ?f32 = null,
+    min_w: f32 = 0,
+    max_w: f32 = std.math.inf(f32),
+    min_h: f32 = 0,
+    max_h: f32 = std.math.inf(f32),
+    avail_inner_w: AvailableSpace = .max_content,
+    avail_inner_h: AvailableSpace = .max_content,
+    resolved_inner_w: f32 = 0,
+    inner_w_definite: bool = false,
+    cursor_y: f32 = 0,
+    prev_margin_bottom: f32 = 0,
+    has_prev_flow: bool = false,
+    max_child_w: f32 = 0,
+    content_w: f32 = 0,
+    content_h: f32 = 0,
+    first_baseline: f32 = std.math.nan(f32),
+    pending_x: f32 = 0,
+    pending_y: f32 = 0,
+    pending_margin_bottom: f32 = 0,
+    pending_margin_l: f32 = 0,
+    pending_margin_r: f32 = 0,
+    pending_auto_l: bool = false,
+    pending_auto_r: bool = false,
+    pending_overflow_x: st.Overflow = .visible,
+    pending_overflow_y: st.Overflow = .visible,
+    child_oof_base: u32 = 0,
+    contain_size: bool = false,
+};
+
+pub const OofStage = enum(u8) {
+    next_item,
+    measure_item,
+    layout_item,
+};
+
+pub const OofState = struct {
+    stage: OofStage = .next_item,
+    cursor: u32 = 0,
+    oof_end: u32 = 0,
+    cb_x: f32 = 0,
+    cb_y: f32 = 0,
+    cb_w: f32 = 0,
+    cb_h: f32 = 0,
+    resolved_x: f32 = 0,
+    resolved_y: f32 = 0,
+    resolved_w: ?f32 = null,
+    resolved_h: ?f32 = null,
+    own_output: LayoutOutput = .{},
+};
+
+pub const FramePhase = union(enum) {
+    flex: FlexState,
+    block: BlockState,
+    oof_resolve: OofState,
+};
+
+pub const SolveFrame = struct {
+    slot: SlotId,
+    input: LayoutInput,
+    is_containing_block: bool,
+    items_base: u32,
+    lines_base: u32,
+    oof_base: u32,
+    phase: FramePhase,
+};
+
+pub const RoundFrame = struct {
+    slot: SlotId,
+    parent_abs_x: f32,
+    parent_abs_y: f32,
+};
+
+pub const SolverScratch = struct {
+    work_stack: []SolveFrame,
+    work_len: usize = 0,
+    flex_items: []FlexItem,
+    flex_items_len: u32 = 0,
+    flex_lines: []FlexLine,
+    flex_lines_len: u32 = 0,
+    oof_queue: []OofPending,
+    oof_len: u32 = 0,
+    round_stack: []RoundFrame,
+    round_len: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator, cfg: StoreConfig) std.mem.Allocator.Error!SolverScratch {
+        const work_stack = try gpa.alloc(SolveFrame, cfg.work_stack_cap);
+        errdefer gpa.free(work_stack);
+        const flex_items = try gpa.alloc(FlexItem, cfg.flex_items_cap);
+        errdefer gpa.free(flex_items);
+        const flex_lines = try gpa.alloc(FlexLine, cfg.flex_lines_cap);
+        errdefer gpa.free(flex_lines);
+        const oof_queue = try gpa.alloc(OofPending, cfg.oof_queue_cap);
+        errdefer gpa.free(oof_queue);
+        const round_stack = try gpa.alloc(RoundFrame, cfg.round_stack_cap);
+        return .{
+            .work_stack = work_stack,
+            .flex_items = flex_items,
+            .flex_lines = flex_lines,
+            .oof_queue = oof_queue,
+            .round_stack = round_stack,
+        };
+    }
+
+    pub fn deinit(self: *SolverScratch, gpa: std.mem.Allocator) void {
+        gpa.free(self.work_stack);
+        gpa.free(self.flex_items);
+        gpa.free(self.flex_lines);
+        gpa.free(self.oof_queue);
+        gpa.free(self.round_stack);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *SolverScratch) void {
+        self.work_len = 0;
+        self.flex_items_len = 0;
+        self.flex_lines_len = 0;
+        self.oof_len = 0;
+        self.round_len = 0;
+    }
+
+    pub fn memory_bytes(self: *const SolverScratch) usize {
+        return self.work_stack.len * @sizeOf(SolveFrame) +
+            self.flex_items.len * @sizeOf(FlexItem) +
+            self.flex_lines.len * @sizeOf(FlexLine) +
+            self.oof_queue.len * @sizeOf(OofPending) +
+            self.round_stack.len * @sizeOf(RoundFrame);
+    }
+};
+
+// --- Store Configuration & Stats ---
+
+pub const StoreConfig = struct {
+    slot_capacity: u32 = 4096,
+    children_capacity: u32 = 8192,
+    box_cold_capacity: u32 = 1024,
+    grid_cold_capacity: u32 = 256,
+    overflow_sizes_capacity: u32 = 512,
+    cache_overflow_capacity: u32 = 512,
+    measure_cache_capacity: u16 = 4096,
+    work_stack_cap: usize = INITIAL_WORK_STACK_CAP,
+    round_stack_cap: usize = 512,
+    flex_items_cap: u32 = 4096,
+    flex_lines_cap: u32 = 512,
+    oof_queue_cap: u32 = 256,
+};
+
+pub const StoreStats = struct {
+    live_nodes: u32,
+    slot_capacity: u32,
+    box_cold_active: u32,
+    overflow_sizes_active: u32,
+    hot_bytes: usize,
+    cold_bytes: usize,
+    scratch_bytes: usize,
+    measure_cache_bytes: usize,
+    total_bytes: usize,
+    solved_nodes_last_frame: u32,
+    l1_hits: u64,
+    l1_misses: u64,
+    l2_hits: u64,
+    l2_misses: u64,
+};
+
+// --- LayoutStore ---
+
+pub const LayoutStore = struct {
+    meta: []SlotMeta,
+    styles: []HotStyle,
+    caches: []NodeCache,
+    boxes: []BoxRect,
+    box_extras: []BoxExtra,
+    unrounded_pos: [][2]f32,
+    unrounded_size: [][2]f32,
+    unrounded_inset: [][4]f32,
+    slot_ids: []u64,
+    last_frame: []u32,
+    measure_keys: []MeasureKey,
+    subtree_hashes: []u64,
+
+    slot_count: u32 = 0,
+    slot_capacity: u32 = 0,
+
+    prev_children: []SlotId,
+    curr_children: []SlotId,
+    curr_children_len: u32 = 0,
+
+    scopes: ScopeTable,
+    free_slots: []SlotId,
+    free_len: u32 = 0,
+
+    box_cold_pool: FixedPool(BoxCold),
+    grid_cold_pool: FixedPool(GridCold),
+    overflow_sizes_pool: FixedPool(OverflowSizes),
+    cache_overflow_pool: FixedPool(CacheOverflowSlab),
+
+    measure_cache: MeasureCache,
+    scratch: SolverScratch,
+
+    frame_gen: u32 = 0,
+    last_scale_factor: f32 = 0,
+    last_rem_px: f32 = 0,
+    last_measure_gen: u32 = 0,
+
+    cache_enabled: bool = true,
+    solved_nodes_last_frame: u32 = 0,
+    l2_hits: u64 = 0,
+    l2_misses: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, cfg: StoreConfig) std.mem.Allocator.Error!LayoutStore {
+        const cap = cfg.slot_capacity;
+        const meta = try gpa.alloc(SlotMeta, cap);
+        errdefer gpa.free(meta);
+        const styles = try gpa.alloc(HotStyle, cap);
+        errdefer gpa.free(styles);
+        const caches = try gpa.alloc(NodeCache, cap);
+        errdefer gpa.free(caches);
+        const boxes = try gpa.alloc(BoxRect, cap);
+        errdefer gpa.free(boxes);
+        const box_extras = try gpa.alloc(BoxExtra, cap);
+        errdefer gpa.free(box_extras);
+        const unrounded_pos = try gpa.alloc([2]f32, cap);
+        errdefer gpa.free(unrounded_pos);
+        const unrounded_size = try gpa.alloc([2]f32, cap);
+        errdefer gpa.free(unrounded_size);
+        const unrounded_inset = try gpa.alloc([4]f32, cap);
+        errdefer gpa.free(unrounded_inset);
+        const slot_ids = try gpa.alloc(u64, cap);
+        errdefer gpa.free(slot_ids);
+        const last_frame = try gpa.alloc(u32, cap);
+        errdefer gpa.free(last_frame);
+        const measure_keys = try gpa.alloc(MeasureKey, cap);
+        errdefer gpa.free(measure_keys);
+        const subtree_hashes = try gpa.alloc(u64, cap);
+        errdefer gpa.free(subtree_hashes);
+
+        const prev_children = try gpa.alloc(SlotId, cfg.children_capacity);
+        errdefer gpa.free(prev_children);
+        const curr_children = try gpa.alloc(SlotId, cfg.children_capacity);
+        errdefer gpa.free(curr_children);
+        const free_slots = try gpa.alloc(SlotId, cap);
+        errdefer gpa.free(free_slots);
+
+        var scopes = try ScopeTable.init(gpa, cap);
+        errdefer scopes.deinit(gpa);
+        var box_cold_pool = try FixedPool(BoxCold).init(gpa, cfg.box_cold_capacity);
+        errdefer box_cold_pool.deinit(gpa);
+        var grid_cold_pool = try FixedPool(GridCold).init(gpa, cfg.grid_cold_capacity);
+        errdefer grid_cold_pool.deinit(gpa);
+        var overflow_sizes_pool = try FixedPool(OverflowSizes).init(
+            gpa,
+            cfg.overflow_sizes_capacity,
+        );
+        errdefer overflow_sizes_pool.deinit(gpa);
+        var cache_overflow_pool = try FixedPool(CacheOverflowSlab).init(
+            gpa,
+            cfg.cache_overflow_capacity,
+        );
+        errdefer cache_overflow_pool.deinit(gpa);
+        var measure_cache = try MeasureCache.init(gpa, cfg.measure_cache_capacity);
+        errdefer measure_cache.deinit(gpa);
+        const scratch = try SolverScratch.init(gpa, cfg);
+
+        @memset(meta, .{});
+        @memset(styles, .{});
+        @memset(caches, .{});
+        @memset(boxes, .{});
+        @memset(box_extras, .{});
+        @memset(unrounded_pos, .{ 0, 0 });
+        @memset(unrounded_size, .{ 0, 0 });
+        @memset(unrounded_inset, .{ 0, 0, 0, 0 });
+        @memset(slot_ids, 0);
+        @memset(last_frame, 0);
+        @memset(measure_keys, .{});
+        @memset(subtree_hashes, 0);
+
+        return .{
+            .meta = meta,
+            .styles = styles,
+            .caches = caches,
+            .boxes = boxes,
+            .box_extras = box_extras,
+            .unrounded_pos = unrounded_pos,
+            .unrounded_size = unrounded_size,
+            .unrounded_inset = unrounded_inset,
+            .slot_ids = slot_ids,
+            .last_frame = last_frame,
+            .measure_keys = measure_keys,
+            .subtree_hashes = subtree_hashes,
+            .slot_capacity = cap,
+            .prev_children = prev_children,
+            .curr_children = curr_children,
+            .scopes = scopes,
+            .free_slots = free_slots,
+            .box_cold_pool = box_cold_pool,
+            .grid_cold_pool = grid_cold_pool,
+            .overflow_sizes_pool = overflow_sizes_pool,
+            .cache_overflow_pool = cache_overflow_pool,
+            .measure_cache = measure_cache,
+            .scratch = scratch,
+        };
+    }
+
+    pub fn deinit(self: *LayoutStore, gpa: std.mem.Allocator) void {
+        gpa.free(self.meta);
+        gpa.free(self.styles);
+        gpa.free(self.caches);
+        gpa.free(self.boxes);
+        gpa.free(self.box_extras);
+        gpa.free(self.unrounded_pos);
+        gpa.free(self.unrounded_size);
+        gpa.free(self.unrounded_inset);
+        gpa.free(self.slot_ids);
+        gpa.free(self.last_frame);
+        gpa.free(self.measure_keys);
+        gpa.free(self.subtree_hashes);
+        gpa.free(self.prev_children);
+        gpa.free(self.curr_children);
+        gpa.free(self.free_slots);
+        self.scopes.deinit(gpa);
+        self.box_cold_pool.deinit(gpa);
+        self.grid_cold_pool.deinit(gpa);
+        self.overflow_sizes_pool.deinit(gpa);
+        self.cache_overflow_pool.deinit(gpa);
+        self.measure_cache.deinit(gpa);
+        self.scratch.deinit(gpa);
+        self.* = undefined;
+    }
+
+    pub fn set_cache_enabled(self: *LayoutStore, enabled: bool) void {
+        self.cache_enabled = enabled;
+    }
+
+    /// Starts a new frame with ZERO allocations.
+    pub fn begin_frame(self: *LayoutStore, env: LayoutEnv, measure_gen: u32) void {
+        self.frame_gen +%= 1;
+        if (self.frame_gen == 0) self.frame_gen = 1;
+
+        const env_changed = self.last_scale_factor != env.scale_factor or
+            self.last_rem_px != env.rem_px or
+            self.last_measure_gen != measure_gen;
+        if (env_changed or !self.cache_enabled) {
+            self.measure_cache.clear();
+            self.invalidate_all_node_caches();
+            self.last_scale_factor = env.scale_factor;
+            self.last_rem_px = env.rem_px;
+            self.last_measure_gen = measure_gen;
+        }
+
+        const tmp = self.prev_children;
+        self.prev_children = self.curr_children;
+        self.curr_children = tmp;
+        self.curr_children_len = 0;
+
+        self.scopes.reset_frame_cursors();
+        self.scratch.reset();
+        self.solved_nodes_last_frame = 0;
+    }
+
+    pub fn invalidate_all_node_caches(self: *LayoutStore) void {
+        @memset(self.caches[0..self.slot_count], .{});
+        self.cache_overflow_pool.reset();
+        for (self.meta[0..self.slot_count]) |*m| {
+            m.set_flag(SlotMeta.FLAG_DIRTY, true);
+        }
+    }
+
+    /// Acquires or reuses a container slot for `id_path` with `style` and `children`.
+    pub fn acquire_node(
+        self: *LayoutStore,
+        id_path: u64,
+        style: Style,
+        children: []const SlotId,
+    ) StoreError!SlotId {
+        return self.acquire_impl(id_path, style, children, .{});
+    }
+
+    /// Acquires or reuses a leaf slot for `id_path` with `style` and optional `measure_key`.
+    pub fn acquire_leaf(
+        self: *LayoutStore,
+        id_path: u64,
+        style: Style,
+        measure_key: MeasureKey,
+    ) StoreError!SlotId {
+        return self.acquire_impl(id_path, style, &.{}, measure_key);
+    }
+
+    fn acquire_impl(
+        self: *LayoutStore,
+        id_path: u64,
+        style: Style,
+        children: []const SlotId,
+        measure_key: MeasureKey,
+    ) StoreError!SlotId {
+        const scope = try self.scopes.get_or_create(id_path);
+        const ordinal = scope.requested;
+        scope.requested += 1;
+
+        var is_new = false;
+        var slot: SlotId = undefined;
+        if (ordinal < scope.count) {
+            slot = self.scopes.slot_at(scope, ordinal);
+        } else {
+            slot = try self.alloc_slot();
+            try self.scopes.push_slot(scope, slot);
+            is_new = true;
+        }
+
+        const s_idx = slot.idx();
+        self.slot_ids[s_idx] = id_path;
+        self.last_frame[s_idx] = self.frame_gen;
+
+        const child_len_u32: u32 = @intCast(children.len);
+        if (self.curr_children_len + child_len_u32 > self.curr_children.len) {
+            return error.CapacityExceeded;
+        }
+        const new_child_start = self.curr_children_len;
+        if (children.len > 0) {
+            @memcpy(
+                self.curr_children[new_child_start .. new_child_start + child_len_u32],
+                children,
+            );
+            self.curr_children_len += child_len_u32;
+        }
+
+        const packed_s = st.pack(style);
+        var mutated = is_new;
+
+        if (!is_new) {
+            const old_meta = self.meta[s_idx];
+            const old_len = old_meta.child_len();
+            if (old_len != child_len_u32) {
+                mutated = true;
+            } else if (child_len_u32 > 0) {
+                const os = old_meta.child_start;
+                const old_slice = self.prev_children[os .. os + old_len];
+                if (!std.mem.eql(SlotId, old_slice, children)) {
+                    mutated = true;
+                }
+            }
+            if (!mutated and !self.measure_keys[s_idx].eql(measure_key)) {
+                mutated = true;
+            }
+            if (!mutated and !self.style_matches(s_idx, packed_s)) {
+                mutated = true;
+            }
+        }
+
+        // Propagate child mutations and escaping OOF flags upward.
+        var escaping_oof = false;
+        const is_static = style.position == .static;
+        for (children) |child| {
+            const c_idx = child.idx();
+            const c_meta = self.meta[c_idx];
+            if (c_meta.is_mutated()) mutated = true;
+            if (is_static and !c_meta.is_display_none()) {
+                const c_pos = self.styles[c_idx].box_flags.position;
+                if (c_pos == .absolute or (c_pos == .static and c_meta.has_escaping_oof())) {
+                    escaping_oof = true;
+                }
+            }
+        }
+
+        if (mutated) {
+            try self.write_style(s_idx, packed_s);
+            self.measure_keys[s_idx] = measure_key;
+            self.clear_node_cache(s_idx);
+        }
+
+        var m = self.meta[s_idx];
+        m.child_start = new_child_start;
+        m.set_child_len(child_len_u32);
+        m.set_flag(SlotMeta.FLAG_DISPLAY_NONE, style.display == .none);
+        m.set_flag(SlotMeta.FLAG_HAS_MEASURE, measure_key.is_active());
+        m.set_flag(SlotMeta.FLAG_ESCAPING_OOF, escaping_oof);
+        m.set_flag(SlotMeta.FLAG_MUTATED, mutated);
+        if (mutated) m.set_flag(SlotMeta.FLAG_DIRTY, true);
+        self.meta[s_idx] = m;
+
+        return slot;
+    }
+
+    fn alloc_slot(self: *LayoutStore) StoreError!SlotId {
+        if (self.free_len > 0) {
+            self.free_len -= 1;
+            const slot = self.free_slots[self.free_len];
+            const s_idx = slot.idx();
+            self.meta[s_idx] = .{};
+            self.styles[s_idx] = .{};
+            self.caches[s_idx] = .{};
+            self.boxes[s_idx] = .{};
+            self.box_extras[s_idx] = .{};
+            self.unrounded_pos[s_idx] = .{ 0, 0 };
+            self.unrounded_size[s_idx] = .{ 0, 0 };
+            self.unrounded_inset[s_idx] = .{ 0, 0, 0, 0 };
+            self.measure_keys[s_idx] = .{};
+            return slot;
+        }
+        if (self.slot_count >= self.slot_capacity) return error.CapacityExceeded;
+        const id = self.slot_count;
+        self.slot_count += 1;
+        return SlotId.from_u32(id);
+    }
+
+    fn style_matches(self: *const LayoutStore, s_idx: usize, p: st.PackedStyle) bool {
+        const cur_hot = self.styles[s_idx];
+        if (!cur_hot.hot_eql(p.hot)) return false;
+
+        if (p.cold) |new_cold| {
+            if (cur_hot.cold_index == .none) return false;
+            const cur_cold = self.box_cold_pool.items[@backingInt(cur_hot.cold_index)];
+            if (!cur_cold.eql(new_cold)) return false;
+            if (p.overflow) |new_ov| {
+                if (cur_cold.overflow_index == .none) return false;
+                const cur_ov = self.overflow_sizes_pool.items[@backingInt(cur_cold.overflow_index)];
+                if (!cur_ov.eql(new_ov)) return false;
+            } else if (cur_cold.overflow_index != .none) {
+                return false;
+            }
+        } else if (cur_hot.cold_index != .none) {
+            return false;
+        }
+        return true;
+    }
+
+    fn release_style_cold(self: *LayoutStore, s_idx: usize) void {
+        const cur = &self.styles[s_idx];
+        if (cur.cold_index != .none) {
+            const c_idx = @backingInt(cur.cold_index);
+            const ov_idx = self.box_cold_pool.items[c_idx].overflow_index;
+            if (ov_idx != .none) {
+                self.overflow_sizes_pool.release(@backingInt(ov_idx));
+            }
+            self.box_cold_pool.release(c_idx);
+            cur.cold_index = .none;
+        }
+        if (cur.grid_index != .none) {
+            self.grid_cold_pool.release(@backingInt(cur.grid_index));
+            cur.grid_index = .none;
+        }
+    }
+
+    fn write_style(self: *LayoutStore, s_idx: usize, p: st.PackedStyle) StoreError!void {
+        self.release_style_cold(s_idx);
+        var hot = p.hot;
+        if (p.cold) |cold_val| {
+            var cold = cold_val;
+            if (p.overflow) |ov_val| {
+                const ov_id = try self.overflow_sizes_pool.acquire();
+                self.overflow_sizes_pool.items[ov_id] = ov_val;
+                cold.overflow_index = @fromBackingInt(@intCast(ov_id));
+            }
+            const cold_id = self.box_cold_pool.acquire() catch |err| {
+                if (cold.overflow_index != .none) {
+                    self.overflow_sizes_pool.release(@backingInt(cold.overflow_index));
+                }
+                return err;
+            };
+            self.box_cold_pool.items[cold_id] = cold;
+            hot.cold_index = @fromBackingInt(@intCast(cold_id));
+        }
+        self.styles[s_idx] = hot;
+    }
+
+    pub fn clear_node_cache(self: *LayoutStore, s_idx: usize) void {
+        const c = &self.caches[s_idx];
+        if (c.overflow_idx != NodeCache.NONE) {
+            self.cache_overflow_pool.release(c.overflow_idx);
+            c.overflow_idx = NodeCache.NONE;
+        }
+        c.final_entry = .{};
+        c.m0 = .{};
+    }
+
+    /// Reclaims slots not acquired during the current frame (zero allocations).
+    pub fn end_frame(self: *LayoutStore) void {
+        for (self.scopes.active_scopes[0..self.scopes.active_len]) |entry_idx| {
+            const entry = &self.scopes.entries[entry_idx];
+            if (!entry.occupied) continue;
+            if (entry.requested < entry.count) {
+                var ord: u16 = entry.requested;
+                while (ord < entry.count) : (ord += 1) {
+                    const slot = self.scopes.slot_at(entry, ord);
+                    if (slot != .none) {
+                        const s_idx = slot.idx();
+                        self.release_style_cold(s_idx);
+                        self.clear_node_cache(s_idx);
+                        self.free_slots[self.free_len] = slot;
+                        self.free_len += 1;
+                    }
+                }
+                entry.count = entry.requested;
+            }
+        }
+    }
+
+    pub inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId {
+        const m = self.meta[slot.idx()];
+        const len = m.child_len();
+        if (len == 0) return &.{};
+        return self.curr_children[m.child_start .. m.child_start + len];
+    }
+
+    pub fn decode_style(self: *const LayoutStore, slot: SlotId) DecodedStyle {
+        const hot = self.styles[slot.idx()];
+        if (hot.cold_index == .none) {
+            return st.unpack(hot, null, null);
+        }
+        const cold = &self.box_cold_pool.items[@backingInt(hot.cold_index)];
+        const ov: ?*const OverflowSizes = if (cold.overflow_index != .none)
+            &self.overflow_sizes_pool.items[@backingInt(cold.overflow_index)]
+        else
+            null;
+        return st.unpack(hot, cold, ov);
+    }
+
+    pub inline fn box(self: *const LayoutStore, slot: SlotId) BoxRect {
+        return self.boxes[slot.idx()];
+    }
+
+    pub inline fn extra(self: *const LayoutStore, slot: SlotId) BoxExtra {
+        return self.box_extras[slot.idx()];
+    }
+
+    pub inline fn unrounded_local_rect(self: *const LayoutStore, slot: SlotId) BoxRect {
+        const i = slot.idx();
+        return .{
+            .x = self.unrounded_pos[i][0],
+            .y = self.unrounded_pos[i][1],
+            .width = self.unrounded_size[i][0],
+            .height = self.unrounded_size[i][1],
+            .inset = self.unrounded_inset[i],
+        };
+    }
+
+    // --- Layer 2 NodeCache lookup & store ---
+
+    pub fn probe_node_cache(
+        self: *LayoutStore,
+        slot: SlotId,
+        input: LayoutInput,
+    ) ?LayoutOutput {
+        const s_idx = slot.idx();
+        const m = self.meta[s_idx];
+        if (input.run_mode == .perform_layout and m.has_escaping_oof()) {
+            self.l2_misses += 1;
+            return null;
+        }
+        const key = CacheBucketKey.make(input);
+        const kh = key.hash64();
+        const c = &self.caches[s_idx];
+        if (input.run_mode == .perform_layout) {
+            if (c.final_entry.flags == NodeCache.VALID and c.final_entry.key_hash == kh) {
+                self.l2_hits += 1;
+                const ex = self.box_extras[s_idx];
+                return .{
+                    .width = c.final_entry.width,
+                    .height = c.final_entry.height,
+                    .content_width = ex.content_width,
+                    .content_height = ex.content_height,
+                    .first_baseline = c.final_entry.first_baseline,
+                };
+            }
+            self.l2_misses += 1;
+            return null;
+        }
+        // compute_size
+        if (c.m0.flags == NodeCache.VALID and c.m0.key_hash == kh) {
+            self.l2_hits += 1;
+            return .{
+                .width = c.m0.width,
+                .height = c.m0.height,
+                .content_width = c.m0.width,
+                .content_height = c.m0.height,
+                .first_baseline = c.m0.first_baseline,
+            };
+        }
+        if (c.overflow_idx != NodeCache.NONE) {
+            const slab = &self.cache_overflow_pool.items[c.overflow_idx];
+            for (slab.entries) |e| {
+                if (e.valid == NodeCache.VALID and e.key.eql(key)) {
+                    self.l2_hits += 1;
+                    return .{
+                        .width = e.width,
+                        .height = e.height,
+                        .content_width = e.width,
+                        .content_height = e.height,
+                        .first_baseline = e.first_baseline,
+                    };
+                }
+            }
+        }
+        self.l2_misses += 1;
+        return null;
+    }
+
+    pub fn store_node_cache(
+        self: *LayoutStore,
+        slot: SlotId,
+        input: LayoutInput,
+        out: LayoutOutput,
+    ) void {
+        // Store intra-frame & cross-frame entries (when !cache_enabled, begin_frame clears them).
+        const s_idx = slot.idx();
+        const key = CacheBucketKey.make(input);
+        const kh = key.hash64();
+        const c = &self.caches[s_idx];
+        if (input.run_mode == .perform_layout) {
+            c.final_entry = .{
+                .key_hash = kh,
+                .width = out.width,
+                .height = out.height,
+                .first_baseline = out.first_baseline,
+                .flags = NodeCache.VALID,
+            };
+            self.meta[s_idx].set_flag(SlotMeta.FLAG_DIRTY, false);
+            return;
+        }
+        if (c.m0.flags != NodeCache.VALID or c.m0.key_hash == kh) {
+            c.m0 = .{
+                .key_hash = kh,
+                .width = out.width,
+                .height = out.height,
+                .first_baseline = out.first_baseline,
+                .flags = NodeCache.VALID,
+            };
+            return;
+        }
+        if (c.overflow_idx == NodeCache.NONE) {
+            const slab_id = self.cache_overflow_pool.acquire() catch return;
+            self.cache_overflow_pool.items[slab_id] = .{};
+            c.overflow_idx = slab_id;
+        }
+        const slab = &self.cache_overflow_pool.items[c.overflow_idx];
+        for (&slab.entries) |*e| {
+            if (e.valid != NodeCache.VALID or e.key.eql(key)) {
+                e.* = .{
+                    .key = key,
+                    .width = out.width,
+                    .height = out.height,
+                    .first_baseline = out.first_baseline,
+                    .valid = NodeCache.VALID,
+                };
+                return;
+            }
+        }
+        const victim = slab.next_evict & 7;
+        slab.next_evict +%= 1;
+        slab.entries[victim] = .{
+            .key = key,
+            .width = out.width,
+            .height = out.height,
+            .first_baseline = out.first_baseline,
+            .valid = NodeCache.VALID,
+        };
+    }
+
+    pub fn stats(self: *const LayoutStore) StoreStats {
+        const cap: usize = self.slot_capacity;
+        const hot_per_slot = @sizeOf(SlotMeta) + @sizeOf(HotStyle) + @sizeOf(NodeCache) +
+            @sizeOf(BoxRect) + @sizeOf(BoxExtra) + @sizeOf([2]f32) * 2 +
+            @sizeOf([4]f32) + @sizeOf(u64) * 2 + @sizeOf(u32) + @sizeOf(MeasureKey);
+        const hot_bytes = cap * hot_per_slot +
+            (self.prev_children.len + self.curr_children.len + self.free_slots.len) *
+                @sizeOf(SlotId) +
+            self.scopes.memory_bytes();
+        const cold_bytes = self.box_cold_pool.memory_bytes() +
+            self.grid_cold_pool.memory_bytes() +
+            self.overflow_sizes_pool.memory_bytes() +
+            self.cache_overflow_pool.memory_bytes();
+        const scratch_bytes = self.scratch.memory_bytes();
+        const measure_bytes = self.measure_cache.memory_bytes();
+        return .{
+            .live_nodes = self.slot_count - self.free_len,
+            .slot_capacity = self.slot_capacity,
+            .box_cold_active = self.box_cold_pool.active_count(),
+            .overflow_sizes_active = self.overflow_sizes_pool.active_count(),
+            .hot_bytes = hot_bytes,
+            .cold_bytes = cold_bytes,
+            .scratch_bytes = scratch_bytes,
+            .measure_cache_bytes = measure_bytes,
+            .total_bytes = hot_bytes + cold_bytes + scratch_bytes + measure_bytes,
+            .solved_nodes_last_frame = self.solved_nodes_last_frame,
+            .l1_hits = self.measure_cache.hits,
+            .l1_misses = self.measure_cache.misses,
+            .l2_hits = self.l2_hits,
+            .l2_misses = self.l2_misses,
+        };
+    }
+    /// Runs the iterative layout solver + cumulative device-pixel snapping (0 allocations).
+    pub fn solve(
+        self: *LayoutStore,
+        root: SlotId,
+        viewport_w: f32,
+        viewport_h: f32,
+        env: LayoutEnv,
+        measure_ctx: ?MeasureCtx,
+    ) StoreError!LayoutOutput {
+        return @import("solver.zig").solve(self, root, viewport_w, viewport_h, env, measure_ctx);
+    }
+
+    /// Runs the iterative layout solver without snapping (0 allocations).
+    pub fn solve_unrounded(
+        self: *LayoutStore,
+        root: SlotId,
+        viewport_w: f32,
+        viewport_h: f32,
+        env: LayoutEnv,
+        measure_ctx: ?MeasureCtx,
+    ) StoreError!LayoutOutput {
+        return @import("solver.zig").solve_unrounded(
+            self,
+            root,
+            viewport_w,
+            viewport_h,
+            env,
+            measure_ctx,
+        );
+    }
+
+    /// Runs the iterative cumulative device-pixel snapping pass (0 allocations).
+    pub fn round_tree(self: *LayoutStore, root: SlotId, env: LayoutEnv) StoreError!void {
+        return @import("snap.zig").round_tree(self, root, env);
+    }
+};

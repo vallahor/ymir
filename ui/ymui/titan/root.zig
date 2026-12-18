@@ -51,3 +51,16 @@ pub const Color = ymui.command.Rgba;
 test {
     std.testing.refAllDecls(@This());
 }
+test "titan: levi re-export exposes Style, LayoutStore, LayoutEnv, and BoxRect" {
+    const style = levi.Style.flex_row().w_px(100).h_px(20);
+    const env: levi.LayoutEnv = .{ .scale_factor = 1.0, .rem_px = 16.0 };
+    const box: levi.BoxRect = .{ .x = 0, .y = 0, .width = 100, .height = 20 };
+    try std.testing.expectEqual(levi.Display.flex, style.display);
+    try std.testing.expectEqual(@as(f32, 16.0), env.rem(1.0));
+    try std.testing.expect(box.contains(10, 10));
+    _ = levi.LayoutStore;
+    _ = levi.BoxExtra;
+    _ = levi.MeasureKey;
+    _ = levi.solve;
+    _ = levi.round_tree;
+}

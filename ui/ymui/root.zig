@@ -291,4 +291,5 @@ test {
     _ = @import("selection.zig");
     _ = @import("kit_test.zig");
     _ = @import("a11y_test.zig");
+    _ = @import("levi_oracle_test.zig");
 }
