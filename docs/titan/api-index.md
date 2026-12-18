@@ -1201,6 +1201,6 @@ titan.tokens.tokens.resolve_value | fn | ui/ymui/titan/tokens/tokens.zig:441 | f
 titan.tokens.tokens.SemanticTokens | struct | ui/ymui/titan/tokens/tokens.zig:453 | const SemanticTokens = struct { colors, space, radius, border, typography, elevation, motion, rem_px }
 titan.tokens.tokens.CompiledTheme | struct | ui/ymui/titan/tokens/tokens.zig:466 | const CompiledTheme = struct { env, semantic, component } | The frozen core tokens for one `ThemeEnv`: every alias resolved, every length in the unit.
 titan.tokens.tokens.CompiledTheme.compile | fn | ui/ymui/titan/tokens/tokens.zig:471 | fn compile(source: *const ThemeSource, env: ThemeEnv) ResolveError!CompiledTheme
-titan.tokens.tokens.CompiledTheme.color | fn | ui/ymui/titan/tokens/tokens.zig:561 | fn color(theme: *const CompiledTheme, role: ColorRole) Rgba
-titan.tokens.tokens.CoreTokens | alias | ui/ymui/titan/tokens/tokens.zig:567 | const CoreTokens = CompiledTheme | The compiled core tokens, as level-3 code names them.
+titan.tokens.tokens.CompiledTheme.color | fn | ui/ymui/titan/tokens/tokens.zig:562 | fn color(theme: *const CompiledTheme, role: ColorRole) Rgba
+titan.tokens.tokens.CoreTokens | alias | ui/ymui/titan/tokens/tokens.zig:568 | const CoreTokens = CompiledTheme | The compiled core tokens, as level-3 code names them.
 ```
