@@ -902,3 +902,139 @@ test "a11y platform: inactive assistive technology costs no allocation on every 
         try std.testing.expectEqual(3, bridge.frames_skipped);
     }
 }
+const a11y_uia = @import("a11y_uia.zig");
+
+fn uia_method(comptime T: type, object: *a11y_uia.Object, slot: usize) *const T {
+    return @ptrCast(@alignCast(object.vtable[slot]));
+}
+
+const UiaRelease = fn (*a11y_uia.Object) callconv(a11y_uia.WINAPI) u32;
+const UiaQuery = fn (
+    *a11y_uia.Object,
+    *const std.os.windows.GUID,
+    ?*?*a11y_uia.Object,
+) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
+const UiaNavigate = fn (
+    *a11y_uia.Object,
+    i32,
+    ?*?*a11y_uia.Object,
+) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
+const UiaProperty = fn (
+    *a11y_uia.Object,
+    i32,
+    ?*a11y_uia.Variant,
+) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
+const UiaGet = fn (*a11y_uia.Object, ?*?*a11y_uia.Object) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
+const UiaPoint = fn (
+    *a11y_uia.Object,
+    f64,
+    f64,
+    ?*?*a11y_uia.Object,
+) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
+
+fn uia_release(object: *a11y_uia.Object) u32 {
+    return uia_method(UiaRelease, object, a11y_uia.Slot.release)(object);
+}
+
+test "a11y platform: Windows UIA COM elements serve the scene and free on release" {
+    var tree = try build_scene(&SCENE);
+    defer tree.deinit(gpa);
+    const host = try a11y_uia.Host.create(gpa);
+    host.tree = tree;
+    const root = try a11y_uia.Element.create(host, .none);
+
+    // The root answers the fragment root interface; a node does not.
+    var found: ?*a11y_uia.Object = null;
+    const query = uia_method(UiaQuery, &root.simple, a11y_uia.Slot.query);
+    try std.testing.expectEqual(a11y_uia.S_OK, query(&root.simple, &a11y_uia.IID_FRAGMENT_ROOT, &found));
+    try std.testing.expectEqual(&root.fragment_root, found.?);
+    try std.testing.expectEqual(1, uia_release(found.?));
+
+    // The root's first child is the window group, whose parent is the root again.
+    var child: ?*a11y_uia.Object = null;
+    const navigate = uia_method(UiaNavigate, &root.fragment, a11y_uia.Slot.fragment_navigate);
+    const first_child: i32 = @backingInt(a11y_platform.UiaNavigateDirection.first_child);
+    try std.testing.expectEqual(a11y_uia.S_OK, navigate(&root.fragment, first_child, &child));
+    const group = child.?;
+    var parent: ?*a11y_uia.Object = null;
+    const to_parent: i32 = @backingInt(a11y_platform.UiaNavigateDirection.parent);
+    try std.testing.expectEqual(a11y_uia.S_OK, navigate(group, to_parent, &parent));
+    try std.testing.expect(parent != null);
+    try std.testing.expectEqual(0, uia_release(parent.?));
+    var none: ?*a11y_uia.Object = null;
+    try std.testing.expectEqual(a11y_uia.S_OK, navigate(&root.fragment, to_parent, &none));
+    try std.testing.expectEqual(null, none);
+    try std.testing.expectEqual(a11y_uia.E_INVALIDARG, navigate(&root.fragment, 9, &none));
+    const node_query = uia_method(UiaQuery, group, a11y_uia.Slot.query);
+    try std.testing.expectEqual(
+        a11y_uia.E_NOINTERFACE,
+        node_query(group, &a11y_uia.IID_FRAGMENT_ROOT, &found),
+    );
+    try std.testing.expectEqual(0, uia_release(group));
+
+    // The focus is the composer, an enabled edit field.
+    var focus: ?*a11y_uia.Object = null;
+    const get_focus = uia_method(UiaGet, &root.fragment_root, a11y_uia.Slot.root_focus);
+    try std.testing.expectEqual(a11y_uia.S_OK, get_focus(&root.fragment_root, &focus));
+    const composer = focus.?;
+    var simple: ?*a11y_uia.Object = null;
+    try std.testing.expectEqual(
+        a11y_uia.S_OK,
+        uia_method(UiaQuery, composer, a11y_uia.Slot.query)(composer, &a11y_uia.IID_SIMPLE, &simple),
+    );
+    var value: a11y_uia.Variant = .{};
+    const property = uia_method(UiaProperty, simple.?, a11y_uia.Slot.simple_property_value);
+    const control_type: i32 = @backingInt(a11y_platform.UiaProperty.control_type);
+    try std.testing.expectEqual(a11y_uia.S_OK, property(simple.?, control_type, &value));
+    try std.testing.expectEqual(a11y_uia.VarType.i4, value.tag);
+    const edit: i32 = @backingInt(a11y_platform.UiaControlType.edit);
+    try std.testing.expectEqual(edit, value.value.i4);
+    const enabled: i32 = @backingInt(a11y_platform.UiaProperty.is_enabled);
+    try std.testing.expectEqual(a11y_uia.S_OK, property(simple.?, enabled, &value));
+    try std.testing.expectEqual(a11y_uia.VarType.boolean, value.tag);
+    try std.testing.expectEqual(-1, value.value.boolean);
+
+    // A point inside the composer hits the composer.
+    const box = tree.node_at(@fromBackingInt(14)).rect;
+    const from_point = uia_method(UiaPoint, &root.fragment_root, a11y_uia.Slot.root_element_from_point);
+    var hit: ?*a11y_uia.Object = null;
+    const x: f64 = box.x + box.width / 2;
+    const y: f64 = box.y + box.height / 2;
+    try std.testing.expectEqual(a11y_uia.S_OK, from_point(&root.fragment_root, x, y, &hit));
+    try std.testing.expectEqual(0, uia_release(hit.?));
+
+    // A gone node reports itself unavailable, also after the bridge detaches.
+    host.tree = .empty;
+    try std.testing.expectEqual(
+        a11y_uia.UIA_E_ELEMENTNOTAVAILABLE,
+        property(simple.?, control_type, &value),
+    );
+    host.detach();
+    try std.testing.expectEqual(a11y_uia.UIA_E_ELEMENTNOTAVAILABLE, navigate(&root.fragment, first_child, &none));
+    try std.testing.expectEqual(1, uia_release(simple.?));
+    try std.testing.expectEqual(0, uia_release(composer));
+    // The last element frees the host; the testing allocator reports any leak.
+    try std.testing.expectEqual(0, root.release());
+}
+
+test "a11y platform: Windows UIA runtime ids and screen rectangles" {
+    const ids = a11y_uia.runtime_id_of(make_id(0x0000_0002_0000_0001));
+    try std.testing.expectEqual([3]i32{ a11y_uia.APPEND_RUNTIME_ID, 1, 2 }, ids);
+    const rect = a11y_uia.screen_rect(
+        .{ .x = 10, .y = 20, .width = 30, .height = 40 },
+        .{ .x = 100, .y = 200, .scale = 2 },
+    );
+    try std.testing.expectEqual(a11y_uia.UiaRect{ .left = 120, .top = 240, .width = 60, .height = 80 }, rect);
+}
+
+test "a11y platform: Linux AT-SPI names cut at a codepoint and a NUL" {
+    var buffer: [a11y_linux.TEXT_BYTES_MAX:0]u8 = undefined;
+    // 86 three-byte codepoints: the cut at 256 bytes falls inside the 86th.
+    var long: [86 * 3]u8 = undefined;
+    for (0..86) |position| @memcpy(long[position * 3 ..][0..3], "語");
+    const kept = a11y_linux.dbus_text(&buffer, &long);
+    try std.testing.expectEqual(255, kept.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+    try std.testing.expectEqualStrings("ab", a11y_linux.dbus_text(&buffer, "ab\x00cd"));
+    try std.testing.expectEqualStrings("", a11y_linux.dbus_text(&buffer, "a\xffb"));
+}

@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ymui = @import("ymui");
+const paint = @import("paint.zig");
 
 const assert = std.debug.assert;
 const a11y = ymui.a11y;
@@ -301,6 +302,23 @@ pub fn interfaces_of(role: a11y.Role) InterfaceSet {
 
 /// The application's root object, where the AT-SPI registry embeds it.
 pub const ROOT_PATH = "/org/a11y/atspi/accessible/root";
+/// The AT-SPI null reference path: the root's parent before the registry desktop is known.
+pub const NULL_PATH = "/org/a11y/atspi/null";
+/// Bytes of one name that the bus carries.
+pub const TEXT_BYTES_MAX = 256;
+
+/// `text` as a D-Bus string in `buffer`: cut at a codepoint and at a NUL, and empty when it is
+/// not UTF-8 (libdbus refuses such a string).
+pub fn dbus_text(buffer: *[TEXT_BYTES_MAX:0]u8, text: []const u8) [:0]const u8 {
+    const kept = paint.utf8_prefix(text, buffer.len);
+    if (!std.unicode.utf8ValidateSlice(kept)) {
+        buffer[0] = 0;
+        return buffer[0..0 :0];
+    }
+    @memcpy(buffer[0..kept.len], kept);
+    buffer[kept.len] = 0;
+    return buffer[0..kept.len :0];
+}
 /// Every node is an object under this path, named by its `ymui` id.
 pub const OBJECT_PATH_PREFIX = "/org/ymir/a11y/accessible/";
 pub const OBJECT_PATH_BYTES_MAX = OBJECT_PATH_PREFIX.len + 20 + 1;
@@ -472,6 +490,7 @@ const Dbus = if (builtin.os.tag == .linux) struct {
 
     const Connection = opaque {};
     const Message = opaque {};
+    const PendingCall = opaque {};
 
     /// `DBusError`: two strings, a word of flag bits and a pointer.
     const Error = extern struct {
@@ -500,6 +519,12 @@ const Dbus = if (builtin.os.tag == .linux) struct {
 
     const CALL_TIMEOUT_MS: c_int = 100;
     const MESSAGES_PER_FRAME_MAX = 64;
+    const DISPATCH_DATA_REMAINS: c_int = 0;
+    /// Failed connects to the session bus before the status poll stops trying.
+    const SESSION_ATTEMPTS_MAX = 3;
+    const STATUS_TIMEOUT_MS: c_int = 1000;
+    /// The `org.a11y.Status` properties whose `true` means a screen reader is on.
+    const STATUS_PROPERTIES = [_][*:0]const u8{ "ScreenReaderEnabled", "IsEnabled" };
 
     /// The libdbus functions in use; each field is `dbus_<name>`.
     const Lib = struct {
@@ -521,6 +546,18 @@ const Dbus = if (builtin.os.tag == .linux) struct {
         ) callconv(.c) ?*Message,
         connection_flush: *const fn (*Connection) callconv(.c) void,
         connection_read_write: *const fn (*Connection, c_int) callconv(.c) u32,
+        connection_send_with_reply: *const fn (
+            *Connection,
+            *Message,
+            *?*PendingCall,
+            c_int,
+        ) callconv(.c) u32,
+        connection_get_is_connected: *const fn (*Connection) callconv(.c) u32,
+        connection_dispatch: *const fn (*Connection) callconv(.c) c_int,
+        pending_call_get_completed: *const fn (*PendingCall) callconv(.c) u32,
+        pending_call_steal_reply: *const fn (*PendingCall) callconv(.c) ?*Message,
+        pending_call_cancel: *const fn (*PendingCall) callconv(.c) void,
+        pending_call_unref: *const fn (*PendingCall) callconv(.c) void,
         connection_pop_message: *const fn (*Connection) callconv(.c) ?*Message,
         message_new_method_call: *const fn (
             ?[*:0]const u8,
@@ -566,6 +603,10 @@ const Dbus = if (builtin.os.tag == .linux) struct {
     var load_state: LoadState = .unloaded;
     var lib: Lib = undefined;
     var session: ?*Connection = null;
+    var session_attempts: u32 = 0;
+    /// The status reads in flight, one per `STATUS_PROPERTIES` entry; the poll never blocks.
+    var status_calls: [STATUS_PROPERTIES.len]?*PendingCall = @splat(null);
+    var status_answers: [STATUS_PROPERTIES.len]bool = @splat(false);
 
     fn library() ?*const Lib {
         switch (load_state) {
@@ -599,6 +640,8 @@ const Dbus = if (builtin.os.tag == .linux) struct {
 
     fn session_bus(l: *const Lib) ?*Connection {
         if (session) |conn| return conn;
+        if (session_attempts >= SESSION_ATTEMPTS_MAX) return null;
+        session_attempts += 1;
         var err: Error = .{};
         l.error_init(&err);
         const conn = l.bus_get_private(BUS_SESSION, &err) orelse {
@@ -607,7 +650,24 @@ const Dbus = if (builtin.os.tag == .linux) struct {
         };
         l.connection_set_exit_on_disconnect(conn, 0);
         session = conn;
+        session_attempts = 0;
         return conn;
+    }
+
+    /// Ends the session connection after a disconnect; the next poll connects again.
+    fn drop_session(l: *const Lib) void {
+        for (&status_calls, &status_answers) |*slot, *flag| {
+            if (slot.*) |pending| {
+                l.pending_call_cancel(pending);
+                l.pending_call_unref(pending);
+            }
+            slot.* = null;
+            flag.* = false;
+        }
+        const conn = session orelse return;
+        l.connection_close(conn);
+        l.connection_unref(conn);
+        session = null;
     }
 
     fn append_string(l: *const Lib, iter: *Iter, text: [*:0]const u8) bool {
@@ -655,12 +715,8 @@ const Dbus = if (builtin.os.tag == .linux) struct {
         return reply;
     }
 
-    fn status_flag(l: *const Lib, conn: *Connection, property: [*:0]const u8) bool {
-        const reply = call_a11y_bus(l, conn, "org.freedesktop.DBus.Properties", "Get", &.{
-            "org.a11y.Status",
-            property,
-        }) orelse return false;
-        defer l.message_unref(reply);
+    /// The boolean in a `Properties.Get` reply; false for an error reply.
+    fn reply_flag(l: *const Lib, reply: *Message) bool {
         var iter: Iter = .{};
         if (l.message_iter_init(reply, &iter) == 0) return false;
         if (l.message_iter_get_arg_type(&iter) != TYPE_VARIANT) return false;
@@ -672,10 +728,58 @@ const Dbus = if (builtin.os.tag == .linux) struct {
         return value != 0;
     }
 
+    /// Sends `Properties.Get` for one status property; the reply comes on a later poll.
+    fn start_status_call(l: *const Lib, conn: *Connection, property: [*:0]const u8) ?*PendingCall {
+        const call = l.message_new_method_call(
+            "org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+        ) orelse return null;
+        defer l.message_unref(call);
+        var iter: Iter = .{};
+        l.message_iter_init_append(call, &iter);
+        if (!append_string(l, &iter, "org.a11y.Status")) return null;
+        if (!append_string(l, &iter, property)) return null;
+        var pending: ?*PendingCall = null;
+        if (l.connection_send_with_reply(conn, call, &pending, STATUS_TIMEOUT_MS) == 0) return null;
+        return pending;
+    }
+
+    /// The last answers of the status reads. The poll only sends, reads what has come and
+    /// dispatches it, with no wait: a status change shows one poll later.
     fn is_assistive_active() bool {
         const l = library() orelse return false;
         const conn = session_bus(l) orelse return false;
-        return status_flag(l, conn, "ScreenReaderEnabled") or status_flag(l, conn, "IsEnabled");
+        if (l.connection_get_is_connected(conn) == 0) {
+            drop_session(l);
+            return false;
+        }
+        if (l.connection_read_write(conn, 0) == 0) {
+            drop_session(l);
+            return false;
+        }
+        // Dispatch completes the pending calls whose replies came in.
+        for (0..MESSAGES_PER_FRAME_MAX) |_| {
+            if (l.connection_dispatch(conn) != DISPATCH_DATA_REMAINS) break;
+        }
+        for (&status_calls, &status_answers, STATUS_PROPERTIES) |*slot, *flag, property| {
+            if (slot.*) |pending| {
+                if (l.pending_call_get_completed(pending) == 0) continue;
+                const reply = l.pending_call_steal_reply(pending);
+                l.pending_call_unref(pending);
+                slot.* = null;
+                flag.* = false;
+                if (reply) |message| {
+                    flag.* = reply_flag(l, message);
+                    l.message_unref(message);
+                }
+            }
+            slot.* = start_status_call(l, conn, property);
+        }
+        // Writes the new calls without a wait.
+        _ = l.connection_read_write(conn, 0);
+        return status_answers[0] or status_answers[1];
     }
 
     /// The incoming AT-SPI methods this backend answers, by D-Bus member name.
@@ -1013,10 +1117,10 @@ const Dbus = if (builtin.os.tag == .linux) struct {
     ) bool {
         const rect: ymui.metrics.Rect = if (node) |index| tree.node_at(index).rect else .{};
         const values = [4]i32{
-            @intFromFloat(@round(rect.x)),
-            @intFromFloat(@round(rect.y)),
-            @intFromFloat(@round(rect.width)),
-            @intFromFloat(@round(rect.height)),
+            pixel(rect.x),
+            pixel(rect.y),
+            pixel(rect.width),
+            pixel(rect.height),
         };
         var box: Iter = .{};
         if (l.message_iter_open_container(iter, TYPE_STRUCT, null, &box) == 0) return false;
@@ -1026,6 +1130,12 @@ const Dbus = if (builtin.os.tag == .linux) struct {
         return l.message_iter_close_container(iter, &box) != 0;
     }
 
+    /// A coordinate in whole pixels; a value that is not finite or too large is clamped.
+    fn pixel(value: f32) i32 {
+        if (!std.math.isFinite(value)) return 0;
+        const limit = 1_000_000_000.0;
+        return @intFromFloat(@round(std.math.clamp(value, -limit, limit)));
+    }
     fn append_property(
         l: *const Lib,
         conn: *Connection,
@@ -1047,15 +1157,13 @@ const Dbus = if (builtin.os.tag == .linux) struct {
                 if (l.message_iter_open_container(iter, TYPE_VARIANT, "s", &variant) == 0) {
                     return false;
                 }
-                var buffer: [256:0]u8 = undefined;
+                var buffer: [TEXT_BYTES_MAX:0]u8 = undefined;
                 const text = switch (property) {
                     .name => if (node) |index| tree.name_of(tree.node_at(index).*) else "ymir",
                     else => "",
                 };
-                const kept = text[0..@min(text.len, buffer.len)];
-                @memcpy(buffer[0..kept.len], kept);
-                buffer[kept.len] = 0;
-                if (!append_string(l, &variant, buffer[0..kept.len :0])) return false;
+                const kept = dbus_text(&buffer, text);
+                if (!append_string(l, &variant, kept)) return false;
             },
             .child_count => {
                 if (l.message_iter_open_container(iter, TYPE_VARIANT, "i", &variant) == 0) {
@@ -1069,11 +1177,12 @@ const Dbus = if (builtin.os.tag == .linux) struct {
                     return false;
                 }
                 const ok = parent: {
+                    // The application root has no parent until the registry embeds it.
                     const index = node orelse break :parent append_reference(
                         l,
                         conn,
                         &variant,
-                        ROOT_PATH,
+                        NULL_PATH,
                     );
                     const parent = tree.node_at(index).parent;
                     if (parent == .none) {

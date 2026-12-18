@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ymui = @import("ymui");
 const a11y_linux = @import("a11y_linux.zig");
+const a11y_uia = @import("a11y_uia.zig");
 
 const Allocator = std.mem.Allocator;
 const a11y = ymui.a11y;
@@ -635,73 +636,11 @@ const Darwin = if (builtin.os.tag == .macos) struct {
     };
 };
 
-const Win32 = if (builtin.os.tag == .windows) struct {
-    const windows = std.os.windows;
-    const HMODULE = windows.HMODULE;
-    const HRESULT = i32;
-
-    extern "kernel32" fn LoadLibraryW(lpLibFileName: windows.LPCWSTR) callconv(.winapi) ?HMODULE;
-    extern "kernel32" fn GetProcAddress(
-        hModule: HMODULE,
-        lpProcName: [*:0]const u8,
-    ) callconv(.winapi) ?windows.FARPROC;
-
-    const ClientsListeningFn = *const fn () callconv(.winapi) i32;
-    const HostProviderFn = *const fn (*anyopaque, *?*anyopaque) callconv(.winapi) HRESULT;
-    const RaiseEventFn = *const fn (*anyopaque, i32) callconv(.winapi) HRESULT;
-
-    var loaded: std.atomic.Value(bool) = .init(false);
-    var clients_listening: ?ClientsListeningFn = null;
-    var host_provider: ?HostProviderFn = null;
-    var raise_event: ?RaiseEventFn = null;
-
-    fn ensure_loaded() void {
-        if (loaded.load(.acquire)) return;
-        const dll = LoadLibraryW(
-            std.unicode.utf8ToUtf16LeStringLiteral("uiautomationcore.dll"),
-        );
-        if (dll) |mod| {
-            if (GetProcAddress(mod, "UiaClientsAreListening")) |p| {
-                clients_listening = @ptrCast(@alignCast(p));
-            }
-            if (GetProcAddress(mod, "UiaHostProviderFromHwnd")) |p| {
-                host_provider = @ptrCast(@alignCast(p));
-            }
-            if (GetProcAddress(mod, "UiaRaiseAutomationEvent")) |p| {
-                raise_event = @ptrCast(@alignCast(p));
-            }
-        }
-        loaded.store(true, .release);
-    }
-
-    fn is_assistive_active() bool {
-        ensure_loaded();
-        const f = clients_listening orelse return false;
-        return f() != 0;
-    }
-
-    fn dispatch(host_hwnd: *anyopaque, notification: UiaNotification) void {
-        ensure_loaded();
-        const get_host = host_provider orelse return;
-        const raise = raise_event orelse return;
-        var provider: ?*anyopaque = null;
-        if (get_host(host_hwnd, &provider) != 0) return;
-        const raw_provider = provider orelse return;
-        _ = raise(raw_provider, @backingInt(notification.event));
-    }
-} else struct {
-    fn is_assistive_active() bool {
-        return false;
-    }
-
-    fn dispatch(_: *anyopaque, _: UiaNotification) void {}
-};
-
 /// Queries the host OS for active assistive technology without blocking.
 pub fn is_os_assistive_active(backend: Backend) bool {
     return switch (backend) {
         .macos_nsaccessibility => Darwin.is_assistive_active(),
-        .windows_uia => Win32.is_assistive_active(),
+        .windows_uia => a11y_uia.clients_listening(),
         .linux_atspi => a11y_linux.is_assistive_active(),
         .noop => false,
     };
@@ -744,15 +683,21 @@ pub const Bridge = struct {
     events_dispatched: u64 = 0,
     darwin_proxies: Darwin.ProxyStore = .{},
     linux_bus: a11y_linux.Bus = .{},
+    /// The UIA link of the Windows host window: a COM-counted object that UIA clients also
+    /// hold, so it can outlive this bridge (`a11y_uia.Host`).
+    uia_host: ?*a11y_uia.Host = null,
 
     pub fn init(gpa: Allocator, config: Config) Bridge {
-        return .{
+        var bridge: Bridge = .{
             .gpa = gpa,
             .config = config,
         };
+        bridge.attach_uia();
+        return bridge;
     }
 
     pub fn deinit(bridge: *Bridge) void {
+        bridge.detach_uia();
         bridge.darwin_proxies.deinit(bridge.gpa);
         bridge.linux_bus.deinit();
         bridge.prev_tree.deinit(bridge.gpa);
@@ -761,7 +706,35 @@ pub const Bridge = struct {
     }
 
     pub fn set_host_handle(bridge: *Bridge, handle: ?*anyopaque) void {
+        bridge.detach_uia();
         bridge.config.host_handle = handle;
+        bridge.attach_uia();
+    }
+
+    /// Hooks the Windows host window so that UIA can ask for the root before any client
+    /// listens; the bridge reads `UiaClientsAreListening` only after a client asked.
+    fn attach_uia(bridge: *Bridge) void {
+        if (builtin.os.tag != .windows) return;
+        if (bridge.config.backend != .windows_uia) return;
+        if (bridge.config.headless) return;
+        const window = bridge.config.host_handle orelse return;
+        // COM objects can outlive the bridge and its allocator: they use the process one.
+        bridge.uia_host = a11y_uia.Host.attach(std.heap.smp_allocator, window) catch |err| {
+            std.log.scoped(.a11y).warn("UIA window hook failed: {t}", .{err});
+            return;
+        };
+        bridge.refresh_views();
+    }
+
+    fn detach_uia(bridge: *Bridge) void {
+        const host = bridge.uia_host orelse return;
+        host.detach();
+        bridge.uia_host = null;
+    }
+
+    /// The one refresh of every view of `prev_tree`; call it after each change of the tree.
+    fn refresh_views(bridge: *Bridge) void {
+        if (bridge.uia_host) |host| host.tree = bridge.prev_tree;
     }
 
     pub fn set_force_active(bridge: *Bridge, active: ?bool) void {
@@ -772,6 +745,9 @@ pub const Bridge = struct {
     pub fn is_active(bridge: *Bridge) bool {
         if (bridge.config.force_active) |forced| return forced;
         if (bridge.config.headless or bridge.config.backend == .noop) return false;
+        if (bridge.uia_host) |host| {
+            if (host.take_request()) bridge.poll_countdown = 0;
+        }
         if (bridge.poll_countdown == 0) {
             bridge.cached_active = is_os_assistive_active(bridge.config.backend);
             bridge.poll_countdown = if (bridge.config.poll_interval_frames > 0)
@@ -798,8 +774,11 @@ pub const Bridge = struct {
             bridge.frames_skipped += 1;
             if (!bridge.prev_tree.is_empty()) {
                 bridge.prev_tree.deinit(bridge.gpa);
+                bridge.refresh_views();
                 bridge.darwin_proxies.deinit(bridge.gpa);
             }
+            // The AT-SPI connection closes with the screen reader; it opens again on demand.
+            bridge.linux_bus.deinit();
             if (bridge.last_events.len > 0) {
                 bridge.gpa.free(bridge.last_events);
                 bridge.last_events = &.{};
@@ -819,6 +798,8 @@ pub const Bridge = struct {
         if (frame_diff.is_empty()) {
             bridge.prev_tree.deinit(bridge.gpa);
             bridge.prev_tree = next_tree;
+            bridge.refresh_views();
+            bridge.serve_idle();
             return .unchanged;
         }
 
@@ -827,6 +808,7 @@ pub const Bridge = struct {
 
         if (!bridge.config.headless) {
             if (bridge.config.host_handle) |host| {
+                errdefer bridge.refresh_views();
                 try bridge.dispatch_native(host, &next_tree, translated);
             }
         }
@@ -835,11 +817,20 @@ pub const Bridge = struct {
         bridge.last_events = translated;
         bridge.prev_tree.deinit(bridge.gpa);
         bridge.prev_tree = next_tree;
+        bridge.refresh_views();
         bridge.frames_updated += 1;
         bridge.events_dispatched += translated.len;
         return .{ .updated = translated.len };
     }
 
+    /// Answers AT-SPI method calls on frames with no change, so a client never waits for one.
+    fn serve_idle(bridge: *Bridge) void {
+        if (builtin.os.tag != .linux) return;
+        if (bridge.config.backend != .linux_atspi) return;
+        if (bridge.config.headless) return;
+        if (bridge.config.host_handle == null) return;
+        bridge.linux_bus.serve(&bridge.prev_tree);
+    }
     fn dispatch_native(
         bridge: *Bridge,
         host: *anyopaque,
@@ -859,8 +850,11 @@ pub const Bridge = struct {
             },
             .windows_uia => {
                 if (builtin.os.tag != .windows) return;
+                const uia_host = bridge.uia_host orelse return;
+                // The elements resolve against the new tree during the raise calls.
+                uia_host.tree = tree.*;
                 for (events) |ev| switch (ev) {
-                    .windows_uia => |w| Win32.dispatch(host, w.notification),
+                    .windows_uia => |w| uia_host.dispatch(w.target, w.notification),
                     else => {},
                 };
             },
