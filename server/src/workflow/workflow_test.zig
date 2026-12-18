@@ -1872,6 +1872,51 @@ test "workflow wait: reviewer child resolves verdict from review table" {
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("approve||changes|", s.actor.get(wf_idx).result);
 }
+test "workflow wait: standalone review resolves verdict from done result without query_skip" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000000315",
+        "session:s1",
+        "wait-standalone-reviewer",
+        \\local r1 = subagent.review{task="review standalone diff 1"}
+        \\local r2 = subagent.review{task="review standalone diff 2"}
+        \\local w = wait{ids={r1.run, r2.run}}
+        \\return w.runs[1].verdict .. "|" .. w.runs[2].verdict
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    const rev1_id = rig.runners.spawned.items[0];
+    const rev2_id = rig.runners.spawned.items[1];
+    const rev1_idx = s.actor.find(rev1_id).?;
+    const rev2_idx = s.actor.find(rev2_id).?;
+
+    // Standalone reviews without `of=` have no branch_ledger row; verdicts live in run_result.
+    try subagents_db.result_put(
+        rig.t.db,
+        rev1_id,
+        10_100,
+        "{\"summary\":\"looks good\",\"result\":{\"verdict\":\"approve\"}}",
+    );
+    try subagents_db.result_put(
+        rig.t.db,
+        rev2_id,
+        10_200,
+        "{\"summary\":\"needs fix\",\"verdict\":\"changes\"}",
+    );
+
+    try s.send(.{ .report = .{ .run = rev1_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "approved" } } });
+    try s.send(.{ .report = .{ .run = rev2_idx, .status = .issues } });
+    try s.send(.{ .turn_ended = .{ .run = rev2_idx, .end = .{ .done = "changes" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("approve|changes", s.actor.get(wf_idx).result);
+}
 
 test "workflow wait: wait without ids uses list_children and returns enriched fields" {
     var rig = try Rig.init();

@@ -415,7 +415,7 @@ pub const WORKFLOW_GUIDE =
     "worktree=false to edit the current checkout; name the source files in the task when " ++
     "it works on checkout source (caller qids do not cross into a workflow; " ++
     "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
-    "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
+    "script with local w = workflow.run{...}; text(workflow.wait{ids={w.run}}); main uses " ++
     "workflow.start{...}, and its end comes as mail." ++
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++

@@ -14366,17 +14366,17 @@ fn workflow_call_inner(
             const receipt = if (name.len > 0)
                 try arena.print(
                     "Started {s} (workflow {s}); its end comes as mail. " ++
-                        "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
-                        "subagent.status{{id=\"{s}\"}}: status; " ++
-                        "subagent.cancel{{id=\"{s}\"}}: stop.",
+                        "workflow.wait{{ids={{\"{s}\"}}}}: wait; " ++
+                        "workflow.status{{id=\"{s}\"}}: status; " ++
+                        "workflow.cancel{{id=\"{s}\"}}: stop.",
                     .{ run_id, name, run_id, run_id, run_id },
                 )
             else
                 try arena.print(
                     "Started {s} (workflow); its end comes as mail. " ++
-                        "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
-                        "subagent.status{{id=\"{s}\"}}: status; " ++
-                        "subagent.cancel{{id=\"{s}\"}}: stop.",
+                        "workflow.wait{{ids={{\"{s}\"}}}}: wait; " ++
+                        "workflow.status{{id=\"{s}\"}}: status; " ++
+                        "workflow.cancel{{id=\"{s}\"}}: stop.",
                     .{ run_id, run_id, run_id, run_id },
                 );
             const details = try std.json.Stringify.valueAlloc(
@@ -23298,8 +23298,8 @@ test "runner coordination: workflow.run receipt names wait and subagent controls
     const named_id = named_obj.object.get("run").?.string;
     const want_named = try arena.print(
         "Started {s} (workflow three-slices); its end comes as mail. " ++
-            "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
-            "subagent.status{{id=\"{s}\"}}: status; subagent.cancel{{id=\"{s}\"}}: stop.",
+            "workflow.wait{{ids={{\"{s}\"}}}}: wait; " ++
+            "workflow.status{{id=\"{s}\"}}: status; workflow.cancel{{id=\"{s}\"}}: stop.",
         .{ named_id, named_id, named_id, named_id },
     );
     try testing.expectEqualStrings(want_named, named.text);
@@ -23318,8 +23318,8 @@ test "runner coordination: workflow.run receipt names wait and subagent controls
     const unnamed_id = unnamed_obj.object.get("run").?.string;
     const want_unnamed = try arena.print(
         "Started {s} (workflow); its end comes as mail. " ++
-            "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
-            "subagent.status{{id=\"{s}\"}}: status; subagent.cancel{{id=\"{s}\"}}: stop.",
+            "workflow.wait{{ids={{\"{s}\"}}}}: wait; " ++
+            "workflow.status{{id=\"{s}\"}}: status; workflow.cancel{{id=\"{s}\"}}: stop.",
         .{ unnamed_id, unnamed_id, unnamed_id, unnamed_id },
     );
     try testing.expectEqualStrings(want_unnamed, unnamed.text);

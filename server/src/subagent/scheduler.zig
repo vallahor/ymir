@@ -446,6 +446,7 @@ fn review_done_details(
         const Inner = struct { verdict: []const u8 = "" };
         const Fields = struct {
             summary: []const u8 = "",
+            verdict: []const u8 = "",
             result: ?Inner = null,
         };
         if (std.json.parseFromSliceLeaky(Fields, arena, raw, .{
@@ -455,10 +456,12 @@ fn review_done_details(
                 parsed.summary
             else
                 run.result;
-            const verdict = if (parsed.result) |res|
+            const nested = if (parsed.result) |res|
                 std.meta.stringToEnum(branch_ledger.Verdict, res.verdict)
             else
                 null;
+            const verdict = nested orelse
+                std.meta.stringToEnum(branch_ledger.Verdict, parsed.verdict);
             return .{ .summary = summary, .verdict = verdict };
         } else |_| {}
     }
@@ -3801,10 +3804,15 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             _ = obj.swapRemove("base_branch");
             _ = obj.swapRemove("from");
             _ = obj.swapRemove("target");
-            if (spec.handoff.len > 0 and
-                !obj.contains("query") and !obj.contains("query_skip"))
-            {
-                try obj.put(arena, "query_skip", .{ .string = "workflow handoff" });
+            const has_query = if (obj.get("query")) |v| v != .null else false;
+            const has_query_skip = if (obj.get("query_skip")) |v|
+                v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0
+            else
+                false;
+            if (!has_query and !has_query_skip) {
+                try obj.put(arena, "query_skip", .{
+                    .string = if (spec.handoff.len > 0) "workflow handoff" else "workflow",
+                });
             }
             return std.json.Stringify.valueAlloc(
                 arena,
@@ -3833,16 +3841,42 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             const verdict: ?branch_ledger.Verdict = if (ledger_verdict) |v|
                 v
             else blk: {
-                const lane = (branch_ledger.latest_lane_by(
+                if (branch_ledger.latest_lane_by(
                     self.scheduler.db,
                     arena,
                     r.id,
-                ) catch |e| return map_err(e)) orelse break :blk null;
-                break :blk branch_ledger.latest_verdict_by(
-                    self.scheduler.db,
-                    lane,
-                    r.id,
-                ) catch |e| return map_err(e);
+                ) catch |e| return map_err(e)) |lane| {
+                    if (branch_ledger.latest_verdict_by(
+                        self.scheduler.db,
+                        lane,
+                        r.id,
+                    ) catch |e| return map_err(e)) |v| break :blk v;
+                }
+                if (r.kind == .review or r.role == .reviewer) {
+                    if (review_done_details(self.scheduler.db, arena, r).verdict) |v| break :blk v;
+                    if (self.scheduler.options.state_root.len > 0) {
+                        if (open_planner_for_limits(
+                            arena,
+                            self.scheduler.options.state_root,
+                        )) |opened| {
+                            var planner_db = opened;
+                            defer planner_db.close();
+                            const planned = planner.review_verdict(planner_db, r.id) catch |err| v: {
+                                std.log.warn(
+                                    "subagents: the verdict of {s} was not read: {t}",
+                                    .{ r.id, err },
+                                );
+                                break :v planner.Verdict.none;
+                            };
+                            break :blk switch (planned) {
+                                .approve => .approve,
+                                .changes => .changes,
+                                .none => null,
+                            };
+                        }
+                    }
+                }
+                break :blk null;
             };
 
             const stored_answer: []const u8 = if (self.scheduler.actor.find(r.id)) |ci|
