@@ -130,7 +130,11 @@ pub fn DesignSystemSpec(comptime DS: type) type {
             ExtraColorRole,
             Rgba,
         ) {
-            if (!@hasDecl(DS, "ExtraColorRole")) return .initFill(core.color(.transparent));
+            if (!@hasDecl(DS, "ExtraColorRole") or
+                @typeInfo(ExtraColorRole).@"enum".field_names.len == 0)
+            {
+                return .initFill(core.color(.transparent));
+            }
             return DS.derive_extra_colors(core);
         }
     };
@@ -222,15 +226,21 @@ pub fn ThemeBundle(comptime Spec: type) type {
                             rest,
                             value,
                         ),
-                        .badge => try loader.apply_recipe(Spec.BadgeRecipe, &bundle.badge, rest, value),
+                        .badge => try loader.apply_recipe(
+                            Spec.BadgeRecipe,
+                            &bundle.badge,
+                            rest,
+                            value,
+                        ),
                     }
                 },
                 .extensions => {
                     if (path.len < 3) return error.PathTooShort;
                     const namespace = Spec.theme_extension_namespace;
-                    // The namespace is file text checked against the spec, at the edge.
+                    // Shared theme files may carry blocks for other design systems; ignore
+                    // foreign namespaces cleanly (docs/design/titan-design-system.md §2.4).
                     if (namespace.len == 0 or !std.mem.eql(u8, path[1], namespace)) {
-                        return error.WrongNamespace;
+                        return;
                     }
                     const Kind = enum { colors, recipes };
                     switch (try loader.name_of(Kind, path[2])) {
@@ -351,6 +361,8 @@ pub fn CompiledTheme(comptime Spec: type) type {
 /// Scoped overrides of one design system.
 pub fn Overrides(comptime Spec: type) type {
     return struct {
+        theme: ?*const CompiledTheme(Spec) = null,
+        theme_slot: ?u8 = null,
         density: ?tokens.Density = null,
         size: ?ControlSize = null,
         disabled: ?bool = null,
@@ -381,25 +393,35 @@ pub fn DsContext(comptime Spec: type) type {
             return cx.core.state_at(T, cx.core.current_element(), tag, initial);
         }
 
-        pub fn push_overrides(cx: *Cx, overrides: Overrides(Spec)) Error!scope.Guard {
+        pub const OverrideGuard = struct {
+            scope_guard: scope.Guard,
+            prev_theme: *const Theme,
+        };
+
+        pub fn push_overrides(cx: *Cx, overrides: Overrides(Spec)) Error!OverrideGuard {
             const variant_index: ?u16 = if (overrides.button_variant) |v|
                 @intCast(std.enums.EnumIndexer(Spec.ButtonVariant).indexOf(v))
             else
                 null;
-            return cx.core.runtime.scope.push(.{
+            const guard = try cx.core.runtime.scope.push(.{
                 .density = overrides.density,
                 .default_size = overrides.size,
                 .disabled = overrides.disabled,
                 .text_style = overrides.text_style,
-                .ds = if (variant_index != null) .{
+                .ds = if (variant_index != null or overrides.theme_slot != null) .{
                     .ds_id = ds_id(),
+                    .theme_slot = overrides.theme_slot,
                     .default_variant = variant_index,
                 } else null,
             });
+            const prev_theme = cx.theme;
+            if (overrides.theme) |next_theme| cx.theme = next_theme;
+            return .{ .scope_guard = guard, .prev_theme = prev_theme };
         }
 
-        pub fn pop_overrides(cx: *Cx, guard: scope.Guard) void {
-            cx.core.runtime.scope.pop(guard);
+        pub fn pop_overrides(cx: *Cx, guard: OverrideGuard) void {
+            cx.core.runtime.scope.pop(guard.scope_guard);
+            cx.theme = guard.prev_theme;
         }
 
         pub fn default_button_variant(cx: *const Cx) Spec.ButtonVariant {

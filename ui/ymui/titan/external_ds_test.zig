@@ -3,7 +3,6 @@
 //! It uses only the public Titan API and needs no Titan edit.
 
 const std = @import("std");
-const ymui = @import("ymui");
 const titan = @import("root.zig");
 
 const tokens = titan.tokens;
@@ -84,7 +83,7 @@ const ActionCard = struct {
 
     pub const Options = struct {
         title: []const u8,
-        key: ymui.id.Key = .none,
+        key: titan.Key = .none,
     };
 
     pub fn show(
@@ -150,7 +149,7 @@ const App = struct {
     last: ActionCard.Response = .idle,
     metrics: titan.recipe.RecipeMetrics = .{},
 
-    pub fn run(app: *App, ctx: *ymui.Context) titan.parts.Error!void {
+    pub fn run(app: *App, ctx: *titan.Context) titan.parts.Error!void {
         var frame = app.runtime.begin_frame(ctx, app.io);
         var cx = Acme.context(&frame, app.theme);
         app.last = try ActionCard.show(&cx, @src(), .{ .title = "Rocket" });
@@ -267,7 +266,7 @@ const LooseApp = struct {
     theme: *const Acme.Theme,
     last: ?Acme.Toggle.Response = null,
 
-    pub fn run(app: *LooseApp, ctx: *ymui.Context) titan.parts.Error!void {
+    pub fn run(app: *LooseApp, ctx: *titan.Context) titan.parts.Error!void {
         var frame = app.runtime.begin_frame(ctx, null);
         var cx = Acme.context(&frame, app.theme);
         app.last = try Acme.Toggle.show(&cx, @src(), .{ .label = "Loose" });
@@ -368,10 +367,11 @@ test "titan: a theme file restyles design-system recipes and extensions with no 
     try std.testing.expectEqual(9, header.gap);
     try std.testing.expectEqual(7, button_style(&zoned, .primary, .label).pad_x);
 
-    // A foreign namespace is refused and the source keeps its values.
-    const foreign = "{\"extensions\": {\"other\": {\"colors\": {\"dark\": {\"glow\": \"#ffffff\"}}}}}";
-    try std.testing.expectError(error.WrongNamespace, source.load(arena, .json, foreign, &diag));
-    try std.testing.expectEqual(.wrong_namespace, diag.reason);
+    // A foreign namespace is ignored cleanly so shared theme files work across design systems.
+    const foreign =
+        \\{"extensions": {"other": {"colors": {"dark": {"glow": "#ffffff"}}}}}
+    ;
+    try source.load(arena, .json, foreign, &diag);
     const kept = try Acme.Theme.compile(&source, .{});
     try std.testing.expect(tokens.rgba_eql(glow, kept.extra_colors.get(.glow)));
 }

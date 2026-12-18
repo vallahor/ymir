@@ -32,7 +32,10 @@ pub const ListNav = struct {
             .previous => nav.step(start, .backward, disabled) orelse return .none,
             .page_down => first_enabled(
                 disabled,
-                @min(last, start +% nav.page_size),
+                if (nav.active) |active|
+                    @min(last, active +| nav.page_size)
+                else
+                    @min(last, nav.page_size -| 1),
                 nav.count,
                 .backward,
             ) orelse return .none,

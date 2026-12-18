@@ -58,7 +58,7 @@ pub const GridNav = struct {
             .grid_start => next = .{},
             .grid_end => next = .{ .row = last_row, .col = last_col },
             .page_up => next.row -|= nav.page_rows,
-            .page_down => next.row = @min(last_row, next.row + nav.page_rows),
+            .page_down => next.row = @min(last_row, next.row +| nav.page_rows),
         }
         if (std.meta.eql(next, nav.active)) return .none;
         nav.active = next;
