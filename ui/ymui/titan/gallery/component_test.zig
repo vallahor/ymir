@@ -56,8 +56,16 @@ const Items = struct {
     on: *bool,
 
     pub fn run(screen: Items, ctx: *Context) Error!void {
-        _ = try component.column_begin(ctx, @src(), .{ .padding = .xs, .gap = .xs, .width = .grow });
-        _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox", .selected = true, .icon = .check });
+        _ = try component.column_begin(ctx, @src(), .{
+            .padding = .xs,
+            .gap = .xs,
+            .width = .grow,
+        });
+        _ = try component.list_item(ctx, @src(), "inbox", .{
+            .tag = "inbox",
+            .selected = true,
+            .icon = .check,
+        });
         _ = try component.list_item(ctx, @src(), "sent", .{ .tag = "sent" });
         _ = try Toggle.draw(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
         component.column_end(ctx);
@@ -119,7 +127,11 @@ test "ymui wave8 switch: leading label, large track and tooltip share one contro
     var screen: SwitchSample = .{};
     _ = try view.settle(ctx, &screen);
     const switch_id = ctx.find_tag("switch").?;
-    const track_id = @import("ymui").id.make(switch_id, SwitchSample.source(), .{ .text = "track" });
+    const track_id = @import("ymui").id.make(
+        switch_id,
+        SwitchSample.source(),
+        .{ .text = "track" },
+    );
     const track = ctx.box_of(track_id).?;
     try std.testing.expectEqual(28, track.height);
     const box = ctx.box_of(switch_id).?;
@@ -760,19 +772,35 @@ test "ymui component: G4, a drag in a text input keeps the capture outside its b
     _ = try probe.settle(screen);
     const field = try probe.id_of("field");
     // The text starts at 1,1: the press is before "e", the motion goes below the box.
-    try probe.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = .{ .x = 2.2, .y = 1.5 } } });
+    try probe.t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = 2.2, .y = 1.5 },
+    } });
     try probe.t.push(.{ .motion = .{ .position = .{ .x = 18, .y = 4.5 }, .button = .left } });
     _ = try probe.settle(screen);
     try std.testing.expectEqual(field, probe.ctx.capture);
     try std.testing.expectEqual(field, probe.ctx.focus);
-    try probe.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = .{ .x = 18, .y = 4.5 } } });
+    try probe.t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = 18, .y = 4.5 },
+    } });
     try probe.t.write_text("X");
     _ = try probe.settle(screen);
     try std.testing.expectEqual(Id.none, probe.ctx.capture);
     try std.testing.expectEqualStrings("hX", buffer.text());
     // Ctrl+A and Ctrl+C put the text on the clipboard; a paste replaces the selection as one edit.
-    try probe.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
-    try probe.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'c', .mods = .{ .ctrl = true } } });
+    try probe.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .ctrl = true },
+    } });
+    try probe.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .ctrl = true },
+    } });
     try probe.t.paste("a\nb");
     _ = try probe.settle(screen);
     try std.testing.expectEqualStrings("hX", probe.t.clipboard_text());

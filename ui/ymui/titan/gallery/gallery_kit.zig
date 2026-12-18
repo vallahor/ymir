@@ -1329,7 +1329,10 @@ fn overlay_notice(
     });
 }
 
-fn overlay_push_notice(kit: *GalleryKit, notice: @import("../overlays/toast_host.zig").Notice) void {
+fn overlay_push_notice(
+    kit: *GalleryKit,
+    notice: @import("../overlays/toast_host.zig").Notice,
+) void {
     _ = kit.overlay_toasts.push(notice) catch |err| switch (err) {
         error.ToastsFull, error.ToastIdsExhausted => return,
         error.TextTooLong => unreachable,
@@ -1392,7 +1395,8 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
     defer component.row_end(ctx);
     _ = try @import("ymui").images.image(ctx, @src(), .{ .tag = "chat_image", .alt = "Preview" });
     if (kit.chat_attachment) {
-        const result = try @import("../content/attachment.zig").attachment(ctx, @src(), "notes.txt", .{
+        const attachment_mod = @import("../content/attachment.zig");
+        const result = try attachment_mod.attachment(ctx, @src(), "notes.txt", .{
             .tag = "chat_attachment",
             .size = 4096,
             .state = .{ .uploading = 0.6 },
@@ -1518,7 +1522,12 @@ fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
         .width = view_width,
         .max_blocks = 1,
     });
-    if (!user) try @import("../content/marker.zig").marker(ctx, @src(), "Uploading", .{ .tone = .accent });
+    if (!user) try @import("../content/marker.zig").marker(
+        ctx,
+        @src(),
+        "Uploading",
+        .{ .tone = .accent },
+    );
     try bubble.bubble_end(ctx, bubble_frame);
     if (try message.message_end(ctx, frame) != null) try ctx.copy(body);
 }
@@ -2338,7 +2347,12 @@ test "ymui gallery: shell composes four kit components and keeps its state" {
         defer t.deinit();
         var kit: GalleryKit = .{ .page = .shell };
         _ = try t.settle(ctx, &kit);
-        const tags = [_][]const u8{ "shell_title", "shell_sidebar", "shell_toolbar", "shell_status" };
+        const tags = [_][]const u8{
+            "shell_title",
+            "shell_sidebar",
+            "shell_toolbar",
+            "shell_status",
+        };
         for (tags) |tag| {
             try std.testing.expect(ctx.find_tag(tag) != null);
         }

@@ -89,7 +89,7 @@ test "popup drag: only the wheel passes through an except-scroll card" {
     }
 }
 
-test "popup drag: capture crosses the threshold, previews above layers and drops only the matching payload" {
+test "popup drag: capture previews above layers and drops matching payload" {
     for (scales) |metrics| {
         const ctx = try ui.Context.create(gpa, .{});
         defer ctx.destroy(gpa);

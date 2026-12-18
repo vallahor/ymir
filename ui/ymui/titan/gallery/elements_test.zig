@@ -449,7 +449,10 @@ test "elements: cached(id, gen) invalidates on gen, size, density, scale, theme,
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    const base_metrics = @import("ymui").metrics.Metrics.pixels(.{ .width = 500, .height = 300 }, 1);
+    const base_metrics = @import("ymui").metrics.Metrics.pixels(
+        .{ .width = 500, .height = 300 },
+        1,
+    );
     var t: Testing = .init(gpa, base_metrics);
     defer t.deinit();
     var scene: Scene = .{};
@@ -517,7 +520,10 @@ test "elements: cached(id, gen) invalidates on gen, size, density, scale, theme,
 
     // 6. UI scale change invalidates cache.
     const renders_scale = scene.card.renders;
-    t.frame_metrics = @import("ymui").metrics.Metrics.pixels(.{ .width = 500, .height = 300 }, 1.25);
+    t.frame_metrics = @import("ymui").metrics.Metrics.pixels(
+        .{ .width = 500, .height = 300 },
+        1.25,
+    );
     t.frame_metrics.density = 2;
     _ = try renderer.run_frame(ctx, &t, root);
     try expect_equal(renders_scale + 1, scene.card.renders);

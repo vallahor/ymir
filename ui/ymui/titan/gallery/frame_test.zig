@@ -48,7 +48,11 @@ test "ymui frame: a box with a label in cells" {
 
 test "ymui frame: a box with a label in pixels" {
     const size: metrics.Size = .{ .width = 320, .height = 200 };
-    try expect_golden(.pixels(size, 1), BoxWithLabel{}, @embedFile("../testdata/box_label_pixels.txt"));
+    try expect_golden(
+        .pixels(size, 1),
+        BoxWithLabel{},
+        @embedFile("../testdata/box_label_pixels.txt"),
+    );
 }
 
 const ClippedRow = struct {
@@ -400,7 +404,11 @@ test "ymui frame: G2, the match rules" {
         .clip = .{ .x = 0, .y = 0, .width = 2, .height = 2 },
     };
     const inside: metrics.Point = .{ .x = 1, .y = 1 };
-    const press: Event = .{ .data = .{ .mouse = .{ .button = .left, .action = .press, .position = inside } } };
+    const press: Event = .{ .data = .{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = inside,
+    } } };
     try std.testing.expectEqual(context.Match.yes, ctx.match(&press, target, @src()));
     var handled = press;
     handled.handled = true;
@@ -416,7 +424,10 @@ test "ymui frame: G2, the match rules" {
     // The holder of the capture gets the pointer outside its box, but not the wheel.
     ctx.capture = a;
     try std.testing.expectEqual(context.Match.yes, ctx.match(&outside, target, @src()));
-    const wheel: Event = .{ .data = .{ .wheel = .{ .position = .{ .x = 9, .y = 9 }, .delta = .{ .x = 0, .y = 1 } } } };
+    const wheel: Event = .{ .data = .{ .wheel = .{
+        .position = .{ .x = 9, .y = 9 },
+        .delta = .{ .x = 0, .y = 1 },
+    } } };
     try std.testing.expectEqual(context.Match.outside, ctx.match(&wheel, target, @src()));
     ctx.capture = b;
     try std.testing.expectEqual(context.Match.captured, ctx.match(&press, target, @src()));

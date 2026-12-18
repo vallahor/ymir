@@ -533,7 +533,10 @@ test "ymui gallery structure: rich tab content gaps match" {
         const draft_text = try label_box(ctx, "Draft");
         try std.testing.expectEqual(gap, overview_text.x - (overview_icon.x + overview_icon.width));
         try std.testing.expectEqual(gap, draft_text.x - (draft_icon.x + draft_icon.width));
-        try std.testing.expectEqual(gap, activity_badge.x - (activity_text.x + activity_text.width));
+        try std.testing.expectEqual(
+            gap,
+            activity_badge.x - (activity_text.x + activity_text.width),
+        );
         try std.testing.expectEqual(gap, draft_badge.x - (draft_text.x + draft_text.width));
         try std.testing.expectEqual(gap, close.x - (draft_badge.x + draft_badge.width));
     }

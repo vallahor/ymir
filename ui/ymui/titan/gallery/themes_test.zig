@@ -219,7 +219,7 @@ test "themes: only Targino overrides the success notice border" {
     }
 }
 
-test "themes: each preset has readable text and dim text, and a selection apart from focus and hover" {
+test "themes: presets have readable text, dim text, and distinct selection" {
     for (std.enums.values(themes.ThemeId)) |id| {
         const chosen = themes.preset(id);
         // The terminal's own colors are the terminal's: the TUI tests check their attributes.
@@ -277,7 +277,7 @@ test "themes: each preset has readable text and dim text, and a selection apart 
     }
 }
 
-test "themes: each preset has an opaque color for every code role; the terminal's are ANSI 16 or its default" {
+test "themes: presets have opaque code colors and ANSI 16 terminal colors" {
     for (std.enums.values(themes.ThemeId)) |id| {
         const chosen = themes.preset(id);
         errdefer std.debug.print("{t}\n", .{id});
