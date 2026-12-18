@@ -40,6 +40,7 @@ pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
 pub const capture = @import("capture.zig");
 pub const testing = @import("testing.zig");
+pub const sim = @import("sim.zig");
 pub const conformance = @import("conformance.zig");
 pub const badges = @import("badge.zig");
 pub const progress = @import("progress.zig");

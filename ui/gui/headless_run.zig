@@ -245,30 +245,24 @@ fn dump_text_label(
 const Screen = struct {
     inner: Renderer,
     gpa: Allocator,
-    event_list: ymui.EventList = .empty,
+    input: ymui.sim.InputDriver = .empty,
     clipboard: std.ArrayList(u8) = .empty,
     texts: std.MultiArrayList(TextRecord) = .empty,
     text_bytes: std.ArrayList(u8) = .empty,
     /// The texts top to bottom, then left to right: indices into `texts`.
     order: std.ArrayList(u32) = .empty,
-    /// The app's clock: real time for a real host, or a virtual clock for a scripted run.
-    clock: Clock = .{ .virtual = VIRTUAL_CLOCK_START_MS },
-    /// What `advance` added to a real clock.
-    skew_ms: u64 = 0,
+    /// The app's clock: real time plus the skew that `advance` added for a real host, or a
+    /// virtual clock for a scripted run.
+    clock: ymui.sim.VirtualClock = .at_ms(VIRTUAL_CLOCK_START_MS),
     /// `window hide`: the frames draw nothing until `window show`.
     hidden: bool = false,
-
-    const Clock = union(enum) {
-        real,
-        virtual: u64,
-    };
 
     pub const support_mouse = true;
     pub const support_hover = true;
     pub const support_ime_rect = true;
 
     fn deinit(screen: *Screen) void {
-        screen.event_list.deinit(screen.gpa);
+        screen.input.deinit(screen.gpa);
         screen.clipboard.deinit(screen.gpa);
         screen.texts.deinit(screen.gpa);
         screen.text_bytes.deinit(screen.gpa);
@@ -322,26 +316,23 @@ const Screen = struct {
             try screen.inner.end_frame(frame);
             try screen.record(frame);
         }
-        screen.event_list.clear();
+        screen.input.clear_frame();
     }
 
-    /// The app's clock: the virtual value for a scripted run, or real time plus `skew_ms`.
+    /// The app's clock: the virtual value for a scripted run, or real time plus the skew.
     pub fn now_ms(screen: *const Screen) u64 {
-        return switch (screen.clock) {
-            .real => screen.inner.now_ms() + screen.skew_ms,
-            .virtual => |ms| ms,
+        return switch (screen.clock.mode) {
+            .real => screen.clock.read_ms(screen.inner.now_ms()),
+            .virtual => screen.clock.now_ms(),
         };
     }
 
     fn advance(screen: *Screen, ms: u64) void {
-        switch (screen.clock) {
-            .real => screen.skew_ms +|= ms,
-            .virtual => |*now| now.* +|= ms,
-        }
+        screen.clock.advance_ms(ms);
     }
 
     pub fn events(screen: *const Screen) *const ymui.EventList {
-        return &screen.event_list;
+        return &screen.input.events;
     }
 
     pub fn wait(_: *Screen, _: ?u32, _: []const u32) ymui.renderer.Wake {
@@ -741,9 +732,9 @@ const Runner = struct {
 
     /// The runner's clock for waits and settles: virtual in scripted runs, real with a real host.
     fn now_ms(runner: *const Runner) u64 {
-        return switch (runner.screen.clock) {
+        return switch (runner.screen.clock.mode) {
             .real => runner.screen.inner.now_ms(),
-            .virtual => |ms| ms,
+            .virtual => runner.screen.clock.now_ms(),
         };
     }
 
@@ -756,7 +747,7 @@ const Runner = struct {
     }
 
     fn sleep(runner: *Runner, ms: u32) !void {
-        if (runner.screen.clock == .virtual) {
+        if (runner.screen.clock.mode == .virtual) {
             runner.screen.advance(ms);
             if (!runner.real_work_pending()) return;
         }
@@ -1944,7 +1935,7 @@ const Runner = struct {
                 var stderr = std.Io.File.stderr().writer(runner.io, &buf);
                 break :blk runner.ctx.recover_layout_error(runner.gpa, &stderr.interface);
             };
-            runner.screen.event_list.clear();
+            runner.screen.input.clear_frame();
             return grew or host_changed;
         };
         if (@import("skill_install.zig").perform(
@@ -3469,7 +3460,11 @@ const Runner = struct {
     // Input.
 
     fn push(runner: *Runner, data: ymui.event.Data) !void {
-        try runner.screen.event_list.append(runner.gpa, data);
+        try runner.screen.input.events.append(runner.gpa, data);
+    }
+
+    fn emit(runner: *Runner, op: ymui.sim.InputOp) !void {
+        try runner.screen.input.emit(runner.gpa, op);
     }
 
     fn pointer(
@@ -3480,38 +3475,29 @@ const Runner = struct {
     ) !void {
         const position = try runner.point_of(at);
         const mods = modifiers_of(held.join(runner.held));
-        try runner.push(.{ .motion = .{ .position = position, .mods = mods } });
-        const press: ymui.event.Mouse = .{
-            .button = .left,
-            .action = .press,
-            .position = position,
-            .mods = mods,
-        };
-        var release = press;
-        release.action = .release;
+        try runner.emit(.{ .pointer_move = .{ .position = position, .mods = mods } });
+        const press: ymui.sim.InputOp.PointerButton = .{ .position = position, .mods = mods };
         switch (action) {
             .move => {},
-            .down => try runner.push(.{ .mouse = press }),
-            .up => try runner.push(.{ .mouse = release }),
+            .down => try runner.emit(.{ .pointer_press = press }),
+            .up => try runner.emit(.{ .pointer_release = press }),
             .click => {
-                try runner.push(.{ .mouse = press });
-                try runner.push(.{ .mouse = release });
+                try runner.emit(.{ .pointer_press = press });
+                try runner.emit(.{ .pointer_release = press });
             },
             .rclick => {
                 var right = press;
                 right.button = .right;
-                try runner.push(.{ .mouse = right });
-                right.action = .release;
-                try runner.push(.{ .mouse = right });
+                try runner.emit(.{ .pointer_press = right });
+                try runner.emit(.{ .pointer_release = right });
             },
             .dclick => {
-                try runner.push(.{ .mouse = press });
-                try runner.push(.{ .mouse = release });
+                try runner.emit(.{ .pointer_press = press });
+                try runner.emit(.{ .pointer_release = press });
                 var second = press;
                 second.clicks = 2;
-                try runner.push(.{ .mouse = second });
-                second.action = .release;
-                try runner.push(.{ .mouse = second });
+                try runner.emit(.{ .pointer_press = second });
+                try runner.emit(.{ .pointer_release = second });
             },
         }
         try runner.settle();
@@ -3521,14 +3507,8 @@ const Runner = struct {
         const start = try runner.point_of(from);
         const end = try runner.point_of(to);
         const mods = modifiers_of(runner.held);
-        try runner.push(.{ .motion = .{ .position = start, .mods = mods } });
-        const press: ymui.event.Mouse = .{
-            .button = .left,
-            .action = .press,
-            .position = start,
-            .mods = mods,
-        };
-        try runner.push(.{ .mouse = press });
+        try runner.emit(.{ .pointer_move = .{ .position = start, .mods = mods } });
+        try runner.emit(.{ .pointer_press = .{ .position = start, .mods = mods } });
         try runner.settle();
         for (1..DRAG_STEPS + 1) |index| {
             const part: f32 = @as(f32, @floatFromInt(index)) / DRAG_STEPS;
@@ -3536,21 +3516,15 @@ const Runner = struct {
                 .x = start.x + (end.x - start.x) * part,
                 .y = start.y + (end.y - start.y) * part,
             };
-            const motion: ymui.event.Motion = .{
+            const motion: ymui.sim.InputOp.PointerMove = .{
                 .position = position,
                 .mods = mods,
                 .button = .left,
             };
-            try runner.push(.{ .motion = motion });
+            try runner.emit(.{ .pointer_move = motion });
             try runner.settle();
         }
-        const release: ymui.event.Mouse = .{
-            .button = .left,
-            .action = .release,
-            .position = end,
-            .mods = mods,
-        };
-        try runner.push(.{ .mouse = release });
+        try runner.emit(.{ .pointer_release = .{ .position = end, .mods = mods } });
         try runner.settle();
     }
 
@@ -3558,16 +3532,17 @@ const Runner = struct {
         for (runner.script.keys.items[range.start..][0..range.len]) |spec| {
             const all = spec.mods.join(runner.held);
             const mods = modifiers_of(all);
-            var key: ymui.event.Key = .{ .code = key_code(spec.key), .mods = mods };
+            var key: ymui.sim.InputOp.KeyInput = .{ .code = key_code(spec.key), .mods = mods };
+            var typed: [1]u8 = undefined;
             if (spec.key == .char) {
                 key.codepoint = spec.char;
                 const typing = !all.ctrl and !all.alt and !all.cmd;
                 if (typing) {
-                    const char = if (all.shift) std.ascii.toUpper(spec.char) else spec.char;
-                    key.text = try runner.screen.event_list.append_text(runner.gpa, &.{char});
+                    typed[0] = if (all.shift) std.ascii.toUpper(spec.char) else spec.char;
+                    key.text = &typed;
                 }
             }
-            try runner.push(.{ .key = key });
+            try runner.emit(.{ .key = key });
             try runner.settle();
         }
     }
@@ -3578,27 +3553,14 @@ const Runner = struct {
         const inject = runner.github.mode.fixtures == .folder and token_field != null and
             token_field.? == runner.ctx.focus and std.mem.eql(u8, typed, token_marker);
         const bytes = if (inject) "not_a_real_fixture_credential" else typed;
-        const view = std.unicode.Utf8View.init(bytes) catch return runner.fail("type: not UTF-8");
-        var codepoints = view.iterator();
-        var buffer: [4]u8 = undefined;
-        for (0..bytes.len) |_| {
-            const codepoint = codepoints.nextCodepoint() orelse break;
-            const len = std.unicode.utf8Encode(codepoint, &buffer) catch unreachable;
-            const span = try runner.screen.event_list.append_text(runner.gpa, buffer[0..len]);
-            const key: ymui.event.Key = .{
-                .code = .codepoint,
-                .codepoint = codepoint,
-                .text = span,
-            };
-            try runner.push(.{ .key = key });
-        }
+        if (!std.unicode.utf8ValidateSlice(bytes)) return runner.fail("type: not UTF-8");
+        try runner.emit(.{ .text = bytes });
         try runner.settle();
     }
 
     fn paste(runner: *Runner, pasted: []const u8) !void {
         try runner.screen.clipboard_set(pasted);
-        const span = try runner.screen.event_list.append_text(runner.gpa, pasted);
-        try runner.push(.{ .paste = .{ .text = span } });
+        try runner.emit(.{ .paste = .{ .text = pasted } });
         try runner.settle();
     }
 
@@ -3880,16 +3842,15 @@ const Runner = struct {
             .wheel => |item| {
                 const position = try runner.point_of(item.at);
                 const mods = modifiers_of(runner.held);
-                try runner.push(.{ .motion = .{ .position = position, .mods = mods } });
                 // A script's dy > 0 scrolls toward the start; ymui's y > 0 scrolls down.
                 // reference: src/gui/app_headless.odin:1009 (dx keeps its sign)
-                const delta: Point = .{ .x = item.dx, .y = -item.dy };
-                const wheel: ymui.event.Wheel = .{
+                const scroll: ymui.sim.InputOp.Scroll = .{
                     .position = position,
+                    .dx = item.dx,
+                    .dy = -item.dy,
                     .mods = mods,
-                    .delta = delta,
                 };
-                try runner.push(.{ .wheel = wheel });
+                try runner.emit(.{ .scroll = scroll });
                 try runner.settle();
             },
             .drag => |item| try runner.drag(item.from, item.to),
@@ -4125,7 +4086,7 @@ const Runner = struct {
                         const relative = source[prefix.len..];
                         break :fixture try std.fs.path.join(runner.scratch(), &.{ folder, relative });
                     } else source;
-                    const path = try runner.screen.event_list.append_text(runner.gpa, file);
+                    const path = try runner.screen.input.events.append_text(runner.gpa, file);
                     try runner.push(.{ .drop = .{ .path = path, .position = center } });
                 }
                 try runner.settle();
@@ -4298,8 +4259,10 @@ pub fn run(
     var screen: Screen = .{
         .inner = undefined,
         .gpa = gpa,
-        .clock = if (options.real) .real else .{ .virtual = VIRTUAL_CLOCK_START_MS },
-        .skew_ms = options.real_clock_offset_ms,
+        .clock = if (options.real)
+            .real(options.real_clock_offset_ms)
+        else
+            .at_ms(VIRTUAL_CLOCK_START_MS),
     };
     try screen.inner.init(gpa, io, .{
         .title = "ymir headless",
