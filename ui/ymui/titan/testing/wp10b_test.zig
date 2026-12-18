@@ -63,6 +63,7 @@ test "titan: hover card opens after the delay, keeps open over the card, closes 
     _ = try h.settle(&app);
     try std.testing.expectEqual(.open, std.meta.activeTag(app.last));
     try std.testing.expectEqual(1, h.snapshot.count(.by_role(.dialog, "Author")));
+    try std.testing.expectEqual(0, h.ctx.duplicate_ids);
 
     // An open, still card draws no frame and allocates nothing.
     const allocations = failing.allocations;
@@ -158,6 +159,7 @@ test "titan: combobox filters by prefix, skips disabled options, selects and dis
     _ = try h.key(&app, .enter, .none);
     try std.testing.expectEqual(3, app.picked.?);
     try std.testing.expectEqual(0, h.snapshot.count(.by_role(.menu, "Fruit")));
+    try std.testing.expectEqual(0, h.ctx.duplicate_ids);
 }
 
 const GRID_ROWS: u32 = 100_000;
@@ -239,8 +241,9 @@ test "titan: data grid over 100000 rows draws only the window and does not alloc
     failing.fail_index = std.math.maxInt(usize);
 
     // Sort cycles on header presses.
+    const ascending: data_grid.SortState = .{ .column = 1, .direction = .asc };
     _ = try h.click(&app, .by_role(.heading, "Size"));
-    try std.testing.expectEqual(data_grid.SortState{ .column = 1, .direction = .asc }, app.take().?.sorted);
+    try std.testing.expectEqual(ascending, app.take().?.sorted);
     _ = try h.click(&app, .by_role(.heading, "Size"));
     try std.testing.expectEqual(data_grid.SortDirection.desc, app.take().?.sorted.direction);
     _ = try h.click(&app, .by_role(.heading, "Size"));
@@ -252,6 +255,8 @@ test "titan: data grid over 100000 rows draws only the window and does not alloc
         Ui.DataGrid.Reordered{ .from = 1, .to = 2 },
         app.take().?.reordered,
     );
+    try std.testing.expectEqual(3, h.snapshot.count(.{ .role = .heading }));
+    try std.testing.expectEqual(0, h.ctx.duplicate_ids);
 
     // 2D navigation: a press on a row focuses the body; End, Ctrl+End and Enter.
     _ = try h.click(&app, .by_role(.cell, "r0c0"));
@@ -259,13 +264,50 @@ test "titan: data grid over 100000 rows draws only the window and does not alloc
     _ = try h.key(&app, .down, .none);
     _ = try h.key(&app, .end, .none);
     _ = try h.key(&app, .enter, .none);
-    try std.testing.expectEqual(Ui.DataGrid.Activated{ .row = 1, .column = 1 }, app.take().?.activated);
+    const activated: Ui.DataGrid.Activated = .{ .row = 1, .column = 1 };
+    try std.testing.expectEqual(activated, app.take().?.activated);
+    // A press on a cell of another column makes that column active, not column 0.
+    _ = try h.click(&app, .by_role(.cell, "r2c2"));
+    try std.testing.expectEqual(2, app.take().?.selected);
+    _ = try h.key(&app, .enter, .none);
+    const clicked: Ui.DataGrid.Activated = .{ .row = 2, .column = 2 };
+    try std.testing.expectEqual(clicked, app.take().?.activated);
     _ = try h.key(&app, .end, .{ .ctrl = true });
     _ = try h.key(&app, .enter, .none);
     try std.testing.expectEqual(GRID_ROWS - 1, app.take().?.activated.row);
     try std.testing.expectEqual(1, h.snapshot.count(.by_role(.cell, "r99999c0")));
     try std.testing.expectEqual(0, h.snapshot.count(.by_role(.cell, "r0c0")));
     try std.testing.expect(h.snapshot.count(.{ .role = .row }) <= 12);
+    try std.testing.expectEqual(0, h.ctx.duplicate_ids);
+}
+
+/// Presses the right edge of the "Name" header, drags it by `dx`, and releases it.
+fn drag_name_edge(h: *harness.TestHarness(GridApp), app: *GridApp, dx: f32) !void {
+    const name = try h.find(.by_role(.heading, "Name"), null);
+    const y = name.center().y;
+    const edge: ymui.metrics.Point = .{ .x = name.rect.x + name.rect.width + 2, .y = y };
+    const end: ymui.metrics.Point = .{ .x = edge.x + dx, .y = y };
+    _ = try h.frame_with(app, &.{
+        .{ .pointer_move = .{ .position = edge } },
+        .{ .pointer_press = .{ .position = edge } },
+    });
+    _ = try h.frame_with(app, &.{.{ .pointer_move = .{ .position = end, .button = .left } }});
+    _ = try h.frame_with(app, &.{.{ .pointer_move = .{ .position = end, .button = .left } }});
+    _ = try h.frame_with(app, &.{.{ .pointer_release = .{ .position = end } }});
+    _ = try h.settle(app);
+}
+
+/// The widest width of the resize responses of column 0.
+fn widest_resize(app: *const GridApp) !f32 {
+    var widest: f32 = 0;
+    for (app.responses[0..app.response_count]) |response| switch (response) {
+        .resized => |event| {
+            try std.testing.expectEqual(0, event.column);
+            widest = @max(widest, event.width);
+        },
+        else => {},
+    };
+    return widest;
 }
 
 test "titan: data grid resize drag clamps to the column limits" {
@@ -279,26 +321,27 @@ test "titan: data grid resize drag clamps to the column limits" {
     defer h.deinit();
     _ = try h.settle(&app);
 
-    const name = try h.find(.by_role(.heading, "Name"), null);
-    const edge: ymui.metrics.Point = .{ .x = name.rect.x + name.rect.width + 2, .y = name.center().y };
-    const far: ymui.metrics.Point = .{ .x = edge.x + 400, .y = edge.y };
-    _ = try h.frame_with(&app, &.{
-        .{ .pointer_move = .{ .position = edge } },
-        .{ .pointer_press = .{ .position = edge } },
-    });
-    _ = try h.frame_with(&app, &.{.{ .pointer_move = .{ .position = far, .button = .left } }});
-    _ = try h.frame_with(&app, &.{.{ .pointer_move = .{ .position = far, .button = .left } }});
-    _ = try h.frame_with(&app, &.{.{ .pointer_release = .{ .position = far } }});
-    _ = try h.settle(&app);
-    var widest: f32 = 0;
-    for (app.responses[0..app.response_count]) |response| switch (response) {
-        .resized => |event| {
-            try std.testing.expectEqual(0, event.column);
-            widest = @max(widest, event.width);
-        },
-        else => {},
-    };
-    try std.testing.expectEqual(200, widest);
+    try drag_name_edge(&h, &app, 400);
+    try std.testing.expectEqual(200, try widest_resize(&app));
     const resized = try h.find(.by_role(.heading, "Name"), null);
     try std.testing.expectEqual(200, resized.rect.width);
+}
+
+test "titan: data grid resize drag to the left narrows the column by the drag offset" {
+    const gpa = std.testing.allocator;
+    var runtime: core.Runtime = try .init(gpa, .{});
+    defer runtime.deinit(gpa);
+    const theme = try Theme.compile(&.{}, .{});
+    var cells: Cells = .{};
+    var app: GridApp = .{ .runtime = &runtime, .theme = &theme, .cells = &cells };
+    var h: harness.TestHarness(GridApp) = try .init(gpa, .{});
+    defer h.deinit();
+    _ = try h.settle(&app);
+
+    // 120 wide, 30 to the left: 90, inside the 60..200 limits; no frame grows it first.
+    try drag_name_edge(&h, &app, -30);
+    try std.testing.expectEqual(90, try widest_resize(&app));
+    const resized = try h.find(.by_role(.heading, "Name"), null);
+    try std.testing.expectEqual(90, resized.rect.width);
+    try std.testing.expectEqual(0, h.ctx.duplicate_ids);
 }

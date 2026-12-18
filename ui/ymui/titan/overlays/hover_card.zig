@@ -194,11 +194,23 @@ pub fn HoverCard(comptime Spec: type) type {
                     .state = interaction,
                 });
                 defer cx.core.close_box();
-                cx.record(id, component_name, @tagName(variant), size, interaction, "trigger", &trigger);
+                cx.record(
+                    id,
+                    component_name,
+                    @tagName(variant),
+                    size,
+                    interaction,
+                    "trigger",
+                    &trigger,
+                );
                 try cx.core.push_element_scope(id);
                 defer cx.core.pop_element_scope(id);
                 if (parts.slot_of(Cx, Part, &options.slots, .trigger)) |slot| {
-                    try slot.invoke(cx, .{ .part = .trigger, .style = &trigger, .state = interaction });
+                    try slot.invoke(cx, .{
+                        .part = .trigger,
+                        .style = &trigger,
+                        .state = interaction,
+                    });
                 } else {
                     _ = try cx.core.text(@src(), .none, options.label, &trigger);
                 }
@@ -222,7 +234,16 @@ pub fn HoverCard(comptime Spec: type) type {
                     .{ .w = ui.metrics.size.width, .h = ui.metrics.size.height },
                     .{ .side = options.side, .@"align" = options.@"align" },
                 );
-                memory.surface = try show_surface(cx, size, variant, interaction, &options, memory, placement);
+                memory.surface = try show_surface(
+                    cx,
+                    size,
+                    variant,
+                    interaction,
+                    &options,
+                    memory,
+                    id,
+                    placement,
+                );
             } else {
                 memory.surface = .none;
             }
@@ -242,30 +263,50 @@ pub fn HoverCard(comptime Spec: type) type {
             interaction: recipe.InteractionState,
             options: *const Options,
             memory: *const Memory,
+            trigger_id: ymui.Id,
             placement: positioner.Placement,
         ) parts.Error!ymui.Id {
             var surface = resolve(cx, variant, size, interaction, .surface, &options.overrides);
             surface.opacity *= memory.presence.value();
             const arrow = resolve(cx, variant, size, interaction, .arrow, &options.overrides);
-            const card = core.box_options(cx.core.ui, &surface, .{
+            var card = core.box_options(cx.core.ui, &surface, .{
                 .semantic = a11y_role,
                 .accessible_label = options.label,
                 .tag = options.tag,
                 .state = interaction,
             });
+            // The surface opens after the trigger box closed, in the parent's id scope: a key made
+            // from the trigger id keeps two cards of one parent apart.
+            card.key = .{ .number = @backingInt(trigger_id) };
             const surface_id = try ymui.layer.Overlay.new()
                 .layer(.tooltip)
                 .origin(.{ .x = placement.rect.x, .y = placement.rect.y })
                 .card(card)
                 .begin(cx.core.ui, @src());
             defer ymui.layer.Overlay.end(cx.core.ui);
-            cx.record(surface_id, component_name, @tagName(variant), size, interaction, "surface", &surface);
+            cx.record(
+                surface_id,
+                component_name,
+                @tagName(variant),
+                size,
+                interaction,
+                "surface",
+                &surface,
+            );
             if (parts.slot_of(Cx, Part, &options.slots, .arrow)) |slot| {
                 try slot.invoke(cx, .{ .part = .arrow, .style = &arrow, .state = interaction });
             } else {
                 const arrow_id = try cx.core.open_part(@src(), .none, &arrow);
                 cx.core.close_box();
-                cx.record(arrow_id, component_name, @tagName(variant), size, interaction, "arrow", &arrow);
+                cx.record(
+                    arrow_id,
+                    component_name,
+                    @tagName(variant),
+                    size,
+                    interaction,
+                    "arrow",
+                    &arrow,
+                );
             }
             if (parts.slot_of(Cx, Part, &options.slots, .surface)) |slot| {
                 try slot.invoke(cx, .{ .part = .surface, .style = &surface, .state = interaction });

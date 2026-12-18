@@ -165,7 +165,7 @@ HoverCard: a card that opens after the pointer rests on its trigger for `open_de
 
 DataGrid: a virtual table over many rows. Only the rows in the viewport get elements, so a frame costs O(visible rows) whatever the row count, and a frame does not allocate. Columns resize by a drag on the handle at their right edge (clamped to the column limits), change place (Alt+Left and Alt+Right on a header, or `ColumnLayout.move`) without touching row data, and a header press cycles the sort: none, ascending, descending. The grid does not sort: it reports the request...
 
-- Type: `DataGrid(Spec)` at `ui/ymui/titan/containers/data_grid.zig:219`
+- Type: `DataGrid(Spec)` at `ui/ymui/titan/containers/data_grid.zig:223`
 - Call: `try Ds.DataGrid.show(cx, @src(), .{ .label = ..., .columns = ..., .row_count = ..., .cells = ... })`
 - Accessible role: `table`
 - Variants (`catalog.DataGridVariant`): `standard`

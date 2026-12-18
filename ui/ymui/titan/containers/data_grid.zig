@@ -103,14 +103,17 @@ pub fn visible_window(
     row_count: u32,
     overscan: u32,
 ) Window {
+    assert(std.math.isFinite(row_height));
     assert(row_height > 0);
     if (row_count == 0) return .{ .first = 0, .end = 0 };
-    const offset = if (std.math.isFinite(scroll_y)) @max(scroll_y, 0) else 0;
-    const height = if (std.math.isFinite(viewport_height)) @max(viewport_height, 0) else 0;
-    const first_float = @min(@floor(offset / row_height), @as(f32, @floatFromInt(row_count - 1)));
-    const first: u32 = @intFromFloat(first_float);
-    const shown_float = @min(@ceil(height / row_height), @as(f32, @floatFromInt(row_count)));
-    const shown: u32 = @intFromFloat(shown_float);
+    // f64 holds every u32 exactly; an f32 rounds a count near 2^32 past maxInt(u32).
+    const step: f64 = row_height;
+    const offset: f64 = if (std.math.isFinite(scroll_y)) @max(scroll_y, 0) else 0;
+    const height: f64 = if (std.math.isFinite(viewport_height)) @max(viewport_height, 0) else 0;
+    const last_row: f64 = @floatFromInt(row_count - 1);
+    const first: u32 = @intFromFloat(@min(@floor(offset / step), last_row));
+    const rows: f64 = @floatFromInt(row_count);
+    const shown: u32 = @intFromFloat(@min(@ceil(height / step), rows));
     const end = @min(row_count, first +| shown +| overscan);
     assert(first <= end);
     return .{ .first = first, .end = end };
@@ -136,7 +139,8 @@ pub const ColumnLayout = struct {
         var layout: ColumnLayout = .{ .count = @intCast(columns.len) };
         for (columns, 0..) |column, index| {
             assert(column.min_width <= column.max_width);
-            layout.widths[index] = std.math.clamp(column.width, column.min_width, column.max_width);
+            const wanted = if (std.math.isFinite(column.width)) column.width else column.min_width;
+            layout.widths[index] = std.math.clamp(wanted, column.min_width, column.max_width);
             layout.order[index] = @intCast(index);
         }
         return layout;
@@ -146,7 +150,7 @@ pub const ColumnLayout = struct {
     pub fn resize(layout: *ColumnLayout, columns: []const Column, column: u32, width: f32) f32 {
         assert(column < layout.count);
         const limits = columns[column];
-        const wanted = if (std.math.isFinite(width)) width else limits.width;
+        const wanted = if (std.math.isFinite(width)) width else layout.widths[column];
         layout.widths[column] = std.math.clamp(wanted, limits.min_width, limits.max_width);
         return layout.widths[column];
     }
@@ -286,6 +290,7 @@ pub fn DataGrid(comptime Spec: type) type {
         ) Error!Response {
             if (options.columns.len > COLUMNS_MAX) return error.CapacityExceeded;
             assert(options.row_order.len == 0 or options.row_order.len == options.row_count);
+            assert(std.math.isFinite(options.row_height));
             assert(options.row_height > 0);
             const size = cx.control_size(options.size);
             const variant = options.variant orelse .standard;
@@ -295,9 +300,11 @@ pub fn DataGrid(comptime Spec: type) type {
             if (memory.layout.count != options.columns.len) {
                 memory.layout = .init(options.columns);
                 memory.active = .{};
+                memory.resize = .{};
+                memory.resize_column = 0;
             }
             const visible_rows = visible_row_count(&options);
-            if (visible_rows + options.overscan > DRAWN_ROWS_MAX) return error.CapacityExceeded;
+            if (visible_rows +| options.overscan > DRAWN_ROWS_MAX) return error.CapacityExceeded;
 
             const interaction: recipe.InteractionState = .{ .disabled = disabled };
             const root = resolve(cx, variant, size, interaction, .root, &options.overrides);
@@ -313,7 +320,8 @@ pub fn DataGrid(comptime Spec: type) type {
             defer cx.core.pop_element_scope(id);
 
             var response = try show_header(cx, size, variant, disabled, &options, memory);
-            const body_response = try show_body(cx, size, variant, disabled, &options, memory, visible_rows);
+            const body_response =
+                try show_body(cx, size, variant, disabled, &options, memory, visible_rows);
             if (body_response != .none) response = body_response;
             return response;
         }
@@ -342,6 +350,8 @@ pub fn DataGrid(comptime Spec: type) type {
                 return .none;
             }
             var response: Response = .none;
+            // A reorder moves `order` after the loop, so this frame draws each column once.
+            var reorder: ?Reordered = null;
             var visual: u32 = 0;
             while (visual < memory.layout.count) : (visual += 1) {
                 const column: u32 = memory.layout.order[visual];
@@ -352,10 +362,9 @@ pub fn DataGrid(comptime Spec: type) type {
                     memory.sort = memory.sort.toggled(column);
                     response = .{ .sorted = memory.sort };
                 }
-                if (status.focused and !disabled) {
+                if (status.focused and !disabled and reorder == null) {
                     if (take_reorder_key(ui, visual, memory.layout.count)) |to| {
-                        memory.layout.move(visual, to);
-                        response = .{ .reordered = .{ .from = visual, .to = to } };
+                        reorder = .{ .from = visual, .to = to };
                     }
                 }
                 const state: recipe.InteractionState = .{
@@ -375,15 +384,32 @@ pub fn DataGrid(comptime Spec: type) type {
                         .state = state,
                     });
                     defer cx.core.close_box();
-                    cx.record(cell_id, component_name, @tagName(variant), size, state, "header_cell", &cell);
+                    cx.record(
+                        cell_id,
+                        component_name,
+                        @tagName(variant),
+                        size,
+                        state,
+                        "header_cell",
+                        &cell,
+                    );
                     if (parts.slot_of(Cx, Part, &options.slots, .header_cell)) |slot| {
-                        try slot.invoke(cx, .{ .part = .header_cell, .style = &cell, .state = state });
+                        try slot.invoke(cx, .{
+                            .part = .header_cell,
+                            .style = &cell,
+                            .state = state,
+                        });
                     } else {
                         _ = try cx.core.text(@src(), .{ .number = column }, spec.title, &cell);
                     }
                 }
-                const resized = try show_resize_handle(cx, size, variant, disabled, options, memory, column);
+                const resized =
+                    try show_resize_handle(cx, size, variant, disabled, options, memory, column);
                 if (resized) |event| response = .{ .resized = event };
+            }
+            if (reorder) |event| {
+                memory.layout.move(event.from, event.to);
+                response = .{ .reordered = event };
             }
             return response;
         }
@@ -403,7 +429,10 @@ pub fn DataGrid(comptime Spec: type) type {
             const status = try cx.core.interact(@src(), handle_id, disabled);
             var result: ?Resized = null;
             const owns_drag = memory.resize.phase != .idle and memory.resize_column == column;
-            if (status.active or owns_drag) {
+            if (disabled) {
+                // A grid disabled during a drag drops the drag; the width stays.
+                if (owns_drag) memory.resize = .{};
+            } else if (owns_drag or (status.active and memory.resize.phase == .idle)) {
                 if (memory.resize.phase == .idle) {
                     memory.resize_column = column;
                     memory.resize_width = memory.layout.widths[column];
@@ -413,8 +442,9 @@ pub fn DataGrid(comptime Spec: type) type {
                     .position = .{ .x = ui.pointer_position.x, .y = ui.pointer_position.y },
                 });
                 switch (event) {
-                    .none, .cancel => {},
-                    .start, .move, .end => |offset| {
+                    // `start` holds the press point, not an offset: the width moves on `move`.
+                    .none, .cancel, .start => {},
+                    .move, .end => |offset| {
                         const width = memory.layout.resize(
                             options.columns,
                             column,
@@ -424,16 +454,25 @@ pub fn DataGrid(comptime Spec: type) type {
                     },
                 }
             }
+            const dragging = memory.resize.phase == .dragging and memory.resize_column == column;
             const state: recipe.InteractionState = .{
                 .hovered = status.hovered,
-                .active = status.active or memory.resize.phase == .dragging,
+                .active = status.active or dragging,
                 .disabled = disabled,
             };
             var handle = resolve(cx, variant, size, state, .resize_handle, &options.overrides);
             handle.layout.width = .{ .px = 4 };
             try cx.core.open_box(handle_id, &handle, .{ .state = state });
             defer cx.core.close_box();
-            cx.record(handle_id, component_name, @tagName(variant), size, state, "resize_handle", &handle);
+            cx.record(
+                handle_id,
+                component_name,
+                @tagName(variant),
+                size,
+                state,
+                "resize_handle",
+                &handle,
+            );
             if (parts.slot_of(Cx, Part, &options.slots, .resize_handle)) |slot| {
                 try slot.invoke(cx, .{ .part = .resize_handle, .style = &handle, .state = state });
             }
@@ -453,15 +492,17 @@ pub fn DataGrid(comptime Spec: type) type {
             const body_id = try cx.core.make_id(@src(), .none);
             const status = try HitStatus.read(ui, @src(), body_id, .field, disabled, false);
             var response: Response = .none;
-            if (options.row_count > 0 and memory.layout.count > 0) {
+            const has_cells = options.row_count > 0 and memory.layout.count > 0;
+            if (has_cells) {
                 memory.active.row = @min(memory.active.row, options.row_count - 1);
                 memory.active.col = @min(memory.active.col, memory.layout.count - 1);
             }
-            if (status.focused and !disabled and options.row_count > 0) {
+            if (status.focused and !disabled and has_cells) {
                 const key_response = handle_body_keys(ui, options, memory, visible_rows);
                 if (key_response != .none) response = key_response;
             }
-            if (ui.box_of(body_id)) |box| {
+            const wheel_box = if (disabled) null else ui.box_of(body_id);
+            if (wheel_box) |box| {
                 if (ui.pointer_in(box)) scroll_by_wheel(ui, options, memory, visible_rows);
             }
             const max_scroll = max_scroll_y(options, visible_rows);
@@ -490,7 +531,16 @@ pub fn DataGrid(comptime Spec: type) type {
             );
             var visual_row = window.first;
             while (visual_row < window.end) : (visual_row += 1) {
-                const picked = try show_row(cx, size, variant, disabled, options, memory, visual_row, status.focus_visible);
+                const picked = try show_row(
+                    cx,
+                    size,
+                    variant,
+                    disabled,
+                    options,
+                    memory,
+                    visual_row,
+                    status.focus_visible,
+                );
                 if (picked) |visual_column| {
                     memory.active.row = visual_row;
                     memory.active.col = visual_column;
@@ -511,8 +561,14 @@ pub fn DataGrid(comptime Spec: type) type {
             focus_visible: bool,
         ) Error!?u32 {
             const data_row = data_row_of(options, visual_row);
+            const row_slot = parts.slot_of(Cx, Part, &options.slots, .row);
+            const cell_slot = parts.slot_of(Cx, Part, &options.slots, .cell);
+            // A drawn cell takes its own press, so the row reads the click only when a slot
+            // draws the row or its cells.
+            const row_click = row_slot != null or cell_slot != null;
             const row_id = try cx.core.make_id(@src(), .{ .number = data_row });
-            const status = try HitStatus.read(cx.core.ui, @src(), row_id, null, disabled, true);
+            const status =
+                try HitStatus.read(cx.core.ui, @src(), row_id, null, disabled, row_click);
             const row_state: recipe.InteractionState = .{
                 .hovered = status.hovered,
                 .active = status.active,
@@ -527,7 +583,7 @@ pub fn DataGrid(comptime Spec: type) type {
             try cx.core.push_element_scope(row_id);
             defer cx.core.pop_element_scope(row_id);
             var picked: ?u32 = if (status.pressed()) 0 else null;
-            if (parts.slot_of(Cx, Part, &options.slots, .row)) |slot| {
+            if (row_slot) |slot| {
                 try slot.invoke(cx, .{ .part = .row, .style = &row, .state = row_state });
                 return picked;
             }
@@ -540,13 +596,14 @@ pub fn DataGrid(comptime Spec: type) type {
                 var cell = resolve(cx, variant, size, cell_state, .cell, &options.overrides);
                 cell.layout.width = .{ .px = memory.layout.widths[column] };
                 cell.height = .{ .px = options.row_height };
-                if (parts.slot_of(Cx, Part, &options.slots, .cell)) |slot| {
+                if (cell_slot) |slot| {
                     try slot.invoke(cx, .{ .part = .cell, .style = &cell, .state = cell_state });
                     continue;
                 }
                 const text = options.cells.text(options.cells.context, data_row, column);
                 const cell_id = try cx.core.make_id(@src(), .{ .number = column });
-                const cell_status = try HitStatus.read(cx.core.ui, @src(), cell_id, null, disabled, true);
+                const cell_status =
+                    try HitStatus.read(cx.core.ui, @src(), cell_id, null, disabled, true);
                 if (cell_status.pressed()) picked = visual;
                 try cx.core.open_box(cell_id, &cell, .{
                     .semantic = cell_role,
@@ -590,7 +647,13 @@ pub fn DataGrid(comptime Spec: type) type {
 
         /// Keeps the active row inside the viewport.
         fn scroll_to_active(options: *const Options, memory: *Memory, visible_rows: u32) void {
-            const window = visible_window(memory.scroll_y, options.row_height, options.viewport_height, options.row_count, 0);
+            const window = visible_window(
+                memory.scroll_y,
+                options.row_height,
+                options.viewport_height,
+                options.row_count,
+                0,
+            );
             const row = memory.active.row;
             if (row < window.first) {
                 memory.scroll_y = @as(f32, @floatFromInt(row)) * options.row_height;
@@ -600,15 +663,22 @@ pub fn DataGrid(comptime Spec: type) type {
             }
         }
 
-        fn scroll_by_wheel(ui: *ymui.Context, options: *const Options, memory: *Memory, visible_rows: u32) void {
+        fn scroll_by_wheel(
+            ui: *ymui.Context,
+            options: *const Options,
+            memory: *Memory,
+            visible_rows: u32,
+        ) void {
+            const max_scroll = max_scroll_y(options, visible_rows);
             for (ui.frame_events()) |*event| {
                 if (event.handled) continue;
                 switch (event.data) {
                     .wheel => |wheel| {
                         ui.handle(event, @src());
+                        if (!std.math.isFinite(wheel.delta.y)) continue;
                         const rows = @round(-wheel.delta.y);
                         memory.scroll_y += rows * options.row_height;
-                        memory.scroll_y = std.math.clamp(memory.scroll_y, 0, max_scroll_y(options, visible_rows));
+                        memory.scroll_y = std.math.clamp(memory.scroll_y, 0, max_scroll);
                     },
                     else => {},
                 }
@@ -719,16 +789,21 @@ pub fn DataGrid(comptime Spec: type) type {
 
 test "titan: data grid window is O(1) and clamps at both ends of 100000 rows" {
     const rows: u32 = 100_000;
-    try std.testing.expectEqual(Window{ .first = 0, .end = 10 }, visible_window(0, 24, 240, rows, 0));
-    try std.testing.expectEqual(Window{ .first = 0, .end = 12 }, visible_window(0, 24, 240, rows, 2));
-    try std.testing.expectEqual(Window{ .first = 500, .end = 511 }, visible_window(12_000, 24, 250, rows, 0));
+    const equal = std.testing.expectEqual;
+    try equal(Window{ .first = 0, .end = 10 }, visible_window(0, 24, 240, rows, 0));
+    try equal(Window{ .first = 0, .end = 12 }, visible_window(0, 24, 240, rows, 2));
+    try equal(Window{ .first = 500, .end = 511 }, visible_window(12_000, 24, 250, rows, 0));
     const last = visible_window(24 * 99_995, 24, 240, rows, 4);
     try std.testing.expectEqual(Window{ .first = 99_995, .end = rows }, last);
     const past = visible_window(1e9, 24, 240, rows, 0);
     try std.testing.expectEqual(rows - 1, past.first);
     try std.testing.expectEqual(Window{ .first = 0, .end = 0 }, visible_window(0, 24, 240, 0, 2));
     try std.testing.expectEqual(Window{ .first = 0, .end = 3 }, visible_window(-50, 24, 240, 3, 2));
-    try std.testing.expectEqual(Window{ .first = 0, .end = 10 }, visible_window(std.math.nan(f32), 24, 240, rows, 0));
+    const nan = std.math.nan(f32);
+    try equal(Window{ .first = 0, .end = 10 }, visible_window(nan, 24, 240, rows, 0));
+    // A count near 2^32 does not round past maxInt(u32).
+    const most = std.math.maxInt(u32);
+    try equal(Window{ .first = most - 1, .end = most }, visible_window(1e30, 24, 240, most, 0));
 }
 
 test "titan: data grid columns clamp their width and move without row data" {

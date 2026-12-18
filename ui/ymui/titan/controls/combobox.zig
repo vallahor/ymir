@@ -195,7 +195,13 @@ pub fn Combobox(comptime Spec: type) type {
             var match_disabled: [OPTIONS_MAX]bool = undefined;
             var count = collect(&options, memory.query(), &matches, &match_disabled);
             if (status.focused and !disabled) {
-                const key_response = handle_keys(ui, &options, memory, matches[0..count], match_disabled[0..count]);
+                const key_response = handle_keys(
+                    ui,
+                    &options,
+                    memory,
+                    matches[0..count],
+                    match_disabled[0..count],
+                );
                 if (key_response != .none) response = key_response;
                 if (response == .query_changed) {
                     count = collect(&options, memory.query(), &matches, &match_disabled);
@@ -216,7 +222,8 @@ pub fn Combobox(comptime Spec: type) type {
                 .loading = options.loading,
             };
             const root = resolve(cx, variant, size, interaction, .root, &options.overrides);
-            const root_id = try cx.core.open_part(src, options.key, &root);
+            // `id` (the call site and key) names the input box; the root takes a key made from it.
+            const root_id = try cx.core.open_part(@src(), .{ .number = @backingInt(id) }, &root);
             defer cx.core.close_box();
             cx.record(root_id, component_name, @tagName(variant), size, interaction, "root", &root);
             const input = resolve(cx, variant, size, interaction, .input, &options.overrides);
@@ -228,7 +235,15 @@ pub fn Combobox(comptime Spec: type) type {
                     .state = interaction,
                 });
                 defer cx.core.close_box();
-                cx.record(id, component_name, @tagName(variant), size, interaction, "input", &input);
+                cx.record(
+                    id,
+                    component_name,
+                    @tagName(variant),
+                    size,
+                    interaction,
+                    "input",
+                    &input,
+                );
                 try cx.core.push_element_scope(id);
                 defer cx.core.pop_element_scope(id);
                 if (parts.slot_of(Cx, Part, &options.slots, .input)) |slot| {
@@ -241,7 +256,16 @@ pub fn Combobox(comptime Spec: type) type {
             if (memory.open and !disabled) {
                 try cx.core.push_element_scope(id);
                 defer cx.core.pop_element_scope(id);
-                const picked = try show_popup(cx, size, variant, &options, memory, id, matches[0..count], match_disabled[0..count]);
+                const picked = try show_popup(
+                    cx,
+                    size,
+                    variant,
+                    &options,
+                    memory,
+                    id,
+                    matches[0..count],
+                    match_disabled[0..count],
+                );
                 if (picked) |index| response = select(memory, &options, index);
             }
             return response;
@@ -413,7 +437,15 @@ pub fn Combobox(comptime Spec: type) type {
                 } else {
                     const text = if (options.loading) options.loading_text else options.empty_text;
                     const empty_id = try cx.core.text(@src(), .none, text, &empty);
-                    cx.record(empty_id, component_name, @tagName(variant), size, base, "empty", &empty);
+                    cx.record(
+                        empty_id,
+                        component_name,
+                        @tagName(variant),
+                        size,
+                        base,
+                        "empty",
+                        &empty,
+                    );
                 }
                 return null;
             }
@@ -439,7 +471,8 @@ pub fn Combobox(comptime Spec: type) type {
                 if (parts.slot_of(Cx, Part, &options.slots, .item)) |slot| {
                     try slot.invoke(cx, .{ .part = .item, .style = &item, .state = state });
                 } else {
-                    _ = try cx.core.text(@src(), .{ .number = index }, options.options[index], &item);
+                    const label = options.options[index];
+                    _ = try cx.core.text(@src(), .{ .number = index }, label, &item);
                 }
             }
             return picked;

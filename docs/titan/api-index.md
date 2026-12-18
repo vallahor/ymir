@@ -668,31 +668,31 @@ titan.containers.data_grid.sort_order | fn | ui/ymui/titan/containers/data_grid.
 titan.containers.data_grid.Window | struct | ui/ymui/titan/containers/data_grid.zig:88 | const Window = struct { first, end } | The rows to draw: `first` (inclusive) to `end` (exclusive).
 titan.containers.data_grid.Window.len | fn | ui/ymui/titan/containers/data_grid.zig:92 | fn len(window: Window) u32
 titan.containers.data_grid.visible_window | fn | ui/ymui/titan/containers/data_grid.zig:99 | fn visible_window(scroll_y: f32, row_height: f32, viewport_height: f32, row_count: u32, overscan: u32) Window | The rows a viewport shows, in O(1): the first row under `scroll_y`, then enough rows to fill
-titan.containers.data_grid.Column | struct | ui/ymui/titan/containers/data_grid.zig:119 | const Column = struct { title, width, min_width, max_width, sortable }
-titan.containers.data_grid.ColumnLayout | struct | ui/ymui/titan/containers/data_grid.zig:128 | const ColumnLayout = struct { count, widths, order } | Column widths and the visual order of the columns. The row data never moves.
-titan.containers.data_grid.ColumnLayout.init | fn | ui/ymui/titan/containers/data_grid.zig:134 | fn init(columns: []const Column) ColumnLayout
-titan.containers.data_grid.ColumnLayout.resize | fn | ui/ymui/titan/containers/data_grid.zig:146 | fn resize(layout: *ColumnLayout, columns: []const Column, column: u32, width: f32) f32 | Sets the width of data column `column`, clamped to its limits. Returns the new width.
-titan.containers.data_grid.ColumnLayout.move | fn | ui/ymui/titan/containers/data_grid.zig:155 | fn move(layout: *ColumnLayout, from: u32, to: u32) void | Moves the column at visual place `from` to visual place `to`; the others shift.
-titan.containers.data_grid.ColumnLayout.total_width | fn | ui/ymui/titan/containers/data_grid.zig:168 | fn total_width(layout: *const ColumnLayout) f32 | The total width of all columns.
-titan.containers.data_grid.CellSource | struct | ui/ymui/titan/containers/data_grid.zig:177 | const CellSource = struct { context, text } | The text of one cell; the caller keeps the bytes alive for the frame. Only read during the
-titan.containers.data_grid.DataGrid | fn | ui/ymui/titan/containers/data_grid.zig:219 | fn DataGrid(comptime Spec: type) type
-titan.containers.data_grid.DataGrid.Part | alias | ui/ymui/titan/containers/data_grid.zig:221 | const Part = catalog.DataGridPart
-titan.containers.data_grid.DataGrid.Variant | alias | ui/ymui/titan/containers/data_grid.zig:222 | const Variant = catalog.DataGridVariant
-titan.containers.data_grid.DataGrid.Cx | const | ui/ymui/titan/containers/data_grid.zig:223 | const Cx = ds.DsContext(Spec)
-titan.containers.data_grid.DataGrid.Overrides | const | ui/ymui/titan/containers/data_grid.zig:224 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
-titan.containers.data_grid.DataGrid.Slots | const | ui/ymui/titan/containers/data_grid.zig:225 | const Slots = parts.PartSlots(Cx, Part)
-titan.containers.data_grid.DataGrid.a11y_role | const | ui/ymui/titan/containers/data_grid.zig:226 | const a11y_role: ymui.command.Semantic = .table
-titan.containers.data_grid.DataGrid.row_role | const | ui/ymui/titan/containers/data_grid.zig:227 | const row_role: ymui.command.Semantic = .row
-titan.containers.data_grid.DataGrid.column_header_role | const | ui/ymui/titan/containers/data_grid.zig:228 | const column_header_role: ymui.command.Semantic = .heading
-titan.containers.data_grid.DataGrid.cell_role | const | ui/ymui/titan/containers/data_grid.zig:229 | const cell_role: ymui.command.Semantic = .cell
-titan.containers.data_grid.DataGrid.component_name | const | ui/ymui/titan/containers/data_grid.zig:230 | const component_name = "data_grid"
-titan.containers.data_grid.DataGrid.Resized | struct | ui/ymui/titan/containers/data_grid.zig:232 | const Resized = struct { column, width }
-titan.containers.data_grid.DataGrid.Reordered | struct | ui/ymui/titan/containers/data_grid.zig:233 | const Reordered = struct { from, to }
-titan.containers.data_grid.DataGrid.Activated | struct | ui/ymui/titan/containers/data_grid.zig:234 | const Activated = struct { row, column }
-titan.containers.data_grid.DataGrid.Response | union | ui/ymui/titan/containers/data_grid.zig:238 | const Response = union(enum) { none, sorted, resized, reordered, selected, activated } | What happened this frame. Rows are data rows (after `row_order`), columns are data
-titan.containers.data_grid.DataGrid.Memory | struct | ui/ymui/titan/containers/data_grid.zig:248 | const Memory = struct { layout, sort, scroll_y, active, selected, resize, resize_column, resize_width } | The kept state of one grid.
-titan.containers.data_grid.DataGrid.Options | struct | ui/ymui/titan/containers/data_grid.zig:260 | const Options = struct { label, columns, row_count, cells, row_order, row_height, viewport_height, overscan, selection, key, tag, variant, size, disabled, ov...
-titan.containers.data_grid.DataGrid.show | fn | ui/ymui/titan/containers/data_grid.zig:282 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response
+titan.containers.data_grid.Column | struct | ui/ymui/titan/containers/data_grid.zig:122 | const Column = struct { title, width, min_width, max_width, sortable }
+titan.containers.data_grid.ColumnLayout | struct | ui/ymui/titan/containers/data_grid.zig:131 | const ColumnLayout = struct { count, widths, order } | Column widths and the visual order of the columns. The row data never moves.
+titan.containers.data_grid.ColumnLayout.init | fn | ui/ymui/titan/containers/data_grid.zig:137 | fn init(columns: []const Column) ColumnLayout
+titan.containers.data_grid.ColumnLayout.resize | fn | ui/ymui/titan/containers/data_grid.zig:150 | fn resize(layout: *ColumnLayout, columns: []const Column, column: u32, width: f32) f32 | Sets the width of data column `column`, clamped to its limits. Returns the new width.
+titan.containers.data_grid.ColumnLayout.move | fn | ui/ymui/titan/containers/data_grid.zig:159 | fn move(layout: *ColumnLayout, from: u32, to: u32) void | Moves the column at visual place `from` to visual place `to`; the others shift.
+titan.containers.data_grid.ColumnLayout.total_width | fn | ui/ymui/titan/containers/data_grid.zig:172 | fn total_width(layout: *const ColumnLayout) f32 | The total width of all columns.
+titan.containers.data_grid.CellSource | struct | ui/ymui/titan/containers/data_grid.zig:181 | const CellSource = struct { context, text } | The text of one cell; the caller keeps the bytes alive for the frame. Only read during the
+titan.containers.data_grid.DataGrid | fn | ui/ymui/titan/containers/data_grid.zig:223 | fn DataGrid(comptime Spec: type) type
+titan.containers.data_grid.DataGrid.Part | alias | ui/ymui/titan/containers/data_grid.zig:225 | const Part = catalog.DataGridPart
+titan.containers.data_grid.DataGrid.Variant | alias | ui/ymui/titan/containers/data_grid.zig:226 | const Variant = catalog.DataGridVariant
+titan.containers.data_grid.DataGrid.Cx | const | ui/ymui/titan/containers/data_grid.zig:227 | const Cx = ds.DsContext(Spec)
+titan.containers.data_grid.DataGrid.Overrides | const | ui/ymui/titan/containers/data_grid.zig:228 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.containers.data_grid.DataGrid.Slots | const | ui/ymui/titan/containers/data_grid.zig:229 | const Slots = parts.PartSlots(Cx, Part)
+titan.containers.data_grid.DataGrid.a11y_role | const | ui/ymui/titan/containers/data_grid.zig:230 | const a11y_role: ymui.command.Semantic = .table
+titan.containers.data_grid.DataGrid.row_role | const | ui/ymui/titan/containers/data_grid.zig:231 | const row_role: ymui.command.Semantic = .row
+titan.containers.data_grid.DataGrid.column_header_role | const | ui/ymui/titan/containers/data_grid.zig:232 | const column_header_role: ymui.command.Semantic = .heading
+titan.containers.data_grid.DataGrid.cell_role | const | ui/ymui/titan/containers/data_grid.zig:233 | const cell_role: ymui.command.Semantic = .cell
+titan.containers.data_grid.DataGrid.component_name | const | ui/ymui/titan/containers/data_grid.zig:234 | const component_name = "data_grid"
+titan.containers.data_grid.DataGrid.Resized | struct | ui/ymui/titan/containers/data_grid.zig:236 | const Resized = struct { column, width }
+titan.containers.data_grid.DataGrid.Reordered | struct | ui/ymui/titan/containers/data_grid.zig:237 | const Reordered = struct { from, to }
+titan.containers.data_grid.DataGrid.Activated | struct | ui/ymui/titan/containers/data_grid.zig:238 | const Activated = struct { row, column }
+titan.containers.data_grid.DataGrid.Response | union | ui/ymui/titan/containers/data_grid.zig:242 | const Response = union(enum) { none, sorted, resized, reordered, selected, activated } | What happened this frame. Rows are data rows (after `row_order`), columns are data
+titan.containers.data_grid.DataGrid.Memory | struct | ui/ymui/titan/containers/data_grid.zig:252 | const Memory = struct { layout, sort, scroll_y, active, selected, resize, resize_column, resize_width } | The kept state of one grid.
+titan.containers.data_grid.DataGrid.Options | struct | ui/ymui/titan/containers/data_grid.zig:264 | const Options = struct { label, columns, row_count, cells, row_order, row_height, viewport_height, overscan, selection, key, tag, variant, size, disabled, ov...
+titan.containers.data_grid.DataGrid.show | fn | ui/ymui/titan/containers/data_grid.zig:286 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response
 titan.containers.data_grid | module | ui/ymui/titan/containers/root.zig:6 | const data_grid = @import("data_grid.zig")
 titan.containers.DataGrid | alias | ui/ymui/titan/containers/root.zig:7 | const DataGrid = data_grid.DataGrid
 titan.containers.DataGridColumn | alias | ui/ymui/titan/containers/root.zig:8 | const DataGridColumn = data_grid.Column
