@@ -2419,7 +2419,7 @@ fn more_composition(width: f32, density: f32) !void {
     try testing.expectEqual(hit.y - 4, bar.y + bar.height);
     try testing.expectEqual(hit.center().x, bar.center().x);
     var x = bar.x + 3;
-    for ([_][]const u8{ "Skills (0)", "Plugins", "Payload", "Usage" }) |label| {
+    for ([_][]const u8{ "Skills (0)", "Plugins", "Payload", "Usage", "Profiler" }) |label| {
         const box = for (opened.commands) |cmd| {
             if (cmd.kind == .text and bar.contains(cmd.box.center()) and
                 std.mem.eql(u8, opened.bytes(cmd.kind.text.text), label)) break cmd.box;
@@ -2447,7 +2447,7 @@ test "status_more: Usage pill opens popover, toggles Session/Project and opens S
     try open_more(&screen);
     const ctx = screen.ctx;
     try testing.expect(ctx.find_tag("status_more_usage") != null);
-    try testing.expect(ctx.find_tag("status_more_profiler") == null);
+    try testing.expect(ctx.find_tag("status_more_profiler") != null);
 
     // Clicking Usage opens the anchored popover on Session scope and requests a fetch.
     try screen.t.click_tag(ctx, "status_more_usage");
@@ -3336,4 +3336,218 @@ test "model picker: opens immediately from loading state or cached catalog while
     try testing.expect(screen.ctx.find_tag("palette") != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "Cached Opus") != null);
     try testing.expectEqual(Intent.palette_load, app.take_intent());
+}
+
+test "profiler: opens from status_more_profiler, renders empty state, and closes on Escape" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer screen.deinit();
+    try open_more(&screen);
+    const ctx = screen.ctx;
+    try testing.expect(ctx.find_tag("status_more_profiler") != null);
+
+    try screen.t.click_tag(ctx, "status_more_profiler");
+    try screen.settle();
+    try testing.expect(screen.app.profiler.open);
+    try testing.expect(ctx.find_tag("status_more_menu") == null);
+    try testing.expect(ctx.find_tag("profiler_modal") != null);
+    try testing.expect(ctx.find_tag("profiler_kpis") != null);
+    try testing.expect(ctx.find_tag("profiler_empty") != null);
+
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.profiler.open);
+    try testing.expect(ctx.find_tag("profiler_modal") == null);
+}
+
+test "profiler: populated snapshot tabs, Refresh, Live toggle, Fit, and Escape close" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const msg1 = try std.json.parseFromSlice(wire.Value, gpa, "{\"text\":\"inspect\"}", .{});
+    defer msg1.deinit();
+    const tc = try std.json.parseFromSlice(
+        wire.Value,
+        gpa,
+        "{\"tool\":\"read\",\"args\":{\"path\":\"a.zig\"},\"output\":\"ok\"}",
+        .{},
+    );
+    defer tc.deinit();
+    const a1 = try std.json.parseFromSlice(wire.Value, gpa, "{\"text\":\"done\"}", .{});
+    defer a1.deinit();
+    const msg2 = try std.json.parseFromSlice(wire.Value, gpa, "{\"text\":\"again\"}", .{});
+    defer msg2.deinit();
+
+    const items = [_]wire.Item{
+        .{
+            .id = "p1",
+            .turn = "turn-1",
+            .kind = .user_message,
+            .status = .completed,
+            .data = msg1.value,
+        },
+        .{
+            .id = "p2",
+            .turn = "turn-1",
+            .kind = .tool_call,
+            .status = .completed,
+            .data = tc.value,
+        },
+        .{
+            .id = "p3",
+            .turn = "turn-1",
+            .kind = .agent_message,
+            .status = .completed,
+            .data = a1.value,
+        },
+        .{
+            .id = "p4",
+            .turn = "turn-2",
+            .kind = .user_message,
+            .status = .completed,
+            .data = msg2.value,
+        },
+    };
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    try screen.app.timeline.load(scratch.allocator(), .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "s-prof", .status = .idle, .last_seq = 1 },
+        .items = &items,
+    });
+    screen.app.status.update_stats(.{
+        .context_tokens = 42_000,
+        .context_window = 200_000,
+    });
+    screen.app.status.input = 35_000;
+    screen.app.status.output = 7_000;
+    try screen.settle();
+    try open_more(&screen);
+    try screen.t.click_tag(ctx, "status_more_profiler");
+    try screen.settle();
+    try testing.expect(screen.app.profiler.open);
+    try testing.expect(ctx.find_tag("profiler_empty") == null);
+    try testing.expect(ctx.find_tag("profiler_kpis") != null);
+    try testing.expect(ctx.find_tag("profiler_turn_strip") != null);
+    try testing.expect(ctx.find_tag("profiler_timeline_body") != null);
+    try testing.expect(ctx.find_tag("profiler_context_plot") != null);
+    try testing.expect(ctx.find_tag("profiler_zone_detail") != null);
+    const body_id = ctx.find_tag("profiler_body_content") orelse return error.TagNotFound;
+    const body_box = ctx.box_of(body_id) orelse return error.BoxMissing;
+    try testing.expect(body_box.height > 0);
+
+    // Switch through Tools, Runs, Audit, and back to Timeline.
+    try screen.t.click_tag(ctx, "profiler_tab_tools");
+    try screen.settle();
+    try testing.expectEqual(@import("profiler_view.zig").Tab.tools, screen.app.profiler.active_tab);
+    try testing.expect(ctx.find_tag("profiler_tools_body") != null);
+
+    try screen.t.click_tag(ctx, "profiler_tab_runs");
+    try screen.settle();
+    try testing.expectEqual(@import("profiler_view.zig").Tab.runs, screen.app.profiler.active_tab);
+    try testing.expect(ctx.find_tag("profiler_runs_body") != null);
+
+    try screen.t.click_tag(ctx, "profiler_tab_audit");
+    try screen.settle();
+    try testing.expectEqual(@import("profiler_view.zig").Tab.audit, screen.app.profiler.active_tab);
+    try testing.expect(ctx.find_tag("profiler_audit_body") != null);
+
+    try screen.t.click_tag(ctx, "profiler_tab_timeline");
+    try screen.settle();
+    try testing.expectEqual(
+        @import("profiler_view.zig").Tab.timeline,
+        screen.app.profiler.active_tab,
+    );
+
+    // Click Refresh, toggle Live, Zoom +, and Fit.
+    try screen.t.click_tag(ctx, "profiler_refresh");
+    try screen.settle();
+    try testing.expect(!screen.app.ui_state.settings.profiler_live);
+    try screen.t.click_tag(ctx, "profiler_live");
+    try screen.settle();
+    try testing.expect(screen.app.ui_state.settings.profiler_live);
+    try screen.t.click_tag(ctx, "profiler_zoom_in");
+    try screen.settle();
+    try testing.expectEqual(@as(u8, 2), screen.app.profiler.zoom_level);
+    try screen.t.click_tag(ctx, "profiler_fit");
+    try screen.settle();
+    try testing.expectEqual(@as(u8, 1), screen.app.profiler.zoom_level);
+
+    // Escape closes the modal cleanly.
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.profiler.open);
+}
+test "profiler modal: scrollable body measures intrinsic height and scrolls overflowing rows" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1280, .height = 600 }, 1));
+    defer screen.deinit();
+    const ctx = screen.ctx;
+
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const alloc = scratch.allocator();
+
+    var items: std.ArrayList(wire.Item) = .empty;
+    var parsed_list: std.ArrayList(std.json.Parsed(wire.Value)) = .empty;
+    defer for (parsed_list.items) |*p| p.deinit();
+
+    const msg = try std.json.parseFromSlice(wire.Value, gpa, "{\"text\":\"run many tools\"}", .{});
+    defer msg.deinit();
+    try items.append(alloc, .{
+        .id = "s-u1",
+        .turn = "turn-1",
+        .kind = .user_message,
+        .status = .completed,
+        .data = msg.value,
+    });
+
+    for (0..30) |i| {
+        const json_text = try alloc.print(
+            "{{\"tool\":\"tool_{d:0>2}\",\"args\":{{\"path\":\"f{d}.zig\"}},\"output\":\"ok\"}}",
+            .{ i, i },
+        );
+        const parsed = try std.json.parseFromSlice(wire.Value, gpa, json_text, .{});
+        try parsed_list.append(alloc, parsed);
+        try items.append(alloc, .{
+            .id = try alloc.print("s-t{d}", .{i}),
+            .turn = "turn-1",
+            .kind = .tool_call,
+            .status = .completed,
+            .data = parsed.value,
+        });
+    }
+
+    try screen.app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "s-prof-scroll", .status = .idle, .last_seq = 1 },
+        .items = items.items,
+    });
+    try screen.settle();
+    try open_more(&screen);
+    try screen.t.click_tag(ctx, "status_more_profiler");
+    try screen.settle();
+
+    try screen.t.click_tag(ctx, "profiler_tab_tools");
+    try screen.settle();
+
+    const scroll_id = ctx.find_tag("profiler_scroll") orelse return error.TagNotFound;
+    const content_id = ctx.find_tag("profiler_body_content") orelse return error.TagNotFound;
+    const scroll_box = ctx.box_of(scroll_id) orelse return error.BoxMissing;
+    const before_box = ctx.box_of(content_id) orelse return error.BoxMissing;
+    try testing.expect(scroll_box.height > 0);
+    try testing.expect(before_box.height > scroll_box.height);
+
+    try screen.t.push(.{ .wheel = .{
+        .position = .{
+            .x = scroll_box.x + scroll_box.width / 2,
+            .y = scroll_box.y + scroll_box.height / 2,
+        },
+        .delta = .{ .x = 0, .y = 6 },
+    } });
+    try screen.settle();
+
+    const after_box = ctx.box_of(content_id) orelse return error.BoxMissing;
+    try testing.expect(after_box.y < before_box.y);
 }

@@ -43,6 +43,7 @@ const timeline_layout = @import("timeline_layout.zig");
 const plan_view_file = @import("plan_view.zig");
 const requests_view_file = @import("requests_view.zig");
 const plan_popup_file = @import("plan_popup.zig");
+const profiler_view = @import("profiler_view.zig");
 const toasts_file = @import("toasts.zig");
 const dialogs_file = @import("dialogs.zig");
 const EndSession = @import("EndSession.zig");
@@ -787,6 +788,7 @@ pub const App = struct {
     fork_before_item_len: u8 = 0,
     quit_dialog: QuitDialog = .{},
     layout_dialog: LayoutDialog = .{},
+    profiler: profiler_view.ProfilerView = .{},
     pending_dock_command: palette_file.CommandHook = .none,
     quit_subagents_changed: bool = false,
     /// True when attached to a remote server: quit forces Keep (src/gui/app_quit.odin:34).
@@ -933,6 +935,7 @@ pub const App = struct {
         app.sandbox_view.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
         app.usage_page.deinit();
+        app.profiler.deinit();
         app.install_skills.deinit(app.gpa);
         state_file.free_list(app.gpa, &app.hidden_projects);
         state_file.free_list(app.gpa, &app.hidden_status);
@@ -2442,6 +2445,10 @@ pub const App = struct {
 
     /// Cmd+W: closes Usage or Settings first, else the active subagent tab; never closes Main.
     pub fn close_key(app: *App, ctx: *Context) bool {
+        if (app.profiler.open) {
+            app.profiler.close(ctx);
+            return true;
+        }
         if (app.usage_page.shown) {
             app.usage_page.close(ctx);
             return true;
@@ -4077,7 +4084,8 @@ pub const App = struct {
         }
         const had_card = app.card.request().len > 0 and !app.card.answered;
         const composer_typing_allowed = app.focus == .composer and !subagent_view and
-            !app.quit_dialog.open and !app.cleanup.open and !app.layout_dialog.open;
+            !app.quit_dialog.open and !app.cleanup.open and !app.layout_dialog.open and
+            !app.profiler.open;
         if (composer_typing_allowed and !had_card) {
             app.card.note_typing(ctx, true);
         }
@@ -4213,9 +4221,49 @@ pub const App = struct {
                 }
             }
         }
+        const profiler_modal = titan.components.Dialog.new().inset(margin)
+            .max_size(profiler_view.ProfilerView.modal_max_size(frame_metrics))
+            .padding(.none).tag("profiler_modal").close_on_escape(false);
+        const profiler = try profiler_modal.begin(ctx, @src(), &app.profiler.open);
+        if (profiler.card != null) {
+            defer profiler_modal.end(ctx);
+            for (ctx.frame_events()) |*event| {
+                if (event.handled or event.data != .key) continue;
+                const key = event.data.key;
+                if (key.action == .press and key.code == .codepoint and
+                    key.codepoint == 'w' and key.mods.is_command())
+                {
+                    ctx.handle(event, @src());
+                    _ = app.close_key(ctx);
+                    return;
+                }
+            }
+            app.show_theme(ctx);
+            _ = try app.profiler.draw(
+                ctx,
+                app.gpa,
+                &app.ui_state.settings.profiler_live,
+                app.profiler_source(),
+                profiler.size.width,
+                profiler.size.height,
+            );
+            if (app.profiler.open) {
+                for (ctx.frame_events()) |*event| {
+                    if (event.handled or event.data != .key) continue;
+                    const key = event.data.key;
+                    if (key.action == .press and key.code == .escape) {
+                        ctx.handle(event, @src());
+                        app.profiler.close(ctx);
+                        break;
+                    }
+                }
+            }
+        }
         // The workspace still draws. Only the modal and end-of-frame focus/scroll see input.
         const events = ctx.events.items;
-        if (settings.card != null or usage.card != null) ctx.events.items.len = 0;
+        if (settings.card != null or usage.card != null or profiler.card != null) {
+            ctx.events.items.len = 0;
+        }
         defer ctx.events.items = events;
         // The grammar card waits while a request's card shows. Its notice takes no key: the
         // prompt keeps them.
@@ -4302,7 +4350,7 @@ pub const App = struct {
             }
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
-            app.end_session.open or app.layout_dialog.open;
+            app.end_session.open or app.layout_dialog.open or app.profiler.open;
         var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]titan.metrics.Rect = undefined;
         const splitter_skips = if (!app.panel_maxed)
             frame_layout.splitter_rects(
@@ -4753,6 +4801,7 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .subscription => app.open_subscription_settings(ctx),
+            .profiler => app.open_profiler(ctx),
             .none => {},
             .opened, .compact, .compress, .held_continue => unreachable,
         }
@@ -4763,6 +4812,25 @@ pub const App = struct {
         app.skills.close();
         app.show_settings_window(ctx, .providers);
         if (app.settings_window.shown) app.palette.providers.open_native_subscription();
+    }
+    fn profiler_source(app: *const App) profiler_view.Source {
+        return .{
+            .session_id = app.current() orelse "",
+            .model = app.status.model(),
+            .timeline = &app.timeline,
+            .subagents = &app.subagents,
+            .status = &app.status,
+        };
+    }
+
+    pub fn open_profiler(app: *App, ctx: *Context) void {
+        app.status.more.close();
+        app.skills.close();
+        app.profiler.open_modal(app.gpa, app.profiler_source()) catch |err| {
+            std.log.warn("Could not open profiler: {t}", .{err});
+            return;
+        };
+        ctx.refresh(@src());
     }
 
     /// A press outside the skills popup closes it, and nothing under it takes the press. A
@@ -6938,7 +7006,7 @@ pub const App = struct {
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
                 app.focus == .composer and !app.layout_dialog.open and
-                !app.settings_window.shown and !app.usage_page.shown and
+                !app.settings_window.shown and !app.usage_page.shown and !app.profiler.open and
                 !app.diff.body.comment_open and
                 !app.files.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
@@ -7072,7 +7140,7 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
-            .subscription => unreachable,
+            .subscription, .profiler => unreachable,
             .compact => _ = app.compact_now(ctx.now_ms),
             .compress => {
                 app.toasts.push(
@@ -7112,6 +7180,7 @@ pub const App = struct {
             )) |choice| switch (choice) {
                 .skill => |skill| try app.skills_choice(ctx, skill),
                 .subscription => app.open_subscription_settings(ctx),
+                .profiler => app.open_profiler(ctx),
             };
         }
     }

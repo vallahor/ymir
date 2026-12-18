@@ -44,6 +44,7 @@ pub const subagents = @import("subagents.zig");
 pub const workflow_opening = @import("workflow_opening.zig");
 pub const plan_view = @import("plan_view.zig");
 pub const plan_popup = @import("plan_popup.zig");
+pub const profiler_view = @import("profiler_view.zig");
 pub const requests_view = @import("requests_view.zig");
 pub const CodeChecks = @import("CodeChecks.zig");
 pub const Rebuild = @import("Rebuild.zig");
@@ -134,6 +135,7 @@ test {
     _ = @import("start_view_test.zig");
     _ = @import("plan_popup_test.zig");
     _ = @import("plan_view_test.zig");
+    _ = @import("profiler_view.zig");
     _ = @import("image_pipeline_test.zig");
     _ = @import("attach_test.zig");
     _ = @import("dialogs_test.zig");

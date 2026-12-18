@@ -124,8 +124,9 @@ pub const Action = enum {
     compact,
     compress,
     held_continue,
+    profiler,
 };
-pub const Choice = union(enum) { skill: skills_menu.Choice, subscription };
+pub const Choice = union(enum) { skill: skills_menu.Choice, subscription, profiler };
 pub const Skills = enum { loading, empty, ready };
 
 pub fn focused(menu: StatusMore, ctx: *const Context) bool {
@@ -533,7 +534,7 @@ fn draw_gap(ctx: *Context, gap: f32) Error!void {
     try tree.lower(ctx, div().at(@src()).w(.{ .fixed = gap }));
 }
 
-const Tab = enum { skills, plugins, payload, usage };
+const Tab = enum { skills, plugins, payload, usage, profiler };
 /// The bar's height and its gap above the status row; the Skills list has the same gap
 /// above the bar.
 const BAR_HEIGHT = 30;
@@ -565,7 +566,7 @@ pub fn draw_bar(
     const scale = ctx.metrics.line / 20;
     var buffer: [32]u8 = undefined;
     const skills = std.mem.print(&buffer, "Skills ({d})", .{loaded}) catch unreachable;
-    const labels = [_][]const u8{ skills, "Plugins", "Payload", "Usage" };
+    const labels = [_][]const u8{ skills, "Plugins", "Payload", "Usage", "Profiler" };
     var widths: [labels.len]f32 = undefined;
     var width = 6 * scale;
     for (labels, &widths) |label, *extent| {
@@ -598,7 +599,7 @@ pub fn draw_bar(
     inline for (std.enums.values(Tab), 0..) |tab, i| {
         const id = try ctx.make_id(@src(), .{ .number = i });
         const usable = tab == .plugins or tab == .usage or tab == .payload or
-            (tab == .skills and availability == .ready);
+            tab == .profiler or (tab == .skills and availability == .ready);
         const hit = try titan.element.interact(ctx, @src(), id, .{ .disabled = !usable });
         if (hit.fired()) {
             switch (tab) {
@@ -634,6 +635,14 @@ pub fn draw_bar(
                         menu.invalidate_payload_layout();
                     }
                 },
+                .profiler => {
+                    picker.close();
+                    menu.plugins_open = false;
+                    menu.usage_open = false;
+                    menu.payload_open = false;
+                    menu.close();
+                    choice = .profiler;
+                },
             }
             ctx.refresh(@src());
         }
@@ -642,6 +651,7 @@ pub fn draw_bar(
             .plugins => menu.plugins_open,
             .usage => menu.usage_open,
             .payload => menu.payload_open,
+            .profiler => false,
         };
         const hot = hit.hovered or hit.ring;
         const chip_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
@@ -658,7 +668,7 @@ pub fn draw_bar(
                     "Loading skills…"
                 else
                     "No skills found for this project (Settings → Skills)",
-                .plugins, .usage, .payload => unreachable,
+                .plugins, .usage, .payload, .profiler => unreachable,
             })
             .side(.above)
             .show(ctx);

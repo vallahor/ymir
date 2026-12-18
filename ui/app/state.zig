@@ -192,6 +192,7 @@ pub const Settings = struct {
     reopen_default: bool = false,
     update_check: bool = false,
     update_url: []const u8 = "",
+    profiler_live: bool = false,
 };
 
 pub const StringList = std.ArrayList([]const u8);
