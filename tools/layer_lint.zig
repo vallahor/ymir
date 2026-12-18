@@ -27,10 +27,17 @@ const Layer = enum {
     screens,
 };
 
-/// The module names of the build that belong to a UI layer.
+/// The module names of the build that belong to a UI layer. `root` is the root file of the
+/// executable or test (an entry point), so only the platform may name it.
 const MODULE_LAYERS = std.StaticStringMap(Layer).initComptime(.{
     .{ "gui", .platform },
     .{ "tui", .platform },
+    .{ "root", .platform },
+    .{ "sdl", .platform },
+    .{ "vt", .platform },
+    .{ "stb_truetype", .platform },
+    .{ "fonts", .platform },
+    .{ "gui_build_options", .platform },
     .{ "ymui", .core },
     .{ "levi", .levi },
     .{ "titan", .titan },
@@ -40,8 +47,12 @@ const MODULE_LAYERS = std.StaticStringMap(Layer).initComptime(.{
 const Target = union(enum) {
     /// `std` or `builtin`.
     std_lib,
-    /// A module or a file that is not in a UI layer, or a path that leaves the UI folder.
+    /// A module or a file under the UI folder that is not in a UI layer.
     outside,
+    /// A file path that leaves the UI folder, is absolute, has a `\`, or passes a limit.
+    escaped_path,
+    /// An `@import` whose argument is not one plain string literal with no escape.
+    not_literal,
     layer: Layer,
 };
 
@@ -68,12 +79,14 @@ fn under(path: []const u8, dir: []const u8) bool {
 }
 
 /// Joins the folder of `from` and `relative`, and removes `.` and `..` parts. Null when the
-/// result leaves the UI folder or passes a limit.
+/// result leaves the UI folder, the path is absolute or has a `\`, or a limit is passed.
 fn resolve_file(
     buffer: *[PATH_BYTES_MAX]u8,
     from: []const u8,
     relative: []const u8,
 ) ?[]const u8 {
+    if (relative.len == 0 or relative[0] == '/') return null;
+    if (std.mem.findScalar(u8, relative, '\\') != null) return null;
     var parts: [DEPTH_MAX][]const u8 = undefined;
     var depth: u32 = 0;
     const dir = std.fs.path.dirnamePosix(from) orelse "";
@@ -107,7 +120,7 @@ fn target_of(from: []const u8, name: []const u8) Target {
         return .{ .layer = layer };
     }
     var buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const path = resolve_file(&buffer, from, name) orelse return .outside;
+    const path = resolve_file(&buffer, from, name) orelse return .escaped_path;
     const layer = layer_of(path) orelse return .outside;
     return .{ .layer = layer };
 }
@@ -116,12 +129,18 @@ fn target_of(from: []const u8, name: []const u8) Target {
 fn verdict(from: Layer, target: Target) Verdict {
     const to = switch (target) {
         .std_lib => return .allowed,
+        // An import the scan cannot place fails closed in every layer.
+        .escaped_path, .not_literal => return .forbidden,
         // Levi is pure: only `std`, `builtin` and its own files.
         .outside => return if (from == .levi) .forbidden else .allowed,
         .layer => |layer| layer,
     };
     return switch (from) {
-        .platform => .allowed,
+        // Levi serves the core and Titan, the app components serve the screens.
+        .platform => switch (to) {
+            .platform, .core, .titan, .screens => .allowed,
+            .levi, .app_components => .forbidden,
+        },
         .levi => if (to == .levi) .allowed else .forbidden,
         .core => switch (to) {
             .core, .levi => .allowed,
@@ -154,8 +173,6 @@ fn scan(path: []const u8, src: [:0]const u8, out: *std.Io.Writer) std.Io.Writer.
     var result: Result = .{};
     const from = layer_of(path) orelse return result;
     var tokens = std.zig.Tokenizer.init(src);
-    // 0: no import; 1: after `@import`; 2: after `@import(`.
-    var stage: u2 = 0;
     var line: u32 = 1;
     var counted: usize = 0;
     while (true) {
@@ -163,42 +180,51 @@ fn scan(path: []const u8, src: [:0]const u8, out: *std.Io.Writer) std.Io.Writer.
         switch (token.tag) {
             .eof => return result,
             .builtin => {
-                const name = src[token.loc.start..token.loc.end];
-                stage = if (std.mem.eql(u8, name, "@import")) 1 else 0;
-            },
-            .l_paren => stage = if (stage == 1) 2 else 0,
-            .string_literal => {
-                if (stage == 2) {
-                    const name = src[token.loc.start + 1 .. token.loc.end - 1];
-                    const target = target_of(path, name);
-                    switch (verdict(from, target)) {
-                        .allowed => {},
-                        .tracked => result.tracked += 1,
-                        .forbidden => {
-                            line += @intCast(std.mem.countScalar(
-                                u8,
-                                src[counted..token.loc.start],
-                                '\n',
-                            ));
-                            counted = token.loc.start;
-                            result.forbidden += 1;
-                            try out.print("ui/{s}:{d}: {t} must not import \"{s}\" ({s})\n", .{
-                                path, line, from, name, describe(target),
-                            });
-                        },
-                    }
+                if (!std.mem.eql(u8, src[token.loc.start..token.loc.end], "@import")) continue;
+                const name = import_name(&tokens, src);
+                const target: Target = if (name) |text| target_of(path, text) else .not_literal;
+                switch (verdict(from, target)) {
+                    .allowed => {},
+                    .tracked => result.tracked += 1,
+                    .forbidden => {
+                        line += @intCast(std.mem.countScalar(
+                            u8,
+                            src[counted..token.loc.start],
+                            '\n',
+                        ));
+                        counted = token.loc.start;
+                        result.forbidden += 1;
+                        try out.print("ui/{s}:{d}: {t} must not import \"{s}\" ({s})\n", .{
+                            path, line, from, name orelse "?", describe(target),
+                        });
+                    },
                 }
-                stage = 0;
             },
-            else => stage = 0,
+            else => {},
         }
     }
+}
+
+/// The name of `@import("name")` (an optional trailing comma is allowed). Null when the
+/// argument is anything else: an identifier, a `++`, a multiline string or an escape.
+fn import_name(tokens: *std.zig.Tokenizer, src: [:0]const u8) ?[]const u8 {
+    if (tokens.next().tag != .l_paren) return null;
+    const literal = tokens.next();
+    if (literal.tag != .string_literal) return null;
+    const name = src[literal.loc.start + 1 .. literal.loc.end - 1];
+    if (std.mem.findScalar(u8, name, '\\') != null) return null;
+    var close = tokens.next();
+    if (close.tag == .comma) close = tokens.next();
+    if (close.tag != .r_paren) return null;
+    return name;
 }
 
 fn describe(target: Target) []const u8 {
     return switch (target) {
         .std_lib => "std",
         .outside => "outside the layers Levi may import",
+        .escaped_path => "a path out of the UI folder",
+        .not_literal => "not one plain string literal",
         .layer => |layer| @tagName(layer),
     };
 }
@@ -389,9 +415,77 @@ test "layer lint: comments, plain strings and other builtins are not imports" {
         \\/// @import("titan")
         \\const b = "@import(\"ymui\")";
         \\const c = @embedFile("ymui");
-        \\const d = @import;
         \\const e = .{"ymui"};
     , 0, 0);
+}
+test "layer lint: an import that is not one plain string literal fails in each layer" {
+    const paths = [_][]const u8{
+        "gui/main.zig",     "ymui/kit/menu.zig",           "ymui/levi/flex.zig",
+        "ymui/titan/a.zig", "app/components/side_row.zig", "app/pages/hub.zig",
+    };
+    for (paths) |path| {
+        try expect_scan(path,
+            \\const a = @import(name);
+            \\const b = @import(("ymui"));
+            \\const c = @import("ym" ++ "ui");
+            \\const d = @import("\x79mui");
+            \\const e = @import(
+            \\    \\ymui
+            \\);
+            \\const f = @import(if (x) "a.zig" else "b.zig");
+            \\const g = @import;
+        , 7, 0);
+        try expect_scan(path,
+            \\const std = @import("std",);
+        , 0, 0);
+    }
+}
+
+test "layer lint: a path out of the UI folder or an absolute path fails in each layer" {
+    const paths = [_][]const u8{
+        "gui/main.zig",         "ymui/kit/menu.zig", "ymui/titan/controls/a.zig",
+        "app/components/a.zig", "app/pages/hub.zig",
+    };
+    for (paths) |path| {
+        try expect_scan(path,
+            \\const a = @import("../../../../ui/ymui/context.zig");
+            \\const b = @import("../../../../server/x.zig");
+            \\const c = @import("/ui/ymui/context.zig");
+            \\const d = @import("..\\context.zig");
+        , 4, 0);
+    }
+}
+
+test "layer lint: platform modules and root belong to the platform" {
+    try expect_scan("ymui/kit/menu.zig",
+        \\const a = @import("sdl");
+        \\const b = @import("vt");
+        \\const c = @import("stb_truetype");
+        \\const d = @import("fonts");
+        \\const e = @import("gui_build_options");
+        \\const f = @import("root");
+    , 6, 0);
+    try expect_scan("app/components/side_row.zig",
+        \\const root = @import("root");
+    , 1, 0);
+    try expect_scan("app/pages/hub.zig",
+        \\const sdl = @import("sdl");
+    , 1, 0);
+}
+
+test "layer lint: the platform never imports levi or the app components" {
+    try expect_scan("gui/main.zig",
+        \\const sdl = @import("sdl");
+        \\const ymui = @import("ymui");
+        \\const titan = @import("titan");
+        \\const app = @import("ymir_app");
+        \\const root = @import("root");
+    , 0, 0);
+    try expect_scan("tui/root.zig",
+        \\const a = @import("levi");
+        \\const b = @import("../ymui/levi/root.zig");
+        \\const c = @import("../app/components/root.zig");
+    , 3, 0);
 }
 
 test "layer lint: a forbidden import names its file and line" {
