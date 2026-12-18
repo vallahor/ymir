@@ -263,7 +263,8 @@ edits do not reintroduce solved failure modes:
    Insert, Multi-edit, Hits->files, Bulk replace-all & AST rename, Run argv from list, Parallel try,
    Fan-out skip/keep fail). Keep low-frequency or repo-configured details (`plan`, `workflow`
    management, `waits` & `run{}` bg jobs, `ask_user` kinds, full `done` rules, `Batch runs`, `git`
-   report mode, optional `check{}`/`tests{}`, and edge-case helper details) in deduplicated
+   report mode, optional `check{}`/`tests{}` schemas — named once in `system.zig`'s end-of-edit
+   guardrail — and edge-case helper details) in deduplicated
    on-demand `help{load="..."}` / `signature("...")` cards, and avoid leaking internal host/VM
    algorithm details (such as `"bottom-up"` edit sorting or TOON rendering internals).
 6. **Canary-tier probes + natural human-style tasks + Fable 5.2 review:** Include a weak/fast canary

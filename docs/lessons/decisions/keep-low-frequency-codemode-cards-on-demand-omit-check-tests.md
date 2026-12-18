@@ -1,4 +1,4 @@
-# Keep low-frequency codemode cards on demand, omit check/tests and host internals from fixed payloads
+# Keep low-frequency codemode cards on demand, omit check/tests schemas and host internals from tool descriptions
 
 - Created: 2026-12-18
 - Updated: 2026-12-18
@@ -14,9 +14,9 @@ Stuffing low-frequency cards, repo-configured wrappers, and host internals into 
 
 ## Fix
 
-- Keep low-frequency cards (plan, workflow management, waits/run bg jobs, ask_user kinds, full done rules, Batch runs, git report mode, edge-case helper notes) in deduplicated on-demand help{load="..."} / signature("...") cards with short inline stubs.
-- Omit repo-configured check{} and tests{} schemas from the fixed codemode tool description (keep live in VM/help); mention check{} and narrow tests{} concisely in the system prompt's end-of-edit verification guardrail so models skip reading test scripts and preserve speculative tests.
-- Never leak internal host/VM algorithms (bottom-up edit sorting, TOON rendering, scheduler/fallback internals) into fixed prompts.
+- Keep low-frequency cards (plan, workflow mgmt, waits/bg jobs, ask_user kinds, full done rules, Batch runs, git report) in on-demand help{}/signature() cards.
+- Omit check{} and tests{} schemas from the fixed tool description (keep live in VM/help); name them once in system.zig's end-of-edit guardrail so models do not read test scripts.
+- Never leak host/VM internals (bottom-up sorting, TOON rendering, scheduler/fallback) into fixed prompts.
 
 ## Where
 
