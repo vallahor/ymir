@@ -55,6 +55,9 @@ a source file.
    `InteractionState`; the recipe decides the look.
 6. `Response`: `union(enum)` or a closed enum of what happened this frame.
 7. Export it, add a story, add a harness test, then run `zig build titan_index`.
+8. L4 composed components (see `ui/app/components/status_card.zig` + `ymir_ds.zig`): call
+   `cx.theme.resolve_custom(...)`, record provenance with `cx.core.runtime.inspector.record(...)`,
+   open parts with `cx.core.open_part(...)`, and pass `const` pointers to `titan.parts.make_slot`.
 
 ## 4. Levi styles
 
@@ -79,15 +82,17 @@ a source file.
 
 - Pure layout: build a `levi.LayoutStore`, `levi.solve`, read rects
   (`ui/ymui/levi/conformance_test.zig`).
-- Frames: `titan.testing.TestHarness(App)`; query by role and name (`Query`), act with
-  `click`, `key`, `type_text`, `scroll`, `resize`, `set_scale`; check with `h.expect` and a
-  `Diagnostics` for the message.
+- Frames: `titan.testing.TestHarness(App)`; query by role and accessible name (`Query`, not raw
+  text nodes), act with `click` (returns `u32` frames), `key`, `type_text`, `scroll`, `resize`,
+  `set_scale`; check with `h.expect` and a `Diagnostics`. Pass `.unit = .cell` / `metrics = .cells`
+  for TUI harness runs.
 - Time: `VirtualClock` and `TestScheduler` move only when the test calls `advance`;
   `h.advance` fires due tasks in time order and draws at each. `animation` checks curves and
   `expect_idle` proves a settled window sleeps.
 - Equivalence: `oracle.expect_equivalent` (commands, hit zones, tab stops, a11y) for a cache or
-  a second path. Matrix: `story.matrix` over variants and states.
-- Iterate with `zig build check`; run the narrow test filter once when done.
+  a second path (settle the cold frame first before comparing!). Matrix: `story.matrix` over
+  variants and states.
+- Iterate with `zig build check`; run the narrow filter (`test_ymui`/`test_app`) once when done.
 
 ## 7. Zig 0.18 traps seen in this code
 
