@@ -12,6 +12,9 @@ pub const focus_trap = @import("focus_trap.zig");
 pub const dismiss = @import("dismiss.zig");
 pub const drag = @import("drag.zig");
 pub const positioner = @import("positioner.zig");
+pub const reduce_motion = @import("reduce_motion.zig");
+pub const motion = @import("motion.zig");
+pub const overscroll = @import("overscroll.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -24,4 +27,7 @@ test {
     _ = @import("dismiss.zig");
     _ = @import("drag.zig");
     _ = @import("positioner.zig");
+    _ = @import("reduce_motion.zig");
+    _ = @import("motion.zig");
+    _ = @import("overscroll.zig");
 }
