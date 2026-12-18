@@ -18,6 +18,7 @@ const lua_host = @import("../lua/host.zig");
 const lua_json = @import("../lua/json.zig");
 const lua_lib = @import("../lua/lib.zig");
 const lua_math = @import("../lua/lib_math.zig");
+const lua_meta = @import("../lua/meta.zig");
 const lua_parser = @import("../lua/parser.zig");
 const lua_value = @import("../lua/value.zig");
 const data_helpers = @import("../codemode/data_helpers.zig");
@@ -37,6 +38,12 @@ pub const STEP_BUDGET: u64 = 100_000;
 pub const MEM_LIMIT: usize = 16 << 20;
 /// Maximum nesting depth for child workflows started via `workflow.start{}`.
 pub const NESTED_DEPTH_MAX: u32 = 8;
+pub const NO_REPORT_FALLBACK_ERROR = "turn ended without done{} after host nudge";
+pub const NO_REPORT_DIAG_WITH_TEXT =
+    "child ended with plain text without calling done{} after host nudge; " ++
+    "final text preserved in result/answer";
+pub const NO_REPORT_DIAG_EMPTY =
+    "child ended without calling done{} after host nudge; no output captured";
 
 const RUNS_ARG_MAX: usize = 256;
 
@@ -887,10 +894,21 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
             .code
         else
             run_module.TaskKind.parse(kind_str) catch {
-                const msg = try ev.arena.print("subagent.start: unknown kind '{s}'", .{kind_str});
+                const msg = try ev.arena.print(
+                    "subagent.start: unknown kind '{s}' (valid: {s})",
+                    .{ kind_str, run_module.TaskKind.NAMES },
+                );
                 return lua_eval.throw(ev, msg);
             };
     };
+    const of_str = try opt_field_str(ev, tbl, "of", fn_name);
+    if (kind == .eval and of_str.len == 0) {
+        const msg = try ev.arena.print(
+            "{s}: of is required for eval stages (example: {s}{{task=\"...\", of=run_id}})",
+            .{ fn_name, fn_name },
+        );
+        return lua_eval.throw(ev, msg);
+    }
     const effort_str = try opt_field_str(ev, tbl, "effort", fn_name);
     const effort: ?provider_types.Effort = if (effort_str.len == 0)
         null
@@ -1361,8 +1379,10 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
     const JsonRun = struct {
         id: []const u8,
         state: []const u8,
+        cause: []const u8,
         result: []const u8,
         @"error": []const u8,
+        diagnostic: []const u8,
         status: []const u8,
         branch: []const u8,
         head: []const u8,
@@ -1371,11 +1391,29 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
     };
     var out_runs = try ev.arena.alloc(JsonRun, statuses.items.len);
     for (statuses.items, 0..) |st, i| {
+        const fallback_text = if (st.end_cause == .no_report and st.answer.len > 0)
+            st.answer
+        else
+            st.result;
+        const body = try child_body(rt.opts.db, ev.arena, st.id, fallback_text);
+        const err_text = if (st.end_cause == .no_report and st.@"error".len == 0)
+            NO_REPORT_FALLBACK_ERROR
+        else
+            st.@"error";
+        const diagnostic = if (st.end_cause == .no_report)
+            if (body.len > 0 or st.answer.len > 0)
+                NO_REPORT_DIAG_WITH_TEXT
+            else
+                NO_REPORT_DIAG_EMPTY
+        else
+            "";
         out_runs[i] = .{
             .id = st.id,
             .state = @tagName(st.state),
-            .result = try child_body(rt.opts.db, ev.arena, st.id, st.result),
-            .@"error" = st.@"error",
+            .cause = if (st.end_cause == .none) "" else @tagName(st.end_cause),
+            .result = body,
+            .@"error" = err_text,
+            .diagnostic = diagnostic,
             .status = if (st.status == .none) "" else @tagName(st.status),
             .branch = st.branch,
             .head = st.head,
@@ -1839,6 +1877,9 @@ fn setup_env(ev: *Eval) LuaError!void {
         ev.o.natives.items(.vals)[ni] = vals;
         try lua_value.raw_set_str(&ev.o, ev.arena, subagent, verb_name, func);
     }
+    const subagent_mt = try lua_value.new_table(&ev.o, ev.arena, 0, .none);
+    try lua_lib.set_fn(ev, subagent_mt, "__index", binding_subagent_unknown_verb);
+    lua_meta.set_metatable(ev, subagent, subagent_mt);
     try lua_value.raw_set_str(&ev.o, ev.arena, g, "subagent", lua_value.table_value(subagent));
     // Nested workflow table: `workflow.start{name=|path=|code=, args?, target?}`
     const wf_tbl = try lua_value.new_table(&ev.o, ev.arena, 0, .none);
@@ -1860,6 +1901,15 @@ fn setup_env(ev: *Eval) LuaError!void {
     try lua_lib.set_fn(ev, state_tbl, "mail", binding_state_mail);
     try lua_value.raw_set_str(&ev.o, ev.arena, g, "state", lua_value.table_value(state_tbl));
 
+    // Catch common mistaken global verb names (`oracle`, `explore`) with clear errors.
+    for ([_][]const u8{ "oracle", "explore" }) |bad_verb| {
+        const func = try lua_lib.builtin(ev, bad_verb, binding_unknown_global_verb);
+        const ni = ev.o.native_index(@backingInt(func.u.func));
+        const vals = try ev.arena.alloc(Value, 1);
+        vals[0] = try lua_value.str_copy(&ev.o, ev.arena, bad_verb);
+        ev.o.natives.items(.vals)[ni] = vals;
+        try lua_value.raw_set_str(&ev.o, ev.arena, g, bad_verb, func);
+    }
     // Pluggable deterministic verbs (ORCH-FIX)
     for (rt.opts.verbs, 0..) |handler, i| {
         const func = try lua_lib.builtin(ev, handler.name, binding_pluggable_verb);
@@ -1869,6 +1919,40 @@ fn setup_env(ev: *Eval) LuaError!void {
         ev.o.natives.items(.vals)[ni] = vals;
         try lua_value.raw_set_str(&ev.o, ev.arena, g, handler.name, func);
     }
+}
+fn binding_subagent_unknown_verb(
+    ev: *Eval,
+    args: []const Value,
+    _: FuncId,
+) LuaError![]const Value {
+    const key = if (args.len >= 2 and args[1].kind == .string)
+        lua_value.as_str(&ev.o, args[1])
+    else
+        "";
+    const msg = try ev.arena.print(
+        "subagent: unknown verb '{s}' (valid: start, {s})",
+        .{ key, run_module.TaskKind.NAMES },
+    );
+    return lua_eval.throw(ev, msg);
+}
+
+fn binding_unknown_global_verb(
+    ev: *Eval,
+    _: []const Value,
+    f: FuncId,
+) LuaError![]const Value {
+    const ni = ev.o.native_index(@backingInt(f));
+    const vals = ev.o.natives.items(.vals)[ni];
+    const name = if (vals.len == 1 and vals[0].kind == .string)
+        lua_value.as_str(&ev.o, vals[0])
+    else
+        "unknown";
+    const msg = try ev.arena.print(
+        "unknown workflow verb '{s}': use subagent.investigate{{task=...}} " ++
+            "or subagent.<kind>{{task=...}} (valid: {s})",
+        .{ name, run_module.TaskKind.NAMES },
+    );
+    return lua_eval.throw(ev, msg);
 }
 
 pub fn replay(gpa: Allocator, opts: Options) error{OutOfMemory}!Result {

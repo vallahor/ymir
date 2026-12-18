@@ -192,6 +192,7 @@ const TRANSPORT_ERROR_SUBSTRINGS = [_][]const u8{
     "there was a network issue connecting to the server",
     "unexpected eof",
     "stream idle timeout",
+    "stream_idle_timeout",
     "context deadline exceeded",
     "stream reading error",
     ": eof",
@@ -977,4 +978,25 @@ test "agy_db: step_type 17 inline media budget exceeded classifies as media_budg
         TurnVerification{ .silent_abort = .media_budget_exceeded },
         verify_db_path(gpa, db_path),
     );
+}
+
+test "agy_db: step_type 17 STREAM_IDLE_TIMEOUT after PLANNER_RESPONSE is transport_error" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const db_path = try create_temp_db(
+        gpa,
+        &tmp,
+        "planner-then-transport.db",
+        "CREATE TABLE steps (id INTEGER PRIMARY KEY, step_type INTEGER, status TEXT, data BLOB);" ++
+            "INSERT INTO steps VALUES (1, 15, 'PLANNER_RESPONSE', " ++
+            "CAST('{\"text\":\"partial planner output\"}' AS BLOB));" ++
+            "INSERT INTO steps VALUES (2, 17, 'ERROR', " ++
+            "CAST('STREAM_IDLE_TIMEOUT while streaming response' AS BLOB));",
+    );
+    defer gpa.free(db_path);
+
+    const verdict = verify_db_path(gpa, db_path);
+    try testing.expectEqual(TurnVerification{ .silent_abort = .transport_error }, verdict);
 }

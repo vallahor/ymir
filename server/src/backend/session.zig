@@ -1317,14 +1317,15 @@ fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
     self.start_attempts += 1;
     self.sent_rules_hash = null;
     self.acp_native_steer = false;
-    const resume_id: []const u8 = if (!fresh_session and
+    const child_resume_id: []const u8 = if (!fresh_session and
         (self.desc.wire == .stream_json or self.desc.wire == .codex_app_server))
         self.session_id
     else
         "";
+    const adapter_resume_id: []const u8 = if (!fresh_session) self.session_id else "";
 
     switch (self.child.start(.{
-        .@"resume" = resume_id,
+        .@"resume" = child_resume_id,
         .model = self.model,
         .effort = self.level,
         .fresh_session = fresh_session,
@@ -1335,7 +1336,7 @@ fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
             var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            if (self.desc.wire == .codex_app_server) {
+            if (self.desc.wire == .codex_app_server or self.desc.wire == .acp) {
                 _ = try self.adapter.encode(arena, .close);
             }
             const out = try self.adapter.encode(arena, .{
@@ -1343,7 +1344,7 @@ fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
                     .cwd = self.cwd,
                     .model = self.model,
                     .level = self.level,
-                    .@"resume" = resume_id,
+                    .@"resume" = adapter_resume_id,
                     .client_name = self.client_name,
                     .client_version = self.client_version,
                     .rules_block = if (self.desc.rules_place == .every_prompt)
@@ -1538,7 +1539,15 @@ fn on_ready(self: *Session, r: wire.ReadyEvent) Allocator.Error!void {
         }
     }
 
-    if (r.session_id.len > 0) try set_owned(self.gpa, &self.session_id, r.session_id);
+    if (r.session_id.len > 0) {
+        if (self.desc.wire == .acp and
+            self.session_id.len > 0 and
+            std.mem.eql(u8, self.session_id, r.session_id))
+        {
+            free_slice(self.gpa, &self.pending_handoff);
+        }
+        try set_owned(self.gpa, &self.session_id, r.session_id);
+    }
     self.acp_native_steer = r.mid_turn_steer;
     if (r.system_prompt_applied and self.rules_block.len > 0) {
         self.sent_rules_hash = hash_rules_block(self.rules_block);
@@ -3797,4 +3806,87 @@ test "backend_session: acp native steer survives prompt resolving before steer_p
     try sess.steer("s2", &.{.{ .text = "fallback queued" }});
     try testing.expect(!sess.acp_native_steer);
     try testing.expectEqual(@as(usize, 1), sess.steer_queue_len());
+}
+test "backend_session: acp restart re-initializes before session/resume and clears stale state" {
+    const desc = test_descriptor(.acp);
+
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var acp = try AcpAdapter.init(
+        testing.allocator,
+        AcpAdapter.DEFAULT_TOOL_NAME,
+        AcpAdapter.DEFAULT_LOGIN_HINT,
+    );
+    defer acp.deinit();
+    var sess = try Session.init(
+        testing.allocator,
+        &desc,
+        WireAdapter.from_acp(&acp),
+        child.ops(),
+        .{ .rules_block = "[ymir-rules]" },
+    );
+    defer sess.deinit();
+
+    try sess.open();
+    var buf: [256]u8 = undefined;
+    const init1 = std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":1," ++
+            "\"agentCapabilities\":{{\"sessionCapabilities\":{{\"resume\":{{}}}}}}}}}}",
+        .{acp.next_id},
+    ) catch unreachable;
+    try sess.on_line(init1);
+    const new1 = std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessionId\":\"sess-restart-1\"}}}}",
+        .{acp.next_id},
+    ) catch unreachable;
+    try sess.on_line(new1);
+    try testing.expectEqual(State.ready, sess.state);
+    try testing.expectEqualStrings("sess-restart-1", sess.session_id);
+    try testing.expect(acp.initialized);
+
+    // Leave a pending prompt call in flight, then simulate ACP child crash.
+    try sess.prompt("p1", &.{.{ .text = "before crash" }});
+    try testing.expectEqual(State.in_turn, sess.state);
+    try sess.on_exit(1, null, "crash");
+    try testing.expectEqual(State.idle, sess.state);
+
+    // Next prompt spawns a fresh ACP child: adapter must reset and send initialize first.
+    const before_restart = child.written.items.len;
+    try sess.prompt("p2", &.{.{ .text = "after crash" }});
+    try testing.expectEqual(State.starting, sess.state);
+    try testing.expect(!acp.initialized);
+    try testing.expectEqual(before_restart + 1, child.written.items.len);
+    const restart_first = child.written.items[before_restart];
+    try testing.expect(std.mem.find(u8, restart_first, "\"method\":\"initialize\"") != null);
+    try testing.expect(std.mem.find(u8, restart_first, "\"method\":\"session/resume\"") == null);
+
+    // After the restarted child replies to initialize, adapter sends session/resume.
+    const init2 = std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":1," ++
+            "\"agentCapabilities\":{{\"sessionCapabilities\":{{\"resume\":{{}}}}}}}}}}",
+        .{acp.next_id},
+    ) catch unreachable;
+    try sess.on_line(init2);
+    try testing.expect(acp.initialized);
+    try testing.expectEqual(before_restart + 2, child.written.items.len);
+    const resume_req = child.written.items[before_restart + 1];
+    try testing.expect(std.mem.find(u8, resume_req, "\"method\":\"session/resume\"") != null);
+    try testing.expect(std.mem.find(u8, resume_req, "\"sessionId\":\"sess-restart-1\"") != null);
+
+    // Once session/resume succeeds, session is back in_turn with the held prompt sent.
+    const resume_ok = std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}",
+        .{acp.next_id},
+    ) catch unreachable;
+    try sess.on_line(resume_ok);
+    try testing.expectEqual(State.in_turn, sess.state);
+    try testing.expectEqualStrings("sess-restart-1", sess.session_id);
+    try testing.expectEqual(before_restart + 3, child.written.items.len);
+    try testing.expect(
+        std.mem.find(u8, child.written.items[before_restart + 2], "after crash") != null,
+    );
 }

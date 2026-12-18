@@ -922,6 +922,7 @@ fn compile_spec(
             "local function _run_text(r)\n" ++
             "  if r.result and r.result ~= \"\" then return r.result end\n" ++
             "  if r.answer and r.answer ~= \"\" then return r.answer end\n" ++
+            "  if r.diagnostic and r.diagnostic ~= \"\" then return r.diagnostic end\n" ++
             "  return r.error or \"\"\n" ++
             "end\n" ++
             "local function _run_ok(r, is_review)\n" ++

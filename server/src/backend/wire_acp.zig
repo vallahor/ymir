@@ -27,6 +27,14 @@ pub const CONVERSATION_LOST_ERROR =
 pub const INLINE_MEDIA_BUDGET_ERROR =
     "Antigravity: conversation exceeded the 24 MiB inline media limit; " ++
     "a fresh conversation starts.";
+pub const STREAM_IDLE_STALL_WARN_THRESHOLD: u32 = 1;
+pub const STREAM_IDLE_STALL_ROLLOVER_THRESHOLD: u32 = 2;
+pub const STREAM_IDLE_MEDIA_WARN_ERROR =
+    "Antigravity: STREAM_IDLE_TIMEOUT with accumulated inline media; " ++
+    "consider a fresh conversation if stalls persist.";
+pub const STREAM_IDLE_MEDIA_ROLLOVER_ERROR =
+    "Antigravity: repeated STREAM_IDLE_TIMEOUT stalls with accumulated inline media; " ++
+    "a fresh conversation starts.";
 
 const AUTH_REQUIRED_CODE: i64 = -32000;
 const RESOURCE_NOT_FOUND_CODE: i64 = -32002;
@@ -44,6 +52,7 @@ const PendingCall = enum {
     initialize,
     authenticate,
     session_new,
+    session_resume,
     prompt,
     steer_prompt,
     set_model,
@@ -149,6 +158,10 @@ level_config: []u8 = &.{},
 rules_block: []u8 = &.{},
 supports_system_prompt_append: bool = false,
 supports_mid_turn_steer: bool = false,
+supports_session_resume: bool = false,
+resume_session_id: []u8 = &.{},
+inline_media_bytes: usize = 0,
+stream_idle_stalls: u32 = 0,
 initialized: bool = false,
 next_id: u64 = 0,
 pending_config: u32 = 0,
@@ -190,6 +203,7 @@ pub fn deinit(self: *AcpAdapter) void {
     free_slice(self.gpa, &self.current_level);
     free_slice(self.gpa, &self.level_config);
     free_slice(self.gpa, &self.rules_block);
+    free_slice(self.gpa, &self.resume_session_id);
     self.clear_auth_methods();
     self.auth_methods.deinit(self.gpa);
     self.clear_saved_options();
@@ -210,6 +224,17 @@ pub fn current_session_id(self: *const AcpAdapter) []const u8 {
 pub fn discovered_level_config(self: *const AcpAdapter) []const u8 {
     return self.level_config;
 }
+pub fn supports_resume(self: *const AcpAdapter) bool {
+    return self.supports_session_resume;
+}
+
+pub fn accumulated_inline_media_bytes(self: *const AcpAdapter) usize {
+    return self.inline_media_bytes;
+}
+
+pub fn stream_idle_stall_count(self: *const AcpAdapter) u32 {
+    return self.stream_idle_stalls;
+}
 
 /// Pure encoder: turns one normalized command into outbound ACP JSON-RPC lines.
 pub fn encode(
@@ -225,6 +250,7 @@ pub fn encode(
             try set_owned(self.gpa, &self.desired_model, start.model);
             try set_owned(self.gpa, &self.desired_level, start.level);
             try set_owned(self.gpa, &self.rules_block, start.rules_block);
+            try set_owned(self.gpa, &self.resume_session_id, start.@"resume");
 
             if (!self.initialized) {
                 const client_name = if (start.client_name.len > 0) start.client_name else "ymir";
@@ -247,10 +273,12 @@ pub fn encode(
             } else {
                 // Already initialized (e.g. L5 fold opening a fresh session on the same child).
                 free_slice(self.gpa, &self.session_id);
+                self.inline_media_bytes = 0;
+                self.stream_idle_stalls = 0;
                 self.clear_tools();
                 self.auth_attempts = 0;
                 self.auth_in_flight = false;
-                try self.append_session_new(arena, &lines);
+                try self.append_session_start(arena, &lines);
             }
         },
         .prompt => |prompt| {
@@ -336,6 +364,10 @@ pub fn encode(
             free_slice(self.gpa, &self.rules_block);
             self.supports_system_prompt_append = false;
             self.supports_mid_turn_steer = false;
+            self.supports_session_resume = false;
+            free_slice(self.gpa, &self.resume_session_id);
+            self.inline_media_bytes = 0;
+            self.stream_idle_stalls = 0;
             self.pending_calls.clearRetainingCapacity();
             self.clear_asks();
             self.clear_tools();
@@ -402,16 +434,17 @@ pub fn decode(
             self.auth_in_flight = false;
             self.apply_initialize_capabilities(res);
             try self.apply_auth_methods(res);
-            try self.append_session_new(arena, &replies);
+            try self.append_session_start(arena, &replies);
         },
         .authenticate => {
             self.auth_in_flight = false;
-            try self.append_session_new(arena, &replies);
+            try self.append_session_start(arena, &replies);
         },
-        .session_new => {
+        .session_new, .session_resume => {
             self.auth_attempts = 0;
             self.auth_in_flight = false;
             try self.decode_session_new_result(arena, res, &events, &replies);
+            free_slice(self.gpa, &self.resume_session_id);
         },
         .set_model, .set_level => {
             try self.apply_config_options(res);
@@ -422,6 +455,7 @@ pub fn decode(
             }
         },
         .prompt, .steer_prompt => {
+            self.stream_idle_stalls = 0;
             try self.decode_prompt_usage(arena, res, &events);
             if (!self.has_pending_prompt()) {
                 try self.decode_prompt_stop(arena, res, &events);
@@ -652,7 +686,8 @@ fn decode_session_new_result(
     replies: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     const sid = wire.json_str(res, "sessionId");
-    try set_owned(self.gpa, &self.session_id, sid);
+    const effective_sid = if (sid.len > 0) sid else self.resume_session_id;
+    try set_owned(self.gpa, &self.session_id, effective_sid);
     try self.apply_config_options(res);
 
     self.pending_config = 0;
@@ -858,7 +893,7 @@ fn decode_error_response(
     }
 
     if (code == AUTH_REQUIRED_CODE) {
-        if (kind == .session_new and
+        if ((kind == .session_new or kind == .session_resume) and
             !self.auth_in_flight and
             self.auth_attempts < AUTH_ATTEMPTS_MAX)
         {
@@ -886,14 +921,28 @@ fn decode_error_response(
         return;
     }
 
+    // Safe fallback: if `session/resume` fails for any non-auth reason (unsupported method,
+    // stale conversation id, etc.), fall back transparently to `session/new`.
+    if (kind == .session_resume) {
+        free_slice(self.gpa, &self.resume_session_id);
+        if (code == METHOD_NOT_FOUND_CODE) {
+            self.supports_session_resume = false;
+        }
+        self.inline_media_bytes = 0;
+        self.stream_idle_stalls = 0;
+        try self.append_session_new(arena, replies);
+        return;
+    }
     // agy lost the conversation (another app's session, or a subagent that ended): open a new
     // one, so the next prompt does not fail on the same id again.
     if (code == RESOURCE_NOT_FOUND_CODE) switch (kind) {
-        .initialize, .authenticate, .session_new => {},
+        .initialize, .authenticate, .session_new, .session_resume => {},
         .prompt, .steer_prompt, .set_model, .set_level => {
             // A second lost call of the same conversation finds the new one already asked for.
             if (self.session_id.len > 0) {
                 free_slice(self.gpa, &self.session_id);
+                self.inline_media_bytes = 0;
+                self.stream_idle_stalls = 0;
                 self.clear_tools();
                 self.pending_config = 0;
                 self.ready_deferred = false;
@@ -918,6 +967,8 @@ fn decode_error_response(
     {
         if (self.session_id.len > 0) {
             free_slice(self.gpa, &self.session_id);
+            self.inline_media_bytes = 0;
+            self.stream_idle_stalls = 0;
             self.clear_tools();
             self.pending_config = 0;
             self.ready_deferred = false;
@@ -933,6 +984,38 @@ fn decode_error_response(
             });
         }
         return;
+    }
+    if ((kind == .prompt or kind == .steer_prompt) and
+        self.inline_media_bytes > 0 and
+        (is_stream_idle_timeout_error(msg) or is_stream_idle_timeout_error(raw_err)))
+    {
+        self.stream_idle_stalls += 1;
+        if (self.stream_idle_stalls >= STREAM_IDLE_STALL_ROLLOVER_THRESHOLD) {
+            if (self.session_id.len > 0) {
+                free_slice(self.gpa, &self.session_id);
+                self.inline_media_bytes = 0;
+                self.stream_idle_stalls = 0;
+                self.clear_tools();
+                self.pending_config = 0;
+                self.ready_deferred = false;
+                try self.append_session_new(arena, replies);
+            }
+            if (!self.has_pending_prompt()) {
+                try events.append(arena, .{
+                    .turn_end = .{ .stop = .@"error", .message = STREAM_IDLE_MEDIA_ROLLOVER_ERROR },
+                });
+            } else {
+                try events.append(arena, .{
+                    .err = .{ .class = .turn, .message = STREAM_IDLE_MEDIA_ROLLOVER_ERROR },
+                });
+            }
+            return;
+        }
+        if (self.stream_idle_stalls >= STREAM_IDLE_STALL_WARN_THRESHOLD) {
+            try events.append(arena, .{
+                .err = .{ .class = .turn, .message = STREAM_IDLE_MEDIA_WARN_ERROR },
+            });
+        }
     }
     if (kind == .prompt or kind == .steer_prompt) {
         if (parse_quota_error(msg) orelse parse_quota_error(raw_err)) |quota| {
@@ -959,7 +1042,7 @@ fn decode_error_response(
     else
         try arena.dupe(u8, "ACP request failed");
     switch (kind) {
-        .initialize, .authenticate, .session_new => {
+        .initialize, .authenticate, .session_new, .session_resume => {
             try events.append(arena, .{
                 .err = .{ .class = .fatal, .message = display },
             });
@@ -1048,6 +1131,41 @@ fn append_session_new(
     try params.append(arena, '}');
     try self.append_call(arena, lines, .session_new, "session/new", params.items);
 }
+fn append_session_start(
+    self: *AcpAdapter,
+    arena: Allocator,
+    lines: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    if (self.supports_session_resume and self.resume_session_id.len > 0) {
+        try self.append_session_resume(arena, lines);
+    } else {
+        free_slice(self.gpa, &self.resume_session_id);
+        try self.append_session_new(arena, lines);
+    }
+}
+
+fn append_session_resume(
+    self: *AcpAdapter,
+    arena: Allocator,
+    lines: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    var params: std.ArrayList(u8) = .empty;
+    try params.appendSlice(arena, "{\"sessionId\":");
+    try wire.append_json_string(&params, arena, self.resume_session_id);
+    try params.appendSlice(arena, ",\"cwd\":");
+    try wire.append_json_string(&params, arena, self.cwd);
+    try params.appendSlice(arena, ",\"mcpServers\":[]");
+    if (self.supports_system_prompt_append and self.rules_block.len > 0) {
+        try params.appendSlice(
+            arena,
+            ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":",
+        );
+        try wire.append_json_string(&params, arena, self.rules_block);
+        try params.appendSlice(arena, "}}}");
+    }
+    try params.append(arena, '}');
+    try self.append_call(arena, lines, .session_resume, "session/resume", params.items);
+}
 
 fn append_prompt_call(
     self: *AcpAdapter,
@@ -1069,6 +1187,7 @@ fn append_prompt_call(
                 try params.append(arena, '}');
             },
             .image => |img| {
+                self.inline_media_bytes +|= img.data.len;
                 try params.appendSlice(arena, "{\"type\":\"image\",\"data\":");
                 try wire.append_json_string(&params, arena, img.data);
                 try params.appendSlice(arena, ",\"mimeType\":");
@@ -1087,6 +1206,14 @@ fn apply_initialize_capabilities(self: *AcpAdapter, res: std.json.Value) void {
     const agy_meta = wire.json_field(meta, "antigravity");
     const sys_prompt = wire.json_field(agy_meta, "systemPrompt");
     self.supports_system_prompt_append = wire.json_bool(sys_prompt, "append");
+    const sess_caps = wire.json_field(caps, "sessionCapabilities");
+    const resume_cap = wire.json_field(sess_caps, "resume");
+    const resume_via_caps = if (resume_cap) |rc| switch (rc) {
+        .object => true,
+        .bool => |b| b,
+        else => false,
+    } else false;
+    self.supports_session_resume = resume_via_caps or wire.json_bool(agy_meta, "sessionResume");
 
     const agent_info = wire.json_field(res, "agentInfo");
     const agent_name = wire.json_str(agent_info, "name");
@@ -1244,6 +1371,26 @@ fn extract_kv_token(text: []const u8, key: []const u8) ?[]const u8 {
     }
     return null;
 }
+fn contains_ci(text: []const u8, needle_lower: []const u8) bool {
+    if (text.len < needle_lower.len) return false;
+    const limit = text.len - needle_lower.len + 1;
+    for (0..limit) |start| {
+        var matched = true;
+        for (needle_lower, 0..) |ch, i| {
+            if (std.ascii.toLower(text[start + i]) != ch) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+fn is_stream_idle_timeout_error(text: []const u8) bool {
+    return contains_ci(text, "stream_idle_timeout") or contains_ci(text, "stream idle timeout");
+}
+
 fn is_inline_media_budget_error(text: []const u8) bool {
     const needle = "request inline media budget exceeded";
     if (text.len < needle.len) return false;
@@ -2570,4 +2717,157 @@ test "wire_acp: steer left open after reply while command runs settles once stee
     try testing.expectEqual(@as(usize, 1), steer_done.events.len);
     try testing.expectEqual(wire.TurnStop.end_turn, steer_done.events[0].turn_end.stop);
     try testing.expectEqual(@as(usize, 0), adapter.open_tools.count());
+}
+
+test "wire_acp: repeated STREAM_IDLE_TIMEOUT with inline media warns then rolls over" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var adapter = try AcpAdapter.init(gpa, "", "");
+    defer adapter.deinit();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/tmp" } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-media\"}}",
+    );
+
+    // Send an image block well below 24 MiB.
+    const p1 = try adapter.encode(arena, .{
+        .prompt = .{ .blocks = &.{
+            .{ .text = "inspect screenshot" },
+            .{ .image = .{ .media_type = "image/png", .data = "AAAA1111BBBB2222" } },
+        } },
+    });
+    try testing.expectEqual(@as(usize, 1), p1.lines.len);
+    try testing.expectEqual(@as(usize, 16), adapter.accumulated_inline_media_bytes());
+
+    // 1st STREAM_IDLE_TIMEOUT: emits proactive warning + normal turn error.
+    const stall1 = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32603," ++
+            "\"message\":\"STREAM_IDLE_TIMEOUT while reading stream\"}}",
+    );
+    try testing.expectEqual(@as(u32, 1), adapter.stream_idle_stall_count());
+    try testing.expectEqual(@as(usize, 0), stall1.lines.len);
+    try testing.expectEqual(@as(usize, 2), stall1.events.len);
+    try testing.expectEqualStrings(STREAM_IDLE_MEDIA_WARN_ERROR, stall1.events[0].err.message);
+    try testing.expectEqual(wire.TurnStop.@"error", stall1.events[1].turn_end.stop);
+
+    // A successful prompt resets the consecutive stall counter so unrelated stalls do not rollover.
+    _ = try adapter.encode(arena, .{
+        .prompt = .{ .blocks = &.{.{ .text = "healthy turn" }} },
+    });
+    const ok_turn = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}",
+    );
+    try testing.expectEqual(@as(u32, 0), adapter.stream_idle_stall_count());
+    try testing.expectEqual(@as(usize, 1), ok_turn.events.len);
+    try testing.expectEqual(wire.TurnStop.end_turn, ok_turn.events[0].turn_end.stop);
+
+    // Even once tracked base64 inline media reaches >= 24 MiB, consecutive STREAM_IDLE_TIMEOUT
+    // stalls still warn on the 1st stall and roll over on the 2nd stall.
+    adapter.inline_media_bytes = 25 * 1024 * 1024;
+    _ = try adapter.encode(arena, .{
+        .prompt = .{ .blocks = &.{.{ .text = "retry 1" }} },
+    });
+    const stall2 = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32603," ++
+            "\"message\":\"STREAM_IDLE_TIMEOUT while reading stream\"}}",
+    );
+    try testing.expectEqual(@as(u32, 1), adapter.stream_idle_stall_count());
+    try testing.expectEqual(@as(usize, 0), stall2.lines.len);
+    try testing.expectEqual(@as(usize, 2), stall2.events.len);
+    try testing.expectEqualStrings(STREAM_IDLE_MEDIA_WARN_ERROR, stall2.events[0].err.message);
+
+    // 2nd consecutive STREAM_IDLE_TIMEOUT: triggers proactive rollover to a fresh session/new.
+    _ = try adapter.encode(arena, .{
+        .prompt = .{ .blocks = &.{.{ .text = "retry 2" }} },
+    });
+    const stall3 = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32603," ++
+            "\"message\":\"STREAM_IDLE_TIMEOUT again\"}}",
+    );
+    try testing.expectEqual(@as(u32, 0), adapter.stream_idle_stall_count());
+    try testing.expectEqual(@as(usize, 0), adapter.accumulated_inline_media_bytes());
+    try testing.expectEqual(@as(usize, 1), stall3.lines.len);
+    try testing.expect(std.mem.indexOf(u8, stall3.lines[0], "\"method\":\"session/new\"") != null);
+    try testing.expectEqual(@as(usize, 1), stall3.events.len);
+    try testing.expectEqualStrings(
+        STREAM_IDLE_MEDIA_ROLLOVER_ERROR,
+        stall3.events[0].turn_end.message,
+    );
+}
+
+test "wire_acp: session/resume negotiates capability and falls back cleanly to session/new" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Server advertises sessionCapabilities.resume and accepts session/resume.
+    {
+        var adapter = try AcpAdapter.init(gpa, "", "");
+        defer adapter.deinit();
+        _ = try adapter.encode(arena, .{
+            .start = .{ .cwd = "/tmp", .@"resume" = "conv-prev-1" },
+        });
+        const init_out = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}}",
+        );
+        try testing.expect(adapter.supports_resume());
+        try testing.expectEqual(@as(usize, 1), init_out.lines.len);
+        try testing.expect(
+            std.mem.indexOf(u8, init_out.lines[0], "\"method\":\"session/resume\"") != null,
+        );
+        try testing.expect(
+            std.mem.indexOf(u8, init_out.lines[0], "\"sessionId\":\"conv-prev-1\"") != null,
+        );
+        const resumed = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}",
+        );
+        try testing.expectEqual(@as(usize, 1), resumed.events.len);
+        try testing.expectEqualStrings("conv-prev-1", resumed.events[0].ready.session_id);
+    }
+
+    // 2. Server rejects session/resume (-32002): falls back transparently to session/new.
+    {
+        var adapter = try AcpAdapter.init(gpa, "", "");
+        defer adapter.deinit();
+        _ = try adapter.encode(arena, .{
+            .start = .{ .cwd = "/tmp", .@"resume" = "conv-stale-2" },
+        });
+        _ = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":true}}}}",
+        );
+        const fb = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32002,\"message\":\"not found\"}}",
+        );
+        try testing.expectEqual(@as(usize, 0), fb.events.len);
+        try testing.expectEqual(@as(usize, 1), fb.lines.len);
+        try testing.expect(
+            std.mem.indexOf(u8, fb.lines[0], "\"method\":\"session/new\"") != null,
+        );
+        const ready = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessionId\":\"conv-fresh-3\"}}",
+        );
+        try testing.expectEqual(@as(usize, 1), ready.events.len);
+        try testing.expectEqualStrings("conv-fresh-3", ready.events[0].ready.session_id);
+    }
 }

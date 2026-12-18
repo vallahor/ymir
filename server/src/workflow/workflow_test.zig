@@ -5834,3 +5834,120 @@ test "workflow project .zon starters: zig_lane, pr_review, ralph_loop validate a
     defer project_workflows.free_catalog(gpa, cat);
     try testing.expect(cat.len >= 10);
 }
+
+test "workflow journal: configure_busy sets busy_timeout on raw SQLite connection" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(
+        &path_buffer,
+        ".zig-cache/tmp/{s}/raw_busy.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var setup_db = try store.open(.project, path, .read_write, &refusal);
+    defer setup_db.close();
+    try journal.ensure(setup_db);
+    try setup_db.exec("CREATE TABLE lock_probe (key TEXT PRIMARY KEY)");
+
+    // Open a raw SQLite connection without store.open (default busy_timeout is 0 ms).
+    var raw_db = try journal.Db.open(path, .read_write);
+    defer raw_db.close();
+
+    var holder: LockHolder = .{ .db = setup_db };
+    const thread = try std.Thread.spawn(.{}, LockHolder.hold, .{&holder});
+    const begun = holder.begin_after_lock(raw_db);
+    thread.join();
+    try testing.expectEqual(0, holder.fails.load(.monotonic));
+    const step = try begun;
+    try testing.expectEqual(@as(u32, 1), step.n);
+}
+
+test "workflow dry_replay: validates eval of= and rejects unknown verbs (oracle/explore)" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { code: []const u8, expect: []const u8 }{
+        .{
+            .code = "local r = subagent.eval{task=\"check diff\"}\nreturn r.run",
+            .expect = "subagent.eval: of is required",
+        },
+        .{
+            .code = "local r = subagent.start{kind=\"eval\", task=\"check diff\"}\nreturn r.run",
+            .expect = "subagent.start: of is required",
+        },
+        .{
+            .code = "local r = subagent.oracle{task=\"ask\"}\nreturn r.run",
+            .expect = "subagent: unknown verb 'oracle'",
+        },
+        .{
+            .code = "local r = subagent.explore{task=\"scan\"}\nreturn r.run",
+            .expect = "subagent: unknown verb 'explore'",
+        },
+        .{
+            .code = "local r = subagent.start{kind=\"oracle\", task=\"ask\"}\nreturn r.run",
+            .expect = "subagent.start: unknown kind 'oracle'",
+        },
+        .{
+            .code = "local r = oracle{task=\"ask\"}\nreturn r.run",
+            .expect = "unknown workflow verb 'oracle'",
+        },
+        .{
+            .code = "local r = explore{task=\"scan\"}\nreturn r.run",
+            .expect = "unknown workflow verb 'explore'",
+        },
+    };
+    for (cases) |c| {
+        const err_msg = try s.dry_run_workflow(
+            arena,
+            "yw_0000000000001518",
+            c.code,
+            "{}",
+            .subagents,
+        );
+        try testing.expect(err_msg != null);
+        try testing.expect(std.mem.indexOf(u8, err_msg.?, c.expect) != null);
+    }
+}
+
+test "workflow wait: plain-text child without done{} preserves text, cause, and diagnostic" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000001517",
+        "session:s1",
+        "wait-no-report-diag",
+        \\local a = subagent.start{task="summarize", worktree=false, query_skip="workflow test"}
+        \\local w = wait{ids={a.run}}
+        \\local r = w.runs[1]
+        \\return r.state .. "|" .. r.cause .. "|" .. r.diagnostic .. "|" ..
+        \\  r.result:replace("\n", "\\n")
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    // Two plain-text turns without done{}: nudged once, then fails with EndCause.no_report.
+    try s.send(.{ .turn_ended = .{
+        .run = child_idx,
+        .end = .{ .done = "line one\nline two preserved" },
+    } });
+    try s.send(.{ .turn_ended = .{
+        .run = child_idx,
+        .end = .{ .done = "line one\nline two preserved" },
+    } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    const out = s.actor.get(wf_idx).result;
+    try testing.expect(std.mem.startsWith(u8, out, "failed|no_report|"));
+    try testing.expect(std.mem.indexOf(u8, out, "line one") != null);
+    try testing.expect(std.mem.indexOf(u8, out, runtime.NO_REPORT_DIAG_WITH_TEXT) != null);
+}

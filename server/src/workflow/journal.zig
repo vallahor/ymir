@@ -12,6 +12,8 @@ pub const Error = sqlite.Error || store.OpenError || error{ OutOfMemory, BadRow 
 
 /// Maximum steps loaded for one workflow run.
 pub const STEPS_MAX: u32 = 4096;
+/// Maximum bounded retries when a workflow journal write hits transient `SQLITE_BUSY`.
+pub const BUSY_RETRY_MAX: u32 = 4;
 
 pub const Verb = enum {
     code,
@@ -256,12 +258,30 @@ fn decide_retry(
     return .retry;
 }
 
-pub fn ensure(db: Db) Error!void {
+/// Applies the project SQLite busy timeout to `db` so every workflow journal connection
+/// waits out transient writer contention instead of failing immediately with `SQLITE_BUSY`.
+pub fn configure_busy(db: Db) Error!void {
+    try db.busy_timeout(store.BUSY_TIMEOUT_MS);
+}
+
+fn ensure_once(db: Db) Error!void {
     var refusal: store.Refusal = .{};
     try store.ensure(db, schema.in_place.workflow_step, &refusal);
     try store.ensure(db, workflow_step_guard_table, &refusal);
     try store.ensure(db, workflow_run_meta_table, &refusal);
     try store.ensure(db, workflow_run_meta_idem_index, &refusal);
+}
+
+pub fn ensure(db: Db) Error!void {
+    try configure_busy(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        ensure_once(db) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+        return;
+    }
 }
 
 /// 16 lowercase hex digits of Wyhash over the canonical JSON input.
@@ -295,6 +315,32 @@ pub fn journal_begin_with_policy(
     var hash_buf: [16]u8 = undefined;
     const args_hash = hash_args(input_json, &hash_buf);
 
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        return journal_begin_once(
+            db,
+            owner,
+            verb,
+            args_hash,
+            input_json,
+            safe_to_repeat,
+            now_ms,
+        ) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+    }
+}
+
+fn journal_begin_once(
+    db: Db,
+    owner: []const u8,
+    verb: Verb,
+    args_hash: []const u8,
+    input_json: []const u8,
+    safe_to_repeat: bool,
+    now_ms: i64,
+) Error!StepRef {
     // BEGIN IMMEDIATE takes the write lock first, so the busy timeout applies. A read
     // that a write upgrades gets SQLITE_BUSY at once when another connection writes.
     try db.begin_immediate();
@@ -348,6 +394,23 @@ pub fn journal_record_side_effect(
     assert(ref.run.len > 0 and ref.n >= 1);
     assert(kind != .none);
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        journal_record_side_effect_once(db, ref, kind, detail, now_ms) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn journal_record_side_effect_once(
+    db: Db,
+    ref: StepRef,
+    kind: SideEffectKind,
+    detail: []const u8,
+    now_ms: i64,
+) Error!void {
     var stmt = try db.prepare(
         "INSERT INTO workflow_step_guard " ++
             "(run, n, safe_to_repeat, side_effect, side_effect_detail, side_effect_at) " ++
@@ -391,6 +454,17 @@ pub fn journal_step_guard(db: Db, arena: Allocator, ref: StepRef) Error!StepGuar
 pub fn journal_child(db: Db, ref: StepRef, child: []const u8) Error!void {
     assert(ref.run.len > 0 and ref.n >= 1);
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        journal_child_once(db, ref, child) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn journal_child_once(db: Db, ref: StepRef, child: []const u8) Error!void {
     var stmt = try db.prepare(
         "UPDATE workflow_step SET child = ?3 WHERE run = ?1 AND n = ?2",
     );
@@ -404,6 +478,17 @@ pub fn journal_child(db: Db, ref: StepRef, child: []const u8) Error!void {
 pub fn journal_end(db: Db, ref: StepRef, outcome: Outcome, now_ms: i64) Error!void {
     assert(ref.run.len > 0 and ref.n >= 1);
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        journal_end_once(db, ref, outcome, now_ms) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn journal_end_once(db: Db, ref: StepRef, outcome: Outcome, now_ms: i64) Error!void {
     var stmt = try db.prepare(
         "UPDATE workflow_step SET state = ?3, result = ?4, cause = ?5, ended = ?6 " ++
             "WHERE run = ?1 AND n = ?2",
@@ -441,6 +526,33 @@ pub fn journal_reset_step(
     try ensure(db);
     var hash_buf: [16]u8 = undefined;
     const args_hash = hash_args(input_json, &hash_buf);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        journal_reset_step_once(
+            db,
+            ref,
+            verb,
+            args_hash,
+            input_json,
+            safe_to_repeat,
+            now_ms,
+        ) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn journal_reset_step_once(
+    db: Db,
+    ref: StepRef,
+    verb: Verb,
+    args_hash: []const u8,
+    input_json: []const u8,
+    safe_to_repeat: bool,
+    now_ms: i64,
+) Error!void {
     try db.begin_immediate();
     errdefer db.rollback();
     {
@@ -471,10 +583,21 @@ pub fn journal_reset_step(
     }
     try db.commit();
 }
+
 /// Marks a cut step for an in-place retry (attempt + 1, state running) and returns the new attempt.
 pub fn journal_retry(db: Db, ref: StepRef, now_ms: i64) Error!u32 {
     assert(ref.run.len > 0 and ref.n >= 1);
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        return journal_retry_once(db, ref, now_ms) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+    }
+}
+
+fn journal_retry_once(db: Db, ref: StepRef, now_ms: i64) Error!u32 {
     // One write transaction: the read of the new attempt sees this update only.
     try db.begin_immediate();
     errdefer db.rollback();
@@ -513,6 +636,21 @@ pub fn journal_retry_guarded(
     assert(ref.run.len > 0 and ref.n >= 1);
     assert(max_attempts >= 1);
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        return journal_retry_guarded_once(db, ref, max_attempts, now_ms) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+    }
+}
+
+fn journal_retry_guarded_once(
+    db: Db,
+    ref: StepRef,
+    max_attempts: u32,
+    now_ms: i64,
+) Error!RetryResult {
     try db.begin_immediate();
     errdefer db.rollback();
 
@@ -583,6 +721,17 @@ pub fn journal_state(db: Db, ref: StepRef) Error!?State {
 pub fn journal_mark_running(db: Db, ref: StepRef) Error!void {
     assert(ref.run.len > 0 and ref.n >= 1);
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        journal_mark_running_once(db, ref) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn journal_mark_running_once(db: Db, ref: StepRef) Error!void {
     var stmt = try db.prepare(
         "UPDATE workflow_step SET state = ?3 WHERE run = ?1 AND n = ?2",
     );
@@ -663,6 +812,16 @@ fn read_run_meta_row(arena: Allocator, stmt: *sqlite.Statement) Error!RunMeta {
 pub fn register_run(db: Db, arena: Allocator, meta: RunMeta) Error!RegisterResult {
     assert(meta.run.len > 0);
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        return register_run_once(db, arena, meta) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+    }
+}
+
+fn register_run_once(db: Db, arena: Allocator, meta: RunMeta) Error!RegisterResult {
     try db.begin_immediate();
     errdefer db.rollback();
 
@@ -713,6 +872,17 @@ pub fn register_run(db: Db, arena: Allocator, meta: RunMeta) Error!RegisterResul
 pub fn delete_run_meta(db: Db, run_id: []const u8) Error!void {
     if (run_id.len == 0) return;
     try ensure(db);
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        delete_run_meta_once(db, run_id) catch |err| {
+            if (err == error.Busy and attempt + 1 < BUSY_RETRY_MAX) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn delete_run_meta_once(db: Db, run_id: []const u8) Error!void {
     var stmt = try db.prepare("DELETE FROM workflow_run_meta WHERE run = ?1");
     defer stmt.finalize();
     try stmt.bind_text(1, run_id);
