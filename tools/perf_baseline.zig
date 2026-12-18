@@ -22,6 +22,14 @@ const WARMUP_FRAMES = 30;
 const MEASURED_FRAMES = 300;
 const STREAM_TOKENS = 2000;
 const SCROLL_FRAMES = 400;
+/// Wheel rows per frame (timeline wheel deltas are wrapped rows): less than one viewport.
+const SCROLL_STEP_ROWS = 20;
+const INPUT_STEP_ROWS = 10;
+const ATLAS_STEP_ROWS = 20;
+/// The frames the CJK + emoji scroll may take to reach the first turn.
+const ATLAS_SCROLL_FRAMES_MAX = 20_000;
+/// The turns of the startup session (first and warm startup load the same one).
+const STARTUP_TURNS = 10;
 const FLEX_ROWS = 100;
 const FLEX_COLUMNS = 8;
 /// The samples one scene keeps.
@@ -34,6 +42,15 @@ const Scene = union(enum) {
     flex,
 };
 
+/// The measurements of one frame.
+const Sample = struct {
+    layout_ns: u64,
+    frame_ns: u64,
+    nodes: u32,
+    commands: u32,
+    allocations: u64,
+};
+
 /// The per-frame samples of one scene (fixed arrays: the bench allocates nothing per frame).
 const Samples = struct {
     layout_ns: [FRAMES_MAX]u64 = undefined,
@@ -43,20 +60,13 @@ const Samples = struct {
     allocations: u64 = 0,
     len: u32 = 0,
 
-    fn add(
-        s: *Samples,
-        layout_ns: u64,
-        frame_ns: u64,
-        nodes: u32,
-        commands: u32,
-        allocations: u64,
-    ) void {
+    fn add(s: *Samples, sample: Sample) void {
         if (s.len >= FRAMES_MAX) return;
-        s.layout_ns[s.len] = layout_ns;
-        s.frame_ns[s.len] = frame_ns;
-        s.nodes += nodes;
-        s.commands += commands;
-        s.allocations += allocations;
+        s.layout_ns[s.len] = sample.layout_ns;
+        s.frame_ns[s.len] = sample.frame_ns;
+        s.nodes += sample.nodes;
+        s.commands += sample.commands;
+        s.allocations += sample.allocations;
         s.len += 1;
     }
 };
@@ -105,7 +115,7 @@ const Bench = struct {
     seq: i64 = 0,
 
     /// Builds, lays out, paints and composites one frame of `scene`.
-    fn frame(bench: *Bench, scene: Scene, samples: ?*Samples) !void {
+    fn frame(bench: *Bench, scene: Scene) !Sample {
         const r = bench.renderer;
         const allocations_before = bench.counter.snapshot().allocations;
         const start = std.Io.Timestamp.now(bench.io, .awake);
@@ -136,17 +146,20 @@ const Bench = struct {
         r.event_list.clear();
         const kept = gui.memory_limits.FRAME_ARENA_KEPT_BYTES;
         _ = bench.frame_arena.reset(.{ .retain_with_limit = kept });
-        if (samples) |s| s.add(
-            r.sample.ns.get(.clay),
-            @intCast(@max(frame_ns, 0)),
-            @intCast(@max(nodes, 0)),
-            @intCast(built_frame.commands.len),
-            allocations,
-        );
+        return .{
+            .layout_ns = r.sample.ns.get(.clay),
+            .frame_ns = @intCast(@max(frame_ns, 0)),
+            .nodes = @intCast(@max(nodes, 0)),
+            .commands = @intCast(built_frame.commands.len),
+            .allocations = allocations,
+        };
     }
 
     fn frames(bench: *Bench, scene: Scene, count: u32, samples: ?*Samples) !void {
-        for (0..count) |_| try bench.frame(scene, samples);
+        for (0..count) |_| {
+            const sample = try bench.frame(scene);
+            if (samples) |s| s.add(sample);
+        }
     }
 
     /// Queues one wheel step over the timeline (`delta_y` < 0 scrolls toward older turns).
@@ -159,17 +172,57 @@ const Bench = struct {
         } });
     }
 
+    /// The first row of the timeline window (its scroll offset in wrapped rows).
+    fn timeline_offset(bench: *Bench) !u32 {
+        const id = bench.ctx.find_tag("timeline") orelse return error.TimelineMissing;
+        const State = @FieldType(ymui.scroll.ScrollBookmark, "state");
+        const state = bench.ctx.peek_state(State, id, 0) orelse return error.TimelineMissing;
+        return state.offset;
+    }
+
+    /// Scrolls the timeline `step_rows` rows per frame until `count` frames moved it, first
+    /// toward older turns. A frame that an end of the list clamps to no move turns the
+    /// direction and keeps no sample, so every kept sample is a real scroll.
     fn scroll(
         bench: *Bench,
         app: *ymir_app.App,
-        delta_y: f32,
+        step_rows: f32,
         count: u32,
         samples: ?*Samples,
     ) !void {
-        for (0..count) |_| {
-            try bench.wheel(delta_y);
-            try bench.frame(.{ .app = app }, samples);
+        std.debug.assert(step_rows > 0);
+        var direction: f32 = -1;
+        var moved: u32 = 0;
+        var still: u32 = 0;
+        for (0..@as(usize, count) * 2 + 8) |_| {
+            if (moved >= count) return;
+            const before = try bench.timeline_offset();
+            try bench.wheel(direction * step_rows);
+            const sample = try bench.frame(.{ .app = app });
+            if (try bench.timeline_offset() != before) {
+                moved += 1;
+                still = 0;
+                if (samples) |s| s.add(sample);
+                continue;
+            }
+            // Two clamped frames in a row: the list cannot scroll either way.
+            still += 1;
+            if (still >= 2) return error.ScrollStuck;
+            direction = -direction;
         }
+        return error.ScrollStuck;
+    }
+
+    /// Scrolls toward older turns `step_rows` rows per frame until the first row shows;
+    /// returns the frames drawn. Each frame moves less than a viewport: every turn is drawn.
+    fn scroll_to_start(bench: *Bench, app: *ymir_app.App, step_rows: f32) !u32 {
+        std.debug.assert(step_rows > 0);
+        for (0..ATLAS_SCROLL_FRAMES_MAX) |index| {
+            if (try bench.timeline_offset() == 0) return @intCast(index);
+            try bench.wheel(-step_rows);
+            _ = try bench.frame(.{ .app = app });
+        }
+        return error.ScrollTooLong;
     }
 
     fn apply(
@@ -312,8 +365,8 @@ fn startup_ms(io: std.Io, gpa: std.mem.Allocator) !f64 {
         .ctx = ctx,
         .frame_arena = &frame_arena,
     };
-    try open_session(&bench, &app, "s_start", 10, .latin);
-    try bench.frame(.{ .app = &app }, null);
+    try open_session(&bench, &app, "s_start", STARTUP_TURNS, .latin);
+    _ = try bench.frame(.{ .app = &app });
     return elapsed_ms(io, start);
 }
 
@@ -389,6 +442,7 @@ const Report = struct {
     startup_warm_ms: f64,
     atlas_resets: u32,
     atlas_misses: u64,
+    atlas_scroll_frames: u32,
 };
 
 fn write_row(w: *std.Io.Writer, name: []const u8, s: Summary) !void {
@@ -456,13 +510,14 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\
         \\| Metric | Value |
         \\|---|---|
-        \\| RSS at start (renderer, app, empty session) | {d:.1} MiB |
+        \\| RSS at start (renderer, app, 10-turn session, first frame) | {d:.1} MiB |
         \\| RSS after the 1000-turn scroll | {d:.1} MiB |
         \\| RSS after the second scroll | {d:.1} MiB |
         \\| First startup to first frame (in process) | {d:.1} ms |
         \\| Warm startup to first frame | {d:.1} ms |
         \\| Atlas resets, 1000 turns of CJK + emoji scrolled | {d} |
         \\| Atlas misses in that scroll | {d} |
+        \\| Frames of that scroll ({d} rows per frame) | {d} |
         \\| Input latency proxy p50 / p95 (wheel event to frame end) | {d:.1} / {d:.1} us |
         \\
         \\The input latency proxy excludes the OS input queue and the vsync wait. Idle wakeups
@@ -478,6 +533,8 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         report.startup_warm_ms,
         report.atlas_resets,
         report.atlas_misses,
+        ATLAS_STEP_ROWS,
+        report.atlas_scroll_frames,
         report.input.frame_p50_us,
         report.input.frame_p95_us,
     });
@@ -516,6 +573,7 @@ pub fn main(init: std.process.Init) !u8 {
     var app: ymir_app.App = .init(gpa);
     defer app.deinit();
     try app.set_sessions(&.{
+        .{ .id = "s_start", .title = "Start", .status = .idle },
         .{ .id = "s_large", .title = "Large session", .status = .idle },
         .{ .id = "s_cjk", .title = "CJK and emoji", .status = .idle },
     });
@@ -532,7 +590,9 @@ pub fn main(init: std.process.Init) !u8 {
         .ctx = ctx,
         .frame_arena = &frame_arena,
     };
-    try bench.frame(.{ .app = &app }, null);
+    // The same startup workload as `startup_ms`: a 10-turn session and its first frame.
+    try open_session(&bench, &app, "s_start", STARTUP_TURNS, .latin);
+    _ = try bench.frame(.{ .app = &app });
     var report: Report = undefined;
     report.startup_first_ms = elapsed_ms(io, main_start);
     report.rss_start_mib = rss_mib();
@@ -566,21 +626,22 @@ pub fn main(init: std.process.Init) !u8 {
             "\"offset\":{d},\"text\":\"{s}\"}}", .{ offset, word });
         offset += word.len;
         try bench.apply(&app, "s_large", .@"item.delta", delta);
-        try bench.frame(.{ .app = &app }, if (token < FRAMES_MAX) samples else null);
+        const sample = try bench.frame(.{ .app = &app });
+        if (token < FRAMES_MAX) samples.add(sample);
     }
     report.streaming = summarize(samples);
 
-    // Scroll toward older turns, then back.
+    // Scroll toward older turns; each list end turns the direction.
     samples.* = .{};
-    try bench.scroll(&app, -60, SCROLL_FRAMES, samples);
+    try bench.scroll(&app, SCROLL_STEP_ROWS, SCROLL_FRAMES, samples);
     report.scroll = summarize(samples);
     report.rss_scroll_mib = rss_mib();
-    try bench.scroll(&app, 60, SCROLL_FRAMES, null);
+    try bench.scroll(&app, SCROLL_STEP_ROWS, SCROLL_FRAMES, null);
     report.rss_second_scroll_mib = rss_mib();
 
     // Input latency proxy: one wheel event per frame, timed from the queue to the frame end.
     samples.* = .{};
-    try bench.scroll(&app, -30, MEASURED_FRAMES, samples);
+    try bench.scroll(&app, INPUT_STEP_ROWS, MEASURED_FRAMES, samples);
     report.input = summarize(samples);
 
     // Settings page (a modal over the timeline).
@@ -596,7 +657,7 @@ pub fn main(init: std.process.Init) !u8 {
     try bench.frames(.{ .app = &app }, 4, null);
     const resets_before = renderer.atlas.resets;
     const misses_before = renderer.atlas.misses;
-    try bench.scroll(&app, -600, SCROLL_FRAMES, null);
+    report.atlas_scroll_frames = try bench.scroll_to_start(&app, ATLAS_STEP_ROWS);
     report.atlas_resets = renderer.atlas.resets - resets_before;
     report.atlas_misses = renderer.atlas.misses - misses_before;
 

@@ -304,7 +304,7 @@ const Linux = if (builtin.os.tag == .linux) struct {
             var offset: usize = 0;
             while (offset + name_offset < n) {
                 const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
-                if (entry.reclen == 0) break;
+                if (entry.reclen <= name_offset or offset + entry.reclen > n) break;
                 const name_ptr: [*:0]const u8 = @ptrCast(&buffer[offset + name_offset]);
                 offset += entry.reclen;
                 const pid = std.fmt.parseInt(u32, std.mem.sliceTo(name_ptr, 0), 10) catch continue;
@@ -543,8 +543,12 @@ pub fn format_metric(metric: Metric, buf: *[FORMATTED_BYTES_MAX]u8) []const u8 {
 const testing = std.testing;
 
 test "process_metrics: samples current process PID and formats RSS and CPU" {
-    if (builtin.os.tag == .macos) {
-        const self_pid: u32 = @intCast(std.c.getpid());
+    const sampled = switch (builtin.os.tag) {
+        .macos, .linux, .windows => true,
+        else => false,
+    };
+    if (sampled) {
+        const self_pid = current_pid();
         const snap = sample_pid(self_pid) orelse return error.TestExpectedSample;
         try testing.expectEqual(self_pid, snap.pid);
         try testing.expect(snap.rss_bytes > 0);

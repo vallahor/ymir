@@ -587,9 +587,7 @@ pub const Renderer = struct {
             r.observing = true;
             defer r.observing = false;
             r.sample = .{};
-            const frame = try ymui.renderer.run_frame(ctx, r, screen);
-            r.note_hud_frame(&frame);
-            return frame;
+            return ymui.renderer.run_frame(ctx, r, screen);
         };
         r.observing = true;
         defer r.observing = false;
@@ -599,7 +597,6 @@ pub const Renderer = struct {
         const frame = try ymui.renderer.run_frame(ctx, r, screen);
         r.zone_end(.frame, start);
         try item.add(&frame, &r.sample, reason, r.presents, r.atlas_use());
-        if (r.hud.enabled) r.note_hud_frame(&frame);
         var w: c_int = 0;
         var h: c_int = 0;
         var vsync: c_int = 0;
@@ -872,6 +869,8 @@ pub const Renderer = struct {
         }
         r.placed_runs.finish_frame();
         r.zone_end(.paint, paint_start);
+        // Note the frame before the HUD draws, so its first refresh shows this frame's counters.
+        if (r.hud.enabled) r.note_hud_frame(frame);
         // The HUD changes each frame: a frame with no dirty tile still presents under it.
         if (cached and r.last_paint.dirty_tiles == 0 and !r.expose_pending and !r.hud.enabled) {
             // pacing counts this frame like a presented one.
