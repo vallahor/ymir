@@ -509,7 +509,7 @@ const READ_SHAPES =
     "2000); or git{\"show\",\"HEAD:\"..p}).\n" ++
     "  paths={\"a\",\"b\"} | qid=g.qid -> {items={{path,content,text,total,first,last}},paths," ++
     "text} (up to 400 lines each).\n" ++
-    "  json=true -> {data,json,text} (r.data.key; no .path); jsonl=true -> {rows,items,text} " ++
+    "  json=true -> {path,data,json,text} (r.data.key); jsonl=true -> {rows,items,text} " ++
     "(1 decoded object per non-blank line; r.rows[1].key; no r.jsonl).\n" ++
     "  outline=true | symbol=\"name\" | symbols={\"a\",\"b\"} -> {path,items={{name,first," ++
     "last}},total,text}: symbol(s) need exact def names (outline=true or grep{} first); text " ++
@@ -546,7 +546,8 @@ const LUA_LINE =
     "skill{load=\"name\"} -> string. Built-ins: s:trim(), s:replace(old, new) (literal), " ++
     "json.encode/decode, json.array{}.\n" ++
     "Patterns: grep{}, filter({match=...}), and re.* " ++
-    "(re.find(s,pat,init?,flags?)->s,e,caps...|nil, re.find_all(s,pat,flags?)->string[], " ++
+    "(re.find(s,pat,init?,flags?)->s,e,caps...|nil, " ++
+    "re.find_all(s,pat,flags?)->list (str; caps[] if >=2 groups), " ++
     "re.gsub(s,pat,repl,n?,flags?)->str,count) use linear-time RE2 regex in [=tag[...]=tag] or " ++
     "[=[...]=]; string.* and count(str, pat) use Lua % patterns (literal: s:find(\"x\", 1, " ++
     "true), count(s, \"\\n\", true)). Full regex flags: help{load=\"regex\"}.";
@@ -675,7 +676,8 @@ const RECIPE_RUNS =
     "- Batch runs (expect=\"any\", timeout=N -> no job): return names:map(function(n) " ++
     "local r = run{cmd={\"zig\",\"build\",\"test\",\"-Dfilter=\"..n}, timeout=300, " ++
     "expect=\"any\"}; return { f = n, ok = (r.exit == 0), log = r.text:filter({match=" ++
-    "\"passed|failed|FAIL\"}):take(-3):join(\" / \") } end)\n";
+    "\"passed|failed|FAIL\"}):take(-3):join(\" / \") } end) | " ++
+    "argv from list: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}}\n";
 /// The try(expr) recipes of both recipe lists.
 const RECIPE_TRY =
     "- Parallel try: return { a = try(read{path=\"src/a.zig\"}), " ++
@@ -683,8 +685,10 @@ const RECIPE_TRY =
     "fallback: try(read{path=\"cfg.json\", json=true}):or_else({data={}})\n" ++
     "- Fan-out skip fail: return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", " ++
     "path=p}) end):count_by(\"path\", 15)\n" ++
-    "- Fan-out keep fail: local p = paths:map(function(p) return try(read{path=p}) end)" ++
-    ":partition(); return { ok = p.ok:map(\"path\"), bad = p.err:map(\"error\") }\n";
+    "- Fan-out keep fail: local p = paths:map(function(x) local r = try(read{path=x}); " ++
+    "return {ok=r.ok, path=x, content=r.content, error=r.error} end):partition(); " ++
+    "return { ok = p.ok:map(\"path\"), bad = p.err:map(function(e) return e.path..\": \"" ++
+    "..e.error end) }\n";
 
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =

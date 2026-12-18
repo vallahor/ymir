@@ -843,9 +843,15 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
     try testing.expect(std.mem.find(u8, main_desc, "over stacking =") != null);
     try testing.expect(std.mem.find(u8, main_desc, "db{from=\"backlog\", schema=true}") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "re.find_all(s,pat,flags?)") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "re.find_all(s,pat,flags?)->list (str; caps[] if >=2 groups)",
+    ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "or_else(val, fb)") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "no .path") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "json=true -> {path,data,json,text}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "table.unpack(paths)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "ok=r.ok, path=x") != null);
     try testing.expect(std.mem.find(u8, main_desc, "written=false") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":take(n, start_idx) (1-based start)") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":first() -> 1st item|nil") != null);

@@ -12,10 +12,10 @@ const INTRO =
     "Load cold topic/DB cards via help{load=\"...\"} or help{db=\"...\"} in the 1st call.\n\n" ++
     "Guardrails:\n" ++
     "- Never guess paths, symbols, table/column names, flags, match counts, or workflow " ++
-    "names—even from memory. Treat a name or count as known only if it appeared in the prompt " ++
-    "or tool output; otherwise discover it first in parallel with files{}, symbols{}, grep{}, " ++
-    "read{}, db{from=..., schema=true}, edit{..., dry=true}, help{}, signature(), contract(), " ++
-    "or workflow.catalog{}.\n";
+    "names -- even from memory. Treat a name or count as known only if it appeared in the " ++
+    "prompt or tool output; otherwise discover it first with files{}, symbols{}, grep{}, " ++
+    "read{}, db{from=..., schema=true}, help{}, signature(), contract(), or " ++
+    "workflow.catalog{}.\n";
 const GUARD_EDIT =
     "- Edit directly with seen=true when lines are already in context or fresh from " ++
     "check{}/lint/compiler output; keep diffs surgical.\n" ++

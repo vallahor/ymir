@@ -165,8 +165,9 @@ return read{path="server/src/agent/guide.zig", symbols=names}
 Method-call `:` dispatches data helpers directly on lists, strings, and tool results (with callable
 fields winning and no list metatable; non-callable data fields like `q.count` or `r.first` fall back
 to the helper so `q:count()` and `q:count(pred)` work; wrap table literals in parens:
-`({"a","b"}):map(f)`). For multi-line/raw strings, always close `[=tag[` with BOTH `]` brackets
-(`{replace=[=e[...]=e]}`, never `{replace=[=e[...]=e}`).
+`({"a","b"}):map(f)`). For multi-line/raw strings, prefer named tags absent from the body
+(`[=e[...]=e]`, `[=wf[...]=wf]`) over stacked `=` (`[==[`, `[=====[`), and always close `[=tag[`
+with BOTH `]` brackets (`{replace=[=e[...]=e]}`, never `{replace=[=e[...]=e}`).
 Prefer `return {k = v}` over `text(...)` and manual string conversion (`..` joins strings, numbers, and booleans directly — Lesson 414).
 
 Wrong (dumps 139 raw grep rows or builds text manually with loops):
@@ -220,11 +221,13 @@ return {
 
 ## Edit and verify
 
-### CM7. Edit by positional `lines`/`line` + `#tag` with raw `[=edit[...]=edit]` brackets
+### CM7. Edit by positional `lines`/`line` + `#tag` with raw `[=tag[...]=tag]` brackets
 
-Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges). Use
-`line=N, before|after=[=edit[...]=edit]` for pure insertions, and `lines={a,b}, replace=...` for
-replacements. Pass `seen=true` only when lines came from `check{}`/compiler/diff output.
+Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges). Prefer a
+named tag absent from the body (`[=edit[...]=edit]`, `[=e[...]=e]`) over stacked `=` (`[==[`,
+`[=====[`), and close with both `]` brackets. Use `line=N, before|after=[=edit[...]=edit]` for pure
+insertions, and `lines={a,b}, replace=...` for replacements. Pass `seen=true` only when lines came
+from `check{}`/compiler/diff output.
 
 ```lua
 edit{
@@ -469,4 +472,47 @@ local open_items = db{from = "backlog", where = {state = "open"}, select = {"id"
 local w = try(write{path = out_path, content = "ok\n"})
 local failed = (type(w) == "table" and w.ok == false)
 return {saved = #saved, open_items = open_items, write_failed = failed}
+```
+
+### CM22. Everyday zero-loop idioms (argv, concat, short-circuit, homonym-safe rename, file filter)
+
+- **Build `argv` from a list (`table.unpack`):** `table.unpack(paths)` avoids manual `for` loops when passing a list of paths to `run{cmd=...}`. In Lua 5.4, `table.unpack` expands all elements **only** in the last table slot.
+- **Concat & dedupe lists:** `({list_a, list_b}):flat_map():uniq()` joins and deduplicates lists without `for`.
+- **2-line `tests{}` -> `git{"commit"}` short-circuit:** `tests{}` defaults to `expect="ok"`, so a failed test run stops the script before `git{"commit", ...}` with no `if t.ok` branch needed.
+- **Homonym-safe multi-file rename:** query `symbols{kind="defs", ...}` first to exclude unrelated homonyms in other modules, then preview with `edit{paths=..., regex=true, kinds={"code"}, dry=true}`.
+- **File-only size queries:** include `kind="file"` in `files{where=...}` so directories (which lack `lines`/`bytes`) are excluded cleanly.
+
+```lua
+-- Build argv from list (last slot only) & concat/dedupe lists without for loops
+local all = ({list_a, list_b}):flat_map():uniq()
+local fmt = run{cmd = {"zig", "fmt", table.unpack(all)}}
+
+-- Filter files only (excludes dirs lacking lines/bytes)
+local big = files{
+  path = "server/src",
+  glob = "*.zig",
+  where = {kind = "file", lines = {gt = 300}},
+  select = {"path", "lines"},
+  order = "-lines",
+  limit = 10,
+}
+
+-- Homonym-safe multi-file rename preview
+local defs = symbols{kind = "defs", name = "kind_of", path = "server/src"}
+local target_paths = defs:filter({path = {contains = "codemode"}}):uniq("path"):map("path")
+local plan = edit{
+  paths = target_paths,
+  find = [=rx[\bkind_of\b]=rx],
+  with = "builtin_kind_of",
+  regex = true,
+  kinds = {"code"},
+  dry = true,
+}
+return {fmt = fmt, big = big, plan = plan}
+```
+
+```lua
+-- 2-line tests{} -> git{"commit"} short-circuit (default expect="ok" stops on test failure)
+local t = tests{names = {"codemode description"}}
+return {tests = t, commit = git{"commit", "-am", "Fix X"}}
 ```
