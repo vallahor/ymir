@@ -308,18 +308,24 @@ pub const NameMatch = union(enum) {
     contains: []const u8,
 };
 
-pub const Query = struct {
-    /// Exact slash path ("settings/audio/mute") or suffix match when `path_suffix = true`.
-    id_path: ?[]const u8 = null,
-    path_suffix: bool = false,
-    role: ?ymui.a11y.Role = null,
-    name: NameMatch = .any,
-    component: ?[]const u8 = null,
-    part: ?[]const u8 = null,
-    visible_only: bool = true,
-    /// 0-based index when selecting a specific occurrence; null requires exactly 1 match in `one()`.
-    nth: ?u32 = null,
-};
+pub fn Query(comptime DS: type) type {
+    return struct {
+        /// Exact slash path ("settings/audio/mute") or suffix match when `path_suffix = true`.
+        id_path: ?[]const u8 = null,
+        path_suffix: bool = false,
+        role: ?ymui.a11y.Role = null,
+        name: NameMatch = .any,
+        /// Closed-enum component & part filters (zero string comparison on closed sets).
+        component: ?DS.ComponentId = null,
+        part: ?DS.AnyPartId = null,
+        visible_only: bool = true,
+        /// 0-based index when selecting a specific occurrence; null requires exactly 1 match in `one()`.
+        nth: ?u32 = null,
+    };
+}
+
+/// Type-erased default query alias for tests that do not filter on DS-specific component/part enums.
+pub const DefaultQuery = Query(titan.DefaultDesignSystem);
 
 pub const NodeView = struct {
     id: ymui.Id,
@@ -406,10 +412,11 @@ pub fn TestHarness(comptime DS: type) type {
         input: ymui.sim.InputDriver,
         font: titan.levi.test_harness.FixedFontMeasure,
         snapshot_arena: std.heap.ArenaAllocator,
+        /// Deep-copied into `snapshot_arena` each frame (never aliases growable `ctx` storage).
         last_snapshot: ?FrameSnapshot = null,
         diag_buf: std.Io.Writer.Allocating,
         frames_run: u64 = 0,
-
+        frame_wake_due_ns: ?i64 = null,
         pub fn init(gpa: std.mem.Allocator, options: HarnessOptions) !Self {
             _ = .{ gpa, options };
             unreachable;
@@ -460,6 +467,30 @@ pub fn TestHarness(comptime DS: type) type {
             unreachable;
         }
 
+        /// Virtual-clock & deterministic scheduler entry points (§5.3 #3):
+        /// Advances virtual time by `ms` milliseconds, firing due timers and `frame_wake` callbacks in order.
+        pub fn advance(self: *Self, ms: u64, build_fn: FrameFn) !u32 {
+            _ = .{ self, ms, build_fn };
+            unreachable;
+        }
+
+        /// Jumps virtual time directly to the next scheduled timer or `frame_wake_due_ns` and runs it.
+        pub fn advance_to_next_timer(self: *Self, build_fn: FrameFn) !bool {
+            _ = .{ self, build_fn };
+            unreachable;
+        }
+
+        /// Runs due timers and scheduled frames until no pending timers/wakes remain (bounded by `max_steps`).
+        pub fn run_until_idle(self: *Self, build_fn: FrameFn, max_steps: u32) !u32 {
+            _ = .{ self, build_fn, max_steps };
+            unreachable;
+        }
+
+        /// Steps virtual time by fixed `dt_ms` and executes exactly one frame (updating `frame_wake_due_ns` from `ctx.end`).
+        pub fn step_frame(self: *Self, dt_ms: u64, build_fn: FrameFn) !FrameSnapshot {
+            _ = .{ self, dt_ms, build_fn };
+            unreachable;
+        }
         /// Convenience: resolves a node by `Query` in the latest snapshot and queues a click at its visible center.
         pub fn click(self: *Self, q: Query) !void {
             const snap = self.last_snapshot orelse return error.NotFound;
@@ -492,13 +523,14 @@ pub const NodeExpectation = struct {
     selected: ?bool = null,
     expanded: ?bool = null,
     invalid: ?bool = null,
-    recipe: ?[]const u8 = null,
-    variant: ?[]const u8 = null,
-    part: ?[]const u8 = null,
-    fill_token: ?[]const u8 = null,
-    text_token: ?[]const u8 = null,
-    border_token: ?[]const u8 = null,
-    radius_token: ?[]const u8 = null,
+    /// Closed-enum provenance checks (typed against `DS`; never compared via stringly-typed `std.mem.eql`).
+    recipe: ?DS.ComponentId = null,
+    variant: ?DS.AnyVariantId = null,
+    part: ?DS.AnyPartId = null,
+    fill_token: ?DS.ColorRole = null,
+    text_token: ?DS.ColorRole = null,
+    border_token: ?DS.ColorRole = null,
+    radius_token: ?titan.tokens.RadiusToken = null,
 };
 
 fn check_node_expectation(node: NodeView, exp: NodeExpectation, w: *std.Io.Writer) QueryError!void {
@@ -955,7 +987,7 @@ L1 `ui/ymui/sim.zig` defines **one closed `InputDriver` API** (re-exported by L3
 
 ### 6.2 Closed Types and API (L1 `ui/ymui/sim.zig`, re-exported by `ui/ymui/titan/testing/input.zig`)
 
-WP4b extends `ui/ymui/event.zig:65` (`pub const KeyAction = enum(u8) { press, repeat, release };`) so key-up transitions flow natively through `ymui.event.Key` instead of being silently dropped.
+Keeping exact parity with the real SDL backend (`ui/gui/input.zig:363`, `headless_run.zig:3897`: `ymui` has no key-release event, and consumers such as `ui/app/ask_card.zig:644`, `ui/app/card.zig:226`, and `ui/ymui/event.zig:289` treat any non-repeat `Key` event as a press), `KeyTransition.release` stays **driver-local**: it clears held modifier bits in `InputDriver.active_mods` (and push-to-talk harness state) without injecting a duplicate `ymui.event.Key` press into `EventList`.
 
 ```zig
 // In L1: ui/ymui/sim.zig (imports only `std` and L1 `ymui.{event, metrics}`)
@@ -1078,14 +1110,18 @@ pub const InputDriver = struct {
         switch (op) {
             .set_held_mods => |mods| self.active_mods = mods,
             .key => |k| {
+                // Keep key-up driver-local (matching `ui/gui/input.zig:363` and `headless_run.zig:3897`):
+                // release clears held modifier state without emitting a Key event that existing press consumers would re-trigger.
+                if (k.transition == .release) {
+                    self.active_mods = clear_mods(self.active_mods, k.mods);
+                    return;
+                }
                 const action: event.KeyAction = switch (k.transition) {
                     .press => .press,
                     .repeat => .repeat,
-                    .release => .release,
+                    .release => unreachable,
                 };
-                // Key releases carry no typed text, but still emit `.action = .release` so held keys
-                // and push-to-talk shortcuts receive their release edge (`headless_run.zig:3896-3899`).
-                const span = if (k.transition != .release and k.text.len > 0)
+                const span = if (k.text.len > 0)
                     try self.events.append_text(self.gpa, k.text)
                 else
                     event.Span.empty;
@@ -1376,6 +1412,9 @@ Modeled on the split render-and-compare pipeline of `gpui_visual_tests/src/bin/{
   - Emits `<out>/<os>/manifest.json` recording: `schema_version`, `os` (`macos`|`linux`|`windows`), `arch`, `renderer_backend`, `git_commit`, `font_fingerprint`, and for every image: `{ file, scene, frame, theme, mode, scale, width, height, sha256 }`.
 - **`tools/compare_scenes.zig` (`zig build compare_scenes -- --baseline DIR --current DIR --out DIR [--tolerance-json FILE]`):**
   - Compares per-OS directories against committed per-OS baselines (`ui/gui/testdata/goldens/<os>/`), because native font rasterization and subpixel AA vary legitimately across macOS CoreText, Linux FreeType, and Windows DirectWrite.
+  - **Existing Ymir infrastructure preserved (§5.1 "keep and extend"):**
+    - Existing full-app and gallery goldens `ui/gui/testdata/{app,gallery}_1280x800_s{1,2}.png` stay intact and passing alongside the new per-OS scene catalog under `ui/gui/testdata/goldens/<os>/`.
+    - `YMIR_HEADLESS_REAL=1` real-host runs continue to work unchanged: `ymui.sim.VirtualClock` supports `.virtual` (default deterministic test clock) and `.real` (live wall-clock passthrough preserving `headless_run.zig:4301` for `YMIR_HEADLESS_REAL=1` runs against a real `ymir-server`).
   - **Documented pixel tolerances (`Thresholds`):**
     - `same_platform_software_channel_max: u8 = 0` (exact bit-equality on deterministic software renderer).
     - `same_platform_gpu_channel_max: u8 = 2` (allows ±2/255 GPU/MSAA/UNORM rounding on Metal/Vulkan/D3D12).
