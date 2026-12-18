@@ -1770,3 +1770,148 @@ test "levi conformance: grid FailingAllocator 0-alloc steady state and L2 NodeCa
         }
     }
 }
+
+test "levi conformance: grid fr tracks under indefinite and intrinsic sizing (CSS Grid §11.7.1)" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    var dummy: u8 = 0;
+    const mctx: MeasureCtx = .{ .ptr = &dummy, .measure_fn = HelloWorldProbe.measure };
+    const env: LayoutEnv = .{};
+
+    // Case 1: Grid with `1fr 1fr` and HelloWorldProbe text items (min=42/h=40, max=88/h=20)
+    // inside a flex row (indefinite width, measured at max-content).
+    // Each 1fr column must expand to item max-content (88px -> total 176px, height 20px),
+    // NOT min-content (42px -> 84px, wrapped height 40px).
+    const fr_cols = [_]TrackComponent{ TrackComponent.fr(1), TrackComponent.fr(1) };
+    s.begin_frame(env, 1);
+    const t0 = try s.acquire_leaf(10, Style.block(), .{ .id = 301 });
+    const t1 = try s.acquire_leaf(11, Style.block(), .{ .id = 302 });
+    const inner_grid = try s.acquire_node(
+        2,
+        Style.grid().grid_cols(&fr_cols),
+        &.{ t0, t1 },
+    );
+    const sibling = try s.acquire_leaf(3, Style.flex_row().flex_1().h_px(20), .{});
+    const flex_root = try s.acquire_node(
+        1,
+        Style.flex_row().size_px(400, 60).items(.flex_start),
+        &.{ inner_grid, sibling },
+    );
+    _ = try s.solve(flex_root, 400, 60, env, mctx);
+    s.end_frame();
+    try expect_box(s.box(inner_grid), 0, 0, 176, 20);
+    try expect_box(s.box(t0), 0, 0, 88, 20);
+    try expect_box(s.box(t1), 88, 0, 88, 20);
+    try expect_box(s.box(sibling), 176, 0, 224, 20);
+
+    // Case 2: Explicit `width: min-content` vs `width: max-content` on `1fr 1fr` grid with text.
+    s.begin_frame(env, 1);
+    const m0 = try s.acquire_leaf(20, Style.block(), .{ .id = 303 });
+    const m1 = try s.acquire_leaf(21, Style.block(), .{ .id = 304 });
+    const g_min = try s.acquire_node(
+        22,
+        Style.grid().w(.min_content).grid_cols(&fr_cols),
+        &.{ m0, m1 },
+    );
+    _ = try s.solve(g_min, 400, 100, env, mctx);
+    s.end_frame();
+    try expect_box(s.box(g_min), 0, 0, 84, 40);
+    try expect_box(s.box(m0), 0, 0, 42, 40);
+    try expect_box(s.box(m1), 42, 0, 42, 40);
+
+    s.begin_frame(env, 1);
+    const x0 = try s.acquire_leaf(23, Style.block(), .{ .id = 305 });
+    const x1 = try s.acquire_leaf(24, Style.block(), .{ .id = 306 });
+    const g_max = try s.acquire_node(
+        25,
+        Style.grid().w(.max_content).grid_cols(&fr_cols),
+        &.{ x0, x1 },
+    );
+    _ = try s.solve(g_max, 400, 100, env, mctx);
+    s.end_frame();
+    try expect_box(s.box(g_max), 0, 0, 176, 20);
+    try expect_box(s.box(x0), 0, 0, 88, 20);
+    try expect_box(s.box(x1), 88, 0, 88, 20);
+
+    // Case 3: Sub-unit flex factors (`0.5fr 0.5fr`) with bases 100 and 50 under indefinite width.
+    // CSS Grid §11.7 divides base_size by flex only when flex > 1; otherwise uses base_size.
+    // fr_unit = max(100, 50) = 100 -> tracks stay 100 and 50 (not 100/100).
+    const half_fr = [_]TrackComponent{
+        TrackComponent.minmax(.fixed, 100, .fr, 0.5),
+        TrackComponent.minmax(.fixed, 50, .fr, 0.5),
+    };
+    s.begin_frame(env, 1);
+    const h0 = try s.acquire_leaf(30, Style.block().h_px(20), .{});
+    const h1 = try s.acquire_leaf(31, Style.block().h_px(20), .{});
+    const g_half = try s.acquire_node(
+        32,
+        Style.grid().w(.max_content).grid_cols(&half_fr),
+        &.{ h0, h1 },
+    );
+    _ = try s.solve(g_half, 400, 100, env, null);
+    s.end_frame();
+    try expect_box(s.box(g_half), 0, 0, 150, 20);
+    try expect_box(s.box(h0), 0, 0, 100, 20);
+    try expect_box(s.box(h1), 100, 0, 50, 20);
+
+    // Case 4: Spanning item across `[50px, 1fr, 1fr]` with 10px gap under indefinite width.
+    // Item max-content = 220, spanned gaps = 20 -> leftover for tracks = 200 -> fixed 50 + 75 + 75.
+    const span_cols = [_]TrackComponent{
+        TrackComponent.px(50),
+        TrackComponent.fr(1),
+        TrackComponent.fr(1),
+    };
+    s.begin_frame(env, 1);
+    const sp = try s.acquire_leaf(40, Style.block().size_px(220, 20).col_span(3), .{});
+    const s0 = try s.acquire_leaf(41, Style.block().h_px(20), .{});
+    const s1 = try s.acquire_leaf(42, Style.block().h_px(20), .{});
+    const s2 = try s.acquire_leaf(43, Style.block().h_px(20), .{});
+    const g_span = try s.acquire_node(
+        44,
+        Style.grid().w(.max_content).col_gap(.{ .px = 10 }).grid_cols(&span_cols),
+        &.{ sp, s0, s1, s2 },
+    );
+    _ = try s.solve(g_span, 500, 100, env, null);
+    s.end_frame();
+    try expect_box(s.box(g_span), 0, 0, 220, 40);
+    try expect_box(s.box(s0), 0, 20, 50, 20);
+    try expect_box(s.box(s1), 60, 20, 75, 20);
+    try expect_box(s.box(s2), 145, 20, 75, 20);
+
+    // Case 5: Definite available width with auto-width `1fr 1fr` grid fills 400px.
+    s.begin_frame(env, 1);
+    const d0 = try s.acquire_leaf(50, Style.block().h_px(20), .{});
+    const d1 = try s.acquire_leaf(51, Style.block().h_px(20), .{});
+    const g_def = try s.acquire_node(
+        52,
+        Style.grid().grid_cols(&fr_cols),
+        &.{ d0, d1 },
+    );
+    _ = try s.solve(g_def, 400, 100, env, null);
+    s.end_frame();
+    try expect_box(s.box(g_def), 0, 0, 400, 20);
+    try expect_box(s.box(d0), 0, 0, 200, 20);
+    try expect_box(s.box(d1), 200, 0, 200, 20);
+
+    // Case 6: §11.5.1 infinitely_growable favors tracks with infinite growth_limit over
+    // tracks whose growth_limit was already fixed in an earlier span pass.
+    // Col 0 has a span-1 item (min_w=30, stretched) -> Col 0 growth_limit becomes finite 30.
+    // Col 1 has no span-1 item -> Col 1 growth_limit stays infinite.
+    // Span-2 item (w=110, gap=10) needs 70 -> all 70 goes to Col 1 (Col 0 stays 30).
+    const auto2 = [_]TrackComponent{ TrackComponent.auto, TrackComponent.auto };
+    s.begin_frame(env, 1);
+    const ig0 = try s.acquire_leaf(60, Style.block().min_w(.{ .px = 30 }).h_px(20), .{});
+    const ig_span = try s.acquire_leaf(61, Style.block().size_px(110, 20).col_span(2), .{});
+    const g_ig = try s.acquire_node(
+        63,
+        Style.grid().w(.max_content).col_gap(.{ .px = 10 }).grid_cols(&auto2),
+        &.{ ig0, ig_span },
+    );
+    _ = try s.solve(g_ig, 400, 100, env, null);
+    s.end_frame();
+    try expect_box(s.box(g_ig), 0, 0, 110, 40);
+    try expect_box(s.box(ig0), 0, 0, 30, 20);
+    try expect_box(s.box(ig_span), 0, 20, 110, 20);
+}

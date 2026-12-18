@@ -145,7 +145,7 @@ pub fn begin_grid(
             if (std.math.isFinite(max_inner_w)) {
                 aw = switch (aw) {
                     .definite => |v| .{ .definite = @min(v, max_inner_w) },
-                    .max_content => .{ .definite = max_inner_w },
+                    .max_content => .max_content,
                     .min_content => .min_content,
                 };
             }
@@ -163,7 +163,7 @@ pub fn begin_grid(
             if (std.math.isFinite(max_inner_h)) {
                 ah = switch (ah) {
                     .definite => |v| .{ .definite = @min(v, max_inner_h) },
-                    .max_content => .{ .definite = max_inner_h },
+                    .max_content => .max_content,
                     .min_content => .min_content,
                 };
             }
@@ -1862,7 +1862,12 @@ fn distribute_to_tracks(
 
     var remaining = extra_space;
 
-    // Phase A: Distribute up to growth_limit (for base_size) or fit_content cap (for growth_limit).
+    // Phase A: Distribute up to limits (§11.5.1):
+    // - For base_size (`!to_limit`): cap is `growth_limit`.
+    // - For growth_limit (`to_limit`): tracks with infinite growth_limit or marked
+    //   `infinitely_growable` grow up to their fit-content cap; tracks with already-finite
+    //   growth_limits are capped at their current growth_limit so infinitely-growable tracks
+    //   absorb space first.
     while (remaining > EPS) {
         var active: usize = 0;
         var min_headroom: f32 = std.math.inf(f32);
@@ -1871,8 +1876,10 @@ fn distribute_to_tracks(
             active += 1;
             const cap: f32 = if (!to_limit)
                 t.growth_limit
+            else if (!std.math.isFinite(t.growth_limit) or t.infinitely_growable)
+                resolve_fit_limit(t.spec, container_inner)
             else
-                resolve_fit_limit(t.spec, container_inner);
+                t.growth_limit;
             if (std.math.isFinite(cap)) {
                 const cur: f32 = if (!to_limit)
                     t.base_size
@@ -1892,8 +1899,10 @@ fn distribute_to_tracks(
                 t.item_incurred_increase += min_headroom;
                 const cap: f32 = if (!to_limit)
                     t.growth_limit
+                else if (!std.math.isFinite(t.growth_limit) or t.infinitely_growable)
+                    resolve_fit_limit(t.spec, container_inner)
                 else
-                    resolve_fit_limit(t.spec, container_inner);
+                    t.growth_limit;
                 if (std.math.isFinite(cap)) {
                     const cur: f32 = if (!to_limit)
                         t.base_size
@@ -1917,8 +1926,7 @@ fn distribute_to_tracks(
         }
     }
 
-    // Phase B: If distributing to base_size and space remains past growth_limits, distribute
-    // beyond limits to affected tracks with intrinsic/flex max, or all affected tracks if none.
+    // Phase B: Distribute any space remaining beyond Phase A limits (§11.5.1 step 3).
     if (!to_limit and remaining > EPS) {
         var growable: usize = 0;
         for (sub_tracks) |t| {
@@ -1940,6 +1948,53 @@ fn distribute_to_tracks(
             for (sub_tracks) |*t| {
                 if (!track_matches_dist(t.*, kind, container_def)) continue;
                 t.item_incurred_increase += share;
+            }
+        }
+    } else if (to_limit and remaining > EPS) {
+        for (sub_tracks) |*t| {
+            t.inflexible = !track_matches_dist(t.*, kind, container_def);
+        }
+        while (remaining > EPS) {
+            var active: usize = 0;
+            var min_headroom: f32 = std.math.inf(f32);
+            for (sub_tracks) |t| {
+                if (t.inflexible) continue;
+                active += 1;
+                const cap = resolve_fit_limit(t.spec, container_inner);
+                if (std.math.isFinite(cap)) {
+                    const cur: f32 = if (std.math.isFinite(t.growth_limit))
+                        t.growth_limit
+                    else
+                        t.base_size;
+                    const hr = @max(0, cap - (cur + t.item_incurred_increase));
+                    if (hr < min_headroom) min_headroom = hr;
+                }
+            }
+            if (active == 0) break;
+            const share = remaining / @as(f32, @floatFromInt(active));
+            if (std.math.isFinite(min_headroom) and min_headroom <= share) {
+                for (sub_tracks) |*t| {
+                    if (t.inflexible) continue;
+                    t.item_incurred_increase += min_headroom;
+                    const cap = resolve_fit_limit(t.spec, container_inner);
+                    if (std.math.isFinite(cap)) {
+                        const cur: f32 = if (std.math.isFinite(t.growth_limit))
+                            t.growth_limit
+                        else
+                            t.base_size;
+                        if (cap - (cur + t.item_incurred_increase) <= EPS) {
+                            t.inflexible = true;
+                        }
+                    }
+                }
+                remaining -= min_headroom * @as(f32, @floatFromInt(active));
+            } else {
+                for (sub_tracks) |*t| {
+                    if (t.inflexible) continue;
+                    t.item_incurred_increase += share;
+                }
+                remaining = 0;
+                break;
             }
         }
     }
@@ -2046,6 +2101,13 @@ fn resolve_axis_tracks(
                 if (span_len > 1 and slice_has_flex(tracks[t0..t1])) continue;
 
                 const sub = tracks[t0..t1];
+                if (span_len == 1 and
+                    track_matches_dist(sub[0], kind, container_inner != null) and
+                    !std.math.isFinite(sub[0].growth_limit))
+                {
+                    sub[0].growth_limit = sub[0].base_size;
+                    sub[0].infinitely_growable = true;
+                }
                 const contrib = switch (kind) {
                     .max_min_content => if (is_cols) it.min_content_w else it.min_content_h,
                     .max_max_content => if (is_cols) it.max_content_w else it.max_content_h,
@@ -2063,6 +2125,9 @@ fn resolve_axis_tracks(
                 distribute_to_tracks(sub, extra, kind, container_inner);
             }
             commit_planned(tracks, true, container_inner);
+        }
+        for (tracks) |*t| {
+            t.infinitely_growable = false;
         }
     }
 
@@ -2115,48 +2180,23 @@ fn resolve_axis_tracks(
 
     // §11.6 Maximize Tracks.
     switch (avail) {
-        .definite => |av| {
-            var base_sum: f32 = 0;
-            for (tracks) |t| {
-                if (!t.collapsed) base_sum += t.base_size;
-            }
-            var free = av - gaps_total - base_sum;
-            if (free > EPS) {
-                for (tracks) |*t| {
-                    t.inflexible = t.collapsed or (t.growth_limit - t.base_size <= EPS);
-                }
-                while (free > EPS) {
-                    var active: usize = 0;
-                    var min_room: f32 = std.math.inf(f32);
-                    for (tracks) |t| {
-                        if (t.inflexible) continue;
-                        active += 1;
-                        const room = @max(0, t.growth_limit - t.base_size);
-                        if (room < min_room) min_room = room;
-                    }
-                    if (active == 0) break;
-                    const share = free / @as(f32, @floatFromInt(active));
-                    if (min_room <= share) {
-                        for (tracks) |*t| {
-                            if (t.inflexible) continue;
-                            t.base_size += min_room;
-                            if (t.growth_limit - t.base_size <= EPS) t.inflexible = true;
-                        }
-                        free -= min_room * @as(f32, @floatFromInt(active));
-                    } else {
-                        for (tracks) |*t| {
-                            if (t.inflexible) continue;
-                            t.base_size += share;
-                        }
-                        break;
-                    }
-                }
-            }
-        },
+        .definite => |av| maximize_tracks_definite(tracks, @max(0, av - gaps_total)),
         .max_content => {
-            for (tracks) |*t| {
-                if (!t.collapsed and std.math.isFinite(t.growth_limit)) {
-                    t.base_size = @max(t.base_size, t.growth_limit);
+            var projected: f32 = gaps_total;
+            for (tracks) |t| {
+                if (t.collapsed) continue;
+                projected += if (std.math.isFinite(t.growth_limit))
+                    @max(t.base_size, t.growth_limit)
+                else
+                    t.base_size;
+            }
+            if (std.math.isFinite(max_inner) and projected > max_inner) {
+                maximize_tracks_definite(tracks, @max(0, @max(min_inner, max_inner) - gaps_total));
+            } else {
+                for (tracks) |*t| {
+                    if (!t.collapsed and std.math.isFinite(t.growth_limit)) {
+                        t.base_size = @max(t.base_size, t.growth_limit);
+                    }
                 }
             }
         },
@@ -2175,26 +2215,37 @@ fn resolve_axis_tracks(
         if (container_inner) |ci| {
             expand_fr_definite(tracks, @max(0, ci - gaps_total));
         } else switch (avail) {
-            .max_content, .definite => {
-                // Indefinite container size: compute natural flex fraction from content sizes.
+            .definite => |av| {
+                expand_fr_definite(tracks, @max(0, @max(min_inner, av) - gaps_total));
+            },
+            .max_content => {
+                // §11.7 (free space is indefinite):
+                // Used flex fraction is the maximum of:
+                // 1. For each flexible track: base_size / flex if flex > 1, else base_size.
+                // 2. For each item crossing a flexible track: find_size_of_fr (§11.7.1) over
+                //    the tracks it crosses with space_to_fill = item max-content - spanned gaps.
                 var fr_unit: f32 = 0;
-                var flex_sum: f32 = 0;
                 for (tracks) |t| {
                     if (t.collapsed or t.spec.max_tag != .fr or t.spec.max_val <= 0) continue;
-                    flex_sum += t.spec.max_val;
-                    const ratio = t.base_size / t.spec.max_val;
-                    if (ratio > fr_unit) fr_unit = ratio;
+                    const candidate = if (t.spec.max_val > 1.0)
+                        t.base_size / t.spec.max_val
+                    else
+                        t.base_size;
+                    if (candidate > fr_unit) fr_unit = candidate;
                 }
-                if (flex_sum > 0 and flex_sum < 1.0) {
-                    var sum_flex_bases: f32 = 0;
-                    for (tracks) |t| {
-                        if (!t.collapsed and t.spec.max_tag == .fr and t.spec.max_val > 0) {
-                            sum_flex_bases += t.base_size;
-                        }
-                    }
-                    fr_unit = @max(fr_unit, sum_flex_bases);
+                for (items) |it| {
+                    const t0 = if (is_cols) it.col_start else it.row_start;
+                    const t1 = if (is_cols) it.col_end else it.row_end;
+                    const sub = tracks[t0..t1];
+                    if (!slice_has_positive_flex(sub)) continue;
+                    const max_contrib = if (is_cols) it.max_content_w else it.max_content_h;
+                    const item_space = @max(0, max_contrib - total_gaps_in_slice(sub, gap));
+                    const item_fr = find_size_of_fr(sub, item_space);
+                    if (item_fr > fr_unit) fr_unit = item_fr;
                 }
-                // Check max_inner cap if finite.
+
+                // Check min_inner / max_inner bounds (§11.7): if the flex fraction violates
+                // either bound, redo treating free space as definite at that bound.
                 var projected_total = gaps_total;
                 for (tracks) |t| {
                     if (t.collapsed) continue;
@@ -2204,8 +2255,10 @@ fn resolve_axis_tracks(
                         projected_total += t.base_size;
                     }
                 }
-                if (std.math.isFinite(max_inner) and projected_total > max_inner) {
-                    expand_fr_definite(tracks, @max(0, max_inner - gaps_total));
+                if (min_inner > 0 and projected_total < min_inner) {
+                    expand_fr_definite(tracks, @max(0, min_inner - gaps_total));
+                } else if (std.math.isFinite(max_inner) and projected_total > max_inner) {
+                    expand_fr_definite(tracks, @max(0, @max(min_inner, max_inner) - gaps_total));
                 } else {
                     for (tracks) |*t| {
                         if (!t.collapsed and t.spec.max_tag == .fr and t.spec.max_val > 0) {
@@ -2249,7 +2302,47 @@ fn resolve_axis_tracks(
     return total;
 }
 
-fn expand_fr_definite(tracks: []GridSolvedTrack, space_to_fill: f32) void {
+fn maximize_tracks_definite(tracks: []GridSolvedTrack, space_to_fill: f32) void {
+    var base_sum: f32 = 0;
+    for (tracks) |t| {
+        if (!t.collapsed) base_sum += t.base_size;
+    }
+    var free = space_to_fill - base_sum;
+    if (free <= EPS) return;
+
+    for (tracks) |*t| {
+        t.inflexible = t.collapsed or (t.growth_limit - t.base_size <= EPS);
+    }
+    while (free > EPS) {
+        var active: usize = 0;
+        var min_room: f32 = std.math.inf(f32);
+        for (tracks) |t| {
+            if (t.inflexible) continue;
+            active += 1;
+            const room = @max(0, t.growth_limit - t.base_size);
+            if (room < min_room) min_room = room;
+        }
+        if (active == 0) break;
+        const share = free / @as(f32, @floatFromInt(active));
+        if (min_room <= share) {
+            for (tracks) |*t| {
+                if (t.inflexible) continue;
+                t.base_size += min_room;
+                if (t.growth_limit - t.base_size <= EPS) t.inflexible = true;
+            }
+            free -= min_room * @as(f32, @floatFromInt(active));
+        } else {
+            for (tracks) |*t| {
+                if (t.inflexible) continue;
+                t.base_size += share;
+            }
+            break;
+        }
+    }
+}
+
+/// CSS Grid §11.7.1: Find the Size of an `fr` given a slice of tracks and space to fill.
+fn find_size_of_fr(tracks: []GridSolvedTrack, space_to_fill: f32) f32 {
     for (tracks) |*t| {
         t.inflexible = t.collapsed or t.spec.max_tag != .fr or t.spec.max_val <= 0;
     }
@@ -2266,7 +2359,7 @@ fn expand_fr_definite(tracks: []GridSolvedTrack, space_to_fill: f32) void {
                 flex_sum += t.spec.max_val;
             }
         }
-        if (flex_sum <= 0) return;
+        if (flex_sum <= 0) return 0;
         const denom = @max(1.0, flex_sum);
         const leftover = @max(0, space_to_fill - used);
         hyp_fr = leftover / denom;
@@ -2281,9 +2374,13 @@ fn expand_fr_definite(tracks: []GridSolvedTrack, space_to_fill: f32) void {
         }
         if (!froze_any) break;
     }
+    return hyp_fr;
+}
 
+fn expand_fr_definite(tracks: []GridSolvedTrack, space_to_fill: f32) void {
+    const hyp_fr = find_size_of_fr(tracks, space_to_fill);
     for (tracks) |*t| {
-        if (!t.inflexible) {
+        if (!t.collapsed and t.spec.max_tag == .fr and t.spec.max_val > 0) {
             t.base_size = @max(t.base_size, hyp_fr * t.spec.max_val);
         }
     }
@@ -2292,6 +2389,13 @@ fn expand_fr_definite(tracks: []GridSolvedTrack, space_to_fill: f32) void {
 fn slice_has_flex(tracks: []const GridSolvedTrack) bool {
     for (tracks) |t| {
         if (!t.collapsed and t.spec.max_tag == .fr) return true;
+    }
+    return false;
+}
+
+fn slice_has_positive_flex(tracks: []const GridSolvedTrack) bool {
+    for (tracks) |t| {
+        if (!t.collapsed and t.spec.max_tag == .fr and t.spec.max_val > 0) return true;
     }
     return false;
 }
