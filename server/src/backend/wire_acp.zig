@@ -24,6 +24,8 @@ pub const SESSION_UPDATE_TEXT_MAX_BYTES: usize = 256 * 1024;
 
 pub const CONVERSATION_LOST_ERROR =
     "Antigravity: conversation not found; a new conversation starts.";
+pub const INLINE_MEDIA_BUDGET_ERROR =
+    "Antigravity: conversation exceeded the 24 MiB inline media limit; a fresh conversation starts.";
 
 const AUTH_REQUIRED_CODE: i64 = -32000;
 const RESOURCE_NOT_FOUND_CODE: i64 = -32002;
@@ -907,6 +909,29 @@ fn decode_error_response(
             return;
         },
     };
+    // agy 1.5.31 refuses further prompts once saved inline media exceeds 25,165,824 bytes
+    // (24 MiB after base64). Open a fresh conversation so the next turn recovers automatically.
+    if ((kind == .prompt or kind == .steer_prompt) and
+        (is_inline_media_budget_error(msg) or is_inline_media_budget_error(raw_err)))
+    {
+        if (self.session_id.len > 0) {
+            free_slice(self.gpa, &self.session_id);
+            self.clear_tools();
+            self.pending_config = 0;
+            self.ready_deferred = false;
+            try self.append_session_new(arena, replies);
+        }
+        if (!self.has_pending_prompt()) {
+            try events.append(arena, .{
+                .turn_end = .{ .stop = .@"error", .message = INLINE_MEDIA_BUDGET_ERROR },
+            });
+        } else {
+            try events.append(arena, .{
+                .err = .{ .class = .turn, .message = INLINE_MEDIA_BUDGET_ERROR },
+            });
+        }
+        return;
+    }
     if (kind == .prompt or kind == .steer_prompt) {
         if (parse_quota_error(msg) orelse parse_quota_error(raw_err)) |quota| {
             const quota_text = try format_quota_error(arena, quota);
@@ -1211,6 +1236,22 @@ fn extract_kv_token(text: []const u8, key: []const u8) ?[]const u8 {
         if (i > val_start) return text[val_start..i];
     }
     return null;
+}
+fn is_inline_media_budget_error(text: []const u8) bool {
+    const needle = "request inline media budget exceeded";
+    if (text.len < needle.len) return false;
+    const limit = text.len - needle.len + 1;
+    for (0..limit) |start| {
+        var matched = true;
+        for (needle, 0..) |ch, i| {
+            if (std.ascii.toLower(text[start + i]) != ch) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
 }
 fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []const u8) []const u8 {
     // A present name decides: the title is written from the model's arguments, so a native
@@ -2344,4 +2385,56 @@ test "wire_acp: 429 quota error in JSON or Go-map body preserves reset timestamp
         try testing.expect(std.mem.indexOf(u8, out.events[0].limit.text, tc.want_substr) != null);
         try testing.expectEqual(wire.TurnStop.@"error", out.events[1].turn_end.stop);
     }
+}
+test "wire_acp: inline media budget exceeded opens a fresh session and surfaces clear error" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo" } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.31\"}}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-media-old\"}}",
+    );
+
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "inspect next image" }} } });
+    const prompt_id = adapter.next_id;
+
+    const out = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603," ++
+                "\"message\":\"agent executor error: resolving message[47] media: " ++
+                "mediaresolve: request inline media budget exceeded: exceeds 25165824 bytes\"}}}}",
+            .{prompt_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), out.lines.len);
+    try testing.expect(std.mem.indexOf(u8, out.lines[0], "\"method\":\"session/new\"") != null);
+    try testing.expectEqual(@as(usize, 1), out.events.len);
+    try testing.expectEqual(wire.TurnStop.@"error", out.events[0].turn_end.stop);
+    try testing.expectEqualStrings(INLINE_MEDIA_BUDGET_ERROR, out.events[0].turn_end.message);
+    try testing.expectEqualStrings("", adapter.session_id);
+
+    // The replacement session/new completes and the thread can continue in the new session.
+    const fresh_id = adapter.next_id;
+    const ready_out = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessionId\":\"s-media-new\"}}}}",
+            .{fresh_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), ready_out.events.len);
+    try testing.expectEqualStrings("s-media-new", ready_out.events[0].ready.session_id);
 }

@@ -2305,7 +2305,10 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                             )) {
                                 .verified_final, .unavailable => {},
                                 .silent_abort => |reason| {
-                                    var msg_buf: [128]u8 = undefined;
+                                    if (reason == .media_budget_exceeded) {
+                                        try self.session.reset_for_fresh_conversation();
+                                    }
+                                    var msg_buf: [160]u8 = undefined;
                                     const msg = std.fmt.bufPrint(
                                         &msg_buf,
                                         "Antigravity turn ended silently ({s})",
@@ -3954,6 +3957,7 @@ const AGY_LOG_DIAG_MAX_BYTES: usize = 240;
 fn agy_abort_reason_label(reason: backend.agy_db.AbortReason) []const u8 {
     return switch (reason) {
         .quota => "quota exhausted",
+        .media_budget_exceeded => "inline media budget exceeded (24 MiB); fresh session started",
         .transport_error => "network transport error (retryable)",
         .planner_aborted => "planner aborted",
         .error_step => "error step",

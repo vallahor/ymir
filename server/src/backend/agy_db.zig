@@ -16,6 +16,7 @@ const STEP_TYPE_ERROR: i64 = 17;
 
 pub const AbortReason = enum {
     quota,
+    media_budget_exceeded,
     transport_error,
     planner_aborted,
     error_step,
@@ -109,6 +110,7 @@ const StepSignal = enum {
     completed,
     error_step,
     transport_error,
+    media_budget_exceeded,
     planner_aborted,
     quota,
 };
@@ -180,6 +182,10 @@ const ABORT_SUBSTRINGS = [_][]const u8{
     "cancelled",
     "canceled",
     "interrupted",
+};
+
+const MEDIA_BUDGET_SUBSTRINGS = [_][]const u8{
+    "request inline media budget exceeded",
 };
 
 const TRANSPORT_ERROR_SUBSTRINGS = [_][]const u8{
@@ -498,6 +504,12 @@ fn resolve_signals(
     {
         return .{ .silent_abort = .planner_aborted };
     }
+    if (step_type_sig == .media_budget_exceeded or
+        status_sig == .media_budget_exceeded or
+        error_sig == .media_budget_exceeded)
+    {
+        return .{ .silent_abort = .media_budget_exceeded };
+    }
     if (step_type_sig == .transport_error or
         status_sig == .transport_error or
         error_sig == .transport_error)
@@ -512,6 +524,7 @@ fn resolve_signals(
         const detail = merge_signal(payload_sig, raw_payload_sig);
         if (detail == .quota) return .{ .silent_abort = .quota };
         if (detail == .planner_aborted) return .{ .silent_abort = .planner_aborted };
+        if (detail == .media_budget_exceeded) return .{ .silent_abort = .media_budget_exceeded };
         if (detail == .transport_error) return .{ .silent_abort = .transport_error };
         return .{ .silent_abort = .error_step };
     }
@@ -525,6 +538,9 @@ fn resolve_signals(
     if (status_sig == .completed) {
         if (payload_sig == .quota) return .{ .silent_abort = .quota };
         if (payload_sig == .planner_aborted) return .{ .silent_abort = .planner_aborted };
+        if (payload_sig == .media_budget_exceeded) {
+            return .{ .silent_abort = .media_budget_exceeded };
+        }
         if (payload_sig == .transport_error) return .{ .silent_abort = .transport_error };
         if (payload_sig == .error_step) return .{ .silent_abort = .error_step };
         if (has_payload_text or step_type_sig == .completed or payload_sig == .planner_final) {
@@ -536,6 +552,7 @@ fn resolve_signals(
     return switch (payload_sig) {
         .quota => .{ .silent_abort = .quota },
         .planner_aborted => .{ .silent_abort = .planner_aborted },
+        .media_budget_exceeded => .{ .silent_abort = .media_budget_exceeded },
         .transport_error => .{ .silent_abort = .transport_error },
         .error_step => .{ .silent_abort = .error_step },
         .planner_final => .verified_final,
@@ -551,8 +568,9 @@ fn signal_rank(sig: StepSignal) u8 {
         .planner_final => 2,
         .error_step => 3,
         .transport_error => 4,
-        .planner_aborted => 5,
-        .quota => 6,
+        .media_budget_exceeded => 5,
+        .planner_aborted => 6,
+        .quota => 7,
     };
 }
 
@@ -567,6 +585,7 @@ fn classify_token(raw: []const u8) StepSignal {
     if (EXACT_SIGNAL_MAP.get(lower)) |sig| return sig;
     if (contains_any_ci(raw, &QUOTA_SUBSTRINGS)) return .quota;
     if (contains_any_ci(raw, &ABORT_SUBSTRINGS)) return .planner_aborted;
+    if (contains_any_ci(raw, &MEDIA_BUDGET_SUBSTRINGS)) return .media_budget_exceeded;
     if (contains_any_ci(raw, &TRANSPORT_ERROR_SUBSTRINGS)) return .transport_error;
     if (contains_any_ci(raw, &ERROR_SUBSTRINGS)) return .error_step;
     if (contains_ci(raw, "plannerfinal") or contains_ci(raw, "planner_final")) {
@@ -579,6 +598,7 @@ fn classify_token(raw: []const u8) StepSignal {
 /// classes. Only consulted when structured columns already mark the step as an error.
 fn classify_raw_error_blob(raw: []const u8) StepSignal {
     if (contains_any_ci(raw, &QUOTA_SUBSTRINGS)) return .quota;
+    if (contains_any_ci(raw, &MEDIA_BUDGET_SUBSTRINGS)) return .media_budget_exceeded;
     if (contains_any_ci(raw, &TRANSPORT_ERROR_SUBSTRINGS)) return .transport_error;
     return .none;
 }
@@ -938,4 +958,23 @@ test "agy_db: step_type 17 transport errors classify as transport_error without 
     );
     defer gpa.free(prose_db);
     try testing.expectEqual(TurnVerification.verified_final, verify_db_path(gpa, prose_db));
+}
+test "agy_db: step_type 17 inline media budget exceeded classifies as media_budget_exceeded" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const db_path = try create_temp_db(
+        gpa,
+        &tmp,
+        "media-budget.db",
+        "CREATE TABLE steps (step_type INTEGER, data BLOB);" ++
+            "INSERT INTO steps VALUES (17, CAST('mediaresolve: request inline media budget " ++
+            "exceeded: request media exceeds limit 25165824' AS BLOB));",
+    );
+    defer gpa.free(db_path);
+    try testing.expectEqual(
+        TurnVerification{ .silent_abort = .media_budget_exceeded },
+        verify_db_path(gpa, db_path),
+    );
 }

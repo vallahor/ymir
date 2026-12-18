@@ -1266,6 +1266,48 @@ pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
         },
     }
 }
+/// Resets a live product conversation so the next user turn runs in a fresh session (for example
+/// after an unrecoverable inline media budget refusal).
+pub fn reset_for_fresh_conversation(self: *Session) Allocator.Error!void {
+    self.clear_open_tools();
+    free_slice(self.gpa, &self.session_id);
+    self.sent_rules_hash = null;
+    self.stats.context_used = 0;
+    self.fold_resetting = false;
+
+    if (self.state == .ready) {
+        switch (self.desc.wire) {
+            .acp, .codex_app_server => {
+                self.state = .starting;
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena_state.deinit();
+                const out = try self.adapter.encode(arena_state.allocator(), .{
+                    .start = .{
+                        .cwd = self.cwd,
+                        .model = self.model,
+                        .level = self.level,
+                        .client_name = self.client_name,
+                        .client_version = self.client_version,
+                        .rules_block = if (self.desc.rules_place == .every_prompt)
+                            self.rules_block
+                        else
+                            "",
+                    },
+                });
+                try self.send_lines(out.lines);
+                try self.handle_adapter_events(out.events);
+                return;
+            },
+            .stream_json => {
+                self.stop_child_now();
+                self.fresh_next_start = true;
+                self.state = .idle;
+                return;
+            },
+        }
+    }
+    self.fresh_next_start = true;
+}
 
 // ---------------------------------------------------------------------------
 // Internal helpers
