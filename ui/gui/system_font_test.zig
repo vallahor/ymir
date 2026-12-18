@@ -2,8 +2,8 @@ const std = @import("std");
 const font = @import("font.zig");
 
 test "gui font: native optical size follows logical size, not density" {
-    // skip: OS system font fallback unavailable on this platform.
-    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    // skip: the expectations are measured on the CoreText faces (macOS only).
+    if (@import("system_font.zig").backend != .core_text) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
     const small = fonts.sized(.small, 1);
@@ -32,8 +32,8 @@ test "gui font: native optical size follows logical size, not density" {
 }
 
 test "gui font: native pairs move the painted origin and measured pen together" {
-    // skip: OS system font fallback unavailable on this platform.
-    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    // skip: the expectations are measured on the CoreText faces (macOS only).
+    if (@import("system_font.zig").backend != .core_text) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
     for ([_]bool{ false, true }) |mono| {
@@ -53,8 +53,8 @@ test "gui font: native pairs move the painted origin and measured pen together" 
 }
 
 test "gui font: native outline phases change coverage but not the logical advance" {
-    // skip: OS system font fallback unavailable on this platform.
-    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    // skip: the expectations are measured on the CoreText faces (macOS only).
+    if (@import("system_font.zig").backend != .core_text) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
     var atlas = try font.Atlas.init(std.testing.allocator);
@@ -85,8 +85,8 @@ test "gui font: native outline phases change coverage but not the logical advanc
 }
 
 test "gui font: native text uses the system face and its CJK fallback in the atlas" {
-    // skip: OS system font fallback unavailable on this platform.
-    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    // skip: the expectations are measured on the CoreText faces (macOS only).
+    if (@import("system_font.zig").backend != .core_text) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
     const small = fonts.sized(.small, 1);
@@ -131,8 +131,8 @@ test "gui font: native text uses the system face and its CJK fallback in the atl
 }
 
 test "gui font: CoreText advance cache hits and returns identical advances" {
-    // skip: OS system font fallback unavailable on this platform.
-    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    // skip: the expectations are measured on the CoreText faces (macOS only).
+    if (@import("system_font.zig").backend != .core_text) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
 
@@ -185,8 +185,8 @@ test "gui font: CoreText advance cache hits and returns identical advances" {
 }
 
 test "gui font: color emoji rasterizes RGBA32 into dedicated color atlas and releases cleanly" {
-    // skip: OS system font fallback unavailable on this platform.
-    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    // skip: the expectations are measured on the CoreText faces (macOS only).
+    if (@import("system_font.zig").backend != .core_text) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
     var atlas = try font.Atlas.init(std.testing.allocator);
@@ -251,4 +251,40 @@ test "gui font: color emoji rasterizes RGBA32 into dedicated color atlas and rel
         .kind = .color,
     };
     try std.testing.expectEqual(expected_dirty, atlas.take_color_dirty().?);
+}
+
+test "gui font: CoreText gives and draws glyphs for Arabic, Hebrew, Devanagari, CJK and emoji" {
+    const system = @import("system_font.zig");
+    // skip: the multi-script cascade checked here is the CoreText one (macOS only).
+    if (system.backend != .core_text) return error.SkipZigTest;
+    const set = system.ym_fonts_open() orelse return error.NoNativeFaces;
+    defer system.ym_fonts_close(set);
+    const slot = system.ym_fonts_face(set, 1, 14);
+    try std.testing.expect(slot != 0);
+    const scalars = [_]u21{
+        0x0628, // Arabic beh
+        0x05d0, // Hebrew alef
+        0x0915, // Devanagari ka
+        0x65e5, // CJK ideograph "sun"
+        0x1f600, // grinning face emoji
+    };
+    for (scalars) |scalar| {
+        const key = system.ym_fonts_lookup(set, slot, scalar);
+        try std.testing.expect(key != 0);
+        try std.testing.expect(system.ym_fonts_advance(set, key, 28) > 0);
+        var format: system.DrawFormat = .alpha;
+        var box: [4]i16 = undefined;
+        const pixels = system.ym_fonts_draw(set, key, 28, 128, 0, &format, &box);
+        try std.testing.expect(pixels != null);
+        try std.testing.expect(box[2] > 0 and box[3] > 0);
+        if (scalar == 0x1f600) try std.testing.expectEqual(system.DrawFormat.rgba, format);
+    }
+    // A joined emoji and a Devanagari conjunct each shape to one glyph.
+    const joined = "\u{1f469}\u{200d}\u{1f4bb}";
+    const key = system.ym_fonts_sequence(set, slot, joined.ptr, joined.len);
+    try std.testing.expect(key != 0);
+    var format: system.DrawFormat = .alpha;
+    var box: [4]i16 = undefined;
+    try std.testing.expect(system.ym_fonts_draw(set, key, 28, 128, 0, &format, &box) != null);
+    try std.testing.expectEqual(system.DrawFormat.rgba, format);
 }

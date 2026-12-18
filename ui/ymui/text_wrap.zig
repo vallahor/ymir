@@ -1,5 +1,8 @@
 //! Soft wrap of one line of text to a width with the renderer's text measure. A line breaks
-//! at spaces; a word wider than the width breaks between two graphemes. The measure decides
+//! at spaces and at the break opportunities of the Unicode line breaking rules (`uax14`):
+//! between two CJK ideographs, after a hyphen or a dash, never before closing punctuation,
+//! after opening punctuation, inside glue or a combining or emoji sequence. A unit between two
+//! opportunities that is wider than the width breaks between two graphemes. The measure decides
 //! what a grapheme is: a codepoint that adds no width to the codepoints before it (a combining
 //! mark, a variation selector, a joined emoji) stays with them, so a renderer that measures
 //! graphemes in cells gives a cell-correct break. The spaces at a break do not show; the
@@ -21,6 +24,10 @@
 
 const std = @import("std");
 const metrics = @import("metrics.zig");
+/// Bidirectional levels and visual runs (UAX #9).
+pub const bidi = @import("bidi.zig");
+/// Line break opportunities (UAX #14).
+pub const uax14 = @import("uax14.zig");
 const context = @import("context.zig");
 
 const Allocator = std.mem.Allocator;
@@ -291,6 +298,8 @@ const Wrapper = struct {
     filled: bool = false,
     /// A word came: later spaces are not the indent.
     started: bool = false,
+    /// The line break context of the shown codepoints read so far.
+    line_break: uax14.State = .{},
 
     fn width_of(wrapper: *const Wrapper, role: TextRole, bytes: []const u8) f32 {
         return measure_width(wrapper.measure, role, bytes);
@@ -353,15 +362,21 @@ const Wrapper = struct {
                 wrapper.started = true;
                 try wrapper.place(run.start, run.end());
                 token_end = run.end();
+                // A box is one object: the text after it starts a new break context.
+                wrapper.line_break = .{};
                 continue;
             }
             var position = run.start;
             // Each round moves on at least one byte.
             while (position < run.end()) {
                 const space = is_space(text[position]);
-                const end = segment_end(text, position, run.end(), space);
+                const segment = if (space)
+                    wrapper.space_segment(position, run.end())
+                else
+                    wrapper.word_segment(position, run.end());
+                const end = segment.end;
                 const segment_width = wrapper.width_of(run.role, text[position..end]);
-                if (token_start != null and token_space == space) {
+                if (token_start != null and token_space == space and !segment.break_before) {
                     token_width += segment_width;
                 } else {
                     if (token_start) |start| {
@@ -376,6 +391,42 @@ const Wrapper = struct {
             }
         }
         if (token_start) |start| try wrapper.finish(start, token_end, token_space, token_width);
+    }
+
+    const Segment = struct {
+        end: u32,
+        /// A line may break before the segment's first byte inside a word.
+        break_before: bool,
+    };
+
+    /// The spaces from `position`, at most `stop`, read into the break context.
+    fn space_segment(wrapper: *Wrapper, position: u32, stop: u32) Segment {
+        const end = segment_end(wrapper.text, position, stop, true);
+        for (wrapper.text[position..end]) |byte| {
+            wrapper.line_break = wrapper.line_break.step(byte).state;
+        }
+        return .{ .end = end, .break_before = false };
+    }
+
+    /// The bytes from `position` up to a space, `stop` or the next break opportunity, read
+    /// into the break context. Each round reads one codepoint; a codepoint before a break is
+    /// left unread, for the next segment.
+    fn word_segment(wrapper: *Wrapper, position: u32, stop: u32) Segment {
+        const text = wrapper.text;
+        var at = position;
+        var break_before = false;
+        while (at < stop and !is_space(text[at])) {
+            const next = codepoint_end(text, at, stop);
+            const result = wrapper.line_break.step(uax14.decode(text[at..next]));
+            if (result.action.is_break()) {
+                if (at > position) break;
+                break_before = true;
+            }
+            wrapper.line_break = result.state;
+            at = next;
+        }
+        assert(at > position);
+        return .{ .end = at, .break_before = break_before };
     }
 
     fn finish(
@@ -469,6 +520,7 @@ fn wrap_fit_from(
     var trimmed_end: u32 = para_len;
     while (trimmed_end > first_word and is_space(para[trimmed_end - 1])) trimmed_end -= 1;
 
+    var breaks: BreakScanner = .init(para);
     var pos: u32 = 0;
     // Each iteration advances `pos` by at least one byte.
     for (0..para_len) |_| {
@@ -496,11 +548,14 @@ fn wrap_fit_from(
             continue;
         }
 
-        // `cut` is at or inside a non-space word `[word_start, word_end)`.
-        var word_start = cut;
-        while (word_start > pos and !is_space(para[word_start - 1])) word_start -= 1;
+        // `cut` is at or inside a non-space unit `[word_start, word_end)` between two break
+        // opportunities; no space lies between the opportunity before `cut` and `cut`.
+        const previous = breaks.last_at_or_before(cut);
+        const word_start = if (previous > pos) previous else pos;
         var word_end = cut;
-        while (word_end < trimmed_end and !is_space(para[word_end])) word_end += 1;
+        while (word_end < breaks.next and word_end < trimmed_end and !is_space(para[word_end])) {
+            word_end += 1;
+        }
 
         if (word_start > pos) {
             // Check whether the word fits on a line of its own; if so, break before it.
@@ -548,6 +603,53 @@ fn wrap_fit_from(
         while (pos < trimmed_end and is_space(para[pos])) pos += 1;
     }
 }
+
+/// The break opportunities of one paragraph, read forward once: a position after spaces, or a
+/// break (`uax14`) between two codepoints that are not spaces; the rule `Wrapper` reads. The
+/// line starts move forward, so the scan is linear in the paragraph.
+const BreakScanner = struct {
+    para: []const u8,
+    state: uax14.State = .{},
+    /// The next byte to read.
+    at: u32 = 0,
+    /// The last opportunity passed (0 for none) and the next one, or the paragraph's end.
+    previous: u32 = 0,
+    next: u32 = 0,
+
+    fn init(para: []const u8) BreakScanner {
+        var scanner: BreakScanner = .{ .para = para };
+        scanner.next = scanner.scan();
+        return scanner;
+    }
+
+    /// The next opportunity after `at`, or the end. Each round reads one codepoint.
+    fn scan(scanner: *BreakScanner) u32 {
+        const para = scanner.para;
+        const length: u32 = @intCast(para.len);
+        while (scanner.at < length) {
+            const start = scanner.at;
+            const end = codepoint_end(para, start, length);
+            const result = scanner.state.step(uax14.decode(para[start..end]));
+            scanner.state = result.state;
+            scanner.at = end;
+            if (start == 0 or is_space(para[start])) continue;
+            if (is_space(para[start - 1]) or result.action.is_break()) return start;
+        }
+        return length;
+    }
+
+    /// The last opportunity at or before `cut` (0 for none); `next` is then the first after.
+    fn last_at_or_before(scanner: *BreakScanner, cut: u32) u32 {
+        assert(cut < scanner.para.len);
+        // A line start before the last opportunity: read the paragraph again from its start.
+        if (cut < scanner.previous) scanner.* = .init(scanner.para);
+        while (scanner.next <= cut) {
+            scanner.previous = scanner.next;
+            scanner.next = scanner.scan();
+        }
+        return scanner.previous;
+    }
+};
 
 /// The end of the last whole grapheme starting from `start` that does not pass `cut`.
 fn last_grapheme_before(
@@ -912,6 +1014,15 @@ test "ymui text_wrap: fit_from matches uncached wrapping across widths and edge 
         "e\u{301}e\u{301}e\u{301}x",
         "\u{1f44d}\u{1f3fd}\u{1f468}\u{200d}\u{1f469}z",
         "x1\u{fe0f}\u{20e3}y",
+        "hello 中文字符",
+        "中文。中文「字符」",
+        "well-known fact",
+        "a/b/c/d $1,000.50",
+        "مرحبا بالعالم",
+        "שלום (עולם)",
+        "नमस्ते दुनिया",
+        "\u{1f44d}\u{1f3fd}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}x",
+        "abc שלום 中文 مرحبا 123",
     };
     const widths = [_]f32{ 0, 1, 2, 3, 4, 5, 7, 10, 19, 40 };
 
@@ -985,4 +1096,77 @@ test "ymui text_wrap: oversized paragraph past PARA_SHAPE_MAX falls back to incr
     try std.testing.expect(pieces.items.len > 100);
     try std.testing.expectEqual(@as(u32, 0), cm.fit_calls);
     try std.testing.expect(cm.measure_calls > 0);
+}
+test "ymui text_wrap: CJK breaks between ideographs, never before closing punctuation" {
+    try expect_wrap("hello 中|文字符", "hello 中文字符", 9);
+    try expect_wrap("中|文。|中文", "中文。中文", 4);
+    // An opening bracket stays with the ideograph after it.
+    try expect_wrap("中文|「字|符」", "中文「字符」", 5);
+}
+
+test "ymui text_wrap: hyphens break after them; glue does not break" {
+    try expect_wrap("well-|known|fact", "well-known fact", 6);
+    try expect_wrap("x|10\u{a0}km", "x 10\u{a0}km", 6);
+}
+
+test "ymui text_wrap: Arabic, Hebrew and Devanagari words stay whole with their marks" {
+    try expect_wrap("مرحبا|بالعالم", "مرحبا بالعالم", 7);
+    try expect_wrap("שלום|עולם", "שלום עולם", 5);
+    try expect_wrap(
+        "नमस्ते|" ++ "दुनिया",
+        "नमस्ते " ++ "दुनिया",
+        7,
+    );
+    try expect_wrap("मरहबा|بِكُمْ", "मरहबा بِكُمْ", 6);
+}
+
+test "ymui text_wrap: emoji sequences stay whole between break opportunities" {
+    const text = "\u{1f44d}\u{1f3fd}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}x";
+    try expect_wrap("\u{1f44d}\u{1f3fd}|\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}|x", text, 2);
+}
+
+test "ymui text_wrap: a break opportunity between two runs ends a word" {
+    const gpa = std.testing.allocator;
+    var measure_state: TestMeasure = .{};
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+    const text = "中文**字符**";
+    const runs = [_]Run{ .{ .start = 0, .len = 6 }, .{ .start = 8, .len = 6 } };
+    try wrap(gpa, .of(&measure_state), text, &runs, 4, &pieces);
+    try std.testing.expectEqualSlices(Piece, &.{
+        .{ .start = 0, .end = 6 }, .{ .start = 8, .end = 14 },
+    }, pieces.items);
+}
+
+test "ymui text_wrap: a mixed-script paragraph re-wraps in linear time on a width change" {
+    const gpa = std.testing.allocator;
+    const para = "中文字符测试 the quick brown fox " ++
+        "שלום עולם مرحبا بالعالم " ++
+        "नमस्ते दुनिया " ++
+        "这是一个很长的句子，用来测试换行。" ++
+        "well-known (example) 👍🏽👨‍👩‍👧 done.";
+    var cm: CachedFitMeasure = .{};
+    var tm: TestMeasure = .{};
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+    var expected: std.ArrayList(Piece) = .empty;
+    defer expected.deinit(gpa);
+    for ([_]f32{ 6, 9, 12, 16, 20, 24, 30, 40, 60, 80 }) |w| {
+        pieces.clearRetainingCapacity();
+        expected.clearRetainingCapacity();
+        const before = cm.fit_calls;
+        try wrap_plain(gpa, .of(&cm), para, w, &pieces);
+        // A line asks where it ends and whether the unit at its end fits alone; a unit wider
+        // than the width asks once more for its last grapheme.
+        try std.testing.expect(cm.fit_calls - before <= 3 * pieces.items.len + 1);
+        try wrap_plain(gpa, .of(&tm), para, w, &expected);
+        try std.testing.expectEqualSlices(Piece, expected.items, pieces.items);
+    }
+    try std.testing.expectEqual(@as(u32, 1), cm.shape_calls);
+    try std.testing.expectEqual(@as(u32, 0), cm.measure_calls);
+}
+
+test "ymui text_wrap: the bidi and line break tests run with the wrap" {
+    _ = bidi;
+    _ = uax14;
 }
