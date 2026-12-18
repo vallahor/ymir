@@ -251,12 +251,15 @@ pub fn parse_args(args: []const []const u8, why: *[]const u8) ParseError!Options
     };
 }
 
-/// Validates a semantic version string (at least `MAJOR.MINOR.PATCH` leading numeric components).
+/// Validates a semantic version string (`MAJOR.MINOR.PATCH` with optional prerelease/build
+/// identifiers restricted to `[0-9A-Za-z.-]` and no empty segments or path traversal).
 pub fn is_valid_semver(version: []const u8) bool {
     if (version.len == 0) return false;
     var core = version;
-    if (std.mem.indexOfAny(u8, core, "-+")) |idx| {
-        core = core[0..idx];
+    var suffix: []const u8 = "";
+    if (std.mem.indexOfAny(u8, version, "-+")) |idx| {
+        core = version[0..idx];
+        suffix = version[idx..];
     }
     var parts = std.mem.splitScalar(u8, core, '.');
     var count: usize = 0;
@@ -267,7 +270,37 @@ pub fn is_valid_semver(version: []const u8) bool {
         }
         count += 1;
     }
-    return count >= 3 and count <= 4;
+    if (count < 3 or count > 4) return false;
+    if (suffix.len == 0) return true;
+
+    // Validate optional `-prerelease` and/or `+build` identifiers strictly.
+    var pre: []const u8 = "";
+    var build: []const u8 = "";
+    if (suffix[0] == '-') {
+        const rest = suffix[1..];
+        if (std.mem.indexOfScalar(u8, rest, '+')) |plus| {
+            pre = rest[0..plus];
+            build = rest[plus + 1 ..];
+            if (build.len == 0) return false;
+        } else {
+            pre = rest;
+        }
+        if (pre.len == 0) return false;
+    } else {
+        build = suffix[1..];
+        if (build.len == 0) return false;
+    }
+    for ([_][]const u8{ pre, build }) |section| {
+        if (section.len == 0) continue;
+        var ids = std.mem.splitScalar(u8, section, '.');
+        while (ids.next()) |ident| {
+            if (ident.len == 0) return false;
+            for (ident) |ch| {
+                if (!(std.ascii.isAlphanumeric(ch) or ch == '-')) return false;
+            }
+        }
+    }
+    return true;
 }
 
 /// Returns the numeric MSI-compatible `MAJOR.MINOR.PATCH` prefix of `version`.
@@ -325,7 +358,7 @@ pub fn render_macos_info_plist(allocator: Allocator, version: []const u8) Alloca
         \\    <key>CFBundleVersion</key>
         \\    <string>
     ) catch return error.OutOfMemory;
-    write_xml_escaped(w, version) catch return error.OutOfMemory;
+    write_xml_escaped(w, msi_version_prefix(version)) catch return error.OutOfMemory;
     w.writeAll(
         \\</string>
         \\    <key>LSMinimumSystemVersion</key>
@@ -1223,4 +1256,15 @@ test "package_gui: CLI argument parsing validates required options and --dmg tar
             "--dmg",
         }, &why),
     );
+}
+test "package_gui: is_valid_semver rejects path traversal and invalid suffixes" {
+    try std.testing.expect(is_valid_semver("0.1.0"));
+    try std.testing.expect(is_valid_semver("1.2.3-rc.1+build.42"));
+    try std.testing.expect(is_valid_semver("1.2.3+20261218"));
+    try std.testing.expect(!is_valid_semver("1.0.0-x/../../.."));
+    try std.testing.expect(!is_valid_semver("1.0.0-a\\b"));
+    try std.testing.expect(!is_valid_semver("1.0.0-a..b"));
+    try std.testing.expect(!is_valid_semver("1.0.0-"));
+    try std.testing.expect(!is_valid_semver("1.0.0+"));
+    try std.testing.expect(!is_valid_semver("1.0.0-.rc"));
 }

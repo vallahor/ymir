@@ -704,6 +704,7 @@ pub const Bridge = struct {
     macos_main_menu: ?*anyopaque = null,
     win32_hmenu: ?Win32.HMENU = null,
     win32_attached: bool = false,
+    win32_hwnd: ?*anyopaque = null,
     linux_registrar_active: bool = false,
     linux_last_layout: ?[]u8 = null,
 
@@ -732,6 +733,7 @@ pub const Bridge = struct {
                 }
                 bridge.win32_hmenu = null;
                 bridge.win32_attached = false;
+                bridge.win32_hwnd = null;
             }
         }
         bridge.items_synced = 0;
@@ -849,20 +851,35 @@ pub const Bridge = struct {
 
         const prev_hmenu = bridge.win32_hmenu;
         const prev_attached = bridge.win32_attached;
+        const prev_hwnd = bridge.win32_hwnd;
 
         if (window_handle) |hwnd| {
+            if (prev_attached) {
+                if (prev_hwnd) |old_hwnd| {
+                    if (old_hwnd != hwnd) _ = Win32.set_menu(old_hwnd, null);
+                }
+            }
             _ = Win32.set_menu(hwnd, new_hmenu);
             _ = Win32.draw_menu_bar(hwnd);
             bridge.win32_attached = true;
+            bridge.win32_hwnd = hwnd;
+            bridge.win32_hmenu = new_hmenu;
+            if (prev_hmenu) |old| _ = Win32.destroy_menu(old);
         } else {
+            if (prev_attached) {
+                if (prev_hwnd) |old_hwnd| {
+                    _ = Win32.set_menu(old_hwnd, null);
+                    _ = Win32.draw_menu_bar(old_hwnd);
+                    if (prev_hmenu) |old| _ = Win32.destroy_menu(old);
+                } else {
+                    // Window handle unknown while attached: do not destroy an HWND-owned menu.
+                }
+            } else if (prev_hmenu) |old| {
+                _ = Win32.destroy_menu(old);
+            }
             bridge.win32_attached = false;
-        }
-        bridge.win32_hmenu = new_hmenu;
-
-        if (prev_hmenu) |old| {
-            // Destroy previous HMENU after SetMenu detaches it (or if it was unattached).
-            _ = prev_attached;
-            _ = Win32.destroy_menu(old);
+            bridge.win32_hwnd = null;
+            bridge.win32_hmenu = new_hmenu;
         }
 
         bridge.revision += 1;

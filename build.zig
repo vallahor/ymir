@@ -661,6 +661,14 @@ pub fn build(b: *std.Build) void {
         "package_gui",
         "Package ymir-gui for macOS, Windows, or Linux (flags after --)",
     ).dependOn(&package_gui_run.step);
+    const compile_shaders_run = b.addRunArtifact(tool_exe(b, "compile_shaders"));
+    compile_shaders_run.addPassthruArgs();
+    compile_shaders_run.setCwd(b.path("."));
+    compile_shaders_run.has_side_effects = true;
+    b.step(
+        "compile_shaders",
+        "Check or compile GUI SDF shaders (MSL, SPIR-V, DXIL; flags after --)",
+    ).dependOn(&compile_shaders_run.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = ast_lint_mod,
     })).step);
@@ -2591,6 +2599,7 @@ const TOOL_ROOTS = [_][]const u8{
     "compare_scenes",
     "ui_inspect_mcp",
     "package_gui",
+    "compile_shaders",
 };
 const SQLITE_TOOLS = std.StaticStringMap(void).initComptime(.{
     .{ "hostlink_probe", {} },

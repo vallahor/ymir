@@ -295,7 +295,9 @@ pub fn build_win32_notify_data(
 /// Builds a UTF-8-safe, NUL-terminated D-Bus notification payload from a `NativeNotice`.
 pub fn build_dbus_payload(notice: NativeNotice, tag: []const u8) DbusPayload {
     var payload: DbusPayload = .{
-        .replaces_id = if (notice.id == .none) 0 else @backingInt(notice.id),
+        // Per freedesktop.org Notifications spec, 0 requests a fresh server-assigned ID;
+        // never send an app-local NoticeId because server IDs are global across all clients.
+        .replaces_id = 0,
         .urgency_byte = dbus_urgency_byte(notice.urgency),
         .expire_timeout_ms = dbus_expire_timeout_ms(notice.urgency),
     };
@@ -384,7 +386,7 @@ pub const Bridge = struct {
         notice: NativeNotice,
         tag: []const u8,
     ) DispatchResult {
-        const replaces_id: u32 = if (notice.id == .none) 0 else @backingInt(notice.id);
+        const replaces_id: u32 = 0;
         if (bridge.backend == .noop) {
             return .{
                 .backend = .noop,
@@ -893,7 +895,7 @@ test "native_notify: headless suppression and all Backend enum branches" {
         const res = bridge.dispatch_with_tag(notice, "session-ready");
         try std.testing.expectEqual(backend, res.backend);
         try std.testing.expectEqual(Urgency.normal, res.urgency);
-        try std.testing.expectEqual(@as(u32, 3), res.replaces_id);
+        try std.testing.expectEqual(@as(u32, 0), res.replaces_id);
         if (backend == .noop) {
             try std.testing.expectEqual(DispatchStatus.noop, res.status);
             try std.testing.expectEqual(@as(u64, 0), bridge.suppressed_count);
