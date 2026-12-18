@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
@@ -17,8 +17,8 @@ const wire = ymir_client.wire;
 const testing = std.testing;
 const Client = ymir_client.Client;
 const Fixture = ymir_client.fixture.Fixture;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
 const App = app_file.App;
 
 const TIMEOUT_MS = ymir_client.fixture.TIMEOUT_MS;

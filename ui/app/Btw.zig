@@ -5,7 +5,7 @@
 //! reference: src/gui/app_btw.odin:11 (the design), :44 (btw_open), :85 (btw_close).
 const Btw = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const wire = ymir_client.wire;
 const status_file = @import("status.zig");
@@ -216,7 +216,7 @@ pub fn mark_asked(btw: *Btw, session_id: []const u8, question: []const u8) void 
             question;
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) return;
-        const kept = ymui.markdown.clip_utf8(trimmed, ASKED_BYTES_MAX);
+        const kept = titan.markdown.clip_utf8(trimmed, ASKED_BYTES_MAX);
         @memcpy(entry.asked_bytes[0..kept.len], kept);
         entry.asked_len = @intCast(kept.len);
         return;

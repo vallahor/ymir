@@ -2,21 +2,21 @@
 //! `Badge`) backed by `x-ymir/backlog/list`.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const wire = ymir_client.wire;
 
 pub const ITEMS_MAX: usize = 100;
 pub const TEXT_HEADER = "Open requests";
 pub const TEXT_EMPTY = "No open requests";
 
-pub const DrawError = ymui.context.Error || Allocator.Error;
+pub const DrawError = titan.context.Error || Allocator.Error;
 
 pub const Entry = struct {
     id: i64,
@@ -109,7 +109,7 @@ pub fn state_label(state: wire.BacklogState) []const u8 {
     };
 }
 
-pub fn state_tone(state: wire.BacklogState) ymui.badges.Tone {
+pub fn state_tone(state: wire.BacklogState) titan.badges.Tone {
     return switch (state) {
         .open => .accent,
         .queued => .neutral,
@@ -198,7 +198,7 @@ test "requests_view: draws kit rows for open requests and nothing when empty" {
     const gpa = std.testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer = ymui.testing.Testing.init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var renderer = titan.testing.Testing.init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer renderer.deinit();
 
     var view: RequestsView = .{};
@@ -214,7 +214,7 @@ test "requests_view: draws kit rows for open requests and nothing when empty" {
     _ = try renderer.settle(ctx, &host);
     try std.testing.expectError(
         error.TagNotFound,
-        ymui.testing.Script.center_of(ctx, "requests_section"),
+        titan.testing.Script.center_of(ctx, "requests_section"),
     );
 
     try view.apply_wire(gpa, "/proj-a", .{ .items = &.{
@@ -222,9 +222,9 @@ test "requests_view: draws kit rows for open requests and nothing when empty" {
         .{ .id = 8, .kind = .constraint, .text = "No raw numbers", .state = .queued },
     } });
     _ = try renderer.settle(ctx, &host);
-    _ = try ymui.testing.Script.center_of(ctx, "requests_section");
-    _ = try ymui.testing.Script.center_of(ctx, "requests_header");
-    _ = try ymui.testing.Script.center_of(ctx, "requests_list");
-    _ = try ymui.testing.Script.center_of(ctx, "request_row");
+    _ = try titan.testing.Script.center_of(ctx, "requests_section");
+    _ = try titan.testing.Script.center_of(ctx, "requests_header");
+    _ = try titan.testing.Script.center_of(ctx, "requests_list");
+    _ = try titan.testing.Script.center_of(ctx, "request_row");
     try std.testing.expect(std.mem.find(u8, renderer.recorded(), "Preserve verbatim text") != null);
 }

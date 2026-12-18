@@ -3,18 +3,18 @@
 //! strings of src/i18n/i18n.odin.
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 
 pub const KEY_TEXT_BYTES_MAX = 64;
 
 pub const SendKey = enum(u8) { enter, cmd_enter };
-pub const WordEditMode = ymui.text_edit.WordEditMode;
+pub const WordEditMode = titan.text_edit.WordEditMode;
 
 const Shortcut = struct { label: []const u8, keys: []const u8 };
 const Group = struct { title: []const u8, keys: []const Shortcut };
@@ -80,7 +80,7 @@ pub fn draw_with_options(
         const section: u32 = @intCast(group_index);
         try SectionHeader.new(group.title).key(.{ .number = section }).show(ctx, @src());
         for (group.keys, 0..) |shortcut, index| {
-            const key: ymui.id.Key = .{ .number = section * 100 + @as(u32, @intCast(index)) };
+            const key: titan.id.Key = .{ .number = section * 100 + @as(u32, @intCast(index)) };
             const label = if (group_index == 3 and word_edit_mode == .default) switch (index) {
                 0 => "Previous / next word",
                 1 => "Delete word",
@@ -103,12 +103,12 @@ pub fn draw_with_options(
     }
 }
 
-fn keycap(ctx: *Context, key: ymui.id.Key, keys: []const u8) Error!void {
-    var tree = ymui.elements.open(ctx);
+fn keycap(ctx: *Context, key: titan.id.Key, keys: []const u8) Error!void {
+    var tree = titan.elements.open(ctx);
     defer tree.close();
     try tree.lower(
         ctx,
-        ymui.components.KeyHint.new(keys).key(key.number).tag("settings_keycap"),
+        titan.components.KeyHint.new(keys).key(key.number).tag("settings_keycap"),
     );
 }
 
@@ -156,15 +156,15 @@ fn write_keys(writer: *std.Io.Writer, keys: []const u8) std.Io.Writer.Error!void
 // reference: src/gui/app_settings_nav.odin:464
 test "settings keyboard: cmd_enter mode flips send, steer, and newline keycaps" {
     const gpa = std.testing.allocator;
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1200 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1200 }, 1));
     defer t.deinit();
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     const Harness = struct {
         send: SendKey,
         pub fn run(h: *@This(), c: *Context) Error!void {
-            _ = try ymui.column_begin(c, @src(), .{ .width = .grow, .height = .grow });
-            defer ymui.column_end(c);
+            _ = try titan.column_begin(c, @src(), .{ .width = .grow, .height = .grow });
+            defer titan.column_end(c);
             try draw_with_send(c, h.send);
         }
     };
@@ -182,14 +182,14 @@ test "settings keyboard: word edit mode adapts Editing labels and keycaps" {
     const Harness = struct {
         mode: WordEditMode,
         pub fn run(h: *@This(), c: *Context) Error!void {
-            var tree = ymui.elements.open(c);
-            const box = try tree.begin_free(c, ymui.elements.div().flex_col().size_full());
+            var tree = titan.elements.open(c);
+            const box = try tree.begin_free(c, titan.elements.div().flex_col().size_full());
             defer box.end(c);
             try draw_with_options(c, .enter, h.mode);
         }
     };
     {
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
         defer t.deinit();
         var h: Harness = .{ .mode = .granular };
         _ = try t.settle(ctx, &h);
@@ -201,7 +201,7 @@ test "settings keyboard: word edit mode adapts Editing labels and keycaps" {
         try std.testing.expect(std.mem.find(u8, rec, key_text(&buf, "⌘←  ⌘→")) != null);
     }
     {
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
         defer t.deinit();
         var h: Harness = .{ .mode = .default };
         _ = try t.settle(ctx, &h);

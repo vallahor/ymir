@@ -1,5 +1,5 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const diff_view = @import("diff_view.zig");
@@ -11,13 +11,13 @@ const gpa = testing.allocator;
 
 const Screen = struct {
     app: App,
-    ctx: *ymui.Context,
-    renderer: ymui.testing.Testing,
+    ctx: *titan.Context,
+    renderer: titan.testing.Testing,
 
     fn init(s: *Screen) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.renderer = .init(gpa, .pixels(.{ .width = 1400, .height = 600 }, 1));
         errdefer s.renderer.deinit();
@@ -46,7 +46,7 @@ const Screen = struct {
         try s.draw();
     }
 
-    fn key(s: *Screen, code: ymui.event.KeyCode) !void {
+    fn key(s: *Screen, code: titan.event.KeyCode) !void {
         try s.renderer.press_key(code, .{});
         try s.draw();
     }
@@ -60,24 +60,24 @@ const Screen = struct {
 // no reference test: git grep step_icon a0301b53d -- src (only app_plan.odin:149)
 test "plan view: step_icon maps every step state to its icon and color" {
     const todo = plan_view.step_icon(.todo);
-    try testing.expectEqual(ymui.command.Icon.circle, todo.icon);
-    try testing.expectEqual(ymui.command.ColorToken.muted, todo.color);
+    try testing.expectEqual(titan.command.Icon.circle, todo.icon);
+    try testing.expectEqual(titan.command.ColorToken.muted, todo.color);
 
     const active = plan_view.step_icon(.active);
-    try testing.expectEqual(ymui.command.Icon.circle_dot, active.icon);
-    try testing.expectEqual(ymui.command.ColorToken.accent, active.color);
+    try testing.expectEqual(titan.command.Icon.circle_dot, active.icon);
+    try testing.expectEqual(titan.command.ColorToken.accent, active.color);
 
     const done = plan_view.step_icon(.done);
-    try testing.expectEqual(ymui.command.Icon.circle_check, done.icon);
-    try testing.expectEqual(ymui.command.ColorToken.success, done.color);
+    try testing.expectEqual(titan.command.Icon.circle_check, done.icon);
+    try testing.expectEqual(titan.command.ColorToken.success, done.color);
 
     const skipped = plan_view.step_icon(.skipped);
-    try testing.expectEqual(ymui.command.Icon.circle, skipped.icon);
-    try testing.expectEqual(ymui.command.ColorToken.faint_text, skipped.color);
+    try testing.expectEqual(titan.command.Icon.circle, skipped.icon);
+    try testing.expectEqual(titan.command.ColorToken.faint_text, skipped.color);
 
     const blocked = plan_view.step_icon(.blocked);
-    try testing.expectEqual(ymui.command.Icon.circle_alert, blocked.icon);
-    try testing.expectEqual(ymui.command.ColorToken.warning, blocked.color);
+    try testing.expectEqual(titan.command.Icon.circle_alert, blocked.icon);
+    try testing.expectEqual(titan.command.ColorToken.warning, blocked.color);
 }
 
 // no reference test: git grep plan_command a0301b53d -- src (only app_plan.odin:304)

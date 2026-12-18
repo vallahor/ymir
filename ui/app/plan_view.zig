@@ -3,19 +3,19 @@
 //! renders progress and steps, exports Markdown, and intercepts `/plan [id]` locally.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const ColorToken = ymui.command.ColorToken;
-const Icon = ymui.command.Icon;
+const Context = titan.Context;
+const ColorToken = titan.command.ColorToken;
+const Icon = titan.command.Icon;
 const Writer = std.Io.Writer;
 const wire = ymir_client.wire;
 const Timeline = ymir_client.timeline.Timeline;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Rule = ymui.components.Rule;
+const Rule = titan.components.Rule;
 
 pub const PlanState = wire.PlanState;
 pub const StepState = wire.PlanStepState;
@@ -44,7 +44,7 @@ pub const TEXT_OTHERS = "Other plans of this project";
 pub const TEXT_NO_OPEN = "This project has no open plan";
 
 pub const Error = Allocator.Error;
-pub const DrawError = ymui.context.Error || Allocator.Error;
+pub const DrawError = titan.context.Error || Allocator.Error;
 pub const ChatError = ymir_client.timeline.Error;
 
 pub const Criterion = struct {
@@ -1095,7 +1095,7 @@ pub fn draw(
         const empty = try empty_tree.begin_free(ctx, div().flex_col().tag("plan_empty")
             .w(.grow).h(.grow).items_center().justify_center().p(.lg));
         defer empty.end(ctx);
-        _ = try ymui.components.EmptyState.new(TEXT_NONE)
+        _ = try titan.components.EmptyState.new(TEXT_NONE)
             .icon(.list_todo)
             .description(TEXT_NONE_BODY)
             .show(ctx, @src());
@@ -1122,7 +1122,7 @@ pub fn draw(
     const header = try header_tree.begin_free(ctx, div().with_id(header_id).tag("plan_header")
         .w(.grow).p(.md).gap(.sm).items_center().child(title));
 
-    if (try ymui.Button.draw(ctx, @src(), TEXT_COPY, .{
+    if (try titan.Button.draw(ctx, @src(), TEXT_COPY, .{
         .tag = "plan_copy",
         .icon = .copy,
         .size = .compact,
@@ -1132,7 +1132,7 @@ pub fn draw(
         try ctx.copy(md);
         action = .copied;
     }
-    if (try ymui.Button.draw(ctx, @src(), TEXT_EXPORT, .{
+    if (try titan.Button.draw(ctx, @src(), TEXT_EXPORT, .{
         .tag = "plan_export",
         .icon = .download,
         .size = .compact,
@@ -1150,15 +1150,15 @@ pub fn draw(
     const root_h = if (ctx.box_of(root)) |rect| rect.height else ctx.metrics.size.height;
     const hdr_h = if (ctx.box_of(header_id)) |rect| rect.height else ctx.metrics.line * 3;
     const scroll_h = @max(1, root_h - hdr_h - 1);
-    const bar_w = if (content_h > scroll_h) ymui.ScrollArea.bar_thickness(ctx) else 0;
-    _ = try ymui.ScrollArea.begin(ctx, @src(), .{
+    const bar_w = if (content_h > scroll_h) titan.ScrollArea.bar_thickness(ctx) else 0;
+    _ = try titan.ScrollArea.begin(ctx, @src(), .{
         .tag = "plan_scroll",
         .key = .{ .text = cwd },
         .width = .{ .fixed = pane_w },
         .height = .{ .fixed = scroll_h },
         .content_size = .{ .width = @max(1, pane_w - bar_w), .height = content_h },
     });
-    defer ymui.ScrollArea.end(ctx);
+    defer titan.ScrollArea.end(ctx);
 
     const guidance = try progress_guidance(gpa, plan, 0, "");
     defer gpa.free(guidance);
@@ -1189,7 +1189,7 @@ pub fn draw(
                 .{ other.id, other.title, plan_state_text(other.state) },
             );
             defer gpa.free(label);
-            if (try ymui.list_item(ctx, @src(), label, .{
+            if (try titan.list_item(ctx, @src(), label, .{
                 .key = .{ .number = @bitCast(other.id) },
                 .tag = row_tag,
                 .icon = .list_todo,

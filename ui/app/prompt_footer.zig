@@ -1,14 +1,14 @@
 //! Controls inside the prompt card. The host supplies the model, access mode and sandbox.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const view_key = @import("view_key.zig");
 const status_file = @import("status.zig");
 const menu = @import("slash_menu.zig");
-const Context = ymui.Context;
-const Error = ymui.context.Error;
-const Icon = ymui.command.Icon;
-const ColorToken = ymui.command.ColorToken;
-const elements = ymui.elements;
+const Context = titan.Context;
+const Error = titan.context.Error;
+const Icon = titan.command.Icon;
+const ColorToken = titan.command.ColorToken;
+const elements = titan.elements;
 const Element = elements.Element;
 const Window = elements.Window;
 const div = elements.div;
@@ -44,14 +44,14 @@ pub const Submission = enum(u8) {
 };
 const Control = enum { attach, model, access, mic, send, stop };
 
-pub fn diameter(metrics: *const ymui.Metrics) f32 {
+pub fn diameter(metrics: *const titan.Metrics) f32 {
     return switch (metrics.unit) {
         .cell => 1,
         .pixel => @as(f32, @floatFromInt(metrics.space(.lg) + metrics.space(.xl))),
     };
 }
 
-pub fn height(metrics: *const ymui.Metrics) f32 {
+pub fn height(metrics: *const titan.Metrics) f32 {
     const pad: f32 = @floatFromInt(metrics.space(.md));
     return diameter(metrics) + if (metrics.unit == .pixel) pad else 0;
 }
@@ -61,7 +61,7 @@ const Gap = enum(u8) { attach_model = 5, hint_access = 6, access_mic = 1, mic_se
 
 const Widths = struct { model: f32, access: f32 };
 
-fn chip_widths(metrics: *const ymui.Metrics, card: f32, advances: Widths) Widths {
+fn chip_widths(metrics: *const titan.Metrics, card: f32, advances: Widths) Widths {
     const d = diameter(metrics);
     if (metrics.unit == .cell) {
         const spacing: f32 = @floatFromInt(metrics.space(.sm));
@@ -102,7 +102,7 @@ pub fn draw(
     voice: VoiceHud,
 ) Error!Action {
     const pixels = ctx.metrics.unit == .pixel;
-    const pad: ymui.metrics.Space = if (pixels) .md else .none;
+    const pad: titan.metrics.Space = if (pixels) .md else .none;
     var tree = elements.open(ctx);
     defer tree.close();
     // The controls mount a view with listeners inside the row: free the builders.
@@ -137,8 +137,8 @@ pub fn draw(
             (@as(u64, voice.elapsed_s) << 20) ^ (@as(u64, voice.level_gen) << 36)
         else
             0);
-    if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
-        defer ymui.view.end(ctx);
+    if (try titan.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
+        defer titan.view.end(ctx);
         var access_buffer: [72]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode_chip.text}) catch unreachable;
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
@@ -170,7 +170,7 @@ pub fn draw(
     }
     if (attach_open) |open| {
         if (ctx.find_tag(@tagName(Control.attach))) |anchor| {
-            const result = try ymui.Menu.new().side(.above).show(ctx, @src(), anchor, open, &.{
+            const result = try titan.Menu.new().side(.above).show(ctx, @src(), anchor, open, &.{
                 .{ .label = "Attach files…" },
             });
             if (result.picked != null) action = .pick_files;
@@ -355,7 +355,7 @@ fn pick(footer: *Footer, cx: *FooterCx) void {
 }
 
 test "prompt footer: measure chips in logical points with two physical pixels of slack" {
-    var metrics = ymui.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+    var metrics = titan.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
     const advances: Widths = .{ .model = 118, .access = 93 };
     const single = chip_widths(&metrics, 580, advances);
     try std.testing.expectEqual(136, single.model);
@@ -368,7 +368,7 @@ test "prompt footer: measure chips in logical points with two physical pixels of
 }
 
 test "prompt footer: cap long labels and share the remaining width in proportion" {
-    const metrics = ymui.Metrics.pixels(.{ .width = 820, .height = 700 }, 1);
+    const metrics = titan.Metrics.pixels(.{ .width = 820, .height = 700 }, 1);
     const advances: Widths = .{ .model = 600, .access = 122 };
     const wide = chip_widths(&metrics, 580, advances);
     try std.testing.expectEqual(280, wide.model);

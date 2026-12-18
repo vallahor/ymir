@@ -3,22 +3,22 @@
 //! wins over the file's. A provider that signs in in the browser (ChatGPT) has "Sign in" and
 //! "Sign out" instead (`x-ymir/providers/signin`). The strings are the reference's Providers page.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const palette_file = @import("palette.zig");
 const state_file = @import("state.zig");
 const Status = @import("status.zig").Status;
 const controls = @import("settings_controls.zig");
-const PageColumn = ymui.components.PageColumn;
-const SettingsRow = ymui.components.SettingsRow;
+const PageColumn = titan.components.PageColumn;
+const SettingsRow = titan.components.SettingsRow;
 pub const settings_pool = @import("settings_pool.zig");
 
 const wire = ymir_client.wire;
-const TextBuffer = ymui.TextField.TextBuffer;
+const TextBuffer = titan.TextField.TextBuffer;
 
 pub const native_subscription = @import("native_subscription").NATIVE_SUBSCRIPTION;
 
-pub const Error = ymui.context.Error || std.mem.Allocator.Error;
+pub const Error = titan.context.Error || std.mem.Allocator.Error;
 
 /// The providers the page keeps; more do not show.
 pub const PROVIDERS_MAX = 32;
@@ -218,7 +218,7 @@ pub const Providers = struct {
     /// Index of provider currently refreshing its model catalog.
     models_refreshing: ?u8 = null,
     /// Focused text input ids in the active form (prevents `/` search steal).
-    field_ids: [4]ymui.Id = @splat(.none),
+    field_ids: [4]titan.Id = @splat(.none),
     /// Pending terminal command requested via "Run in Terminal" (`take_run_cmd`).
     run_cmd_bytes: [64]u8 = undefined,
     run_cmd_len: u8 = 0,
@@ -229,7 +229,7 @@ pub const Providers = struct {
     account_label_len: u32 = 0,
     account_token_bytes: [settings_pool.SECRET_BYTES_MAX + 1]u8 = @splat(0),
     account_token_len: u32 = 0,
-    account_field_ids: [2]ymui.Id = @splat(.none),
+    account_field_ids: [2]titan.Id = @splat(.none),
 
     /// Opens the setup view even before the host has sent its list.
     pub fn open_native_subscription(providers: *Providers) void {
@@ -243,7 +243,7 @@ pub const Providers = struct {
         providers.clear_editor();
     }
 
-    pub fn has_focused_field(providers: *const Providers, focus: ymui.Id) bool {
+    pub fn has_focused_field(providers: *const Providers, focus: titan.Id) bool {
         if (focus == .none) return false;
         if (providers.view == .list) return providers.pool.has_focused_field(focus);
         if (providers.view == .native_subscription) {
@@ -772,7 +772,7 @@ fn copy(dest: []u8, source: []const u8) u8 {
 /// Draws the page in the Settings content column. Its calls go through the link after the
 /// frame (`Providers.take_wanted`), so it returns no action.
 pub fn draw(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     palette: *palette_file.Palette,
     status: *const Status,
 ) Error!?palette_file.Action {
@@ -805,13 +805,13 @@ pub fn draw(
 
 /// One provider's form, or the providers in two sections: "Connected" (a key is set) and
 /// "Add a provider".
-fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
+fn page_providers(ctx: *titan.Context, providers: *Providers) Error!void {
     switch (providers.view) {
         .native_subscription => return native_form(ctx, providers),
         .provider => |index| return provider_form(ctx, providers, index),
         .custom => return custom_form(ctx, providers),
         .list => if (!providers.loaded) {
-            _ = try ymui.label(ctx, @src(), "Loading…", .{ .color = .muted, .wrap = .none });
+            _ = try titan.label(ctx, @src(), "Loading…", .{ .color = .muted, .wrap = .none });
             return;
         },
     }
@@ -824,17 +824,17 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
         path;
     var note_buffer: [NOTE_BYTES_MAX]u8 = undefined;
     const note = std.mem.print(&note_buffer, NOTE, .{shown_path}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), note, .{ .tag = "providers_note", .color = .muted });
+    _ = try titan.label(ctx, @src(), note, .{ .tag = "providers_note", .color = .muted });
     const show_custom_tile = providers.count > 0 or providers.custom_count > 0;
     const custom_connected = providers.custom_state() != .none;
     for ([_]bool{ true, false }) |connected| {
-        const section: ymui.element.LabelOptions = .{
+        const section: titan.element.LabelOptions = .{
             .key = .{ .number = @intFromBool(connected) },
             .role = .small,
             .color = .accent,
         };
         const heading = if (connected) "Connected" else "Add a provider";
-        _ = try ymui.label(ctx, @src(), heading, section);
+        _ = try titan.label(ctx, @src(), heading, section);
         var shown: u32 = 0;
         for (providers.providers[0..providers.count], 0..) |*provider, index| {
             const provider_index: u8 = @intCast(index);
@@ -863,11 +863,11 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
         }
         if (shown == 0) {
             const empty = if (connected) "None yet" else "All of them are connected";
-            const options: ymui.element.LabelOptions = .{
+            const options: titan.element.LabelOptions = .{
                 .key = .{ .number = @intFromBool(connected) },
                 .color = .muted,
             };
-            _ = try ymui.label(ctx, @src(), empty, options);
+            _ = try titan.label(ctx, @src(), empty, options);
         }
     }
     try outcome_line(ctx, providers);
@@ -877,7 +877,7 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
 /// A provider's settings row: its name, how it is connected under it, and "Manage" or
 /// "Connect". True on the button (reference: src/gui/app_providers.odin:683).
 fn provider_tile(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     provider: *const Provider,
     index: u8,
     auth: ProvAuth,
@@ -902,7 +902,7 @@ fn provider_tile(
         .key(.{ .number = index })
         .description(how)
         .begin(ctx, @src());
-    const opened = try ymui.Button.wide(ctx, @src(), if (auth != .none) "Manage" else "Connect", .{
+    const opened = try titan.Button.wide(ctx, @src(), if (auth != .none) "Manage" else "Connect", .{
         .key = .{ .number = index },
         .tag = "provider_open",
     });
@@ -911,7 +911,7 @@ fn provider_tile(
 }
 
 /// The "Custom URL (OpenAI-compatible)" tile (reference: src/gui/app_providers.odin:692, :698).
-fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool) Error!bool {
+fn custom_tile(ctx: *titan.Context, providers: *const Providers, connected: bool) Error!bool {
     var desc_buf: [256]u8 = undefined;
     const desc: []const u8 = if (providers.custom_count > 0) blk: {
         var writer: std.Io.Writer = .fixed(&desc_buf);
@@ -926,7 +926,7 @@ fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool)
         .key(.{ .text = "custom" })
         .description(desc)
         .begin(ctx, @src());
-    const opened = try ymui.Button.wide(ctx, @src(), if (connected) "Manage" else "Connect", .{
+    const opened = try titan.Button.wide(ctx, @src(), if (connected) "Manage" else "Connect", .{
         .key = .{ .text = "custom" },
         .tag = "provider_custom_open",
     });
@@ -935,7 +935,7 @@ fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool)
 }
 
 /// True when a left click landed on the provider settings row itself (outside its button).
-fn row_clicked(ctx: *ymui.Context, id: ymui.Id) bool {
+fn row_clicked(ctx: *titan.Context, id: titan.Id) bool {
     const target = ctx.target_of(id) orelse return false;
     var fired = false;
     for (ctx.frame_events()) |*event| {
@@ -949,7 +949,7 @@ fn row_clicked(ctx: *ymui.Context, id: ymui.Id) bool {
 }
 /// One labeled provider text field with optional masking (reference: src/gui/app_providers.odin:729).
 fn prov_field(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     providers: *Providers,
     slot: usize,
     title: []const u8,
@@ -963,7 +963,7 @@ fn prov_field(
     _ = try SettingsRow.new(title).key(.{ .text = tag }).description(note).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
-    const typed = try ymui.TextField.new(.{ .text = tag }).value(&buffer)
+    const typed = try titan.TextField.new(.{ .text = tag }).value(&buffer)
         .tag(tag)
         .placeholder(hint)
         .presentation(if (mask) .password else .plain)
@@ -976,8 +976,8 @@ fn prov_field(
 }
 
 /// True when the user goes back to the list.
-fn back_button(ctx: *ymui.Context, providers: *Providers) Error!bool {
-    if (!try ymui.Button.wide(ctx, @src(), "← Providers", .{
+fn back_button(ctx: *titan.Context, providers: *Providers) Error!bool {
+    if (!try titan.Button.wide(ctx, @src(), "← Providers", .{
         .tag = "providers_back",
     })) return false;
     providers.view = .list;
@@ -987,9 +987,9 @@ fn back_button(ctx: *ymui.Context, providers: *Providers) Error!bool {
     return true;
 }
 
-fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
+fn native_form(ctx: *titan.Context, providers: *Providers) Error!void {
     if (try back_button(ctx, providers)) return;
-    _ = try ymui.label(ctx, @src(), native_subscription.name, .{ .role = .bold, .wrap = .none });
+    _ = try titan.label(ctx, @src(), native_subscription.name, .{ .role = .bold, .wrap = .none });
     if (providers.claude.logged_in) {
         var login_buf: [CLAUDE_STR_BYTES_MAX * 2 + 32]u8 = undefined;
         const login_text = std.mem.print(
@@ -997,19 +997,19 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
             "Claude Code · {s} · {s}",
             .{ providers.claude.plan(), providers.claude.email() },
         ) catch unreachable;
-        _ = try ymui.label(ctx, @src(), login_text, .{ .color = .success });
+        _ = try titan.label(ctx, @src(), login_text, .{ .color = .success });
     }
     try native_accounts_section(ctx, providers);
     const manual = "Run this command yourself in a terminal with Claude Code:";
-    _ = try ymui.label(ctx, @src(), manual, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), manual, .{ .color = .muted });
     {
         const cmd = "claude setup-token";
         _ = try SettingsRow.new("Command").description(cmd).begin(ctx, @src());
-        if (try ymui.Button.wide(ctx, @src(), "Run in Terminal", .{ .tag = "provider_run" })) {
+        if (try titan.Button.wide(ctx, @src(), "Run in Terminal", .{ .tag = "provider_run" })) {
             providers.run_cmd_len = copy(&providers.run_cmd_bytes, cmd);
             ctx.refresh(@src());
         }
-        if (try ymui.Button.wide(ctx, @src(), "Copy", .{ .tag = "provider_copy" })) {
+        if (try titan.Button.wide(ctx, @src(), "Copy", .{ .tag = "provider_copy" })) {
             ctx.extras.clipboard = try ctx.add_text(cmd);
             ctx.refresh(@src());
         }
@@ -1017,24 +1017,24 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
     }
     const help = "Set " ++ native_subscription.key_env ++ " in the environment that starts " ++
         "your ymir host.";
-    _ = try ymui.label(ctx, @src(), help, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), help, .{ .color = .muted });
     if (providers.native_key_index()) |index| {
         const save_help = "Or paste the token here to save it in ymir's env file.";
-        _ = try ymui.label(ctx, @src(), save_help, .{ .color = .muted });
+        _ = try titan.label(ctx, @src(), save_help, .{ .color = .muted });
         try key_form(ctx, providers, index, true);
         return form_end(ctx, providers);
     }
     const no_row = "Token editing needs a provider entry from your ymir host.";
-    _ = try ymui.label(ctx, @src(), no_row, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), no_row, .{ .color = .muted });
     try outcome_line(ctx, providers);
 }
 
-fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void {
+fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!void {
     const pool = &providers.pool;
     if (pool.unsupported) return;
     pool.request_list();
 
-    _ = try ymui.label(ctx, @src(), "Accounts", .{ .role = .small, .color = .accent });
+    _ = try titan.label(ctx, @src(), "Accounts", .{ .role = .small, .color = .accent });
     const now_ms: i64 = @intCast(ctx.now_ms);
     var shown: u32 = 0;
     for (pool.slots[0..pool.slot_count], 0..) |*slot, idx| {
@@ -1049,7 +1049,7 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (slot.auth_failed) {
-            if (try ymui.Button.wide(ctx, @src(), "Clear auth", .{
+            if (try titan.Button.wide(ctx, @src(), "Clear auth", .{
                 .key = .{ .number = idx },
                 .tag = "native_account_clear_auth",
                 .variant = .subtle,
@@ -1059,7 +1059,7 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
                 ctx.refresh(@src());
             }
         }
-        if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+        if (try titan.Button.wide(ctx, @src(), "Remove", .{
             .key = .{ .number = idx },
             .tag = "native_account_remove",
             .variant = .subtle,
@@ -1070,7 +1070,7 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
         }
     }
     if (shown == 0) {
-        _ = try ymui.label(
+        _ = try titan.label(
             ctx,
             @src(),
             "No extra accounts added yet. Add accounts here to rotate on 5-hour limits.",
@@ -1086,7 +1086,7 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
         .key(.{ .text = "native_account_label" })
         .description("Short name for this account (e.g. claude2)")
         .begin(ctx, @src());
-    const label_field = try ymui.TextField.new(.{ .text = "native_account_label" })
+    const label_field = try titan.TextField.new(.{ .text = "native_account_label" })
         .value(&label_buf)
         .tag("native_account_label")
         .placeholder("claude2")
@@ -1106,7 +1106,7 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
         .key(.{ .text = "native_account_token" })
         .description("Token from claude setup-token (hidden)")
         .begin(ctx, @src());
-    const tok_field = try ymui.TextField.new(.{ .text = "native_account_token" })
+    const tok_field = try titan.TextField.new(.{ .text = "native_account_token" })
         .value(&tok_buf)
         .tag("native_account_token")
         .placeholder("Paste setup token")
@@ -1131,8 +1131,8 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
     );
     const ready = label_slice.len > 0 and tok_slice.len > 0;
     _ = try SettingsRow.new("").begin(ctx, @src());
-    try ymui.spacer(ctx, @src(), .none);
-    const add_clicked = try ymui.Button.wide(ctx, @src(), "Add account", .{
+    try titan.spacer(ctx, @src(), .none);
+    const add_clicked = try titan.Button.wide(ctx, @src(), "Add account", .{
         .tag = "native_account_add",
         .variant = .secondary,
         .disabled = !ready or pool.asked,
@@ -1146,7 +1146,7 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
     }
     const msg = pool.message();
     if (msg.len > 0) {
-        _ = try ymui.label(ctx, @src(), msg, .{
+        _ = try titan.label(ctx, @src(), msg, .{
             .tag = "native_account_message",
             .color = if (pool.message_is_error) .danger else .muted,
         });
@@ -1154,10 +1154,10 @@ fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void
 }
 
 /// Custom OpenAI-compatible providers form (reference: src/gui/app_providers.odin:836-863).
-fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
+fn custom_form(ctx: *titan.Context, providers: *Providers) Error!void {
     if (try back_button(ctx, providers)) return;
-    _ = try ymui.label(ctx, @src(), CUSTOM_TITLE, .{ .role = .bold, .wrap = .none });
-    _ = try ymui.label(ctx, @src(), CUSTOM_NOTE, .{ .role = .small, .color = .muted });
+    _ = try titan.label(ctx, @src(), CUSTOM_TITLE, .{ .role = .bold, .wrap = .none });
+    _ = try titan.label(ctx, @src(), CUSTOM_NOTE, .{ .role = .small, .color = .muted });
     const s0 = try prov_field(
         ctx,
         providers,
@@ -1208,8 +1208,8 @@ fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
     );
     const ready = providers.custom_name().len > 0 and providers.custom_url().len > 0;
     _ = try SettingsRow.new("").begin(ctx, @src());
-    try ymui.spacer(ctx, @src(), .none);
-    const save = try ymui.Button.wide(ctx, @src(), "Test & save", .{
+    try titan.spacer(ctx, @src(), .none);
+    const save = try titan.Button.wide(ctx, @src(), "Test & save", .{
         .tag = "provider_save",
         .disabled = !ready or providers.asked,
     });
@@ -1224,7 +1224,7 @@ fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
             .key(.{ .text = entry.name() })
             .description(entry.url())
             .begin(ctx, @src());
-        if (try ymui.Button.wide(ctx, @src(), "Remove key", .{
+        if (try titan.Button.wide(ctx, @src(), "Remove key", .{
             .key = .{ .text = entry.name() },
             .tag = "provider_custom_remove",
             .disabled = providers.asked,
@@ -1242,15 +1242,15 @@ fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
 }
 
 /// A provider's form: back, its name, its note, its sign-in or key, then the check or outcome.
-fn provider_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
+fn provider_form(ctx: *titan.Context, providers: *Providers, index: u8) Error!void {
     if (try back_button(ctx, providers)) return;
     const provider = &providers.providers[index];
-    _ = try ymui.label(ctx, @src(), provider.name(), .{ .role = .bold, .wrap = .none });
+    _ = try titan.label(ctx, @src(), provider.name(), .{ .role = .bold, .wrap = .none });
     const auth = providers.provider_state(index);
     if (api_catalog_managed(provider.id()) and auth != .none) {
         const refreshing = providers.models_refreshing == index;
         const label = if (refreshing) "Refreshing models…" else "Refresh models";
-        if (try ymui.Button.wide(ctx, @src(), label, .{
+        if (try titan.Button.wide(ctx, @src(), label, .{
             .tag = "provider_models_refresh",
             .disabled = providers.asked,
         }) and !providers.asked) {
@@ -1258,33 +1258,33 @@ fn provider_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!voi
             ctx.refresh(@src());
         }
     }
-    const note: ymui.element.LabelOptions = .{ .role = .small, .color = .muted };
+    const note: titan.element.LabelOptions = .{ .role = .small, .color = .muted };
     const id = provider.id();
     if (std.mem.eql(u8, id, "zai") or std.mem.eql(u8, id, "zai-api")) {
-        _ = try ymui.label(ctx, @src(), ZAI_NOTE, note);
+        _ = try titan.label(ctx, @src(), ZAI_NOTE, note);
     }
     if (provider.sign_in) {
         try signin_form(ctx, providers, index);
     } else if (provider.env().len == 0) {
-        _ = try ymui.label(ctx, @src(), KIND_OAUTH, note);
+        _ = try titan.label(ctx, @src(), KIND_OAUTH, note);
     } else try key_form(ctx, providers, index, false);
     try form_end(ctx, providers);
 }
 
 /// "Checking…" while a key is out to be saved, else how the last call ended.
-fn form_end(ctx: *ymui.Context, providers: *const Providers) Error!void {
+fn form_end(ctx: *titan.Context, providers: *const Providers) Error!void {
     if (!providers.checking) return outcome_line(ctx, providers);
-    _ = try ymui.label(ctx, @src(), CHECKING, .{ .tag = "providers_checking", .color = .muted });
+    _ = try titan.label(ctx, @src(), CHECKING, .{ .tag = "providers_checking", .color = .muted });
 }
 
 /// Both credentials use the same save and remove calls. Only the setup token is paste-only.
-fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) Error!void {
+fn key_form(ctx: *titan.Context, providers: *Providers, index: u8, native: bool) Error!void {
     const provider = &providers.providers[index];
     const env = provider.env();
     var note_buffer: [NOTE_BYTES_MAX]u8 = undefined;
     if (provider.key == .shell) {
         const shell = std.mem.print(&note_buffer, SHELL_KEY, .{env}) catch unreachable;
-        _ = try ymui.label(ctx, @src(), shell, .{ .color = .success });
+        _ = try titan.label(ctx, @src(), shell, .{ .color = .success });
     }
     const submitted = if (native) try token_input(ctx, providers) else typed: {
         const note = std.mem.print(&note_buffer, KEY_NOTE, .{env}) catch unreachable;
@@ -1302,14 +1302,14 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
         );
     };
     _ = try SettingsRow.new("").begin(ctx, @src());
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     const empty = providers.key().len == 0;
     const save_label = if (provider.verify) "Verify & save" else "Save";
-    const save = try ymui.Button.wide(ctx, @src(), save_label, .{
+    const save = try titan.Button.wide(ctx, @src(), save_label, .{
         .tag = "provider_save",
         .disabled = empty or providers.asked,
     });
-    const remove = provider.key == .file and try ymui.Button.wide(ctx, @src(), "Remove key", .{
+    const remove = provider.key == .file and try titan.Button.wide(ctx, @src(), "Remove key", .{
         .tag = "provider_remove",
         .disabled = providers.asked,
     });
@@ -1323,10 +1323,10 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
 }
 
 /// The edit control never gets the token bytes. A new paste replaces the whole token.
-fn token_input(ctx: *ymui.Context, providers: *Providers) Error!bool {
+fn token_input(ctx: *titan.Context, providers: *Providers) Error!bool {
     var empty: [0]u8 = .{};
     var buffer: TextBuffer = .init(&empty);
-    const input = try ymui.TextField.new(.none).value(&buffer)
+    const input = try titan.TextField.new(.none).value(&buffer)
         .tag("provider_key")
         .placeholder("Paste setup token")
         .placeholder_focused(true)
@@ -1336,7 +1336,7 @@ fn token_input(ctx: *ymui.Context, providers: *Providers) Error!bool {
         .show(ctx, @src());
     if (input.changed) ctx.refresh(@src());
     if (providers.key_len > 0) {
-        _ = try ymui.label(ctx, @src(), "Token ready to save (hidden)", .{
+        _ = try titan.label(ctx, @src(), "Token ready to save (hidden)", .{
             .color = .muted,
             .wrap = .none,
         });
@@ -1361,37 +1361,42 @@ fn token_paste(context: *anyopaque, pasted: []const u8) ?[]const u8 {
 
 /// The form of a provider that signs in in the browser: "Sign in with ChatGPT" (or "Cancel"
 /// while it waits) and, for a login in the env file, "Sign out".
-fn signin_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
+fn signin_form(ctx: *titan.Context, providers: *Providers, index: u8) Error!void {
     const provider = &providers.providers[index];
-    _ = try ymui.label(ctx, @src(), CHATGPT_NOTE, .{ .color = .muted });
-    _ = try ymui.label(ctx, @src(), CHATGPT_CONNECT, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), CHATGPT_NOTE, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), CHATGPT_CONNECT, .{ .color = .muted });
     if (provider.key == .shell) {
         var note_buffer: [NOTE_BYTES_MAX]u8 = undefined;
         const shell = std.mem.print(&note_buffer, SHELL_KEY, .{provider.env()}) catch
             unreachable;
-        _ = try ymui.label(ctx, @src(), shell, .{ .color = .success });
+        _ = try titan.label(ctx, @src(), shell, .{ .color = .success });
     }
     const waiting = providers.signin == .waiting;
     _ = try SettingsRow.new("").begin(ctx, @src());
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     var cancel = false;
     var sign_in = false;
     if (waiting) {
-        cancel = try ymui.Button.wide(ctx, @src(), "Cancel", .{
+        cancel = try titan.Button.wide(ctx, @src(), "Cancel", .{
             .tag = "provider_cancel",
             .disabled = providers.asked,
         });
-    } else sign_in = try ymui.Button.wide(ctx, @src(), "Sign in with ChatGPT", .{
+    } else sign_in = try titan.Button.wide(ctx, @src(), "Sign in with ChatGPT", .{
         .tag = "provider_signin",
         .disabled = providers.asked,
     });
-    const sign_out = provider.key == .file and try ymui.Button.wide(ctx, @src(), "Sign out", .{
+    const sign_out = provider.key == .file and try titan.Button.wide(ctx, @src(), "Sign out", .{
         .tag = "provider_signout",
         .disabled = providers.asked or waiting,
     });
     SettingsRow.end(ctx);
     if (waiting) {
-        _ = try ymui.label(ctx, @src(), CHATGPT_WAIT, .{ .tag = "provider_wait", .color = .muted });
+        _ = try titan.label(
+            ctx,
+            @src(),
+            CHATGPT_WAIT,
+            .{ .tag = "provider_wait", .color = .muted },
+        );
     }
     if (providers.asked) return;
     var call: ?Call = null;
@@ -1402,27 +1407,27 @@ fn signin_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void 
     ctx.refresh(@src());
 }
 
-fn outcome_line(ctx: *ymui.Context, providers: *const Providers) Error!void {
-    const options: ymui.element.LabelOptions = .{ .tag = "providers_outcome", .color = .success };
+fn outcome_line(ctx: *titan.Context, providers: *const Providers) Error!void {
+    const options: titan.element.LabelOptions = .{ .tag = "providers_outcome", .color = .success };
     switch (providers.outcome) {
         .none => {},
-        .saved => _ = try ymui.label(
+        .saved => _ = try titan.label(
             ctx,
             @src(),
             if (providers.message().len > 0) providers.message() else SAVED,
             options,
         ),
-        .removed => _ = try ymui.label(
+        .removed => _ = try titan.label(
             ctx,
             @src(),
             if (providers.message().len > 0) providers.message() else "Key removed",
             options,
         ),
-        .signed_in => _ = try ymui.label(ctx, @src(), providers.message(), options),
+        .signed_in => _ = try titan.label(ctx, @src(), providers.message(), options),
         .failed => {
             var failed = options;
             failed.color = .danger;
-            _ = try ymui.label(ctx, @src(), providers.message(), failed);
+            _ = try titan.label(ctx, @src(), providers.message(), failed);
         },
     }
 }
@@ -1530,7 +1535,7 @@ test "settings providers: a sign-in opens its page once and shows how it ended" 
 const PageProbe = struct {
     palette: *palette_file.Palette,
 
-    pub fn run(probe: PageProbe, ctx: *ymui.Context) Error!void {
+    pub fn run(probe: PageProbe, ctx: *titan.Context) Error!void {
         _ = try PageColumn.new().max_width(null).begin(ctx, @src());
         defer PageColumn.end(ctx);
         _ = try draw(ctx, probe.palette, &.{});
@@ -1540,9 +1545,9 @@ const PageProbe = struct {
 test "settings providers: native setup works without a host row" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    var screen: ymui.testing.Testing = .init(testing.allocator, .cells(100, 32));
+    var screen: titan.testing.Testing = .init(testing.allocator, .cells(100, 32));
     defer screen.deinit();
     const probe: PageProbe = .{ .palette = &palette };
 
@@ -1572,10 +1577,10 @@ test "settings providers: native setup works without a host row" {
 test "settings providers: native setup saves a hidden token and removes it by host index" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    const metrics: ymui.Metrics = .pixels(.{ .width = 1000, .height = 600 }, 1);
-    var screen: ymui.testing.Testing = .init(testing.allocator, metrics);
+    const metrics: titan.Metrics = .pixels(.{ .width = 1000, .height = 600 }, 1);
+    var screen: titan.testing.Testing = .init(testing.allocator, metrics);
     defer screen.deinit();
     const probe: PageProbe = .{ .palette = &palette };
     const other: wire.ProviderInfo = .{ .id = "other", .key_env = "OTHER_KEY" };
@@ -1656,9 +1661,9 @@ test "settings providers: native setup saves a hidden token and removes it by ho
 test "settings providers: each row says how it is connected" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    var screen: ymui.testing.Testing = .init(testing.allocator, .cells(160, 48));
+    var screen: titan.testing.Testing = .init(testing.allocator, .cells(160, 48));
     defer screen.deinit();
     const probe: PageProbe = .{ .palette = &palette };
     const listed = [_]wire.ProviderInfo{
@@ -1691,9 +1696,9 @@ test "settings providers: each row says how it is connected" {
 test "settings providers: the open page asks for the list again after a minute" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    var screen: ymui.testing.Testing = .init(testing.allocator, .cells(120, 40));
+    var screen: titan.testing.Testing = .init(testing.allocator, .cells(120, 40));
     defer screen.deinit();
     const probe: PageProbe = .{ .palette = &palette };
     const listed = [_]wire.ProviderInfo{
@@ -1715,10 +1720,10 @@ test "settings providers: the open page asks for the list again after a minute" 
 test "settings providers: a key form notes Z.ai, hides the key and shows the check" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    const metrics: ymui.Metrics = .pixels(.{ .width = 1000, .height = 700 }, 1);
-    var screen: ymui.testing.Testing = .init(testing.allocator, metrics);
+    const metrics: titan.Metrics = .pixels(.{ .width = 1000, .height = 700 }, 1);
+    var screen: titan.testing.Testing = .init(testing.allocator, metrics);
     defer screen.deinit();
     const probe: PageProbe = .{ .palette = &palette };
     const listed = [_]wire.ProviderInfo{
@@ -1827,9 +1832,12 @@ test "settings providers: handoff_text summarizes asks, files, commands, and las
 test "settings providers: custom provider CRUD form and Refresh models dispatch calls" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    var screen: ymui.testing.Testing = .init(testing.allocator, .pixels(.{ .width = 1000, .height = 750 }, 1));
+    var screen: titan.testing.Testing = .init(
+        testing.allocator,
+        .pixels(.{ .width = 1000, .height = 750 }, 1),
+    );
     defer screen.deinit();
     const probe: PageProbe = .{ .palette = &palette };
 
@@ -1877,9 +1885,9 @@ test "settings providers: custom provider CRUD form and Refresh models dispatch 
 test "settings providers: native form lists subscription accounts, adds and removes" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    var screen: ymui.testing.Testing = .init(testing.allocator, .cells(100, 50));
+    var screen: titan.testing.Testing = .init(testing.allocator, .cells(100, 50));
     defer screen.deinit();
     const probe: PageProbe = .{ .palette = &palette };
 
@@ -1931,9 +1939,9 @@ test "settings providers: native form lists subscription accounts, adds and remo
 test "settings providers: clicking a provider or custom tile row opens its form" {
     var palette: palette_file.Palette = .{};
     const providers = &palette.providers;
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    var screen: ymui.testing.Testing = .init(
+    var screen: titan.testing.Testing = .init(
         testing.allocator,
         .pixels(.{ .width = 1000, .height = 900 }, 1),
     );
@@ -1948,7 +1956,7 @@ test "settings providers: clicking a provider or custom tile row opens its form"
         .claude = .{ .known = true, .logged_in = false },
     }, .list);
     _ = try screen.settle(ctx, probe);
-    const frame1 = try ymui.renderer.run_frame(ctx, &screen, probe);
+    const frame1 = try titan.renderer.run_frame(ctx, &screen, probe);
 
     try testing.expect(std.mem.find(u8, screen.recorded(), "Add a provider") != null);
     try testing.expect(
@@ -1956,7 +1964,7 @@ test "settings providers: clicking a provider or custom tile row opens its form"
     );
 
     // Clicking the row body (not only the Connect button) opens the Z.ai key form.
-    var zai_point: ?ymui.metrics.Point = null;
+    var zai_point: ?titan.metrics.Point = null;
     for (frame1.commands) |cmd| {
         if (cmd.kind != .text) continue;
         if (std.mem.eql(u8, frame1.bytes(cmd.kind.text.text), "Z.ai Coding Plan")) {
@@ -1972,8 +1980,8 @@ test "settings providers: clicking a provider or custom tile row opens its form"
 
     providers.view = .list;
     _ = try screen.settle(ctx, probe);
-    const frame2 = try ymui.renderer.run_frame(ctx, &screen, probe);
-    var custom_point: ?ymui.metrics.Point = null;
+    const frame2 = try titan.renderer.run_frame(ctx, &screen, probe);
+    var custom_point: ?titan.metrics.Point = null;
     for (frame2.commands) |cmd| {
         if (cmd.kind != .text) continue;
         if (std.mem.eql(u8, frame2.bytes(cmd.kind.text.text), "Custom URL (OpenAI-compatible)")) {

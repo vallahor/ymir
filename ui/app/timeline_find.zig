@@ -1,19 +1,19 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const timeline = @import("ymir_client").timeline;
 const search = @import("timeline_find_index.zig");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const Pane = @import("app.zig").Pane;
 const PathCache = @import("PathCache.zig");
 test {
     _ = @import("timeline_find_test.zig");
 }
 const View = @import("timeline_view.zig").View;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Context = ymui.Context;
-const Bookmark = ymui.scroll.ScrollBookmark;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Bookmark = titan.scroll.ScrollBookmark;
+const Error = titan.context.Error;
 
 /// Borrow one row's matches during drawing. All positions refer to the original row body,
 /// including when a match crosses a wrap or Markdown divides it into styled runs.
@@ -68,7 +68,7 @@ pub const Marks = struct {
         ctx: *Context,
         src: std.lang.SourceLocation,
         bytes: []const u8,
-        options: ymui.element.LabelOptions,
+        options: titan.element.LabelOptions,
     ) Error!void {
         _ = try marks.label_id(ctx, src, bytes, options);
     }
@@ -79,8 +79,8 @@ pub const Marks = struct {
         ctx: *Context,
         src: std.lang.SourceLocation,
         bytes: []const u8,
-        options: ymui.element.LabelOptions,
-    ) Error!ymui.Id {
+        options: titan.element.LabelOptions,
+    ) Error!titan.Id {
         var pulse_buf: [1]search.Hit = undefined;
         var hits = marks.hits;
         var current = marks.current;
@@ -97,7 +97,7 @@ pub const Marks = struct {
             @intFromPtr(bytes.ptr) >= body_start and
             @intFromPtr(bytes.ptr) + bytes.len <= body_start + marks.body.len;
         if (!inside or (hits.len == 0 and marks.selected == null)) {
-            return ymui.label(ctx, src, bytes, options);
+            return titan.label(ctx, src, bytes, options);
         }
         const base = bytes.ptr - marks.body.ptr;
         // The selected bytes of this run, local to `bytes` (empty when none).
@@ -112,7 +112,7 @@ pub const Marks = struct {
         const first = std.sort.partitionPoint(search.Hit, hits, base, before_text);
         const hit_here = first < hits.len and hits[first].start < base + bytes.len;
         if (!hit_here and select_lo >= select_hi) {
-            return ymui.label(ctx, src, bytes, options);
+            return titan.label(ctx, src, bytes, options);
         }
         const id = try ctx.make_id(src, options.key);
         const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(id));
@@ -129,7 +129,7 @@ pub const Marks = struct {
             const mark = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(i)
                 .tag(if (marks.hits.len == 0 and marks.pulse != null) "ask_pulse" else "")
                 .bg(if (active) .text_selection else .selection));
-            _ = try ymui.label(ctx, @src(), bytes[lo..hi], style);
+            _ = try titan.label(ctx, @src(), bytes[lo..hi], style);
             mark.end(ctx);
             at = hi;
         }
@@ -148,7 +148,7 @@ pub const Marks = struct {
         to: usize,
         select_lo: usize,
         select_hi: usize,
-        options: ymui.element.LabelOptions,
+        options: titan.element.LabelOptions,
     ) Error!void {
         std.debug.assert(from < to);
         const cut_lo = std.math.clamp(select_lo, from, to);
@@ -156,18 +156,18 @@ pub const Marks = struct {
         var style = options;
         if (from < cut_lo) {
             style.key = .{ .number = from };
-            _ = try ymui.label(ctx, @src(), bytes[from..cut_lo], style);
+            _ = try titan.label(ctx, @src(), bytes[from..cut_lo], style);
         }
         if (cut_lo < cut_hi) {
             const run = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(cut_lo)
                 .bg(.text_selection));
             defer run.end(ctx);
             style.key = .{ .number = cut_lo };
-            _ = try ymui.label(ctx, @src(), bytes[cut_lo..cut_hi], style);
+            _ = try titan.label(ctx, @src(), bytes[cut_lo..cut_hi], style);
         }
         if (cut_hi < to) {
             style.key = .{ .number = cut_hi };
-            _ = try ymui.label(ctx, @src(), bytes[cut_hi..to], style);
+            _ = try titan.label(ctx, @src(), bytes[cut_hi..to], style);
         }
     }
 };
@@ -183,10 +183,10 @@ pub const Find = struct {
     /// Enter confirmed a match: Escape closes at the match instead of restoring `saved_scroll`.
     /// reference: src/gui/app_find.odin:326-343
     committed: bool = false,
-    saved_focus: ymui.Id = .none,
+    saved_focus: titan.Id = .none,
     saved_pane: Pane = .composer,
     saved_scroll: ?Bookmark = null,
-    saved_list: ymui.Id = .none,
+    saved_list: titan.Id = .none,
     saved_shift: u32 = 0,
     saved_fraction: f32 = 0,
     target_row: timeline.RowIndex = .none,
@@ -277,8 +277,8 @@ pub const Find = struct {
             .gap(.sm).bg(.raised)
             .child(elements.text("Find").text_color(.muted).whitespace_nowrap()));
         defer row.end(ctx);
-        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-        const edited = try ymui.TextField.new(.none).value(&buffer)
+        var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+        const edited = try titan.TextField.new(.none).value(&buffer)
             .tag("find_query")
             .placeholder("Find in conversation")
             .placeholder_focused(true)
@@ -292,13 +292,13 @@ pub const Find = struct {
         const changed = find.index.sync(model, buffer.text(), paths);
         if (edited.changed) find.index.current = first_match(view, model);
         const empty = find.index.count == 0;
-        if (try ymui.Button.wide(ctx, @src(), "↑", .{
+        if (try titan.Button.wide(ctx, @src(), "↑", .{
             .tag = "find_previous",
             .disabled = empty,
         })) {
             find.distance -= 1;
         }
-        if (try ymui.Button.wide(ctx, @src(), "↓", .{ .tag = "find_next", .disabled = empty })) {
+        if (try titan.Button.wide(ctx, @src(), "↓", .{ .tag = "find_next", .disabled = empty })) {
             find.distance += 1;
         }
         find.go = find.go or edited.changed or changed or find.distance != 0;
@@ -317,7 +317,7 @@ pub const Find = struct {
             try tree.lower(ctx, elements.text(label).at(@src()).tag("find_count")
                 .whitespace_nowrap());
         }
-        if (try ymui.Button.wide(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
+        if (try titan.Button.wide(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
     }
 
     /// A new query starts near the current reading position, not at the start of history.

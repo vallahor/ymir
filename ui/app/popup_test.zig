@@ -6,7 +6,7 @@
 //! The theme picker: its filter, its preview, Escape back to the theme in force and Enter.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const card_file = @import("card.zig");
@@ -17,9 +17,9 @@ const Call = @import("settings_plugins.zig").Call;
 
 const wire = ymir_client.wire;
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
 const App = app_file.App;
 const Intent = app_file.Intent;
 const gpa = testing.allocator;
@@ -111,7 +111,7 @@ test "settings shortcut: a draft has workspace pages and local session notes" {
     try screen.init_draft(wide);
     defer screen.deinit();
     const mac = @import("builtin").os.tag == .macos;
-    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    const command: titan.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
     try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = ',', .mods = command } });
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("settings_window") != null);
@@ -212,7 +212,7 @@ test "settings shortcut: after Command comma the search field takes typed text" 
     try screen.init(pixels);
     defer screen.deinit();
     const mac = @import("builtin").os.tag == .macos;
-    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    const command: titan.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
     try screen.t.write_text("hello");
     try screen.settle();
     try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = ',', .mods = command } });
@@ -231,8 +231,8 @@ test "settings shortcut: Command comma toggles the page unless a card owns the k
     try screen.init(pixels);
     defer screen.deinit();
     const mac = @import("builtin").os.tag == .macos;
-    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
-    const comma: ymui.event.Key = .{ .code = .codepoint, .codepoint = ',', .mods = command };
+    const command: titan.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    const comma: titan.event.Key = .{ .code = .codepoint, .codepoint = ',', .mods = command };
     try screen.t.write_text("Draft,");
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("settings_window") == null);
@@ -256,7 +256,7 @@ test "settings shortcut: Command comma toggles the page unless a card owns the k
     try screen.t.push(.{ .key = held });
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("settings_window") != null);
-    for ([_]ymui.event.Modifiers{
+    for ([_]titan.event.Modifiers{
         .{ .shift = true, .super = mac, .ctrl = !mac },
         .{ .alt = true, .super = mac, .ctrl = !mac },
         .{ .super = true, .ctrl = true },
@@ -853,7 +853,7 @@ test "app key: Cmd+\\ cycles the chat width and the column follows it" {
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    const cmd_backslash: ymui.event.Data = .{ .key = .{
+    const cmd_backslash: titan.event.Data = .{ .key = .{
         .code = .codepoint,
         .codepoint = '\\',
         .mods = .{ .super = true },
@@ -889,7 +889,7 @@ test "app rebuild: Cmd+Shift+R asks zig build; a failure shows its first error; 
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    const cmd_shift_r: ymui.event.Data = .{ .key = .{
+    const cmd_shift_r: titan.event.Data = .{ .key = .{
         .code = .codepoint,
         .codepoint = 'r',
         .mods = .{ .super = true, .shift = true },
@@ -980,7 +980,7 @@ test "app reload: Cmd+R restarts in place unless it cannot, a build runs or a se
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    const cmd_r: ymui.event.Data = .{ .key = .{
+    const cmd_r: titan.event.Data = .{ .key = .{
         .code = .codepoint,
         .codepoint = 'r',
         .mods = .{ .super = true },
@@ -1377,7 +1377,7 @@ test "model picker: a pick clears its filter for the next open; a dismissal keep
     try testing.expectEqualStrings("model", app.palette.filter());
 }
 
-fn picker_box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+fn picker_box(screen: *const Screen, tag: []const u8) !titan.metrics.Rect {
     const id = screen.ctx.find_tag(tag) orelse return error.PickerTagMissing;
     return screen.ctx.box_of(id) orelse error.PickerBoxMissing;
 }
@@ -1454,12 +1454,12 @@ fn open_themes(screen: *Screen) !void {
     try testing.expectEqual(.themes, screen.app.palette.level);
 }
 
-fn background(screen: *const Screen) ymui.command.Rgba {
+fn background(screen: *const Screen) titan.command.Rgba {
     return screen.ctx.options.theme.rgba(.background);
 }
 
-fn background_of(id: ymui.themes.ThemeId) ymui.command.Rgba {
-    return ymui.themes.theme(id).colors.get(.background);
+fn background_of(id: titan.themes.ThemeId) titan.command.Rgba {
+    return titan.themes.theme(id).colors.get(.background);
 }
 
 test "app panes: only a theme with a pane outline paints it around the bodies" {
@@ -1471,7 +1471,7 @@ test "app panes: only a theme with a pane outline paints it around the bodies" {
         var ink = color;
         ink.a = alpha;
         screen.ctx.options.theme.colors.set(.pane_border, ink);
-        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
         var outlines: usize = 0;
         for (frame.commands) |*cmd| {
             if (cmd.kind != .border) continue;
@@ -1491,16 +1491,16 @@ test "app themes: changing contrast alone updates status ink in the frame" {
     try screen.init(pixels);
     defer screen.deinit();
     const id = screen.app.status.theme();
-    var previous: ?ymui.command.Rgba = null;
+    var previous: ?titan.command.Rgba = null;
     screen.app.status.cost = 1;
     for ([_]i32{ 100, 50, 150 }) |pct| {
         screen.app.contrast = pct;
-        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
         const color = for (frame.commands) |cmd| {
             if (cmd.kind == .text and std.mem.eql(u8, frame.bytes(cmd.kind.text.text), "$1.00"))
                 break cmd.kind.text.color;
         } else return error.NoStatusInk;
-        try testing.expectEqual(ymui.themes.theme_at_contrast(id, pct).rgba(.faint_text), color);
+        try testing.expectEqual(titan.themes.theme_at_contrast(id, pct).rgba(.faint_text), color);
         if (previous) |old| try testing.expect(!std.meta.eql(old, color));
         previous = color;
     }
@@ -1521,7 +1521,7 @@ test "app themes: the picker shows its chip and placeholder; names match in any 
     // cursor.
     var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
     const listed = app.palette.rows(&app.status, &buffer);
-    try testing.expectEqual(std.enums.values(ymui.themes.ThemeId).len - 1, listed.len);
+    try testing.expectEqual(std.enums.values(titan.themes.ThemeId).len - 1, listed.len);
     try testing.expectEqualStrings("Targino", listed[0].label);
     try testing.expectEqualStrings("Catppuccin Mocha", listed[1].label);
     try testing.expect(!listed[0].marked);
@@ -1576,7 +1576,7 @@ test "app themes: Enter writes the theme; the server's value keeps it" {
     try screen.t.press_key(.enter, .{});
     try screen.settle();
     try testing.expect(!app.palette.shown);
-    const targino = @backingInt(ymui.themes.ThemeId.targino);
+    const targino = @backingInt(titan.themes.ThemeId.targino);
     const setting: palette_file.Chosen = .{
         .setting = .{ .setting = status_file.THEME_SETTING, .value = targino },
     };
@@ -1584,7 +1584,7 @@ test "app themes: Enter writes the theme; the server's value keeps it" {
     const theme_setting = &status_file.SETTINGS[status_file.THEME_SETTING];
     app.take_setting(.{ .key = "theme", .value = status_file.value_json(theme_setting, targino) });
     try screen.settle();
-    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
+    try testing.expectEqual(titan.themes.ThemeId.targino, app.status.theme());
     try testing.expectEqual(background_of(.targino), background(&screen));
     try testing.expectEqualStrings("", app.composer.notice());
 }
@@ -1610,23 +1610,23 @@ test "app themes: a theme this front end does not list shows the default and a n
     const app = &screen.app;
     app.take_setting(.{ .key = "theme", .value = .{ .string = "nope" } });
     try screen.settle();
-    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
+    try testing.expectEqual(titan.themes.ThemeId.targino, app.status.theme());
     const unknown = "theme nope is not a theme here: Targino shows";
     try testing.expectEqualStrings(unknown, app.composer.notice());
     // A window has no terminal colors.
     app.take_setting(.{ .key = "theme", .value = .{ .string = "terminal" } });
     try screen.settle();
-    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
+    try testing.expectEqual(titan.themes.ThemeId.targino, app.status.theme());
     const terminal = "theme terminal is not a theme here: Targino shows";
     try testing.expectEqualStrings(terminal, app.composer.notice());
     try testing.expectEqual(background_of(.targino), background(&screen));
     // A terminal has them; its default is its own colors.
     app.status.host = .terminal;
-    try testing.expectEqual(ymui.themes.ThemeId.terminal, app.status.theme());
+    try testing.expectEqual(titan.themes.ThemeId.terminal, app.status.theme());
     app.take_setting(.{ .key = "theme", .value = .{ .string = "nope" } });
-    try testing.expectEqual(ymui.themes.ThemeId.terminal, app.status.theme());
+    try testing.expectEqual(titan.themes.ThemeId.terminal, app.status.theme());
     app.take_setting(.{ .key = "theme", .value = .{ .string = "targino" } });
-    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
+    try testing.expectEqual(titan.themes.ThemeId.targino, app.status.theme());
 }
 
 /// The `@` path asks for files; the popup shows over the composer, and Tab puts the path in
@@ -1842,7 +1842,7 @@ test "status More: the ellipsis opens Skills for the session and the skill edits
 }
 
 /// Opens the Skills list from the More bar: the bar, its Skills tab and the list.
-fn open_more_skills(screen: *Screen) ![3]ymui.metrics.Rect {
+fn open_more_skills(screen: *Screen) ![3]titan.metrics.Rect {
     try open_more(screen);
     try screen.t.click_tag(screen.ctx, "status_more_skills");
     try screen.settle();
@@ -1895,10 +1895,10 @@ test "status More: Skills sits above its tab; a press outside, Escape or the tab
 
 /// The box of the `icon` drawn inside `box`, or null.
 fn icon_in(
-    frame: *const ymui.Frame,
-    box: ymui.metrics.Rect,
-    icon: ymui.command.Icon,
-) ?ymui.metrics.Rect {
+    frame: *const titan.Frame,
+    box: titan.metrics.Rect,
+    icon: titan.command.Icon,
+) ?titan.metrics.Rect {
     for (frame.commands) |*cmd| {
         if (cmd.kind != .text) continue;
         const data = frame.user_data(cmd) orelse continue;
@@ -1918,7 +1918,7 @@ test "status More: the bar and the Skills card outline round corners; rows match
     defer screen.deinit();
     const bar, _, const list = try open_more_skills(&screen);
     const ctx = screen.ctx;
-    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     // The bar is a pill and the card has the card radius: each outline takes its box's radius.
     var outlines: u32 = 0;
     for (frame.commands) |cmd| {
@@ -1971,7 +1971,7 @@ test "status More: a loaded skill has a Remove button when the server serves ski
     try testing.expectEqual(20, button.height);
     try testing.expectEqual(row.x + row.width - 8, button.x + button.width);
     try testing.expectEqual(row.y + 4, button.y);
-    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     var outlined = false;
     for (frame.commands) |cmd| {
         if (cmd.kind != .border or !std.meta.eql(cmd.box, button)) continue;
@@ -2031,7 +2031,7 @@ test "status More: with no loaded skill the Skills card says so in a row, 8 px i
     try more_screen(&screen, pixels, &commands);
     defer screen.deinit();
     _, _, const list = try open_more_skills(&screen);
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const none = for (frame.commands) |cmd| {
         if (cmd.kind == .text and std.mem.eql(
             u8,
@@ -2178,7 +2178,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     // The window's skills are in the More bar only, not on the row.
     try testing.expect(screen.ctx.find_tag("status_skills") == null);
     const baseline = screen.ctx.box_of(screen.app.status.row_id).?;
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     for (frame.commands) |cmd| {
         if (cmd.kind == .rectangle and baseline.contains(cmd.box.center()) and
             cmd.box.width == 24 and cmd.box.height == 4)
@@ -2194,7 +2194,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     try testing.expectApproxEqAbs(x, menu.x, 0.01);
     try testing.expectEqual(opener.y - 4, menu.y + menu.height);
     const tags = [_][]const u8{ "timeline", "status", "status_more", "prompt" };
-    var centers: [tags.len]ymui.metrics.Point = undefined;
+    var centers: [tags.len]titan.metrics.Point = undefined;
     for (tags, &centers) |tag, *center| center.* = try Testing.center_of(screen.ctx, tag);
     for ([_][]const u8{ "10%", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
         try testing.expect(std.mem.find(u8, screen.t.recorded(), field) != null);
@@ -2220,7 +2220,7 @@ test "status More: changing sessions drops the menu and requests the new skill l
 
 /// Inspect the same command stream the painter receives, not a drawing of the menu in isolation.
 fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: bool) !void {
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const ctx = screen.ctx;
     const hit = ctx.box_of(ctx.find_tag("status_more").?).?;
     const card_id = ctx.find_tag("prompt_card").?;
@@ -2249,7 +2249,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     var hints: usize = 0;
     var borders: usize = 0;
     var fills: usize = 0;
-    const tip: ?ymui.metrics.Rect = for (frame.commands) |cmd| {
+    const tip: ?titan.metrics.Rect = for (frame.commands) |cmd| {
         if (cmd.kind != .text) continue;
         if (!std.mem.eql(u8, frame.bytes(cmd.kind.text.text), "Skills, plugins")) continue;
         break .{
@@ -2263,7 +2263,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     for (frame.commands) |*cmd| switch (cmd.kind) {
         .custom => |custom| if (custom == .composer_hill) {
             try testing.expectEqual(face, cmd.box);
-            const expected: ymui.command.Rgba = if (ctx.options.theme.tone == .light)
+            const expected: titan.command.Rgba = if (ctx.options.theme.tone == .light)
                 .{ .r = 31, .g = 35, .b = 40, .a = if (hot) 13 else 5 }
             else
                 .{ .r = 255, .g = 255, .b = 255, .a = if (hot) 12 else 6 };
@@ -2323,15 +2323,15 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     try testing.expectEqual(hints, fills);
 }
 
-fn more_pixels(scale: f32, theme: ymui.themes.ThemeId) !void {
+fn more_pixels(scale: f32, theme: titan.themes.ThemeId) !void {
     var screen: Screen = .{};
-    const size: ymui.metrics.Size = .{ .width = 900 * scale, .height = 500 * scale };
+    const size: titan.metrics.Size = .{ .width = 900 * scale, .height = 500 * scale };
     try more_screen(&screen, .pixels(size, scale), &MORE_COMMANDS);
     defer screen.deinit();
     screen.app.take_setting(.{ .key = "theme", .value = .{ .string = @tagName(theme) } });
     try screen.settle();
     try testing.expectEqual(theme, screen.app.status.theme());
-    const tone: ymui.themes.Tone = if (theme == .github_light) .light else .dark;
+    const tone: titan.themes.Tone = if (theme == .github_light) .light else .dark;
     try testing.expectEqual(tone, screen.ctx.options.theme.tone);
     try more_record(&screen, scale, false, false, false);
     try screen.t.move_to(screen.ctx, "status_more");
@@ -2385,7 +2385,7 @@ fn more_composition(width: f32, density: f32) !void {
     } else try testing.expect(prompt.width > 470);
     try testing.expectEqual(prompt.x + 12, row.x);
     try testing.expectEqual(prompt.width - 24, row.width);
-    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const hit = ctx.box_of(ctx.find_tag("status_more").?).?;
     var fields: usize = 0;
     for (frame.commands) |cmd| {
@@ -2413,7 +2413,7 @@ fn more_composition(width: f32, density: f32) !void {
     screen.t.clock_ms += 600;
     try more_record(&screen, 1, true, true, false);
     try open_more(&screen);
-    const opened = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const opened = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const bar = ctx.box_of(screen.app.status.more.card).?;
     try testing.expectEqual(30, bar.height);
     try testing.expectEqual(hit.y - 4, bar.y + bar.height);
@@ -2697,7 +2697,7 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
         const dot = screen.ctx.find_tag("working_dot").?;
         for ([_]bool{ false, true }) |reduced| {
             screen.ctx.reduce_motion = reduced;
-            const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+            const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, app);
             var dot_alpha: ?u8 = null;
             var shimmer = false;
             for (frame.commands) |item| switch (item.kind) {

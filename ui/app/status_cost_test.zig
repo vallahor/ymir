@@ -1,7 +1,7 @@
 //! Session cost in the status row after a read, an event, and a session switch.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const App = @import("app.zig").App;
 const Status = @import("status.zig").Status;
@@ -9,16 +9,16 @@ const link = @import("link.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
-const metrics = [_]ymui.Metrics{
+const metrics = [_]titan.Metrics{
     .cells(100, 20),
     .pixels(.{ .width = 900, .height = 500 }, 1),
 };
 
 fn expect_cost(app: *App, expected: ?[]const u8) !void {
     for (metrics) |size| {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var renderer: ymui.testing.Testing = .init(gpa, size);
+        var renderer: titan.testing.Testing = .init(gpa, size);
         defer renderer.deinit();
         _ = try renderer.settle(ctx, app);
         for ([_][]const u8{ "timeline", "prompt_card", "composer_footer", "status" }) |tag| {
@@ -116,11 +116,11 @@ const FormatScreen = struct {
     top: f32 = 0,
     width: f32 = 600,
 
-    pub fn run(screen: *FormatScreen, ctx: *ymui.Context) @import("usage_view.zig").Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{});
-        defer ymui.column_end(ctx);
-        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = screen.top } });
-        ymui.box_end(ctx);
+    pub fn run(screen: *FormatScreen, ctx: *titan.Context) @import("usage_view.zig").Error!void {
+        _ = try titan.column_begin(ctx, @src(), .{});
+        defer titan.column_end(ctx);
+        _ = try titan.box_begin(ctx, @src(), .{ .height = .{ .fixed = screen.top } });
+        titan.box_end(ctx);
         const action = try screen.status.draw_format(
             ctx,
             screen.running,
@@ -133,7 +133,7 @@ const FormatScreen = struct {
     }
 };
 
-fn label_box(frame: *const ymui.Frame, text: []const u8) !ymui.metrics.Rect {
+fn label_box(frame: *const titan.Frame, text: []const u8) !titan.metrics.Rect {
     for (frame.commands) |command| {
         if (command.kind != .text) continue;
         if (std.mem.eql(u8, frame.bytes(command.kind.text.text), text)) return command.box;
@@ -142,13 +142,13 @@ fn label_box(frame: *const ymui.Frame, text: []const u8) !ymui.metrics.Rect {
 }
 
 test "status format: the GUI row draws an edited prefix and its live cost" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     var screen: FormatScreen = .{ .format = "fee {cost}" };
     screen.status.set_stats(.{ .cost = 1.25 });
-    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &renderer, &screen);
     const row = ctx.box_of(screen.status.row_id) orelse return error.MissingBox;
     const prefix = try label_box(&frame, "fee");
     const cost = try label_box(&frame, "$1.25");
@@ -159,7 +159,7 @@ test "status format: the GUI row draws an edited prefix and its live cost" {
     try testing.expectEqual(null, ctx.find_tag("status_more"));
 
     screen.format = "";
-    const fixed = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const fixed = try titan.renderer.run_frame(ctx, &renderer, &screen);
     try testing.expectError(error.MissingLabel, label_box(&fixed, "fee"));
     _ = try label_box(&fixed, "$1.25");
     try testing.expect(ctx.find_tag("status_more") != null);
@@ -170,14 +170,14 @@ test "status format: the GUI row draws an edited prefix and its live cost" {
 // under 90 %, danger above; the {ctx} field (src/gui/app_statusrow.odin:178-179).
 // reference: src/gui/app_ctxmeter.odin:30-34 (ctx_text: "42% · 84k/200k")
 test "status ctx: the GUI row draws the ring, the percent and the counts" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     for ([_][]const u8{ "", "{ctx} {cost}" }) |format| {
         var screen: FormatScreen = .{ .format = format };
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 42 });
-        const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        const frame = try titan.renderer.run_frame(ctx, &renderer, &screen);
         const percent = try label_box(&frame, "42% · 42/100");
         const ring_id = ctx.find_tag("status_ctx_ring") orelse return error.MissingRegion;
         const ring = ctx.box_of(ring_id) orelse return error.MissingBox;
@@ -186,11 +186,11 @@ test "status ctx: the GUI row draws the ring, the percent and the counts" {
         const muted = "color=muted \"42% · 42/100\"";
         try testing.expect(std.mem.find(u8, renderer.recorded(), muted) != null);
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 80 });
-        _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
         const warning = "color=warning \"80% · 80/100\"";
         try testing.expect(std.mem.find(u8, renderer.recorded(), warning) != null);
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 95 });
-        _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
         const danger = "color=danger \"95% · 95/100\"";
         try testing.expect(std.mem.find(u8, renderer.recorded(), danger) != null);
     }
@@ -204,15 +204,15 @@ fn count_of(record: []const u8, needle: []const u8) usize {
 // "70%" and "90%". No count yet: "–/1k", a dim track only (pct 0 draws no fill).
 // reference: src/gui/app_ctxmeter.odin:26-44, src/agent/api_events.odin:707
 test "status ctx: the ring and its text take the color of the unrounded percent" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     var screen: FormatScreen = .{ .format = "{ctx}" };
     screen.status.set_stats(.{ .context_window = 1000, .context_tokens = 696 });
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
     // The canvas draws from the box of the frame before.
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
     var record = renderer.recorded();
     try testing.expect(std.mem.find(u8, record, "color=muted \"70% · 696/1k\"") != null);
     try testing.expectEqual(1, count_of(record, "stroke=border_focus"));
@@ -220,18 +220,18 @@ test "status ctx: the ring and its text take the color of the unrounded percent"
     try testing.expectEqual(0, count_of(record, "stroke=warning"));
 
     screen.status.set_stats(.{ .context_window = 1000, .context_tokens = 896 });
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
     // The canvas draws from the box of the frame before.
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
     record = renderer.recorded();
     try testing.expect(std.mem.find(u8, record, "color=warning \"90% · 896/1k\"") != null);
     try testing.expectEqual(1, count_of(record, "stroke=warning"));
     try testing.expectEqual(0, count_of(record, "stroke=danger"));
 
     screen.status.set_stats(.{ .context_window = 1000 });
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
     // The canvas draws from the box of the frame before.
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &screen);
     record = renderer.recorded();
     try testing.expect(std.mem.find(u8, record, "color=muted \"–/1k\"") != null);
     try testing.expectEqual(1, count_of(record, "stroke=border_focus"));
@@ -242,9 +242,9 @@ test "status ctx: the ring and its text take the color of the unrounded percent"
 // src/gui/app_statusrow.odin:36-46 (pen_part, pen_text: the only cut is the row's end).
 // The default format: src/status_fmt/status_fmt.odin:10.
 test "status ctx: a narrow row keeps the percent and the counts after the ring" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     for ([_][]const u8{ "", "{ctx} {tokens} {cost} {fill} {more} {fill} {usage}" }) |format| {
         var screen: FormatScreen = .{ .format = format, .width = 200 };
@@ -255,7 +255,7 @@ test "status ctx: a narrow row keeps the percent and the counts after the ring" 
             .output = 3_000,
             .cost = 1.25,
         });
-        const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        const frame = try titan.renderer.run_frame(ctx, &renderer, &screen);
         const ring_id = ctx.find_tag("status_ctx_ring") orelse return error.MissingRegion;
         const ring = ctx.box_of(ring_id) orelse return error.MissingBox;
         const text = try label_box(&frame, "42% · 84k/200k");
@@ -272,23 +272,23 @@ test "status ctx: a narrow row keeps the percent and the counts after the ring" 
 // finds no ctx popover test.
 // reference: src/gui/app_ctxmeter.odin:30-34 (ctx_text with the window's counts).
 test "status ctx: the session row shows the used and window counts" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     var screen: FormatScreen = .{ .format = "" };
     screen.status.set_stats(.{ .context_window = 200_000, .context_tokens = 84_000 });
-    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &renderer, &screen);
     _ = try label_box(&frame, "42% · 84k/200k");
     screen.status.set_stats(.{ .context_window = 200_000 });
-    const unknown = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const unknown = try titan.renderer.run_frame(ctx, &renderer, &screen);
     _ = try label_box(&unknown, "–/200k");
 }
 
 test "status ctx: a click on the ring opens the popover with the counts and Compact" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     var screen: FormatScreen = .{ .format = "", .running = true, .top = 300 };
     screen.status.set_stats(.{
@@ -353,19 +353,19 @@ test "status ctx: a click on the ring opens the popover with the counts and Comp
 
 // no reference test: the field list (status_format_setting.zig FIELDS) offers {model}.
 test "status format: {model} draws the model in force; with none it drops with its separator" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     var screen: FormatScreen = .{ .format = "{model} · {cost}" };
     screen.status.set_stats(.{ .cost = 1.25 });
-    const unknown = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const unknown = try titan.renderer.run_frame(ctx, &renderer, &screen);
     try testing.expectError(error.MissingLabel, label_box(&unknown, "{model}"));
     try testing.expectError(error.MissingLabel, label_box(&unknown, "·"));
     _ = try label_box(&unknown, "$1.25");
     const model: wire.Value = .{ .string = "anthropic/claude-sonnet-4-6" };
     screen.status.set_setting(.{ .key = "model", .value = model });
-    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &renderer, &screen);
     const name = try label_box(&frame, "claude-sonnet-4-6");
     const separator = try label_box(&frame, "·");
     const cost = try label_box(&frame, "$1.25");
@@ -376,9 +376,9 @@ test "status format: {model} draws the model in force; with none it drops with i
 // no reference test: git grep -i 'status_fmt' a0301b53d -- '*_test.odin' finds
 // status_fmt_test.odin (parse, collapse, layout); no live field order.
 test "status format: the live fields use the configured order" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     var screen: FormatScreen = .{ .format = "{usage:wk}|{cost} {tokens} {ctx} {more}" };
     screen.status.set_stats(.{
@@ -395,7 +395,7 @@ test "status format: the live fields use the configured order" {
         .name = .wk,
         .data = .{ .quota = .{ .fraction = 0.09 } },
     };
-    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &renderer, &screen);
     const usage = try label_box(&frame, "9%");
     const cost = try label_box(&frame, "$1.25");
     const totals = try label_box(&frame, "↑32 ↓16");
@@ -420,12 +420,12 @@ test "status cost: tree_cost shows total and hover popover breaks down main vs s
     try expect_cost(&app, "\"$1.25\"");
 
     // Hovering the cost slot opens the structured popover card above the status bar.
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     _ = try renderer.settle(ctx, &app);
-    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+    try testing.expectEqual(@as(?titan.Id, null), ctx.find_tag("status_cost_popover"));
 
     try renderer.move_to(ctx, "status_cost");
     _ = try renderer.settle(ctx, &app);
@@ -481,9 +481,9 @@ test "status cost: tree_cost shows total and hover popover breaks down main vs s
     // Moving away closes the popover.
     try renderer.move_to(ctx, "timeline");
     _ = try renderer.settle(ctx, &app);
-    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+    try testing.expectEqual(@as(?titan.Id, null), ctx.find_tag("status_cost_popover"));
     try testing.expect(!app.status.cost_popover.open);
-    try testing.expectEqual(ymui.Id.none, app.status.cost_popover.card);
+    try testing.expectEqual(titan.Id.none, app.status.cost_popover.card);
 
     // Hovering when tree_cost is null uses status.cost and does not open status_cost_popover.
     try read_stats(&app, ",\"stats\":{\"cost\":0.75}");
@@ -494,7 +494,7 @@ test "status cost: tree_cost shows total and hover popover breaks down main vs s
     _ = try renderer.settle(ctx, &app);
     try renderer.move_to(ctx, "status_cost");
     _ = try renderer.settle(ctx, &app);
-    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+    try testing.expectEqual(@as(?titan.Id, null), ctx.find_tag("status_cost_popover"));
     try testing.expect(!app.status.cost_popover.open);
     try expect_cost(&app, "\"$0.75\"");
 
@@ -511,9 +511,9 @@ test "status cost: tree_cost shows total and hover popover breaks down main vs s
     try app.set_current("b");
     try testing.expectEqual(@as(?wire.TreeCost, null), app.status.tree_cost);
     try testing.expect(!app.status.cost_popover.open);
-    try testing.expectEqual(ymui.Id.none, app.status.cost_popover.card);
+    try testing.expectEqual(titan.Id.none, app.status.cost_popover.card);
     _ = try renderer.settle(ctx, &app);
-    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+    try testing.expectEqual(@as(?titan.Id, null), ctx.find_tag("status_cost_popover"));
     try expect_cost(&app, null);
 }
 
@@ -529,9 +529,9 @@ test "status cost: zero total popover and cell mode fallback render cleanly" {
 
     // Zero total in pixel mode opens cleanly without division by zero.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+        var renderer: titan.testing.Testing = .init(gpa, metrics[1]);
         defer renderer.deinit();
         _ = try renderer.settle(ctx, &app);
         try renderer.move_to(ctx, "status_cost");
@@ -544,16 +544,16 @@ test "status cost: zero total popover and cell mode fallback render cleanly" {
 
     // Cell mode (TUI) renders cleanly and falls back to text tooltip instead of pixel popover.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var renderer: ymui.testing.Testing = .init(gpa, metrics[0]);
+        var renderer: titan.testing.Testing = .init(gpa, metrics[0]);
         defer renderer.deinit();
         _ = try renderer.settle(ctx, &app);
         try renderer.move_to(ctx, "status_cost");
         _ = try renderer.settle(ctx, &app);
         renderer.clock_ms += 600;
         _ = try renderer.settle(ctx, &app);
-        try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+        try testing.expectEqual(@as(?titan.Id, null), ctx.find_tag("status_cost_popover"));
         try testing.expect(!app.status.cost_popover.open);
         const record = renderer.recorded();
         try testing.expect(std.mem.find(u8, record, "\"$0.00\"") != null);

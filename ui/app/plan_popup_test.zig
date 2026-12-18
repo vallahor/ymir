@@ -1,5 +1,5 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const plan_view = @import("plan_view.zig");
@@ -258,14 +258,14 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
 test "plan popup: close rect keeps nav and close apart across scales" {
     const scales = [_]f32{ 0.75, 1, 1.5, 2 };
     for (scales) |s| {
-        const pop: ymui.metrics.Rect = .{
+        const pop: titan.metrics.Rect = .{
             .x = 100 * s,
             .y = 200 * s,
             .width = plan_popup.PLAN_POP_W * s,
             .height = plan_popup.PLAN_POP_H * s,
         };
         const nav = plan_popup.PLAN_NAV * s;
-        const next: ymui.metrics.Rect = .{
+        const next: titan.metrics.Rect = .{
             .x = pop.x + pop.width - 12 * s - nav,
             .y = pop.y + 12 * s,
             .width = nav,
@@ -281,9 +281,9 @@ test "plan popup: close rect keeps nav and close apart across scales" {
 
 // reference: src/gui/app_plan_popup_test.odin:97
 test "plan popup: close releases layout ownership and reopen rebuilds" {
-    var ctx = try ymui.Context.create(gpa, .{});
+    var ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 500 }, 1));
+    var renderer: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 500 }, 1));
     defer renderer.deinit();
 
     var state: plan_popup.PopupState = .{};
@@ -303,7 +303,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
         state: *plan_popup.PopupState,
         w: *plan_popup.SubagentFacts,
         outcome: plan_popup.PopupOutcome = .{},
-        pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
+        pub fn run(self: *@This(), c: *titan.Context) plan_popup.DrawError!void {
             self.outcome = try plan_popup.subagent_plan_popup(
                 gpa,
                 self.state,
@@ -315,7 +315,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
         }
     };
     var step: EscapeStep = .{ .state = &state, .w = &w };
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &step);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &step);
     try testing.expect(step.outcome.closed);
     try testing.expect(!state.layout.valid);
     try testing.expectEqualStrings("", state.layout.title);
@@ -336,7 +336,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
 
     // Footer-toggle close (plan_popup = false) releases storage.
     w.plan_popup = false;
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &step);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &step);
     try testing.expect(!state.layout.valid);
     try testing.expectEqualStrings("", state.layout.title);
 
@@ -349,7 +349,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
     });
     const NilStep = struct {
         state: *plan_popup.PopupState,
-        pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
+        pub fn run(self: *@This(), c: *titan.Context) plan_popup.DrawError!void {
             _ = try plan_popup.subagent_plan_popup(
                 gpa,
                 self.state,
@@ -361,7 +361,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
         }
     };
     var nil_step: NilStep = .{ .state = &state };
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &nil_step);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &nil_step);
     try testing.expect(!state.layout.valid);
 
     // Zero-width anchor releases storage.
@@ -375,20 +375,20 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
     const ZeroStep = struct {
         state: *plan_popup.PopupState,
         w: *const plan_popup.SubagentFacts,
-        pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
+        pub fn run(self: *@This(), c: *titan.Context) plan_popup.DrawError!void {
             _ = try plan_popup.subagent_plan_popup(gpa, self.state, c, .{}, self.w, true);
         }
     };
     var zero_step: ZeroStep = .{ .state = &state, .w = &w };
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &zero_step);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &zero_step);
     try testing.expect(!state.layout.valid);
 }
 
 // reference: src/gui/app_plan_popup_test.odin:13
 test "plan popup: missing page stays idle without redraw loop and closes on Escape" {
-    var ctx = try ymui.Context.create(gpa, .{});
+    var ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 500 }, 1));
+    var renderer: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 500 }, 1));
     defer renderer.deinit();
 
     var plans: plan_view.PlanView = .{};
@@ -404,17 +404,17 @@ test "plan popup: missing page stays idle without redraw loop and closes on Esca
         .plan_popup = true,
         .plans_ready = true,
     };
-    const keep: ymui.metrics.Rect = .{ .x = 10, .y = 10, .width = 40, .height = 24 };
-    const tl: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 600, .height = 500 };
+    const keep: titan.metrics.Rect = .{ .x = 10, .y = 10, .width = 40, .height = 24 };
+    const tl: titan.metrics.Rect = .{ .x = 0, .y = 0, .width = 600, .height = 500 };
 
     const RunStep = struct {
         state: *plan_popup.PopupState,
         plans: *const plan_view.PlanView,
         w: *plan_popup.SubagentFacts,
-        keep: ymui.metrics.Rect,
-        tl: ymui.metrics.Rect,
+        keep: titan.metrics.Rect,
+        tl: titan.metrics.Rect,
         outcome: plan_popup.PopupOutcome = .{},
-        pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
+        pub fn run(self: *@This(), c: *titan.Context) plan_popup.DrawError!void {
             self.state.frame = try plan_popup.plan_popup_geometry(
                 gpa,
                 self.state,
@@ -445,7 +445,7 @@ test "plan popup: missing page stays idle without redraw loop and closes on Esca
         .tl = tl,
     };
     for (0..4) |_| {
-        _ = try ymui.renderer.run_frame(ctx, &renderer, &runner);
+        _ = try titan.renderer.run_frame(ctx, &renderer, &runner);
         try testing.expectEqual(@as(i64, 9), state.frame.id);
         try testing.expect(!runner.outcome.redo_frame);
         try testing.expect(!runner.outcome.closed);
@@ -455,7 +455,7 @@ test "plan popup: missing page stays idle without redraw loop and closes on Esca
     }
 
     try renderer.press_key(.escape, .{});
-    _ = try ymui.renderer.run_frame(ctx, &renderer, &runner);
+    _ = try titan.renderer.run_frame(ctx, &renderer, &runner);
     try testing.expect(runner.outcome.closed);
     try testing.expect(runner.outcome.redo_frame);
     try testing.expect(!state.layout.valid);
@@ -611,9 +611,9 @@ test "plan popup: cache removal bumps generation and clears stale step detail" {
 test "plan popup: subagent bar button opens popup, navigates pages, and closes cleanly" {
     var app: App = .init(gpa);
     defer app.deinit();
-    var ctx = try ymui.Context.create(gpa, .{});
+    var ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 600 }, 1));
+    var renderer: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 600 }, 1));
     defer renderer.deinit();
 
     app.set_project_root("/project");
@@ -676,9 +676,9 @@ test "plan popup: subagent bar button opens popup, navigates pages, and closes c
 test "plan popup: subagent without plan shows task brief and last report without nav arrows" {
     var app: App = .init(gpa);
     defer app.deinit();
-    var ctx = try ymui.Context.create(gpa, .{});
+    var ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(
+    var renderer: titan.testing.Testing = .init(
         gpa,
         .pixels(.{ .width = 1400, .height = 600 }, 1),
     );
@@ -723,9 +723,9 @@ test "plan popup: subagent without plan shows task brief and last report without
 test "plan popup: subagent without plan or task brief does not open empty panel" {
     var app: App = .init(gpa);
     defer app.deinit();
-    var ctx = try ymui.Context.create(gpa, .{});
+    var ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(
+    var renderer: titan.testing.Testing = .init(
         gpa,
         .pixels(.{ .width = 1400, .height = 600 }, 1),
     );

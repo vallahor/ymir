@@ -1,6 +1,6 @@
 //! The session label in the title strip comes from the open subscription, not the sidebar cursor.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const app_file = @import("app.zig");
 const App = app_file.App;
@@ -17,12 +17,12 @@ const history =
 
 const Screen = struct {
     app: App,
-    ctx: *ymui.Context,
-    renderer: ymui.testing.Testing,
+    ctx: *titan.Context,
+    renderer: titan.testing.Testing,
 
     fn init(s: *Screen) !void {
         s.app = .init(gpa);
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         s.renderer = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
     }
 

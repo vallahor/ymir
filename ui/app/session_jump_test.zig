@@ -2,31 +2,31 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client_file = @import("ymir_client");
 const App = @import("app.zig").App;
 const link = @import("link.zig");
 const settle_open_in = @import("link_test.zig").settle_open_in;
 const jumps = @import("session_jump.zig");
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
+const Testing = titan.testing.Testing;
 const Case = enum { previous, next, numbered };
 
 const MAC = builtin.os.tag == .macos;
-const CMD: ymui.event.Modifiers = .{ .super = MAC, .ctrl = !MAC };
-const CMD_SHIFT: ymui.event.Modifiers = .{ .super = MAC, .ctrl = !MAC, .shift = true };
+const CMD: titan.event.Modifiers = .{ .super = MAC, .ctrl = !MAC };
+const CMD_SHIFT: titan.event.Modifiers = .{ .super = MAC, .ctrl = !MAC, .shift = true };
 const REPLY = "StoredReply";
 
-fn key(char: u21, mods: ymui.event.Modifiers) ymui.event.Key {
+fn key(char: u21, mods: titan.event.Modifiers) titan.event.Key {
     return .{ .code = .codepoint, .codepoint = char, .mods = mods };
 }
 
-fn send(t: *Testing, ctx: *ymui.Context, app: *App, event: ymui.event.Key) !void {
+fn send(t: *Testing, ctx: *titan.Context, app: *App, event: titan.event.Key) !void {
     try t.push(.{ .key = event });
     _ = try t.settle(ctx, app);
 }
 
-fn expect_regions(ctx: *ymui.Context) !void {
+fn expect_regions(ctx: *titan.Context) !void {
     for ([_][]const u8{ "title", "sidebar", "main_tab", "timeline", "prompt", "status" }) |tag| {
         const id = ctx.find_tag(tag) orelse return error.RegionMissing;
         const box = ctx.box_of(id) orelse return error.RegionMissing;
@@ -81,7 +81,7 @@ fn reopen(case: Case) !void {
     try put_reply(&app, &client, arena);
     try link.open(&app, &client, arena, start_id);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
     defer t.deinit();
@@ -186,9 +186,9 @@ test "session jump: exact chords and row order with no open row" {
     var alt = CMD;
     alt.alt = true;
     try testing.expectEqual(null, jumps.binding(key('2', alt)));
-    const both: ymui.event.Modifiers = .{ .super = true, .ctrl = true };
+    const both: titan.event.Modifiers = .{ .super = true, .ctrl = true };
     try testing.expectEqual(null, jumps.binding(key('2', both)));
-    const both_shift: ymui.event.Modifiers = .{ .super = true, .ctrl = true, .shift = true };
+    const both_shift: titan.event.Modifiers = .{ .super = true, .ctrl = true, .shift = true };
     try testing.expectEqual(null, jumps.binding(key(']', both_shift)));
     for (0..9) |rank| {
         const digit: u21 = @intCast('1' + rank);
@@ -210,19 +210,19 @@ test "session jump: exact chords and row order with no open row" {
 // src/gui/app_tabs.odin:442 (center_tab_step: Main, then the subagents as shown, wrapping).
 test "keys: Control Tab steps the center tabs, Control Shift Tab steps back, both wrap" {
     const gpa = testing.allocator;
-    const metrics_cases = [_]ymui.Metrics{
+    const metrics_cases = [_]titan.Metrics{
         .cells(180, 40),
         .pixels(.{ .width = 1480, .height = 720 }, 1),
     };
-    const next_tab: ymui.event.Key = .{ .code = .tab, .mods = .{ .ctrl = true } };
-    const previous_tab: ymui.event.Key = .{
+    const next_tab: titan.event.Key = .{ .code = .tab, .mods = .{ .ctrl = true } };
+    const previous_tab: titan.event.Key = .{
         .code = .tab,
         .mods = .{ .ctrl = true, .shift = true },
     };
     for (metrics_cases) |metrics| {
         var app: App = .init(gpa);
         defer app.deinit();
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, metrics);
         defer t.deinit();

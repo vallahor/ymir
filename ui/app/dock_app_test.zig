@@ -1,5 +1,5 @@
 const std = @import("std");
-const ui = @import("ymui");
+const ui = @import("titan");
 const App = @import("app.zig").App;
 const dock = @import("dock.zig");
 const frame_layout = @import("frame_layout.zig");

@@ -1,14 +1,14 @@
 //! Unit and headless draw tests for `jj_panel.zig` and jj mode in `git_panel.zig`.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const jj_panel = @import("jj_panel.zig");
 const git_panel = @import("git_panel.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
-const Context = ymui.Context;
-const Testing = ymui.testing.Testing;
+const Context = titan.Context;
+const Testing = titan.testing.Testing;
 
 // reference: src/git/jj.odin:56-73
 test "jj_panel: parse_changes decodes tab-separated log lines and json escapes" {
@@ -102,7 +102,7 @@ test "jj_panel: draw_stack renders Edit and Abandon only on mutable changes" {
 
     const Draw = struct {
         st: *jj_panel.State,
-        pub fn run(self: *@This(), c: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), c: *Context) titan.context.Error!void {
             try self.st.draw_stack(c);
         }
     };
@@ -140,7 +140,7 @@ test "jj_panel: conflict banner and Log tab mark @ (conflict) with Resolve with 
 
     const Draw = struct {
         p: *git_panel.Panel,
-        pub fn run(self: *@This(), c: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), c: *Context) titan.context.Error!void {
             try self.p.draw(c, 640);
         }
     };
@@ -178,7 +178,7 @@ test "jj_panel: operations tab renders Undo last operation and Restore to here" 
 
     const Draw = struct {
         st: *jj_panel.State,
-        pub fn run(self: *@This(), c: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), c: *Context) titan.context.Error!void {
             try self.st.draw_operations_tab(c);
         }
     };
@@ -207,7 +207,7 @@ test "jj_panel: bare jj without git shows colocate guidance" {
 
     const Draw = struct {
         p: *git_panel.Panel,
-        pub fn run(self: *@This(), c: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), c: *Context) titan.context.Error!void {
             try self.p.draw(c, 600);
         }
     };

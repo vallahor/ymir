@@ -1,5 +1,5 @@
 //! The app screens the TUI and the GUI share: the session sidebar, the timeline and the
-//! prompt's place. They draw through the ui layer (`ymui`) with tokens and the frame's Metrics,
+//! prompt's place. They draw through Titan (`titan`) with tokens and the frame's Metrics,
 //! and talk to the server through the wire client (`ymir_client`) only.
 
 const std = @import("std");
@@ -7,7 +7,7 @@ const std = @import("std");
 pub const app = @import("app.zig");
 pub const sidebar = @import("sidebar.zig");
 pub const timeline_view = @import("timeline_view.zig");
-pub const markdown = @import("ymui").markdown;
+pub const markdown = @import("titan").markdown;
 pub const ProviderUsage = @import("ymir_client").ProviderUsage;
 pub const status = @import("status.zig");
 pub const rich_block = @import("rich_block.zig");

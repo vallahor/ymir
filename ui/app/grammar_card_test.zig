@@ -6,7 +6,7 @@
 //! its failure.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
@@ -14,8 +14,8 @@ const grammar_card_file = @import("grammar_card.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
 const App = app_file.App;
 const Intent = app_file.Intent;
 const gpa = testing.allocator;

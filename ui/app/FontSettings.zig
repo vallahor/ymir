@@ -1,14 +1,14 @@
 //! Interface and code font family pickers on Settings > Appearance.
 const FontSettings = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const SettingsRow = ymui.components.SettingsRow;
+const SettingsRow = titan.components.SettingsRow;
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
-const Select = ymui.components.Select;
+const Context = titan.Context;
+const Error = titan.context.Error;
+const Select = titan.components.Select;
 
 pub const FAMILY_BYTES_MAX = 128;
 pub const FILTER_BYTES_MAX = 64;
@@ -199,7 +199,7 @@ fn draw_select(self: *FontSettings, ctx: *Context, which: Family, width: f32) Er
         .ui => &self.ui_filter_len,
         .code => &self.code_filter_len,
     };
-    var filter_buf: ymui.TextField.TextBuffer = .{
+    var filter_buf: titan.TextField.TextBuffer = .{
         .bytes = filter_bytes,
         .len = filter_len.*,
     };

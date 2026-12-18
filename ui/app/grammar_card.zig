@@ -12,13 +12,13 @@
 //! line each.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 
 const wire = ymir_client.wire;
-const Context = ymui.Context;
-const elements = ymui.elements;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const elements = titan.elements;
+const Error = titan.context.Error;
 const assert = std.debug.assert;
 
 /// The languages one card keeps; more do not show.
@@ -237,7 +237,7 @@ pub const GrammarCard = struct {
         return answer;
     }
 
-    fn press(card: *GrammarCard, key: ymui.event.Key) ?Answer {
+    fn press(card: *GrammarCard, key: titan.event.Key) ?Answer {
         const letter: u21 = if (key.code == .codepoint) key.codepoint else 0;
         switch (card.mode) {
             .hidden => return null,
@@ -333,24 +333,24 @@ pub const GrammarCard = struct {
             .flex_col().tag("grammar_card").gap(.menu_row_gap).w(.{ .fixed = width })
             .overflow_x_hidden());
         defer column.end(ctx);
-        _ = try ymui.label(ctx, @src(), card.heading(), .{
+        _ = try titan.label(ctx, @src(), card.heading(), .{
             .role = .bold,
             .color = .warning,
             .wrap = .none,
         });
-        _ = try ymui.label(ctx, @src(), ABOUT, .{ .color = .muted, .wrap = .words });
+        _ = try titan.label(ctx, @src(), ABOUT, .{ .color = .muted, .wrap = .words });
         var position: u32 = 0;
         for (card.listed(), 0..) |*language, index| {
             var buffer: [ROW_BYTES_MAX]u8 = undefined;
             const text = row_text(&buffer, language, card.mode == .choose);
             if (card.mode == .choose and language.installable()) {
-                _ = try ymui.list_item(ctx, @src(), text, .{
+                _ = try titan.list_item(ctx, @src(), text, .{
                     .key = .{ .number = @intCast(index) },
                     .selected = position == card.cursor,
                 });
                 position += 1;
             } else {
-                _ = try ymui.label(ctx, @src(), text, .{
+                _ = try titan.label(ctx, @src(), text, .{
                     .key = .{ .number = @intCast(index) },
                     .wrap = .none,
                 });
@@ -364,7 +364,7 @@ pub const GrammarCard = struct {
                 "{s}: {s}",
                 .{ language.name(), language.note() },
             ) catch language.note();
-            _ = try ymui.label(ctx, @src(), line, .{
+            _ = try titan.label(ctx, @src(), line, .{
                 .key = .{ .number = @intCast(index) },
                 .color = .danger,
                 .wrap = .none,
@@ -372,12 +372,12 @@ pub const GrammarCard = struct {
         }
         if (card.truncated) {
             const cut_line = "The count stopped at a limit: more languages may be in the project.";
-            _ = try ymui.label(ctx, @src(), cut_line, .{ .color = .faint, .wrap = .none });
+            _ = try titan.label(ctx, @src(), cut_line, .{ .color = .faint, .wrap = .none });
         }
         const answer = if (card.notice())
             try card.draw_buttons(ctx)
         else blk: {
-            _ = try ymui.label(ctx, @src(), card.hint(), .{ .color = .faint, .wrap = .none });
+            _ = try titan.label(ctx, @src(), card.hint(), .{ .color = .faint, .wrap = .none });
             break :blk null;
         };
         return answer;
@@ -398,7 +398,7 @@ pub const GrammarCard = struct {
                     if (!installable and (button.choice == .all or button.choice == .choose)) {
                         continue;
                     }
-                    const pressed = try ymui.Button.wide(ctx, @src(), button.text, .{
+                    const pressed = try titan.Button.wide(ctx, @src(), button.text, .{
                         .key = .{ .number = @backingInt(button.choice) },
                         .tag = button.tag,
                         .variant = if (button.choice == .all) .secondary else .subtle,
@@ -410,7 +410,7 @@ pub const GrammarCard = struct {
                 }
             },
             .progress => {
-                if (try ymui.Button.wide(ctx, @src(), "Close", .{ .tag = "grammar_close" })) {
+                if (try titan.Button.wide(ctx, @src(), "Close", .{ .tag = "grammar_close" })) {
                     card.mode = .hidden;
                 }
             },

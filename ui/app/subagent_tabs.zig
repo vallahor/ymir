@@ -46,7 +46,7 @@ pub const State = enum(u8) {
         };
     }
 
-    pub fn color(state: State) @import("ymui").command.ColorToken {
+    pub fn color(state: State) @import("titan").command.ColorToken {
         return switch (state) {
             .running => .success,
             .done => .accent,
@@ -143,7 +143,7 @@ fn InlineText(comptime max_bytes: usize) type {
         len: u16 = 0,
 
         pub fn set(self: *Self, text: []const u8) void {
-            const clipped = @import("ymui").markdown.clip_utf8(text, max_bytes);
+            const clipped = @import("titan").markdown.clip_utf8(text, max_bytes);
             @memcpy(self.bytes[0..clipped.len], clipped);
             self.len = @intCast(clipped.len);
         }
@@ -485,7 +485,7 @@ fn description_text(value: wire.Value) []const u8 {
     if (value != .object) return "";
     const field = value.object.get("display_description") orelse return "";
     if (field != .string or !std.unicode.utf8ValidateSlice(field.string)) return "";
-    return @import("ymui").markdown.clip_utf8(field.string, DESCRIPTION_BYTES_MAX);
+    return @import("titan").markdown.clip_utf8(field.string, DESCRIPTION_BYTES_MAX);
 }
 
 fn display_text(value: wire.Value) []const u8 {
@@ -1812,12 +1812,12 @@ pub const Tabs = struct {
         return self.states[self.index_at(tab)] == .running;
     }
 
-    pub fn role_icon(self: *const Tabs, tab: u32) @import("ymui").command.Icon {
+    pub fn role_icon(self: *const Tabs, tab: u32) @import("titan").command.Icon {
         const meta = &self.meta[self.index_at(tab)];
         return subagent_activity.subagent_role_icon(meta.role, meta.specialty);
     }
 
-    pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
+    pub fn icon_color(self: *const Tabs, tab: u32) @import("titan").command.ColorToken {
         const idx = self.index_at(tab);
         if (self.meta[idx].cleanup != .none and self.states[idx] != .failed) return .warning;
         return self.states[idx].color();
@@ -1825,7 +1825,7 @@ pub const Tabs = struct {
 
     pub fn set_name(self: *Tabs, subagent: Subagent, title: []const u8) void {
         const identity = &self.identities[@backingInt(subagent)];
-        const kept = @import("ymui").markdown.clip_utf8(title, identity.name.len);
+        const kept = @import("titan").markdown.clip_utf8(title, identity.name.len);
         @memcpy(identity.name[0..kept.len], kept);
         identity.name_len = @intCast(kept.len);
     }

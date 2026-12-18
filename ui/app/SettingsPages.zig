@@ -2,28 +2,28 @@
 //! Status bar, Advanced, and Skills auto-load (reference: src/gui/app_settings.odin).
 const SettingsPages = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const state = @import("state.zig");
 const controls = @import("settings_controls.zig");
-const PageColumn = ymui.components.PageColumn;
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const PageColumn = titan.components.PageColumn;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 const toasts_file = @import("toasts.zig");
 
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const Error = ymui.context.Error || std.mem.Allocator.Error;
+const Error = titan.context.Error || std.mem.Allocator.Error;
 const Allocator = std.mem.Allocator;
 
 pub const FULL_DELAY_MAX_S: i32 = state.FULL_ACCESS_HIGHLIGHT_MAX;
 
-const SECONDS_CODEC: ymui.NumberInput.Codec = .{
+const SECONDS_CODEC: titan.NumberInput.Codec = .{
     .print = print_seconds,
     .parse = parse_seconds,
 };
 
-fn print_seconds(bytes: *[ymui.NumberInput.text_bytes_max]u8, quantity: f64) ?u8 {
+fn print_seconds(bytes: *[titan.NumberInput.text_bytes_max]u8, quantity: f64) ?u8 {
     const out = std.mem.print(bytes, "{d} s", .{@as(i32, @intFromFloat(@round(quantity)))}) catch
         return null;
     return @intCast(out.len);
@@ -39,12 +39,12 @@ fn parse_seconds(text: []const u8) ?f64 {
     return std.fmt.parseFloat(f64, without_unit) catch null;
 }
 
-const PERCENT_CODEC: ymui.NumberInput.Codec = .{
+const PERCENT_CODEC: titan.NumberInput.Codec = .{
     .print = print_percent,
     .parse = parse_percent,
 };
 
-fn print_percent(bytes: *[ymui.NumberInput.text_bytes_max]u8, quantity: f64) ?u8 {
+fn print_percent(bytes: *[titan.NumberInput.text_bytes_max]u8, quantity: f64) ?u8 {
     const out = std.mem.print(bytes, "{d}%", .{@as(i32, @intFromFloat(@round(quantity)))}) catch
         return null;
     return @intCast(out.len);
@@ -134,7 +134,7 @@ pub const ClientSettings = struct {
     trig_buf: [state.TRIGGER_ROWS][8]u8 = @splat(@splat(0)),
     trig_len: [state.TRIGGER_ROWS]u32 = @splat(0),
     trig_bad: [state.TRIGGER_ROWS]bool = @splat(false),
-    trig_field_id: [state.TRIGGER_ROWS]ymui.Id = @splat(.none),
+    trig_field_id: [state.TRIGGER_ROWS]titan.Id = @splat(.none),
     // Skills auto-load scope toggle: false = global, true = this project.
     skills_project: bool = false,
 
@@ -148,7 +148,7 @@ pub const ClientSettings = struct {
         cs.update_url_len = @intCast(len);
     }
 
-    pub fn has_focused_trigger(cs: *const ClientSettings, focus: ymui.Id) bool {
+    pub fn has_focused_trigger(cs: *const ClientSettings, focus: titan.Id) bool {
         if (focus == .none) return false;
         for (cs.trig_field_id) |id| {
             if (id == focus) return true;
@@ -197,11 +197,11 @@ pub fn set_trigger_symbol(table: *state.TriggerTable, index: usize, symbol: u21)
 
 /// Local dictation needs no host session or provider credential.
 pub fn draw_voice(ctx: *Context, cs: *ClientSettings) Error!void {
-    const Select = ymui.components.Select;
+    const Select = titan.components.Select;
     try SectionHeader.new("Microphone").show(ctx, @src());
     _ = try SettingsRow.new("Voice input")
         .description("Record into the composer. Audio stays on this device.").begin(ctx, @src());
-    if (try ymui.Toggle.draw(ctx, @src(), "", &cs.mic_enabled, .{ .tag = "mic_enabled" }))
+    if (try titan.Toggle.draw(ctx, @src(), "", &cs.mic_enabled, .{ .tag = "mic_enabled" }))
         ctx.refresh(@src());
     SettingsRow.end(ctx);
     _ = try SettingsRow.new("Dictation engine")
@@ -275,7 +275,7 @@ pub fn draw_general(
         ctx.refresh(@src());
     }
     var start_idx: u32 = @backingInt(cs.start_at);
-    if ((try ymui.components.Select.new(&start_idx, &start_labels)
+    if ((try titan.components.Select.new(&start_idx, &start_labels)
         .tag("set_start_at")
         .width(controls.px(ctx, 160, 16))
         .tab_navigates(true)
@@ -300,7 +300,7 @@ pub fn draw_general(
         ctx.refresh(@src());
     }
     var notify_idx: u32 = @backingInt(cs.notify);
-    if (try ymui.Segmented.new(&notify_idx, &notify_labels)
+    if (try titan.Segmented.new(&notify_idx, &notify_labels)
         .tag("set_notify")
         .accessible_label("When the agent needs you or is done")
         .show(ctx, @src()))
@@ -320,7 +320,7 @@ pub fn draw_general(
         ctx.refresh(@src());
     }
     var ask_idx: u32 = @backingInt(cs.ask);
-    if (try ymui.Segmented.new(&ask_idx, &ask_labels)
+    if (try titan.Segmented.new(&ask_idx, &ask_labels)
         .tag("set_ask")
         .accessible_label("Multiple-choice questions from the agent")
         .show(ctx, @src()))
@@ -349,7 +349,7 @@ pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
         ctx.refresh(@src());
     }
     var width_idx: u32 = @backingInt(cs.chat_width);
-    if (try ymui.Segmented.new(&width_idx, &width_labels)
+    if (try titan.Segmented.new(&width_idx, &width_labels)
         .tag("set_chat_width")
         .accessible_label("Chat width")
         .show(ctx, @src()))
@@ -369,7 +369,7 @@ pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
         ctx.refresh(@src());
     }
     var outline_on = !cs.rail_hidden;
-    if (try ymui.Toggle.draw(ctx, @src(), "", &outline_on, .{ .tag = "set_outline" })) {
+    if (try titan.Toggle.draw(ctx, @src(), "", &outline_on, .{ .tag = "set_outline" })) {
         cs.rail_hidden = !outline_on;
         ctx.refresh(@src());
     }
@@ -386,9 +386,9 @@ pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32)
         const row = try row_tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.sm)
             .items_center().child(elements.text("Interface size").whitespace_nowrap()));
         defer row.end(ctx);
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         var scale_pct: f64 = @floatFromInt(cs.ui_scale);
-        if (try ymui.NumberInput.new(.none)
+        if (try titan.NumberInput.new(.none)
             .value(&scale_pct)
             .min(state.UI_SCALE_MIN)
             .max(state.UI_SCALE_MAX)
@@ -407,9 +407,9 @@ pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32)
         const row = try row_tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.sm)
             .items_center().child(elements.text("Contrast").whitespace_nowrap()));
         defer row.end(ctx);
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         var contrast_pct: f64 = @floatFromInt(contrast.*);
-        if (try ymui.NumberInput.new(.none)
+        if (try titan.NumberInput.new(.none)
             .value(&contrast_pct)
             .min(state.CONTRAST_MIN)
             .max(state.CONTRAST_MAX)
@@ -439,7 +439,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.images_folded = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(ctx, @src(), "", &shown, .{ .tag = "set_images" })) {
+        } else if (try titan.Toggle.draw(ctx, @src(), "", &shown, .{ .tag = "set_images" })) {
             cs.images_folded = !shown;
             ctx.refresh(@src());
         }
@@ -454,7 +454,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.images_full_resolution = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(
+        } else if (try titan.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -475,7 +475,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.wrap_lines = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(ctx, @src(), "", &cs.wrap_lines, .{ .tag = "set_wrap" })) {
+        } else if (try titan.Toggle.draw(ctx, @src(), "", &cs.wrap_lines, .{ .tag = "set_wrap" })) {
             ctx.refresh(@src());
         }
     }
@@ -488,7 +488,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.tabs_wheel_reverse = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(
+        } else if (try titan.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -510,7 +510,13 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.subagent_bar_bottom = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(ctx, @src(), "", &on_top, .{ .tag = "set_subagent_bar" })) {
+        } else if (try titan.Toggle.draw(
+            ctx,
+            @src(),
+            "",
+            &on_top,
+            .{ .tag = "set_subagent_bar" },
+        )) {
             cs.subagent_bar_bottom = !on_top;
             ctx.refresh(@src());
         }
@@ -528,7 +534,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
             ctx.refresh(@src());
         }
         var send_idx: u32 = @backingInt(cs.send);
-        if (try ymui.Segmented.new(&send_idx, &send_labels)
+        if (try titan.Segmented.new(&send_idx, &send_labels)
             .tag("set_send")
             .accessible_label("Send with")
             .show(ctx, @src()))
@@ -551,7 +557,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
             ctx.refresh(@src());
         }
         var mode_idx: u32 = @backingInt(cs.word_edit_mode);
-        if (try ymui.Segmented.new(&mode_idx, &mode_labels)
+        if (try titan.Segmented.new(&mode_idx, &mode_labels)
             .tag("set_word_edit_mode")
             .accessible_label("Word editing")
             .show(ctx, @src()))
@@ -580,15 +586,15 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         const trigger = try tree.begin_free(ctx, div().key(i).w(.grow).gap(.sm).items_center());
         defer trigger.end(ctx);
         try trig_field(ctx, cs, i);
-        _ = try ymui.label(ctx, @src(), "→", .{ .color = .muted, .wrap = .none });
-        try ymui.spacer(ctx, @src(), .none);
+        _ = try titan.label(ctx, @src(), "→", .{ .color = .muted, .wrap = .none });
+        try titan.spacer(ctx, @src(), .none);
         var act_tag_buf: [24]u8 = undefined;
         const act_tag = std.mem.print(&act_tag_buf, "trig_action_{d}", .{i}) catch unreachable;
         var act_idx: u32 = @backingInt(cs.triggers[i].action);
         const narrow_trig = ctx.metrics.unit == .pixel and
             controls.column_width(ctx) < controls.px(ctx, 320, 40);
         if (narrow_trig) {
-            const res = try ymui.components.Select.new(&act_idx, &action_labels)
+            const res = try titan.components.Select.new(&act_idx, &action_labels)
                 .key(.{ .number = @intCast(i) })
                 .tag(act_tag)
                 .width(controls.capped_px(ctx, 130, 14))
@@ -598,7 +604,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
                 cs.triggers[i].action = @fromBackingInt(@intCast(@as(u8, @intCast(act_idx))));
                 ctx.refresh(@src());
             }
-        } else if (try ymui.Segmented.new(&act_idx, &action_labels)
+        } else if (try titan.Segmented.new(&act_idx, &action_labels)
             .key(.{ .number = @intCast(i) })
             .tag(act_tag)
             .accessible_label("Trigger action")
@@ -623,7 +629,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         var tree = elements.open(ctx);
         const reset = try tree.begin_free(ctx, div().at(@src()).py(.sm));
         defer reset.end(ctx);
-        if (try ymui.Button.wide(ctx, @src(), "Reset to defaults", .{ .tag = "trig_reset" })) {
+        if (try titan.Button.wide(ctx, @src(), "Reset to defaults", .{ .tag = "trig_reset" })) {
             cs.reset_triggers();
             ctx.refresh(@src());
         }
@@ -643,11 +649,11 @@ fn trig_field(ctx: *Context, cs: *ClientSettings, i: usize) Error!void {
     }
     var tag_buf: [24]u8 = undefined;
     const tag = std.mem.print(&tag_buf, "trig_symbol_{d}", .{i}) catch unreachable;
-    var buffer: ymui.TextField.TextBuffer = .{
+    var buffer: titan.TextField.TextBuffer = .{
         .bytes = &cs.trig_buf[i],
         .len = cs.trig_len[i],
     };
-    const input = try ymui.TextField.new(.{ .number = @intCast(i) }).value(&buffer)
+    const input = try titan.TextField.new(.{ .number = @intCast(i) }).value(&buffer)
         .tag(tag)
         .label("Trigger symbol")
         .width(.{ .fixed = controls.px(ctx, 56, 4) })
@@ -687,7 +693,7 @@ pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.full_access_quiet = true;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(
+        } else if (try titan.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -709,7 +715,7 @@ pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
             ctx.refresh(@src());
         }
         var seconds: f64 = @floatFromInt(cs.full_access_highlight_s);
-        if (try ymui.NumberInput.new(.none)
+        if (try titan.NumberInput.new(.none)
             .value(&seconds)
             .min(1)
             .max(FULL_DELAY_MAX_S)
@@ -766,7 +772,7 @@ pub fn draw_projects(
         if (row.reset) {
             cs.projects_last = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(
+        } else if (try titan.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -786,7 +792,7 @@ pub fn draw_projects(
         _ = try SettingsRow.new(cwd).key(.{ .number = @intCast(idx) }).begin(ctx, @src());
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "unhide_{d}", .{idx}) catch unreachable;
-        if (try ymui.Button.wide(ctx, @src(), "Unhide", .{
+        if (try titan.Button.wide(ctx, @src(), "Unhide", .{
             .key = .{ .number = @intCast(idx) },
             .tag = tag,
         })) {
@@ -821,7 +827,7 @@ pub fn draw_status_hidden(
         _ = try SettingsRow.new(item).key(.{ .number = @intCast(idx) }).begin(ctx, @src());
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "show_status_{d}", .{idx}) catch unreachable;
-        if (try ymui.Button.wide(ctx, @src(), "Show", .{
+        if (try titan.Button.wide(ctx, @src(), "Show", .{
             .key = .{ .number = @intCast(idx) },
             .tag = tag,
         })) {
@@ -854,7 +860,13 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.no_tree_sitter = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(ctx, @src(), "", &enabled, .{ .tag = "set_tree_sitter" })) {
+        } else if (try titan.Toggle.draw(
+            ctx,
+            @src(),
+            "",
+            &enabled,
+            .{ .tag = "set_tree_sitter" },
+        )) {
             cs.no_tree_sitter = !enabled;
             ctx.refresh(@src());
         }
@@ -870,7 +882,7 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.grammars_auto = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(
+        } else if (try titan.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -892,7 +904,7 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.vsync_off = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(ctx, @src(), "", &vsync_on, .{ .tag = "set_vsync" })) {
+        } else if (try titan.Toggle.draw(ctx, @src(), "", &vsync_on, .{ .tag = "set_vsync" })) {
             cs.vsync_off = !vsync_on;
             ctx.refresh(@src());
         }
@@ -918,7 +930,7 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.update_check = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(
+        } else if (try titan.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -960,7 +972,7 @@ pub fn draw_auto_skills(
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         var scope_idx: u32 = if (cs.skills_project) 1 else 0;
-        if (try ymui.Segmented.new(&scope_idx, &scopes)
+        if (try titan.Segmented.new(&scope_idx, &scopes)
             .tag("skills_scope")
             .accessible_label("Applies to")
             .show(ctx, @src()))
@@ -976,7 +988,7 @@ pub fn draw_auto_skills(
             .description("On: this project uses only its own list. " ++
                 "Off: the list for all projects applies.")
             .begin(ctx, @src());
-        if (try ymui.Toggle.draw(ctx, @src(), "", &own, .{ .tag = "skills_own" })) {
+        if (try titan.Toggle.draw(ctx, @src(), "", &own, .{ .tag = "skills_own" })) {
             try auto_skills_set_own(gpa, auto_skills, auto_skills_project, project_root, own);
             ctx.refresh(@src());
         }
@@ -1002,7 +1014,7 @@ pub fn draw_auto_skills(
         var is_on = state.is_pinned(active_list, name);
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "auto_skill_{d}", .{idx}) catch unreachable;
-        if (try ymui.Toggle.draw(ctx, @src(), "", &is_on, .{
+        if (try titan.Toggle.draw(ctx, @src(), "", &is_on, .{
             .key = .{ .number = @intCast(idx) },
             .tag = tag,
         })) {
@@ -1135,9 +1147,9 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
     const gpa = testing.allocator;
     try testing.expectEqual(@as(usize, 10), HARD_LOCKS.len);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
+    var screen: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
     defer screen.deinit();
 
     var hidden_projects: state.StringList = .empty;

@@ -10,21 +10,21 @@
 //! at `a0301b53d`.
 
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const ymir_client = @import("ymir_client");
 const jj_panel = @import("jj_panel.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const Icon = ymui.command.Icon;
-const ColorToken = ymui.command.ColorToken;
+const Context = titan.Context;
+const Icon = titan.command.Icon;
+const ColorToken = titan.command.ColorToken;
 const assert = std.debug.assert;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 pub const MSG_BYTES_MAX: usize = 1024;
 pub const INPUT_BYTES_MAX: usize = 256;
@@ -773,7 +773,7 @@ pub const Panel = struct {
     }
 
     /// Handles a keyboard shortcut when the Git panel holds focus (`src/gui/app_git_tabs.odin:504-588`).
-    pub fn handle_key(panel: *Panel, key: ymui.event.Key) bool {
+    pub fn handle_key(panel: *Panel, key: titan.event.Key) bool {
         if (key.code == .escape) {
             if (panel.confirm != .none) {
                 panel.clear_confirm();
@@ -891,7 +891,7 @@ pub const Panel = struct {
         );
         defer row.end(ctx);
         try kit.Spinner.draw(ctx, @src(), .{ .tag = spinner_tag, .size = .compact });
-        _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .role = .small });
+        _ = try titan.label(ctx, @src(), text, .{ .color = .muted, .role = .small });
     }
 
     fn draw_no_repo(ctx: *Context) Error!void {
@@ -909,7 +909,7 @@ pub const Panel = struct {
         defer toolbar.end(ctx);
 
         const br = if (panel.branch_len > 0) panel.branch() else if (panel.is_jj) "@" else "HEAD";
-        _ = try ymui.Button.draw(ctx, @src(), br, .{
+        _ = try titan.Button.draw(ctx, @src(), br, .{
             .tag = "git_branch_chip",
             .icon = .git_branch,
             .variant = .subtle,
@@ -919,16 +919,16 @@ pub const Panel = struct {
         if (panel.ahead > 0 or panel.behind > 0) {
             var ab_buf: [32]u8 = undefined;
             const ab = std.mem.print(&ab_buf, "↑{d} ↓{d}", .{ panel.ahead, panel.behind }) catch "";
-            _ = try ymui.label(ctx, @src(), ab, .{
+            _ = try titan.label(ctx, @src(), ab, .{
                 .tag = "git_ahead_behind",
                 .color = .muted,
                 .role = .small,
             });
         }
 
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
 
-        if (try ymui.Button.draw(ctx, @src(), Strings.fetch, .{
+        if (try titan.Button.draw(ctx, @src(), Strings.fetch, .{
             .tag = "git_fetch",
             .icon = .refresh,
             .variant = .subtle,
@@ -940,7 +940,7 @@ pub const Panel = struct {
         }
 
         if (!panel.is_jj) {
-            if (try ymui.Button.draw(ctx, @src(), Strings.pull, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.pull, .{
                 .tag = "git_pull",
                 .variant = .subtle,
                 .size = .compact,
@@ -956,7 +956,7 @@ pub const Panel = struct {
             std.mem.print(&push_buf, "Push ↑{d}", .{panel.ahead}) catch Strings.push
         else
             Strings.push;
-        if (try ymui.Button.draw(ctx, @src(), push_label, .{
+        if (try titan.Button.draw(ctx, @src(), push_label, .{
             .tag = "git_push",
             .variant = .secondary,
             .size = .compact,
@@ -979,15 +979,15 @@ pub const Panel = struct {
             .border(.hairline).border_sides(.{ .bottom = true }));
         defer op_banner.end(ctx);
 
-        _ = try ymui.label(ctx, @src(), "", .{ .icon = .triangle_alert, .color = .warning });
-        _ = try ymui.label(ctx, @src(), panel.op_state.banner_title(), .{
+        _ = try titan.label(ctx, @src(), "", .{ .icon = .triangle_alert, .color = .warning });
+        _ = try titan.label(ctx, @src(), panel.op_state.banner_title(), .{
             .tag = "git_op_title",
             .role = .small,
         });
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
 
         if (panel.unmerged_count > 0) {
-            if (try ymui.Button.draw(ctx, @src(), Strings.ag_resolve, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.ag_resolve, .{
                 .tag = "git_op_resolve",
                 .variant = .secondary,
                 .size = .compact,
@@ -998,7 +998,7 @@ pub const Panel = struct {
         }
 
         if (panel.op_state == .cherry_picking or panel.op_state == .merging or panel.op_state == .rebasing) {
-            if (try ymui.Button.draw(ctx, @src(), Strings.op_continue, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.op_continue, .{
                 .tag = "git_op_continue",
                 .variant = .primary,
                 .size = .compact,
@@ -1007,7 +1007,7 @@ pub const Panel = struct {
                 panel.pending_action = .op_continue;
                 ctx.refresh(@src());
             }
-            if (try ymui.Button.draw(ctx, @src(), Strings.op_abort, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.op_abort, .{
                 .tag = "git_op_abort",
                 .variant = .danger,
                 .size = .compact,
@@ -1041,7 +1041,7 @@ pub const Panel = struct {
                 name;
             var tag_buf: [24]u8 = undefined;
             const tag = std.mem.print(&tag_buf, "git_tab_{d}", .{idx}) catch "git_tab";
-            if (try ymui.Button.draw(ctx, @src(), lbl, .{
+            if (try titan.Button.draw(ctx, @src(), lbl, .{
                 .key = .{ .number = idx },
                 .tag = tag,
                 .variant = .subtle,
@@ -1099,10 +1099,10 @@ pub const Panel = struct {
             .discard_file, .discard_all => Strings.discard,
         };
 
-        _ = try ymui.label(ctx, @src(), msg, .{ .tag = "git_confirm_msg", .role = .small });
-        try ymui.spacer(ctx, @src(), .none);
+        _ = try titan.label(ctx, @src(), msg, .{ .tag = "git_confirm_msg", .role = .small });
+        try titan.spacer(ctx, @src(), .none);
 
-        if (try ymui.Button.draw(ctx, @src(), Strings.cancel, .{
+        if (try titan.Button.draw(ctx, @src(), Strings.cancel, .{
             .tag = "git_confirm_no",
             .variant = .subtle,
             .size = .compact,
@@ -1111,7 +1111,7 @@ pub const Panel = struct {
             ctx.refresh(@src());
         }
         if (panel.confirm == .merge_worktree) {
-            if (try ymui.Button.draw(ctx, @src(), Strings.merge_and_remove, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.merge_and_remove, .{
                 .tag = "git_confirm_merge_remove",
                 .variant = .primary,
                 .size = .compact,
@@ -1124,7 +1124,7 @@ pub const Panel = struct {
                 ctx.refresh(@src());
             }
         }
-        if (try ymui.Button.draw(ctx, @src(), yes_label, .{
+        if (try titan.Button.draw(ctx, @src(), yes_label, .{
             .tag = "git_confirm_yes",
             .variant = if (panel.confirm == .merge_worktree) .secondary else .danger,
             .size = .compact,
@@ -1145,13 +1145,13 @@ pub const Panel = struct {
 
             var hdr_buf: [48]u8 = undefined;
             const hdr = std.mem.print(&hdr_buf, "{s} ({d})", .{ Strings.changes, panel.files.items.len }) catch Strings.changes;
-            _ = try ymui.label(ctx, @src(), hdr, .{ .role = .bold });
-            try ymui.spacer(ctx, @src(), .none);
+            _ = try titan.label(ctx, @src(), hdr, .{ .role = .bold });
+            try titan.spacer(ctx, @src(), .none);
 
             if (!panel.is_jj and panel.files.items.len > 0) {
                 const all_staged = panel.staged_count() == panel.files.items.len and panel.working_count() == 0;
                 const btn_label = if (all_staged) Strings.unstage_all else Strings.stage_all;
-                if (try ymui.Button.draw(ctx, @src(), btn_label, .{
+                if (try titan.Button.draw(ctx, @src(), btn_label, .{
                     .tag = "git_status_stage_all",
                     .variant = .subtle,
                     .size = .compact,
@@ -1195,7 +1195,7 @@ pub const Panel = struct {
                     const full = f.staged and !f.working;
                     const mixed = f.staged and f.working;
                     var checked = f.staged;
-                    if (try ymui.Checkbox.new(.{ .number = idx }).checked(&checked)
+                    if (try titan.Checkbox.new(.{ .number = idx }).checked(&checked)
                         .tag("git_status_box").mixed(mixed).disabled(panel.busy)
                         .show(ctx, @src()))
                     {
@@ -1207,7 +1207,7 @@ pub const Panel = struct {
                     }
                 }
 
-                if (try ymui.Button.draw(ctx, @src(), f.path, .{
+                if (try titan.Button.draw(ctx, @src(), f.path, .{
                     .key = .{ .number = idx },
                     .tag = "git_status_file_open",
                     .variant = .subtle,
@@ -1221,14 +1221,19 @@ pub const Panel = struct {
         }
 
         // Ask the agent
-        _ = try ymui.label(ctx, @src(), Strings.ask_agent, .{ .tag = "git_ask_agent_hdr", .role = .bold });
+        _ = try titan.label(
+            ctx,
+            @src(),
+            Strings.ask_agent,
+            .{ .tag = "git_ask_agent_hdr", .role = .bold },
+        );
         {
             const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
                 .gap(.xs));
             defer row.end(ctx);
 
             const has_files = panel.files.items.len > 0;
-            if (try ymui.Button.draw(ctx, @src(), Strings.ag_commit, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.ag_commit, .{
                 .tag = "git_ag_commit",
                 .variant = .secondary,
                 .size = .compact,
@@ -1237,7 +1242,7 @@ pub const Panel = struct {
                 panel.pending_action = .{ .ask_agent = .commit };
                 ctx.refresh(@src());
             }
-            if (try ymui.Button.draw(ctx, @src(), Strings.ag_review, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.ag_review, .{
                 .tag = "git_ag_review",
                 .icon = .eye,
                 .variant = .secondary,
@@ -1248,7 +1253,7 @@ pub const Panel = struct {
                 ctx.refresh(@src());
             }
             if (!panel.is_jj and !panel.detached) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.ag_merge, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.ag_merge, .{
                     .tag = "git_ag_merge",
                     .variant = .secondary,
                     .size = .compact,
@@ -1258,7 +1263,7 @@ pub const Panel = struct {
                 }
             }
             if (!panel.detached or panel.is_jj) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.ag_rebase, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.ag_rebase, .{
                     .tag = "git_ag_rebase",
                     .variant = .secondary,
                     .size = .compact,
@@ -1271,15 +1276,15 @@ pub const Panel = struct {
 
         // Recent History preview
         if (panel.commits.items.len > 0) {
-            _ = try ymui.label(ctx, @src(), Strings.history, .{ .role = .bold });
+            _ = try titan.label(ctx, @src(), Strings.history, .{ .role = .bold });
             const limit = @min(panel.commits.items.len, 5);
             for (panel.commits.items[0..limit], 0..) |c, idx| {
                 const row_id = try ctx.make_id(@src(), .{ .number = idx });
                 const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
                     .with_id(row_id));
                 defer row.end(ctx);
-                _ = try ymui.label(ctx, @src(), c.short, .{ .color = .muted, .role = .small });
-                _ = try ymui.label(ctx, @src(), c.subject, .{ .role = .small });
+                _ = try titan.label(ctx, @src(), c.short, .{ .color = .muted, .role = .small });
+                _ = try titan.label(ctx, @src(), c.subject, .{ .role = .small });
             }
         }
     }
@@ -1301,10 +1306,10 @@ pub const Panel = struct {
 
                 var hdr_buf: [48]u8 = undefined;
                 const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch "Staged changes";
-                _ = try ymui.label(ctx, @src(), hdr, .{ .tag = "git_staged_hdr", .role = .bold });
-                try ymui.spacer(ctx, @src(), .none);
+                _ = try titan.label(ctx, @src(), hdr, .{ .tag = "git_staged_hdr", .role = .bold });
+                try titan.spacer(ctx, @src(), .none);
 
-                if (try ymui.Button.draw(ctx, @src(), Strings.unstage_all, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.unstage_all, .{
                     .tag = "git_unstage_all",
                     .variant = .subtle,
                     .size = .compact,
@@ -1331,11 +1336,11 @@ pub const Panel = struct {
                 std.mem.print(&hdr_buf, jj_panel.Strings.working_copy_fmt, .{n_working}) catch "Working copy @"
             else
                 std.mem.print(&hdr_buf, "Changes ({d})", .{n_working}) catch "Changes";
-            _ = try ymui.label(ctx, @src(), hdr, .{ .tag = "git_changes_hdr", .role = .bold });
-            try ymui.spacer(ctx, @src(), .none);
+            _ = try titan.label(ctx, @src(), hdr, .{ .tag = "git_changes_hdr", .role = .bold });
+            try titan.spacer(ctx, @src(), .none);
 
             if (!panel.is_jj and n_working > 0) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.stage_all, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.stage_all, .{
                     .tag = "git_stage_all",
                     .variant = .subtle,
                     .size = .compact,
@@ -1344,7 +1349,7 @@ pub const Panel = struct {
                     panel.pending_action = .stage_all;
                     ctx.refresh(@src());
                 }
-                if (try ymui.Button.draw(ctx, @src(), Strings.discard_all, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.discard_all, .{
                     .tag = "git_discard_all",
                     .variant = .danger,
                     .size = .compact,
@@ -1400,10 +1405,10 @@ pub const Panel = struct {
             const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer row.end(ctx);
 
-            if (try ymui.Button.draw(ctx, @src(), f.path, .{
+            if (try titan.Button.draw(ctx, @src(), f.path, .{
                 .key = .{ .number = key_num },
                 .tag = if (staged_half) "git_staged_file" else "git_working_file",
-                .icon = ymui.components.Chevron.icon_of(opened),
+                .icon = titan.components.Chevron.icon_of(opened),
                 .variant = .subtle,
                 .size = .compact,
                 .on = opened,
@@ -1411,10 +1416,10 @@ pub const Panel = struct {
                 panel.toggle_open("p", f.path);
                 ctx.refresh(@src());
             }
-            try ymui.spacer(ctx, @src(), .none);
+            try titan.spacer(ctx, @src(), .none);
 
             if (staged_half) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.unstage, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.unstage, .{
                     .key = .{ .number = key_num },
                     .tag = "git_unstage_btn",
                     .variant = .subtle,
@@ -1426,7 +1431,7 @@ pub const Panel = struct {
                 }
             } else {
                 const act_label = if (panel.is_jj) jj_panel.Strings.commit_file else Strings.stage;
-                if (try ymui.Button.draw(ctx, @src(), act_label, .{
+                if (try titan.Button.draw(ctx, @src(), act_label, .{
                     .key = .{ .number = key_num },
                     .tag = if (panel.is_jj) "jj_commit_file_btn" else "git_stage_btn",
                     .icon = if (panel.is_jj) .none else .plus,
@@ -1441,7 +1446,7 @@ pub const Panel = struct {
                     }
                     ctx.refresh(@src());
                 }
-                if (try ymui.Button.draw(ctx, @src(), Strings.discard, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.discard, .{
                     .key = .{ .number = key_num + 1000 },
                     .tag = "git_discard_btn",
                     .variant = .danger,
@@ -1467,8 +1472,13 @@ pub const Panel = struct {
                         .at(@src()));
                     defer row.end(ctx);
 
-                    _ = try ymui.label(ctx, @src(), h.header, .{ .color = .muted, .role = .small });
-                    try ymui.spacer(ctx, @src(), .none);
+                    _ = try titan.label(
+                        ctx,
+                        @src(),
+                        h.header,
+                        .{ .color = .muted, .role = .small },
+                    );
+                    try titan.spacer(ctx, @src(), .none);
 
                     const hunk_label = if (panel.is_jj)
                         jj_panel.Strings.split_hunk
@@ -1477,7 +1487,7 @@ pub const Panel = struct {
                     else
                         Strings.stage_hunk;
 
-                    if (try ymui.Button.draw(ctx, @src(), hunk_label, .{
+                    if (try titan.Button.draw(ctx, @src(), hunk_label, .{
                         .key = .{ .number = h_idx },
                         .tag = if (panel.is_jj) "jj_split_hunk" else if (staged_half) "git_unstage_hunk" else "git_stage_hunk",
                         .variant = .subtle,
@@ -1495,7 +1505,7 @@ pub const Panel = struct {
                     }
 
                     if (!staged_half) {
-                        if (try ymui.Button.draw(ctx, @src(), Strings.discard, .{
+                        if (try titan.Button.draw(ctx, @src(), Strings.discard, .{
                             .key = .{ .number = h_idx + 1000 },
                             .tag = "git_discard_hunk",
                             .variant = .danger,
@@ -1509,7 +1519,7 @@ pub const Panel = struct {
                 }
 
                 if (h.preview.len > 0) {
-                    _ = try ymui.label(ctx, @src(), h.preview, .{ .role = .small });
+                    _ = try titan.label(ctx, @src(), h.preview, .{ .role = .small });
                 }
             }
         }
@@ -1525,11 +1535,11 @@ pub const Panel = struct {
             try panel.jj.draw_stack(ctx);
         }
 
-        var buf: ymui.TextField.TextBuffer = .{
+        var buf: titan.TextField.TextBuffer = .{
             .bytes = &panel.commit_msg_bytes,
             .len = panel.commit_msg_len,
         };
-        const res = try ymui.TextField.new(.none).value(&buf)
+        const res = try titan.TextField.new(.none).value(&buf)
             .tag("git_commit_msg")
             .placeholder(if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint)
             .enter(.submit)
@@ -1546,13 +1556,13 @@ pub const Panel = struct {
             defer row.end(ctx);
 
             if (!panel.is_jj) {
-                if (try ymui.Checkbox.new(.none).label(Strings.amend).checked(&panel.amend)
+                if (try titan.Checkbox.new(.none).label(Strings.amend).checked(&panel.amend)
                     .tag("git_amend").disabled(panel.busy).show(ctx, @src()))
                 {
                     ctx.refresh(@src());
                 }
             } else {
-                if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.squash, .{
+                if (try titan.Button.draw(ctx, @src(), jj_panel.Strings.squash, .{
                     .tag = "jj_squash_btn",
                     .variant = .secondary,
                     .size = .compact,
@@ -1564,7 +1574,7 @@ pub const Panel = struct {
             }
 
             if (panel.can_undo_commit and !panel.is_jj) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.undo, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.undo, .{
                     .tag = "git_undo_commit",
                     .variant = .subtle,
                     .size = .compact,
@@ -1575,7 +1585,7 @@ pub const Panel = struct {
                 }
             }
 
-            try ymui.spacer(ctx, @src(), .none);
+            try titan.spacer(ctx, @src(), .none);
 
             const n_staged = panel.staged_count();
             var commit_buf: [48]u8 = undefined;
@@ -1588,7 +1598,7 @@ pub const Panel = struct {
             else
                 Strings.commit;
 
-            if (try ymui.Button.draw(ctx, @src(), commit_label, .{
+            if (try titan.Button.draw(ctx, @src(), commit_label, .{
                 .tag = "git_commit_btn",
                 .variant = .primary,
                 .size = .compact,
@@ -1610,11 +1620,11 @@ pub const Panel = struct {
             const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer row.end(ctx);
 
-            var buf: ymui.TextField.TextBuffer = .{
+            var buf: titan.TextField.TextBuffer = .{
                 .bytes = &panel.new_branch_bytes,
                 .len = panel.new_branch_len,
             };
-            const res = try ymui.TextField.new(.none).value(&buf)
+            const res = try titan.TextField.new(.none).value(&buf)
                 .tag("git_new_branch_input")
                 .placeholder(Strings.new_branch_hint)
                 .enter(.submit)
@@ -1623,7 +1633,7 @@ pub const Panel = struct {
             panel.new_branch_len = buf.len;
             const name = std.mem.trim(u8, buf.text(), " \t\r\n");
 
-            const clicked = try ymui.Button.draw(ctx, @src(), Strings.create, .{
+            const clicked = try titan.Button.draw(ctx, @src(), Strings.create, .{
                 .tag = "git_create_branch_btn",
                 .variant = .primary,
                 .size = .compact,
@@ -1637,7 +1647,7 @@ pub const Panel = struct {
         }
 
         // Local branches
-        _ = try ymui.label(ctx, @src(), Strings.local, .{ .role = .bold });
+        _ = try titan.label(ctx, @src(), Strings.local, .{ .role = .bold });
         var local_count: usize = 0;
         for (panel.branches.items, 0..) |b, idx| {
             if (b.remote) continue;
@@ -1667,7 +1677,7 @@ pub const Panel = struct {
         for (panel.branches.items, 0..) |b, idx| {
             if (!b.remote) continue;
             if (!remote_shown) {
-                _ = try ymui.label(ctx, @src(), Strings.remote, .{ .role = .bold });
+                _ = try titan.label(ctx, @src(), Strings.remote, .{ .role = .bold });
                 remote_shown = true;
             }
             try panel.draw_branch_row(ctx, b, idx);
@@ -1682,9 +1692,9 @@ pub const Panel = struct {
         {
             const hdr = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer hdr.end(ctx);
-            _ = try ymui.label(ctx, @src(), Strings.worktrees, .{ .role = .bold });
-            try ymui.spacer(ctx, @src(), .none);
-            if (try ymui.Button.draw(ctx, @src(), Strings.refresh, .{
+            _ = try titan.label(ctx, @src(), Strings.worktrees, .{ .role = .bold });
+            try titan.spacer(ctx, @src(), .none);
+            if (try titan.Button.draw(ctx, @src(), Strings.refresh, .{
                 .tag = "git_wt_refresh",
                 .icon = .refresh,
                 .variant = .subtle,
@@ -1729,15 +1739,15 @@ pub const Panel = struct {
                     "detached"
                 else
                     std.fs.path.basename(wt.path);
-                _ = try ymui.label(ctx, @src(), br_name, .{ .role = .bold });
+                _ = try titan.label(ctx, @src(), br_name, .{ .role = .bold });
                 if (wt.is_main) {
-                    _ = try ymui.label(ctx, @src(), "main", .{
+                    _ = try titan.label(ctx, @src(), "main", .{
                         .color = .muted,
                         .role = .small,
                     });
                 }
                 if (wt.is_current) {
-                    _ = try ymui.label(ctx, @src(), "current", .{
+                    _ = try titan.label(ctx, @src(), "current", .{
                         .color = .accent,
                         .role = .small,
                     });
@@ -1749,13 +1759,13 @@ pub const Panel = struct {
                         "git_wt_dirty_{d}",
                         .{idx},
                     ) catch "git_wt_dirty";
-                    _ = try ymui.label(ctx, @src(), "dirty", .{
+                    _ = try titan.label(ctx, @src(), "dirty", .{
                         .tag = dtag,
                         .color = .danger,
                         .role = .small,
                     });
                 }
-                try ymui.spacer(ctx, @src(), .none);
+                try titan.spacer(ctx, @src(), .none);
                 if (wt.ahead > 0 or wt.behind > 0) {
                     var ab_buf: [32]u8 = undefined;
                     const ab = std.mem.print(
@@ -1769,7 +1779,7 @@ pub const Panel = struct {
                         "git_wt_ab_{d}",
                         .{idx},
                     ) catch "git_wt_ab";
-                    _ = try ymui.label(ctx, @src(), ab, .{
+                    _ = try titan.label(ctx, @src(), ab, .{
                         .tag = ab_tag,
                         .color = .muted,
                         .role = .small,
@@ -1777,7 +1787,7 @@ pub const Panel = struct {
                 }
             }
 
-            _ = try ymui.label(ctx, @src(), wt.path, .{ .color = .muted, .role = .small });
+            _ = try titan.label(ctx, @src(), wt.path, .{ .color = .muted, .role = .small });
 
             // Action row: Open/Switch, Merge, Remove (confirmation / force if dirty).
             {
@@ -1790,7 +1800,7 @@ pub const Panel = struct {
                     "git_wt_open_{d}",
                     .{idx},
                 ) catch "git_wt_open";
-                if (try ymui.Button.draw(ctx, @src(), Strings.open_worktree, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.open_worktree, .{
                     .key = .{ .number = idx },
                     .tag = open_tag,
                     .variant = .secondary,
@@ -1807,7 +1817,7 @@ pub const Panel = struct {
                         "git_wt_merge_{d}",
                         .{idx},
                     ) catch "git_wt_merge";
-                    if (try ymui.Button.draw(ctx, @src(), Strings.merge_worktree, .{
+                    if (try titan.Button.draw(ctx, @src(), Strings.merge_worktree, .{
                         .key = .{ .number = idx },
                         .tag = merge_tag,
                         .variant = .subtle,
@@ -1826,7 +1836,7 @@ pub const Panel = struct {
                         .{idx},
                     ) catch "git_wt_remove";
                     const rm_lbl = if (wt.dirty) Strings.force_remove else Strings.remove;
-                    if (try ymui.Button.draw(ctx, @src(), rm_lbl, .{
+                    if (try titan.Button.draw(ctx, @src(), rm_lbl, .{
                         .key = .{ .number = idx },
                         .tag = rm_tag,
                         .variant = .danger,
@@ -1850,7 +1860,7 @@ pub const Panel = struct {
             .with_id(column_id));
         defer column.end(ctx);
 
-        if (try ymui.Button.draw(ctx, @src(), b.name, .{
+        if (try titan.Button.draw(ctx, @src(), b.name, .{
             .key = .{ .number = idx },
             .tag = "git_branch_row",
             .icon = if (b.current) .check else .git_branch,
@@ -1868,7 +1878,7 @@ pub const Panel = struct {
             defer row.end(ctx);
 
             if (!b.current) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.checkout, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.checkout, .{
                     .key = .{ .number = idx * 4 },
                     .tag = "git_br_checkout",
                     .variant = .secondary,
@@ -1880,7 +1890,7 @@ pub const Panel = struct {
                 }
             }
             if (!b.remote and !b.current) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.delete, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.delete, .{
                     .key = .{ .number = idx * 4 + 1 },
                     .tag = "git_br_delete",
                     .variant = .danger,
@@ -1891,7 +1901,7 @@ pub const Panel = struct {
                     ctx.refresh(@src());
                 }
             }
-            if (try ymui.Button.draw(ctx, @src(), Strings.copy_name, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.copy_name, .{
                 .key = .{ .number = idx * 4 + 2 },
                 .tag = "git_br_copy",
                 .variant = .subtle,
@@ -1945,7 +1955,7 @@ pub const Panel = struct {
             else
                 std.mem.print(&lbl_buf, "{s}  {s}", .{ c.short, c.subject }) catch c.subject;
 
-            if (try ymui.Button.draw(ctx, @src(), row_label, .{
+            if (try titan.Button.draw(ctx, @src(), row_label, .{
                 .key = .{ .number = idx },
                 .tag = "git_commit_row",
                 .variant = .subtle,
@@ -1962,7 +1972,7 @@ pub const Panel = struct {
                 defer row.end(ctx);
 
                 if (panel.is_jj) {
-                    if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.edit, .{
+                    if (try titan.Button.draw(ctx, @src(), jj_panel.Strings.edit, .{
                         .key = .{ .number = idx * 5 },
                         .tag = "jj_log_edit",
                         .variant = .secondary,
@@ -1972,7 +1982,7 @@ pub const Panel = struct {
                         panel.pending_action = .{ .jj = .{ .edit = c.hash } };
                         ctx.refresh(@src());
                     }
-                    if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.squash, .{
+                    if (try titan.Button.draw(ctx, @src(), jj_panel.Strings.squash, .{
                         .key = .{ .number = idx * 5 + 1 },
                         .tag = "jj_log_squash",
                         .variant = .secondary,
@@ -1982,7 +1992,7 @@ pub const Panel = struct {
                         panel.pending_action = .{ .jj = .{ .squash = c.hash } };
                         ctx.refresh(@src());
                     }
-                    if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.abandon, .{
+                    if (try titan.Button.draw(ctx, @src(), jj_panel.Strings.abandon, .{
                         .key = .{ .number = idx * 5 + 2 },
                         .tag = "jj_log_abandon",
                         .variant = .danger,
@@ -1993,7 +2003,7 @@ pub const Panel = struct {
                         ctx.refresh(@src());
                     }
                 } else {
-                    if (try ymui.Button.draw(ctx, @src(), Strings.cherry_pick, .{
+                    if (try titan.Button.draw(ctx, @src(), Strings.cherry_pick, .{
                         .key = .{ .number = idx * 5 },
                         .tag = "git_cm_cherry",
                         .variant = .secondary,
@@ -2003,7 +2013,7 @@ pub const Panel = struct {
                         panel.pending_action = .{ .cherry_pick = c.hash };
                         ctx.refresh(@src());
                     }
-                    if (try ymui.Button.draw(ctx, @src(), Strings.revert, .{
+                    if (try titan.Button.draw(ctx, @src(), Strings.revert, .{
                         .key = .{ .number = idx * 5 + 1 },
                         .tag = "git_cm_revert",
                         .variant = .secondary,
@@ -2013,7 +2023,7 @@ pub const Panel = struct {
                         panel.pending_action = .{ .revert_commit = c.hash };
                         ctx.refresh(@src());
                     }
-                    if (try ymui.Button.draw(ctx, @src(), Strings.reset_hard, .{
+                    if (try titan.Button.draw(ctx, @src(), Strings.reset_hard, .{
                         .key = .{ .number = idx * 5 + 2 },
                         .tag = "git_cm_reset_hard",
                         .variant = .danger,
@@ -2025,7 +2035,7 @@ pub const Panel = struct {
                     }
                 }
 
-                if (try ymui.Button.draw(ctx, @src(), Strings.copy_hash, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.copy_hash, .{
                     .key = .{ .number = idx * 5 + 3 },
                     .tag = "git_cm_copy",
                     .variant = .subtle,
@@ -2038,7 +2048,7 @@ pub const Panel = struct {
         }
 
         if (panel.has_more_commits) {
-            _ = try ymui.Button.draw(ctx, @src(), Strings.show_more, .{
+            _ = try titan.Button.draw(ctx, @src(), Strings.show_more, .{
                 .tag = "git_commits_more",
                 .variant = .subtle,
                 .size = .compact,
@@ -2056,11 +2066,11 @@ pub const Panel = struct {
             const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer row.end(ctx);
 
-            var buf: ymui.TextField.TextBuffer = .{
+            var buf: titan.TextField.TextBuffer = .{
                 .bytes = &panel.stash_msg_bytes,
                 .len = panel.stash_msg_len,
             };
-            const res = try ymui.TextField.new(.none).value(&buf)
+            const res = try titan.TextField.new(.none).value(&buf)
                 .tag("git_stash_msg")
                 .placeholder(Strings.stash_msg)
                 .enter(.submit)
@@ -2068,7 +2078,7 @@ pub const Panel = struct {
                 .show(ctx, @src());
             panel.stash_msg_len = buf.len;
 
-            const clicked = try ymui.Button.draw(ctx, @src(), Strings.stash_btn, .{
+            const clicked = try titan.Button.draw(ctx, @src(), Strings.stash_btn, .{
                 .tag = "git_stash_create",
                 .variant = .primary,
                 .size = .compact,
@@ -2090,21 +2100,21 @@ pub const Panel = struct {
             defer row.end(ctx);
 
             var untracked = panel.stash_flags.untracked;
-            if (try ymui.Checkbox.new(.none).label(Strings.opt_untracked).checked(&untracked)
+            if (try titan.Checkbox.new(.none).label(Strings.opt_untracked).checked(&untracked)
                 .tag("git_stash_untracked").show(ctx, @src()))
             {
                 panel.stash_flags.untracked = untracked;
                 ctx.refresh(@src());
             }
             var staged_only = panel.stash_flags.staged;
-            if (try ymui.Checkbox.new(.none).label(Strings.opt_staged).checked(&staged_only)
+            if (try titan.Checkbox.new(.none).label(Strings.opt_staged).checked(&staged_only)
                 .tag("git_stash_staged").show(ctx, @src()))
             {
                 panel.stash_flags.staged = staged_only;
                 ctx.refresh(@src());
             }
             var keep_idx = panel.stash_flags.keep;
-            if (try ymui.Checkbox.new(.none).label(Strings.opt_keep).checked(&keep_idx)
+            if (try titan.Checkbox.new(.none).label(Strings.opt_keep).checked(&keep_idx)
                 .tag("git_stash_keep").show(ctx, @src()))
             {
                 panel.stash_flags.keep = keep_idx;
@@ -2140,7 +2150,7 @@ pub const Panel = struct {
 
             var lbl_buf: [256]u8 = undefined;
             const row_label = std.mem.print(&lbl_buf, "{s}  {s}", .{ st.ref, st.message }) catch st.ref;
-            if (try ymui.Button.draw(ctx, @src(), row_label, .{
+            if (try titan.Button.draw(ctx, @src(), row_label, .{
                 .key = .{ .number = idx },
                 .tag = "git_stash_row",
                 .variant = .subtle,
@@ -2156,7 +2166,7 @@ pub const Panel = struct {
                     .at(@src()));
                 defer row.end(ctx);
 
-                if (try ymui.Button.draw(ctx, @src(), Strings.apply, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.apply, .{
                     .key = .{ .number = idx * 3 },
                     .tag = "git_stash_apply",
                     .variant = .secondary,
@@ -2166,7 +2176,7 @@ pub const Panel = struct {
                     panel.pending_action = .{ .stash_apply = st.ref };
                     ctx.refresh(@src());
                 }
-                if (try ymui.Button.draw(ctx, @src(), Strings.pop, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.pop, .{
                     .key = .{ .number = idx * 3 + 1 },
                     .tag = "git_stash_pop",
                     .variant = .secondary,
@@ -2176,7 +2186,7 @@ pub const Panel = struct {
                     panel.pending_action = .{ .stash_pop = st.ref };
                     ctx.refresh(@src());
                 }
-                if (try ymui.Button.draw(ctx, @src(), Strings.drop, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.drop, .{
                     .key = .{ .number = idx * 3 + 2 },
                     .tag = "git_stash_drop",
                     .variant = .danger,
@@ -2196,7 +2206,7 @@ pub const Panel = struct {
             .border_sides(.{ .top = true }));
         defer key_hints.end(ctx);
 
-        _ = try ymui.label(ctx, @src(), if (panel.is_jj) Strings.keys_jj else Strings.keys_git, .{
+        _ = try titan.label(ctx, @src(), if (panel.is_jj) Strings.keys_jj else Strings.keys_git, .{
             .color = .muted,
             .role = .small,
         });

@@ -1,14 +1,14 @@
 //! Bounded storage for image chips shared by the editor, its undo steps and queued drafts.
 const Images = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const stb = @import("stb_png");
 const mention = @import("mention.zig");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
 
 entries: std.MultiArrayList(Entry) = .empty,
@@ -229,7 +229,7 @@ const Chip = struct {
     data: []const u8,
     text: []const u8,
     caret: u32,
-    ctx: ?*const ymui.Context = null,
+    ctx: ?*const titan.Context = null,
     width: f32 = 0,
 };
 
@@ -614,7 +614,7 @@ fn sanitize(buffer: []u8, name: []const u8) []const u8 {
 
 const CHIP_WIDTH_MAX: f32 = 240;
 
-fn fit_name(ctx: *const ymui.Context, name: []const u8, width: f32, out: []u8) []const u8 {
+fn fit_name(ctx: *const titan.Context, name: []const u8, width: f32, out: []u8) []const u8 {
     if (ctx.metrics.unit != .pixel) return name;
     const scale = ctx.metrics.line / 20;
     const padding = ctx.text_size(.ui, mention.TOK_PAD ++ mention.TOK_END).width;
@@ -697,14 +697,14 @@ pub fn ordinal(images: *const Images, text: []const u8, image: ImageId) ?u16 {
 pub const ChipLook = struct {
     pitch: f32,
     advance: f32,
-    ink: ymui.command.ColorToken,
+    ink: titan.command.ColorToken,
     tag: []const u8 = "chip",
-    remove: ?ymui.Id = null,
+    remove: ?titan.Id = null,
     /// The glyph icon when `file_icon` is null (e.g. `.message_square` for quotes, `.file` for
     /// pasted text; reference: src/gui/app_tokens.odin:350-355).
-    icon: ymui.command.Icon = .file,
+    icon: titan.command.Icon = .file,
     /// The file-type badge in the chip's left room; null draws `icon`.
-    file_icon: ?ymui.command.FileIcon = .image,
+    file_icon: ?titan.command.FileIcon = .image,
     hovered: bool = false,
     pressed: bool = false,
     ring: bool = false,
@@ -741,7 +741,7 @@ pub fn sent_marker(text: []const u8, from: u32) ?SentMarker {
     return null;
 }
 
-pub fn sent_advance(measure: ymui.context.MeasureText, density: f32, name: []const u8) f32 {
+pub fn sent_advance(measure: titan.context.MeasureText, density: f32, name: []const u8) f32 {
     // Use the same token measure as the composer, without the space after the chip.
     var buffer: [mention.TOK_PAD.len + 9 + ID_BYTES + mention.TOK_END.len + 1]u8 = undefined;
     const token = chip_text(&buffer, .{ .lead = false, .name = name, .id = @fromBackingInt(0) });
@@ -753,11 +753,11 @@ pub fn sent_advance(measure: ymui.context.MeasureText, density: f32, name: []con
 /// The chip uses the line pitch with a one-point inset at each end. Center its ink
 /// in that slot without the leading of a regular label.
 pub fn draw_chip(
-    ctx: *ymui.Context,
-    id: ymui.Id,
+    ctx: *titan.Context,
+    id: titan.Id,
     name: []const u8,
     look: ChipLook,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     assert(ctx.metrics.unit == .pixel);
     assert(look.advance > 0);
     const scale = ctx.metrics.line / 20;
@@ -765,7 +765,7 @@ pub fn draw_chip(
     const width = look.advance - inset;
     const height = look.pitch;
     const lead = ctx.text_size(.ui, mention.TOK_PAD).width;
-    const options: ymui.element.BoxOptions = .{
+    const options: titan.element.BoxOptions = .{
         .width = .{ .fixed = width },
         .height = .{ .fixed = height },
         .fill = .accent,
@@ -781,7 +781,7 @@ pub fn draw_chip(
     const fill_alpha: u8 = if (look.pressed) 100 else if (look.hovered) 70 else 40;
     var tree = elements.open(ctx);
     defer tree.close();
-    try ctx.open(id, ymui.element.box_declaration(ctx, options), .{
+    try ctx.open(id, titan.element.box_declaration(ctx, options), .{
         .tag = try ctx.add_tag(id, look.tag),
         .color = .accent,
         .border_color = if (look.ring) .focus else .accent,
@@ -793,22 +793,22 @@ pub fn draw_chip(
     });
     const lead_box = try tree.begin(ctx, div().at(@src()).w(.{ .fixed = lead })
         .h(.{ .fixed = height }).justify_center().items_center());
-    if (look.remove == null) _ = try ymui.label(ctx, @src(), look.icon.glyph(), .{
+    if (look.remove == null) _ = try titan.label(ctx, @src(), look.icon.glyph(), .{
         .icon = look.icon,
         .file_icon = look.file_icon,
-        .icon_size = ymui.Tag.ICON_SIZE,
+        .icon_size = titan.Tag.ICON_SIZE,
         .color = .accent,
         .wrap = .none,
     });
     lead_box.end(ctx);
-    _ = try ymui.label(ctx, @src(), name, .{
+    _ = try titan.label(ctx, @src(), name, .{
         .type_style = .editor,
         .color = look.ink,
         .wrap = .none,
     });
     if (look.remove) |remove| {
         // Replace the file icon while the pointer is over the chip. The advance stays fixed.
-        var overlay = ymui.element.box_declaration(ctx, .{
+        var overlay = titan.element.box_declaration(ctx, .{
             .width = .{ .fixed = lead },
             .height = .{ .fixed = height },
             .align_x = .center,
@@ -819,9 +819,9 @@ pub fn draw_chip(
             .tag = try ctx.add_tag(remove, "remove_image"),
             .semantic = .button,
         });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
+        _ = try titan.label(ctx, @src(), titan.command.Icon.close.glyph(), .{
             .icon = .close,
-            .icon_size = ymui.Tag.ICON_SIZE,
+            .icon_size = titan.Tag.ICON_SIZE,
             .color = .accent,
             .wrap = .none,
         });
@@ -833,7 +833,7 @@ pub fn draw_chip(
 
 /// The first chip of a stored image in `text` that starts at or after `from`. A broken chip or
 /// a chip of another kind before it does not hide it.
-pub fn next_chip(images: *const Images, text: []const u8, from: u32) ?ymui.text_edit.Range {
+pub fn next_chip(images: *const Images, text: []const u8, from: u32) ?titan.text_edit.Range {
     if (images.entries.len == 0) return null;
     var at = from;
     // Each pass moves `at` past the first no-break space of a pad.

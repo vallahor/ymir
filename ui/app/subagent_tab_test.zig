@@ -1,18 +1,18 @@
 //! The subagent tab rules: a tab opens only when the user selects its subagent, leaving an
 //! unpinned tab closes it, and each role shows its own icon.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const App = @import("app.zig").App;
 const T = std.testing;
 const gpa = T.allocator;
-const Testing = ymui.testing.Testing;
-const Icon = ymui.command.Icon;
+const Testing = titan.testing.Testing;
+const Icon = titan.command.Icon;
 const subagent_tabs = @import("subagent_tabs.zig");
 const link = @import("link.zig");
 
 /// The icons drawn inside the box of `tag`, in draw order; at most `out.len`.
-fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
+fn icons_in(ctx: *titan.Context, tag: []const u8, out: []Icon) ![]Icon {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     const box = ctx.box_of(id) orelse return error.TagNotFound;
     var count: usize = 0;
@@ -20,7 +20,7 @@ fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
         if (c.kind != .text or c.data == .none) continue;
         const data = ctx.data.items[@backingInt(c.data)];
         if (data.icon == .none) continue;
-        const center: ymui.metrics.Point = .{
+        const center: titan.metrics.Point = .{
             .x = c.box.x + c.box.width / 2,
             .y = c.box.y + c.box.height / 2,
         };
@@ -33,7 +33,7 @@ fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
 }
 
 /// Whether a text drawn inside the box of `tag` is `wanted`; its box when it is.
-fn text_in(ctx: *ymui.Context, tag: []const u8, wanted: []const u8) !?ymui.metrics.Rect {
+fn text_in(ctx: *titan.Context, tag: []const u8, wanted: []const u8) !?titan.metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     const box = ctx.box_of(id) orelse return error.TagNotFound;
     for (ctx.commands.items) |c| {
@@ -53,7 +53,7 @@ test "subagent bar: the center header shows the subagent's model and state" {
     for (cases) |case| {
         var app: App = .init(gpa);
         defer app.deinit();
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
         defer t.deinit();
@@ -82,7 +82,7 @@ test "subagent bar: the center header shows the subagent's model and state" {
 test "subagent tab: the active command shows elapsed seconds and clears on completion" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -107,13 +107,13 @@ test "subagent tab: the active command shows elapsed seconds and clears on compl
 }
 
 /// Whether a text command inside the box of `tag` draws `text` whole.
-fn drawn_in(ctx: *ymui.Context, tag: []const u8, text: []const u8) !bool {
+fn drawn_in(ctx: *titan.Context, tag: []const u8, text: []const u8) !bool {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     const box = ctx.box_of(id) orelse return error.TagNotFound;
     for (ctx.commands.items) |c| {
         if (c.kind != .text) continue;
         if (!std.mem.eql(u8, text, ctx.event_text(c.kind.text.text))) continue;
-        const center: ymui.metrics.Point = .{
+        const center: titan.metrics.Point = .{
             .x = c.box.x + c.box.width / 2,
             .y = c.box.y + c.box.height / 2,
         };
@@ -123,13 +123,13 @@ fn drawn_in(ctx: *ymui.Context, tag: []const u8, text: []const u8) !bool {
 }
 
 /// Whether a text command inside the box of `tag` starts with `prefix`.
-fn drawn_prefix_in(ctx: *ymui.Context, tag: []const u8, prefix: []const u8) !bool {
+fn drawn_prefix_in(ctx: *titan.Context, tag: []const u8, prefix: []const u8) !bool {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     const box = ctx.box_of(id) orelse return error.TagNotFound;
     for (ctx.commands.items) |c| {
         if (c.kind != .text) continue;
         if (!std.mem.startsWith(u8, ctx.event_text(c.kind.text.text), prefix)) continue;
-        const center: ymui.metrics.Point = .{
+        const center: titan.metrics.Point = .{
             .x = c.box.x + c.box.width / 2,
             .y = c.box.y + c.box.height / 2,
         };
@@ -155,7 +155,7 @@ fn update_from_json(app: *App, json: []const u8) !void {
 test "subagent tab: the row and the bar say what happens now and the step" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -336,7 +336,7 @@ test "view keep: working timer survives tab switches and resets on a new turn" {
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(80, 30));
     defer t.deinit();
@@ -438,7 +438,7 @@ test "view keep: main and subagent scroll positions do not leak across tab switc
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
@@ -582,7 +582,7 @@ test "subagent tab rules: leaving an unpinned tab closes it, a pinned tab stays"
 test "subagent tab rules: each role shows its own icon in its tab and its sidebar row" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -625,7 +625,7 @@ test "subagent tab rules: each role shows its own icon in its tab and its sideba
 test "subagent tab rules: the row's activity line has no kind icon and no raw JSON" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -654,7 +654,7 @@ test "subagent tab rules: the row's activity line has no kind icon and no raw JS
 test "subagent tab rules: the dock Subagent panel with no active tab draws the timeline" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
     defer t.deinit();
@@ -677,7 +677,7 @@ test "subagent tab rules: the dock Subagent panel with no active tab draws the t
 test "subagent tab rules: the dock Subagent panel with no open tab shows no subagent" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
     defer t.deinit();
@@ -730,7 +730,7 @@ fn stream_output(
 }
 
 /// The text runs drawn inside the timeline, in draw order.
-fn timeline_texts(ctx: *ymui.Context, out: [][]const u8, boxes: []ymui.metrics.Rect) !usize {
+fn timeline_texts(ctx: *titan.Context, out: [][]const u8, boxes: []titan.metrics.Rect) !usize {
     const id = ctx.find_tag("timeline") orelse return error.TagNotFound;
     const list = ctx.box_of(id) orelse return error.TagNotFound;
     var count: usize = 0;
@@ -752,12 +752,12 @@ fn timeline_texts(ctx: *ymui.Context, out: [][]const u8, boxes: []ymui.metrics.R
 /// Each expected string is one drawn run, no run names the other subagent, and no two runs
 /// overlap.
 fn expect_subagent_frame(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     expected: []const []const u8,
     other: []const u8,
 ) !void {
     var texts: [256][]const u8 = undefined;
-    var boxes: [256]ymui.metrics.Rect = undefined;
+    var boxes: [256]titan.metrics.Rect = undefined;
     const count = try timeline_texts(ctx, &texts, &boxes);
     for (expected) |want| {
         for (texts[0..count]) |got| {
@@ -784,7 +784,7 @@ fn expect_subagent_frame(
 }
 
 /// Clicks the drawn run that starts with `label`.
-fn click_run(t: *Testing, ctx: *ymui.Context, label: []const u8) !void {
+fn click_run(t: *Testing, ctx: *titan.Context, label: []const u8) !void {
     for (ctx.commands.items) |c| {
         const text = switch (c.kind) {
             .text => |text| text,
@@ -811,7 +811,7 @@ test "subagent tab: switching tabs while output grows draws each subagent's own 
     const scratch = arena.allocator();
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -885,7 +885,7 @@ test "subagent tab: double-click selects a word and Cmd+C copies it" {
     const scratch = arena.allocator();
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -897,7 +897,7 @@ test "subagent tab: double-click selects a word and Cmd+C copies it" {
         \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Counting now"}}
     );
     _ = try t.settle(ctx, &app);
-    var hit_pos: ?ymui.metrics.Point = null;
+    var hit_pos: ?titan.metrics.Point = null;
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "Counting now")) {
@@ -933,7 +933,7 @@ test "subagent tab rules: dock Subagent panel shows loading spinner or EmptyStat
     for (widths) |w| {
         var app: App = .init(gpa);
         defer app.deinit();
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .pixels(.{ .width = w, .height = 720 }, 1));
         defer t.deinit();
@@ -971,7 +971,7 @@ test "subagent tab rules: dock Subagent panel shows loading spinner or EmptyStat
 test "subagent tab: step activity shows in sidebar and tabs and launcher drops Nets" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 900 }, 1));
     defer t.deinit();
@@ -1051,7 +1051,7 @@ test "subagent tab: step activity shows in sidebar and tabs and launcher drops N
     try T.expect(try drawn_in(ctx, "subagent_bar", "Step 3: Verify gate"));
 
     // Return to main via Back to main and verify + launcher has Files and not Nets.
-    var back_box: ?ymui.metrics.Rect = null;
+    var back_box: ?titan.metrics.Rect = null;
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "Back to main")) {
@@ -1069,7 +1069,7 @@ test "subagent tab: step activity shows in sidebar and tabs and launcher drops N
 }
 
 test "subagent tab menu: Escape and a click outside close it" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
@@ -1101,7 +1101,7 @@ test "subagent tab menu: Escape and a click outside close it" {
 }
 
 test "subagent tab: wire effort shows next to model in status bar and sidebar card" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
@@ -1139,7 +1139,7 @@ test "subagent tab: wire effort shows next to model in status bar and sidebar ca
 test "subagent tab: workflow line shows in sidebar and subagent bar and drops empty parts" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
@@ -1297,7 +1297,7 @@ test "session panel keep: main stays at tail after subagent or session switch" {
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
@@ -1389,7 +1389,7 @@ test "session panel keep: returning from another session reveals New since divid
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
@@ -1459,7 +1459,7 @@ test "session panel keep: mid-history scroll anchor survives tail shift" {
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
@@ -1546,7 +1546,7 @@ test "session panel keep: script and fold survive >64 switches via LRU and root 
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
@@ -1674,7 +1674,7 @@ test "center tab strip: overflow wheel scroll, reverse setting, chevrons, and ac
         app.toggle_subagent_tab_pin(@intCast(idx));
     }
     app.activate_subagent_tab(null);
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 820, .height = 600 }, 1));
     defer t.deinit();
@@ -1686,7 +1686,7 @@ test "center tab strip: overflow wheel scroll, reverse setting, chevrons, and ac
 
     // Vertical wheel over the strip scrolls right (positive offset) and reveals left chevron.
     const strip_box = ctx.box_of(ctx.find_tag("center_tabs").?).?;
-    const mid: ymui.metrics.Point = .{
+    const mid: titan.metrics.Point = .{
         .x = strip_box.x + strip_box.width / 2,
         .y = strip_box.y + strip_box.height / 2,
     };
@@ -1755,7 +1755,7 @@ test "session panel keep: files view scroll, active line, and find query round-t
 test "main_strip: leaving an unpinned subagent tab via Main, /btw, or launcher does not crash" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -1801,7 +1801,7 @@ test "main_strip: leaving an unpinned subagent tab via Main, /btw, or launcher d
 test "view launcher: + menu contains zero subagent entries when subagents exist" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -1820,8 +1820,8 @@ test "view launcher: + menu contains zero subagent entries when subagents exist"
         try T.expect(ctx.find_tag("view_diff") != null);
         try T.expect(ctx.find_tag("view_files") != null);
         try T.expect(ctx.find_tag("view_plan") != null);
-        try T.expectEqual(@as(?ymui.Id, null), ctx.find_tag("subagent_open_0"));
-        try T.expectEqual(@as(?ymui.Id, null), ctx.find_tag("subagent_open_1"));
+        try T.expectEqual(@as(?titan.Id, null), ctx.find_tag("subagent_open_0"));
+        try T.expectEqual(@as(?titan.Id, null), ctx.find_tag("subagent_open_1"));
         for (ctx.commands.items) |cmd| {
             if (cmd.kind != .text) continue;
             if (!menu_box.contains(cmd.box.center())) continue;

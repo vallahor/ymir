@@ -1,19 +1,19 @@
 //! Session and subagent selection through the real title strip, tab strip and center card.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const App = @import("app.zig").App;
 const link = @import("link.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
-const Testing = ymui.testing.Testing;
+const Testing = titan.testing.Testing;
 
 const first: client.wire.SubagentInfo = .{ .session = "w_first", .state = "queued" };
 const second: client.wire.SubagentInfo = .{ .session = "w_second", .state = "running" };
 
 const Screen = struct {
     app: App,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     t: Testing,
 
     fn init(s: *Screen, subagents: []const client.wire.SubagentInfo) !void {
@@ -23,7 +23,7 @@ const Screen = struct {
         try s.app.set_sessions(&.{.{ .id = "root", .title = "Root title", .status = .idle }});
         try s.app.set_current("root");
         try testing.expect(!s.app.subagents.load(subagents, &.{}));
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
         errdefer s.t.deinit();
@@ -49,7 +49,7 @@ const Screen = struct {
         try testing.expect(std.mem.find(u8, s.t.recorded(), needle) != null);
     }
 
-    fn box(s: *Screen, tag: []const u8) !ymui.metrics.Rect {
+    fn box(s: *Screen, tag: []const u8) !titan.metrics.Rect {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         return s.ctx.box_of(id) orelse error.BoxNotFound;
     }
@@ -74,7 +74,7 @@ test "subagent breadcrumb: pick the second subagent and return to Main without m
     const regions = [_][]const u8{
         "title", "sidebar_card", "center_card", "right_card", "panel_pair",
     };
-    var boxes: [regions.len]ymui.metrics.Rect = undefined;
+    var boxes: [regions.len]titan.metrics.Rect = undefined;
     for (&regions, &boxes) |tag, *rect| rect.* = try s.box(tag);
     try s.expect_text("\"Main\" tag=crumb_owner");
     try s.click("crumb_subagent");
@@ -226,7 +226,7 @@ test "subagent breadcrumb: a reordered roster does not give a captured press to 
     );
     try s.expect_text("\"w_first\" tag=crumb_owner");
 }
-fn inside(rect: ymui.metrics.Rect, point: ymui.metrics.Point) bool {
+fn inside(rect: titan.metrics.Rect, point: titan.metrics.Point) bool {
     return point.x >= rect.x and point.x < rect.x + rect.width and
         point.y >= rect.y and point.y < rect.y + rect.height;
 }
@@ -325,7 +325,7 @@ test "title strip: compact muted separator and symmetric crumb_part insets at s1
         var s: Screen = undefined;
         try s.init(&.{});
         defer s.deinit();
-        s.t.frame_metrics = ymui.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1)
+        s.t.frame_metrics = titan.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1)
             .with_density(density);
         s.ctx.refresh(@src());
         try s.settle();
@@ -335,8 +335,8 @@ test "title strip: compact muted separator and symmetric crumb_part insets at s1
         const sep = try s.box("crumb_sep_project");
         try testing.expectApproxEqAbs(sizes.crumb_separator, sep.width, 0.01);
 
-        var sep_color: ?ymui.command.ColorToken = null;
-        var sep_icon: ?ymui.metrics.Rect = null;
+        var sep_color: ?titan.command.ColorToken = null;
+        var sep_icon: ?titan.metrics.Rect = null;
         for (s.ctx.commands.items) |cmd| {
             if (cmd.kind != .text or cmd.data == .none) continue;
             const data = s.ctx.data.items[@backingInt(cmd.data)];
@@ -348,7 +348,7 @@ test "title strip: compact muted separator and symmetric crumb_part insets at s1
             }
         }
         try testing.expectEqual(
-            ymui.command.ColorToken.muted,
+            titan.command.ColorToken.muted,
             sep_color orelse return error.MissingSep,
         );
         const icon_box = sep_icon orelse return error.MissingSep;
@@ -362,7 +362,7 @@ test "title strip: compact muted separator and symmetric crumb_part insets at s1
 
         // P1 / M4: symmetric Space.sm insets on crumb_project with zero trailing slack.
         const proj = try s.box("crumb_project");
-        var proj_text: ?ymui.metrics.Rect = null;
+        var proj_text: ?titan.metrics.Rect = null;
         for (s.ctx.commands.items) |cmd| {
             if (cmd.kind != .text) continue;
             if (!std.mem.eql(u8, s.ctx.event_text(cmd.kind.text.text), "project")) continue;

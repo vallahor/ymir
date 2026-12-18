@@ -20,7 +20,7 @@
 //! prose in one block.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const palette_file = @import("palette.zig");
 const slash_menu_file = @import("slash_menu.zig");
 const state = @import("state.zig");
@@ -34,12 +34,12 @@ pub const ForgeCatalog = issue_pr_search.ForgeCatalog;
 pub const ForgeSearchHit = issue_pr_search.SearchHit;
 pub const ForgeMatchField = issue_pr_search.MatchField;
 
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Context = ymui.Context;
+const Context = titan.Context;
 const Allocator = std.mem.Allocator;
-const Error = ymui.context.Error || Allocator.Error;
-const text_edit = ymui.text_edit;
+const Error = titan.context.Error || Allocator.Error;
+const text_edit = titan.text_edit;
 const Range = text_edit.Range;
 const MenuKey = slash_menu_file.MenuKey;
 const assert = std.debug.assert;
@@ -454,7 +454,7 @@ pub fn format_drop(scratch: []u8, path: []const u8, text: []const u8, caret: u32
     const name = std.fs.path.basenameWindows(path);
     if (std.mem.findScalarLast(u8, name, '.')) |dot| {
         const ext = name[dot..];
-        if (ymui.command.FileIcon.from_path(ext) == .image) return null;
+        if (titan.command.FileIcon.from_path(ext) == .image) return null;
         for ([_][]const u8{ ".tif", ".heif", ".jpe", ".jfif", ".svgz" }) |extra| {
             if (std.ascii.eqlIgnoreCase(ext, extra)) return null;
         }
@@ -900,7 +900,7 @@ pub const SubagentEntry = struct {
     title_len: u8 = 0,
     role_tag_bytes: [SUBAGENT_ROLE_BYTES_MAX]u8 = undefined,
     role_tag_len: u8 = 0,
-    role_icon: ymui.command.Icon = .square,
+    role_icon: titan.command.Icon = .square,
 
     pub fn id(entry: *const SubagentEntry) []const u8 {
         return entry.id_bytes[0..entry.id_len];
@@ -933,7 +933,7 @@ pub const SubagentRoster = struct {
         subagent_id: []const u8,
         display_title: []const u8,
         role_tag: []const u8,
-        role_icon: ymui.command.Icon,
+        role_icon: titan.command.Icon,
     ) void {
         if (roster.count >= SUBAGENTS_MAX) return;
         if (!is_subagent_ref_id(subagent_id)) return;
@@ -1072,10 +1072,10 @@ pub const Menu = struct {
     has_path: bool = false,
     cursor: u32 = 0,
     /// Last layout's rows. A hover moves the highlight, not the rows under the pointer.
-    row_ids: [ROWS_SHOWN]ymui.Id = undefined,
+    row_ids: [ROWS_SHOWN]titan.Id = undefined,
     row_count: u32 = 0,
     shown_first: u32 = 0,
-    row_layer: ymui.layer.Layer = .page,
+    row_layer: titan.layer.Layer = .page,
     keep_first: bool = false,
     /// The typed part of the path or of the selector.
     query_bytes: [QUERY_BYTES_MAX]u8 = undefined,
@@ -1631,11 +1631,11 @@ pub const Menu = struct {
         return menu.rows(&buffer).len > 0 or menu.searching();
     }
 
-    fn pointer_row(menu: *const Menu, ctx: *Context, event: *const ymui.Event) ?u32 {
+    fn pointer_row(menu: *const Menu, ctx: *Context, event: *const titan.Event) ?u32 {
         if (!menu.active or menu.dismissed) return null;
         for (menu.row_ids[0..menu.row_count], 0..) |id, offset| {
             const box = ctx.box_of(id) orelse continue;
-            const target: ymui.context.Target = .{ .id = id, .box = box, .layer = menu.row_layer };
+            const target: titan.context.Target = .{ .id = id, .box = box, .layer = menu.row_layer };
             if (ctx.match(event, target, @src()) == .yes) {
                 return menu.shown_first + @as(u32, @intCast(offset));
             }
@@ -1791,7 +1791,7 @@ pub const Menu = struct {
         return @intCast(@max(1, @min(count, ROWS_SHOWN) + status_line) + 2);
     }
     /// Computes the pixel mention popup origin at the composer caret, flipping upward if clipped.
-    pub fn caret_origin(menu: *const Menu, ctx: *Context) ?ymui.metrics.Point {
+    pub fn caret_origin(menu: *const Menu, ctx: *Context) ?titan.metrics.Point {
         const card = ctx.box_of(ctx.find_tag("prompt_card") orelse return null) orelse return null;
         const owner = ctx.box_of(ctx.caret_owner) orelse return null;
         const caret = (ctx.extras.caret orelse return null).box;
@@ -1857,7 +1857,7 @@ pub const Menu = struct {
         const end = @min(listed.len, first + ROWS_SHOWN);
         for (listed[first..end], first..) |row, index| {
             const selected = index == menu.cursor;
-            const color: ymui.command.ColorToken = if (selected) .strong else .text;
+            const color: titan.command.ColorToken = if (selected) .strong else .text;
             const id = try ctx.make_id(@src(), .{ .number = @intCast(index) });
             const line_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
                 .tag(if (selected) "mention_selected" else "").w(.grow).h(.{ .fixed = line })
@@ -1935,20 +1935,20 @@ pub const Menu = struct {
             if (ctx.metrics.unit == .pixel) switch (row.kind) {
                 .file => {
                     const is_dir = std.mem.endsWith(u8, label, "/");
-                    _ = try ymui.label(ctx, @src(), if (is_dir)
-                        ymui.command.Icon.folder.glyph()
+                    _ = try titan.label(ctx, @src(), if (is_dir)
+                        titan.command.Icon.folder.glyph()
                     else
-                        ymui.command.Icon.file.glyph(), .{
+                        titan.command.Icon.file.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = if (is_dir) .folder else .file,
-                        .file_icon = if (is_dir) null else ymui.command.FileIcon.from_path(label),
+                        .file_icon = if (is_dir) null else titan.command.FileIcon.from_path(label),
                         .color = .faint_text,
                         .wrap = .none,
                     });
                 },
                 .subagent => {
                     const icon = menu.subagents.entries[row.index].role_icon;
-                    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                    _ = try titan.label(ctx, @src(), icon.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = icon,
                         .color = .faint_text,
@@ -1956,7 +1956,7 @@ pub const Menu = struct {
                     });
                 },
                 .session => {
-                    _ = try ymui.label(ctx, @src(), ymui.command.Icon.message_square.glyph(), .{
+                    _ = try titan.label(ctx, @src(), titan.command.Icon.message_square.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = .message_square,
                         .color = .faint_text,
@@ -1964,7 +1964,7 @@ pub const Menu = struct {
                     });
                 },
                 .symbol => {
-                    _ = try ymui.label(ctx, @src(), ymui.command.Icon.at_sign.glyph(), .{
+                    _ = try titan.label(ctx, @src(), titan.command.Icon.at_sign.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = .at_sign,
                         .color = .faint_text,
@@ -1973,11 +1973,11 @@ pub const Menu = struct {
                 },
                 .forge => {
                     const item = menu.forge.get(menu.forge_hits[row.index].index);
-                    const icon: ymui.command.Icon = switch (item.kind) {
+                    const icon: titan.command.Icon = switch (item.kind) {
                         .pr => .git_pull_request,
                         .issue => .circle_dot,
                     };
-                    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                    _ = try titan.label(ctx, @src(), icon.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = icon,
                         .color = .faint_text,

@@ -1,8 +1,8 @@
 //! The General page's fff library controls. The host owns the installed release and the jobs.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const SettingsRow = ymui.components.SettingsRow;
+const SettingsRow = titan.components.SettingsRow;
 
 const KEY = 0x102;
 const VERSION_BYTES_MAX = 64;
@@ -86,7 +86,7 @@ pub const State = struct {
         state.notice = result.notice;
     }
 
-    pub fn draw(state: *State, ctx: *ymui.Context) ymui.context.Error!void {
+    pub fn draw(state: *State, ctx: *titan.Context) titan.context.Error!void {
         if (state.busy) {
             if (ctx.now_ms >= state.poll_at_ms) {
                 state.wanted = .status;
@@ -120,7 +120,7 @@ pub const State = struct {
         try state.notes(ctx);
     }
 
-    fn buttons(state: *State, ctx: *ymui.Context) ymui.context.Error!void {
+    fn buttons(state: *State, ctx: *titan.Context) titan.context.Error!void {
         const newer = state.latest.len > 0 and
             !std.mem.eql(u8, state.latest.text(), state.version.text());
         const offer_install = newer and state.notice != .check_failed;
@@ -128,28 +128,28 @@ pub const State = struct {
         const text = if (offer_install)
             std.mem.print(&install_label, "Install {s}", .{state.latest.text()}) catch unreachable
         else if (state.busy) "Checking…" else "Check for updates";
-        const clicked = try ymui.Button.wide(ctx, @src(), text, .{
+        const clicked = try titan.Button.wide(ctx, @src(), text, .{
             .tag = if (offer_install) "fff_install" else "fff_check",
             .disabled = state.busy or state.unavailable,
         });
         if (clicked) state.request(ctx, if (offer_install) .install else .check);
-        if (state.installed and try ymui.Button.wide(ctx, @src(), "Use previous", .{
+        if (state.installed and try titan.Button.wide(ctx, @src(), "Use previous", .{
             .tag = "fff_previous",
             .disabled = state.busy or state.unavailable,
         })) state.request(ctx, .previous);
     }
 
-    fn request(state: *State, ctx: *ymui.Context, command: Command) void {
+    fn request(state: *State, ctx: *titan.Context, command: Command) void {
         state.wanted = command;
         state.poll_at_ms = ctx.now_ms +| POLL_MS;
         ctx.refresh(@src());
     }
 
-    fn notes(state: *const State, ctx: *ymui.Context) ymui.context.Error!void {
+    fn notes(state: *const State, ctx: *titan.Context) titan.context.Error!void {
         if (state.nightly and state.latest.len > 0 and
             !std.mem.eql(u8, state.latest.text(), state.version.text()))
         {
-            _ = try ymui.label(ctx, @src(), "fff publishes only nightly builds now", .{
+            _ = try titan.label(ctx, @src(), "fff publishes only nightly builds now", .{
                 .color = .warning,
             });
         }
@@ -175,7 +175,7 @@ pub const State = struct {
                 state.version.text(),
             }) catch unreachable,
         };
-        _ = try ymui.label(ctx, @src(), text, .{
+        _ = try titan.label(ctx, @src(), text, .{
             .color = if (notice == .checked or notice == .changed) .success else .danger,
         });
     }

@@ -1,20 +1,20 @@
 //! Markdown file preview: Preview / Source toggle and scroll host over `kit.Markdown.Document`.
 const MarkdownPreview = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const mermaid = @import("mermaid.zig");
 const DiffView = @import("diff_view.zig").DiffView;
 const PathCache = @import("PathCache.zig");
 const CodeSpan = ymir_client.timeline.CodeSpan;
 const HighlightRole = ymir_client.wire.HighlightRole;
-const CodeRole = ymui.command.CodeRole;
-const Context = ymui.Context;
-const elements = ymui.elements;
+const CodeRole = titan.command.CodeRole;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const Error = ymui.context.Error;
-const KitMarkdown = ymui.Markdown;
+const Error = titan.context.Error;
+const KitMarkdown = titan.Markdown;
 
 pub const BYTES_MAX = 128 << 10;
 
@@ -88,7 +88,7 @@ pub fn draw(
 ) Error!bool {
     const source = preview.mode == .source;
     const action = if (source) "Preview" else "Source";
-    if (try ymui.Button.draw(ctx, @src(), action, .{
+    if (try titan.Button.draw(ctx, @src(), action, .{
         .tag = "markdown_mode",
         .variant = .subtle,
         .icon = .eye,
@@ -163,7 +163,7 @@ fn draw_mermaid(
     width: f32,
     height: f32,
 ) Error!void {
-    const canvas = ymui.canvas_begin(ctx, @src(), .{
+    const canvas = titan.canvas_begin(ctx, @src(), .{
         .tag = "markdown_diagram",
         .label = "Mermaid diagram",
         .height = .{ .fixed = height },
@@ -171,7 +171,7 @@ fn draw_mermaid(
         error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => return error.CommandsFull,
         else => |rest| return rest,
     };
-    defer ymui.canvas_end(ctx);
+    defer titan.canvas_end(ctx);
     _ = mermaid.draw(ctx, body, .{ .canvas = canvas, .width = width }) catch |err| switch (err) {
         error.Unsupported, error.InvalidDiagram, error.DiagramTooLarge => unreachable,
         error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => return error.CommandsFull,

@@ -1,12 +1,12 @@
 //! A bounded project path list and its open source preview.
 const Files = @This();
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const frame_layout = @import("frame_layout.zig");
-const SourceTarget = ymui.markdown.SourceTarget;
+const SourceTarget = titan.markdown.SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
 const DiffView = @import("diff_view.zig").DiffView;
 const DiffFind = @import("diff_find.zig");
@@ -23,7 +23,7 @@ const MenuAction = enum { copy, reveal, add };
 const REVEAL = @import("builtin").os.tag == .macos;
 const MENU_ACTIONS: []const MenuAction =
     if (REVEAL) &.{ .copy, .reveal, .add } else &.{ .copy, .add };
-const MENU_ITEMS: []const ymui.Menu.Item = if (REVEAL) &.{
+const MENU_ITEMS: []const titan.Menu.Item = if (REVEAL) &.{
     .{ .label = "Copy relative path", .tag = "file_copy" },
     .{ .label = "Reveal in Finder", .tag = "file_reveal" },
     .{ .label = "Add to prompt", .tag = "file_add_to_prompt" },
@@ -35,7 +35,7 @@ const MENU_ITEMS: []const ymui.Menu.Item = if (REVEAL) &.{
 result: Result = .loading,
 menu: ?Path = null,
 /// The row of `menu` in the last frame: the anchor of the menu.
-menu_id: ymui.Id = .none,
+menu_id: titan.Id = .none,
 mention: ?Path = null,
 reveal: ?Path = null,
 tree: Tree = .{},
@@ -43,7 +43,7 @@ selected: ?Tree.Id = null,
 filter: Query = .{},
 finder: Query = .{},
 finder_shown: bool = false,
-finder_id: ymui.Id = .none,
+finder_id: titan.Id = .none,
 drag: ?Drag = null,
 open_len: u16 = 0,
 open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
@@ -82,7 +82,7 @@ const LINE_BYTES_MAX = 4096;
 const VISIBLE_ROWS_MAX = 128;
 const REVEAL_MS = 800;
 const Path = Tree.File;
-const Drag = struct { owner: ymui.Id, origin: ymui.event.Point, moved: bool = false };
+const Drag = struct { owner: titan.Id, origin: titan.event.Point, moved: bool = false };
 const Query = struct {
     bytes: [palette.FILTER_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
@@ -93,13 +93,13 @@ const Query = struct {
 
     fn input(
         query: *Query,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         tag: []const u8,
         placeholder: []const u8,
         focus: ?bool,
-    ) Error!ymui.TextField.Result {
-        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &query.bytes, .len = query.len };
-        const result = try ymui.TextField.new(.none).value(&buffer)
+    ) Error!titan.TextField.Result {
+        var buffer: titan.TextField.TextBuffer = .{ .bytes = &query.bytes, .len = query.len };
+        const result = try titan.TextField.new(.none).value(&buffer)
             .tag(tag)
             .label(placeholder)
             .placeholder(placeholder)
@@ -110,7 +110,7 @@ const Query = struct {
         return result;
     }
 };
-const Error = ymui.context.Error;
+const Error = titan.context.Error;
 const Preview = union(enum) {
     loading,
     ready: bool, // More bytes exist after the preview.
@@ -174,7 +174,7 @@ pub fn close(files: *Files) void {
     files.pulse_pending = false;
 }
 
-pub fn showing_source(files: *const Files, ctx: *const ymui.Context) bool {
+pub fn showing_source(files: *const Files, ctx: *const titan.Context) bool {
     if (files.open_len == 0 or files.preview != .ready) return false;
     const name = files.open_bytes[0..files.open_len];
     if (ctx.metrics.unit == .pixel and MarkdownPreview.supports(name) and
@@ -186,7 +186,7 @@ pub fn showing_source(files: *const Files, ctx: *const ymui.Context) bool {
     return true;
 }
 
-pub fn copy_selection(files: *const Files, ctx: *ymui.Context) Error!void {
+pub fn copy_selection(files: *const Files, ctx: *titan.Context) Error!void {
     if (files.body.comment_open) return;
     const selection = files.body.selection orelse return;
     if (selection.is_empty()) return;
@@ -196,13 +196,13 @@ pub fn copy_selection(files: *const Files, ctx: *ymui.Context) Error!void {
 /// The menu of the row that a right press opened, anchored below that row. It runs before the
 /// rows take their input, so that a press outside the menu closes it first. A row that the
 /// last frame did not draw closes its menu.
-pub fn draw_menu(files: *Files, ctx: *ymui.Context) Error!void {
+pub fn draw_menu(files: *Files, ctx: *titan.Context) Error!void {
     const anchor = files.menu_id;
     files.menu_id = .none;
     if (anchor == .none) files.menu = null;
     const index = files.menu;
     var shown = index != null;
-    const result = try ymui.Menu.new().tag("files_menu")
+    const result = try titan.Menu.new().tag("files_menu")
         .show(ctx, @src(), anchor, &shown, MENU_ITEMS);
     if (!shown) files.menu = null;
     const picked = result.picked orelse return;
@@ -324,7 +324,7 @@ pub fn receive(files: *Files, paths: []const []const u8) void {
 pub fn draw(
     files: *Files,
     gpa: std.mem.Allocator,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     width: f32,
     options: Options,
 ) Error!void {
@@ -334,7 +334,7 @@ pub fn draw(
 
 pub fn draw_tree_view(
     files: *Files,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     options: Options,
 ) Error!void {
     return files.draw_pane(null, ctx, 0, options, .tree);
@@ -343,7 +343,7 @@ pub fn draw_tree_view(
 pub fn draw_file_preview(
     files: *Files,
     gpa: std.mem.Allocator,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     width: f32,
     options: Options,
 ) Error!void {
@@ -353,13 +353,13 @@ pub fn draw_file_preview(
 fn draw_pane(
     files: *Files,
     gpa: ?std.mem.Allocator,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     width: f32,
     options: Options,
     mode: enum { tree, preview },
 ) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
-    defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
+    defer if (ctx.metrics.unit == .pixel) titan.column_end(ctx);
     const pane = try ctx.make_id(@src(), .none);
     const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane).flex_col()
         .tag("files_view").size_full().px(.md).py(.sm).gap(.xs).overflow_hidden());
@@ -407,17 +407,17 @@ fn draw_pane(
     }
 }
 
-fn draw_loading(ctx: *ymui.Context, tag: []const u8, spinner_tag: []const u8) Error!void {
+fn draw_loading(ctx: *titan.Context, tag: []const u8, spinner_tag: []const u8) Error!void {
     const row = try elements.open(ctx).begin_and_close(
         ctx,
         div().at(@src()).tag(tag).w(.grow).p(.md).gap(.sm).items_center(),
     );
     defer row.end(ctx);
     try kit.Spinner.draw(ctx, @src(), .{ .tag = spinner_tag, .size = .compact });
-    _ = try ymui.label(ctx, @src(), "Loading paths…", .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), "Loading paths…", .{ .color = .muted });
 }
 
-fn draw_empty_project(files: *Files, ctx: *ymui.Context) Error!void {
+fn draw_empty_project(files: *Files, ctx: *titan.Context) Error!void {
     if (try kit.EmptyState.new("No project files found")
         .tag("files_empty")
         .icon(.folder)
@@ -435,7 +435,7 @@ fn draw_empty_project(files: *Files, ctx: *ymui.Context) Error!void {
 pub const Options = struct {
     font: i32,
     focused: bool,
-    composer: ymui.Id,
+    composer: titan.Id,
     diff: ?*DiffView = null,
     paths: ?*PathCache = null,
     session: ?[]const u8 = null,
@@ -457,22 +457,22 @@ pub fn size_text(buf: []u8, size: u64) []const u8 {
     return std.mem.print(buf, "{d} KB", .{(size +| 1023) / 1024}) catch unreachable;
 }
 
-fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options) Error!void {
+fn draw_tree(files: *Files, ctx: *titan.Context, pane: titan.Id, options: Options) Error!void {
     const controls = try ctx.make_id(@src(), .none);
     const bar = try elements.open(ctx).begin_and_close(ctx, div().with_id(controls).w(.grow)
         .gap(.sm).items_center());
     const typed = try files.filter.input(ctx, "files_filter", "Filter files", null);
     if (typed.changed) ctx.refresh(@src());
     const refresh = if (ctx.metrics.unit == .pixel)
-        try ymui.IconButton.button(ctx, @src(), .refresh, .{
+        try titan.IconButton.button(ctx, @src(), .refresh, .{
             .shape = .fixed,
-            .side = ymui.IconButton.side_of(&ctx.metrics, .default),
+            .side = titan.IconButton.side_of(&ctx.metrics, .default),
             .tag = "files_refresh",
             .tooltip_text = "Refresh",
             .tab = false,
         })
     else
-        try ymui.Button.wide(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
+        try titan.Button.wide(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
     bar.end(ctx);
     if (refresh) {
         files.menu = null;
@@ -500,12 +500,12 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
     const room = pane_height - filter_height - 2 * ctx.metrics.gap(.sm) - ctx.metrics.gap(.xs);
     const rows: u16 = @intFromFloat(@max(1, @min(Tree.NODES_MAX, @floor(room / row_max))));
     const selected = if (files.selected) |id| std.mem.findScalar(Tree.Id, visible, id) else null;
-    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(visible.len), .{
+    const window = try titan.scroll.scroll_list_begin(ctx, @src(), @intCast(visible.len), .{
         .row_height = row_max,
         .rows = rows,
         .reveal = if (selected) |i| @intCast(i) else null,
     });
-    defer ymui.scroll.scroll_list_end(ctx);
+    defer titan.scroll.scroll_list_end(ctx);
     for (visible[window.first..window.end]) |id| {
         const node = files.tree.at(id);
         const name = files.bytes[node.start..node.end];
@@ -517,11 +517,11 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
             try kit.Gap.put_w(ctx, @src(), indent);
         }
         switch (node.kind) {
-            .folder => |expanded| if (try ymui.list_item(ctx, @src(), name, .{
+            .folder => |expanded| if (try titan.list_item(ctx, @src(), name, .{
                 .tag = "files_folder",
                 .height = TREE_ROW_HEIGHT,
                 .selected = files.selected == id,
-                .icon = ymui.components.Chevron.icon_of(expanded),
+                .icon = titan.components.Chevron.icon_of(expanded),
             })) files.activate(ctx, id),
             .file => {
                 if (try files.draw_path(ctx, node.file, name, "", files.selected == id, options)) {
@@ -533,7 +533,7 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
     }
 }
 
-fn activate(files: *Files, ctx: *ymui.Context, id: Tree.Id) void {
+fn activate(files: *Files, ctx: *titan.Context, id: Tree.Id) void {
     files.selected = id;
     const node = files.tree.at(id);
     switch (node.kind) {
@@ -545,7 +545,7 @@ fn activate(files: *Files, ctx: *ymui.Context, id: Tree.Id) void {
     ctx.refresh(@src());
 }
 
-fn tree_keys(files: *Files, ctx: *ymui.Context, visible: []const Tree.Id) void {
+fn tree_keys(files: *Files, ctx: *titan.Context, visible: []const Tree.Id) void {
     for (ctx.frame_events()) |*event| {
         if (event.handled or event.data != .key) continue;
         const key = event.data.key;
@@ -587,7 +587,7 @@ const Match = struct { index: Path, score: i32 };
 
 fn draw_matches(
     files: *Files,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     query: []const u8,
     submitted: bool,
     finder: bool,
@@ -643,7 +643,7 @@ fn draw_matches(
     }
 }
 
-pub fn open_finder(files: *Files, ctx: *ymui.Context) void {
+pub fn open_finder(files: *Files, ctx: *titan.Context) void {
     files.finder.len = 0;
     files.finder_shown = true;
     files.finder_id = .none;
@@ -651,13 +651,13 @@ pub fn open_finder(files: *Files, ctx: *ymui.Context) void {
     ctx.refresh(@src());
 }
 
-fn close_finder(files: *Files, ctx: *ymui.Context) void {
+fn close_finder(files: *Files, ctx: *titan.Context) void {
     files.finder_shown = false;
     ctx.focus = .none;
     ctx.refresh(@src());
 }
 
-pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
+pub fn draw_finder(files: *Files, ctx: *titan.Context) Error!void {
     if (!files.finder_shown) return;
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
@@ -674,7 +674,7 @@ pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
         ctx.handle(event, @src());
         return files.close_finder(ctx);
     }
-    files.finder_id = try ymui.Overlay.new()
+    files.finder_id = try titan.Overlay.new()
         .placement(.center)
         .trap(true)
         .card(.{
@@ -688,8 +688,8 @@ pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
             .radius = .round,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
-    _ = try ymui.label(ctx, @src(), "Files", .{ .color = .strong });
+    defer titan.Overlay.end(ctx);
+    _ = try titan.label(ctx, @src(), "Files", .{ .color = .strong });
     const typed = try files.finder.input(ctx, "files_find", "Find project files", true);
     try files.draw_matches(ctx, files.finder.text(), typed.submitted, true, .{
         .font = 0,
@@ -700,7 +700,7 @@ pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
 
 fn draw_path(
     files: *Files,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     index: Path,
     name: []const u8,
     folder: []const u8,
@@ -708,11 +708,11 @@ fn draw_path(
     options: Options,
 ) Error!bool {
     const row = try ctx.make_id(@src(), .{ .number = @backingInt(index) });
-    const hit = try ymui.element.interact(ctx, @src(), row, .{ .click = false });
+    const hit = try titan.element.interact(ctx, @src(), row, .{ .click = false });
     const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
     var tree = elements.open(ctx);
     defer tree.close();
-    const file_icon = kit.Icon.file(ymui.command.FileIcon.from_path(files.path(index)))
+    const file_icon = kit.Icon.file(titan.command.FileIcon.from_path(files.path(index)))
         .text_color(.muted)
         .icon_size(.normal);
     var path_row = try tree.begin(ctx, div().with_id(row).hit(hit).style(.list).selected(selected)
@@ -734,10 +734,10 @@ fn draw_path(
 /// The row holds the pointer until release so a drag cannot also open the file.
 fn path_pointer(
     files: *Files,
-    ctx: *ymui.Context,
-    target: ymui.context.Target,
+    ctx: *titan.Context,
+    target: titan.context.Target,
     index: Path,
-    composer: ymui.Id,
+    composer: titan.Id,
 ) bool {
     var clicked = false;
     for (ctx.frame_events()) |*event| {
@@ -788,7 +788,7 @@ fn path_pointer(
     return clicked;
 }
 
-fn moved(drag: Drag, ctx: *const ymui.Context, point: ymui.event.Point) bool {
+fn moved(drag: Drag, ctx: *const titan.Context, point: titan.event.Point) bool {
     const distance = @max(@abs(point.x - drag.origin.x), @abs(point.y - drag.origin.y));
     return distance > ctx.metrics.line / 5;
 }
@@ -796,7 +796,7 @@ fn moved(drag: Drag, ctx: *const ymui.Context, point: ymui.event.Point) bool {
 fn draw_preview(
     files: *Files,
     gpa: std.mem.Allocator,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     width: f32,
     options: Options,
 ) Error!void {
@@ -810,13 +810,13 @@ fn draw_preview(
         if (std.fs.path.dirnamePosix(name)) |folder| {
             var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
             const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
+            _ = try titan.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
         } else {
-            _ = try ymui.label(ctx, @src(), name, .{ .color = .muted, .wrap = .none });
+            _ = try titan.label(ctx, @src(), name, .{ .color = .muted, .wrap = .none });
         }
         folder_box.end(ctx);
-        const btn_size = ymui.IconButton.side_of(&ctx.metrics, .default);
-        if (try ymui.IconButton.button(ctx, @src(), .copy, .{
+        const btn_size = titan.IconButton.side_of(&ctx.metrics, .default);
+        if (try titan.IconButton.button(ctx, @src(), .copy, .{
             .shape = .fixed,
             .side = btn_size,
             .tag = "copy_path",
@@ -830,11 +830,11 @@ fn draw_preview(
     } else if (std.fs.path.dirnamePosix(name)) |folder| {
         var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
         const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
-        _ = try ymui.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
+        _ = try titan.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
     }
     switch (files.preview) {
-        .loading => _ = try ymui.label(ctx, @src(), "Loading file…", .{}),
-        .unavailable => _ = try ymui.label(ctx, @src(), "Cannot read file", .{}),
+        .loading => _ = try titan.label(ctx, @src(), "Loading file…", .{}),
+        .unavailable => _ = try titan.label(ctx, @src(), "Cannot read file", .{}),
         .binary => |size| {
             var size_buf: [32]u8 = undefined;
             var buffer: [64]u8 = undefined;
@@ -843,10 +843,10 @@ fn draw_preview(
                 "Binary file, {s}",
                 .{size_text(&size_buf, size)},
             ) catch unreachable;
-            _ = try ymui.label(ctx, @src(), message, .{});
+            _ = try titan.label(ctx, @src(), message, .{});
         },
         .ready => |cut| {
-            if (cut) _ = try ymui.label(ctx, @src(), "Showing the start of this file", .{});
+            if (cut) _ = try titan.label(ctx, @src(), "Showing the start of this file", .{});
             if (ctx.metrics.unit == .pixel and MarkdownPreview.supports(name) and
                 files.source.items.len <= MarkdownPreview.BYTES_MAX)
             {
@@ -875,12 +875,12 @@ fn draw_preview(
     }
 }
 
-fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
+fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
     const list = try ctx.make_id(@src(), .none);
     const g: diff_body.Geometry = .of(ctx, font);
     const pixel = ctx.metrics.unit == .pixel;
     const vbar_gutter: f32 = if (pixel and files.has_vbar)
-        ymui.scroll.VerticalBar.gutter_width(ctx)
+        titan.scroll.VerticalBar.gutter_width(ctx)
     else
         0;
     const list_open = elements.open(ctx);
@@ -914,11 +914,11 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     const bar_id = try ctx.make_id(@src(), .none);
     const vbar_id = try ctx.make_id(@src(), .none);
     const list_target = ctx.target_of(list);
-    const visible: ymui.metrics.Rect = if (list_target) |target|
+    const visible: titan.metrics.Rect = if (list_target) |target|
         target.clip orelse target.box
     else
         .{};
-    const hbar_box: ymui.metrics.Rect = .{
+    const hbar_box: titan.metrics.Rect = .{
         .x = visible.x,
         .y = visible.y,
         .width = @max(0, visible.width - vbar_gutter),
@@ -937,12 +937,12 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     files.scroll_x = bar.offset;
     if (count > visible_rows) {
         files.body.first = @min(files.body.first, count -| visible_rows);
-        var vbar: ymui.scroll.VerticalBar = .{
+        var vbar: titan.scroll.VerticalBar = .{
             .offset = @floatFromInt(files.body.first),
             .view_height = @floatFromInt(visible_rows),
             .content_height = @floatFromInt(count),
         };
-        if (ymui.scroll.VerticalBar.drag(&files.vbar_grab, ctx, vbar_id, visible, &vbar)) {
+        if (titan.scroll.VerticalBar.drag(&files.vbar_grab, ctx, vbar_id, visible, &vbar)) {
             files.body.first = @intFromFloat(@round(vbar.offset));
         }
     }
@@ -965,7 +965,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     files.body.count = 0;
 
     if (files.pulse_pending) {
-        try ymui.animation.animate(ctx, @src(), list, 0, .{
+        try titan.animation.animate(ctx, @src(), list, 0, .{
             .from = 32,
             .to = 0,
             .duration_ms = REVEAL_MS,
@@ -974,7 +974,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         });
         files.pulse_pending = false;
     }
-    const pulse = try ymui.animation.animation_value(ctx, @src(), list, 0) orelse 0;
+    const pulse = try titan.animation.animation_value(ctx, @src(), list, 0) orelse 0;
     if (files.find.take()) |hit| {
         const above: u32 = @intFromFloat(@max(0, @floor(rows_end / (3 * g.pitch))));
         files.body.first = hit.row -| above;
@@ -1008,7 +1008,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         if (drawn >= VISIBLE_ROWS_MAX or y + g.pitch > rows_end) break;
         const row: u32 = @intCast(line);
         const start = files.lines.items[row];
-        const raw_line = ymui.markdown.clip_utf8(
+        const raw_line = titan.markdown.clip_utf8(
             sel.line_slice(files.source.items, files.lines.items, row),
             LINE_BYTES_MAX,
         );
@@ -1077,7 +1077,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     if (list_target) |target| {
         try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", hbar_box, ctx.hovered(target), bar);
         if (has_vbar) {
-            try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "file_vbar", visible, .{
+            try titan.scroll.VerticalBar.draw(ctx, vbar_id, "file_vbar", visible, .{
                 .offset = @floatFromInt(files.body.first),
                 .view_height = @floatFromInt(visible_rows),
                 .content_height = @floatFromInt(count),
@@ -1091,7 +1091,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
 }
 
 /// The x of the first drawn text command whose bytes are `bytes`, or null.
-fn text_x(list: ymui.command.Frame, bytes: []const u8) ?f32 {
+fn text_x(list: titan.command.Frame, bytes: []const u8) ?f32 {
     for (list.commands) |command| switch (command.kind) {
         .text => |text| {
             const slice = list.text[text.text.start..][0..text.text.len];
@@ -1193,7 +1193,7 @@ fn effective_indent_cols(
 }
 
 fn draw_indent_guides(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     source: []const u8,
     lines: []const u32,
     row: u32,
@@ -1206,7 +1206,7 @@ fn draw_indent_guides(
     advance: f32,
     scroll_x: f32,
     guide_w: f32,
-    rgba: ymui.command.Rgba,
+    rgba: titan.command.Rgba,
 ) Error!void {
     if (indent_step == 0 or advance <= 0) return;
     const indent_cols = effective_indent_cols(source, lines, row, raw_line);
@@ -1233,7 +1233,7 @@ fn selected_identifier(files: *const Files) ?[]const u8 {
     if (s.lines) return null;
     const count: u32 = if (files.lines.items.len > 1) @intCast(files.lines.items.len - 1) else 0;
     if (s.end.row >= count) return null;
-    const raw_line = ymui.markdown.clip_utf8(
+    const raw_line = titan.markdown.clip_utf8(
         sel.line_slice(files.source.items, files.lines.items, s.end.row),
         LINE_BYTES_MAX,
     );
@@ -1263,7 +1263,7 @@ fn selected_identifier(files: *const Files) ?[]const u8 {
 }
 
 fn draw_ident_matches(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     row: u32,
     raw_line: []const u8,
     ident: []const u8,
@@ -1274,7 +1274,7 @@ fn draw_ident_matches(
     pitch: f32,
     advance: f32,
     scroll_x: f32,
-    rgba: ymui.command.Rgba,
+    rgba: titan.command.Rgba,
 ) Error!void {
     if (ident.len == 0 or raw_line.len < ident.len or advance <= 0) return;
     var tree = elements.open(ctx);
@@ -1295,8 +1295,8 @@ fn draw_ident_matches(
                 if (start == slo and end == shi) continue;
             }
         }
-        const col_start = ymui.markdown.tab_fwd(raw_line, start);
-        const col_end = ymui.markdown.tab_fwd(raw_line, end);
+        const col_start = titan.markdown.tab_fwd(raw_line, start);
+        const col_end = titan.markdown.tab_fwd(raw_line, end);
         const raw_x0 = code_left + @as(f32, @floatFromInt(col_start)) * advance - scroll_x;
         const raw_x1 = code_left + @as(f32, @floatFromInt(col_end)) * advance - scroll_x;
         const x0 = @max(raw_x0, code_left);
@@ -1314,9 +1314,9 @@ fn draw_ident_matches(
 test "files view: a sideways wheel scrolls the code and the line numbers stay" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -1327,13 +1327,13 @@ test "files view: a sideways wheel scrolls the code and the line numbers stay" {
     try files.receive_source(gpa, src, src.len, &.{});
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
     var screen: Screen = .{ .files = &files };
     _ = try t.settle(ctx, &screen);
-    const before = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const before = try titan.renderer.run_frame(ctx, &t, &screen);
     const number = text_x(before, "1") orelse return error.TextNotFound;
     const code = text_x(before, "START" ++ wide) orelse return error.TextNotFound;
     // The list is as wide as its widest line: aim at the view's visible center.
@@ -1343,7 +1343,7 @@ test "files view: a sideways wheel scrolls the code and the line numbers stay" {
     _ = try t.settle(ctx, &screen);
     try testing.expect(files.scroll_x > 0);
     try testing.expect(ctx.find_tag("file_hbar") != null);
-    const after = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const after = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expectEqual(number, text_x(after, "1") orelse return error.TextNotFound);
     try testing.expectEqual(null, text_x(after, "START" ++ wide));
     var cut = false;
@@ -1382,9 +1382,9 @@ test "files view: size_text matches reference KB, MB, and GB formatting" {
 test "files view: pixel mode draws Refresh and Copy path icon buttons" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
     defer t.deinit();
 
     var files: Files = .{};
@@ -1393,7 +1393,7 @@ test "files view: pixel mode draws Refresh and Copy path icon buttons" {
 
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
@@ -1414,9 +1414,9 @@ test "files view: pixel mode draws Refresh and Copy path icon buttons" {
 test "files view: gutter line numbers and active line use Targino LineNr and CursorLineNr" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
     defer t.deinit();
 
     var files: Files = .{};
@@ -1429,17 +1429,17 @@ test "files view: gutter line numbers and active line use Targino LineNr and Cur
 
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
     var screen: Screen = .{ .files = &files };
     _ = try t.settle(ctx, &screen);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &t, &screen);
 
-    const dim_nr = comptime ymui.themes.hex("#493441");
-    const active_nr = comptime ymui.themes.hex("#a1495c");
-    const active_bg = comptime ymui.themes.hex("#291c28");
+    const dim_nr = comptime titan.themes.hex("#493441");
+    const active_nr = comptime titan.themes.hex("#a1495c");
+    const active_bg = comptime titan.themes.hex("#291c28");
     var found_dim = false;
     var found_active = false;
     var found_bg = false;
@@ -1471,16 +1471,16 @@ test "files view: gutter line numbers and active line use Targino LineNr and Cur
 test "files view: drawn colours of lua and zig operators, keyword.operator and delimiters" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
     defer t.deinit();
 
     const Role = ymir_client.wire.HighlightRole;
-    const op_color = comptime ymui.themes.hex("#794966");
+    const op_color = comptime titan.themes.hex("#794966");
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
@@ -1501,7 +1501,7 @@ test "files view: drawn colours of lua and zig operators, keyword.operator and d
     try files.receive_source(gpa, lua, lua.len, &lua_spans);
     var screen: Screen = .{ .files = &files };
     _ = try t.settle(ctx, &screen);
-    const lua_frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const lua_frame = try titan.renderer.run_frame(ctx, &t, &screen);
     for ([_][]const u8{ "=", "not", "~=", "==", ";" }) |tok| {
         var matched = false;
         for (lua_frame.commands) |cmd| {
@@ -1528,7 +1528,7 @@ test "files view: drawn colours of lua and zig operators, keyword.operator and d
     };
     try files.receive_source(gpa, zig, zig.len, &zig_spans);
     _ = try t.settle(ctx, &screen);
-    const zig_frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const zig_frame = try titan.renderer.run_frame(ctx, &t, &screen);
     for ([_][]const u8{ "=", ";" }) |tok| {
         var matched = false;
         for (zig_frame.commands) |cmd| {
@@ -1552,9 +1552,9 @@ test "files view: empty and loading states show action or spinner, never both" {
     const gpa = testing.allocator;
     const widths = [_]f32{ 320, 720 };
     for (widths) |w| {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = w, .height = 480 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = w, .height = 480 }, 1));
         defer t.deinit();
 
         var files: Files = .{};
@@ -1562,7 +1562,7 @@ test "files view: empty and loading states show action or spinner, never both" {
         const Screen = struct {
             files: *Files,
             width: f32,
-            pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            pub fn run(self: *@This(), c: *titan.Context) Error!void {
                 try self.files.draw(gpa, c, self.width, .{
                     .font = 0,
                     .focused = true,
@@ -1610,9 +1610,9 @@ test "files view: empty and loading states show action or spinner, never both" {
 test "files view menu: Escape and a click outside close it" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 480, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 480, .height = 480 }, 1));
     defer t.deinit();
 
     var files: Files = .{};
@@ -1621,7 +1621,7 @@ test "files view menu: Escape and a click outside close it" {
 
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw_menu(c);
             try self.files.draw(gpa, c, 480, .{
                 .font = 0,
@@ -1634,7 +1634,7 @@ test "files view menu: Escape and a click outside close it" {
     _ = try t.settle(ctx, &screen);
 
     for ([_]bool{ false, true }) |outside| {
-        const row = try ymui.testing.Testing.center_of(ctx, "files_path");
+        const row = try titan.testing.Testing.center_of(ctx, "files_path");
         try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = row } });
         _ = try t.settle(ctx, &screen);
         try testing.expect(files.menu != null);
@@ -1642,7 +1642,7 @@ test "files view menu: Escape and a click outside close it" {
 
         if (outside) {
             const card = ctx.box_of(ctx.find_tag("files_menu").?).?;
-            const point: ymui.event.Point = .{ .x = card.x + card.width + 40, .y = card.y };
+            const point: titan.event.Point = .{ .x = card.x + card.width + 40, .y = card.y };
             try t.click(point);
         } else {
             try t.press_key(.escape, .{});
@@ -1656,9 +1656,9 @@ test "files view menu: Escape and a click outside close it" {
 test "files vbar: source lines and clip stay clear of the vertical scrollbar" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 240 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 240 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -1675,18 +1675,18 @@ test "files vbar: source lines and clip stay clear of the vertical scrollbar" {
     try files.receive_source(gpa, buf.items, buf.items.len, &.{});
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
     var screen: Screen = .{ .files = &files };
     _ = try t.settle(ctx, &screen);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &t, &screen);
     const vbar = ctx.box_of(ctx.find_tag("file_vbar") orelse return error.MissingVbar).?;
     const line_box = ctx.box_of(ctx.find_tag("file_line_0") orelse return error.MissingLine).?;
     try testing.expect(line_box.x + line_box.width <= vbar.x);
     // Scissor active when drawing the code text must clip before the vertical bar.
-    var active_clip: ymui.metrics.Rect = .{};
+    var active_clip: titan.metrics.Rect = .{};
     var saw_code = false;
     for (frame.commands) |cmd| switch (cmd.kind) {
         .scissor_start => active_clip = cmd.box,
@@ -1709,9 +1709,9 @@ test "files vbar: source lines and clip stay clear of the vertical scrollbar" {
 test "files view: vertical scrollbar drag and gutter press do not start text selection" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 320, .height = 220 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 320, .height = 220 }, 1));
     defer t.deinit();
 
     var files: Files = .{};
@@ -1728,7 +1728,7 @@ test "files view: vertical scrollbar drag and gutter press do not start text sel
     try files.receive_source(gpa, buf.items, buf.items.len, &.{});
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw(gpa, c, 320, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
@@ -1736,12 +1736,12 @@ test "files view: vertical scrollbar drag and gutter press do not start text sel
     _ = try t.settle(ctx, &screen);
 
     const vbar = ctx.box_of(ctx.find_tag("file_vbar") orelse return error.MissingVbar).?;
-    const press_pt: ymui.metrics.Point = .{ .x = vbar.x + vbar.width * 0.5, .y = vbar.y + 4 };
+    const press_pt: titan.metrics.Point = .{ .x = vbar.x + vbar.width * 0.5, .y = vbar.y + 4 };
     try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press_pt } });
     _ = try t.settle(ctx, &screen);
     try testing.expectEqual(@as(?@TypeOf(files.body.selection.?), null), files.body.selection);
 
-    const drag_pt: ymui.metrics.Point = .{ .x = vbar.x - 40, .y = vbar.y + vbar.height * 0.6 };
+    const drag_pt: titan.metrics.Point = .{ .x = vbar.x - 40, .y = vbar.y + vbar.height * 0.6 };
     try t.push(.{ .motion = .{ .button = .left, .position = drag_pt } });
     _ = try t.settle(ctx, &screen);
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = drag_pt } });
@@ -1754,9 +1754,9 @@ test "files view: vertical scrollbar drag and gutter press do not start text sel
 test "files view: tree rows render file-type icons for zig and markdown files" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 400, .height = 240 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 400, .height = 240 }, 1));
     defer t.deinit();
 
     var files: Files = .{};
@@ -1764,13 +1764,13 @@ test "files view: tree rows render file-type icons for zig and markdown files" {
     files.receive(&.{ "README.md", "main.zig" });
     const Screen = struct {
         files: *Files,
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.files.draw_tree_view(c, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
     var screen: Screen = .{ .files = &files };
     _ = try t.settle(ctx, &screen);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &t, &screen);
     var saw_zig = false;
     var saw_md = false;
     for (frame.commands) |*cmd| {

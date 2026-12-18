@@ -3,19 +3,19 @@
 //! Reference: `a0301b53d:src/gui/app_images.odin` and `a0301b53d:src/gui/app_img_load.odin`.
 const ImagePipeline = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const Images = @import("Images.zig");
 const PathCache = @import("PathCache.zig");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 
 const Allocator = std.mem.Allocator;
 const Timeline = ymir_client.timeline.Timeline;
 const RowView = ymir_client.timeline.RowView;
 const assert = std.debug.assert;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Gap = ymui.components.Gap;
+const Gap = titan.components.Gap;
 
 /// Textures kept in cache before unused entries are evicted at the next frame start.
 pub const CACHE_MAX: u32 = 24;
@@ -67,14 +67,14 @@ pub const Dims = union(enum) {
 };
 
 pub const CacheEntry = struct {
-    source: ?ymui.command.ImageId = null,
+    source: ?titan.command.ImageId = null,
     width: u32 = 0,
     height: u32 = 0,
     loading: bool = false,
     used: u64 = 0,
     retry_at_ms: u64 = 0,
     tries: u32 = 0,
-    failure: ?ymui.images.Failure = null,
+    failure: ?titan.images.Failure = null,
 
     pub fn failure_label(entry: CacheEntry) []const u8 {
         return if (entry.failure) |reason| reason.label() else "Image data unavailable";
@@ -83,13 +83,13 @@ pub const CacheEntry = struct {
 
 pub const LoadResult = union(enum) {
     ready: struct {
-        source: ymui.command.ImageId,
+        source: titan.command.ImageId,
         width: u32,
         height: u32,
     },
     failed: struct {
         retryable: bool = false,
-        reason: ?ymui.images.Failure = null,
+        reason: ?titan.images.Failure = null,
     },
 };
 
@@ -135,7 +135,7 @@ pub const RefsAt = struct {
 };
 
 pub const ReadError = Allocator.Error || error{ TooLarge, Unreadable };
-pub const DrawError = ymui.context.Error || Allocator.Error;
+pub const DrawError = titan.context.Error || Allocator.Error;
 
 /// Cached textures keyed by owned source string.
 cache: std.StringHashMapUnmanaged(CacheEntry) = .empty,
@@ -975,7 +975,7 @@ pub fn thumb_size(
 pub fn draw_row(
     pipeline: *ImagePipeline,
     gpa: Allocator,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     scope: u64,
     srcs: []const []const u8,
     emit: bool,
@@ -1026,7 +1026,7 @@ pub fn draw_row(
 pub fn draw_thumb(
     pipeline: *ImagePipeline,
     gpa: Allocator,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     scope: u64,
     src: []const u8,
     emit: bool,
@@ -1067,7 +1067,7 @@ pub fn draw_thumb(
     // tooltip opens above the top-right button so it does not overlap the thumbnail).
     const frame_id = try ctx.make_id(@src(), .{ .number = key_hash ^ 1 });
     const hide_id = try ctx.make_id(@src(), .{ .number = key_hash ^ 2 });
-    const hide_hit = try ymui.element.interact(ctx, @src(), hide_id, .{ .tab = null });
+    const hide_hit = try titan.element.interact(ctx, @src(), hide_id, .{ .tab = null });
     const frame_hot = if (ctx.target_of(frame_id)) |target| ctx.hovered(target) else false;
     const hot = frame_hot or hide_hit.hovered;
     const show_hide = !entry.loading and sz.known and (hot or entry.source == null);
@@ -1079,13 +1079,13 @@ pub fn draw_thumb(
         .border_color(if (shown and hot) .border_focus else .border)
         .justify_center().items_center());
     if (entry.loading or !sz.known) {
-        _ = try ymui.label(ctx, @src(), "Loading image", .{
+        _ = try titan.label(ctx, @src(), "Loading image", .{
             .role = .small,
             .color = .muted,
             .wrap = .none,
         });
     } else if (entry.source) |img_id| {
-        _ = try ymui.image(ctx, @src(), .{
+        _ = try titan.image(ctx, @src(), .{
             .width = sz.width,
             .height = sz.height,
             .source = img_id,
@@ -1097,7 +1097,7 @@ pub fn draw_thumb(
             .alt = "Can't open this image",
         });
     } else {
-        _ = try ymui.label(ctx, @src(), entry.failure_label(), .{
+        _ = try titan.label(ctx, @src(), entry.failure_label(), .{
             .role = .small,
             .color = .muted,
             .wrap = .none,
@@ -1115,13 +1115,13 @@ pub fn draw_thumb(
             base.bg(.background).fill_alpha_max(if (hide_hit.hovered) 200 else 140)
         else
             base.bg(if (hide_hit.hovered) .hover else .none);
-        const icon_color: ymui.command.ColorToken = if (hide_hit.hovered or shown)
+        const icon_color: titan.command.ColorToken = if (hide_hit.hovered or shown)
             .strong
         else
             .muted;
-        try frame.lower(ctx, styled.child(elements.text(ymui.command.Icon.close.glyph())
+        try frame.lower(ctx, styled.child(elements.text(titan.command.Icon.close.glyph())
             .icon(.close).icon_size(.small).text_color(icon_color).whitespace_nowrap()));
-        try ymui.Tooltip.new(hide_id).text("Hide from chat").side(.above).show(ctx);
+        try titan.Tooltip.new(hide_id).text("Hide from chat").side(.above).show(ctx);
         if (hide_hit.fired()) {
             _ = try pipeline.toggle(gpa, false, scope, src);
             ctx.refresh(@src());
@@ -1140,7 +1140,7 @@ pub fn draw_thumb(
 }
 
 /// The width of the thumbnail border on each side of the image.
-fn thumb_border(ctx: *const ymui.Context) f32 {
+fn thumb_border(ctx: *const titan.Context) f32 {
     return @floatFromInt(ctx.metrics.border(.thin));
 }
 
@@ -1148,17 +1148,17 @@ fn thumb_border(ctx: *const ymui.Context) f32 {
 /// reference: src/gui/app_images.odin:596 (`img_caption`)
 pub fn draw_caption(
     pipeline: *ImagePipeline,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     src: []const u8,
     item: u32,
     width: f32,
     right_aligned: bool,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     var name_buf: [256]u8 = undefined;
     const named = pipeline.image_name(&name_buf, src) orelse return;
     const elsewhere = named.item != item;
     const id = try ctx.make_id(@src(), .{ .number = std.hash.Wyhash.hash(item, src) });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{
+    const hit = try titan.element.interact(ctx, @src(), id, .{
         .tab = null,
         .disabled = !elsewhere,
     });
@@ -1173,7 +1173,7 @@ pub fn draw_caption(
         "Go to the message where it first appears"
     else
         "First appears in this message";
-    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+    try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     if (elsewhere and hit.fired()) {
         pipeline.goto_item(named.item);
         ctx.refresh(@src());
@@ -1250,8 +1250,8 @@ pub fn zoom_around_pointer(
 /// Handle trackpad pinch-to-zoom and Cmd/Ctrl + wheel zoom inside the image preview viewport.
 pub fn take_preview_zoom(
     pipeline: *ImagePipeline,
-    ctx: *ymui.Context,
-    box: ymui.metrics.Rect,
+    ctx: *titan.Context,
+    box: titan.metrics.Rect,
     img_w: f32,
     img_h: f32,
     fit: f32,
@@ -1325,7 +1325,7 @@ pub fn viewport_placement(
     zoom: f32,
     at_x: f32,
     at_y: f32,
-) ?ymui.images.Placement {
+) ?titan.images.Placement {
     if (view_width <= 0 or view_height <= 0 or img_width <= 0 or img_height <= 0 or zoom <= 0) {
         return null;
     }

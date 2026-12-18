@@ -1,17 +1,17 @@
 //! Second line of a sidebar subagent row: lifecycle status, plan progress hover, and verified
 //! git worktree patch counts (+N -M or "—").
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const plan_view = @import("plan_view.zig");
 const subagent_activity = @import("subagent_activity.zig");
 const subagent_tabs = @import("subagent_tabs.zig");
 const card_associations = @import("card_associations.zig");
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const ColorToken = ymui.command.ColorToken;
+const ColorToken = titan.command.ColorToken;
 const Snapshot = subagent_activity.Snapshot;
 
 pub const COUNT_TIP =
@@ -40,7 +40,7 @@ pub const WaitingKind = enum(u8) {
         };
     }
 
-    pub fn icon(kind: WaitingKind) ymui.command.Icon {
+    pub fn icon(kind: WaitingKind) titan.command.Icon {
         return switch (kind) {
             .approval => .shield,
             .ask_user => .circle_alert,
@@ -288,7 +288,7 @@ pub fn format_detail(
         if (diff.added != 0 or diff.deleted != 0) {
             var add_num: [32]u8 = undefined;
             var del_num: [32]u8 = undefined;
-            const DiffStat = ymui.components.DiffStat;
+            const DiffStat = titan.components.DiffStat;
             const add_s = DiffStat.compact_count(&add_num, @intCast(@max(0, diff.added)));
             const del_s = DiffStat.compact_count(&del_num, @intCast(@max(0, diff.deleted)));
             added = std.mem.print(&bufs.added, "+{s}", .{add_s}) catch "";
@@ -344,7 +344,7 @@ pub fn draw(
     status_indent: f32,
     gap_run: f32,
     col_width: f32,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     var bufs: DetailBuffers = .{};
     const detail = format_detail(snapshot, diff, base_color, &bufs);
     const counts_w = (if (detail.added.len > 0) ctx.text_size(.mono, detail.added).width else 0) +

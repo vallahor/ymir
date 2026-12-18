@@ -1,19 +1,19 @@
 //! Open an image from a chip or transcript without moving the edit caret.
 const ImagePreview = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const Images = @import("Images.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
 const text_of = elements.text;
 const diff_view = @import("diff_view.zig");
 const Allocator = std.mem.Allocator;
-const Error = ymui.context.Error;
+const Error = titan.context.Error;
 pub const DrawError = Error || Allocator.Error;
 
-const Target = struct { id: ymui.Id, image: Images.ImageId };
-pub const Display = struct { source: ymui.command.ImageId, size: ymui.metrics.Size };
+const Target = struct { id: titan.Id, image: Images.ImageId };
+pub const Display = struct { source: titan.command.ImageId, size: titan.metrics.Size };
 
 const TARGETS_MAX = 64;
 targets: [TARGETS_MAX]Target = undefined,
@@ -24,13 +24,13 @@ shown: bool = false,
 active: ?Images.ImageId = null,
 pixels: [Images.STORAGE_COUNT_MAX]?Display = @splat(null),
 
-pub fn add(preview: *ImagePreview, id: ymui.Id, image: Images.ImageId) void {
+pub fn add(preview: *ImagePreview, id: titan.Id, image: Images.ImageId) void {
     if (preview.count == preview.targets.len) return;
     preview.targets[preview.count] = .{ .id = id, .image = image };
     preview.count += 1;
 }
 
-pub fn take_input(preview: *ImagePreview, ctx: *ymui.Context, available: bool) bool {
+pub fn take_input(preview: *ImagePreview, ctx: *titan.Context, available: bool) bool {
     defer preview.count = 0;
     if (!available) {
         preview.menu = null;
@@ -53,10 +53,10 @@ pub fn take_input(preview: *ImagePreview, ctx: *ymui.Context, available: bool) b
     return false;
 }
 
-pub fn draw_menu(preview: *ImagePreview, ctx: *ymui.Context) Error!void {
+pub fn draw_menu(preview: *ImagePreview, ctx: *titan.Context) Error!void {
     const chip = preview.menu orelse return;
     var open = true;
-    const result = try ymui.Menu.new().side(.above).show(ctx, @src(), chip.id, &open, &.{
+    const result = try titan.Menu.new().side(.above).show(ctx, @src(), chip.id, &open, &.{
         .{ .label = "Open in panel" },
     });
     if (result.picked != null) preview.request = chip.image;
@@ -67,11 +67,11 @@ pub fn draw_menu(preview: *ImagePreview, ctx: *ymui.Context) Error!void {
 /// `piece` is the line of `whole` to draw: an image is "Image n", its number in the whole text.
 pub fn draw_queue(
     preview: *ImagePreview,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     images: *const Images,
     whole: []const u8,
-    piece: ymui.text_wrap.Piece,
-    color: ymui.command.ColorToken,
+    piece: titan.text_wrap.Piece,
+    color: titan.command.ColorToken,
 ) Error!void {
     const text = whole[piece.start..piece.end];
     var from: u32 = 0;
@@ -80,7 +80,7 @@ pub fn draw_queue(
         const chip = images.next_chip(text, from) orelse break;
         from = chip.end;
         const image = images.image_id(text[chip.start..chip.end]) orelse continue;
-        if (copied < chip.start) _ = try ymui.label(ctx, @src(), text[copied..chip.start], .{
+        if (copied < chip.start) _ = try titan.label(ctx, @src(), text[copied..chip.start], .{
             .key = .{ .number = copied },
             .color = color,
             .wrap = .none,
@@ -110,7 +110,7 @@ pub fn draw_queue(
         }
         copied = chip.end;
     }
-    if (copied < text.len) _ = try ymui.label(ctx, @src(), text[copied..], .{
+    if (copied < text.len) _ = try titan.label(ctx, @src(), text[copied..], .{
         .color = color,
         .wrap = .none,
     });
@@ -123,7 +123,7 @@ pub fn draw(
     preview: *ImagePreview,
     gpa: Allocator,
     pipeline: *ImagePipeline,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     width: f32,
 ) DrawError!void {
     if (pipeline.tabs.items.len > 0) {
@@ -137,14 +137,14 @@ pub fn draw(
             .child(div().w(.grow).h(.grow))
             .child(text_of("Fit").text_role(.small)));
         defer row.end(ctx);
-        if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
+        if (try titan.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
             preview.shown = false;
             ctx.refresh(@src());
         }
     }
     const body_width = @max(1, width);
     const display = if (preview.active) |id| preview.pixels[@backingInt(id)] else null;
-    _ = try ymui.image(ctx, @src(), .{
+    _ = try titan.image(ctx, @src(), .{
         .width = body_width,
         .height = @max(1, @min(body_width, ctx.metrics.size.height / 2)),
         .source = if (display) |pixels| pixels.source else null,
@@ -157,7 +157,7 @@ fn draw_tabs(
     preview: *ImagePreview,
     gpa: Allocator,
     pipeline: *ImagePipeline,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     width: f32,
 ) DrawError!void {
     const body_width = @max(1, width);
@@ -170,7 +170,7 @@ fn draw_tabs(
     for (pipeline.tabs.items, 0..) |tab, idx| {
         var label_buf: [256]u8 = undefined;
         const tab_id = try ctx.make_id(@src(), .{ .number = idx });
-        try tree.lower(ctx, ymui.components.Tab.new(
+        try tree.lower(ctx, titan.components.Tab.new(
             pipeline.tab_name(&label_buf, tab.src),
             .{
                 .active = std.mem.eql(u8, tab.src, pipeline.panel),
@@ -178,14 +178,14 @@ fn draw_tabs(
                 .join = if (idx == 0) .flush_left else .curved,
             },
         ).with_id(tab_id).tag("image_tab"));
-        switch (ymui.components.Tab.action(ctx, tab_id)) {
+        switch (titan.components.Tab.action(ctx, tab_id)) {
             .none => {},
             .select => switch_idx = idx,
             .close => close_idx = idx,
         }
     }
     try tree.lower(ctx, div().w(.grow).h(.grow));
-    if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
+    if (try titan.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
         preview.shown = false;
         pipeline.panel_on = false;
         ctx.refresh(@src());
@@ -214,7 +214,7 @@ fn draw_tabs(
 
     const scale = @max(1, ctx.metrics.density);
     var actual_zoom: f32 = 1;
-    var placement: ?ymui.images.Placement = null;
+    var placement: ?titan.images.Placement = null;
     if (entry.source != null and entry.width > 0 and entry.height > 0) {
         const img_w: f32 = @floatFromInt(entry.width);
         const img_h: f32 = @floatFromInt(entry.height);
@@ -245,7 +245,7 @@ fn draw_tabs(
         .items_center());
     const unreadable = if (pipeline.dims_of(active_src)) |d| d == .unreadable else false;
     const loading = entry.loading and entry.source == null and !unreadable;
-    _ = try ymui.image(ctx, @src(), .{
+    _ = try titan.image(ctx, @src(), .{
         .width = body_width,
         .height = vp_h,
         .source = entry.source,
@@ -269,7 +269,7 @@ fn draw_tabs(
     const goto_target = if (named) |n| n.item else pipeline.panel_item;
     if (goto_target) |item| {
         const src_id = try ctx.make_id(@src(), .none);
-        const src_hit = try ymui.element.interact(ctx, @src(), src_id, .{ .tab = null });
+        const src_hit = try titan.element.interact(ctx, @src(), src_id, .{ .tab = null });
         if (src_hit.clicked) {
             pipeline.goto_item(item);
             ctx.refresh(@src());
@@ -277,13 +277,13 @@ fn draw_tabs(
         try bar.lower(ctx, div().with_id(src_id).semantic(.button).px(.xs).rounded(.inner)
             .bg(if (src_hit.hovered) .hover else .none)
             .child(text_of(caption).text_role(.small).text_color(.accent).whitespace_nowrap()));
-        try ymui.Tooltip.new(src_id).text("Go to its message").side(.above).show(ctx);
+        try titan.Tooltip.new(src_id).text("Go to its message").side(.above).show(ctx);
     } else {
         try bar.lower(ctx, text_of(caption).text_role(.small).text_color(.muted)
             .whitespace_nowrap());
     }
     try bar.lower(ctx, div().w(.grow).h(.grow));
-    if (try ymui.Button.wide(ctx, @src(), "Fit", .{ .variant = .subtle })) {
+    if (try titan.Button.wide(ctx, @src(), "Fit", .{ .variant = .subtle })) {
         pipeline.zoom = 0;
         pipeline.at_x = 0;
         pipeline.at_y = 0;
@@ -297,8 +297,8 @@ fn draw_tabs(
 
 fn handle_viewport_input(
     pipeline: *ImagePipeline,
-    ctx: *ymui.Context,
-    box: ymui.metrics.Rect,
+    ctx: *titan.Context,
+    box: titan.metrics.Rect,
     img_w: f32,
     img_h: f32,
     fit: f32,

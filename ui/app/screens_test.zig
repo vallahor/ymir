@@ -3,7 +3,7 @@
 //! snapshot with markdown, nested tool calls and an open call, and the patches of edits.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const timeline_view = @import("timeline_view.zig");
@@ -11,9 +11,9 @@ const toasts_file = @import("toasts.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
 const App = app_file.App;
 const gpa = testing.allocator;
 
@@ -41,7 +41,9 @@ fn fixed_app(app: *App) !void {
     try app.set_current("s_beta");
 }
 
-const ctrl_b: ymui.event.Data = .{ .key = .{ .code = .codepoint, .codepoint = 'b', .mods = .{ .ctrl = true } } };
+const ctrl_b: titan.event.Data = .{
+    .key = .{ .code = .codepoint, .codepoint = 'b', .mods = .{ .ctrl = true } },
+};
 
 /// The record of the sidebar frame at `frame_metrics`, after Ctrl+B when `toggle`.
 fn sidebar_frame(comptime name: []const u8, frame_metrics: Metrics, toggle: bool) !void {
@@ -107,7 +109,7 @@ test "app sidebar: a narrow pixel card keeps its allocated width" {
     try testing.expectEqual(clipped_card.width, (try box_of(ctx, "sidebar")).width);
     try testing.expect(toolbar.width > clipped_card.width);
     try testing.expectEqual(
-        ymui.IconButton.DEFAULT_SIDE,
+        titan.IconButton.DEFAULT_SIDE,
         (try box_of(ctx, "side_new_session")).width,
     );
 }
@@ -121,11 +123,11 @@ test "app sidebar: the search row follows the list's edges, its top gap equals i
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
-    var search_icon: ?ymui.metrics.Rect = null;
-    var pen_icon: ?ymui.metrics.Rect = null;
-    var folder_icon: ?ymui.metrics.Rect = null;
-    var chevron_icon: ?ymui.metrics.Rect = null;
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
+    var search_icon: ?titan.metrics.Rect = null;
+    var pen_icon: ?titan.metrics.Rect = null;
+    var folder_icon: ?titan.metrics.Rect = null;
+    var chevron_icon: ?titan.metrics.Rect = null;
     for (frame.commands) |*cmd| {
         if (cmd.kind != .text) continue;
         const data = frame.user_data(cmd) orelse continue;
@@ -224,7 +226,7 @@ test "open folder route: the icon and shortcut request the same chooser" {
     try testing.expect(app.current() == null);
     try testing.expectEqual(app_file.Intent.none, app.take_intent());
 
-    const mods: ymui.event.Modifiers = .{ .super = true };
+    const mods: titan.event.Modifiers = .{ .super = true };
     try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'o', .mods = mods } });
     _ = try t.settle(ctx, &app);
     try testing.expect(app.take_folder_picker());
@@ -414,7 +416,7 @@ test "sidebar: rows keep the menu row gap and the hover fill keeps the card inse
         const gap = m.gap(.menu_row_gap);
         const inset = m.gap(.menu_hover_inset);
         var pairs: u32 = 0;
-        var above: ?ymui.metrics.Rect = null;
+        var above: ?titan.metrics.Rect = null;
         for (app.side.lines()) |item| {
             var buffer: [32]u8 = undefined;
             const tag = fill_row_tag(item.line, &buffer) orelse {
@@ -621,7 +623,7 @@ fn click_apart(
     ctx: *Context,
     app: *App,
     tag: []const u8,
-    button: ymui.event.MouseButton,
+    button: titan.event.MouseButton,
 ) !void {
     const at = try Testing.center_of(ctx, tag);
     try t.push(.{ .motion = .{ .position = at } });
@@ -727,7 +729,7 @@ test "sidebar: a fixture with an unknown session or project is refused" {
 }
 
 /// The box of the element with `tag` in the last layout.
-fn box_of(ctx: *const Context, tag: []const u8) !ymui.metrics.Rect {
+fn box_of(ctx: *const Context, tag: []const u8) !titan.metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.TagNotFound;
 }
@@ -740,7 +742,7 @@ test "app frame: the host status strip keeps the composer inside the window" {
     defer app.deinit();
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    const size: ymui.metrics.Size = .{ .width = 960, .height = 525 };
+    const size: titan.metrics.Size = .{ .width = 960, .height = 525 };
     var t: Testing = .init(gpa, .pixels(size, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
@@ -756,7 +758,7 @@ test "app frame: the host status strip keeps the composer inside the window" {
     try testing.expect(area.y + area.height <= size.height);
 }
 
-fn command_key(codepoint: u21) ymui.event.Data {
+fn command_key(codepoint: u21) titan.event.Data {
     return .{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = .{ .super = true } } };
 }
 
@@ -936,7 +938,7 @@ test "empty center panel: hint and tab underline at both scales" {
         _ = try t.settle(ctx, &app);
         const theme = &ctx.options.theme;
         theme.colors.set(.pane_border, theme.rgba(.border));
-        _ = try ymui.renderer.run_frame(ctx, &t, &app);
+        _ = try titan.renderer.run_frame(ctx, &t, &app);
         const view = try box_of(ctx, "start_view");
         try testing.expect(view.height > 400);
         try testing.expectEqual(null, app.current());
@@ -955,7 +957,7 @@ test "empty center panel: hint and tab underline at both scales" {
         try app.set_sessions(&.{.{ .id = "s_empty", .title = "Empty", .status = .idle }});
         try app.set_current("s_empty");
         _ = try t.settle(ctx, &app);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const frame = try titan.renderer.run_frame(ctx, &t, &app);
         const strip = try box_of(ctx, "center_tabs");
         const tab = try box_of(ctx, "main_tab");
         const track = try box_of(ctx, "timeline");
@@ -972,10 +974,10 @@ test "empty center panel: hint and tab underline at both scales" {
 }
 
 fn expect_tab_underline_ink(
-    frame: *const ymui.command.Frame,
-    theme: *const ymui.command.Theme,
-    body: ymui.metrics.Rect,
-    line: ymui.metrics.Rect,
+    frame: *const titan.command.Frame,
+    theme: *const titan.command.Theme,
+    body: titan.metrics.Rect,
+    line: titan.metrics.Rect,
 ) !void {
     var lines: u32 = 0;
     for (frame.commands) |command| switch (command.kind) {
@@ -996,10 +998,10 @@ fn expect_tab_underline_ink(
 }
 
 fn expect_empty_panel_ink(
-    frame: *const ymui.command.Frame,
-    theme: *const ymui.command.Theme,
-    track: ymui.metrics.Rect,
-    line: ymui.metrics.Rect,
+    frame: *const titan.command.Frame,
+    theme: *const titan.command.Theme,
+    track: titan.metrics.Rect,
+    line: titan.metrics.Rect,
 ) !void {
     var hints: u32 = 0;
     var lines: u32 = 0;
@@ -1210,13 +1212,13 @@ test "timeline: only a visible running tool verb shimmers" {
     t.frame_ms = 0;
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), " · 1 running\"") != null);
-    const folded = try ymui.renderer.run_frame(ctx, &t, &app);
+    const folded = try titan.renderer.run_frame(ctx, &t, &app);
     for (folded.commands) |item| {
         if (item.kind == .custom) try testing.expect(item.kind.custom != .shimmer);
     }
     app.view.toggle_group(0);
     _ = try t.settle(ctx, &app);
-    const active = try ymui.renderer.run_frame(ctx, &t, &app);
+    const active = try titan.renderer.run_frame(ctx, &t, &app);
     var overlays: u32 = 0;
     for (active.commands) |item| {
         if (item.kind != .custom or item.kind.custom != .shimmer) continue;
@@ -1228,7 +1230,7 @@ test "timeline: only a visible running tool verb shimmers" {
     try testing.expect(std.mem.find(u8, t.recorded(), "color=tool \"Ran\"") != null);
     ctx.reduce_motion = true;
     _ = try t.settle(ctx, &app);
-    const still = try ymui.renderer.run_frame(ctx, &t, &app);
+    const still = try titan.renderer.run_frame(ctx, &t, &app);
     for (still.commands) |item| {
         if (item.kind == .custom) try testing.expect(item.kind.custom != .shimmer);
     }
@@ -1261,7 +1263,7 @@ test "timeline: show work fold and script rows" {
     try testing.expect(std.mem.find(u8, t.recorded(), caption) != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") == null);
     const list = try box_of(ctx, "timeline");
-    const click: ymui.metrics.Point = .{ .x = list.x + 3, .y = list.y + 1.5 };
+    const click: titan.metrics.Point = .{ .x = list.x + 3, .y = list.y + 1.5 };
     try t.click(click);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work · 3 tools") != null);
@@ -1757,7 +1759,7 @@ test "app timeline: Run on a shell block types its command into a terminal" {
 }
 
 fn click_label(t: *Testing, ctx: *Context, app: *App, label: []const u8) !void {
-    const frame = try ymui.renderer.run_frame(ctx, t, app);
+    const frame = try titan.renderer.run_frame(ctx, t, app);
     for (frame.commands) |command| {
         if (command.kind != .text) continue;
         if (!std.mem.eql(u8, frame.bytes(command.kind.text.text), label)) continue;
@@ -1918,9 +1920,9 @@ const WideMeasure = struct {
 
     pub fn measure_text(
         measure: *WideMeasure,
-        _: ymui.metrics.TextRole,
+        _: titan.metrics.TextRole,
         bytes: []const u8,
-    ) ymui.metrics.Size {
+    ) titan.metrics.Size {
         measure.calls += 1;
         var cells: f32 = 0;
         var view = std.unicode.Utf8View.initUnchecked(bytes);
@@ -1988,9 +1990,9 @@ fn with_hunks(app: *App) !void {
 
 fn surface_color(
     ctx: *const Context,
-    frame: *const ymui.command.Frame,
+    frame: *const titan.command.Frame,
     tag: []const u8,
-) !ymui.command.Rgba {
+) !titan.command.Rgba {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     for (frame.commands) |*cmd| {
         if (cmd.kind != .rectangle) continue;
@@ -2003,9 +2005,9 @@ fn surface_color(
 /// The panel body spans the full card width below its tabs.
 fn panel_color(
     ctx: *const Context,
-    frame: *const ymui.command.Frame,
+    frame: *const titan.command.Frame,
     tag: []const u8,
-) !ymui.command.Rgba {
+) !titan.command.Rgba {
     const pane = try box_of(ctx, tag);
     for (frame.commands) |*cmd| {
         if (cmd.kind != .rectangle) continue;
@@ -2017,7 +2019,7 @@ fn panel_color(
     return error.MissingFill;
 }
 
-fn surface_value(color: ymui.command.Rgba) u32 {
+fn surface_value(color: titan.command.Rgba) u32 {
     return (@as(u32, color.r) << 24) |
         (@as(u32, color.g) << 16) |
         (@as(u32, color.b) << 8) |
@@ -2049,13 +2051,13 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
     try record.writer.writeAll(
         "theme chat diff diff_header title composer sidebar_search bubble code settings_search\n",
     );
-    const themes = ymui.themes;
+    const themes = titan.themes;
     for (std.enums.values(themes.ThemeId)) |id| {
         if (!themes.listed(id, .window)) continue;
         const name = themes.id_name(id);
         app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
         _ = try t.settle(ctx, &app);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const frame = try titan.renderer.run_frame(ctx, &t, &app);
         const chat = try panel_color(ctx, &frame, "center_card");
         const diff = try panel_color(ctx, &frame, "diff_view");
         const title = try surface_color(ctx, &frame, "title");
@@ -2075,7 +2077,7 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
         try testing.expect(!std.meta.eql(chat, bubble));
         app.settings_window.open();
         _ = try t.settle(ctx, &app);
-        const settings_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const settings_frame = try titan.renderer.run_frame(ctx, &t, &app);
         const settings_search = try surface_color(ctx, &settings_frame, "settings_search");
         try testing.expectEqual(bubble, settings_search);
         app.settings_window.shown = false;
@@ -2111,13 +2113,13 @@ test "app Diff: the file header hover overlays only a 3 px stripe at alpha 61" {
     const file = try box_of(ctx, "file_0");
     try t.move_to(ctx, "file_0");
     _ = try t.settle(ctx, &app);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
     var expected = ctx.options.theme.rgba(.text);
     expected.a = 61;
     var count: u32 = 0;
     for (frame.commands) |cmd| {
         if (cmd.kind != .rectangle or !std.meta.eql(cmd.kind.rectangle.color, expected)) continue;
-        try testing.expectEqual(ymui.metrics.Rect{
+        try testing.expectEqual(titan.metrics.Rect{
             .x = file.x,
             .y = file.y,
             .width = 3,
@@ -2132,8 +2134,8 @@ test "app Diff: the file header hover overlays only a 3 px stripe at alpha 61" {
 
 fn record_diff_row(
     writer: *std.Io.Writer,
-    frame: *const ymui.command.Frame,
-    row: ymui.metrics.Rect,
+    frame: *const titan.command.Frame,
+    row: titan.metrics.Rect,
 ) !void {
     for (frame.commands) |command| {
         if (command.kind != .rectangle) continue;
@@ -2148,11 +2150,11 @@ fn record_diff_row(
 }
 
 fn expect_diff_ink(
-    frame: *const ymui.command.Frame,
-    row: ymui.metrics.Rect,
+    frame: *const titan.command.Frame,
+    row: titan.metrics.Rect,
     bytes: []const u8,
-    color: ymui.command.Rgba,
-    code: ymui.command.CodeRole,
+    color: titan.command.Rgba,
+    code: titan.command.CodeRole,
 ) !void {
     for (frame.commands) |*command| {
         if (command.box.x < row.x or command.box.y < row.y) continue;
@@ -2184,7 +2186,7 @@ test "app Diff pixels: one change tint under the gutter divider" {
     for ([_][]const u8{ "targino", "catppuccin_mocha", "github_light" }) |name| {
         app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
         _ = try t.settle(ctx, &app);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const frame = try titan.renderer.run_frame(ctx, &t, &app);
         const panel = try panel_color(ctx, &frame, "diff_view");
         try testing.expectEqual(ctx.options.theme.rgba(.surface), panel);
         try record.writer.print("{s} surface={x:0>8}\n", .{ name, surface_value(panel) });
@@ -2192,12 +2194,12 @@ test "app Diff pixels: one change tint under the gutter divider" {
         const kinds = [_][]const u8{ "context", "remove", "add" };
         const theme = &ctx.options.theme;
         const context_ink = if (std.mem.eql(u8, name, "targino"))
-            ymui.command.Rgba{ .r = 0x49, .g = 0x34, .b = 0x41, .a = 255 }
+            titan.command.Rgba{ .r = 0x49, .g = 0x34, .b = 0x41, .a = 255 }
         else
             theme.rgba(.faint_text);
         const numbers = [_][]const u8{ "1", "2", "2" };
         // Targino takes its Zed hunk inks (lesson 143); the other themes keep danger and success.
-        const inks = [_]ymui.command.Rgba{
+        const inks = [_]titan.command.Rgba{
             context_ink,
             theme.diff_remove_ink orelse theme.rgba(.danger),
             theme.diff_add_ink orelse theme.rgba(.success),
@@ -2234,7 +2236,7 @@ test "app Diff gap shows its unmodified line count at the code column" {
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
     const theme = &ctx.options.theme;
     const labels = [_][]const u8{ "2 unmodified lines", "14 unmodified lines" };
     const gaps = [_][]const u8{ "diff_line_0", "diff_line_5" };
@@ -2295,7 +2297,7 @@ test "app Diff gap centers three dots above the bottom border in each theme" {
     for ([_][]const u8{ "targino", "catppuccin_mocha", "github_light" }) |name| {
         app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
         _ = try t.settle(ctx, &app);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const frame = try titan.renderer.run_frame(ctx, &t, &app);
         const gap = try box_of(ctx, "diff_line_2");
         const theme = &ctx.options.theme;
         const fill = try surface_color(ctx, &frame, "diff_line_2");
@@ -2589,7 +2591,7 @@ test "app Diff list: a far jump after the first frame draws the file's section" 
     }
     try app.diff.load_ordered(&inputs, "feat", "main");
     app.diff.tree = true;
-    const sizes = [_]ymui.Metrics{
+    const sizes = [_]titan.Metrics{
         .cells(150, 40),
         .pixels(.{ .width = 1400, .height = 900 }, 1),
     };
@@ -2650,17 +2652,17 @@ test "app Diff pixels: a changed line has a 2 px sign bar and the code does not 
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
     const theme = &ctx.options.theme;
     const rows = [_][]const u8{ "diff_line_1", "diff_line_2" };
     // The default theme Targino takes its Zed hunk inks for the bar (lesson 143).
-    const inks = [_]ymui.command.Rgba{
+    const inks = [_]titan.command.Rgba{
         theme.diff_remove_ink orelse theme.rgba(.danger),
         theme.diff_add_ink orelse theme.rgba(.success),
     };
     for (rows, inks) |tag, ink| {
         const row = try box_of(ctx, tag);
-        var bar: ?ymui.metrics.Rect = null;
+        var bar: ?titan.metrics.Rect = null;
         for (frame.commands) |command| switch (command.kind) {
             .rectangle => |rect| {
                 if (command.box.x != row.x or command.box.y != row.y) continue;
@@ -2714,8 +2716,8 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(next, try box_of(ctx, "file_1"));
     // Start in the gutter. Copy source bytes, including the tab, but no sign or number.
-    const from = ymui.event.Point{ .x = row.x + 3, .y = row.y + 20 };
-    const to = ymui.event.Point{ .x = from.x, .y = from.y + 19.5 };
+    const from = titan.event.Point{ .x = row.x + 3, .y = row.y + 20 };
+    const to = titan.event.Point{ .x = from.x, .y = from.y + 19.5 };
     try t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = from } });
     try t.push(.{ .motion = .{ .position = to, .button = .left } });
     try t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = to } });
@@ -2723,13 +2725,13 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
     try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'c', .mods = .{ .super = true } } });
     _ = try t.settle(ctx, &app);
     try testing.expectEqualStrings("\told\n\tnew", t.clipboard_text());
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
     // Targino's Visual background (SH b023ad15, targino.nvim init.lua:77).
-    const selection = comptime ymui.themes.hex("#2d1524");
+    const selection = comptime titan.themes.hex("#2d1524");
     try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_1"));
     try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_2"));
     // The numbers take the line's fill: no second box with its own color under them.
-    const old_gutter = comptime ymui.themes.hex("#3c2e3c");
+    const old_gutter = comptime titan.themes.hex("#3c2e3c");
     const selected_top = row.y + row.height;
     const selected_bottom = row.y + 3 * row.height;
     var fills: u32 = 0;
@@ -2758,8 +2760,8 @@ test "app Diff pixels: a selected line has one fill under the numbers and the co
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     const first = try box_of(ctx, "diff_line_0");
-    const from = ymui.event.Point{ .x = first.x + 3, .y = first.y + 20 };
-    const to = ymui.event.Point{ .x = from.x, .y = from.y + 19.5 };
+    const from = titan.event.Point{ .x = first.x + 3, .y = first.y + 20 };
+    const to = titan.event.Point{ .x = from.x, .y = from.y + 19.5 };
     try t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = from } });
     try t.push(.{ .motion = .{ .position = to, .button = .left } });
     try t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = to } });
@@ -2767,12 +2769,12 @@ test "app Diff pixels: a selected line has one fill under the numbers and the co
     const selected = app.diff.body.selection orelse return error.MissingSelection;
     try testing.expect(selected.lines);
     var themes_seen: u32 = 0;
-    for (std.enums.values(ymui.themes.ThemeId)) |id| {
-        if (!ymui.themes.listed(id, .window)) continue;
+    for (std.enums.values(titan.themes.ThemeId)) |id| {
+        if (!titan.themes.listed(id, .window)) continue;
         errdefer std.debug.print("theme {t}\n", .{id});
-        app.take_setting(.{ .key = "theme", .value = .{ .string = ymui.themes.id_name(id) } });
+        app.take_setting(.{ .key = "theme", .value = .{ .string = titan.themes.id_name(id) } });
         _ = try t.settle(ctx, &app);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const frame = try titan.renderer.run_frame(ctx, &t, &app);
         const theme = &ctx.options.theme;
         const expected = theme.diff_selection_bg orelse theme.rgba(.selection);
         const row = try box_of(ctx, "diff_line_1");
@@ -2849,7 +2851,7 @@ test "app Diff pixels: a triple click on code selects the line's text and Cmd+C 
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     const row = try box_of(ctx, "diff_line_2");
-    const at: ymui.metrics.Point = .{ .x = row.x + 120, .y = row.center().y };
+    const at: titan.metrics.Point = .{ .x = row.x + 120, .y = row.center().y };
     for ([_]u8{ 1, 2, 3 }) |clicks| {
         try t.push(.{ .mouse = .{
             .button = .left,
@@ -2947,7 +2949,7 @@ test "app Diff pixels: the sideways bar shows over the list and the bar, and fad
     _ = try t.settle(ctx, &app);
     try testing.expect(thumb_drawn(&t));
     // (c) The pointer outside the list: after the fade the bar is not drawn.
-    const away: ymui.metrics.Point = .{ .x = 1, .y = 899 };
+    const away: titan.metrics.Point = .{ .x = 1, .y = 899 };
     try t.push(.{ .motion = .{ .position = away } });
     _ = try t.settle(ctx, &app);
     try testing.expect(!thumb_drawn(&t));
@@ -2986,7 +2988,7 @@ test "app Diff pixels: the sideways bar does not cover the text of the last row"
     _ = try t.settle(ctx, &app);
     try t.move_to(ctx, "diff_line_2");
     _ = try t.settle(ctx, &app);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
     const list = try box_of(ctx, "diff_list");
     const bar = try box_of(ctx, "diff_hbar");
     try testing.expect(thumb_drawn(&t));
@@ -3102,8 +3104,8 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     try testing.expectEqual(tab.y, plus.y);
     try testing.expect(close.x > tab.x and close.x + close.width < tab.x + tab.width);
     try testing.expect(plus.x > tab.x + tab.width);
-    try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, max.width);
-    try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, plus.width);
+    try testing.expectEqual(titan.IconButton.DEFAULT_SIDE, max.width);
+    try testing.expectEqual(titan.IconButton.DEFAULT_SIDE, plus.width);
     try testing.expectEqual(strip.x + strip.width, max.x + max.width);
     // The toolbar: source, head → base, the totals, then the icon buttons in this order on
     // one line.
@@ -3124,8 +3126,8 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     }
     for ([_][]const u8{ "refresh", "all", "stacked", "split", "wrap", "ws", "tree" }) |tag| {
         const btn = try box_of(ctx, tag);
-        try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, btn.width);
-        try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, btn.height);
+        try testing.expectEqual(titan.IconButton.DEFAULT_SIDE, btn.width);
+        try testing.expectEqual(titan.IconButton.DEFAULT_SIDE, btn.height);
     }
     // The file rows under the toolbar, one per file.
     const first = try box_of(ctx, "file_0");
@@ -3332,13 +3334,13 @@ test "view launcher: every row shares the same icon and label x with aligned sho
     try t.click_tag(ctx, "surf_plus");
     _ = try t.settle(ctx, &app);
     const menu = try box_of(ctx, "view_menu");
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
 
     const labels = [_][]const u8{ "Diff", "Files", "Plan", "Terminal", "Image", "/btw" };
     var label_x: [labels.len]?f32 = @splat(null);
-    var label_color: [labels.len]?ymui.command.Rgba = @splat(null);
-    var shortcut_p: ?ymui.metrics.Rect = null;
-    var shortcut_t: ?ymui.metrics.Rect = null;
+    var label_color: [labels.len]?titan.command.Rgba = @splat(null);
+    var shortcut_p: ?titan.metrics.Rect = null;
+    var shortcut_t: ?titan.metrics.Rect = null;
     var icon_x: ?f32 = null;
     var icon_count: usize = 0;
 
@@ -3438,7 +3440,7 @@ test "diff source picker: Changes opens the menu; All recorded edits switches th
 
 const ToastScreen = union(enum) {
     app: *App,
-    gallery: *ymui.gallery.Gallery,
+    gallery: *titan.gallery.Gallery,
 
     pub fn run(screen: ToastScreen, ctx: *Context) app_file.Error!void {
         switch (screen) {
@@ -3454,18 +3456,18 @@ fn expect_toast_record(
     page_tag: []const u8,
     message: []const u8,
 ) !void {
-    const theme = ymui.themes.theme(.catppuccin_mocha);
+    const theme = titan.themes.theme(.catppuccin_mocha);
     const ctx = try Context.create(gpa, .{ .theme = theme, .reduce_motion = true });
     defer ctx.destroy(gpa);
     const logical: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
     var t: Testing = .init(gpa, logical.with_density(density));
     defer t.deinit();
     _ = try t.settle(ctx, screen);
-    const frame = try ymui.renderer.run_frame(ctx, &t, screen);
+    const frame = try titan.renderer.run_frame(ctx, &t, screen);
     const page = try box_of(ctx, page_tag);
     const card = try box_of(ctx, "toast");
     const close = try box_of(ctx, close_tag);
-    const expected: ymui.metrics.Rect = .{ .x = 1004, .y = 848, .width = 380, .height = 36 };
+    const expected: titan.metrics.Rect = .{ .x = 1004, .y = 848, .width = 380, .height = 36 };
     try testing.expectEqual(expected, card);
     try testing.expectApproxEqAbs(card.x + card.width - 32, close.x, 0.02);
     try testing.expectEqual(card.y, close.y);
@@ -3529,9 +3531,9 @@ test "app toasts: the card keeps text and the dismiss target inside both pixel s
         const note = "Only 15.0 GB left on the disk";
         try expect_toast_record(.{ .app = &app }, density, "toast_x", "center_card", note);
         try testing.expectEqual(0, app.toasts.count);
-        var gallery: ymui.gallery.Gallery = .{};
+        var gallery: titan.gallery.Gallery = .{};
         try expect_toast_record(.{ .gallery = &gallery }, density, "toast_close", "save", "Saved");
-        try testing.expectEqualSlices(ymui.gallery.Action, &.{.toast_close}, gallery.log());
+        try testing.expectEqualSlices(titan.gallery.Action, &.{.toast_close}, gallery.log());
     }
 }
 
@@ -3547,7 +3549,7 @@ test "app toasts: each card casts one shadow and only failures use a danger outl
     var t: Testing = .init(gpa, pixels_wide);
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
     var shadows: u32 = 0;
     var edges: u32 = 0;
     for (frame.commands, 0..) |item, i| {
@@ -3557,8 +3559,8 @@ test "app toasts: each card casts one shadow and only failures use a danger outl
             try testing.expectEqual(item.box, next.box);
             try testing.expectEqual(36, next.box.height);
             const shadow = item.kind.custom.popup_shadow;
-            try testing.expectEqual(ymui.layer.Layer.toast.z(), item.z);
-            try testing.expectEqual(ymui.command.Rgba{ .a = 64 }, shadow.color);
+            try testing.expectEqual(titan.layer.Layer.toast.z(), item.z);
+            try testing.expectEqual(titan.command.Rgba{ .a = 64 }, shadow.color);
             try testing.expectEqual(8, shadow.radius);
             try testing.expectEqual(4, shadow.blur);
             try testing.expectEqual(2, shadow.offset_y);
@@ -3567,7 +3569,7 @@ test "app toasts: each card casts one shadow and only failures use a danger outl
         if (item.kind != .border) continue;
         const data = frame.user_data(&item) orelse continue;
         if (!std.mem.eql(u8, frame.bytes(data.tag), "toast")) continue;
-        const color: ymui.command.ColorToken = if (edges == 2) .danger else .border_focus;
+        const color: titan.command.ColorToken = if (edges == 2) .danger else .border_focus;
         try testing.expectEqual(color, data.border_color);
         try testing.expectEqual(ctx.options.theme.rgba(color), item.kind.border.color);
         edges += 1;
@@ -3618,7 +3620,7 @@ test "app toasts: a live information notice has only a close button" {
     t.frame_ms = 0;
     _ = try t.settle(ctx, &app);
     const regions = [_][]const u8{ "title", "sidebar_card", "center_card", "right_card", "prompt" };
-    var before: [regions.len]ymui.metrics.Rect = undefined;
+    var before: [regions.len]titan.metrics.Rect = undefined;
     for (regions, &before) |tag, *box| box.* = try box_of(ctx, tag);
 
     var event: wire.Event = .{
@@ -3853,11 +3855,11 @@ test "app Diff vbar: code lines and clip stay clear of the vertical scrollbar" {
         var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 360 }, 1));
         defer t.deinit();
         _ = try t.settle(ctx, &app);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const frame = try titan.renderer.run_frame(ctx, &t, &app);
         const vbar = try box_of(ctx, "diff_vbar");
         const line_box = try box_of(ctx, "diff_line_0");
         try testing.expect(line_box.x + line_box.width <= vbar.x);
-        var active_clip: ymui.metrics.Rect = .{};
+        var active_clip: titan.metrics.Rect = .{};
         var saw_code = false;
         for (frame.commands) |cmd| switch (cmd.kind) {
             .scissor_start => active_clip = cmd.box,

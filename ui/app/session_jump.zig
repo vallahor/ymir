@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const app_file = @import("app.zig");
 const sidebar = @import("sidebar.zig");
 
@@ -43,7 +43,7 @@ pub const Jump = union(enum) {
     }
 };
 
-pub fn binding(key: ymui.event.Key) ?Jump {
+pub fn binding(key: titan.event.Key) ?Jump {
     if (key.code != .codepoint or key.action != .press) return null;
     const mac = builtin.os.tag == .macos;
     if (!key.mods.eql(.{ .super = mac, .ctrl = !mac, .shift = key.mods.shift })) return null;

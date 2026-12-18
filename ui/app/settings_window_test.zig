@@ -1,24 +1,24 @@
 //! Exercise the real entry point, not an isolated instance of the page widget. Each frame goes
 //! through App.run so a missing adapter, an obscured gear, or background key handling fails.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const application = @import("app.zig");
 const palette = @import("palette.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
-const WIDE: ymui.Metrics = .pixels(.{ .width = 1000, .height = 550 }, 1);
-const NARROW: ymui.Metrics = .pixels(.{ .width = 360, .height = 240 }, 1);
+const WIDE: titan.Metrics = .pixels(.{ .width = 1000, .height = 550 }, 1);
+const NARROW: titan.Metrics = .pixels(.{ .width = 360, .height = 240 }, 1);
 const NAV_WHEELS_MAX = 40;
 
 const Screen = struct {
     app: application.App,
-    ctx: *ymui.Context,
-    renderer: ymui.testing.Testing,
+    ctx: *titan.Context,
+    renderer: titan.testing.Testing,
 
     fn workspace(s: *Screen) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.renderer = .init(gpa, WIDE);
         errdefer s.renderer.deinit();
@@ -52,7 +52,7 @@ const Screen = struct {
         try s.settle();
     }
 
-    fn press(s: *Screen, key: ymui.event.KeyCode) !void {
+    fn press(s: *Screen, key: titan.event.KeyCode) !void {
         try s.renderer.press_key(key, .{});
         try s.settle();
     }
@@ -76,7 +76,7 @@ const Screen = struct {
         var joined: std.ArrayList(u8) = .empty;
         defer joined.deinit(gpa);
         for (s.ctx.commands.items) |command| {
-            if (command.z != ymui.layer.Layer.modal.z() or command.kind != .text) continue;
+            if (command.z != titan.layer.Layer.modal.z() or command.kind != .text) continue;
             const span = command.kind.text.text;
             try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
             try joined.append(gpa, ' ');
@@ -84,7 +84,7 @@ const Screen = struct {
         return std.mem.find(u8, joined.items, text) != null;
     }
 
-    fn rect(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+    fn rect(s: *const Screen, tag: []const u8) !titan.metrics.Rect {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         if (s.ctx.box_of(id)) |box| return box;
         // Levi creates its own text IDs. The draw command keeps the label's UI ID and bounds.
@@ -95,9 +95,13 @@ const Screen = struct {
         return error.TagNotFound;
     }
 
-    fn text_rect(s: *const Screen, text: []const u8, bounds: ymui.metrics.Rect) !ymui.metrics.Rect {
+    fn text_rect(
+        s: *const Screen,
+        text: []const u8,
+        bounds: titan.metrics.Rect,
+    ) !titan.metrics.Rect {
         for (s.ctx.commands.items) |command| {
-            if (command.z != ymui.layer.Layer.modal.z()) continue;
+            if (command.z != titan.layer.Layer.modal.z()) continue;
             if (command.kind != .text or !bounds.contains(command.box.center())) continue;
             const span = command.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
@@ -152,12 +156,12 @@ const Screen = struct {
     }
 
     /// Scrolls `settings_rows` until an exact `text` command lies inside it.
-    fn scroll_to_text(s: *Screen, text: []const u8) !ymui.metrics.Rect {
+    fn scroll_to_text(s: *Screen, text: []const u8) !titan.metrics.Rect {
         for ([_]f32{ 3, -3 }) |down| {
             for (0..120) |_| {
                 const rows = try s.rect("settings_rows");
                 for (s.ctx.commands.items) |command| {
-                    if (command.z != ymui.layer.Layer.modal.z()) continue;
+                    if (command.z != titan.layer.Layer.modal.z()) continue;
                     if (command.kind != .text or !rows.contains(command.box.center())) continue;
                     const span = command.kind.text.text;
                     const bytes = s.ctx.text.items[span.start..][0..span.len];
@@ -200,7 +204,7 @@ test "settings window: the modal has equal insets and keeps the workspace behind
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+    for ([_]titan.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         try s.settle();
         const root = try s.rect("settings_window");
@@ -244,7 +248,7 @@ test "settings window: default size, 1440px left-aligned cap, and narrow header 
     try s.init();
     defer s.deinit();
     const settings_mod = @import("settings_window.zig");
-    for ([_]ymui.Metrics{
+    for ([_]titan.Metrics{
         .pixels(.{ .width = 1920, .height = 1200 }, 1),
         .pixels(.{ .width = 1280, .height = 800 }, 1),
     }) |metrics| {
@@ -266,7 +270,7 @@ test "settings window: default size, 1440px left-aligned cap, and narrow header 
         try testing.expectEqual(rows_box.width - 2 * pad, col_box.width);
     }
     // Very wide modal: content caps at 2 x 720 logical px (1440), aligned left across pages.
-    const wide_frame: ymui.Metrics = .pixels(.{ .width = 2000, .height = 1200 }, 1);
+    const wide_frame: titan.Metrics = .pixels(.{ .width = 2000, .height = 1200 }, 1);
     s.renderer.frame_metrics = wide_frame;
     s.app.client_settings.settings_w = 1860;
     s.app.client_settings.settings_h = 1000;
@@ -351,10 +355,10 @@ test "settings window: nav pages are inset round cards; icons and headings start
     const nav = try s.rect("settings_nav");
     const general = try s.rect("general");
     try testing.expectEqual(nav.x + 8, general.x);
-    const vbar = ymui.scroll.VerticalBar.gutter_width(s.ctx);
+    const vbar = titan.scroll.VerticalBar.gutter_width(s.ctx);
     try testing.expectEqual(nav.width - 16 - vbar, general.width);
     try testing.expectEqual(30, general.height);
-    const frame = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    const frame = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
     var icon_x: ?f32 = null;
     var heading_x: ?f32 = null;
     var radius: ?f32 = null;
@@ -414,8 +418,8 @@ test "settings window: search pixel geometry and slash shortcut" {
         const right_inset = field.x + field.width - (hint.x + hint.width);
         try testing.expectEqual(8, left_inset);
         try testing.expectEqual(left_inset, right_inset);
-        const Rect = ymui.metrics.Rect;
-        const Point = ymui.metrics.Point;
+        const Rect = titan.metrics.Rect;
+        const Point = titan.metrics.Point;
         try testing.expectEqual(Rect{
             .x = field.x + 8,
             .y = field.y + 10,
@@ -492,7 +496,7 @@ test "settings window: the rail and the search hits are kit SettingsPage parts (
     const narrow_nav = try s.rect("settings_nav");
     const narrow_general = try s.rect("general");
     const narrow_appearance = try s.rect("appearance");
-    const rail_narrow = ymui.components.SettingsPage.RAIL_WIDTH_NARROW;
+    const rail_narrow = titan.components.SettingsPage.RAIL_WIDTH_NARROW;
     try testing.expectApproxEqAbs(rail_narrow, narrow_nav.width, 1);
     try testing.expectApproxEqAbs(narrow_general.x, narrow_appearance.x, 1);
     try testing.expectApproxEqAbs(narrow_general.width, narrow_appearance.width, 1);
@@ -511,7 +515,7 @@ test "settings window: a select pads its value 8 px and ends with a chevron 6 px
     try testing.expectEqual(field.x + 8, value.x);
     try testing.expectEqual(14, chevron.width);
     try testing.expectEqual(field.x + field.width - 6, chevron.x + chevron.width);
-    const frame = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    const frame = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
     var outlined = false;
     for (frame.commands) |cmd| {
         if (cmd.kind != .border or !std.meta.eql(cmd.box, field)) continue;
@@ -556,7 +560,7 @@ test "settings window: About shows version, data folder, and collapsed licenses"
         .state_dir = "/Users/alice/.ymir",
         .home_dir = "/Users/alice",
     };
-    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+    for ([_]titan.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         s.app.settings_window.about_state = .{};
         try s.settle();
@@ -590,7 +594,7 @@ test "settings window: About shows version, data folder, and collapsed licenses"
             var joined: std.ArrayList(u8) = .empty;
             defer joined.deinit(gpa);
             for (s.ctx.commands.items) |cmd| {
-                if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+                if (cmd.z != titan.layer.Layer.modal.z() or cmd.kind != .text) continue;
                 const span = cmd.kind.text.text;
                 if (joined.items.len > 0) try joined.append(gpa, ' ');
                 try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
@@ -654,7 +658,7 @@ test "settings window: About lists the host's built-in grammars when expanded" {
     s.app.settings_window.set_grammars(&rows);
     // The host's list comes at the attach; each later open of Settings keeps it.
     s.app.settings_window.open();
-    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+    for ([_]titan.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         s.app.settings_window.about_state = .{};
         try s.settle();
@@ -664,10 +668,10 @@ test "settings window: About lists the host's built-in grammars when expanded" {
         s.app.settings_window.about_state.grammars_open = true;
         try s.settle();
         const bounds = try s.rect("settings_rows");
-        var seen: [expected.len]?ymui.metrics.Rect = @splat(null);
+        var seen: [expected.len]?titan.metrics.Rect = @splat(null);
         for (0..4 * NAV_WHEELS_MAX) |_| {
             for (s.ctx.commands.items) |cmd| {
-                if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+                if (cmd.z != titan.layer.Layer.modal.z() or cmd.kind != .text) continue;
                 const span = cmd.kind.text.text;
                 const bytes = s.ctx.text.items[span.start..][0..span.len];
                 for (expected, &seen, 0..) |text, *visible, idx| {
@@ -748,7 +752,7 @@ test "settings window: About shows installed grammars and query licences when ex
     var seen: [expected.len]bool = @splat(false);
     for (0..4 * NAV_WHEELS_MAX) |_| {
         for (s.ctx.commands.items) |cmd| {
-            if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+            if (cmd.z != titan.layer.Layer.modal.z() or cmd.kind != .text) continue;
             const span = cmd.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
             for (expected, &seen) |label, *found| {
@@ -778,15 +782,15 @@ test "settings about: the About page draws the concise version under the Ymir ti
     try s.init();
     defer s.deinit();
     s.app.settings_window.set_executable("/Users/alice/bin/ymir", "/Users/alice");
-    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+    for ([_]titan.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         try s.settle();
         try s.nav("about");
         const page = try s.rect("settings_content");
         const row = try s.rect("about_version");
-        var title: ?ymui.metrics.Rect = null;
+        var title: ?titan.metrics.Rect = null;
         for (s.ctx.commands.items) |cmd| {
-            if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+            if (cmd.z != titan.layer.Layer.modal.z() or cmd.kind != .text) continue;
             const span = cmd.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
             if (std.mem.eql(u8, bytes, "Ymir")) title = cmd.box;
@@ -794,10 +798,10 @@ test "settings about: the About page draws the concise version under the Ymir ti
         const title_box = title orelse return error.TitleNotDrawn;
         var joined_buffer: [256]u8 = undefined;
         var joined: std.ArrayList(u8) = .initBuffer(&joined_buffer);
-        var first: ?ymui.metrics.Rect = null;
-        var last: ymui.metrics.Rect = undefined;
+        var first: ?titan.metrics.Rect = null;
+        var last: titan.metrics.Rect = undefined;
         for (s.ctx.commands.items) |cmd| {
-            if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+            if (cmd.z != titan.layer.Layer.modal.z() or cmd.kind != .text) continue;
             const line = cmd.box;
             if (line.y < title_box.y + title_box.height) continue;
             if (line.y + line.height > row.y + row.height) continue;
@@ -993,7 +997,7 @@ test "settings window: undo a paste without changing the prompt draft" {
     try s.init();
     defer s.deinit();
     try s.query("theme");
-    const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+    const command: titan.event.Modifiers = if (@import("builtin").os.tag == .macos)
         .{ .super = true }
     else
         .{ .ctrl = true };
@@ -1351,7 +1355,7 @@ test "settings models: reference titles, notes, reopen toggle, prices, and hidde
         "The lists are the models of the session on screen: open a session to fill them.",
     ));
     // The prices row comes after the fallback row.
-    const frame: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 2400 };
+    const frame: titan.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 2400 };
     const fallback = try s.text_rect("Fallback model", frame);
     const prices = try s.text_rect("Model prices", frame);
     try testing.expect(fallback.y < prices.y);
@@ -1479,7 +1483,7 @@ test "settings general: no Agent row; obsolete codemode rows stay hidden while s
     try testing.expect(!s.shows("Streamed codemode"));
     const rows_box = try s.rect("settings_rows");
     for (s.ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.modal.z() or cmd.kind != .text) continue;
         if (!rows_box.contains(cmd.box.center())) continue;
         const span = cmd.kind.text.text;
         const bytes = s.ctx.text.items[span.start..][0..span.len];
@@ -1654,7 +1658,7 @@ test "GUI status format: End and typing keep the field on one line" {
     const field = try screen.rect("settings_status_format");
     const rows = try screen.rect("settings_rows");
     const label = try screen.text_rect("Default", rows);
-    const click_at: ymui.metrics.Point = .{ .x = 500, .y = label.center().y };
+    const click_at: titan.metrics.Point = .{ .x = 500, .y = label.center().y };
     const prefix = @import("status_format.zig").DEFAULT;
     try testing.expect(screen.shows(prefix));
     try testing.expect(field.contains(click_at));
@@ -1723,7 +1727,7 @@ test "fff settings: the release buttons send only the command and render the hos
 
 test "settings window: a click on a segment writes the setting" {
     // Narrow: the jump scrolls the page to the row.
-    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+    for ([_]titan.Metrics{ WIDE, NARROW }) |metrics| {
         var s: Screen = undefined;
         try s.init();
         defer s.deinit();
@@ -1812,7 +1816,7 @@ test "Settings text controls: button widths and painted side insets at both dens
     try screen.init();
     defer screen.deinit();
     for ([_]f32{ 1, 2 }) |density| {
-        const wide = ymui.Metrics.pixels(.{ .width = 1400, .height = 1000 }, 1);
+        const wide = titan.Metrics.pixels(.{ .width = 1400, .height = 1000 }, 1);
         screen.renderer.frame_metrics = wide.with_density(density);
         screen.app.settings_window.open_page(.storage);
         try screen.settle();
@@ -1823,7 +1827,7 @@ test "Settings text controls: button widths and painted side insets at both dens
         try screen.settle();
         try screen.scroll_to("subagent_profile_duplicate");
         try expect_button_insets(&screen, "subagent_profile_duplicate", "Duplicate", 12);
-        const narrow = ymui.Metrics.pixels(.{ .width = 560, .height = 1000 }, 1);
+        const narrow = titan.Metrics.pixels(.{ .width = 560, .height = 1000 }, 1);
         screen.renderer.frame_metrics = narrow.with_density(density);
         try screen.settle();
         try screen.scroll_to("subagent_profile_1");
@@ -2007,8 +2011,14 @@ test "settings nav: caret stays in search and disappears on every page button" {
 // remove ink): the role dots take the ink tokens, not the diff fills.
 test "settings subagents: reviewer and planner dots use ink tokens, not diff fills" {
     const SubagentProfiles = @import("SubagentProfiles.zig");
-    try testing.expectEqual(ymui.command.ColorToken.danger, SubagentProfiles.role_color(.reviewer));
-    try testing.expectEqual(ymui.command.ColorToken.success, SubagentProfiles.role_color(.planner));
+    try testing.expectEqual(
+        titan.command.ColorToken.danger,
+        SubagentProfiles.role_color(.reviewer),
+    );
+    try testing.expectEqual(
+        titan.command.ColorToken.success,
+        SubagentProfiles.role_color(.planner),
+    );
 }
 
 // reference: src/gui/app_settings_subagents.odin:61 (role_color, model_short, pill_name,
@@ -2018,14 +2028,14 @@ test "settings subagents: role color, model_short, pill_name, labels, map provid
     const subagents_model = @import("subagents.zig");
 
     // role_color and role_name: distinct tokens and user-visible names per role
-    try testing.expectEqual(ymui.command.ColorToken.accent, SubagentProfiles.role_color(.main));
+    try testing.expectEqual(titan.command.ColorToken.accent, SubagentProfiles.role_color(.main));
     try testing.expectEqual(
-        ymui.command.ColorToken.success,
+        titan.command.ColorToken.success,
         SubagentProfiles.role_color(.subagent),
     );
     try testing.expectEqualStrings("Subagent", SubagentProfiles.role_name(.subagent));
-    try testing.expectEqual(ymui.command.ColorToken.warning, SubagentProfiles.role_color(.scout));
-    try testing.expectEqual(ymui.command.ColorToken.danger, SubagentProfiles.role_color(.oracle));
+    try testing.expectEqual(titan.command.ColorToken.warning, SubagentProfiles.role_color(.scout));
+    try testing.expectEqual(titan.command.ColorToken.danger, SubagentProfiles.role_color(.oracle));
 
     // model_short
     try testing.expectEqualStrings("Agent's default", SubagentProfiles.model_short(""));
@@ -2090,7 +2100,7 @@ test "settings subagents: role color, model_short, pill_name, labels, map provid
     const fallback_anchor = SubagentProfiles.account_anchor(provs, "missing", 300, 10, 34, 28);
     try testing.expectApproxEqAbs(@as(f32, 10 + 14), fallback_anchor.y, 0.01);
 
-    var pts: [SubagentProfiles.CURVE_POINTS]ymui.Canvas.Point = undefined;
+    var pts: [SubagentProfiles.CURVE_POINTS]titan.Canvas.Point = undefined;
     SubagentProfiles.curve_points(.{ .x = 0, .y = 0 }, .{ .x = 100, .y = 50 }, &pts);
     try testing.expectApproxEqAbs(@as(f32, 0), pts[0].x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 100), pts[pts.len - 1].x, 0.01);
@@ -2724,7 +2734,7 @@ test "settings code checks: checkers, formatters, missing note, toggles, errors"
 }
 
 test "settings code checks: switches align and format rows sit below their checks" {
-    const viewports = [_]ymui.metrics.Size{
+    const viewports = [_]titan.metrics.Size{
         .{ .width = 1280, .height = 800 },
         .{ .width = 560, .height = 600 },
     };
@@ -2745,7 +2755,7 @@ test "settings code checks: switches align and format rows sit below their check
             var s: Screen = undefined;
             try s.workspace();
             defer s.deinit();
-            s.renderer.frame_metrics = ymui.Metrics.pixels(size, 1).with_density(density);
+            s.renderer.frame_metrics = titan.Metrics.pixels(size, 1).with_density(density);
             try s.app.code_checks.load_from_texts(gpa, null, null);
             s.app.settings_window.open_page(.code_checks);
             try s.settle();
@@ -2796,7 +2806,7 @@ test "settings skills: group sub-skills render as indented child rows with align
     var s: Screen = undefined;
     try s.workspace();
     defer s.deinit();
-    s.renderer.frame_metrics = ymui.Metrics.pixels(.{ .width = 1280, .height = 800 }, 1);
+    s.renderer.frame_metrics = titan.Metrics.pixels(.{ .width = 1280, .height = 800 }, 1);
     s.app.install_skills.available = true;
     const subs = try gpa.alloc([]u8, 2);
     subs[0] = try gpa.dupe(u8, "zig-lang");
@@ -2846,7 +2856,7 @@ fn expect_settings_modal_over_subagent(s: *Screen) !void {
     const id = s.ctx.find_tag("settings_window") orelse return error.TagNotFound;
     var drawn_on_modal = false;
     for (s.ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.modal.z() or cmd.data == .none) continue;
+        if (cmd.z != titan.layer.Layer.modal.z() or cmd.data == .none) continue;
         if (s.ctx.data.items[@backingInt(cmd.data)].id == id) {
             drawn_on_modal = true;
             break;
@@ -2901,8 +2911,8 @@ test "settings window: subagent tab opens Settings from gear, shortcut and palet
     try testing.expect(s.has("subagent_bar"));
     // 2. Shortcut (Cmd+, / Ctrl+,) opens Settings, takes clicks, and closes back to subagent tab.
     const mac = @import("builtin").os.tag == .macos;
-    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
-    const comma: ymui.event.Key = .{ .code = .codepoint, .codepoint = ',', .mods = command };
+    const command: titan.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    const comma: titan.event.Key = .{ .code = .codepoint, .codepoint = ',', .mods = command };
     try s.renderer.push(.{ .key = comma });
     try s.settle();
     try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
@@ -2915,7 +2925,7 @@ test "settings window: subagent tab opens Settings from gear, shortcut and palet
     try testing.expect(s.has("subagent_bar"));
 
     // 3. Command palette action opens Settings on the modal layer and closes back to subagent tab.
-    const cmd_k: ymui.event.Key = .{ .code = .codepoint, .codepoint = 'k', .mods = command };
+    const cmd_k: titan.event.Key = .{ .code = .codepoint, .codepoint = 'k', .mods = command };
     try s.renderer.push(.{ .key = cmd_k });
     try s.settle();
     try testing.expect(s.has("palette"));
@@ -2947,7 +2957,7 @@ test "settings theme color editor: rows, live pick, save custom theme, and reset
     // Collapsed by default so Appearance keeps its existing layout.
     try testing.expect(s.has("theme_customize"));
     try testing.expect(!s.has("theme_color_canvas"));
-    const base_canvas = ymui.themes.theme(.targino).rgba(.background);
+    const base_canvas = titan.themes.theme(.targino).rgba(.background);
     try testing.expectEqual(base_canvas, s.ctx.options.theme.rgba(.background));
 
     // Open the editor: rows draw for theme tokens with swatch and hex.
@@ -3008,7 +3018,7 @@ test "settings theme color editor: rows, live pick, save custom theme, and reset
     try testing.expect(std.mem.find(u8, saved_bytes, "\"version\":1") != null);
 
     // Edit surface via hex input and verify live apply + Restore defaults clears unsaved edits.
-    const base_surface = ymui.themes.theme(.targino).rgba(.surface);
+    const base_surface = titan.themes.theme(.targino).rgba(.surface);
     try s.click("theme_color_surface");
     try testing.expect(s.has("theme_color_popup_surface"));
     try s.click("theme_color_hex_surface");
@@ -3016,7 +3026,7 @@ test "settings theme color editor: rows, live pick, save custom theme, and reset
     try s.renderer.write_text("#334455");
     try s.settle();
     try s.press(.enter);
-    const hex_surface: ymui.command.Rgba = .{ .r = 0x33, .g = 0x44, .b = 0x55, .a = 255 };
+    const hex_surface: titan.command.Rgba = .{ .r = 0x33, .g = 0x44, .b = 0x55, .a = 255 };
     try testing.expectEqual(hex_surface, s.ctx.options.theme.rgba(.surface));
     try s.click("settings_restore");
     try s.click("restore_ok");
@@ -3029,7 +3039,7 @@ test "settings window: drag resizes, reopen keeps size, Default size resets, sav
     try s.init();
     defer s.deinit();
     const settings_mod = @import("settings_window.zig");
-    const large_frame: ymui.Metrics = .pixels(.{ .width = 1600, .height = 1000 }, 1);
+    const large_frame: titan.Metrics = .pixels(.{ .width = 1600, .height = 1000 }, 1);
     s.renderer.frame_metrics = large_frame;
     try s.settle();
     const initial = try s.rect("settings_window");
@@ -3040,8 +3050,8 @@ test "settings window: drag resizes, reopen keeps size, Default size resets, sav
     // Multi-frame drag of the corner handle by (+100, +50): modal grows and shows "Default size".
     const grip = try s.rect("dialog_resize");
     const start = grip.center();
-    const mid: ymui.event.Point = .{ .x = start.x + 50, .y = start.y + 25 };
-    const end: ymui.event.Point = .{ .x = start.x + 100, .y = start.y + 50 };
+    const mid: titan.event.Point = .{ .x = start.x + 50, .y = start.y + 25 };
+    const end: titan.event.Point = .{ .x = start.x + 100, .y = start.y + 50 };
     try s.renderer.push(.{ .motion = .{ .position = start } });
     try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
     try s.settle();
@@ -3079,7 +3089,7 @@ test "settings window: drag resizes, reopen keeps size, Default size resets, sav
     try testing.expect(!s.has("settings_default_size"));
 
     // A saved size larger than the frame is clamped to frame minus inset.
-    const laptop: ymui.Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    const laptop: titan.Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
     s.renderer.frame_metrics = laptop;
     s.app.client_settings.settings_w = 2000;
     s.app.client_settings.settings_h = 1500;

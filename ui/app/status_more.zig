@@ -7,11 +7,11 @@ const native_subscription = @import("settings_providers.zig").native_subscriptio
 const ymir_client = @import("ymir_client");
 const wire = ymir_client.wire;
 const format = ymir_client.usage_format;
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 
 /// The scope shown in the status Usage popover.
 pub const UsageScope = enum(u8) { session, project };
@@ -88,13 +88,13 @@ pub const PayloadSnapshot = struct {
     raw_preview: Text(1024) = .{},
 };
 
-opener: ymui.Id = .none,
-card: ymui.Id = .none,
-list: ymui.Id = .none,
-sub_list: ymui.Id = .none,
+opener: titan.Id = .none,
+card: titan.Id = .none,
+list: titan.Id = .none,
+sub_list: titan.Id = .none,
 /// The hover card of a skill in the Skills list.
-skill_card: ymui.Id = .none,
-viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
+skill_card: titan.Id = .none,
+viewport: titan.metrics.Size = .{ .width = 0, .height = 0 },
 
 plugins_open: bool = false,
 usage_open: bool = false,
@@ -197,7 +197,7 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
             .mouse => |mouse| {
                 if (mouse.action != .press) continue;
                 if (list_keys) return .none;
-                const ids = [_]ymui.Id{
+                const ids = [_]titan.Id{
                     menu.opener, menu.card, menu.list, menu.sub_list, menu.skill_card,
                 };
                 for (ids) |id| {
@@ -364,7 +364,7 @@ pub fn flank(row_width: f32, scale: f32) f32 {
     return (row_width - slot_width(scale)) / 2;
 }
 
-fn hill_color(theme: *const ymui.command.Theme, lit: bool) ymui.command.Rgba {
+fn hill_color(theme: *const titan.command.Theme, lit: bool) titan.command.Rgba {
     if (theme.tone == .light) {
         // A white wash disappears on a light surface. Match Targino contrast in SDL captures.
         var ink = theme.rgba(.text);
@@ -429,7 +429,7 @@ pub fn draw_at(
     defer more_slot.end(ctx);
     const id = try ctx.make_id(@src(), .none);
     if (menu.opener != id) menu.* = .{ .opener = id, .requested = menu.requested };
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
     const opening = hit.fired() and menu.card == .none;
     if (hit.fired()) {
         menu.close();
@@ -447,7 +447,7 @@ pub fn draw_at(
 
     // The plain hover square is taller than the hit row. The centered tab has no square.
     const half_line = ctx.metrics.line / 2;
-    _ = try ymui.box_begin(ctx, @src(), .{
+    _ = try titan.box_begin(ctx, @src(), .{
         .tag = if (tab) "more_tab" else "more_plain",
         .width = .{ .fixed = width },
         .height = .{ .fixed = if (tab) half_line + MORE_TAB_OVER * scale else width },
@@ -469,10 +469,10 @@ pub fn draw_at(
             .text_color(if (lit) .text else .muted).icon(.more).icon_size(.medium)
             .whitespace_nowrap()));
     }
-    ymui.box_end(ctx);
+    titan.box_end(ctx);
     if (held_fired) return .held_continue;
     if (!open) {
-        if (hit.hovered) try ymui.Tooltip.new(id).text("Skills, plugins").side(.above).show(ctx);
+        if (hit.hovered) try titan.Tooltip.new(id).text("Skills, plugins").side(.above).show(ctx);
         return if (hit.fired()) .closed else .none;
     }
     return if (opening) .opened else .none;
@@ -498,12 +498,12 @@ fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!bool {
     }
     if (width > room) return false;
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    const hit = try titan.element.interact(ctx, @src(), id, .{});
     try draw_status_button(ctx, id, hit, "status_held_continue", label, width);
     if (hit.hovered) {
         var tip_buf: [HELD_TIP_BYTES_MAX]u8 = undefined;
         const tip = std.mem.print(&tip_buf, HELD_TIP, .{held.items}) catch held.items;
-        try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+        try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     }
     try draw_gap(ctx, gap);
     return hit.fired();
@@ -511,8 +511,8 @@ fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!bool {
 /// The bordered small button of the status row (Continue).
 fn draw_status_button(
     ctx: *Context,
-    id: ymui.Id,
-    hit: ymui.element.Interaction,
+    id: titan.Id,
+    hit: titan.element.Interaction,
     tag: []const u8,
     label: []const u8,
     width: f32,
@@ -545,7 +545,7 @@ const USAGE_SCOPE_LABELS = [_][]const u8{ "Session", "Project" };
 pub fn draw_bar(
     menu: *StatusMore,
     ctx: *Context,
-    row_id: ymui.Id,
+    row_id: titan.Id,
     availability: Skills,
     loaded: u32,
     picker: *skills_menu.SkillsMenu,
@@ -574,7 +574,7 @@ pub fn draw_bar(
     }
     const x_max = @max(row.x, row.x + row.width - width);
     const x = std.math.clamp(anchor.center().x - width / 2, row.x, x_max);
-    menu.card = try ymui.Overlay.new()
+    menu.card = try titan.Overlay.new()
         .origin(.{ .x = x, .y = row.y - (BAR_HEIGHT + BAR_GAP) * scale })
         .shadow(true)
         .trap(true)
@@ -590,7 +590,7 @@ pub fn draw_bar(
             .radius = .pill,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
+    defer titan.Overlay.end(ctx);
     menu.list = .none;
     menu.sub_list = .none;
     menu.skill_card = .none;
@@ -599,7 +599,7 @@ pub fn draw_bar(
         const id = try ctx.make_id(@src(), .{ .number = i });
         const usable = tab == .plugins or tab == .usage or tab == .payload or
             (tab == .skills and availability == .ready);
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .disabled = !usable });
+        const hit = try titan.element.interact(ctx, @src(), id, .{ .disabled = !usable });
         if (hit.fired()) {
             switch (tab) {
                 .skills => {
@@ -652,7 +652,7 @@ pub fn draw_bar(
             .child(elements.text(labels[i]).text_role(.small)
             .text_color(if (!usable) .faint else if (hot or selected) .strong else .muted)
             .whitespace_nowrap()));
-        if (!usable) try ymui.Tooltip.new(id)
+        if (!usable) try titan.Tooltip.new(id)
             .text(switch (tab) {
                 .skills => if (availability == .loading)
                     "Loading skills…"
@@ -694,7 +694,7 @@ pub fn draw_bar(
 fn draw_plugins(
     menu: *StatusMore,
     ctx: *Context,
-    row: ymui.metrics.Rect,
+    row: titan.metrics.Rect,
     center_x: f32,
     bar_top: f32,
     scale: f32,
@@ -703,7 +703,7 @@ fn draw_plugins(
     const width = @min(row.width, @max(260 * scale, ctx.text_size(.ui, name).width + 24 * scale));
     const height = 28 * scale;
     const inset = ctx.metrics.gap(.menu_hover_inset);
-    menu.list = try ymui.Overlay.new()
+    menu.list = try titan.Overlay.new()
         .origin(.{
             .x = std.math.clamp(center_x - width / 2, row.x, row.x + (row.width - width)),
             .y = @max(0, bar_top - BAR_GAP * scale - height - 2 * inset),
@@ -720,9 +720,9 @@ fn draw_plugins(
             .radius = .card,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
+    defer titan.Overlay.end(ctx);
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    const hit = try titan.element.interact(ctx, @src(), id, .{});
     var tree = elements.open(ctx);
     defer tree.close();
     try tree.lower(ctx, div().with_id(id).hit(hit).tag("plugin_subscription").semantic(.button)
@@ -737,11 +737,11 @@ fn draw_plugins(
 fn draw_usage(
     menu: *StatusMore,
     ctx: *Context,
-    row: ymui.metrics.Rect,
+    row: titan.metrics.Rect,
     center_x: f32,
     bar_top: f32,
 ) Error!void {
-    const Rule = ymui.components.Rule;
+    const Rule = titan.components.Rule;
     const width = @min(row.width, ctx.metrics.line * 16);
     const est_height: f32 = if (menu.usage_drawn_rev == menu.usage_rev and menu.usage_height > 0)
         menu.usage_height
@@ -774,10 +774,10 @@ fn draw_usage(
         const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w(.grow).items_center().gap(.sm));
         defer hdr.end(ctx);
-        _ = try ymui.label(ctx, @src(), "Usage", .{ .role = .bold, .color = .strong });
-        try ymui.spacer(ctx, @src(), .none);
+        _ = try titan.label(ctx, @src(), "Usage", .{ .role = .bold, .color = .strong });
+        try titan.spacer(ctx, @src(), .none);
         var selected: u32 = @backingInt(menu.usage_scope);
-        if (try ymui.Segmented.new(&selected, &USAGE_SCOPE_LABELS)
+        if (try titan.Segmented.new(&selected, &USAGE_SCOPE_LABELS)
             .tag("status_usage_scope")
             .accessible_label("Usage scope")
             .show(ctx, @src()))
@@ -796,21 +796,21 @@ fn draw_usage(
 
     switch (menu.usage_fetch) {
         .idle, .requested, .loading => {
-            _ = try ymui.label(ctx, @src(), "Reading usage…", .{
+            _ = try titan.label(ctx, @src(), "Reading usage…", .{
                 .tag = "status_usage_loading",
                 .role = .small,
                 .color = .muted,
             });
         },
         .no_session => {
-            _ = try ymui.label(ctx, @src(), "Open a session to see usage", .{
+            _ = try titan.label(ctx, @src(), "Open a session to see usage", .{
                 .tag = "status_usage_no_session",
                 .role = .small,
                 .color = .muted,
             });
         },
         .failed => {
-            _ = try ymui.label(ctx, @src(), menu.usage_error.get(), .{
+            _ = try titan.label(ctx, @src(), menu.usage_error.get(), .{
                 .tag = "status_usage_error",
                 .role = .small,
                 .color = .danger,
@@ -836,7 +836,7 @@ fn draw_usage(
                 format.money(&a, d.cost_reported),
                 format.money(&b, d.cost_estimated),
             });
-            _ = try ymui.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
+            _ = try titan.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
 
             // Tokens KPI
             try draw_usage_kv(
@@ -853,7 +853,7 @@ fn draw_usage(
                 format.tokens(&b, d.output_tokens),
                 format.tokens(&c, cached),
             });
-            _ = try ymui.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
+            _ = try titan.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
 
             // Cache savings KPI
             note.print("{s} saved", .{format.money(&a, d.cache_savings)});
@@ -870,11 +870,11 @@ fn draw_usage(
             } else {
                 note.print("{d} model calls", .{d.model_calls});
             }
-            _ = try ymui.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
+            _ = try titan.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
 
             if (d.models_len > 0) {
                 try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
-                _ = try ymui.label(ctx, @src(), "Top models", .{
+                _ = try titan.label(ctx, @src(), "Top models", .{
                     .role = .small,
                     .color = .muted,
                 });
@@ -888,7 +888,7 @@ fn draw_usage(
                         format.money(&a, model.cost_usd),
                         format.tokens(&b, model.total_tokens),
                     });
-                    const key: ymui.id.Key = .{ .number = at };
+                    const key: titan.id.Key = .{ .number = at };
                     const item_col = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                         .key(at).tag(tag_buf.get()).flex_col().w(.grow).gap(.xs));
                     {
@@ -898,14 +898,14 @@ fn draw_usage(
                             div().at(@src()).key(at).flex_row().w(.grow).items_center().gap(.sm),
                         );
                         defer item_row.end(ctx);
-                        _ = try ymui.label(ctx, @src(), model.name.get(), .{
+                        _ = try titan.label(ctx, @src(), model.name.get(), .{
                             .key = key,
                             .role = .small,
                             .color = .text,
                             .wrap = .none,
                         });
-                        try ymui.spacer(ctx, @src(), key);
-                        _ = try ymui.label(ctx, @src(), val_buf.get(), .{
+                        try titan.spacer(ctx, @src(), key);
+                        _ = try titan.label(ctx, @src(), val_buf.get(), .{
                             .key = key,
                             .role = .small,
                             .color = .muted,
@@ -918,14 +918,14 @@ fn draw_usage(
                         @as(f64, @floatFromInt(model.total_tokens)) / top_tokens
                     else
                         0;
-                    try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(share, 0, 1)), .{
+                    try titan.progress_bar(ctx, @src(), @floatCast(std.math.clamp(share, 0, 1)), .{
                         .key = key,
                         .tone = .accent,
                     });
                     item_col.end(ctx);
                 }
             } else if (d.model_calls == 0) {
-                _ = try ymui.label(ctx, @src(), "No model calls yet", .{
+                _ = try titan.label(ctx, @src(), "No model calls yet", .{
                     .tag = "status_usage_empty",
                     .role = .small,
                     .color = .muted,
@@ -935,7 +935,7 @@ fn draw_usage(
     }
 
     try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
-    if (try ymui.Button.wide(ctx, @src(), "Open full Usage", .{
+    if (try titan.Button.wide(ctx, @src(), "Open full Usage", .{
         .tag = "status_usage_open_settings",
         .variant = .secondary,
     })) {
@@ -948,11 +948,11 @@ fn draw_usage(
 fn draw_payload(
     menu: *StatusMore,
     ctx: *Context,
-    row: ymui.metrics.Rect,
+    row: titan.metrics.Rect,
     center_x: f32,
     bar_top: f32,
 ) Error!void {
-    const Rule = ymui.components.Rule;
+    const Rule = titan.components.Rule;
     const width = @min(row.width, ctx.metrics.line * 18);
     const est_height: f32 = if (menu.payload_drawn_rev == menu.payload_rev and
         menu.payload_height > 0)
@@ -984,12 +984,12 @@ fn draw_payload(
         const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w(.grow).items_center().gap(.sm));
         defer hdr.end(ctx);
-        _ = try ymui.label(ctx, @src(), "Last request payload", .{
+        _ = try titan.label(ctx, @src(), "Last request payload", .{
             .role = .bold,
             .color = .strong,
         });
         if (menu.payload_ready and menu.payload_data.raw_preview.len > 0) {
-            _ = try ymui.Clipboard.draw(ctx, @src(), menu.payload_data.raw_preview.get(), .{
+            _ = try titan.Clipboard.draw(ctx, @src(), menu.payload_data.raw_preview.get(), .{
                 .tag = "status_payload_copy",
                 .look = .plain_icon,
                 .icon_size = .small,
@@ -1003,7 +1003,7 @@ fn draw_payload(
     try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
 
     if (!menu.payload_ready) {
-        _ = try ymui.label(ctx, @src(), "No request payload recorded yet", .{
+        _ = try titan.label(ctx, @src(), "No request payload recorded yet", .{
             .tag = "status_payload_empty",
             .role = .small,
             .color = .muted,
@@ -1020,7 +1020,7 @@ fn draw_payload(
         } else {
             meta.set(d.model.get());
         }
-        _ = try ymui.label(ctx, @src(), meta.get(), .{
+        _ = try titan.label(ctx, @src(), meta.get(), .{
             .tag = "status_payload_model",
             .role = .small,
             .color = .muted,
@@ -1049,21 +1049,21 @@ fn draw_payload(
             } else {
                 val_buf.set(seg_bytes.get());
             }
-            const key: ymui.id.Key = .{ .number = at };
+            const key: titan.id.Key = .{ .number = at };
             const row_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                 .key(at).tag(tag_buf.get()).flex_col().w(.grow).gap(.xs));
             {
                 const top = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                     .key(at).flex_row().w(.grow).items_center().gap(.sm));
                 defer top.end(ctx);
-                _ = try ymui.label(ctx, @src(), seg.label.get(), .{
+                _ = try titan.label(ctx, @src(), seg.label.get(), .{
                     .key = key,
                     .role = .small,
                     .color = .text,
                     .wrap = .none,
                 });
-                try ymui.spacer(ctx, @src(), key);
-                _ = try ymui.label(ctx, @src(), val_buf.get(), .{
+                try titan.spacer(ctx, @src(), key);
+                _ = try titan.label(ctx, @src(), val_buf.get(), .{
                     .key = key,
                     .role = .small,
                     .color = .muted,
@@ -1071,7 +1071,7 @@ fn draw_payload(
                 });
             }
             if (seg.preview.len > 0) {
-                _ = try ymui.label(ctx, @src(), seg.preview.get(), .{
+                _ = try titan.label(ctx, @src(), seg.preview.get(), .{
                     .key = key,
                     .role = .mono,
                     .color = .faint,
@@ -1082,7 +1082,7 @@ fn draw_payload(
         }
     } else if (d.raw_preview.len > 0) {
         try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
-        _ = try ymui.label(ctx, @src(), d.raw_preview.get(), .{
+        _ = try titan.label(ctx, @src(), d.raw_preview.get(), .{
             .tag = "status_payload_raw",
             .role = .mono,
             .color = .muted,
@@ -1106,14 +1106,14 @@ fn draw_usage_kv(
     title: []const u8,
     value: []const u8,
     value_tag: []const u8,
-    value_color: ymui.command.ColorToken,
+    value_color: titan.command.ColorToken,
 ) Error!void {
     const kv = try elements.open(ctx).begin_and_close(ctx, div().at(src)
         .flex_row().w(.grow).items_center().gap(.sm));
     defer kv.end(ctx);
-    _ = try ymui.label(ctx, @src(), title, .{ .role = .small, .color = .muted });
-    try ymui.spacer(ctx, @src(), .none);
-    _ = try ymui.label(ctx, @src(), value, .{
+    _ = try titan.label(ctx, @src(), title, .{ .role = .small, .color = .muted });
+    try titan.spacer(ctx, @src(), .none);
+    _ = try titan.label(ctx, @src(), value, .{
         .tag = value_tag,
         .role = .bold,
         .color = value_color,

@@ -1,10 +1,10 @@
 //! Row 501: a request comes through the live event handler between input batches.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const app_file = @import("app.zig");
 const link = @import("link.zig");
-const Testing = ymui.testing.Testing;
+const Testing = titan.testing.Testing;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -23,7 +23,7 @@ const resolved =
 
 const Screen = struct {
     app: app_file.App,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     renderer: Testing,
 
     fn init(s: *Screen) !void {
@@ -31,7 +31,7 @@ const Screen = struct {
         errdefer s.app.deinit();
         try s.app.set_sessions(&.{.{ .id = "s", .title = "Session", .status = .idle }});
         try s.app.set_current("s");
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.renderer = .init(gpa, .pixels(.{ .width = 900, .height = 500 }, 1));
         errdefer s.renderer.deinit();
@@ -72,7 +72,7 @@ const Screen = struct {
         try s.expect_quiet();
     }
 
-    fn label_position(s: *Screen, label: []const u8) !ymui.event.Point {
+    fn label_position(s: *Screen, label: []const u8) !titan.event.Point {
         for (s.ctx.commands.items) |command| {
             // The timeline can show the same reason behind the approval.
             if (command.z == 0 or command.kind != .text) continue;

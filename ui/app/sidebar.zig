@@ -6,13 +6,12 @@
 //! deferred hover cards, and the settings gear at the bottom.
 
 const std = @import("std");
-const ymui = @import("ymui");
 const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const ask_file = @import("ask.zig");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const subagents = @import("subagent_tabs.zig");
 const subagent_activity = @import("subagent_activity.zig");
 const sidebar_card = @import("sidebar_card.zig");
@@ -35,14 +34,14 @@ pub const SidebarFilter = state_file.SidebarFilter;
 pub const ProjectPathIndex = sidebar_plan.ProjectPathIndex;
 const Spacing = @import("spacing.zig");
 const toasts_file = @import("toasts.zig");
-const Context = ymui.Context;
-const elements = ymui.elements;
-const kit = ymui.components;
+const Context = titan.Context;
+const elements = titan.elements;
+const kit = titan.components;
 const Element = elements.Element;
 const div = elements.div;
-const ColorToken = ymui.command.ColorToken;
-const Icon = ymui.command.Icon;
-const Rect = ymui.metrics.Rect;
+const ColorToken = titan.command.ColorToken;
+const Icon = titan.command.Icon;
+const Rect = titan.metrics.Rect;
 const SourceLocation = std.lang.SourceLocation;
 const App = app_file.App;
 const Error = app_file.Error;
@@ -194,7 +193,7 @@ const Sizes = struct {
         .row_gap = 0,
     };
 
-    fn of(frame_metrics: *const ymui.Metrics, spacing: Spacing) Sizes {
+    fn of(frame_metrics: *const titan.Metrics, spacing: Spacing) Sizes {
         var sizes = switch (frame_metrics.unit) {
             .cell => CELLS,
             .pixel => blk: {
@@ -500,8 +499,8 @@ pub const AssocPopover = struct {
     open: bool = false,
     pinned: bool = false,
     chip_hovered: bool = false,
-    chip_id: ymui.Id = .none,
-    overlay_id: ymui.Id = .none,
+    chip_id: titan.Id = .none,
+    overlay_id: titan.Id = .none,
     anchor: Rect = .{},
     owner: u32 = 0,
     subagent_index: ?u32 = null,
@@ -577,7 +576,7 @@ pub const Side = struct {
     waiting_expanded: bool = false,
     /// The subagent row that the pointer clicked: it shows no hover card over the opened tab
     /// until the pointer leaves it.
-    card_closed: ymui.Id = .none,
+    card_closed: titan.Id = .none,
     drag: DragState = .{},
     rename: RenameState = .{},
     target_menu: sidebar_actions.TargetMenu = .{},
@@ -2069,7 +2068,7 @@ pub fn side_card_color(ctx: *const Context) ColorToken {
 
 /// Top border drop-line indicator for a dragged project header
 /// (drop_line, src/gui/app_sidebar.odin:661).
-pub fn drop_line_border(on: bool) ymui.metrics.BorderKind {
+pub fn drop_line_border(on: bool) titan.metrics.BorderKind {
     return if (on) .thin else .none;
 }
 
@@ -2374,7 +2373,7 @@ fn draw_waiting_section(
     const item_h: f32 = if (pixels) sizes.row else 1;
     const gap_h: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.xs)) else 0;
     const pill_id = try ctx.make_id(@src(), .none);
-    const pill_hit = try ymui.element.interact(ctx, @src(), pill_id, .{ .tab = null });
+    const pill_hit = try titan.element.interact(ctx, @src(), pill_id, .{ .tab = null });
     if (pill_hit.clicked) {
         app.side.waiting_expanded = !app.side.waiting_expanded;
         ctx.refresh(@src());
@@ -2409,7 +2408,7 @@ fn draw_waiting_section(
         const inner_w = @max(1, width - pad_w);
         for (list.slice()[0..shown_max], 0..) |item, idx| {
             const row_id = try ctx.make_id(@src(), .{ .number = idx });
-            const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
             if (hit.clicked) {
                 jump_to_waiting_item(app, item);
                 ctx.refresh(@src());
@@ -2548,11 +2547,11 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     side_drag(app, ctx);
     app.side.hover_card.active = false;
     app.side.assoc_popover.chip_hovered = false;
-    const padding: ymui.metrics.Space = if (cells) .none else .md;
+    const padding: titan.metrics.Space = if (cells) .none else .md;
     const pad: f32 = @floatFromInt(ctx.metrics.space(padding));
     // A side card in cells has its line at its right.
     const border: f32 = if (cells) @floatFromInt(ctx.metrics.border(.thin)) else 0;
-    const width: ymui.element.Sizing = if (cells) .grow else .{ .fixed = frame.width };
+    const width: titan.element.Sizing = if (cells) .grow else .{ .fixed = frame.width };
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("sidebar")
         .flex_col().w(width).h(.grow).px(padding));
     // The search row starts as far below the card's top as the list's rows are from its sides.
@@ -2583,7 +2582,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
             .focused = frame.focused,
         });
     }
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     try draw_foot(app, ctx, frame.width - 2 * pad - border);
     column.end(ctx);
 }
@@ -2814,7 +2813,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     const field_min = field_left + sizes.icon_tile + 2 * field_pad;
     const row_min = inset + right_inset + field_min +
         button_count * (sizes.action_button + row_gap);
-    const row_width: ymui.element.Sizing =
+    const row_width: titan.element.Sizing =
         if (pixels) .{ .fixed = @max(width, row_min) } else .grow;
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .tag("side_search_row").flex_row().w(row_width).h(.{ .fixed = sizes.search })
@@ -2824,8 +2823,8 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
         .width = width,
         .active_only = app.side.active_only or app.side.filter != .all,
     } });
-    if (try ymui.view.begin(ctx, @src(), key)) {
-        defer ymui.view.end(ctx);
+    if (try titan.view.begin(ctx, @src(), key)) {
+        defer titan.view.end(ctx);
         try search_build(app, ctx, sizes, width, row_min, pixels);
     }
     row.end(ctx);
@@ -2910,7 +2909,7 @@ fn draw_view_controls(
     const pixels = ctx.metrics.unit == .pixel;
     const row_h: f32 = if (pixels) 22 else 1;
     const gap_h: f32 = if (pixels) 4 else 0;
-    const row_w: ymui.element.Sizing = if (pixels) .{ .fixed = width } else .grow;
+    const row_w: titan.element.Sizing = if (pixels) .{ .fixed = width } else .grow;
     var tree = elements.open(ctx);
     defer tree.close();
 
@@ -2920,7 +2919,7 @@ fn draw_view_controls(
         .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.xs));
     inline for (comptime std.enums.values(SidebarFilter)) |choice| {
         const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(choice) });
-        const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), chip_id, .{ .tab = null });
         if (hit.fired()) {
             const next_filter: SidebarFilter = if (choice != .all and app.side.filter == choice)
                 .all
@@ -2962,7 +2961,7 @@ fn draw_view_controls(
         .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.xs));
     inline for ([_]SidebarSort{ .updated, .attention, .manual }) |choice| {
         const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(choice) });
-        const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), chip_id, .{ .tab = null });
         if (hit.fired()) {
             app.side.sort = choice;
             app.ui_state.settings.side_sort = choice;
@@ -2989,7 +2988,7 @@ fn draw_view_controls(
     }
     try sort_row.lower(ctx, div().at(@src()).w(.grow));
     const close_id = try ctx.make_id(@src(), .none);
-    const close_hit = try ymui.element.interact(ctx, @src(), close_id, .{ .tab = null });
+    const close_hit = try titan.element.interact(ctx, @src(), close_id, .{ .tab = null });
     if (close_hit.fired()) {
         app.side.view_controls_open = false;
         if (app.side.active_only) {
@@ -3030,7 +3029,7 @@ fn search_build(
     pixels: bool,
 ) Error!void {
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.fired()) {
         app.open_quick_switcher(ctx);
     }
@@ -3221,7 +3220,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
 
 /// The first line in view: the wheel over the list moves it, and the cursor's row stays in
 /// view until the wheel moves the list.
-fn scroll_first(app: *App, ctx: *Context, sizes: Sizes, id: ymui.Id, height: f32) i64 {
+fn scroll_first(app: *App, ctx: *Context, sizes: Sizes, id: titan.Id, height: f32) i64 {
     const side = &app.side;
     const items = side.lines();
     var first: i64 = side.first;
@@ -3235,9 +3234,9 @@ fn scroll_first(app: *App, ctx: *Context, sizes: Sizes, id: ymui.Id, height: f32
             };
             if (ctx.match(event, target, @src()) != .yes) continue;
             ctx.handle(event, @src());
-            const down, _ = ymui.scroll.wheel_axes(wheel);
+            const down, _ = titan.scroll.wheel_axes(wheel);
             if (down == 0) continue;
-            first += ymui.scroll.wheel_rows(&side.wheel_remainder, down);
+            first += titan.scroll.wheel_rows(&side.wheel_remainder, down);
             side.wheeled = true;
         }
     }
@@ -3392,7 +3391,7 @@ const PlainLine = struct {
         switch (plain.line) {
             .pinned => return row.tag("pinned").h(.{ .fixed = s.folder }).gap(.md)
                 .child(kit.Gap.w(s.row_left))
-                .child(ymui.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint))
+                .child(titan.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint))
                 .child(elements.text("Pinned").text_role(.small).text_color(.muted)
                 .whitespace_nowrap()),
             .divider => return row.tag("side_divider").h(.{ .fixed = s.divider })
@@ -3504,7 +3503,7 @@ fn side_name(
         const needed = ctx.text_size(.bold, shown_name).width +
             (if (branch.len > 0) ctx.text_size(.small, branch).width + 8 else 0);
         if (needed > box.width and box.width > 0) {
-            try ymui.Tooltip.new(row_id).text(shown_name).side(.above).show(ctx);
+            try titan.Tooltip.new(row_id).text(shown_name).side(.above).show(ctx);
         }
     }
 }
@@ -3516,25 +3515,25 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     const pixels = ctx.metrics.unit == .pixel;
     const can_actions = pixels and !app.side.cmd_held;
     // Child header action buttons consume clicks before the enclosing row folds/unfolds.
-    var pin_id: ymui.Id = .none;
-    var pin_hit: ymui.element.Interaction = .{ .id = .none };
-    var new_id: ymui.Id = .none;
-    var new_hit: ymui.element.Interaction = .{ .id = .none };
+    var pin_id: titan.Id = .none;
+    var pin_hit: titan.element.Interaction = .{ .id = .none };
+    var new_id: titan.Id = .none;
+    var new_hit: titan.element.Interaction = .{ .id = .none };
     if (can_actions) {
         pin_id = try ctx.make_id(@src(), .{ .number = head.project });
-        pin_hit = try ymui.element.interact(ctx, @src(), pin_id, .{ .tab = null });
+        pin_hit = try titan.element.interact(ctx, @src(), pin_id, .{ .tab = null });
         if (pin_hit.fired()) {
             state.pinned = !state.pinned;
             ctx.refresh(@src());
         }
         new_id = try ctx.make_id(@src(), .{ .number = head.project });
-        new_hit = try ymui.element.interact(ctx, @src(), new_id, .{ .tab = null });
+        new_hit = try titan.element.interact(ctx, @src(), new_id, .{ .tab = null });
         if (new_hit.fired()) {
             app.open_home_hub_for_project(ctx, head.project);
         }
     }
     const id = try ctx.make_id(@src(), .{ .number = head.project });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.hovered and hit.pressed and head.depth == 0 and app.side.drag.project == null and
         !pin_hit.hovered and !new_hit.hovered)
     {
@@ -3602,17 +3601,17 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
 /// Separate No Project section header (draw_loose, src/gui/app_sidebar.odin:1012-1030).
 fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: bool) Error!void {
     const pixels = ctx.metrics.unit == .pixel;
-    var new_id: ymui.Id = .none;
-    var new_hit: ymui.element.Interaction = .{ .id = .none };
+    var new_id: titan.Id = .none;
+    var new_hit: titan.element.Interaction = .{ .id = .none };
     if (pixels and !app.side.cmd_held) {
         new_id = try ctx.make_id(@src(), .none);
-        new_hit = try ymui.element.interact(ctx, @src(), new_id, .{ .tab = null });
+        new_hit = try titan.element.interact(ctx, @src(), new_id, .{ .tab = null });
         if (new_hit.fired()) {
             app.open_home_hub_no_project(ctx);
         }
     }
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.fired() and !new_hit.fired() and !app.side.drag.dropped) {
         set_folded(app, ctx, state_file.NO_PROJECT, !head.folded);
     }
@@ -3828,14 +3827,14 @@ fn draw_session_body(
     const fold_id = try ctx.make_id(@src(), .{ .text = session_id });
     // The fold target consumes its click before the enclosing row sees it.
     if (count > 0) {
-        if ((try ymui.element.interact(ctx, @src(), fold_id, .{ .tab = null })).clicked) {
+        if ((try titan.element.interact(ctx, @src(), fold_id, .{ .tab = null })).clicked) {
             toggle_collapsed(app, session_id);
             ctx.refresh(@src());
         }
     }
     // The hover pin button, like the fold target, takes its click before the row.
     const pin_id = try ctx.make_id(@src(), .{ .text = session_id });
-    const pin_hit = try ymui.element.interact(ctx, @src(), pin_id, .{ .tab = null });
+    const pin_hit = try titan.element.interact(ctx, @src(), pin_id, .{ .tab = null });
     if (pin_hit.fired()) {
         try toggle_pin_session(app, index);
         ctx.refresh(@src());
@@ -3845,11 +3844,11 @@ fn draw_session_body(
     const assoc = collect_session_associations(app, index, title_or_id);
     var assoc_chip_buf: [sidebar_card.CHIP_BYTES_MAX]u8 = undefined;
     const assoc_chip = assoc.format_chip(&assoc_chip_buf);
-    var assoc_chip_id: ymui.Id = .none;
-    var assoc_chip_hit: ymui.element.Interaction = .{ .id = .none };
+    var assoc_chip_id: titan.Id = .none;
+    var assoc_chip_hit: titan.element.Interaction = .{ .id = .none };
     if (assoc_chip.len > 0) {
         assoc_chip_id = try ctx.make_id(@src(), .{ .text = session_id });
-        assoc_chip_hit = try ymui.element.interact(ctx, @src(), assoc_chip_id, .{ .tab = null });
+        assoc_chip_hit = try titan.element.interact(ctx, @src(), assoc_chip_id, .{ .tab = null });
         if (assoc_chip_hit.clicked) {
             if (assoc.has_popover()) {
                 const same = app.side.assoc_popover.open and
@@ -3902,7 +3901,7 @@ fn draw_session_body(
     const renaming = app.side.rename.active_for(session_id);
     // A menu and its input belong to the session, not the slot in the latest listing.
     const id = try ctx.make_id(@src(), .{ .text = session_id });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.clicked and !renaming and !assoc_chip_hit.clicked) {
         app.selected = index;
         app.side.pending = null;
@@ -3973,7 +3972,7 @@ fn draw_session_body(
             ink,
         );
     } else if (ungrouped and current) {
-        _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
+        _ = try titan.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
     } else {
         try kit.IconTile.put(ctx, @src(), mark.icon, sizes.icon_tile, icon_color, null);
     }
@@ -4153,7 +4152,7 @@ fn draw_session_body(
             title_or_id
         else
             why;
-        if (tip.len > 0) try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
+        if (tip.len > 0) try titan.Tooltip.new(id).text(tip).side(.beside).show(ctx);
     }
     try session_menu(app, ctx, hit, index);
     row.end(ctx);
@@ -4161,16 +4160,16 @@ fn draw_session_body(
 
 /// Fixed-width ellipsis hover actions button for Oracle rows
 /// (side_target_button, src/gui/app_sidebar.odin:882-887).
-fn side_target_button(ctx: *Context, show: bool, size: f32) Error!ymui.element.Interaction {
+fn side_target_button(ctx: *Context, show: bool, size: f32) Error!titan.element.Interaction {
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     var tree = elements.open(ctx);
     defer tree.close();
-    const more = ymui.components.Icon.new(.more).icon_size(.small).text_color(.muted);
+    const more = titan.components.Icon.new(.more).icon_size(.small).text_color(.muted);
     try tree.lower(ctx, div().with_id(id).tag("target_actions").semantic(.button)
         .w(.{ .fixed = size }).h(.{ .fixed = size }).justify_center().items_center()
         .child(if (show) more else .none));
-    if (hit.hovered) try ymui.Tooltip.new(id).text("Actions").side(.above).show(ctx);
+    if (hit.hovered) try titan.Tooltip.new(id).text("Actions").side(.above).show(ctx);
     return hit;
 }
 
@@ -4179,8 +4178,8 @@ fn side_target_button(ctx: *Context, show: bool, size: f32) Error!ymui.element.I
 fn side_target_row(
     app: *App,
     ctx: *Context,
-    row_hit: ymui.element.Interaction,
-    btn_hit: ?ymui.element.Interaction,
+    row_hit: titan.element.Interaction,
+    btn_hit: ?titan.element.Interaction,
     owner: u32,
     kind: sidebar_actions.SideTargetKind,
     target_id: []const u8,
@@ -4283,7 +4282,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const TargetRow = enum { copy_id, cite, ask, model, resume_subagent };
     const ROWS_MAX = std.enums.values(TargetRow).len;
     var rows: [ROWS_MAX]TargetRow = undefined;
-    var items: [ROWS_MAX]ymui.Menu.Item = undefined;
+    var items: [ROWS_MAX]titan.Menu.Item = undefined;
     var count: usize = 0;
     const actions = [_]struct {
         row: TargetRow,
@@ -4380,10 +4379,10 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
 fn show_target_menu(
     menu: *sidebar_actions.TargetMenu,
     ctx: *Context,
-    items: []const ymui.Menu.Item,
+    items: []const titan.Menu.Item,
 ) Error!?u32 {
     var open = menu.open and items.len > 0;
-    const result = try ymui.ContextMenu.new().tag("target_menu").at(menu.at)
+    const result = try titan.ContextMenu.new().tag("target_menu").at(menu.at)
         .show(ctx, @src(), .none, &open, items);
     // A pick keeps the target for the caller, which clears the menu after its action.
     if (menu.open and !open and result.picked == null) menu.clear();
@@ -4401,8 +4400,8 @@ fn tree_trunk_x(sizes: Sizes, card: bool) f32 {
 /// bottom. Lucide draws on a 24-unit grid with a stroke 2 units wide, and the painter centers
 /// the ink in the icon's box: the values are the outer stroke edges from the center, from the
 /// icon data.
-fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
-    const grid: ymui.metrics.Point = switch (icon) {
+fn ink_half(icon: Icon, pixels: f32) titan.metrics.Point {
+    const grid: titan.metrics.Point = switch (icon) {
         // Geist geometric hierarchy icons (tools/icon_glyphs.zig, 24-unit grid, stroke width 2):
         // outer stroke edge from the glyph ink center on the middle row (x) and bottom center (y).
         .layers_2 => .{ .x = 10.3, .y = 9.1 },
@@ -4433,7 +4432,7 @@ fn tree_segment(ctx: *Context, number: u32, rect: Rect, clip_bottom: f32) Error!
 }
 
 /// A tree row's icon: its center in the row and the half size of its ink.
-const TreeIcon = struct { center: ymui.metrics.Point, half: ymui.metrics.Point };
+const TreeIcon = struct { center: titan.metrics.Point, half: titan.metrics.Point };
 
 /// `icon` with its ink's top and bottom on the device rows where the painter puts them: it
 /// rounds the ink's offset from the capital's middle to a whole row (`icon_layer`), so each
@@ -4527,12 +4526,12 @@ fn sidebar_icon_tile(
     side: f32,
     icon_em: f32,
     color: ColorToken,
-    ink: ?ymui.command.Rgba,
+    ink: ?titan.command.Rgba,
 ) Error!void {
-    const dim: ymui.element.Sizing = .{ .fixed = side };
+    const dim: titan.element.Sizing = .{ .fixed = side };
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(src).w(dim).h(dim)
         .justify_center().items_center());
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+    _ = try titan.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = .medium,
         .color = color,
@@ -4546,11 +4545,11 @@ fn sidebar_icon_tile(
 /// The leading icon of a nested row (subagent_arrow_icon, src/gui/app_sidebar.odin:599-612): a
 /// subagent row's role icon in its state color, or the `/btw` row's arrow in `.faint`.
 /// The icon's id: its caller places its ink on the title's capitals or on its line's middle.
-fn subagent_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToken) Error!ymui.Id {
-    const side: ymui.element.Sizing = .{ .fixed = sizes.subagent_arrow };
+fn subagent_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToken) Error!titan.Id {
+    const side: titan.element.Sizing = .{ .fixed = sizes.subagent_arrow };
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(side).h(side)
         .justify_center().items_center());
-    const arrow = try ymui.label(ctx, @src(), icon.glyph(), .{
+    const arrow = try titan.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = .small,
         .color = color,
@@ -4615,11 +4614,11 @@ fn draw_child(
     }
     var child_chip_buf: [sidebar_card.CHIP_BYTES_MAX]u8 = undefined;
     const child_chip = child_assoc.format_chip(&child_chip_buf);
-    var child_chip_id: ymui.Id = .none;
-    var child_chip_hit: ymui.element.Interaction = .{ .id = .none };
+    var child_chip_id: titan.Id = .none;
+    var child_chip_hit: titan.element.Interaction = .{ .id = .none };
     if (child_chip.len > 0) {
         child_chip_id = try ctx.make_id(@src(), .{ .text = run });
-        child_chip_hit = try ymui.element.interact(ctx, @src(), child_chip_id, .{ .tab = null });
+        child_chip_hit = try titan.element.interact(ctx, @src(), child_chip_id, .{ .tab = null });
         if (child_chip_hit.clicked) {
             if (child_assoc.has_popover()) {
                 const same = app.side.assoc_popover.open and
@@ -4671,7 +4670,7 @@ fn draw_child(
     }
 
     const id = try ctx.make_id(@src(), .{ .text = run });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     const menu_hit = side_target_row(
         app,
         ctx,
@@ -4939,7 +4938,7 @@ fn draw_btw(
     const session_id = app.session_id(owner);
     const src = if (btw.oracle) @src() else @src();
     const id = try ctx.make_id(src, .{ .text = session_id });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     if (!btw.oracle and hit.clicked and app.is_current(owner)) {
         if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
         if (!app.btw_active()) app.ask(.{ .btw = .side });
@@ -5033,7 +5032,7 @@ fn draw_btw(
     line.end(ctx);
 }
 
-fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {
+fn session_menu(app: *App, ctx: *Context, hit: titan.element.Interaction, index: u32) Error!void {
     if (kit.SideRow.right_press(ctx, hit)) |at| {
         app.diff.launcher = .closed;
         const sid = app.session_id(index);
@@ -5394,11 +5393,11 @@ pub fn draw_session_menu_card(
     app: *App,
     ctx: *Context,
     index: u32,
-    origin: ?ymui.metrics.Point,
+    origin: ?titan.metrics.Point,
 ) Error!void {
     const can_dismiss = ctx.metrics.unit == .pixel and app.listed_subagent_count(index) != 0;
     const width = @min(ctx.metrics.size.width, 8 * ctx.metrics.line);
-    const menu = try ymui.Overlay.new()
+    const menu = try titan.Overlay.new()
         .origin(origin)
         .trap(true)
         .card(.{
@@ -5412,9 +5411,9 @@ pub fn draw_session_menu_card(
             .radius = .round,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
+    defer titan.Overlay.end(ctx);
     if (app.turn_runs(index)) {
-        if (try ymui.list_item(ctx, @src(), "Stop turn", .{ .tag = "session_stop_turn" })) {
+        if (try titan.list_item(ctx, @src(), "Stop turn", .{ .tag = "session_stop_turn" })) {
             app.diff.launcher = .closed;
             app.stop_turn(index, ctx.now_ms);
             ctx.refresh(@src());
@@ -5422,7 +5421,7 @@ pub fn draw_session_menu_card(
         }
     }
     if (app.is_current(index) or app.find_open(app.session_id(index)) != null) {
-        if (try ymui.list_item(ctx, @src(), "Close session", .{ .tag = "session_close" })) {
+        if (try titan.list_item(ctx, @src(), "Close session", .{ .tag = "session_close" })) {
             app.diff.launcher = .closed;
             _ = app.close_session(app.session_id(index), true, ctx.now_ms);
             ctx.refresh(@src());
@@ -5432,7 +5431,7 @@ pub fn draw_session_menu_card(
     // End session (src/gui/app_ctxmenu.odin:203): open in this window, or held by a runner; the
     // wire lists only a running one as held.
     if (app.is_current(index) or app.session_status(index) == .running) {
-        if (try ymui.list_item(ctx, @src(), "End session", .{ .tag = "session_end" })) {
+        if (try titan.list_item(ctx, @src(), "End session", .{ .tag = "session_end" })) {
             app.diff.launcher = .closed;
             app.request_end(index);
             ctx.refresh(@src());
@@ -5449,20 +5448,20 @@ pub fn draw_session_menu_card(
         ctx.refresh(@src());
         return;
     }
-    if (try ymui.list_item(ctx, @src(), "Rename", .{ .tag = "session_rename" })) {
+    if (try titan.list_item(ctx, @src(), "Rename", .{ .tag = "session_rename" })) {
         app.diff.launcher = .closed;
         rename_start(app, ctx, index);
         return;
     }
     if (!app.is_current(index)) {
-        if (try ymui.list_item(ctx, @src(), "Mark unread", .{ .tag = "session_mark_unread" })) {
+        if (try titan.list_item(ctx, @src(), "Mark unread", .{ .tag = "session_mark_unread" })) {
             app.diff.launcher = .closed;
             mark_unread(app, index);
             ctx.refresh(@src());
             return;
         }
     }
-    if (try ymui.list_item(ctx, @src(), "Copy ID", .{ .tag = "session_copy_id" })) {
+    if (try titan.list_item(ctx, @src(), "Copy ID", .{ .tag = "session_copy_id" })) {
         try ctx.copy(app.session_id(index));
         app.diff.launcher = .closed;
         ctx.refresh(@src());
@@ -5470,13 +5469,13 @@ pub fn draw_session_menu_card(
     }
     if (!can_dismiss) return;
     const source = @src();
-    const dismiss = try ymui.list_item(ctx, source, "Dismiss subagents", .{
+    const dismiss = try titan.list_item(ctx, source, "Dismiss subagents", .{
         .tag = "session_dismiss_subagents",
         .tab_index = 1,
     });
-    const id = ymui.id.make(menu, source, .none);
+    const id = titan.id.make(menu, source, .none);
     const tip = "Remove this session's subagents from the sidebar and close their tabs";
-    try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
+    try titan.Tooltip.new(id).text(tip).side(.beside).show(ctx);
     if (dismiss) {
         app.dismiss_subagents(index) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -5523,7 +5522,7 @@ fn draw_rest(
                             "Showing the {d} most recent subagents; {d} older not loaded",
                             .{ subagents.SUBAGENTS_MAX, rest.count },
                         ) catch "Showing the most recent subagents";
-                        try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
+                        try titan.Tooltip.new(id).text(tip).side(.beside).show(ctx);
                     }
                 }
             }
@@ -5614,7 +5613,7 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at:
 /// grapheme-cluster safe.
 pub fn fit_text(
     ctx: *const Context,
-    role: ymui.metrics.TextRole,
+    role: titan.metrics.TextRole,
     text: []const u8,
     width: f32,
     buffer: []u8,
@@ -5900,9 +5899,9 @@ test "sidebar: narrow pixel row hides detail column to keep title readable" {
     try app.set_sessions(&.{
         .{ .id = "s_1", .title = "Refactor auth middleware", .status = .idle },
     });
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 900 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Refactor") != null);
@@ -5937,9 +5936,9 @@ test "sidebar: two projects of one name show the end of their folders; a unique 
         try testing.expectEqualStrings("projects/ymir", project_place(&app, 0));
         try testing.expectEqualStrings("work/ymir", project_place(&app, 1));
         try testing.expectEqualStrings("", project_place(&app, 2));
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing =
+        var t: titan.testing.Testing =
             .init(gpa, .pixels(.{ .width = 1400 * scale, .height = 900 * scale }, scale));
         defer t.deinit();
         _ = try t.settle(ctx, &app);
@@ -5968,9 +5967,9 @@ test "sidebar: cached footer replays across steady frames and handles settings c
     try app.set_sessions(&.{
         .{ .id = "s_1", .title = "Stream", .status = .running },
     });
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     const foot_id = ctx.find_tag("side_foot") orelse return error.TagNotFound;
@@ -5982,7 +5981,7 @@ test "sidebar: cached footer replays across steady frames and handles settings c
 
     const replays_before = ctx.views.total.replays;
     const builds_before = ctx.views.total.builds;
-    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    _ = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expect(ctx.views.total.replays > replays_before);
     try testing.expectEqual(builds_before, ctx.views.total.builds);
 

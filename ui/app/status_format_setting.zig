@@ -1,7 +1,7 @@
 //! The GUI's default status format and its one-line editor.
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
 const format = @import("status_format.zig");
 const state = @import("state.zig");
@@ -59,7 +59,7 @@ const FIELDS = [_][2][]const u8{
 
 /// Settings → Status bar: the note, the default format field, the fields list and the inherit
 /// note (src/gui/app_statusrow.odin:527-584, texts src/i18n/i18n.odin:2264-2271).
-pub fn draw(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
+pub fn draw(setting: *Setting, ctx: *titan.Context) titan.context.Error!void {
     try controls.note(
         ctx,
         @src(),
@@ -94,13 +94,13 @@ pub fn draw(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
     );
 }
 
-fn draw_field(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
+fn draw_field(setting: *Setting, ctx: *titan.Context) titan.context.Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.md)
         .items_center().child(elements.text("Default").whitespace_nowrap()));
     defer row.end(ctx);
     var next = setting.bytes;
-    var buffer: ymui.TextField.TextBuffer = .{ .bytes = &next, .len = setting.len };
-    const edited = try ymui.TextField.new(.none).value(&buffer)
+    var buffer: titan.TextField.TextBuffer = .{ .bytes = &next, .len = setting.len };
+    const edited = try titan.TextField.new(.none).value(&buffer)
         .tag("settings_status_format")
         .label("Default status format")
         .show(ctx, @src());

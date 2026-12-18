@@ -1,15 +1,15 @@
 //! Edit the local layout values in Appearance.
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
 const controls = @import("settings_controls.zig");
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 const Spacing = @import("spacing.zig");
 const FontSettings = @import("FontSettings.zig");
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 
 const Range = struct {
     default: i32,
@@ -56,7 +56,7 @@ pub fn draw(
     });
     for (std.enums.values(Spacing.Gap)) |gap| {
         var value = spacing.value(gap);
-        const key: ymui.id.Key = .{ .number = @backingInt(gap) };
+        const key: titan.id.Key = .{ .number = @backingInt(gap) };
         try number_row(ctx, @src(), key, titles.get(gap), "px", &value, .{
             .default = Spacing.DEFAULT.value(gap),
             .min = 0,
@@ -85,18 +85,18 @@ fn scale_row(ctx: *Context, value: *i32) Error!void {
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (row.reset) value.* = Spacing.DEFAULT.scale;
-    _ = try ymui.Slider.new(.none).value_int(value).min(Spacing.SCALE_MIN)
+    _ = try titan.Slider.new(.none).value_int(value).min(Spacing.SCALE_MIN)
         .max(Spacing.SCALE_MAX).step(5).tag("spacing_scale").label("Spacing").show(ctx, @src());
     var buffer: [4]u8 = undefined;
     const label = std.mem.print(&buffer, "{d}%", .{value.*}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), label, .{ .wrap = .none });
+    _ = try titan.label(ctx, @src(), label, .{ .wrap = .none });
     if (value.* != initial) ctx.refresh(@src());
 }
 
 fn number_row(
     ctx: *Context,
     source: std.lang.SourceLocation,
-    key: ymui.id.Key,
+    key: titan.id.Key,
     title: []const u8,
     unit: []const u8,
     value: *i32,
@@ -113,14 +113,14 @@ fn number_row(
     defer SettingsRow.end(ctx);
     if (row.reset) value.* = range.default;
     const less = if (range.interface_font)
-        try ymui.IconButton.button(ctx, @src(), .chevron_down, .{
+        try titan.IconButton.button(ctx, @src(), .chevron_down, .{
             .accessible_label = "Decrease interface font size",
             .tooltip_text = "Decrease interface font size",
             .tag = "interface_font_less",
             .disabled = value.* <= range.min,
         })
     else
-        try ymui.Button.wide(ctx, @src(), "−", .{
+        try titan.Button.wide(ctx, @src(), "−", .{
             .tag = "spacing_less",
             .disabled = value.* <= range.min,
         });
@@ -135,14 +135,14 @@ fn number_row(
             .items_center().child(elements.text(label).whitespace_nowrap()));
     }
     const more = if (range.interface_font)
-        try ymui.IconButton.button(ctx, @src(), .chevron_up, .{
+        try titan.IconButton.button(ctx, @src(), .chevron_up, .{
             .accessible_label = "Increase interface font size",
             .tooltip_text = "Increase interface font size",
             .tag = "interface_font_more",
             .disabled = value.* >= range.max,
         })
     else
-        try ymui.Button.wide(ctx, @src(), "+", .{
+        try titan.Button.wide(ctx, @src(), "+", .{
             .tag = "spacing_more",
             .disabled = value.* >= range.max,
         });

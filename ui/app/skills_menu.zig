@@ -7,14 +7,14 @@
 //! skills are the palette's entries (`commands/list`): in the window they are not `/` rows.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const palette_file = @import("palette.zig");
 const sidebar = @import("sidebar.zig");
 
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const Error = ymui.context.Error || std.mem.Allocator.Error;
+const Error = titan.context.Error || std.mem.Allocator.Error;
 const Palette = palette_file.Palette;
 const assert = std.debug.assert;
 
@@ -65,16 +65,16 @@ pub const SkillsMenu = struct {
     /// The server serves `skills/set`: a loaded skill gets a "Remove" button. It outlives
     /// `open` and `close`.
     removable: bool = false,
-    card: ymui.Id = .none,
-    sub_card: ymui.Id = .none,
-    detail_card: ymui.Id = .none,
+    card: titan.Id = .none,
+    sub_card: titan.Id = .none,
+    detail_card: titan.Id = .none,
     sub_grace_deadline: u64 = 0,
     tip_grace_deadline: u64 = 0,
     tip_switch_deadline: u64 = 0,
     tip_skill: ?u32 = null,
     /// The row and the menu card of the skill that has the hover card.
-    tip_row: ymui.Id = .none,
-    tip_column: ymui.Id = .none,
+    tip_row: titan.Id = .none,
+    tip_column: titan.Id = .none,
     /// The lit row follows the keys until the pointer moves; then the hovered row is lit.
     keyboard: bool = false,
     /// The pointer's x of the last frame: a pointer on its way to the card keeps it.
@@ -162,8 +162,8 @@ pub const SkillsMenu = struct {
         menu: *SkillsMenu,
         ctx: *Context,
         palette: *const Palette,
-        chip: ymui.metrics.Rect,
-        status: ymui.metrics.Rect,
+        chip: titan.metrics.Rect,
+        status: titan.metrics.Rect,
     ) Error!?Choice {
         var buffer: [48]u8 = undefined;
         const available = skill_count(palette, false);
@@ -185,7 +185,7 @@ pub const SkillsMenu = struct {
         const width = @min(status.width, main_width(ctx, palette, loaded, text, menu.removable));
         if (width <= 2 * pad or status.y < height + gap) return null;
         const right = chip.x + chip.width;
-        const box: ymui.metrics.Rect = .{
+        const box: titan.metrics.Rect = .{
             .x = std.math.clamp(right - width, status.x, status.x + status.width - width),
             .y = status.y - gap - height,
             .width = width,
@@ -204,7 +204,7 @@ pub const SkillsMenu = struct {
             .pixel = true,
         }, &hot);
         body.end(ctx);
-        ymui.Overlay.end(ctx);
+        titan.Overlay.end(ctx);
         if (hot) |*found| found.column = menu.card;
         menu.sub_card = .none;
         if (choice) |picked| return picked;
@@ -287,7 +287,7 @@ pub const SkillsMenu = struct {
         menu: *SkillsMenu,
         ctx: *Context,
         palette: *const Palette,
-        main: ymui.metrics.Rect,
+        main: titan.metrics.Rect,
         available: u32,
         hot: *?Hot,
     ) Error!?Choice {
@@ -316,7 +316,7 @@ pub const SkillsMenu = struct {
             .width = width,
             .height = height,
         });
-        defer ymui.Overlay.end(ctx);
+        defer titan.Overlay.end(ctx);
         // Inject on every available row: without `skills/set` it inserts the skill.
         return skill_rows(ctx, palette, false, menu.sub_cursor, .{
             .lit = true,
@@ -413,7 +413,7 @@ pub const SkillsMenu = struct {
             ctx.refresh(@src());
         }
         const manage_lit = menu.cursor == loaded + 1 and !menu.sub_shown;
-        if (try ymui.list_item(ctx, @src(), MANAGE_TEXT, .{
+        if (try titan.list_item(ctx, @src(), MANAGE_TEXT, .{
             .height = ROW_HEIGHT,
             .tag = if (manage_lit) "skills_manage_selected" else "skills_manage",
             .selected = manage_lit,
@@ -439,8 +439,8 @@ fn available_label(buffer: *[48]u8, count: u32, chevron: bool) []const u8 {
         unreachable;
 }
 
-fn popup_begin(ctx: *Context, tag: []const u8, box: ymui.metrics.Rect) Error!ymui.Id {
-    return ymui.Overlay.new()
+fn popup_begin(ctx: *Context, tag: []const u8, box: titan.metrics.Rect) Error!titan.Id {
+    return titan.Overlay.new()
         .origin(.{ .x = box.x, .y = box.y })
         .card(.{
             .key = .{ .text = tag },
@@ -508,7 +508,7 @@ fn separator(ctx: *Context) Error!void {
     var tree = elements.open(ctx);
     const box = try tree.begin_free(ctx, div().at(@src()).flex_col().tag("skills_separator")
         .w(.grow).h(.{ .fixed = scaled(ctx, SEPARATOR_HEIGHT) }).px(.sm).pt(.sm));
-    try ymui.components.Rule.put_h(ctx, @src(), @max(1, @round(scaled(ctx, 1))));
+    try titan.components.Rule.put_h(ctx, @src(), @max(1, @round(scaled(ctx, 1))));
     box.end(ctx);
 }
 
@@ -517,14 +517,14 @@ fn separator(ctx: *Context) Error!void {
 fn available_row(
     ctx: *Context,
     text: []const u8,
-    options: ymui.component.ListItemOptions,
+    options: titan.component.ListItemOptions,
 ) Error!bool {
-    if (ctx.metrics.unit != .pixel) return ymui.list_item(ctx, @src(), text, options);
+    if (ctx.metrics.unit != .pixel) return titan.list_item(ctx, @src(), text, options);
     const id = try ctx.make_id(@src(), options.key);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .disabled = options.disabled });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .disabled = options.disabled });
     const states = hit.states(options.selected, options.disabled);
-    const resolved = try ymui.element.resolve_hover(ctx, @src(), id, .list, states);
-    try ymui.element.styled_open(ctx, id, resolved, .{
+    const resolved = try titan.element.resolve_hover(ctx, @src(), id, .list, states);
+    try titan.element.styled_open(ctx, id, resolved, .{
         .height = .{ .fixed = scaled(ctx, options.height) },
         .align_y = .center,
         .overlay_border = true,
@@ -536,40 +536,40 @@ fn available_row(
         .semantic = .list_item,
         .accessible_label = text,
     });
-    _ = try ymui.label(ctx, @src(), text, .{ .color = resolved.text(), .wrap = .none });
+    _ = try titan.label(ctx, @src(), text, .{ .color = resolved.text(), .wrap = .none });
     if (!options.disabled) {
-        try ymui.spacer(ctx, @src(), .none);
-        const chevron: ymui.command.Icon = .chevron_right;
-        _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
+        try titan.spacer(ctx, @src(), .none);
+        const chevron: titan.command.Icon = .chevron_right;
+        _ = try titan.label(ctx, @src(), chevron.glyph(), .{
             .icon = chevron,
             .color = resolved.text(),
             .wrap = .none,
         });
     }
-    ymui.box_end(ctx);
+    titan.box_end(ctx);
     return hit.fired();
 }
 
 /// A row's label without its action is null: the row has no button.
 const RowAction = struct { label: ?[]const u8, tag: []const u8, width: f32 };
 /// A press on the row (`insert`) or on its button, and whether the pointer is on it.
-const RowHit = struct { row: ymui.Id, insert: bool = false, button: bool = false, hovered: bool };
+const RowHit = struct { row: titan.Id, insert: bool = false, button: bool = false, hovered: bool };
 
 /// A row with a separate outlined action at its right edge.
 fn action_row(
     ctx: *Context,
     name: []const u8,
-    options: ymui.component.ListItemOptions,
+    options: titan.component.ListItemOptions,
     action: RowAction,
 ) Error!RowHit {
     const id = try ctx.make_id(@src(), options.key);
     // The first to ask takes the press: the button, inside the row, asks before it.
     const button_id = try ctx.make_id(@src(), options.key);
-    const button = try ymui.element.interact(ctx, @src(), button_id, .{});
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    const button = try titan.element.interact(ctx, @src(), button_id, .{});
+    const hit = try titan.element.interact(ctx, @src(), id, .{});
     const states = hit.states(options.selected, false);
-    const resolved = try ymui.element.resolve_hover(ctx, @src(), id, .list, states);
-    try ymui.element.styled_open(ctx, id, resolved, .{
+    const resolved = try titan.element.resolve_hover(ctx, @src(), id, .list, states);
+    try titan.element.styled_open(ctx, id, resolved, .{
         .height = .{ .fixed = scaled(ctx, options.height) },
         .align_y = .center,
         .overlay_border = true,
@@ -587,13 +587,13 @@ fn action_row(
     else
         action.width - scaled(ctx, 16);
     const label = sidebar.fit_text(ctx, .ui, name, @max(0, budget), &buffer);
-    _ = try ymui.label(ctx, @src(), label, .{ .color = resolved.text(), .wrap = .none });
+    _ = try titan.label(ctx, @src(), label, .{ .color = resolved.text(), .wrap = .none });
     const text = action.label orelse {
-        ymui.box_end(ctx);
+        titan.box_end(ctx);
         return .{ .row = id, .insert = hit.fired(), .hovered = hit.hovered };
     };
-    try ymui.spacer(ctx, @src(), .none);
-    try ymui.element.box_open(ctx, button_id, .{
+    try titan.spacer(ctx, @src(), .none);
+    try titan.element.box_open(ctx, button_id, .{
         .tag = action.tag,
         .semantic = .button,
         .accessible_label = text,
@@ -606,13 +606,13 @@ fn action_row(
         .radius = .inner,
         .overlay_border = true,
     });
-    _ = try ymui.label(ctx, @src(), text, .{
+    _ = try titan.label(ctx, @src(), text, .{
         .role = .small,
         .color = if (button.hovered) .strong else .muted,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
-    ymui.box_end(ctx);
+    titan.box_end(ctx);
+    titan.box_end(ctx);
     const hovered = hit.hovered or button.hovered;
     if (button.fired()) return .{ .row = id, .button = true, .hovered = hovered };
     return .{ .row = id, .insert = hit.fired(), .hovered = hovered };
@@ -630,7 +630,7 @@ const Rows = struct {
 };
 
 /// The row of a skill that the hover card is for; `column` is the card of its menu.
-const Hot = struct { index: u32, row: ymui.Id, column: ymui.Id = .none };
+const Hot = struct { index: u32, row: titan.Id, column: titan.Id = .none };
 
 /// Draw the bounded visible range. Its row and the trailing button have distinct actions.
 fn skill_rows(
@@ -651,7 +651,7 @@ fn skill_rows(
         if (position < first or position >= first + view.limit) continue;
         const selected = view.lit and position == cursor;
         const name = skill_name(palette.text(entry.name));
-        const options: ymui.component.ListItemOptions = .{
+        const options: titan.component.ListItemOptions = .{
             .height = ROW_HEIGHT,
             .key = .{ .number = @intCast(index) },
             .tag = if (selected) "skill_selected" else "skill",
@@ -681,7 +681,7 @@ fn skill_rows(
                 sidebar.fit_text(ctx, .ui, name, @max(0, view.width - scaled(ctx, 16)), &buffer)
             else
                 name;
-            if (try ymui.list_item(ctx, @src(), label, options)) {
+            if (try titan.list_item(ctx, @src(), label, options)) {
                 clicked = .{ .insert = @intCast(index) };
             }
         }
@@ -719,7 +719,7 @@ fn nth_skill(palette: *const Palette, on: bool, position: u32) ?u32 {
     return null;
 }
 
-fn menu_key_of(code: ymui.event.KeyCode) ?MenuKey {
+fn menu_key_of(code: titan.event.KeyCode) ?MenuKey {
     return switch (code) {
         .up => .up,
         .down => .down,
@@ -825,14 +825,14 @@ pub const SkillCardInfo = struct {
 /// Computes the skill hover card rect beside `col`, avoiding `other` and clamping to viewport.
 /// reference: src/gui/app_queue.odin:832 (skill_card).
 pub fn skill_card_rect(
-    row: ymui.metrics.Rect,
-    col: ymui.metrics.Rect,
-    other: ?ymui.metrics.Rect,
+    row: titan.metrics.Rect,
+    col: titan.metrics.Rect,
+    other: ?titan.metrics.Rect,
     viewport_w: f32,
     top_limit: f32,
     card_h: f32,
     scale: f32,
-) ymui.metrics.Rect {
+) titan.metrics.Rect {
     const w = SKILL_CARD_W * scale;
     const gap = 4 * scale;
     const edge = 8 * scale;
@@ -878,10 +878,10 @@ pub fn skill_card_hint(buf: []u8, info: SkillCardInfo) []const u8 {
 pub fn draw_skill_card(
     ctx: *Context,
     info: SkillCardInfo,
-    box: ymui.metrics.Rect,
-) Error!ymui.Id {
+    box: titan.metrics.Rect,
+) Error!titan.Id {
     // As high as its text: the caller places it with the height of the last frame.
-    const id = try ymui.Overlay.new()
+    const id = try titan.Overlay.new()
         .origin(.{ .x = box.x, .y = box.y })
         .card(.{
             .key = .{ .text = "skill_card" },
@@ -898,20 +898,25 @@ pub fn draw_skill_card(
             .clip_x = true,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
-    _ = try ymui.label(ctx, @src(), info.name, .{ .role = .bold, .color = .strong, .wrap = .none });
-    _ = try ymui.label(ctx, @src(), "Skill", .{ .role = .small, .color = .muted, .wrap = .none });
+    defer titan.Overlay.end(ctx);
+    _ = try titan.label(
+        ctx,
+        @src(),
+        info.name,
+        .{ .role = .bold, .color = .strong, .wrap = .none },
+    );
+    _ = try titan.label(ctx, @src(), "Skill", .{ .role = .small, .color = .muted, .wrap = .none });
     const desc = std.mem.trim(u8, info.description, " \t\r\n");
-    _ = try ymui.label(ctx, @src(), if (desc.len > 0) desc else "No description.", .{
+    _ = try titan.label(ctx, @src(), if (desc.len > 0) desc else "No description.", .{
         .role = .small,
     });
     if (info.path.len > 0) {
         var path_buf: [256]u8 = undefined;
         const short = @import("settings_about.zig").home_short(&path_buf, info.path, info.home);
-        _ = try ymui.label(ctx, @src(), short, .{ .role = .small, .color = .muted });
+        _ = try titan.label(ctx, @src(), short, .{ .role = .small, .color = .muted });
     }
     var hint_buf: [256]u8 = undefined;
-    _ = try ymui.label(ctx, @src(), skill_card_hint(&hint_buf, info), .{
+    _ = try titan.label(ctx, @src(), skill_card_hint(&hint_buf, info), .{
         .role = .small,
         .color = .muted,
     });
@@ -930,9 +935,9 @@ test "skills menu: grace deadline waits duration and resets on expiry" {
 
 // reference: src/gui/app_queue.odin:832
 test "skills menu: skill_card avoids other menu, clamps to viewport, and formats pending hint" {
-    const col: ymui.metrics.Rect = .{ .x = 500, .y = 200, .width = 240, .height = 200 };
-    const other: ymui.metrics.Rect = .{ .x = 744, .y = 220, .width = 220, .height = 180 };
-    const row: ymui.metrics.Rect = .{ .x = 504, .y = 240, .width = 232, .height = 28 };
+    const col: titan.metrics.Rect = .{ .x = 500, .y = 200, .width = 240, .height = 200 };
+    const other: titan.metrics.Rect = .{ .x = 744, .y = 220, .width = 220, .height = 180 };
+    const row: titan.metrics.Rect = .{ .x = 504, .y = 240, .width = 232, .height = 28 };
     const rect = skill_card_rect(row, col, other, 1200, 450, 160, 1.0);
     // Since `other` is on the right of `col`, card opens to the left of `col`.
     try testing.expect(rect.x + rect.width <= col.x);

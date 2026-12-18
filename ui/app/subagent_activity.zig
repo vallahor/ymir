@@ -1,20 +1,20 @@
 //! Subagent activity, lifecycle status text, role metadata, stats formatting, context-window
 //! lookup, and symmetric subagent footer layout.
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const client = @import("ymir_client");
 const subagent_tabs = @import("subagent_tabs.zig");
 const status_file = @import("status.zig");
 const DrawError = @import("usage_view.zig").Error;
 
-const Context = ymui.Context;
-const ColorToken = ymui.command.ColorToken;
-const Icon = ymui.command.Icon;
-const Rect = ymui.metrics.Rect;
-const TextRole = ymui.metrics.TextRole;
+const Context = titan.Context;
+const ColorToken = titan.command.ColorToken;
+const Icon = titan.command.Icon;
+const Rect = titan.metrics.Rect;
+const TextRole = titan.metrics.TextRole;
 const wire = client.wire;
 
 /// Closed set of subagent run kinds (Ymir subagent, starter delegate, or provider subagent).
@@ -645,7 +645,7 @@ pub fn subagent_status_band(ctx: *const Context, width: f32) StatusBand {
     const line = ctx.metrics.line;
     const gap = WSTATUS_GAP_PX * line / 20;
     const ink = ctx.cap_ink(.small, .{ .width = width, .height = line }) orelse
-        ymui.context.InkBand{ .top = 0, .bottom = line };
+        titan.context.InkBand{ .top = 0, .bottom = line };
     return .{
         .above = @max(0, gap - ink.top),
         .line = line,
@@ -685,7 +685,7 @@ pub fn draw_subagent_status_row(
     usage.end(ctx);
     if (slots.usage.width > 0) {
         var tip_buf: [TIP_BYTES_MAX]u8 = undefined;
-        try ymui.Tooltip.new(usage_id)
+        try titan.Tooltip.new(usage_id)
             .text(subagent_status_tip(snapshot, &tip_buf))
             .side(.above)
             .show(ctx);
@@ -711,14 +711,14 @@ pub fn draw_subagent_status_row(
         .tag("subagent_status_model").w(.{ .fixed = slots.model.width }).h(.{ .fixed = line })
         .justify_end().items_center().overflow_x_hidden());
     if (fitted.len > 0) {
-        _ = try ymui.label(ctx, @src(), fitted, .{
+        _ = try titan.label(ctx, @src(), fitted, .{
             .role = .small,
             .color = .muted,
             .wrap = .none,
         });
     }
     model.end(ctx);
-    if (slots.model.width > 0 and label.len > 0) try ymui.Tooltip.new(model_id)
+    if (slots.model.width > 0 and label.len > 0) try titan.Tooltip.new(model_id)
         .text(label)
         .side(.above)
         .show(ctx);
@@ -727,7 +727,7 @@ pub fn draw_subagent_status_row(
 /// The usage fields of a subagent: the context ring and "42% · 84k/200k" when both counts are
 /// known, "↑12k" "↓1.1k", then the known cost (src/gui/app_statusrow.odin:178-198).
 fn draw_subagent_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
-    const small: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
+    const small: titan.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
     if (snapshot.ctx_window > 0 and snapshot.ctx_tokens > 0) {
         const tokens: f64 = @floatFromInt(snapshot.ctx_tokens);
         const window: f64 = @floatFromInt(snapshot.ctx_window);
@@ -748,15 +748,15 @@ fn draw_subagent_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
     if (snapshot.input > 0) {
         const count = fmt_tokens(snapshot.input, &count_buf);
         const text = std.mem.print(&text_buf, "↑{s}", .{count}) catch unreachable;
-        _ = try ymui.label(ctx, @src(), text, small);
+        _ = try titan.label(ctx, @src(), text, small);
     }
     if (snapshot.output > 0) {
         const count = fmt_tokens(snapshot.output, &count_buf);
         const text = std.mem.print(&text_buf, "↓{s}", .{count}) catch unreachable;
-        _ = try ymui.label(ctx, @src(), text, small);
+        _ = try titan.label(ctx, @src(), text, small);
     }
     const cost = cost_amount(snapshot.cost_kind, snapshot.cost, &count_buf);
-    if (cost.len > 0) _ = try ymui.label(ctx, @src(), cost, small);
+    if (cost.len > 0) _ = try titan.label(ctx, @src(), cost, small);
 }
 
 /// Fit text inside a bounded width using the shared sidebar ellipsizer.
@@ -778,7 +778,7 @@ pub fn subagent_center_label(
     text: []const u8,
     role: TextRole,
     color: ColorToken,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     if (slot.width <= 0 or text.len == 0) return;
     var buf: [256]u8 = undefined;
     const fitted = subagent_chrome_fit(ctx, text, role, slot.width, &buf);
@@ -786,14 +786,14 @@ pub fn subagent_center_label(
     const box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
         .w(.{ .fixed = slot.width }).h(if (slot.height > 0) .{ .fixed = slot.height } else .fit)
         .justify_center().items_center().overflow_x_hidden());
-    _ = try ymui.label(ctx, @src(), fitted, .{
+    _ = try titan.label(ctx, @src(), fitted, .{
         .role = role,
         .color = color,
         .wrap = .none,
     });
     box.end(ctx);
     if (!std.mem.eql(u8, fitted, text)) {
-        try ymui.Tooltip.new(id).text(text).side(.above).show(ctx);
+        try titan.Tooltip.new(id).text(text).side(.above).show(ctx);
     }
 }
 

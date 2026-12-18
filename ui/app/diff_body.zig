@@ -1,17 +1,16 @@
 //! Layout and input for the rows between file headers. Keep hit boxes for the visible window
 //! only. A large patch must not allocate one layout element for each source line.
 const std = @import("std");
-const ymui = @import("ymui");
 const titan = @import("titan");
 const patch = @import("diff_patch.zig");
 const sel = @import("diff_selection.zig");
 const timeline_view = @import("timeline_view.zig");
 const Marks = @import("diff_find.zig").Marks;
 
-const Error = ymui.context.Error;
-const Color = ymui.command.ColorToken;
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Error = titan.context.Error;
+const Color = titan.command.ColorToken;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
 const VISIBLE_MAX = 512;
 pub const Side = sel.Side;
@@ -212,17 +211,17 @@ pub const Body = struct {
     hits: [VISIBLE_MAX]Hit = undefined,
     count: u16 = 0,
     selection: ?sel.Selection = null,
-    selection_card: ?ymui.metrics.Rect = null,
+    selection_card: ?titan.metrics.Rect = null,
     skip_bands: [VISIBLE_MAX]SkipBand = undefined,
     skip_count: u16 = 0,
     skips_full: bool = false,
-    drag_mode: ymui.selection.DragMode = .char,
-    press_pos: ymui.event.Point = .{ .x = 0, .y = 0 },
+    drag_mode: titan.selection.DragMode = .char,
+    press_pos: titan.event.Point = .{ .x = 0, .y = 0 },
     drag_moved: bool = false,
     unit_anchor_row: u32 = 0,
     unit_anchor_lo: u32 = 0,
     unit_anchor_hi: u32 = 0,
-    click_tracker: ymui.selection.ClickTracker = .{},
+    click_tracker: titan.selection.ClickTracker = .{},
     hovered_row: ?u32 = null,
     hovered_plus: bool = false,
     comment_bytes: [COMMENT_BYTES_MAX]u8 = undefined,
@@ -261,10 +260,10 @@ pub const Body = struct {
     pub fn input(
         body: *Body,
         ctx: *Context,
-        id: ymui.Id,
+        id: titan.Id,
         store: *const patch.Store,
         g: Geometry,
-        hit_box: ?ymui.metrics.Rect,
+        hit_box: ?titan.metrics.Rect,
     ) void {
         body.input_source(ctx, id, .{ .diff = store }, g, hit_box);
     }
@@ -273,12 +272,12 @@ pub const Body = struct {
     pub fn input_file(
         body: *Body,
         ctx: *Context,
-        id: ymui.Id,
+        id: titan.Id,
         source: []const u8,
         lines: []const u32,
         g: Geometry,
         active_line: *?u32,
-        hit_box: ?ymui.metrics.Rect,
+        hit_box: ?titan.metrics.Rect,
     ) void {
         body.input_source(
             ctx,
@@ -323,10 +322,10 @@ pub const Body = struct {
 
     fn match_hit(
         body: *const Body,
-        target: ymui.context.Target,
+        target: titan.context.Target,
         src: InputSource,
         g: Geometry,
-        position: ymui.event.Point,
+        position: titan.event.Point,
         side_filter: ?Side,
     ) ?MatchedHit {
         if (body.count == 0) return null;
@@ -340,13 +339,13 @@ pub const Body = struct {
             }
             break :blk null;
         };
-        const pane_clip: ymui.metrics.Rect = .{
+        const pane_clip: titan.metrics.Rect = .{
             .x = 0,
             .y = 0,
             .width = @max(1, target.box.width),
             .height = @max(1, target.box.height),
         };
-        var matcher = ymui.selection.HitMatcher.init(.{ .x = lx, .y = ly });
+        var matcher = titan.selection.HitMatcher.init(.{ .x = lx, .y = ly });
         for (body.hits[0..body.count], 0..) |hit, i| {
             if (wanted_side) |side| {
                 if (hit.side != side) continue;
@@ -356,13 +355,13 @@ pub const Body = struct {
             else
                 target.box.width;
             const code_w = @max(1, side_right - hit.text_x);
-            const op: ymui.metrics.Rect = .{
+            const op: titan.metrics.Rect = .{
                 .x = hit.text_x - hit.skip_x,
                 .y = hit.y,
                 .width = code_w + hit.skip_x,
                 .height = hit.height,
             };
-            const clip: ymui.metrics.Rect = .{
+            const clip: titan.metrics.Rect = .{
                 .x = hit.text_x,
                 .y = pane_clip.y,
                 .width = code_w,
@@ -435,10 +434,10 @@ pub const Body = struct {
     fn input_source(
         body: *Body,
         ctx: *Context,
-        id: ymui.Id,
+        id: titan.Id,
         src: InputSource,
         g: Geometry,
-        hit_box: ?ymui.metrics.Rect,
+        hit_box: ?titan.metrics.Rect,
     ) void {
         const target = ctx.target_of(id) orelse return;
         if (body.comment_open) return;
@@ -451,7 +450,7 @@ pub const Body = struct {
             if (ctx.match(event, target, @src()) != .yes) continue;
             const position = switch (event.data) {
                 .wheel => |wheel| {
-                    const down, const right = ymui.scroll.wheel_axes(wheel);
+                    const down, const right = titan.scroll.wheel_axes(wheel);
                     var moved = false;
                     if (right != 0) {
                         const lx = wheel.position.x - target.box.x;
@@ -469,7 +468,7 @@ pub const Body = struct {
                     }
                     if (down != 0) {
                         if (!(down < 0 and body.first == 0)) {
-                            const rows = ymui.scroll.wheel_rows(&body.wheel_remainder, down);
+                            const rows = titan.scroll.wheel_rows(&body.wheel_remainder, down);
                             const next = @as(i64, body.first) + rows;
                             const clamped: u32 = @intCast(
                                 std.math.clamp(next, 0, std.math.maxInt(u32)),
@@ -579,7 +578,7 @@ pub const Body = struct {
             if (body.selection) |*s| {
                 if (s.dragging) {
                     if (body.drag_mode == .char and !body.drag_moved) {
-                        if (ymui.selection.past_drag_threshold(body.press_pos, position)) {
+                        if (titan.selection.past_drag_threshold(body.press_pos, position)) {
                             body.drag_moved = true;
                         }
                     }
@@ -602,7 +601,7 @@ pub const Body = struct {
         if (body.selection) |*s| {
             if (s.dragging and body.drag_moved and ctx.capture == id and body.count > 0) {
                 const pointer = ctx.pointer_any();
-                const edge = ymui.selection.edge_delta(
+                const edge = titan.selection.edge_delta(
                     pointer.y,
                     target.box.y,
                     target.box.y + target.box.height,
@@ -642,7 +641,7 @@ pub const Body = struct {
 
     /// The action stays by the last selected row and does not change the scroll position.
     /// Sets `pick` for Cmd+Enter and the toolbar; the box under the lines is `draw_comment_box`.
-    pub fn draw_selection(body: *Body, ctx: *Context, list: ymui.Id, _: Geometry) Error!void {
+    pub fn draw_selection(body: *Body, ctx: *Context, list: titan.Id, _: Geometry) Error!void {
         body.selection_card = null;
         body.pick = .none;
         const selection = body.selection orelse return;
@@ -685,7 +684,7 @@ pub const Body = struct {
     fn draw_selection_card(
         body: *Body,
         ctx: *Context,
-        list_box: ymui.metrics.Rect,
+        list_box: titan.metrics.Rect,
         row_y: f32,
         pitch: f32,
     ) Error!void {
@@ -715,7 +714,7 @@ pub const Body = struct {
                 .height = card_height,
             };
         }
-        var declaration = ymui.element.box_declaration(ctx, .{
+        var declaration = titan.element.box_declaration(ctx, .{
             .direction = .row,
             .width = .fit,
             .width_max = max_width,
@@ -749,14 +748,14 @@ pub const Body = struct {
         });
         defer ctx.close();
         // Add to prompt and Prompt open the comment box; the opener's button is its primary.
-        const add = try ymui.Button.draw(ctx, @src(), ADD_LABEL, .{
+        const add = try titan.Button.draw(ctx, @src(), ADD_LABEL, .{
             .tag = "diff_selection_add",
             .variant = .subtle,
             .size = .default,
             .role = .small,
             .icon = .plus,
         });
-        const now = try ymui.Button.draw(ctx, @src(), NOW_LABEL, .{
+        const now = try titan.Button.draw(ctx, @src(), NOW_LABEL, .{
             .tag = "diff_selection_now",
             .variant = .subtle,
             .size = .default,
@@ -764,7 +763,7 @@ pub const Body = struct {
             .icon = .message_square,
         });
         const close_id = try ctx.make_id(@src(), .none);
-        const close = try ymui.IconButton.draw(ctx, close_id, .close, .{
+        const close = try titan.IconButton.draw(ctx, close_id, .close, .{
             .tag = "diff_selection_close",
             .shape = .control,
             .variant = .subtle,
@@ -808,20 +807,20 @@ pub const Body = struct {
 
     /// The comment, then the keys and Cancel, Prompt and Add to prompt: right to left, the
     /// primary at the edge (reference: src/gui/app_diff_sel.odin:258-297).
-    fn draw_comment(body: *Body, ctx: *Context, card_id: ymui.Id) Error!void {
-        var buffer: ymui.Editor.TextBuffer = .{
+    fn draw_comment(body: *Body, ctx: *Context, card_id: titan.Id) Error!void {
+        var buffer: titan.Editor.TextBuffer = .{
             .bytes = &body.comment_bytes,
             .len = body.comment_len,
         };
         const wrap_w: ?f32 = if (ctx.box_of(card_id)) |c| blk: {
             const inner = c.width - @as(f32, @floatFromInt(
                 2 * ctx.metrics.space(.md) +
-                    2 * ymui.element.box_padding(&ctx.metrics, .text_pad, .hairline) +
+                    2 * titan.element.box_padding(&ctx.metrics, .text_pad, .hairline) +
                     ctx.metrics.border(.thin),
             ));
             break :blk if (inner > 0) inner else null;
         } else null;
-        _ = try ymui.Editor.new(.none).value(&buffer)
+        _ = try titan.Editor.new(.none).value(&buffer)
             .tag("diff_comment")
             .placeholder("Add a comment…")
             .placeholder_focused(true)
@@ -838,7 +837,7 @@ pub const Body = struct {
             .child(elements.text(KEYS_HINT).text_role(.small).text_color(.faint_text)
             .whitespace_nowrap())));
         defer foot.end(ctx);
-        if (try ymui.Button.draw(ctx, @src(), CANCEL_LABEL, .{
+        if (try titan.Button.draw(ctx, @src(), CANCEL_LABEL, .{
             .tag = "diff_comment_cancel",
             .variant = .subtle,
             .size = .medium,
@@ -852,7 +851,7 @@ pub const Body = struct {
         for (order) |pick| {
             const send = pick == .send;
             const primary = send == body.comment_now;
-            if (try ymui.Button.draw(ctx, @src(), if (send) NOW_LABEL else ADD_LABEL, .{
+            if (try titan.Button.draw(ctx, @src(), if (send) NOW_LABEL else ADD_LABEL, .{
                 .key = .{ .number = @backingInt(pick) },
                 .tag = if (send) "diff_comment_send" else "diff_comment_add",
                 .variant = if (primary) .primary else .secondary,
@@ -866,7 +865,7 @@ pub const Body = struct {
     /// Draws the round `+` line-selection marker centred on the gutter separator of the hovered
     /// diff row, and refreshes when hover moves across rows or over the badge
     /// (reference: src/gui/app_diff_sel.odin:118-174).
-    pub fn draw_hover_plus(body: *Body, ctx: *Context, list: ymui.Id, g: Geometry) Error!void {
+    pub fn draw_hover_plus(body: *Body, ctx: *Context, list: titan.Id, g: Geometry) Error!void {
         if (ctx.metrics.unit != .pixel) return;
         const dragging = if (body.selection) |s| s.dragging else false;
         var next_row: ?u32 = null;
@@ -912,7 +911,7 @@ pub const Body = struct {
         if (next_row == null) return;
         const z = ctx.layer.z() + 1;
         const circle_id = try ctx.make_id(@src(), .none);
-        var circle = ymui.element.box_declaration(ctx, .{
+        var circle = titan.element.box_declaration(ctx, .{
             .width = .{ .fixed = sz },
             .height = .{ .fixed = sz },
             .border = .thin,
@@ -960,7 +959,7 @@ pub const Body = struct {
         z_index: i16,
     ) Error!void {
         const id = try ctx.make_id(src, .{ .number = key });
-        var decl = ymui.element.box_declaration(ctx, .{
+        var decl = titan.element.box_declaration(ctx, .{
             .width = .{ .fixed = width },
             .height = .{ .fixed = height },
             .fill = fill,
@@ -1026,8 +1025,8 @@ pub const Body = struct {
             null;
         const line_selected = selected != null and body.selection.?.lines;
         const marked = body.revealed_row == i or line_selected;
-        const height: ymui.element.Sizing = .{ .fixed = total_height };
-        const width_sizing: ymui.element.Sizing = if (opts.width) |w|
+        const height: titan.element.Sizing = .{ .fixed = total_height };
+        const width_sizing: titan.element.Sizing = if (opts.width) |w|
             .{ .fixed = w }
         else
             .{ .percent = 1 };
@@ -1047,7 +1046,7 @@ pub const Body = struct {
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
         const skip: u32 = if (wrap_cols == 0 and !(row.kind == .gap and row.gap > 0))
-            ymui.text_wrap.cut_start(ctx.measure.?, .mono, line, opts.shift)
+            titan.text_wrap.cut_start(ctx.measure.?, .mono, line, opts.shift)
         else
             0;
         const cache_id = try ctx.make_id(@src(), .{
@@ -1087,8 +1086,8 @@ pub const Body = struct {
         if (opts.marks.current) |cur| hasher.update(std.mem.asBytes(&cur));
         const DrawArgs = struct {
             tag: []const u8,
-            width_sizing: ymui.element.Sizing,
-            height: ymui.element.Sizing,
+            width_sizing: titan.element.Sizing,
+            height: titan.element.Sizing,
             row_fill: Color,
             row_tint: ?Rgba,
             marked: bool,
@@ -1131,7 +1130,7 @@ pub const Body = struct {
                     var buf: [10]u8 = undefined;
                     const n = std.mem.print(&buf, "{d}", .{a.row.number}) catch unreachable;
                     const context_number = a.row.kind == .context and c.metrics.unit == .pixel;
-                    _ = try ymui.label(c, @src(), n, .{
+                    _ = try titan.label(c, @src(), n, .{
                         .role = .mono,
                         .color = a.ink,
                         .ink_override = if (context_number)
@@ -1154,7 +1153,7 @@ pub const Body = struct {
                     var buffer: [32]u8 = undefined;
                     const label = std.mem.print(&buffer, "{d} unmodified lines", .{a.row.gap}) catch
                         unreachable;
-                    _ = try ymui.label(c, @src(), label, .{ .role = .small, .color = .faint });
+                    _ = try titan.label(c, @src(), label, .{ .role = .small, .color = .faint });
                 } else if (a.wrap_cols == 0) {
                     const seg_end: u32 = if (a.opts.clip_cols > 0)
                         advance_columns(a.line, a.skip, a.opts.clip_cols)
@@ -1280,7 +1279,7 @@ pub const Body = struct {
         else
             null;
         const line_selected = selected != null and body.selection.?.lines;
-        const height: ymui.element.Sizing = .{ .fixed = g.pitch };
+        const height: titan.element.Sizing = .{ .fixed = g.pitch };
         var tag_buf: [24]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "file_line_{d}", .{row}) catch unreachable;
         const theme = &ctx.options.theme;
@@ -1293,7 +1292,7 @@ pub const Body = struct {
         const row_tint: ?Rgba = if (line_selected and pixels)
             theme.diff_selection_bg
         else if (pulse_percent > 0)
-            ymui.themes.mix(theme.rgba(.code), theme.rgba(.accent), pulse_percent)
+            titan.themes.mix(theme.rgba(.code), theme.rgba(.accent), pulse_percent)
         else
             null;
         var tree = elements.open(ctx);
@@ -1311,7 +1310,7 @@ pub const Body = struct {
             .w(.{ .fixed = gutter - g.bar - g.number_pad }).justify_end().h(height));
         var num_buf: [10]u8 = undefined;
         const n = std.mem.print(&num_buf, "{d}", .{row + 1}) catch unreachable;
-        _ = try ymui.label(ctx, @src(), n, .{
+        _ = try titan.label(ctx, @src(), n, .{
             .role = .mono,
             .color = if (active) .line_number_active else .line_number,
             .wrap = .none,
@@ -1327,7 +1326,7 @@ pub const Body = struct {
             expand_file_tabs(raw_line, line_offset, spans, &tab_buf, &tab_spans)
         else
             ExpandedLine{ .text = raw_line, .spans = spans, .base = line_offset };
-        const skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, expanded.text, shift);
+        const skip = titan.text_wrap.cut_start(ctx.measure.?, .mono, expanded.text, shift);
         if (selected) |range| {
             const lo = @min(
                 expanded.text.len,
@@ -1423,7 +1422,7 @@ fn span_ends_before(offset: u32, span: patch.Span) bool {
 }
 
 /// The theme's own ink of an added or removed row: its bar and its line number.
-fn diff_ink(theme: *const ymui.command.Theme, kind: patch.RowKind) ?Rgba {
+fn diff_ink(theme: *const titan.command.Theme, kind: patch.RowKind) ?Rgba {
     return switch (kind) {
         .added => theme.diff_add_ink,
         .removed => theme.diff_remove_ink,
@@ -1457,10 +1456,10 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
     try tree.lower(ctx, div().id(tag).tag(tag).flex_col().w(.{ .percent = 1 })
         .h(.{ .fixed = pitch }).bg(.code)
         .child(div().flex_row().size_full().justify_center().items_center().child(dots))
-        .child(ymui.components.Rule.h(@floatFromInt(ctx.metrics.border(.thin)))));
+        .child(titan.components.Rule.h(@floatFromInt(ctx.metrics.border(.thin)))));
 }
 
-const Rgba = ymui.command.Rgba;
+const Rgba = titan.command.Rgba;
 
 fn code(
     ctx: *Context,
@@ -1561,7 +1560,7 @@ fn marked_code_slice(
             );
             mark.end(ctx);
         } else {
-            const tint: ymui.command.ColorToken = if (current) .text_selection else .selection;
+            const tint: titan.command.ColorToken = if (current) .text_selection else .selection;
             try code(ctx, line[start..end], base_offset + start, spans, tint);
         }
         at = end;
@@ -1621,14 +1620,14 @@ test "diff body: Targino selection uses Visual bg #2d1524; other themes keep the
         }
     };
 
-    const visual_bg = comptime ymui.themes.hex("#2d1524");
-    const kw_fg = comptime ymui.themes.hex("#a1495c");
+    const visual_bg = comptime titan.themes.hex("#2d1524");
+    const kw_fg = comptime titan.themes.hex("#a1495c");
 
     // 1) Targino line selection and character selection: Visual bg #2d1524, syntax fg unchanged.
     for ([_]bool{ true, false }) |lines_mode| {
         const ctx = try Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
         defer t.deinit();
         var body: Body = .{
             .selection = .{
@@ -1641,7 +1640,7 @@ test "diff body: Targino selection uses Visual bg #2d1524; other themes keep the
         };
         var screen: Screen = .{ .body = &body, .store = &store };
         _ = try t.settle(ctx, &screen);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+        const frame = try titan.renderer.run_frame(ctx, &t, &screen);
         var found_bg = false;
         var found_kw = false;
         for (frame.commands) |cmd| {
@@ -1665,9 +1664,9 @@ test "diff body: Targino selection uses Visual bg #2d1524; other themes keep the
 
     // 2) Another theme (Nord) keeps its own selection fill.
     {
-        const ctx = try Context.create(gpa, .{ .theme = ymui.themes.theme(.nord) });
+        const ctx = try Context.create(gpa, .{ .theme = titan.themes.theme(.nord) });
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
         defer t.deinit();
         var body: Body = .{
             .selection = .{
@@ -1680,7 +1679,7 @@ test "diff body: Targino selection uses Visual bg #2d1524; other themes keep the
         };
         var screen: Screen = .{ .body = &body, .store = &store };
         _ = try t.settle(ctx, &screen);
-        const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+        const frame = try titan.renderer.run_frame(ctx, &t, &screen);
         const tn_sel = ctx.options.theme.rgba(.selection);
         var found_tn_sel = false;
         for (frame.commands) |cmd| {
@@ -1731,37 +1730,37 @@ test "selection: diff press below last line, small move click, and double-click 
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
     defer t.deinit();
     var body: Body = .{};
     var screen: Screen = .{ .body = &body, .store = &store };
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     const g = screen.g;
     const text_x = body.hits[0].text_x;
 
     // 1) Press below the last line maps to the end of the last line.
-    const below: ymui.event.Point = .{ .x = text_x + 4, .y = g.pitch * 4 };
+    const below: titan.event.Point = .{ .x = text_x + 4, .y = g.pitch * 4 };
     try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = below } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(body.selection != null);
     try testing.expectEqual(@as(u32, 1), body.selection.?.anchor.row);
     try testing.expectEqual(@as(u32, "delta epsilon".len), body.selection.?.anchor.byte);
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = below } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
 
     // 2) Small pointer move under 3 logical px stays a click (empty selection).
     const mid = text_x + g.advance * 2.5;
-    const press: ymui.event.Point = .{ .x = mid - 0.8, .y = g.pitch * 0.5 };
-    const nudge: ymui.event.Point = .{ .x = mid + 1.2, .y = g.pitch * 0.5 };
+    const press: titan.event.Point = .{ .x = mid - 0.8, .y = g.pitch * 0.5 };
+    const nudge: titan.event.Point = .{ .x = mid + 1.2, .y = g.pitch * 0.5 };
     try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
     try t.push(.{ .motion = .{ .position = nudge, .button = .left } });
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = nudge } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(body.selection == null or body.selection.?.is_empty());
 
     // 3) Double-click press + drag extends by whole words ("alpha beta").
-    const on_alpha: ymui.event.Point = .{ .x = text_x + g.advance * 2, .y = g.pitch * 0.5 };
-    const on_beta: ymui.event.Point = .{ .x = text_x + g.advance * 8, .y = g.pitch * 0.5 };
+    const on_alpha: titan.event.Point = .{ .x = text_x + g.advance * 2, .y = g.pitch * 0.5 };
+    const on_beta: titan.event.Point = .{ .x = text_x + g.advance * 8, .y = g.pitch * 0.5 };
     try t.push(.{ .mouse = .{
         .button = .left,
         .action = .press,
@@ -1770,7 +1769,7 @@ test "selection: diff press below last line, small move click, and double-click 
     } });
     try t.push(.{ .motion = .{ .position = on_beta, .button = .left } });
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = on_beta } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     const s = body.selection orelse return error.MissingDiffSelection;
     try testing.expectEqual(@as(u32, 0), s.anchor.byte);
     try testing.expectEqual(@as(u32, "alpha beta".len), s.end.byte);

@@ -1,18 +1,18 @@
 //! The window's local palette controls and live theme color editor.
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
 const controls = @import("settings_controls.zig");
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 const WindowThemes = @import("WindowThemes.zig");
 const presets = @import("theme_presets.zig");
 const Part = WindowThemes.Part;
-const Rgba = ymui.command.Rgba;
-const ThemeId = ymui.themes.ThemeId;
+const Rgba = titan.command.Rgba;
+const ThemeId = titan.themes.ThemeId;
 const UiRole = presets.UiRole;
-const Error = ymui.context.Error || std.mem.Allocator.Error;
+const Error = titan.context.Error || std.mem.Allocator.Error;
 const FILE_LABELS_MAX = WindowThemes.FILES_MAX;
 const PRESETS = std.enums.values(ThemeId);
 const ITEMS_MAX = 2 + PRESETS.len + FILE_LABELS_MAX;
@@ -69,7 +69,7 @@ const ROLE_TAGS: std.EnumArray(UiRole, RoleTags) = blk: {
 };
 
 pub fn draw(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     themes: *WindowThemes,
     base: ThemeId,
 ) Error!void {
@@ -82,7 +82,7 @@ pub fn draw(
             div().at(@src()).gap(.sm).items_center(),
         );
         defer bar.end(ctx);
-        if (try ymui.Button.wide(
+        if (try titan.Button.wide(
             ctx,
             @src(),
             "Reload themes",
@@ -92,20 +92,20 @@ pub fn draw(
             ctx.refresh(@src());
         }
         const customize_label = if (themes.editor.open) "Hide colors" else "Customize colors";
-        if (try ymui.Button.wide(ctx, @src(), customize_label, .{ .tag = "theme_customize" })) {
+        if (try titan.Button.wide(ctx, @src(), customize_label, .{ .tag = "theme_customize" })) {
             themes.editor.open = !themes.editor.open;
             if (!themes.editor.open) themes.editor.open_role = null;
             ctx.refresh(@src());
         }
         if (themes.editor.open) {
-            if (try ymui.Button.wide(ctx, @src(), "Save", .{
+            if (try titan.Button.wide(ctx, @src(), "Save", .{
                 .tag = "theme_editor_save",
                 .disabled = !themes.editor.dirty or themes.io == null,
             })) {
                 themes.editor.save_pending = true;
                 ctx.refresh(@src());
             }
-            if (try ymui.Button.wide(ctx, @src(), "Reset", .{
+            if (try titan.Button.wide(ctx, @src(), "Reset", .{
                 .tag = "theme_editor_reset",
                 .disabled = !themes.editor.dirty,
             })) {
@@ -117,8 +117,8 @@ pub fn draw(
     if (themes.editor.open) {
         switch (themes.editor.status) {
             .none => {},
-            .saved => _ = try ymui.label(ctx, @src(), "Saved custom.json", .{ .color = .muted }),
-            .save_failed => _ = try ymui.label(
+            .saved => _ = try titan.label(ctx, @src(), "Saved custom.json", .{ .color = .muted }),
+            .save_failed => _ = try titan.label(
                 ctx,
                 @src(),
                 "Could not save custom theme.",
@@ -128,29 +128,29 @@ pub fn draw(
         try editor_rows(ctx, themes, base);
     }
     const problem = themes.problem();
-    if (problem.len > 0) _ = try ymui.label(ctx, @src(), problem, .{ .color = .warning });
+    if (problem.len > 0) _ = try titan.label(ctx, @src(), problem, .{ .color = .warning });
     for (themes.diagnostics.items, 0..) |*diag, index| {
         var text_buffer: [WindowThemes.LABEL_BYTES_MAX + 80]u8 = undefined;
-        _ = try ymui.label(ctx, @src(), diag.text(&text_buffer), .{
+        _ = try titan.label(ctx, @src(), diag.text(&text_buffer), .{
             .key = .{ .number = @intCast(index) },
             .color = .warning,
         });
     }
 }
 
-fn editor_rows(ctx: *ymui.Context, themes: *WindowThemes, base: ThemeId) Error!void {
+fn editor_rows(ctx: *titan.Context, themes: *WindowThemes, base: ThemeId) Error!void {
     const base_theme = themes.base_interface(base);
     for (EDITOR_ROLES) |role| {
         const override = themes.editor.overrides.get(role);
         var color = override orelse role.read(&base_theme);
-        const key: ymui.id.Key = .{ .number = @backingInt(role) };
+        const key: titan.id.Key = .{ .number = @backingInt(role) };
         const line = try SettingsRow.new(role.label())
             .key(key)
             .dirty(override != null)
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         const tags = ROLE_TAGS.get(role);
-        const picked = try ymui.color_picker(ctx, @src(), &color, .{
+        const picked = try titan.color_picker(ctx, @src(), &color, .{
             .key = key,
             .tag = tags.trigger,
             .popup_tag = tags.popup,
@@ -177,7 +177,7 @@ fn rgb(r: u8, g: u8, b: u8) Rgba {
 }
 
 fn row(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     themes: *WindowThemes,
     part: Part,
 ) Error!void {
@@ -214,14 +214,14 @@ fn row(
         count += 1;
     }
     for (PRESETS) |id| {
-        if (!ymui.themes.listed(id, .window)) continue;
+        if (!titan.themes.listed(id, .window)) continue;
         if (current == .preset and current.preset == id) picked = count;
-        labels[count] = ymui.themes.preset(id).name;
+        labels[count] = titan.themes.preset(id).name;
         choices[count] = .{ .preset = id };
         count += 1;
     }
     var selected: u32 = picked orelse std.math.maxInt(u32);
-    const result = try ymui.components.Select.new(&selected, labels[0..count])
+    const result = try titan.components.Select.new(&selected, labels[0..count])
         .tag(tags[1])
         .width(controls.px(ctx, 220, 20))
         .placeholder("Theme not available")

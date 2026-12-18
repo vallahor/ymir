@@ -2,14 +2,14 @@
 //! merged with ~/.ymir/checks.json and <project>/.ymir/checks.json.
 const CodeChecks = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const Error = ymui.context.Error || Allocator.Error;
+const Context = titan.Context;
+const Error = titan.context.Error || Allocator.Error;
 
 pub const ITEMS_MAX: usize = 128;
 pub const ARGV_MAX: usize = 32;
@@ -248,7 +248,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
             "Defaults, then {s}, then {s} (the project's wins).",
         .{ self.user_path(), self.project_path() },
     ) catch "Defaults, then user checks.json, then project checks.json (the project's wins).";
-    _ = try ymui.label(ctx, @src(), note, .{
+    _ = try titan.label(ctx, @src(), note, .{
         .tag = "checks_note",
         .role = .small,
         .color = .muted,
@@ -281,7 +281,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
             var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
             const tag = std.mem.print(&tag_buf, "ck_on_{s}", .{ch.id}) catch "ck_on";
             var on = if (self.loading) false else ch.enabled;
-            if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+            if (try titan.Toggle.draw(ctx, @src(), "", &on, .{
                 .key = .{ .number = base_key },
                 .tag = tag,
                 .disabled = self.loading,
@@ -325,7 +325,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
             var fmt_tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
             const fmt_tag = std.mem.print(&fmt_tag_buf, "ck_fmt_{s}", .{ch.id}) catch "ck_fmt";
             var fmt_on = if (self.loading) false else ch.format_on;
-            if (try ymui.Toggle.draw(ctx, @src(), "", &fmt_on, .{
+            if (try titan.Toggle.draw(ctx, @src(), "", &fmt_on, .{
                 .key = .{ .number = base_key + 1 },
                 .tag = fmt_tag,
                 .disabled = self.loading,

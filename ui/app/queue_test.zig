@@ -1,7 +1,7 @@
 //! Frame input through the live dispatch path. For mutations check the request that left
 //! the socket, not just the action returned by a button.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client_file = @import("ymir_client");
 const App = @import("app.zig").App;
 const link = @import("link.zig");
@@ -12,7 +12,7 @@ const t = std.testing;
 const mention = @import("mention.zig");
 const gpa = t.allocator;
 const io = t.io;
-const Testing = ymui.testing.Testing;
+const Testing = titan.testing.Testing;
 
 fn quiet_warnings() std.log.Level {
     const previous = t.log_level;
@@ -21,7 +21,7 @@ fn quiet_warnings() std.log.Level {
 }
 const Screen = struct {
     app: App,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     view: Testing,
     arena: std.heap.ArenaAllocator,
     host: FakeHost,
@@ -52,7 +52,7 @@ const Screen = struct {
         try s.app.set_current("s_1");
         s.app.timeline.turn_status = .running;
         s.app.focus = .composer;
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.arena = .init(gpa);
         errdefer s.arena.deinit();
@@ -100,7 +100,7 @@ const Screen = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn key(s: *Screen, code: ymui.event.KeyCode, mods: ymui.event.Modifiers) !void {
+    fn key(s: *Screen, code: titan.event.KeyCode, mods: titan.event.Modifiers) !void {
         try s.view.press_key(code, mods);
         try s.dispatch();
     }
@@ -589,7 +589,7 @@ const PNG_1X1 = "\x89PNG\r\n\x1a\n" ++
     "\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef" ++
     "\x00\x00\x00\x00IEND\xaeB`\x82";
 
-const Recorded = struct { box: ymui.metrics.Rect, line: []const u8 };
+const Recorded = struct { box: titan.metrics.Rect, line: []const u8 };
 
 /// The last recorded command that starts with `head` and has `part`.
 fn recorded_box(s: *Screen, head: []const u8, part: []const u8) !?Recorded {
@@ -623,7 +623,7 @@ fn recorded_boxes(
 }
 
 /// "X,Y WxH ..." of a recorded command.
-fn parse_box(text: []const u8) !ymui.metrics.Rect {
+fn parse_box(text: []const u8) !titan.metrics.Rect {
     var words = std.mem.splitScalar(u8, text, ' ');
     const at = words.next() orelse return error.BadRecord;
     const size = words.next() orelse return error.BadRecord;
@@ -637,7 +637,7 @@ fn parse_box(text: []const u8) !ymui.metrics.Rect {
     };
 }
 
-fn bubble_box(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+fn bubble_box(s: *const Screen, tag: []const u8) !titan.metrics.Rect {
     const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
     return s.ctx.box_of(id) orelse error.BoxNotFound;
 }
@@ -664,7 +664,7 @@ test "queue controls: edit a prompt and cancel to the draft and caret" {
 // src/gui/app_state.odin:355 (app_keys: keys_blocked turns the session shortcuts off).
 test "popup registry: a queue edit turns the session shortcuts off until it ends" {
     const mac = @import("builtin").os.tag == .macos;
-    const command: ymui.event.Modifiers = .{ .super = mac, .ctrl = !mac };
+    const command: titan.event.Modifiers = .{ .super = mac, .ctrl = !mac };
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -895,7 +895,7 @@ test "queue controls: Command Shift Enter steers the first item only with an emp
     try s.enqueue("first");
     try s.enqueue("second");
     s.app.composer.set_text("not empty");
-    const mods: ymui.event.Modifiers = .{ .super = true, .shift = true };
+    const mods: titan.event.Modifiers = .{ .super = true, .shift = true };
     try s.key(.enter, mods);
     try t.expectEqual(1, s.client.next_id);
     s.app.composer.set_text("");
@@ -1553,7 +1553,7 @@ test "queue bubble: action row draws only the reference Send now, Edit and Remov
         try t.expect(send.x + send.width < edit.x);
         try t.expect(edit.x + edit.width < remove.x);
         try t.expectApproxEqAbs(list.x + list.width, remove.x + remove.width, 0.5);
-        try t.expectEqual(ymui.IconButton.side_of(&s.ctx.metrics, .default), edit.height);
+        try t.expectEqual(titan.IconButton.side_of(&s.ctx.metrics, .default), edit.height);
         try t.expectEqual(edit.height, remove.height);
         // Only the Remove button draws an X inside the queue list at rest.
         var closes: [8]Recorded = undefined;

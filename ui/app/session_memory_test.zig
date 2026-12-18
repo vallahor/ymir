@@ -1,7 +1,7 @@
 //! A session switch frees the large buffers of the session it leaves: a large session opened
 //! once does not keep its rows, text and laid-out lines for the small session after it.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const app_file = @import("app.zig");
 const timeline_view = @import("timeline_view.zig");
@@ -43,9 +43,9 @@ test "session memory: a switch to a small session frees the large session's rows
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
+    var renderer: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
     defer renderer.deinit();
     try app.set_sessions(&.{
         .{ .id = "large", .status = .idle },

@@ -6,14 +6,14 @@
 
 const CleanupDialog = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const toasts_file = @import("toasts.zig");
-const clip_utf8 = ymui.markdown.clip_utf8;
+const clip_utf8 = titan.markdown.clip_utf8;
 
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const DialogHeader = ymui.components.DialogHeader;
+const DialogHeader = titan.components.DialogHeader;
 const assert = std.debug.assert;
 
 pub const WCU_W: f32 = 520;
@@ -490,13 +490,13 @@ pub fn selected_reclaimable_bytes(k: *const CleanupDialog) u64 {
 }
 
 /// Draws the cleanup modal and discard confirmation view (src/gui/app_cleanup.odin:220).
-pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
+pub fn draw(k: *CleanupDialog, ctx: *Context) titan.context.Error!void {
     const is_busy = k.busy();
     const metrics = &ctx.metrics;
     const pixel = metrics.unit == .pixel;
     const width_max = metrics.size.width - if (pixel) 48 * metrics.line / 20 else 4;
     const width = @max(1, @min(if (pixel) WCU_W * metrics.line / 20 else WCU_W / 10, width_max));
-    const inner: ymui.element.Sizing = .{
+    const inner: titan.element.Sizing = .{
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
 
@@ -514,7 +514,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
     }
 
     var modal_open = k.open;
-    const modal = ymui.Dialog.new()
+    const modal = titan.Dialog.new()
         .tag("cleanup_dialog")
         .close_on_escape(!is_busy and !k.confirm)
         .close_on_outside_press(!is_busy)
@@ -556,34 +556,34 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
         defer column.end(ctx);
         var row_acted = false;
         if (k.confirm and k.confirm_index < k.run_count) {
-            _ = try ymui.label(ctx, @src(), k.runs[k.confirm_index].label(), .{
+            _ = try titan.label(ctx, @src(), k.runs[k.confirm_index].label(), .{
                 .role = .medium,
                 .color = .strong,
             });
             switch (k.plan_state) {
                 .idle, .reading => {
-                    _ = try ymui.label(ctx, @src(), "Reading what it would remove…", .{
+                    _ = try titan.label(ctx, @src(), "Reading what it would remove…", .{
                         .role = .small,
                         .color = .muted,
                         .tag = "wcu_reading",
                     });
                 },
                 .failed => {
-                    _ = try ymui.label(ctx, @src(), k.plan_failed(), .{
+                    _ = try titan.label(ctx, @src(), k.plan_failed(), .{
                         .role = .small,
                         .color = .danger,
                         .tag = "wcu_plan_error",
                     });
                 },
                 .ready => if (k.plan_line_count == 0) {
-                    _ = try ymui.label(
+                    _ = try titan.label(
                         ctx,
                         @src(),
                         "Nothing of it is left on disk: it is only marked done.",
                         .{ .role = .small, .tag = "wcu_nothing" },
                     );
                 } else {
-                    _ = try ymui.label(
+                    _ = try titan.label(
                         ctx,
                         @src(),
                         "These go for good, uncommitted changes too:",
@@ -596,7 +596,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
                             "- {s}",
                             .{line.text()},
                         ) catch line.text();
-                        _ = try ymui.label(ctx, @src(), bullet, .{
+                        _ = try titan.label(ctx, @src(), bullet, .{
                             .key = .{ .number = @intCast(i) },
                             .role = .small,
                         });
@@ -605,7 +605,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
             }
         } else {
             if (one) {
-                _ = try ymui.label(
+                _ = try titan.label(
                     ctx,
                     @src(),
                     "Its work ended, but ymir cannot remove what it left:",
@@ -615,17 +615,17 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
             for (k.runs[0..k.run_count], 0..) |*r, i| {
                 const idx: u32 = @intCast(i);
                 if (!one and k.run_count > 1) {
-                    _ = try ymui.Checkbox.new(.{ .number = idx }).label(r.label())
+                    _ = try titan.Checkbox.new(.{ .number = idx }).label(r.label())
                         .checked(&r.selected).tag("wcu_run_select").show(ctx, @src());
                 } else {
-                    _ = try ymui.label(ctx, @src(), r.label(), .{
+                    _ = try titan.label(ctx, @src(), r.label(), .{
                         .key = .{ .number = idx },
                         .role = .medium,
                         .color = .strong,
                     });
                 }
                 if (r.why_len > 0) {
-                    _ = try ymui.label(ctx, @src(), r.why(), .{
+                    _ = try titan.label(ctx, @src(), r.why(), .{
                         .key = .{ .number = idx },
                         .role = .small,
                     });
@@ -655,7 +655,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
                         warn_str
                     else
                         size_str;
-                    _ = try ymui.label(ctx, @src(), meta, .{
+                    _ = try titan.label(ctx, @src(), meta, .{
                         .key = .{ .number = idx },
                         .role = .small,
                         .color = if (r.dirty or r.unmerged) .warning else .muted,
@@ -699,7 +699,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
                 const total_str = std.mem.print(&total_buf, "Reclaimable: {s}", .{
                     toasts_file.size_text(&size_buf, reclaim),
                 }) catch "";
-                _ = try ymui.label(ctx, @src(), total_str, .{
+                _ = try titan.label(ctx, @src(), total_str, .{
                     .role = .small,
                     .color = .muted,
                     .tag = "wcu_reclaimable",
@@ -707,7 +707,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
             }
         }
         if (is_busy) {
-            _ = try ymui.label(ctx, @src(), "Working…", .{
+            _ = try titan.label(ctx, @src(), "Working…", .{
                 .role = .small,
                 .color = .muted,
                 .tag = "wcu_working",
@@ -783,9 +783,9 @@ fn draw_button(
     ctx: *Context,
     label: []const u8,
     tag: []const u8,
-    variant: ymui.Button.Variant,
-) ymui.context.Error!bool {
-    return ymui.Button.draw(ctx, @src(), label, .{
+    variant: titan.Button.Variant,
+) titan.context.Error!bool {
+    return titan.Button.draw(ctx, @src(), label, .{
         .key = .{ .text = tag },
         .tag = tag,
         .variant = variant,
@@ -799,10 +799,10 @@ fn draw_row_button(
     label: []const u8,
     prefix: []const u8,
     index: u32,
-) ymui.context.Error!bool {
+) titan.context.Error!bool {
     var tag_buf: [32]u8 = undefined;
     const tag = std.mem.print(&tag_buf, "{s}_{d}", .{ prefix, index }) catch prefix;
-    return ymui.Button.draw(ctx, @src(), label, .{
+    return titan.Button.draw(ctx, @src(), label, .{
         .key = .{ .text = tag },
         .tag = tag,
         .variant = .secondary,

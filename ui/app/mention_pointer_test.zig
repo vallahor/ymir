@@ -1,14 +1,14 @@
 //! File choices through rendered rows and the app's normal composer input path.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const app_file = @import("app.zig");
 const mention_file = @import("mention.zig");
 const gh = @import("github.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
-const Testing = ymui.testing.Testing;
-const Point = ymui.metrics.Point;
+const Testing = titan.testing.Testing;
+const Point = titan.metrics.Point;
 
 // The server can return a superset. The visible row, not the source index, is selected.
 const paths = [_][]const u8{
@@ -17,7 +17,7 @@ const paths = [_][]const u8{
 
 const Screen = struct {
     app: app_file.App,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     renderer: Testing,
 
     fn init(screen: *Screen) !void {
@@ -26,7 +26,7 @@ const Screen = struct {
         try screen.app.set_sessions(&.{.{ .id = "s", .title = "Files", .status = .idle }});
         try screen.app.set_current("s");
         screen.app.focus = .composer;
-        screen.ctx = try ymui.Context.create(gpa, .{});
+        screen.ctx = try titan.Context.create(gpa, .{});
         errdefer screen.ctx.destroy(gpa);
         screen.renderer = .init(gpa, .pixels(.{ .width = 1100, .height = 700 }, 1));
         errdefer screen.renderer.deinit();
@@ -135,7 +135,7 @@ test "app mention pointer: padding and a non-left press do not take a file" {
 
 const ForgeScreen = struct {
     app: app_file.App,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     renderer: Testing,
 
     fn init(screen: *ForgeScreen) !void {
@@ -144,7 +144,7 @@ const ForgeScreen = struct {
         try screen.app.set_sessions(&.{.{ .id = "s", .title = "Issues", .status = .idle }});
         try screen.app.set_current("s");
         screen.app.focus = .composer;
-        screen.ctx = try ymui.Context.create(gpa, .{});
+        screen.ctx = try titan.Context.create(gpa, .{});
         errdefer screen.ctx.destroy(gpa);
         screen.renderer = .init(gpa, .pixels(.{ .width = 1100, .height = 700 }, 1));
         errdefer screen.renderer.deinit();

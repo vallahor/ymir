@@ -1,7 +1,7 @@
 //! Header controls: mode descriptions/highlight/gate chip, menu_place, project/subagent menus.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const app_file = @import("app.zig");
 const App = app_file.App;
@@ -30,31 +30,31 @@ test "header: mode_highlight times Full access and mode_chip reflects gate state
     st.gate_state = .no_gate;
     const no_gate = st.mode_chip(&buf, false);
     try testing.expectEqualStrings("⚠ no security gate", no_gate.text);
-    try testing.expectEqual(ymui.command.ColorToken.danger, no_gate.color);
+    try testing.expectEqual(titan.command.ColorToken.danger, no_gate.color);
 
     st.gate_state = .unverified;
     const unv = st.mode_chip(&buf, false);
     try testing.expectEqualStrings("gate unverified", unv.text);
-    try testing.expectEqual(ymui.command.ColorToken.faint_text, unv.color);
+    try testing.expectEqual(titan.command.ColorToken.faint_text, unv.color);
 
     st.gate_state = .pending;
     st.pending_mode = .full;
     const pend = st.mode_chip(&buf, false);
     try testing.expectEqualStrings("Full access …", pend.text);
-    try testing.expectEqual(ymui.command.ColorToken.faint_text, pend.color);
+    try testing.expectEqual(titan.command.ColorToken.faint_text, pend.color);
 
     st.gate_state = .ok;
     st.current[status_file.MODE_SETTING] = @backingInt(status_file.Mode.full);
     _ = st.update_mode_highlight(1000);
-    try testing.expectEqual(ymui.command.ColorToken.warning, st.mode_chip(&buf, false).color);
+    try testing.expectEqual(titan.command.ColorToken.warning, st.mode_chip(&buf, false).color);
     _ = st.update_mode_highlight(12_000);
-    try testing.expectEqual(ymui.command.ColorToken.muted, st.mode_chip(&buf, false).color);
+    try testing.expectEqual(titan.command.ColorToken.muted, st.mode_chip(&buf, false).color);
 
     // When policy_enabled is OFF, footer reports Policy off instead of Auto or active mode.
     st.set_setting(.{ .key = "policy_enabled", .value = .{ .string = "off" } });
     const off_chip = st.mode_chip(&buf, false);
     try testing.expectEqualStrings("Policy off", off_chip.text);
-    try testing.expectEqual(ymui.command.ColorToken.faint_text, off_chip.color);
+    try testing.expectEqual(titan.command.ColorToken.faint_text, off_chip.color);
     try testing.expectEqualStrings("Policy off", st.mode_chip(&buf, true).text);
     try testing.expectEqualStrings("Policy off", st.access_label());
 
@@ -123,14 +123,14 @@ test "header: scoped policy_enabled updates keep footer synced with merged layer
 
 // reference: src/gui/app_header.odin:385
 test "header: menu_place places below, flips above when tight, and clamps horizontally" {
-    const vp: ymui.metrics.Size = .{ .width = 800, .height = 600 };
-    const top_anchor: ymui.metrics.Rect = .{ .x = 50, .y = 30, .width = 100, .height = 24 };
+    const vp: titan.metrics.Size = .{ .width = 800, .height = 600 };
+    const top_anchor: titan.metrics.Rect = .{ .x = 50, .y = 30, .width = 100, .height = 24 };
     const below = crumb_menu.menu_place(top_anchor, 220, 200, vp, 1);
     try testing.expectEqual(@as(f32, 58), below.y);
     try testing.expectEqual(@as(f32, 200), below.height);
 
     // Near bottom: more room above than below -> flips above anchor.
-    const bot_anchor: ymui.metrics.Rect = .{ .x = 740, .y = 540, .width = 50, .height = 24 };
+    const bot_anchor: titan.metrics.Rect = .{ .x = 740, .y = 540, .width = 50, .height = 24 };
     const above = crumb_menu.menu_place(bot_anchor, 220, 200, vp, 1);
     try testing.expect(above.y + above.height <= bot_anchor.y);
     try testing.expect(above.x + above.width <= vp.width - 8);
@@ -163,9 +163,9 @@ test "header: project crumb menu lists Open, Recent (capped at 8), and New sessi
     try testing.expect(entries[0].open);
     try testing.expect(!entries[1].open);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
 
@@ -203,9 +203,9 @@ test "header: subagents menu shows fork parent lineage and selects parent sessio
     try testing.expectEqual(@as(u32, 0), parent.session_index);
     try testing.expectEqualStrings("Parent Session", parent.title);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
 
@@ -233,9 +233,9 @@ test "header: header_title precedence, session menu button, and header_close foc
     app.set_session_name("s_1", "Renamed Title");
     try testing.expectEqualStrings("Renamed Title", app.header_title());
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
 
@@ -272,14 +272,14 @@ test "header menus: keyboard wraps model list and drives mode menu with draft ke
         .{ .provider = "other", .id = "other-small", .name = "Other Small" },
     };
     try app.palette.fill(gpa, .{}, .{ .models = &models }, &.{});
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Send a prompt to start") != null);
 
-    const cmd_k: ymui.event.Data = .{
+    const cmd_k: titan.event.Data = .{
         .key = .{ .code = .codepoint, .codepoint = 'k', .mods = .{ .super = true } },
     };
     // Cmd+K -> "model" -> Enter opens model menu; Down Down Enter picks fake-mini and keeps open.
@@ -393,7 +393,7 @@ test "header menus: keyboard wraps model list and drives mode menu with draft ke
     _ = try t.settle(ctx, &app);
     try t.press_key(.down, .{});
     _ = try t.settle(ctx, &app);
-    var full_box: ?ymui.metrics.Rect = null;
+    var full_box: ?titan.metrics.Rect = null;
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "Full access")) {
@@ -433,9 +433,9 @@ test "header: duplicate-named projects disambiguate with branch, tooltip, and me
         },
     });
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
 
@@ -451,7 +451,7 @@ test "header: duplicate-named projects disambiguate with branch, tooltip, and me
     _ = try t.settle(ctx, &app);
     var tip_found = false;
     for (ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
         if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "/Users/dev/projects/ymir")) {
             tip_found = true;
             break;
@@ -497,9 +497,9 @@ test "header: empty or unmatched project_root does not inherit projects[0] metad
             },
         });
 
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
         defer t.deinit();
         _ = try t.settle(ctx, &app);
 
@@ -524,7 +524,7 @@ test "header: empty or unmatched project_root does not inherit projects[0] metad
         var saw_wrong_tip = false;
         var saw_expected_tip = false;
         for (ctx.commands.items) |cmd| {
-            if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+            if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
             const tip = ctx.event_text(cmd.kind.text.text);
             if (std.mem.eql(u8, tip, "/Users/dev/projects/ymir")) saw_wrong_tip = true;
             if (root.len > 0 and std.mem.eql(u8, tip, root)) saw_expected_tip = true;

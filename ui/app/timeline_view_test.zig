@@ -2,7 +2,7 @@
 //! rows, not in time), and the cache after a run of changes equals a fresh layout.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const timeline_view = @import("timeline_view.zig");
 const timeline_selection = @import("timeline_selection.zig");
@@ -11,8 +11,8 @@ const ImagePipeline = @import("ImagePipeline.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
 const Timeline = ymir_client.timeline.Timeline;
 const gpa = testing.allocator;
 
@@ -76,7 +76,7 @@ fn apply(timeline: *Timeline, arena: std.mem.Allocator, json: []const u8) !void 
 
 /// One frame of `probe`.
 fn frame(t: *Testing, ctx: *Context, probe: Probe) !void {
-    _ = try ymui.renderer.run_frame(ctx, t, probe);
+    _ = try titan.renderer.run_frame(ctx, t, probe);
 }
 
 test "timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draws the rows in view" {
@@ -162,12 +162,12 @@ test "timeline spacing: edit the drawn footer without changing the bubble or its
     defer view.deinit(gpa);
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    const metrics: ymui.metrics.Metrics = .pixels(.{ .width = 320, .height = 480 }, 1);
+    const metrics: titan.metrics.Metrics = .pixels(.{ .width = 320, .height = 480 }, 1);
     var t: Testing = .init(gpa, metrics);
     defer t.deinit();
     var probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 24 };
 
-    const original = try ymui.renderer.run_frame(ctx, &t, probe);
+    const original = try titan.renderer.run_frame(ctx, &t, probe);
     const bubble = ctx.box_of(ctx.find_tag("user_bubble").?).?;
     const reply = try label_box(&original, "Answer 1");
     const gap = reply.y - (bubble.y + bubble.height);
@@ -176,7 +176,7 @@ test "timeline spacing: edit the drawn footer without changing the bubble or its
     try testing.expectApproxEqAbs(metrics.chat.action_line + metrics.chat.footer, gap, 0.01);
 
     probe.spacing.footer = 0;
-    const edited = try ymui.renderer.run_frame(ctx, &t, probe);
+    const edited = try titan.renderer.run_frame(ctx, &t, probe);
     const smaller_gap = (try label_box(&edited, "Answer 1")).y - (bubble.y + bubble.height);
     try testing.expectApproxEqAbs(metrics.chat.action_line, smaller_gap, 0.01);
     try testing.expectEqual(bubble, ctx.box_of(ctx.find_tag("user_bubble").?).?);
@@ -184,7 +184,7 @@ test "timeline spacing: edit the drawn footer without changing the bubble or its
     try testing.expectEqual(0, view.stats.rows_laid_out);
 
     probe.spacing = .{};
-    const restored = try ymui.renderer.run_frame(ctx, &t, probe);
+    const restored = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expectEqual(reply, try label_box(&restored, "Answer 1"));
 }
 
@@ -206,7 +206,7 @@ test "timeline_view: the list asks for older items at its top and keeps its top 
     try older_at_top(.pixels(.{ .width = 640, .height = 480 }, 1));
 }
 
-fn older_at_top(size: ymui.Metrics) !void {
+fn older_at_top(size: titan.Metrics) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -291,7 +291,7 @@ test "timeline spacing: update the measured offset without moving a wheeled view
     try frame(&t, ctx, probe);
     const position = try Testing.center_of(ctx, "timeline");
     try t.push(.{ .wheel = .{ .position = position, .delta = .{ .x = 0, .y = 16 } } });
-    const scrolled = try ymui.renderer.run_frame(ctx, &t, probe);
+    const scrolled = try titan.renderer.run_frame(ctx, &t, probe);
     const original = scrolled.scroll_hints.first() orelse return error.MissingScrollHint;
     const first = view.last_first;
     var footers: f32 = 0;
@@ -302,7 +302,7 @@ test "timeline spacing: update the measured offset without moving a wheeled view
     try testing.expect(footers > 0);
 
     probe.spacing.footer = 26;
-    const edited = try ymui.renderer.run_frame(ctx, &t, probe);
+    const edited = try titan.renderer.run_frame(ctx, &t, probe);
     const changed = edited.scroll_hints.first() orelse return error.MissingScrollHint;
     try testing.expectEqual(first, view.last_first);
     try testing.expectEqual(original.box, changed.box);
@@ -442,9 +442,9 @@ const ScaledMeasure = struct {
 
     pub fn measure_text(
         measure: *ScaledMeasure,
-        _: ymui.metrics.TextRole,
+        _: titan.metrics.TextRole,
         text: []const u8,
-    ) ymui.metrics.Size {
+    ) titan.metrics.Size {
         const count: f32 = @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len);
         return .{ .width = count * measure.factor, .height = 1 };
     }
@@ -788,12 +788,12 @@ const MarkdownFrame = struct {
         });
     }
 
-    fn frame(f: *MarkdownFrame) !ymui.Frame {
-        return ymui.renderer.run_frame(f.ctx, &f.renderer, f);
+    fn frame(f: *MarkdownFrame) !titan.Frame {
+        return titan.renderer.run_frame(f.ctx, &f.renderer, f);
     }
 
     fn record(f: *MarkdownFrame) ![]const u8 {
-        _ = try ymui.renderer.run_frame(f.ctx, &f.renderer, f);
+        _ = try titan.renderer.run_frame(f.ctx, &f.renderer, f);
         return f.renderer.recorded();
     }
 };
@@ -816,7 +816,7 @@ test "markdown: paint a rule between paragraphs but not inside a fence" {
 test "markdown: a known fence has its file icon and an unknown fence keeps its language" {
     var f = try MarkdownFrame.init("```TS\nfirst\n```\n```novel\nsecond\n```\n```\nthird\n```");
     defer f.deinit();
-    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     var icons: u32 = 0;
     for (result.commands) |*cmd| {
         if (cmd.kind != .text) continue;
@@ -859,7 +859,7 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, copied, "\"Copied\"") != null);
     try testing.expect(std.mem.find(u8, copied, "\"after\"") != null);
     const deadline = f.ctx.wake_at_ms orelse return error.MissingCopyDeadline;
-    try testing.expectEqual(clicked_at + ymui.Clipboard.FEEDBACK_MS, deadline);
+    try testing.expectEqual(clicked_at + titan.Clipboard.FEEDBACK_MS, deadline);
     f.renderer.clock_ms = deadline;
     const expired = try f.record();
     try testing.expect(std.mem.find(u8, expired, "icon=check") == null);
@@ -1015,7 +1015,7 @@ test "turn card: the counts of an edit row have the tool count tip" {
     var joined: std.Io.Writer.Allocating = .init(gpa);
     defer joined.deinit();
     for (f.ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
         if (joined.written().len > 0) try joined.writer.writeByte(' ');
         try joined.writer.writeAll(f.ctx.event_text(cmd.kind.text.text));
     }
@@ -1033,8 +1033,8 @@ test "turn card: edit row counts align with card row counts and stay still on ho
     const result = try f.frame();
     const edit_add = try label_box(&result, "+2");
     const edit_del = try label_box(&result, "-1");
-    var card_add: ?ymui.metrics.Rect = null;
-    var card_del: ?ymui.metrics.Rect = null;
+    var card_add: ?titan.metrics.Rect = null;
+    var card_del: ?titan.metrics.Rect = null;
     for (result.commands) |cmd| {
         if (cmd.kind != .text) continue;
         const label = result.bytes(cmd.kind.text.text);
@@ -1142,7 +1142,7 @@ test "extra rows: a compaction says Context compacted with its tip; a custom row
     var joined: std.Io.Writer.Allocating = .init(gpa);
     defer joined.deinit();
     for (f.ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
         if (joined.written().len > 0) try joined.writer.writeByte(' ');
         try joined.writer.writeAll(f.ctx.event_text(cmd.kind.text.text));
     }
@@ -1348,7 +1348,7 @@ test "timeline reasoning: a done row's colours and the gap before its preview" {
     try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
     _ = try f.record();
     const open = try f.record();
-    const chevron: ymui.command.Icon = .chevron_down;
+    const chevron: titan.command.Icon = .chevron_down;
     const faint_chevron = try std.mem.concat(gpa, u8, &.{
         "color=faint \"", chevron.glyph(), "\" icon=chevron_down",
     });
@@ -1469,7 +1469,7 @@ fn notice_frame_at(comptime text_json: []const u8, width: f32) !MarkdownFrame {
 
 /// The drawn text commands of the notice, in drawn order: the header, the body lines and
 /// "Show more" when shown.
-fn notice_texts(result: *const ymui.Frame, out: []ymui.metrics.Rect) ![]ymui.metrics.Rect {
+fn notice_texts(result: *const titan.Frame, out: []titan.metrics.Rect) ![]titan.metrics.Rect {
     var count: usize = 0;
     for (result.commands) |*cmd| {
         if (cmd.kind != .text) continue;
@@ -1499,7 +1499,7 @@ test "timeline notice: each notice line is one Small line high" {
     _ = try f.record();
     const result = try f.frame();
     const small = f.renderer.measure_text(.small, " ").height;
-    var buffer: [16]ymui.metrics.Rect = undefined;
+    var buffer: [16]titan.metrics.Rect = undefined;
     const boxes = try notice_texts(&result, &buffer);
     try testing.expectEqual(5, boxes.len);
     for (boxes[1..], boxes[0 .. boxes.len - 1]) |box, above| {
@@ -1518,7 +1518,7 @@ test "timeline notice: the body wraps at the drawn column and no line passes it"
     const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
     const right = list.x + list.width;
     const first = try label_box(&result, "**What I found**");
-    var buffer: [16]ymui.metrics.Rect = undefined;
+    var buffer: [16]titan.metrics.Rect = undefined;
     const boxes = try notice_texts(&result, &buffer);
     for (boxes) |box| try testing.expect(box.x + box.width <= right + 0.5);
     // The header and the body start at one x.
@@ -1536,7 +1536,7 @@ test "timeline notice: a wrapped subagent report shows 3 lines then Show more" {
     defer f.deinit();
     _ = try f.record();
     const result = try f.frame();
-    var buffer: [16]ymui.metrics.Rect = undefined;
+    var buffer: [16]titan.metrics.Rect = undefined;
     const boxes = try notice_texts(&result, &buffer);
     try testing.expectEqual(5, boxes.len);
     const more = try label_box(&result, "Show more");
@@ -1563,7 +1563,7 @@ test "timeline notice: the header ends with its time and ellipsizes in the colum
     const result = try f.frame();
     const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
     const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
-    var buffer: [16]ymui.metrics.Rect = undefined;
+    var buffer: [16]titan.metrics.Rect = undefined;
     const boxes = try notice_texts(&result, &buffer);
     try testing.expect(boxes[0].x + boxes[0].width <= list.x + list.width + 0.5);
     try testing.expect(std.mem.find(u8, f.renderer.recorded(), "…\"") != null);
@@ -2182,7 +2182,7 @@ test "timeline follow: the end stays at the bottom while the composer grows and 
 }
 
 /// A wheel of `dy` rows at `point`, then a frame.
-fn wheel_at(f: *MarkdownFrame, point: ymui.event.Point, dy: f32) !void {
+fn wheel_at(f: *MarkdownFrame, point: titan.event.Point, dy: f32) !void {
     try f.renderer.push(.{ .wheel = .{ .position = point, .delta = .{ .x = 0, .y = dy } } });
     _ = try f.record();
 }
@@ -2222,7 +2222,7 @@ test "timeline selection: a press above a bullet glyph uses its source offset" {
         const drawn = try f.frame();
         const label = try label_box(&drawn, " U1, U3 and TOb");
         const previous = try label_box(&drawn, "abcdefghi");
-        const press: ymui.event.Point = .{
+        const press: titan.event.Point = .{
             .x = label.x + label.width * 4 / " U1, U3 and TOb".len,
             .y = (previous.y + previous.height + label.y) / 2 - 0.25,
         };
@@ -2246,10 +2246,10 @@ test "timeline selection: Markdown glyph edges point into the source" {
     f.select = true;
     const frame_result = try f.frame();
     const labels = [_][]const u8{ "bold", "inline code", "link", " plain" };
-    var boxes: [labels.len]ymui.metrics.Rect = undefined;
+    var boxes: [labels.len]titan.metrics.Rect = undefined;
     for (labels, &boxes) |label, *box| box.* = try label_box(&frame_result, label);
     const first = boxes[0];
-    const press: ymui.event.Point = .{ .x = first.x, .y = first.center().y };
+    const press: titan.event.Point = .{ .x = first.x, .y = first.center().y };
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
     _ = try f.frame();
     for (labels, boxes) |label, box| {
@@ -2258,7 +2258,7 @@ test "timeline selection: Markdown glyph edges point into the source" {
         for (0..label.len + 1) |edge| {
             // Stay just inside this label at a boundary that hides source marks.
             const x = @as(f32, @floatFromInt(edge)) * glyph;
-            const point: ymui.event.Point = .{
+            const point: titan.event.Point = .{
                 .x = box.x + std.math.clamp(x, 0.25, box.width - 0.25),
                 .y = box.center().y,
             };
@@ -2277,8 +2277,8 @@ test "timeline selection: Markdown drag copies all the drawn text" {
     const drawn = try f.frame();
     const first = try label_box(&drawn, "bold");
     const last = try label_box(&drawn, " plain");
-    const press: ymui.event.Point = .{ .x = first.x, .y = first.center().y };
-    const release: ymui.event.Point = .{ .x = last.x + last.width, .y = last.center().y };
+    const press: titan.event.Point = .{ .x = first.x, .y = first.center().y };
+    const release: titan.event.Point = .{ .x = last.x + last.width, .y = last.center().y };
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
     try f.renderer.push(.{ .motion = .{ .position = release, .button = .left } });
     try f.renderer.push(.{ .mouse = .{
@@ -2310,7 +2310,7 @@ test "timeline selection: a drag past the top edge scrolls the list and keeps th
     const from = try label_center(&try f.frame(), "Streamed paragraph 38.");
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
     _ = try f.record();
-    const above: ymui.event.Point = .{ .x = from.x, .y = list.y - 30 };
+    const above: titan.event.Point = .{ .x = from.x, .y = list.y - 30 };
     try f.renderer.push(.{ .motion = .{ .position = above, .button = .left } });
     for (0..40) |_| _ = try f.record();
     try testing.expect(!try shows(&f, "Streamed paragraph 40."));
@@ -2340,7 +2340,7 @@ test "timeline follow: the Scroll to end pill has its arrow, outline and queued 
     try testing.expect(try shows(&f, "\"Scroll to end · 2 queued\""));
 }
 
-fn click(f: *MarkdownFrame, point: ymui.event.Point) !void {
+fn click(f: *MarkdownFrame, point: titan.event.Point) !void {
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     _ = try f.record();
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
@@ -2432,8 +2432,8 @@ test "timeline selection menu: Escape and a press on the text outside the card c
     for ([_]bool{ false, true }) |outside| {
         const drawn = try f.frame();
         const box = try label_box(&drawn, "second_line");
-        const start: ymui.event.Point = .{ .x = box.x + 1, .y = box.center().y };
-        const end: ymui.event.Point = .{ .x = box.x + box.width - 1, .y = start.y };
+        const start: titan.event.Point = .{ .x = box.x + 1, .y = box.center().y };
+        const end: titan.event.Point = .{ .x = box.x + box.width - 1, .y = start.y };
         try f.renderer.push(.{ .mouse = .{
             .button = .left,
             .action = .press,
@@ -2475,11 +2475,11 @@ fn expect_tool_selection(
     const drawn = try f.frame();
     const box = try label_box(&drawn, label);
     const cell = box.width / @as(f32, @floatFromInt(label.len));
-    const start: ymui.event.Point = .{
+    const start: titan.event.Point = .{
         .x = box.x + cell * @as(f32, @floatFromInt(lo)),
         .y = box.center().y,
     };
-    const end: ymui.event.Point = .{
+    const end: titan.event.Point = .{
         .x = box.x + cell * @as(f32, @floatFromInt(hi)),
         .y = start.y,
     };
@@ -2864,7 +2864,7 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     _ = try text_at(full, "\"Show less\"");
     try click(&f, try label_center(&try f.frame(), "Copy"));
     // The test renderer keeps the start of a copy.
-    const kept = @min(lines.items.len, ymui.testing.clipboard_bytes_max);
+    const kept = @min(lines.items.len, titan.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(lines.items[0..kept], f.renderer.clipboard_text());
     _ = try text_at(try f.record(), "\"Copied\"");
 }
@@ -3026,7 +3026,7 @@ test "script card: vertical bar hides at 16 lines with trailing newline and afte
     try testing.expect(f.ctx.find_tag("output_vbar") == null);
 }
 
-fn tag_box(f: *MarkdownFrame, tag: []const u8) !ymui.metrics.Rect {
+fn tag_box(f: *MarkdownFrame, tag: []const u8) !titan.metrics.Rect {
     const id = f.ctx.find_tag(tag) orelse return error.TagNotFound;
     return f.ctx.box_of(id) orelse error.TagNotFound;
 }
@@ -3107,7 +3107,7 @@ test "script card: a drag of the sideways bar's thumb reaches the end of a wide 
     _ = try f.record();
     _ = try f.record();
     const scale = f.ctx.metrics.line / 20;
-    const view_w = box.width - 2 * ymui.metrics.RichText.FENCE_PAD_X * scale;
+    const view_w = box.width - 2 * titan.metrics.RichText.FENCE_PAD_X * scale;
     const cell = f.renderer.measure_text(.mono, " ").width;
     const room = 168 * cell - view_w;
     const start: usize = @intFromFloat(@ceil(room / cell));
@@ -3164,7 +3164,7 @@ test "markdown code block: a wide block keeps narrow height and overlays its bar
     try testing.expect(f.ctx.find_tag("code_hbar") != null);
 }
 
-fn cmd_tag_box(result: *const ymui.Frame, tag: []const u8) !ymui.metrics.Rect {
+fn cmd_tag_box(result: *const titan.Frame, tag: []const u8) !titan.metrics.Rect {
     for (result.commands) |*cmd| {
         const data = result.user_data(cmd) orelse continue;
         if (std.mem.eql(u8, result.bytes(data.tag), tag)) return cmd.box;
@@ -3172,7 +3172,7 @@ fn cmd_tag_box(result: *const ymui.Frame, tag: []const u8) !ymui.metrics.Rect {
     return error.TagNotFound;
 }
 
-fn text_prefix_box(result: *const ymui.Frame, prefix: []const u8) !ymui.metrics.Rect {
+fn text_prefix_box(result: *const titan.Frame, prefix: []const u8) !titan.metrics.Rect {
     for (result.commands) |cmd| {
         if (cmd.kind == .text and
             std.mem.startsWith(u8, result.bytes(cmd.kind.text.text), prefix))
@@ -3183,8 +3183,8 @@ fn text_prefix_box(result: *const ymui.Frame, prefix: []const u8) !ymui.metrics.
     return error.LabelNotShown;
 }
 
-fn last_card_text_box(result: *const ymui.Frame, card: ymui.metrics.Rect) !ymui.metrics.Rect {
-    var found: ?ymui.metrics.Rect = null;
+fn last_card_text_box(result: *const titan.Frame, card: titan.metrics.Rect) !titan.metrics.Rect {
+    var found: ?titan.metrics.Rect = null;
     for (result.commands) |cmd| {
         if (cmd.kind != .text) continue;
         if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
@@ -3216,7 +3216,7 @@ fn tall_output_frame(width: f32, line: []const u8) !MarkdownFrame {
     _ = try f.frame();
     _ = try f.frame();
     const list_box = try tag_box(&f, "timeline");
-    const margin: ymui.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
+    const margin: titan.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
     try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -60 } } });
     _ = try f.frame();
     _ = try f.frame();
@@ -3251,7 +3251,7 @@ test "scroll-chain: a wheel with sideways drift over an output at its end moves 
 
 fn swipe_over_output(f: *MarkdownFrame, down: f32) !void {
     const box = try tag_box(f, "tool_output");
-    const swipe: ymui.event.Wheel = .{
+    const swipe: titan.event.Wheel = .{
         .position = box.center(),
         .delta = .{ .x = 0.1, .y = down },
     };
@@ -3261,8 +3261,8 @@ fn swipe_over_output(f: *MarkdownFrame, down: f32) !void {
 }
 
 test "sideways bar: code fence and output overlay the bottom pad at any scroll" {
-    const pitch = ymui.metrics.RichText.MONO_PITCH;
-    const pad_y = ymui.metrics.RichText.FENCE_PAD_Y;
+    const pitch = titan.metrics.RichText.MONO_PITCH;
+    const pad_y = titan.metrics.RichText.FENCE_PAD_Y;
 
     // 1. Code fence: narrow vs wide have the same height; bar sits inside the bottom pad.
     var narrow = try MarkdownFrame.init("```\n   1 | alpha\n   2 | short\n```");
@@ -3278,7 +3278,7 @@ test "sideways bar: code fence and output overlay the bottom pad at any scroll" 
     _ = try fence.record();
     const fence_res = try fence.frame();
     const scale = fence.ctx.metrics.line / 20;
-    const bar_h = ymui.components.OverlayBar.band_height(fence.ctx);
+    const bar_h = titan.components.OverlayBar.band_height(fence.ctx);
     const fence_card = try cmd_tag_box(&fence_res, "markdown_fence");
     const fence_thumb = try cmd_tag_box(&fence_res, "hbar_thumb");
     const fence_bar = try tag_box(&fence, "code_hbar");
@@ -3318,7 +3318,7 @@ test "sideways bar: code fence and output overlay the bottom pad at any scroll" 
 
     const end_res = try out.frame();
     const out_scale = out.ctx.metrics.line / 20;
-    const out_bar_h = ymui.components.OverlayBar.band_height(out.ctx);
+    const out_bar_h = titan.components.OverlayBar.band_height(out.ctx);
     const end_card = try cmd_tag_box(&end_res, "tool_output");
     const end_thumb = try cmd_tag_box(&end_res, "hbar_thumb");
     const end_bar = try tag_box(&out, "output_hbar");
@@ -3398,7 +3398,7 @@ test "tool output: every open tool has Copy, Show all and Wrap under its output"
     try testing.expect(std.mem.find(u8, wrapped, "\"" ++ long ++ "\"") == null);
     _ = try text_at(wrapped, "\"line 40 word");
     try click(&f, try label_center(&try f.frame(), "Copy"));
-    const kept = @min(output.items.len, ymui.testing.clipboard_bytes_max);
+    const kept = @min(output.items.len, titan.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(output.items[0..kept], f.renderer.clipboard_text());
 
     var empty = try MarkdownFrame.init_tool(
@@ -3414,7 +3414,7 @@ test "tool output: every open tool has Copy, Show all and Wrap under its output"
     try testing.expect(std.mem.find(u8, none, "\"Copy\"") == null);
 }
 
-fn click_with(f: *MarkdownFrame, point: ymui.event.Point, mods: ymui.event.Modifiers) !void {
+fn click_with(f: *MarkdownFrame, point: titan.event.Point, mods: titan.event.Modifiers) !void {
     try f.renderer.push(.{ .mouse = .{
         .button = .left,
         .action = .press,
@@ -3432,7 +3432,7 @@ fn click_with(f: *MarkdownFrame, point: ymui.event.Point, mods: ymui.event.Modif
 }
 
 /// The point over byte `at` of the label `label`, in a mono font.
-fn byte_point(result: *const ymui.Frame, label: []const u8, at: usize) !ymui.event.Point {
+fn byte_point(result: *const titan.Frame, label: []const u8, at: usize) !titan.event.Point {
     const box = try label_box(result, label);
     const column = box.width / @as(f32, @floatFromInt(label.len));
     return .{ .x = box.x + (@as(f32, @floatFromInt(at)) + 0.5) * column, .y = box.center().y };
@@ -3451,7 +3451,7 @@ test "tool output: under Cmd a URL or a path of an output line underlines; a cli
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
-    const command: ymui.event.Modifiers = .{ .super = true };
+    const command: titan.event.Modifiers = .{ .super = true };
     const url_line = "see https://example.com/a now";
     const url_at = try byte_point(&try f.frame(), url_line, 10);
     try f.renderer.push(.{ .motion = .{ .position = url_at } });
@@ -3607,7 +3607,7 @@ fn tip_of(f: *MarkdownFrame, tag: []const u8) ![]const u8 {
     _ = try f.record();
     _ = try f.record();
     for (f.ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
         return f.ctx.event_text(cmd.kind.text.text);
     }
     return error.MissingTooltip;
@@ -3661,7 +3661,7 @@ test "markdown: task boxes replace list markers and dim only completed items" {
 test "markdown: strike decorates only the closed inline span outside code" {
     var f = try MarkdownFrame.init("keep ~~old~~ and `~~code~~`\n~~open\nafter");
     defer f.deinit();
-    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     var struck: u32 = 0;
     for (result.commands) |*cmd| {
         if (cmd.kind != .text) continue;
@@ -3678,11 +3678,11 @@ test "markdown: strike decorates only the closed inline span outside code" {
         try testing.expect(std.mem.find(u8, output, shown) != null);
     }
 }
-fn label_center(result: *const ymui.Frame, label: []const u8) !ymui.event.Point {
+fn label_center(result: *const titan.Frame, label: []const u8) !titan.event.Point {
     return (try label_box(result, label)).center();
 }
 
-fn label_box(result: *const ymui.Frame, label: []const u8) !ymui.metrics.Rect {
+fn label_box(result: *const titan.Frame, label: []const u8) !titan.metrics.Rect {
     for (result.commands) |cmd| {
         if (cmd.kind == .text and std.mem.eql(u8, result.bytes(cmd.kind.text.text), label)) {
             return cmd.box;
@@ -3695,7 +3695,7 @@ test "markdown web link: a matched pointer click sends the exact target once" {
     const url = "https://docs.example:8443/a%20b?q=zig&n=1#part";
     var f = try MarkdownFrame.init("[docs](" ++ url ++ ") [elsewhere](http://example.org)");
     defer f.deinit();
-    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     const here = try label_center(&result, "docs");
     const other = try label_center(&result, "elsewhere");
     try testing.expect(f.view.take_web_url() == null);
@@ -3727,14 +3727,14 @@ test "markdown web link: a matched pointer click sends the exact target once" {
 test "markdown web link: stale presses do not survive reordering or session reset" {
     var f = try MarkdownFrame.init("[one](https://a.test) [two](https://b.test)");
     defer f.deinit();
-    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     const point = try label_center(&result, "one");
-    const press: ymui.event.Data = .{ .mouse = .{
+    const press: titan.event.Data = .{ .mouse = .{
         .button = .left,
         .action = .press,
         .position = point,
     } };
-    const release: ymui.event.Data = .{ .mouse = .{
+    const release: titan.event.Data = .{ .mouse = .{
         .button = .left,
         .action = .release,
         .position = point,
@@ -3766,7 +3766,7 @@ test "markdown web link: a path chip opens only the matching Changes section" {
     try f.changes.load(&.{ .{ .path = "src/main.zig" }, .{ .path = "src/other.zig" } }, "", "");
     f.changes.files[0].open = false;
     f.changes.files[1].open = false;
-    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     try f.renderer.click(try label_center(&result, "main.zig"));
     _ = try f.record();
     try testing.expect(f.changes.files[0].open);
@@ -3836,7 +3836,7 @@ test "markdown: a file chip box is the line box inset 2 px, above the next line"
     const result = try f.frame();
     const line = try label_box(&result, "main.zig");
     const next = try label_box(&result, "next");
-    var chip: ?ymui.metrics.Rect = null;
+    var chip: ?titan.metrics.Rect = null;
     for (result.commands) |cmd| {
         if (cmd.kind == .border and cmd.box.contains(line.center())) chip = cmd.box;
     }
@@ -3860,7 +3860,7 @@ test "markdown web link: blocked targets and image labels stay inert" {
         "file", "relative", "unsafe", "control", "tab", "image", "broken",
     };
     for (labels) |label| {
-        const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+        const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
         const point = try label_center(&result, label);
         try f.renderer.click(point);
         _ = try f.record();
@@ -3890,7 +3890,7 @@ test "markdown file link: clicking file:// link with line range emits source tar
             "[docs](https://example.org) and plain text.",
     );
     defer f.deinit();
-    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     try f.renderer.click(try label_center(&result, "agent.zig"));
     _ = try f.record();
     try testing.expect(f.view.take_web_url() == null);
@@ -3899,14 +3899,14 @@ test "markdown file link: clicking file:// link with line range emits source tar
     try testing.expectEqual(@as(?u32, 2299), source.line);
 
     // External https link still opens as web URL.
-    const r2 = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const r2 = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     try f.renderer.click(try label_center(&r2, "docs"));
     _ = try f.record();
     try testing.expectEqualStrings("https://example.org", f.view.take_web_url() orelse "");
     try testing.expect(f.view.take_source() == null);
 
     // Non-link plain text triggers neither.
-    const r3 = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const r3 = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     try f.renderer.click(try label_center(&r3, " and plain text."));
     _ = try f.record();
     try testing.expect(f.view.take_web_url() == null);
@@ -3916,7 +3916,7 @@ test "markdown file link: clicking file:// link with line range emits source tar
 test "markdown file link: percent-encoded file:// path decodes cleanly on click" {
     var f = try MarkdownFrame.init("[my file](file:///p/my%20dir/my%20file.zig#L15)");
     defer f.deinit();
-    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const result = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
     try f.renderer.click(try label_center(&result, "my file"));
     _ = try f.record();
     const source = f.view.take_source() orelse return error.SourceNotOpened;
@@ -3931,7 +3931,7 @@ test "message footer: keep order, gap and icon size at both densities" {
         var frame_state: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
         defer frame_state.deinit();
         frame_state.renderer.deinit();
-        const metrics = ymui.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+        const metrics = titan.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
         frame_state.renderer = .init(gpa, metrics.with_density(density));
         frame_state.tz_offset_s = 0;
         const arena = frame_state.arena.allocator();
@@ -3954,7 +3954,7 @@ test "message footer: keep order, gap and icon size at both densities" {
         _ = try frame_state.record();
         try testing.expectEqualStrings("What time is it?", frame_state.renderer.clipboard_text());
 
-        const layout = try ymui.renderer.run_frame(
+        const layout = try titan.renderer.run_frame(
             frame_state.ctx,
             &frame_state.renderer,
             &frame_state,
@@ -3977,7 +3977,7 @@ test "message footer: Copy and Copy turn as Markdown take a press near the text 
         var frame_state: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
         defer frame_state.deinit();
         frame_state.renderer.deinit();
-        const metrics = ymui.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+        const metrics = titan.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
         frame_state.renderer = .init(gpa, metrics.with_density(density));
         frame_state.select = true;
         frame_state.tz_offset_s = 0;
@@ -3991,7 +3991,7 @@ test "message footer: Copy and Copy turn as Markdown take a press near the text 
         , .{ .ignore_unknown_fields = true });
         try frame_state.timeline.load(arena, snapshot);
         const ctx = frame_state.ctx;
-        const layout = try ymui.renderer.run_frame(ctx, &frame_state.renderer, &frame_state);
+        const layout = try titan.renderer.run_frame(ctx, &frame_state.renderer, &frame_state);
         const reply = try label_center(&layout, "Fixed the build.");
         try frame_state.renderer.push(.{ .motion = .{ .position = reply } });
         _ = try frame_state.record();
@@ -4017,9 +4017,9 @@ fn press_top_of(frame_state: *MarkdownFrame, tag: []const u8) !void {
     const ctx = frame_state.ctx;
     const id = ctx.find_tag(tag) orelse return error.MissingButton;
     const box = ctx.box_of(id) orelse return error.MissingButtonBox;
-    const at: ymui.event.Point = .{ .x = box.center().x, .y = box.y + 1 };
+    const at: titan.event.Point = .{ .x = box.center().x, .y = box.y + 1 };
     try frame_state.renderer.push(.{ .motion = .{ .position = at } });
-    const press: ymui.event.Mouse = .{ .button = .left, .action = .press, .position = at };
+    const press: titan.event.Mouse = .{ .button = .left, .action = .press, .position = at };
     var release = press;
     release.action = .release;
     try frame_state.renderer.push(.{ .mouse = press });
@@ -4049,7 +4049,7 @@ test "message footer: the time is the local time of the message, not UTC" {
 
 fn expect_message_footer(frame_state: *MarkdownFrame, time: []const u8, user: bool) !void {
     const ctx = frame_state.ctx;
-    const result = try ymui.renderer.run_frame(ctx, &frame_state.renderer, frame_state);
+    const result = try titan.renderer.run_frame(ctx, &frame_state.renderer, frame_state);
     const id = ctx.find_tag("copy_message") orelse return error.MissingCopyButton;
     const button = ctx.box_of(id) orelse return error.MissingCopyBox;
     try testing.expectEqual(@as(f32, 18.5), button.width);
@@ -4316,9 +4316,9 @@ test "script card: a long script line wraps inside the card under its indent" {
     _ = try f.record();
     const result = try f.frame();
     const card = try tag_box(&f, "markdown_fence");
-    var first: ?ymui.metrics.Rect = null;
+    var first: ?titan.metrics.Rect = null;
     var first_len: usize = 0;
-    var last: ?ymui.metrics.Rect = null;
+    var last: ?titan.metrics.Rect = null;
     var rows: u32 = 0;
     for (result.commands) |cmd| {
         if (cmd.kind != .text) continue;
@@ -4353,7 +4353,7 @@ test "script card: a long script line wraps inside the card under its indent" {
     });
     defer gpa.free(code);
     // The test renderer keeps the start of a copy.
-    const kept = @min(code.len, ymui.testing.clipboard_bytes_max);
+    const kept = @min(code.len, titan.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(code[0..kept], f.renderer.clipboard_text());
 }
 
@@ -4651,8 +4651,8 @@ test "timeline rail: prev and next chevrons draw with labels, step turns, and fo
     // d = 20, nav_x = 6; prev y = 196 - 2 - 20 = 174; next y = 196 + 88 + 2 = 286.
     const prev_box = try tag_box(&f, "rail_prev");
     const next_box = try tag_box(&f, "rail_next");
-    const want_prev: ymui.metrics.Rect = .{ .x = 6, .y = 174, .width = 20, .height = 20 };
-    const want_next: ymui.metrics.Rect = .{ .x = 6, .y = 286, .width = 20, .height = 20 };
+    const want_prev: titan.metrics.Rect = .{ .x = 6, .y = 174, .width = 20, .height = 20 };
+    const want_next: titan.metrics.Rect = .{ .x = 6, .y = 286, .width = 20, .height = 20 };
     try testing.expectEqual(want_prev, prev_box);
     try testing.expectEqual(want_next, next_box);
     try testing.expectEqualStrings("Previous turn", try label_of_tag(&f, "rail_prev"));
@@ -4769,7 +4769,7 @@ test "failed turn retry: shown only on a failed last turn and clicking requests 
         try testing.expect(f.ctx.find_tag("copy_message") == null);
 
         // Hovering the error row shows Copy and Copy-turn-MD next to Retry.
-        const layout = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+        const layout = try titan.renderer.run_frame(f.ctx, &f.renderer, &f);
         const err_center = try label_center(&layout, "500 Internal Server Error");
         try f.renderer.push(.{ .motion = .{ .position = err_center } });
         _ = try f.record();
@@ -4798,7 +4798,7 @@ test "failed turn retry: shown only on a failed last turn and clicking requests 
         , .{ .ignore_unknown_fields = true });
         try f.timeline.load(arena, snapshot);
         _ = try f.record();
-        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+        try testing.expectEqual(@as(?titan.Id, null), f.ctx.find_tag("retry_turn"));
     }
 
     // 3. Stopped turn (both runner notice form and headless aborted form): no Retry.
@@ -4818,7 +4818,7 @@ test "failed turn retry: shown only on a failed last turn and clicking requests 
         , .{ .ignore_unknown_fields = true });
         try f.timeline.load(arena, snapshot);
         _ = try f.record();
-        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+        try testing.expectEqual(@as(?titan.Id, null), f.ctx.find_tag("retry_turn"));
     }
     {
         var f = try MarkdownFrame.init("");
@@ -4834,7 +4834,7 @@ test "failed turn retry: shown only on a failed last turn and clicking requests 
         , .{ .ignore_unknown_fields = true });
         try f.timeline.load(arena, snapshot);
         _ = try f.record();
-        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+        try testing.expectEqual(@as(?titan.Id, null), f.ctx.find_tag("retry_turn"));
     }
 
     // 4. Earlier failed turn followed by a newer turn: no Retry on the older failed turn.
@@ -4856,7 +4856,7 @@ test "failed turn retry: shown only on a failed last turn and clicking requests 
         , .{ .ignore_unknown_fields = true });
         try f.timeline.load(arena, snapshot);
         _ = try f.record();
-        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+        try testing.expectEqual(@as(?titan.Id, null), f.ctx.find_tag("retry_turn"));
     }
 
     // 5. While a turn is running: no Retry.
@@ -4874,7 +4874,7 @@ test "failed turn retry: shown only on a failed last turn and clicking requests 
         , .{ .ignore_unknown_fields = true });
         try f.timeline.load(arena, snapshot);
         _ = try f.record();
-        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+        try testing.expectEqual(@as(?titan.Id, null), f.ctx.find_tag("retry_turn"));
     }
 }
 
@@ -4974,7 +4974,7 @@ test "timeline view: blank-only settled turn renders (empty response)" {
 
 /// A user message long enough to fold, a failed shell call with a long command of three lines
 /// and a reply with a long inline code span, drawn 640 wide, then in a pane 300 wide.
-fn narrow_pane(f: *MarkdownFrame) !ymui.Frame {
+fn narrow_pane(f: *MarkdownFrame) !titan.Frame {
     const arena = f.arena.allocator();
     var user: std.ArrayList(u8) = .empty;
     for (1..41) |n| {
@@ -5002,12 +5002,12 @@ fn narrow_pane(f: *MarkdownFrame) !ymui.Frame {
 }
 
 /// A text that draws past a clip box: its text and the clip.
-const Spill = struct { text: []const u8, box: ymui.metrics.Rect, clip: ymui.metrics.Rect };
+const Spill = struct { text: []const u8, box: titan.metrics.Rect, clip: titan.metrics.Rect };
 
 /// The first text of `result` that draws past the clip box `depth_of_clip` levels deep (1: the
 /// outermost; 0: the innermost one around the text).
-fn first_spill(result: ymui.Frame, depth_of_clip: usize) ?Spill {
-    var clips: [32]ymui.metrics.Rect = undefined;
+fn first_spill(result: titan.Frame, depth_of_clip: usize) ?Spill {
+    var clips: [32]titan.metrics.Rect = undefined;
     var depth: usize = 0;
     for (result.commands) |cmd| {
         switch (cmd.kind) {
@@ -5062,7 +5062,7 @@ test "timeline view: a narrowed tool row cuts its subject before the right marks
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
     defer f.deinit();
     const result = try narrow_pane(&f);
-    var subject: ?ymui.metrics.Rect = null;
+    var subject: ?titan.metrics.Rect = null;
     var subject_text: []const u8 = "";
     var marks_x: f32 = std.math.inf(f32);
     for (result.commands) |cmd| switch (cmd.kind) {
@@ -5232,7 +5232,7 @@ test "markdown table: ragged short, wide, and over-16-cell rows keep header colu
 fn click_held(f: *MarkdownFrame, tag: []const u8) !void {
     const box = try tag_box(f, tag);
     // One pixel below the top: the nearest point to the text above, within the selection's pad.
-    const point: ymui.event.Point = .{ .x = box.center().x, .y = box.y + 1 };
+    const point: titan.event.Point = .{ .x = box.center().x, .y = box.y + 1 };
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     _ = try f.record();
     // The held button is still drawn: the press went to it, not to the selection.
@@ -5283,7 +5283,7 @@ test "timeline selection: the Copy of a message with many file chips takes the p
     try testing.expect(!f.view.selection.skips_full);
     try click_held(&f, "copy_message");
     // The testing renderer keeps the start of a copy.
-    const kept = ymui.testing.clipboard_bytes_max;
+    const kept = titan.testing.clipboard_bytes_max;
     try testing.expectEqualStrings(w.buffered()[0..kept], f.renderer.clipboard_text());
     try testing.expectEqual(null, f.view.cursor);
 }
@@ -5363,7 +5363,7 @@ test "markdown table: GFM alignments, raised header fill, inline header code, an
     // Header band uses raised fill distinct from body surface fill.
     const raised_rgba = f.ctx.options.theme.rgba(.raised);
     const surface_rgba = f.ctx.options.theme.rgba(.surface);
-    const header_h = f.view.pixel_chat.body_line + 2 * ymui.metrics.RichText.TABLE_PAD_Y;
+    const header_h = f.view.pixel_chat.body_line + 2 * titan.metrics.RichText.TABLE_PAD_Y;
     var saw_raised = false;
     var saw_surface = false;
     var rules: [2]f32 = undefined;
@@ -5398,7 +5398,7 @@ test "markdown table: GFM alignments, raised header fill, inline header code, an
     try testing.expectEqual(@as(usize, 2), rule_count);
     if (rules[0] > rules[1]) std.mem.swap(f32, &rules[0], &rules[1]);
 
-    const pad_x = ymui.metrics.RichText.TABLE_PAD_X * (f.ctx.metrics.line / 20);
+    const pad_x = titan.metrics.RichText.TABLE_PAD_X * (f.ctx.metrics.line / 20);
     const left_short = try label_box(&result, "L");
     const left_long = try label_box(&result, "LeftLongerText");
     const center_short = try label_box(&result, "C");
@@ -5486,7 +5486,7 @@ test "markdown table: wide 8-column table scrolls horizontally inside chat bound
     const names = [_][]const u8{
         "val1", "val2", "val3", "val4", "val5", "val6", "val7", "val8",
     };
-    var before_boxes: [names.len]?ymui.metrics.Rect = undefined;
+    var before_boxes: [names.len]?titan.metrics.Rect = undefined;
     for (names, 0..) |name, i| before_boxes[i] = label_box(&drawn_before, name) catch null;
     try testing.expect(before_boxes[0] != null);
     try testing.expect(before_boxes[names.len - 1] == null);
@@ -5504,8 +5504,8 @@ test "markdown table: wide 8-column table scrolls horizontally inside chat bound
     try testing.expect(md_btn.x + md_btn.width <= list.x + list.width + 0.5);
 
     // Dragging table_hbar scrolls the wide table horizontally without starting text selection.
-    const start: ymui.metrics.Point = .{ .x = hbar.x + 8, .y = hbar.center().y };
-    const dest: ymui.metrics.Point = .{ .x = start.x + 80, .y = start.y };
+    const start: titan.metrics.Point = .{ .x = hbar.x + 8, .y = hbar.center().y };
+    const dest: titan.metrics.Point = .{ .x = start.x + 80, .y = start.y };
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
     try f.renderer.push(.{ .motion = .{ .button = .left, .position = dest } });
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = dest } });
@@ -5525,7 +5525,7 @@ test "markdown table: wide 8-column table scrolls horizontally inside chat bound
 
     var shifted_cells: usize = 0;
     var picked_name: ?[]const u8 = null;
-    var picked_box: ymui.metrics.Rect = undefined;
+    var picked_box: titan.metrics.Rect = undefined;
     for (names, before_boxes) |name, before_opt| {
         const after = label_box(&drawn_after, name) catch continue;
         if (before_opt) |before| {
@@ -5859,16 +5859,16 @@ test "timeline_view: width change lays out only visible rows plus overscan and s
     };
 
     // Initial frame lays out all rows.
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expectEqual(@as(u64, rows_total), laid_out_total);
 
     // Jump to middle (row 500), then detach cursor while staying scrolled away.
     view.cursor = 500;
     laid_out_total = 0;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     view.cursor = null;
     view.away = true;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     const anchor_row = view.line_at(view.last_first).row;
     const lines_before = view.line_count();
     try testing.expect(anchor_row >= 450 and anchor_row <= 520);
@@ -5876,7 +5876,7 @@ test "timeline_view: width change lays out only visible rows plus overscan and s
     // Width change: must lay out only visible rows plus overscan (<= drawn + 2*8), not all 1000.
     laid_out_total = 0;
     t.frame_metrics.size.width = 480;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     const max_budget: u64 = @as(u64, view.stats.rows_drawn) + 16;
     try testing.expect(laid_out_total > 0);
     try testing.expect(laid_out_total <= max_budget);
@@ -5890,7 +5890,7 @@ test "timeline_view: width change lays out only visible rows plus overscan and s
     var settled = false;
     for (0..120) |_| {
         laid_out_total = 0;
-        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        _ = try titan.renderer.run_frame(ctx, &t, probe);
         try testing.expectEqual(anchor_row, view.line_at(view.last_first).row);
         if (laid_out_total == 0) {
             settled = true;
@@ -5904,14 +5904,14 @@ test "timeline_view: width change lays out only visible rows plus overscan and s
     // visible rows around row 100 are laid out on demand without relaying all 1000 rows.
     laid_out_total = 0;
     t.frame_metrics.size.width = 720;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(laid_out_total > 0);
     try testing.expect(laid_out_total <= @as(u64, view.stats.rows_drawn) + 16);
     try testing.expectEqual(anchor_row, view.line_at(view.last_first).row);
 
     laid_out_total = 0;
     view.cursor = 100;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(laid_out_total > 0);
     try testing.expect(laid_out_total <= @as(u64, view.stats.rows_drawn) + 32);
     try testing.expect(std.mem.find(u8, t.recorded(), "Question 100:") != null);
@@ -5919,10 +5919,10 @@ test "timeline_view: width change lays out only visible rows plus overscan and s
     // Following the end across a width change: lays out only visible tail + overscan and stays at end.
     view.cursor = null;
     view.follow_requested = true;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     laid_out_total = 0;
     t.frame_metrics.size.width = 520;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(laid_out_total > 0);
     try testing.expect(laid_out_total <= @as(u64, view.stats.rows_drawn) + 16);
     try testing.expect(std.mem.find(u8, t.recorded(), "ls 999") != null);
@@ -5949,21 +5949,21 @@ test "timeline_view: width change anchor keeps top row across narrow and wide re
         .laid_out_total = &laid_out_total,
     };
 
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     view.cursor = 200;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     view.cursor = null;
     view.away = true;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     const top_row = view.line_at(view.last_first).row;
 
     for ([_]f32{ 420, 1100, 560, 880, 440 }) |w| {
         t.frame_metrics.size.width = w;
-        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        _ = try titan.renderer.run_frame(ctx, &t, probe);
         try testing.expectEqual(top_row, view.line_at(view.last_first).row);
         // Settle a few idle frames at each width and verify top_row never drifts.
         for (0..4) |_| {
-            _ = try ymui.renderer.run_frame(ctx, &t, probe);
+            _ = try titan.renderer.run_frame(ctx, &t, probe);
             try testing.expectEqual(top_row, view.line_at(view.last_first).row);
         }
     }
@@ -6169,8 +6169,8 @@ test "markdown: reply body draws through the kit markdown component at s1 and s2
 }
 
 test "tool row: verb ink equals the theme tool token in two themes" {
-    const ids = [_]ymui.themes.ThemeId{ .targino, .catppuccin_mocha };
-    var resolved: [ids.len]ymui.command.Rgba = undefined;
+    const ids = [_]titan.themes.ThemeId{ .targino, .catppuccin_mocha };
+    var resolved: [ids.len]titan.command.Rgba = undefined;
     for (ids, 0..) |id, idx| {
         var f = try MarkdownFrame.init_tool(
             "read",
@@ -6179,10 +6179,10 @@ test "tool row: verb ink equals the theme tool token in two themes" {
         );
         defer f.deinit();
         try open_group(&f);
-        const theme = ymui.themes.theme(id);
+        const theme = titan.themes.theme(id);
         f.ctx.options.theme = theme;
         _ = try f.frame();
-        var verb_ink: ?ymui.command.Rgba = null;
+        var verb_ink: ?titan.command.Rgba = null;
         for (f.ctx.commands.items) |cmd| {
             if (cmd.kind != .text) continue;
             if (std.mem.eql(u8, "Read", f.ctx.event_text(cmd.kind.text.text))) {
@@ -6211,7 +6211,7 @@ test "selection: press in padding, gaps, margins, above and below maps to neares
 
     // 1) Press in left outer margin (outside the centered timeline column) -> start of line 1.
     try testing.expect(list.x > 40);
-    const left_margin: ymui.event.Point = .{ .x = 12, .y = first_box.center().y };
+    const left_margin: titan.event.Point = .{ .x = 12, .y = first_box.center().y };
     try f.renderer.push(.{ .mouse = .{
         .button = .left,
         .action = .press,
@@ -6228,7 +6228,7 @@ test "selection: press in padding, gaps, margins, above and below maps to neares
     _ = try f.frame();
 
     // 2) Press past the right end of the short line (over longer line below) -> end of line 1.
-    const past_end: ymui.event.Point = .{
+    const past_end: titan.event.Point = .{
         .x = first_box.x + first_box.width + 120,
         .y = first_box.center().y,
     };
@@ -6244,7 +6244,7 @@ test "selection: press in padding, gaps, margins, above and below maps to neares
     _ = try f.frame();
 
     // 3) Press in the gap between paragraphs (closer to paragraph 1) -> maps to paragraph 1.
-    const gap_near_first: ymui.event.Point = .{
+    const gap_near_first: titan.event.Point = .{
         .x = first_box.x + first_box.width + 120,
         .y = first_box.y + first_box.height + 2,
     };
@@ -6264,7 +6264,7 @@ test "selection: press in padding, gaps, margins, above and below maps to neares
     _ = try f.frame();
 
     // 4) Press above the first block -> start of first block (byte 0).
-    const above_first: ymui.event.Point = .{
+    const above_first: titan.event.Point = .{
         .x = second_box.center().x,
         .y = @max(1, first_box.y - 10),
     };
@@ -6284,7 +6284,7 @@ test "selection: press in padding, gaps, margins, above and below maps to neares
     _ = try f.frame();
 
     // 5) Press below the last block -> end of last block (body.len).
-    const below_last: ymui.event.Point = .{
+    const below_last: titan.event.Point = .{
         .x = first_box.x,
         .y = second_box.y + second_box.height + 60,
     };
@@ -6307,8 +6307,8 @@ test "selection: drag outside column keeps line and past bottom edge auto-scroll
         f.select = true;
         const drawn = try f.frame();
         const first_box = try label_box(&drawn, "Short.");
-        const start: ymui.event.Point = .{ .x = first_box.x, .y = first_box.center().y };
-        const far_right: ymui.event.Point = .{ .x = 1180, .y = first_box.center().y };
+        const start: titan.event.Point = .{ .x = first_box.x, .y = first_box.center().y };
+        const far_right: titan.event.Point = .{ .x = 1180, .y = first_box.center().y };
         try f.renderer.push(.{ .mouse = .{
             .button = .left,
             .action = .press,
@@ -6335,7 +6335,7 @@ test "selection: drag outside column keeps line and past bottom edge auto-scroll
     const from = try label_center(&try f.frame(), "Streamed paragraph 2.");
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
     _ = try f.record();
-    const below: ymui.event.Point = .{ .x = from.x, .y = list.y + list.height + 30 };
+    const below: titan.event.Point = .{ .x = from.x, .y = list.y + list.height + 30 };
     try f.renderer.push(.{ .motion = .{ .position = below, .button = .left } });
     for (0..40) |_| _ = try f.record();
     try testing.expect(!try shows(&f, "Streamed paragraph 1."));
@@ -6352,9 +6352,9 @@ test "selection: double-click word, triple-click paragraph, double-click drag by
     const drawn = try f.frame();
     const line1 = try label_box(&drawn, "Alpha beta gamma delta.");
     const cell = line1.width / @as(f32, @floatFromInt("Alpha beta gamma delta.".len));
-    const on_beta: ymui.event.Point = .{ .x = line1.x + cell * 8, .y = line1.center().y };
-    const on_gamma: ymui.event.Point = .{ .x = line1.x + cell * 13, .y = line1.center().y };
-    const on_alpha: ymui.event.Point = .{ .x = line1.x + cell * 2, .y = line1.center().y };
+    const on_beta: titan.event.Point = .{ .x = line1.x + cell * 8, .y = line1.center().y };
+    const on_gamma: titan.event.Point = .{ .x = line1.x + cell * 13, .y = line1.center().y };
+    const on_alpha: titan.event.Point = .{ .x = line1.x + cell * 2, .y = line1.center().y };
 
     // Double-click press + drag forward across "gamma" extends by whole words ("beta gamma").
     try f.renderer.push(.{ .mouse = .{
@@ -6429,8 +6429,8 @@ test "selection: small pointer move under 3 logical px stays a click" {
     const cell = box.width / @as(f32, @floatFromInt(body.len));
     // Press 0.8 px left of the midpoint of character 2 ('c'), move 2.0 px right across it.
     const midpoint = box.x + cell * 2.5;
-    const press: ymui.event.Point = .{ .x = midpoint - 0.8, .y = box.center().y };
-    const nudge: ymui.event.Point = .{ .x = midpoint + 1.2, .y = box.center().y };
+    const press: titan.event.Point = .{ .x = midpoint - 0.8, .y = box.center().y };
+    const nudge: titan.event.Point = .{ .x = midpoint + 1.2, .y = box.center().y };
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
     try f.renderer.push(.{ .motion = .{ .position = nudge, .button = .left } });
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = nudge } });
@@ -6771,7 +6771,7 @@ test "markdown heading inline code: renders code chip and stays selectable" {
     );
 }
 
-fn prefix_box(res: *const ymui.Frame, prefix: []const u8) !ymui.metrics.Rect {
+fn prefix_box(res: *const titan.Frame, prefix: []const u8) !titan.metrics.Rect {
     for (res.commands) |cmd| {
         if (cmd.kind == .text and
             std.mem.startsWith(u8, res.bytes(cmd.kind.text.text), prefix))
@@ -6809,7 +6809,7 @@ test "timeline follow: scroll up, grow rows, scroll down pins bottom with no gap
     );
     f.timeline.turn_status = .running;
     f.renderer.frame_metrics =
-        ymui.Metrics.pixels(.{ .width = 1000, .height = 420 }, 1).with_density(2);
+        titan.Metrics.pixels(.{ .width = 1000, .height = 420 }, 1).with_density(2);
     f.lines = 20;
     f.view.set_open(1, true);
     f.view.set_open(4, true);
@@ -6820,7 +6820,7 @@ test "timeline follow: scroll up, grow rows, scroll down pins bottom with no gap
     const list0 = f.ctx.box_of(f.ctx.find_tag("timeline").?).?;
     const work0 = try prefix_box(&init_frame, "Working for");
     const pinned_gap = (list0.y + list0.height) - (work0.y + work0.height);
-    const mid: ymui.event.Point = .{
+    const mid: titan.event.Point = .{
         .x = list0.x + list0.width / 2,
         .y = list0.y + list0.height / 2,
     };
@@ -6905,14 +6905,14 @@ test "timeline follow: chevron click does not break follow and width shrink clam
     try f.load(json.written());
     f.timeline.turn_status = .running;
     f.renderer.frame_metrics =
-        ymui.Metrics.pixels(.{ .width = 300, .height = 360 }, 1).with_density(2);
+        titan.Metrics.pixels(.{ .width = 300, .height = 360 }, 1).with_density(2);
     f.lines = 17;
 
     const f0 = try f.frame();
     const list0 = f.ctx.box_of(f.ctx.find_tag("timeline").?).?;
     const work0 = try prefix_box(&f0, "Working for");
     const pinned_gap = (list0.y + list0.height) - (work0.y + work0.height);
-    const mid: ymui.event.Point = .{
+    const mid: titan.event.Point = .{
         .x = list0.x + list0.width / 2,
         .y = list0.y + list0.height / 2,
     };
@@ -6922,7 +6922,7 @@ test "timeline follow: chevron click does not break follow and width shrink clam
     const top_frame = try f.frame();
     try testing.expect(f.view.away);
     const cmd_lbl = try prefix_box(&top_frame, "echo hi");
-    const chevron_pt: ymui.event.Point = .{
+    const chevron_pt: titan.event.Point = .{
         .x = list0.x + 8,
         .y = cmd_lbl.y + cmd_lbl.height / 2,
     };
@@ -6931,10 +6931,10 @@ test "timeline follow: chevron click does not break follow and width shrink clam
 
     // Widen while scrolled at the top so tail rows keep stale narrow widths until scroll-down.
     f.renderer.frame_metrics =
-        ymui.Metrics.pixels(.{ .width = 1000, .height = 360 }, 1).with_density(2);
+        titan.Metrics.pixels(.{ .width = 1000, .height = 360 }, 1).with_density(2);
     _ = try f.frame();
     const list_w = f.ctx.box_of(f.ctx.find_tag("timeline").?).?;
-    const mid_w: ymui.event.Point = .{
+    const mid_w: titan.event.Point = .{
         .x = list_w.x + list_w.width / 2,
         .y = list_w.y + list_w.height / 2,
     };
@@ -6993,14 +6993,14 @@ test "timeline follow: scroll up, grow or shrink rows, scroll down reaches botto
         }
     };
     var probe: CellProbe = .{ .view = &view, .timeline = &timeline, .width = 24 };
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(!view.away);
 
     // Scroll to the top away from the end.
     const box = ctx.box_of(ctx.find_tag("timeline").?).?;
-    const mid: ymui.event.Point = .{ .x = box.x + box.width / 2, .y = box.y + box.height / 2 };
+    const mid: titan.event.Point = .{ .x = box.x + box.width / 2, .y = box.y + box.height / 2 };
     try t.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = -500 } } });
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(view.away);
 
     // Grow a row above and widen while scrolled at top so tail rows shrink on scroll-down.
@@ -7008,13 +7008,13 @@ test "timeline follow: scroll up, grow or shrink rows, scroll down reaches botto
         \\{"seq":2,"session":"s","type":"item.delta","data":{"item":"a0","field":"text",
         \\ "offset":60,"text":"\nExtra line 1\nExtra line 2\nExtra line 3"}}
     );
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     probe.width = 80;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
 
     // Wheel back down to end: tail shrinks via lazy relayout and must reclamp to count - 10.
     try t.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = 500 } } });
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(!view.away);
     try testing.expectEqual(view.line_count() + 1 -| 10, view.last_first);
 
@@ -7023,7 +7023,7 @@ test "timeline follow: scroll up, grow or shrink rows, scroll down reaches botto
         \\{"seq":3,"session":"s","type":"item.delta","data":{"item":"a39","field":"text",
         \\ "offset":61,"text":"\nTail 1\nTail 2"}}
     );
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(!view.away);
     try testing.expectEqual(view.line_count() + 1 -| 10, view.last_first);
 }
@@ -7097,7 +7097,7 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
         defer f.deinit();
         f.renderer.deinit();
-        var frame_metrics = ymui.metrics.Metrics.pixels(
+        var frame_metrics = titan.metrics.Metrics.pixels(
             .{ .width = 1000 * scale, .height = 460 * scale },
             scale,
         );
@@ -7139,7 +7139,7 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         _ = try f.frame();
         const list_box = try tag_box(&f, "timeline");
         // Wheel in the outer pane margin so it always scrolls the timeline, never tool_output.
-        const list_margin: ymui.metrics.Point = .{
+        const list_margin: titan.metrics.Point = .{
             .x = 4 * scale,
             .y = list_box.y + list_box.height / 2,
         };
@@ -7309,7 +7309,7 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
     _ = try f.frame();
     _ = try f.frame();
     const list_box = try tag_box(&f, "timeline");
-    const margin: ymui.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
+    const margin: titan.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
 
     // Scroll timeline to top, open tool group and output, then position output in mid-timeline.
     try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -80 } } });
@@ -7428,7 +7428,7 @@ test "timeline vbar: outer scrollbar sits at pane right edge clear of content an
         _ = try f.frame();
         _ = try f.frame();
         const list_box = try tag_box(&f, "timeline");
-        const margin: ymui.metrics.Point = .{
+        const margin: titan.metrics.Point = .{
             .x = 4 * scale,
             .y = list_box.y + list_box.height / 2,
         };
@@ -7461,7 +7461,7 @@ test "timeline vbar: outer scrollbar sits at pane right edge clear of content an
         // Dragging the pane-edge scrollbar thumb moves the timeline.
         const before_drag = f.view.last_first;
         const start = vbar_box.center();
-        const drag_to: ymui.metrics.Point = .{ .x = start.x, .y = start.y + 120 * scale };
+        const drag_to: titan.metrics.Point = .{ .x = start.x, .y = start.y + 120 * scale };
         try f.renderer.push(.{ .mouse = .{
             .button = .left,
             .action = .press,
@@ -7777,7 +7777,7 @@ test "timeline vbar: scrollbar clears messages, code blocks, and output across c
 
         // 2. Scroll to top, open tool output, hover it, and verify disjoint scrollbars.
         const list_box = try tag_box(&f, "timeline");
-        const margin: ymui.metrics.Point = .{
+        const margin: titan.metrics.Point = .{
             .x = 4 * scale,
             .y = list_box.y + list_box.height / 2,
         };
@@ -7997,7 +7997,7 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
     _ = try f.frame();
 
     const list_box = try tag_box(&f, "timeline");
-    const margin: ymui.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
+    const margin: titan.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
     try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -500 } } });
     _ = try f.frame();
     _ = try f.frame();
@@ -8186,18 +8186,18 @@ test "timeline_view: P2 idle settle warms 2 viewport heights below and above bef
     };
 
     // Initial layout at wide width, then anchor near the middle (row 300).
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     view.cursor = 300;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     view.cursor = null;
     view.away = true;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     const anchor_row = view.line_at(view.last_first).row;
     try testing.expect(anchor_row >= 260 and anchor_row <= 320);
 
     // Resize: visible rows + overscan are laid out; distant rows near 0 remain stale.
     t.frame_metrics.size.width = 480;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     const cur_gen = view.width_gen;
     try testing.expect(view.has_stale_width());
     try testing.expect(view.rows.items[0].width_gen != cur_gen);
@@ -8224,7 +8224,7 @@ test "timeline_view: P2 idle settle warms 2 viewport heights below and above bef
     const above_row = first_stale_above orelse return error.ExpectedStaleAbove;
 
     // First idle settle frame prioritizes rows immediately below the viewport (`TL_WARM_VIEWS`).
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expectEqual(cur_gen, view.rows.items[below_row].width_gen);
     try testing.expect(view.rows.items[0].width_gen != cur_gen);
 
@@ -8232,7 +8232,7 @@ test "timeline_view: P2 idle settle warms 2 viewport heights below and above bef
     // BEFORE sweeping distant row 0.
     var above_warmed_before_zero = false;
     for (0..10) |_| {
-        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        _ = try titan.renderer.run_frame(ctx, &t, probe);
         if (view.rows.items[above_row].width_gen == cur_gen) {
             above_warmed_before_zero = view.rows.items[0].width_gen != cur_gen;
             break;
@@ -8243,7 +8243,7 @@ test "timeline_view: P2 idle settle warms 2 viewport heights below and above bef
     // Continuing idle frames eventually settles all remaining distant rows.
     for (0..80) |_| {
         if (!view.has_stale_width()) break;
-        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        _ = try titan.renderer.run_frame(ctx, &t, probe);
     }
     try testing.expect(!view.has_stale_width());
     try testing.expectEqual(cur_gen, view.rows.items[0].width_gen);
@@ -8298,14 +8298,14 @@ test "timeline_view: P2 cache eviction preserves on-screen markdown grids and sc
     };
 
     // Initial layout builds all rows; grids map stays strictly bounded by GRIDS_CACHE_MAX.
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(view.grids.count() <= timeline_view.GRIDS_CACHE_MAX);
     try testing.expect(view.grids.count() >= timeline_view.GRIDS_CACHE_MAX / 2);
 
     // Scroll back to row 0 (whose grid was evicted during the initial 552-table build):
     // draw_grid rebuilds it on demand and touches it on screen.
     view.cursor = 0;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     try testing.expect(std.mem.find(u8, t.recorded(), "alpha0") != null);
     var row0_key: ?usize = null;
     {
@@ -8323,12 +8323,12 @@ test "timeline_view: P2 cache eviction preserves on-screen markdown grids and sc
     // row 0's grid stays warm and is never wiped during eviction.
     view.cursor = null;
     view.away = true;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     t.frame_metrics.size.width = 520;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     for (0..80) |_| {
         if (!view.has_stale_width()) break;
-        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        _ = try titan.renderer.run_frame(ctx, &t, probe);
     }
     try testing.expect(!view.has_stale_width());
     try testing.expect(view.grids.count() <= timeline_view.GRIDS_CACHE_MAX);
@@ -8380,7 +8380,7 @@ test "timeline_view: P2 cache eviction preserves on-screen markdown grids and sc
         .lines = 20,
         .laid_out_total = &laid_out_total,
     };
-    _ = try ymui.renderer.run_frame(ctx, &t, sprobe);
+    _ = try titan.renderer.run_frame(ctx, &t, sprobe);
     // Older half was evicted instead of wiping the whole cache to a tiny remainder.
     try testing.expect(sview.lua_displays.count() <= timeline_view.LUA_DISPLAYS_MAX);
     try testing.expect(sview.lua_displays.count() >= timeline_view.LUA_DISPLAYS_MAX / 2);
@@ -8395,14 +8395,14 @@ const TimedTesting = struct {
     clock_ns: u64 = 0,
     step_ns: u64 = 0,
 
-    pub fn metrics(t: *TimedTesting) ymui.Metrics {
+    pub fn metrics(t: *TimedTesting) titan.Metrics {
         return t.inner.metrics();
     }
     pub fn measure_text(
         t: *TimedTesting,
-        role: ymui.metrics.TextRole,
+        role: titan.metrics.TextRole,
         text: []const u8,
-    ) ymui.metrics.Size {
+    ) titan.metrics.Size {
         t.clock_ns += t.step_ns;
         return t.inner.measure_text(role, text);
     }
@@ -8419,20 +8419,20 @@ const TimedTesting = struct {
         NestedSettingsRow,
         UnnamedToggle,
     };
-    pub fn end_frame(t: *TimedTesting, built_frame: *const ymui.Frame) EndError!void {
+    pub fn end_frame(t: *TimedTesting, built_frame: *const titan.Frame) EndError!void {
         return t.inner.end_frame(built_frame);
     }
-    pub fn events(t: *TimedTesting) *const ymui.EventList {
+    pub fn events(t: *TimedTesting) *const titan.EventList {
         return t.inner.events();
     }
     pub fn wait(
         t: *TimedTesting,
         handles: []const std.posix.fd_t,
         timeout_ms: ?u32,
-    ) error{}!ymui.renderer.Wake {
+    ) error{}!titan.renderer.Wake {
         return t.inner.wait(handles, timeout_ms);
     }
-    pub fn clipboard_set(t: *TimedTesting, bytes: []const u8) ymui.CopyError!void {
+    pub fn clipboard_set(t: *TimedTesting, bytes: []const u8) titan.CopyError!void {
         try t.inner.clipboard_set(bytes);
     }
     pub fn title_set(t: *TimedTesting, title: []const u8) void {
@@ -8465,19 +8465,19 @@ test "timeline_view: P3 offscreen settle respects 4ms budget while visible rows 
     };
 
     // Initial layout with 0 clock cost, then anchor at middle row 60.
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     view.cursor = 60;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     view.cursor = null;
     view.away = true;
-    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    _ = try titan.renderer.run_frame(ctx, &t, probe);
     const anchor_row = view.line_at(view.last_first).row;
 
     // Enable simulated shaping cost: 1.2 ms per measure call so visible viewport exceeds 4 ms.
     t.step_ns = 1_200_000;
     laid_out_total = 0;
     t.inner.frame_metrics.size.width = 480;
-    const resize_frame = try ymui.renderer.run_frame(ctx, &t, probe);
+    const resize_frame = try titan.renderer.run_frame(ctx, &t, probe);
     const cur_gen = view.width_gen;
 
     // Every visible row rendered at the new width_gen despite exceeding the 4ms budget,
@@ -8496,7 +8496,7 @@ test "timeline_view: P3 offscreen settle respects 4ms budget while visible rows 
     for (0..300) |_| {
         if (!view.has_stale_width()) break;
         laid_out_total = 0;
-        const f = try ymui.renderer.run_frame(ctx, &t, probe);
+        const f = try titan.renderer.run_frame(ctx, &t, probe);
         idle_frames += 1;
         max_idle_laid = @max(max_idle_laid, laid_out_total);
         try testing.expect(laid_out_total <= 4);
@@ -8721,7 +8721,7 @@ test "continuous pixel scrolling: tool output and sideways scroll in pixels vs c
         var f = try MarkdownFrame.init_tool("bash", fields.items, "completed");
         defer f.deinit();
         f.renderer.deinit();
-        var pm: ymui.Metrics = .pixels(.{ .width = 640, .height = 600 }, 1);
+        var pm: titan.Metrics = .pixels(.{ .width = 640, .height = 600 }, 1);
         pm.density = 2;
         f.renderer = .init(gpa, pm);
         f.lines = 40;
@@ -8833,7 +8833,7 @@ test "scroll hints: two simultaneous timelines in one frame emit two non-overlap
         right_view: *timeline_view.View,
         right_tl: *const Timeline,
         pub fn run(self: @This(), ctx: *Context) @import("app.zig").Error!void {
-            const elements = ymui.elements;
+            const elements = titan.elements;
             const div = elements.div;
             const root_open = elements.open(ctx);
             const root_tree = try root_open.begin_and_close(
@@ -8884,8 +8884,8 @@ test "scroll hints: two simultaneous timelines in one frame emit two non-overlap
         .right_view = &right_view,
         .right_tl = &right_tl,
     };
-    _ = try ymui.renderer.run_frame(ctx, &t, dual);
-    const settled = try ymui.renderer.run_frame(ctx, &t, dual);
+    _ = try titan.renderer.run_frame(ctx, &t, dual);
+    const settled = try titan.renderer.run_frame(ctx, &t, dual);
     try testing.expectEqual(@as(u8, 2), settled.scroll_hints.count);
     const h0 = settled.scroll_hints.items[0];
     const h1 = settled.scroll_hints.items[1];
@@ -8893,7 +8893,7 @@ test "scroll hints: two simultaneous timelines in one frame emit two non-overlap
 
     // Wheel only the left timeline up: left offset changes while right offset stays constant.
     try t.push(.{ .wheel = .{ .position = h0.box.center(), .delta = .{ .x = 0, .y = -4 } } });
-    const after = try ymui.renderer.run_frame(ctx, &t, dual);
+    const after = try titan.renderer.run_frame(ctx, &t, dual);
     try testing.expectEqual(@as(u8, 2), after.scroll_hints.count);
     try testing.expect(after.scroll_hints.items[0].offset_y < h0.offset_y);
     try testing.expectEqual(h1.offset_y, after.scroll_hints.items[1].offset_y);
@@ -8937,7 +8937,7 @@ test "WORKER-SCROLL-BOTTOM: away timeline pins tall tail and expanded Work block
     _ = try f.frame();
     const list0 = try tag_box(&f, "timeline");
     // Place pointer in the outer timeline margin (clear of tool_output's inner scroll box).
-    const margin: ymui.metrics.Point = .{ .x = @max(@as(f32, 1), list0.x - 4), .y = list0.y + 4 };
+    const margin: titan.metrics.Point = .{ .x = @max(@as(f32, 1), list0.x - 4), .y = list0.y + 4 };
     try f.renderer.push(.{ .wheel = .{
         .position = margin,
         .delta = .{ .x = 0, .y = -50 },
@@ -9016,8 +9016,8 @@ test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bo
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 520 }, 1));
     defer t.deinit();
-    var settled: ymui.Frame = undefined;
-    for (0..4) |_| settled = try ymui.renderer.run_frame(ctx, &t, &app);
+    var settled: titan.Frame = undefined;
+    for (0..4) |_| settled = try titan.renderer.run_frame(ctx, &t, &app);
     const status = ctx.box_of(ctx.find_tag("subagent_status") orelse
         return error.MissingStatusRow).?;
     const sub_tl = ctx.box_of(app.subagent_view.last_list) orelse
@@ -9035,16 +9035,16 @@ test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bo
 
     // Scroll subagent timeline up away from the end, then all the way back down to the tail:
     // the last expanded tool item must clear the subagent status bar.
-    const sub_margin: ymui.metrics.Point = .{
+    const sub_margin: titan.metrics.Point = .{
         .x = @max(sub_rect.x + 2, sub_tl.x - 4),
         .y = sub_tl.y + 4,
     };
     try t.push(.{ .wheel = .{ .position = sub_margin, .delta = .{ .x = 0, .y = -60 } } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    _ = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expect(app.subagent_view.away);
 
     try t.push(.{ .wheel = .{ .position = sub_margin, .delta = .{ .x = 0, .y = 500 } } });
-    const at_bottom = try ymui.renderer.run_frame(ctx, &t, &app);
+    const at_bottom = try titan.renderer.run_frame(ctx, &t, &app);
     const tail_bar = try prefix_box(&at_bottom, "Show all");
     try testing.expect(tail_bar.y + tail_bar.height <= status.y + 0.5);
     try testing.expect(!app.subagent_view.away);
@@ -9086,12 +9086,12 @@ test "timeline_view: running bash tool renders status_text and clears it on comp
     var t: Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    const collapsed_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const collapsed_frame = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expectError(error.LabelNotShown, prefix_box(&collapsed_frame, "Checks 1/3"));
 
     app.view.toggle_group(1);
     _ = try t.settle(ctx, &app);
-    const running_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const running_frame = try titan.renderer.run_frame(ctx, &t, &app);
     _ = try prefix_box(&running_frame, "Checks 1/3");
 
     const ev_done = try std.json.parseFromSliceLeaky(
@@ -9105,7 +9105,7 @@ test "timeline_view: running bash tool renders status_text and clears it on comp
     );
     _ = try app.timeline.apply(alloc, ev_done);
     _ = try t.settle(ctx, &app);
-    const done_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const done_frame = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expectError(error.LabelNotShown, prefix_box(&done_frame, "Checks 1/3"));
 }
 
@@ -9142,13 +9142,13 @@ test "timeline_view: evicted scroll state restores last position instead of jump
 
     // Draw an unrelated frame so `ctx.store.sweep()` (`state_keep_frames = 0`) evicts ScrollState.
     const Empty = struct {
-        pub fn run(_: *@This(), c: *Context) ymui.context.Error!void {
-            _ = try ymui.label(c, @src(), "hidden", .{});
+        pub fn run(_: *@This(), c: *Context) titan.context.Error!void {
+            _ = try titan.label(c, @src(), "hidden", .{});
         }
     };
     var empty: Empty = .{};
-    _ = try ymui.renderer.run_frame(ctx, &t, &empty);
-    _ = try ymui.renderer.run_frame(ctx, &t, &empty);
+    _ = try titan.renderer.run_frame(ctx, &t, &empty);
+    _ = try titan.renderer.run_frame(ctx, &t, &empty);
 
     // Returning without explicit `restore_top` must stay at `mid_first`, never jump to 0.
     try frame(&t, ctx, probe);
@@ -9353,7 +9353,7 @@ test "option-held timestamps: debounced by 400ms and cancelled by key chord" {
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 420 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 420 }, 1));
     defer t.deinit();
 
     var timeline: Timeline = .init(gpa);
@@ -9387,28 +9387,28 @@ test "option-held timestamps: debounced by 400ms and cancelled by key chord" {
     // Alt pressed at t=1000: not shown at t=1100 (< 400 ms).
     ctx.mods = .{ .alt = true };
     t.clock_ms = 1000;
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!timeline_view.alt_times_shown(&view, 1000));
 
     t.clock_ms = 1100;
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!timeline_view.alt_times_shown(&view, 1100));
 
     // Held continuously until t=1450 (>= 400 ms): timestamps shown.
     t.clock_ms = 1450;
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(timeline_view.alt_times_shown(&view, 1450));
 
     // Pressing another key while Alt is held cancels timestamp reveal (Option+key chord).
     try t.push(.{ .key = .{ .code = .left, .mods = .{ .alt = true } } });
     t.clock_ms = 1500;
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!timeline_view.alt_times_shown(&view, 1500));
 
     // Releasing Alt resets state cleanly.
     ctx.mods = .none;
     t.clock_ms = 1600;
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expectEqual(@as(?u64, null), view.alt_held_since_ms);
     try testing.expect(!view.alt_cancelled);
 }
@@ -9420,7 +9420,7 @@ test "output box: boundary scroll chaining propagates to outer timeline and bars
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 700, .height = 380 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 700, .height = 380 }, 1));
     defer t.deinit();
 
     var timeline: Timeline = .init(gpa);
@@ -9567,10 +9567,10 @@ test "code line: a tall window of dense code lines fits the element budget of a 
     const count = f.ctx.ids.count();
     // The lines in view have `parts` parts each: more than the default budget of a context.
     try testing.expect(count > lines_shown * (parts - 1));
-    try testing.expect(count > (ymui.context.Options{}).elements_max);
+    try testing.expect(count > (titan.context.Options{}).elements_max);
     // The lines out of view draw nothing.
     try testing.expect(count < (lines_shown + 16) * (parts + 2));
-    try testing.expect(count < ymui.context.WINDOW_ELEMENTS_MAX);
+    try testing.expect(count < titan.context.WINDOW_ELEMENTS_MAX);
 }
 
 test "code line: neighbor spans of one role draw as one label" {

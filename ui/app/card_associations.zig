@@ -1,9 +1,9 @@
 //! Pure helpers for card preview text normalization, grapheme-safe truncation,
 //! live model+effort badges, and bounded issue/PR/subagent association chips.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 
-const ColorToken = ymui.command.ColorToken;
+const ColorToken = titan.command.ColorToken;
 
 pub const MAX_ASSOCIATIONS: usize = 16;
 pub const LABEL_BYTES_MAX: usize = 48;

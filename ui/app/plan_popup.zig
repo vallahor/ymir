@@ -3,20 +3,20 @@
 //! or untracked task page.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const plan_view = @import("plan_view.zig");
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const ColorToken = ymui.command.ColorToken;
-const Icon = ymui.command.Icon;
-const Id = ymui.Id;
-const Rect = ymui.metrics.Rect;
-const TextRole = ymui.metrics.TextRole;
+const Context = titan.Context;
+const ColorToken = titan.command.ColorToken;
+const Icon = titan.command.Icon;
+const Id = titan.Id;
+const Rect = titan.metrics.Rect;
+const TextRole = titan.metrics.TextRole;
 const Writer = std.Io.Writer;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Gap = ymui.components.Gap;
+const Gap = titan.components.Gap;
 
 pub const PlanState = plan_view.PlanState;
 pub const StepState = plan_view.StepState;
@@ -46,7 +46,7 @@ pub const TEXT_LOADING = "Loading plan…";
 pub const TEXT_UNAVAILABLE = "Planner tracking is unavailable.";
 
 pub const Error = Allocator.Error;
-pub const DrawError = ymui.context.Error || Allocator.Error;
+pub const DrawError = titan.context.Error || Allocator.Error;
 
 /// Snapshot of a subagent's plan-related facts passed into popup measurement and draw.
 pub const SubagentFacts = struct {
@@ -414,7 +414,7 @@ pub fn plan_popup_wrap(
 ) Error!WrapResult {
     const start: u32 = @intCast(c.lines.items.len);
     if (text.len > 0) {
-        var pieces: std.ArrayList(ymui.text_wrap.Piece) = .empty;
+        var pieces: std.ArrayList(titan.text_wrap.Piece) = .empty;
         defer pieces.deinit(gpa);
         var para_it = std.mem.splitScalar(u8, text, '\n');
         var offset: u32 = 0;
@@ -424,12 +424,12 @@ pub fn plan_popup_wrap(
                 try c.lines.append(gpa, .{ .start = offset, .end = offset });
             } else if (ctx != null and ctx.?.measure != null) {
                 pieces.clearRetainingCapacity();
-                const run = [_]ymui.text_wrap.Run{.{
+                const run = [_]titan.text_wrap.Run{.{
                     .start = 0,
                     .len = @intCast(para.len),
                     .role = role,
                 }};
-                try ymui.text_wrap.wrap(gpa, ctx.?.measure.?, para, &run, width, &pieces);
+                try titan.text_wrap.wrap(gpa, ctx.?.measure.?, para, &run, width, &pieces);
                 for (pieces.items) |piece| {
                     if (c.lines.items.len >= WRAP_LINES_MAX) break;
                     try c.lines.append(gpa, .{
@@ -781,7 +781,7 @@ pub fn plan_nav_button(
     enabled: bool,
     tip: []const u8,
 ) DrawError!bool {
-    const clicked = try ymui.IconButton.button(ctx, @src(), icon, .{
+    const clicked = try titan.IconButton.button(ctx, @src(), icon, .{
         .tag = tag,
         .key = .{ .text = tag },
         .disabled = !enabled,
@@ -897,7 +897,7 @@ pub fn subagent_plan_popup(
         }
     }
 
-    _ = try ymui.Overlay.new()
+    _ = try titan.Overlay.new()
         .layer(.menu)
         .origin(.{ .x = pop.x, .y = pop.y })
         .card(.{
@@ -915,7 +915,7 @@ pub fn subagent_plan_popup(
             .clip_y = true,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
+    defer titan.Overlay.end(ctx);
 
     const show_nav = ids.n > 1;
     if (show_nav) {
@@ -938,7 +938,7 @@ pub fn subagent_plan_popup(
             .child(elements.text(c.title).text_role(.h3).text_color(.strong)
             .whitespace_nowrap()));
         title_tree.close();
-        try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
+        try titan.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
         if (try plan_nav_button(
             ctx,
             "plan_popup_next",
@@ -969,10 +969,10 @@ pub fn subagent_plan_popup(
             .overflow_x_hidden()
             .child(elements.text(c.meta).text_role(.small).text_color(.muted)
             .whitespace_nowrap());
-        const close_w = ymui.IconButton.side_of(&ctx.metrics, .default);
+        const close_w = titan.IconButton.side_of(&ctx.metrics, .default);
         const meta = try meta_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
             .gap(.sm).child(Gap.w(close_w)).child(meta_text));
-        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+        if (try titan.IconButton.button(ctx, @src(), .close, .{
             .tag = "subagent_plan_close",
             .accessible_label = "Close",
         })) {
@@ -982,7 +982,7 @@ pub fn subagent_plan_popup(
         meta.end(ctx);
     } else {
         // Single page: centered title with Close at right and no nav arrows.
-        const close_w = ymui.IconButton.side_of(&ctx.metrics, .default);
+        const close_w = titan.IconButton.side_of(&ctx.metrics, .default);
         var header_tree = elements.open(ctx);
         const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
             .gap(.sm).child(Gap.w(close_w)));
@@ -992,8 +992,8 @@ pub fn subagent_plan_popup(
             .child(elements.text(c.title).text_role(.h3).text_color(.strong)
             .whitespace_nowrap()));
         title_tree.close();
-        try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
-        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+        try titan.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
+        if (try titan.IconButton.button(ctx, @src(), .close, .{
             .tag = "subagent_plan_close",
             .accessible_label = "Close",
         })) {
@@ -1032,15 +1032,15 @@ pub fn subagent_plan_popup(
     else
         0;
     const content_h = @max(1, c.height + summary_gaps);
-    const bar_w = if (content_h > body_h) ymui.ScrollArea.bar_thickness(ctx) else 0;
-    _ = try ymui.ScrollArea.begin(ctx, @src(), .{
+    const bar_w = if (content_h > body_h) titan.ScrollArea.bar_thickness(ctx) else 0;
+    _ = try titan.ScrollArea.begin(ctx, @src(), .{
         .tag = "subagent_plan_body",
         .key = .{ .text = c.popup_id },
         .width = .{ .fixed = body_w },
         .height = .{ .fixed = body_h },
         .content_size = .{ .width = @max(1, body_w - bar_w), .height = content_h },
     });
-    defer ymui.ScrollArea.end(ctx);
+    defer titan.ScrollArea.end(ctx);
 
     var body_tree = elements.open(ctx);
     const body = div().flex_col().w(.grow).gap(.xs);
@@ -1069,7 +1069,7 @@ pub fn subagent_plan_popup(
             .child(elements.text(row.title).text_color(if (row.assigned) .accent else .text)
             .whitespace_nowrap()));
         if (row.meta.len > 0) {
-            try ymui.Tooltip.new(row_id).text(row.meta).side(.above).show(ctx);
+            try titan.Tooltip.new(row_id).text(row.meta).side(.above).show(ctx);
         }
     }
 

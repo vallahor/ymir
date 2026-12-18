@@ -1,11 +1,11 @@
 //! Context menu target identity, resolution, draft-eligibility checks, reference formatting,
 //! and pick actions (Copy ID, Cite in Main, Ask to send message…) for sidebar rows.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const subagent_activity = @import("subagent_activity.zig");
 const subagent_tabs = @import("subagent_tabs.zig");
 
-const Point = ymui.metrics.Point;
+const Point = titan.metrics.Point;
 const SubagentKind = subagent_activity.SubagentKind;
 const RunId = subagent_tabs.RunId;
 
@@ -59,7 +59,7 @@ pub fn side_target_clear(target: *SideTarget) void {
 /// Open a target context menu for `owner` + `id`, replacing any active row tooltip.
 pub fn ctxm_open_target(
     menu: *TargetMenu,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     owner: []const u8,
     kind: SideTargetKind,
     id: []const u8,
@@ -291,7 +291,7 @@ const testing = std.testing;
 
 // reference: src/gui/app_sidebar_actions.odin:19
 test "side_target_clear and ctxm_open_target: manage target identity and clear row tooltip" {
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
     var menu: TargetMenu = .{};
     ctxm_open_target(&menu, ctx, "sess_main", .subagent, "yw_abc123", .ymir, .{ .x = 40, .y = 90 });

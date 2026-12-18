@@ -2,18 +2,18 @@
 //! local key, not an index into a list that another client can change.
 const std = @import("std");
 const wire = @import("ymir_client").wire;
-const ymui = @import("ymui");
+const titan = @import("titan");
 const Images = @import("Images.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
 const ImagePreview = @import("ImagePreview.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const Allocator = std.mem.Allocator;
-const Piece = ymui.text_wrap.Piece;
-const elements = ymui.elements;
+const Piece = titan.text_wrap.Piece;
+const elements = titan.elements;
 const div = elements.div;
-const Button = ymui.components.Button;
-const Gap = ymui.components.Gap;
-const IconButton = ymui.components.IconButton;
+const Button = titan.components.Button;
+const Gap = titan.components.Gap;
+const IconButton = titan.components.IconButton;
 pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
 pub const QUEUE_BUBBLE_LINES: u32 = 6;
@@ -521,7 +521,7 @@ pub const Queue = struct {
         return @min(n, 1);
     }
 
-    pub fn prepare(q: *Queue, gpa: Allocator, ctx: *ymui.Context, width: f32) Allocator.Error!u32 {
+    pub fn prepare(q: *Queue, gpa: Allocator, ctx: *titan.Context, width: f32) Allocator.Error!u32 {
         if (q.count == 0) return 0;
         if (q.width != width or q.line != ctx.metrics.line) {
             // reference: a0301b53d:src/gui/app_queue.odin:476-477,498 (bubble_x): a bubble is at
@@ -539,7 +539,7 @@ pub const Queue = struct {
                 var lines = std.mem.splitScalar(u8, body, '\n');
                 while (lines.next()) |part| {
                     const before = q.pieces.items.len;
-                    try ymui.text_wrap.wrap_plain(gpa, ctx.measure.?, part, wrap, &q.pieces);
+                    try titan.text_wrap.wrap_plain(gpa, ctx.measure.?, part, wrap, &q.pieces);
                     const offset: u32 = @intCast(@intFromPtr(part.ptr) - @intFromPtr(body.ptr));
                     for (q.pieces.items[before..]) |*p| {
                         p.start += offset;
@@ -566,7 +566,7 @@ pub const Queue = struct {
 
     pub fn draw(
         q: *Queue,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         src: std.lang.SourceLocation,
         session: []const u8,
         source: Source,
@@ -593,7 +593,7 @@ pub const Queue = struct {
                 max_pixel_height,
             );
         }
-        const window = try ymui.scroll.scroll_list_begin(ctx, src, lines, .{
+        const window = try titan.scroll.scroll_list_begin(ctx, src, lines, .{
             .tag = if (source == .local) "queue_list" else "pending_list",
             .key = .{ .text = session },
             .rows = budget,
@@ -634,7 +634,7 @@ pub const Queue = struct {
                     .h(.{ .fixed = ctx.metrics.line }).w(.grow).gap(.sm).bg(.surface)
                     .overflow_x_hidden());
                 const steer = q.modes[i] == .steer;
-                _ = try ymui.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
+                _ = try titan.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
                     .role = .small,
                     .color = .accent,
                 });
@@ -644,10 +644,10 @@ pub const Queue = struct {
                     const label = std.mem.print(&label_buffer, "{d} {s}", .{
                         image_count, if (image_count == 1) "image" else "images",
                     }) catch unreachable;
-                    _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .accent });
+                    _ = try titan.label(ctx, @src(), label, .{ .role = .small, .color = .accent });
                 }
                 const edited = key != .none and key == editing;
-                if (edited) _ = try ymui.label(ctx, @src(), "Editing in the composer", .{
+                if (edited) _ = try titan.label(ctx, @src(), "Editing in the composer", .{
                     .role = .small,
                     .color = .muted,
                     .wrap = .none,
@@ -706,7 +706,7 @@ pub const Queue = struct {
             }
             cursor += count;
         }
-        ymui.scroll.scroll_list_end(ctx);
+        titan.scroll.scroll_list_end(ctx);
         return action;
     }
 
@@ -723,7 +723,7 @@ pub const Queue = struct {
 
     pub fn pixel_view_height(
         q: *const Queue,
-        ctx: *const ymui.Context,
+        ctx: *const titan.Context,
         editing: Key,
         images: *const Images,
         max_height: ?f32,
@@ -744,13 +744,13 @@ pub const Queue = struct {
     /// Opens the right-aligned row and the dashed, unfilled bubble in it
     /// (reference: a0301b53d:src/gui/app_queue.odin:476-535); `bubble_close` ends both.
     fn bubble_open(
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         key: Key,
         edited: bool,
         bubble_h: f32,
         max_w: f32,
         scale: f32,
-    ) ymui.context.Error!Bubble {
+    ) titan.context.Error!Bubble {
         const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 3 * ROWS_MAX });
         var tree = elements.open(ctx);
         defer tree.close();
@@ -768,7 +768,7 @@ pub const Queue = struct {
     /// The row and the bubble box in it, open until `bubble_close`.
     const Bubble = struct { row: elements.Tree, box: elements.Tree };
 
-    fn bubble_close(ctx: *ymui.Context, bubble: Bubble) void {
+    fn bubble_close(ctx: *titan.Context, bubble: Bubble) void {
         bubble.box.end(ctx);
         bubble.row.end(ctx);
     }
@@ -776,7 +776,7 @@ pub const Queue = struct {
     /// One text line of bubble `i`; out of view it keeps its width and draws nothing.
     fn draw_bubble_line(
         q: *Queue,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         images: *Images,
         preview: *ImagePreview,
         i: usize,
@@ -792,14 +792,14 @@ pub const Queue = struct {
         const row = try tree.begin_free(ctx, div().with_id(line_id)
             .h(.{ .fixed = ctx.metrics.line })
             .w(line_width(ctx, message[piece.start..piece.end], visible)));
-        const color: ymui.command.ColorToken = if (edited) .text else .muted;
+        const color: titan.command.ColorToken = if (edited) .text else .muted;
         if (visible) try preview.draw_queue(ctx, images, message, piece, color);
         row.end(ctx);
     }
 
     /// A line out of view draws nothing but keeps its text width, so the bubble's width
     /// stays the width of its whole text (reference: src/gui/app_queue.odin:476-478 bubble_x).
-    fn line_width(ctx: *ymui.Context, line: []const u8, in_view: bool) ymui.element.Sizing {
+    fn line_width(ctx: *titan.Context, line: []const u8, in_view: bool) titan.element.Sizing {
         if (in_view) return .fit;
         return .{ .fixed = ctx.text_size(.ui, line).width };
     }
@@ -831,7 +831,7 @@ pub const Queue = struct {
     /// reference: src/gui/app_queue.odin:457-466 (`queue_bubble`)
     fn draw_thumbs(
         q: *const Queue,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         i: usize,
         images: *Images,
         thumbs: Thumbs,
@@ -927,7 +927,7 @@ pub const Queue = struct {
     /// (`app_queue.odin:342`).
     fn draw_pixel_local(
         q: *Queue,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         src: std.lang.SourceLocation,
         session: []const u8,
         editing: Key,
@@ -1031,7 +1031,7 @@ pub const Queue = struct {
                     var fold_tree = elements.open(ctx);
                     const fold = try fold_tree.begin_free(ctx, div().with_id(fold_id)
                         .h(.{ .fixed = line_h }).w(.grow).bg(.surface));
-                    try ymui.spacer(ctx, @src(), .none);
+                    try titan.spacer(ctx, @src(), .none);
                     if (fold_seen) {
                         const label = if (folded) "Show more" else "Show less";
                         if (try control(ctx, @src(), label, "queue_expand")) {
@@ -1151,7 +1151,7 @@ pub const Queue = struct {
             var group_tree = elements.open(ctx);
             const group = try group_tree.begin_free(ctx, div().at(@src()).h(.{ .fixed = grp_h })
                 .w(.grow).bg(.surface));
-            try ymui.spacer(ctx, @src(), .none);
+            try titan.spacer(ctx, @src(), .none);
             if (grp_vis) {
                 if (try control(ctx, @src(), title, "queue_group")) {
                     q.all = shown_n < q.count;
@@ -1177,12 +1177,12 @@ pub const Queue = struct {
 
     fn draw_local_actions(
         q: *const Queue,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         i: usize,
         key: Key,
         editing: Key,
         scale: f32,
-    ) ymui.context.Error!?Action {
+    ) titan.context.Error!?Action {
         var action: ?Action = null;
         const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
         var row_tree = elements.open(ctx);
@@ -1190,11 +1190,11 @@ pub const Queue = struct {
         // Arrow_Up, Pencil, X).
         const row = try row_tree.begin_free(ctx, div().with_id(row_id).h(.{ .fixed = 24 * scale })
             .w(.grow).gap(.xs).items_center().bg(.surface).overflow_x_hidden());
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         const steer = q.modes[i] == .steer;
         const edited = key != .none and key == editing;
         if (edited) {
-            _ = try ymui.label(ctx, @src(), "Editing in the composer", .{
+            _ = try titan.label(ctx, @src(), "Editing in the composer", .{
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
@@ -1216,7 +1216,7 @@ pub const Queue = struct {
                 .tooltip_options = .{ .side = .above },
                 .icon_size = .small,
             })) action = .{ .source = .local, .key = key, .kind = .edit };
-            _ = try ymui.label(ctx, @src(), "Steer", .{ .role = .small, .color = .accent });
+            _ = try titan.label(ctx, @src(), "Steer", .{ .role = .small, .color = .accent });
         } else {
             if (try draw_control(ctx, @src(), .none, "Send now", .{
                 .tag = "queue_send",
@@ -1248,9 +1248,9 @@ pub const Queue = struct {
 };
 
 fn wheel_scroll(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     src: std.lang.SourceLocation,
-    id: ymui.Id,
+    id: titan.Id,
     offset: *f32,
     remainder: *f32,
     limit: f32,
@@ -1265,11 +1265,11 @@ fn wheel_scroll(
         switch (event.data) {
             .wheel => |wheel| {
                 if (ctx.match(event, target, src) != .yes) continue;
-                const down, _ = ymui.scroll.wheel_axes(wheel);
+                const down, _ = titan.scroll.wheel_axes(wheel);
                 if (!std.math.isFinite(down) or down == 0) continue;
                 if (down < 0 and offset.* <= 0) continue;
                 if (down > 0 and offset.* >= limit) continue;
-                const rows: f32 = @floatFromInt(ymui.scroll.wheel_rows(remainder, down));
+                const rows: f32 = @floatFromInt(titan.scroll.wheel_rows(remainder, down));
                 const next = offset.* + ctx.metrics.line * rows;
                 const clamped = std.math.clamp(next, 0, limit);
                 if (clamped != next) remainder.* = 0;
@@ -1368,37 +1368,37 @@ pub const Sessions = struct {
 };
 
 pub fn control(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     src: std.lang.SourceLocation,
     label: []const u8,
     tag: []const u8,
-) ymui.context.Error!bool {
+) titan.context.Error!bool {
     return keyed_control(ctx, src, .none, label, tag);
 }
 
 pub fn keyed_control(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     src: std.lang.SourceLocation,
-    key: ymui.id.Key,
+    key: titan.id.Key,
     label: []const u8,
     tag: []const u8,
-) ymui.context.Error!bool {
+) titan.context.Error!bool {
     return draw_control(ctx, src, key, label, .{ .tag = tag });
 }
 
 fn draw_control(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     src: std.lang.SourceLocation,
-    key: ymui.id.Key,
+    key: titan.id.Key,
     label: []const u8,
     options: struct {
         tag: []const u8,
-        icon: ymui.command.Icon = .none,
+        icon: titan.command.Icon = .none,
         tip: ?[]const u8 = null,
     },
-) ymui.context.Error!bool {
+) titan.context.Error!bool {
     const id = try ctx.make_id(src, key);
-    const hit = try ymui.element.interact(ctx, src, id, .{});
+    const hit = try titan.element.interact(ctx, src, id, .{});
     const fired = try Button.draw(ctx, src, label, .{
         .tag = options.tag,
         .variant = .icon,
@@ -1407,7 +1407,7 @@ fn draw_control(
         .icon = options.icon,
         .interaction = hit,
     });
-    if (options.tip) |tip| try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+    if (options.tip) |tip| try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return fired;
 }
 

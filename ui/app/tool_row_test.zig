@@ -30,7 +30,7 @@ test "tool row: exit code and label" {
 
 // reference: src/gui/app_tools_test.odin:33-59 (test_cmd_icon)
 test "tool row: a command shows what it does" {
-    const Case = struct { command: []const u8, icon: @import("ymui").command.Icon };
+    const Case = struct { command: []const u8, icon: @import("titan").command.Icon };
     const cases = [_]Case{
         .{ .command = "lldb ./build/ymir", .icon = .bug },
         .{ .command = "cd src && python3 -m pdb x.py", .icon = .bug },

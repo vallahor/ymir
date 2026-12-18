@@ -1,11 +1,11 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const gh = @import("github.zig");
 const PullRequests = @import("PullRequests.zig");
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 const PLACEHOLDER = "ghp_… or github_pat_…";
 const NOTE = "Pull requests reads GitHub with this token. It is kept in the macOS Keychain " ++
     "(ymir-github), never in ymir's files.";
@@ -14,23 +14,23 @@ const SCOPES = "A fine-grained token with read access to pull requests, contents
 
 pub fn draw(state: *PullRequests, ctx: *Context) Error!void {
     state.discover();
-    _ = try ymui.label(ctx, @src(), NOTE, .{ .color = .muted });
-    _ = try ymui.label(ctx, @src(), "Token", .{ .role = .bold });
+    _ = try titan.label(ctx, @src(), NOTE, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), "Token", .{ .role = .bold });
     const source = state.source orelse .none;
     const status = if (state.source == null) "Loading…" else switch (source) {
         .none => "No token: public repositories only",
         .keychain => "In the Keychain",
         .environment => "From GITHUB_TOKEN / GH_TOKEN",
     };
-    _ = try ymui.label(ctx, @src(), status, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), status, .{ .color = .muted });
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.sm)
         .items_center());
     const submit = try credential(state, ctx);
-    const test_clicked = try ymui.Button.draw(ctx, @src(), "Test", .{
+    const test_clicked = try titan.Button.draw(ctx, @src(), "Test", .{
         .tag = "github_test",
         .loading = state.busy(),
     });
-    const remove = source == .keychain and try ymui.Button.draw(ctx, @src(), "Remove", .{
+    const remove = source == .keychain and try titan.Button.draw(ctx, @src(), "Remove", .{
         .tag = "github_remove",
         .disabled = state.busy(),
     });
@@ -41,20 +41,20 @@ pub fn draw(state: *PullRequests, ctx: *Context) Error!void {
     }
     switch (state.settings_status()) {
         .idle => {},
-        .failed => |message| _ = try ymui.label(ctx, @src(), message, .{ .color = .danger }),
+        .failed => |message| _ = try titan.label(ctx, @src(), message, .{ .color = .danger }),
         .signed_in => |login| {
             var buffer: [256]u8 = undefined;
             const message = std.mem.print(&buffer, "Signed in as {s}", .{login}) catch return;
-            _ = try ymui.label(ctx, @src(), message, .{ .color = .success });
+            _ = try titan.label(ctx, @src(), message, .{ .color = .success });
         },
     }
-    _ = try ymui.label(ctx, @src(), SCOPES, .{ .color = .muted, .role = .small });
+    _ = try titan.label(ctx, @src(), SCOPES, .{ .color = .muted, .role = .small });
 }
 
 // No undo, clipboard output, or text label ever receives the credential.
 fn credential(state: *PullRequests, ctx: *Context) Error!bool {
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{
+    const hit = try titan.element.interact(ctx, @src(), id, .{
         .tab = .field,
         .disabled = state.busy(),
     });

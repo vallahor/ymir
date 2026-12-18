@@ -1,6 +1,6 @@
 //! Observe the first drawable frame after calls on a real client socket.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const Client = @import("ymir_client").Client;
 const App = @import("app.zig").App;
 const link = @import("link.zig");
@@ -58,8 +58,8 @@ const Screen = struct {
     peer: ?std.Io.net.Stream,
     client: Client,
     app: App,
-    ctx: *ymui.Context,
-    view: ymui.testing.Testing,
+    ctx: *titan.Context,
+    view: titan.testing.Testing,
     arena: std.heap.ArenaAllocator,
 
     fn init(s: *Screen) !void {
@@ -73,7 +73,7 @@ const Screen = struct {
         s.peer = try s.host.server.accept(io);
         errdefer s.disconnect();
         s.app = .init(gpa);
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         s.view = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
         s.arena = .init(gpa);
     }
@@ -170,8 +170,8 @@ const Screen = struct {
     }
 
     fn frames(s: *Screen, titles: []const []const u8) !void {
-        for (0..ymui.testing.settle_frames_max) |_| {
-            const frame = try ymui.renderer.run_frame(s.ctx, &s.view, &s.app);
+        for (0..titan.testing.settle_frames_max) |_| {
+            const frame = try titan.renderer.run_frame(s.ctx, &s.view, &s.app);
             for (titles) |title| try testing.expectEqual(1, s.title_count(title));
             if (frame.refresh == null) return;
         }

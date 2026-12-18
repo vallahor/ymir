@@ -2,14 +2,14 @@
 //! find highlights, hover `+` badge and resize rewrap.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const diff_view = @import("diff_view.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
-const Context = ymui.Context;
-const Testing = ymui.testing.Testing;
-const Rect = ymui.metrics.Rect;
+const Context = titan.Context;
+const Testing = titan.testing.Testing;
+const Rect = titan.metrics.Rect;
 const DiffView = diff_view.DiffView;
 
 const Screen = struct {
@@ -68,7 +68,7 @@ test "diff wrap: long line wraps at narrow width with wrap on and stays one row 
     try testing.expectEqual(r1.y + r1.height, r2.y);
 
     // Tail of the wrapped added line is drawn inside the pane width and on a continuation row.
-    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &t, &screen);
     var found_tail = false;
     var num_two_count: u32 = 0;
     for (frame.commands) |*cmd| {
@@ -156,7 +156,7 @@ test "diff wrap: scroll range at bottom shows the last wrapped row fully" {
     try testing.expect((list.y + list.height) - (last.y + last.height) < pitch + 0.5);
 
     // Tail text of the last wrapped row is drawn inside the list.
-    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &t, &screen);
     var found_tail = false;
     for (frame.commands) |*cmd| {
         if (cmd.kind != .text) continue;
@@ -186,7 +186,7 @@ test "diff wrap: selection copy of a wrapped line gives the source line once" {
     try testing.expect(r2.height >= pitch * 2);
 
     // Triple click on a continuation visual row selects the full source line once.
-    const cont_point: ymui.metrics.Point = .{
+    const cont_point: titan.metrics.Point = .{
         .x = r2.x + r2.width * 0.6,
         .y = r2.y + pitch + pitch * 0.5,
     };
@@ -207,8 +207,8 @@ test "diff wrap: selection copy of a wrapped line gives the source line once" {
     try testing.expectEqualStrings(LONG_ADDED, clip_full);
 
     // Drag across visual rows 0 -> 1 selects a contiguous substring with no inserted newlines.
-    const p0: ymui.metrics.Point = .{ .x = r2.x + 80, .y = r2.y + pitch * 0.5 };
-    const p1: ymui.metrics.Point = .{ .x = r2.x + 120, .y = r2.y + pitch * 1.5 };
+    const p0: titan.metrics.Point = .{ .x = r2.x + 80, .y = r2.y + pitch * 0.5 };
+    const p1: titan.metrics.Point = .{ .x = r2.x + 120, .y = r2.y + pitch * 1.5 };
     try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = p0, .clicks = 1 } });
     try t.push(.{ .motion = .{ .button = .left, .position = p1 } });
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = p1 } });
@@ -283,7 +283,7 @@ test "diff wrap: find highlights appear on continuation rows" {
     const r2 = try box_of(ctx, "diff_line_2");
     try testing.expect(r2.height >= pitch * 2);
 
-    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &t, &screen);
     var found_hit_text = false;
     for (frame.commands) |*cmd| {
         if (cmd.kind != .text) continue;
@@ -313,7 +313,7 @@ test "diff wrap: resize rewraps rows and hover plus stays on first visual row" {
 
     // Hover a continuation visual row: the round + badge stays on the first visual row.
     const r2 = try box_of(ctx, "diff_line_2");
-    const cont_hover: ymui.metrics.Point = .{
+    const cont_hover: titan.metrics.Point = .{
         .x = r2.x + 80,
         .y = r2.y + pitch + pitch * 0.5,
     };

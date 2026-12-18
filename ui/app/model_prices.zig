@@ -2,15 +2,15 @@
 //! Only an explicit Settings action starts refresh or apply work.
 //! reference: src/gui/app_model_prices.odin:14-105
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const SettingsRow = ymui.components.SettingsRow;
+const SettingsRow = titan.components.SettingsRow;
 
-const Context = ymui.Context;
+const Context = titan.Context;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-pub const Error = ymui.context.Error || Allocator.Error;
+pub const Error = titan.context.Error || Allocator.Error;
 
 pub const SOURCE_URL = "https://models.dev/api.json";
 pub const PRICES_POLL_MS: u64 = 100;
@@ -265,30 +265,30 @@ pub const PricesUi = struct {
 
     /// Renders Settings > Models price row, coverage note, and last outcome.
     /// reference: src/gui/app_model_prices.odin:90 (prices_settings)
-    pub fn draw_settings(ui_state: *PricesUi, ctx: *Context) ymui.context.Error!bool {
+    pub fn draw_settings(ui_state: *PricesUi, ctx: *Context) titan.context.Error!bool {
         var started = false;
         _ = try SettingsRow.new(TITLE)
             .tag("settings_prices_row")
             .description(NOTE)
             .begin(ctx, @src());
         if (ui_state.busy()) {
-            _ = try ymui.label(ctx, @src(), UPDATING_LABEL, .{
+            _ = try titan.label(ctx, @src(), UPDATING_LABEL, .{
                 .tag = "prices_updating",
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
             });
-            if (try ymui.Button.wide(ctx, @src(), CANCEL_LABEL, .{ .tag = "prices_cancel" })) {
+            if (try titan.Button.wide(ctx, @src(), CANCEL_LABEL, .{ .tag = "prices_cancel" })) {
                 ui_state.request_cancel();
                 ctx.refresh(@src());
             }
         } else if (ui_state.store_writable) {
-            if (try ymui.Button.wide(ctx, @src(), UPDATE_LABEL, .{ .tag = "prices_update" })) {
+            if (try titan.Button.wide(ctx, @src(), UPDATE_LABEL, .{ .tag = "prices_update" })) {
                 started = ui_state.start();
                 ctx.refresh(@src());
             }
         } else {
-            _ = try ymui.label(ctx, @src(), UNAVAILABLE_LABEL, .{
+            _ = try titan.label(ctx, @src(), UNAVAILABLE_LABEL, .{
                 .tag = "prices_unavailable",
                 .role = .small,
                 .color = .muted,
@@ -296,13 +296,13 @@ pub const PricesUi = struct {
             });
         }
         SettingsRow.end(ctx);
-        _ = try ymui.label(ctx, @src(), COVERAGE_NOTE, .{
+        _ = try titan.label(ctx, @src(), COVERAGE_NOTE, .{
             .tag = "prices_coverage",
             .role = .small,
             .color = .muted,
         });
         if (ui_state.msg_len > 0) {
-            _ = try ymui.label(ctx, @src(), ui_state.msg(), .{
+            _ = try titan.label(ctx, @src(), ui_state.msg(), .{
                 .tag = "prices_msg",
                 .role = .small,
                 .color = .muted,

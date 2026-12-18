@@ -1,18 +1,18 @@
 //! Record rich reply fences through the measured timeline in both display units.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const timeline_view = @import("timeline_view.zig");
 const rich_view = @import("rich_block_view.zig");
 const rich_block = @import("rich_block.zig");
 const Timeline = ymir_client.timeline.Timeline;
-const Context = ymui.Context;
-const Testing = ymui.testing.Testing;
+const Context = titan.Context;
+const Testing = titan.testing.Testing;
 const gpa = std.testing.allocator;
 const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 
-const METRICS = [_]ymui.Metrics{ .cells(72, 24), .pixels(.{ .width = 640, .height = 480 }, 1) };
+const METRICS = [_]titan.Metrics{ .cells(72, 24), .pixels(.{ .width = 640, .height = 480 }, 1) };
 const CHART =
     \\```chart
     \\{"type":"line","title":"Latency","series":[{"name":"p50","points":[[0,1],[1,5],[2,3]]}]}
@@ -100,7 +100,7 @@ const Screen = struct {
     }
 };
 
-fn box_of(ctx: *const Context, tag: []const u8) !ymui.metrics.Rect {
+fn box_of(ctx: *const Context, tag: []const u8) !titan.metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.TagNotFound;
 }
@@ -130,7 +130,7 @@ fn expect_block(
         try equal(rich_view.height(ctx, box.width, info), box.height);
         try expect((try box_of(ctx, tag)).width > 0);
         try equal(1, screen.view.rich_cache.parses);
-        _ = try ymui.renderer.run_frame(ctx, &testing, &screen);
+        _ = try titan.renderer.run_frame(ctx, &testing, &screen);
         try equal(1, screen.view.rich_cache.parses);
         try equal(box, try box_of(ctx, "rich_block"));
     }
@@ -218,7 +218,7 @@ test "rich_block_view: parse only when the streamed fence closes and reuse on th
         try expect(!has(testing.recorded(), "series"));
         try equal(1, screen.view.rich_cache.parses);
         const box = try box_of(ctx, "rich_block");
-        _ = try ymui.renderer.run_frame(ctx, &testing, &screen);
+        _ = try titan.renderer.run_frame(ctx, &testing, &screen);
         try equal(1, screen.view.rich_cache.parses);
         try equal(box, try box_of(ctx, "rich_block"));
         try screen.delta(CHART.len, "\nSome more text");
@@ -268,7 +268,7 @@ test "rich_block_view: Export PNG asks once with the block size and source" {
             continue;
         }
         try testing.click_tag(ctx, "export_rich_block");
-        const frame = try ymui.renderer.run_frame(ctx, &testing, &screen);
+        const frame = try titan.renderer.run_frame(ctx, &testing, &screen);
         const request = screen.view.take_rich_export().?;
         try equal(.table, request.info);
         try std.testing.expectEqualStrings(source, frame.bytes(request.source));
@@ -407,7 +407,7 @@ test "rich_block_view: timeline selection does not steal Export PNG or Copy clic
     try testing.move_to(ctx, "rich_block");
     _ = try testing.settle(ctx, &screen);
     try testing.click_tag(ctx, "export_rich_block");
-    _ = try ymui.renderer.run_frame(ctx, &testing, &screen);
+    _ = try titan.renderer.run_frame(ctx, &testing, &screen);
     const request = screen.view.take_rich_export();
     try expect(request != null);
     try equal(.chart, request.?.info);

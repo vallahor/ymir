@@ -5,18 +5,18 @@
 //! unseen-divider item layout.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 
 const Allocator = std.mem.Allocator;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
-const Context = ymui.Context;
-const ColorToken = ymui.command.ColorToken;
-const TextRole = ymui.metrics.TextRole;
-const Radius = ymui.metrics.Radius;
+const kit = titan.components;
+const Context = titan.Context;
+const ColorToken = titan.command.ColorToken;
+const TextRole = titan.metrics.TextRole;
+const Radius = titan.metrics.Radius;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 /// A user message longer than this many UTF-8 codepoints folds to `USER_FOLD_H`.
 pub const USER_COLLAPSE_CODEPOINTS: usize = 600;
@@ -79,13 +79,13 @@ pub fn draw_first_run(ctx: *Context) Error!bool {
     var column = try tree.begin(ctx, div().at(@src()).tag("first_run").flex_col().w(.grow)
         .items_center().gap(.md));
     defer column.end(ctx);
-    _ = try ymui.label(
+    _ = try titan.label(
         ctx,
         @src(),
         "No model provider is set up yet: add an API key or sign in first",
         .{ .color = .text, .wrap = .none },
     );
-    return try ymui.Button.wide(ctx, @src(), "Set up a provider", .{
+    return try titan.Button.wide(ctx, @src(), "Set up a provider", .{
         .tag = "first_setup",
         .variant = .secondary,
     });
@@ -378,7 +378,7 @@ pub fn draw_mail_tag(ctx: *Context, sender: []const u8, subagents: []const Subag
         break :id try tree.lower_id(ctx, div().at(@src()).tag("mail_tag").gap(.xs).items_center()
             .child(kit.Label.small(text).text_color(.accent).whitespace_nowrap()));
     };
-    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+    try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
 }
 
 /// Draws a single-line label; attaches an `.above` tooltip with the full text when it overflows.
@@ -386,12 +386,12 @@ pub fn draw_label_tip(
     ctx: *Context,
     text: []const u8,
     max_width: f32,
-    opts: ymui.element.LabelOptions,
+    opts: titan.element.LabelOptions,
 ) Error!bool {
-    const id = try ymui.label(ctx, @src(), text, opts);
+    const id = try titan.label(ctx, @src(), text, opts);
     const measured = ctx.text_size(opts.role, text).width;
     if (measured > max_width) {
-        try ymui.Tooltip.new(id).text(text).side(.above).show(ctx);
+        try titan.Tooltip.new(id).text(text).side(.above).show(ctx);
         return true;
     }
     return false;
@@ -411,7 +411,7 @@ pub fn draw_system_details(
     var column = try tree.begin(ctx, div().at(@src()).key(index).flex_col().w(.grow)
         .items_center().gap(.xs));
     defer column.end(ctx);
-    const clicked = try ymui.Button.draw(ctx, @src(), label, .{
+    const clicked = try titan.Button.draw(ctx, @src(), label, .{
         .tag = "err_details",
         .variant = .subtle,
         .size = .compact,
@@ -456,7 +456,7 @@ pub fn draw_wrapped(
     color: ColorToken,
 ) Error!f32 {
     const h = measure_wrapped(ctx, text, width, role);
-    _ = try ymui.label(ctx, @src(), text, .{
+    _ = try titan.label(ctx, @src(), text, .{
         .role = role,
         .color = color,
         .wrap = .words,
@@ -585,7 +585,7 @@ pub fn draw_image_chips(
             .child(kit.Label.small(label).text_color(.muted).whitespace_nowrap())
             .child(kit.Gap.w(12 * scale)));
         if (ctx.box_of(id)) |box| {
-            const target: ymui.context.Target = .{ .id = id, .box = box };
+            const target: titan.context.Target = .{ .id = id, .box = box };
             for (ctx.frame_events()) |*ev| {
                 if (ev.handled) continue;
                 switch (ev.data) {
@@ -691,7 +691,7 @@ pub fn draw_user_fold_buttons(
         .w(.{ .percent = 1 }).h(.{ .fixed = height }).gap(.sm).justify_end().items_center());
     defer row.end(ctx);
     if (can_less) {
-        if (try ymui.Button.draw(ctx, @src(), "Show less", .{
+        if (try titan.Button.draw(ctx, @src(), "Show less", .{
             .key = .{ .number = row_index },
             .tag = "user_show_less",
             .variant = .link,
@@ -699,13 +699,13 @@ pub fn draw_user_fold_buttons(
         })) action = .less;
     }
     if (can_more) {
-        if (try ymui.Button.draw(ctx, @src(), "Show more", .{
+        if (try titan.Button.draw(ctx, @src(), "Show more", .{
             .key = .{ .number = row_index },
             .tag = "user_show_more",
             .variant = .link,
             .size = .compact,
         })) action = .more;
-        if (try ymui.Button.draw(ctx, @src(), "Show full message", .{
+        if (try titan.Button.draw(ctx, @src(), "Show full message", .{
             .key = .{ .number = row_index },
             .tag = "user_show_full",
             .variant = .link,
@@ -718,7 +718,7 @@ pub fn draw_user_fold_buttons(
 /// The width of the fold controls `draw_user_fold_buttons` draws for these flags: each link
 /// button's text and side padding, and the gaps between them; 0 with no control.
 pub fn user_fold_width(ctx: *const Context, can_less: bool, can_more: bool) f32 {
-    const link_style = ctx.options.theme.style_of(ymui.Button.Variant.link.style());
+    const link_style = ctx.options.theme.style_of(titan.Button.Variant.link.style());
     const border: f32 = @floatFromInt(ctx.metrics.border(link_style.border));
     const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
@@ -1212,7 +1212,7 @@ test "timeline layout: empty_label and draw_first_run button" {
     const gpa = std.testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
     defer t.deinit();
     var harness = struct {
         opened: bool = false,
@@ -1315,7 +1315,7 @@ test "timeline layout: sender_label and draw_mail_tag" {
     const gpa = std.testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
     defer t.deinit();
     var harness = struct {
         subagents: []const SubagentRef,
@@ -1355,7 +1355,7 @@ test "timeline layout: system_details toggle, card fold fade, image chips and to
     const gpa = std.testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer t.deinit();
     var harness = struct {
         open: bool = false,

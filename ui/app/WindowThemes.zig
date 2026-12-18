@@ -1,14 +1,14 @@
 //! The window's independently selected interface and code palettes.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const presets = @import("theme_presets.zig");
 const state = @import("state.zig");
 const WindowThemes = @This();
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Theme = ymui.command.Theme;
-const ThemeId = ymui.themes.ThemeId;
-const Rgba = ymui.command.Rgba;
+const Theme = titan.command.Theme;
+const ThemeId = titan.themes.ThemeId;
+const Rgba = titan.command.Rgba;
 
 pub const FILES_MAX = 64;
 pub const CUSTOM_FILE = "custom.json";
@@ -52,8 +52,8 @@ pub const Selection = union(enum) {
         if (std.mem.startsWith(u8, bytes, FILE_PREFIX)) {
             return .{ .file = Filename.parse(bytes[FILE_PREFIX.len..]) orelse return null };
         }
-        const id = ymui.themes.parse(bytes) orelse return null;
-        return if (ymui.themes.listed(id, .window)) .{ .preset = id } else null;
+        const id = titan.themes.parse(bytes) orelse return null;
+        return if (titan.themes.listed(id, .window)) .{ .preset = id } else null;
     }
 
     pub fn text(selection: *const Selection, buffer: *[ID_BYTES_MAX]u8) []const u8 {
@@ -222,7 +222,7 @@ pub fn apply(themes: *const WindowThemes, base: ThemeId, contrast: i32) Theme {
         themes.selected.get(.code) == .inherit and
         !themes.editor.dirty)
     {
-        return ymui.themes.theme_at_contrast(base, contrast);
+        return titan.themes.theme_at_contrast(base, contrast);
     }
     var result = themes.resolve(.interface, base);
     if (themes.editor.dirty) apply_overrides(&result, &themes.editor.overrides);
@@ -246,7 +246,7 @@ fn apply_overrides(
     if (theme.source == .rgb) {
         const muted = theme.rgba(.muted);
         const danger = theme.rgba(.danger);
-        theme.colors.set(.danger_text, ymui.themes.danger_text(muted, danger));
+        theme.colors.set(.danger_text, titan.themes.danger_text(muted, danger));
     }
 }
 
@@ -307,8 +307,8 @@ fn format_custom(
     };
     const extends_palette: Theme = switch (selected) {
         .classic => presets.classic(),
-        .preset => |id| ymui.themes.theme(id),
-        .inherit, .file => ymui.themes.theme(base),
+        .preset => |id| titan.themes.theme(id),
+        .inherit, .file => titan.themes.theme(base),
     };
     var effective = themes.resolve(.interface, base);
     apply_overrides(&effective, &themes.editor.overrides);
@@ -339,12 +339,12 @@ fn resolve(themes: *const WindowThemes, part: Part, base: ThemeId) Theme {
     switch (themes.selected.get(part)) {
         .inherit => {},
         .classic => return presets.classic(),
-        .preset => |id| return ymui.themes.theme(id),
+        .preset => |id| return titan.themes.theme(id),
         .file => |file| if (themes.find(&file)) |entry| {
             if (entry.parts.contains(part)) return entry.palette;
         },
     }
-    return ymui.themes.theme(base);
+    return titan.themes.theme(base);
 }
 
 fn find(themes: *const WindowThemes, target: *const Filename) ?*const Entry {
@@ -359,7 +359,7 @@ fn adjust(theme: *Theme, percent: i32) void {
     if (theme.source == .terminal or percent == 100) return;
     const pct = std.math.clamp(percent, 50, 200);
     const surface = theme.rgba(.surface);
-    for ([_]ymui.command.ColorToken{
+    for ([_]titan.command.ColorToken{
         .text,         .strong, .muted, .faint_text, .faint,    .border,
         .border_focus, .focus,  .tool,  .off,        .splitter, .pane_border,
     }) |role| {
@@ -511,7 +511,7 @@ fn parse(
         if (base != .string) return error.InvalidTheme;
         switch (Selection.parse(base.string) orelse return error.InvalidTheme) {
             .classic => {},
-            .preset => |id| entry.palette = ymui.themes.theme(id),
+            .preset => |id| entry.palette = titan.themes.theme(id),
             else => return error.InvalidTheme,
         }
     }
@@ -543,7 +543,7 @@ fn parse(
     if (entry.palette.source == .rgb) {
         const muted = entry.palette.rgba(.muted);
         const danger = entry.palette.rgba(.danger);
-        entry.palette.colors.set(.danger_text, ymui.themes.danger_text(muted, danger));
+        entry.palette.colors.set(.danger_text, titan.themes.danger_text(muted, danger));
     }
     if (value.object.get("styles")) |styles| {
         if (version.integer != 2) return error.UnsupportedVersion;
@@ -560,9 +560,9 @@ fn parse(
 const ButtonStyle = enum { panel_btn };
 const LookField = enum { bg, fg, border };
 const ButtonStyles = std.StaticStringMap(ButtonStyle).initEnum();
-const LookStates = std.StaticStringMap(ymui.style.State).initEnum();
+const LookStates = std.StaticStringMap(titan.style.State).initEnum();
 const LookFields = std.StaticStringMap(LookField).initEnum();
-const Tokens = std.StaticStringMap(ymui.command.ColorToken).initComptime(.{
+const Tokens = std.StaticStringMap(titan.command.ColorToken).initComptime(.{
     .{ "canvas", .background },
     .{ "accent", .accent },
     .{ "tool", .tool },
@@ -581,7 +581,7 @@ fn patch_styles(palette: *Theme, value: std.json.Value, diag: *Diagnostic) LoadE
             diag.name(name);
             return error.UnknownField;
         };
-        const native: ymui.style.StyleId = switch (style) {
+        const native: titan.style.StyleId = switch (style) {
             .panel_btn => .filled,
         };
         const states = item.value_ptr.*;
@@ -599,7 +599,7 @@ fn patch_styles(palette: *Theme, value: std.json.Value, diag: *Diagnostic) LoadE
     }
 }
 
-fn patch_look(look: *ymui.style.Look, value: std.json.Value, diag: *Diagnostic) LoadError!void {
+fn patch_look(look: *titan.style.Look, value: std.json.Value, diag: *Diagnostic) LoadError!void {
     if (value != .object) return error.InvalidTheme;
     var fields = value.object.iterator();
     while (fields.next()) |field| {
@@ -682,7 +682,7 @@ test "window themes: reload retains a valid file until fixed or removed" {
     try testing.expectEqual(1, themes.entries.items.len);
     try testing.expectEqual(0, themes.diagnostics.items.len);
     const selected = Selection.parse("file:" ++ file).?;
-    const builtin = ymui.themes.theme(.targino);
+    const builtin = titan.themes.theme(.targino);
     const canvas: Rgba = .{ .r = 0x21, .g = 0x19, .b = 0x2b, .a = 255 };
     const string: Rgba = .{ .r = 255, .g = 153, .b = 204, .a = 255 };
     themes.select(.interface, selected);
@@ -781,8 +781,8 @@ test "window themes: editor overrides apply live, save v1 json, preserve edits, 
     var themes: WindowThemes = .{};
     defer themes.deinit(gpa);
     try themes.start(gpa, io, root);
-    const base_canvas = ymui.themes.theme(.targino).rgba(.background);
-    const base_surface = ymui.themes.theme(.targino).rgba(.surface);
+    const base_canvas = titan.themes.theme(.targino).rgba(.background);
+    const base_surface = titan.themes.theme(.targino).rgba(.surface);
     const edited_canvas: Rgba = .{ .r = 0x21, .g = 0x19, .b = 0x2b, .a = 255 };
     const edited_surface: Rgba = .{ .r = 0x33, .g = 0x44, .b = 0x55, .a = 255 };
 

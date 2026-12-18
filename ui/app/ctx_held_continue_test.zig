@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const App = @import("app.zig").App;
 const Intent = @import("app.zig").Intent;
@@ -18,12 +18,12 @@ const gpa = testing.allocator;
 
 // reference: src/gui/app_ctxmeter.odin:26
 test "ctx meter: ring color switches at 70 and 90 percent" {
-    try testing.expectEqual(ymui.command.ColorToken.muted, status_file.ring_color(0));
-    try testing.expectEqual(ymui.command.ColorToken.muted, status_file.ring_color(69));
-    try testing.expectEqual(ymui.command.ColorToken.warning, status_file.ring_color(70));
-    try testing.expectEqual(ymui.command.ColorToken.warning, status_file.ring_color(89));
-    try testing.expectEqual(ymui.command.ColorToken.danger, status_file.ring_color(90));
-    try testing.expectEqual(ymui.command.ColorToken.danger, status_file.ring_color(100));
+    try testing.expectEqual(titan.command.ColorToken.muted, status_file.ring_color(0));
+    try testing.expectEqual(titan.command.ColorToken.muted, status_file.ring_color(69));
+    try testing.expectEqual(titan.command.ColorToken.warning, status_file.ring_color(70));
+    try testing.expectEqual(titan.command.ColorToken.warning, status_file.ring_color(89));
+    try testing.expectEqual(titan.command.ColorToken.danger, status_file.ring_color(90));
+    try testing.expectEqual(titan.command.ColorToken.danger, status_file.ring_color(100));
 }
 
 // reference: src/gui/app_center.odin:279 (Esc closes ctx_open, takes the key, and does no
@@ -40,9 +40,9 @@ test "ctx meter: Esc closes the popup and keeps the draft" {
     });
     app.composer.set_text("keep my draft");
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     try t.click_tag(ctx, "status_ctx");
@@ -74,9 +74,9 @@ test "ctx meter: popup shows Compress for ymir, hides for claude-code, and sends
     });
     app.composer.set_text("keep my draft");
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
 
@@ -179,9 +179,9 @@ test "held mail: inbox.updated shows Continue button and sends /ymir-continue wi
     try testing.expectEqual(.applied, applied);
     try testing.expectEqual(@as(u32, 2), app.status.held_count);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("status_held_continue") != null);
@@ -251,9 +251,9 @@ test "continuation: banner renders state, first line, and runs /continue_at sile
     app.composer.set_text("user draft stays");
     app.continuation.set(1_700_000_000_000, false, "at 14:30", "First line\nSecond line");
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("continuation_card") != null);

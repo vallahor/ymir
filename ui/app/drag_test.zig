@@ -1,5 +1,5 @@
 const std = @import("std");
-const ui = @import("ymui");
+const ui = @import("titan");
 const ymir_client = @import("ymir_client");
 const App = @import("app.zig").App;
 const Testing = ui.testing.Testing;

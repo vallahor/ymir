@@ -3,13 +3,12 @@
 //! its title, a wrapped description, its control and a reset. Every control returns a palette
 //! Action; the app's write intent sends it. The window never copies a value into the schema.
 const std = @import("std");
-const ymui = @import("ymui");
 const titan = @import("titan");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
-const SettingsPage = ymui.components.SettingsPage;
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const SettingsPage = titan.components.SettingsPage;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 const Spacing = @import("spacing.zig");
 const FontSettings = @import("FontSettings.zig");
 const settings_fff = @import("settings_fff.zig");
@@ -31,15 +30,15 @@ const toasts_file = @import("toasts.zig");
 const Status = status_file.Status;
 const Palette = palette_file.Palette;
 const Action = palette_file.Action;
-const Error = ymui.context.Error || std.mem.Allocator.Error;
-const Context = ymui.Context;
+const Error = titan.context.Error || std.mem.Allocator.Error;
+const Context = titan.Context;
 const Page = index.Page;
 const Catalog = index.Catalog;
 const Location = index.Location;
 const Entry = schema_file.Entry;
 const FieldMenu = @import("field_menu.zig").Menu;
 const Source = std.lang.SourceLocation;
-const elements = ymui.elements;
+const elements = titan.elements;
 const Element = elements.Element;
 const div = elements.div;
 const wire = @import("ymir_client").wire;
@@ -75,7 +74,7 @@ const TitleBar = struct {
     const Press = enum(u32) { none, default_size, restore, close };
 
     fn render(bar: *TitleBar, _: *elements.Window, cx: *elements.Cx(TitleBar)) Element {
-        const chevron: ymui.command.Icon = .chevron_right;
+        const chevron: titan.command.Icon = .chevron_right;
         const title = if (bar.window.schema_page) |page| page.title() else "About";
         const title_group = div().flex_row().gap(.sm).items_center()
             .child(elements.text("Settings").tag("settings_title")
@@ -85,20 +84,20 @@ const TitleBar = struct {
             .child(elements.text(title).tag("settings_page").font_bold().whitespace_nowrap());
         const actions = div().flex_row().gap(.sm).items_center();
         if (bar.default_size_shown) {
-            _ = actions.child(ymui.components.Button.subtle("settings_default_size")
+            _ = actions.child(titan.components.Button.subtle("settings_default_size")
                 .tag("settings_default_size").label("Default size").size(.sm).tab_index(3)
                 .on_click(cx.listener_with(press, @backingInt(Press.default_size))));
         }
         if (bar.restore_shown) {
             const restore = if (bar.sizes.narrow)
-                ymui.components.IconButton.new("settings_restore", SettingsRow.RESET_ICON)
+                titan.components.IconButton.new("settings_restore", SettingsRow.RESET_ICON)
                     .tooltip_with("Restore defaults", .{ .side = .below })
             else
-                ymui.components.Button.new("settings_restore").label("Restore defaults");
+                titan.components.Button.new("settings_restore").label("Restore defaults");
             _ = actions.child(restore.tag("settings_restore").disabled(bar.restore_disabled)
                 .tab_index(3).on_click(cx.listener_with(press, @backingInt(Press.restore))));
         }
-        _ = actions.child(ymui.components.Button.new("settings_close").tag("settings_close")
+        _ = actions.child(titan.components.Button.new("settings_close").tag("settings_close")
             .label("Close (Esc)").tab_index(0)
             .on_click(cx.listener_with(press, @backingInt(Press.close))));
         return div().tag("settings_header").w_full().h(.{ .fixed = bar.sizes.header })
@@ -140,18 +139,18 @@ pub const MODAL_MIN_H: f32 = 360;
 pub const CONTENT_WIDTH_MAX: f32 = SettingsPage.BODY_WIDTH_MAX;
 
 /// Leave more room for the page in a compact viewport.
-pub fn modal_inset(m: *const ymui.Metrics) ymui.metrics.Space {
+pub fn modal_inset(m: *const titan.Metrics) titan.metrics.Space {
     return if (m.side_panel_fits()) .xxxl else .sm;
 }
 
-pub fn min_modal_size(m: *const ymui.Metrics) ymui.metrics.Size {
+pub fn min_modal_size(m: *const titan.Metrics) titan.metrics.Size {
     return .{ .width = m.px(MODAL_MIN_W, 40), .height = m.px(MODAL_MIN_H, 16) };
 }
 
 pub fn modal_size(
-    m: *const ymui.Metrics,
+    m: *const titan.Metrics,
     cs: *const SettingsPages.ClientSettings,
-) ymui.metrics.Size {
+) titan.metrics.Size {
     if (m.unit != .pixel) return m.modal_max;
     return .{
         .width = m.px(cs.settings_w, m.modal_max.width),
@@ -165,7 +164,7 @@ fn is_custom_size(cs: *const SettingsPages.ClientSettings) bool {
 }
 
 const Sizes = struct {
-    panel: ymui.metrics.Size,
+    panel: titan.metrics.Size,
     header: f32,
     row: f32,
     rail: f32,
@@ -176,7 +175,7 @@ const Sizes = struct {
     /// The search row above the body when narrow; 0 when wide.
     search: f32,
 
-    fn of(ctx: *const Context, panel: ymui.metrics.Size) Sizes {
+    fn of(ctx: *const Context, panel: titan.metrics.Size) Sizes {
         const m = &ctx.metrics;
         const inset: f32 = @floatFromInt(m.space(.sm));
         const row = m.line + 2 * inset;
@@ -211,7 +210,7 @@ const Sizes = struct {
 pub const Window = struct {
     shown: bool = false,
     /// The modal size computed once by `Dialog.begin` for this frame.
-    panel_size: ymui.metrics.Size = .{ .width = 0, .height = 0 },
+    panel_size: titan.metrics.Size = .{ .width = 0, .height = 0 },
     /// About reads local credits and has no page in the editable schema.
     schema_page: ?Page = .general,
     /// About's build and folder facts, set once by the GUI loop.
@@ -223,7 +222,7 @@ pub const Window = struct {
     /// The catalog item that a search jumped to.
     anchor: ?u32 = null,
     /// The row of the anchor, from the last frame.
-    anchor_id: ymui.Id = .none,
+    anchor_id: titan.Id = .none,
     /// Frames left to keep the anchor in view.
     reveal: u8 = 0,
     /// When the anchor jump happened, for the highlight flash (`controls.FLASH_MS` / `SET_FLASH_MS`).
@@ -246,7 +245,7 @@ pub const Window = struct {
     cursor: u32 = 0,
     /// The search field's edit menu: Cut, Copy, Paste, Select All.
     field_menu: FieldMenu = .{ .prompt = false },
-    search_undo: ymui.TextField.Undo = .{},
+    search_undo: titan.TextField.Undo = .{},
     fff: settings_fff.State = .{},
     plugins: settings_plugins.Plugins = .{},
     prices: model_prices.PricesUi = .{},
@@ -338,8 +337,8 @@ pub const Window = struct {
         }
     }
 
-    pub fn shortcut(key: ymui.event.Key) bool {
-        const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+    pub fn shortcut(key: titan.event.Key) bool {
+        const command: titan.event.Modifiers = if (@import("builtin").os.tag == .macos)
             .{ .super = true }
         else
             .{ .ctrl = true };
@@ -356,11 +355,11 @@ pub const Window = struct {
     /// Record the one modal size from `Dialog.begin` and persist user drags into client settings.
     pub fn sync_modal_size(
         window: *Window,
-        m: *const ymui.Metrics,
+        m: *const titan.Metrics,
         cs: *SettingsPages.ClientSettings,
-        before: ymui.metrics.Size,
-        after: ymui.metrics.Size,
-        resolved: ymui.metrics.Size,
+        before: titan.metrics.Size,
+        after: titan.metrics.Size,
+        resolved: titan.metrics.Size,
     ) void {
         window.panel_size = resolved;
         if (m.unit == .pixel and (after.width != before.width or after.height != before.height)) {
@@ -518,7 +517,7 @@ pub const Window = struct {
         const panel = if (window.panel_size.width > 0 and window.panel_size.height > 0)
             window.panel_size
         else
-            ymui.components.Dialog.clamped_size(
+            titan.components.Dialog.clamped_size(
                 &ctx.metrics,
                 modal_size(&ctx.metrics, client_settings),
                 modal_inset(&ctx.metrics),
@@ -679,7 +678,7 @@ pub const Window = struct {
             ctx.refresh(@src());
             return keyed;
         }
-        const page_field: ymui.Id = switch (window.schema_page orelse .general) {
+        const page_field: titan.Id = switch (window.schema_page orelse .general) {
             .subagents => profiles.field,
             .skills => install_skills.field,
             .plugins => window.plugins.field,
@@ -833,11 +832,11 @@ pub const Window = struct {
         tree.close();
         defer row.end(ctx);
         // src/i18n/i18n.odin:790 (cancel_btn), :2414 (set_restore_ok)
-        if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
+        if (try titan.Button.wide(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
             window.confirm = false;
             ctx.refresh(@src());
         }
-        const restore = try ymui.Button.wide(ctx, @src(), "Restore", .{ .tag = "restore_ok" });
+        const restore = try titan.Button.wide(ctx, @src(), "Restore", .{ .tag = "restore_ok" });
         if (restore) {
             window.confirm = false;
             ctx.refresh(@src());
@@ -930,8 +929,8 @@ pub const Window = struct {
             .tag = "settings_search",
             .focused = focused,
         });
-        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
-        const input = ymui.TextField.new(.none).value(&buffer).tag("settings_search_input")
+        var buffer: titan.TextField.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
+        const input = titan.TextField.new(.none).value(&buffer).tag("settings_search_input")
             .undo(&window.search_undo);
         const typed = try window.field_menu.draw(
             ctx,
@@ -954,7 +953,7 @@ pub const Window = struct {
         window: *Window,
         ctx: *Context,
         palette: *const Palette,
-        key: ymui.event.KeyCode,
+        key: titan.event.KeyCode,
     ) void {
         var buffer: [index.COUNT_MAX]u32 = undefined;
         const hits = palette.catalog.search(&palette.schema, window.bytes[0..window.len], &buffer);
@@ -1047,7 +1046,7 @@ pub const Window = struct {
         const catalog = &palette.catalog;
         const hits = catalog.search(&palette.schema, window.bytes[0..window.len], &buffer);
         if (hits.len == 0) {
-            _ = try ymui.label(ctx, @src(), "No settings found", .{ .tag = "settings_no_hits" });
+            _ = try titan.label(ctx, @src(), "No settings found", .{ .tag = "settings_no_hits" });
             return null;
         }
         const row_height = sizes.row + ctx.metrics.line;
@@ -1136,7 +1135,7 @@ pub const Window = struct {
             if (reveal_clicked) window.reveal_state = true;
             return null;
         };
-        const reveal: ?ymui.Id = if (window.reveal > 0 and window.anchor_id != .none)
+        const reveal: ?titan.Id = if (window.reveal > 0 and window.anchor_id != .none)
             window.anchor_id
         else
             null;
@@ -1382,7 +1381,7 @@ pub const Window = struct {
                 .chat, .keyboard, .voice => EMPTY_PAGE,
                 else => "Open a main session to change its settings",
             };
-            _ = try ymui.label(ctx, @src(), note, .{
+            _ = try titan.label(ctx, @src(), note, .{
                 .tag = "settings_session_note",
                 .color = .muted,
             });
@@ -1475,7 +1474,7 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (row.reset) enabled.* = true;
-        _ = try ymui.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
+        _ = try titan.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
     }
 
     fn shadows_row(ctx: *Context, enabled: *bool) Error!void {
@@ -1485,7 +1484,7 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (row.reset) enabled.* = true;
-        _ = try ymui.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "shadows" });
+        _ = try titan.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "shadows" });
     }
 
     fn reduce_motion_row(ctx: *Context, motion: *Motion) Error!void {
@@ -1496,11 +1495,11 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (row.reset) motion.enabled = motion.system_default;
-        _ = try ymui.Toggle.draw(ctx, @src(), "", &motion.enabled, .{ .tag = "reduce_motion" });
+        _ = try titan.Toggle.draw(ctx, @src(), "", &motion.enabled, .{ .tag = "reduce_motion" });
         // The title and description also activate the switch. Its own control and the reset
         // take presses first. Only the switch is a tab stop.
         if (ctx.target_of(row.id)) |target| {
-            if (ymui.element.clicked(ctx, @src(), target)) motion.enabled = !motion.enabled;
+            if (titan.element.clicked(ctx, @src(), target)) motion.enabled = !motion.enabled;
         }
     }
 
@@ -1563,7 +1562,7 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         var chosen_idx: u32 = selected orelse std.math.maxInt(u32);
-        const picked = try ymui.components.Select.new(&chosen_idx, labels)
+        const picked = try titan.components.Select.new(&chosen_idx, labels)
             .tag(key)
             .value_label(shown)
             .tab_navigates(true)
@@ -1647,7 +1646,7 @@ pub const Window = struct {
                 else => null,
             };
             if (heading) |text| try SectionHeader.new(text).show(ctx, @src());
-            _ = try ymui.label(ctx, @src(), EMPTY_PAGE, .{
+            _ = try titan.label(ctx, @src(), EMPTY_PAGE, .{
                 .tag = "settings_empty",
                 .color = .muted,
             });
@@ -1742,16 +1741,16 @@ pub const Window = struct {
             .toggle => {
                 const value = entry.value() orelse entry.default() orelse "false";
                 var on = std.mem.eql(u8, value, "true");
-                if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = key })) {
+                if (try titan.Toggle.draw(ctx, @src(), "", &on, .{ .tag = key })) {
                     return .{ .chosen = .{ .toggle = .{ .entry = row, .on = on } } };
                 }
                 return null;
             },
             .choices => return window.choices(ctx, entry, status),
             .themes => {
-                const ids = comptime std.enums.values(ymui.themes.ThemeId);
+                const ids = comptime std.enums.values(titan.themes.ThemeId);
                 var names: [ids.len][]const u8 = undefined;
-                for (ids, &names) |id, *name| name.* = ymui.themes.preset(id).name;
+                for (ids, &names) |id, *name| name.* = titan.themes.preset(id).name;
                 const current: u32 = @backingInt(status.theme());
                 // This base also serves other clients, independently of the window themes.
                 var buffer: [128]u8 = undefined;
@@ -1760,7 +1759,7 @@ pub const Window = struct {
                 else
                     names[current];
                 var at: u32 = current;
-                const result = try ymui.components.Select.new(&at, &names)
+                const result = try titan.components.Select.new(&at, &names)
                     .tag(key)
                     .width(controls.capped_px(ctx, FIELD_WIDTH, 20))
                     .value_label(caption)
@@ -1801,20 +1800,20 @@ pub const Window = struct {
         const on_at = value_index(values, "on");
         if (values.len == 2 and on_at != null and current != null) {
             var on = current.? == on_at.?;
-            if (!try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = entry.key() })) return null;
+            if (!try titan.Toggle.draw(ctx, @src(), "", &on, .{ .tag = entry.key() })) return null;
             const next: u8 = @intCast(if (on) on_at.? else 1 - on_at.?);
             return .{ .chosen = .{ .setting = .{ .setting = known, .value = next } } };
         }
         if (values.len <= SEGMENTED_MAX and current != null) {
             var chosen = current.?;
-            if (!try ymui.Segmented.new(&chosen, labels)
+            if (!try titan.Segmented.new(&chosen, labels)
                 .tag(entry.key())
                 .accessible_label(entry.key())
                 .show(ctx, @src())) return null;
             return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(chosen) } } };
         }
         var at: u32 = current orelse std.math.maxInt(u32);
-        const result = try ymui.components.Select.new(&at, labels)
+        const result = try titan.components.Select.new(&at, labels)
             .tag(entry.key())
             .placeholder(entry.value() orelse "unset")
             .tab_navigates(true)
@@ -1901,7 +1900,7 @@ pub const Window = struct {
             .dirty(client.reopen_default)
             .begin(ctx, @src());
         var reopen_own = !client.reopen_default;
-        const flipped = try ymui.Toggle.draw(ctx, @src(), "", &reopen_own, .{
+        const flipped = try titan.Toggle.draw(ctx, @src(), "", &reopen_own, .{
             .tag = "model_reopen",
         });
         SettingsRow.end(ctx);
@@ -1982,7 +1981,7 @@ pub const Window = struct {
             count += 1;
         }
         var at: u32 = current orelse std.math.maxInt(u32);
-        const result = try ymui.components.Select.new(&at, labels[0..count])
+        const result = try titan.components.Select.new(&at, labels[0..count])
             .tag(if (options.tag.len > 0) options.tag else entry.key())
             .width(controls.capped_px(ctx, MODEL_WIDTH, 20))
             .tab_navigates(true)
@@ -2223,7 +2222,7 @@ fn unset_text(field: index.Field) []const u8 {
 /// "NAME · provider" of a model entry `provider/id` with its display name; the name alone
 /// when the entry has no display name.
 fn model_label(out: []u8, name: []const u8, display: []const u8) []const u8 {
-    const clip = ymui.markdown.clip_utf8;
+    const clip = titan.markdown.clip_utf8;
     const provider = name[0 .. std.mem.findScalar(u8, name, '/') orelse name.len];
     if (display.len == 0) return clip(name, out.len);
     return std.mem.print(out, "{s} · {s}", .{ display, provider }) catch clip(display, out.len);
@@ -2232,9 +2231,9 @@ fn model_label(out: []u8, name: []const u8, display: []const u8) []const u8 {
 /// A field that shows a typed value; a click, Enter or Space opens its editor.
 fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    const hit = try titan.element.interact(ctx, @src(), id, .{});
     const pixel = ctx.metrics.unit == .pixel;
-    try ymui.element.box_open(ctx, id, .{
+    try titan.element.box_open(ctx, id, .{
         .tag = tag,
         .semantic = .text_field,
         .accessible_label = value,
@@ -2249,8 +2248,8 @@ fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
         .clip_x = true,
         .overlay_border = true,
     });
-    _ = try ymui.label(ctx, @src(), value, .{ .wrap = .none });
-    ymui.box_end(ctx);
+    _ = try titan.label(ctx, @src(), value, .{ .wrap = .none });
+    titan.box_end(ctx);
     return hit.fired();
 }
 

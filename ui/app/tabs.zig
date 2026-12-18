@@ -3,7 +3,7 @@
 //! group in the order last left. The order is kept per session (State.tab_orders) as the ids in
 //! it, "*id" for a pinned one. Tabs never placed come after those, in their own order.
 
-const ymui = @import("ymui");
+const titan = @import("titan");
 const Sizes = @import("diff_view.zig").Sizes;
 
 const std = @import("std");
@@ -238,24 +238,24 @@ pub const StripScroll = struct {
     }
 };
 
-pub fn draw(ctx: *ymui.context.Context, sizes: Sizes) ymui.context.Error!void {
+pub fn draw(ctx: *titan.context.Context, sizes: Sizes) titan.context.Error!void {
     var strip = sizes;
-    try ymui.elements.mount(ctx, Sizes, &strip, render);
+    try titan.elements.mount(ctx, Sizes, &strip, render);
 }
 
 fn render(
     sizes: *Sizes,
-    _: *ymui.elements.Window,
-    _: *ymui.elements.Cx(Sizes),
-) ymui.elements.Element {
-    const div = ymui.elements.div;
-    const pad: ymui.elements.Sizing = .{ .fixed = sizes.tab_pad };
+    _: *titan.elements.Window,
+    _: *titan.elements.Cx(Sizes),
+) titan.elements.Element {
+    const div = titan.elements.div;
+    const pad: titan.elements.Sizing = .{ .fixed = sizes.tab_pad };
     return div().tag("center_tabs").flex_row().w(.grow).h(.{ .fixed = sizes.strip }).bg(.tab_bar)
         .items_center().gap(.sm)
         .child(div().tag("main_tab").flex_row().h(.{ .fixed = sizes.tab_height }).bg(.tab_active)
             .rounded(.round).items_center()
             .child(div().w(pad))
-            .child(ymui.elements.text("Main").text_role(.small).whitespace_nowrap())
+            .child(titan.elements.text("Main").text_role(.small).whitespace_nowrap())
             .child(div().w(pad)))
-        .child(ymui.components.Icon.new(.plus).icon_size(.normal).text_color(.muted));
+        .child(titan.components.Icon.new(.plus).icon_size(.normal).text_color(.muted));
 }

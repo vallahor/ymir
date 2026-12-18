@@ -2,14 +2,14 @@
 //! remote host rules, and stop-and-save timeout settlement.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const QuitDialog = @import("QuitDialog.zig");
 const state_file = @import("state.zig");
 
 const testing = std.testing;
 const QuitSubagents = state_file.QuitSubagents;
 const SubagentSnap = QuitDialog.SubagentSnap;
-const Context = ymui.Context;
+const Context = titan.Context;
 
 // reference: src/gui/app_quit_test.odin:14
 test "quit dialog: cache cost formats tokens, USD+, and shortest TTL" {
@@ -117,7 +117,7 @@ test "quit dialog: modal draws subagent list with overflow, Remember toggle, and
         setting: QuitSubagents = .ask,
         subagents: [10]SubagentSnap = undefined,
 
-        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), ctx: *Context) titan.context.Error!void {
             try self.quit.draw(ctx, &self.subagents, &self.setting);
         }
     };
@@ -134,7 +134,7 @@ test "quit dialog: modal draws subagent list with overflow, Remember toggle, and
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
     _ = try t.settle(ctx, &screen);
@@ -146,7 +146,7 @@ test "quit dialog: modal draws subagent list with overflow, Remember toggle, and
 
     // Escape closes without quitting.
     try t.push(.{ .key = .{ .code = .escape } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!screen.quit.open);
     try testing.expectEqual(null, screen.quit.go);
 
@@ -154,7 +154,7 @@ test "quit dialog: modal draws subagent list with overflow, Remember toggle, and
     screen.quit.open = true;
     _ = try t.settle(ctx, &screen);
     try t.push(.{ .key = .{ .code = .enter } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!screen.quit.open);
     try testing.expectEqual(.guard, screen.quit.go);
     const out = screen.quit.take_outcome() orelse return error.TestUnexpectedResult;

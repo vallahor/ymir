@@ -3,24 +3,24 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client_file = @import("ymir_client");
 const App = @import("app.zig").App;
 const link = @import("link.zig");
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
+const Testing = titan.testing.Testing;
 
 const MAC = builtin.os.tag == .macos;
-const CMD: ymui.event.Modifiers = .{ .super = MAC, .ctrl = !MAC };
-const CMD_SHIFT: ymui.event.Modifiers = .{ .super = MAC, .ctrl = !MAC, .shift = true };
+const CMD: titan.event.Modifiers = .{ .super = MAC, .ctrl = !MAC };
+const CMD_SHIFT: titan.event.Modifiers = .{ .super = MAC, .ctrl = !MAC, .shift = true };
 const REPLY = "SideReply";
 
 fn press(
     t: *Testing,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     app: *App,
     char: u21,
-    mods: ymui.event.Modifiers,
+    mods: titan.event.Modifiers,
 ) !void {
     try t.push(.{ .key = .{ .code = .codepoint, .codepoint = char, .mods = mods } });
     _ = try t.settle(ctx, app);
@@ -65,7 +65,7 @@ test "btw: Cmd+N forks a side session out of the list; Cmd+N and Cmd+Shift+T sho
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
     defer t.deinit();
@@ -137,7 +137,7 @@ test "btw: forked side session inherits parent model, thinking and mode without 
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
     defer t.deinit();
@@ -201,7 +201,7 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
     defer t.deinit();
@@ -234,7 +234,7 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     var tip_joined: std.ArrayList(u8) = .empty;
     defer tip_joined.deinit(gpa);
     for (ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
         if (tip_joined.items.len > 0) try tip_joined.append(gpa, ' ');
         try tip_joined.appendSlice(gpa, ctx.event_text(cmd.kind.text.text));
     }
@@ -378,7 +378,7 @@ test "btw: sidebar shows last question; parent mode lowering lowers open side" {
 
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
     defer t.deinit();
@@ -456,7 +456,7 @@ test "btw: right pane + launcher opens /btw" {
     try app.set_sessions(&.{.{ .id = "s_main", .title = "Main work", .status = .idle }});
     try app.set_current("s_main");
     app.panels.hidden.set(.right, false);
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -516,7 +516,7 @@ test "btw: busy main stays isolated from /btw status, crumbs, stop target, and s
 
     // Topbar keeps Main's title and renders a distinct /btw owner crumb.
     try testing.expectEqualStrings("Main work", app.header_title());
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -646,7 +646,7 @@ test "btw: sidebar row tracks own running, unread, failed status and switches cl
     try testing.expectEqual(sidebar.RowStatus.unread, sidebar.btw_row_status(&app, 0));
 
     // Clicking /btw row asks to open /btw; clicking parent row while on /btw asks .btw_leave.
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -772,7 +772,7 @@ test "btw: waiting jump, assoc popover, crumb Enter leave /btw and bg status cle
     app.intent = .none;
 
     // Blocker 2: keyboard Enter on row 0 (Main) in the crumb dropdown leaves /btw with 0 subagents.
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();

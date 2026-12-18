@@ -3,10 +3,10 @@
 //! and does the Show and Delete requests.
 const StoragePage = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 
 pub const Size = union(enum) { bytes: u64, missing, unreadable, limit };
 pub const Sizes = struct { state: Size, pastes: Size };
@@ -145,10 +145,10 @@ fn queue_cleanup(page: *StoragePage, run_id: []const u8) void {
 
 /// reference: src/gui/app_storage.odin:105 (page_storage); EN strings of
 /// src/i18n/i18n.odin:2382-2390.
-pub fn draw(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
+pub fn draw(page: *StoragePage, ctx: *titan.Context) titan.context.Error!void {
     if (page.state == .idle) page.state = .requested;
     if (page.worktrees_state == .idle) page.worktrees_state = .requested;
-    _ = try ymui.label(
+    _ = try titan.label(
         ctx,
         @src(),
         "What ymir and its helpers keep on this Mac. Every session is kept whole, " ++
@@ -167,7 +167,7 @@ pub fn draw(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
         } else null;
         try page.row(ctx, item, size);
     }
-    if (try ymui.Button.wide(ctx, @src(), "Refresh sizes", .{ .tag = "storage_refresh" })) {
+    if (try titan.Button.wide(ctx, @src(), "Refresh sizes", .{ .tag = "storage_refresh" })) {
         page.state = .requested;
         page.worktrees_state = .requested;
         ctx.refresh(@src());
@@ -177,9 +177,9 @@ pub fn draw(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
 
 /// The worktrees of the projects: size, state, Remove, and all the finished ones at once.
 /// reference: src/gui/app_storage.odin:53-103 (storage_worktrees)
-fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
+fn draw_worktrees(page: *StoragePage, ctx: *titan.Context) titan.context.Error!void {
     try SectionHeader.new("Worktrees").tag("storage_worktrees").show(ctx, @src());
-    _ = try ymui.label(
+    _ = try titan.label(
         ctx,
         @src(),
         "Checkouts the agents made beside the projects, each with its own build. " ++
@@ -190,7 +190,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
     if (page.worktrees_state == .requested or page.worktrees_state == .idle or
         (page.worktrees_state == .busy and page.worktrees_len == 0))
     {
-        _ = try ymui.label(
+        _ = try titan.label(
             ctx,
             @src(),
             "Looking for worktrees…",
@@ -200,7 +200,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
     }
     const items = page.worktrees();
     if (items.len == 0) {
-        _ = try ymui.label(
+        _ = try titan.label(
             ctx,
             @src(),
             "No worktrees besides the projects themselves",
@@ -229,7 +229,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
             ) catch "Remove finished worktrees?";
             _ = try SettingsRow.new(confirm_title).tag("storage_wt_confirm").begin(ctx, @src());
             defer SettingsRow.end(ctx);
-            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+            if (try titan.Button.wide(ctx, @src(), "Remove", .{
                 .tag = "wt_yes",
                 .disabled = busy,
             }) and !busy) {
@@ -240,7 +240,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
                 if (page.cleanup_len > 0) page.worktrees_state = .busy;
                 ctx.refresh(@src());
             }
-            if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "wt_no" })) {
+            if (try titan.Button.wide(ctx, @src(), "Cancel", .{ .tag = "wt_no" })) {
                 page.confirm_finished = false;
                 ctx.refresh(@src());
             }
@@ -251,7 +251,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
                 "Remove {d} finished ({s})",
                 .{ done_n, size_str },
             ) catch "Remove finished";
-            if (try ymui.Button.wide(ctx, @src(), label, .{
+            if (try titan.Button.wide(ctx, @src(), label, .{
                 .tag = "wt_all",
                 .disabled = busy,
             }) and !busy) {
@@ -261,7 +261,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
         }
     }
     for (items, 0..) |entry, i| {
-        const key: ymui.id.Key = .{ .number = i };
+        const key: titan.id.Key = .{ .number = i };
         var idle_buf: [24]u8 = undefined;
         const idle_str = disk_idle(&idle_buf, entry.idle_s);
         var state_buf: [256]u8 = undefined;
@@ -276,7 +276,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
         _ = try SettingsRow.new(entry.path()).key(key).description(state_str).begin(ctx, @src());
         defer SettingsRow.end(ctx);
         var size_buf: [32]u8 = undefined;
-        _ = try ymui.label(ctx, @src(), size_text(&size_buf, entry.size), .{
+        _ = try titan.label(ctx, @src(), size_text(&size_buf, entry.size), .{
             .key = key,
             .role = .small,
             .color = .muted,
@@ -284,7 +284,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
         if (entry.clean and !entry.in_use and !busy) {
             var tag_buf: [24]u8 = undefined;
             const rm_tag = std.mem.print(&tag_buf, "wt_rm_{d}", .{i}) catch "wt_rm";
-            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+            if (try titan.Button.wide(ctx, @src(), "Remove", .{
                 .key = key,
                 .tag = rm_tag,
             })) {
@@ -293,7 +293,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
                 ctx.refresh(@src());
             }
         } else {
-            _ = try ymui.label(ctx, @src(), "in use", .{
+            _ = try titan.label(ctx, @src(), "in use", .{
                 .key = key,
                 .role = .small,
                 .color = .faint_text,
@@ -311,8 +311,8 @@ pub fn disk_idle(buffer: *[24]u8, seconds: i64) []const u8 {
     return std.mem.print(buffer, "{d} d", .{@divTrunc(s, 86400)}) catch "2 d";
 }
 
-fn row(page: *StoragePage, ctx: *ymui.Context, item: Item, size: ?Size) ymui.context.Error!void {
-    const key: ymui.id.Key = .{ .number = @backingInt(item) };
+fn row(page: *StoragePage, ctx: *titan.Context, item: Item, size: ?Size) titan.context.Error!void {
+    const key: titan.id.Key = .{ .number = @backingInt(item) };
     _ = try SettingsRow.new(switch (item) {
         .sessions => "Sessions",
         .pastes => "Pasted texts",
@@ -332,14 +332,14 @@ fn row(page: *StoragePage, ctx: *ymui.Context, item: Item, size: ?Size) ymui.con
         .unreadable => "Cannot read folder",
         .limit => "Folder exceeds scan limit",
     } else "Measuring…";
-    _ = try ymui.label(ctx, @src(), value, .{ .key = key, .role = .small, .color = .muted });
+    _ = try titan.label(ctx, @src(), value, .{ .key = key, .role = .small, .color = .muted });
     const bytes: u64 = if (size) |found| switch (found) {
         .bytes => |bytes| bytes,
         else => 0,
     } else 0;
     const exists = if (size) |found| found != .missing else false;
     if (item == .pastes and bytes > 0) {
-        if (try ymui.Button.wide(ctx, @src(), "Delete", .{ .tag = "storage_delete" })) {
+        if (try titan.Button.wide(ctx, @src(), "Delete", .{ .tag = "storage_delete" })) {
             page.drop = true;
             ctx.refresh(@src());
         }
@@ -349,7 +349,7 @@ fn row(page: *StoragePage, ctx: *ymui.Context, item: Item, size: ?Size) ymui.con
             .sessions => "storage_show_sessions",
             .pastes => "storage_show_pastes",
         };
-        if (try ymui.Button.wide(ctx, @src(), "Show", .{ .key = key, .tag = tag })) {
+        if (try titan.Button.wide(ctx, @src(), "Show", .{ .key = key, .tag = tag })) {
             page.show = item;
             ctx.refresh(@src());
         }

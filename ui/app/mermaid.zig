@@ -1,11 +1,11 @@
 //! Bounded flowcharts and sequence diagrams for a Markdown fence.
 const std = @import("std");
-const ymui = @import("ymui");
-const Canvas = ymui.Canvas;
+const titan = @import("titan");
+const Canvas = titan.Canvas;
 const Point = Canvas.Point;
 const Rect = Canvas.Rect;
-const Size = ymui.metrics.Size;
-const Color = ymui.command.ColorToken;
+const Size = titan.metrics.Size;
+const Color = titan.command.ColorToken;
 
 pub const BYTES_MAX = 8192;
 const NAMES_MAX = 24;
@@ -36,7 +36,7 @@ const Statements = struct {
 };
 
 /// Measure with a null canvas; otherwise center the same geometry in the available width.
-pub fn draw(ctx: *const ymui.Context, source: []const u8, options: Options) Error!Size {
+pub fn draw(ctx: *const titan.Context, source: []const u8, options: Options) Error!Size {
     if (source.len > BYTES_MAX) return error.DiagramTooLarge;
     var input: Statements = .{ .lines = std.mem.tokenizeAny(u8, source, "\n;") };
     var header = std.mem.tokenizeAny(u8, input.next() orelse return error.InvalidDiagram, " \t");
@@ -671,7 +671,7 @@ fn sequence_step(paint: Paint, layout: SequenceLayout, y: f32, step: Step) Canva
 }
 
 const Paint = struct {
-    ctx: *const ymui.Context,
+    ctx: *const titan.Context,
     canvas: ?Canvas,
     unit: f32,
 

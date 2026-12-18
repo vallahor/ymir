@@ -2,11 +2,11 @@
 //! and the palette notices under licenses/. The build installs the full notices separately.
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
-const Clipboard = ymui.components.Clipboard;
-const Collapsible = ymui.components.Collapsible;
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const titan = @import("titan");
+const Clipboard = titan.components.Clipboard;
+const Collapsible = titan.components.Collapsible;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 const wire = @import("ymir_client").wire;
 
 /// The longest executable path that the About page keeps.
@@ -161,11 +161,11 @@ pub fn copy_summary(buf: []u8, info: AboutInfo) []const u8 {
 /// disclosures for third-party licenses and tree-sitter grammars.
 /// Returns true when Show in Finder was clicked.
 pub fn draw_full(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     info: AboutInfo,
     host_grammars: *const Grammars,
     state: *State,
-) ymui.context.Error!bool {
+) titan.context.Error!bool {
     var reveal_clicked = false;
     try SectionHeader.new("About").tag("settings_page").show(ctx, @src());
 
@@ -191,7 +191,7 @@ pub fn draw_full(
     else
         "~/.ymir";
     _ = try SettingsRow.new("Data folder").description(state_shown).begin(ctx, @src());
-    if (try ymui.Button.wide(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
+    if (try titan.Button.wide(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
         reveal_clicked = true;
     }
     SettingsRow.end(ctx);
@@ -247,7 +247,7 @@ pub fn draw_full(
 
 /// A grammar row: "name · version · licence" with the repository under it.
 /// reference: src/gui/app_settings_nav.odin:521-527.
-fn grammar_row(ctx: *ymui.Context, key: u32, g: GrammarLicense) ymui.context.Error!void {
+fn grammar_row(ctx: *titan.Context, key: u32, g: GrammarLicense) titan.context.Error!void {
     var row_buf: [192]u8 = undefined;
     const lic = if (g.licence.len > 0) g.licence else "?";
     const label = std.mem.print(&row_buf, "{s} · {s} · {s}", .{
@@ -276,9 +276,9 @@ test "settings about: home_short shortens paths under home directory" {
 
 test "settings about: draw_full starts compact and expands licenses and grammars on demand" {
     const gpa = std.testing.allocator;
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1400 }, 1));
     defer t.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     const grammars = [_]GrammarLicense{
         .{
@@ -293,8 +293,8 @@ test "settings about: draw_full starts compact and expands licenses and grammars
         info: AboutInfo,
         state: State = .{},
         revealed: bool = false,
-        pub fn run(h: *@This(), c: *ymui.Context) ymui.context.Error!void {
-            const column = try ymui.elements.open(c).begin_and_close(c, ymui.elements.div()
+        pub fn run(h: *@This(), c: *titan.Context) titan.context.Error!void {
+            const column = try titan.elements.open(c).begin_and_close(c, titan.elements.div()
                 .at(@src()).flex_col().w(.grow).h(.grow));
             defer column.end(c);
             if (try draw_full(c, h.info, &.{}, &h.state)) h.revealed = true;

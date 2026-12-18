@@ -4,19 +4,19 @@
 //! Raw secrets are never stored in display state or drawn to the UI buffer.
 
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
-const PageColumn = ymui.components.PageColumn;
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const PageColumn = titan.components.PageColumn;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 
 const wire = ymir_client.wire;
-const TextBuffer = ymui.TextField.TextBuffer;
+const TextBuffer = titan.TextField.TextBuffer;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 pub const SLOTS_MAX: usize = 64;
 pub const RULES_MAX: usize = 64;
@@ -170,9 +170,9 @@ pub const Pool = struct {
     message_len: u8 = 0,
     message_is_error: bool = false,
 
-    field_ids: [FIELD_COUNT]ymui.Id = @splat(.none),
+    field_ids: [FIELD_COUNT]titan.Id = @splat(.none),
 
-    pub fn has_focused_field(pool: *const Pool, focus: ymui.Id) bool {
+    pub fn has_focused_field(pool: *const Pool, focus: titan.Id) bool {
         if (!pool.expanded or focus == .none) return false;
         for (pool.field_ids) |fid| {
             if (fid == focus) return true;
@@ -384,7 +384,7 @@ fn copy_bounded(dst: []u8, src: []const u8) u8 {
 }
 
 /// Draws the collapsible "Credential pool & failover" section at the bottom of Providers.
-pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
+pub fn draw(ctx: *titan.Context, pool: *Pool) Error!void {
     const toggle_label = if (pool.expanded)
         "Hide credential pool & failover"
     else
@@ -392,7 +392,7 @@ pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
 
     const toggle_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
         .items_center());
-    if (try ymui.Button.wide(ctx, @src(), toggle_label, .{
+    if (try titan.Button.wide(ctx, @src(), toggle_label, .{
         .tag = "pool_toggle",
         .variant = .subtle,
     })) {
@@ -421,7 +421,7 @@ pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 
     if (!pool.loaded) {
-        _ = try ymui.label(ctx, @src(), "Loading credential pool…", .{
+        _ = try titan.label(ctx, @src(), "Loading credential pool…", .{
             .tag = "pool_loading",
             .color = .muted,
             .wrap = .none,
@@ -496,8 +496,8 @@ pub fn format_slot_description(slot: *const SlotRow, now_ms: i64, buf: []u8) []c
     return writer.buffered();
 }
 
-fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
-    _ = try ymui.label(ctx, @src(), "Credential slots", .{
+fn draw_slots(ctx: *titan.Context, pool: *Pool) Error!void {
+    _ = try titan.label(ctx, @src(), "Credential slots", .{
         .role = .small,
         .color = .accent,
     });
@@ -521,7 +521,7 @@ fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
         defer SettingsRow.end(ctx);
 
         if (slot.auth_failed) {
-            if (try ymui.Button.wide(ctx, @src(), "Clear auth", .{
+            if (try titan.Button.wide(ctx, @src(), "Clear auth", .{
                 .key = .{ .number = idx },
                 .tag = "pool_slot_clear_auth",
                 .variant = .subtle,
@@ -531,7 +531,7 @@ fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
                 ctx.refresh(@src());
             }
         }
-        if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+        if (try titan.Button.wide(ctx, @src(), "Remove", .{
             .key = .{ .number = idx },
             .tag = "pool_slot_remove",
             .variant = .subtle,
@@ -543,8 +543,8 @@ fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 }
 
-fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
-    _ = try ymui.label(ctx, @src(), "Add credential slot", .{
+fn draw_add_slot_form(ctx: *titan.Context, pool: *Pool) Error!void {
+    _ = try titan.label(ctx, @src(), "Add credential slot", .{
         .role = .small,
         .color = .accent,
     });
@@ -617,7 +617,7 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
         .items_center());
     defer row.end(ctx);
-    if (try ymui.Button.wide(ctx, @src(), "Add slot", .{
+    if (try titan.Button.wide(ctx, @src(), "Add slot", .{
         .tag = "pool_add_slot",
         .variant = .secondary,
         .disabled = pool.asked,
@@ -625,7 +625,7 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
         pool.submit_add_slot();
         ctx.refresh(@src());
     }
-    if (try ymui.Button.wide(ctx, @src(), "Import env keys", .{
+    if (try titan.Button.wide(ctx, @src(), "Import env keys", .{
         .tag = "pool_import_env",
         .variant = .subtle,
         .disabled = pool.asked,
@@ -635,7 +635,7 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 }
 
-fn draw_slot_kind_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
+fn draw_slot_kind_selector(ctx: *titan.Context, pool: *Pool) Error!void {
     _ = try SettingsRow.new("Kind")
         .key(.{ .text = "pool_slot_kind" })
         .description("Authentication backing type for this slot")
@@ -645,7 +645,7 @@ fn draw_slot_kind_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
     const kinds = [_]wire.PoolSlotKind{ .api_key, .oauth_token, .cli_account };
     for (kinds, 0..) |kind, idx| {
         const selected = pool.slot_kind == kind;
-        if (try ymui.Button.wide(ctx, @src(), kind_label(kind), .{
+        if (try titan.Button.wide(ctx, @src(), kind_label(kind), .{
             .key = .{ .number = idx },
             .tag = @tagName(kind),
             .on = selected,
@@ -656,8 +656,8 @@ fn draw_slot_kind_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 }
 
-fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
-    _ = try ymui.label(ctx, @src(), "Failover rules", .{
+fn draw_failover_rules(ctx: *titan.Context, pool: *Pool) Error!void {
+    _ = try titan.label(ctx, @src(), "Failover rules", .{
         .role = .small,
         .color = .accent,
     });
@@ -697,7 +697,7 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
                 .begin(ctx, @src());
             defer SettingsRow.end(ctx);
 
-            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+            if (try titan.Button.wide(ctx, @src(), "Remove", .{
                 .key = .{ .number = idx },
                 .tag = "pool_rule_remove",
                 .variant = .subtle,
@@ -774,7 +774,7 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
         .items_center());
     defer row.end(ctx);
-    if (try ymui.Button.wide(ctx, @src(), "Add rule", .{
+    if (try titan.Button.wide(ctx, @src(), "Add rule", .{
         .tag = "pool_add_rule",
         .variant = .subtle,
         .disabled = pool.asked,
@@ -784,7 +784,7 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 }
 
-fn draw_rule_scope_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
+fn draw_rule_scope_selector(ctx: *titan.Context, pool: *Pool) Error!void {
     _ = try SettingsRow.new("Scope")
         .key(.{ .text = "pool_rule_scope" })
         .description("Rule match level (slot, batch, or model_effort)")
@@ -793,7 +793,7 @@ fn draw_rule_scope_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
 
     const scopes = [_]wire.PoolScopeKind{ .slot, .batch, .model_effort };
     for (scopes, 0..) |scope, idx| {
-        if (try ymui.Button.wide(ctx, @src(), @tagName(scope), .{
+        if (try titan.Button.wide(ctx, @src(), @tagName(scope), .{
             .key = .{ .number = idx },
             .tag = @tagName(scope),
             .on = pool.rule_scope == scope,
@@ -804,7 +804,7 @@ fn draw_rule_scope_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 }
 
-fn draw_rule_effort_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
+fn draw_rule_effort_selector(ctx: *titan.Context, pool: *Pool) Error!void {
     _ = try SettingsRow.new("Target effort")
         .key(.{ .text = "pool_rule_effort" })
         .description("Effort ceiling for this fallback target")
@@ -813,7 +813,7 @@ fn draw_rule_effort_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
 
     const efforts = [_]wire.PoolEffort{ .low, .medium, .high, .xhigh };
     for (efforts, 0..) |effort, idx| {
-        if (try ymui.Button.wide(ctx, @src(), @tagName(effort), .{
+        if (try titan.Button.wide(ctx, @src(), @tagName(effort), .{
             .key = .{ .number = idx },
             .tag = @tagName(effort),
             .on = pool.rule_effort == effort,
@@ -824,8 +824,8 @@ fn draw_rule_effort_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 }
 
-fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
-    _ = try ymui.label(ctx, @src(), "Safety rails (SafetyCap)", .{
+fn draw_safety_rails(ctx: *titan.Context, pool: *Pool) Error!void {
+    _ = try titan.label(ctx, @src(), "Safety rails (SafetyCap)", .{
         .role = .small,
         .color = .accent,
     });
@@ -839,7 +839,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
 
         const efforts = [_]wire.PoolEffort{ .low, .medium, .high, .xhigh };
         for (efforts, 0..) |effort, idx| {
-            if (try ymui.Button.wide(ctx, @src(), @tagName(effort), .{
+            if (try titan.Button.wide(ctx, @src(), @tagName(effort), .{
                 .key = .{ .number = idx },
                 .tag = @tagName(effort),
                 .on = pool.max_effort == effort,
@@ -858,7 +858,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
         defer SettingsRow.end(ctx);
 
         const label = if (pool.allow_provider_escalation) "On" else "Off";
-        _ = try ymui.Toggle.draw(
+        _ = try titan.Toggle.draw(
             ctx,
             @src(),
             label,
@@ -875,7 +875,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
         defer SettingsRow.end(ctx);
 
         const label = if (pool.allow_cross_tier_model_escalation) "On" else "Off";
-        _ = try ymui.Toggle.draw(
+        _ = try titan.Toggle.draw(
             ctx,
             @src(),
             label,
@@ -887,7 +887,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
         .items_center());
     defer row.end(ctx);
-    if (try ymui.Button.wide(ctx, @src(), "Save safety rails", .{
+    if (try titan.Button.wide(ctx, @src(), "Save safety rails", .{
         .tag = "pool_save_cap",
         .variant = .secondary,
         .disabled = pool.asked,
@@ -898,7 +898,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
 }
 
 fn pool_field(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     pool: *Pool,
     slot: usize,
     title: []const u8,
@@ -913,7 +913,7 @@ fn pool_field(
     defer SettingsRow.end(ctx);
 
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
-    const typed = try ymui.TextField.new(.{ .text = tag }).value(&buffer)
+    const typed = try titan.TextField.new(.{ .text = tag }).value(&buffer)
         .tag(tag)
         .placeholder(hint)
         .presentation(if (mask) .password else .plain)
@@ -930,7 +930,7 @@ const testing = std.testing;
 const PoolProbe = struct {
     pool: *Pool,
 
-    pub fn run(probe: PoolProbe, ctx: *ymui.Context) Error!void {
+    pub fn run(probe: PoolProbe, ctx: *titan.Context) Error!void {
         _ = try PageColumn.new().max_width(null).begin(ctx, @src());
         defer PageColumn.end(ctx);
         try draw(ctx, probe.pool);
@@ -940,9 +940,9 @@ const PoolProbe = struct {
 test "settings_pool: collapsed by default, expands, masks hints, and dispatches CRUD calls" {
     // no reference test: new Settings > Providers credential pool UI section
     var pool: Pool = .{};
-    const ctx = try ymui.Context.create(testing.allocator, .{});
+    const ctx = try titan.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    var screen: ymui.testing.Testing = .init(testing.allocator, .cells(100, 60));
+    var screen: titan.testing.Testing = .init(testing.allocator, .cells(100, 60));
     defer screen.deinit();
     const probe: PoolProbe = .{ .pool = &pool };
 

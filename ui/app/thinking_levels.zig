@@ -2,15 +2,15 @@
 //! rows (General, Project, Subagents).
 //! reference: src/gui/app_thinking_levels.odin:19-200
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const controls = @import("settings_controls.zig");
-const SettingsRow = ymui.components.SettingsRow;
+const SettingsRow = titan.components.SettingsRow;
 
-const Context = ymui.Context;
+const Context = titan.Context;
 const assert = std.debug.assert;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 pub const THINKING_SELECT_W: f32 = 240;
 pub const THINKING_VIEW_MS: u64 = 1000;
@@ -263,7 +263,7 @@ pub fn thinking_select(
     var list: SelectList = .{};
     list.build(inherit_label, current);
     var selected: u32 = list.active orelse std.math.maxInt(u32);
-    const result = try ymui.components.Select.new(&selected, list.labels[0..list.count])
+    const result = try titan.components.Select.new(&selected, list.labels[0..list.count])
         .tag(tag)
         .width(controls.capped_px(ctx, THINKING_SELECT_W, 20))
         .tab_navigates(true)

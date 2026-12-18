@@ -11,16 +11,16 @@ const std = @import("std");
 const builtin = @import("builtin");
 const state_file = @import("state.zig");
 const status_format = @import("status_format.zig");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const ymir_client = @import("ymir_client");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 
 const wire = ymir_client.wire;
-const themes = ymui.themes;
-const Context = ymui.Context;
+const themes = titan.themes;
+const Context = titan.Context;
 const Usage = @import("ymir_client").ProviderUsage;
 const usage_view = @import("usage_view.zig");
 const subagent_activity = @import("subagent_activity.zig");
@@ -242,7 +242,7 @@ pub const GateState = enum(u8) { ok, no_gate, unverified, pending };
 
 pub const ModeChip = struct {
     text: []const u8,
-    color: ymui.command.ColorToken,
+    color: titan.command.ColorToken,
 };
 
 /// Per-session Full-access highlight timer (`app_header.odin:787`): leaving and re-entering
@@ -330,7 +330,7 @@ pub const Status = struct {
     pub const Action = StatusMore.Action;
 
     more: StatusMore = .{},
-    row_id: ymui.Id = .none,
+    row_id: titan.Id = .none,
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
     model_known: bool = false,
@@ -352,7 +352,7 @@ pub const Status = struct {
     cache_write: i64 = 0,
     /// The context popover above the ring shows; `context_card` is its card.
     context_open: bool = false,
-    context_card: ymui.Id = .none,
+    context_card: titan.Id = .none,
     /// True while a compaction or session switch blocks Compact even when no turn runs.
     compact_blocked: bool = false,
     /// Held mail waiting for Continue (cleared on click or when the host reports 0).
@@ -735,13 +735,13 @@ pub const Status = struct {
         status: *Status,
         ctx: *Context,
         text: []const u8,
-        small: ymui.element.LabelOptions,
-        key: ymui.id.Key,
+        small: titan.element.LabelOptions,
+        key: titan.id.Key,
     ) Error!void {
         var part = small;
         part.key = key;
         part.tag = "status_cost";
-        const id = try ymui.label(ctx, @src(), text, part);
+        const id = try titan.label(ctx, @src(), text, part);
         const tree = status.tree_cost orelse {
             if (status.cost_popover.open or status.cost_popover.card != .none) {
                 status.cost_popover.reset();
@@ -789,7 +789,7 @@ pub const Status = struct {
     ) Error!StatusMore.Action {
         var leading: f32 = 0;
         const pixels = ctx.metrics.unit == .pixel;
-        const gap_token: ymui.metrics.Space = if (pixels) .row_gap else .sm;
+        const gap_token: titan.metrics.Space = if (pixels) .row_gap else .sm;
         const gap: f32 = @floatFromInt(ctx.metrics.space(gap_token));
         const line = ctx.metrics.line;
         status.row_id = try ctx.make_id(@src(), .none);
@@ -803,27 +803,27 @@ pub const Status = struct {
         else
             face);
         if (running and status.terminal_focused) {
-            const glyph = spinner_glyph(ymui.animation.step_at(ctx, @src(), SPIN_MS));
-            const spinner: ymui.element.LabelOptions = .{
+            const glyph = spinner_glyph(titan.animation.step_at(ctx, @src(), SPIN_MS));
+            const spinner: titan.element.LabelOptions = .{
                 .tag = "spinner",
                 .role = if (pixels) .small else .ui,
                 .color = .accent,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), glyph, spinner);
+            _ = try titan.label(ctx, @src(), glyph, spinner);
             if (more_skills != null) leading += ctx.text_size(spinner.role, glyph).width + gap;
         }
         if (status.no_key) {
-            const options: ymui.element.LabelOptions = .{
+            const options: titan.element.LabelOptions = .{
                 .tag = "status_no_key",
                 .role = if (pixels) .small else .ui,
                 .color = .warning,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), "no key", options);
+            _ = try titan.label(ctx, @src(), "no key", options);
             if (more_skills != null) leading += ctx.text_size(options.role, "no key").width + gap;
         }
-        const small: ymui.element.LabelOptions = .{
+        const small: titan.element.LabelOptions = .{
             .role = .small,
             .color = if (pixels) .faint_text else .muted,
             .wrap = .none,
@@ -856,7 +856,7 @@ pub const Status = struct {
         } else if (status.context_window > 0) {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
             const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
-            _ = try ymui.label(ctx, @src(), tokens, small);
+            _ = try titan.label(ctx, @src(), tokens, small);
             if (more_skills != null) leading += ctx.text_size(.small, tokens).width + gap;
         }
         // Reserve the handle before placing the optional totals. Keep their order. When the
@@ -896,7 +896,7 @@ pub const Status = struct {
                     );
                 } else {
                     status.more = .{};
-                    if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
+                    if (ctx.metrics.unit == .cell) _ = try titan.label(ctx, @src(), "…", small);
                 }
             }
             if (i == count) break;
@@ -905,11 +905,11 @@ pub const Status = struct {
             } else {
                 var part = small;
                 part.key = .{ .number = @intCast(i) };
-                _ = try ymui.label(ctx, @src(), totals[i], part);
+                _ = try titan.label(ctx, @src(), totals[i], part);
             }
             leading += widths[i];
         }
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         if (!pixels) {
             if (skills) |button| {
                 if (try draw_skills_chip(ctx, button)) action = .skills;
@@ -1008,7 +1008,7 @@ pub const Status = struct {
         skills: ?SkillsButton,
         running: bool,
     ) Error!StatusMore.Action {
-        const small: ymui.element.LabelOptions = .{
+        const small: titan.element.LabelOptions = .{
             .role = .small,
             .color = .faint_text,
             .wrap = .none,
@@ -1069,7 +1069,7 @@ pub const Status = struct {
                 var label = small;
                 label.key = .{ .number = index };
                 const text = status.format_text(&buffer, kind, line.text(index)).?;
-                _ = try ymui.label(ctx, @src(), text, label);
+                _ = try titan.label(ctx, @src(), text, label);
             }
         }
         if (!more_drawn) status.more = .{};
@@ -1121,11 +1121,11 @@ pub const Status = struct {
     fn draw_ring_part(
         status: *Status,
         ctx: *Context,
-        key: ymui.id.Key,
+        key: titan.id.Key,
         running: bool,
     ) Error!StatusMore.Action {
         const id = try ctx.make_id(@src(), key);
-        const hit = try ymui.element.interact(ctx, @src(), id, .{});
+        const hit = try titan.element.interact(ctx, @src(), id, .{});
         if (hit.fired()) {
             status.context_open = !status.context_open;
             ctx.refresh(@src());
@@ -1146,7 +1146,7 @@ pub const Status = struct {
     }
 
     /// A press outside the ring and its card closes the card.
-    fn close_on_press_outside(status: *Status, ctx: *Context, ring: ymui.Id) void {
+    fn close_on_press_outside(status: *Status, ctx: *Context, ring: titan.Id) void {
         const chip = ctx.box_of(ring) orelse return;
         const card = ctx.box_of(status.context_card) orelse return;
         for (ctx.frame_events()) |event| {
@@ -1169,8 +1169,8 @@ pub const Status = struct {
     fn draw_context_popup(
         status: *Status,
         ctx: *Context,
-        chip: ymui.metrics.Rect,
-        row: ymui.metrics.Rect,
+        chip: titan.metrics.Rect,
+        row: titan.metrics.Rect,
         running: bool,
     ) Error!StatusMore.Action {
         const scale = ctx.metrics.line / 20;
@@ -1185,7 +1185,7 @@ pub const Status = struct {
         const rows_height = @as(f32, @floatFromInt(count)) * row_height;
         const height = rows_height + button_height + 3 * pad;
         const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
-        status.context_card = try ymui.Overlay.new()
+        status.context_card = try titan.Overlay.new()
             .layer(.menu)
             .origin(.{ .x = x, .y = row.y - 4 * scale - height })
             .card(.{
@@ -1204,21 +1204,21 @@ pub const Status = struct {
                 .fill = .surface,
             })
             .begin(ctx, @src());
-        defer ymui.Overlay.end(ctx);
+        defer titan.Overlay.end(ctx);
         for (labels[0..count], values[0..count], 0..) |label, value, index| {
-            const key: ymui.id.Key = .{ .number = index };
+            const key: titan.id.Key = .{ .number = index };
             const row_id = try ctx.make_id(@src(), key);
             const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow)
                 .h(.{ .fixed = row_height }).items_center());
             defer line.end(ctx);
-            _ = try ymui.label(ctx, @src(), label, .{
+            _ = try titan.label(ctx, @src(), label, .{
                 .key = key,
                 .role = .small,
                 .color = .faint_text,
                 .wrap = .none,
             });
-            try ymui.spacer(ctx, @src(), .none);
-            _ = try ymui.label(ctx, @src(), value, .{ .key = key, .color = .text, .wrap = .none });
+            try titan.spacer(ctx, @src(), .none);
+            _ = try titan.label(ctx, @src(), value, .{ .key = key, .color = .text, .wrap = .none });
         }
         try kit.Gap.put_h(ctx, @src(), pad);
         const busy = running or status.compact_blocked;
@@ -1235,7 +1235,7 @@ pub const Status = struct {
                 const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                     .w(.{ .fixed = half }));
                 defer box.end(ctx);
-                compact = try ymui.Button.draw(ctx, @src(), "Compact", .{
+                compact = try titan.Button.draw(ctx, @src(), "Compact", .{
                     .tag = "status_ctx_compact",
                     .size = .medium,
                     .disabled = busy,
@@ -1247,17 +1247,17 @@ pub const Status = struct {
                 const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                     .w(.{ .fixed = half }));
                 defer box.end(ctx);
-                compress = try ymui.Button.draw(ctx, @src(), "Compress", .{
+                compress = try titan.Button.draw(ctx, @src(), "Compress", .{
                     .tag = "status_ctx_compress",
                     .size = .medium,
                     .full_width = true,
                 });
             }
             if (ctx.find_tag("status_ctx_compress")) |button| {
-                try ymui.Tooltip.new(button).text(COMPRESS_TIP).side(.above).show(ctx);
+                try titan.Tooltip.new(button).text(COMPRESS_TIP).side(.above).show(ctx);
             }
         } else {
-            compact = try ymui.Button.draw(ctx, @src(), "Compact", .{
+            compact = try titan.Button.draw(ctx, @src(), "Compact", .{
                 .tag = "status_ctx_compact",
                 .size = .medium,
                 .disabled = busy,
@@ -1266,7 +1266,7 @@ pub const Status = struct {
         }
         if (busy) {
             if (ctx.find_tag("status_ctx_compact")) |button| {
-                try ymui.Tooltip.new(button)
+                try titan.Tooltip.new(button)
                     .text("Wait until the run has finished")
                     .side(.above)
                     .show(ctx);
@@ -1343,34 +1343,34 @@ pub fn draw_context_ring(ctx: *Context, percent: ?f64, text: []const u8) Error!v
     const diameter = RING_PX * scale;
     const color = ring_color(percent);
     {
-        const canvas = try ymui.canvas_begin(ctx, @src(), .{
+        const canvas = try titan.canvas_begin(ctx, @src(), .{
             .tag = "status_ctx_ring",
             .width = .{ .fixed = diameter },
             .height = .{ .fixed = diameter },
         });
-        defer ymui.canvas_end(ctx);
+        defer titan.canvas_end(ctx);
         const thick = @max(2.5 * scale, 1);
-        const center: ymui.Canvas.Point = .{ .x = diameter / 2, .y = diameter / 2 };
+        const center: titan.Canvas.Point = .{ .x = diameter / 2, .y = diameter / 2 };
         const radius = diameter / 2 - thick / 2;
-        const track: ymui.Canvas.LineOptions = .{ .color = .border_focus, .width = thick };
+        const track: titan.Canvas.LineOptions = .{ .color = .border_focus, .width = thick };
         try canvas.arc(center, radius, 0, std.math.tau, track);
         const used: f32 = @floatCast(std.math.clamp(percent orelse 0, 0, 100));
         if (used > 0) {
             // A sliver shows that something is used.
             const sweep = @max(used / 100, 0.04) * std.math.tau;
-            const fill: ymui.Canvas.LineOptions = .{ .color = color, .width = thick };
+            const fill: titan.Canvas.LineOptions = .{ .color = color, .width = thick };
             try canvas.arc(center, radius, -std.math.pi / 2.0, sweep, fill);
         }
     }
     try kit.Gap.put_w(ctx, @src(), RING_GAP_PX * scale);
-    const label: ymui.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
-    _ = try ymui.label(ctx, @src(), text, label);
+    const label: titan.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
+    _ = try titan.label(ctx, @src(), text, label);
 }
 
 /// Hover state for the status bar cost breakdown popover.
 pub const CostPopover = struct {
     open: bool = false,
-    card: ymui.Id = .none,
+    card: titan.Id = .none,
 
     pub fn reset(popover: *CostPopover) void {
         popover.* = .{};
@@ -1390,9 +1390,9 @@ fn cost_share(part: f64, total: f64) f32 {
 fn draw_cost_popup(
     ctx: *Context,
     tree: wire.TreeCost,
-    chip: ymui.metrics.Rect,
-    row: ymui.metrics.Rect,
-) Error!ymui.Id {
+    chip: titan.metrics.Rect,
+    row: titan.metrics.Rect,
+) Error!titan.Id {
     const gap = ctx.metrics.px(6, 0);
     const pad = ctx.metrics.gap(.md);
     const row_pad = ctx.metrics.gap(.xs);
@@ -1402,7 +1402,7 @@ fn draw_cost_popup(
     const section_gap = ctx.metrics.gap(.row_gap);
     const note_gap = ctx.metrics.gap(.sm);
     const slop = ctx.metrics.px(1, 0);
-    const faint: ymui.element.LabelOptions = .{
+    const faint: titan.element.LabelOptions = .{
         .role = .small,
         .color = .faint_text,
         .wrap = .none,
@@ -1415,7 +1415,7 @@ fn draw_cost_popup(
         label: []const u8,
         amount: f64,
         share: f32,
-        color: ymui.command.ColorToken,
+        color: titan.command.ColorToken,
     };
     const breakdown = [_]BreakdownRow{
         .{
@@ -1495,9 +1495,9 @@ fn draw_cost_popup(
             div().w(.grow).h(.{ .fixed = small_height }).items_center(),
         );
         defer head.end(ctx);
-        _ = try ymui.label(ctx, @src(), "Session cost", faint);
+        _ = try titan.label(ctx, @src(), "Session cost", faint);
         try head.lower(ctx, div().w(.grow).h(.grow));
-        _ = try ymui.label(ctx, @src(), total_text, faint);
+        _ = try titan.label(ctx, @src(), total_text, faint);
     }
     try kit.Gap.put_h(ctx, @src(), gap);
 
@@ -1517,7 +1517,7 @@ fn draw_cost_popup(
     }
     if (unpriced_note) |note| {
         try kit.Gap.put_h(ctx, @src(), note_gap);
-        _ = try ymui.label(ctx, @src(), note, faint);
+        _ = try titan.label(ctx, @src(), note, faint);
     }
     return card.id;
 }
@@ -1527,19 +1527,19 @@ fn draw_cost_bar(
     ctx: *Context,
     index: usize,
     fraction: f32,
-    color: ymui.command.ColorToken,
-    size: ymui.metrics.Size,
+    color: titan.command.ColorToken,
+    size: titan.metrics.Size,
 ) Error!void {
     if (size.width <= 0 or size.height <= 0) return;
-    const canvas = try ymui.canvas_begin(ctx, @src(), .{
+    const canvas = try titan.canvas_begin(ctx, @src(), .{
         .key = .{ .number = index },
         .width = .{ .fixed = size.width },
         .height = .{ .fixed = size.height },
     });
-    defer ymui.canvas_end(ctx);
+    defer titan.canvas_end(ctx);
     const track_height = ctx.metrics.px(6, 0);
     const radius = track_height / 2;
-    const track: ymui.metrics.Rect = .{
+    const track: titan.metrics.Rect = .{
         .y = (size.height - track_height) / 2,
         .width = size.width,
         .height = track_height,
@@ -1568,7 +1568,7 @@ fn count_text(buffer: *[PART_BYTES_MAX]u8, count: i64) []const u8 {
 }
 
 /// Dim under 70 %, warning under 90 %, danger above.
-pub fn ring_color(percent: ?f64) ymui.command.ColorToken {
+pub fn ring_color(percent: ?f64) titan.command.ColorToken {
     const value = percent orelse 0;
     if (value < 70) return .muted;
     if (value < 90) return .warning;
@@ -1581,7 +1581,7 @@ fn skills_chip_label(buffer: *[PART_BYTES_MAX]u8, button: SkillsButton) []const 
 
 fn draw_skills_chip(ctx: *Context, button: SkillsButton) Error!bool {
     var chip: SkillsChip = .{ .button = button };
-    try ymui.elements.mount(ctx, SkillsChip, &chip, SkillsChip.render);
+    try titan.elements.mount(ctx, SkillsChip, &chip, SkillsChip.render);
     return chip.clicked;
 }
 
@@ -1591,11 +1591,11 @@ const SkillsChip = struct {
     clicked: bool = false,
     buffer: [PART_BYTES_MAX]u8 = undefined,
 
-    const Cx = ymui.elements.Cx(SkillsChip);
+    const Cx = titan.elements.Cx(SkillsChip);
 
-    fn render(chip: *SkillsChip, window: *ymui.elements.Window, cx: *Cx) ymui.elements.Element {
+    fn render(chip: *SkillsChip, window: *titan.elements.Window, cx: *Cx) titan.elements.Element {
         const pixels = window.context().metrics.unit == .pixel;
-        return ymui.Tag.chip("status_skills", skills_chip_label(&chip.buffer, chip.button))
+        return titan.Tag.chip("status_skills", skills_chip_label(&chip.buffer, chip.button))
             .tag("status_skills")
             .text_role(if (pixels) .small else .ui)
             .selected(chip.button.open)

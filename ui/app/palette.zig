@@ -14,7 +14,7 @@
 //! under the cursor shows at once (`preview`); Escape from the themes ends the preview.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const status_file = @import("status.zig");
 const settings_index = @import("settings_index.zig");
@@ -22,7 +22,7 @@ const Catalog = settings_index.Catalog;
 const Page = settings_index.Page;
 const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const providers_file = @import("settings_providers.zig");
 const App = @import("app.zig").App;
 const sidebar = @import("sidebar.zig");
@@ -33,8 +33,8 @@ const dock = @import("dock.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const Error = ymui.context.Error || Allocator.Error;
+const Context = titan.Context;
+const Error = titan.context.Error || Allocator.Error;
 const Status = status_file.Status;
 const SETTINGS = status_file.SETTINGS;
 const THINKING_SETTING = status_file.THINKING_SETTING;
@@ -42,15 +42,15 @@ const Thinking = status_file.Thinking;
 const SubagentId = @import("subagent_tabs.zig").RunId;
 const THEME_SETTING = status_file.THEME_SETTING;
 const Schema = schema_file.Schema;
-const themes = ymui.themes;
+const themes = titan.themes;
 const assert = std.debug.assert;
-const ColorToken = ymui.command.ColorToken;
-const elements = ymui.elements;
+const ColorToken = titan.command.ColorToken;
+const elements = titan.elements;
 const Element = elements.Element;
 const Window = elements.Window;
 const div = elements.div;
-const Gap = ymui.components.Gap;
-const TextLine = ymui.components.TextLine;
+const Gap = titan.components.Gap;
+const TextLine = titan.components.TextLine;
 
 /// The bytes of the filter (and of a typed value).
 pub const FILTER_BYTES_MAX = 64;
@@ -76,7 +76,7 @@ pub const BREADCRUMB_BYTES_MAX = 16 + schema_file.KEY_BYTES_MAX;
 pub const NOTE_BYTES_MAX = 128;
 
 comptime {
-    assert(std.enums.values(ymui.themes.ThemeId).len <= ROWS_MAX);
+    assert(std.enums.values(titan.themes.ThemeId).len <= ROWS_MAX);
     for (SETTINGS) |setting| assert(setting.values.len <= ROWS_MAX);
     assert(FILTER_BYTES_MAX <= std.math.maxInt(u8));
 }
@@ -333,12 +333,12 @@ pub const Palette = struct {
     cursor: u32 = 0,
     /// The mode menu opens without a selected row. Pointer movement and keys share this pick.
     access_selection: ?status_file.Mode = null,
-    access_targets: std.EnumArray(status_file.Mode, ymui.Id) = .initFill(.none),
-    access_layer: ymui.layer.Layer = .page,
+    access_targets: std.EnumArray(status_file.Mode, titan.Id) = .initFill(.none),
+    access_layer: titan.layer.Layer = .page,
     /// The lists of the open session came.
     loaded: bool = false,
     /// The model picker's card in the last frame: a press outside it closes the picker.
-    model_card: ymui.Id = .none,
+    model_card: titan.Id = .none,
     /// The subagent whose model the models level picks (a subagent's "Change model…"); null: the
     /// session's model. Each other open of the models level clears it.
     subagent_target: ?SubagentId = null,
@@ -486,8 +486,8 @@ pub const Palette = struct {
     }
 
     /// Ctrl+K, ⌘K on macOS: the command palette.
-    pub fn shortcut(key: ymui.event.Key) bool {
-        const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+    pub fn shortcut(key: titan.event.Key) bool {
+        const command: titan.event.Modifiers = if (@import("builtin").os.tag == .macos)
             .{ .super = true }
         else
             .{ .ctrl = true };
@@ -1341,7 +1341,7 @@ pub const Palette = struct {
         return chosen;
     }
 
-    fn access_motion(palette: *Palette, ctx: *Context, point: ymui.event.Point) void {
+    fn access_motion(palette: *Palette, ctx: *Context, point: titan.event.Point) void {
         var selection: ?status_file.Mode = null;
         for (std.enums.values(status_file.Mode)) |mode| {
             var target = ctx.target_of(palette.access_targets.get(mode)) orelse continue;
@@ -1355,7 +1355,7 @@ pub const Palette = struct {
         palette.access_selection = selection;
     }
 
-    fn access_key(palette: *Palette, key: ymui.event.Key, status: *const Status) ?Action {
+    fn access_key(palette: *Palette, key: titan.event.Key, status: *const Status) ?Action {
         const mode = palette.access_selection;
         const count = status_file.MODE_NAMES.len;
         switch (key.code) {
@@ -1380,7 +1380,7 @@ pub const Palette = struct {
     fn press(
         palette: *Palette,
         ctx: *Context,
-        pressed: ymui.event.Key,
+        pressed: titan.event.Key,
         status: *const Status,
     ) ?Action {
         if (palette.level == .access) return palette.access_key(pressed, status);
@@ -1610,7 +1610,7 @@ pub const Palette = struct {
             chip.x
         else
             chip.x + chip.width - width;
-        const card = try ymui.Overlay.new()
+        const card = try titan.Overlay.new()
             .trap(true)
             .origin(.{
                 .x = std.math.clamp(x, edge, window.width - width - edge),
@@ -1629,7 +1629,7 @@ pub const Palette = struct {
                 .clip_y = true,
             })
             .begin(ctx, @src());
-        defer ymui.Overlay.end(ctx);
+        defer titan.Overlay.end(ctx);
         palette.model_card = card;
         // A new chip box arrives after layout, for example after a model or window size change.
         if (ctx.box_of(card) == null) ctx.refresh(@src());
@@ -1673,7 +1673,7 @@ pub const Palette = struct {
         const height = @max(0, @min(wanted, if (down) below else above));
         if (width <= 2 * pad or height < 2 * pad + row_height) return null;
         const x = if (chip.center().x < window.width / 2) chip.x else chip.x + chip.width - width;
-        const card = try ymui.Overlay.new()
+        const card = try titan.Overlay.new()
             .trap(true)
             .origin(.{
                 .x = std.math.clamp(x, edge, window.width - width - edge),
@@ -1693,7 +1693,7 @@ pub const Palette = struct {
                 .clip_y = true,
             })
             .begin(ctx, @src());
-        defer ymui.Overlay.end(ctx);
+        defer titan.Overlay.end(ctx);
         palette.model_card = card;
         palette.access_layer = ctx.layer;
         palette.access_targets = .initFill(.none);
@@ -1706,7 +1706,7 @@ pub const Palette = struct {
             const marked = status.current[status_file.MODE_SETTING] == value;
             const row_id = try ctx.make_id(@src(), .{ .number = index });
             palette.access_targets.set(mode, row_id);
-            const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
             if (hit.target) |target| for (ctx.frame_events()) |event| {
                 if (event.data != .motion) continue;
                 if (ctx.match_point(event.data.motion.position, target) == .yes) {
@@ -1751,7 +1751,7 @@ pub const Palette = struct {
 
     fn draw_model_search(palette: *Palette, ctx: *Context, scale: f32) Error!void {
         var tree = elements.open(ctx);
-        const icon = elements.text(ymui.command.Icon.oct_search.glyph()).icon(.oct_search)
+        const icon = elements.text(titan.command.Icon.oct_search.glyph()).icon(.oct_search)
             .text_color(.faint);
         const bar = try tree.begin_free(ctx, div().tag("model_search").w(.grow)
             .h(.{ .fixed = 32 * scale }).px(.md).gap(.sm).items_center().overflow_x_hidden()
@@ -1759,13 +1759,13 @@ pub const Palette = struct {
             .rounded(.group).child(icon));
         // reference: src/gui/app_header.odin:279-282: the field holds the focus while the
         // menu is open, and a click places the caret.
-        var text_buffer: ymui.TextField.TextBuffer = .{
+        var text_buffer: titan.TextField.TextBuffer = .{
             .bytes = &palette.filter_bytes,
             .len = palette.filter_len,
             .caret_to = if (palette.model_caret_end) palette.filter_len else null,
         };
         palette.model_caret_end = false;
-        const input = try ymui.TextField.new(.none).value(&text_buffer)
+        const input = try titan.TextField.new(.none).value(&text_buffer)
             .tag("palette_filter")
             .label(MODEL_PLACEHOLDER)
             .placeholder(MODEL_PLACEHOLDER)
@@ -1807,7 +1807,7 @@ pub const Palette = struct {
         if (ctx.target_of(id)) |target| for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .wheel) continue;
             if (ctx.match(event, target, @src()) != .yes) continue;
-            const down, _ = ymui.scroll.wheel_axes(event.data.wheel);
+            const down, _ = titan.scroll.wheel_axes(event.data.wheel);
             if (!std.math.isFinite(down) or down == 0) continue;
             offset += std.math.clamp(down, -320, 320) * row_height;
             ctx.handle(event, @src());
@@ -1815,14 +1815,14 @@ pub const Palette = struct {
         offset = std.math.clamp(offset, 0, @max(0, view.content.height - height));
         palette.model_offset = offset;
         const row_gap = ctx.metrics.gap(.menu_row_gap);
-        const options: ymui.element.BoxOptions = .{
+        const options: titan.element.BoxOptions = .{
             .direction = .column,
             .width = .grow,
             .height = .{ .fixed = height },
             .gap = .menu_row_gap,
             .clip_y = true,
         };
-        var declaration = ymui.element.box_declaration(ctx, options);
+        var declaration = titan.element.box_declaration(ctx, options);
         declaration.clip.child_offset.y = -offset;
         const tag = try ctx.add_tag(id, "model_list");
         try ctx.open(id, declaration, .{ .tag = tag });
@@ -1902,7 +1902,7 @@ pub const Palette = struct {
         height: f32,
     ) Error!bool {
         const id = try ctx.make_id(@src(), .{ .number = index });
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
         if (hit.target) |target| for (ctx.frame_events()) |event| {
             if (event.data != .motion) continue;
             if (ctx.match_point(event.data.motion.position, target) == .yes) palette.cursor = index;
@@ -1991,7 +1991,7 @@ pub const Palette = struct {
         return ctx.metrics.control_height(.medium) / 28;
     }
 
-    pub fn place_command(ctx: *const Context, options: *ymui.Overlay) void {
+    pub fn place_command(ctx: *const Context, options: *titan.Overlay) void {
         const scale = command_scale(ctx);
         const width = @max(0, @min(COMMAND_WIDTH * scale, ctx.metrics.size.width - 24 * scale));
         options.spec.origin = .{
@@ -2055,12 +2055,12 @@ pub const Palette = struct {
             .h(.{ .fixed = header }).pl(.xl).pr(.md).items_center().gap(.md).border(.thin)
             .border_color(.border_variant).overlay_border()
             .border_sides(.{ .left = false, .right = false, .top = false }));
-        var text_buffer: ymui.TextField.TextBuffer = .{
+        var text_buffer: titan.TextField.TextBuffer = .{
             .bytes = &palette.filter_bytes,
             .len = palette.filter_len,
             .caret_to = if (palette.command_focus) palette.filter_len else null,
         };
-        const input = try ymui.TextField.new(.none).value(&text_buffer)
+        const input = try titan.TextField.new(.none).value(&text_buffer)
             .tag("palette_filter")
             .label("Search sessions and actions")
             .placeholder(SEARCH_HINT)
@@ -2071,7 +2071,7 @@ pub const Palette = struct {
             .show(ctx, @src());
         var close_tree = elements.open(ctx);
         const close_box = try close_tree.begin_free(ctx, div().flex_col().h(.grow).pt(.sm));
-        const close_button = try ymui.IconButton.button(ctx, @src(), .close, .{
+        const close_button = try titan.IconButton.button(ctx, @src(), .close, .{
             .tag = "palette_close",
             .accessible_label = "Close command palette",
             .tab_index = 1,
@@ -2136,7 +2136,7 @@ pub const Palette = struct {
         const fit = @max(3, @floor((available + row_gap) / (row_height + row_gap)));
         const count_f: f32 = @floatFromInt(count);
         const visible: u16 = @intFromFloat(@min(count_f, fit));
-        const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(count), .{
+        const window = try titan.scroll.scroll_list_begin(ctx, @src(), @intCast(count), .{
             .tag = "palette_results",
             .rows = visible,
             .row_height = row_height,
@@ -2144,7 +2144,7 @@ pub const Palette = struct {
             .reveal = @intCast(listing.display_index(palette.cursor)),
             .force_reveal = palette.command_reveal,
         });
-        defer ymui.scroll.scroll_list_end(ctx);
+        defer titan.scroll.scroll_list_end(ctx);
         palette.command_reveal = false;
         const section = if (listing.sessions.len == 0) 0 else listing.sessions.len + 1;
         var picked: ?Row = null;
@@ -2231,29 +2231,29 @@ pub const Palette = struct {
             .gap(.menu_row_gap).w(.{ .fixed = width }).child(crumbs));
         if (palette.level == .edit) {
             const about = palette.edit_about();
-            _ = try ymui.label(ctx, @src(), about, .{ .color = .muted, .wrap = .none });
+            _ = try titan.label(ctx, @src(), about, .{ .color = .muted, .wrap = .none });
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
                 .models => palette.models_empty(),
                 .root, .settings, .access, .themes, .values, .edit, .command => "No match",
             };
-            _ = try ymui.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
+            _ = try titan.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
         if (palette.note_len > 0) {
-            const note_options: ymui.element.LabelOptions = .{
+            const note_options: titan.element.LabelOptions = .{
                 .tag = "palette_note",
                 .color = .warning,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), palette.note(), note_options);
+            _ = try titan.label(ctx, @src(), palette.note(), note_options);
         }
         if (palette.level == .command and listed.len > 0) {
-            const heading: ymui.element.LabelOptions = .{
+            const heading: titan.element.LabelOptions = .{
                 .tag = "palette_heading",
                 .color = .muted,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), ACTIONS_HEADING, heading);
+            _ = try titan.label(ctx, @src(), ACTIONS_HEADING, heading);
         }
         assert(rows_shown > 0);
         const first = (palette.cursor + 1) -| rows_shown;
@@ -2293,13 +2293,13 @@ pub const Palette = struct {
             const row_box = try row_tree.begin_free(ctx, row_div);
             if (mode) |value| palette.access_targets.set(value, row_id);
             if (clickable) {
-                const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+                const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
                 if (hit.fired()) picked = row.action;
             }
             const mark = if (row.marked) "●" else " ";
-            _ = try ymui.label(ctx, @src(), mark, .{ .color = .accent, .wrap = .none });
+            _ = try titan.label(ctx, @src(), mark, .{ .color = .accent, .wrap = .none });
             const full = palette.level == .access and index == @backingInt(status_file.Mode.full);
-            const color: ymui.command.ColorToken = if (full)
+            const color: titan.command.ColorToken = if (full)
                 .warning
             else if (selected)
                 .strong
@@ -2310,19 +2310,19 @@ pub const Palette = struct {
             } else if (row.split > 0) {
                 const head = row.label[0..row.split];
                 const tail = row.label[row.split..];
-                _ = try ymui.label(ctx, @src(), head, .{ .color = color, .wrap = .none });
-                _ = try ymui.label(ctx, @src(), tail, .{ .color = color, .wrap = .none });
+                _ = try titan.label(ctx, @src(), head, .{ .color = color, .wrap = .none });
+                _ = try titan.label(ctx, @src(), tail, .{ .color = color, .wrap = .none });
             } else {
                 const style: MatchStyle = if (command) .center else .line;
                 try draw_match(ctx, row.label, palette.filter(), 0, color, .ui, style);
-                _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
+                _ = try titan.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
             }
             row_box.end(ctx);
         }
         if (palette.level == .models) {
             if (try draw_thinking(ctx, status, width)) |choice| picked = choice;
         }
-        _ = try ymui.label(ctx, @src(), hint(palette.level), .{ .color = .faint, .wrap = .none });
+        _ = try titan.label(ctx, @src(), hint(palette.level), .{ .color = .faint, .wrap = .none });
         body.end(ctx);
         const action = picked orelse return null;
         ctx.refresh(@src());
@@ -2421,8 +2421,8 @@ pub fn draw_matched(
     ctx: *Context,
     label: []const u8,
     typed_filter: []const u8,
-    color: ymui.command.ColorToken,
-    role: ymui.metrics.TextRole,
+    color: titan.command.ColorToken,
+    role: titan.metrics.TextRole,
 ) Error!void {
     try draw_match(ctx, label, typed_filter, 0, color, role, .line);
 }
@@ -2433,8 +2433,8 @@ pub fn draw_matched_skip(
     label: []const u8,
     typed_filter: []const u8,
     skip: usize,
-    color: ymui.command.ColorToken,
-    role: ymui.metrics.TextRole,
+    color: titan.command.ColorToken,
+    role: titan.metrics.TextRole,
 ) Error!void {
     try draw_match(ctx, label, typed_filter, @min(skip, label.len), color, role, .line);
 }
@@ -2501,7 +2501,7 @@ const MatchText = struct {
     typed_filter: []const u8,
     skip: usize = 0,
     color: ColorToken,
-    role: ymui.metrics.TextRole = .ui,
+    role: titan.metrics.TextRole = .ui,
     style: MatchStyle = .center,
 
     fn segment(match: *const MatchText, bytes: []const u8) Element {
@@ -2559,7 +2559,7 @@ fn draw_match(
     typed_filter: []const u8,
     skip: usize,
     color: ColorToken,
-    role: ymui.metrics.TextRole,
+    role: titan.metrics.TextRole,
     style: MatchStyle,
 ) Error!void {
     var match: MatchText = .{
@@ -2649,20 +2649,20 @@ fn matches_model(row: Row, provider: []const u8, needle: []const u8) bool {
 fn draw_model_row(
     ctx: *Context,
     row: Row,
-    color: ymui.command.ColorToken,
+    color: titan.command.ColorToken,
     filter_text: []const u8,
 ) Error!void {
     const provider = row_provider(row) orelse {
         try draw_matched(ctx, row.label, filter_text, color, .ui);
-        _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
+        _ = try titan.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
         return;
     };
     const id = row.label[provider.len + 1 ..];
     const name = std.mem.cutSuffix(u8, row.detail, " (latest)") orelse row.detail;
     const display = if (name.len > 0) name else id;
-    _ = try ymui.label(ctx, @src(), display, .{ .color = color, .wrap = .none });
+    _ = try titan.label(ctx, @src(), display, .{ .color = color, .wrap = .none });
     if (!std.mem.eql(u8, display, id)) {
-        _ = try ymui.label(ctx, @src(), id, .{ .color = .muted, .wrap = .none });
+        _ = try titan.label(ctx, @src(), id, .{ .color = .muted, .wrap = .none });
     }
 }
 
@@ -2678,7 +2678,7 @@ fn draw_thinking(ctx: *Context, status: *const Status, width: f32) Error!?Action
         "Thinking"
     else
         std.mem.print(&buffer, "Thinking · {s}", .{source}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), title, .{ .color = .muted, .wrap = .none });
+    _ = try titan.label(ctx, @src(), title, .{ .color = .muted, .wrap = .none });
 
     // Size for the widest label and the button padding. Keep the choices in order on wrap.
     const segment = ctx.text_size(.small, "adaptive").width + 2 * ctx.metrics.line;
@@ -2699,7 +2699,7 @@ fn draw_thinking(ctx: *Context, status: *const Status, width: f32) Error!?Action
         var line = try tree.begin(ctx, div().key(row));
         defer line.end(ctx);
         for (levels[row..@min(row + limit, index)]) |level| {
-            if (try ymui.Button.wide(ctx, @src(), @tagName(level), .{
+            if (try titan.Button.wide(ctx, @src(), @tagName(level), .{
                 .key = .{ .number = @backingInt(level) },
                 .role = .small,
                 .size = .compact,
@@ -2818,14 +2818,14 @@ const ThinkingColumn = struct {
     fn outer_width(column: *const ThinkingColumn, ctx: *const Context) f32 {
         if (column.count == 0) return 0;
         const metrics = &ctx.metrics;
-        return 2 * metrics.gap(.toolbar_pad) + ymui.components.Rule.hairline(ctx) + column.width;
+        return 2 * metrics.gap(.toolbar_pad) + titan.components.Rule.hairline(ctx) + column.width;
     }
 
     fn draw(column: *const ThinkingColumn, ctx: *Context, scale: f32) Error!?Action {
         if (column.count == 0) return null;
         var tree = elements.open(ctx);
         defer tree.close();
-        const rule = ymui.components.Rule.v(ymui.components.Rule.hairline(ctx));
+        const rule = titan.components.Rule.v(titan.components.Rule.hairline(ctx));
         try tree.lower(ctx, div().h(.grow).px(.toolbar_pad).child(rule));
         var rows = try tree.begin(ctx, div().flex_col().tag("model_thinking")
             .w(.{ .fixed = column.width }).h(.grow).overflow_y_hidden());
@@ -2849,7 +2849,7 @@ const ThinkingColumn = struct {
     ) Error!bool {
         const name = @tagName(level);
         const id = try ctx.make_id(@src(), .{ .number = @backingInt(level) });
-        const hit = try ymui.element.interact(ctx, @src(), id, .{
+        const hit = try titan.element.interact(ctx, @src(), id, .{
             .tab = null,
             .disabled = column.read_only,
         });

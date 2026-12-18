@@ -1,22 +1,22 @@
 //! The account view in the graphical status row.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ProviderUsage = @import("ymir_client").ProviderUsage;
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const Gap = ymui.components.Gap;
-pub const Error = ymui.Canvas.Error;
+const Gap = titan.components.Gap;
+pub const Error = titan.Canvas.Error;
 const CARD_LAYER = .menu;
-const CARD_FILL: ymui.command.ColorToken = .surface;
-const SMALL: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
-const FAINT: ymui.element.LabelOptions = .{ .role = .small, .color = .faint_text, .wrap = .none };
+const CARD_FILL: titan.command.ColorToken = .surface;
+const SMALL: titan.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
+const FAINT: titan.element.LabelOptions = .{ .role = .small, .color = .faint_text, .wrap = .none };
 const Row = @import("ymir_client").provider_usage.Row;
 
 pub const Popover = struct {
     pinned: bool = false,
     suppress_hover: bool = false,
-    card: ymui.Id = .none,
+    card: titan.Id = .none,
 
     pub fn dismiss(view: *Popover, usage: *ProviderUsage) void {
         view.* = .{ .suppress_hover = true };
@@ -79,7 +79,7 @@ pub fn draw(
     ctx: *Context,
     interactive: bool,
     width_max: f32,
-    row: ymui.Id,
+    row: titan.Id,
 ) Error!void {
     if (!usage.shown and view.card != .none) view.dismiss(usage);
     if (!visible(usage)) return;
@@ -89,7 +89,7 @@ pub fn draw(
         return;
     }
     const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .disabled = !interactive });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .disabled = !interactive });
     const hovering_card = hovering: {
         var card = ctx.target_of(view.card) orelse break :hovering false;
         if (usage.website() == null) break :hovering ctx.hovered(card);
@@ -108,7 +108,7 @@ pub fn draw(
     const open = interactive and (view.pinned or (hovering and !view.suppress_hover));
     if (open != usage.shown) ctx.refresh(@src());
     usage.shown = open;
-    try ymui.element.box_open(ctx, id, .{
+    try titan.element.box_open(ctx, id, .{
         .tag = "provider_usage",
         .semantic = .button,
         .accessible_label = "Provider usage",
@@ -119,11 +119,11 @@ pub fn draw(
         .gap = .row_gap,
         .fill = if (hit.ring) .hover else .none,
     });
-    defer ymui.box_end(ctx);
+    defer titan.box_end(ctx);
     if (width_of(usage, ctx) <= width_max) {
         try compact_rows(usage, ctx, true);
     } else {
-        _ = try ymui.label(ctx, @src(), "Usage", SMALL);
+        _ = try titan.label(ctx, @src(), "Usage", SMALL);
     }
     const chip = ctx.box_of(id);
     const area = ctx.box_of(row) orelse chip;
@@ -136,11 +136,11 @@ pub fn draw(
 
 fn compact_rows(usage: *const ProviderUsage, ctx: *Context, pixels: bool) Error!void {
     if (usage.website() != null) {
-        _ = try ymui.label(ctx, @src(), ProviderUsage.WEBSITE_LABEL, SMALL);
+        _ = try titan.label(ctx, @src(), ProviderUsage.WEBSITE_LABEL, SMALL);
         return;
     }
     if (usage.failure_label()) |label| {
-        _ = try ymui.label(ctx, @src(), label, FAINT);
+        _ = try titan.label(ctx, @src(), label, FAINT);
         return;
     }
     if (usage.snapshot) |*snapshot| {
@@ -155,14 +155,14 @@ fn compact_rows(usage: *const ProviderUsage, ctx: *Context, pixels: bool) Error!
                 label.key = .{ .number = index };
                 const fresh = pixels and snapshot.state == .fresh;
                 label.color = if (fresh) .faint_text else .muted;
-                if (index > 0) _ = try ymui.label(ctx, @src(), "·", label);
+                if (index > 0) _ = try titan.label(ctx, @src(), "·", label);
                 var value = label;
                 if (line.meter) |meter| {
-                    _ = try ymui.label(ctx, @src(), line.label, label);
+                    _ = try titan.label(ctx, @src(), line.label, label);
                     try draw_meter(ctx, index, meter, snapshot.state == .stale);
                     if (fresh) value.color = tone_color(meter.tone, .muted);
                 }
-                _ = try ymui.label(ctx, @src(), line.value, value);
+                _ = try titan.label(ctx, @src(), line.value, value);
             }
             return;
         }
@@ -170,7 +170,7 @@ fn compact_rows(usage: *const ProviderUsage, ctx: *Context, pixels: bool) Error!
 }
 
 /// Dim under 70 %, warning under 90 %, danger above; `quiet` is the color under 70 %.
-fn tone_color(tone: ProviderUsage.Tone, quiet: ymui.command.ColorToken) ymui.command.ColorToken {
+fn tone_color(tone: ProviderUsage.Tone, quiet: titan.command.ColorToken) titan.command.ColorToken {
     return switch (tone) {
         .quiet => quiet,
         .warning => .warning,
@@ -196,13 +196,13 @@ fn draw_meter(ctx: *Context, index: usize, meter: ProviderUsage.Meter, stale: bo
     }
     const box = try tree.begin(ctx, track.tag("usage_meter"));
     defer box.end(ctx);
-    const canvas = try ymui.canvas_begin(ctx, @src(), .{
+    const canvas = try titan.canvas_begin(ctx, @src(), .{
         .width = .{ .fixed = width },
         .height = .{ .fixed = height },
     });
-    defer ymui.canvas_end(ctx);
+    defer titan.canvas_end(ctx);
     if (meter.fraction > 0) {
-        const fill: ymui.command.ColorToken = if (stale) .muted else switch (meter.tone) {
+        const fill: titan.command.ColorToken = if (stale) .muted else switch (meter.tone) {
             .quiet => .muted,
             .warning => .warning,
             .danger => .danger,
@@ -230,9 +230,9 @@ const POPUP_WIDTH = 280;
 fn draw_usage_popup(
     usage: *ProviderUsage,
     ctx: *Context,
-    chip: ymui.metrics.Rect,
-    row: ymui.metrics.Rect,
-) Error!ymui.Id {
+    chip: titan.metrics.Rect,
+    row: titan.metrics.Rect,
+) Error!titan.Id {
     const scale = ctx.metrics.line / 20;
     const gap = 6 * scale;
     const pad = 12 * scale;
@@ -262,7 +262,7 @@ fn draw_usage_popup(
         height += small_height + 4 * scale;
     }
     const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
-    const id = try ymui.Overlay.new()
+    const id = try titan.Overlay.new()
         .layer(CARD_LAYER)
         .origin(.{ .x = x, .y = chip.y - gap - height })
         .card(.{
@@ -280,7 +280,7 @@ fn draw_usage_popup(
             .fill = CARD_FILL,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
+    defer titan.Overlay.end(ctx);
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
     var tree = elements.open(ctx);
     defer tree.close();
@@ -292,16 +292,16 @@ fn draw_usage_popup(
                 usage.open_website = true;
             }
         } else {
-            _ = try ymui.label(ctx, @src(), usage.title(&buffer), FAINT);
+            _ = try titan.label(ctx, @src(), usage.title(&buffer), FAINT);
             try head.lower(ctx, div().w(.grow).h(.grow));
-            if (usage.age(&buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
+            if (usage.age(&buffer)) |text| _ = try titan.label(ctx, @src(), text, FAINT);
         }
     }
     try Gap.put_h(ctx, @src(), 6 * scale);
     if (website) {
         var note = SMALL;
         note.color = .muted;
-        _ = try ymui.label(ctx, @src(), ProviderUsage.WEBSITE_NOTE, note);
+        _ = try titan.label(ctx, @src(), ProviderUsage.WEBSITE_NOTE, note);
         try Gap.put_h(ctx, @src(), 4 * scale);
         if (try draw_website_link(ctx, @src(), ProviderUsage.WEBSITE_LABEL, .bold)) {
             usage.open_website = true;
@@ -312,7 +312,7 @@ fn draw_usage_popup(
     for (rows, 0..) |*item, index| {
         if (index > 0) try tree.lower(ctx, Gap.h(10 * scale).key(index * 2));
         var line: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-        var color: ymui.command.ColorToken = .text;
+        var color: titan.command.ColorToken = .text;
         var compact: ?ProviderUsage.Meter = null;
         if (item.data == .quota) {
             compact = usage.compact(item, &line).meter;
@@ -332,7 +332,7 @@ fn draw_usage_popup(
     }
     if (failed_note) |text| {
         try Gap.put_h(ctx, @src(), 4 * scale);
-        _ = try ymui.label(ctx, @src(), text, FAINT);
+        _ = try titan.label(ctx, @src(), text, FAINT);
     }
     return id;
 }
@@ -342,18 +342,18 @@ fn draw_bar(
     ctx: *Context,
     index: usize,
     meter: ProviderUsage.Meter,
-    color: ymui.command.ColorToken,
-    size: ymui.metrics.Size,
+    color: titan.command.ColorToken,
+    size: titan.metrics.Size,
 ) Error!void {
     const scale = ctx.metrics.line / 20;
-    const canvas = try ymui.canvas_begin(ctx, @src(), .{
+    const canvas = try titan.canvas_begin(ctx, @src(), .{
         .key = .{ .number = index },
         .width = .{ .fixed = size.width },
         .height = .{ .fixed = size.height },
     });
-    defer ymui.canvas_end(ctx);
+    defer titan.canvas_end(ctx);
     const track_height = 6 * scale;
-    const track: ymui.metrics.Rect = .{
+    const track: titan.metrics.Rect = .{
         .y = (size.height - track_height) / 2,
         .width = size.width,
         .height = track_height,
@@ -382,18 +382,18 @@ fn draw_website_link(
     ctx: *Context,
     src: std.builtin.SourceLocation,
     title: []const u8,
-    role: @FieldType(ymui.element.LabelOptions, "role"),
+    role: @FieldType(titan.element.LabelOptions, "role"),
 ) Error!bool {
     const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{});
-    try ymui.element.box_open(ctx, id, .{
+    const hit = try titan.element.interact(ctx, src, id, .{});
+    try titan.element.box_open(ctx, id, .{
         .semantic = .link,
         .accessible_label = title,
         .states = hit.states(false, false),
         .fill = if (hit.ring or hit.hovered) .hover else .none,
     });
-    defer ymui.box_end(ctx);
-    _ = try ymui.label(ctx, src, title, .{ .role = role, .color = .accent });
+    defer titan.box_end(ctx);
+    _ = try titan.label(ctx, src, title, .{ .role = role, .color = .accent });
     return hit.fired();
 }
 
@@ -430,18 +430,18 @@ fn draw_timing(
             }
         }
         label.key = .{ .number = index };
-        _ = try ymui.label(ctx, @src(), ProviderUsage.pace_text(pace), label);
+        _ = try titan.label(ctx, @src(), ProviderUsage.pace_text(pace), label);
     }
     try line.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = index })).w(.grow)
         .h(.grow));
     if (usage.reset(row, &buffer)) |text| {
         var reset_label = FAINT;
         reset_label.key = .{ .number = index };
-        _ = try ymui.label(ctx, @src(), text, reset_label);
+        _ = try titan.label(ctx, @src(), text, reset_label);
     }
 }
 
-const Rgba = ymui.command.Rgba;
+const Rgba = titan.command.Rgba;
 
 // WCAG 2 relative luminance. Convert sRGB channels to linear light before weighting.
 fn linear(channel: u8) f64 {
@@ -475,17 +475,17 @@ test "usage pace: drawn text contrasts with its card in every window theme" {
     const gpa = std.testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var driver: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    var driver: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
     defer driver.deinit();
-    for (std.enums.values(ymui.themes.ThemeId)) |id| {
-        if (!ymui.themes.listed(id, .window)) continue;
-        ctx.options.theme = ymui.themes.theme(id);
+    for (std.enums.values(titan.themes.ThemeId)) |id| {
+        if (!titan.themes.listed(id, .window)) continue;
+        ctx.options.theme = titan.themes.theme(id);
         for ([_]@TypeOf(snapshot.state){ .fresh, .stale }) |state| {
             snapshot.state = state;
             const labels = [_][]const u8{ "Under pace", "On pace", "Ahead of pace" };
             for (labels, [_]f64{ 0.1, 0.5, 0.9 }) |label, fraction| {
                 snapshot.storage[0].data.quota.fraction = fraction;
-                const frame = try ymui.renderer.run_frame(ctx, &driver, &scene);
+                const frame = try titan.renderer.run_frame(ctx, &driver, &scene);
                 for (frame.commands, 0..) |cmd, i| {
                     if (cmd.kind != .text) continue;
                     if (!std.mem.eql(u8, frame.bytes(cmd.kind.text.text), label)) continue;

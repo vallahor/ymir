@@ -2,14 +2,14 @@
 //! and Settings -> Advanced Recent errors.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const toasts_file = @import("toasts.zig");
 const app_file = @import("app.zig");
 
 const testing = std.testing;
 const Toasts = toasts_file.Toasts;
 const App = app_file.App;
-const Context = ymui.Context;
+const Context = titan.Context;
 
 // reference: src/gui/app_toasts_test.odin:11
 test "toasts: errors deduplicate, cap history at 20, and ignore undo key" {
@@ -166,7 +166,7 @@ test "toasts: stack_base_y lifts above overlapping composer and stays at margin 
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
 
     // Right pane closed -> composer extends to the right edge -> toast lifts above prompt_card.
@@ -200,7 +200,7 @@ test "toasts: Recent errors renders empty state and newest-first copyable rows" 
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
     // Empty history shows "No errors yet".
@@ -215,6 +215,6 @@ test "toasts: Recent errors renders empty state and newest-first copyable rows" 
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Second error") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "First error") != null);
     try t.click_tag(ctx, "copy_err");
-    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const frame = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expectEqualStrings("Second error", frame.bytes(frame.extras.clipboard.?));
 }

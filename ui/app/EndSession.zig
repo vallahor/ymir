@@ -5,13 +5,13 @@
 
 const EndSession = @This();
 const std = @import("std");
-const ymui = @import("ymui");
-const clip_utf8 = ymui.markdown.clip_utf8;
+const titan = @import("titan");
+const clip_utf8 = titan.markdown.clip_utf8;
 
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const DialogHeader = ymui.components.DialogHeader;
+const DialogHeader = titan.components.DialogHeader;
 const assert = std.debug.assert;
 
 /// A host session id fits.
@@ -143,17 +143,17 @@ pub fn take(end: *EndSession) ?Taken {
     return taken;
 }
 
-pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
+pub fn draw(end: *EndSession, ctx: *Context) titan.context.Error!void {
     const metrics = &ctx.metrics;
     const pixel = metrics.unit == .pixel;
     // The card keeps 24 logical pixels from each side of a narrow window.
     const width_max = metrics.size.width - if (pixel) 48 * metrics.line / 20 else 4;
     const width = @max(1, @min(if (pixel) WIDTH * metrics.line / 20 else WIDTH / 10, width_max));
     // Wrapped text needs a fixed width: the card's, inside its padding.
-    const inner: ymui.element.Sizing = .{
+    const inner: titan.element.Sizing = .{
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
-    const modal = ymui.Dialog.new()
+    const modal = titan.Dialog.new()
         .tag("end_session")
         .close_on_outside_press(false)
         .width(width)
@@ -177,12 +177,12 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
             end.why_bytes[0..end.why_len],
         }) catch unreachable; // The buffer holds the longest reason.
         // The name line: the session's base name, which is its id for a host session.
-        _ = try ymui.label(ctx, @src(), end.session_bytes[0..end.session_len], .{
+        _ = try titan.label(ctx, @src(), end.session_bytes[0..end.session_len], .{
             .role = .medium,
             .color = .strong,
         });
-        _ = try ymui.label(ctx, @src(), why, .{ .role = .small });
-        _ = try ymui.label(ctx, @src(), "Its running turn stops, its open questions are " ++
+        _ = try titan.label(ctx, @src(), why, .{ .role = .small });
+        _ = try titan.label(ctx, @src(), "Its running turn stops, its open questions are " ++
             "cancelled and its agent ends. Its history stays.", .{
             .role = .small,
             .color = .muted,
@@ -192,7 +192,7 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
         .justify_end().gap(.md).pt(.md));
     defer row.end(ctx);
     // Left to right, as Tab goes: End session, then Cancel, the default.
-    if (try ymui.Button.draw(ctx, @src(), if (end.trash) "Move to Trash" else "End session", .{
+    if (try titan.Button.draw(ctx, @src(), if (end.trash) "Move to Trash" else "End session", .{
         .tag = "end_session_end",
         .size = .large,
     })) {
@@ -203,7 +203,7 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
         };
         return end.close(ctx);
     }
-    if (try ymui.Button.draw(ctx, @src(), "Cancel", .{
+    if (try titan.Button.draw(ctx, @src(), "Cancel", .{
         .tag = "end_session_cancel",
         .variant = .primary,
         .size = .large,

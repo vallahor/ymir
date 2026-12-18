@@ -7,20 +7,20 @@
 //! - unit tests in this file (`zig build test_app -Dfilter=qa_fuzz`)
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const ymir_app = @import("ymir_app");
 
 const Allocator = std.mem.Allocator;
 const App = ymir_app.App;
-const Context = ymui.Context;
-const Id = ymui.Id;
-const Layer = ymui.layer.Layer;
-const Metrics = ymui.Metrics;
-const Point = ymui.metrics.Point;
-const Rect = ymui.metrics.Rect;
-const Semantic = ymui.command.Semantic;
-const Testing = ymui.testing.Testing;
+const Context = titan.Context;
+const Id = titan.Id;
+const Layer = titan.layer.Layer;
+const Metrics = titan.Metrics;
+const Point = titan.metrics.Point;
+const Rect = titan.metrics.Rect;
+const Semantic = titan.command.Semantic;
+const Testing = titan.testing.Testing;
 const wire = ymir_client.wire;
 
 pub const DEFAULT_SEED: u64 = 0x594d_4952_5141_0001;
@@ -379,7 +379,7 @@ fn max_rect_delta(a: Rect, b: Rect) f32 {
     return @max(@max(dx, dy), @max(dw, dh));
 }
 
-fn copy_name(dst: *[TAG_TEXT_MAX]u8, ctx: *const Context, data: *const ymui.command.UserData) u8 {
+fn copy_name(dst: *[TAG_TEXT_MAX]u8, ctx: *const Context, data: *const titan.command.UserData) u8 {
     const raw = if (data.tag.len > 0)
         ctx.event_text(data.tag)
     else if (data.label.len > 0)
@@ -700,7 +700,7 @@ pub fn collect_hover_targets(
 
         const center = visible.center();
         const layer = resolve_layer(ctx, data.id);
-        const probe: ymui.context.Target = .{
+        const probe: titan.context.Target = .{
             .id = data.id,
             .box = box,
             .clip = visible,
@@ -1006,7 +1006,7 @@ pub const Harness = struct {
         return true;
     }
 
-    pub fn press_key(h: *Harness, code: ymui.event.KeyCode, mods: ymui.event.Modifiers) !void {
+    pub fn press_key(h: *Harness, code: titan.event.KeyCode, mods: titan.event.Modifiers) !void {
         try h.t.press_key(code, mods);
         try h.settle();
     }
@@ -1466,7 +1466,7 @@ pub fn run_suite(gpa: Allocator, config: FuzzConfig) !FuzzSummary {
                         try h.settle();
                     },
                     .key_nav => {
-                        const keys = [_]ymui.event.KeyCode{ .tab, .down, .up, .escape };
+                        const keys = [_]titan.event.KeyCode{ .tab, .down, .up, .escape };
                         const k = keys[rng.uintLessThan(usize, keys.len)];
                         try h.press_key(k, .{});
                     },
@@ -1653,12 +1653,12 @@ test "qa_fuzz: audit_frame catches duplicate element IDs" {
         pub fn run(_: @This(), c: *Context) !void {
             for (0..2) |_| {
                 // Intentionally omit a loop key at the same @src() to trigger duplicate_ids.
-                _ = try ymui.Button.draw(c, @src(), "Dup", .{ .tag = "dup_btn" });
+                _ = try titan.Button.draw(c, @src(), "Dup", .{ .tag = "dup_btn" });
             }
         }
     };
 
-    _ = try ymui.renderer.run_frame(ctx, &t, DupScene{});
+    _ = try titan.renderer.run_frame(ctx, &t, DupScene{});
     const report = try audit_frame(gpa, ctx, t.frame_metrics, .{});
     try T.expect(!report.ok());
     try T.expect(report.duplicate_ids > 0);
@@ -1677,10 +1677,10 @@ test "qa_fuzz: audit_frame catches viewport overflow and respects clip container
 
         fn render(
             self: *@This(),
-            _: *ymui.elements.Window,
-            _: *ymui.elements.Cx(@This()),
-        ) ymui.elements.Element {
-            const div = ymui.elements.div;
+            _: *titan.elements.Window,
+            _: *titan.elements.Cx(@This()),
+        ) titan.elements.Element {
+            const div = titan.elements.div;
             const inner = div().flex_row()
                 .child(div().w(.{ .fixed = 180 }).h(.{ .fixed = 24 }))
                 .child(
@@ -1697,13 +1697,13 @@ test "qa_fuzz: audit_frame catches viewport overflow and respects clip container
         }
 
         pub fn run(self: *@This(), c: *Context) !void {
-            try ymui.elements.mount(c, @This(), self, render);
+            try titan.elements.mount(c, @This(), self, render);
         }
     };
 
     // Unclipped overflow must fail with viewport_overflow.
     var unclipped: OverflowScene = .{ .clipped = false };
-    _ = try ymui.renderer.run_frame(ctx, &t, &unclipped);
+    _ = try titan.renderer.run_frame(ctx, &t, &unclipped);
     const bad = try audit_frame(gpa, ctx, t.frame_metrics, .{});
     try T.expect(!bad.ok());
     var saw_overflow = false;
@@ -1714,7 +1714,7 @@ test "qa_fuzz: audit_frame catches viewport overflow and respects clip container
 
     // Clipped scroll container must not false-flag scrolled/clipped content.
     var clipped: OverflowScene = .{ .clipped = true };
-    _ = try ymui.renderer.run_frame(ctx, &t, &clipped);
+    _ = try titan.renderer.run_frame(ctx, &t, &clipped);
     const good = try audit_frame(gpa, ctx, t.frame_metrics, .{});
     try T.expect(good.ok());
 }
@@ -1729,22 +1729,22 @@ test "qa_fuzz: audit_frame catches zero-area clickable target" {
     const ZeroScene = struct {
         fn render(
             _: *@This(),
-            _: *ymui.elements.Window,
-            _: *ymui.elements.Cx(@This()),
-        ) ymui.elements.Element {
-            const div = ymui.elements.div;
+            _: *titan.elements.Window,
+            _: *titan.elements.Cx(@This()),
+        ) titan.elements.Element {
+            const div = titan.elements.div;
             return div().w_full().h_full().child(
                 div().semantic(.button).tag("zero_btn").w(.{ .fixed = 0 }).h(.{ .fixed = 24 }),
             );
         }
 
         pub fn run(self: *@This(), c: *Context) !void {
-            try ymui.elements.mount(c, @This(), self, render);
+            try titan.elements.mount(c, @This(), self, render);
         }
     };
 
     var scene: ZeroScene = .{};
-    _ = try ymui.renderer.run_frame(ctx, &t, &scene);
+    _ = try titan.renderer.run_frame(ctx, &t, &scene);
     const report = try audit_frame(gpa, ctx, t.frame_metrics, .{});
     try T.expect(!report.ok());
     try T.expectEqual(ViolationKind.zero_area_target, report.slice()[0].kind);
@@ -1763,10 +1763,10 @@ test "qa_fuzz: audit_hover_sweep catches unrelated layout shift on hover" {
 
         fn render(
             self: *@This(),
-            _: *ymui.elements.Window,
-            _: *ymui.elements.Cx(@This()),
-        ) ymui.elements.Element {
-            const div = ymui.elements.div;
+            _: *titan.elements.Window,
+            _: *titan.elements.Cx(@This()),
+        ) titan.elements.Element {
+            const div = titan.elements.div;
             const extra_w: f32 = if (self.hovered_btn) 40 else 0;
             return div().w_full().h_full().flex_row().gap(.sm)
                 .child(
@@ -1790,7 +1790,7 @@ test "qa_fuzz: audit_hover_sweep catches unrelated layout shift on hover" {
                 if (c.target_of(self.btn_id)) |tgt| c.hovered(tgt) else false
             else
                 false;
-            try ymui.elements.mount(c, @This(), self, render);
+            try titan.elements.mount(c, @This(), self, render);
             if (c.find_tag("shift_btn")) |id| self.btn_id = id;
         }
     };

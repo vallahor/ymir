@@ -3,7 +3,7 @@
 //! server reads; many questions page with Next, Previous and Submit answers.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const card_file = @import("card.zig");
@@ -11,9 +11,9 @@ const timeline_view_file = @import("timeline_view.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
 const App = app_file.App;
 const Intent = app_file.Intent;
 const gpa = testing.allocator;
@@ -130,7 +130,7 @@ const Screen = struct {
         screen.t.clock_ms += 500;
         try screen.settle();
         for (screen.ctx.commands.items) |cmd| {
-            if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+            if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
             return screen.ctx.event_text(cmd.kind.text.text);
         }
         return error.MissingTooltip;
@@ -186,8 +186,8 @@ test "ask card: the Related button shows its label beside the Search icon" {
     try testing.expect(screen.shows("icon=search"));
     const button_id = screen.ctx.find_tag("ask_related") orelse return error.TagNotFound;
     const button = screen.ctx.box_of(button_id) orelse return error.TagNotFound;
-    var icon: ?ymui.metrics.Rect = null;
-    var word: ?ymui.metrics.Rect = null;
+    var icon: ?titan.metrics.Rect = null;
+    var word: ?titan.metrics.Rect = null;
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         if (cmd.box.y < button.y or cmd.box.y > button.y + button.height) continue;
@@ -787,7 +787,7 @@ test "ask card: ref file excerpt formats 2 bounded lines and appears in the file
 }
 
 test "chip icon size: ask card ref chips draw Tag.ICON_SIZE icons" {
-    const expected = ymui.Tag.ICON_SIZE.pixels(.file);
+    const expected = titan.Tag.ICON_SIZE.pixels(.file);
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();

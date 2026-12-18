@@ -9,25 +9,25 @@
 //! Reference: src/gui/app_ask.odin and src/gui/app_ask_refs.odin at a0301b53d.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const ask = @import("ask.zig");
 const ask_refs = @import("ask_refs.zig");
 const Images = @import("Images.zig");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const mention = @import("mention.zig");
 const PathCache = @import("PathCache.zig");
 
 const SourceTarget = markdown.SourceTarget;
 const Timeline = ymir_client.timeline.Timeline;
 const RowView = ymir_client.timeline.RowView;
-const Context = ymui.Context;
+const Context = titan.Context;
 /// A draw also asks the path cache and looks quotes up: both allocate.
-pub const Error = ymui.context.Error || Allocator.Error;
+pub const Error = titan.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
-const Key = ymui.event.Key;
+const Key = titan.event.Key;
 const assert = std.debug.assert;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
 
 /// A single-choice pick shows on its row before the next question replaces it.
@@ -173,7 +173,7 @@ pub const AskCard = struct {
     /// The next frame gives the Other field the keys (true) or takes them back (false).
     focus_field: ?bool = null,
     /// The Other field's element id and caret position from the last frame.
-    other_id: ymui.Id = .none,
+    other_id: titan.Id = .none,
     other_caret: u32 = 0,
     other_caret_to: ?u32 = null,
     /// Filter text for questions with `>= ask.FILTER_AT` options.
@@ -891,25 +891,25 @@ pub const AskCard = struct {
             var wrap_tree = elements.open(ctx);
             const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_q_wrap")
                 .flex_col().w(.{ .fixed = width }).h(.{ .fixed = q_h }));
-            const q_view = try ymui.ScrollArea.begin(ctx, @src(), .{
+            const q_view = try titan.ScrollArea.begin(ctx, @src(), .{
                 .key = .{ .number = card.cur },
                 .tag = "ask_q",
                 .width = .{ .fixed = width },
                 .height = .{ .fixed = q_h },
                 .content_size = .{
-                    .width = @max(1, width - ymui.ScrollArea.bar_thickness(ctx)),
+                    .width = @max(1, width - titan.ScrollArea.bar_thickness(ctx)),
                     .height = q_full,
                 },
             });
-            _ = try ymui.label(ctx, @src(), q.question, .{
+            _ = try titan.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
                 .wrap = .words,
             });
-            ymui.ScrollArea.end(ctx);
+            titan.ScrollArea.end(ctx);
             try draw_fades(ctx, q_view.offset.y, q_h, q_full, width, scale, cells);
             wrap.end(ctx);
         } else {
-            _ = try ymui.label(ctx, @src(), q.question, .{
+            _ = try titan.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
                 .wrap = .words,
             });
@@ -941,7 +941,7 @@ pub const AskCard = struct {
             vis_bot,
         );
         if (card.notice_len > 0) {
-            _ = try ymui.label(ctx, @src(), card.notice(), .{
+            _ = try titan.label(ctx, @src(), card.notice(), .{
                 .tag = "ask_notice",
                 .role = .small,
                 .color = .danger,
@@ -1046,22 +1046,22 @@ pub const AskCard = struct {
             var plain_buf: [256]u8 = undefined;
             const summary = ask.plain_slice(ow.buffered(), &plain_buf);
             if (summary.len > 0) {
-                _ = try ymui.label(ctx, @src(), " · ", .{ .color = .muted, .wrap = .none });
-                _ = try ymui.label(ctx, @src(), summary, .{
+                _ = try titan.label(ctx, @src(), " · ", .{ .color = .muted, .wrap = .none });
+                _ = try titan.label(ctx, @src(), summary, .{
                     .tag = "ask_collapsed_summary",
                     .color = .muted,
                     .wrap = .none,
                 });
             }
         }
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         if (card.questions.len > 1) {
             for (0..card.questions.len) |index| {
                 const shown = ask.visible(card.questions, card.drafts, index);
-                const color: ymui.command.ColorToken = if (index == card.cur)
+                const color: titan.command.ColorToken = if (index == card.cur)
                     .strong
                 else if (shown) .faint_text else .faint;
-                const dot = try ymui.label(ctx, @src(), "●", .{
+                const dot = try titan.label(ctx, @src(), "●", .{
                     .key = .{ .number = index },
                     .tag = "ask_dot",
                     .color = color,
@@ -1072,19 +1072,19 @@ pub const AskCard = struct {
                     index + 1,
                     card.questions.len,
                 }) catch unreachable;
-                try ymui.Tooltip.new(dot).text(tip).side(.above).show(ctx);
+                try titan.Tooltip.new(dot).text(tip).side(.above).show(ctx);
                 const target = ctx.target_of(dot) orelse continue;
-                if (shown and ymui.element.clicked(ctx, @src(), target)) {
+                if (shown and titan.element.clicked(ctx, @src(), target)) {
                     card.go_to(@intCast(index));
                     dot_clicked = true;
                 }
             }
         }
-        try ymui.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
+        try titan.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
         var fold_clicked = false;
         const fold_target = if (ctx.find_tag("ask_fold")) |id| ctx.target_of(id) else null;
         if (fold_target) |target| {
-            if (ymui.element.clicked(ctx, @src(), target)) {
+            if (titan.element.clicked(ctx, @src(), target)) {
                 card.collapsed = !card.collapsed;
                 ctx.refresh(@src());
                 fold_clicked = true;
@@ -1092,7 +1092,7 @@ pub const AskCard = struct {
         }
         if (!dot_clicked and !fold_clicked) {
             if (ctx.target_of(head_id)) |target| {
-                if (ymui.element.clicked(ctx, @src(), target)) {
+                if (titan.element.clicked(ctx, @src(), target)) {
                     card.collapsed = !card.collapsed;
                     ctx.refresh(@src());
                 }
@@ -1108,15 +1108,15 @@ pub const AskCard = struct {
         const row = try row_tree.begin_free(ctx, div().with_id(filter_row).tag("ask_filter_row")
             .w(.grow).px(.sm).py(.xs).gap(.xs).items_center().border(.thin)
             .border_color(if (card.filter_focused) .focus else .border).rounded(.inner)
-            .child(elements.text(ymui.command.Icon.oct_search.glyph()).icon(.oct_search)
+            .child(elements.text(titan.command.Icon.oct_search.glyph()).icon(.oct_search)
             .text_color(.faint_text).whitespace_nowrap()));
-        var buffer: ymui.TextField.TextBuffer = .{
+        var buffer: titan.TextField.TextBuffer = .{
             .bytes = &card.filter_bytes,
             .len = card.filter_len,
         };
         const pressed = box_pressed(ctx, filter_row);
         const want_focus: ?bool = if (card.focus_filter) |f| f else if (pressed) true else null;
-        const typed = try ymui.TextField.new(.none).value(&buffer)
+        const typed = try titan.TextField.new(.none).value(&buffer)
             .tag("ask_filter")
             .enter(.submit)
             .focus(want_focus)
@@ -1142,17 +1142,17 @@ pub const AskCard = struct {
         const number = try number_tree.begin_free(ctx, div().at(@src()).tag("ask_number")
             .gap(.sm).items_center());
         const low = draft.number <= q.number_min;
-        if (try ymui.Button.wide(ctx, @src(), "−", .{ .disabled = low })) {
+        if (try titan.Button.wide(ctx, @src(), "−", .{ .disabled = low })) {
             ask.step(q, draft, -1);
             ctx.refresh(@src());
         }
         var writer: std.Io.Writer = .fixed(&card.number_bytes);
         const value = if (ask.number_text(&writer, q, draft.number)) writer.buffered() else |_| "";
         if (value.len > 0) {
-            _ = try ymui.label(ctx, @src(), value, .{ .role = .medium, .wrap = .none });
+            _ = try titan.label(ctx, @src(), value, .{ .role = .medium, .wrap = .none });
         }
         const high = draft.number >= q.number_max;
-        if (try ymui.Button.wide(ctx, @src(), "+", .{ .disabled = high })) {
+        if (try titan.Button.wide(ctx, @src(), "+", .{ .disabled = high })) {
             ask.step(q, draft, 1);
             ctx.refresh(@src());
         }
@@ -1165,7 +1165,7 @@ pub const AskCard = struct {
         var rng_buf: [NUMBER_BYTES_MAX * 2 + 8]u8 = undefined;
         const range = std.mem.print(&rng_buf, "{s} – {s}", .{ min_s, max_s }) catch "";
         if (range.len > 0) {
-            _ = try ymui.label(ctx, @src(), range, .{
+            _ = try titan.label(ctx, @src(), range, .{
                 .tag = "ask_number_range",
                 .role = .small,
                 .color = .muted,
@@ -1213,7 +1213,7 @@ pub const AskCard = struct {
         }
         const open = card.related_open and card.related_for == card.cur;
         // A label with an icon draws only the icon, so the word is a label of its own.
-        const ink: ymui.command.ColorToken = if (open) .strong else .muted;
+        const ink: titan.command.ColorToken = if (open) .strong else .muted;
         var button_tree = elements.open(ctx);
         // The icon's text is what a terminal draws in its place.
         const search = elements.text("⌕").text_role(.small).text_color(.muted)
@@ -1227,9 +1227,9 @@ pub const AskCard = struct {
             .pr(.md).py(.xs).gap(.picker_tail).items_center().bg(if (open) .raised else .none)
             .rounded(.inner).child(search).child(word));
         button_tree.close();
-        try ymui.Tooltip.new(button).text(TEXT_RELATED_TIP).side(.above).show(ctx);
+        try titan.Tooltip.new(button).text(TEXT_RELATED_TIP).side(.above).show(ctx);
         if (ctx.target_of(button)) |target| {
-            if (ymui.element.clicked(ctx, @src(), target)) {
+            if (titan.element.clicked(ctx, @src(), target)) {
                 if (open) {
                     card.related_open = false;
                 } else {
@@ -1281,7 +1281,7 @@ pub const AskCard = struct {
     ) Error!void {
         if (!card.related_open or card.related_for != card.cur) return;
         if (card.related.len == 0) {
-            _ = try ymui.label(ctx, @src(), TEXT_RELATED_NONE, .{
+            _ = try titan.label(ctx, @src(), TEXT_RELATED_NONE, .{
                 .tag = "ask_related_none",
                 .role = .small,
                 .color = .faint_text,
@@ -1291,7 +1291,7 @@ pub const AskCard = struct {
         }
         const char_w = ctx.text_size(.small, "x").width;
         for (card.related, 0..) |hit, index| {
-            const key: ymui.id.Key = .{ .number = index };
+            const key: titan.id.Key = .{ .number = index };
             const hit_id = try ctx.make_id(@src(), key);
             const hot = if (ctx.target_of(hit_id)) |target| ctx.hovered(target) else false;
             var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
@@ -1307,10 +1307,10 @@ pub const AskCard = struct {
             const who_w = ctx.text_size(.small, who).width + 5 * char_w;
             const snippet_room = @max(0, width - who_w - 2 * char_w);
             if (ctx.text_size(.small, hit.snippet).width > snippet_room) {
-                try ymui.Tooltip.new(hit_id).text(hit.snippet).side(.above).show(ctx);
+                try titan.Tooltip.new(hit_id).text(hit.snippet).side(.above).show(ctx);
             }
             if (ctx.target_of(hit_id)) |target| {
-                if (ymui.element.clicked(ctx, @src(), target)) sources.goto = hit;
+                if (titan.element.clicked(ctx, @src(), target)) sources.goto = hit;
             }
         }
     }
@@ -1526,16 +1526,16 @@ pub const AskCard = struct {
         const option = q.options[index];
         const on = ask.is_picked(draft, index);
         const keyed = card.hi == index;
-        const row_key: ymui.id.Key = .{ .number = index };
+        const row_key: titan.id.Key = .{ .number = index };
         const row_id = try ctx.make_id(@src(), row_key);
         const hot = if (ctx.target_of(row_id)) |target| ctx.hovered(target) else false;
         const hint = if (position < DIGITS.len)
             DIGITS[position..][0..1]
         else if (q.kind == .rank) "·" else "";
         const opt_layout = measure_option_row(ctx, option, text_w, scale, cells);
-        var tree = ymui.elements.open(ctx);
+        var tree = titan.elements.open(ctx);
         defer tree.close();
-        var row = try tree.begin(ctx, ymui.components.OptionRow.new(.{
+        var row = try tree.begin(ctx, titan.components.OptionRow.new(.{
             .hint = hint,
             .label = option.label,
             .description = option.description,
@@ -1554,24 +1554,24 @@ pub const AskCard = struct {
             try draw_chip(ctx, chip, key, chip_max, sources);
         }
         if (option.recommended) {
-            try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
+            try titan.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
                 .key = row_key,
                 .tag = "ask_recommended",
                 .tone = .accent,
             });
             if (q.recommend_why.len > 0) {
                 if (ctx.find_tag("ask_recommended")) |badge_id| {
-                    try ymui.Tooltip.new(badge_id).text(q.recommend_why).side(.above).show(ctx);
+                    try titan.Tooltip.new(badge_id).text(q.recommend_why).side(.above).show(ctx);
                 }
             }
         }
         if (q.kind == .rank) {
-            if (try ymui.Button.wide(ctx, @src(), "↑", .{ .key = row_key, .size = .compact })) {
+            if (try titan.Button.wide(ctx, @src(), "↑", .{ .key = row_key, .size = .compact })) {
                 ask.move(draft, position, position -| 1);
                 card.hi = index;
                 card.sync_shown();
             }
-            if (try ymui.Button.wide(ctx, @src(), "↓", .{ .key = row_key, .size = .compact })) {
+            if (try titan.Button.wide(ctx, @src(), "↓", .{ .key = row_key, .size = .compact })) {
                 ask.move(draft, position, @min(position + 1, q.options.len - 1));
                 card.hi = index;
                 card.sync_shown();
@@ -1580,7 +1580,7 @@ pub const AskCard = struct {
         row.end(ctx);
         // A click only picks: Select or Next goes on.
         const target = ctx.target_of(row_id) orelse return;
-        if (ymui.element.clicked(ctx, @src(), target)) {
+        if (titan.element.clicked(ctx, @src(), target)) {
             card.hi = index;
             card.focus_field = false;
             card.focus_filter = false;
@@ -1596,7 +1596,7 @@ pub const AskCard = struct {
 
         fn format(
             context: *anyopaque,
-            source: ymui.event.Drop.Source,
+            source: titan.event.Drop.Source,
             payload: []const u8,
             text: []const u8,
             caret: u32,
@@ -1652,14 +1652,14 @@ pub const AskCard = struct {
         const row_box = try row_tree.begin_free(ctx, div().with_id(row).tag("ask_other")
             .w(.grow).px(.md).py(.sm).gap(.sm).items_start());
         if (count < DIGITS.len) {
-            try ymui.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
+            try titan.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
         }
         const measured_lines = field_lines(ctx, draft.text(), text_w);
         const lines: u16 = if (measured_lines > 1)
             @min(OTHER_LINES_MAX, measured_lines + 1)
         else
             1;
-        var buffer: ymui.Editor.TextBuffer = .{
+        var buffer: titan.Editor.TextBuffer = .{
             .bytes = draft.text_bytes,
             .len = draft.text_len,
             .caret_to = card.other_caret_to,
@@ -1673,7 +1673,7 @@ pub const AskCard = struct {
         const drop_target = if (card.other_id != .none) card.other_id else row;
         const pressed = box_pressed(ctx, row);
         const want_focus: ?bool = if (card.focus_field) |f| f else if (pressed) true else null;
-        const typed = try ymui.Editor.new(.none).value(&buffer)
+        const typed = try titan.Editor.new(.none).value(&buffer)
             .tag("ask_answer")
             .wrap_width(text_w)
             .lines(lines)
@@ -1711,42 +1711,42 @@ pub const AskCard = struct {
             .w(.grow).gap(.sm).items_center());
         if (q.key.len > 0) {
             const remember = &draft.remember;
-            _ = try ymui.Checkbox.new(.none).label(TEXT_REMEMBER).checked(remember)
+            _ = try titan.Checkbox.new(.none).label(TEXT_REMEMBER).checked(remember)
                 .tag("ask_remember").show(ctx, @src());
             if (ctx.find_tag("ask_remember")) |id| {
-                try ymui.Tooltip.new(id).text(TEXT_REMEMBER_TIP).side(.above).show(ctx);
+                try titan.Tooltip.new(id).text(TEXT_REMEMBER_TIP).side(.above).show(ctx);
             }
         }
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         var outcome: ?Outcome = null;
-        if (try ymui.Button.wide(ctx, @src(), TEXT_CANCEL, .{
+        if (try titan.Button.wide(ctx, @src(), TEXT_CANCEL, .{
             .tag = "ask_cancel",
         })) outcome = .cancel;
-        if (try ymui.Button.wide(ctx, @src(), TEXT_DECIDE, .{ .tag = "ask_decide" })) {
+        if (try titan.Button.wide(ctx, @src(), TEXT_DECIDE, .{ .tag = "ask_decide" })) {
             draft.delegated = true;
             draft.text_len = 0;
             outcome = card.primary();
         }
-        if (ctx.find_tag("ask_decide")) |id| try ymui.Tooltip.new(id)
+        if (ctx.find_tag("ask_decide")) |id| try titan.Tooltip.new(id)
             .text(TEXT_DECIDE_TIP)
             .side(.above)
             .show(ctx);
         const back = card.next_visible(-1);
         if (back != card.cur) {
-            const options: ymui.Button.Options = .{ .tag = "ask_prev" };
-            if (try ymui.Button.wide(ctx, @src(), TEXT_PREVIOUS, options)) card.go_to(back);
+            const options: titan.Button.Options = .{ .tag = "ask_prev" };
+            if (try titan.Button.wide(ctx, @src(), TEXT_PREVIOUS, options)) card.go_to(back);
         }
         const last = card.next_visible(1) == card.cur;
         const label = if (!last)
             TEXT_NEXT
         else if (card.questions.len > 1) TEXT_SUBMIT_ALL else TEXT_SUBMIT;
         const can = ask.answered(q, &card.drafts[card.cur]);
-        const primary_options: ymui.Button.Options = .{
+        const primary_options: titan.Button.Options = .{
             .tag = "ask_next",
             .variant = .secondary,
             .disabled = !can,
         };
-        if (try ymui.Button.wide(ctx, @src(), label, primary_options)) outcome = card.primary();
+        if (try titan.Button.wide(ctx, @src(), label, primary_options)) outcome = card.primary();
         footer.end(ctx);
         return outcome;
     }
@@ -1802,7 +1802,7 @@ fn measure_option_row(
 
 fn wrapped_line_count(
     ctx: *const Context,
-    role: ymui.metrics.TextRole,
+    role: titan.metrics.TextRole,
     text: []const u8,
     width: f32,
 ) u32 {
@@ -1816,13 +1816,13 @@ fn wrapped_line_count(
     while (lines.next()) |line| {
         if (total >= 256) break;
         fba.reset();
-        var pieces: std.ArrayList(ymui.text_wrap.Piece) = .empty;
-        const runs = [_]ymui.text_wrap.Run{.{
+        var pieces: std.ArrayList(titan.text_wrap.Piece) = .empty;
+        const runs = [_]titan.text_wrap.Run{.{
             .start = 0,
             .len = @intCast(line.len),
             .role = role,
         }};
-        ymui.text_wrap.wrap(
+        titan.text_wrap.wrap(
             fba.allocator(),
             measure,
             line,
@@ -1840,7 +1840,7 @@ fn wrapped_line_count(
 
 fn estimate_text_height(
     ctx: *const Context,
-    role: ymui.metrics.TextRole,
+    role: titan.metrics.TextRole,
     text: []const u8,
     width: f32,
 ) f32 {
@@ -1871,11 +1871,11 @@ fn caret_line_of(ctx: *const Context, text: []const u8, caret: u32, width: f32) 
 
 fn open_scroll_clip(
     ctx: *Context,
-    id: ymui.Id,
-    content_id: ymui.Id,
+    id: titan.Id,
+    content_id: titan.Id,
     tag: []const u8,
     width: f32,
-    height: ymui.element.Sizing,
+    height: titan.element.Sizing,
     clip_y: bool,
     offset_y: f32,
 ) Error!ScrollClip {
@@ -1912,7 +1912,7 @@ fn close_scroll_clip(ctx: *Context, scroll_clip: ScrollClip) void {
 fn wheel_scroll_box(
     ctx: *Context,
     src: std.lang.SourceLocation,
-    id: ymui.Id,
+    id: titan.Id,
     offset: *f32,
     remainder: *f32,
     limit: f32,
@@ -1928,11 +1928,11 @@ fn wheel_scroll_box(
         switch (event.data) {
             .wheel => |wheel| {
                 if (ctx.match(event, target, src) != .yes) continue;
-                const down, _ = ymui.scroll.wheel_axes(wheel);
+                const down, _ = titan.scroll.wheel_axes(wheel);
                 if (!std.math.isFinite(down) or down == 0) continue;
                 if (down < 0 and offset.* <= 0) continue;
                 if (down > 0 and offset.* >= limit) continue;
-                const rows: f32 = @floatFromInt(ymui.scroll.wheel_rows(remainder, down));
+                const rows: f32 = @floatFromInt(titan.scroll.wheel_rows(remainder, down));
                 const next = offset.* + ctx.metrics.line * rows;
                 const clamped = std.math.clamp(if (cell) @round(next) else next, 0, limit);
                 if (clamped != next) remainder.* = 0;
@@ -1986,7 +1986,7 @@ fn draw_fade_edge(
     cells: bool,
 ) Error!void {
     const id = try ctx.make_id(src, .{ .number = @intFromBool(top) });
-    var decl = ymui.element.box_declaration(ctx, .{
+    var decl = titan.element.box_declaration(ctx, .{
         .width = .{ .fixed = width },
         .height = .{ .fixed = fade_h },
         .direction = .column,
@@ -2004,7 +2004,7 @@ fn draw_fade_edge(
     try ctx.open(id, decl, .{ .tag = tag_span });
     defer ctx.close();
     if (cells) {
-        _ = try ymui.label(ctx, @src(), if (top) "▲" else "▼", .{
+        _ = try titan.label(ctx, @src(), if (top) "▲" else "▼", .{
             .role = .small,
             .color = .faint_text,
             .wrap = .none,
@@ -2016,14 +2016,14 @@ fn draw_fade_edge(
     const alphas = [_]u8{ 220, 155, 90, 35 };
     for (0..FADE_BANDS) |i| {
         const alpha = if (top) alphas[i] else alphas[FADE_BANDS - 1 - i];
-        const color: ymui.command.Rgba = .{
+        const color: titan.command.Rgba = .{
             .r = @intFromFloat(@round(std.math.clamp(base.r, 0, 255))),
             .g = @intFromFloat(@round(std.math.clamp(base.g, 0, 255))),
             .b = @intFromFloat(@round(std.math.clamp(base.b, 0, 255))),
             .a = alpha,
         };
         const band_id = try ctx.make_id(@src(), .{ .number = i });
-        const band_decl = ymui.element.box_declaration(ctx, .{
+        const band_decl = titan.element.box_declaration(ctx, .{
             .width = .{ .fixed = width },
             .height = .{ .fixed = band_h },
             .fill = .surface,
@@ -2039,7 +2039,7 @@ fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
     const preview = try preview_tree.begin_free(ctx, div().at(@src()).tag("ask_preview")
         .flex_col().w(.grow).p(.sm).gap(.xs).bg(.code).border(.thin).rounded(.inner));
     defer preview.end(ctx);
-    _ = try ymui.Markdown.draw(ctx, @src(), preview_md, .{
+    _ = try titan.Markdown.draw(ctx, @src(), preview_md, .{
         .tag = "ask_preview_markdown",
         .fence_copy = false,
         .wrap_lines = true,
@@ -2070,7 +2070,7 @@ fn format_chip_insert(out: []u8, chip: []const u8, text: []const u8, caret: u32)
     return out[0..total];
 }
 
-fn box_pressed(ctx: *Context, id: ymui.Id) bool {
+fn box_pressed(ctx: *Context, id: titan.Id) bool {
     const target = ctx.target_of(id) orelse return false;
     for (ctx.frame_events()) |*event| {
         const mouse = switch (event.data) {
@@ -2256,13 +2256,13 @@ fn draw_chip(
         .file => "ask_ref_file",
         .image => "ask_ref_image",
     };
-    const icon: ymui.command.Icon = switch (chip.kind) {
+    const icon: titan.command.Icon = switch (chip.kind) {
         .quote => .message_square,
         .file => .file,
         .image => .image,
     };
-    const file_icon: ?ymui.command.FileIcon = if (chip.kind == .file)
-        ymui.command.FileIcon.from_path(chip.target.?.path)
+    const file_icon: ?titan.command.FileIcon = if (chip.kind == .file)
+        titan.command.FileIcon.from_path(chip.target.?.path)
     else
         null;
     const id = try ctx.make_id(@src(), .{ .number = key });
@@ -2271,26 +2271,26 @@ fn draw_chip(
     const chip_box = try chip_tree.begin_free(ctx, div().with_id(id).tag(tag).max_w(width_max)
         .px(.sm).py(.xs).gap(.file_icon_gap).items_center()
         .bg(if (hot) .hover else .raised).rounded(.inner).overflow_x_hidden());
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+    _ = try titan.label(ctx, @src(), icon.glyph(), .{
         .key = .{ .number = key + 10_000 },
         .role = .small,
         .color = if (hot) .strong else if (chip.ok) .muted else .faint,
         .wrap = .none,
         .icon = icon,
-        .icon_size = ymui.Tag.ICON_SIZE,
+        .icon_size = titan.Tag.ICON_SIZE,
         .file_icon = file_icon,
     });
-    _ = try ymui.label(ctx, @src(), chip.label, .{
+    _ = try titan.label(ctx, @src(), chip.label, .{
         .key = .{ .number = key },
         .role = .small,
         .color = if (hot) .strong else if (chip.ok) .text else .faint_text,
         .wrap = .none,
     });
     chip_box.end(ctx);
-    try ymui.Tooltip.new(id).text(chip.tip).side(.above).show(ctx);
+    try titan.Tooltip.new(id).text(chip.tip).side(.above).show(ctx);
     if (!chip.ok) return;
     const target = ctx.target_of(id) orelse return;
-    if (ymui.element.clicked(ctx, @src(), target)) {
+    if (titan.element.clicked(ctx, @src(), target)) {
         switch (chip.kind) {
             .quote => if (chip.hit) |hit| {
                 sources.goto = hit;

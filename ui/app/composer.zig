@@ -7,19 +7,19 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const mention_file = @import("mention.zig");
 const Images = @import("Images.zig");
 const wire = ymir_client.wire;
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const TextBuffer = ymui.Editor.TextBuffer;
-const elements = ymui.elements;
+const Context = titan.Context;
+const TextBuffer = titan.Editor.TextBuffer;
+const elements = titan.elements;
 const div = elements.div;
-const Picker = ymui.components.Picker;
+const Picker = titan.components.Picker;
 const RemoteError = ymir_client.client.RemoteError;
 const Timeline = ymir_client.timeline.Timeline;
 const assert = std.debug.assert;
@@ -62,7 +62,7 @@ pub const Draft = struct {
     key: Span,
     text: Span,
     caret: u32,
-    undo: ymui.Editor.Undo.Saved = .{},
+    undo: titan.Editor.Undo.Saved = .{},
 };
 const footer = @import("prompt_footer.zig");
 
@@ -84,13 +84,13 @@ pub const DrawOptions = struct {
     /// The height available to the editor, footer and notice.
     height: f32,
     visible_lines: u16,
-    word_edit_mode: ymui.text_edit.WordEditMode = .granular,
+    word_edit_mode: titan.text_edit.WordEditMode = .granular,
 };
 
 pub const INTERACTIVE_CHIPS_MAX = 64;
 
 pub const ChipTarget = struct {
-    id: ymui.Id,
+    id: titan.Id,
     start: u32,
     end: u32,
     kind: mention_file.ChipKind,
@@ -165,7 +165,7 @@ const Drop = struct {
 
     fn format(
         context: *anyopaque,
-        source: ymui.event.Drop.Source,
+        source: titan.event.Drop.Source,
         payload: []const u8,
         text: []const u8,
         caret: u32,
@@ -228,7 +228,7 @@ const Drop = struct {
 pub const Composer = struct {
     images: Images = .empty,
     image_preview: @import("ImagePreview.zig") = .{},
-    remove_image: ?struct { id: ymui.Id, image: Images.ImageId, start: u32 } = null,
+    remove_image: ?struct { id: titan.Id, image: Images.ImageId, start: u32 } = null,
     image_io: ?std.Io = null,
     attach_open: bool = false,
     voice: footer.Voice = .idle,
@@ -284,7 +284,7 @@ pub const Composer = struct {
     drafts: std.ArrayList(Draft) = .empty,
     draft_bytes: std.ArrayList(u8) = .empty,
     /// The undo steps of the text in the box; a text set from outside clears them.
-    undo: ymui.Editor.Undo = .{},
+    undo: titan.Editor.Undo = .{},
     notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
     notice_len: u32 = 0,
     notice_level: NoticeLevel = .info,
@@ -950,10 +950,10 @@ pub const Composer = struct {
             context: *anyopaque,
             ctx: *Context,
             chip: []const u8,
-            id: ymui.Id,
+            id: titan.Id,
             start: u32,
-            kind: ymui.metrics.LabelType,
-        ) ymui.context.Error!bool {
+            kind: titan.metrics.LabelType,
+        ) titan.context.Error!bool {
             const self: *ChipHookCtx = @ptrCast(@alignCast(context));
             return self.composer.chip_draw(ctx, chip, id, start, kind, self.cite_width_max);
         }
@@ -963,7 +963,7 @@ pub const Composer = struct {
             draft: []const u8,
             from: u32,
             caret: u32,
-        ) ?ymui.text_edit.Range {
+        ) ?titan.text_edit.Range {
             const self: *const ChipHookCtx = @ptrCast(@alignCast(context));
             return self.composer.visual_chip_find(draft, from, caret);
         }
@@ -971,7 +971,7 @@ pub const Composer = struct {
         fn width(
             context: *anyopaque,
             ctx: *const Context,
-            role: ymui.metrics.TextRole,
+            role: titan.metrics.TextRole,
             token: []const u8,
         ) f32 {
             const self: *const ChipHookCtx = @ptrCast(@alignCast(context));
@@ -996,11 +996,11 @@ pub const Composer = struct {
         composer: *Composer,
         ctx: *Context,
         chip: []const u8,
-        id: ymui.Id,
+        id: titan.Id,
         start: u32,
-        kind: ymui.metrics.LabelType,
+        kind: titan.metrics.LabelType,
         cite_width_max: f32,
-    ) ymui.context.Error!bool {
+    ) titan.context.Error!bool {
         const image = if (std.mem.startsWith(u8, chip, mention_file.TOK_PAD) and
             std.mem.endsWith(u8, chip, mention_file.TOK_END))
             composer.images.image_id(chip)
@@ -1028,7 +1028,7 @@ pub const Composer = struct {
     /// Visual advance of an inline reference chip: room for `TOK_PAD` + `label` + `TOK_END`.
     fn inline_chip_advance(
         ctx: *const Context,
-        role: ymui.metrics.TextRole,
+        role: titan.metrics.TextRole,
         label: []const u8,
     ) f32 {
         return ctx.text_size(role, mention_file.TOK_PAD).width +
@@ -1041,7 +1041,7 @@ pub const Composer = struct {
         draft: []const u8,
         from: u32,
         caret: u32,
-    ) ?ymui.text_edit.Range {
+    ) ?titan.text_edit.Range {
         if (composer.inline_chips.valid and composer.inline_chips.text_len == draft.len) {
             const found = composer.inline_chips.next_from(
                 from,
@@ -1064,7 +1064,7 @@ pub const Composer = struct {
     fn chip_width(
         composer: *const Composer,
         ctx: *const Context,
-        role: ymui.metrics.TextRole,
+        role: titan.metrics.TextRole,
         token: []const u8,
         cite_width_max: f32,
     ) f32 {
@@ -1090,7 +1090,7 @@ pub const Composer = struct {
         return ctx.text_size(role, token).width;
     }
 
-    fn chip_state(composer: *const Composer, id: ymui.Id) ChipTarget {
+    fn chip_state(composer: *const Composer, id: titan.Id) ChipTarget {
         for (composer.chip_targets[0..composer.chip_target_count]) |target| {
             if (target.id == id) return target;
         }
@@ -1099,7 +1099,7 @@ pub const Composer = struct {
 
     fn record_chip_target(
         composer: *Composer,
-        id: ymui.Id,
+        id: titan.Id,
         start: u32,
         byte_len: u32,
         chip_kind: mention_file.ChipKind,
@@ -1120,11 +1120,11 @@ pub const Composer = struct {
         composer: *Composer,
         ctx: *Context,
         chip: []const u8,
-        id: ymui.Id,
+        id: titan.Id,
         start: u32,
-        kind: ymui.metrics.LabelType,
+        kind: titan.metrics.LabelType,
         cite_width_max: f32,
-    ) ymui.context.Error!bool {
+    ) titan.context.Error!bool {
         if (ctx.metrics.unit != .pixel) return false;
         const pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height);
         if (composer.tokens.info_of(chip)) |info| {
@@ -1177,7 +1177,7 @@ pub const Composer = struct {
             const shown = Picker.clip_head_utf8(ctx, kind, label, room, &cut_buffer);
             try Images.draw_chip(ctx, id, shown, look);
             // The cut label shows whole on hover (ymir-ui D9).
-            try ymui.Tooltip.new(id).text(label).side(.above).show(ctx);
+            try titan.Tooltip.new(id).text(label).side(.above).show(ctx);
             return true;
         }
         const st = composer.chip_state(id);
@@ -1201,7 +1201,7 @@ pub const Composer = struct {
                     entry.role_tag(),
                     entry.id(),
                 })) |tip| {
-                    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+                    try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
                 } else |_| {}
                 return true;
             }
@@ -1223,7 +1223,7 @@ pub const Composer = struct {
             });
             var tip_buf: [mention_file.PATH_BYTES_MAX + 128]u8 = undefined;
             if (std.mem.print(&tip_buf, "{s}:{s}", .{ ref.path, ref.symbol })) |tip| {
-                try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+                try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
             } else |_| {}
             return true;
         }
@@ -1246,7 +1246,7 @@ pub const Composer = struct {
 
     /// The chips of the draft for the input: the caret skips them, a delete takes one whole, and
     /// each draws as a chip.
-    pub fn chips(composer: *const Composer) ymui.text_edit.Chips {
+    pub fn chips(composer: *const Composer) titan.text_edit.Chips {
         return .{ .context = composer, .find = chip_find };
     }
 
@@ -1254,7 +1254,7 @@ pub const Composer = struct {
         context: ?*const anyopaque,
         draft: []const u8,
         from: u32,
-    ) ?ymui.text_edit.Range {
+    ) ?titan.text_edit.Range {
         const composer: *const Composer = @ptrCast(@alignCast(context.?));
         const known = composer.tokens.next_known(draft, from);
         const image = composer.images.next_chip(draft, from);
@@ -1267,7 +1267,7 @@ pub const Composer = struct {
     fn take_image_remove(composer: *Composer, ctx: *Context, gpa: Allocator) !void {
         const remove = composer.remove_image orelse return;
         composer.remove_image = null;
-        const hit = try ymui.element.interact(ctx, @src(), remove.id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), remove.id, .{ .tab = null });
         if (!hit.clicked) return;
         const draft = composer.text();
         if (remove.start >= draft.len) return;
@@ -1557,7 +1557,7 @@ pub const Composer = struct {
         const caret = if (browsing) composer.draft_caret else composer.caret;
         if (composer.find_draft(key)) |index| composer.drop_draft(gpa, index);
         if (std.mem.trim(u8, own, " \t\r\n").len > 0) {
-            var saved_undo: ymui.Editor.Undo.Saved = if (!browsing)
+            var saved_undo: titan.Editor.Undo.Saved = if (!browsing)
                 try composer.undo.save(gpa, DRAFT_UNDO_BYTES_MAX)
             else
                 .{};
@@ -1622,7 +1622,7 @@ pub const Composer = struct {
         key: []const u8,
         value: []const u8,
         caret: u32,
-        saved_undo: ymui.Editor.Undo.Saved,
+        saved_undo: titan.Editor.Undo.Saved,
     ) Allocator.Error!void {
         const need = key.len + value.len;
         assert(need <= DRAFTS_BYTES_MAX);
@@ -1862,7 +1862,7 @@ pub const Composer = struct {
 
     /// The card stays centered when the timeline reaches its column width (Settings > Chat
     /// width, `column` in logical pixels: src/gui/app_center.odin:58).
-    pub fn card_width(metrics: *const ymui.Metrics, pane: f32, column: f32) f32 {
+    pub fn card_width(metrics: *const titan.Metrics, pane: f32, column: f32) f32 {
         const inset: f32 = @floatFromInt(metrics.space(.md));
         const available = @max(0, pane - 2 * inset);
         const column_width = column * metrics.line / 20;
@@ -1871,7 +1871,7 @@ pub const Composer = struct {
 
     pub const Extent = struct { height: f32, visible_lines: u16 };
 
-    fn wrap_width(metrics: *const ymui.Metrics, width: f32) f32 {
+    fn wrap_width(metrics: *const titan.Metrics, width: f32) f32 {
         // The composer uses the same six-point inset at each density.
         const sides = 2 * metrics.gap(.toolbar_pad);
         return @max(1, width - 2 * sides);
@@ -1907,7 +1907,7 @@ pub const Composer = struct {
                 draft: []const u8,
                 from: u32,
                 at: u32,
-            ) ?ymui.text_edit.Range {
+            ) ?titan.text_edit.Range {
                 const self: *const @This() = @ptrCast(@alignCast(context));
                 return self.composer.visual_chip_find(draft, from, at);
             }
@@ -1915,7 +1915,7 @@ pub const Composer = struct {
             fn measure_chip(
                 context: *anyopaque,
                 frame_ctx: *const Context,
-                role: ymui.metrics.TextRole,
+                role: titan.metrics.TextRole,
                 token: []const u8,
             ) f32 {
                 const self: *const @This() = @ptrCast(@alignCast(context));
@@ -1926,10 +1926,10 @@ pub const Composer = struct {
                 _: *anyopaque,
                 _: *Context,
                 _: []const u8,
-                _: ymui.Id,
+                _: titan.Id,
                 _: u32,
-                _: ymui.metrics.LabelType,
-            ) ymui.context.Error!bool {
+                _: titan.metrics.LabelType,
+            ) titan.context.Error!bool {
                 unreachable;
             }
         };
@@ -1939,7 +1939,7 @@ pub const Composer = struct {
             .cite_width_max = wrap_width(metrics, width) * CITE_WIDTH_SHARE_MAX,
         };
         const caret = @min(composer.caret_to orelse composer.caret, composer.len);
-        const lines = ymui.Editor.desired_line_count_with_chips(
+        const lines = titan.Editor.desired_line_count_with_chips(
             ctx,
             composer.text(),
             .ui,
@@ -2011,7 +2011,7 @@ pub const Composer = struct {
         ctx: *Context,
         width: f32,
         link: bool,
-    ) ymui.context.Error!bool {
+    ) titan.context.Error!bool {
         const pixels = ctx.metrics.unit == .pixel;
         var tree = elements.open(ctx);
         defer tree.close();
@@ -2034,7 +2034,7 @@ pub const Composer = struct {
         const text_slot = try ctx.make_id(@src(), .none);
         var link_fired = false;
         if (link) {
-            const hit = try ymui.element.interact(ctx, @src(), text_slot, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), text_slot, .{ .tab = null });
             if (hit.hovered) ctx.extras.pointer = .hand;
             link_fired = hit.fired();
         }
@@ -2042,11 +2042,11 @@ pub const Composer = struct {
             .overflow_x_hidden().child(notice_text));
         const available = width - ctx.metrics.line - ctx.metrics.gap(.toolbar_pad);
         if (ctx.text_size(.ui, composer.notice()).width > available) {
-            try ymui.Tooltip.new(text_slot).text(composer.notice()).side(.above).show(ctx);
+            try titan.Tooltip.new(text_slot).text(composer.notice()).side(.above).show(ctx);
         }
         const id = try ctx.make_id(@src(), .none);
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-        try ymui.element.box_open(ctx, id, .{
+        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
+        try titan.element.box_open(ctx, id, .{
             .tag = "notice_close",
             .semantic = .button,
             .accessible_label = "Dismiss notice",
@@ -2057,14 +2057,14 @@ pub const Composer = struct {
             .radius = .inner,
             .fill = if (hit.hovered) .hover else .none,
         });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
+        _ = try titan.label(ctx, @src(), titan.command.Icon.close.glyph(), .{
             .icon = .close,
             .icon_size = .medium,
             .color = if (hit.hovered) .text else .faint,
             .wrap = .none,
         });
-        ymui.box_end(ctx);
-        try ymui.Tooltip.new(id).text("Dismiss notice").side(.above).show(ctx);
+        titan.box_end(ctx);
+        try titan.Tooltip.new(id).text("Dismiss notice").side(.above).show(ctx);
         if (hit.fired()) {
             composer.clear_notice();
             ctx.refresh(@src());
@@ -2081,7 +2081,7 @@ pub const Composer = struct {
     }
 
     /// Next inline chip to focus on Tab from `current`; null after the last chip or with none.
-    pub fn next_chip_focus(composer: *const Composer, current: ymui.Id) ?ymui.Id {
+    pub fn next_chip_focus(composer: *const Composer, current: titan.Id) ?titan.Id {
         if (composer.chip_target_count == 0) return null;
         for (composer.chip_targets[0..composer.chip_target_count], 0..) |target, i| {
             if (current == target.id) {
@@ -2099,7 +2099,7 @@ pub const Composer = struct {
     fn take_chip_activations(
         composer: *Composer,
         ctx: *Context,
-    ) ymui.context.Error!?ActivatedChip {
+    ) titan.context.Error!?ActivatedChip {
         const draft = composer.text();
         var activated: ?ActivatedChip = null;
         for (composer.chip_targets[0..composer.chip_target_count]) |*target| {
@@ -2118,7 +2118,7 @@ pub const Composer = struct {
                 else => false,
             };
             if (!valid) continue;
-            const hit = try ymui.element.interact(ctx, @src(), target.id, .{
+            const hit = try titan.element.interact(ctx, @src(), target.id, .{
                 .tab = .stop,
                 .tab_index = 1,
             });
@@ -2139,7 +2139,7 @@ pub const Composer = struct {
         gpa: Allocator,
         ctx: *Context,
         options: DrawOptions,
-    ) (ymui.context.Error || Allocator.Error)!DrawResult {
+    ) (titan.context.Error || Allocator.Error)!DrawResult {
         const frame_metrics = &ctx.metrics;
         const pixels = frame_metrics.unit == .pixel;
         try composer.take_image_remove(ctx, gpa);
@@ -2195,7 +2195,7 @@ pub const Composer = struct {
             .cite_width_max = wrap_width(frame_metrics, options.width) * CITE_WIDTH_SHARE_MAX,
         };
         const ghost = composer.ghost_text();
-        const base_editor = ymui.Editor.new(.none).value(&buffer)
+        const base_editor = titan.Editor.new(.none).value(&buffer)
             .tag("prompt")
             .embedded(true)
             .embedded_padding(if (pixels) .toolbar_pad else .none)
@@ -2583,7 +2583,7 @@ test "composer: a diff chip is one token; the same label takes a number" {
     try testing.expect(std.mem.startsWith(u8, sent, "see [Context #1] and [Context #2] ok\n\n"));
     const lo: u32 = 4;
     const hi: u32 = lo + @as(u32, @intCast(tok.len));
-    const snap = ymui.text_edit.snap_to_chip;
+    const snap = titan.text_edit.snap_to_chip;
     try testing.expectEqual(lo, snap(composer.chips(), s, lo + 2, .backward));
     try testing.expectEqual(hi, snap(composer.chips(), s, lo + 2, .forward));
     try testing.expectEqual(hi, snap(composer.chips(), s, hi - 1, .none));
@@ -2611,7 +2611,7 @@ test "composer: only a known chip is a chip; a broken or foreign one is text" {
     const cut = first[0 .. first.len - 1];
     const broken = try std.mem.print(&text_buffer, "x {s} y {s} z", .{ cut, second });
     const second_start: u32 = @intCast(std.mem.find(u8, broken, second).?);
-    try testing.expectEqual(ymui.text_edit.Range{
+    try testing.expectEqual(titan.text_edit.Range{
         .start = second_start,
         .end = second_start + @as(u32, @intCast(second.len)),
     }, composer.chips().next(broken, 0).?);
@@ -2620,7 +2620,7 @@ test "composer: only a known chip is a chip; a broken or foreign one is text" {
     try testing.expectEqual(null, composer.chips().next(foreign, 0));
     // Undo gives the whole chip back: the run keeps its tokens.
     const whole = try std.mem.print(&text_buffer, "x {s} y", .{first});
-    try testing.expectEqual(ymui.text_edit.Range{
+    try testing.expectEqual(titan.text_edit.Range{
         .start = 2,
         .end = 2 + @as(u32, @intCast(first.len)),
     }, composer.chips().next(whole, 0).?);

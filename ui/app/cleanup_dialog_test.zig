@@ -2,14 +2,14 @@
 //! discard preview formatting, resolve result toasts, and multi-subagent selection.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const app_file = @import("app.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 
 const testing = std.testing;
 const App = app_file.App;
-const Context = ymui.Context;
+const Context = titan.Context;
 
 // reference: src/gui/app_cleanup_test.odin:25
 test "cleanup dialog: open modal blocks session shortcuts and restores them on close" {
@@ -21,7 +21,7 @@ test "cleanup dialog: open modal blocks session shortcuts and restores them on c
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
     app.cleanup.open_subagent(.{
@@ -39,13 +39,13 @@ test "cleanup dialog: open modal blocks session shortcuts and restores them on c
 
     // Cmd+B (sidebar toggle) is blocked while the cleanup modal is open.
     try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'b', .mods = .{ .super = true } } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    _ = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expectEqual(sidebar_before, app.panels.shown(.left));
     try testing.expect(app.cleanup.open);
 
     // Escape closes the modal and restores shortcuts.
     try t.push(.{ .key = .{ .code = .escape } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    _ = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expect(!app.cleanup.open);
 }
 
@@ -206,7 +206,7 @@ test "cleanup dialog: modal draws single subagent, confirm, selection, and size"
     const Screen = struct {
         cleanup: CleanupDialog = .{},
 
-        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), ctx: *Context) titan.context.Error!void {
             try self.cleanup.draw(ctx);
         }
     };
@@ -236,7 +236,7 @@ test "cleanup dialog: modal draws single subagent, confirm, selection, and size"
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
     _ = try t.settle(ctx, &screen);
@@ -247,7 +247,7 @@ test "cleanup dialog: modal draws single subagent, confirm, selection, and size"
 
     // Toggle first item off -> reclaimable size drops to 3 MB.
     try t.click_tag(ctx, "wcu_run_select");
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!screen.cleanup.runs[0].selected);
     try testing.expectEqual(@as(u64, 3 * 1024 * 1024), screen.cleanup.selected_reclaimable_bytes());
 
@@ -256,7 +256,7 @@ test "cleanup dialog: modal draws single subagent, confirm, selection, and size"
     _ = try t.settle(ctx, &screen);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Cleanup waits for you") != null);
     try t.click_tag(ctx, "wcu_discard");
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(screen.cleanup.confirm);
     const plan_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(CleanupDialog.Action.plan, plan_req.action);
@@ -267,7 +267,7 @@ test "cleanup dialog: modal draws single subagent, confirm, selection, and size"
     _ = try t.settle(ctx, &screen);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Discard its changes?") != null);
     try t.push(.{ .key = .{ .code = .escape } });
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(screen.cleanup.open);
     try testing.expect(!screen.cleanup.confirm);
 }
@@ -279,7 +279,7 @@ test "cleanup dialog: per-subagent rows draw actions and keep group actions" {
     const Screen = struct {
         cleanup: CleanupDialog = .{},
 
-        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), ctx: *Context) titan.context.Error!void {
             try self.cleanup.draw(ctx);
         }
     };
@@ -305,7 +305,7 @@ test "cleanup dialog: per-subagent rows draw actions and keep group actions" {
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
     _ = try t.settle(ctx, &screen);
@@ -321,7 +321,7 @@ test "cleanup dialog: per-subagent rows draw actions and keep group actions" {
 
     // Clicking Keep files on row 1 sends keep for yr_1 only.
     try t.click_tag(ctx, "wcu_keep_1");
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     const keep_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(CleanupDialog.Action.keep, keep_req.action);
     try testing.expectEqual(@as(u32, 1), keep_req.count);
@@ -333,7 +333,7 @@ test "cleanup dialog: per-subagent rows draw actions and keep group actions" {
     screen.cleanup.open_project(&subagents, "/p");
     _ = try t.settle(ctx, &screen);
     try t.click_tag(ctx, "wcu_retry_0");
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     const retry_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(CleanupDialog.Action.retry, retry_req.action);
     try testing.expectEqual(@as(u32, 1), retry_req.count);
@@ -346,7 +346,7 @@ test "cleanup dialog: per-subagent discard confirms and targets that subagent on
     const Screen = struct {
         cleanup: CleanupDialog = .{},
 
-        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), ctx: *Context) titan.context.Error!void {
             try self.cleanup.draw(ctx);
         }
     };
@@ -371,12 +371,12 @@ test "cleanup dialog: per-subagent discard confirms and targets that subagent on
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
     _ = try t.settle(ctx, &screen);
     try t.click_tag(ctx, "wcu_discard_1");
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(screen.cleanup.confirm);
     const plan_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(CleanupDialog.Action.plan, plan_req.action);
@@ -396,7 +396,7 @@ test "cleanup dialog: per-subagent discard confirms and targets that subagent on
     try testing.expect(std.mem.indexOf(u8, confirm_frame, "subagent: Drop the cache") == null);
 
     try t.click_tag(ctx, "wcu_discard_btn");
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     const discard_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(CleanupDialog.Action.discard, discard_req.action);
     try testing.expectEqual(@as(u32, 1), discard_req.count);
@@ -409,7 +409,7 @@ test "cleanup dialog: pending subagents do not open cleanup while need-you row d
     defer app.deinit();
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     app.panels.sidebar_w = 480;
     try app.set_sessions(&.{
@@ -499,7 +499,7 @@ test "cleanup dialog: modal backdrop blocks hover, click-through, and right-clic
     defer app.deinit();
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     app.panels.sidebar_w = 640;
     try app.set_sessions(&.{
@@ -534,8 +534,8 @@ test "cleanup dialog: modal backdrop blocks hover, click-through, and right-clic
     });
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
-    const need_pos = try ymui.testing.Testing.center_of(ctx, "subagent_need_you_0");
-    const sess_pos = try ymui.testing.Testing.center_of(ctx, "session_0");
+    const need_pos = try titan.testing.Testing.center_of(ctx, "subagent_need_you_0");
+    const sess_pos = try titan.testing.Testing.center_of(ctx, "session_0");
 
     // Open modal from count row; hovering behind backdrop must not draw the hover tooltip.
     try t.click(need_pos);

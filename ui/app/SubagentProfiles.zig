@@ -2,10 +2,10 @@
 //! editable role route table with filterable picker, and roles-to-accounts route map.
 const SubagentProfiles = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
 const model = @import("subagents.zig");
 const state_file = @import("state.zig");
 const palette_file = @import("palette.zig");
@@ -14,14 +14,14 @@ const thinking_levels = @import("thinking_levels.zig");
 const provider_usage = @import("ymir_client").provider_usage;
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const ColorToken = ymui.command.ColorToken;
-const Id = ymui.Id;
-const Point = ymui.Canvas.Point;
-const Rect = ymui.metrics.Rect;
-const Error = ymui.context.Error || Allocator.Error;
+const ColorToken = titan.command.ColorToken;
+const Id = titan.Id;
+const Point = titan.Canvas.Point;
+const Rect = titan.metrics.Rect;
+const Error = titan.context.Error || Allocator.Error;
 const Index = enum(u8) { _ };
 
 pub const PILL_CODEPOINTS_MAX = 32;
@@ -267,7 +267,7 @@ fn draw_profiles_section(
 ) Error!void {
     const narrow = ctx.metrics.size.width < 640 * ctx.metrics.line / 20;
     try SectionHeader.new("Subagent profiles").show(ctx, @src());
-    _ = try ymui.label(ctx, @src(), "Which models the agents a session starts use, by role. " ++
+    _ = try titan.label(ctx, @src(), "Which models the agents a session starts use, by role. " ++
         "ymir fills them into delegate calls that name no model. " ++
         "A new or empty session also starts with the Main model.", .{
         .role = .small,
@@ -283,7 +283,7 @@ fn draw_profiles_section(
 
     const table_note = "Yellow: the agent doesn't list this model (not logged in?), " ++
         "so its own choice runs. Main has no fallback: a session never changes model on its own.";
-    _ = try ymui.label(ctx, @src(), table_note, .{
+    _ = try titan.label(ctx, @src(), table_note, .{
         .role = .small,
         .color = .faint_text,
     });
@@ -307,7 +307,7 @@ fn pills(profiles: *SubagentProfiles, ctx: *Context, narrow: bool) Error!void {
         const tag = std.mem.print(&tag_buf, "subagent_profile_{d}", .{at}) catch unreachable;
         var label_buf: [PILL_BYTES_MAX]u8 = undefined;
         const label = pill_name(&label_buf, profile.name);
-        if (try ymui.Button.draw(ctx, @src(), label, .{
+        if (try titan.Button.draw(ctx, @src(), label, .{
             .key = .{ .number = at },
             .tag = tag,
             .variant = .subtle,
@@ -342,7 +342,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     var tree = elements.open(ctx);
     const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs).pb(.sm).items_center());
     defer row.end(ctx);
-    if (try ymui.Button.wide(ctx, @src(), "Duplicate", .{
+    if (try titan.Button.wide(ctx, @src(), "Duplicate", .{
         .tag = "subagent_profile_duplicate",
         .variant = .secondary,
         .disabled = config.profiles.items.len == model.PROFILES_MAX,
@@ -354,7 +354,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         profiles.changed = true;
         ctx.refresh(@src());
     }
-    if (try ymui.Button.wide(ctx, @src(), "Rename", .{
+    if (try titan.Button.wide(ctx, @src(), "Rename", .{
         .tag = "subagent_profile_rename",
         .variant = .secondary,
     })) {
@@ -380,7 +380,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
             ) catch "Delete"
         else
             "Delete";
-        if (try ymui.Button.wide(ctx, @src(), del_label, .{
+        if (try titan.Button.wide(ctx, @src(), del_label, .{
             .tag = "subagent_profile_delete",
             .variant = .secondary,
         })) {
@@ -417,11 +417,11 @@ fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     }
     _ = try SettingsRow.new("Name").control_width(controls.px(ctx, 240, 24)).begin(ctx, @src());
     defer SettingsRow.end(ctx);
-    var buffer: ymui.TextField.TextBuffer = .{
+    var buffer: titan.TextField.TextBuffer = .{
         .bytes = &profiles.name_bytes,
         .len = profiles.name_len,
     };
-    const input = try ymui.TextField.new(.none).value(&buffer)
+    const input = try titan.TextField.new(.none).value(&buffer)
         .tag("subagent_profile_name")
         .label("Name")
         .enter(.submit)
@@ -537,7 +537,7 @@ fn wk_button(
     tag: []const u8,
     role: model.Role,
     fb: bool,
-    width: ymui.element.Sizing,
+    width: titan.element.Sizing,
     options: *const PageOptions,
     palette: ?*const palette_file.Palette,
 ) Error!void {
@@ -624,11 +624,11 @@ fn wk_button(
     const key_num: u64 = (@as(u64, @backingInt(menu_kind)) << 8) |
         (@as(u64, @backingInt(role)) << 1) | @intFromBool(fb);
     const owns_filter = profiles.filter_owner == key_num;
-    var filter_buf: ymui.TextField.TextBuffer = .{
+    var filter_buf: titan.TextField.TextBuffer = .{
         .bytes = &profiles.filter_bytes,
         .len = if (owns_filter) profiles.filter_len else 0,
     };
-    var picker = ymui.components.Select.new(&current, labels[0..total])
+    var picker = titan.components.Select.new(&current, labels[0..total])
         .filter(&filter_buf)
         .key(.{ .number = key_num })
         .tag(tag)
@@ -830,7 +830,7 @@ fn auto_fallback_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     var auto = !config.manual;
-    if (try ymui.Toggle.draw(ctx, @src(), "", &auto, .{ .tag = "wk_auto" })) {
+    if (try titan.Toggle.draw(ctx, @src(), "", &auto, .{ .tag = "wk_auto" })) {
         config.manual = !auto;
         profiles.changed = true;
         ctx.refresh(@src());
@@ -850,7 +850,7 @@ fn draw_route_map(
     const role_count = std.enums.values(model.Role).len;
     const map_h = (@as(f32, @floatFromInt(role_count)) * (WK_CARD_H + WK_CARD_GAP) + 28) * scale;
 
-    const canvas = ymui.Canvas.canvas_begin(ctx, @src(), .{
+    const canvas = titan.Canvas.canvas_begin(ctx, @src(), .{
         .tag = "wk_map",
         .label = "Subagent route map",
         .width = .grow,
@@ -859,7 +859,7 @@ fn draw_route_map(
         error.CanvasFull, error.InvalidGeometry => return,
         else => |e| return e,
     };
-    defer ymui.Canvas.canvas_end(ctx);
+    defer titan.Canvas.canvas_end(ctx);
 
     const box = canvas.rect() orelse return;
     if (box.width < 120 or box.height < 60) return;
@@ -909,14 +909,14 @@ const MapLayout = struct {
 };
 
 fn paint_map(
-    canvas: ymui.Canvas,
+    canvas: titan.Canvas,
     profile: *const model.Profile,
     resolved: model.Resolution,
     provs: []const []const u8,
     near: []const []const u8,
     status: *const status_file.Status,
     m: MapLayout,
-) ymui.Canvas.Error!void {
+) titan.Canvas.Error!void {
     try canvas.text(.{ .x = 0, .y = 0 }, "Roles", .{
         .role = .small,
         .color = .faint_text,
@@ -926,7 +926,7 @@ fn paint_map(
         .color = .faint_text,
     });
 
-    const dash: ymui.Canvas.Dash = .{ .on = 4 * m.scale, .off = 4 * m.scale };
+    const dash: titan.Canvas.Dash = .{ .on = 4 * m.scale, .off = 4 * m.scale };
     var pts: [CURVE_POINTS]Point = undefined;
     for (std.enums.values(model.Role)) |role| {
         const route = profile.routes.get(role);
@@ -1122,7 +1122,7 @@ fn limit_row(
     var shown_buf: [16]u8 = undefined;
     const shown = std.mem.print(&shown_buf, "{d}", .{value.*}) catch "";
     var selected: u32 = current orelse std.math.maxInt(u32);
-    if ((try ymui.components.Select.new(&selected, labels[0..count])
+    if ((try titan.components.Select.new(&selected, labels[0..count])
         .key(.{ .text = tag })
         .tag(tag)
         .width(controls.px(ctx, 120, 14))
@@ -1180,7 +1180,7 @@ fn quota_row(
     }
     var shown_buf: [16]u8 = undefined;
     var selected: u32 = current orelse std.math.maxInt(u32);
-    if ((try ymui.components.Select.new(&selected, labels[0..count])
+    if ((try titan.components.Select.new(&selected, labels[0..count])
         .tag("wk_quota")
         .width(controls.px(ctx, 120, 14))
         .value_label(quota_label(&shown_buf, value.*))
@@ -1221,7 +1221,7 @@ fn cleanup_row(
     }
     var shown_buf: [24]u8 = undefined;
     var selected: u32 = current orelse std.math.maxInt(u32);
-    if ((try ymui.components.Select.new(&selected, &labels)
+    if ((try titan.components.Select.new(&selected, &labels)
         .tag("wk_cleanup")
         .width(controls.px(ctx, 180, 18))
         .value_label(cleanup_label(&shown_buf, value.*))
@@ -1255,7 +1255,7 @@ fn quit_row(
         .stop => 1,
         .keep => 2,
     };
-    if ((try ymui.components.Select.new(&current, &items)
+    if ((try titan.components.Select.new(&current, &items)
         .tag("wk_quit")
         .width(controls.px(ctx, 180, 18))
         .tab_navigates(true)
@@ -1310,7 +1310,7 @@ fn prewalk_row(ctx: *Context, value: *bool, def: bool) Error!void {
         value.* = def;
         ctx.refresh(@src());
     }
-    if (try ymui.Toggle.draw(ctx, @src(), "", value, .{ .tag = "wk_prewalk" })) {
+    if (try titan.Toggle.draw(ctx, @src(), "", value, .{ .tag = "wk_prewalk" })) {
         ctx.refresh(@src());
     }
 }

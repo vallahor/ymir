@@ -4,21 +4,21 @@
 //! width, so the breadcrumb stays in the middle of the strip.
 
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const view_key = @import("view_key.zig");
 const frame_layout = @import("frame_layout.zig");
 
 const crumb_menu = @import("crumb_menu.zig");
 const Tabs = @import("subagent_tabs.zig").Tabs;
-const Context = ymui.Context;
+const Context = titan.Context;
 const Sizes = frame_layout.Sizes;
 const Panels = frame_layout.Panels;
 const Side = frame_layout.Side;
-const ColorToken = ymui.command.ColorToken;
-const Icon = ymui.command.Icon;
+const ColorToken = titan.command.ColorToken;
+const Icon = titan.command.Icon;
 const SourceLocation = std.lang.SourceLocation;
 const assert = std.debug.assert;
 
@@ -50,17 +50,17 @@ pub const Crumbs = struct {
 /// The empty parts of the strip that drag the window. A replayed row keeps the IDs of its last
 /// build here.
 pub const Drag = struct {
-    pad: ymui.Id = .none,
-    left: ymui.Id = .none,
-    middle: ymui.Id = .none,
-    project: ymui.Id = .none,
+    pad: titan.Id = .none,
+    left: titan.Id = .none,
+    middle: titan.Id = .none,
+    project: titan.Id = .none,
 };
 
 pub const Action = union(enum) {
     none,
     toggle: Side,
     select: crumb_menu.Choice,
-    session_menu: ymui.Id,
+    session_menu: titan.Id,
 };
 
 pub fn draw(
@@ -105,8 +105,8 @@ pub fn draw(
         .inset = ctx.title_inset,
     } });
     // A replayed row keeps the crumb IDs of its last build in `menu`.
-    if (try ymui.view.begin(ctx, @src(), key)) {
-        defer ymui.view.end(ctx);
+    if (try titan.view.begin(ctx, @src(), key)) {
+        defer titan.view.end(ctx);
         // The window buttons float over the left of the strip (src/gui/app_header.odin:902).
         {
             var tree = elements.open(ctx);
@@ -115,7 +115,7 @@ pub fn draw(
                 .w(.{ .fixed = @max(sizes.title_pad_left, ctx.title_inset) }).h(.grow));
         }
         drag.left = try grow(ctx, @src());
-        var project_id: ymui.Id = .none;
+        var project_id: titan.Id = .none;
         if (crumbs.project.len > 0) {
             const proj_open = menu.kind == .project and menu.anchor != .none and
                 menu.anchor == menu.project;
@@ -158,7 +158,7 @@ pub fn draw(
             sess_open,
         );
         if (session.fired() and crumbs.can_pick) menu.toggle(ctx, session.id, subagents);
-        var subagent_id: ymui.Id = .none;
+        var subagent_id: titan.Id = .none;
         if (show_owner_crumb) {
             try separator(ctx, @src(), sizes, "crumb_sep_session");
             const color: ColorToken = if (owner_active) .strong else .muted;
@@ -225,7 +225,7 @@ pub fn draw(
     if (crumbs.project_root.len > 0 and drag.project != .none and
         !(menu.kind == .project and menu.anchor == drag.project))
     {
-        try ymui.Tooltip.new(drag.project).text(crumbs.project_root).side(.below).show(ctx);
+        try titan.Tooltip.new(drag.project).text(crumbs.project_root).side(.below).show(ctx);
     }
     if (menu.anchor != .none) {
         const valid = menu.anchor == menu.session or menu.anchor == menu.subagent or
@@ -250,7 +250,7 @@ pub fn draw(
 }
 
 /// An empty box that takes the space left in the row; its ID for the drag rectangles.
-fn grow(ctx: *Context, src: SourceLocation) Error!ymui.Id {
+fn grow(ctx: *Context, src: SourceLocation) Error!titan.Id {
     var tree = elements.open(ctx);
     defer tree.close();
     return tree.lower_id(ctx, div().with_id(try ctx.make_id(src, .none)).size_full());
@@ -267,10 +267,10 @@ fn crumb_part(
     color: ColorToken,
     selectable: bool,
     open: bool,
-) Error!ymui.element.Interaction {
+) Error!titan.element.Interaction {
     const sidebar = @import("sidebar.zig");
     const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{
+    const hit = try titan.element.interact(ctx, src, id, .{
         .tab = if (selectable) .stop else null,
         // Shift+Tab from a pane without widget focus must not land on its inactive prompt.
         .tab_index = 1,
@@ -306,13 +306,13 @@ fn crumb_part(
         .gap(if (shown_sec.len > 0) .sm else .none).items_center()
         .bg(if (lit) .hover else .none).rounded(.round).overflow_x_hidden());
     const text_color: ColorToken = if (hit.hovered or open) .strong else color;
-    _ = try ymui.label(ctx, src, shown, .{
+    _ = try titan.label(ctx, src, shown, .{
         .tag = if (part == .subagent) "crumb_owner" else "",
         .color = text_color,
         .wrap = .none,
     });
     if (shown_sec.len > 0) {
-        _ = try ymui.label(ctx, @src(), shown_sec, .{
+        _ = try titan.label(ctx, @src(), shown_sec, .{
             .tag = "crumb_project_branch",
             .role = .small,
             .color = .muted,
@@ -329,7 +329,7 @@ fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes, tag: []const u8) 
         .with_id(try ctx.make_id(src, .none)).tag(tag).w(.{ .fixed = sizes.crumb_separator })
         .h(.{ .fixed = sizes.chip }).justify_center().items_center());
     const icon: Icon = .chevron_right;
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+    _ = try titan.label(ctx, @src(), icon.glyph(), .{
         .role = .small,
         .color = .muted,
         .icon = icon,
@@ -339,7 +339,7 @@ fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes, tag: []const u8) 
     box.end(ctx);
 }
 
-const IconHit = struct { id: ymui.Id, fired: bool };
+const IconHit = struct { id: titan.Id, fired: bool };
 
 fn icon_box_id(
     ctx: *Context,

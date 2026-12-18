@@ -22,6 +22,14 @@ pub const YmirDS = struct {
         tokens.ControlSize,
         StatusCardPart,
     );
+    pub const ActionRowVariant = enum(u8) { standard, compact };
+    pub const ActionRowPart = enum(u8) { root, body, title, subtitle, trailing };
+    pub const ActionRowRecipe = titan.Recipe(
+        ExtraColorRole,
+        ActionRowVariant,
+        tokens.ControlSize,
+        ActionRowPart,
+    );
 
     pub fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(
         ExtraColorRole,
@@ -84,6 +92,38 @@ pub const YmirDS = struct {
             });
             return r;
         }
+        pub fn action_row() ActionRowRecipe {
+            var r: ActionRowRecipe = .{};
+            r.base.set(.root, .{
+                .fill = .{ .core = .surface },
+                .border = .thin,
+                .border_color = .{ .core = .border_default },
+                .radius = .md,
+                .pad_x = .{ .token = .md },
+                .pad_y = .{ .token = .sm },
+                .gap = .{ .token = .sm },
+                .layout = .{ .direction = .row, .align_items = .center },
+            });
+            r.base.set(.body, .{
+                .gap = .{ .token = .xs },
+                .layout = .{ .direction = .column },
+            });
+            r.base.set(.title, .{ .type_role = .label_strong, .text_color = .{ .core = .ink } });
+            r.base.set(.subtitle, .{
+                .type_role = .caption,
+                .text_color = .{ .core = .ink_muted },
+            });
+            r.base.set(.trailing, .{
+                .gap = .{ .token = .xs },
+                .layout = .{ .direction = .row, .align_items = .center },
+            });
+            r.variants.getPtr(.compact).set(.root, .{
+                .pad_x = .{ .token = .sm },
+                .pad_y = .{ .token = .xs },
+                .radius = .sm,
+            });
+            return r;
+        }
     };
 };
 
@@ -113,6 +153,11 @@ pub fn targino_source() Ymir.ThemeSource {
     dark.set(.success_fg, literal(0x82af5f));
     dark.set(.warning_fg, literal(0xaf7c55));
     return source;
+}
+/// Compiles Ymir's Targino theme for `env` (GUI pixel or TUI cell units).
+pub fn compile_targino(env: tokens.ThemeEnv) Ymir.Theme.CompileError!Ymir.Theme {
+    const source = targino_source();
+    return .compile(&source, env);
 }
 
 test "ymir_ds: Targino roles and status colors resolve in both units" {

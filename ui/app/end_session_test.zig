@@ -1,7 +1,7 @@
 //! The End session confirmation through whole frames.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const builtin = @import("builtin");
 const ymir_client = @import("ymir_client");
 const EndSession = @import("EndSession.zig");
@@ -11,7 +11,7 @@ const Intent = @import("app.zig").Intent;
 const FakeHost = @import("link_test.zig").FakeHost;
 const Client = ymir_client.Client;
 
-const Context = ymui.Context;
+const Context = titan.Context;
 const gpa = std.testing.allocator;
 const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
@@ -20,7 +20,7 @@ const Screen = struct {
     end: EndSession = .{},
     taken: ?EndSession.Taken = null,
 
-    pub fn run(screen: *Screen, ctx: *Context) ymui.context.Error!void {
+    pub fn run(screen: *Screen, ctx: *Context) titan.context.Error!void {
         try screen.end.draw(ctx);
         if (screen.end.take()) |taken| screen.taken = taken;
     }
@@ -28,11 +28,11 @@ const Screen = struct {
 
 const Probe = struct {
     ctx: *Context,
-    ui: ymui.testing.Testing,
+    ui: titan.testing.Testing,
     screen: Screen = .{},
 
     fn init() !Probe {
-        const frame: ymui.metrics.Metrics = .pixels(.{ .width = 900, .height = 600 }, 1);
+        const frame: titan.metrics.Metrics = .pixels(.{ .width = 900, .height = 600 }, 1);
         return .{ .ctx = try .create(gpa, .{}), .ui = .init(gpa, frame) };
     }
 
@@ -185,7 +185,7 @@ test "end session: the host's busy reason asks first, and the forced end says Se
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .cells(100, 30));
+    var t: titan.testing.Testing = .init(gpa, .cells(100, 30));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     try expect(std.mem.find(u8, t.recorded(), "a turn runs in the session.") != null);
@@ -208,8 +208,8 @@ test "end session: the host's busy reason asks first, and the forced end says Se
     try expect(std.mem.find(u8, second, "\"session\":\"s_2\"") != null);
     try expect(std.mem.find(u8, second, "\"force\":true") != null);
 }
-fn open_row_menu(app: *App, ctx: *Context, t: *ymui.testing.Testing, tag: []const u8) !void {
-    const position = try ymui.testing.Testing.center_of(ctx, tag);
+fn open_row_menu(app: *App, ctx: *Context, t: *titan.testing.Testing, tag: []const u8) !void {
+    const position = try titan.testing.Testing.center_of(ctx, tag);
     try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = position } });
     _ = try t.settle(ctx, app);
 }
@@ -226,7 +226,7 @@ test "end session: the row menu offers End session for the open and the running 
     defer app.deinit();
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
     defer t.deinit();
     try app.set_sessions(&row_sessions);
     try app.set_current("s_open");

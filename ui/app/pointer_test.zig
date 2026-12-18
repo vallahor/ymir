@@ -7,17 +7,17 @@
 //! the caret until it commits.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const composer_file = @import("composer.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
-const Point = ymui.metrics.Point;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
+const Point = titan.metrics.Point;
 const App = app_file.App;
 const gpa = testing.allocator;
 
@@ -79,7 +79,7 @@ const Screen = struct {
         _ = try screen.t.settle(screen.ctx, &screen.app);
     }
 
-    fn box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+    fn box(screen: *const Screen, tag: []const u8) !titan.metrics.Rect {
         const id = screen.ctx.find_tag(tag) orelse return error.TagNotFound;
         return screen.ctx.box_of(id) orelse error.TagNotFound;
     }
@@ -117,7 +117,7 @@ const Screen = struct {
         } });
     }
 
-    fn command_key(screen: *Screen, codepoint: u21, mods: ymui.event.Modifiers) !void {
+    fn command_key(screen: *Screen, codepoint: u21, mods: titan.event.Modifiers) !void {
         try screen.t.push(.{ .key = .{
             .code = .codepoint,
             .codepoint = codepoint,
@@ -149,7 +149,7 @@ test "sidebar Copy ID: copy the second session without opening it" {
     defer screen.deinit();
     try open_copy_menu(&screen);
     const region_tags = .{ "sessions", "timeline", "prompt_card", "center_tabs" };
-    var regions: [region_tags.len]ymui.metrics.Rect = undefined;
+    var regions: [region_tags.len]titan.metrics.Rect = undefined;
     inline for (region_tags, &regions) |tag, *region| {
         region.* = try screen.box(tag);
         try testing.expect(region.width > 0 and region.height > 0);
@@ -324,7 +324,7 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     try testing.expectEqual(screen.app.view.line_at(top).row, screen.app.view.cursor.?);
 }
 
-fn label_box(frame: *const ymui.Frame, label: []const u8) !ymui.metrics.Rect {
+fn label_box(frame: *const titan.Frame, label: []const u8) !titan.metrics.Rect {
     for (frame.commands) |item| {
         if (item.kind == .text and std.mem.eql(u8, label, frame.bytes(item.kind.text.text)))
             return item.box;
@@ -348,7 +348,7 @@ fn check_pixel_wheel(density: f32) !f32 {
     screen.app.view.cursor = 0;
     try screen.settle();
     const list = try screen.box("timeline");
-    const before = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const before = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const before_hint = before.scroll_hints.first() orelse return error.MissingScrollHint;
     try testing.expectEqual(list, before_hint.box);
     const bubble = try screen.box("user_bubble");
@@ -359,7 +359,7 @@ fn check_pixel_wheel(density: f32) !f32 {
         .position = .{ .x = list.x + 2, .y = list.y + 2 },
         .delta = .{ .x = 0, .y = 1 },
     } });
-    const after = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const after = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const after_hint = after.scroll_hints.first() orelse return error.MissingScrollHint;
     const current = try label_box(&after, "I run them:");
     try testing.expect(current.y < previous.y);
@@ -382,14 +382,14 @@ fn check_pixel_wheel(density: f32) !f32 {
     } else return error.MissingTimelineScissor;
 
     try screen.t.push(.{ .motion = .{ .position = .{ .x = 0, .y = 0 } } });
-    const away = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const away = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const clipped = try screen.box("user_bubble");
     try testing.expect(clipped.height < bubble.height);
     try testing.expectEqual(bubble.width, clipped.width);
-    const glyph = ymui.command.Icon.copy.glyph();
+    const glyph = titan.command.Icon.copy.glyph();
     try testing.expectError(error.LabelNotFound, label_box(&away, glyph));
     try screen.t.push(.{ .motion = .{ .position = clipped.center() } });
-    const hover = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const hover = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     _ = try label_box(&hover, glyph);
     try testing.expectEqual(clipped, try screen.box("user_bubble"));
     return movement;
@@ -399,27 +399,27 @@ fn check_pixel_wheel(density: f32) !f32 {
 fn click_held(screen: *Screen, tag: []const u8) !void {
     const point = try Testing.center_of(screen.ctx, tag);
     try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     if (screen.ctx.find_tag(tag) == null) return error.ButtonGoneWhileHeld;
     try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
 }
 
 test "app pointer: one click on a hover-only Copy icon copies once" {
     var screen: Screen = undefined;
     try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
     defer screen.deinit();
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const text = try label_box(&frame, "I run them:");
     try screen.t.push(.{ .motion = .{ .position = text.center() } });
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try click_held(&screen, "copy_message");
     try testing.expectEqualStrings(
         "I run them:\n```zig\nzig build test\n```\nDone.",
         screen.t.clipboard_text(),
     );
     try screen.t.push(.{ .motion = .{ .position = (try screen.box("markdown_fence")).center() } });
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try click_held(&screen, "copy_fence");
     try testing.expectEqualStrings("zig build test", screen.t.clipboard_text());
 }
@@ -429,14 +429,14 @@ test "app pointer: a Copy that the clipboard refuses shows a notice" {
     try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
     defer screen.deinit();
     const toasts_file = @import("toasts.zig");
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const text = try label_box(&frame, "I run them:");
     try screen.t.push(.{ .motion = .{ .position = text.center() } });
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     screen.t.clipboard_refuse = true;
     try click_held(&screen, "copy_message");
     try testing.expectEqualStrings("", screen.t.clipboard_text());
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expectEqual(1, screen.app.toasts.count);
     try testing.expectEqualStrings(toasts_file.COPY_REFUSED, screen.app.toasts.list[0].text());
     // The notice is the toast card at the bottom right, as the other toasts.
@@ -446,7 +446,7 @@ test "app pointer: a Copy that the clipboard refuses shows a notice" {
     // The next copy that goes shows no second notice.
     screen.t.clipboard_refuse = false;
     try click_held(&screen, "copy_message");
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expectEqual(1, screen.app.toasts.count);
     try testing.expectEqualStrings(
         "I run them:\n```zig\nzig build test\n```\nDone.",

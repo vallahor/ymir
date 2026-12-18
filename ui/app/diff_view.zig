@@ -8,7 +8,7 @@
 //! The client supplies a unified patch per file. Drawing uses the decoded rows only.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const view_key = @import("view_key.zig");
 const patch = @import("diff_patch.zig");
 const body_file = @import("diff_body.zig");
@@ -19,25 +19,25 @@ const frame_layout = @import("frame_layout.zig");
 pub const git_panel = @import("git_panel.zig");
 pub const jj_panel = @import("jj_panel.zig");
 
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
-const ColorToken = ymui.command.ColorToken;
-const Icon = ymui.command.Icon;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
+const ColorToken = titan.command.ColorToken;
+const Icon = titan.command.Icon;
 const SourceLocation = std.lang.SourceLocation;
-const Key = @FieldType(ymui.element.BoxOptions, "key");
-const elements = ymui.elements;
+const Key = @FieldType(titan.element.BoxOptions, "key");
+const elements = titan.elements;
 const Element = elements.Element;
 const div = elements.div;
 const Cx = elements.Cx(DiffView);
-const DiffStat = ymui.components.DiffStat;
-const Gap = ymui.components.Gap;
-const IconButton = ymui.components.IconButton;
-const Tab = ymui.components.Tab;
-const ListRow = ymui.components.ListRow;
-const Picker = ymui.components.Picker;
+const DiffStat = titan.components.DiffStat;
+const Gap = titan.components.Gap;
+const IconButton = titan.components.IconButton;
+const Tab = titan.components.Tab;
+const ListRow = titan.components.ListRow;
+const Picker = titan.components.Picker;
 const assert = std.debug.assert;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 /// The files the view keeps; the rest of a longer list does not show.
 pub const FILES_MAX: u32 = 4096;
@@ -52,7 +52,7 @@ pub const BRANCH_BYTES_MAX: u32 = 128;
 pub const COPIED_MS: u64 = 1500;
 const REVEAL_MS: u32 = 1200;
 const FileIndex = enum(u32) { _ };
-const Reveal = struct { file: FileIndex, chip: ymui.Id };
+const Reveal = struct { file: FileIndex, chip: titan.Id };
 const RevealTint = struct { file: FileIndex, percent: u8 };
 /// The bytes of a test tag with a row number (`copy_N`).
 const TAG_BYTES_MAX = 24;
@@ -102,7 +102,7 @@ const SOURCE_LABEL_BYTES_MAX = 96;
 
 /// A changed file of the list.
 pub const File = struct {
-    icon: ymui.command.FileIcon,
+    icon: titan.command.FileIcon,
     path_start: u32,
     path_len: u32,
     old_path_start: u32 = 0,
@@ -394,20 +394,20 @@ pub const DiffView = struct {
     /// Git has no worktree here: the picker offers only the recorded sources.
     no_git: bool = false,
     source_menu: bool = false,
-    source_button: ymui.Id = .none,
+    source_button: titan.Id = .none,
     base_menu: bool = false,
-    base_button: ymui.Id = .none,
+    base_button: titan.Id = .none,
     jump: ?u32 = null,
     layout_cache: std.ArrayList(SectionLayout) = .empty,
     scroll_anchor: ?ScrollAnchor = null,
     layout_key: LayoutKey = .{},
     launcher: Launcher = .closed,
     launcher_leaf: ?u32 = null,
-    launcher_button_id: ymui.Id = .none,
-    subagent_menu_owner: ymui.Id = .none,
+    launcher_button_id: titan.Id = .none,
+    subagent_menu_owner: titan.Id = .none,
     /// The tabs that drag a panel to another dock place: Main (the chat) and the panel tab.
-    dock_main: ymui.Id = .none,
-    dock_views: ymui.Id = .none,
+    dock_main: titan.Id = .none,
+    dock_views: titan.Id = .none,
     /// Horizontal scroll state of the center tab strip when tabs overflow.
     center_tabs_scroll: @import("tabs.zig").StripScroll = .{},
     /// Horizontal scroll state of the right panel tab strip when tabs overflow.
@@ -451,7 +451,7 @@ pub const DiffView = struct {
     folded_dirs_len: u8 = 0,
     picked_file: ?u32 = null,
     /// The toolbar's controls, kept while its retained view replays: their tooltips.
-    tool_ids: std.enums.EnumArray(Tool, ymui.Id) = .initFill(.none),
+    tool_ids: std.enums.EnumArray(Tool, titan.Id) = .initFill(.none),
     /// The file whose path was copied last, and when.
     copied: ?u32 = null,
     copied_at_ms: u64 = 0,
@@ -778,11 +778,11 @@ pub const DiffView = struct {
     pub fn reveal_file(
         view: *DiffView,
         ctx: *Context,
-        chip: ymui.Id,
+        chip: titan.Id,
         path_bytes: []const u8,
     ) Error!void {
         if (view.find_path(path_bytes)) |index| {
-            try ymui.animation.animate(ctx, @src(), chip, 0, .{
+            try titan.animation.animate(ctx, @src(), chip, 0, .{
                 .from = 32,
                 .to = 0,
                 .duration_ms = REVEAL_MS,
@@ -885,7 +885,7 @@ pub const DiffView = struct {
 
     fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {
         const reveal = view.reveal orelse return null;
-        const value = try ymui.animation.animation_value(ctx, @src(), reveal.chip, 0) orelse 0;
+        const value = try titan.animation.animation_value(ctx, @src(), reveal.chip, 0) orelse 0;
         if (value > 0) return .{ .file = reveal.file, .percent = @intFromFloat(@round(value)) };
         view.reveal = null;
         return null;
@@ -999,7 +999,7 @@ pub const DiffView = struct {
 
     /// Handles diff-pane keyboard shortcuts: `v` toggles viewed on active file; `n`/`p` jump to
     /// next/previous unviewed file. Returns true when the key was handled.
-    pub fn handle_viewed_key(view: *DiffView, key: ymui.event.Key) bool {
+    pub fn handle_viewed_key(view: *DiffView, key: titan.event.Key) bool {
         if (key.action != .press or key.code != .codepoint or !key.mods.is_none()) return false;
         if (view.count == 0) return false;
         switch (key.codepoint) {
@@ -1175,7 +1175,7 @@ fn tool_tips(view: *const DiffView, ctx: *Context) Error!void {
     for (std.enums.values(Tool)) |control| {
         const id = view.tool_ids.get(control);
         var buf: [64]u8 = undefined;
-        if (id != .none) try ymui.Tooltip.new(id)
+        if (id != .none) try titan.Tooltip.new(id)
             .text(tool_tip(view, control, &buf))
             .side(.below)
             .show(ctx);
@@ -1253,14 +1253,14 @@ pub fn draw(
         defer tree.close();
         try tree.lower(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow).h(.grow)
             .items_center().justify_center().px(.md).gap(.sm)
-            .child(ymui.components.Icon.new(.file_diff).icon_size(.normal).text_color(.faint))
+            .child(titan.components.Icon.new(.file_diff).icon_size(.normal).text_color(.faint))
             .child(elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
             .text_color(if (view.error_len > 0) .danger else .faint)));
         break :empty .none;
     } else try draw_files(view, ctx, sizes, pane_width, options);
     if (view.tree and visible > 0) try draw_tree(view, ctx, sizes);
     body.end(ctx);
-    if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
+    if (ctx.metrics.unit == .pixel) titan.column_end(ctx);
     pane.end(ctx);
     if (view.wants_refresh) {
         view.wants_refresh = false;
@@ -1284,8 +1284,8 @@ pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
 
 /// Closes the two rows of `strip_begin`.
 pub fn strip_end(ctx: *Context) void {
-    ymui.row_end(ctx);
-    ymui.row_end(ctx);
+    titan.row_end(ctx);
+    titan.row_end(ctx);
 }
 
 const PANEL_TABS_MAX: usize = 2 + TerminalTabs.TABS_MAX;
@@ -1336,7 +1336,7 @@ const TabMenuOptions = struct {
 fn tab_context_menu(
     view: *DiffView,
     ctx: *Context,
-    id: ymui.Id,
+    id: titan.Id,
     opts: TabMenuOptions,
 ) Error!TabMenuAction {
     if (ctx.target_of(id)) |target| for (ctx.frame_events()) |*event| {
@@ -1349,7 +1349,7 @@ fn tab_context_menu(
         ctx.refresh(@src());
     };
     var open = view.launcher == .subagent and view.subagent_menu_owner == id;
-    var items: [7]ymui.Menu.Item = undefined;
+    var items: [7]titan.Menu.Item = undefined;
     var actions: [7]TabMenuAction = undefined;
     var count: usize = 0;
     if (opts.can_pin) {
@@ -1400,7 +1400,7 @@ fn tab_context_menu(
     actions[count] = .close_right;
     count += 1;
 
-    const result = try ymui.Menu.new().tag("view_menu").key(.{ .number = @backingInt(id) })
+    const result = try titan.Menu.new().tag("view_menu").key(.{ .number = @backingInt(id) })
         .show(ctx, @src(), id, &open, items[0..count]);
     if (!open and view.launcher == .subagent and view.subagent_menu_owner == id) {
         view.launcher = .closed;
@@ -1438,8 +1438,8 @@ pub fn main_strip(
     const pixels = ctx.metrics.unit == .pixel;
 
     view.dock_main = try ctx.make_id(@src(), .none);
-    const btw_id = if (btw_shown) try ctx.make_id(@src(), .none) else ymui.Id.none;
-    var ids: [subagents_max]ymui.Id = undefined;
+    const btw_id = if (btw_shown) try ctx.make_id(@src(), .none) else titan.Id.none;
+    var ids: [subagents_max]titan.Id = undefined;
     for (0..sub_count) |i| {
         const subagent: u32 = @intCast(i);
         // Use the session identity: a fresh roster may assign the subagent another index.
@@ -1627,7 +1627,7 @@ pub fn main_strip(
                 .close_tag = "btw_close",
             }).with_id(btw_id).tag("btw_tab"));
         }
-        try ymui.Tooltip.new(btw_id)
+        try titan.Tooltip.new(btw_id)
             .text(@import("Btw.zig").TEXT_TIP)
             .side(.below)
             .show(ctx);
@@ -1799,12 +1799,12 @@ fn subagent_tab_caption(raw: []const u8, buffer: *[SUBAGENT_TAB_BYTES_MAX]u8) []
 
 /// Resolve both directions after all sources have seen the release. The insertion
 /// marker uses the same group-clamped slot that will receive the drop.
-fn drop_subagent(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
+fn drop_subagent(ctx: *Context, app: *App, ids: []const titan.Id) Error!void {
     if (ctx.drag.name != .tab or ctx.drag.phase == .idle or ctx.drag.phase == .armed) return;
-    const from: u32 = @intCast(std.mem.findScalar(ymui.Id, ids, ctx.drag.owner) orelse return);
+    const from: u32 = @intCast(std.mem.findScalar(titan.Id, ids, ctx.drag.owner) orelse return);
     const strip_id = ctx.scope.items[ctx.scope.items.len - 1];
     const strip = ctx.target_of(strip_id) orelse return;
-    if (!ymui.drag.over(ctx, @src(), strip, .tab)) return;
+    if (!titan.drag.over(ctx, @src(), strip, .tab)) return;
     var slot: u32 = 0;
     for (ids) |id| {
         const box = ctx.box_of(id) orelse return;
@@ -1812,7 +1812,7 @@ fn drop_subagent(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
         slot += 1;
     }
     const dest = app.subagents.destination(from, slot);
-    if (ymui.drag.take(ctx, @src(), strip, .tab) != null) {
+    if (titan.drag.take(ctx, @src(), strip, .tab) != null) {
         app.subagents.move(from, dest);
         ctx.refresh(@src());
         return;
@@ -1821,7 +1821,7 @@ fn drop_subagent(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     const edge = ctx.box_of(ids[dest]) orelse return;
     const line: f32 = @floatFromInt(ctx.metrics.border(.thin));
     const x = if (from < dest) edge.x + edge.width else edge.x;
-    try ymui.drag.preview(ctx, @src(), .{
+    try titan.drag.preview(ctx, @src(), .{
         .x = x - line,
         .y = edge.y,
         .width = line * 2,
@@ -2002,8 +2002,8 @@ pub fn panel_strip(
     const strip_id = try ctx.make_id(@src(), .none);
     const viewport_id = try ctx.make_id(@src(), .none);
     view.dock_views = try ctx.make_id(@src(), .none);
-    const file_id = if (opened != null) try ctx.make_id(@src(), .none) else ymui.Id.none;
-    var tab_ids: [PANEL_TABS_MAX]ymui.Id = undefined;
+    const file_id = if (opened != null) try ctx.make_id(@src(), .none) else titan.Id.none;
+    var tab_ids: [PANEL_TABS_MAX]titan.Id = undefined;
     var term_titles: [PANEL_TABS_MAX][24]u8 = undefined;
     var starts: [PANEL_TABS_MAX]f32 = undefined;
     var widths: [PANEL_TABS_MAX]f32 = undefined;
@@ -2013,7 +2013,7 @@ pub fn panel_strip(
     var active_slot: u32 = 0;
     var cursor_x: f32 = 0;
     for (view.panel_tab_order[0..tab_count], 0..) |entry, i| {
-        const id: ymui.Id = switch (entry.kind) {
+        const id: titan.Id = switch (entry.kind) {
             .surface => view.dock_views,
             .file => file_id,
             .terminal => |tid| try ctx.make_id(@src(), .{ .number = @backingInt(tid) }),
@@ -2209,7 +2209,7 @@ pub fn panel_strip(
                         try tree.lower(ctx, Tab.new(std.fs.path.basenamePosix(name), .{
                             .active = file_on and !terminal_on,
                             .icon = .file,
-                            .file_icon = ymui.command.FileIcon.from_path(name),
+                            .file_icon = titan.command.FileIcon.from_path(name),
                             .pinned = entry.pinned,
                             .close_tag = "file_tab_close",
                             .join = if (i == 0) .flush_left else .curved,
@@ -2373,11 +2373,11 @@ pub fn strip_controls(
     app: ?*App,
     terminals: ?*TerminalTabs,
 ) Error!Action {
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     _ = try view_launcher(view, ctx, sizes, .right, leaf, plus_tag, app, terminals);
     if (!show_expand) return .none;
     if (maxed) {
-        if (try ymui.Button.wide(ctx, @src(), "Restore layout", .{
+        if (try titan.Button.wide(ctx, @src(), "Restore layout", .{
             .tag = "panel_restore",
             .variant = .subtle,
             .on = true,
@@ -2419,10 +2419,10 @@ fn view_launcher(
     }
     const EntryAction = enum { diff, files, plan, terminal, image, btw };
     const items_max = 6;
-    comptime assert(items_max <= ymui.Menu.ITEMS_MAX);
+    comptime assert(items_max <= titan.Menu.ITEMS_MAX);
     var open = view.launcher == owner and view.launcher_leaf == leaf;
     if (open) view.launcher_button_id = row.id;
-    var items: [items_max]ymui.Menu.Item = undefined;
+    var items: [items_max]titan.Menu.Item = undefined;
     var actions: [items_max]EntryAction = undefined;
     var count: usize = 0;
     if (open) {
@@ -2468,7 +2468,7 @@ fn view_launcher(
         0x100 + @as(u64, leaf_id)
     else
         @backingInt(owner);
-    const result = try ymui.Menu.new()
+    const result = try titan.Menu.new()
         .tag("view_menu")
         .key(.{ .number = menu_key })
         .side(.below)
@@ -2545,10 +2545,10 @@ pub fn empty_state_text(view: *const DiffView, buffer: *[192]u8) []const u8 {
 const ToolbarMeasure = struct {
     content_key: u64 = 0,
     measured: bool = false,
-    right_id: ymui.Id = .none,
-    views_id: ymui.Id = .none,
-    branches_id: ymui.Id = .none,
-    head_id: ymui.Id = .none,
+    right_id: titan.Id = .none,
+    views_id: titan.Id = .none,
+    branches_id: titan.Id = .none,
+    head_id: titan.Id = .none,
     right_width: f32 = 0,
     views_width: f32 = 0,
     branches_fixed: f32 = 0,
@@ -2585,7 +2585,7 @@ fn toolbar_fit(
     }
     const gap = m.gap(if (m.unit == .pixel) .sm else .xs);
     const inner = @max(pane_width - 2 * m.gap(.toolbar_pad), 0);
-    const body: ymui.metrics.LabelType = .{ .role = .ui, .style = .body };
+    const body: titan.metrics.LabelType = .{ .role = .ui, .style = .body };
     const source_chrome = Picker.chrome_width(ctx);
     const source_text = m.text_width(ctx.label_size(body, source).width);
     const source_full = source_chrome + source_text;
@@ -2717,8 +2717,8 @@ fn draw_toolbar(
         .part = .all,
     };
     const cells = ctx.metrics.unit == .cell;
-    const row_gap: ymui.metrics.Space = if (cells) .xs else .sm;
-    const bottom_line: ymui.element.Sides = .{ .left = false, .right = false, .top = false };
+    const row_gap: titan.metrics.Space = if (cells) .xs else .sm;
+    const bottom_line: titan.element.Sides = .{ .left = false, .right = false, .top = false };
     if (compact) {
         const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("diff_toolbar_compact").flex_col().w(.grow));
@@ -2741,8 +2741,8 @@ fn draw_toolbar(
     const row = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
         .tag("diff_toolbar").gap(row_gap)
         .border(.thin).border_sides(bottom_line).overlay_border());
-    if (try ymui.view.begin(ctx, @src(), key)) {
-        defer ymui.view.end(ctx);
+    if (try titan.view.begin(ctx, @src(), key)) {
+        defer titan.view.end(ctx);
         try mount_toolbar(ctx, &pass, measure);
     } else {
         row.end(ctx);
@@ -2809,7 +2809,7 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
     const view = pass.view;
     const sizes = pass.sizes;
     const m = window.metrics_of();
-    const gap: ymui.metrics.Space = if (m.unit == .pixel) .sm else .xs;
+    const gap: titan.metrics.Space = if (m.unit == .pixel) .sm else .xs;
     var row = div().flex_row().w(.{ .percent = 1.0 }).h(.grow).gap(gap);
     if (sizes.toolbar > 1) row = row.items_center();
     if (pass.part == .views) return row.child(toolbar_views(pass, window, cx));
@@ -2861,11 +2861,11 @@ fn toolbar_branches(
     pass: *ToolbarPass,
     window: *elements.Window,
     cx: *ToolbarCx,
-    gap: ymui.metrics.Space,
+    gap: titan.metrics.Space,
 ) Element {
     const view = pass.view;
     const ctx = window.context();
-    const caption: ymui.metrics.LabelType = .{ .role = .small, .style = .caption };
+    const caption: titan.metrics.LabelType = .{ .role = .small, .style = .caption };
     const room = @max(pass.head_width - ctx.metrics.gap(.label_overhang), 0);
     const head = Picker.clip_head_utf8(ctx, caption, view.head(), room, &pass.head_buffer);
     const head_text = if (head.len > Picker.ELLIPSIS.len)
@@ -2879,7 +2879,7 @@ fn toolbar_branches(
     const join = if (pass.pane_width <= pass.sizes.narrow)
         elements.text("vs").text_role(.small).text_color(.faint).whitespace_nowrap()
     else
-        ymui.components.Icon.new(.arrow_right).text_role(.small).text_color(.faint)
+        titan.components.Icon.new(.arrow_right).text_role(.small).text_color(.faint)
             .icon_size(.small);
     return div().tag("diff_toolbar_branches").flex_row().gap(gap).items_center()
         .child(head_box)
@@ -2922,7 +2922,7 @@ fn toggle_all(pass: *ToolbarPass, _: *ToolbarCx) void {
 fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) Element {
     const view = pass.view;
     const sizes = pass.sizes;
-    const gap: ymui.metrics.Space = if (window.metrics_of().unit == .pixel) .sm else .xs;
+    const gap: titan.metrics.Space = if (window.metrics_of().unit == .pixel) .sm else .xs;
     // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
     const branch = view.pick == .changes;
     var row = div().tag("diff_toolbar_views").flex_row().gap(gap).items_center()
@@ -3496,7 +3496,7 @@ fn draw_files(
     const pixel = ctx.metrics.unit == .pixel;
     const empty = options.project_open and view.count == 0 and !view.loading;
     const vbar_gutter: f32 = if (pixel and view.has_vbar and !empty)
-        ymui.scroll.VerticalBar.gutter_width(ctx)
+        titan.scroll.VerticalBar.gutter_width(ctx)
     else
         0;
     const list_open = elements.open(ctx);
@@ -3558,13 +3558,13 @@ fn draw_files(
         } else if (list_target) |target| {
             var bar = file_bar(view, file, g, left_w);
             const visible = target.clip orelse target.box;
-            const hbar_box: ymui.metrics.Rect = .{
+            const hbar_box: titan.metrics.Rect = .{
                 .x = visible.x,
                 .y = visible.y,
                 .width = @max(0, visible.width - vbar_gutter),
                 .height = visible.height,
             };
-            ymui.components.OverlayBar.drag(&view.bar_grab, ctx, bar_id, hbar_box, &bar);
+            titan.components.OverlayBar.drag(&view.bar_grab, ctx, bar_id, hbar_box, &bar);
             view.files[file].scroll_x = bar.offset;
         }
     }
@@ -3572,7 +3572,7 @@ fn draw_files(
     const rows_end = if (view.wrap)
         height
     else
-        height - ymui.components.OverlayBar.band_height(ctx);
+        height - titan.components.OverlayBar.band_height(ctx);
     // Work backwards in section-sized steps to find the last top row that fills the list.
     var left = rows_end;
     var total: u32 = 0;
@@ -3604,23 +3604,23 @@ fn draw_files(
         ctx.redo_frame(@src());
     }
     body.first = @min(body.first, max_first);
-    const visible_box: ?ymui.metrics.Rect = if (list_target) |target|
+    const visible_box: ?titan.metrics.Rect = if (list_target) |target|
         target.clip orelse target.box
     else
         null;
-    const hit_box: ?ymui.metrics.Rect = if (visible_box) |visible| .{
+    const hit_box: ?titan.metrics.Rect = if (visible_box) |visible| .{
         .x = visible.x,
         .y = visible.y,
         .width = @max(0, visible.width - vbar_gutter),
         .height = visible.height,
     } else null;
     if (pixel and max_first > 0) if (visible_box) |visible| {
-        var vbar: ymui.scroll.VerticalBar = .{
+        var vbar: titan.scroll.VerticalBar = .{
             .offset = @floatFromInt(body.first),
             .view_height = @floatFromInt(total - max_first),
             .content_height = @floatFromInt(total),
         };
-        if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, visible, &vbar)) {
+        if (titan.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, visible, &vbar)) {
             body.first = @intFromFloat(@round(vbar.offset));
         }
     };
@@ -3815,7 +3815,7 @@ fn draw_files(
         }
     }
     if (pixel and max_first > 0) if (visible_box) |visible| {
-        try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "diff_vbar", visible, .{
+        try titan.scroll.VerticalBar.draw(ctx, vbar_id, "diff_vbar", visible, .{
             .offset = @floatFromInt(body.first),
             .view_height = @floatFromInt(total - max_first),
             .content_height = @floatFromInt(total),
@@ -3839,8 +3839,8 @@ fn draw_files(
 fn draw_bar(
     view: *DiffView,
     ctx: *Context,
-    target: ymui.context.Target,
-    bar_id: ymui.Id,
+    target: titan.context.Target,
+    bar_id: titan.Id,
     g: body_file.Geometry,
     side_width: f32,
     vbar_gutter: f32,
@@ -3867,13 +3867,13 @@ fn draw_bar(
     const bar = file_bar(view, file, g, side_width);
     const shown = ctx.hovered(target);
     const visible = target.clip orelse target.box;
-    const hbar_box: ymui.metrics.Rect = .{
+    const hbar_box: titan.metrics.Rect = .{
         .x = visible.x,
         .y = visible.y,
         .width = @max(0, visible.width - vbar_gutter),
         .height = visible.height,
     };
-    try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", hbar_box, shown, bar);
+    try titan.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", hbar_box, shown, bar);
 }
 
 fn file_bar_eligible(view: *const DiffView, index: u32) bool {
@@ -3889,7 +3889,7 @@ fn file_bar(
     index: u32,
     g: body_file.Geometry,
     width: f32,
-) ymui.components.OverlayBar {
+) titan.components.OverlayBar {
     const section = view.rows.section(index);
     var widest: usize = 0;
     for (section.first..section.first + section.count) |row| {
@@ -3968,7 +3968,7 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     if (!file.omitted) row = row.on_click(row_listener(cx, .toggle));
     if (pixels) row = row.pr(.lg).snap_fill_origin();
     if (pass.percent > 0) {
-        row = row.fill_override(ymui.themes.mix(
+        row = row.fill_override(titan.themes.mix(
             theme.rgba(fill),
             theme.rgba(.accent),
             pass.percent,
@@ -3980,11 +3980,11 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     const lead = if (file.omitted)
         div().w(.{ .fixed = sizes.row_icon })
     else
-        icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon);
+        icon_cell(pixels, titan.components.Chevron.new(file.open), sizes.row_icon);
     const name_color: ColorToken = if (file.viewed) .muted else path_color(view, index);
     row = row
         .child(lead)
-        .child(icon_cell(pixels, ymui.components.Icon.file(file.icon), sizes.row_icon))
+        .child(icon_cell(pixels, titan.components.Icon.file(file.icon), sizes.row_icon))
         .child(Gap.w(if (pixels) m.gap(.toolbar_pad) else 0))
         .child(row_path(view.path(index), name_color))
         .child(Gap.w(gap))
@@ -4329,7 +4329,7 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
                 @as(f32, @floatFromInt(@min(node.depth, 4)))));
         }
         if (node.is_dir) {
-            row = row.child(ymui.components.Chevron.new(!shut).text_role(.small).text_color(.faint)
+            row = row.child(titan.components.Chevron.new(!shut).text_role(.small).text_color(.faint)
                 .icon_size(.small))
                 .child(elements.text(node_name).text_role(.small).text_color(.muted)
                 .whitespace_nowrap());
@@ -4435,10 +4435,10 @@ fn branch_row_label(view: *const DiffView) ?[]const u8 {
 /// Commits ▸ needs wire data that the client does not have yet.
 fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!bool {
     if (!view.source_menu) return false;
-    const Item = ymui.Menu.Item;
+    const Item = titan.Menu.Item;
     const Entry = struct { pick: Pick, turn: u32 = 0 };
-    var items: [ymui.Menu.ITEMS_MAX]Item = undefined;
-    var entries: [ymui.Menu.ITEMS_MAX]Entry = undefined;
+    var items: [titan.Menu.ITEMS_MAX]Item = undefined;
+    var entries: [titan.Menu.ITEMS_MAX]Entry = undefined;
     var labels: [TURNS_MAX][SOURCE_LABEL_BYTES_MAX]u8 = undefined;
     var tags: [TURNS_MAX][TAG_BYTES_MAX]u8 = undefined;
     var count: u32 = 0;
@@ -4486,7 +4486,7 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
         }
     }
     const anchor = view.source_button;
-    const result = try ymui.Menu.new().tag("source_menu")
+    const result = try titan.Menu.new().tag("source_menu")
         .show(ctx, @src(), anchor, &view.source_menu, items[0..count]);
     const index = result.picked orelse return false;
     assert(index < count);
@@ -4498,7 +4498,7 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
 /// The open base branch picker under the `base` button (`app_panel.odin:704`).
 fn base_menu(view: *DiffView, ctx: *Context) Error!bool {
     if (!view.base_menu) return false;
-    const Item = ymui.Menu.Item;
+    const Item = titan.Menu.Item;
     const defaults = [_][]const u8{ "HEAD", "main", "master" };
     var candidates: [6][]const u8 = undefined;
     var count: usize = 0;
@@ -4531,7 +4531,7 @@ fn base_menu(view: *DiffView, ctx: *Context) Error!bool {
             .kind = .{ .radio = std.mem.eql(u8, cand, cur) },
         };
     }
-    const result = try ymui.Menu.new().tag("base_menu")
+    const result = try titan.Menu.new().tag("base_menu")
         .show(ctx, @src(), view.base_button, &view.base_menu, items[0..count]);
     const picked = result.picked orelse return false;
     if (picked >= count) return false;
@@ -4566,7 +4566,7 @@ test "diff view: only the revealed file pulses until its deadline" {
     var view: DiffView = .{ .gpa = gpa };
     defer view.clear();
     try view.load(&.{ .{ .path = "a" }, .{ .path = "b" } }, "main", "");
-    const chip = ymui.id.make(.none, @src(), .none);
+    const chip = titan.id.make(.none, @src(), .none);
     view.files[1].open = false;
     try view.reveal_file(ctx, chip, "missing");
     try std.testing.expectEqual(null, try view.reveal_tint(ctx));
@@ -4668,10 +4668,10 @@ test "diff view: file_status badges, test-file filter, subagent toolbar width, a
     var f_ren = base_file;
     f_ren.status = .renamed;
     try std.testing.expectEqualStrings("A", file_status(f_add).letter);
-    try std.testing.expectEqual(ymui.command.ColorToken.success, file_status(f_add).color);
+    try std.testing.expectEqual(titan.command.ColorToken.success, file_status(f_add).color);
     try std.testing.expectEqualStrings("M", file_status(f_mod).letter);
     try std.testing.expectEqualStrings("D", file_status(f_del).letter);
-    try std.testing.expectEqual(ymui.command.ColorToken.danger, file_status(f_del).color);
+    try std.testing.expectEqual(titan.command.ColorToken.danger, file_status(f_del).color);
     try std.testing.expectEqualStrings("R", file_status(f_ren).letter);
 
     var view: DiffView = .{ .gpa = std.testing.allocator };
@@ -4715,22 +4715,22 @@ test "diff view: file_status badges, test-file filter, subagent toolbar width, a
     try std.testing.expectEqualStrings("main", view.subagent.base());
     const ctx = try Context.create(std.testing.allocator, .{});
     defer ctx.destroy(std.testing.allocator);
-    var events: ymui.event.EventList = .{};
+    var events: titan.event.EventList = .{};
     var measure = struct {
         pub fn measure_text(
             _: *@This(),
-            _: ymui.metrics.TextRole,
+            _: titan.metrics.TextRole,
             bytes: []const u8,
-        ) ymui.metrics.Size {
+        ) titan.metrics.Size {
             return .{ .width = @floatFromInt(bytes.len * 8), .height = 16 };
         }
     }{};
-    try ymui.context.begin(ctx, .{
+    try titan.context.begin(ctx, .{
         .metrics = .pixels(.{ .width = 800, .height = 600 }, 1),
         .events = &events,
         .measure = .of(&measure),
     });
-    defer ymui.context.cancel(ctx);
+    defer titan.context.cancel(ctx);
     try std.testing.expect(Picker.chrome_width(ctx) > 0);
 }
 
@@ -4792,7 +4792,7 @@ test "diff view: omitted files draw rows with counts, note, and aligned columns"
     for ([2]f32{ 480, 960 }) |width| {
         const ctx = try Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = width, .height = 400 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = width, .height = 400 }, 1));
         defer t.deinit();
         var screen: Screen = .{ .v = &view };
         _ = try t.settle(ctx, &screen);
@@ -4848,7 +4848,7 @@ test "diff view: file header controls keep clicks while code drags still cross t
     };
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 480 }, 1));
     defer t.deinit();
     var screen: Screen = .{ .v = &view };
     _ = try t.settle(ctx, &screen);
@@ -4878,11 +4878,11 @@ test "diff view: file header controls keep clicks while code drags still cross t
     const hdr0 = ctx.box_of(ctx.find_tag("file_0") orelse return error.TagNotFound).?;
     try testing.expect(view.body.count >= 2);
     const hit1 = view.body.hits[1];
-    const start_pt: ymui.event.Point = .{
+    const start_pt: titan.event.Point = .{
         .x = list_box.x + hit1.text_x + 24,
         .y = list_box.y + hit1.y + 8,
     };
-    const over_hdr: ymui.event.Point = .{
+    const over_hdr: titan.event.Point = .{
         .x = hdr0.x + hdr0.width - 12,
         .y = hdr0.y + hdr0.height / 2,
     };
@@ -5004,7 +5004,7 @@ test "diff view: per-file viewed toggle, toolbar progress, reload hash tracking,
     };
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer t.deinit();
     var screen: Screen = .{ .v = &view };
     _ = try t.settle(ctx, &screen);
@@ -5047,7 +5047,7 @@ test "diff view: clicking and dragging vertical scrollbar scrolls without select
     };
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 240 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 240 }, 1));
     defer t.deinit();
     var screen: Screen = .{ .v = &view };
     _ = try t.settle(ctx, &screen);
@@ -5058,7 +5058,7 @@ test "diff view: clicking and dragging vertical scrollbar scrolls without select
 
     // Drag thumb downward: scrolls diff without creating a text selection.
     const start_pt = vbar_box.center();
-    const end_pt: ymui.event.Point = .{ .x = start_pt.x, .y = list_box.y + list_box.height - 16 };
+    const end_pt: titan.event.Point = .{ .x = start_pt.x, .y = list_box.y + list_box.height - 16 };
     try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start_pt } });
     try t.push(.{ .motion = .{ .position = end_pt, .button = .left } });
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end_pt } });

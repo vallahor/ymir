@@ -1,6 +1,6 @@
 //! Exercise the row controls with pointer input, and read subagent events on the normal link.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const link = @import("link.zig");
 const read_host_ready = @import("link_test.zig").read_host_ready;
@@ -8,17 +8,17 @@ const subagent_tabs = @import("subagent_tabs.zig");
 const App = @import("app.zig").App;
 const T = std.testing;
 const gpa = T.allocator;
-const Testing = ymui.testing.Testing;
+const Testing = titan.testing.Testing;
 
 const Screen = struct {
     app: App,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     t: Testing,
 
     fn init() !Screen {
         return .{
             .app = .init(gpa),
-            .ctx = try ymui.Context.create(gpa, .{}),
+            .ctx = try titan.Context.create(gpa, .{}),
             .t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1)),
         };
     }
@@ -84,15 +84,15 @@ const Screen = struct {
     }
 
     /// The data of the one icon drawn inside the row `tag`.
-    fn row_icon(s: *Screen, tag: []const u8) !ymui.command.UserData {
+    fn row_icon(s: *Screen, tag: []const u8) !titan.command.UserData {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         const row = s.ctx.box_of(id) orelse return error.TagNotFound;
-        var found: ?ymui.command.UserData = null;
+        var found: ?titan.command.UserData = null;
         for (s.ctx.commands.items) |c| {
             if (c.kind != .text or c.data == .none) continue;
             const data = s.ctx.data.items[@backingInt(c.data)];
             if (data.icon == .none) continue;
-            const center: ymui.metrics.Point = .{
+            const center: titan.metrics.Point = .{
                 .x = c.box.x + c.box.width / 2,
                 .y = c.box.y + c.box.height / 2,
             };
@@ -104,13 +104,13 @@ const Screen = struct {
     }
 
     /// The box of the text command `text` drawn inside the row `tag`.
-    fn text_box(s: *const Screen, tag: []const u8, text: []const u8) !ymui.metrics.Rect {
+    fn text_box(s: *const Screen, tag: []const u8, text: []const u8) !titan.metrics.Rect {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         const row = s.ctx.box_of(id) orelse return error.TagNotFound;
         for (s.ctx.commands.items) |c| {
             if (c.kind != .text) continue;
             if (!std.mem.eql(u8, text, s.ctx.event_text(c.kind.text.text))) continue;
-            const center: ymui.metrics.Point = .{
+            const center: titan.metrics.Point = .{
                 .x = c.box.x + c.box.width / 2,
                 .y = c.box.y + c.box.height / 2,
             };
@@ -911,7 +911,7 @@ test "session menu: a click on another session row closes it" {
     const card = s.ctx.box_of(s.ctx.find_tag("ctx_menu").?).?;
     const row = s.ctx.box_of(s.ctx.find_tag("session_1").?).?;
     try T.expect(row.x < card.x - 4);
-    const point: ymui.metrics.Point = .{ .x = row.x + 2, .y = row.center().y };
+    const point: titan.metrics.Point = .{ .x = row.x + 2, .y = row.center().y };
     try s.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     try s.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
     try s.frame();
@@ -975,7 +975,7 @@ test "sidebar: need-you row hover card and click open per-subagent cleanup" {
     const pos = try Testing.center_of(s.ctx, "subagent_need_you_0");
     try s.t.push(.{ .motion = .{ .position = pos } });
     try s.frame();
-    try T.expectEqual(ymui.command.PointerShape.hand, s.ctx.extras.pointer);
+    try T.expectEqual(titan.command.PointerShape.hand, s.ctx.extras.pointer);
 
     const card = s.t.recorded();
     const first_heading = std.mem.find(u8, card, "Its cleanup waits for you:") orelse
@@ -1123,7 +1123,7 @@ test "sidebar session row: a failed row centers its icon and its title over its 
     const middle = row.y + row.height / 2;
     try T.expectApproxEqAbs(middle, (title.y + reason.y + reason.height) / 2, 1);
     // The status icon takes the same center.
-    var icon_box: ?ymui.metrics.Rect = null;
+    var icon_box: ?titan.metrics.Rect = null;
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none) continue;
         if (s.ctx.data.items[@backingInt(c.data)].icon == .none) continue;
@@ -1143,8 +1143,8 @@ test "sidebar subagent tree: the role icon on the name line, the state under the
     const title = try s.text_box("child_0_0", "Unnamed subagent");
     const state = try s.text_box("child_0_0", "Failed");
     const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
-    var anchor: ?ymui.command.InkAnchor = null;
-    var icon: ?ymui.metrics.Rect = null;
+    var anchor: ?titan.command.InkAnchor = null;
+    var icon: ?titan.metrics.Rect = null;
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none) continue;
         const data = s.ctx.data.items[@backingInt(c.data)];
@@ -1169,7 +1169,7 @@ test "sidebar subagent tree: the role icon on the name line, the state under the
 }
 
 /// The `.faint` line rectangles that cross the box of row `tag`.
-fn tree_lines(s: *const Screen, tag: []const u8, out: []ymui.metrics.Rect) ![]ymui.metrics.Rect {
+fn tree_lines(s: *const Screen, tag: []const u8, out: []titan.metrics.Rect) ![]titan.metrics.Rect {
     const row = s.ctx.box_of(s.ctx.find_tag(tag) orelse return error.TagNotFound) orelse
         return error.TagNotFound;
     var count: usize = 0;
@@ -1186,7 +1186,7 @@ fn tree_lines(s: *const Screen, tag: []const u8, out: []ymui.metrics.Rect) ![]ym
 }
 
 /// The box of the one icon `icon` drawn inside row `tag`.
-fn row_icon_box(s: *const Screen, tag: []const u8, icon: ymui.command.Icon) !ymui.metrics.Rect {
+fn row_icon_box(s: *const Screen, tag: []const u8, icon: titan.command.Icon) !titan.metrics.Rect {
     const row = s.ctx.box_of(s.ctx.find_tag(tag) orelse return error.TagNotFound) orelse
         return error.TagNotFound;
     for (s.ctx.commands.items) |c| {
@@ -1198,7 +1198,7 @@ fn row_icon_box(s: *const Screen, tag: []const u8, icon: ymui.command.Icon) !ymu
 }
 
 /// The one line in `lines` that holds the point (x, y).
-fn line_at(lines: []const ymui.metrics.Rect, x: f32, y: f32) !ymui.metrics.Rect {
+fn line_at(lines: []const titan.metrics.Rect, x: f32, y: f32) !titan.metrics.Rect {
     for (lines) |line| {
         if (x >= line.x and x <= line.x + line.width and y >= line.y and y <= line.y + line.height)
             return line;
@@ -1214,7 +1214,7 @@ test "sidebar subagent tree: lines run from each parent's icon into each child's
     try dismiss_owner(&s);
     s.app.wall_ms = NOW_MS;
     try s.load_subagents(&.{ LEAD, SUB, SUB_DONE });
-    var buffer: [16]ymui.metrics.Rect = undefined;
+    var buffer: [16]titan.metrics.Rect = undefined;
     const pyramid = try row_icon_box(&s, "session_0", .pyramid);
     const session = s.ctx.box_of(s.ctx.find_tag("session_0").?).?;
     const trunk = pyramid.x + pyramid.width / 2;
@@ -1266,7 +1266,7 @@ test "sidebar subagent tree: lines run from each parent's icon into each child's
 }
 
 /// The color of the text command `text` inside row `tag`.
-fn text_color(s: *const Screen, tag: []const u8, text: []const u8) !ymui.command.ColorToken {
+fn text_color(s: *const Screen, tag: []const u8, text: []const u8) !titan.command.ColorToken {
     const box = try s.text_box(tag, text);
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none or !std.meta.eql(c.box, box)) continue;
@@ -1347,7 +1347,7 @@ fn row_text_prefix(s: *const Screen, tag: []const u8, prefix: []const u8) ![]con
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text) continue;
         if (c.data != .none and s.ctx.data.items[@backingInt(c.data)].icon != .none) continue;
-        const center: ymui.metrics.Point = .{
+        const center: titan.metrics.Point = .{
             .x = c.box.x + c.box.width / 2,
             .y = c.box.y + c.box.height / 2,
         };
@@ -2151,7 +2151,7 @@ test "sidebar subagent tree: connector lines clip to sessions viewport and never
     for (heights) |height| {
         var s: Screen = .{
             .app = .init(gpa),
-            .ctx = try ymui.Context.create(gpa, .{}),
+            .ctx = try titan.Context.create(gpa, .{}),
             .t = .init(gpa, .pixels(.{ .width = 1400, .height = height }, 1)),
         };
         defer s.deinit();
@@ -3114,10 +3114,10 @@ test "sidebar subagent tree: nested child row draws ancestor continuation rail" 
     const trunk = pyramid.x + pyramid.width / 2;
     const child_row = s.ctx.box_of(s.ctx.find_tag("child_0_1").?).?;
     const sub2_row = s.ctx.box_of(s.ctx.find_tag("child_0_2").?).?;
-    var sess_buf: [8]ymui.metrics.Rect = undefined;
+    var sess_buf: [8]titan.metrics.Rect = undefined;
     const sess_lines = try tree_lines(&s, "session_0", &sess_buf);
     const expected_width = sess_lines[0].width;
-    var buffer: [16]ymui.metrics.Rect = undefined;
+    var buffer: [16]titan.metrics.Rect = undefined;
     const lines = try tree_lines(&s, "child_0_1", &buffer);
 
     // Depth-0 continuation rail runs continuously across the depth-1 child row and its gap.
@@ -3134,7 +3134,7 @@ test "sidebar pills: assoc and branch chips keep symmetric md insets at s1 and s
     for ([_]f32{ 1, 2 }) |density| {
         var s = try Screen.init();
         defer s.deinit();
-        s.t.frame_metrics = ymui.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1)
+        s.t.frame_metrics = titan.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1)
             .with_density(density);
         s.app.panels.sidebar_w = 340;
         try s.app.set_sessions(&.{
@@ -3196,7 +3196,7 @@ test "sidebar pills: assoc and branch chips keep symmetric md insets at s1 and s
     }
 }
 
-fn row_title_color(ctx: *const ymui.Context, title: []const u8) ?ymui.command.ColorToken {
+fn row_title_color(ctx: *const titan.Context, title: []const u8) ?titan.command.ColorToken {
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const span = cmd.kind.text.text;
@@ -3221,7 +3221,7 @@ test "sidebar cache: focus toggle updates selected row cursor title color withou
     try s.frame();
     try s.frame();
     try T.expectEqual(
-        @as(?ymui.command.ColorToken, .text),
+        @as(?titan.command.ColorToken, .text),
         row_title_color(s.ctx, "Beta Session"),
     );
 
@@ -3229,7 +3229,7 @@ test "sidebar cache: focus toggle updates selected row cursor title color withou
     s.app.focus = .sidebar;
     try s.frame();
     try T.expectEqual(
-        @as(?ymui.command.ColorToken, .strong),
+        @as(?titan.command.ColorToken, .strong),
         row_title_color(s.ctx, "Beta Session"),
     );
     // Warm focused state in L3, then return focus to composer.
@@ -3237,7 +3237,7 @@ test "sidebar cache: focus toggle updates selected row cursor title color withou
     s.app.focus = .composer;
     try s.frame();
     try T.expectEqual(
-        @as(?ymui.command.ColorToken, .text),
+        @as(?titan.command.ColorToken, .text),
         row_title_color(s.ctx, "Beta Session"),
     );
 }

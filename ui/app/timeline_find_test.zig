@@ -1,13 +1,13 @@
 //! Exercise the public App frame and its normal input route in both renderer metrics.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const app_file = @import("app.zig");
 const Index = @import("timeline_find_index.zig");
 const t = std.testing;
-const Testing = ymui.testing.Testing;
-const cells: ymui.Metrics = .cells(110, 20);
-const pixels: ymui.Metrics = .pixels(.{ .width = 1040, .height = 560 }, 1);
+const Testing = titan.testing.Testing;
+const cells: titan.Metrics = .cells(110, 20);
+const pixels: titan.Metrics = .pixels(.{ .width = 1040, .height = 560 }, 1);
 fn repeat(comptime text: []const u8, comptime count: u32) [text.len * count]u8 {
     var bytes: [text.len * count]u8 = undefined;
     for (0..count) |i| @memcpy(bytes[i * text.len ..][0..text.len], text);
@@ -24,16 +24,16 @@ const prefix =
 ;
 const Screen = struct {
     app: app_file.App,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     renderer: Testing,
 
-    fn init(s: *Screen, metrics: ymui.Metrics, json: []const u8) !void {
+    fn init(s: *Screen, metrics: titan.Metrics, json: []const u8) !void {
         s.app = .init(t.allocator);
         errdefer s.app.deinit();
         try s.app.set_current("s");
         s.app.focus = .composer;
         try s.load(json);
-        s.ctx = try ymui.Context.create(t.allocator, .{});
+        s.ctx = try titan.Context.create(t.allocator, .{});
         errdefer s.ctx.destroy(t.allocator);
         s.renderer = .init(t.allocator, metrics);
         errdefer s.renderer.deinit();
@@ -84,7 +84,7 @@ const Screen = struct {
 };
 
 /// Get the pointer coordinate from the drawn glyph run, independently of the view's hit map.
-fn text_point(s: *const Screen, bytes: []const u8, advance: f32) !ymui.event.Point {
+fn text_point(s: *const Screen, bytes: []const u8, advance: f32) !titan.event.Point {
     for (s.ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         const span = cmd.kind.text.text;
@@ -115,15 +115,15 @@ test "timeline selection: drag across two pixel messages and copy the Unicode ra
         .codepoint = 'c',
         .mods = .{ .super = true },
     } });
-    _ = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    _ = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
     try t.expectEqualStrings("café\n\n🙂猫", s.renderer.clipboard_text());
     for (s.ctx.events.items) |event| try t.expect(event.handled);
     try t.expectEqual(.none, s.ctx.capture);
     try s.renderer.press_key(.escape, .{});
-    _ = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    _ = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
     try t.expect(s.ctx.events.items[0].handled);
     try t.expect(s.app.view.selection.anchor == null);
-    const next = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    const next = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
     try t.expect(next.extras.clipboard == null);
     try t.expectEqual(0, s.ctx.events.items.len);
     try t.expectEqualStrings("", s.app.composer.text());
@@ -163,7 +163,7 @@ test "timeline selection: a selected range draws the selection fill under its by
 }
 
 /// The drawn command box of the glyph run `bytes`.
-fn text_box(s: *const Screen, bytes: []const u8) !ymui.metrics.Rect {
+fn text_box(s: *const Screen, bytes: []const u8) !titan.metrics.Rect {
     for (s.ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         const span = cmd.kind.text.text;
@@ -202,7 +202,7 @@ test "timeline selection: Cite at the end of the chat moves over the selection e
     try t.expect(cite.y >= list.y);
     try t.expect(cite.y + cite.height <= end_line.y);
     const focus = s.ctx.options.theme.rgba(.border_focus);
-    const at: ymui.event.Point = .{ .x = cite.x + 1, .y = cite.y + cite.height / 2 };
+    const at: titan.event.Point = .{ .x = cite.x + 1, .y = cite.y + cite.height / 2 };
     var framed = false;
     for (s.ctx.commands.items) |cmd| {
         if (cmd.kind != .border) continue;
@@ -293,7 +293,7 @@ test "timeline selection: multi-row span copies in order and a replaced anchor c
 }
 
 test "timeline find: Cmd F directs typed text to the query and leaves the shell regions" {
-    for ([_]ymui.Metrics{ cells, pixels }) |metrics| {
+    for ([_]titan.Metrics{ cells, pixels }) |metrics| {
         var s: Screen = undefined;
         try s.init(metrics, prefix ++ items ++ "]}");
         defer s.deinit();
@@ -325,7 +325,7 @@ test "timeline find: a new query starts at the first hit after the viewport top"
     ++ repeat("middle paragraph\\n\\n", 45) ++ "late pear\"}}";
     for ([_]f32{ 1, 2 }) |density| {
         var s: Screen = undefined;
-        const size: ymui.metrics.Size = .{ .width = 1040 * density, .height = 560 * density };
+        const size: titan.metrics.Size = .{ .width = 1040 * density, .height = 560 * density };
         try s.init(.pixels(size, density), prefix ++ rows ++ "]}");
         defer s.deinit();
         try s.renderer.push(.{ .wheel = .{
@@ -588,7 +588,7 @@ fn expect_toolbar_tip(s: *Screen, tag: []const u8, want: []const u8) !void {
     s.renderer.clock_ms += 500;
     try s.frame();
     for (s.ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
         try t.expectEqualStrings(want, s.ctx.event_text(cmd.kind.text.text));
         return;
     }

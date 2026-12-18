@@ -3,11 +3,11 @@
 //! reference: src/gui/app_tools.odin:139-443 (tool_icon .. tool_as)
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const timeline_file = ymir_client.timeline;
 
-const Icon = ymui.command.Icon;
+const Icon = titan.command.Icon;
 const State = timeline_file.State;
 
 /// The bytes of a label made from a tool name; a longer name is cut.
@@ -743,14 +743,14 @@ pub fn strip_ansi_line(raw: []const u8, buffer: []u8) []const u8 {
 pub const AnsiSpan = struct {
     start: u32 = 0,
     end: u32 = 0,
-    fg: ymui.command.Rgba = .{},
+    fg: titan.command.Rgba = .{},
     bold: bool = false,
     dim: bool = false,
 };
 
 /// Standard 16 terminal colors (GitHub dark dimmed): 0-7 normal, 8-15 bright.
 /// reference: src/term/term.odin:20-25 (PALETTE)
-pub const ANSI_PALETTE: [16]ymui.command.Rgba = .{
+pub const ANSI_PALETTE: [16]titan.command.Rgba = .{
     .{ .r = 84, .g = 93, .b = 104, .a = 255 },
     .{ .r = 240, .g = 112, .b = 104, .a = 255 },
     .{ .r = 87, .g = 171, .b = 90, .a = 255 },
@@ -769,7 +769,7 @@ pub const ANSI_PALETTE: [16]ymui.command.Rgba = .{
     .{ .r = 205, .g = 217, .b = 229, .a = 255 },
 };
 
-fn color_256(n: i32) ymui.command.Rgba {
+fn color_256(n: i32) titan.command.Rgba {
     if (n < 0 or n > 255) return .{};
     if (n < 16) return ANSI_PALETTE[@intCast(n)];
     if (n < 232) {
@@ -826,7 +826,7 @@ fn apply_sgr(cur: *AnsiSpan, params: []const u8) void {
         } else if (p == 39) {
             cur.fg = .{};
         } else if (p == 38 or p == 48) {
-            var fg: ymui.command.Rgba = .{};
+            var fg: titan.command.Rgba = .{};
             if (k + 2 < n and nums[k + 1] == 5) {
                 fg = color_256(nums[k + 2]);
                 k += 2;

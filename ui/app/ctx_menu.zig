@@ -2,11 +2,11 @@
 //! commits, fields, and side targets.
 //! reference: src/gui/app_ctxmenu.odin.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 
-const Context = ymui.Context;
-const Error = ymui.context.Error;
-const Point = ymui.metrics.Point;
+const Context = titan.Context;
+const Error = titan.context.Error;
+const Point = titan.metrics.Point;
 const assert = std.debug.assert;
 
 pub const ROWS_MAX: usize = 16;
@@ -492,7 +492,7 @@ pub const CtxMenu = struct {
     ) Error!?Action {
         assert(items.len <= ROWS_MAX);
         if (menu.open and (dialog_open or items.len == 0)) menu.close();
-        var rows: [ROWS_MAX]ymui.Menu.Item = undefined;
+        var rows: [ROWS_MAX]titan.Menu.Item = undefined;
         for (items, rows[0..items.len]) |item, *row| {
             row.* = .{
                 .label = item.label,
@@ -503,7 +503,7 @@ pub const CtxMenu = struct {
             };
         }
         var open = menu.open;
-        const result = try ymui.ContextMenu.new().tag("ctx_menu").at(menu.at)
+        const result = try titan.ContextMenu.new().tag("ctx_menu").at(menu.at)
             .show(ctx, @src(), .none, &open, rows[0..items.len]);
         if (menu.open and !open) {
             // A pick keeps the target for the caller's action; the next open replaces it.
@@ -575,9 +575,9 @@ test "ctx menu: selection_rows returns only Copy for timeline and diff" {
 // reference: src/gui/app_ctxmenu.odin:123
 test "ctx menu: keys pick an enabled action, Escape dismisses, the card stays in the frame" {
     const gpa = testing.allocator;
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer t.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var menu: CtxMenu = .{};
     menu.open_commit("abc123", .{ .x = 40, .y = 40 });

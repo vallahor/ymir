@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const App = app_file.App;
@@ -32,13 +32,13 @@ test "session end: turn_runs, stop_turn, and row menu Stop turn / Close session"
     app.timeline.turn_status = .running;
     try testing.expect(app.turn_runs(0));
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
 
-    const pos = try ymui.testing.Testing.center_of(ctx, "session_1");
+    const pos = try titan.testing.Testing.center_of(ctx, "session_1");
     try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = pos } });
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("session_stop_turn") != null);
@@ -48,7 +48,7 @@ test "session end: turn_runs, stop_turn, and row menu Stop turn / Close session"
     try testing.expectEqual(Intent{ .stop_turn = 1 }, app.intent);
 
     // Current session row menu includes both Stop turn and Close session.
-    const pos0 = try ymui.testing.Testing.center_of(ctx, "session_0");
+    const pos0 = try titan.testing.Testing.center_of(ctx, "session_0");
     try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = pos0 } });
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("session_stop_turn") != null);
@@ -302,7 +302,7 @@ test "sessions: close_session switches to MRU, close_key cascades, reopen_candid
     try testing.expectEqual(Intent{ .open = 1 }, app.take_intent());
 
     // Cmd+W (close_key): Settings -> subagent tab -> never closes Main.
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     try app.set_current("s_2");
     try app.subagents.update(.{ .session = "w_1", .state = "running" });

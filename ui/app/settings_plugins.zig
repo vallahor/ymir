@@ -6,15 +6,15 @@
 //! the decision "plugin-manager-ui-install-from-a-folder-or-file-enable-each-p": Install copies
 //! the folder, an installed plugin is not trusted and disabled, and each plugin has its switch.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
-const SettingsRow = ymui.components.SettingsRow;
+const SettingsRow = titan.components.SettingsRow;
 
 const wire = ymir_client.wire;
-const TextBuffer = ymui.TextField.TextBuffer;
+const TextBuffer = titan.TextField.TextBuffer;
 
-pub const Error = ymui.context.Error || std.mem.Allocator.Error;
+pub const Error = titan.context.Error || std.mem.Allocator.Error;
 
 /// The plugins the page keeps: the server's limit of plugins (plugin/registry.zig).
 pub const PLUGINS_MAX = 32;
@@ -120,7 +120,7 @@ pub const Plugins = struct {
     message_len: u8 = 0,
     /// The folder field's id from the last frame: while it has the focus, Settings leaves its
     /// keys to it ("/" does not go to the search field).
-    field: ymui.Id = .none,
+    field: titan.Id = .none,
     /// The scope of the next trust, enable or disable: "This project" or "All projects".
     scope: wire.PluginScope = .project,
     /// The call the page asked for, once.
@@ -211,11 +211,11 @@ fn copy(dest: []u8, source: []const u8) u8 {
 /// Draws the page in the Settings content column (reference page_plugins): the note, the
 /// plugins or "No plugins installed.", then the install row and the last refusal. Its calls go
 /// through the link after the frame (`Plugins.take_wanted`).
-pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
+pub fn draw(ctx: *titan.Context, plugins: *Plugins) Error!void {
     if (!plugins.loaded and !plugins.asked) plugins.ask(.list);
-    _ = try ymui.label(ctx, @src(), NOTE, .{ .tag = "plugins_note", .color = .muted });
+    _ = try titan.label(ctx, @src(), NOTE, .{ .tag = "plugins_note", .color = .muted });
     if (plugins.loaded and plugins.count == 0) {
-        _ = try ymui.label(ctx, @src(), NONE, .{ .tag = "plugins_none", .color = .muted });
+        _ = try titan.label(ctx, @src(), NONE, .{ .tag = "plugins_none", .color = .muted });
     }
     try scope_row(ctx, plugins);
     var call: ?Call = null;
@@ -225,7 +225,7 @@ pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
     }
     if (try install_row(ctx, plugins)) call = .install;
     if (plugins.message_len > 0) {
-        _ = try ymui.label(ctx, @src(), plugins.message(), .{
+        _ = try titan.label(ctx, @src(), plugins.message(), .{
             .tag = "plugins_outcome",
             .color = .danger,
         });
@@ -236,14 +236,14 @@ pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
 }
 
 /// "All projects" or "This project": the scope of the next trust, enable or disable.
-fn scope_row(ctx: *ymui.Context, plugins: *Plugins) Error!void {
+fn scope_row(ctx: *titan.Context, plugins: *Plugins) Error!void {
     _ = try SettingsRow.new(SCOPE_TITLE).description(SCOPE_NOTE).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var chosen: u32 = switch (plugins.scope) {
         .global => 0,
         .project => 1,
     };
-    const changed = try ymui.Segmented.new(&chosen, &SCOPE_LABELS)
+    const changed = try titan.Segmented.new(&chosen, &SCOPE_LABELS)
         .tag("plugins_scope")
         .accessible_label(SCOPE_TITLE)
         .disabled(plugins.asked)
@@ -256,7 +256,7 @@ fn scope_row(ctx: *ymui.Context, plugins: *Plugins) Error!void {
 /// A plugin's row: its id, its description, then Trust or enable switch.
 /// reference: src/gui/app_settings_plugins.odin:11 (page_plugins).
 fn plugin_row(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     item: *const Item,
     index: u8,
     busy: bool,
@@ -268,7 +268,7 @@ fn plugin_row(
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (!item.trusted) {
-        const trust = try ymui.Button.wide(ctx, @src(), "Trust", .{
+        const trust = try titan.Button.wide(ctx, @src(), "Trust", .{
             .key = .{ .number = index },
             .tag = "plugin_trust",
             .disabled = busy,
@@ -276,7 +276,7 @@ fn plugin_row(
         return if (trust) .{ .trust = index } else null;
     }
     var on = item.enabled;
-    const flipped = try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+    const flipped = try titan.Toggle.draw(ctx, @src(), "", &on, .{
         .key = .{ .number = index },
         .tag = "plugin_enable",
         .disabled = busy,
@@ -286,11 +286,11 @@ fn plugin_row(
 }
 
 /// The folder field with "Choose…" and "Install". True on Install or Enter with a folder.
-fn install_row(ctx: *ymui.Context, plugins: *Plugins) Error!bool {
+fn install_row(ctx: *titan.Context, plugins: *Plugins) Error!bool {
     _ = try SettingsRow.new(INSTALL_TITLE).description(INSTALL_NOTE).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: TextBuffer = .{ .bytes = &plugins.path_bytes, .len = plugins.path_len };
-    const typed = try ymui.TextField.new(.none).value(&buffer)
+    const typed = try titan.TextField.new(.none).value(&buffer)
         .tag("plugin_path")
         .placeholder("/path/to/plugin")
         .width(.{ .fixed = controls.px(ctx, PATH_FIELD_WIDTH, 34) })
@@ -299,12 +299,12 @@ fn install_row(ctx: *ymui.Context, plugins: *Plugins) Error!bool {
         .show(ctx, @src());
     plugins.path_len = buffer.len;
     plugins.field = typed.id;
-    if (try ymui.Button.wide(ctx, @src(), "Choose…", .{
+    if (try titan.Button.wide(ctx, @src(), "Choose…", .{
         .tag = "plugin_choose",
         .disabled = plugins.asked,
     })) plugins.pick_wanted = true;
     const empty = plugins.path().len == 0;
-    const install = try ymui.Button.wide(ctx, @src(), "Install", .{
+    const install = try titan.Button.wide(ctx, @src(), "Install", .{
         .tag = "plugin_install",
         .disabled = empty or plugins.asked,
     });

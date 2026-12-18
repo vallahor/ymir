@@ -3,19 +3,19 @@
 //! named phase groups with clickable member rows, and a collapsible workflow script preview.
 
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const client = @import("ymir_client");
 const subagent_tabs = @import("subagent_tabs.zig");
 const subagent_activity = @import("subagent_activity.zig");
 const turn_fold = @import("turn_fold.zig");
 
-const Context = ymui.Context;
-const ColorToken = ymui.command.ColorToken;
-const DrawError = ymui.context.Error;
-const Tone = ymui.badges.Tone;
+const Context = titan.Context;
+const ColorToken = titan.command.ColorToken;
+const DrawError = titan.context.Error;
+const Tone = titan.badges.Tone;
 const Tabs = subagent_tabs.Tabs;
 const Meta = subagent_tabs.Meta;
 const SubagentState = subagent_tabs.State;
@@ -298,7 +298,7 @@ pub fn is_long_script(script: []const u8) bool {
 
 /// Slice a script to at most `SCRIPT_FOLD_LINES` lines and `SCRIPT_FOLD_BYTES` bytes.
 pub fn folded_script_preview(script: []const u8) []const u8 {
-    const capped = ymui.markdown.clip_utf8(script, SCRIPT_FOLD_BYTES);
+    const capped = titan.markdown.clip_utf8(script, SCRIPT_FOLD_BYTES);
     var lines: usize = 1;
     for (capped, 0..) |ch, i| {
         if (ch == '\n') {
@@ -367,7 +367,7 @@ pub fn sanitize_single_line(raw: []const u8, buffer: *[DETAIL_BYTES_MAX]u8) []co
         out_len += 1;
         prev_space = false;
     }
-    const clipped = ymui.markdown.clip_utf8(scratch[0..out_len], buffer.len);
+    const clipped = titan.markdown.clip_utf8(scratch[0..out_len], buffer.len);
     const final = std.mem.trimEnd(u8, clipped, " ");
     @memcpy(buffer[0..final.len], final);
     return buffer[0..final.len];
@@ -610,7 +610,7 @@ fn draw_member_row(
     const snap = tabs.snapshot(member_idx);
 
     const row_id = try ctx.make_id(@src(), .{ .number = tabs.view_keys[member_idx] });
-    const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .click = true });
+    const hit = try titan.element.interact(ctx, @src(), row_id, .{ .click = true });
 
     var tag_buf: [32]u8 = undefined;
     const row_tag = std.mem.print(&tag_buf, "workflow_member_{d}", .{member_idx}) catch "";
@@ -740,7 +740,7 @@ fn draw_script_preview(
             kit.Label.small("Workflow script").key(1).text_color(.faint).whitespace_nowrap(),
         );
         try toggle_row.lower(ctx, div().at(@src()).w(.grow));
-        if (try ymui.Button.draw(ctx, @src(), toggle_label, .{
+        if (try titan.Button.draw(ctx, @src(), toggle_label, .{
             .tag = "workflow_script_toggle",
             .variant = .link,
             .size = .compact,

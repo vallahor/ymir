@@ -4,22 +4,22 @@
 //! free space is low; its button offers to show what takes the space, and it stays until ✕.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const timeline_layout = @import("timeline_layout.zig");
 
-const Context = ymui.Context;
+const Context = titan.Context;
 const RowView = @import("ymir_client").timeline.RowView;
-const clip_utf8 = ymui.markdown.clip_utf8;
+const clip_utf8 = titan.markdown.clip_utf8;
 const assert = std.debug.assert;
 
-pub const Error = ymui.context.Error;
-const ColorToken = ymui.command.ColorToken;
-const elements = ymui.elements;
+pub const Error = titan.context.Error;
+const ColorToken = titan.command.ColorToken;
+const elements = titan.elements;
 const Element = elements.Element;
 const Window = elements.Window;
 const div = elements.div;
-const ToastCard = ymui.components.ToastCard;
-const ToastHost = ymui.components.ToastHost;
+const ToastCard = titan.components.ToastCard;
+const ToastHost = titan.components.ToastHost;
 
 /// The toasts that show at once: a new one drops the oldest.
 pub const TOAST_MAX: u32 = 4;
@@ -227,7 +227,7 @@ pub const Toasts = struct {
     }
 
     /// The notice of a copy that did not reach the clipboard (A7).
-    pub fn push_copy_failed(toasts: *Toasts, failure: ymui.CopyFailure, now_ms: u64) void {
+    pub fn push_copy_failed(toasts: *Toasts, failure: titan.CopyFailure, now_ms: u64) void {
         toasts.push_error(switch (failure) {
             .too_large => COPY_TOO_LARGE,
             .out_of_memory => COPY_NO_MEMORY,
@@ -514,12 +514,12 @@ const ErrorMessage = struct {
         assert(limit > 0);
         assert(limit <= ERROR_LINES_MAX);
         // A piece consumes at least one byte, except for a possible empty first piece.
-        var storage: [TEXT_BYTES_MAX + 1]ymui.text_wrap.Piece = undefined;
-        var pieces: std.ArrayList(ymui.text_wrap.Piece) = .initBuffer(&storage);
+        var storage: [TEXT_BYTES_MAX + 1]titan.text_wrap.Piece = undefined;
+        var pieces: std.ArrayList(titan.text_wrap.Piece) = .initBuffer(&storage);
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             pieces.clearRetainingCapacity();
-            ymui.text_wrap.wrap_plain(.failing, ctx.measure.?, line, message.width, &pieces) catch
+            titan.text_wrap.wrap_plain(.failing, ctx.measure.?, line, message.width, &pieces) catch
                 unreachable; // All pieces fit in storage.
             for (pieces.items) |piece| {
                 if (!message.add(line[piece.start..piece.end], limit)) return;
@@ -628,7 +628,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             },
         }
     }
-    try ymui.components.Gap.put_h(ctx, @src(), lift_y);
+    try titan.components.Gap.put_h(ctx, @src(), lift_y);
     ToastHost.end(ctx);
     if (undo_at) |at| {
         action = toasts.undo_toast(at);
@@ -670,10 +670,10 @@ const Card = struct {
         }
         switch (toast.kind) {
             .failure => _ = box.child(
-                ymui.Clipboard.action(toast.text(), "Copy").tag("toast_button"),
+                titan.Clipboard.action(toast.text(), "Copy").tag("toast_button"),
             ),
             .success => _ = box.child(
-                ymui.Clipboard.action(toast.text(), "Copy path").tag("toast_button"),
+                titan.Clipboard.action(toast.text(), "Copy path").tag("toast_button"),
             ),
             .disk => {
                 const listener = cx.listener_with(press, @backingInt(Press.button));
@@ -700,10 +700,10 @@ const Card = struct {
 
 /// Settings → Recent errors section: newest first, each with Copy (src/gui/app_toasts.odin:224).
 pub fn draw_recent_errors(toasts: *const Toasts, ctx: *Context) Error!void {
-    try ymui.components.SectionHeader.new("Recent errors").show(ctx, @src());
+    try titan.components.SectionHeader.new("Recent errors").show(ctx, @src());
     const hist = toasts.recent_errors();
     if (hist.len == 0) {
-        _ = try ymui.label(ctx, @src(), "No errors yet", .{
+        _ = try titan.label(ctx, @src(), "No errors yet", .{
             .tag = "recent_errors_empty",
             .color = .muted,
             .role = .small,
@@ -726,7 +726,7 @@ fn draw_recent_error_row(ctx: *Context, index: u32, err_text: []const u8) Error!
         .gap(.md).items_center().bg(.surface).border(.thin).border_color(.border).rounded(.round)
         .child(div().w(.grow).overflow_x_hidden().child(text)));
     defer row.end(ctx);
-    _ = try ymui.Clipboard.draw(ctx, @src(), err_text, .{
+    _ = try titan.Clipboard.draw(ctx, @src(), err_text, .{
         .key = .{ .number = index },
         .tag = "copy_err",
         .show_label = true,
@@ -749,17 +749,17 @@ test "toasts: a success action copies the full path" {
     screen.toasts.push(.success, path, ERROR_MS);
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var testing: ymui.testing.Testing = .init(gpa, .cells(80, 24));
+    var testing: titan.testing.Testing = .init(gpa, .cells(80, 24));
     defer testing.deinit();
     _ = try testing.settle(ctx, &screen);
     try std.testing.expect(std.mem.find(u8, testing.recorded(), "Copy path") != null);
     try testing.click_tag(ctx, "toast_button");
     const clicked_at = testing.clock_ms;
-    const frame = try ymui.renderer.run_frame(ctx, &testing, &screen);
+    const frame = try titan.renderer.run_frame(ctx, &testing, &screen);
     try std.testing.expectEqualStrings(path, frame.bytes(frame.extras.clipboard.?));
     _ = try testing.settle(ctx, &screen);
     try std.testing.expect(std.mem.find(u8, testing.recorded(), "\"Copied\"") != null);
-    testing.clock_ms = clicked_at + ymui.Clipboard.FEEDBACK_MS;
+    testing.clock_ms = clicked_at + titan.Clipboard.FEEDBACK_MS;
     _ = try testing.settle(ctx, &screen);
     try std.testing.expect(std.mem.find(u8, testing.recorded(), "\"Copy path\"") != null);
 }

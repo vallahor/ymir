@@ -5,18 +5,18 @@
 //! `src/gui/app_git_tabs.odin`, and `src/gui/app_commits.odin` at `a0301b53d`.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
-const Icon = ymui.command.Icon;
-const ColorToken = ymui.command.ColorToken;
+const kit = titan.components;
+const Icon = titan.command.Icon;
+const ColorToken = titan.command.ColorToken;
 const assert = std.debug.assert;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 /// Maximum changes listed under `@` in the composer stack (`src/gui/app_jj.odin:18`).
 pub const STACK_ROWS_MAX: usize = 3;
@@ -478,7 +478,7 @@ pub const State = struct {
             .tag("jj_bare_notice").w(.grow).p(.md).gap(.sm));
         defer notice.end(ctx);
 
-        _ = try ymui.label(ctx, @src(), Strings.bare_jj_notice, .{
+        _ = try titan.label(ctx, @src(), Strings.bare_jj_notice, .{
             .tag = "jj_bare_text",
             .color = .muted,
         });
@@ -498,18 +498,18 @@ pub const State = struct {
                 .gap(.sm).items_center());
             defer row.end(ctx);
 
-            _ = try ymui.label(ctx, @src(), "", .{
+            _ = try titan.label(ctx, @src(), "", .{
                 .icon = .triangle_alert,
                 .color = .warning,
             });
-            _ = try ymui.label(ctx, @src(), Strings.conflict_banner, .{
+            _ = try titan.label(ctx, @src(), Strings.conflict_banner, .{
                 .tag = "jj_conflict_title",
                 .color = .text,
                 .role = .small,
             });
-            try ymui.spacer(ctx, @src(), .none);
+            try titan.spacer(ctx, @src(), .none);
 
-            if (try ymui.Button.draw(ctx, @src(), Strings.resolve_with_agent, .{
+            if (try titan.Button.draw(ctx, @src(), Strings.resolve_with_agent, .{
                 .tag = "jj_resolve_agent",
                 .variant = .secondary,
                 .size = .compact,
@@ -526,7 +526,7 @@ pub const State = struct {
                 "{d} conflicted",
                 .{self.conflict_files.items.len},
             ) catch "conflicted";
-            _ = try ymui.label(ctx, @src(), count_text, .{
+            _ = try titan.label(ctx, @src(), count_text, .{
                 .tag = "jj_conflict_count",
                 .color = .warning,
                 .role = .small,
@@ -550,25 +550,25 @@ pub const State = struct {
                 .tag("jj_stack_row").w(.grow).px(.xs).gap(.sm).items_center());
             defer row.end(ctx);
 
-            _ = try ymui.label(ctx, @src(), ch.id, .{
+            _ = try titan.label(ctx, @src(), ch.id, .{
                 .color = .accent,
                 .role = .small,
             });
             if (ch.bookmarks.len > 0) {
-                _ = try ymui.label(ctx, @src(), ch.bookmarks, .{
+                _ = try titan.label(ctx, @src(), ch.bookmarks, .{
                     .color = .text,
                     .role = .small,
                 });
             }
             const summary = if (ch.summary.len > 0) ch.summary else Strings.no_description;
-            _ = try ymui.label(ctx, @src(), summary, .{
+            _ = try titan.label(ctx, @src(), summary, .{
                 .color = if (ch.summary.len > 0) .muted else .muted,
                 .role = .small,
             });
-            try ymui.spacer(ctx, @src(), .none);
+            try titan.spacer(ctx, @src(), .none);
 
             if (!ch.is_immutable()) {
-                if (try ymui.Button.draw(ctx, @src(), Strings.edit, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.edit, .{
                     .key = .{ .number = idx * 2 },
                     .tag = "jj_stack_edit",
                     .variant = .subtle,
@@ -578,7 +578,7 @@ pub const State = struct {
                     self.pending_action = .{ .edit = ch.id };
                     ctx.refresh(@src());
                 }
-                if (try ymui.Button.draw(ctx, @src(), Strings.abandon, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.abandon, .{
                     .key = .{ .number = idx * 2 + 1 },
                     .tag = "jj_stack_abandon",
                     .variant = .danger,
@@ -602,11 +602,11 @@ pub const State = struct {
             const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer row.end(ctx);
 
-            var buf: ymui.TextField.TextBuffer = .{
+            var buf: titan.TextField.TextBuffer = .{
                 .bytes = &self.new_bookmark_bytes,
                 .len = self.new_bookmark_len,
             };
-            const res = try ymui.TextField.new(.none).value(&buf)
+            const res = try titan.TextField.new(.none).value(&buf)
                 .tag("jj_new_bookmark")
                 .placeholder(Strings.new_bookmark_hint)
                 .enter(.submit)
@@ -615,7 +615,7 @@ pub const State = struct {
             self.new_bookmark_len = buf.len;
 
             const name = std.mem.trim(u8, buf.text(), " \t\r\n");
-            const clicked = try ymui.Button.draw(ctx, @src(), Strings.create, .{
+            const clicked = try titan.Button.draw(ctx, @src(), Strings.create, .{
                 .tag = "jj_create_bookmark",
                 .variant = .primary,
                 .size = .compact,
@@ -629,7 +629,7 @@ pub const State = struct {
         }
 
         if (self.bookmarks.items.len == 0) {
-            _ = try ymui.label(ctx, @src(), Strings.no_bookmarks, .{
+            _ = try titan.label(ctx, @src(), Strings.no_bookmarks, .{
                 .tag = "jj_no_bookmarks",
                 .color = .muted,
                 .role = .small,
@@ -644,7 +644,7 @@ pub const State = struct {
                 .with_id(entry_id));
             defer entry.end(ctx);
 
-            if (try ymui.Button.draw(ctx, @src(), bm.name, .{
+            if (try titan.Button.draw(ctx, @src(), bm.name, .{
                 .key = .{ .number = idx },
                 .tag = "jj_bookmark_row",
                 .variant = .subtle,
@@ -660,7 +660,7 @@ pub const State = struct {
                     .at(@src()));
                 defer actions.end(ctx);
 
-                if (try ymui.Button.draw(ctx, @src(), Strings.new_on, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.new_on, .{
                     .key = .{ .number = idx * 3 },
                     .tag = "jj_bm_new_on",
                     .variant = .secondary,
@@ -671,7 +671,7 @@ pub const State = struct {
                     ctx.refresh(@src());
                 }
                 if (!bm.remote) {
-                    if (try ymui.Button.draw(ctx, @src(), Strings.delete, .{
+                    if (try titan.Button.draw(ctx, @src(), Strings.delete, .{
                         .key = .{ .number = idx * 3 + 1 },
                         .tag = "jj_bm_delete",
                         .variant = .danger,
@@ -682,7 +682,7 @@ pub const State = struct {
                         ctx.refresh(@src());
                     }
                 }
-                if (try ymui.Button.draw(ctx, @src(), Strings.copy_name, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.copy_name, .{
                     .key = .{ .number = idx * 3 + 2 },
                     .tag = "jj_bm_copy",
                     .variant = .subtle,
@@ -701,7 +701,7 @@ pub const State = struct {
             .tag("jj_ops_tab"));
         defer tab.end(ctx);
 
-        if (try ymui.Button.draw(ctx, @src(), Strings.undo_last, .{
+        if (try titan.Button.draw(ctx, @src(), Strings.undo_last, .{
             .tag = "jj_undo_last",
             .icon = .rotate_ccw,
             .variant = .secondary,
@@ -712,14 +712,14 @@ pub const State = struct {
             ctx.refresh(@src());
         }
 
-        _ = try ymui.label(ctx, @src(), Strings.operations, .{
+        _ = try titan.label(ctx, @src(), Strings.operations, .{
             .tag = "jj_ops_header",
             .color = .muted,
             .role = .small,
         });
 
         if (!self.ops_loaded) {
-            _ = try ymui.label(ctx, @src(), Strings.loading, .{
+            _ = try titan.label(ctx, @src(), Strings.loading, .{
                 .tag = "jj_ops_loading",
                 .color = .muted,
                 .role = .small,
@@ -736,7 +736,7 @@ pub const State = struct {
 
             var label_buf: [192]u8 = undefined;
             const row_label = std.mem.print(&label_buf, "{s}  {s}", .{ op.short, op.subject }) catch op.short;
-            if (try ymui.Button.draw(ctx, @src(), row_label, .{
+            if (try titan.Button.draw(ctx, @src(), row_label, .{
                 .key = .{ .number = idx },
                 .tag = "jj_op_row",
                 .variant = .subtle,
@@ -752,7 +752,7 @@ pub const State = struct {
                     .at(@src()));
                 defer actions.end(ctx);
 
-                if (try ymui.Button.draw(ctx, @src(), Strings.restore, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.restore, .{
                     .key = .{ .number = idx * 2 },
                     .tag = "jj_op_restore",
                     .variant = .danger,
@@ -762,7 +762,7 @@ pub const State = struct {
                     self.pending_action = .{ .restore = op.hash };
                     ctx.refresh(@src());
                 }
-                if (try ymui.Button.draw(ctx, @src(), Strings.copy_hash, .{
+                if (try titan.Button.draw(ctx, @src(), Strings.copy_hash, .{
                     .key = .{ .number = idx * 2 + 1 },
                     .tag = "jj_op_copy",
                     .variant = .subtle,

@@ -1,5 +1,5 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const App = @import("app.zig").App;
 const Source = @import("GitHubSource.zig");
 const gh = @import("github.zig");
@@ -41,15 +41,15 @@ fn response(name: []const u8) ?[]const u8 {
 
 const Screen = struct {
     app: App,
-    ctx: *ymui.Context,
-    renderer: ymui.testing.Testing,
+    ctx: *titan.Context,
+    renderer: titan.testing.Testing,
     source: Source,
 
     fn init(s: *Screen, project: bool) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
         try s.app.set_current("main");
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.renderer = .init(gpa, .pixels(.{ .width = 1400, .height = 330 }, 1));
         errdefer s.renderer.deinit();
@@ -95,7 +95,7 @@ const Screen = struct {
         try s.draw();
     }
 
-    fn press(s: *Screen, key: ymui.event.KeyCode, mods: ymui.event.Modifiers) !void {
+    fn press(s: *Screen, key: titan.event.KeyCode, mods: titan.event.Modifiers) !void {
         try s.renderer.press_key(key, mods);
         try s.draw();
     }

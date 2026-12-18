@@ -5,16 +5,16 @@
 //! A key that follows a typed character in one frame waits for the composer to apply it.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const mention_file = @import("mention.zig");
 const state = @import("state.zig");
 
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 const Palette = palette_file.Palette;
 const Row = palette_file.Row;
 const Status = status_file.Status;
@@ -234,7 +234,7 @@ pub const SlashMenu = struct {
         ctx: *Context,
         palette: *const Palette,
         status: *const Status,
-        options: *ymui.Overlay,
+        options: *titan.Overlay,
     ) void {
         const card = ctx.box_of(ctx.find_tag("prompt_card") orelse return) orelse return;
         const owner = ctx.box_of(ctx.caret_owner) orelse return;
@@ -281,8 +281,8 @@ pub const SlashMenu = struct {
             break :blk std.math.clamp(card.width, 280 * scale, 560 * scale) - 8 * scale;
         } else menu_width(ctx);
         const pad: f32 = if (pixel) @floatFromInt(ctx.metrics.space(.md)) else 0;
-        const gap: ymui.metrics.Space = if (pixel) .row_gap else .sm;
-        const role: ymui.metrics.TextRole = if (pixel) .ui else .mono;
+        const gap: titan.metrics.Space = if (pixel) .row_gap else .sm;
+        const role: titan.metrics.TextRole = if (pixel) .ui else .mono;
         var choice: ?Choice = null;
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("menu_body").gap(.menu_row_gap).w(.{ .fixed = width }));
@@ -292,7 +292,7 @@ pub const SlashMenu = struct {
             const target = ctx.target_of(id);
             const hover = if (target) |hit| ctx.hovered(hit) else false;
             if (target) |hit| {
-                if (ymui.element.clicked(ctx, @src(), hit)) choice = .{ .row = row.action };
+                if (titan.element.clicked(ctx, @src(), hit)) choice = .{ .row = row.action };
             }
             const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
                 .tag(if (selected) "menu_selected" else "").w(.grow).h(.{ .fixed = pitch })
@@ -337,7 +337,7 @@ pub const SlashMenu = struct {
 /// most `WIDTH_CHARS` characters; before the composer has a box, the frame's width.
 pub fn menu_width(ctx: *const Context) f32 {
     const char_width = ctx.text_size(.ui, "x").width;
-    const card_inset: f32 = @floatFromInt(2 * ymui.element.box_padding(&ctx.metrics, .sm, .thin));
+    const card_inset: f32 = @floatFromInt(2 * titan.element.box_padding(&ctx.metrics, .sm, .thin));
     const most = char_width * WIDTH_CHARS;
     const area_id = ctx.find_tag("composer_area") orelse
         return @min(most, ctx.metrics.size.width - 2 * char_width);
@@ -594,7 +594,7 @@ fn last_codepoint_start(bytes: []const u8) u8 {
     return @intCast(len);
 }
 
-pub fn menu_key_of(key: ymui.event.Key) ?MenuKey {
+pub fn menu_key_of(key: titan.event.Key) ?MenuKey {
     if (!key.mods.is_none()) return null;
     return switch (key.code) {
         .up => .up,
@@ -607,13 +607,13 @@ pub fn menu_key_of(key: ymui.event.Key) ?MenuKey {
 }
 
 /// A key that types into the composer: a character or Backspace.
-pub fn typed_key(key: ymui.event.Key) bool {
+pub fn typed_key(key: titan.event.Key) bool {
     if (key.mods.ctrl or key.mods.alt or key.mods.super) return false;
     return key.code == .codepoint or key.code == .backspace;
 }
 
 /// A key that may edit the text or move the caret in ways the menu does not follow.
-pub fn edit_key(key: ymui.event.Key) bool {
+pub fn edit_key(key: titan.event.Key) bool {
     return switch (key.code) {
         .codepoint, .backspace => false,
         .up, .down, .escape, .tab, .enter => key.mods.shift or key.mods.alt,

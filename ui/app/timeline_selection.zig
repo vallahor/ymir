@@ -3,17 +3,17 @@
 //! reference: src/gui/app_select.odin:32-483
 const Selection = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const model = ymir_client.timeline;
 const wire = ymir_client.wire;
-const markdown = ymui.markdown;
-const shared = ymui.selection;
+const markdown = titan.markdown;
+const shared = titan.selection;
 const view_file = @import("timeline_view.zig");
-const Context = ymui.Context;
-const Rect = ymui.metrics.Rect;
-const Point = ymui.event.Point;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Rect = titan.metrics.Rect;
+const Point = titan.event.Point;
+const Error = titan.context.Error;
 const RUNS_MAX = 2048;
 /// The buttons and chips of one layout that take their own presses. A screen of file chips
 /// lists one per chip; a footer, a bar or a Cite button one each.
@@ -87,13 +87,13 @@ pub const Position = struct {
 };
 
 pub const Run = struct {
-    box: ymui.Id,
+    box: titan.Id,
     /// Inline segments share their wrapped line's vertical hit band.
-    line_box: ymui.Id = .none,
-    clip_box: ymui.Id = .none,
+    line_box: titan.Id = .none,
+    clip_box: titan.Id = .none,
     start: Position,
     end: u32,
-    role: ymui.metrics.TextRole = .ui,
+    role: titan.metrics.TextRole = .ui,
     clipped_code: bool = false,
     left_inset: f32 = 0,
     scroll_x: f32 = 0,
@@ -104,13 +104,13 @@ pub const Run = struct {
 // Existing drawn line boxes, not a second layout or a copy of the model text.
 runs: [RUNS_MAX]Run = undefined,
 count: u32 = 0,
-skips: [SKIPS_MAX]ymui.Id = undefined,
+skips: [SKIPS_MAX]titan.Id = undefined,
 skip_count: u16 = 0,
 /// The last layout had more targets than `skips` holds: a press can be on a target that is not
 /// listed, so a press starts no selection and goes to the elements.
 skips_full: bool = false,
 layout: ?u64 = null,
-capture: ymui.Id = .none,
+capture: titan.Id = .none,
 anchor: ?Position = null,
 end: ?Position = null,
 drag_mode: shared.DragMode = .char,
@@ -137,7 +137,7 @@ pub fn begin(s: *Selection, ctx: *const Context) void {
 
 /// Register an interactive target (Cite button, inline file chip, quote chip) whose clicks must
 /// not be intercepted or clear selection before the target handles them.
-pub fn add_skip(s: *Selection, id: ymui.Id) void {
+pub fn add_skip(s: *Selection, id: titan.Id) void {
     if (id == .none) return;
     if (s.skip_count >= s.skips.len) {
         s.skips_full = true;
@@ -147,7 +147,7 @@ pub fn add_skip(s: *Selection, id: ymui.Id) void {
     s.skip_count += 1;
 }
 
-pub fn run(s: *Selection, box: ymui.Id, row: u32, revision: u32, start: u32, end: u32) void {
+pub fn run(s: *Selection, box: titan.Id, row: u32, revision: u32, start: u32, end: u32) void {
     s.add_run(.{
         .box = box,
         .start = .{ .row = .of(row), .revision = revision, .byte = start },
@@ -163,7 +163,7 @@ pub fn add_run(s: *Selection, r: Run) void {
     s.count += 1;
 }
 
-const Hit = struct { box: ymui.Id, position: Position };
+const Hit = struct { box: titan.Id, position: Position };
 
 fn byte_at_mono_x(line: []const u8, local_x: f32, cell_width: f32) u32 {
     if (local_x <= 0 or cell_width <= 0) return 0;
@@ -289,7 +289,7 @@ fn hit(
     const at: u32 = if (win.line_box == .none and win.role == .mono) blk: {
         const cell_w = ctx.text_advance(.mono, " ");
         break :blk byte_at_mono_x(bytes, found.local_x, cell_w);
-    } else ymui.text_wrap.nearest_edge(ctx.measure.?, win.role, bytes, found.local_x);
+    } else titan.text_wrap.nearest_edge(ctx.measure.?, win.role, bytes, found.local_x);
     var position = win.start;
     position.byte += at;
     return .{ .box = win.box, .position = position };
@@ -527,7 +527,7 @@ pub fn input(
     s: *Selection,
     ctx: *Context,
     sources: Sources,
-    list: ymui.Id,
+    list: titan.Id,
     cursor: *?u32,
     cursor_pointed: *bool,
     enabled: bool,
@@ -540,7 +540,7 @@ pub fn input_with_skips(
     s: *Selection,
     ctx: *Context,
     sources: Sources,
-    list: ymui.Id,
+    list: titan.Id,
     cursor: *?u32,
     cursor_pointed: *bool,
     enabled: bool,
@@ -687,7 +687,7 @@ fn extend(
     s: *Selection,
     ctx: *Context,
     sources: Sources,
-    lane: ymui.context.Target,
+    lane: titan.context.Target,
     p: Point,
 ) void {
     const at = s.hit(ctx, sources, lane.box, p) orelse return;

@@ -5,18 +5,18 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const palette_file = @import("palette.zig");
 const sidebar = @import("sidebar.zig");
 const start_view = @import("start_view.zig");
 const App = @import("app.zig").App;
 
-const Context = ymui.Context;
-const Error = ymui.context.Error;
-const ColorToken = ymui.command.ColorToken;
-const elements = ymui.elements;
+const Context = titan.Context;
+const Error = titan.context.Error;
+const ColorToken = titan.command.ColorToken;
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 pub const QUERY_BYTES_MAX = palette_file.FILTER_BYTES_MAX;
 pub const ITEMS_MAX: usize = 256;
 const MODAL_WIDTH: f32 = 600;
@@ -196,13 +196,13 @@ pub const QuickSwitcher = struct {
     cursor: u32 = 0,
     query_bytes: [QUERY_BYTES_MAX]u8 = undefined,
     query_len: u32 = 0,
-    card_id: ymui.Id = .none,
+    card_id: titan.Id = .none,
     /// True when the switcher needs `x-ymir/files/find` (`list_paths`) to populate workspace files.
     files_requested: bool = false,
 
     /// `Cmd+P` on macOS, `Ctrl+P` elsewhere (conflict-free with `Cmd+K` command palette).
-    pub fn shortcut(key: ymui.event.Key) bool {
-        const command: ymui.event.Modifiers = if (builtin.os.tag == .macos)
+    pub fn shortcut(key: titan.event.Key) bool {
+        const command: titan.event.Modifiers = if (builtin.os.tag == .macos)
             .{ .super = true }
         else
             .{ .ctrl = true };
@@ -552,7 +552,7 @@ pub const QuickSwitcher = struct {
             MODAL_MIN_WIDTH * scale,
             @min(MODAL_WIDTH * scale, ctx.metrics.size.width - MODAL_MARGIN * scale),
         );
-        const modal = ymui.Dialog.new()
+        const modal = titan.Dialog.new()
             .tag("quick_switcher")
             .close_on_outside_press(true)
             .width(width)
@@ -574,12 +574,12 @@ pub const QuickSwitcher = struct {
         const bar = try bar_tree.begin_free(ctx, div().at(@src()).tag("qs_search_bar").w(.grow)
             .h(.{ .fixed = header_h }).pl(.xl).pr(.md).items_center().gap(.md)
             .border_sides(.{ .left = false, .right = false, .top = false }));
-        var text_buf: ymui.TextField.TextBuffer = .{
+        var text_buf: titan.TextField.TextBuffer = .{
             .bytes = &switcher.query_bytes,
             .len = switcher.query_len,
             .caret_to = if (switcher.focus_input) switcher.query_len else null,
         };
-        const input = try ymui.TextField.new(.none).value(&text_buf)
+        const input = try titan.TextField.new(.none).value(&text_buf)
             .tag("qs_filter")
             .label("Quick switcher")
             .placeholder("Jump to session, project, worktree, file, or >command…")
@@ -588,7 +588,7 @@ pub const QuickSwitcher = struct {
             .embedded(true)
             .enter(.submit)
             .show(ctx, @src());
-        const close_clicked = try ymui.IconButton.button(ctx, @src(), .close, .{
+        const close_clicked = try titan.IconButton.button(ctx, @src(), .close, .{
             .tag = "qs_close",
             .accessible_label = "Close quick switcher",
             .tab_index = 1,
@@ -621,7 +621,7 @@ pub const QuickSwitcher = struct {
             .overlay_border().border_sides(.{ .left = false, .right = false, .top = false }));
         for (std.enums.values(Category)) |cat| {
             const active = parsed.category == cat;
-            if (try ymui.Button.draw(ctx, @src(), cat.label(), .{
+            if (try titan.Button.draw(ctx, @src(), cat.label(), .{
                 .key = .{ .number = @backingInt(cat) },
                 .tag = cat.tag(),
                 .variant = .subtle,
@@ -670,7 +670,7 @@ pub const QuickSwitcher = struct {
             for (win_start..win_end) |idx| {
                 const item = &items[idx];
                 const id = try ctx.make_id(@src(), .{ .number = idx });
-                const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+                const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
                 if (hit.hovered) switcher.cursor = @intCast(idx);
                 if (hit.clicked) picked_index = idx;
                 const selected = idx == switcher.cursor;
@@ -866,7 +866,7 @@ test "quick switcher: fuzzy ranking unifies sessions, projects, worktrees, files
 test "quick switcher: headless keyboard navigation, Tab category cycle, Enter selection, and Esc" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const Testing = ymui.testing.Testing;
+    const Testing = titan.testing.Testing;
 
     var app = App.init(gpa);
     defer app.deinit();
@@ -884,7 +884,7 @@ test "quick switcher: headless keyboard navigation, Tab category cycle, Enter se
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     // Cmd+P / Ctrl+P opens the Quick Switcher without breaking Cmd+K palette.
-    const cmd_mod: ymui.event.Modifiers = if (builtin.os.tag == .macos)
+    const cmd_mod: titan.event.Modifiers = if (builtin.os.tag == .macos)
         .{ .super = true }
     else
         .{ .ctrl = true };

@@ -2,16 +2,16 @@
 //! resolution.
 //! reference: src/gui/app_mention_chips.odin.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const mention = @import("mention.zig");
 /// The server's mention records name `@` mentions: its parser knows no trigger table.
 const SERVER_TRIGGERS = &@import("state.zig").TRIGGERS_DEFAULT;
 
 const Allocator = std.mem.Allocator;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 const assert = std.debug.assert;
 
 pub const MENTION_CHIP_NAME_MAX: usize = 32;
@@ -581,7 +581,7 @@ pub fn mention_chip_path(
 }
 
 pub const ChipResult = struct {
-    id: ymui.Id = .none,
+    id: titan.Id = .none,
     activated: bool = false,
 };
 
@@ -615,10 +615,10 @@ pub fn draw_chip(
     src: std.lang.SourceLocation,
     span: *const TokSpan,
     label: []const u8,
-    key: ymui.id.Key,
+    key: titan.id.Key,
 ) Error!ChipResult {
     if (span.mention_text.len == 0 or label.len == 0) return .{};
-    const res = try ymui.Tag.draw(ctx, src, label, .{
+    const res = try titan.Tag.draw(ctx, src, label, .{
         .key = key,
         .tag = "mention_chip",
         .style = .subtle,
@@ -811,9 +811,9 @@ test "mention chips: bubble_forge_tokens chips linked #refs and skips negatives"
 
 test "mention chips: draw_chip renders tooltip and activates on click" {
     const gpa = testing.allocator;
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 400, .height = 100 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 400, .height = 100 }, 1));
     defer t.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     const tip = try gpa.dupe(u8, "src/a.zig:foo\nEager · Source included · Open file");
     defer gpa.free(tip);
@@ -992,7 +992,7 @@ pub fn draw_nav_chooser(
         const loc = std.mem.print(&loc_buf, "{s}:{d}", .{ entry.path, entry.line }) catch
             entry.path;
         const row_id = try ctx.make_id(@src(), .{ .number = i });
-        const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
         try pop.lower(ctx, div().with_id(row_id).flex_col().tag("mention_nav_row").w(.grow)
             .px(.sm).py(.xs).bg(if (selected) .selection else if (hit.hovered) .hover else .none)
             .rounded(.round).semantic(.button).accessible_label(entry.name)
@@ -1055,7 +1055,7 @@ test "mention nav: chooser width scales with ui scale and cell units" {
             _ = try draw_nav_chooser(ctx, @src(), &screen.nav);
         }
     };
-    const cases = [_]struct { frame: ymui.metrics.Metrics, expected: f32 }{
+    const cases = [_]struct { frame: titan.metrics.Metrics, expected: f32 }{
         .{ .frame = .pixels(.{ .width = 1200, .height = 600 }, 1), .expected = 440 },
         .{ .frame = .pixels(.{ .width = 2400, .height = 1200 }, 2), .expected = 880 },
         .{ .frame = .cells(80, 24), .expected = 44 },
@@ -1067,7 +1067,7 @@ test "mention nav: chooser width scales with ui scale and cell units" {
     for (cases) |case| {
         const ctx = try Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var ui: ymui.testing.Testing = .init(gpa, case.frame);
+        var ui: titan.testing.Testing = .init(gpa, case.frame);
         defer ui.deinit();
         var screen: Screen = .{};
         screen.nav.begin();

@@ -3,13 +3,13 @@
 //! to the next one (opening its file), Shift+Enter or Up to the previous one, Esc closes.
 //! The behavior follows src/gui/app_diff_find.odin (find_sync, find_step, find_take, find_bar).
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const patch = @import("diff_patch.zig");
 const sel = @import("diff_selection.zig");
 
 const DiffFind = @This();
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 
 /// The bar's size in logical pixels at a line of 20.
 const WIDTH = 320;
@@ -34,7 +34,7 @@ synced: bool = false,
 /// Scroll to the current hit once.
 go: bool = false,
 /// The field's id from the last frame: the bar's keys apply while it has the focus.
-field: ymui.Id = .none,
+field: titan.Id = .none,
 
 /// The hits of one row, for its tint.
 pub const Marks = struct {
@@ -202,7 +202,7 @@ pub fn bar(
     find: *DiffFind,
     ctx: *Context,
     store: *const patch.Store,
-    area: ymui.metrics.Rect,
+    area: titan.metrics.Rect,
 ) Error!void {
     return find.draw_bar(ctx, .{ .diff = store }, area, "Find in changes");
 }
@@ -213,7 +213,7 @@ pub fn bar_lines(
     ctx: *Context,
     source: []const u8,
     lines: []const u32,
-    area: ymui.metrics.Rect,
+    area: titan.metrics.Rect,
 ) Error!void {
     return find.draw_bar(
         ctx,
@@ -227,7 +227,7 @@ fn draw_bar(
     find: *DiffFind,
     ctx: *Context,
     src: Source,
-    area: ymui.metrics.Rect,
+    area: titan.metrics.Rect,
     placeholder: []const u8,
 ) Error!void {
     if (!find.shown) return;
@@ -243,7 +243,7 @@ fn draw_bar(
     const height = if (pixels) HEIGHT * scale else ctx.metrics.line;
     const right = if (pixels) 12 * scale else 1;
     const top = if (pixels) 6 * scale else 0;
-    _ = try ymui.Overlay.new()
+    _ = try titan.Overlay.new()
         .placement(.top_right)
         .origin(.{ .x = area.x + area.width - width - right, .y = area.y + top })
         .occlusion(.block)
@@ -261,10 +261,10 @@ fn draw_bar(
             .popup_shadow = pixels,
         })
         .begin(ctx, @src());
-    const icon: ymui.command.Icon = .oct_search;
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
-    var buffer: ymui.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-    const edited = try ymui.TextField.new(.none).value(&buffer)
+    const icon: titan.command.Icon = .oct_search;
+    _ = try titan.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
+    var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+    const edited = try titan.TextField.new(.none).value(&buffer)
         .tag("diff_find_query")
         .placeholder(placeholder)
         .placeholder_focused(true)
@@ -284,13 +284,13 @@ fn draw_bar(
         if (find.count >= HITS_MAX) "+" else "",
     }) catch unreachable;
     const label = if (find.len == 0) "" else if (find.count == 0) "No results" else count;
-    if (label.len > 0) _ = try ymui.label(ctx, @src(), label, .{
+    if (label.len > 0) _ = try titan.label(ctx, @src(), label, .{
         .tag = "find_count",
         .role = .small,
         .color = if (find.count == 0) .danger else .muted,
         .wrap = .none,
     });
-    const Button = struct { icon: ymui.command.Icon, tag: []const u8, tip: []const u8 };
+    const Button = struct { icon: titan.command.Icon, tag: []const u8, tip: []const u8 };
     const buttons = [_]Button{
         .{ .icon = .chevron_up, .tag = "find_up", .tip = "Previous match (⇧↩)" },
         .{ .icon = .chevron_down, .tag = "find_dn", .tip = "Next match (↩)" },
@@ -298,7 +298,7 @@ fn draw_bar(
     };
     var closed = false;
     for (buttons, 0..) |button, i| {
-        const clicked = try ymui.IconButton.button(ctx, @src(), button.icon, .{
+        const clicked = try titan.IconButton.button(ctx, @src(), button.icon, .{
             .key = .{ .number = i },
             .tag = button.tag,
             .tooltip_text = button.tip,
@@ -310,7 +310,7 @@ fn draw_bar(
             else => closed = true,
         }
     }
-    ymui.Overlay.end(ctx);
+    titan.Overlay.end(ctx);
     if (closed) return find.close(ctx);
     if (find.go) ctx.refresh(@src());
     if (direction != 0) find.step(ctx, direction);

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
@@ -13,8 +13,8 @@ const plugins_file = @import("settings_plugins.zig");
 
 const testing = std.testing;
 const Client = ymir_client.Client;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
 const App = app_file.App;
 
 const TIMEOUT_MS: u32 = 10_000;
@@ -105,7 +105,7 @@ test "paste origin: native paste and field paste both submit a prompt" {
             .menu => {
                 try t.clipboard_set(example);
                 const point = try Testing.center_of(ctx, "prompt");
-                for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+                for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
                     try t.push(.{ .mouse = .{
                         .button = .right,
                         .action = action,
@@ -822,12 +822,12 @@ test "queue controls: the active composer sends the selected turn mode" {
     for (0..4) |i| {
         app.composer.set_text("check this");
         _ = try t.settle(ctx, &app);
-        const mods: ymui.event.Modifiers = .{ .super = i % 2 == 0 };
+        const mods: titan.event.Modifiers = .{ .super = i % 2 == 0 };
         if (i < 2) {
             try t.press_key(.enter, mods);
         } else {
             const point = try Testing.center_of(ctx, "send");
-            for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+            for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
                 try t.push(.{ .mouse = .{
                     .position = point,
                     .action = action,
@@ -987,7 +987,7 @@ test "subagent bar: Back to main keeps padding, pane inset, and stays whole when
             const title = ctx.box_of(ctx.find_tag("subagent_bar_title").?).?;
             const planner = ctx.box_of(ctx.find_tag("subagent_planner").?).?;
 
-            var label_box: ?ymui.metrics.Rect = null;
+            var label_box: ?titan.metrics.Rect = null;
             for (ctx.commands.items) |cmd| {
                 if (cmd.z != 0) continue;
                 switch (cmd.kind) {
@@ -1057,7 +1057,7 @@ test "subagent status row: a subagent tab ends in the read-only status row, with
         app.open_subagent(0);
         const ctx = try Context.create(testing.allocator, .{});
         defer ctx.destroy(testing.allocator);
-        const size: ymui.metrics.Size = .{ .width = 1400, .height = 900 };
+        const size: titan.metrics.Size = .{ .width = 1400, .height = 900 };
         var t: Testing = .init(testing.allocator, .pixels(size, scale));
         defer t.deinit();
         _ = try t.settle(ctx, &app);

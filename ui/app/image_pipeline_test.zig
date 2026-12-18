@@ -1,7 +1,7 @@
 //! Tests for transcript image indexing, inline expansion, retry backoff, cache eviction,
 //! multi-tab image viewer panel and headless rendering.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
@@ -182,7 +182,7 @@ test "image pipeline: get queues loads, retries with backoff, and marks unreadab
 
     const e1 = try pipe.get(gpa, "/disk/a.png", 1000);
     try testing.expect(e1.loading);
-    try testing.expectEqual(@as(?ymui.command.ImageId, null), e1.source);
+    try testing.expectEqual(@as(?titan.command.ImageId, null), e1.source);
     const req = pipe.take_load_request().?;
     defer gpa.free(req);
     try testing.expectEqualStrings("/disk/a.png", req);
@@ -209,14 +209,14 @@ test "image pipeline: get queues loads, retries with backoff, and marks unreadab
     _ = try pipe.get(gpa, "/disk/b.png", 2000);
     const req_b = pipe.take_load_request().?;
     defer gpa.free(req_b);
-    const id: ymui.command.ImageId = @fromBackingInt(@intCast(7));
+    const id: titan.command.ImageId = @fromBackingInt(@intCast(7));
     try pipe.complete_load(gpa, "/disk/b.png", .{ .ready = .{
         .source = id,
         .width = 640,
         .height = 480,
     } }, 2000);
     const ready = try pipe.get(gpa, "/disk/b.png", 2010);
-    try testing.expectEqual(@as(?ymui.command.ImageId, id), ready.source);
+    try testing.expectEqual(@as(?titan.command.ImageId, id), ready.source);
     try testing.expectEqual(@as(u32, 640), ready.width);
     try testing.expectEqual(@as(u32, 480), ready.height);
 }
@@ -362,8 +362,8 @@ test "image pipeline: thumb_size and headless draw_row/draw_thumb/draw_caption" 
         pipe: *ImagePipeline,
         gpa: std.mem.Allocator,
         height: f32 = 0,
-        pub fn run(self: *@This(), ctx: *ymui.Context) ImagePipeline.DrawError!void {
-            _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        pub fn run(self: *@This(), ctx: *titan.Context) ImagePipeline.DrawError!void {
+            _ = try titan.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
             const srcs = [_][]const u8{"/a.png"};
             self.height = try self.pipe.draw_row(
                 self.gpa,
@@ -374,13 +374,13 @@ test "image pipeline: thumb_size and headless draw_row/draw_thumb/draw_caption" 
                 600,
                 ImagePipeline.THUMB_HEIGHT_MAX,
             );
-            ymui.column_end(ctx);
+            titan.column_end(ctx);
         }
     };
     var harness: Harness = .{ .pipe = &pipe, .gpa = gpa };
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &harness);
     try testing.expect(harness.height > 0);
@@ -415,9 +415,9 @@ test "image pipeline: headless ImagePreview tab view and goto_item scrolls timel
         .height = 100,
     } }, 10);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
     defer t.deinit();
 
     // Trigger goto_item and verify App.run delivers it to timeline_view.View.
@@ -697,9 +697,9 @@ test "image pipeline: preview pinch and Cmd/Ctrl wheel zoom clamp cleanly in App
         .height = 200,
     } }, 10);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
     defer t.deinit();
 
     _ = try t.settle(ctx, &app);
@@ -765,7 +765,7 @@ test "image pipeline: read_next and read_file enforce decode memory caps" {
     const read = (try pipe.read_next(gpa, &.{&tl}, 10)) orelse return error.NoLoad;
     try testing.expectEqual(ImagePipeline.Read.completed, read);
     const cached = pipe.cache.get(mem_key) orelse return error.NoCacheEntry;
-    try testing.expectEqual(@as(?ymui.images.Failure, .decoded_limit), cached.failure);
+    try testing.expectEqual(@as(?titan.images.Failure, .decoded_limit), cached.failure);
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

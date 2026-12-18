@@ -37,10 +37,9 @@
 //! a press on the count of a diff's hidden lines shows them, and the row stays closed. The wheel scrolls the list.
 
 const std = @import("std");
-const ymui = @import("ymui");
 const titan = @import("titan");
-const kit = ymui.components;
-const elements = ymui.elements;
+const kit = titan.components;
+const elements = titan.elements;
 const Element = elements.Element;
 const div = elements.div;
 const ymir_client = @import("ymir_client");
@@ -58,7 +57,7 @@ const Marks = find_file.Marks;
 const Selection = @import("timeline_selection.zig");
 const SelectionPosition = Selection.Position;
 pub const Find = find_file.Find;
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const PathCache = @import("PathCache.zig");
 const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
@@ -78,15 +77,15 @@ const builtin = @import("builtin");
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
 const lua_display = ymir_client.lua_display;
-const text_wrap = ymui.text_wrap;
+const text_wrap = titan.text_wrap;
 const Allocator = std.mem.Allocator;
-const MeasureText = ymui.context.MeasureText;
-const Context = ymui.Context;
-const ColorToken = ymui.command.ColorToken;
+const MeasureText = titan.context.MeasureText;
+const Context = titan.Context;
+const ColorToken = titan.command.ColorToken;
 const Timeline = timeline_file.Timeline;
 const RowView = timeline_file.RowView;
 const CodeSpan = timeline_file.CodeSpan;
-const CodeRole = ymui.command.CodeRole;
+const CodeRole = titan.command.CodeRole;
 
 /// The open scripts whose display the view keeps decoded; past this limit the older half is
 /// evicted by `last_use` while keeping recently viewed and on-screen rows.
@@ -234,7 +233,7 @@ const OutputScroll = struct {
     fn back_lines(scroll: OutputScroll, pitch: f32, density: f32) u32 {
         if (scroll.hidden == 0 or pitch <= 0 or scroll.pitch <= 0) return scroll.back;
         const max_px = @as(f32, @floatFromInt(scroll.hidden)) * pitch;
-        const snapped = ymui.scroll.snap_pixel(std.math.clamp(scroll.back_px, 0, max_px), density);
+        const snapped = titan.scroll.snap_pixel(std.math.clamp(scroll.back_px, 0, max_px), density);
         const from_top = @max(@as(f32, 0), max_px - snapped);
         const raw_top: u32 = @intFromFloat(@floor(from_top / pitch));
         const top_line: u32 = @min(scroll.hidden, raw_top);
@@ -244,23 +243,23 @@ const OutputScroll = struct {
     fn sub_px(scroll: OutputScroll, pitch: f32, density: f32) f32 {
         if (scroll.hidden == 0 or pitch <= 0 or scroll.pitch <= 0) return 0;
         const max_px = @as(f32, @floatFromInt(scroll.hidden)) * pitch;
-        const snapped = ymui.scroll.snap_pixel(std.math.clamp(scroll.back_px, 0, max_px), density);
+        const snapped = titan.scroll.snap_pixel(std.math.clamp(scroll.back_px, 0, max_px), density);
         const from_top = @max(@as(f32, 0), max_px - snapped);
         const top_line: f32 = @floatFromInt(scroll.hidden - scroll.back);
         const residual = from_top - top_line * pitch;
         if (residual <= 0 or residual >= pitch) return 0;
-        return ymui.scroll.snap_pixel(residual, density);
+        return titan.scroll.snap_pixel(residual, density);
     }
 };
 const OutputBox = struct {
-    id: ymui.Id,
-    thumb: ymui.Id,
+    id: titan.Id,
+    thumb: titan.Id,
     row: u32,
     // A Script's last nested call owns the cached lines for the Script output.
     cache_row: u32,
 };
 const FoldTarget = struct {
-    id: ymui.Id,
+    id: titan.Id,
     row: u32,
     kind: enum(u8) { work, turn_fold },
 };
@@ -374,7 +373,7 @@ pub const Line = struct {
     cite: bool = false,
     heading_level: u8 = 0,
     section: Section = .calls,
-    fence_icon: ymui.command.FileIcon = .default,
+    fence_icon: titan.command.FileIcon = .default,
     cell_width: f32 = 0,
     /// A table row in pixels: the lines of its tallest wrapped cell.
     table_lines: u16 = 0,
@@ -644,7 +643,7 @@ const TurnSelCache = struct {
     const SKIPS_CAP = 256;
 
     const Slot = struct {
-        id: ymui.Id = .none,
+        id: titan.Id = .none,
         version: u64 = 0,
         run_start: u16 = 0,
         run_len: u16 = 0,
@@ -654,7 +653,7 @@ const TurnSelCache = struct {
 
     slots: [SLOTS]Slot = @splat(.{}),
     runs: [RUNS_CAP]Selection.Run = undefined,
-    skips: [SKIPS_CAP]ymui.Id = undefined,
+    skips: [SKIPS_CAP]titan.Id = undefined,
     next_slot: u16 = 0,
     run_cursor: u16 = 0,
     skip_cursor: u16 = 0,
@@ -666,14 +665,14 @@ const TurnSelCache = struct {
         c.skip_cursor = 0;
     }
 
-    fn find(c: *const TurnSelCache, id: ymui.Id, version: u64) ?*const Slot {
+    fn find(c: *const TurnSelCache, id: titan.Id, version: u64) ?*const Slot {
         for (&c.slots) |*s| {
             if (s.id == id and s.version == version) return s;
         }
         return null;
     }
 
-    fn evict_id(c: *TurnSelCache, id: ymui.Id) void {
+    fn evict_id(c: *TurnSelCache, id: titan.Id) void {
         for (&c.slots) |*s| {
             if (s.id == id) s.id = .none;
         }
@@ -681,10 +680,10 @@ const TurnSelCache = struct {
 
     fn record(
         c: *TurnSelCache,
-        id: ymui.Id,
+        id: titan.Id,
         version: u64,
         runs: []const Selection.Run,
-        skips: []const ymui.Id,
+        skips: []const titan.Id,
     ) bool {
         if (runs.len > RUNS_CAP / 2 or skips.len > SKIPS_CAP / 2) {
             c.evict_id(id);
@@ -757,7 +756,7 @@ const TurnSelCache = struct {
         }
     }
 
-    fn replay(c: *const TurnSelCache, sel: *Selection, id: ymui.Id, version: u64) void {
+    fn replay(c: *const TurnSelCache, sel: *Selection, id: titan.Id, version: u64) void {
         const s = c.find(id, version).?;
         for (c.runs[s.run_start..][0..s.run_len]) |r| sel.add_run(r);
         for (c.skips[s.skip_start..][0..s.skip_len]) |sk| sel.add_skip(sk);
@@ -912,8 +911,8 @@ pub const View = struct {
     away: bool = false,
     /// The rows of the last frame: a new user message follows the end.
     rows_seen: u32 = 0,
-    last_list: ymui.Id = .none,
-    last_outer: ymui.Id = .none,
+    last_list: titan.Id = .none,
+    last_outer: titan.Id = .none,
     last_first: u32 = 0,
     /// Stable viewport anchor (item id, line offset within item, and tail-follow state).
     scroll_anchor: ScrollAnchor = .{},
@@ -926,7 +925,7 @@ pub const View = struct {
     pixel_first: u32 = 0,
     pixel_offset: f64 = 0,
     /// Frame metrics with the inventory gaps applied. Wrapping uses the original metrics.
-    pixel_chat: ymui.metrics.ChatSpacing = .{},
+    pixel_chat: titan.metrics.ChatSpacing = .{},
     /// The Small line height in pixels: the pitch of each notice line, 0 before a frame
     /// measured it (reference: src/gui/app_notices.odin:36).
     notice_line: f32 = 0,
@@ -2175,7 +2174,7 @@ pub const View = struct {
                                 view.output_wheel_remainder = 0;
                                 continue;
                             }
-                            const rows = ymui.scroll.wheel_rows(
+                            const rows = titan.scroll.wheel_rows(
                                 &view.output_wheel_remainder,
                                 wheel.delta.y,
                             );
@@ -2190,7 +2189,7 @@ pub const View = struct {
                             {
                                 continue;
                             }
-                            const changed = ymui.scroll.wheel_pixels(
+                            const changed = titan.scroll.wheel_pixels(
                                 &scroll.back_px,
                                 -wheel.delta.y,
                                 pitch,
@@ -2431,7 +2430,7 @@ pub const View = struct {
     fn wheel_sideways(view: *View, ctx: *Context, delta: f32) void {
         switch (ctx.metrics.unit) {
             .cell => {
-                const columns = ymui.scroll.wheel_rows(
+                const columns = titan.scroll.wheel_rows(
                     &view.shift_remainder,
                     delta * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS)),
                 );
@@ -2449,7 +2448,7 @@ pub const View = struct {
                     view.shift_px = @as(f32, @floatFromInt(view.shift)) * column;
                 }
                 view.shift_remainder = 0;
-                if (ymui.scroll.wheel_pixels(&view.shift_px, delta, step, max_px)) {
+                if (titan.scroll.wheel_pixels(&view.shift_px, delta, step, max_px)) {
                     if (column > 0) view.shift = @intFromFloat(@round(view.shift_px / column));
                     ctx.refresh(@src());
                 }
@@ -5109,7 +5108,7 @@ fn bubble_width(layout: Layout, text: []const u8, chips: *const ContextChips) f3
 /// The whole text as one run in `role`; an empty text has none.
 fn plain_runs(
     bytes: []const u8,
-    role: ymui.metrics.TextRole,
+    role: titan.metrics.TextRole,
     buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
 ) []const text_wrap.Run {
     buffer[0] = .{ .start = 0, .len = @intCast(bytes.len), .role = role };
@@ -5130,7 +5129,7 @@ fn inline_runs(
 fn inline_runs_role(
     layout: Layout,
     bytes: []const u8,
-    base_role: ymui.metrics.TextRole,
+    base_role: titan.metrics.TextRole,
     buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
 ) []const text_wrap.Run {
     var parts: markdown.Inline = .init(bytes);
@@ -5152,7 +5151,7 @@ fn inline_runs_role(
             .code
         else
             span.kind;
-        const role: ymui.metrics.TextRole = switch (kind) {
+        const role: titan.metrics.TextRole = switch (kind) {
             .code => .mono,
             .bold => if (base_role == .ui) .bold else base_role,
             .link => if (base_role == .ui and span.bold) .bold else base_role,
@@ -5321,7 +5320,7 @@ pub const DrawOptions = struct {
     first_run_project: []const u8 = "",
 };
 
-fn scroll_state_key(subagent_view: bool, id: ?[]const u8) ymui.id.Key {
+fn scroll_state_key(subagent_view: bool, id: ?[]const u8) titan.id.Key {
     const label = id orelse "";
     if (!subagent_view and label.len == 0) return .none;
     var hasher = std.hash.Wyhash.init(if (subagent_view) 1 else 2);
@@ -5787,7 +5786,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
     const column = options.column_width - 32.0;
     const max_column: f32 = if (cells) std.math.inf(f32) else column * rich_scale(ctx);
-    const vbar_gutter: f32 = if (view.has_vbar) ymui.scroll.VerticalBar.gutter_width(ctx) else 0;
+    const vbar_gutter: f32 = if (view.has_vbar) titan.scroll.VerticalBar.gutter_width(ctx) else 0;
     const edge_inset = @max(inset, vbar_gutter);
     const list_width = @min(@max(1, options.width - 2 * edge_inset), max_column);
     const width = list_width;
@@ -5884,7 +5883,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         // the list offset moves by as many, so the same row stays at the top.
         if (view.prepended < view.line_starts.items.len and prepend_list != .none) {
             const lines = view.line_starts.items[view.prepended];
-            if (try ymui.scroll.ScrollBookmark.save_if_present(ctx, prepend_list)) |saved| {
+            if (try titan.scroll.ScrollBookmark.save_if_present(ctx, prepend_list)) |saved| {
                 var bookmark = saved;
                 bookmark.state.offset +|= lines;
                 try bookmark.restore(ctx, prepend_list);
@@ -6020,7 +6019,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (pre_anchor) |anc| {
                 const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
                 if (delta != 0) {
-                    if (try ymui.scroll.ScrollBookmark.save_if_present(
+                    if (try titan.scroll.ScrollBookmark.save_if_present(
                         ctx,
                         view.last_list,
                     )) |saved| {
@@ -6062,7 +6061,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (settle_anchor) |anc| {
                 const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
                 if (delta != 0) {
-                    if (try ymui.scroll.ScrollBookmark.save_if_present(
+                    if (try titan.scroll.ScrollBookmark.save_if_present(
                         ctx,
                         view.last_list,
                     )) |saved| {
@@ -6185,25 +6184,25 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (!cells and last_first > 0 and view.last_list != .none) {
         if (ctx.box_of(outer)) |area_box| {
             if (ctx.box_of(view.last_list)) |list_box| {
-                if (try ymui.scroll.ScrollBookmark.save_if_present(
+                if (try titan.scroll.ScrollBookmark.save_if_present(
                     ctx,
                     view.last_list,
                 )) |saved| {
                     var bookmark = saved;
                     const view_rows_f: f32 = @floatFromInt(row_budget);
                     const content_rows_f: f32 = view_rows_f + @as(f32, @floatFromInt(last_first));
-                    var vbar: ymui.scroll.VerticalBar = .{
+                    var vbar: titan.scroll.VerticalBar = .{
                         .offset = @floatFromInt(@min(bookmark.state.offset, last_first)),
                         .view_height = view_rows_f,
                         .content_height = content_rows_f,
                     };
-                    const drag_box: ymui.metrics.Rect = .{
+                    const drag_box: titan.metrics.Rect = .{
                         .x = area_box.x,
                         .y = list_box.y,
                         .width = area_box.width,
                         .height = list_box.height,
                     };
-                    if (ymui.scroll.VerticalBar.drag(
+                    if (titan.scroll.VerticalBar.drag(
                         &view.vbar_grab,
                         ctx,
                         vbar_id,
@@ -6278,7 +6277,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
-        break :window try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
+        break :window try titan.scroll.scroll_list_begin(ctx, @src(), count, .{
             .key = scroll_key,
             .tag = "timeline",
             .rows = row_budget,
@@ -6358,7 +6357,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     count -| row_budget;
                 const anchored = new_start + @min(first_rel, new_total -| 1);
                 window.first = if (pinned_to_tail) last_first else @min(anchored, last_first);
-                var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
+                var bookmark: titan.scroll.ScrollBookmark = try .save(ctx, window.id);
                 bookmark.state.offset = window.first;
                 try bookmark.restore(ctx, window.id);
                 window.end = @min(count, window.first + row_budget);
@@ -6404,7 +6403,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 while (index < count) : (index += 1)
                     used += band(view, ctx, index).height();
             }
-            var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
+            var bookmark: titan.scroll.ScrollBookmark = try .save(ctx, window.id);
             bookmark.state.offset = @min(bookmark.state.offset, last_first);
             try bookmark.restore(ctx, window.id);
         }
@@ -6442,7 +6441,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
             if (prev_relayed) {
                 last_first = first_ending_at(view, ctx, count - 1, height);
-                var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
+                var bookmark: titan.scroll.ScrollBookmark = try .save(ctx, window.id);
                 bookmark.state.offset = @min(
                     shift_u32(bookmark.state.offset, prev_delta),
                     last_first,
@@ -6478,7 +6477,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else .{};
     const measured = view.content_offset(ctx, window.first);
     const view_top = measured - pin;
-    const drawn = if (snap) ymui.scroll.snap_pixel(view_top, density) else view_top;
+    const drawn = if (snap) titan.scroll.snap_pixel(view_top, density) else view_top;
     ctx.add_scroll_viewport(window.id, drawn);
     view.drawn_origin = measured - drawn;
     var shifted_rows: ?elements.Tree = null;
@@ -6573,13 +6572,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
-    var reply: ?ymui.Id = null;
+    var reply: ?titan.Id = null;
     var reply_body: ?kit.Markdown.Scope = null;
     var sideways = window.sideways;
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width: f32 = switch (ctx.metrics.unit) {
         .cell => @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width,
-        .pixel => ymui.scroll.snap_pixel(view.shift_px, ctx.metrics.density),
+        .pixel => titan.scroll.snap_pixel(view.shift_px, ctx.metrics.density),
     };
     view.fold_target_count = 0;
     const selecting_or_mouse = view.selection.anchor != null or ctx.pointer_down or blk: {
@@ -7213,7 +7212,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             defer tree.close();
             try tree.lower(ctx, elements.text(caption).text_color(.muted).whitespace_nowrap());
         } else {
-            const step = ymui.anim_step(ctx, @src());
+            const step = titan.anim_step(ctx, @src());
             // The row is as high as the one-line label, so the dot centers on the text line.
             var tree = elements.open(ctx);
             defer tree.close();
@@ -7242,12 +7241,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if ((edge < 0 and window.first > 0) or (edge > 0 and window.end < count)) {
         ctx.refresh(@src());
     }
-    ymui.scroll.scroll_list_end(ctx);
+    titan.scroll.scroll_list_end(ctx);
     if (!cells and window.vbar.needs_scrollbar()) {
         view.selection.add_skip(vbar_id);
         if (ctx.box_of(outer)) |area_box| {
             if (ctx.box_of(window.id)) |list_box| {
-                try ymui.scroll.VerticalBar.draw_in(
+                try titan.scroll.VerticalBar.draw_in(
                     ctx,
                     vbar_id,
                     "",
@@ -7371,7 +7370,7 @@ fn draw_selection_toolbar(
     view: *View,
     timeline: *const Timeline,
     ctx: *Context,
-    list: ymui.metrics.Rect,
+    list: titan.metrics.Rect,
     voice: prompt_footer.Voice,
 ) Error!void {
     const sources = view.selection_sources(timeline);
@@ -7395,7 +7394,7 @@ fn draw_selection_toolbar(
     var y = end_b.y + end_b.height + pad_y;
     const above = y + height > list.y + list.height;
     if (above) y = end_b.y - pad_y - height;
-    const bar_id = try ymui.Overlay.new()
+    const bar_id = try titan.Overlay.new()
         .layer(.menu)
         .origin(.{ .x = x, .y = y })
         .occlusion(.except_scroll)
@@ -7412,9 +7411,9 @@ fn draw_selection_toolbar(
             .align_y = .center,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
+    defer titan.Overlay.end(ctx);
     view.selection.add_skip(bar_id);
-    const tip_side: ymui.tooltip.Side = if (above) .above else .below;
+    const tip_side: titan.tooltip.Side = if (above) .above else .below;
 
     const cite_id = try ctx.make_id(@src(), .none);
     view.selection.add_skip(cite_id);
@@ -7605,7 +7604,7 @@ test "timeline TurnSelCache: overflow rejects caching and reset forces L3 miss" 
 
     // Overflowing RUNS_CAP / 2 returns false and evicts any prior slot for the same id.
     var cache: TurnSelCache = .{};
-    const id_a = ymui.id.make(.none, @src(), .{ .number = 1 });
+    const id_a = titan.id.make(.none, @src(), .{ .number = 1 });
     var small_runs: [2]Selection.Run = .{
         .{ .box = id_a, .start = .{ .row = .of(0), .revision = 1, .byte = 0 }, .end = 3 },
         .{ .box = id_a, .start = .{ .row = .of(0), .revision = 1, .byte = 3 }, .end = 6 },
@@ -7638,7 +7637,7 @@ test "timeline TurnSelCache: overflow rejects caching and reset forces L3 miss" 
     defer view.deinit(gpa);
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 500 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 500 }, 1));
     defer t.deinit();
 
     const Harness = struct {
@@ -7670,7 +7669,7 @@ test "timeline TurnSelCache: overflow rejects caching and reset forces L3 miss" 
 
 /// Left presses on drawn `.work` and `.turn_fold` rows (in the last layout) toggle them directly
 /// against their laid-out boxes, avoiding band-sum drift from quotes, cards, or truncated bubbles.
-fn fold_press(view: *View, ctx: *Context, list_target: ymui.context.Target) void {
+fn fold_press(view: *View, ctx: *Context, list_target: titan.context.Target) void {
     const targets = view.fold_targets[0..view.fold_target_count];
     if (targets.len == 0) return;
     for (ctx.frame_events()) |*event| {
@@ -7709,7 +7708,7 @@ fn list_press(
     view: *View,
     ctx: *Context,
     timeline: *const Timeline,
-    target: ymui.context.Target,
+    target: titan.context.Target,
     first: u32,
     pass: enum { groups, rows },
 ) void {
@@ -7777,7 +7776,7 @@ fn list_press(
 
 /// Left presses on the chevron of `row` (in the last layout) open or close the row's output;
 /// the second press of a double click on it does nothing more.
-fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
+fn chevron_press(view: *View, ctx: *Context, chevron: titan.Id, row: u32) void {
     const target = ctx.target_of(chevron) orelse return;
     for (ctx.frame_events()) |*event| {
         const mouse = switch (event.data) {
@@ -7802,14 +7801,14 @@ fn scroll_to_end(view: *View, ctx: *Context, queued: u32) Error!bool {
     else
         "Scroll to end";
     const pixels = ctx.metrics.unit == .pixel;
-    _ = try ymui.Overlay.new()
+    _ = try titan.Overlay.new()
         .placement(.parent_bottom)
         .shadow(false)
         .card(.{ .padding = .none, .padding_bottom = if (pixels) .md else .none })
         .begin(ctx, @src());
     const id = try ctx.make_id(@src(), .none);
     view.selection.add_skip(id);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     {
         var tree = elements.open(ctx);
         defer tree.close();
@@ -7833,14 +7832,14 @@ fn scroll_to_end(view: *View, ctx: *Context, queued: u32) Error!bool {
         else
             std.mem.print(&tip_buf, "{d} queued messages waiting at the bottom", .{queued}) catch
                 "Queued messages waiting at the bottom";
-        try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+        try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     }
-    ymui.Overlay.end(ctx);
+    titan.Overlay.end(ctx);
     return hit.fired();
 }
 
 /// Subtle multi-step bottom gradient fade over the timeline tail when scrolled up.
-fn draw_bottom_fade(ctx: *Context, area: ymui.metrics.Rect) Error!void {
+fn draw_bottom_fade(ctx: *Context, area: titan.metrics.Rect) Error!void {
     const total_h = @min(area.height * 0.25, ctx.metrics.line * 1.8);
     if (total_h <= 1 or area.width <= 0) return;
     const steps: usize = 6;
@@ -7870,7 +7869,7 @@ const FOLLOW_NEAR: f32 = 48;
 const BlockKey = struct { row: u32, start: u32 };
 
 const fence_icon = kit.Markdown.fence_icon;
-const rich = ymui.metrics.RichText;
+const rich = titan.metrics.RichText;
 
 /// The rows a selection drag `edge` past the list scrolls in one frame: half the distance, at
 /// most 40 logical px. reference: src/gui/app_select.odin:462-466
@@ -7974,7 +7973,7 @@ fn draw_fence(
                 input_language(row)
             else
                 first_word(view_part_of(view, line, row));
-            const copy_key: ymui.id.Key = .{ .number = (@as(u64, row.index) << 32) | key.start };
+            const copy_key: titan.id.Key = .{ .number = (@as(u64, row.index) << 32) | key.start };
             switch (try kit.Markdown.draw_fence_header(
                 ctx,
                 lane,
@@ -8010,7 +8009,7 @@ fn draw_fence(
                     .key(copy_key.number).w(.grow).pl(.md).pr(.md).pb(.xs)
                     .justify_end().items_center());
                 defer toggle_row.end(ctx);
-                if (try ymui.Button.draw(ctx, @src(), "Show diagram", .{
+                if (try titan.Button.draw(ctx, @src(), "Show diagram", .{
                     .key = copy_key,
                     .variant = .subtle,
                     .size = .compact,
@@ -8101,7 +8100,7 @@ fn draw_fence(
     if (card_target) |target| {
         if (!wrapped) {
             const band_h = kit.OverlayBar.band_height(ctx);
-            const bar_box: ?ymui.metrics.Rect = if (target.clip) |clip_rect| blk: {
+            const bar_box: ?titan.metrics.Rect = if (target.clip) |clip_rect| blk: {
                 const max_bottom = @min(
                     target.box.y + target.box.height,
                     clip_rect.y + clip_rect.height,
@@ -8163,7 +8162,7 @@ fn draw_output_box(
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
     const card_target = ctx.target_of(card);
-    const card_box: ?ymui.metrics.Rect = if (card_target) |target|
+    const card_box: ?titan.metrics.Rect = if (card_target) |target|
         (if (ctx.hovered(target)) target.box else null)
     else
         null;
@@ -8281,7 +8280,7 @@ fn draw_output_box(
             @max(0, @min(target.box.y + card_height, clip_rect.y + clip_rect.height) - target.box.y)
         else
             card_height;
-        const bar_box: ymui.metrics.Rect = .{
+        const bar_box: titan.metrics.Rect = .{
             .x = target.box.x,
             .y = target.box.y,
             .width = width,
@@ -8291,12 +8290,12 @@ fn draw_output_box(
         const has_hbar = sideways_scroll != null and overlay(sideways_scroll.?.*).view_width > 0 and
             overlay(sideways_scroll.?.*).content_width > overlay(sideways_scroll.?.*).view_width;
         const vbar_reserve: f32 = if (vertical != null)
-            ymui.scroll.VerticalBar.gutter_width(ctx)
+            titan.scroll.VerticalBar.gutter_width(ctx)
         else
             0;
         if (card_box != null or ctx.capture == thumb_id) {
             if (vertical) |scroll| {
-                const vbar_box: ymui.metrics.Rect = .{
+                const vbar_box: titan.metrics.Rect = .{
                     .x = bar_box.x,
                     .y = bar_box.y,
                     .width = bar_box.width,
@@ -8307,7 +8306,7 @@ fn draw_output_box(
         }
         if (sideways_scroll) |scroll| {
             if (bar_box.height >= band_h) {
-                const hbar_box: ymui.metrics.Rect = .{
+                const hbar_box: titan.metrics.Rect = .{
                     .x = bar_box.x,
                     .y = bar_box.y,
                     .width = @max(0, bar_box.width - vbar_reserve),
@@ -8356,8 +8355,8 @@ fn output_sideways(
 /// reference: src/ui/ui.odin:372-379 (`scrollbar`), app_tools.odin:817
 fn output_vertical_bar(
     ctx: *Context,
-    thumb_id: ymui.Id,
-    box: ymui.metrics.Rect,
+    thumb_id: titan.Id,
+    box: titan.metrics.Rect,
     scroll: OutputScroll,
     scale: f32,
 ) Error!void {
@@ -8396,8 +8395,8 @@ fn overlay(scroll: markdown.CodeScroll) kit.OverlayBar {
 fn drag_sideways_bar(
     view: *View,
     ctx: *Context,
-    id: ymui.Id,
-    box: ymui.metrics.Rect,
+    id: titan.Id,
+    box: titan.metrics.Rect,
     scroll: *markdown.CodeScroll,
 ) void {
     view.selection.add_skip(id);
@@ -8409,12 +8408,12 @@ fn drag_sideways_bar(
 /// A thumb in `color` at `place` inside the output box, over its lines.
 fn output_bar_thumb(
     ctx: *Context,
-    id: ymui.Id,
+    id: titan.Id,
     tag: []const u8,
-    place: ymui.metrics.Rect,
+    place: titan.metrics.Rect,
     color: ColorToken,
 ) Error!void {
-    var declaration = ymui.element.box_declaration(ctx, .{
+    var declaration = titan.element.box_declaration(ctx, .{
         .width = .{ .fixed = place.width },
         .height = .{ .fixed = place.height },
         .fill = color,
@@ -8626,7 +8625,7 @@ const Grid = struct {
     last_use: u64 = 0,
     fn measure(grid: *Grid, cells: *const markdown.TableCells, layout: Layout, head: bool) void {
         var buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
-        const role: ymui.metrics.TextRole = if (head) .bold else .ui;
+        const role: titan.metrics.TextRole = if (head) .bold else .ui;
         const pads = 2 * rich.TABLE_PAD_X * layout.pixel_scale;
         var measure_layout = layout;
         measure_layout.width = std.math.inf(f32);
@@ -8821,15 +8820,15 @@ fn draw_grid(
     var view_tree: ?elements.Tree = null;
     var shift_tree: ?elements.Tree = null;
     var center_tree: ?elements.Tree = null;
-    var view_target: ?ymui.context.Target = null;
+    var view_target: ?titan.context.Target = null;
     var view_hovered = false;
-    var table_bar_id: ymui.Id = .none;
+    var table_bar_id: titan.Id = .none;
     var table_scroll: markdown.CodeScroll = .{
         .view_width = layout.width,
         .content_width = grid.total,
     };
-    var copy_anchor: ymui.Id = .none;
-    var hbar_box: ?ymui.metrics.Rect = null;
+    var copy_anchor: titan.Id = .none;
+    var hbar_box: ?titan.metrics.Rect = null;
 
     if (scrollable) {
         const view_id = try ctx.make_id(@src(), .{ .number = first });
@@ -8999,7 +8998,7 @@ fn draw_table_copy(
     ctx: *Context,
     row: RowView,
     key: BlockKey,
-    card: ymui.Id,
+    card: titan.Id,
     card_hovered: bool,
 ) Error!void {
     const scale = rich_scale(ctx);
@@ -9094,7 +9093,7 @@ fn view_part_of(view: *const View, line: Line, row: RowView) []const u8 {
 }
 
 /// The text role of a line that moves sideways.
-fn block_role(kind: LineKind) ymui.metrics.TextRole {
+fn block_role(kind: LineKind) titan.metrics.TextRole {
     return if (kind == .patch_path) .bold else .mono;
 }
 
@@ -9136,7 +9135,7 @@ fn signed_column(ctx: *const Context, kind: LineKind, text: []const u8) bool {
 const DIFF_SIGN_GAP: f32 = 8;
 
 /// The theme's own ink for the solid color of a diff line (`success` or `danger`), if any.
-fn diff_ink(ctx: *const Context, solid: ColorToken) ?ymui.command.Rgba {
+fn diff_ink(ctx: *const Context, solid: ColorToken) ?titan.command.Rgba {
     const theme = &ctx.options.theme;
     return switch (solid) {
         .success => theme.diff_add_ink,
@@ -9183,7 +9182,7 @@ fn code_lead(ctx: *Context, row: RowView) Error!void {
 }
 
 /// The text of a line `offset` to the right of its start, from a grapheme start.
-fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32) []const u8 {
+fn cut(ctx: *Context, role: titan.metrics.TextRole, text: []const u8, offset: f32) []const u8 {
     if (offset <= 0) return text;
     return text[text_wrap.cut_start(ctx.measure.?, role, text, offset)..];
 }
@@ -9205,9 +9204,9 @@ fn bubble_fold_width(ctx: *const Context, entry: RowLines) f32 {
 /// reference: src/gui/app_tools.odin:600 (ui.label_ellipsis of the title)
 fn fit_room(
     ctx: *const Context,
-    row: ymui.Id,
+    row: titan.Id,
     reserve: f32,
-    role: ymui.metrics.TextRole,
+    role: titan.metrics.TextRole,
     text: []const u8,
     buffer: []u8,
 ) []const u8 {
@@ -9259,7 +9258,7 @@ fn steer_tag(ctx: *Context, row: u32) Error!void {
         .child(div().with_id(tag).gap(.xs).items_center()
         .child(icon_text(.corner_down_right))
         .child(small_text(elements.text("Steer"), .muted))));
-    try ymui.Tooltip.new(tag).text("Steered the active turn").side(.above).show(ctx);
+    try titan.Tooltip.new(tag).text("Steered the active turn").side(.above).show(ctx);
 }
 
 /// Space from the outside of the outline to the text. A cut edge loses the
@@ -9339,7 +9338,7 @@ fn bubble(
             const src_row = find_cite_source(view, quote_slice);
             const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
             view.selection.add_skip(chip_id);
-            const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), chip_id, .{ .tab = null });
             {
                 var tree = elements.open(ctx);
                 defer tree.close();
@@ -9374,7 +9373,7 @@ fn bubble(
                     error.WriteFailed => {},
                 };
             }
-            try ymui.Tooltip.new(chip_id).text(tw.buffered()).side(.above).show(ctx);
+            try titan.Tooltip.new(chip_id).text(tw.buffered()).side(.above).show(ctx);
             if (hit.fired()) {
                 if (src_row) |target_row| {
                     view.point(target_row);
@@ -9554,7 +9553,7 @@ fn message_footer(
     timeline: ?*const Timeline,
     ctx: *Context,
     row: RowView,
-    group: ymui.Id,
+    group: titan.Id,
     height: f32,
     /// Replaces the local timezone offset of the message time (tests).
     tz_offset_s: ?i64,
@@ -9574,7 +9573,7 @@ fn message_footer(
     else
         null;
     if (retry_row) |prompt_row| {
-        if (try ymui.Button.draw(ctx, @src(), "Retry", .{
+        if (try titan.Button.draw(ctx, @src(), "Retry", .{
             .key = .{ .number = row.index },
             .tag = "retry_turn",
             .variant = .secondary,
@@ -9592,9 +9591,9 @@ fn message_footer(
     const group_hit = try ctx.tab_stop(group, .field, 0);
     const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
     const held = ctx.capture != .none and
-        (ctx.capture == ymui.Clipboard.button_id(footer_id, copy_src, .none) or
-            ctx.capture == ymui.Clipboard.button_id(footer_id, link_src, .none) or
-            ctx.capture == ymui.Clipboard.button_id(footer_id, layers_src, .none) or
+        (ctx.capture == titan.Clipboard.button_id(footer_id, copy_src, .none) or
+            ctx.capture == titan.Clipboard.button_id(footer_id, link_src, .none) or
+            ctx.capture == titan.Clipboard.button_id(footer_id, layers_src, .none) or
             ctx.capture == fork_id);
     const option_held = alt_times_shown(view, ctx.now_ms);
     if (!over and !group_hit.ring and !held) {
@@ -9607,7 +9606,7 @@ fn message_footer(
     if (user) try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
     // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
     const trimmed = std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c");
-    _ = try ymui.Clipboard.draw(ctx, copy_src, trimmed, .{
+    _ = try titan.Clipboard.draw(ctx, copy_src, trimmed, .{
         .tag = "copy_message",
         .look = .plain_icon,
         .side = height,
@@ -9619,7 +9618,7 @@ fn message_footer(
         if (timeline) |tl| {
             const span = turn_span(tl, row.index);
             if (span.last) {
-                if (try ymui.Clipboard.draw(ctx, layers_src, null, .{
+                if (try titan.Clipboard.draw(ctx, layers_src, null, .{
                     .tag = "copy_turn_md",
                     .look = .plain_icon,
                     .side = height,
@@ -9659,7 +9658,7 @@ fn message_footer(
             std.mem.print(&link_buf, "ymir://message/{s}", .{entry_id}) catch "ymir://message"
     else
         std.mem.print(&link_buf, "ymir://message/{s}", .{entry_id}) catch "ymir://message";
-    _ = try ymui.Clipboard.draw(ctx, link_src, link_text, .{
+    _ = try titan.Clipboard.draw(ctx, link_src, link_text, .{
         .tag = "copy_link",
         .look = .plain_icon,
         .side = height,
@@ -9672,7 +9671,7 @@ fn message_footer(
         .tab = false,
     });
     {
-        const fork_hit = try ymui.element.interact(ctx, @src(), fork_id, .{ .tab = null });
+        const fork_hit = try titan.element.interact(ctx, @src(), fork_id, .{ .tab = null });
         const fork_color: ColorToken = if (fork_hit.hovered) .strong else .muted;
         try footer.lower(ctx, div().with_id(fork_id).hit(fork_hit).tag("fork_here")
             .semantic(.button).accessible_label("Fork here")
@@ -9680,14 +9679,14 @@ fn message_footer(
             .justify_center().items_center().rounded(.chip)
             .bg(if (fork_hit.hovered) .hover else .none)
             .child(kit.Icon.new(.git_branch).icon_size(.medium).text_color(fork_color)));
-        try ymui.Tooltip.new(fork_id).text("Fork here").side(.above).show(ctx);
+        try titan.Tooltip.new(fork_id).text("Fork here").side(.above).show(ctx);
         if (fork_hit.fired()) {
             view.fork_request = .from_row(row);
             ctx.refresh(@src());
         }
     }
 }
-fn icon_button_face(id: ymui.Id, side: f32, icon: ymui.command.Icon) Element {
+fn icon_button_face(id: titan.Id, side: f32, icon: titan.command.Icon) Element {
     return div().with_id(id).semantic(.button).w(.{ .fixed = side }).h(.{ .fixed = side })
         .justify_center().items_center()
         .child(kit.Icon.new(icon).icon_size(.medium).text_color(.muted));
@@ -9715,7 +9714,7 @@ fn draw_message_time(
         .child(small_text(short, .faint)));
     var full_buf: [32]u8 = undefined;
     const full = format_full_timestamp(&full_buf, local, hour, min, sec);
-    try ymui.Tooltip.new(time_id).text(full).side(.above).show(ctx);
+    try titan.Tooltip.new(time_id).text(full).side(.above).show(ctx);
 }
 fn message_time(at_s: ?i64, tz_offset_s: ?i64) Element {
     const seconds = at_s orelse return .none;
@@ -9744,7 +9743,7 @@ fn format_full_timestamp(buf: *[32]u8, local_s: i64, hour: u16, min: u16, sec: u
         .{ year, month, day, hour, min, sec },
     ) catch "";
 }
-const BUBBLE_INK: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
+const BUBBLE_INK: titan.element.LabelOptions = .{ .color = .strong, .wrap = .none };
 
 /// The rows of a diff chip's card, and its width in logical pixels
 /// (reference: src/gui/app_diff_sel.odin:13-14).
@@ -9755,7 +9754,7 @@ const REF_TIP_LINE_BYTES_MAX = 512;
 /// The card of a sent diff chip: its path, then up to `REF_TIP_LINES` rows tinted like the
 /// diff, under the chip (over it when there is no room).
 /// reference: src/gui/app_diff_sel.odin:22-55 (ref_tip_post).
-fn draw_ref_card(ctx: *Context, at: ymui.metrics.Rect, ref: context_block.DiffRef) Error!void {
+fn draw_ref_card(ctx: *Context, at: titan.metrics.Rect, ref: context_block.DiffRef) Error!void {
     const scale = ctx.metrics.line / 20;
     const window = ctx.metrics.size;
     const small = ctx.text_size(.small, "Ag").height;
@@ -9786,7 +9785,7 @@ fn draw_ref_card(ctx: *Context, at: ymui.metrics.Rect, ref: context_block.DiffRe
     var index: u32 = 0;
     while (lines.next()) |line| : (index += 1) {
         if (index == REF_TIP_LINES) break;
-        const fill: ymui.command.ColorToken = if (std.mem.startsWith(u8, line, "+"))
+        const fill: titan.command.ColorToken = if (std.mem.startsWith(u8, line, "+"))
             .diff_add
         else if (std.mem.startsWith(u8, line, "-")) .diff_remove else .none;
         var buffer: [REF_TIP_LINE_BYTES_MAX]u8 = undefined;
@@ -9859,7 +9858,7 @@ fn bubble_text_images(
                         .ink = .strong,
                         .tag = "message_context_chip",
                         .file_icon = if (record.path.len > 0)
-                            ymui.command.FileIcon.from_path(record.path)
+                            titan.command.FileIcon.from_path(record.path)
                         else
                             .default,
                     },
@@ -9892,7 +9891,7 @@ fn bubble_text_images(
                     .advance = context_advance(ctx.measure.?, ctx.metrics.density, path),
                     .ink = .strong,
                     .tag = "message_file_chip",
-                    .file_icon = ymui.command.FileIcon.from_path(path),
+                    .file_icon = titan.command.FileIcon.from_path(path),
                 });
             },
         }
@@ -10117,7 +10116,7 @@ fn draw_line(
     row: RowView,
     draw_options: DrawOptions,
     row_hot: bool,
-    row_id: ymui.Id,
+    row_id: titan.Id,
     offset: f32,
     /// A reasoning row: live, or how long it took.
     thought: ThoughtTime,
@@ -10212,7 +10211,7 @@ fn draw_line(
             if (expanded) {
                 // Levi starts an oversized label at the lane edge. Reserve the distance
                 // from the centered glyph's left edge to the end of the disclosure lane.
-                const arrow: ymui.command.Icon = .chevron_down;
+                const arrow: titan.command.Icon = .chevron_down;
                 const width = if (ctx.metrics.unit == .cell)
                     ctx.metrics.line
                 else
@@ -10362,7 +10361,7 @@ fn draw_line(
             const parsed = timeline_layout.parse_automatic_notice(part, wrefs[0..wn], &hbuf);
             // reference: src/gui/app_notices.odin:33-43 and 55-57 (the icon per kind; the
             // header in Small, faint)
-            const icon: ymui.command.Icon = switch (parsed.kind) {
+            const icon: titan.command.Icon = switch (parsed.kind) {
                 .message => .message_square,
                 .claim => .lock,
                 .wake => .alarm_clock,
@@ -10401,7 +10400,7 @@ fn draw_line(
             const is_open = opened & bit != 0;
             try tree.lower(ctx, kit.Gap.w(notice_indent(rich_scale(ctx))));
             const id = try ctx.make_id(@src(), .{ .number = line.start });
-            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
             const caption = elements.text(if (is_open) "Show less" else "Show more");
             try tree.lower(ctx, div().with_id(id).tag("auto_notice_more").semantic(.button)
                 .h(.grow).items_center()
@@ -10435,7 +10434,7 @@ fn draw_line(
                 } else {
                     // A notice is its text alone (reference: src/agent/adapter.odin:186-190);
                     // its level gives the color.
-                    const color: ymui.command.ColorToken = switch (row.detail.notice.level) {
+                    const color: titan.command.ColorToken = switch (row.detail.notice.level) {
                         .info => .muted,
                         .warning => .warning,
                         .@"error" => .danger,
@@ -10446,7 +10445,7 @@ fn draw_line(
                 if (dismissible) {
                     const dismiss_id = try ctx.make_id(@src(), .{ .number = row.index });
                     view.selection.add_skip(dismiss_id);
-                    const hit = try ymui.element.interact(
+                    const hit = try titan.element.interact(
                         ctx,
                         @src(),
                         dismiss_id,
@@ -10460,7 +10459,7 @@ fn draw_line(
                         .bg(if (hit.hovered) .hover else .none)
                         .child(kit.Icon.new(.close).icon_size(.small)
                         .text_color(if (hit.hovered) .strong else .muted)));
-                    try ymui.Tooltip.new(dismiss_id).text("Dismiss").side(.above).show(ctx);
+                    try titan.Tooltip.new(dismiss_id).text("Dismiss").side(.above).show(ctx);
                     if (hit.fired()) {
                         view.dismissed_notices.set(row.index);
                         view.check_from = @min(view.check_from, row.index);
@@ -10510,10 +10509,10 @@ fn draw_line(
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            const pad_x: ymui.metrics.Space = if (ctx.metrics.unit == .pixel) .sm else .none;
+            const pad_x: titan.metrics.Space = if (ctx.metrics.unit == .pixel) .sm else .none;
             const failed = row.state == .failed;
             // reference: src/gui/app_tools.odin:249-276 (tool_icon_color, tool_row_icon)
-            const icon: ymui.command.Icon = switch (row.detail) {
+            const icon: titan.command.Icon = switch (row.detail) {
                 .tool => tool_row.tool_row_icon(row.title, row.subject),
                 .command => .terminal,
                 .file_change => .file_diff,
@@ -10533,7 +10532,7 @@ fn draw_line(
                 const summary = plan_view.tool_summary(&plan_buf, row.extra, row.body, row.title);
                 const active = row.state == .running or row.state == .pending;
                 const step = if (active and ctx.metrics.unit == .pixel)
-                    ymui.anim_step(ctx, @src())
+                    titan.anim_step(ctx, @src())
                 else
                     null;
                 try tree.lower(
@@ -10565,7 +10564,7 @@ fn draw_line(
                         &verb_bytes,
                     );
                 const step = if (active and ctx.metrics.unit == .pixel)
-                    ymui.anim_step(ctx, @src())
+                    titan.anim_step(ctx, @src())
                 else
                     null;
                 // A shell call that failed with no exit line did not run: "Listed" or "Ran"
@@ -10681,7 +10680,7 @@ fn draw_line(
                 } else if (link_match) |match| {
                     const grow = marks_right and !file;
                     const link_id = try ctx.make_id(@src(), .{ .number = row.index });
-                    const link_hit = try ymui.element.interact(
+                    const link_hit = try titan.element.interact(
                         ctx,
                         @src(),
                         link_id,
@@ -10707,7 +10706,7 @@ fn draw_line(
                         "Open {s}",
                         .{link_who},
                     ) catch "Open subagent";
-                    try ymui.Tooltip.new(link_id).text(tip).side(.above).show(ctx);
+                    try titan.Tooltip.new(link_id).text(tip).side(.above).show(ctx);
                     if (link_hit.fired()) {
                         view.open_subagent_index = match.index;
                         ctx.refresh(@src());
@@ -10716,7 +10715,7 @@ fn draw_line(
                     // A file chip keeps its size: a spacer takes the room after it.
                     const grow = marks_right and !file;
                     const subject_id = try ctx.make_id(@src(), .none);
-                    const subject_role: ymui.metrics.TextRole = if (file or verb == .ls or
+                    const subject_role: titan.metrics.TextRole = if (file or verb == .ls or
                         verb == .ask_user or ymir_sum.subject.len > 0) .ui else .mono;
                     // A subject before the right marks cuts with "…" to its room.
                     var fit_text: [LINE_BYTES_MAX]u8 = undefined;
@@ -10745,7 +10744,7 @@ fn draw_line(
                     try tree.lower(ctx, small_text(code, .danger));
                 }
                 if (failed) {
-                    const x: ymui.command.Icon = .close;
+                    const x: titan.command.Icon = .close;
                     const mark = elements.text(x.glyph()).icon(x).text_color(.danger);
                     try tree.lower(ctx, mark.whitespace_nowrap());
                 }
@@ -10773,7 +10772,7 @@ fn draw_line(
                     const gap = if (ctx.metrics.unit == .pixel) 6 * rich_scale(ctx) else 1;
                     const counts_id = try tree.lower_id(ctx, div().tag("tool_counts")
                         .child(kit.DiffStat.new(changed.add, changed.del, gap)));
-                    try ymui.Tooltip.new(counts_id).text(TOOL_COUNT_TIP).side(.above).show(ctx);
+                    try titan.Tooltip.new(counts_id).text(TOOL_COUNT_TIP).side(.above).show(ctx);
                 }
                 if (row_hot) {
                     const open = view.open.isSet(row.index);
@@ -10806,8 +10805,8 @@ fn draw_line(
             else
                 visible;
             const spans = code_of(view, line, row);
-            const text_id = try ymui.row_begin(ctx, @src(), .{});
-            defer ymui.row_end(ctx);
+            const text_id = try titan.row_begin(ctx, @src(), .{});
+            defer titan.row_end(ctx);
             const ansi_spans: []const tool_row.AnsiSpan = if (view.tool_outs.find(line.row)) |prep|
                 prep.output.spans
             else
@@ -10818,7 +10817,7 @@ fn draw_line(
             else
                 .muted;
             if (spans.len == 0 and ansi_spans.len == 0) {
-                const label_opts: ymui.element.LabelOptions = .{
+                const label_opts: titan.element.LabelOptions = .{
                     .role = .mono,
                     .color = base_color,
                     .wrap = .none,
@@ -10927,7 +10926,7 @@ fn draw_line(
                     "Output",
             };
             const id = try ctx.make_id(@src(), .none);
-            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
             const pixels = ctx.metrics.unit == .pixel;
             try tree.lower(ctx, div().with_id(id).tag("script_section").semantic(.button)
                 .h(.grow).items_center()
@@ -10979,7 +10978,7 @@ fn draw_line(
                     ctx.refresh(@src());
                 }
             }
-            _ = try ymui.Clipboard.draw(ctx, @src(), view.out_text(line.row, row), .{
+            _ = try titan.Clipboard.draw(ctx, @src(), view.out_text(line.row, row), .{
                 .key = .{ .number = line.row },
                 .tag = "output_copy",
                 .look = .inline_text,
@@ -11159,7 +11158,7 @@ fn draw_thought_head(
         0;
     var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
     // reference: src/gui/app_thinking.odin:35 (dim when hovered, faint_ui otherwise)
-    const chevron_color: ymui.command.ColorToken = if (hot) .muted else .faint;
+    const chevron_color: titan.command.ColorToken = if (hot) .muted else .faint;
     var tree = elements.open(ctx);
     defer tree.close();
     const rest = if (open) div().w(.grow).h(.grow) else div().w(.grow).overflow_x_hidden()
@@ -11181,7 +11180,7 @@ fn draw_thought_head(
 
 /// The x of a reasoning row's label: the icon column (`work_icon`) and the row gap.
 fn thought_indent(ctx: *const Context) f32 {
-    const icon: ymui.command.Icon = .brain;
+    const icon: titan.command.Icon = .brain;
     const side = icon.side(&ctx.metrics);
     const column = if (ctx.metrics.unit == .pixel) side * 1.5 else side;
     return column + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
@@ -11227,7 +11226,7 @@ fn text_button(
     tag: []const u8,
 ) Error!bool {
     const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, src, id, .{ .tab = null });
     const pad_x: f32 = if (ctx.metrics.unit == .pixel) 4 * rich_scale(ctx) else 0;
     var tree = elements.open(ctx);
     defer tree.close();
@@ -11289,7 +11288,7 @@ fn phase(step: u64) f32 {
 }
 
 /// The band of a live caption at `step`; none when the frame does not animate.
-fn live_sweep(ctx: *Context, step: ?u64) ?ymui.command.Sweep {
+fn live_sweep(ctx: *Context, step: ?u64) ?titan.command.Sweep {
     const sample = step orelse return null;
     return .{ .width = 72 * rich_scale(ctx), .phase = phase(sample) };
 }
@@ -11324,16 +11323,16 @@ fn small_text(label: Element, color: ColorToken) Element {
 
 /// The muted icon of the file type of `path`.
 fn file_icon_of(path: []const u8) Element {
-    return file_icon(ymui.command.FileIcon.from_path(path));
+    return file_icon(titan.command.FileIcon.from_path(path));
 }
 
 /// The muted icon of the file type `kind`.
-fn file_icon(kind: ymui.command.FileIcon) Element {
+fn file_icon(kind: titan.command.FileIcon) Element {
     return kit.Icon.file(kind).text_color(.muted).icon_size(.normal);
 }
 
 /// `icon` as a one-line muted glyph of the ui font.
-fn icon_text(icon: ymui.command.Icon) Element {
+fn icon_text(icon: titan.command.Icon) Element {
     return elements.text(icon.glyph()).icon(icon).text_color(.muted).whitespace_nowrap();
 }
 
@@ -11378,7 +11377,7 @@ fn draw_card(
         const b = band(view, ctx, i);
         if (line.kind == .card_head) {
             const fold_id = try ctx.make_id(@src(), .{ .number = i });
-            const fold = try ymui.element.interact(ctx, @src(), fold_id, .{ .tab = null });
+            const fold = try titan.element.interact(ctx, @src(), fold_id, .{ .tab = null });
             var title_bytes: [48]u8 = undefined;
             const title = if (card.files == 1)
                 "1 changed file"
@@ -11399,7 +11398,7 @@ fn draw_card(
                 try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
                 ctx.refresh(@src());
             }
-            if (try ymui.Button.wide(ctx, @src(), "Open diff", .{
+            if (try titan.Button.wide(ctx, @src(), "Open diff", .{
                 .key = .{ .number = i },
                 .tag = "open_diff",
             })) {
@@ -11415,7 +11414,7 @@ fn draw_card(
         const node = card.nodes[line.start];
         const height = if (pixels) turn_card.ROW * scale else b.body;
         const node_id = try ctx.make_id(@src(), .{ .number = i });
-        const hit = try ymui.element.interact(ctx, @src(), node_id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), node_id, .{ .tab = null });
         const depth: f32 = @floatFromInt(node.depth);
         const folder_open = node.is_dir and view.card_fold(card.turn, node.path, false);
         {
@@ -11477,10 +11476,10 @@ const PathCheck = struct {
 const LinkSite = struct {
     view: *View,
     row: *const RowView,
-    column: ymui.Id = .none,
+    column: titan.Id = .none,
     /// Null: every path span is a file chip.
     paths: ?PathCheck = null,
-    selection_line: ymui.Id = .none,
+    selection_line: titan.Id = .none,
 
     fn file_chip_mask(
         site: LinkSite,
@@ -11628,7 +11627,7 @@ fn draw_mermaid_block(
     view.selection.add_skip(card);
     const card_scope = try kit.Markdown.begin_fence_card(ctx, card, width);
     defer card_scope.end(ctx);
-    const copy_key: ymui.id.Key = .{ .number = (@as(u64, row.index) << 32) | key.start };
+    const copy_key: titan.id.Key = .{ .number = (@as(u64, row.index) << 32) | key.start };
     {
         var hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .key(copy_key.number).w(.grow).h(.{ .fixed = header_h })
@@ -11636,8 +11635,8 @@ fn draw_mermaid_block(
         defer hdr.end(ctx);
         try hdr.lower(ctx, file_icon(fence_icon("mermaid")));
         try hdr.lower(ctx, small_text(elements.text("mermaid"), .muted));
-        try ymui.spacer(ctx, @src(), copy_key);
-        if (try ymui.Button.draw(ctx, @src(), "Show source", .{
+        try titan.spacer(ctx, @src(), copy_key);
+        if (try titan.Button.draw(ctx, @src(), "Show source", .{
             .key = copy_key,
             .tag = "mermaid_toggle",
             .size = .compact,
@@ -11648,7 +11647,7 @@ fn draw_mermaid_block(
             view.rows.items[row.index].fence_changed = true;
             ctx.refresh(@src());
         }
-        _ = try ymui.Clipboard.draw(ctx, @src(), body, .{
+        _ = try titan.Clipboard.draw(ctx, @src(), body, .{
             .key = copy_key,
             .tag = "copy_mermaid",
             .look = .plain_icon,
@@ -11656,7 +11655,7 @@ fn draw_mermaid_block(
             .feedback = .beside_before,
         });
     }
-    const canvas = ymui.canvas_begin(ctx, @src(), .{
+    const canvas = titan.canvas_begin(ctx, @src(), .{
         .key = copy_key,
         .tag = "timeline_mermaid",
         .label = "Mermaid diagram",
@@ -11665,7 +11664,7 @@ fn draw_mermaid_block(
         error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => return error.CommandsFull,
         else => |rest| return rest,
     };
-    defer ymui.canvas_end(ctx);
+    defer titan.canvas_end(ctx);
     const draw_w = @max(1, width - 2 * pad_x);
     _ = mermaid.draw(ctx, body, .{ .canvas = canvas, .width = draw_w }) catch |err| switch (err) {
         error.Unsupported, error.InvalidDiagram, error.DiagramTooLarge => {},
@@ -11735,7 +11734,7 @@ fn draw_inline_role(
     bytes: []const u8,
     from: u32,
     to: u32,
-    base_role: ymui.metrics.TextRole,
+    base_role: titan.metrics.TextRole,
     color: ColorToken,
     unescape_pipes: bool,
 ) Error!void {
@@ -11763,7 +11762,7 @@ fn open_path(
     view: *View,
     ctx: *Context,
     diff: ?*DiffView,
-    from: ymui.Id,
+    from: titan.Id,
     source: markdown.SourceTarget,
 ) Error!void {
     if (diff) |changes| {
@@ -11787,7 +11786,7 @@ fn out_piece(
     ctx: *Context,
     text: []const u8,
     color: ColorToken,
-    ink_override: ?ymui.command.Rgba,
+    ink_override: ?titan.command.Rgba,
 ) Error!void {
     if (text.len == 0) return;
     try code_label(marks, ctx, text, .{
@@ -11820,7 +11819,7 @@ fn draw_ansi_output(
             try out_piece(marks, ctx, text[at - line_start .. s0 - line_start], base, null);
         }
         var color = base;
-        var override: ?ymui.command.Rgba = null;
+        var override: ?titan.command.Rgba = null;
         if (sp.fg.a > 0) {
             var c = sp.fg;
             c.a = if (sp.dim) 166 else 255;
@@ -11844,7 +11843,7 @@ fn output_link(
     diff: ?*DiffView,
     paths: ?*PathCache,
     session: ?[]const u8,
-    text_id: ymui.Id,
+    text_id: titan.Id,
     part: []const u8,
     shown: []const u8,
 ) Error!void {
@@ -11873,7 +11872,7 @@ fn output_link(
         const hi = @min(link.end, base + shown.len) - base;
         const x = mono_x(ctx, shown[0..lo]);
         const width = mono_x(ctx, shown[0..hi]) - x;
-        var declaration = ymui.element.box_declaration(ctx, .{
+        var declaration = titan.element.box_declaration(ctx, .{
             .width = .{ .fixed = width },
             .height = .{ .fixed = 1 },
             .fill = .accent,
@@ -11977,7 +11976,7 @@ pub fn draw_code(
     offset: u32,
     spans: []const CodeSpan,
     color: ColorToken,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     const end = offset + @as(u32, @intCast(text.len));
     var index = std.sort.partitionPoint(CodeSpan, spans, offset, ends_at_or_before);
     var kit_spans: [CODE_PARTS_MAX]kit.Markdown.CodeSpan = undefined;
@@ -12004,8 +12003,8 @@ fn code_label(
     marks: Marks,
     ctx: *Context,
     text: []const u8,
-    options: ymui.element.LabelOptions,
-) ymui.context.Error!void {
+    options: titan.element.LabelOptions,
+) titan.context.Error!void {
     var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
     try kit.Markdown.draw_code_label(ctx, to_text_marks(marks, &mark_buf), text, options);
 }
@@ -12102,7 +12101,7 @@ fn draw_extra(view: *View, ctx: *Context, row: RowView) Error!void {
     const open = view.open.isSet(row.index);
     const id = try ctx.make_id(@src(), .none);
     const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    const color: ymui.command.ColorToken = if (hot) .text else .muted;
+    const color: titan.command.ColorToken = if (hot) .text else .muted;
     var label_buf: [128]u8 = undefined;
     const label = if (compaction) switch (row.detail) {
         .compaction => |info| reduction_label(&label_buf, info),
@@ -12124,7 +12123,7 @@ fn draw_extra(view: *View, ctx: *Context, row: RowView) Error!void {
         .child(elements.text(label).text_color(color).whitespace_nowrap())
         .child(head_text)
         .child(fold));
-    if (compaction) try ymui.Tooltip.new(id).text(REDUCTION_TIP).side(.above).show(ctx);
+    if (compaction) try titan.Tooltip.new(id).text(REDUCTION_TIP).side(.above).show(ctx);
 }
 
 /// The first nonempty line of a custom row, cut to `HEAD_CODEPOINTS` code points, with no `**`.

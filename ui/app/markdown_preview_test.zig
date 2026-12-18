@@ -1,5 +1,5 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const Files = @import("files_view.zig");
 const HighlightSpan = ymir_client.wire.HighlightSpan;
@@ -7,15 +7,15 @@ const Role = ymir_client.wire.HighlightRole;
 
 const testing = std.testing;
 const gpa = testing.allocator;
-const Error = ymui.context.Error;
-const Frame = ymui.command.Frame;
-const TextRole = ymui.metrics.TextRole;
+const Error = titan.context.Error;
+const Frame = titan.command.Frame;
+const TextRole = titan.metrics.TextRole;
 
 const Probe = struct {
     files: *Files,
     width: f32 = 520,
 
-    pub fn run(self: *@This(), ctx: *ymui.Context) Error!void {
+    pub fn run(self: *@This(), ctx: *titan.Context) Error!void {
         try self.files.draw(gpa, ctx, self.width, .{
             .font = 0,
             .focused = true,
@@ -25,8 +25,8 @@ const Probe = struct {
 };
 
 const Hit = struct {
-    cmd: *const ymui.command.Command,
-    data: *const ymui.command.UserData,
+    cmd: *const titan.command.Command,
+    data: *const titan.command.UserData,
 };
 
 fn find_text(frame: *const Frame, needle: []const u8) ?Hit {
@@ -61,9 +61,9 @@ fn open_markdown(
 }
 
 test "Markdown preview: headings render with heading roles without hash markers" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -71,7 +71,7 @@ test "Markdown preview: headings render with heading roles without hash markers"
     try open_markdown(&files, "doc.md", md, &.{});
     var probe: Probe = .{ .files = &files };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     const h1 = find_text(&frame, "Main Heading") orelse return error.TextNotFound;
     const h2 = find_text(&frame, "Sub Heading") orelse return error.TextNotFound;
@@ -83,9 +83,9 @@ test "Markdown preview: headings render with heading roles without hash markers"
 }
 
 test "Markdown preview: paragraphs render bold, italic, strike, code chips, and links" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -93,7 +93,7 @@ test "Markdown preview: paragraphs render bold, italic, strike, code chips, and 
     try open_markdown(&files, "inline.md", md, &.{});
     var probe: Probe = .{ .files = &files };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     const bold = find_text(&frame, "bold") orelse return error.TextNotFound;
     try testing.expectEqual(TextRole.bold, bold.data.role);
@@ -111,9 +111,9 @@ test "Markdown preview: paragraphs render bold, italic, strike, code chips, and 
 }
 
 test "Markdown preview: lists render bullets, numbers, task boxes, and inline code" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -127,7 +127,7 @@ test "Markdown preview: lists render bullets, numbers, task boxes, and inline co
     try open_markdown(&files, "lists.md", md, &.{});
     var probe: Probe = .{ .files = &files };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     try testing.expect(find_text(&frame, "•") != null);
     try testing.expect(find_text(&frame, "1.") != null);
@@ -135,16 +135,16 @@ test "Markdown preview: lists render bullets, numbers, task boxes, and inline co
     try testing.expectEqual(TextRole.mono, code.data.role);
     try testing.expect(find_text(&frame, "open task") != null);
     const done = find_text(&frame, "done task") orelse return error.TextNotFound;
-    try testing.expectEqual(ymui.command.ColorToken.muted, done.data.color);
+    try testing.expectEqual(titan.command.ColorToken.muted, done.data.color);
     try testing.expect(!has_substring(&frame, "- bullet"));
     try testing.expect(!has_substring(&frame, "[ ]"));
     try testing.expect(!has_substring(&frame, "[x]"));
 }
 
 test "Markdown preview: blockquotes and rules render without raw markers" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -152,7 +152,7 @@ test "Markdown preview: blockquotes and rules render without raw markers" {
     try open_markdown(&files, "quote.md", md, &.{});
     var probe: Probe = .{ .files = &files };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     try testing.expect(find_text(&frame, "│") != null);
     const strong = find_text(&frame, "strong") orelse return error.TextNotFound;
@@ -164,9 +164,9 @@ test "Markdown preview: blockquotes and rules render without raw markers" {
 }
 
 test "Markdown preview: tables render as grids with inline spans and wrap in narrow width" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 460, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 460, .height = 480 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -179,7 +179,7 @@ test "Markdown preview: tables render as grids with inline spans and wrap in nar
     try open_markdown(&files, "table.md", md, &.{});
     var probe: Probe = .{ .files = &files, .width = 320 };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     const table_id = ctx.find_tag("markdown_table") orelse return error.TagNotFound;
     const table_box = ctx.box_of(table_id) orelse return error.TagNotFound;
@@ -195,9 +195,9 @@ test "Markdown preview: tables render as grids with inline spans and wrap in nar
 }
 
 test "Markdown preview: code fences render as highlighted cards with language header" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -209,7 +209,7 @@ test "Markdown preview: code fences render as highlighted cards with language he
     try open_markdown(&files, "fence.md", md, &spans);
     var probe: Probe = .{ .files = &files };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     try testing.expect(ctx.find_tag("markdown_fence") != null);
     var lua_icons: u32 = 0;
@@ -224,14 +224,14 @@ test "Markdown preview: code fences render as highlighted cards with language he
     try testing.expect(find_text(&frame, "customlang") != null);
     const kw = find_text(&frame, "local") orelse return error.TextNotFound;
     try testing.expectEqual(TextRole.mono, kw.data.role);
-    try testing.expectEqual(ymui.command.CodeRole.keyword, kw.data.code);
+    try testing.expectEqual(titan.command.CodeRole.keyword, kw.data.code);
     try testing.expect(!has_substring(&frame, "```"));
 }
 
 test "Markdown preview: drag selection copies rendered text without markup" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -239,7 +239,7 @@ test "Markdown preview: drag selection copies rendered text without markup" {
     try open_markdown(&files, "select.md", md, &.{});
     var probe: Probe = .{ .files = &files };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     const a_pos = (find_text(&frame, "aa") orelse return error.TextNotFound).cmd.box.center();
     const z_pos = (find_text(&frame, "zz") orelse return error.TextNotFound).cmd.box.center();
@@ -257,9 +257,9 @@ test "Markdown preview: drag selection copies rendered text without markup" {
 }
 
 test "Markdown preview: long file draws only visible blocks and scrolls without re-layout" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 320 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 320 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -278,7 +278,7 @@ test "Markdown preview: long file draws only visible blocks and scrolls without 
     try open_markdown(&files, "long.md", md.items, &.{});
     var probe: Probe = .{ .files = &files };
     _ = try t.settle(ctx, &probe);
-    const top_frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const top_frame = try titan.renderer.run_frame(ctx, &t, &probe);
 
     // Top is drawn, far bottom is not drawn, and steady frame does not re-lay out.
     try testing.expect(find_text(&top_frame, "Section 1") != null);
@@ -290,16 +290,16 @@ test "Markdown preview: long file draws only visible blocks and scrolls without 
     const body_box = ctx.box_of(ctx.find_tag("markdown_body").?).?;
     try t.push(.{ .wheel = .{ .position = body_box.center(), .delta = .{ .x = 0, .y = 80 } } });
     _ = try t.settle(ctx, &probe);
-    const scrolled = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const scrolled = try titan.renderer.run_frame(ctx, &t, &probe);
     try testing.expectEqual(@as(u32, 0), files.markdown.document.laid_out);
     try testing.expect(!has_substring(&scrolled, "Section 1"));
     try testing.expect(has_substring(&scrolled, "Section "));
 }
 
 test "Markdown preview: mermaid flowchart after heading renders diagram and toggles source" {
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 900 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 900 }, 1));
     defer t.deinit();
     var files: Files = .{};
     defer files.deinit(gpa);
@@ -316,7 +316,7 @@ test "Markdown preview: mermaid flowchart after heading renders diagram and togg
     try open_markdown(&files, "flow.md", md, &.{});
     var probe: Probe = .{ .files = &files, .width = 760 };
     _ = try t.settle(ctx, &probe);
-    const frame = try ymui.renderer.run_frame(ctx, &t, &probe);
+    const frame = try titan.renderer.run_frame(ctx, &t, &probe);
     try testing.expect(find_text(&frame, "Start") != null);
     try testing.expect(find_text(&frame, "yes") != null);
     try testing.expect(!has_substring(&frame, "flowchart TD"));
@@ -521,9 +521,9 @@ test "Markdown preview: document draws through kit markdown at s1 and s2" {
         .{ .scale = 2, .expected = DOC_PREVIEW_BASELINE_S2 },
     };
     for (cases) |c| {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing = .init(
+        var t: titan.testing.Testing = .init(
             gpa,
             .pixels(.{ .width = 640 * c.scale, .height = 960 * c.scale }, c.scale),
         );
@@ -534,7 +534,7 @@ test "Markdown preview: document draws through kit markdown at s1 and s2" {
         var probe: Probe = .{ .files = &files, .width = 640 * c.scale };
         _ = try t.settle(ctx, &probe);
         try testing.expectEqualStrings(c.expected, t.recorded());
-        const md_id = ctx.find_tag(ymui.Markdown.DEFAULT_TAG) orelse
+        const md_id = ctx.find_tag(titan.Markdown.DEFAULT_TAG) orelse
             return error.MissingKitMarkdownTag;
         const md_box = ctx.box_of(md_id) orelse return error.MissingKitMarkdownBox;
         const fence_id = ctx.find_tag("markdown_fence") orelse return error.MissingFenceTag;

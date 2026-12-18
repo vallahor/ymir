@@ -1,12 +1,12 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const gh = @import("github.zig");
 const PullRequests = @import("PullRequests.zig");
-const Ctx = ymui.Context;
-const elements = ymui.elements;
+const Ctx = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const Error = ymui.context.Error;
-const Icon = ymui.command.Icon;
+const Error = titan.context.Error;
+const Icon = titan.command.Icon;
 const Action = enum { none, settings, retry };
 const NO_TOKEN = "No GitHub token: public repositories only, 60 requests an hour";
 const TOKEN_NOTE = "Listing pull requests uses GitHub's search, which needs a token. " ++
@@ -23,7 +23,7 @@ pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
     for (state.tabs[0..state.tabs_len]) |number| {
         var buffer: [16]u8 = undefined;
         const text = std.mem.print(&buffer, "#{d}", .{@backingInt(number)}) catch unreachable;
-        if (try ymui.Button.draw(ctx, @src(), text, .{
+        if (try titan.Button.draw(ctx, @src(), text, .{
             .variant = .subtle,
             .on = state.selected == number,
             .size = .compact,
@@ -33,7 +33,7 @@ pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
             ctx.refresh(@src());
         }
     }
-    if (state.selected != null and try ymui.IconButton.button(ctx, @src(), .close, .{
+    if (state.selected != null and try titan.IconButton.button(ctx, @src(), .close, .{
         .tooltip_text = "Close pull request",
         .accessible_label = "Close pull request",
     })) {
@@ -107,7 +107,7 @@ fn notice(
     const mark = if (icon) |glyph|
         elements.text(glyph.glyph()).icon(glyph).text_color(.muted)
     else
-        ymui.components.Spinner.new("pr_loading").tag("pr_loading");
+        titan.components.Spinner.new("pr_loading").tag("pr_loading");
     var column = div().at(@src()).flex_col().w(.grow).h(.grow).items_center().justify_center()
         .p(.lg).gap(.sm).child(mark)
         .child(elements.text(title).tag("pr_notice").text_role(.bold));
@@ -115,13 +115,13 @@ fn notice(
     const box = try tree.begin_free(ctx, column);
     defer box.end(ctx);
     if (action == .retry or action == .retry_settings) {
-        if (try ymui.Button.draw(ctx, @src(), "Try again", .{
+        if (try titan.Button.draw(ctx, @src(), "Try again", .{
             .tag = "pr_retry",
             .variant = .primary,
         })) return .retry;
     }
     if (action == .settings or action == .retry_settings) {
-        if (try ymui.Button.draw(ctx, @src(), "Open Settings", .{ .tag = "pr_settings" })) {
+        if (try titan.Button.draw(ctx, @src(), "Open Settings", .{ .tag = "pr_settings" })) {
             return .settings;
         }
     }
@@ -151,7 +151,7 @@ fn toolbar(ctx: *Ctx, comptime src: std.lang.SourceLocation, height: f32) Error!
 }
 
 fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
-    if (try ymui.IconButton.button(ctx, @src(), .refresh, .{
+    if (try titan.IconButton.button(ctx, @src(), .refresh, .{
         .tag = "pr_refresh",
         .accessible_label = "Refresh",
         .tooltip_text = "Refresh",
@@ -165,7 +165,7 @@ fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
 fn who_filters(state: *PullRequests, ctx: *Ctx) Error!void {
     const names: [3][]const u8 = .{ "Anyone", "Mine", "Review requested" };
     inline for (std.enums.values(gh.Who), names) |who, label| {
-        if (try ymui.Button.draw(ctx, @src(), label, .{
+        if (try titan.Button.draw(ctx, @src(), label, .{
             .key = .{ .number = @backingInt(who) },
             .tag = "pr_" ++ @tagName(who),
             .variant = .subtle,
@@ -184,7 +184,7 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32, height: f32) Error!f32 {
     const names: [3][]const u8 = .{ "Open", "Closed", "All" };
     const first_bar = try toolbar(ctx, @src(), bar);
     inline for (std.enums.values(gh.StateFilter), names) |filter, label| {
-        if (try ymui.Button.draw(ctx, @src(), label, .{
+        if (try titan.Button.draw(ctx, @src(), label, .{
             .key = .{ .number = @backingInt(filter) },
             .tag = "pr_" ++ @tagName(filter),
             .variant = .subtle,
@@ -196,7 +196,7 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32, height: f32) Error!f32 {
         }
     }
     if (!narrow) try who_filters(state, ctx);
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     try refresh(state, ctx, .{ .list = state.filters });
     first_bar.end(ctx);
     if (!narrow) return height - bar;
@@ -215,7 +215,7 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List, height: f32) Error!
     const numbers = rows.items(.number);
     var reveal: ?u32 = null;
     var activate: ?gh.Number = null;
-    var ids: [gh.ROWS_MAX]ymui.Id = undefined;
+    var ids: [gh.ROWS_MAX]titan.Id = undefined;
     for (numbers, ids[0..numbers.len], 0..) |number, *id, at| {
         id.* = try ctx.make_id(@src(), .{ .number = number });
         const hit = try ctx.tab_stop(id.*, .stop, 0);
@@ -227,7 +227,7 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List, height: f32) Error!
     const previous = &state.list_windows[key];
     // A shorter pane keeps the end in view if the list was already there.
     const keep_end = reveal == null and previous.at_end and shown < previous.shown;
-    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(rows.len), .{
+    const window = try titan.scroll.scroll_list_begin(ctx, @src(), @intCast(rows.len), .{
         .tag = "pr_rows",
         .rows = shown,
         .row_height = row_height,
@@ -235,7 +235,7 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List, height: f32) Error!
         .key = .{ .number = key },
     });
     previous.* = .{ .shown = shown, .at_end = window.end == rows.len };
-    defer ymui.scroll.scroll_list_end(ctx);
+    defer titan.scroll.scroll_list_end(ctx);
     for (window.first..window.end) |at| {
         const row = rows.get(at);
         const id = ids[at];
@@ -251,15 +251,15 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List, height: f32) Error!
     return .none;
 }
 
-fn row_draw(ctx: *Ctx, id: ymui.Id, row: gh.Row, height: f32, ring: bool) Error!bool {
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    const look = try ymui.element.resolve_hover(ctx, @src(), id, .subtle, .{
+fn row_draw(ctx: *Ctx, id: titan.Id, row: gh.Row, height: f32, ring: bool) Error!bool {
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
+    const look = try titan.element.resolve_hover(ctx, @src(), id, .subtle, .{
         .hover = hit.hovered,
         .focus = ring,
     });
     var tag: [24]u8 = undefined;
     const name = std.mem.print(&tag, "pr_row_{d}", .{row.number}) catch unreachable;
-    try ymui.element.styled_open(ctx, id, look, .{
+    try titan.element.styled_open(ctx, id, look, .{
         .tag = name,
         .width = .grow,
         .height = .{ .fixed = height },
@@ -269,7 +269,7 @@ fn row_draw(ctx: *Ctx, id: ymui.Id, row: gh.Row, height: f32, ring: bool) Error!
     });
     defer ctx.close();
     const icon: Icon = .git_pull_request;
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+    _ = try titan.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .color = state_color(row.state),
     });
@@ -291,15 +291,15 @@ fn row_draw(ctx: *Ctx, id: ymui.Id, row: gh.Row, height: f32, ring: bool) Error!
     if (row.commits.nodes.len > 0) {
         if (row.commits.nodes[0].commit.statusCheckRollup) |rollup| {
             switch (rollup.state) {
-                .SUCCESS => _ = try ymui.label(ctx, @src(), Icon.circle_check.glyph(), .{
+                .SUCCESS => _ = try titan.label(ctx, @src(), Icon.circle_check.glyph(), .{
                     .icon = .circle_check,
                     .color = .muted,
                 }),
-                .FAILURE, .ERROR => _ = try ymui.label(ctx, @src(), Icon.circle_x.glyph(), .{
+                .FAILURE, .ERROR => _ = try titan.label(ctx, @src(), Icon.circle_x.glyph(), .{
                     .icon = .circle_x,
                     .color = .muted,
                 }),
-                .PENDING, .EXPECTED => try ymui.Spinner.draw(ctx, @src(), .{
+                .PENDING, .EXPECTED => try titan.Spinner.draw(ctx, @src(), .{
                     .size = .compact,
                     .accessible_label = "Checks pending",
                 }),
@@ -309,12 +309,12 @@ fn row_draw(ctx: *Ctx, id: ymui.Id, row: gh.Row, height: f32, ring: bool) Error!
     if (row.comments.totalCount > 0) {
         var count: [12]u8 = undefined;
         const label = std.mem.print(&count, "{d}", .{row.comments.totalCount}) catch unreachable;
-        _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted });
+        _ = try titan.label(ctx, @src(), label, .{ .role = .small, .color = .muted });
     }
     return hit.clicked;
 }
 
-fn state_color(state: gh.State) ymui.command.ColorToken {
+fn state_color(state: gh.State) titan.command.ColorToken {
     return switch (state) {
         .open => .success,
         .closed => .danger,
@@ -334,23 +334,23 @@ fn detail_bar(
         const detail = answer.detail;
         var name: [512]u8 = undefined;
         if (std.mem.print(&name, "{s}/{s}", .{ detail.repo.owner, detail.repo.name })) |label| {
-            _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted });
+            _ = try titan.label(ctx, @src(), label, .{ .role = .small, .color = .muted });
         } else |_| {}
-        if (try ymui.Button.draw(ctx, @src(), "Open on GitHub", .{
+        if (try titan.Button.draw(ctx, @src(), "Open on GitHub", .{
             .variant = .subtle,
             .size = .compact,
             .trailing_icon = .arrow_right,
         })) state.browse(detail.repo, detail.pull.number);
     };
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     try refresh(state, ctx, .{ .detail = state.selected.? });
     first_bar.end(ctx);
     if (source == .none) {
         const second_bar = try toolbar(ctx, @src(), px(ctx, SECOND_BAR));
         defer second_bar.end(ctx);
-        _ = try ymui.label(ctx, @src(), NO_TOKEN, .{ .role = .small, .color = .muted });
-        try ymui.spacer(ctx, @src(), .none);
-        if (try ymui.Button.draw(ctx, @src(), "Open Settings", .{
+        _ = try titan.label(ctx, @src(), NO_TOKEN, .{ .role = .small, .color = .muted });
+        try titan.spacer(ctx, @src(), .none);
+        if (try titan.Button.draw(ctx, @src(), "Open Settings", .{
             .variant = .subtle,
             .size = .compact,
             .tag = "pr_settings",
@@ -361,10 +361,10 @@ fn detail_bar(
 
 fn detail_draw(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!Action {
     const pull = detail.pull;
-    const PageColumn = ymui.components.PageColumn;
+    const PageColumn = titan.components.PageColumn;
     _ = try PageColumn.new().tag("pr_detail").key(.{ .number = pull.number }).begin(ctx, @src());
     defer PageColumn.end(ctx);
-    _ = try ymui.label(ctx, @src(), pull.title, .{ .role = .bold });
+    _ = try titan.label(ctx, @src(), pull.title, .{ .role = .bold });
     const status: []const u8 = if (pull.merged_at != null)
         "Merged"
     else if (pull.draft)
@@ -374,11 +374,11 @@ fn detail_draw(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!Action 
         .closed => "Closed",
         .merged => "Merged",
     };
-    _ = try ymui.label(ctx, @src(), status, .{ .color = state_color(pull.state) });
+    _ = try titan.label(ctx, @src(), status, .{ .color = state_color(pull.state) });
     var branches: [640]u8 = undefined;
     const refs = .{ pull.base.ref, pull.head.ref };
     const label = std.mem.print(&branches, "{s} ← {s}", refs) catch "";
-    if (label.len > 0) _ = try ymui.label(ctx, @src(), label, .{ .color = .muted });
+    if (label.len > 0) _ = try titan.label(ctx, @src(), label, .{ .color = .muted });
     try detail_sections(state, ctx, detail);
     switch (state.section) {
         .summary => try summary(ctx, detail),
@@ -400,7 +400,7 @@ fn detail_sections(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!voi
         std.mem.print(&files_bytes, "Files {d}", .{detail.files.len}) catch unreachable,
     };
     for (std.enums.values(PullRequests.Section), names) |section, name| {
-        if (try ymui.Button.draw(ctx, @src(), name, .{
+        if (try titan.Button.draw(ctx, @src(), name, .{
             .variant = .subtle,
             .on = section == state.section,
             .size = .compact,
@@ -415,14 +415,14 @@ fn detail_sections(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!voi
 fn summary(ctx: *Ctx, detail: gh.Detail) Error!void {
     const description = detail.pull.body orelse "";
     const body = if (description.len == 0) "No description" else description;
-    _ = try ymui.label(ctx, @src(), body, .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), body, .{ .color = .muted });
     for (detail.pull.labels, 0..) |label, at| {
         if (at == gh.ROWS_MAX) break;
         if (label.name.len == 0) continue;
-        _ = try ymui.label(ctx, @src(), label.name, .{ .key = .{ .number = at } });
+        _ = try titan.label(ctx, @src(), label.name, .{ .key = .{ .number = at } });
     }
-    _ = try ymui.label(ctx, @src(), "Checks", .{ .role = .bold });
-    if (detail.checks.len == 0) _ = try ymui.label(ctx, @src(), "none", .{ .color = .muted });
+    _ = try titan.label(ctx, @src(), "Checks", .{ .role = .bold });
+    if (detail.checks.len == 0) _ = try titan.label(ctx, @src(), "none", .{ .color = .muted });
     for (0..detail.checks.len) |at| {
         const check = detail.checks.get(at);
         if (check.name.len == 0) continue;
@@ -430,7 +430,7 @@ fn summary(ctx: *Ctx, detail: gh.Detail) Error!void {
             var row_tree = elements.open(ctx);
             defer row_tree.close();
             try row_tree.lower(ctx, div().at(@src()).key(at).items_center().gap(.xs)
-                .child(ymui.components.Spinner.new("pr_check_pending").control(.compact)
+                .child(titan.components.Spinner.new("pr_check_pending").control(.compact)
                     .label("Check pending"))
                 .child(elements.text(check.name)));
         } else {
@@ -440,22 +440,22 @@ fn summary(ctx: *Ctx, detail: gh.Detail) Error!void {
                 .skip => .circle,
                 .pending => unreachable,
             };
-            _ = try ymui.label(ctx, @src(), check.name, .{
+            _ = try titan.label(ctx, @src(), check.name, .{
                 .icon = icon,
                 .key = .{ .number = at },
             });
         }
     }
-    _ = try ymui.label(ctx, @src(), "Reviewers", .{ .role = .bold });
+    _ = try titan.label(ctx, @src(), "Reviewers", .{ .role = .bold });
     for (detail.pull.requested_reviewers, 0..) |user, at| {
         if (at == gh.ROWS_MAX) break;
         if (user.login.len == 0) continue;
-        _ = try ymui.label(ctx, @src(), user.login, .{ .key = .{ .number = at } });
+        _ = try titan.label(ctx, @src(), user.login, .{ .key = .{ .number = at } });
     }
 }
 
 fn timeline(ctx: *Ctx, detail: gh.Detail) Error!void {
-    if (detail.timeline.len == 0) _ = try ymui.label(ctx, @src(), "No comments yet", .{});
+    if (detail.timeline.len == 0) _ = try titan.label(ctx, @src(), "No comments yet", .{});
     for (0..detail.timeline.len) |at| {
         const comment = detail.timeline.get(at);
         var tree = elements.open(ctx);
@@ -475,7 +475,7 @@ fn files(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
     var count: [32]u8 = undefined;
     const heading = std.mem.print(&count, "{d} files changed", .{detail.files.len}) catch
         unreachable;
-    _ = try ymui.label(ctx, @src(), heading, .{ .role = .bold });
+    _ = try titan.label(ctx, @src(), heading, .{ .role = .bold });
     for (0..detail.files.len) |at| {
         const file = detail.files.get(at);
         const patch = file.patch orelse "";
@@ -486,9 +486,9 @@ fn files(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
         if (label.len == 0) continue;
         const index: u32 = @intCast(at);
         if (patch.len == 0) {
-            _ = try ymui.label(ctx, @src(), label, .{ .key = .{ .number = at } });
+            _ = try titan.label(ctx, @src(), label, .{ .key = .{ .number = at } });
         } else {
-            if (try ymui.Button.draw(ctx, @src(), label, .{
+            if (try titan.Button.draw(ctx, @src(), label, .{
                 .variant = .subtle,
                 .key = .{ .number = at },
                 .full_width = true,
@@ -496,7 +496,7 @@ fn files(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
                 state.opened_file = if (state.opened_file == index) null else index;
                 ctx.refresh(@src());
             }
-            if (state.opened_file == index) _ = try ymui.label(ctx, @src(), patch, .{
+            if (state.opened_file == index) _ = try titan.label(ctx, @src(), patch, .{
                 .role = .mono,
                 .key = .{ .number = at },
             });

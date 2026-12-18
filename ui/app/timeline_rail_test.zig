@@ -1,13 +1,13 @@
 //! Frame-level interaction tests for the timeline minimap rail.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const App = @import("app.zig").App;
 
 const T = std.testing;
 const gpa = T.allocator;
-const Testing = ymui.testing.Testing;
+const Testing = titan.testing.Testing;
 
 fn build_rail_snapshot(arena: std.mem.Allocator) !client.wire.Snapshot {
     var out: std.ArrayList(u8) = .empty;
@@ -54,7 +54,7 @@ fn build_rail_snapshot(arena: std.mem.Allocator) !client.wire.Snapshot {
 test "timeline rail: hover previews reply, click jumps, Next turn steps, leave clears" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1800, .height = 900 }, 1));
     defer t.deinit();
@@ -69,7 +69,7 @@ test "timeline rail: hover previews reply, click jumps, Next turn steps, leave c
 
     // Hover strip 4 (question 5): card shows flattened reply preview.
     const rail_box = ctx.box_of(ctx.find_tag("rail") orelse return error.NoRail).?;
-    const strip_4: ymui.metrics.Point = .{
+    const strip_4: titan.metrics.Point = .{
         .x = rail_box.x + 8,
         .y = rail_box.y + 4 + 4 * 8,
     };

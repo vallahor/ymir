@@ -30,6 +30,7 @@ const Word = enum {
     open,
     close,
     ymui,
+    titan,
     Overlay,
     styled_open,
     box_begin,
@@ -61,7 +62,8 @@ const Word = enum {
 };
 
 fn legacy(prev: [4]Word, current: Word) bool {
-    if (prev[2] == .ymui and prev[3] == .period and current == .Overlay) return true;
+    if ((prev[2] == .ymui or prev[2] == .titan) and prev[3] == .period and current == .Overlay)
+        return true;
     if (current != .paren or prev[2] == .declaration) return false;
     return switch (prev[3]) {
         .open, .close => prev[1] == .ctx and prev[2] == .period,

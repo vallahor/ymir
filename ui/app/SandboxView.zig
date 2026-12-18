@@ -3,17 +3,17 @@
 //! Session layers via `settings/write`, plus secret grants revocation and `/ymir-sandbox`.
 const SandboxView = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const controls = @import("settings_controls.zig");
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
-const Select = ymui.components.Select;
-const elements = ymui.elements;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
+const Select = titan.components.Select;
+const elements = titan.elements;
 const div = elements.div;
 
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 const Allocator = std.mem.Allocator;
 
 pub const GRANTS_MAX = 32;
@@ -597,7 +597,7 @@ pub const PolicyLogEntry = struct {
     }
 
     fn copy_clipped(dst: []u8, src: []const u8) u16 {
-        const clipped = ymui.markdown.clip_utf8(src, dst.len);
+        const clipped = titan.markdown.clip_utf8(src, dst.len);
         @memcpy(dst[0..clipped.len], clipped);
         return @intCast(clipped.len);
     }
@@ -899,7 +899,7 @@ pub fn take_policy_log(self: *SandboxView, result: wire.PolicyLogResult) void {
 }
 
 pub fn take_policy_log_error(self: *SandboxView, msg: []const u8) void {
-    const clipped = ymui.markdown.clip_utf8(msg, self.policy_log_error_buf.len);
+    const clipped = titan.markdown.clip_utf8(msg, self.policy_log_error_buf.len);
     @memcpy(self.policy_log_error_buf[0..clipped.len], clipped);
     self.policy_log_error_len = @intCast(clipped.len);
     self.policy_log_loaded = true;
@@ -1434,7 +1434,7 @@ pub fn draw(
             .description(scope_desc)
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
-        if (try ymui.Segmented.new(&picked, labels_buf[0..count])
+        if (try titan.Segmented.new(&picked, labels_buf[0..count])
             .tag("access_scope_selector")
             .show(ctx, @src()))
         {
@@ -1473,7 +1473,7 @@ pub fn draw(
         }
         const opts = [_][]const u8{ "Inherit", "Off", "On" };
         var picked = at;
-        if (try ymui.Segmented.new(&picked, &opts)
+        if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 10 })
             .tag("access_policy_enabled")
             .show(ctx, @src()) and picked != at and edit == null)
@@ -1510,7 +1510,7 @@ pub fn draw(
         }
         const opts = [_][]const u8{ "Inherit", "Ask", "Deny" };
         var picked = at;
-        if (try ymui.Segmented.new(&picked, &opts)
+        if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 11 })
             .tag("access_policy_default")
             .show(ctx, @src()) and picked != at and edit == null)
@@ -1556,7 +1556,7 @@ pub fn draw(
                 edit = .{ .toggle_deny_cap = .{ .scope = scope, .cap = cap, .deny = false } };
             }
             var on = denied_here;
-            if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+            if (try titan.Toggle.draw(ctx, @src(), "", &on, .{
                 .key = .{ .number = key_num },
                 .tag = cap.tag_name(),
             }) and on != denied_here and edit == null) {
@@ -1602,11 +1602,11 @@ pub fn draw(
             ctx.refresh(@src());
         }
 
-        var input_buf: ymui.TextField.TextBuffer = .{
+        var input_buf: titan.TextField.TextBuffer = .{
             .bytes = &self.policy_input_bytes,
             .len = self.policy_input_len,
         };
-        const input = try ymui.TextField.new(.none)
+        const input = try titan.TextField.new(.none)
             .value(&input_buf)
             .tag("access_policy_rule_input")
             .label("Policy rule entry")
@@ -1616,7 +1616,7 @@ pub fn draw(
             .show(ctx, @src());
         self.policy_input_len = @intCast(input_buf.len);
         const trimmed = std.mem.trim(u8, input_buf.text(), " \t\r\n");
-        const add_click = try ymui.Button.wide(ctx, @src(), "Add", .{
+        const add_click = try titan.Button.wide(ctx, @src(), "Add", .{
             .tag = "access_policy_rule_add",
             .disabled = trimmed.len == 0,
         });
@@ -1664,7 +1664,7 @@ pub fn draw(
                     "access_policy_rm_{s}_{d}",
                     .{ kind.wire_key(), idx },
                 ) catch "access_policy_rm";
-                if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+                if (try titan.Button.wide(ctx, @src(), "Remove", .{
                     .key = .{ .number = key_num },
                     .tag = tag,
                     .variant = .secondary,
@@ -1714,7 +1714,7 @@ pub fn draw(
                     "policy_grant_{d}_{d}",
                     .{ @backingInt(grant_scope), idx },
                 ) catch "policy_grant";
-                if (try ymui.Button.wide(ctx, @src(), "Revoke", .{
+                if (try titan.Button.wide(ctx, @src(), "Revoke", .{
                     .key = .{ .number = key_num },
                     .tag = tag,
                     .variant = .secondary,
@@ -1757,7 +1757,7 @@ pub fn draw(
             .description(log_desc)
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
-        if (try ymui.Button.wide(ctx, @src(), "Refresh", .{
+        if (try titan.Button.wide(ctx, @src(), "Refresh", .{
             .key = .{ .number = 18 },
             .tag = "access_policy_log_refresh",
             .variant = .secondary,
@@ -1826,7 +1826,7 @@ pub fn draw(
         }
         const opts = [_][]const u8{ "Inherit", "Off", "On" };
         var picked = at;
-        if (try ymui.Segmented.new(&picked, &opts)
+        if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 20 })
             .tag("access_sandbox_enabled")
             .show(ctx, @src()) and picked != at and edit == null)
@@ -1917,7 +1917,7 @@ pub fn draw(
                 .tab_navigates(true)
                 .show(ctx, @src())).changed
         else
-            try ymui.Segmented.new(&picked, &opts)
+            try titan.Segmented.new(&picked, &opts)
                 .key(.{ .number = 22 })
                 .tag("access_sandbox_net")
                 .show(ctx, @src());
@@ -1948,11 +1948,11 @@ pub fn draw(
         );
         defer row.end(ctx);
 
-        var host_buf: ymui.TextField.TextBuffer = .{
+        var host_buf: titan.TextField.TextBuffer = .{
             .bytes = &self.net_allow_input_bytes,
             .len = self.net_allow_input_len,
         };
-        const input = try ymui.TextField.new(.none)
+        const input = try titan.TextField.new(.none)
             .value(&host_buf)
             .tag("access_net_allow_input")
             .label("Allowed host")
@@ -1962,7 +1962,7 @@ pub fn draw(
             .show(ctx, @src());
         self.net_allow_input_len = @intCast(host_buf.len);
         const trimmed = std.mem.trim(u8, host_buf.text(), " \t\r\n");
-        const add_click = try ymui.Button.wide(ctx, @src(), "Add", .{
+        const add_click = try titan.Button.wide(ctx, @src(), "Add", .{
             .tag = "access_net_allow_add",
             .disabled = trimmed.len == 0,
         });
@@ -1992,7 +1992,7 @@ pub fn draw(
             var tag_buf: [32]u8 = undefined;
             const tag = std.mem.print(&tag_buf, "access_net_allow_rm_{d}", .{idx}) catch
                 "access_net_allow_rm";
-            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+            if (try titan.Button.wide(ctx, @src(), "Remove", .{
                 .key = .{ .number = key_num },
                 .tag = tag,
                 .variant = .secondary,
@@ -2030,7 +2030,7 @@ pub fn draw(
         }
         const opts = [_][]const u8{ "Inherit", "Ask", "Read-only", "All" };
         var picked = at;
-        if (try ymui.Segmented.new(&picked, &opts)
+        if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 24 })
             .tag("access_sandbox_bash")
             .show(ctx, @src()) and picked != at and edit == null)
@@ -2077,7 +2077,7 @@ pub fn draw(
                 "secret_grant_{d}_{d}",
                 .{ @backingInt(grant_scope), idx },
             ) catch "secret_grant";
-            if (try ymui.Button.wide(ctx, @src(), "Revoke", .{
+            if (try titan.Button.wide(ctx, @src(), "Revoke", .{
                 .key = .{ .number = key_num },
                 .tag = tag,
                 .variant = .secondary,

@@ -5,12 +5,12 @@
 
 const QuitDialog = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const state_file = @import("state.zig");
-const clip_utf8 = ymui.markdown.clip_utf8;
+const clip_utf8 = titan.markdown.clip_utf8;
 
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
 const text = elements.text;
 const QuitSubagents = state_file.QuitSubagents;
@@ -333,15 +333,15 @@ pub fn draw(
     ctx: *Context,
     subagents: []const SubagentSnap,
     setting: *QuitSubagents,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     const metrics = &ctx.metrics;
     const pixel = metrics.unit == .pixel;
     const width_max = metrics.size.width - if (pixel) 48 * metrics.line / 20 else 4;
     const width = @max(1, @min(if (pixel) QUIT_W * metrics.line / 20 else QUIT_W / 10, width_max));
-    const inner: ymui.element.Sizing = .{
+    const inner: titan.element.Sizing = .{
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
-    const modal = ymui.Dialog.new()
+    const modal = titan.Dialog.new()
         .tag("quit_dialog")
         .close_on_outside_press(false)
         .width(width)
@@ -364,7 +364,7 @@ pub fn draw(
         const head = try tree.begin(ctx, div().w(inner).items_center().gap(.md)
             .child(div().flex_col().w(.grow).overflow_x_hidden().child(title_text)));
         defer head.end(ctx);
-        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+        if (try titan.IconButton.button(ctx, @src(), .close, .{
             .tag = "quit_close",
             .tooltip_text = "Close (Esc)",
             .accessible_label = "Close",
@@ -405,7 +405,7 @@ pub fn draw(
     }
     var actions = try tree.begin(ctx, div().w(inner).items_center().gap(.sm).pt(.md));
     defer actions.end(ctx);
-    _ = try ymui.Checkbox.new(.none).label("Remember").checked(&q.remember)
+    _ = try titan.Checkbox.new(.none).label("Remember").checked(&q.remember)
         .tag("quit_remember").show(ctx, @src());
     try actions.lower(ctx, div().w(.grow).h(.grow));
     // Left to right, as Tab goes: Cancel (0), Keep running (1), Stop and save (2, default).
@@ -444,8 +444,8 @@ fn draw_button(
     tag: []const u8,
     primary: bool,
     tab_index: u16,
-) ymui.context.Error!bool {
-    return ymui.Button.draw(ctx, @src(), label, .{
+) titan.context.Error!bool {
+    return titan.Button.draw(ctx, @src(), label, .{
         .key = .{ .text = tag },
         .tag = tag,
         .variant = if (primary) .primary else .secondary,

@@ -4,7 +4,7 @@
 //! a chat or worktree. A folder open also shows it with the project's sessions (lesson 134).
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const status_file = @import("status.zig");
 const palette_file = @import("palette.zig");
@@ -13,11 +13,11 @@ const sidebar = @import("sidebar.zig");
 const timeline_layout = @import("timeline_layout.zig");
 
 const wire = ymir_client.wire;
-const elements = ymui.elements;
-const kit = ymui.components;
+const elements = titan.elements;
+const kit = titan.components;
 const div = elements.div;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 const Status = status_file.Status;
 
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
@@ -359,7 +359,7 @@ pub const WorktreePrompt = struct {
     }
 
     /// Handles `Esc` to cancel an optimistic start phase or close the inline worktree form.
-    pub fn handle_key(prompt: *WorktreePrompt, key: ymui.event.Key) enum(u8) {
+    pub fn handle_key(prompt: *WorktreePrompt, key: titan.event.Key) enum(u8) {
         none,
         cancel_start,
         closed_form,
@@ -456,7 +456,7 @@ fn draw_projects_column(
 ) Error!Action {
     var action: Action = .none;
     const scale = ctx.metrics.line / 20;
-    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
+    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     const active = active_project_index(app);
     const project_count = @max(@as(u8, 1), app.side.project_count);
 
@@ -488,7 +488,7 @@ fn draw_projects_column(
         const sess_count = project_session_count(app, p_idx);
 
         const id = try ctx.make_id(@src(), .{ .number = p_idx });
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
         if (hit.clicked) action = .{ .focus_project = p_idx };
 
         var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
@@ -526,7 +526,7 @@ fn draw_projects_column(
     {
         const loose_count = loose_session_count(app);
         const np_id = try ctx.make_id(@src(), .none);
-        const np_hit = try ymui.element.interact(ctx, @src(), np_id, .{ .tab = null });
+        const np_hit = try titan.element.interact(ctx, @src(), np_id, .{ .tab = null });
         if (np_hit.clicked) action = .focus_no_project;
         var np_meta_buf: [32]u8 = undefined;
         const np_meta: []const u8 = if (loose_count > 0)
@@ -547,7 +547,7 @@ fn draw_projects_column(
     }
 
     var open_wrap = try col.begin(ctx, div().at(@src()).w(.grow).pt(.xs));
-    if (try ymui.Button.draw(ctx, @src(), "Open folder", .{
+    if (try titan.Button.draw(ctx, @src(), "Open folder", .{
         .tag = "home_open_folder",
         .variant = .subtle,
         .size = .medium,
@@ -595,7 +595,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             .border(.thin).border_color(.border));
         defer card.end(ctx);
 
-        var draft_buf: ymui.TextField.TextBuffer = .{
+        var draft_buf: titan.TextField.TextBuffer = .{
             .bytes = &prompt.draft_bytes,
             .len = prompt.draft_len,
         };
@@ -603,7 +603,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             "Ask anything (no project)… (Enter to start)"
         else
             "Ask anything… (Enter to start chat)";
-        const draft_input = try ymui.TextField.new(.none).value(&draft_buf)
+        const draft_input = try titan.TextField.new(.none).value(&draft_buf)
             .tag("home_draft_composer")
             .label("Prompt to start a new session")
             .placeholder(placeholder)
@@ -645,7 +645,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
         else
             std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
-        if (try ymui.Button.wide(ctx, @src(), model, .{ .tag = "model", .role = .small })) {
+        if (try titan.Button.wide(ctx, @src(), model, .{ .tag = "model", .role = .small })) {
             action = .model;
         }
         // The host's default mode until the project has its own, as the draft footer shows it.
@@ -657,14 +657,14 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             status.access_label();
         var access_buffer: [ACCESS_LABEL_BYTES_MAX]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-        if (try ymui.Button.wide(ctx, @src(), access, .{ .tag = "access", .role = .small })) {
+        if (try titan.Button.wide(ctx, @src(), access, .{ .tag = "access", .role = .small })) {
             action = .access;
         }
 
         try bar.lower(ctx, div().flex_1());
 
         if (!prompt.no_project) {
-            if (try ymui.Button.draw(ctx, @src(), "Start worktree", .{
+            if (try titan.Button.draw(ctx, @src(), "Start worktree", .{
                 .tag = "start_worktree",
                 .variant = .secondary,
                 .size = .medium,
@@ -687,7 +687,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             "Starting session…"
         else
             "Start chat";
-        if (try ymui.Button.draw(ctx, @src(), chat_label, .{
+        if (try titan.Button.draw(ctx, @src(), chat_label, .{
             .tag = "start_chat",
             .variant = .primary,
             .size = .medium,
@@ -721,7 +721,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
 
 /// Editorial project header: bold project name, subtle branch pill, and muted folder path.
 fn draw_location_tray(ctx: *Context, app: *const App, width: f32) Error!void {
-    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
+    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     const no_proj = app.start_worktree.no_project;
     const active = active_project_index(app);
     const proj = &app.side.projects[active];
@@ -793,7 +793,7 @@ fn draw_start_phase_banner(
     try bar.lower(ctx, div().flex_1());
     try bar.lower(ctx, elements.text("Esc").text_role(.small).text_color(.faint)
         .whitespace_nowrap());
-    if (try ymui.Button.draw(ctx, @src(), "Cancel", .{
+    if (try titan.Button.draw(ctx, @src(), "Cancel", .{
         .tag = "home_start_cancel",
         .variant = .subtle,
         .size = .compact,
@@ -811,11 +811,11 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         .p(.lg).gap(.md).bg(.raised).rounded(.card).border(.thin).border_color(.border));
     defer form.end(ctx);
     var row = try form.begin(ctx, div().at(@src()).w(.grow).gap(.md).items_center());
-    var buffer: ymui.TextField.TextBuffer = .{
+    var buffer: titan.TextField.TextBuffer = .{
         .bytes = &prompt.branch_bytes,
         .len = prompt.branch_len,
     };
-    const input = try ymui.TextField.new(.none).value(&buffer)
+    const input = try titan.TextField.new(.none).value(&buffer)
         .tag("worktree_branch")
         .label("Worktree branch name")
         .placeholder("Branch name (e.g. feat/my-change)")
@@ -831,12 +831,12 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
     if (input.changed and !prompt.busy) prompt.error_len = 0;
     const valid = prompt.branch().len > 0 and !prompt.busy;
     const create_label = if (prompt.busy) "Creating…" else "Create";
-    const create_clicked = try ymui.Button.draw(ctx, @src(), create_label, .{
+    const create_clicked = try titan.Button.draw(ctx, @src(), create_label, .{
         .tag = "worktree_create",
         .variant = .primary,
         .disabled = !valid,
     });
-    if (try ymui.Button.draw(ctx, @src(), "Cancel", .{
+    if (try titan.Button.draw(ctx, @src(), "Cancel", .{
         .tag = "worktree_cancel",
         .disabled = prompt.busy,
     })) {
@@ -847,8 +847,8 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
 
     // Base ref selector / input row (populated from x-ymir/worktree/branches, defaults to HEAD).
     var base_row = try form.begin(ctx, div().at(@src()).w(.grow).gap(.sm).items_center());
-    _ = try ymui.label(ctx, @src(), "Base", .{ .role = .small, .color = .muted });
-    var base_buf: ymui.TextField.TextBuffer = .{
+    _ = try titan.label(ctx, @src(), "Base", .{ .role = .small, .color = .muted });
+    var base_buf: titan.TextField.TextBuffer = .{
         .bytes = &prompt.base_ref_bytes,
         .len = prompt.base_ref_len,
     };
@@ -856,7 +856,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         prompt.current_branch()
     else
         "HEAD";
-    const base_input = try ymui.TextField.new(.none).value(&base_buf)
+    const base_input = try titan.TextField.new(.none).value(&base_buf)
         .tag("worktree_base_ref")
         .label("Base branch or ref")
         .placeholder(base_placeholder)
@@ -867,7 +867,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
     prompt.base_ref_len = base_buf.len;
     if (base_input.changed and !prompt.busy) prompt.error_len = 0;
     if (prompt.branch_count > 0) {
-        if (try ymui.Button.draw(ctx, @src(), "Branches ▾", .{
+        if (try titan.Button.draw(ctx, @src(), "Branches ▾", .{
             .tag = "worktree_base_pick",
             .variant = .subtle,
             .size = .medium,
@@ -898,7 +898,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
             else
                 choice.name();
             const selected = std.mem.eql(u8, prompt.base_ref(), choice.name());
-            if (try ymui.Button.draw(ctx, @src(), opt_lbl, .{
+            if (try titan.Button.draw(ctx, @src(), opt_lbl, .{
                 .key = .{ .number = idx },
                 .tag = opt_tag,
                 .variant = .subtle,
@@ -924,7 +924,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         ctx.refresh(@src());
     }
     if (prompt.error_text().len > 0) {
-        _ = try ymui.label(ctx, @src(), prompt.error_text(), .{
+        _ = try titan.label(ctx, @src(), prompt.error_text(), .{
             .tag = "worktree_error",
             .role = .small,
             .color = .danger,
@@ -939,7 +939,7 @@ fn draw_worktrees(ctx: *Context, prompt: *const WorktreePrompt, width: f32) Erro
     var opened: ?u32 = null;
     const scale = ctx.metrics.line / 20;
     const list_width = @min(width, RECENT_WIDTH_MAX * scale);
-    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
+    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     var tree = elements.open(ctx);
     defer tree.close();
     var list = try tree.begin(ctx, div().at(@src()).tag("start_worktrees").flex_col()
@@ -950,7 +950,7 @@ fn draw_worktrees(ctx: *Context, prompt: *const WorktreePrompt, width: f32) Erro
     const shown = @min(prompt.worktree_count, WORKTREES_SHOWN_MAX);
     for (prompt.worktrees[0..shown], 0..) |*wt, idx| {
         const id = try ctx.make_id(@src(), .{ .number = idx });
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
         if (hit.clicked) opened = @intCast(idx);
         var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const tag = std.mem.print(
@@ -1058,7 +1058,7 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
     }
 
     const scale = ctx.metrics.line / 20;
-    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
+    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     const list_width = @min(width, RECENT_WIDTH_MAX * scale);
     const inset = ctx.metrics.gap(.md);
     var tree = elements.open(ctx);
@@ -1078,11 +1078,11 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
             .px(.md).gap(.sm).bg(.raised).rounded(.round)
             .border(.thin).border_color(.border_variant));
         try search_box.lower(ctx, kit.SideRow.icon(.oct_search, icon_tile, .faint));
-        var search_buf: ymui.TextField.TextBuffer = .{
+        var search_buf: titan.TextField.TextBuffer = .{
             .bytes = &app.start_worktree.search_bytes,
             .len = app.start_worktree.search_len,
         };
-        _ = try ymui.TextField.new(.none).value(&search_buf)
+        _ = try titan.TextField.new(.none).value(&search_buf)
             .tag("home_session_search")
             .label("Filter recent sessions")
             .placeholder("Filter recent sessions…")
@@ -1093,7 +1093,7 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
         search_box.end(ctx);
 
         if (last) |last_idx| {
-            if (try ymui.Button.draw(ctx, @src(), "Continue last", .{
+            if (try titan.Button.draw(ctx, @src(), "Continue last", .{
                 .tag = "continue_last",
                 .variant = .secondary,
                 .size = .large,
@@ -1181,9 +1181,9 @@ fn draw_session_row(
     inset: f32,
     scale: f32,
 ) Error!bool {
-    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
+    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     const id = try ctx.make_id(@src(), .{ .number = index });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "start_session_{d}", .{index}) catch unreachable;
     const active_s = app.sessions.items[index].active_s;

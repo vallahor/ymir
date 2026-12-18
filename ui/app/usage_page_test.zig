@@ -2,7 +2,7 @@
 //! area chart, flat Totals strip, slim Cost-by-type pill bar, Breakdown table, Limits tab,
 //! sidebar footer 3-bar icon, Escape/close dismissal, and manual price overrides.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const application = @import("app.zig");
 const settings_index = @import("settings_index.zig");
@@ -10,8 +10,8 @@ const UsagePage = @import("UsagePage.zig");
 const wire = ymir_client.wire;
 const testing = std.testing;
 const gpa = testing.allocator;
-const WIDE: ymui.Metrics = .pixels(.{ .width = 1120, .height = 680 }, 1);
-const NARROW: ymui.Metrics = .pixels(.{ .width = 360, .height = 420 }, 1);
+const WIDE: titan.Metrics = .pixels(.{ .width = 1120, .height = 680 }, 1);
+const NARROW: titan.Metrics = .pixels(.{ .width = 360, .height = 420 }, 1);
 const NOW_MS: i64 = 1_765_000_000_000;
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
 
@@ -43,14 +43,14 @@ const OVERRIDES =
 
 const Screen = struct {
     app: application.App,
-    ctx: *ymui.Context,
-    renderer: ymui.testing.Testing,
+    ctx: *titan.Context,
+    renderer: titan.testing.Testing,
 
     /// The standalone Usage screen open, with one session.
-    fn init(s: *Screen, metrics: ymui.Metrics) !void {
+    fn init(s: *Screen, metrics: titan.Metrics) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
-        s.ctx = try ymui.Context.create(gpa, .{});
+        s.ctx = try titan.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.renderer = .init(gpa, WIDE);
         errdefer s.renderer.deinit();
@@ -105,7 +105,7 @@ const Screen = struct {
         return std.mem.find(u8, s.renderer.recorded(), text) != null;
     }
 
-    fn rect(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+    fn rect(s: *const Screen, tag: []const u8) !titan.metrics.Rect {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         return s.ctx.box_of(id) orelse error.TagNotFound;
     }
@@ -173,7 +173,7 @@ const Screen = struct {
 };
 
 test "usage page: hero, smooth area chart, totals, cost by type, breakdown and unlisted" {
-    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+    for ([_]titan.Metrics{ WIDE, NARROW }) |metrics| {
         var s: Screen = undefined;
         try s.init(metrics);
         defer s.deinit();
@@ -264,9 +264,9 @@ test "usage page: hero, smooth area chart, totals, cost by type, breakdown and u
 test "sidebar footer: 3-bar chart icon only opens standalone Usage screen and closes via Escape/X" {
     var app = application.App.init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, WIDE);
+    var renderer: titan.testing.Testing = .init(gpa, WIDE);
     defer renderer.deinit();
     try app.set_sessions(&.{.{ .id = "s_global", .title = "Draft", .status = .idle }});
     try app.set_current("s_global");
@@ -305,7 +305,7 @@ test "sidebar footer: 3-bar chart icon only opens standalone Usage screen and cl
     try testing.expect(!app.usage_page.shown);
 
     // Sidebar footer NEVER displays the "$1.25" cost pill text or stopwatch icon.
-    const foot_frame = try ymui.renderer.run_frame(ctx, &renderer, &app);
+    const foot_frame = try titan.renderer.run_frame(ctx, &renderer, &app);
     try testing.expect(std.mem.find(u8, renderer.recorded(), "$1.25") == null);
     var saw_bars = false;
     for (foot_frame.data) |data| {
@@ -457,9 +457,9 @@ test "usage page: Usage is removed from Settings and opens from Cmd+Shift+U" {
 
     var app = application.App.init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var renderer: ymui.testing.Testing = .init(gpa, WIDE);
+    var renderer: titan.testing.Testing = .init(gpa, WIDE);
     defer renderer.deinit();
     try app.set_sessions(&.{.{ .id = "s_key", .title = "Draft", .status = .idle }});
     try app.set_current("s_key");
@@ -478,7 +478,7 @@ test "usage page: Usage is removed from Settings and opens from Cmd+Shift+U" {
 }
 
 test "usage page: compact modal cap, single-day chart, zero segments and overrides reset" {
-    const DESKTOP: ymui.Metrics = .pixels(.{ .width = 1440, .height = 900 }, 1);
+    const DESKTOP: titan.Metrics = .pixels(.{ .width = 1440, .height = 900 }, 1);
     var s: Screen = undefined;
     try s.init(DESKTOP);
     defer s.deinit();

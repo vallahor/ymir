@@ -2,14 +2,14 @@
 //! view toggles to a second compact row so the right cluster never clips.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const diff_view = @import("diff_view.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
-const Context = ymui.Context;
-const Testing = ymui.testing.Testing;
-const Rect = ymui.metrics.Rect;
+const Context = titan.Context;
+const Testing = titan.testing.Testing;
+const Rect = titan.metrics.Rect;
 const DiffView = diff_view.DiffView;
 
 const Screen = struct {
@@ -67,7 +67,7 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
         .scale = scale,
     };
     defer st.inner.deinit();
-    _ = try ymui.testing.settle_frames(ctx, &st, &screen);
+    _ = try titan.testing.settle_frames(ctx, &st, &screen);
     errdefer std.debug.print("scale {d} width {d} {t} tests {d}\n", .{ scale, width, tab, tests });
 
     const source = try box_of(ctx, "source");
@@ -338,17 +338,17 @@ const ScaledTesting = struct {
     pub const support_hover = true;
     pub const support_overlay_color = true;
 
-    pub fn metrics(s: *ScaledTesting) ymui.Metrics {
+    pub fn metrics(s: *ScaledTesting) titan.Metrics {
         return s.inner.metrics();
     }
-    pub fn events(s: *ScaledTesting) *const ymui.event.EventList {
+    pub fn events(s: *ScaledTesting) *const titan.event.EventList {
         return s.inner.events();
     }
     pub fn measure_text(
         s: *ScaledTesting,
-        role: ymui.metrics.TextRole,
+        role: titan.metrics.TextRole,
         text: []const u8,
-    ) ymui.metrics.Size {
+    ) titan.metrics.Size {
         const base = s.inner.measure_text(role, text);
         return .{ .width = base.width * s.scale, .height = base.height * s.scale };
     }
@@ -357,17 +357,17 @@ const ScaledTesting = struct {
     pub fn begin_frame(s: *ScaledTesting) error{}!void {
         try s.inner.begin_frame();
     }
-    pub fn end_frame(s: *ScaledTesting, frame: *const ymui.command.Frame) FrameError!void {
+    pub fn end_frame(s: *ScaledTesting, frame: *const titan.command.Frame) FrameError!void {
         try s.inner.end_frame(frame);
     }
     pub fn wait(
         s: *ScaledTesting,
         timeout_ms: u32,
         handles: []const u32,
-    ) ymui.renderer.Wake {
+    ) titan.renderer.Wake {
         return s.inner.wait(timeout_ms, handles);
     }
-    pub fn clipboard_set(s: *ScaledTesting, text: []const u8) ymui.CopyError!void {
+    pub fn clipboard_set(s: *ScaledTesting, text: []const u8) titan.CopyError!void {
         try s.inner.clipboard_set(text);
     }
     pub fn title_set(s: *ScaledTesting, text: []const u8) void {
@@ -393,7 +393,7 @@ fn expect_recorded_edits_adapt(subagent: bool) !void {
             .scale = scale,
         };
         defer st.inner.deinit();
-        _ = try ymui.testing.settle_frames(ctx, &st, &screen);
+        _ = try titan.testing.settle_frames(ctx, &st, &screen);
         errdefer std.debug.print("subagent={} scale={d}\n", .{ subagent, scale });
         try expect_controls_inside(ctx, st.inner.recorded(), wide, false);
         const wide_source = (try text_in_box(
@@ -408,7 +408,7 @@ fn expect_recorded_edits_adapt(subagent: bool) !void {
         // Live resize to 360 px: single frame adapts without clipping; source ends with "…".
         const narrow = 360 * scale;
         st.inner.frame_metrics = .pixels(.{ .width = narrow, .height = 300 * scale }, scale);
-        _ = try ymui.renderer.run_frame(ctx, &st, &screen);
+        _ = try titan.renderer.run_frame(ctx, &st, &screen);
         try expect_controls_inside(ctx, st.inner.recorded(), narrow, false);
         const narrow_source = (try text_in_box(
             st.inner.recorded(),
@@ -421,7 +421,7 @@ fn expect_recorded_edits_adapt(subagent: bool) !void {
         // Live resize to 280 px: view toggles move to compact row 2, nothing clips.
         const tight = 280 * scale;
         st.inner.frame_metrics = .pixels(.{ .width = tight, .height = 300 * scale }, scale);
-        _ = try ymui.renderer.run_frame(ctx, &st, &screen);
+        _ = try titan.renderer.run_frame(ctx, &st, &screen);
         try expect_controls_inside(ctx, st.inner.recorded(), tight, false);
         const tight_src = try box_of(ctx, "source");
         const tight_tree = try box_of(ctx, "tree");
@@ -429,7 +429,7 @@ fn expect_recorded_edits_adapt(subagent: bool) !void {
 
         // Live resize back to 540 px: restores single row and full source label.
         st.inner.frame_metrics = .pixels(.{ .width = wide, .height = 300 * scale }, scale);
-        _ = try ymui.renderer.run_frame(ctx, &st, &screen);
+        _ = try titan.renderer.run_frame(ctx, &st, &screen);
         try expect_controls_inside(ctx, st.inner.recorded(), wide, false);
         const restored = (try text_in_box(
             st.inner.recorded(),
@@ -488,7 +488,7 @@ test "diff toolbar: cells frame shrinks source and wraps views when narrow" {
     try testing.expectEqualStrings("All recorded edits", wide_source);
 
     t.frame_metrics = .cells(40, 20);
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try expect_controls_inside(ctx, t.recorded(), 40, false);
     const narrow_source = (try text_in_box(t.recorded(), try box_of(ctx, "source"))) orelse
         return error.SourceTextMissing;
@@ -496,7 +496,7 @@ test "diff toolbar: cells frame shrinks source and wraps views when narrow" {
     try testing.expect(std.mem.endsWith(u8, narrow_source, "…"));
 
     t.frame_metrics = .cells(28, 20);
-    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    _ = try titan.renderer.run_frame(ctx, &t, &screen);
     try expect_controls_inside(ctx, t.recorded(), 28, false);
     const tight_src = try box_of(ctx, "source");
     const tight_tree = try box_of(ctx, "tree");

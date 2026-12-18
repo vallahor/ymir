@@ -1,8 +1,8 @@
 //! Edit commands for the prompt under the pointer. Keep the selection in the text input.
 const std = @import("std");
-const ymui = @import("ymui");
-const TextField = ymui.TextField;
-const EditMenu = ymui.components.EditMenu;
+const titan = @import("titan");
+const TextField = titan.TextField;
+const EditMenu = titan.components.EditMenu;
 
 /// The menu's rows in drawn order; a row's index in a menu is its backing value, because the
 /// rows only the prompt has come last.
@@ -71,11 +71,11 @@ pub fn menu_rows(
 /// Draws the open menu; returns the picked row.
 pub fn draw_menu(
     menu: *EditMenu,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     tag: []const u8,
     prompt: bool,
     enabled: std.enums.EnumSet(Row),
-) ymui.context.Error!?Row {
+) titan.context.Error!?Row {
     var rows: [ROW_COUNT]EditMenu.Row = undefined;
     const index = try menu.draw(ctx, @src(), tag, menu_rows(prompt, enabled, &rows)) orelse
         return null;
@@ -83,13 +83,13 @@ pub fn draw_menu(
 }
 
 pub const Menu = struct {
-    field: ymui.Id = .none,
+    field: titan.Id = .none,
     edit: EditMenu = .{},
     /// The prompt's menu; false: a plain field's (Cut, Copy, Paste, Select All).
     prompt: bool = true,
 
     /// Run before pane shortcuts so dismissal cannot send a command to the page underneath.
-    pub fn take_input(menu: *Menu, ctx: *ymui.Context, available: bool) bool {
+    pub fn take_input(menu: *Menu, ctx: *titan.Context, available: bool) bool {
         if (!available) {
             menu.edit.close();
             return false;
@@ -127,11 +127,11 @@ pub const Menu = struct {
 
     pub fn draw(
         menu: *Menu,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         src: std.lang.SourceLocation,
         field: TextField,
         can_find_files: bool,
-    ) ymui.context.Error!TextField.Result {
+    ) titan.context.Error!TextField.Result {
         const buffer = field.target orelse unreachable; // `value` sets the target.
         const result = try field.show(ctx, src);
         const out = try menu.finish(ctx, buffer, field.look, result, .{
@@ -142,11 +142,11 @@ pub const Menu = struct {
 
     pub fn draw_editor(
         menu: *Menu,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         src: std.lang.SourceLocation,
-        editor: ymui.Editor,
+        editor: titan.Editor,
         options: Options,
-    ) ymui.context.Error!EditorResult {
+    ) titan.context.Error!EditorResult {
         const buffer = editor.target orelse unreachable; // `value` sets the target.
         const result = try editor.show(ctx, src);
         return menu.finish(ctx, buffer, editor.look, result, options);
@@ -154,12 +154,12 @@ pub const Menu = struct {
 
     fn finish(
         menu: *Menu,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         buffer: *TextField.TextBuffer,
         look: TextField.FieldOptions,
         initial: TextField.Result,
         options: Options,
-    ) ymui.context.Error!EditorResult {
+    ) titan.context.Error!EditorResult {
         var result = initial;
         var action: Action = .none;
         menu.field = result.id;
@@ -202,17 +202,17 @@ pub const Menu = struct {
 
 fn mention_prefix(text: []const u8, at: u32) []const u8 {
     if (at == 0) return "@";
-    const edit = ymui.text_edit;
+    const edit = titan.text_edit;
     const before = edit.code_point_at(text, edit.previous_boundary(text, at));
     return if (edit.is_space(before)) "@" else " @";
 }
 
 fn paste(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     buffer: *TextField.TextBuffer,
     look: TextField.FieldOptions,
     result: *TextField.Result,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     var scratch: [@import("composer.zig").TEXT_BYTES_MAX]u8 = undefined;
     const raw = ctx.clipboard.read(&scratch) orelse return;
     if (raw.len == 0) return;

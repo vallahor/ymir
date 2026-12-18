@@ -1,14 +1,14 @@
 //! Unit and headless draw tests for `git_panel.zig` and `diff_view.zig` staging/view_keep.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const git_panel = @import("git_panel.zig");
 const diff_view = @import("diff_view.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
-const Context = ymui.Context;
-const Testing = ymui.testing.Testing;
+const Context = titan.Context;
+const Testing = titan.testing.Testing;
 
 const Harness = struct {
     panel: git_panel.Panel,
@@ -32,7 +32,7 @@ const Harness = struct {
     fn draw(h: *Harness) !void {
         const Draw = struct {
             panel: *git_panel.Panel,
-            pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            pub fn run(self: *@This(), ctx: *Context) titan.context.Error!void {
                 try self.panel.draw(ctx, 640);
             }
         };

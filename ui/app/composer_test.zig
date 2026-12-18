@@ -4,15 +4,15 @@
 //! through the panes.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
-const Testing = ymui.testing.Testing;
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
+const Testing = titan.testing.Testing;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
 const App = app_file.App;
 const gpa = testing.allocator;
 
@@ -136,12 +136,12 @@ const BOX_SOURCE = "@@ -1,6 +1,6 @@\n one\n two\n-\told\n+\tnew\n three\n four\n
 /// The first selected row of the comment box tests.
 const BOX_FIRST: u32 = 2;
 
-fn tag_box(screen: *Screen, tag: []const u8) !ymui.metrics.Rect {
+fn tag_box(screen: *Screen, tag: []const u8) !titan.metrics.Rect {
     const id = screen.ctx.find_tag(tag) orelse return error.MissingTag;
     return screen.ctx.box_of(id) orelse error.MissingTag;
 }
 
-fn line_box(screen: *Screen, row: u32) !ymui.metrics.Rect {
+fn line_box(screen: *Screen, row: u32) !titan.metrics.Rect {
     var buffer: [24]u8 = undefined;
     const tag = std.mem.print(&buffer, "diff_line_{d}", .{row}) catch unreachable;
     return tag_box(screen, tag);
@@ -164,11 +164,11 @@ fn open_box(screen: *Screen, scale: f32, lines: u32, opener: []const u8) !void {
     try screen.settle();
 }
 
-fn right(r: ymui.metrics.Rect) f32 {
+fn right(r: titan.metrics.Rect) f32 {
     return r.x + r.width;
 }
 
-fn bottom(r: ymui.metrics.Rect) f32 {
+fn bottom(r: titan.metrics.Rect) f32 {
     return r.y + r.height;
 }
 
@@ -213,7 +213,7 @@ test "diff selection: the comment box spans the pane under the lines with its bu
             try expect_near(bottom(input) + 6 * s, foot.y);
             try expect_near(bottom(card) - 8 * s, bottom(foot));
             // Cancel, Prompt, Add to prompt: inside the foot, 6 px apart, the last at its edge.
-            for ([_]ymui.metrics.Rect{ cancel, send, add }) |button| {
+            for ([_]titan.metrics.Rect{ cancel, send, add }) |button| {
                 try testing.expect(button.x >= foot.x - 0.01);
                 try testing.expect(right(button) <= right(foot) + 0.01);
                 try testing.expect(button.y >= foot.y - 0.01);
@@ -234,7 +234,7 @@ test "diff selection: the comment box is opaque and no code draws under it" {
         try open_box(&screen, s, 3, "diff_selection_add");
         defer screen.deinit();
         const card = try tag_box(&screen, "diff_comment_card");
-        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
         var fill: ?usize = null;
         for (frame.commands, 0..) |command, index| switch (command.kind) {
             .rectangle => |rectangle| {
@@ -283,7 +283,7 @@ test "diff selection: floating toolbar draws opaque card with border, shadow, an
         const close = try tag_box(&screen, "diff_selection_close");
         try testing.expect(add.x >= card.x and right(add) < now.x);
         try testing.expect(right(now) < close.x and right(close) <= right(card));
-        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
         var has_opaque_fill = false;
         var has_border = false;
         var has_shadow = false;
@@ -475,10 +475,10 @@ test "diff selection: comment box caret sits after abc on line 1 and wraps long 
         try screen.settle();
         try screen.t.write_text("abc");
         try screen.settle();
-        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
         const input = try tag_box(&screen, "diff_comment");
         const caret = frame.extras.caret orelse return error.MissingCaret;
-        var abc_box: ?ymui.metrics.Rect = null;
+        var abc_box: ?titan.metrics.Rect = null;
         for (frame.commands) |cmd| {
             if (cmd.kind != .text) continue;
             const bytes = frame.text[cmd.kind.text.text.start..][0..cmd.kind.text.text.len];
@@ -494,7 +494,7 @@ test "diff selection: comment box caret sits after abc on line 1 and wraps long 
         // Trailing space advances caret on line 1.
         try screen.t.write_text(" ");
         try screen.settle();
-        const spaced = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const spaced = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
         const spaced_caret = spaced.extras.caret orelse return error.MissingCaret;
         try expect_near(drawn.y, spaced_caret.box.y);
         try testing.expect(spaced_caret.box.x > caret.box.x);
@@ -504,7 +504,7 @@ test "diff selection: comment box caret sits after abc on line 1 and wraps long 
                 "onto line two inside the comment box",
         );
         try screen.settle();
-        const wrapped = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const wrapped = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
         const wrapped_caret = wrapped.extras.caret orelse return error.MissingCaret;
         try testing.expect(wrapped_caret.box.x >= input.x);
         try testing.expect(wrapped_caret.box.x < right(input));
@@ -555,7 +555,7 @@ test "file preview: the open file tab has a file icon and an x that closes the f
     const text = "local v = vim.v";
     try app.files.receive_source(gpa, text, text.len, &.{});
     try screen.settle();
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, app);
     const tab = try pane_box(screen.ctx, "open_file_tab");
     var icon = false;
     for (frame.commands) |*command| {
@@ -587,7 +587,7 @@ test "file preview: the source takes the code colors of the fs/read spans" {
     const spans = [_]wire.HighlightSpan{ .{ 0, 5, keyword }, .{ 12, 7, comment } };
     try app.files.receive_source(gpa, text, text.len, &spans);
     try screen.settle();
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, app);
     const code = &screen.ctx.options.theme.code;
     var found: u32 = 0;
     for (frame.commands) |*command| {
@@ -620,7 +620,7 @@ test "Files pane inset: the title, gutter and source use their own font space" {
         const text = "Pane source text";
         try app.files.receive_source(gpa, text, text.len, &.{});
         try screen.settle();
-        const frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+        const frame = try titan.renderer.run_frame(ctx, &screen.t, app);
         const tab = try pane_box(ctx, "open_file_tab");
         const code = try pane_box(ctx, "file_source");
         const body = try pane_box(ctx, "files_view");
@@ -636,18 +636,18 @@ test "Files pane inset: the title, gutter and source use their own font space" {
         app.files.open_len = 0;
         app.files.result = .{ .ready = 0 };
         try screen.settle();
-        const empty_frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+        const empty_frame = try titan.renderer.run_frame(ctx, &screen.t, app);
         const empty = try pane_text(&empty_frame, "No project files found");
         try testing.expect(empty.x - body.x >= screen.t.measure_text(.ui, " ").width);
     }
 }
 
-fn pane_box(ctx: *const Context, tag: []const u8) error{MissingPane}!ymui.metrics.Rect {
+fn pane_box(ctx: *const Context, tag: []const u8) error{MissingPane}!titan.metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.MissingPane;
     return ctx.box_of(id) orelse error.MissingPane;
 }
 
-fn pane_text(frame: *const ymui.Frame, text: []const u8) error{MissingText}!ymui.metrics.Rect {
+fn pane_text(frame: *const titan.Frame, text: []const u8) error{MissingText}!titan.metrics.Rect {
     for (frame.commands) |command| {
         if (command.kind != .text) continue;
         if (std.mem.eql(u8, frame.bytes(command.kind.text.text), text)) return command.box;
@@ -685,7 +685,7 @@ test "file preview: a chat chip reveals the requested line without a tree listin
     try screen.settle();
     try answer_file_exists(app, scratch, "src/example.txt");
     try screen.settle();
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, app);
     for (frame.commands) |command| {
         if (command.kind != .text) continue;
         const label = frame.bytes(command.kind.text.text);
@@ -712,7 +712,7 @@ test "file preview: a chat chip reveals the requested line without a tree listin
 }
 
 /// The texts drawn inside `box`, icons left out, each followed by "|".
-fn texts_in(frame: *const ymui.Frame, box: ymui.metrics.Rect, out: []u8) []const u8 {
+fn texts_in(frame: *const titan.Frame, box: titan.metrics.Rect, out: []u8) []const u8 {
     var writer: std.Io.Writer = .fixed(out);
     for (frame.commands) |*command| {
         if (command.kind != .text) continue;
@@ -738,7 +738,7 @@ test "file preview: a chat chip opens the file in its own tab beside the Diff ta
 
     // The file shows in its own tab; the Diff tab keeps its title.
     var buffer: [256]u8 = undefined;
-    var frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+    var frame = try titan.renderer.run_frame(ctx, &screen.t, app);
     const diff_tab = try pane_box(ctx, "panel_tab");
     try testing.expectEqualStrings("Diff|", texts_in(&frame, diff_tab, &buffer));
     try testing.expectEqualStrings(
@@ -768,7 +768,7 @@ test "file preview: a chat chip opens the file in its own tab beside the Diff ta
     try testing.expectEqual(null, app.files.open_path());
     try testing.expect(ctx.find_tag("open_file_tab") == null);
     try testing.expect(ctx.find_tag("diff_line_1") != null);
-    frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+    frame = try titan.renderer.run_frame(ctx, &screen.t, app);
     const kept = try pane_box(ctx, "panel_tab");
     try testing.expectEqualStrings("Diff|", texts_in(&frame, kept, &buffer));
 }
@@ -785,15 +785,15 @@ test "panel tabs: a hovered Diff tab fills its pill around its x, one strip gap 
     try file_beside_diff(&screen, arena.allocator());
     try screen.t.move_to(ctx, "panel_tab");
     try screen.settle();
-    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const tab = try pane_box(ctx, "panel_tab");
     const close = try pane_box(ctx, "tab_close");
-    var fill: ?ymui.metrics.Rect = null;
+    var fill: ?titan.metrics.Rect = null;
     for (frame.commands) |*command| {
         if (command.kind != .rectangle) continue;
         const data = frame.user_data(command) orelse continue;
         if (data.color != .hover or !tab.contains(command.box.center())) continue;
-        try testing.expectEqual(ymui.metrics.Radius.inner, data.radius);
+        try testing.expectEqual(titan.metrics.Radius.inner, data.radius);
         fill = command.box;
     }
     const pill = fill orelse return error.MissingHoverFill;
@@ -811,7 +811,7 @@ test "panel tabs: a hovered Diff tab fills its pill around its x, one strip gap 
 
 fn expect_current_panel_tab(screen: *Screen, tag: []const u8) !void {
     const ctx = screen.ctx;
-    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const strip = try pane_box(ctx, "panel_tabs");
     const current = try pane_box(ctx, tag);
     var fills: usize = 0;
@@ -870,7 +870,7 @@ fn file_beside_diff(screen: *Screen, scratch: std.mem.Allocator) !void {
     try answer_file_exists(app, scratch, "src/example.txt");
     try screen.settle();
     try testing.expect(ctx.find_tag("diff_line_1") != null);
-    const chat = try ymui.renderer.run_frame(ctx, &screen.t, app);
+    const chat = try titan.renderer.run_frame(ctx, &screen.t, app);
     const chip = try pane_text(&chat, "example.txt:40");
     try screen.t.click(chip.center());
     try screen.settle();
@@ -910,7 +910,7 @@ test "file preview: Add to prompt appends the exact path mention and keeps the d
 }
 
 fn file_key(screen: *Screen, codepoint: u21, shift: bool) !void {
-    var mods: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+    var mods: titan.event.Modifiers = if (@import("builtin").os.tag == .macos)
         .{ .super = true }
     else
         .{ .ctrl = true };
@@ -919,8 +919,8 @@ fn file_key(screen: *Screen, codepoint: u21, shift: bool) !void {
     try screen.settle();
 }
 
-fn click_file_label(screen: *Screen, name: []const u8, button: ymui.event.MouseButton) !void {
-    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+fn click_file_label(screen: *Screen, name: []const u8, button: titan.event.MouseButton) !void {
+    const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     for (frame.commands) |command| {
         if (command.kind != .text) continue;
         const label = frame.bytes(command.kind.text.text);
@@ -1155,7 +1155,7 @@ test "file tree receiver: menu copies relative path and row drag adds it to the 
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;
-    const edge_token: ymui.command.ColorToken = if (focused) .focus else .border;
+    const edge_token: titan.command.ColorToken = if (focused) .focus else .border;
     const width: u16 = if (focused) 2 else 1;
     var fill_seen = false;
     var edge_seen = false;
@@ -1166,14 +1166,14 @@ fn expect_prompt_card(screen: *Screen, focused: bool) !void {
         switch (cmd.kind) {
             .rectangle => |rect| {
                 // The pixel prompt card takes the input colour (composer.zig prompt_card).
-                try testing.expectEqual(ymui.command.ColorToken.input, data.color);
+                try testing.expectEqual(titan.command.ColorToken.input, data.color);
                 try testing.expectEqual(ctx.options.theme.rgba(.input), rect.color);
                 fill_seen = true;
             },
             .border => |border| {
                 try testing.expectEqual(edge_token, data.border_color);
                 try testing.expectEqual(ctx.options.theme.rgba(edge_token), border.color);
-                try testing.expectEqual(ymui.command.Sides{
+                try testing.expectEqual(titan.command.Sides{
                     .top = width,
                     .bottom = width,
                     .left = width,
@@ -1202,7 +1202,7 @@ fn expect_tip(screen: *Screen, tag: []const u8, tip: []const u8) !void {
     const ctx = screen.ctx;
     const owner = ctx.box_of(ctx.find_tag(tag).?).?;
     for (ctx.commands.items) |cmd| {
-        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (cmd.z != titan.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
         try testing.expectEqualStrings(tip, ctx.event_text(cmd.kind.text.text));
         try testing.expect(cmd.box.y + cmd.box.height <= owner.y);
         return;
@@ -1255,7 +1255,7 @@ fn expect_attach_button(screen: *Screen, hovered: bool) !void {
             try testing.expectApproxEqAbs(center.y * density, ink.y * density, 0.5);
             try testing.expectEqual(16 * density, data.icon_size.pixels(data.icon) * density);
             try testing.expectEqual(0, data.rotation);
-            const ink_color: ymui.command.ColorToken = if (hovered) .strong else .muted;
+            const ink_color: titan.command.ColorToken = if (hovered) .strong else .muted;
             try testing.expectEqual(ink_color, data.color);
             icon_seen = true;
         }
@@ -1467,7 +1467,7 @@ test "app composer: the frame that types new lines already has their height" {
         try t.write_text("line");
         try t.press_key(.enter, .{ .shift = true });
     }
-    _ = try ymui.renderer.run_frame(screen.ctx, t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, t, &screen.app);
     const typed = try composer_height(&screen);
     try testing.expect(typed > before);
     try screen.settle();
@@ -1522,7 +1522,7 @@ const ComposerTag = enum {
     stop,
 };
 
-fn bounds(ctx: *const Context, tag: ComposerTag) error{MissingControl}!ymui.metrics.Rect {
+fn bounds(ctx: *const Context, tag: ComposerTag) error{MissingControl}!titan.metrics.Rect {
     const id = ctx.find_tag(@tagName(tag)) orelse return error.MissingControl;
     return ctx.box_of(id) orelse error.MissingControl;
 }
@@ -1531,10 +1531,10 @@ fn expect_record(screen: *Screen, fragment: []const u8) !void {
     try testing.expect(std.mem.find(u8, screen.t.recorded(), fragment) != null);
 }
 
-const FIELD_FOCUS = ymui.themes.hex("#5c76a5");
-const FIELD_EDGE = ymui.themes.hex("#282938");
+const FIELD_FOCUS = titan.themes.hex("#5c76a5");
+const FIELD_EDGE = titan.themes.hex("#282938");
 
-fn expect_card_border(ctx: *const Context, color: ymui.command.Rgba, width: u16) !void {
+fn expect_card_border(ctx: *const Context, color: titan.command.Rgba, width: u16) !void {
     const id = ctx.find_tag("prompt_card") orelse return error.MissingCard;
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .border or cmd.data == .none) continue;
@@ -1542,7 +1542,7 @@ fn expect_card_border(ctx: *const Context, color: ymui.command.Rgba, width: u16)
         const edge = cmd.kind.border;
         try testing.expectEqual(color, edge.color);
         try testing.expectEqual(16, edge.radius);
-        try testing.expectEqual(ymui.command.Sides{
+        try testing.expectEqual(titan.command.Sides{
             .top = width,
             .bottom = width,
             .left = width,
@@ -1569,7 +1569,7 @@ test "composer record: the focused line anchors the caret at both densities" {
         try testing.expectEqual(ctx.find_tag("prompt").?, ctx.caret_owner);
         try testing.expectEqual(.bar, caret.shape);
         // The line box anchors IME and the menu. It is not the shorter painted bar.
-        try testing.expectEqual(ymui.metrics.Rect{
+        try testing.expectEqual(titan.metrics.Rect{
             .x = left,
             .y = top,
             .width = 1,
@@ -1613,9 +1613,9 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipI
     const card = ctx.box_of(parent) orelse return error.MissingControl;
     const tag = if (sent) "message_image_chip" else "chip";
     const id = ctx.find_tag(tag) orelse return error.MissingChip;
-    var chip: ?ymui.metrics.Rect = null;
-    var label_box: ?ymui.metrics.Rect = null;
-    var icon_box: ?ymui.metrics.Rect = null;
+    var chip: ?titan.metrics.Rect = null;
+    var label_box: ?titan.metrics.Rect = null;
+    var icon_box: ?titan.metrics.Rect = null;
     const theme = &ctx.options.theme;
     var fill_count: u32 = 0;
     var text_count: u32 = 0;
@@ -1647,7 +1647,7 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipI
                 if (data.file_icon == .image) icon_box = box;
                 const label = ctx.text.items[ink.text.start..][0..ink.text.len];
                 if (!std.mem.eql(u8, label, if (sent) "Image 1" else "pasted-1.png")) continue;
-                const token: ymui.command.ColorToken = if (sent) .strong else .accent;
+                const token: titan.command.ColorToken = if (sent) .strong else .accent;
                 try testing.expectEqual(theme.rgba(token), ink.color);
                 label_box = box;
                 try writer.print("label {d},{d} {d}x{d} {t} {s}\n", .{
@@ -1786,10 +1786,10 @@ test "composer record: wrap after the last glyph that fits the editor" {
 
 fn expect_footer_ink(
     ctx: *const Context,
-    control: ymui.metrics.Rect,
+    control: titan.metrics.Rect,
     label: []const u8,
-    icon: ymui.command.Icon,
-    color: ymui.command.ColorToken,
+    icon: titan.command.Icon,
+    color: titan.command.ColorToken,
 ) !void {
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text or !control.contains(cmd.box.center())) continue;
@@ -1831,11 +1831,11 @@ test "composer record: align the live footer controls at both densities" {
         const send = try bounds(ctx, .send);
         try testing.expectEqual(card.y + 60, footer.y);
         try testing.expectEqual(36, footer.height);
-        for ([_]ymui.metrics.Rect{ attach, model, access, mic, send }) |control| {
+        for ([_]titan.metrics.Rect{ attach, model, access, mic, send }) |control| {
             try testing.expectEqual(28, control.height);
             try testing.expectEqual(card.y + card.height - 22, control.center().y);
         }
-        for ([_]ymui.metrics.Rect{ attach, mic, send }) |control| {
+        for ([_]titan.metrics.Rect{ attach, mic, send }) |control| {
             try testing.expectEqual(28, control.width);
         }
         try testing.expectEqual(card.x + 22, attach.center().x);
@@ -2067,7 +2067,7 @@ test "mode menu receiver: Enter needs a lit row and pointer motion can change it
             .y = full.y + full.height / 2,
         } } });
         try screen.settle();
-        try testing.expectEqual(@as(?ymui.Id, full_id), screen.ctx.find_tag("palette_selected"));
+        try testing.expectEqual(@as(?titan.Id, full_id), screen.ctx.find_tag("palette_selected"));
         try screen.t.press_key(.enter, .{});
         try screen.settle();
         const write = app.palette.write_of(app.take_intent().write_setting).?;
@@ -2143,7 +2143,7 @@ test "composer drop: a project file becomes a relative mention, another stays ab
     defer screen.deinit();
     screen.app.set_project_root("/proj");
     try screen.settle();
-    const center = try ymui.testing.Testing.center_of(screen.ctx, "prompt");
+    const center = try titan.testing.Testing.center_of(screen.ctx, "prompt");
     const inside = try screen.t.script.events.append_text(gpa, "/proj/src/main.py");
     try screen.t.push(.{ .drop = .{ .path = inside, .position = center } });
     try screen.settle();
@@ -2362,7 +2362,7 @@ test "app composer: Tab goes from the sidebar to the timeline, to the composer, 
 }
 
 /// The box of the first text command that draws exactly `text`.
-fn text_box(ctx: *const Context, text: []const u8) ?ymui.metrics.Rect {
+fn text_box(ctx: *const Context, text: []const u8) ?titan.metrics.Rect {
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         if (std.mem.eql(u8, text, ctx.event_text(cmd.kind.text.text))) return cmd.box;
@@ -2460,7 +2460,7 @@ test "composer pixels: fractional UI scales keep chip lines top-aligned without 
 }
 
 /// The box of the first text command inside `area` that ends with `suffix`.
-fn text_in(ctx: *const Context, area: ymui.metrics.Rect, suffix: []const u8) ?ymui.metrics.Rect {
+fn text_in(ctx: *const Context, area: titan.metrics.Rect, suffix: []const u8) ?titan.metrics.Rect {
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text) continue;
         if (cmd.box.x < area.x or cmd.box.x + cmd.box.width > area.x + area.width) continue;
@@ -2470,8 +2470,8 @@ fn text_in(ctx: *const Context, area: ymui.metrics.Rect, suffix: []const u8) ?ym
 }
 
 /// The box of the first text line below `chip` that starts at the chip's left edge.
-fn line_below(ctx: *const Context, chip: ymui.metrics.Rect) ?ymui.metrics.Rect {
-    var found: ?ymui.metrics.Rect = null;
+fn line_below(ctx: *const Context, chip: titan.metrics.Rect) ?titan.metrics.Rect {
+    var found: ?titan.metrics.Rect = null;
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.box.x != chip.x) continue;
         if (cmd.box.y < chip.y + chip.height) continue;
@@ -2880,20 +2880,20 @@ test "composer chips: soft_end chip scan over 64 KiB draft is linear" {
     screen.app.composer.set_text(&full);
     screen.app.composer.caret_to = 0;
     const before_head = screen.app.composer.inline_chips.bytes_scanned;
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expect(screen.app.composer.inline_chips.valid);
     const head_scanned = screen.app.composer.inline_chips.bytes_scanned - before_head;
     try testing.expect(head_scanned <= 4 * full.len);
 
     // Case 2: Steady-state redraw of the same 64 KiB draft rescans 0 bytes.
     const before_steady = screen.app.composer.inline_chips.bytes_scanned;
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expectEqual(before_steady, screen.app.composer.inline_chips.bytes_scanned);
 
     // Case 3: Caret at end of the 64 KiB draft walks all soft_end rows to byte 65536.
     screen.app.composer.caret_to = full.len;
     const before_tail = screen.app.composer.inline_chips.bytes_scanned;
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const tail_scanned = screen.app.composer.inline_chips.bytes_scanned - before_tail;
     try testing.expect(tail_scanned <= 4 * full.len);
 
@@ -2907,7 +2907,7 @@ test "composer chips: soft_end chip scan over 64 KiB draft is linear" {
     @memset(dense[pos..], 'x');
     screen.app.composer.set_text(&dense);
     const before_dense = screen.app.composer.inline_chips.bytes_scanned;
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expect(screen.app.composer.inline_chips.valid);
     const dense_scanned = screen.app.composer.inline_chips.bytes_scanned - before_dense;
     try testing.expect(dense_scanned <= 4 * dense.len);
@@ -2916,7 +2916,7 @@ test "composer chips: soft_end chip scan over 64 KiB draft is linear" {
 
     // Steady-state redraw with dense chips rescans 0 bytes and retains capacity (0 allocs).
     const before_dense_steady = screen.app.composer.inline_chips.bytes_scanned;
-    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expectEqual(before_dense_steady, screen.app.composer.inline_chips.bytes_scanned);
     try testing.expectEqual(cached_cap, screen.app.composer.inline_chips.chips.capacity);
 }
@@ -2929,7 +2929,7 @@ fn open_file_source(screen: *Screen, path: []const u8, source: []const u8) !void
     try screen.settle();
 }
 
-fn drag_points(screen: *Screen, from: ymui.event.Point, to: ymui.event.Point) !void {
+fn drag_points(screen: *Screen, from: titan.event.Point, to: titan.event.Point) !void {
     try screen.t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = from } });
     try screen.t.push(.{ .motion = .{ .position = to, .button = .left } });
     try screen.t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = to } });
@@ -2945,18 +2945,18 @@ test "file view selection: drag selects expected bytes and Cmd+C copies them" {
     const source = "alpha beta gamma\ndelta epsilon zeta\nomega\n";
     try open_file_source(&screen, "src/sample.txt", source);
 
-    const before = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const before = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const line1 = try pane_text(&before, "alpha beta gamma");
     const line2 = try pane_text(&before, "delta epsilon zeta");
     const adv = screen.t.measure_text(.mono, "0").width;
 
     // Drag from "beta" on line 1 through "delta" on line 2.
-    const from: ymui.event.Point = .{ .x = line1.x + 6 * adv, .y = line1.y + line1.height / 2 };
-    const to: ymui.event.Point = .{ .x = line2.x + 5 * adv, .y = line2.y + line2.height / 2 };
+    const from: titan.event.Point = .{ .x = line1.x + 6 * adv, .y = line1.y + line1.height / 2 };
+    const to: titan.event.Point = .{ .x = line2.x + 5 * adv, .y = line2.y + line2.height / 2 };
     try drag_points(&screen, from, to);
 
     // Selection highlight draws inside the code pane.
-    const after = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const after = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const sel_rgba = ctx.options.theme.rgba(.text_selection);
     var sel_rects: u32 = 0;
     for (after.commands) |command| {
@@ -2982,7 +2982,7 @@ test "file view selection: drag selects expected bytes and Cmd+C copies them" {
     // Escape clears the text selection.
     try screen.t.push(.{ .key = .{ .code = .escape, .action = .press } });
     try screen.settle();
-    const cleared = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const cleared = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     for (cleared.commands) |command| {
         if (command.kind != .rectangle) continue;
         try testing.expect(!std.meta.eql(command.kind.rectangle.color, sel_rgba));
@@ -3000,7 +3000,7 @@ test "file view line pick: click, shift-click extend, copy and Add to prompt" {
     for (1..21) |n| try writer.print("line {d} of main\n", .{n});
     try open_file_source(&screen, "src/main.txt", writer.buffered());
 
-    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const num3 = try pane_text(&frame, "3");
     const num7 = try pane_text(&frame, "7");
 
@@ -3053,7 +3053,7 @@ test "file view line pick: click, shift-click extend, copy and Add to prompt" {
     try screen.settle();
     try testing.expect(ctx.find_tag("diff_comment") == null);
 
-    const after = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const after = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     _ = try pane_text(&after, "main.txt\xc2\xa0L3–7");
 
     var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -3090,12 +3090,12 @@ test "file view selection: selection survives scroll and clips at pane edge" {
     try open_file_source(&screen, "src/long.txt", writer.buffered());
 
     const pane = try pane_box(ctx, "file_source");
-    const before = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const before = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const line1 = try pane_text(&before, "PREFIX_KEEP_" ++ tail);
 
     // Drag across line 1 from byte 0 past the pane's right edge.
-    const from: ymui.event.Point = .{ .x = line1.x, .y = line1.y + line1.height / 2 };
-    const to: ymui.event.Point = .{ .x = pane.x + pane.width - 4, .y = from.y };
+    const from: titan.event.Point = .{ .x = line1.x, .y = line1.y + line1.height / 2 };
+    const to: titan.event.Point = .{ .x = pane.x + pane.width - 4, .y = from.y };
     try drag_points(&screen, from, to);
 
     // Copy before scrolling to record exact selected bytes.
@@ -3115,9 +3115,9 @@ test "file view selection: selection survives scroll and clips at pane edge" {
     try testing.expect(std.mem.startsWith(u8, expected, "PREFIX_KEEP_"));
 
     // The selection highlight is drawn inside a clip bounded by the pane box.
-    const framed = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const framed = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const sel_rgba = ctx.options.theme.rgba(.text_selection);
-    var active_clip: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 900 };
+    var active_clip: titan.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 900 };
     var saw_sel = false;
     for (framed.commands) |command| switch (command.kind) {
         .scissor_start => active_clip = command.box,
@@ -3139,7 +3139,7 @@ test "file view selection: selection survives scroll and clips at pane edge" {
     } });
     try screen.settle();
     try testing.expect(screen.app.files.scroll_x > 0);
-    const hscrolled = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const hscrolled = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     for (hscrolled.commands) |command| {
         if (command.kind != .rectangle) continue;
         if (std.meta.eql(command.kind.rectangle.color, sel_rgba)) {
@@ -3174,7 +3174,7 @@ test "file view selection: selection survives scroll and clips at pane edge" {
         .delta = .{ .x = 0, .y = -10 },
     } });
     try screen.settle();
-    const back = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const back = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     var visible_again = false;
     for (back.commands) |command| {
         if (command.kind != .rectangle) continue;
@@ -3194,7 +3194,7 @@ test "file view find: Cmd+F opens Find in file, counts matches, and Esc closes" 
     for (1..61) |n| try writer.print("line {d} of main\n", .{n});
     try open_file_source(&screen, "src/main.txt", writer.buffered());
 
-    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     const line20 = try pane_text(&frame, "line 20 of main");
     try screen.t.click(line20.center());
     try screen.settle();
@@ -3222,7 +3222,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
         "\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde" ++
         "\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef" ++
         "\x00\x00\x00\x00IEND\xaeB`\x82";
-    const expected = ymui.Tag.ICON_SIZE.pixels(.file);
+    const expected = titan.Tag.ICON_SIZE.pixels(.file);
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 600 }, 1));
     defer screen.deinit();

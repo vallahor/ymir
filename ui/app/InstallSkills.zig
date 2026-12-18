@@ -3,16 +3,16 @@
 //! Disk and git work runs in ui/gui/skills_job.zig.
 const InstallSkills = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const controls = @import("settings_controls.zig");
-const PageColumn = ymui.components.PageColumn;
-const SectionHeader = ymui.components.SectionHeader;
-const SettingsRow = ymui.components.SettingsRow;
-const elements = ymui.elements;
+const PageColumn = titan.components.PageColumn;
+const SectionHeader = titan.components.SectionHeader;
+const SettingsRow = titan.components.SettingsRow;
+const elements = titan.elements;
 const div = elements.div;
 
 const Allocator = std.mem.Allocator;
-const Error = ymui.context.Error || Allocator.Error;
+const Error = titan.context.Error || Allocator.Error;
 
 pub const PATH_BYTES_MAX = 4096;
 const NAME_BYTES_MAX = 256;
@@ -112,7 +112,7 @@ loaded: bool = false,
 running: bool = false,
 bytes: [PATH_BYTES_MAX]u8 = undefined,
 len: u32 = 0,
-field: ymui.Id = .none,
+field: titan.Id = .none,
 srcs: std.ArrayList(Source) = .empty,
 open_group: ?[]u8 = null,
 states: std.array_hash_map.String(SkillState) = .empty,
@@ -302,7 +302,7 @@ fn queue_toggle(install: *InstallSkills, group: []const u8, sub: []const u8, on:
 }
 
 /// Draws Settings -> Skills -> "Install skills" (reference: src/gui/app_skills.odin:204).
-pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!void {
+pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *titan.Context) Error!void {
     std.debug.assert(install.available);
     if (!install.loaded and !install.running and install.pending_kind == .none) {
         install.pending_kind = .reload;
@@ -326,8 +326,8 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
             .gap(.sm).items_center());
         defer row.end(ctx);
-        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &install.bytes, .len = install.len };
-        const input = try ymui.TextField.new(.none).value(&buffer)
+        var buffer: titan.TextField.TextBuffer = .{ .bytes = &install.bytes, .len = install.len };
+        const input = try titan.TextField.new(.none).value(&buffer)
             .tag("skill_install_path")
             .label("Skill folder path or git link")
             .placeholder("https://github.com/owner/repo, or /path/to/folder")
@@ -340,7 +340,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         const source = std.mem.trim(u8, buffer.text(), " \t\r\n");
         if (idle) {
             const enabled = source.len > 0;
-            const click = try ymui.Button.wide(ctx, @src(), "Add", .{
+            const click = try titan.Button.wide(ctx, @src(), "Add", .{
                 .tag = "skill_install_add",
                 .disabled = !enabled,
             });
@@ -350,7 +350,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 ctx.refresh(@src());
             }
         } else {
-            if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "skill_install_cancel" })) {
+            if (try titan.Button.wide(ctx, @src(), "Cancel", .{ .tag = "skill_install_cancel" })) {
                 install.pending_kind = .cancel;
                 ctx.refresh(@src());
             }
@@ -400,13 +400,13 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                     .update_no => "Up to date",
                     else => info.text,
                 };
-                const status_color: ymui.command.ColorToken = switch (info.kind) {
+                const status_color: titan.command.ColorToken = switch (info.kind) {
                     .failed => .danger,
                     .update_yes => .warning,
                     else => .muted,
                 };
                 if (status_text.len > 0) {
-                    _ = try ymui.label(ctx, @src(), status_text, .{
+                    _ = try titan.label(ctx, @src(), status_text, .{
                         .key = .{ .number = @intCast(idx) },
                         .role = .small,
                         .color = status_color,
@@ -418,7 +418,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
             if (idle) {
                 if (st != null and st.?.kind == .update_yes) {
                     updatable += 1;
-                    if (try ymui.Button.wide(ctx, @src(), "Update", .{
+                    if (try titan.Button.wide(ctx, @src(), "Update", .{
                         .key = .{ .number = @intCast(idx) },
                         .tag = "skill_update",
                     })) {
@@ -426,7 +426,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                         ctx.refresh(@src());
                     }
                 }
-                if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+                if (try titan.Button.wide(ctx, @src(), "Remove", .{
                     .key = .{ .number = @intCast(idx) },
                     .tag = "skill_remove",
                 })) {
@@ -442,7 +442,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                     "Hide"
                 else
                     std.mem.print(&grp_buf, "{d} skills", .{src.subs.len}) catch "skills";
-                if (try ymui.Button.wide(ctx, @src(), grp_label, .{
+                if (try titan.Button.wide(ctx, @src(), grp_label, .{
                     .key = .{ .number = @intCast(idx) },
                     .tag = "skill_group_show",
                 })) {
@@ -450,7 +450,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 }
                 if (idle) {
                     var on = !src.disabled;
-                    if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+                    if (try titan.Toggle.draw(ctx, @src(), "", &on, .{
                         .key = .{ .number = @intCast(idx) },
                         .tag = "skill_group_on",
                     })) {
@@ -478,7 +478,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 defer SettingsRow.end(ctx);
                 if (idle) {
                     var sub_on = !src.is_sub_off(sub);
-                    if (try ymui.Toggle.draw(ctx, @src(), "", &sub_on, .{
+                    if (try titan.Toggle.draw(ctx, @src(), "", &sub_on, .{
                         .key = .{ .number = @intCast(idx * 1024 + sub_idx) },
                         .tag = "skill_sub_on",
                     })) {
@@ -505,7 +505,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
             .pt(.sm).gap(.sm).items_center());
         defer row.end(ctx);
-        if (try ymui.Button.wide(ctx, @src(), "Check for updates", .{
+        if (try titan.Button.wide(ctx, @src(), "Check for updates", .{
             .tag = "skill_check_all",
         })) {
             try install.say(gpa, "", .ok, "");
@@ -513,7 +513,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
             ctx.refresh(@src());
         }
         if (updatable > 1) {
-            if (try ymui.Button.wide(ctx, @src(), "Update all", .{
+            if (try titan.Button.wide(ctx, @src(), "Update all", .{
                 .tag = "skill_update_all",
             })) {
                 try install.say(gpa, "", .ok, "");
@@ -561,14 +561,14 @@ test "install skills: job events, updatable list, and UI requests work without l
     try ui.updatable_names(&names, gpa);
     try testing.expectEqual(@as(usize, 2), names.items.len);
 
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 900, .height = 700 }, 1));
+    var screen: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 900, .height = 700 }, 1));
     defer screen.deinit();
 
     const Probe = struct {
         ui: *InstallSkills,
-        pub fn run(p: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(p: *@This(), c: *titan.Context) Error!void {
             _ = try PageColumn.new().begin(c, @src());
             defer PageColumn.end(c);
             try p.ui.draw(gpa, c);

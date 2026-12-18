@@ -4,18 +4,18 @@
 //! reference: src/gui/app_rail.odin, src/rail/rail.odin, src/rail/preview.odin (a0301b53d)
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const Rect = ymui.metrics.Rect;
-const ColorToken = ymui.command.ColorToken;
-const TextRole = ymui.metrics.TextRole;
+const Context = titan.Context;
+const Rect = titan.metrics.Rect;
+const ColorToken = titan.command.ColorToken;
+const TextRole = titan.metrics.TextRole;
 const Timeline = ymir_client.timeline.Timeline;
 
-pub const Error = ymui.context.Error || Allocator.Error;
+pub const Error = titan.context.Error || Allocator.Error;
 
 // Logical px (app_rail.odin:14-23).
 /// Between strips while they fit.
@@ -33,7 +33,7 @@ const HIT_OPEN: f32 = 352;
 /// Narrower pointer area: no previous / next turn buttons (app_rail.odin:20).
 const NAV_REACH: f32 = 14;
 /// Side of the previous / next turn chevron buttons (app_rail.odin:21).
-const NAV: f32 = ymui.IconButton.DEFAULT_SIDE;
+const NAV: f32 = titan.IconButton.DEFAULT_SIDE;
 /// The card's left edge, from the strip box's.
 const CARD_X: f32 = 32;
 const CARD_W: f32 = 320;
@@ -150,14 +150,14 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
         .width = if (rail.active > 0) HIT_OPEN * scale else hit_w,
         .height = h + 8 * scale,
     };
-    _ = try ymui.Overlay.new()
+    _ = try titan.Overlay.new()
         .layer(.menu)
         .origin(.{ .x = hit.x, .y = hit.y })
         .shadow(false)
         .card(.{ .padding = .none, .fill = .none, .border = .none, .radius = .none })
         .begin(ctx, @src());
     const id = try ctx.make_id(@src(), .none);
-    const interaction = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const interaction = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     const free = ctx.capture == .none or ctx.capture == id;
     const over_card = free and rail.active > 0 and rail.active <= n and
         if (rail.card) |card| ctx.pointer_in(card) else false;
@@ -170,7 +170,7 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
     else
         null;
 
-    try ymui.element.box_open(ctx, id, .{
+    try titan.element.box_open(ctx, id, .{
         .tag = "rail",
         .direction = .column,
         .width = .{ .fixed = hit.width },
@@ -203,8 +203,8 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
         try strip(ctx, j, place, faded(ctx, .muted, alpha), lit, faded(ctx, .strong, 140));
         cursor = @max(cursor, place.y) + place.height;
     }
-    ymui.element.box_end(ctx);
-    ymui.Overlay.end(ctx);
+    titan.element.box_end(ctx);
+    titan.Overlay.end(ctx);
 
     var go: ?u32 = null;
     if (interaction.fired() and in_hit) {
@@ -251,12 +251,12 @@ fn draw_nav_button(
     ctx: *Context,
     key: u32,
     rect: Rect,
-    icon: ymui.command.Icon,
+    icon: titan.command.Icon,
     tag: []const u8,
     label: []const u8,
     enabled: bool,
 ) Error!bool {
-    _ = try ymui.Overlay.new()
+    _ = try titan.Overlay.new()
         .layer(.menu)
         .origin(.{ .x = rect.x, .y = rect.y })
         .shadow(false)
@@ -268,8 +268,8 @@ fn draw_nav_button(
             .radius = .none,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
-    return ymui.IconButton.button(ctx, @src(), icon, .{
+    defer titan.Overlay.end(ctx);
+    return titan.IconButton.button(ctx, @src(), icon, .{
         .key = .{ .number = key },
         .tag = tag,
         .accessible_label = label,
@@ -335,7 +335,7 @@ fn draw_card(
     y = @round(std.math.clamp(y, area.y + 4 * scale, area.y + area.height - card_h - 4 * scale));
     const card: Rect = .{ .x = x, .y = y, .width = w, .height = card_h };
 
-    _ = try ymui.Overlay.new()
+    _ = try titan.Overlay.new()
         .layer(.menu)
         .origin(.{ .x = x, .y = y })
         .card(.{
@@ -368,16 +368,16 @@ fn draw_card(
             .height = line_h,
         }, .ui, .muted);
     }
-    ymui.Overlay.end(ctx);
+    titan.Overlay.end(ctx);
     return card;
 }
 
 /// An empty box `height` high in a column.
 fn spacer(ctx: *Context, key: u32, height: f32) Error!void {
     if (height <= 0) return;
-    var tree = ymui.elements.open(ctx);
+    var tree = titan.elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, ymui.elements.div().key(key).h(.{ .fixed = height }));
+    try tree.lower(ctx, titan.elements.div().key(key).h(.{ .fixed = height }));
 }
 
 /// A 2 px strip of `place`'s size in `color`; a lit strip has `lit_color` over it.
@@ -385,11 +385,11 @@ fn strip(
     ctx: *Context,
     j: u32,
     place: Rect,
-    color: ymui.command.Rgba,
+    color: titan.command.Rgba,
     lit: bool,
-    lit_color: ymui.command.Rgba,
+    lit_color: titan.command.Rgba,
 ) Error!void {
-    const declaration = ymui.element.box_declaration(ctx, .{
+    const declaration = titan.element.box_declaration(ctx, .{
         .width = .{ .fixed = place.width },
         .height = .{ .fixed = place.height },
         .fill = .muted,
@@ -421,11 +421,11 @@ fn place_label(
     key: u32,
     text: []const u8,
     left: f32,
-    size: ymui.metrics.Size,
+    size: titan.metrics.Size,
     role: TextRole,
     color: ColorToken,
 ) Error!void {
-    var declaration = ymui.element.box_declaration(ctx, .{
+    var declaration = titan.element.box_declaration(ctx, .{
         .width = .{ .fixed = size.width + left },
         .height = .{ .fixed = size.height },
         .clip_x = true,
@@ -433,7 +433,7 @@ fn place_label(
     declaration.layout.padding.left = @intFromFloat(@round(left));
     const id = try ctx.make_id(@src(), .{ .number = key });
     try ctx.open(id, declaration, .{});
-    _ = try ymui.label(ctx, @src(), text, .{
+    _ = try titan.label(ctx, @src(), text, .{
         .key = .{ .number = key },
         .role = role,
         .color = color,
@@ -443,7 +443,7 @@ fn place_label(
 }
 
 /// The theme's `token` at `alpha`.
-fn faded(ctx: *const Context, token: ColorToken, alpha: u8) ymui.command.Rgba {
+fn faded(ctx: *const Context, token: ColorToken, alpha: u8) titan.command.Rgba {
     const base = ctx.rgba_of(token);
     return .{
         .r = @intFromFloat(@round(std.math.clamp(base.r, 0, 255))),

@@ -5,19 +5,19 @@
 //! into the regions; this file only sizes and opens them.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const dock = @import("dock.zig");
 
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
-const ColorToken = ymui.command.ColorToken;
-const Rect = ymui.metrics.Rect;
+const kit = titan.components;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
+const ColorToken = titan.command.ColorToken;
+const Rect = titan.metrics.Rect;
 const assert = std.debug.assert;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 /// A side card that a toggle shows or hides.
 pub const Side = enum(u8) { left, right };
@@ -76,7 +76,7 @@ pub const Sizes = struct {
         .title_pad_left = 8,
         .title_pad_right = 3,
         .chip = 24,
-        .toggle = ymui.IconButton.DEFAULT_SIDE,
+        .toggle = titan.IconButton.DEFAULT_SIDE,
         .crumb_max = 320,
         .crumb_separator = 12,
         .crumb_branch_min_width = 680,
@@ -153,9 +153,9 @@ pub const Panels = struct {
             const box = panel_splitter_rect(side, sizes.*, live, window, scale) orelse continue;
             const current = if (side == .left) live.sidebar else live.right;
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(side) });
-            const target: ymui.context.Target = .{ .id = id, .box = box };
+            const target: titan.context.Target = .{ .id = id, .box = box };
             const captured = ctx.capture == id;
-            _ = ymui.drag.source(ctx, @src(), target, .splitter, .horizontal);
+            _ = titan.drag.source(ctx, @src(), target, .splitter, .horizontal);
             if (ctx.hovered(target) or ctx.capture == id) ctx.extras.pointer = .resize_horizontal;
             if (ctx.drag.owner != id) continue;
             if (!captured) panels.grab_width = current;
@@ -332,7 +332,7 @@ pub fn place(
     tree: *const dock.Tree,
     sizes: Sizes,
     panels: *const Panels,
-    size: ymui.metrics.Size,
+    size: titan.metrics.Size,
     maxed: bool,
 ) Placed {
     const gap = sizes.gap;
@@ -367,7 +367,7 @@ pub fn place_float(
     tree: *const dock.Tree,
     root: dock.Index,
     sizes: Sizes,
-    size: ymui.metrics.Size,
+    size: titan.metrics.Size,
 ) Placed {
     const gap = sizes.gap;
     var placed: Placed = .{ .sides = .{ .center = root } };
@@ -458,10 +458,13 @@ pub fn dock_splitters(
         if (room <= 1) continue;
         const id = try ctx.make_id(@src(), .{ .number = number });
         const box = dock_splitter_rect(joint.axis, area, first, sizes.gap, grip);
-        const target: ymui.context.Target = .{ .id = id, .box = box };
+        const target: titan.context.Target = .{ .id = id, .box = box };
         const captured = ctx.capture == id;
-        const drag_axis: ymui.drag.Axis = if (joint.axis == .horizontal) .horizontal else .vertical;
-        _ = ymui.drag.source(ctx, @src(), target, .splitter, drag_axis);
+        const drag_axis: titan.drag.Axis = if (joint.axis == .horizontal)
+            .horizontal
+        else
+            .vertical;
+        _ = titan.drag.source(ctx, @src(), target, .splitter, drag_axis);
         if (ctx.hovered(target) or ctx.capture == id) {
             ctx.extras.pointer = if (joint.axis == .horizontal)
                 .resize_horizontal
@@ -494,7 +497,7 @@ fn panel_splitter_rect(
     side: Side,
     sizes: Sizes,
     live: Widths,
-    window: ymui.metrics.Size,
+    window: titan.metrics.Size,
     scale: f32,
 ) ?Rect {
     const current = if (side == .left) live.sidebar else live.right;
@@ -616,7 +619,7 @@ pub fn drop_hints(frame_metrics: *const Metrics, rect: Rect) std.EnumArray(Drop,
 
 /// Edge drop zone for a pointer inside `rect` outside the center hint cross.
 /// The outer quarter on each side picks the nearest edge; the neutral interior returns null.
-pub fn edge_drop(rect: Rect, point: ymui.event.Point) ?Drop {
+pub fn edge_drop(rect: Rect, point: titan.event.Point) ?Drop {
     if (!rect.contains(point) or rect.width <= 0 or rect.height <= 0) return null;
     const edges = [_]struct { drop: Drop, frac: f32 }{
         .{ .drop = .left, .frac = (point.x - rect.x) / rect.width },
@@ -658,7 +661,7 @@ pub fn drop_area(rect: Rect, drop: Drop) Rect {
 /// Opens the frame: a column with the gap around it. `frame_end` closes it. The gutters take
 /// the tab strip color: the window background outside the panes is one surface.
 pub fn frame_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
-    _ = try ymui.column_begin(ctx, src, .{
+    _ = try titan.column_begin(ctx, src, .{
         .tag = "app",
         .width = .grow,
         .height = .grow,
@@ -668,12 +671,12 @@ pub fn frame_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
 }
 
 pub fn frame_end(ctx: *Context) void {
-    ymui.column_end(ctx);
+    titan.column_end(ctx);
 }
 
 /// Opens the row of the cards under the title strip. `cards_end` closes it.
 pub fn cards_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
-    _ = try ymui.row_begin(ctx, src, .{
+    _ = try titan.row_begin(ctx, src, .{
         .tag = "cards",
         .width = .grow,
         .height = .grow,
@@ -682,7 +685,7 @@ pub fn cards_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
 }
 
 pub fn cards_end(ctx: *Context) void {
-    ymui.row_end(ctx);
+    titan.row_end(ctx);
 }
 
 /// Opens the card of `region` (the sidebar, the center or the right pane), `width` wide (the
@@ -696,7 +699,7 @@ pub fn card_begin(
 ) Error!void {
     assert(region != .title);
     const cells = ctx.metrics.unit == .cell;
-    var options: ymui.element.BoxOptions = .{
+    var options: titan.element.BoxOptions = .{
         .key = .{ .number = @backingInt(region) },
         .tag = switch (region) {
             inline else => |each| @tagName(each) ++ "_card",
@@ -719,7 +722,7 @@ pub fn card_begin(
             options.border_sides = .{ .right = false, .top = false, .bottom = false };
         },
     };
-    _ = try ymui.box_begin(ctx, src, options);
+    _ = try titan.box_begin(ctx, src, options);
 }
 
 /// The painted body starts below the tab strip, or just below the title for the sidebar.
@@ -729,7 +732,7 @@ pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
 
 /// Sidebar panel body: grounded panel surface (`.surface`) with optional `pane_border`.
 pub fn sidebar_body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
-    _ = try ymui.column_begin(ctx, src, .{
+    _ = try titan.column_begin(ctx, src, .{
         .width = .grow,
         .height = .grow,
         .fill = .surface,
@@ -741,7 +744,7 @@ pub fn sidebar_body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!voi
 }
 
 pub fn pane_body_begin(ctx: *Context, src: std.lang.SourceLocation, top_edge: bool) Error!void {
-    _ = try ymui.column_begin(ctx, src, .{
+    _ = try titan.column_begin(ctx, src, .{
         .width = .grow,
         .height = .grow,
         .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .surface,
@@ -755,7 +758,7 @@ pub fn pane_body_begin(ctx: *Context, src: std.lang.SourceLocation, top_edge: bo
 }
 
 pub fn card_end(ctx: *Context) void {
-    ymui.box_end(ctx);
+    titan.box_end(ctx);
 }
 
 /// The card outer outline configuration for themes that define `pane_border`.
@@ -783,7 +786,7 @@ pub fn card_outline(ctx: *const Context) CardOutline {
 }
 
 /// Bounds of a filled circle centered at `(cx, cy)` with diameter `diameter`.
-pub fn dot_rect(cx: f32, cy: f32, diameter: f32) ymui.metrics.Rect {
+pub fn dot_rect(cx: f32, cy: f32, diameter: f32) titan.metrics.Rect {
     const d = @max(diameter, 1);
     return .{ .x = cx - d / 2, .y = cy - d / 2, .width = d, .height = d };
 }
@@ -1025,7 +1028,7 @@ test "frame layout: frames_text, tiles_text, dot and draw_debug" {
     const gpa = std.testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer t.deinit();
     var harness = struct {
         stats: *const DebugStats,

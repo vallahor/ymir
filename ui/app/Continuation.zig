@@ -4,13 +4,13 @@
 
 const Continuation = @This();
 const std = @import("std");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const wire = @import("ymir_client").wire;
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Context = titan.Context;
+const Error = titan.context.Error;
 
 pub const LABEL_BYTES_MAX: u32 = 128;
 pub const PROMPT_BYTES_MAX: u32 = 2048;
@@ -136,15 +136,15 @@ pub fn draw(
         .rounded(.card));
     defer card.end(ctx);
 
-    const title_color: ymui.command.ColorToken = if (c.waiting) .warning else .text;
+    const title_color: titan.command.ColorToken = if (c.waiting) .warning else .text;
     if (split) {
-        _ = try ymui.label(ctx, @src(), title, .{
+        _ = try titan.label(ctx, @src(), title, .{
             .tag = "continuation_title",
             .role = .small,
             .color = title_color,
             .wrap = .none,
         });
-        _ = try ymui.label(ctx, @src(), time_text, .{
+        _ = try titan.label(ctx, @src(), time_text, .{
             .tag = "continuation_time",
             .role = .small,
             .color = .muted,
@@ -165,15 +165,15 @@ pub fn draw(
         full_prompt[0..nl]
     else
         full_prompt;
-    const prompt_id = try ymui.label(ctx, @src(), first_line, .{
+    const prompt_id = try titan.label(ctx, @src(), first_line, .{
         .tag = "continuation_prompt",
         .role = .small,
         .color = .muted,
         .wrap = .none,
     });
     if (full_prompt.len > 0) {
-        const hit = try ymui.element.interact(ctx, @src(), prompt_id, .{});
-        if (hit.hovered) try ymui.Tooltip.new(prompt_id).text(full_prompt).side(.above).show(ctx);
+        const hit = try titan.element.interact(ctx, @src(), prompt_id, .{});
+        if (hit.hovered) try titan.Tooltip.new(prompt_id).text(full_prompt).side(.above).show(ctx);
     }
 
     var widths: [ops.len]f32 = undefined;
@@ -190,7 +190,7 @@ pub fn draw(
         while (index < ops.len) : (index += 1) {
             if (row_x > 0 and row_x + widths[index] > inner_w) break;
             const op = ops[index];
-            const pressed = try ymui.Button.draw(ctx, @src(), op.label(), .{
+            const pressed = try titan.Button.draw(ctx, @src(), op.label(), .{
                 .key = .{ .number = index },
                 .tag = op.tag(),
                 .size = .default,

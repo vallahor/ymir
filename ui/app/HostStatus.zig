@@ -1,8 +1,8 @@
 //! Connection state and controls shown above the composer.
 const HostStatus = @This();
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
 
 pub const State = enum {
@@ -62,7 +62,7 @@ fn has_button(state: State) bool {
 }
 /// The height that `draw` takes in a pixel frame, with its space below: the frame takes it
 /// from the timeline, so the composer under the strip stays inside the window.
-pub fn height(status: *const HostStatus, ctx: *const ymui.Context) f32 {
+pub fn height(status: *const HostStatus, ctx: *const titan.Context) f32 {
     const metrics = &ctx.metrics;
     if (metrics.unit != .pixel) return 0;
     const heading = title(status.state) orelse return 0;
@@ -73,7 +73,7 @@ pub fn height(status: *const HostStatus, ctx: *const ymui.Context) f32 {
     return @max(text, button) + 2 * metrics.gap(.xs) + metrics.gap(.sm);
 }
 
-pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
+pub fn draw(status: *HostStatus, ctx: *titan.Context) titan.context.Error!void {
     const heading = title(status.state) orelse return;
     var tree = elements.open(ctx);
     defer tree.close();
@@ -89,12 +89,12 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
         _ = slot.child(elements.text(detail).whitespace_nowrap().text_color(.muted));
     }
     const text_slot = try row.lower_id(ctx, slot);
-    try ymui.Tooltip.new(text_slot)
+    try titan.Tooltip.new(text_slot)
         .text(if (detail.len > 0) detail else heading)
         .side(.above)
         .show(ctx);
     switch (status.state) {
-        .failed, .retrying => if (try ymui.Button.wide(ctx, @src(), "Retry", .{
+        .failed, .retrying => if (try titan.Button.wide(ctx, @src(), "Retry", .{
             .tag = "host_retry",
         })) {
             status.action = .retry;
@@ -105,13 +105,13 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
                 "Restart: its sessions reconnect"
             else
                 "Restart host";
-            if (try ymui.Button.wide(ctx, @src(), label, .{ .tag = "host_restart" })) {
+            if (try titan.Button.wide(ctx, @src(), label, .{ .tag = "host_restart" })) {
                 if (status.confirm) status.action = .restart;
                 status.confirm = !status.confirm;
                 ctx.refresh(@src());
             }
         },
-        .observing => if (try ymui.Button.wide(ctx, @src(), "Fork", .{
+        .observing => if (try titan.Button.wide(ctx, @src(), "Fork", .{
             .tag = "host_fork",
         })) {
             status.action = .fork;
@@ -125,15 +125,15 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
 test "host status: stale strip requires confirm click before requesting restart" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
     defer t.deinit();
 
     var status: HostStatus = .{ .state = .stale };
     const Screen = struct {
         status: *HostStatus,
-        pub fn run(self: *@This(), c: *ymui.Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
             try self.status.draw(c);
         }
     };
@@ -168,16 +168,16 @@ test "host status: stale strip requires confirm click before requesting restart"
 test "host status: observing strip renders Fork button and emits fork action" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
     defer t.deinit();
 
     var status: HostStatus = .{ .state = .observing };
     status.set_detail("Open in another window (pid 4242). Fork to edit a writable copy.");
     const Screen = struct {
         status: *HostStatus,
-        pub fn run(self: *@This(), c: *ymui.Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
             try self.status.draw(c);
         }
     };

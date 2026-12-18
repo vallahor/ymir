@@ -1,7 +1,7 @@
 //! Tests for dialog helpers, key navigation, typing guard, pending cancels, and attention alerts.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const card_file = @import("card.zig");
@@ -10,8 +10,8 @@ const dialogs = @import("dialogs.zig");
 const testing = std.testing;
 const wire = ymir_client.wire;
 const App = app_file.App;
-const Context = ymui.Context;
-const KeyEvent = ymui.event.Key;
+const Context = titan.Context;
+const KeyEvent = titan.event.Key;
 
 // reference: src/gui/app_notify_test.odin:7
 test "dialogs notify: first look is silent" {
@@ -193,7 +193,7 @@ test "dialogs: widget mapping, typing guard, capture, focus, and blur" {
     ctx.focus = @fromBackingInt(@intCast(42));
     var armed = true;
     dialogs.dialog_blur(ctx, &armed);
-    try testing.expectEqual(@as(ymui.Id, @fromBackingInt(@intCast(42))), ctx.focus);
+    try testing.expectEqual(@as(titan.Id, @fromBackingInt(@intCast(42))), ctx.focus);
     try testing.expect(!armed);
 }
 
@@ -288,7 +288,7 @@ test "dialogs: editor prefill, queue counter, overflow hint, and button layout" 
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
     _ = try t.settle(ctx, &app);
@@ -313,7 +313,7 @@ test "dialogs: editor prefill, queue counter, overflow hint, and button layout" 
         placed_x: f32 = 0,
         after_x: f32 = 0,
 
-        pub fn run(self: *@This(), c: *Context) ymui.context.Error!void {
+        pub fn run(self: *@This(), c: *Context) titan.context.Error!void {
             self.w = dialogs.button_width(c, "Save", "⌘↵", 1.0);
             var rx: f32 = 400;
             const placed = dialogs.place_button(c, 100, 28, &rx, "Save", "⌘↵", 1.0);
@@ -322,7 +322,7 @@ test "dialogs: editor prefill, queue counter, overflow hint, and button layout" 
         }
     };
     var probe: Probe = .{};
-    _ = try ymui.renderer.run_frame(ctx, &t, &probe);
+    _ = try titan.renderer.run_frame(ctx, &t, &probe);
     try testing.expect(probe.w > 0);
     try testing.expectEqual(@as(f32, 400 - probe.w), probe.placed_x);
     try testing.expectEqual(@as(f32, 400 - probe.w - 8), probe.after_x);

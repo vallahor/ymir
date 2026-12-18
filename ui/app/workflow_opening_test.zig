@@ -1,7 +1,7 @@
 //! Unit tests for the pinned WorkflowOpeningBlock in workflow subagent views.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const client = @import("ymir_client");
 const App = @import("app.zig").App;
 const workflow_opening = @import("workflow_opening.zig");
@@ -9,17 +9,17 @@ const subagent_tabs = @import("subagent_tabs.zig");
 
 const T = std.testing;
 const gpa = T.allocator;
-const Testing = ymui.testing.Testing;
-const Icon = ymui.command.Icon;
-const Rgba = ymui.command.Rgba;
+const Testing = titan.testing.Testing;
+const Icon = titan.command.Icon;
+const Rgba = titan.command.Rgba;
 
-fn drawn_in(ctx: *ymui.Context, tag: []const u8, expected: []const u8) !bool {
+fn drawn_in(ctx: *titan.Context, tag: []const u8, expected: []const u8) !bool {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     const box = ctx.box_of(id) orelse return error.TagNotFound;
     for (ctx.commands.items) |c| {
         if (c.kind != .text) continue;
         if (!std.mem.eql(u8, expected, ctx.event_text(c.kind.text.text))) continue;
-        const center: ymui.metrics.Point = .{
+        const center: titan.metrics.Point = .{
             .x = c.box.x + c.box.width / 2,
             .y = c.box.y + c.box.height / 2,
         };
@@ -28,13 +28,13 @@ fn drawn_in(ctx: *ymui.Context, tag: []const u8, expected: []const u8) !bool {
     return false;
 }
 
-fn drawn_color_in(ctx: *ymui.Context, tag: []const u8, expected: []const u8) !?Rgba {
+fn drawn_color_in(ctx: *titan.Context, tag: []const u8, expected: []const u8) !?Rgba {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     const box = ctx.box_of(id) orelse return error.TagNotFound;
     for (ctx.commands.items) |c| {
         if (c.kind != .text) continue;
         if (!std.mem.eql(u8, expected, ctx.event_text(c.kind.text.text))) continue;
-        const center: ymui.metrics.Point = .{
+        const center: titan.metrics.Point = .{
             .x = c.box.x + c.box.width / 2,
             .y = c.box.y + c.box.height / 2,
         };
@@ -48,7 +48,7 @@ fn active_subagent_id(app: *const App) ?[]const u8 {
     return app.subagents.session_id(app.subagents.index_at(tab));
 }
 
-fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
+fn icons_in(ctx: *titan.Context, tag: []const u8, out: []Icon) ![]Icon {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     const box = ctx.box_of(id) orelse return error.TagNotFound;
     var count: usize = 0;
@@ -56,7 +56,7 @@ fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
         if (c.kind != .text or c.data == .none) continue;
         const data = ctx.data.items[@backingInt(c.data)];
         if (data.icon == .none) continue;
-        const center: ymui.metrics.Point = .{
+        const center: titan.metrics.Point = .{
             .x = c.box.x + c.box.width / 2,
             .y = c.box.y + c.box.height / 2,
         };
@@ -68,7 +68,7 @@ fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
     return out[0..count];
 }
 
-fn click_tag(t: *Testing, ctx: *ymui.Context, app: *App, tag: []const u8) !void {
+fn click_tag(t: *Testing, ctx: *titan.Context, app: *App, tag: []const u8) !void {
     try t.click_tag(ctx, tag);
     _ = try t.settle(ctx, app);
 }
@@ -115,7 +115,7 @@ fn load_subagent_messages(
 test "workflow opening: header title, settled counter, status badge, phases and unphased members" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -254,7 +254,7 @@ test "workflow opening: header title, settled counter, status badge, phases and 
 test "workflow opening: clicking a member row opens that subagent thread" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -290,7 +290,7 @@ test "workflow opening: clicking a member row opens that subagent thread" {
 test "workflow opening: long script folds and toggles; short script renders inline" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -360,7 +360,7 @@ test "workflow opening: long script folds and toggles; short script renders inli
 test "workflow opening: stays pinned outside timeline pagination and works in cell metrics" {
     var app: App = .init(gpa);
     defer app.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
@@ -413,7 +413,7 @@ test "workflow opening: stays pinned outside timeline pagination and works in ce
     try T.expect(std.mem.find(u8, t.recorded(), "Latest workflow output line.") != null);
 
     // Verify cell metrics layout also renders cleanly without overlap.
-    const cell_ctx = try ymui.Context.create(gpa, .{});
+    const cell_ctx = try titan.Context.create(gpa, .{});
     defer cell_ctx.destroy(gpa);
     var cell_t: Testing = .init(gpa, .cells(120, 40));
     defer cell_t.deinit();
@@ -457,7 +457,7 @@ test "workflow opening: overflowing cell metrics and short terminals do not pani
     // Tall workflow in standard 80x24 cell terminal: natural height overflows timeline_lines on
     // frame 1b before settling; must not panic and must clamp opening height.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .cells(80, 24));
         defer t.deinit();
@@ -472,7 +472,7 @@ test "workflow opening: overflowing cell metrics and short terminals do not pani
 
     // Short terminal (80x8, where 0 < center.timeline_lines < 4): clamped and bounded.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .cells(80, 8));
         defer t.deinit();
@@ -486,7 +486,7 @@ test "workflow opening: overflowing cell metrics and short terminals do not pani
 
     // Extremely short terminal (80x6, where center.timeline_lines may be 0): no panic or overflow.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .cells(80, 6));
         defer t.deinit();
@@ -500,7 +500,7 @@ test "workflow opening: overflowing cell metrics and short terminals do not pani
 
     // Short pixel viewport (height < 350): timeline keeps usable height.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .pixels(.{ .width = 800, .height = 240 }, 1));
         defer t.deinit();
@@ -513,7 +513,7 @@ test "workflow opening: overflowing cell metrics and short terminals do not pani
 }
 
 fn expect_clipped_text_in_card(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     needle: []const u8,
     viewport_width: f32,
 ) !void {
@@ -526,7 +526,7 @@ fn expect_clipped_text_in_card(
     try T.expect(script_box.x >= card_box.x - 0.5);
     try T.expect(script_box.x + script_box.width <= card_box.x + card_box.width + 0.5);
 
-    var stack: [32]ymui.metrics.Rect = undefined;
+    var stack: [32]titan.metrics.Rect = undefined;
     var depth: usize = 0;
     var found = false;
     for (ctx.commands.items) |c| {
@@ -577,7 +577,7 @@ test "workflow opening: long single-line script clips within card in narrow pixe
 
     // Narrow pixel viewport.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 600 }, 1));
         defer t.deinit();
@@ -587,7 +587,7 @@ test "workflow opening: long single-line script clips within card in narrow pixe
 
     // Narrow cell viewport.
     {
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, .cells(40, 24));
         defer t.deinit();

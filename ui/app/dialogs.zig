@@ -3,14 +3,14 @@
 //! attention notifications.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const state_file = @import("state.zig");
 
 const wire = ymir_client.wire;
 const Timeline = ymir_client.timeline.Timeline;
-const Context = ymui.Context;
-const KeyEvent = ymui.event.Key;
+const Context = titan.Context;
+const KeyEvent = titan.event.Key;
 const assert = std.debug.assert;
 
 pub const DIALOG_ROW: f32 = 26;
@@ -276,10 +276,10 @@ pub fn place_button(
     label: []const u8,
     keycap: []const u8,
     scale: f32,
-) ymui.metrics.Rect {
+) titan.metrics.Rect {
     const w = button_width(ctx, label, keycap, scale);
     cursor_x.* -= w;
-    const rect: ymui.metrics.Rect = .{ .x = cursor_x.*, .y = row_y, .width = w, .height = row_h };
+    const rect: titan.metrics.Rect = .{ .x = cursor_x.*, .y = row_y, .width = w, .height = row_h };
     cursor_x.* -= 8 * scale;
     return rect;
 }
@@ -292,9 +292,9 @@ pub fn draw_more(
     viewport_h: f32,
     content_h: f32,
     tag: []const u8,
-) ymui.context.Error!bool {
+) titan.context.Error!bool {
     if (scroll_offset.* >= content_h - viewport_h - 0.5) return false;
-    const clicked = try ymui.Button.draw(ctx, @src(), "more ▾", .{
+    const clicked = try titan.Button.draw(ctx, @src(), "more ▾", .{
         .tag = tag,
         .variant = .subtle,
         .size = .compact,
@@ -438,7 +438,7 @@ pub fn format_alert_body(
         .input => blk: {
             const prefix = "Needs your answer: ";
             const avail = buffer.len - prefix.len;
-            const clipped = ymui.markdown.clip_utf8(dialog_title, avail);
+            const clipped = titan.markdown.clip_utf8(dialog_title, avail);
             @memcpy(buffer[0..prefix.len], prefix);
             @memcpy(buffer[prefix.len .. prefix.len + clipped.len], clipped);
             break :blk buffer[0 .. prefix.len + clipped.len];
@@ -524,7 +524,7 @@ pub const AlertNotice = struct {
         background: bool,
     ) AlertNotice {
         var out: AlertNotice = .{ .kind = kind, .background = background };
-        const clipped_title = ymui.markdown.clip_utf8(project_title, out.title_bytes.len);
+        const clipped_title = titan.markdown.clip_utf8(project_title, out.title_bytes.len);
         @memcpy(out.title_bytes[0..clipped_title.len], clipped_title);
         out.title_len = @intCast(clipped_title.len);
         const body_text = format_alert_body(&out.body_bytes, kind, dialog_title);

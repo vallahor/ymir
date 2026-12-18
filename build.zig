@@ -1512,7 +1512,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
-            .{ .name = "ymui", .module = ymui },
             .{ .name = "titan", .module = titan },
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "native_subscription", .module = native_subscription },
@@ -1525,7 +1524,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
-            .{ .name = "ymui", .module = ymui_test },
             .{ .name = "titan", .module = titan_test },
             .{ .name = "ymir_client", .module = shared_ui.client_test },
             .{ .name = "native_subscription", .module = native_subscription },
@@ -1542,7 +1540,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
-            .{ .name = "ymui", .module = ymui },
+            .{ .name = "titan", .module = titan },
             .{ .name = "ymir_app", .module = app },
             .{ .name = "ymir_client", .module = shared_ui.client },
         },

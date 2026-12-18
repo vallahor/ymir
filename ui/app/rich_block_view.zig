@@ -1,14 +1,14 @@
 //! Draw parsed reply fences with the client kit. No wire or file access.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const rich_block = @import("rich_block.zig");
-const Context = ymui.Context;
-const Canvas = ymui.Canvas;
-const plot = ymui.plot;
-const chart = ymui.chart;
-const Table = ymui.table;
-const Color = ymui.command.ColorToken;
-const elements = ymui.elements;
+const Context = titan.Context;
+const Canvas = titan.Canvas;
+const plot = titan.plot;
+const chart = titan.chart;
+const Table = titan.table;
+const Color = titan.command.ColorToken;
+const elements = titan.elements;
 const div = elements.div;
 
 pub const CACHE_ENTRIES_MAX = 64;
@@ -83,12 +83,12 @@ pub fn height(ctx: *const Context, width: f32, info: rich_block.Info) f32 {
 /// The source span belongs to the frame that asked for the PNG.
 pub const ExportRequest = struct {
     info: rich_block.Info,
-    source: ymui.event.Span,
-    size: ymui.metrics.Size,
+    source: titan.event.Span,
+    size: titan.metrics.Size,
 };
 
 pub const Options = struct {
-    key: ymui.id.Key = .none,
+    key: titan.id.Key = .none,
     width: f32,
     height: f32,
     source: []const u8,
@@ -112,7 +112,7 @@ pub const WheelRouter = struct {
     }
 
     /// The outer list sees the events first. Keep inner wheels out of that list only.
-    pub fn mask_outer(router: *WheelRouter, ctx: *Context, outer: ymui.Id) Mask {
+    pub fn mask_outer(router: *WheelRouter, ctx: *Context, outer: titan.Id) Mask {
         var mask: Mask = .empty;
         defer router.count = 0;
         const viewport = ctx.box_of(outer) orelse return mask;
@@ -126,7 +126,7 @@ pub const WheelRouter = struct {
                 switch (item.kind) {
                     .table => {
                         if (!event.data.wheel.mods.is_none()) continue;
-                        const down, _ = ymui.scroll.wheel_axes(event.data.wheel);
+                        const down, _ = titan.scroll.wheel_axes(event.data.wheel);
                         if (!std.math.isFinite(down) or down == 0) continue;
                         const can_move = (down < 0 and item.can_up) or
                             (down > 0 and item.can_down);
@@ -153,14 +153,14 @@ pub const WheelRouter = struct {
 };
 
 const WheelTarget = struct {
-    id: ymui.Id,
+    id: titan.Id,
     kind: enum { table, chart },
     can_up: bool = false,
     can_down: bool = false,
 };
 
 pub const DrawResult = struct {
-    card: ymui.Id,
+    card: titan.Id,
     wheel: ?WheelTarget = null,
 };
 
@@ -170,7 +170,7 @@ pub fn draw(
     src: std.lang.SourceLocation,
     parsed: *const rich_block.Result,
     options: Options,
-) ymui.context.Error!DrawResult {
+) titan.context.Error!DrawResult {
     const card = try ctx.make_id(src, options.key);
     var tree = elements.open(ctx);
     defer tree.close();
@@ -219,17 +219,17 @@ pub fn draw(
         .failed => try cannot_draw(ctx), // Only possible on allocation failure after eviction.
     }
     if (caption.len > 0) {
-        _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+        _ = try titan.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
     }
     return .{ .card = card, .wheel = wheel };
 }
 
 fn toolbar(
     ctx: *Context,
-    card: ymui.Id,
+    card: titan.Id,
     options: Options,
     extent: f32,
-) ymui.context.Error!bool {
+) titan.context.Error!bool {
     const tab = try ctx.tab_stop(card, .stop, 0);
     const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
     const row = try ctx.make_id(@src(), .none);
@@ -239,20 +239,20 @@ fn toolbar(
         .items_center());
     defer open_row.end(ctx);
     const copy_src = @src();
-    const copy_id = ymui.id.make(row, copy_src, .none);
+    const copy_id = titan.id.make(row, copy_src, .none);
     const export_src = @src();
-    const export_id = ymui.id.make(row, export_src, .none);
+    const export_id = titan.id.make(row, export_src, .none);
     const active = ctx.capture == copy_id or ctx.focus == copy_id or
         ctx.capture == export_id or ctx.focus == export_id;
     if (!hovered and !tab.focused and !options.focus and !active) return false;
     try open_row.lower(ctx, div().w(.grow).h(.grow));
-    const clicked = try ymui.Button.wide(ctx, copy_src, "Copy", .{
+    const clicked = try titan.Button.wide(ctx, copy_src, "Copy", .{
         .tag = "copy_rich_block",
         .size = .compact,
     });
     if (clicked or tab.activated) try ctx.copy(options.source);
     if (options.export_request == null) return false;
-    return ymui.Button.wide(ctx, export_src, "Export PNG", .{
+    return titan.Button.wide(ctx, export_src, "Export PNG", .{
         .tag = "export_rich_block",
         .size = .compact,
     });
@@ -290,16 +290,16 @@ fn sample_caption(parsed: *const rich_block.Result, buffer: *[64]u8) []const u8 
     return std.mem.print(buffer, "{d} of {d} points", .{ kept, total }) catch unreachable;
 }
 
-fn as_context_error(err: DrawError) ?ymui.context.Error {
-    inline for (@typeInfo(ymui.context.Error).error_set.error_names.?) |name| {
-        const cause = @field(ymui.context.Error, name);
+fn as_context_error(err: DrawError) ?titan.context.Error {
+    inline for (@typeInfo(titan.context.Error).error_set.error_names.?) |name| {
+        const cause = @field(titan.context.Error, name);
         if (err == cause) return cause;
     }
     return null;
 }
 
-fn cannot_draw(ctx: *Context) ymui.context.Error!void {
-    _ = try ymui.label(ctx, @src(), "Cannot draw this data", .{ .color = .muted });
+fn cannot_draw(ctx: *Context) titan.context.Error!void {
+    _ = try titan.label(ctx, @src(), "Cannot draw this data", .{ .color = .muted });
 }
 
 const Domain = struct {
@@ -328,7 +328,7 @@ const ChartValues = [rich_block.POINTS_PER_SERIES_MAX]f64;
 
 fn draw_chart(
     ctx: *Context,
-    card: ymui.Id,
+    card: titan.Id,
     spec: rich_block.ChartSpec,
     extent: f32,
 ) DrawError!?WheelTarget {
@@ -387,7 +387,7 @@ fn draw_chart(
         },
     };
     const chart_src = @src();
-    const id = ymui.id.make(card, chart_src, .none);
+    const id = titan.id.make(card, chart_src, .none);
     const x_scalable = spec.x.kind != .category and domain.x.start < domain.x.end;
     const y_scalable = spec.y.kind != .category and domain.y.start < domain.y.end;
     const zoomable = (spec.kind == .line or spec.kind == .scatter) and (x_scalable or y_scalable);
@@ -415,9 +415,9 @@ fn draw_chart(
 fn chart_tooltip(
     ctx: *Context,
     spec: rich_block.ChartSpec,
-    id: ymui.Id,
+    id: titan.Id,
     hit: chart.Hit,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     const request = if (ctx.tooltip_request) |*ask| ask else return;
     if (request.owner != id or hit.series >= spec.series.len) return;
     const picked = spec.series[hit.series].points;
@@ -469,7 +469,7 @@ fn pie_tip(
     points: []const rich_block.Point,
     index: u16,
     width: f32,
-) ymui.context.Error!ymui.event.Span {
+) titan.context.Error!titan.event.Span {
     std.debug.assert(points.len <= rich_block.POINTS_PER_SERIES_MAX and index < points.len);
     const grouped = index + 1 == PIE_SLICES_MAX and points.len > PIE_SLICES_MAX;
     var total: f128 = 0;
@@ -574,7 +574,7 @@ const HeatGrid = struct {
     ) DrawError!void {
         const ctx = parent.ctx;
         const id = try ctx.make_id(@src(), .{ .number = start });
-        var decl = ymui.element.box_declaration(ctx, .{
+        var decl = titan.element.box_declaration(ctx, .{
             .width = .{ .fixed = screen.width },
             .height = .{ .fixed = screen.height },
         });
@@ -635,7 +635,7 @@ const ChartView = struct {
     area: Canvas.Rect = .{},
     drag: ?Canvas.Point = null,
 
-    fn input(view: *ChartView, ctx: *Context, id: ymui.Id) void {
+    fn input(view: *ChartView, ctx: *Context, id: titan.Id) void {
         const target = ctx.target_of(id) orelse return;
         if (view.area.width <= 0 or view.area.height <= 0) return;
         if (ctx.capture != id) view.drag = null;
@@ -822,11 +822,11 @@ fn sample(points: []const rich_block.Point, index: usize, count: usize) rich_blo
     return points[if (count == 1) 0 else index * (points.len - 1) / (count - 1)];
 }
 
-fn cell_text(ctx: *Context, text: []const u8, color: Color) ymui.context.Error!void {
-    _ = try ymui.label(ctx, @src(), text, .{ .color = color, .wrap = .none });
+fn cell_text(ctx: *Context, text: []const u8, color: Color) titan.context.Error!void {
+    _ = try titan.label(ctx, @src(), text, .{ .color = color, .wrap = .none });
 }
 
-fn draw_cell_chart(ctx: *Context, spec: rich_block.ChartSpec, width: f32) ymui.context.Error!void {
+fn draw_cell_chart(ctx: *Context, spec: rich_block.ChartSpec, width: f32) titan.context.Error!void {
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
         .tag("rich_chart").w(.grow));
     defer column.end(ctx);
@@ -860,7 +860,7 @@ fn cell_series(
     columns: u16,
     color: Color,
     join: bool,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     const points = series.points;
     std.debug.assert(points.len <= rich_block.POINTS_PER_SERIES_MAX);
     if (points.len == 0 or columns == 0) return;
@@ -917,7 +917,7 @@ fn cell_bar(
     limit: f64,
     columns: u16,
     color: Color,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     var value_buffer: [plot.LABEL_BYTES_MAX]u8 = undefined;
     const name = plot.fit_text(ctx, .ui, title, @floatFromInt(columns / 3));
     const text = number(value, &value_buffer);
@@ -933,7 +933,7 @@ fn cell_bar(
     try cell_text(ctx, writer.buffered(), color);
 }
 
-fn cell_bars(ctx: *Context, spec: rich_block.ChartSpec, columns: u16) ymui.context.Error!void {
+fn cell_bars(ctx: *Context, spec: rich_block.ChartSpec, columns: u16) titan.context.Error!void {
     var limit: f64 = 0;
     for (spec.series) |series| {
         std.debug.assert(series.points.len <= rich_block.POINTS_PER_SERIES_MAX);
@@ -958,7 +958,7 @@ fn cell_histogram(
     ctx: *Context,
     histogram: rich_block.Histogram,
     columns: u16,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     if (histogram.values.len == 0) return;
     std.debug.assert(histogram.values.len <= rich_block.POINTS_PER_SERIES_MAX);
     var low: f64 = histogram.values[0];
@@ -987,7 +987,7 @@ fn cell_histogram(
     }
 }
 
-fn cell_pie(ctx: *Context, spec: rich_block.ChartSpec) ymui.context.Error!void {
+fn cell_pie(ctx: *Context, spec: rich_block.ChartSpec) titan.context.Error!void {
     const points = spec.series[0].points;
     std.debug.assert(points.len <= rich_block.POINTS_PER_SERIES_MAX);
     var total: f128 = 0;
@@ -1004,7 +1004,7 @@ fn cell_pie(ctx: *Context, spec: rich_block.ChartSpec) ymui.context.Error!void {
     }
 }
 
-fn cell_heatmap(ctx: *Context, spec: rich_block.ChartSpec, columns: u16) ymui.context.Error!void {
+fn cell_heatmap(ctx: *Context, spec: rich_block.ChartSpec, columns: u16) titan.context.Error!void {
     const values = spec.heatmap.?.values;
     const width = spec.x.categories.len;
     const rows = spec.y.categories.len;
@@ -1102,7 +1102,7 @@ fn draw_table(
     ctx: *Context,
     spec: rich_block.TableSpec,
     width: f32,
-) ymui.context.Error!?WheelTarget {
+) titan.context.Error!?WheelTarget {
     std.debug.assert(spec.columns.len <= rich_block.TABLE_COLUMNS_MAX);
     std.debug.assert(spec.row_count <= rich_block.TABLE_ROWS_MAX);
     var columns: [rich_block.TABLE_COLUMNS_MAX]Table.Column = undefined;

@@ -1,7 +1,7 @@
 //! The selection belongs to one file. Positions are bytes in the source, not the
 //! expanded tabs of the display. Copy never includes the gutter or patch markers.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const patch = @import("diff_patch.zig");
 
 pub const Position = struct {
@@ -55,8 +55,8 @@ pub const Selection = struct {
     pub fn copy(
         s: Selection,
         store: *const patch.Store,
-        ctx: *ymui.Context,
-    ) ymui.context.Error!void {
+        ctx: *titan.Context,
+    ) titan.context.Error!void {
         const first = @min(s.anchor.row, s.end.row);
         const last = @max(s.anchor.row, s.end.row);
         var bytes = try ctx.add_text("");
@@ -78,8 +78,8 @@ pub const Selection = struct {
         s: Selection,
         source: []const u8,
         lines: []const u32,
-        ctx: *ymui.Context,
-    ) ymui.context.Error!void {
+        ctx: *titan.Context,
+    ) titan.context.Error!void {
         if (lines.len < 2) return;
         const count: u32 = @intCast(lines.len - 1);
         const first = @min(s.anchor.row, s.end.row);
@@ -214,5 +214,5 @@ pub fn display_byte(source: []const u8, byte: u32) u32 {
 }
 
 pub fn word(source: []const u8, byte: u32) [2]u32 {
-    return ymui.selection.word_bounds(source, byte);
+    return titan.selection.word_bounds(source, byte);
 }

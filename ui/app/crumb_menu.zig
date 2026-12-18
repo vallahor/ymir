@@ -1,16 +1,16 @@
 //! Breadcrumb dropdown menus: project sessions (Open, Recent, New session) and session
 //! owners (Main, subagents, and optional fork parent lineage).
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const Tabs = @import("subagent_tabs.zig").Tabs;
 const Sizes = @import("frame_layout.zig").Sizes;
-const elements = ymui.elements;
+const elements = titan.elements;
 const div = elements.div;
-const ChoiceRow = ymui.components.ChoiceRow;
-const Context = ymui.Context;
-const Id = ymui.Id;
-const Error = ymui.context.Error;
+const ChoiceRow = titan.components.ChoiceRow;
+const Context = titan.Context;
+const Id = titan.Id;
+const Error = titan.context.Error;
 
 const ROWS_VISIBLE_MAX = 8;
 pub const PROJECT_MENU_ROWS: u32 = 8;
@@ -48,17 +48,17 @@ pub const ProjectInfo = struct {
 
 /// Places a menu above or below its anchor within the viewport (`app_header.odin:385`).
 pub fn menu_place(
-    anchor: ymui.metrics.Rect,
+    anchor: titan.metrics.Rect,
     width: f32,
     height: f32,
-    viewport: ymui.metrics.Size,
+    viewport: titan.metrics.Size,
     scale: f32,
-) ymui.metrics.Rect {
+) titan.metrics.Rect {
     const gap = 4 * scale;
     const edge = 8 * scale;
     const below = @max(0, viewport.height - (anchor.y + anchor.height + gap) - edge);
     const above = @max(0, anchor.y - gap - edge);
-    var rect: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = width, .height = height };
+    var rect: titan.metrics.Rect = .{ .x = 0, .y = 0, .width = width, .height = height };
     if (height <= below or below >= above) {
         rect.height = @min(height, below);
         rect.y = anchor.y + anchor.height + gap;
@@ -273,7 +273,7 @@ pub const Menu = struct {
         const est_h = @as(f32, @floatFromInt(est_rows)) * sizes.chip +
             est_gaps * row_gap + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
-        menu.card = try ymui.Overlay.new()
+        menu.card = try titan.Overlay.new()
             .origin(.{ .x = placed.x, .y = placed.y })
             .trap(true)
             .card(.{
@@ -287,7 +287,7 @@ pub const Menu = struct {
                 .radius = .round,
             })
             .begin(ctx, @src());
-        defer ymui.Overlay.end(ctx);
+        defer titan.Overlay.end(ctx);
         const count: u32 = @as(u32, subagents.count) + 1;
         menu.cursor = @min(menu.cursor, total_items - 1);
         const available = @max(0, placed.height - 2 * padding);
@@ -305,9 +305,9 @@ pub const Menu = struct {
             const row: u32 = @intCast(i);
             const main = row == 0;
             const name = if (main) "Main" else subagents.session_id(row - 1);
-            const key: ymui.id.Key = if (main) .none else .{ .text = name };
+            const key: titan.id.Key = if (main) .none else .{ .text = name };
             const id = try ctx.make_id(@src(), key);
-            const hit = try ymui.element.interact(ctx, @src(), id, .{
+            const hit = try titan.element.interact(ctx, @src(), id, .{
                 .tab = null,
                 .disabled = subagents.count == 0 and !btw_active,
             });
@@ -342,16 +342,16 @@ pub const Menu = struct {
                     div().at(@src()).tag("crumb_loading").w(.grow).p(.sm).gap(.sm).items_center(),
                 );
                 defer loading.end(ctx);
-                try ymui.components.Spinner.draw(ctx, @src(), .{
+                try titan.components.Spinner.draw(ctx, @src(), .{
                     .tag = "crumb_loading_spinner",
                     .size = .compact,
                 });
-                _ = try ymui.label(ctx, @src(), "Loading subagents…", .{
+                _ = try titan.label(ctx, @src(), "Loading subagents…", .{
                     .role = .small,
                     .color = .muted,
                 });
             } else {
-                _ = try ymui.components.EmptyState.new("No subagents")
+                _ = try titan.components.EmptyState.new("No subagents")
                     .variant(.compact)
                     .tag("crumb_empty")
                     .description("Start a subagent from chat to see it here.")
@@ -359,10 +359,10 @@ pub const Menu = struct {
             }
         }
         if (parent) |p| {
-            try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
+            try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
             const p_row = count;
             const pid = try ctx.make_id(@src(), .none);
-            const phit = try ymui.element.interact(ctx, @src(), pid, .{ .tab = null });
+            const phit = try titan.element.interact(ctx, @src(), pid, .{ .tab = null });
             var fbuf: [160]u8 = undefined;
             const label = std.mem.print(&fbuf, "forked from {s}", .{p.title}) catch "forked from";
             {
@@ -376,7 +376,7 @@ pub const Menu = struct {
                     .whitespace_nowrap()));
             }
             if (phit.hovered) {
-                try ymui.Tooltip.new(pid)
+                try titan.Tooltip.new(pid)
                     .text("Open the session this one was forked from")
                     .side(.above)
                     .show(ctx);
@@ -415,7 +415,7 @@ pub const Menu = struct {
         const est_h = @as(f32, @floatFromInt(total_rows)) * sizes.chip +
             est_gaps * row_gap + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
-        menu.card = try ymui.Overlay.new()
+        menu.card = try titan.Overlay.new()
             .origin(.{ .x = placed.x, .y = placed.y })
             .trap(true)
             .card(.{
@@ -429,11 +429,11 @@ pub const Menu = struct {
                 .radius = .round,
             })
             .begin(ctx, @src());
-        defer ymui.Overlay.end(ctx);
+        defer titan.Overlay.end(ctx);
 
         if (has_header) {
             try draw_project_header(ctx, width - 2 * padding, project_info);
-            try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
+            try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
         }
 
         menu.cursor = @min(menu.cursor, @as(u32, @intCast(entries.len)));
@@ -445,7 +445,7 @@ pub const Menu = struct {
                 try draw_menu_head(ctx, sizes, "Recent", "crumb_head_recent");
             }
             const id = try ctx.make_id(@src(), .{ .number = i });
-            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
             var tag_buf: [32]u8 = undefined;
             const tag = std.mem.print(&tag_buf, "crumb_project_row_{d}", .{i}) catch
                 "crumb_project_row";
@@ -469,10 +469,10 @@ pub const Menu = struct {
             if (hit.fired()) return menu.pick_project(ctx, row, entries);
         }
 
-        try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
+        try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
         const new_row: u32 = @intCast(entries.len);
         const nid = try ctx.make_id(@src(), .none);
-        const nhit = try ymui.element.interact(ctx, @src(), nid, .{ .tab = null });
+        const nhit = try titan.element.interact(ctx, @src(), nid, .{ .tab = null });
         var tree = elements.open(ctx);
         defer tree.close();
         try tree.lower(ctx, ChoiceRow.new(.{
@@ -508,7 +508,7 @@ fn draw_project_header(
     }
     var branch_buf: [128]u8 = undefined;
     if (info.branch.len > 0) {
-        const icon: ymui.command.Icon = .git_branch;
+        const icon: titan.command.Icon = .git_branch;
         const icon_w = icon.side(&ctx.metrics) + ctx.metrics.gap(.xs);
         const shown_branch = sidebar.fit_text(
             ctx,
@@ -535,11 +535,11 @@ fn draw_menu_head(ctx: *Context, sizes: Sizes, label: []const u8, tag: []const u
 }
 
 fn check_icon() elements.Element {
-    const icon: ymui.command.Icon = .check;
+    const icon: titan.command.Icon = .check;
     return elements.text(icon.glyph()).icon(icon);
 }
 
-fn inside(ctx: *Context, id: Id, point: ymui.metrics.Point) bool {
+fn inside(ctx: *Context, id: Id, point: titan.metrics.Point) bool {
     const rect = ctx.box_of(id) orelse return false;
     return rect.contains(point);
 }

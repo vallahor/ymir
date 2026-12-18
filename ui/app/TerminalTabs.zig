@@ -1,13 +1,13 @@
 //! The bounded terminal tab state, with input and screen text at the runtime boundary.
 const TerminalTabs = @This();
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
 const field_menu = @import("field_menu.zig");
 const search = @import("timeline_find_index.zig");
 const timeline_find = @import("timeline_find.zig");
-const Error = ymui.context.Error || Allocator.Error;
+const Error = titan.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
 pub const TABS_MAX = 3;
 const INPUT_BYTES_MAX = 16 << 10;
@@ -32,13 +32,13 @@ pub const Find = struct {
     hits: [search.HITS_MAX]search.Hit = undefined,
     count: u32 = 0,
     current: u32 = 0,
-    field: ymui.Id = .none,
+    field: titan.Id = .none,
 
     pub fn query_text(find: *const Find) []const u8 {
         return find.query[0..find.len];
     }
 
-    pub fn active_focus(find: *const Find, ctx: *const ymui.Context) bool {
+    pub fn active_focus(find: *const Find, ctx: *const titan.Context) bool {
         return find.shown and (find.focus or (find.field != .none and ctx.focus == find.field));
     }
 
@@ -67,14 +67,14 @@ pub const Find = struct {
         }
     }
 
-    fn step(find: *Find, ctx: *ymui.Context, direction: i2) void {
+    fn step(find: *Find, ctx: *titan.Context, direction: i2) void {
         if (find.count == 0) return;
         const count: i64 = find.count;
         find.current = @intCast(@mod(@as(i64, find.current) + direction, count));
         ctx.refresh(@src());
     }
 
-    fn close(find: *Find, ctx: *ymui.Context, view: ymui.Id) void {
+    fn close(find: *Find, ctx: *titan.Context, view: titan.Id) void {
         if (find.field != .none and ctx.focus == find.field) ctx.focus = view;
         find.shown = false;
         find.focus = false;
@@ -84,7 +84,7 @@ pub const Find = struct {
         ctx.refresh(@src());
     }
 
-    fn keys(find: *Find, ctx: *ymui.Context) i2 {
+    fn keys(find: *Find, ctx: *titan.Context) i2 {
         if (find.field == .none or ctx.focus != find.field) return 0;
         var direction: i2 = 0;
         for (ctx.frame_events()) |*event| {
@@ -116,10 +116,10 @@ pub const Find = struct {
 
     fn draw_bar(
         find: *Find,
-        ctx: *ymui.Context,
+        ctx: *titan.Context,
         text: []const u8,
-        view: ymui.Id,
-    ) ymui.context.Error!void {
+        view: titan.Id,
+    ) titan.context.Error!void {
         if (!find.shown) return;
         var direction = find.keys(ctx);
         if (!find.shown) return find.close(ctx, view);
@@ -135,10 +135,10 @@ pub const Find = struct {
             .border_color(.border_focus)
             .rounded(.card));
         defer bar.end(ctx);
-        const icon: ymui.command.Icon = .oct_search;
-        _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
-        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-        const edited = try ymui.TextField.new(.none).value(&buffer)
+        const icon: titan.command.Icon = .oct_search;
+        _ = try titan.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
+        var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+        const edited = try titan.TextField.new(.none).value(&buffer)
             .tag("terminal_find_query")
             .placeholder("Find in terminal")
             .placeholder_focused(true)
@@ -158,13 +158,13 @@ pub const Find = struct {
             if (find.count >= search.HITS_MAX) "+" else "",
         }) catch unreachable;
         const label = if (find.len == 0) "" else if (find.count == 0) "No results" else count_text;
-        if (label.len > 0) _ = try ymui.label(ctx, @src(), label, .{
+        if (label.len > 0) _ = try titan.label(ctx, @src(), label, .{
             .tag = "terminal_find_count",
             .role = .small,
             .color = if (find.count == 0) .danger else .muted,
             .wrap = .none,
         });
-        const Button = struct { icon: ymui.command.Icon, tag: []const u8, tip: []const u8 };
+        const Button = struct { icon: titan.command.Icon, tag: []const u8, tip: []const u8 };
         const buttons = [_]Button{
             .{ .icon = .chevron_up, .tag = "terminal_find_up", .tip = "Previous match (⇧↩)" },
             .{ .icon = .chevron_down, .tag = "terminal_find_dn", .tip = "Next match (↩)" },
@@ -172,7 +172,7 @@ pub const Find = struct {
         };
         var closed = false;
         for (buttons, 0..) |button, i| {
-            const clicked = try ymui.IconButton.button(ctx, @src(), button.icon, .{
+            const clicked = try titan.IconButton.button(ctx, @src(), button.icon, .{
                 .key = .{ .number = i },
                 .tag = button.tag,
                 .tooltip_text = button.tip,
@@ -198,10 +198,10 @@ pub const Tab = struct {
     cursor: ?Cursor = null,
     input: std.ArrayList(u8) = .empty,
     input_lost: bool = false,
-    view: ymui.Id = .none,
+    view: titan.Id = .none,
     anchor: u32 = 0,
     caret: u32 = 0,
-    menu: ymui.components.EditMenu = .{},
+    menu: titan.components.EditMenu = .{},
     find: Find = .{},
 
     pub fn clear_selection(tab: *Tab) void {
@@ -217,7 +217,7 @@ pub const Tab = struct {
         return tab.text()[@min(tab.anchor, tab.caret)..@max(tab.anchor, tab.caret)];
     }
 
-    fn copy(tab: *const Tab, ctx: *ymui.Context) Error!void {
+    fn copy(tab: *const Tab, ctx: *titan.Context) Error!void {
         const bytes = tab.selection();
         if (bytes.len > 0) try ctx.copy(bytes);
     }
@@ -237,7 +237,7 @@ pub const Tab = struct {
     }
 
     /// Runs a row of the edit menu. The output is read-only: Cut is never enabled.
-    fn edit(tab: *Tab, ctx: *ymui.Context, gpa: Allocator, row: field_menu.Row) Error!void {
+    fn edit(tab: *Tab, ctx: *titan.Context, gpa: Allocator, row: field_menu.Row) Error!void {
         switch (row) {
             .copy => try tab.copy(ctx),
             .paste => {
@@ -327,7 +327,7 @@ pub fn close(tabs: *TerminalTabs, gpa: Allocator, id: Id) void {
     }
 }
 
-pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void {
+pub fn input(tabs: *TerminalTabs, ctx: *titan.Context, gpa: Allocator) Error!void {
     const tab = tabs.active() orelse return;
     const target = ctx.target_of(tab.view) orelse return;
     if (tab.menu.open) {
@@ -360,8 +360,8 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
                         tab.anchor = hit.byte;
                         tab.caret = hit.byte;
                         if (mouse.clicks >= 2 and hit.line.len != 0) {
-                            const end = ymui.text_edit.word_right(hit.line, hit.byte - hit.start);
-                            tab.anchor = hit.start + ymui.text_edit.word_left(hit.line, end);
+                            const end = titan.text_edit.word_right(hit.line, hit.byte - hit.start);
+                            tab.anchor = hit.start + titan.text_edit.word_left(hit.line, end);
                             tab.caret = hit.start + end;
                         } else ctx.capture_set(tab.view);
                     } else {
@@ -427,7 +427,7 @@ pub fn type_line(tabs: *TerminalTabs, gpa: Allocator, text: []const u8) Allocato
     try tab.input.append(gpa, '\r');
 }
 
-fn key_bytes(ctx: *ymui.Context, key: ymui.event.Key, control: *[1]u8) ?[]const u8 {
+fn key_bytes(ctx: *titan.Context, key: titan.event.Key, control: *[1]u8) ?[]const u8 {
     // The kill keys of the shell's line editor, from the default emacs bindings of GNU Readline
     // ("Commands For Killing Text", bash(1) READLINE section; zsh's emacs keymap matches):
     // ESC DEL is M-DEL backward-kill-word, ESC d is M-d kill-word, C-u is unix-line-discard
@@ -485,7 +485,12 @@ fn key_bytes(ctx: *ymui.Context, key: ymui.event.Key, control: *[1]u8) ?[]const 
 
 const Hit = struct { line: []const u8, start: u32, byte: u32 };
 
-fn hit_at(ctx: *ymui.Context, tab: *Tab, box: ymui.metrics.Rect, point: ymui.metrics.Point) ?Hit {
+fn hit_at(
+    ctx: *titan.Context,
+    tab: *Tab,
+    box: titan.metrics.Rect,
+    point: titan.metrics.Point,
+) ?Hit {
     const screen = tab.screen orelse return null;
     const grid = tab.grid orelse return null;
     const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
@@ -497,7 +502,7 @@ fn hit_at(ctx: *ymui.Context, tab: *Tab, box: ymui.metrics.Rect, point: ymui.met
         const line = lines.next() orelse break;
         if (i == row or lines.index == null) {
             const x = point.x - box.x - inset;
-            const col = ymui.text_wrap.nearest_edge(ctx.measure.?, .mono, line, x);
+            const col = titan.text_wrap.nearest_edge(ctx.measure.?, .mono, line, x);
             return .{ .line = line, .start = start, .byte = start + col };
         }
         start += @as(u32, @intCast(line.len)) + 1;
@@ -505,9 +510,9 @@ fn hit_at(ctx: *ymui.Context, tab: *Tab, box: ymui.metrics.Rect, point: ymui.met
     return null;
 }
 
-pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bool) Error!void {
+pub fn draw(tabs: *TerminalTabs, ctx: *titan.Context, gpa: Allocator, focused: bool) Error!void {
     const tab = tabs.active() orelse return;
-    const view = try ymui.column_begin(ctx, @src(), .{
+    const view = try titan.column_begin(ctx, @src(), .{
         .tag = "terminal_output",
         .width = .grow,
         .height = .grow,
@@ -515,7 +520,7 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bo
         .clip_x = true,
         .clip_y = true,
     });
-    defer ymui.column_end(ctx);
+    defer titan.column_end(ctx);
     tab.view = view;
     const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
     const cell = ctx.text_size(.mono, "M");
@@ -562,10 +567,10 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bo
         .exited => |code| std.mem.print(&status, "Shell exited ({d})", .{code}) catch unreachable,
         .signaled => |sig| std.mem.print(&status, "Shell stopped ({d})", .{sig}) catch unreachable,
     };
-    _ = try ymui.label(ctx, @src(), message, .{ .role = .mono, .color = .muted, .wrap = .none });
+    _ = try titan.label(ctx, @src(), message, .{ .role = .mono, .color = .muted, .wrap = .none });
 }
 
-fn draw_rows(ctx: *ymui.Context, tab: *const Tab, pitch: f32) ymui.context.Error!void {
+fn draw_rows(ctx: *titan.Context, tab: *const Tab, pitch: f32) titan.context.Error!void {
     var lines = std.mem.splitScalar(u8, tab.screen orelse return, '\n');
     const count = if (tab.grid) |grid| grid.rows else ROWS_MAX;
     const marks: timeline_find.Marks = .{
@@ -576,11 +581,11 @@ fn draw_rows(ctx: *ymui.Context, tab: *const Tab, pitch: f32) ymui.context.Error
     };
     for (0..count) |row| {
         const line = lines.next() orelse break;
-        _ = try ymui.row_begin(ctx, @src(), .{
+        _ = try titan.row_begin(ctx, @src(), .{
             .key = .{ .number = row },
             .height = .{ .fixed = pitch },
         });
-        defer ymui.row_end(ctx);
+        defer titan.row_end(ctx);
         if (line.len != 0) try marks.label(ctx, @src(), line, .{ .role = .mono, .wrap = .none });
     }
 }

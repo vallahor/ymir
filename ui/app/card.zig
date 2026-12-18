@@ -7,13 +7,13 @@
 //! `request/respond`; the card hides until the request's `request.resolved` comes.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 
 const wire = ymir_client.wire;
-const Context = ymui.Context;
-const Error = ymui.context.Error;
-const elements = ymui.elements;
+const Context = titan.Context;
+const Error = titan.context.Error;
+const elements = titan.elements;
 const div = elements.div;
 const Timeline = ymir_client.timeline.Timeline;
 const RowView = ymir_client.timeline.RowView;
@@ -298,7 +298,7 @@ pub const Card = struct {
                 .child(elements.text(counter).tag("dlg_counter").text_role(.small)
                 .text_color(.accent).whitespace_nowrap()));
         } else {
-            _ = try ymui.label(ctx, @src(), heading(kind), .{
+            _ = try titan.label(ctx, @src(), heading(kind), .{
                 .role = .bold,
                 .color = .warning,
                 .wrap = .none,
@@ -311,11 +311,11 @@ pub const Card = struct {
                 const line_h = ctx.text_size(.ui, "X").height;
                 const viewport_h = @as(f32, @floatFromInt(max_title_lines)) * line_h;
                 const content_h = @as(f32, @floatFromInt(title_lines)) * line_h;
-                const options: ymui.element.LabelOptions = .{
+                const options: titan.element.LabelOptions = .{
                     .tag = "card_reason",
                     .wrap = .newlines,
                 };
-                _ = try ymui.label(ctx, @src(), view.title, options);
+                _ = try titan.label(ctx, @src(), view.title, options);
                 _ = try dialogs.draw_more(
                     ctx,
                     &card.title_scroll,
@@ -324,11 +324,11 @@ pub const Card = struct {
                     "dlg_title_more",
                 );
             } else {
-                const options: ymui.element.LabelOptions = .{
+                const options: titan.element.LabelOptions = .{
                     .tag = "card_reason",
                     .wrap = .newlines,
                 };
-                _ = try ymui.label(ctx, @src(), view.title, options);
+                _ = try titan.label(ctx, @src(), view.title, options);
             }
         }
         if (view.body.len > 0) {
@@ -339,7 +339,7 @@ pub const Card = struct {
                     .w(.grow).bg(.raised).border_1().border_color(.border).p(.sm)
                     .rounded(.round));
                 defer code.end(ctx);
-                _ = try ymui.label(ctx, @src(), view.body, .{
+                _ = try titan.label(ctx, @src(), view.body, .{
                     .role = .mono,
                     .color = .text,
                     .wrap = .newlines,
@@ -357,12 +357,17 @@ pub const Card = struct {
                     );
                 }
             } else {
-                _ = try ymui.label(ctx, @src(), view.body, .{ .color = .muted, .wrap = .newlines });
+                _ = try titan.label(
+                    ctx,
+                    @src(),
+                    view.body,
+                    .{ .color = .muted, .wrap = .newlines },
+                );
             }
         }
         var answer: ?Answer = null;
         if (is_typed(kind)) {
-            var buffer: ymui.TextField.TextBuffer = .{
+            var buffer: titan.TextField.TextBuffer = .{
                 .bytes = &card.input_bytes,
                 .len = card.input_len,
             };
@@ -372,7 +377,7 @@ pub const Card = struct {
                 null;
             const field_tag = dialogs.dialog_widget(kind, false).tag();
             const typed = if (kind == .editor)
-                try ymui.Editor.new(.none).value(&buffer)
+                try titan.Editor.new(.none).value(&buffer)
                     .tag(field_tag)
                     .fill(fill_color)
                     .enter(.new_line)
@@ -380,7 +385,7 @@ pub const Card = struct {
                     .lines(EDITOR_LINES)
                     .show(ctx, @src())
             else
-                try ymui.TextField.new(.none).value(&buffer)
+                try titan.TextField.new(.none).value(&buffer)
                     .tag(field_tag)
                     .fill(fill_color)
                     .placeholder(if (view.default_text.len > 0)
@@ -408,7 +413,7 @@ pub const Card = struct {
                         choice.label
                 else
                     choice.label;
-                const clicked = try ymui.list_item(ctx, @src(), label, .{
+                const clicked = try titan.list_item(ctx, @src(), label, .{
                     .key = .{ .number = @intCast(index) },
                     .selected = index == card.cursor,
                 });
@@ -418,7 +423,7 @@ pub const Card = struct {
         // A choice handles its own click first. Elsewhere on the card, a click arms the keys.
         if (!card.armed) {
             if (ctx.target_of(body)) |target| {
-                if (ymui.element.clicked(ctx, @src(), target)) card.armed = true;
+                if (titan.element.clicked(ctx, @src(), target)) card.armed = true;
             }
         }
         const pixel_dialog_footer = ctx.metrics.unit == .pixel and
@@ -467,10 +472,10 @@ pub const Card = struct {
                 );
                 _ = deny_r;
                 _ = allow_r;
-                if (try ymui.Button.draw(ctx, @src(), "Decline  Esc", .{ .tag = "dlg_deny" })) {
+                if (try titan.Button.draw(ctx, @src(), "Decline  Esc", .{ .tag = "dlg_deny" })) {
                     if (answer == null) answer = .{ .confirm = false };
                 }
-                if (try ymui.Button.draw(ctx, @src(), "Approve  Enter", .{
+                if (try titan.Button.draw(ctx, @src(), "Approve  Enter", .{
                     .tag = "dlg_allow",
                     .variant = .primary,
                 })) {
@@ -499,10 +504,10 @@ pub const Card = struct {
                 );
                 _ = ok_r;
                 _ = cancel_r;
-                if (try ymui.Button.draw(ctx, @src(), "Cancel  Esc", .{ .tag = "dlg_cancel" })) {
+                if (try titan.Button.draw(ctx, @src(), "Cancel  Esc", .{ .tag = "dlg_cancel" })) {
                     if (answer == null) answer = .cancelled;
                 }
-                if (try ymui.Button.draw(ctx, @src(), submit_label, .{
+                if (try titan.Button.draw(ctx, @src(), submit_label, .{
                     .tag = "dlg_ok",
                     .variant = .primary,
                 })) {
@@ -519,7 +524,7 @@ pub const Card = struct {
                 hint(kind)
             else
                 "Tab or click here to enable keys";
-            _ = try ymui.label(ctx, @src(), keys, .{ .color = .faint, .wrap = .none });
+            _ = try titan.label(ctx, @src(), keys, .{ .color = .faint, .wrap = .none });
         }
         return answer;
     }

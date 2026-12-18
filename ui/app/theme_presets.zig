@@ -1,8 +1,8 @@
 //! Window palettes and color roles used by theme files.
 const std = @import("std");
-const ymui = @import("ymui");
-const Theme = ymui.command.Theme;
-const Rgba = ymui.command.Rgba;
+const titan = @import("titan");
+const Theme = titan.command.Theme;
+const Rgba = titan.command.Rgba;
 
 pub const CLASSIC_ID = "classic";
 pub const CLASSIC_LABEL = "Classic (default)";
@@ -48,10 +48,10 @@ pub fn classic() Theme {
             .line_number = rgb(146, 154, 146),
             .line_number_active = rgb(108, 160, 224),
             .line_active_bg = rgb(31, 38, 38),
-            .danger_text = ymui.themes.danger_text(rgb(146, 154, 146), rgb(214, 118, 112)),
+            .danger_text = titan.themes.danger_text(rgb(146, 154, 146), rgb(214, 118, 112)),
             .tool = rgb(92, 190, 200),
         }),
-        .code = ymui.themes.code_colors(.{
+        .code = titan.themes.code_colors(.{
             .none = .{},
             .plain = .{},
             .keyword = rgb(198, 146, 230),
@@ -117,7 +117,7 @@ pub const UiRole = enum {
     tab_outline,
 
     pub fn apply(role: UiRole, theme: *Theme, color: Rgba) void {
-        const token: ymui.command.ColorToken = switch (role) {
+        const token: titan.command.ColorToken = switch (role) {
             .panel => blk: {
                 theme.panel_fill = .raised;
                 break :blk .raised;
@@ -144,7 +144,7 @@ pub const UiRole = enum {
             .warn => .warning,
             .add_bg => .diff_add,
             .del_bg => .diff_remove,
-            inline else => |same| @field(ymui.command.ColorToken, @tagName(same)),
+            inline else => |same| @field(titan.command.ColorToken, @tagName(same)),
         };
         theme.colors.set(token, color);
     }
@@ -164,7 +164,7 @@ pub const UiRole = enum {
             .warn => theme.rgba(.warning),
             .add_bg => theme.rgba(.diff_add),
             .del_bg => theme.rgba(.diff_remove),
-            inline else => |same| theme.rgba(@field(ymui.command.ColorToken, @tagName(same))),
+            inline else => |same| theme.rgba(@field(titan.command.ColorToken, @tagName(same))),
         };
     }
 
@@ -210,7 +210,7 @@ pub const UiRole = enum {
     }
 };
 
-pub const CODE_ROLE = std.StaticStringMap(ymui.command.CodeRole).initComptime(.{
+pub const CODE_ROLE = std.StaticStringMap(titan.command.CodeRole).initComptime(.{
     .{ "plain", .plain },
     .{ "keyword", .keyword },
     .{ "keyword_control", .keyword_control },

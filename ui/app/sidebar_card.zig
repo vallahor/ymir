@@ -3,7 +3,7 @@
 //! Layout and texts follow src/gui/app_sidebar_card.odin (subagent_card_view, oracle_card_view,
 //! side_card_stats, side_card) at a0301b53d.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const app_file = @import("app.zig");
 const subagents = @import("subagent_tabs.zig");
 const subagent_activity = @import("subagent_activity.zig");
@@ -20,14 +20,14 @@ pub const strip_markdown_links_for_preview = card_associations.strip_markdown_li
 pub const clip_grapheme_safe = card_associations.clip_grapheme_safe;
 pub const format_model_effort_badge = card_associations.format_model_effort_badge;
 
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const Element = elements.Element;
 const div = elements.div;
-const ColorToken = ymui.command.ColorToken;
-const Rect = ymui.metrics.Rect;
-const TextRole = ymui.metrics.TextRole;
-const Piece = ymui.text_wrap.Piece;
+const ColorToken = titan.command.ColorToken;
+const Rect = titan.metrics.Rect;
+const TextRole = titan.metrics.TextRole;
+const Piece = titan.text_wrap.Piece;
 const Error = app_file.Error;
 
 /// In logical pixels: WTIP_W (src/gui/app_sidebar.odin:64), the padding, the margin and the
@@ -72,7 +72,7 @@ pub const DescriptionKind = enum(u8) { none, description, task };
 pub const View = struct {
     kind: []const u8,
     /// The role's icon before `kind`, in `status_color`; `.none`: no icon.
-    role_icon: ymui.command.Icon = .none,
+    role_icon: titan.command.Icon = .none,
     /// Live compact model + effort badge (e.g. "Neon High" / "Opus High").
     model_badge: []const u8 = "",
     title: []const u8,
@@ -494,12 +494,12 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
             },
             .description, .none => {
                 description = joined(&description_buffer, "Description", view.description);
-                const runs = [_]ymui.text_wrap.Run{.{
+                const runs = [_]titan.text_wrap.Run{.{
                     .start = 0,
                     .len = @intCast(description.len),
                     .role = .small,
                 }};
-                try ymui.text_wrap.wrap(
+                try titan.text_wrap.wrap(
                     scratch,
                     ctx.measure.?,
                     description,
@@ -520,12 +520,12 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     var prog_pieces: std.ArrayList(Piece) = .empty;
     var prog_count: usize = 0;
     if (view.progress.len > 0) {
-        const prog_runs = [_]ymui.text_wrap.Run{.{
+        const prog_runs = [_]titan.text_wrap.Run{.{
             .start = 0,
             .len = @intCast(view.progress.len),
             .role = .small,
         }};
-        ymui.text_wrap.wrap(
+        titan.text_wrap.wrap(
             scratch,
             ctx.measure.?,
             view.progress,
@@ -612,7 +612,7 @@ pub fn draw_need_you(
 }
 
 pub const AssocPopoverResult = struct {
-    overlay_id: ymui.Id = .none,
+    overlay_id: titan.Id = .none,
     clicked: ?usize = null,
 };
 
@@ -735,7 +735,7 @@ const AssocPopover = struct {
         for (0..pop.shown) |idx| {
             const item = pop.list.get(idx);
             const row_id = try ctx.make_id(@src(), .{ .number = idx });
-            const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+            const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
             if (hit.clicked) pop.clicked = idx;
             const row_tag = std.mem.print(&tag_buf, "assoc_item_{d}", .{idx}) catch "assoc_item";
             const label_w = ctx.text_size(.small, item.label).width;
@@ -793,18 +793,18 @@ fn draw_overlay(
     width: f32,
     height: f32,
     body: OverlayBody,
-) Error!ymui.Id {
+) Error!titan.Id {
     // A sidebar hover card or popover replaces any underlying row tooltip; never draw both.
     ctx.clear_tooltip();
     const tag: []const u8 = switch (body) {
         .card, .need_you => "subagent_card",
         .associations => "assoc_popover",
     };
-    const direction: ymui.element.Direction = switch (body) {
+    const direction: titan.element.Direction = switch (body) {
         .card, .need_you => .row,
         .associations => .column,
     };
-    const id = try ymui.Overlay.new()
+    const id = try titan.Overlay.new()
         .origin(.{ .x = x, .y = y })
         .card(.{
             .tag = tag,
@@ -818,7 +818,7 @@ fn draw_overlay(
             .radius = .card,
         })
         .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
+    defer titan.Overlay.end(ctx);
     switch (body) {
         .card => |card| try elements.mount(ctx, Card, card, Card.render),
         .need_you => |card| try elements.mount(ctx, NeedYouCard, card, NeedYouCard.render),
@@ -852,7 +852,7 @@ const WrappedTask = struct {
 /// line breaks and marking truncation when more text remains.
 fn wrap_task(
     scratch: std.mem.Allocator,
-    measure: ymui.context.MeasureText,
+    measure: titan.context.MeasureText,
     buffer: *[LINE_BYTES_MAX]u8,
     task: []const u8,
     inner: f32,
@@ -877,12 +877,12 @@ fn wrap_task(
         const rest = inline_text(buffer[used..], trimmed);
         if (rest.len < trimmed.len) more = true;
         used += rest.len;
-        const runs = [_]ymui.text_wrap.Run{.{
+        const runs = [_]titan.text_wrap.Run{.{
             .start = @intCast(start),
             .len = @intCast(used - start),
             .role = .small,
         }};
-        try ymui.text_wrap.wrap(scratch, measure, buffer[0..used], &runs, inner, pieces);
+        try titan.text_wrap.wrap(scratch, measure, buffer[0..used], &runs, inner, pieces);
         line_idx += 1;
     }
     return .{ .bytes = buffer[0..used], .more = more };
@@ -1066,7 +1066,7 @@ fn role_line(ctx: *const Context, view: *const View, width: f32) Element {
     const shown = fit_role(ctx, .small, view.kind, kind_room, &buffer);
     const row = div().w(.{ .fixed = width }).overflow_x_hidden().justify_center().items_center();
     if (view.role_icon != .none) {
-        _ = row.child(ymui.components.IconTile.new(view.role_icon, side)
+        _ = row.child(titan.components.IconTile.new(view.role_icon, side)
             .text_color(view.status_color));
     }
     _ = row.child(elements.fmt_text("{s}", .{shown}).text_role(.small).text_color(.muted)
@@ -1336,9 +1336,9 @@ test "sidebar_card: real adapters give the reference card texts" {
 test "sidebar_card: pack_stats wraps logical parts without splitting numbers from units" {
     const ctx = try Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
-    ctx.metrics = ymui.Metrics.pixels(.{ .width = 1000, .height = 700 }, 1);
+    ctx.metrics = titan.Metrics.pixels(.{ .width = 1000, .height = 700 }, 1);
     const measure = struct {
-        fn width(_: *anyopaque, _: TextRole, text: []const u8) ymui.metrics.Size {
+        fn width(_: *anyopaque, _: TextRole, text: []const u8) titan.metrics.Size {
             return .{ .width = @as(f32, @floatFromInt(text.len)) * 8, .height = 16 };
         }
     };
@@ -1400,7 +1400,7 @@ test "sidebar_card: running subagent shows loading state, not empty text, in fra
     for (widths) |w| {
         const ctx = try Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = w, .height = 480 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = w, .height = 480 }, 1));
         defer t.deinit();
 
         const Screen = struct {
@@ -1437,7 +1437,7 @@ test "sidebar_card: markdown link in long result strips URL before truncation so
     const gpa = testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 480 }, 1));
     defer t.deinit();
 
     const Screen = struct {
@@ -1491,7 +1491,7 @@ test "sidebar_card: running subagent displays live model and effort badge before
     const gpa = testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 480 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 480 }, 1));
     defer t.deinit();
     const Screen = struct {
         pub fn run(_: *@This(), c: *Context) Error!void {
@@ -1519,7 +1519,7 @@ test "sidebar_card: draw_associations_popover renders bounded rows and routes cl
     const gpa = testing.allocator;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
     defer t.deinit();
 
     var list: AssociationList = .{};

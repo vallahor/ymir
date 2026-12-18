@@ -1,13 +1,13 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const TerminalTabs = @import("TerminalTabs.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
 
 const Screen = struct {
     tabs: TerminalTabs = .{},
-    ctx: *ymui.Context,
-    t: ymui.testing.Testing,
+    ctx: *titan.Context,
+    t: titan.testing.Testing,
 
     fn init(screen: *Screen, scale: f32) !void {
         screen.tabs = .{};
@@ -16,7 +16,7 @@ const Screen = struct {
         first.state = .running;
         first.screen = try gpa.dupe(u8, "one two\nthree");
         errdefer screen.tabs.deinit(gpa);
-        screen.ctx = try ymui.Context.create(gpa, .{});
+        screen.ctx = try titan.Context.create(gpa, .{});
         errdefer screen.ctx.destroy(gpa);
         screen.t = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, scale));
         errdefer screen.t.deinit();
@@ -29,7 +29,7 @@ const Screen = struct {
         screen.tabs.deinit(gpa);
     }
 
-    pub fn run(screen: *Screen, ctx: *ymui.Context) !void {
+    pub fn run(screen: *Screen, ctx: *titan.Context) !void {
         try screen.tabs.input(ctx, gpa);
         try screen.tabs.draw(ctx, gpa, true);
     }
@@ -42,8 +42,8 @@ const Screen = struct {
         return screen.tabs.active().?;
     }
 
-    fn right_click(screen: *Screen, point: ymui.metrics.Point) !void {
-        for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+    fn right_click(screen: *Screen, point: titan.metrics.Point) !void {
+        for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
             try screen.t.push(.{ .mouse = .{
                 .button = .right,
                 .action = action,
@@ -53,11 +53,11 @@ const Screen = struct {
         try screen.settle();
     }
 
-    fn output(screen: *Screen) ymui.metrics.Rect {
+    fn output(screen: *Screen) titan.metrics.Rect {
         return screen.ctx.box_of(screen.ctx.find_tag("terminal_output").?).?;
     }
 
-    fn menu(screen: *Screen) ?ymui.metrics.Rect {
+    fn menu(screen: *Screen) ?titan.metrics.Rect {
         const id = screen.ctx.find_tag("terminal_menu") orelse return null;
         return screen.ctx.box_of(id);
     }
@@ -75,7 +75,7 @@ test "terminal: a right click opens the edit menu at the pointer, inside the win
         try screen.init(scale);
         defer screen.deinit();
         const box = screen.output();
-        const point: ymui.metrics.Point = .{ .x = @floor(box.x + 30), .y = @floor(box.y + 20) };
+        const point: titan.metrics.Point = .{ .x = @floor(box.x + 30), .y = @floor(box.y + 20) };
         try screen.right_click(point);
         const card = screen.menu() orelse return error.TagNotFound;
         try testing.expectEqual(point.x, card.x);
@@ -87,7 +87,7 @@ test "terminal: a right click opens the edit menu at the pointer, inside the win
         try screen.settle();
         try testing.expect(screen.menu() == null);
         const window = screen.ctx.metrics.size;
-        const corner: ymui.metrics.Point = .{
+        const corner: titan.metrics.Point = .{
             .x = @floor(box.x + box.width - 2),
             .y = @floor(box.y + box.height - 2),
         };
@@ -105,7 +105,7 @@ test "terminal: the edit menu copies the selection, selects all and pastes to th
     try screen.init(1);
     defer screen.deinit();
     const box = screen.output();
-    const point: ymui.metrics.Point = .{ .x = @floor(box.x + 30), .y = @floor(box.y + 20) };
+    const point: titan.metrics.Point = .{ .x = @floor(box.x + 30), .y = @floor(box.y + 20) };
     screen.tab().anchor = 4;
     screen.tab().caret = 7;
     try screen.right_click(point);
@@ -134,7 +134,11 @@ test "terminal: Ctrl and Cmd with Backspace and Delete send the shell's kill key
     var screen: Screen = undefined;
     try screen.init(1);
     defer screen.deinit();
-    const Case = struct { code: ymui.event.KeyCode, mods: ymui.event.Modifiers, bytes: []const u8 };
+    const Case = struct {
+        code: titan.event.KeyCode,
+        mods: titan.event.Modifiers,
+        bytes: []const u8,
+    };
     for ([_]Case{
         .{ .code = .backspace, .mods = .{}, .bytes = "\x7f" },
         .{ .code = .backspace, .mods = .{ .ctrl = true }, .bytes = "\x1b\x7f" },
@@ -151,21 +155,21 @@ test "terminal: Ctrl and Cmd with Backspace and Delete send the shell's kill key
 }
 
 test "terminal: first unlaid frame leaves grid null and settled frame computes real size" {
-    const Error = ymui.context.Error || std.mem.Allocator.Error;
+    const Error = titan.context.Error || std.mem.Allocator.Error;
     const Host = struct {
         tabs: TerminalTabs = .{},
-        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
             try self.tabs.draw(c, gpa, true);
         }
     };
     var host: Host = .{};
     defer host.tabs.deinit(gpa);
     try host.tabs.open();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer t.deinit();
-    const first_frame = try ymui.renderer.run_frame(ctx, &t, &host);
+    const first_frame = try titan.renderer.run_frame(ctx, &t, &host);
     try testing.expectEqual(@as(?TerminalTabs.Grid, null), host.tabs.active().?.grid);
     try testing.expect(first_frame.refresh != null);
 

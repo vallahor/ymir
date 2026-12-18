@@ -1,7 +1,7 @@
 //! The navigation catalog contains only locations with editable fields in the live schema.
 //! Row locations refer to schema entries, not copies of their effective values or write scopes.
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const schema_file = @import("schema.zig");
 const Schema = schema_file.Schema;
 
@@ -65,7 +65,7 @@ pub const Page = enum(u8) {
         };
     }
 
-    pub fn icon(page: Page) ymui.command.Icon {
+    pub fn icon(page: Page) titan.command.Icon {
         return switch (page) {
             .general => .settings,
             .appearance => .layout_grid,
@@ -108,7 +108,7 @@ pub const Page = enum(u8) {
 };
 
 /// The icon of About in the navigation.
-pub const ABOUT_ICON: ymui.command.Icon = .info;
+pub const ABOUT_ICON: titan.command.Icon = .info;
 
 /// The sections in page order: a page shows its sections in this order.
 const Section = enum(u8) {

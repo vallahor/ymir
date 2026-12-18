@@ -3,14 +3,14 @@
 //! ymui kit.
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 
-const Context = ymui.Context;
-const Error = ymui.context.Error;
-const Key = ymui.id.Key;
+const Context = titan.Context;
+const Error = titan.context.Error;
+const Key = titan.id.Key;
 const Source = std.lang.SourceLocation;
 
-pub const PAGE_WIDTH_MAX = ymui.components.SettingsRow.PAGE_WIDTH_MAX;
+pub const PAGE_WIDTH_MAX = titan.components.SettingsRow.PAGE_WIDTH_MAX;
 /// The width of a value field (fonts, voice model, subagent profiles, skills).
 pub const VALUE_FIELD_WIDTH: f32 = 240;
 /// Minimum width of a value field on a narrow page.
@@ -55,7 +55,7 @@ pub fn capped_px(ctx: *const Context, pixels: f32, cells: f32) f32 {
 pub const NoteOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
-    color: ymui.command.ColorToken = .muted,
+    color: titan.command.ColorToken = .muted,
     indent: f32 = 0,
     gap_bottom: f32 = 6,
 };
@@ -63,7 +63,7 @@ pub const NoteOptions = struct {
 /// Small wrapped text across the settings page (reference: src/gui/app_settings.odin:135).
 pub fn note(ctx: *Context, src: Source, text: []const u8, options: NoteOptions) Error!void {
     const id = try ctx.make_id(src, options.key);
-    try ymui.element.box_open_exact(ctx, id, .{
+    try titan.element.box_open_exact(ctx, id, .{
         .tag = options.tag,
         .width = .grow,
     }, .{
@@ -71,7 +71,7 @@ pub fn note(ctx: *Context, src: Source, text: []const u8, options: NoteOptions) 
         .top = ctx.metrics.px_u16(4, 0),
         .bottom = ctx.metrics.px_u16(options.gap_bottom, 0),
     });
-    _ = try ymui.label(ctx, @src(), text, .{
+    _ = try titan.label(ctx, @src(), text, .{
         .role = .small,
         .color = options.color,
     });
@@ -80,12 +80,12 @@ pub fn note(ctx: *Context, src: Source, text: []const u8, options: NoteOptions) 
 
 // reference: src/gui/app_settings.odin:36, :108 (set_field_w, set_word_cut)
 test "settings controls: word_cut preserves path ends and field_width clamps to page width" {
-    const word_cut = ymui.components.SettingsRow.word_cut;
+    const word_cut = titan.components.SettingsRow.word_cut;
     const testing = std.testing;
     const gpa = testing.allocator;
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    var screen: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer screen.deinit();
 
     const Probe = struct {

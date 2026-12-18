@@ -11,16 +11,16 @@
 //! `link.perform`.
 
 const std = @import("std");
-const ymui = @import("ymui");
-const elements = ymui.elements;
+const titan = @import("titan");
+const elements = titan.elements;
 const div = elements.div;
-const kit = ymui.components;
+const kit = titan.components;
 const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
 const session_jump = @import("session_jump.zig");
 const tabs = @import("tabs.zig");
 const timeline_view = @import("timeline_view.zig");
-const markdown = ymui.markdown;
+const markdown = titan.markdown;
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
@@ -64,8 +64,8 @@ pub const warm_sessions_mod = @import("warm_sessions.zig");
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
 const Allocator = std.mem.Allocator;
-const Context = ymui.Context;
-const Metrics = ymui.Metrics;
+const Context = titan.Context;
+const Metrics = titan.Metrics;
 const Timeline = ymir_client.timeline.Timeline;
 const assert = std.debug.assert;
 
@@ -598,16 +598,16 @@ pub const App = struct {
     /// The split ratio at the start of a dock divider drag.
     dock_grab_ratio: f32 = 0.5,
     /// The handle that drags each panel (a tab, or the sidebar's top edge), by its id.
-    dock_handles: std.EnumArray(dock_file.Item, ymui.Id) = .initFill(.none),
+    dock_handles: std.EnumArray(dock_file.Item, titan.Id) = .initFill(.none),
     /// The sidebar card's top edge, which drags the sidebar panel.
-    dock_edge: ymui.Id = .none,
+    dock_edge: titan.Id = .none,
     /// The saved last tree was taken at the first frame.
     dock_restored: bool = false,
     /// The main window's top left corner on the desktop: a drop outside the window opens a
     /// floating window there. The GUI sets it before each frame; tests leave it at zero.
-    window_origin: ymui.event.Point = .{ .x = 0, .y = 0 },
+    window_origin: titan.event.Point = .{ .x = 0, .y = 0 },
     /// The main frame's size, for a drag from a floating window over the main window.
-    dock_main_size: ymui.metrics.Size = .{ .width = 0, .height = 0 },
+    dock_main_size: titan.metrics.Size = .{ .width = 0, .height = 0 },
     /// Where each floating window placed its nodes in its last frame.
     dock_float_placed: [dock_file.FLOATS_MAX]frame_layout.Placed = @splat(.{}),
     /// A tab dragged from a floating window over the main window: the main frame shows the
@@ -640,7 +640,7 @@ pub const App = struct {
     stopping_ms: ?u64 = null,
     composer: composer_file.Composer = .{},
     images: ImagePipeline = .empty,
-    image_viewport_id: ymui.Id = .none,
+    image_viewport_id: titan.Id = .none,
     queues: queue_file.Sessions = .{},
     pending: queue_file.Queue = .{},
     side: sidebar.Side,
@@ -678,7 +678,7 @@ pub const App = struct {
     skills: skills_menu_file.SkillsMenu = .{},
     /// The card of the skills popup that the status row's "Skills (N)" opens; none before it
     /// was drawn.
-    skills_card: ymui.Id = .none,
+    skills_card: titan.Id = .none,
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
     continuation: Continuation = .{},
@@ -714,7 +714,7 @@ pub const App = struct {
     session_names: [SESSION_NAMES_MAX]SessionName = undefined,
     session_names_len: u8 = 0,
     /// Header ⋯ button id when its session action menu is open.
-    header_session_menu_id: ymui.Id = .none,
+    header_session_menu_id: titan.Id = .none,
     /// The item of the last shell line this app sent, for Escape.
     shell_item_bytes: [ITEM_ID_BYTES_MAX]u8 = undefined,
     shell_item_len: u8 = 0,
@@ -725,14 +725,14 @@ pub const App = struct {
     intent: Intent = .none,
     /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
     /// gives it the keys.
-    launcher_button: ymui.Id = .none,
-    launcher_menu: ymui.Id = .none,
-    pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
+    launcher_button: titan.Id = .none,
+    launcher_menu: titan.Id = .none,
+    pane_ids: std.EnumArray(Pane, titan.Id) = .initFill(.none),
     /// The theme the context has; null: the app set none yet.
     contrast: i32 = 100,
     window_themes: @import("WindowThemes.zig") = .{},
     theme_preview_shown: bool = false,
-    theme_shown: ?ymui.themes.ThemeId = null,
+    theme_shown: ?titan.themes.ThemeId = null,
     contrast_shown: i32 = 100,
     /// The last frame showed a modal popup (the card or the palette in a layer): its box is
     /// in the last layout and keeps the presses from the panes under it.
@@ -2626,10 +2626,10 @@ pub const App = struct {
         const text_slot = try strip.lower_id(ctx, div().at(@src()).flex_col().w(.grow)
             .overflow_x_hidden()
             .child(kit.Label.new("The agent exited").whitespace_nowrap().text_color(.danger)));
-        try ymui.Tooltip.new(text_slot).text("The agent exited").side(.above).show(ctx);
-        const clicked = try ymui.Button.wide(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
+        try titan.Tooltip.new(text_slot).text("The agent exited").side(.above).show(ctx);
+        const clicked = try titan.Button.wide(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
         if (ctx.find_tag("ymir_restart")) |restart_id| {
-            try ymui.Tooltip.new(restart_id)
+            try titan.Tooltip.new(restart_id)
                 .text("Start the agent again for this session")
                 .side(.above)
                 .show(ctx);
@@ -3331,10 +3331,10 @@ pub const App = struct {
             .string => |name| name,
             else => return,
         };
-        if (ymui.themes.parse(name)) |id| {
-            if (ymui.themes.listed(id, app.status.host)) return;
+        if (titan.themes.parse(name)) |id| {
+            if (titan.themes.listed(id, app.status.host)) return;
         }
-        const shown = ymui.themes.preset(app.status.theme()).name;
+        const shown = titan.themes.preset(app.status.theme()).name;
         const kept = markdown.clip_utf8(name, THEME_NAME_BYTES_MAX);
         const note = "theme {s} is not a theme here: {s} shows";
         app.composer.set_notice(.info, note, .{ kept, shown });
@@ -3357,7 +3357,7 @@ pub const App = struct {
         const chosen = if (use_local)
             local.apply(wanted, app.contrast)
         else
-            ymui.themes.theme_at_contrast(wanted, app.contrast);
+            titan.themes.theme_at_contrast(wanted, app.contrast);
         const theme = &ctx.options.theme;
         theme.colors = chosen.colors;
         theme.code = chosen.code;
@@ -4083,7 +4083,7 @@ pub const App = struct {
         }
         const edit = &app.composer.undo;
         const typing = (edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
-            ymui.text_edit.Undo.GROUP_MS) or
+            titan.text_edit.Undo.GROUP_MS) or
             app.card.since_typed(ctx.now_ms) < dialogs_file.DIALOG_TYPING_GUARD_MS;
         const card_row: ?u32 = if (!subagent_view and app.current() != null)
             try app.card.sync(app.gpa, ctx, &app.timeline, typing or app.modal_shown)
@@ -4150,7 +4150,7 @@ pub const App = struct {
         const margin = settings_file.modal_inset(frame_metrics);
         const before_size = settings_file.modal_size(frame_metrics, &app.client_settings);
         var modal_size = before_size;
-        const settings_modal = ymui.components.Dialog.new().inset(margin)
+        const settings_modal = titan.components.Dialog.new().inset(margin)
             .min_size(settings_file.min_modal_size(frame_metrics))
             .resizable(&modal_size).padding(.none)
             .tag("settings_window").close_on_escape(false);
@@ -4182,7 +4182,7 @@ pub const App = struct {
             app.palette.close();
             ctx.focus = .none;
         }
-        const usage_modal = ymui.components.Dialog.new().inset(margin)
+        const usage_modal = titan.components.Dialog.new().inset(margin)
             .max_size(@TypeOf(app.usage_page).modal_max_size(frame_metrics))
             .padding(.none).tag("usage_screen").close_on_escape(false);
         const usage = try usage_modal.begin(ctx, @src(), &app.usage_page.shown);
@@ -4303,7 +4303,7 @@ pub const App = struct {
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.layout_dialog.open;
-        var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]ymui.metrics.Rect = undefined;
+        var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]titan.metrics.Rect = undefined;
         const splitter_skips = if (!app.panel_maxed)
             frame_layout.splitter_rects(
                 &app.panels,
@@ -4561,7 +4561,7 @@ pub const App = struct {
         {
             if (app.listed_session()) |cur_id| {
                 if (app.find_session(cur_id)) |cur_idx| {
-                    const origin: ?ymui.metrics.Point = if (ctx.box_of(
+                    const origin: ?titan.metrics.Point = if (ctx.box_of(
                         app.header_session_menu_id,
                     )) |b| .{ .x = b.x, .y = b.y + b.height + 2 } else null;
                     try sidebar.draw_session_menu_card(app, ctx, cur_idx, origin);
@@ -5039,11 +5039,11 @@ pub const App = struct {
         const idx = app.subagents.index_at(tab);
         var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
         const facts = app.active_subagent_facts(&assigned_buf) orelse return;
-        const keep: ymui.metrics.Rect = if (ctx.find_tag("subagent_planner")) |id|
+        const keep: titan.metrics.Rect = if (ctx.find_tag("subagent_planner")) |id|
             ctx.box_of(id) orelse .{}
         else
             .{};
-        const tl: ymui.metrics.Rect = if (ctx.find_tag("center_card")) |id|
+        const tl: titan.metrics.Rect = if (ctx.find_tag("center_card")) |id|
             ctx.box_of(id) orelse .{
                 .width = ctx.metrics.size.width,
                 .height = ctx.metrics.size.height,
@@ -5168,7 +5168,7 @@ pub const App = struct {
                     "Task and report"
                 else
                     "No plan or task";
-                if (try ymui.Button.wide(ctx, @src(), planner_label, .{
+                if (try titan.Button.wide(ctx, @src(), planner_label, .{
                     .tag = "subagent_planner",
                     .on = app.subagents.plan_popups[subagent_idx],
                     .disabled = !can_open,
@@ -5185,7 +5185,7 @@ pub const App = struct {
                     }
                 }
                 if (ctx.find_tag("subagent_planner")) |pid| {
-                    try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
+                    try titan.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
                 }
             }
             const owner = try ctx.make_id(
@@ -5235,7 +5235,7 @@ pub const App = struct {
             const HeaderPart = struct {
                 tag: []const u8,
                 text: []const u8,
-                color: ymui.command.ColorToken,
+                color: titan.command.ColorToken,
             };
             const header_parts = [_]HeaderPart{
                 .{ .tag = "subagent_bar_model", .text = snap.model, .color = .muted },
@@ -5281,7 +5281,7 @@ pub const App = struct {
             // The buffer holds every part whole: the writes cannot fail.
             tip_w.print("{s}\nRuns on its own · {s}", .{ title, status_str }) catch unreachable;
             if (now.detail.len > 0) tip_w.print("\n{s}", .{now.detail}) catch unreachable;
-            try ymui.Tooltip.new(owner).text(tip_w.buffered()).side(.above).show(ctx);
+            try titan.Tooltip.new(owner).text(tip_w.buffered()).side(.above).show(ctx);
 
             var actions = try bar.begin(
                 ctx,
@@ -5289,7 +5289,7 @@ pub const App = struct {
             );
             defer actions.end(ctx);
             if (has_dialog) {
-                if (try ymui.Button.draw(ctx, @src(), answer_label, .{
+                if (try titan.Button.draw(ctx, @src(), answer_label, .{
                     .tag = "wbar_answer",
                     .variant = .primary,
                 })) {
@@ -5297,7 +5297,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
             }
-            if (try ymui.Button.wide(ctx, @src(), back, .{ .tag = "subagent_bar_back" })) {
+            if (try titan.Button.wide(ctx, @src(), back, .{ .tag = "subagent_bar_back" })) {
                 app.activate_subagent_tab(null);
                 ctx.refresh(@src());
             }
@@ -5313,7 +5313,7 @@ pub const App = struct {
                 detail_room,
                 &detail_buf,
             );
-            const detail_color: ymui.command.ColorToken =
+            const detail_color: titan.command.ColorToken =
                 if (now.workflow_failed) .danger else .muted;
             try column.lower(
                 ctx,
@@ -5448,7 +5448,7 @@ pub const App = struct {
     fn draw_sidebar_card(
         app: *App,
         ctx: *Context,
-        rect: ymui.metrics.Rect,
+        rect: titan.metrics.Rect,
         sizes: frame_layout.Sizes,
     ) Error!void {
         const zone = ctx.zone_begin(@src());
@@ -5458,7 +5458,7 @@ pub const App = struct {
             // The empty edge above the search row drags the sidebar panel.
             const space = ctx.metrics.space(.md) + ctx.metrics.space(.sm);
             app.dock_edge = try ctx.make_id(@src(), .none);
-            _ = ymui.drag.source(ctx, @src(), .{ .id = app.dock_edge, .box = .{
+            _ = titan.drag.source(ctx, @src(), .{ .id = app.dock_edge, .box = .{
                 .x = rect.x,
                 .y = rect.y,
                 .width = rect.width,
@@ -5476,7 +5476,7 @@ pub const App = struct {
             .height = rect.height - sizes.gap,
             .focused = app.focus == .sidebar,
         });
-        if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
+        if (ctx.metrics.unit == .pixel) titan.column_end(ctx);
         frame_layout.card_end(ctx);
     }
 
@@ -5508,13 +5508,13 @@ pub const App = struct {
                 depth -= 1;
                 const step = stack[depth];
                 if (step.close) {
-                    ymui.box_end(ctx);
+                    titan.box_end(ctx);
                     continue;
                 }
                 const number = @backingInt(step.node);
                 const rect = placed.rects[number];
                 // A nested node keeps the size its split gives it.
-                const nested: ymui.element.BoxOptions = .{
+                const nested: titan.element.BoxOptions = .{
                     .key = .{ .number = number },
                     .width = .{ .fixed = rect.width },
                     .height = .{ .fixed = rect.height },
@@ -5524,7 +5524,7 @@ pub const App = struct {
                     var options = nested;
                     options.direction = if (joint.axis == .horizontal) .row else .column;
                     options.gap = .xs;
-                    _ = try ymui.box_begin(ctx, @src(), options);
+                    _ = try titan.box_begin(ctx, @src(), options);
                     assert(depth + 3 <= stack.len);
                     stack[depth] = .{ .node = step.node, .close = true };
                     stack[depth + 1] = .{ .node = joint.second, .close = false };
@@ -5637,7 +5637,7 @@ pub const App = struct {
         app: *App,
         ctx: *Context,
         item: dock_file.Item,
-        rect: ymui.metrics.Rect,
+        rect: titan.metrics.Rect,
         center: Center,
         single_tab: bool,
     ) Error!void {
@@ -5695,7 +5695,7 @@ pub const App = struct {
                         .tag = "subagent_panel_loading_spinner",
                         .size = .default,
                     });
-                    _ = try ymui.label(ctx, @src(), "Loading subagents…", .{ .color = .muted });
+                    _ = try titan.label(ctx, @src(), "Loading subagents…", .{ .color = .muted });
                 } else {
                     const empty_wrap = try elements.open(ctx).begin_and_close(
                         ctx,
@@ -5789,13 +5789,13 @@ pub const App = struct {
         const tabs_width = @max(0, width - controls_width);
         const share = tabs_width / @as(f32, @floatFromInt(stack.len + term_count));
         // A label keeps at least its "…".
-        const chrome = ymui.components.Tab.chrome(.of(&ctx.metrics));
+        const chrome = titan.components.Tab.chrome(.of(&ctx.metrics));
         const room = @max(ctx.text_size(.small, "…").width, share - chrome);
         var picked: ?u8 = null;
         var picked_terminal: ?TerminalTabs.Id = null;
         var closed_terminal: ?TerminalTabs.Id = null;
         {
-            var tree = ymui.elements.open(ctx);
+            var tree = titan.elements.open(ctx);
             defer tree.close();
             for (stack.slice(), 0..) |item, slot| {
                 const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
@@ -5805,8 +5805,8 @@ pub const App = struct {
                     std.fs.path.basenamePosix(path)
                 else
                     item.label();
-                const file_icon: ?ymui.command.FileIcon = if (open_path) |path|
-                    ymui.command.FileIcon.from_path(path)
+                const file_icon: ?titan.command.FileIcon = if (open_path) |path|
+                    titan.command.FileIcon.from_path(path)
                 else
                     null;
                 var label_buffer: [64]u8 = undefined;
@@ -5814,7 +5814,7 @@ pub const App = struct {
                 const tag = switch (item) {
                     inline else => |each| "dock_tab_" ++ @tagName(each),
                 };
-                try tree.lower(ctx, ymui.components.Tab.new(label, .{
+                try tree.lower(ctx, titan.components.Tab.new(label, .{
                     .icon = dock_icon(item),
                     .file_icon = file_icon,
                     // The views tab closes as the Changes tab does (reference:
@@ -5827,7 +5827,7 @@ pub const App = struct {
                     .join = if (slot == 0) .flush_left else .curved,
                     .drag = .both,
                 }).with_id(id).tag(tag));
-                switch (ymui.components.Tab.action(ctx, id)) {
+                switch (titan.components.Tab.action(ctx, id)) {
                     .none => {},
                     .select => picked = @intCast(slot),
                     .close => {
@@ -5850,12 +5850,12 @@ pub const App = struct {
                 ) catch unreachable;
                 var label_buffer: [64]u8 = undefined;
                 const label = sidebar.fit_text(ctx, .small, raw_label, room, &label_buffer);
-                try tree.lower(ctx, ymui.components.Tab.new(label, .{
+                try tree.lower(ctx, titan.components.Tab.new(label, .{
                     .active = stack.shown() == .views and app.terminals.selected == tid,
                     .close_tag = "terminal_close",
                     .join = .curved,
                 }).with_id(id).tag("terminal_tab"));
-                switch (ymui.components.Tab.action(ctx, id)) {
+                switch (titan.components.Tab.action(ctx, id)) {
                     .none => {},
                     .select => picked_terminal = tid,
                     .close => closed_terminal = tid,
@@ -5912,7 +5912,7 @@ pub const App = struct {
     }
 
     /// The icon of a dock panel's tab, the one its view shows elsewhere.
-    fn dock_icon(item: dock_file.Item) ymui.command.Icon {
+    fn dock_icon(item: dock_file.Item) titan.command.Icon {
         return switch (item) {
             .sidebar => .panel_left,
             .chat => .message_square,
@@ -6006,7 +6006,7 @@ pub const App = struct {
     }
 
     /// The panel that the drag handle `owner` moves.
-    fn dock_item(app: *const App, owner: ymui.Id) ?dock_file.Item {
+    fn dock_item(app: *const App, owner: titan.Id) ?dock_file.Item {
         if (owner == .none) return null;
         if (owner == app.diff.dock_main) return .chat;
         if (owner == app.diff.dock_views) return .views;
@@ -6022,7 +6022,7 @@ pub const App = struct {
         /// The stack slot of a join.
         slot: u32,
         /// The part of the leaf the panel takes.
-        area: ymui.metrics.Rect,
+        area: titan.metrics.Rect,
     };
 
     const DockHover = struct {
@@ -6037,7 +6037,7 @@ pub const App = struct {
         ctx: *Context,
         placed: *const frame_layout.Placed,
         item: dock_file.Item,
-        point: ymui.event.Point,
+        point: titan.event.Point,
     ) ?DockHover {
         const strip = diff_view.Sizes.of(&ctx.metrics).strip;
         for (0..dock_file.NODES_MAX) |number| {
@@ -6101,14 +6101,14 @@ pub const App = struct {
         from: u32,
         item: dock_file.Item,
         /// The pointer in the main frame.
-        point: ymui.event.Point,
+        point: titan.event.Point,
         released: bool,
     };
 
     /// A new floating window's corner is this far up and left of the pointer, and it is at
     /// least FLOAT_SIZE_MIN big (logical pixels).
-    const FLOAT_GRAB: ymui.event.Point = .{ .x = 24, .y = 12 };
-    const FLOAT_SIZE_MIN: ymui.metrics.Size = .{ .width = 320, .height = 240 };
+    const FLOAT_GRAB: titan.event.Point = .{ .x = 24, .y = 12 };
+    const FLOAT_SIZE_MIN: titan.metrics.Size = .{ .width = 320, .height = 240 };
 
     fn dock_placed_of(app: *App, window: DockWindow) *const frame_layout.Placed {
         return switch (window) {
@@ -6149,7 +6149,7 @@ pub const App = struct {
         ctx: *Context,
         window: DockWindow,
         item: dock_file.Item,
-        point: ymui.event.Point,
+        point: titan.event.Point,
         hover: DockHover,
         released: bool,
     ) Error!void {
@@ -6178,7 +6178,7 @@ pub const App = struct {
             return;
         }
         // Not `preview`: a drag from a floating window has no drag in this context.
-        if (hover.drop) |drop| try ymui.drag.overlay(ctx, @src(), drop.area, .{
+        if (hover.drop) |drop| try titan.drag.overlay(ctx, @src(), drop.area, .{
             .tag = "dock_target",
             .fill = .selection,
             .radius = .round,
@@ -6188,7 +6188,7 @@ pub const App = struct {
         for (std.enums.values(frame_layout.Drop)) |each| {
             if (!dock_hint_shown(item, each)) continue;
             const lit = if (hover.drop) |drop| drop.drop == each else false;
-            try ymui.drag.overlay(ctx, @src(), hints.get(each), .{
+            try titan.drag.overlay(ctx, @src(), hints.get(each), .{
                 .key = .{ .number = @backingInt(each) },
                 .tag = switch (each) {
                     inline else => |name| "dock_hint_" ++ @tagName(name),
@@ -6201,7 +6201,7 @@ pub const App = struct {
     }
 
     /// The top left corner of `window` on the desktop.
-    fn dock_origin(app: *const App, window: DockWindow) ymui.event.Point {
+    fn dock_origin(app: *const App, window: DockWindow) titan.event.Point {
         return switch (window) {
             .main => app.window_origin,
             .float => |slot| .{
@@ -6218,12 +6218,12 @@ pub const App = struct {
         ctx: *Context,
         window: DockWindow,
         item: dock_file.Item,
-        point: ymui.event.Point,
+        point: titan.event.Point,
         released: bool,
     ) Error!void {
         if (window == .float) {
             const origin = app.dock_origin(window);
-            const main: ymui.event.Point = .{
+            const main: titan.event.Point = .{
                 .x = origin.x + point.x - app.window_origin.x,
                 .y = origin.y + point.y - app.window_origin.y,
             };
@@ -6256,7 +6256,7 @@ pub const App = struct {
         app: *App,
         window: DockWindow,
         item: dock_file.Item,
-        point: ymui.event.Point,
+        point: titan.event.Point,
     ) void {
         const origin = app.dock_origin(window);
         const x: i32 = @intFromFloat(@round(origin.x + point.x - FLOAT_GRAB.x));
@@ -6478,7 +6478,7 @@ pub const App = struct {
             if (popup != .none) try app.draw_popup(ctx, popup, card_row);
             if (flow) |box| {
                 box.end(ctx);
-                ymui.column_end(ctx);
+                titan.column_end(ctx);
             }
             frame_layout.card_end(ctx);
             return;
@@ -6490,7 +6490,7 @@ pub const App = struct {
             }
             try app.host_status.draw(ctx);
             if (ctx.find_tag("host_restart")) |restart_id| {
-                try ymui.Tooltip.new(restart_id).text("ymir --host-stop").side(.above).show(ctx);
+                try titan.Tooltip.new(restart_id).text("ymir --host-stop").side(.above).show(ctx);
             }
             if (center.notice) try app.draw_notice(ctx, center);
             const picked = try start_view.draw(ctx, app, center.width);
@@ -6520,7 +6520,7 @@ pub const App = struct {
                 .open => |index| app.ask(.{ .open = index }),
             }
             flow.?.end(ctx);
-            ymui.column_end(ctx);
+            titan.column_end(ctx);
             frame_layout.card_end(ctx);
             return;
         }
@@ -6826,7 +6826,7 @@ pub const App = struct {
                             "Delivery unconfirmed. Check host history; recover saved text",
                         .none => unreachable,
                     };
-                    const key: ymui.id.Key = .{ .text = session };
+                    const key: titan.id.Key = .{ .text = session };
                     if (try queue_file.keyed_control(ctx, @src(), key, hint, "queue_review")) {
                         if (app.composer.editing == .none) {
                             if (same_draft) {
@@ -6877,7 +6877,7 @@ pub const App = struct {
                 host_tree.close();
                 try app.host_status.draw(ctx);
                 if (ctx.find_tag("host_restart")) |restart_id| {
-                    try ymui.Tooltip.new(restart_id)
+                    try titan.Tooltip.new(restart_id)
                         .text("ymir --host-stop")
                         .side(.above)
                         .show(ctx);
@@ -7008,7 +7008,7 @@ pub const App = struct {
             try app.follow_mention(ctx);
         }
         if (!pixels and center.status_lines > 0) try app.draw_status(ctx, center);
-        if (pixels) ymui.column_end(ctx);
+        if (pixels) titan.column_end(ctx);
         frame_layout.card_end(ctx);
     }
 
@@ -7268,8 +7268,8 @@ pub const App = struct {
             }
             return;
         }
-        const overlay = ymui.Overlay.new();
-        var options: ymui.Overlay = switch (popup) {
+        const overlay = titan.Overlay.new();
+        var options: titan.Overlay = switch (popup) {
             .none => return,
             .grammars => if (app.grammars.notice())
                 overlay.layer(.menu).placement(.above)
@@ -7314,7 +7314,7 @@ pub const App = struct {
             .flow => flow: {
                 var card = options.spec.card;
                 card.width = .grow;
-                break :flow try ymui.box_begin(ctx, @src(), card);
+                break :flow try titan.box_begin(ctx, @src(), card);
             },
         };
         if (popup == .skills) app.skills_card = card_id;
@@ -7362,8 +7362,8 @@ pub const App = struct {
             },
         }
         switch (app.popup_style) {
-            .modal => ymui.Overlay.end(ctx),
-            .flow => ymui.box_end(ctx),
+            .modal => titan.Overlay.end(ctx),
+            .flow => titan.box_end(ctx),
         }
     }
 
@@ -8093,7 +8093,7 @@ pub const App = struct {
                 },
                 .mouse => |mouse| {
                     if (mouse.action != .press) continue;
-                    for ([_]ymui.Id{ app.launcher_button, app.launcher_menu }) |id| {
+                    for ([_]titan.Id{ app.launcher_button, app.launcher_menu }) |id| {
                         if (id == .none) continue;
                         const rect = ctx.box_of(id) orelse continue;
                         if (rect.contains(mouse.position)) break;
@@ -8113,7 +8113,7 @@ pub const App = struct {
         }
     }
 
-    fn launcher_key(app: *App, ctx: *Context, key: ymui.event.Key) ?diff_view.LauncherChoice {
+    fn launcher_key(app: *App, ctx: *Context, key: titan.event.Key) ?diff_view.LauncherChoice {
         const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
         // The user decision (docs/gui-parity.md:23) leaves Git and pull requests out.
         const last: diff_view.LauncherChoice = if (terminal) .terminal else .plan;
@@ -8283,17 +8283,17 @@ pub const App = struct {
 
     fn draw_terminal_body(app: *App, ctx: *Context) Error!void {
         try frame_layout.body_begin(ctx, @src());
-        defer ymui.column_end(ctx);
+        defer titan.column_end(ctx);
         try app.terminals.draw(ctx, app.gpa, app.focus == .diff_view and !app.modal_shown);
     }
 
     fn draw_plan(app: *App, ctx: *Context, width: f32, show_strip: bool) Error!diff_view.Action {
-        _ = try ymui.column_begin(ctx, @src(), .{
+        _ = try titan.column_begin(ctx, @src(), .{
             .tag = "diff_view",
             .width = .grow,
             .height = .grow,
         });
-        defer ymui.column_end(ctx);
+        defer titan.column_end(ctx);
         const strip: diff_view.Action = if (show_strip)
             try diff_view.panel_strip(
                 &app.diff,
@@ -8352,12 +8352,12 @@ pub const App = struct {
             }
         }
         app.diff.git_is_jj = app.git.is_jj;
-        _ = try ymui.column_begin(ctx, @src(), .{
+        _ = try titan.column_begin(ctx, @src(), .{
             .tag = "diff_view",
             .width = .grow,
             .height = .grow,
         });
-        defer ymui.column_end(ctx);
+        defer titan.column_end(ctx);
         const strip: diff_view.Action = if (show_strip)
             try diff_view.panel_strip(
                 &app.diff,
@@ -8439,12 +8439,12 @@ pub const App = struct {
     }
 
     fn draw_pulls(app: *App, ctx: *Context, width: f32, show_strip: bool) Error!diff_view.Action {
-        _ = try ymui.column_begin(ctx, @src(), .{
+        _ = try titan.column_begin(ctx, @src(), .{
             .tag = "diff_view",
             .width = .grow,
             .height = .grow,
         });
-        defer ymui.column_end(ctx);
+        defer titan.column_end(ctx);
         const action: diff_view.Action = if (show_strip)
             try diff_view.panel_strip(
                 &app.diff,
@@ -9087,7 +9087,7 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
 /// The key map: Cmd+B (or Ctrl+B), Cmd+D (or Ctrl+D) and Tab in every pane, `n` in the
 /// sidebar, End, `c`, Ctrl+C or Cmd+C, Left and Right in the timeline; the composer's other
 /// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle.
-pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
+pub fn command_of(key: titan.event.Key, pane: Pane) ?KeyCommand {
     const command_letter = key.code == .codepoint and key.mods.is_command();
     const pressed = key.action == .press;
     if (command_letter and key.codepoint == 'b') return if (pressed) .toggle_sidebar else null;
@@ -9142,13 +9142,13 @@ pub fn blank(
 /// One frame of the app from a renderer's input: the per-frame call of a client's loop. The
 /// events come in `input`; the commands go out in the frame, and `app.intent` holds what the
 /// frame asks of the server.
-pub fn frame(app: *App, ctx: *Context, input: ymui.context.Input) FrameError!ymui.Frame {
-    try ymui.begin(ctx, input);
+pub fn frame(app: *App, ctx: *Context, input: titan.context.Input) FrameError!titan.Frame {
+    try titan.begin(ctx, input);
     app.run(ctx) catch |err| {
-        ymui.context.cancel(ctx);
+        titan.context.cancel(ctx);
         return err;
     };
-    return ymui.end(ctx);
+    return titan.end(ctx);
 }
 
 comptime {

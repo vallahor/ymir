@@ -3,21 +3,21 @@
 //! reply; the GUI loop (link.zig) takes the host calls the screen asks for.
 const UsagePage = @This();
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const wire = ymir_client.wire;
 const format = ymir_client.usage_format;
-const Gap = ymui.components.Gap;
-const IconButton = ymui.components.IconButton;
-const PageColumn = ymui.components.PageColumn;
-const SettingsRow = ymui.components.SettingsRow;
-const EmptyState = ymui.components.EmptyState;
-const Tooltip = ymui.components.Tooltip;
-const elements = ymui.elements;
+const Gap = titan.components.Gap;
+const IconButton = titan.components.IconButton;
+const PageColumn = titan.components.PageColumn;
+const SettingsRow = titan.components.SettingsRow;
+const EmptyState = titan.components.EmptyState;
+const Tooltip = titan.components.Tooltip;
+const elements = titan.elements;
 const div = elements.div;
-const chart = ymui.chart;
+const chart = titan.chart;
 
-pub const Error = ymui.context.Error;
+pub const Error = titan.context.Error;
 
 /// The view shown in the standalone Usage screen.
 pub const UsageTab = enum { cost, tokens, limits };
@@ -60,7 +60,7 @@ const GROUP_LABELS_DAY = [_][]const u8{ "Model", "Day" };
 const GROUPS_HOUR = [_]wire.UsageGroupBy{ .model, .hour };
 const GROUP_LABELS_HOUR = [_][]const u8{ "Model", "Hour" };
 
-const BOTTOM_BORDER: ymui.element.Sides = .{
+const BOTTOM_BORDER: titan.element.Sides = .{
     .left = false,
     .right = false,
     .top = false,
@@ -223,14 +223,14 @@ pub fn wants_call(page: *const UsagePage) bool {
 
 /// Opens the standalone Usage screen, optionally switching scope, and always requests a fresh
 /// summary so current prices apply immediately on entry.
-pub fn modal_max_size(m: *const ymui.Metrics) ymui.metrics.Size {
+pub fn modal_max_size(m: *const titan.Metrics) titan.metrics.Size {
     return .{
         .width = m.px(MODAL_MAX_W, m.modal_max.width),
         .height = m.px(MODAL_MAX_H, m.modal_max.height),
     };
 }
 
-pub fn open(page: *UsagePage, scope: ?wire.UsageScope, ctx: *ymui.Context) void {
+pub fn open(page: *UsagePage, scope: ?wire.UsageScope, ctx: *titan.Context) void {
     page.shown = true;
     page.overrides_open = false;
     page.model_dialog.deinit();
@@ -242,12 +242,12 @@ pub fn open(page: *UsagePage, scope: ?wire.UsageScope, ctx: *ymui.Context) void 
 }
 
 /// Switches to `scope`, opens the screen, and requests a fresh summary from the host.
-pub fn open_scope(page: *UsagePage, scope: wire.UsageScope, ctx: *ymui.Context) void {
+pub fn open_scope(page: *UsagePage, scope: wire.UsageScope, ctx: *titan.Context) void {
     page.open(scope, ctx);
 }
 
 /// Closes the standalone Usage screen back to the chat workspace.
-pub fn close(page: *UsagePage, ctx: *ymui.Context) void {
+pub fn close(page: *UsagePage, ctx: *titan.Context) void {
     page.shown = false;
     page.overrides_open = false;
     page.model_dialog.deinit();
@@ -260,7 +260,7 @@ pub fn open_model_dialog(
     page: *UsagePage,
     row: wire.XUsageBreakdownRow,
     cost_share: f64,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
 ) void {
     page.model_dialog.deinit();
     page.model_dialog.open = true;
@@ -306,7 +306,7 @@ pub fn set_model_failed(page: *UsagePage) void {
     page.model_dialog.fetch = .failed;
 }
 
-fn open_overrides_modal(page: *UsagePage, ctx: *ymui.Context) void {
+fn open_overrides_modal(page: *UsagePage, ctx: *titan.Context) void {
     page.overrides_open = true;
     if (page.overrides_state == .idle and page.override_call == null) {
         page.overrides_state = .requested;
@@ -342,7 +342,7 @@ fn group_labels_for(window: wire.UsageWindow) []const []const u8 {
     return if (window == .h24) &GROUP_LABELS_HOUR else &GROUP_LABELS_DAY;
 }
 
-fn request(page: *UsagePage, ctx: *ymui.Context) void {
+fn request(page: *UsagePage, ctx: *titan.Context) void {
     page.fetch = .requested;
     ctx.refresh(@src());
 }
@@ -521,7 +521,7 @@ const Layout = struct {
     legend_per_row: usize,
     wide_table: bool,
 
-    fn of(ctx: *const ymui.Context, panel_width: f32) Layout {
+    fn of(ctx: *const titan.Context, panel_width: f32) Layout {
         const m = &ctx.metrics;
         const em = m.line;
         const width = if (panel_width > 0) panel_width else m.size.width;
@@ -574,7 +574,7 @@ const Layout = struct {
 };
 
 /// Draws the standalone Usage screen inside a host panel of width `panel_width`.
-pub fn draw(page: *UsagePage, ctx: *ymui.Context, panel_width: f32) Error!void {
+pub fn draw(page: *UsagePage, ctx: *titan.Context, panel_width: f32) Error!void {
     if (page.fetch == .idle) page.fetch = .requested;
     const layout = Layout.of(ctx, panel_width);
     const root = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_root")
@@ -596,7 +596,7 @@ pub fn draw(page: *UsagePage, ctx: *ymui.Context, panel_width: f32) Error!void {
     if (page.overrides_open) try page.draw_overrides_modal(ctx, layout);
 }
 
-fn draw_header(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_header(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     const header = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_header")
         .flex_col().w_full().min_h(layout.header_min_h).px(.lg).py(.sm).gap(.sm)
         .border(.hairline).border_sides(BOTTOM_BORDER).border_color(.border_variant));
@@ -608,13 +608,13 @@ fn draw_header(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void 
         defer row.end(ctx);
         try page.draw_header_title(ctx);
         try page.draw_header_pickers(ctx, layout);
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         try page.draw_header_right(ctx, layout);
     } else if (layout.stacked_controls_header) {
         const top = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w_full().items_center().gap(.sm));
         try page.draw_header_title(ctx);
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         try page.draw_header_actions(ctx, layout);
         top.end(ctx);
 
@@ -637,22 +637,22 @@ fn draw_header(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void 
             .flex_row().w_full().items_center().gap(.sm));
         try page.draw_header_title(ctx);
         try page.draw_header_pickers(ctx, layout);
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         try page.draw_header_actions(ctx, layout);
         top.end(ctx);
 
         const bottom = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w_full().items_center().gap(.sm));
         try page.draw_window_control(ctx, false);
-        try ymui.spacer(ctx, @src(), .none);
+        try titan.spacer(ctx, @src(), .none);
         try page.draw_tab_control(ctx);
         bottom.end(ctx);
     }
 }
 
-fn draw_header_title(page: *UsagePage, ctx: *ymui.Context) Error!void {
+fn draw_header_title(page: *UsagePage, ctx: *titan.Context) Error!void {
     _ = page;
-    _ = try ymui.label(ctx, @src(), "Usage", .{
+    _ = try titan.label(ctx, @src(), "Usage", .{
         .role = .ui,
         .color = .strong,
         .mods = .{ .bold = true },
@@ -660,12 +660,12 @@ fn draw_header_title(page: *UsagePage, ctx: *ymui.Context) Error!void {
     });
 }
 
-fn draw_header_pickers(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_header_pickers(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     if (!layout.stacked_controls_header) {
-        _ = try ymui.label(ctx, @src(), "/", .{ .role = .small, .color = .muted, .wrap = .none });
+        _ = try titan.label(ctx, @src(), "/", .{ .role = .small, .color = .muted, .wrap = .none });
     }
     var scope_sel: u32 = @backingInt(page.scope);
-    if ((try ymui.components.Select.new(&scope_sel, &SCOPE_MENU_LABELS)
+    if ((try titan.components.Select.new(&scope_sel, &SCOPE_MENU_LABELS)
         .tag("usage_scope")
         .accessible_label("Scope")
         .width(layout.scope_select_w)
@@ -679,7 +679,7 @@ fn draw_header_pickers(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Err
             page.request(ctx);
         }
     }
-    _ = try ymui.label(ctx, @src(), "/", .{ .role = .small, .color = .muted, .wrap = .none });
+    _ = try titan.label(ctx, @src(), "/", .{ .role = .small, .color = .muted, .wrap = .none });
     var items: [PROVIDERS_MAX + 1][]const u8 = undefined;
     items[0] = "All providers";
     var prov_sel: u32 = 0;
@@ -687,7 +687,7 @@ fn draw_header_pickers(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Err
         items[at] = provider_presentation(name.get(), &ctx.options.theme).label;
         if (std.mem.eql(u8, name.get(), page.provider.get())) prov_sel = @intCast(at);
     }
-    if ((try ymui.components.Select.new(&prov_sel, items[0 .. page.providers_len + 1])
+    if ((try titan.components.Select.new(&prov_sel, items[0 .. page.providers_len + 1])
         .tag("usage_provider")
         .accessible_label("Provider")
         .width(layout.provider_select_w)
@@ -698,14 +698,14 @@ fn draw_header_pickers(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Err
     }
 }
 
-fn draw_header_right(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_header_right(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     try page.draw_window_control(ctx, layout.wide_window_labels);
     try page.draw_tab_control(ctx);
     try page.draw_header_actions(ctx, layout);
 }
 
 fn draw_subtle_segmented(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     comptime src: std.builtin.SourceLocation,
     selected: *u32,
     labels: []const []const u8,
@@ -717,7 +717,7 @@ fn draw_subtle_segmented(
     var changed = false;
     for (labels, 0..) |text_label, at| {
         const active = selected.* == at;
-        const key: ymui.id.Key = .{ .number = at };
+        const key: titan.id.Key = .{ .number = at };
         const id = try ctx.make_id(src, key);
         var item_tag: Message = .{};
         item_tag.print("{s}.{d}", .{ tag, at });
@@ -726,14 +726,14 @@ fn draw_subtle_segmented(
             .flex_row().items_center().px(.sm).py(.xs).rounded(.inner)
             .bg(if (active) .raised else .none)
             .hover(.{ .bg = if (active) .raised else .hover }));
-        _ = try ymui.label(ctx, @src(), text_label, .{
+        _ = try titan.label(ctx, @src(), text_label, .{
             .key = key,
             .role = .small,
             .color = if (active) .strong else .muted,
             .wrap = .none,
         });
         item.end(ctx);
-        const hit = try ymui.element.interact(ctx, src, id, .{ .click = true });
+        const hit = try titan.element.interact(ctx, src, id, .{ .click = true });
         if (hit.clicked and !active) {
             selected.* = @intCast(at);
             changed = true;
@@ -742,7 +742,7 @@ fn draw_subtle_segmented(
     return changed;
 }
 
-fn draw_window_control(page: *UsagePage, ctx: *ymui.Context, wide_labels: bool) Error!void {
+fn draw_window_control(page: *UsagePage, ctx: *titan.Context, wide_labels: bool) Error!void {
     var selected: u32 = 2; // default d30
     for (WINDOWS, 0..) |win, at| {
         if (win == page.window) selected = @intCast(at);
@@ -757,7 +757,7 @@ fn draw_window_control(page: *UsagePage, ctx: *ymui.Context, wide_labels: bool) 
     }
 }
 
-fn draw_tab_control(page: *UsagePage, ctx: *ymui.Context) Error!void {
+fn draw_tab_control(page: *UsagePage, ctx: *titan.Context) Error!void {
     var selected: u32 = @backingInt(page.tab);
     if (try draw_subtle_segmented(ctx, @src(), &selected, &TAB_LABELS, "usage_tab")) {
         page.tab = std.enums.values(UsageTab)[selected];
@@ -765,7 +765,7 @@ fn draw_tab_control(page: *UsagePage, ctx: *ymui.Context) Error!void {
     }
 }
 
-fn draw_header_actions(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_header_actions(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     if (try IconButton.button(ctx, @src(), .refresh, .{
         .shape = .action,
         .side = layout.action_side,
@@ -786,11 +786,11 @@ fn draw_header_actions(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Err
     }
 }
 
-fn draw_body(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_body(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     if (page.scope == .session) {
         const sub = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w_full().items_center().gap(.sm).pb(.sm));
-        if (try ymui.Toggle.draw(ctx, @src(), "Include subagents", &page.include_subagents, .{
+        if (try titan.Toggle.draw(ctx, @src(), "Include subagents", &page.include_subagents, .{
             .tag = "usage_subagents",
         })) page.request(ctx);
         sub.end(ctx);
@@ -804,7 +804,7 @@ fn draw_body(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
                 .show(ctx, @src());
             return;
         },
-        .failed => _ = try ymui.label(ctx, @src(), page.failure.get(), .{
+        .failed => _ = try titan.label(ctx, @src(), page.failure.get(), .{
             .tag = "usage_error",
             .role = .small,
             .color = .danger,
@@ -813,7 +813,7 @@ fn draw_body(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
     }
     if (page.summary_arena == null) {
         if (page.fetch != .failed) {
-            _ = try ymui.label(ctx, @src(), "Reading usage…", .{
+            _ = try titan.label(ctx, @src(), "Reading usage…", .{
                 .tag = "usage_loading",
                 .role = .small,
                 .color = .muted,
@@ -914,7 +914,7 @@ fn find_rollup(items: []const ProviderRollup, name: []const u8) ?usize {
 
 const ProviderStyle = struct {
     label: []const u8,
-    color: ymui.command.Rgba,
+    color: titan.command.Rgba,
 };
 
 fn mix_channel(a: u8, b: u8, k: f32) u8 {
@@ -923,7 +923,7 @@ fn mix_channel(a: u8, b: u8, k: f32) u8 {
     return @intFromFloat(@round(af * (1.0 - k) + bf * k));
 }
 
-fn mix_rgba(a: ymui.command.Rgba, b: ymui.command.Rgba, t: f32) ymui.command.Rgba {
+fn mix_rgba(a: titan.command.Rgba, b: titan.command.Rgba, t: f32) titan.command.Rgba {
     const k = std.math.clamp(t, 0, 1);
     return .{
         .r = mix_channel(a.r, b.r, k),
@@ -934,11 +934,11 @@ fn mix_rgba(a: ymui.command.Rgba, b: ymui.command.Rgba, t: f32) ymui.command.Rgb
 }
 
 /// Monochrome `ink(percent)` scale interpolated between theme background and foreground.
-fn ink_rgba(theme: *const ymui.command.Theme, percent: f32) ymui.command.Rgba {
+fn ink_rgba(theme: *const titan.command.Theme, percent: f32) titan.command.Rgba {
     return mix_rgba(theme.rgba(.background), theme.rgba(.strong), percent / 100.0);
 }
 
-fn provider_presentation(raw: []const u8, theme: *const ymui.command.Theme) ProviderStyle {
+fn provider_presentation(raw: []const u8, theme: *const titan.command.Theme) ProviderStyle {
     const fg = theme.rgba(.strong);
     const bg = theme.rgba(.background);
     if (std.ascii.eqlIgnoreCase(raw, "antigravity")) {
@@ -973,7 +973,7 @@ fn provider_presentation(raw: []const u8, theme: *const ymui.command.Theme) Prov
     if (std.ascii.eqlIgnoreCase(raw, "muse")) {
         return .{ .label = "Muse Code", .color = .{ .r = 0x08, .g = 0x66, .b = 0xff, .a = 255 } };
     }
-    const fallback_palette = [_]ymui.command.Rgba{
+    const fallback_palette = [_]titan.command.Rgba{
         .{ .r = 0x8c, .g = 0x7b, .b = 0xd1, .a = 255 },
         .{ .r = 0xd9, .g = 0x77, .b = 0x57, .a = 255 },
         .{ .r = 0x4d, .g = 0x9f, .b = 0x8a, .a = 255 },
@@ -990,7 +990,7 @@ fn provider_presentation(raw: []const u8, theme: *const ymui.command.Theme) Prov
 
 fn draw_metric_view(
     page: *UsagePage,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     metric: Metric,
     layout: Layout,
 ) Error!void {
@@ -1021,7 +1021,7 @@ fn draw_metric_view(
 
 fn draw_hero(
     page: *UsagePage,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     metric: Metric,
     rollups: []const ProviderRollup,
     layout: Layout,
@@ -1048,7 +1048,7 @@ fn draw_hero(
             "sessions";
         switch (metric) {
             .cost => {
-                _ = try ymui.label(ctx, @src(), format.money(&val_buf, summary.cost.total), .{
+                _ = try titan.label(ctx, @src(), format.money(&val_buf, summary.cost.total), .{
                     .tag = "usage_kpi_cost",
                     .role = .h1,
                     .color = .strong,
@@ -1063,7 +1063,7 @@ fn draw_hero(
                 }
             },
             .tokens => {
-                _ = try ymui.label(
+                _ = try titan.label(
                     ctx,
                     @src(),
                     format.tokens(&val_buf, summary.totals.total_tokens),
@@ -1080,7 +1080,7 @@ fn draw_hero(
                 });
             },
         }
-        _ = try ymui.label(ctx, @src(), subtitle.get(), .{
+        _ = try titan.label(ctx, @src(), subtitle.get(), .{
             .role = .small,
             .color = .muted,
         });
@@ -1112,7 +1112,7 @@ fn draw_hero(
                     }),
                 }
                 const style = provider_presentation(item.name, &ctx.options.theme);
-                const key: ymui.id.Key = .{ .number = at };
+                const key: titan.id.Key = .{ .number = at };
                 const item_id = try ctx.make_id(@src(), key);
                 const item_box = try elements.open(ctx).begin_and_close(
                     ctx,
@@ -1130,7 +1130,7 @@ fn draw_hero(
                         .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
                         .rounded(.pill).fill_override(style.color));
                 }
-                _ = try ymui.label(ctx, @src(), style.label, .{
+                _ = try titan.label(ctx, @src(), style.label, .{
                     .key = key,
                     .role = .ui,
                     .color = .text,
@@ -1142,15 +1142,15 @@ fn draw_hero(
                         item.sessions,
                         if (item.sessions == 1) "session" else "sessions",
                     });
-                    _ = try ymui.label(ctx, @src(), sess_msg.get(), .{
+                    _ = try titan.label(ctx, @src(), sess_msg.get(), .{
                         .key = key,
                         .role = .small,
                         .color = .muted,
                         .wrap = .none,
                     });
                 }
-                try ymui.spacer(ctx, @src(), key);
-                _ = try ymui.label(ctx, @src(), amount_text(&amt_buf, metric, row_val), .{
+                try titan.spacer(ctx, @src(), key);
+                _ = try titan.label(ctx, @src(), amount_text(&amt_buf, metric, row_val), .{
                     .key = key,
                     .role = .ui,
                     .color = .strong,
@@ -1164,7 +1164,7 @@ fn draw_hero(
                     ctx,
                     div().with_id(sub_id).flex_row().w_full().items_center(),
                 );
-                _ = try ymui.label(ctx, @src(), share_line.get(), .{
+                _ = try titan.label(ctx, @src(), share_line.get(), .{
                     .key = key,
                     .role = .small,
                     .color = .muted,
@@ -1189,7 +1189,7 @@ fn draw_hero(
 
 fn draw_totals_strip(
     page: *UsagePage,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     metric: Metric,
     layout: Layout,
 ) Error!void {
@@ -1200,7 +1200,7 @@ fn draw_totals_strip(
         .tag("usage_totals_strip").flex_col().w_full().gap(.sm));
     defer section.end(ctx);
 
-    _ = try ymui.label(ctx, @src(), "Totals", .{
+    _ = try titan.label(ctx, @src(), "Totals", .{
         .role = .ui,
         .color = .strong,
         .mods = .{ .bold = true },
@@ -1216,7 +1216,7 @@ fn draw_totals_strip(
         label: []const u8,
         value: []const u8,
         tag: []const u8 = "",
-        color: ymui.command.ColorToken = .strong,
+        color: titan.command.ColorToken = .strong,
     };
 
     const cells = [_]Cell{
@@ -1255,19 +1255,19 @@ fn draw_totals_strip(
             div().with_id(row_id).flex_row().w_full().gap(.md),
         );
         for (cells[start..end], start..) |cell, at| {
-            const key: ymui.id.Key = .{ .number = at };
+            const key: titan.id.Key = .{ .number = at };
             const col_id = try ctx.make_id(@src(), key);
             const col = try elements.open(ctx).begin_and_close(
                 ctx,
                 div().with_id(col_id).flex_col().flex_1().min_w(0).gap(.xs),
             );
-            _ = try ymui.label(ctx, @src(), cell.label, .{
+            _ = try titan.label(ctx, @src(), cell.label, .{
                 .key = key,
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
             });
-            _ = try ymui.label(ctx, @src(), cell.value, .{
+            _ = try titan.label(ctx, @src(), cell.value, .{
                 .key = key,
                 .tag = cell.tag,
                 .role = .h3,
@@ -1283,10 +1283,10 @@ fn draw_totals_strip(
 const Part = struct {
     name: []const u8,
     value: f64,
-    color: ymui.command.Rgba,
+    color: titan.command.Rgba,
 };
 
-fn cost_parts(cost: wire.XUsageCostTotals, theme: *const ymui.command.Theme) [5]Part {
+fn cost_parts(cost: wire.XUsageCostTotals, theme: *const titan.command.Theme) [5]Part {
     return .{
         .{ .name = "Input", .value = cost.input, .color = ink_rgba(theme, 60) },
         .{ .name = "Cache read", .value = cost.cache_read, .color = ink_rgba(theme, 30) },
@@ -1300,7 +1300,7 @@ fn cost_parts(cost: wire.XUsageCostTotals, theme: *const ymui.command.Theme) [5]
     };
 }
 
-fn token_parts(totals: wire.XUsageTokenTotals, theme: *const ymui.command.Theme) [4]Part {
+fn token_parts(totals: wire.XUsageTokenTotals, theme: *const titan.command.Theme) [4]Part {
     return .{
         .{
             .name = "Input",
@@ -1326,7 +1326,7 @@ fn token_parts(totals: wire.XUsageTokenTotals, theme: *const ymui.command.Theme)
 }
 
 fn draw_share_bar(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     comptime src: std.builtin.SourceLocation,
     title: []const u8,
     bar_tag: []const u8,
@@ -1341,7 +1341,7 @@ fn draw_share_bar(
         .flex_col().w_full().gap(.sm));
     defer col.end(ctx);
 
-    _ = try ymui.label(ctx, @src(), title, .{
+    _ = try titan.label(ctx, @src(), title, .{
         .key = .{ .number = key_seed },
         .role = .ui,
         .color = .strong,
@@ -1359,7 +1359,7 @@ fn draw_share_bar(
         }
     }
     if (total <= 0 or visible_len == 0) {
-        _ = try ymui.label(ctx, @src(), "Nothing in this window", .{
+        _ = try titan.label(ctx, @src(), "Nothing in this window", .{
             .key = .{ .number = key_seed },
             .role = .small,
             .color = .muted,
@@ -1397,13 +1397,13 @@ fn draw_share_bar(
             const gap_id = try ctx.make_id(@src(), .{ .number = key_seed * 16 + at });
             try gap_tree.lower(ctx, div().with_id(gap_id).w(.{ .fixed = gap_px }));
         }
-        const key: ymui.id.Key = .{ .number = key_seed * 32 + at };
+        const key: titan.id.Key = .{ .number = key_seed * 32 + at };
         const seg_id = try ctx.make_id(@src(), key);
-        const seg_hit = try ymui.element.interact(ctx, @src(), seg_id, .{ .tab = null });
+        const seg_hit = try titan.element.interact(ctx, @src(), seg_id, .{ .tab = null });
         var seg_tag: Message = .{};
         if (tag_segments) seg_tag.print("usage_type_seg_{d}", .{at});
         const is_cap = visible_len == 1 or at == 0 or at == visible_len - 1;
-        const seg_radius: ymui.metrics.Radius = if (is_cap) .pill else .checkbox;
+        const seg_radius: titan.metrics.Radius = if (is_cap) .pill else .checkbox;
         {
             var tree = elements.open(ctx);
             defer tree.close();
@@ -1441,7 +1441,7 @@ fn draw_share_bar(
         for (shown_parts[idx..end], idx..) |part, at| {
             var amt_buf: [format.TEXT_MAX]u8 = undefined;
             var pct_buf: [format.TEXT_MAX]u8 = undefined;
-            const key: ymui.id.Key = .{ .number = key_seed * 128 + at };
+            const key: titan.id.Key = .{ .number = key_seed * 128 + at };
             const item_id = try ctx.make_id(@src(), key);
             const item = try elements.open(ctx).begin_and_close(
                 ctx,
@@ -1454,19 +1454,19 @@ fn draw_share_bar(
                     .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
                     .rounded(.checkbox).fill_override(part.color));
             }
-            _ = try ymui.label(ctx, @src(), part.name, .{
+            _ = try titan.label(ctx, @src(), part.name, .{
                 .key = key,
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
             });
-            _ = try ymui.label(ctx, @src(), amount_text(&amt_buf, metric, part.value), .{
+            _ = try titan.label(ctx, @src(), amount_text(&amt_buf, metric, part.value), .{
                 .key = key,
                 .role = .small,
                 .color = .strong,
                 .wrap = .none,
             });
-            _ = try ymui.label(ctx, @src(), format.percent(&pct_buf, part.value / total), .{
+            _ = try titan.label(ctx, @src(), format.percent(&pct_buf, part.value / total), .{
                 .key = key,
                 .role = .small,
                 .color = .muted,
@@ -1480,7 +1480,7 @@ fn draw_share_bar(
 
 fn draw_type_share(
     page: *UsagePage,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     metric: Metric,
     layout: Layout,
 ) Error!void {
@@ -1674,7 +1674,7 @@ fn format_hour_tooltip(hour_iso: []const u8, buffer: *[16]u8) []const u8 {
 /// Smooth curved multi-series `.area` chart with zero-filled daily or hourly buckets.
 fn draw_daily(
     page: *UsagePage,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     metric: Metric,
     rollups: []const ProviderRollup,
     layout: Layout,
@@ -1695,7 +1695,7 @@ fn draw_daily(
 }
 
 fn draw_summary_chart(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     comptime _: std.builtin.SourceLocation,
     summary: wire.XUsageSummaryResult,
     window: wire.UsageWindow,
@@ -1712,7 +1712,7 @@ fn draw_summary_chart(
     else
         (if (metric == .cost) "Daily cost" else "Daily tokens");
 
-    _ = try ymui.label(ctx, @src(), title, .{
+    _ = try titan.label(ctx, @src(), title, .{
         .key = .{ .number = key_num },
         .role = .ui,
         .color = .strong,
@@ -1725,7 +1725,7 @@ fn draw_summary_chart(
     else
         summary.daily.len > 0;
     if (!has_points) {
-        _ = try ymui.label(ctx, @src(), "No usage in this window", .{
+        _ = try titan.label(ctx, @src(), "No usage in this window", .{
             .key = .{ .number = key_num },
             .tag = "usage_daily_empty",
             .role = .small,
@@ -1929,14 +1929,14 @@ fn find(list: []const []const u8, needle: []const u8) ?usize {
 }
 
 fn draw_chart(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     src: std.builtin.SourceLocation,
     data: chart.Data,
     options: chart.Options,
 ) Error!void {
     _ = chart.chart(ctx, src, data, options) catch |err| {
         if (as_context_error(err)) |cause| return cause;
-        _ = try ymui.label(ctx, @src(), "Cannot draw this chart", .{
+        _ = try titan.label(ctx, @src(), "Cannot draw this chart", .{
             .key = options.key,
             .role = .small,
             .color = .muted,
@@ -1986,7 +1986,7 @@ fn group_column_heading(group: wire.UsageGroupBy) []const u8 {
 
 fn draw_breakdown(
     page: *UsagePage,
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     metric: Metric,
     rollups: []const ProviderRollup,
     layout: Layout,
@@ -2001,13 +2001,13 @@ fn draw_breakdown(
         div().at(@src()).flex_row().w_full().items_center().gap(.sm)
     else
         div().at(@src()).flex_col().w_full().gap(.xs));
-    _ = try ymui.label(ctx, @src(), "Breakdown", .{
+    _ = try titan.label(ctx, @src(), "Breakdown", .{
         .role = .ui,
         .color = .strong,
         .mods = .{ .bold = true },
         .wrap = .none,
     });
-    if (layout.wide_table) try ymui.spacer(ctx, @src(), .none);
+    if (layout.wide_table) try titan.spacer(ctx, @src(), .none);
     const groups = groups_for(page.window);
     const labels = group_labels_for(page.window);
     var selected: u32 = 0;
@@ -2024,7 +2024,7 @@ fn draw_breakdown(
 
     const rows = page.summary.rows;
     if (rows.len == 0) {
-        _ = try ymui.label(ctx, @src(), "No model calls in this window", .{
+        _ = try titan.label(ctx, @src(), "No model calls in this window", .{
             .tag = "usage_rows_empty",
             .role = .small,
             .color = .muted,
@@ -2048,7 +2048,7 @@ fn draw_breakdown(
         {
             const rank_col = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                 .flex_row().w(.{ .fixed = layout.col_rank_w }));
-            _ = try ymui.label(ctx, @src(), "#", .{
+            _ = try titan.label(ctx, @src(), "#", .{
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
@@ -2058,7 +2058,7 @@ fn draw_breakdown(
         {
             const name_col = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                 .flex_row().flex_1().min_w(0));
-            _ = try ymui.label(ctx, @src(), group_column_heading(page.group_by), .{
+            _ = try titan.label(ctx, @src(), group_column_heading(page.group_by), .{
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
@@ -2092,15 +2092,15 @@ fn draw_breakdown(
         row_tag.print("usage_row_{d}", .{at});
         var bar_tag: Message = .{};
         bar_tag.print("usage_row_bar_{d}", .{at});
-        const key: ymui.id.Key = .{ .number = at };
+        const key: titan.id.Key = .{ .number = at };
         const fill_w = if (rel > 0) @max(layout.row_bar_min_w, layout.row_bar_w * rel) else 0;
 
         if (layout.wide_table) {
             const line_id = try ctx.make_id(@src(), key);
             const line_hit = if (can_inspect)
-                try ymui.element.interact(ctx, @src(), line_id, .{ .click = true })
+                try titan.element.interact(ctx, @src(), line_id, .{ .click = true })
             else
-                ymui.element.Interaction{ .id = line_id };
+                titan.element.Interaction{ .id = line_id };
             const line = try elements.open(ctx).begin_and_close(
                 ctx,
                 div().with_id(line_id).hit(line_hit).tag(row_tag.get()).flex_row().w_full()
@@ -2114,7 +2114,7 @@ fn draw_breakdown(
                     ctx,
                     div().with_id(rank_id).flex_row().w(.{ .fixed = layout.col_rank_w }),
                 );
-                _ = try ymui.label(ctx, @src(), rank_text, .{
+                _ = try titan.label(ctx, @src(), rank_text, .{
                     .key = key,
                     .role = .small,
                     .color = .muted,
@@ -2141,7 +2141,7 @@ fn draw_breakdown(
                     .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
                     .rounded(.pill).fill_override(prov_style.color));
             }
-            _ = try ymui.label(ctx, @src(), title, .{
+            _ = try titan.label(ctx, @src(), title, .{
                 .key = key,
                 .role = .ui,
                 .color = .text,
@@ -2187,9 +2187,9 @@ fn draw_breakdown(
         } else {
             const line_id = try ctx.make_id(@src(), key);
             const line_hit = if (can_inspect)
-                try ymui.element.interact(ctx, @src(), line_id, .{ .click = true })
+                try titan.element.interact(ctx, @src(), line_id, .{ .click = true })
             else
-                ymui.element.Interaction{ .id = line_id };
+                titan.element.Interaction{ .id = line_id };
             const line = try elements.open(ctx).begin_and_close(
                 ctx,
                 div().with_id(line_id).hit(line_hit).tag(row_tag.get())
@@ -2202,7 +2202,7 @@ fn draw_breakdown(
                 ctx,
                 div().with_id(top_id).flex_row().w_full().items_center().gap(.sm),
             );
-            _ = try ymui.label(ctx, @src(), rank_text, .{
+            _ = try titan.label(ctx, @src(), rank_text, .{
                 .key = key,
                 .role = .small,
                 .color = .muted,
@@ -2215,14 +2215,14 @@ fn draw_breakdown(
                     .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
                     .rounded(.pill).fill_override(prov_style.color));
             }
-            _ = try ymui.label(ctx, @src(), title, .{
+            _ = try titan.label(ctx, @src(), title, .{
                 .key = key,
                 .role = .ui,
                 .color = .text,
                 .wrap = .none,
             });
-            try ymui.spacer(ctx, @src(), key);
-            _ = try ymui.label(ctx, @src(), if (metric == .cost) cost_text else tok_text, .{
+            try titan.spacer(ctx, @src(), key);
+            _ = try titan.label(ctx, @src(), if (metric == .cost) cost_text else tok_text, .{
                 .key = key,
                 .role = .small,
                 .color = .strong,
@@ -2248,7 +2248,7 @@ fn draw_breakdown(
             }
             var sub: Message = .{};
             sub.print("{s} · {s} · {s} tokens", .{ cost_text, share_text, tok_text });
-            _ = try ymui.label(ctx, @src(), sub.get(), .{
+            _ = try titan.label(ctx, @src(), sub.get(), .{
                 .key = key,
                 .role = .small,
                 .color = .muted,
@@ -2260,16 +2260,16 @@ fn draw_breakdown(
     if (rows.len > count) {
         var more: Message = .{};
         more.print("Showing the first {d} of {d} rows", .{ count, rows.len });
-        _ = try ymui.label(ctx, @src(), more.get(), .{ .role = .small, .color = .muted });
+        _ = try titan.label(ctx, @src(), more.get(), .{ .role = .small, .color = .muted });
     }
 }
 
 fn draw_table_cell(
-    ctx: *ymui.Context,
+    ctx: *titan.Context,
     text: []const u8,
     width: f32,
-    color: ymui.command.ColorToken,
-    role: ymui.metrics.TextRole,
+    color: titan.command.ColorToken,
+    role: titan.metrics.TextRole,
     key_num: u64,
 ) Error!void {
     const cell_id = try ctx.make_id(@src(), .{ .number = key_num });
@@ -2277,7 +2277,7 @@ fn draw_table_cell(
         ctx,
         div().with_id(cell_id).flex_row().w(.{ .fixed = width }).justify_end().items_center(),
     );
-    _ = try ymui.label(ctx, @src(), text, .{
+    _ = try titan.label(ctx, @src(), text, .{
         .key = .{ .number = key_num },
         .role = role,
         .color = color,
@@ -2286,7 +2286,7 @@ fn draw_table_cell(
     cell.end(ctx);
 }
 
-fn draw_unlisted_notice(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_unlisted_notice(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     var models: Message = .{};
     var writer: std.Io.Writer = .fixed(&models.bytes);
     const shown = @min(page.summary.unlisted_models.len, 4);
@@ -2313,18 +2313,18 @@ fn draw_unlisted_notice(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
     if (layout.wide_table) {
         const text_wrap = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_col().flex_1().min_w(0));
-        _ = try ymui.label(ctx, @src(), note.get(), .{
+        _ = try titan.label(ctx, @src(), note.get(), .{
             .role = .small,
             .color = .muted,
         });
         text_wrap.end(ctx);
     } else {
-        _ = try ymui.label(ctx, @src(), note.get(), .{
+        _ = try titan.label(ctx, @src(), note.get(), .{
             .role = .small,
             .color = .muted,
         });
     }
-    if (try ymui.Button.wide(ctx, @src(), "Price overrides", .{
+    if (try titan.Button.wide(ctx, @src(), "Price overrides", .{
         .tag = "usage_open_overrides",
         .variant = .secondary,
     })) {
@@ -2333,7 +2333,7 @@ fn draw_unlisted_notice(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
     row.end(ctx);
 }
 
-fn draw_limits(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_limits(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     const limits = page.summary.limits;
     if (limits.len == 0) {
         _ = try EmptyState.new("No provider limits")
@@ -2378,13 +2378,13 @@ fn draw_limits(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void 
                 format.percent(&percent, used)
             else
                 "–";
-            const tone: ymui.badges.Tone = if (used >= 0.9)
+            const tone: titan.badges.Tone = if (used >= 0.9)
                 .danger
             else if (used >= 0.75)
                 .warning
             else
                 .accent;
-            try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(used, 0, 1)), .{
+            try titan.progress_bar(ctx, @src(), @floatCast(std.math.clamp(used, 0, 1)), .{
                 .key = .{ .number = key },
                 .tag = tag.get(),
                 .width = .{ .fixed = ctx.metrics.line * 8 },
@@ -2397,7 +2397,7 @@ fn draw_limits(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void 
             } else {
                 used_label.set("Unknown");
             }
-            _ = try ymui.label(ctx, @src(), used_label.get(), .{
+            _ = try titan.label(ctx, @src(), used_label.get(), .{
                 .key = .{ .number = key },
                 .role = .small,
                 .color = .muted,
@@ -2436,11 +2436,11 @@ fn snapshot_rate(snapshot: wire.Value, name: []const u8) ?f64 {
     };
 }
 
-fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     const dlg = &page.model_dialog;
     var modal_open = dlg.open;
     const dialog_w = @min(ctx.metrics.px(740, ctx.metrics.size.width), ctx.metrics.size.width - 32);
-    const modal = ymui.Dialog.new()
+    const modal = titan.Dialog.new()
         .tag("usage_model_dialog")
         .close_on_escape(true)
         .close_on_outside_press(true)
@@ -2476,13 +2476,13 @@ fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error
             .w(.{ .fixed = ctx.metrics.px(12, 1) }).h(.{ .fixed = ctx.metrics.px(12, 1) })
             .rounded(.pill).fill_override(style.color));
     }
-    _ = try ymui.label(ctx, @src(), dlg.label.get(), .{
+    _ = try titan.label(ctx, @src(), dlg.label.get(), .{
         .tag = "usage_model_dialog_title",
         .role = .h2,
         .color = .strong,
         .wrap = .none,
     });
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     if (try IconButton.button(ctx, @src(), .close, .{
         .shape = .action,
         .side = layout.action_side,
@@ -2505,7 +2505,7 @@ fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error
         const pct = format.percent(&share_buf, dlg.cost_share);
         sub.print("{s} · {s} of cost", .{ style.label, pct });
     }
-    _ = try ymui.label(ctx, @src(), sub.get(), .{ .role = .small, .color = .muted });
+    _ = try titan.label(ctx, @src(), sub.get(), .{ .role = .small, .color = .muted });
 
     try Gap.put_h(ctx, @src(), ctx.metrics.line * 0.75);
 
@@ -2540,19 +2540,19 @@ fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error
     const stat_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .flex_row().w_full().gap(.md));
     for (stats, 0..) |stat, at| {
-        const key: ymui.id.Key = .{ .number = at };
+        const key: titan.id.Key = .{ .number = at };
         const sc_id = try ctx.make_id(@src(), key);
         const sc = try elements.open(ctx).begin_and_close(
             ctx,
             div().with_id(sc_id).flex_col().flex_1().min_w(0).gap(.xs),
         );
-        _ = try ymui.label(ctx, @src(), stat.label, .{
+        _ = try titan.label(ctx, @src(), stat.label, .{
             .key = key,
             .role = .small,
             .color = .muted,
             .wrap = .none,
         });
-        _ = try ymui.label(ctx, @src(), stat.value, .{
+        _ = try titan.label(ctx, @src(), stat.value, .{
             .key = key,
             .role = .h2,
             .color = .strong,
@@ -2585,7 +2585,7 @@ fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error
             ctx.metrics.line * 8.5,
         );
     } else if (dlg.fetch == .loading or dlg.fetch == .requested) {
-        _ = try ymui.label(ctx, @src(), "Loading model history…", .{
+        _ = try titan.label(ctx, @src(), "Loading model history…", .{
             .role = .small,
             .color = .muted,
         });
@@ -2638,8 +2638,8 @@ fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error
         try Gap.put_h(ctx, @src(), ctx.metrics.line * 0.75);
         const foot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w_full().items_center());
-        try ymui.spacer(ctx, @src(), .none);
-        if (try ymui.Button.wide(ctx, @src(), "Set price", .{
+        try titan.spacer(ctx, @src(), .none);
+        if (try titan.Button.wide(ctx, @src(), "Set price", .{
             .tag = "usage_model_set_price",
             .variant = .secondary,
         })) {
@@ -2652,10 +2652,10 @@ fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error
     }
 }
 
-fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+fn draw_overrides_modal(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     var modal_open = page.overrides_open;
     const dialog_w = @min(ctx.metrics.px(640, ctx.metrics.size.width), ctx.metrics.size.width - 32);
-    const modal = ymui.Dialog.new()
+    const modal = titan.Dialog.new()
         .tag("usage_overrides_dialog")
         .close_on_escape(true)
         .close_on_outside_press(true)
@@ -2671,12 +2671,12 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
 
     const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .flex_row().w_full().items_center().gap(.sm));
-    _ = try ymui.label(ctx, @src(), "Model prices", .{
+    _ = try titan.label(ctx, @src(), "Model prices", .{
         .role = .h2,
         .color = .strong,
         .wrap = .none,
     });
-    try ymui.spacer(ctx, @src(), .none);
+    try titan.spacer(ctx, @src(), .none);
     if (try IconButton.button(ctx, @src(), .close, .{
         .shape = .action,
         .side = layout.action_side,
@@ -2696,7 +2696,7 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
         page.override_call = .list;
         ctx.refresh(@src());
     }
-    _ = try ymui.label(
+    _ = try titan.label(
         ctx,
         @src(),
         "Prices in US dollars per million tokens. A manual price replaces the list price " ++
@@ -2704,19 +2704,19 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
         .{ .role = .small, .color = .muted },
     );
     if (page.override_status.len > 0) {
-        _ = try ymui.label(ctx, @src(), page.override_status.get(), .{
+        _ = try titan.label(ctx, @src(), page.override_status.get(), .{
             .tag = "usage_override_status",
             .role = .small,
         });
     }
     switch (page.overrides_state) {
-        .idle, .requested => _ = try ymui.label(ctx, @src(), "Reading the prices…", .{
+        .idle, .requested => _ = try titan.label(ctx, @src(), "Reading the prices…", .{
             .role = .small,
             .color = .muted,
         }),
         .failed => {},
         .ready => if (page.overrides.len == 0) {
-            _ = try ymui.label(ctx, @src(), "No manual prices", .{
+            _ = try titan.label(ctx, @src(), "No manual prices", .{
                 .tag = "usage_overrides_empty",
                 .role = .small,
                 .color = .muted,
@@ -2737,12 +2737,12 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
             writer.print("{s} {s}", .{ label, format.money(&money, value) }) catch break;
         }
         rates.len = @intCast(writer.end);
-        const key: ymui.id.Key = .{ .number = at };
+        const key: titan.id.Key = .{ .number = at };
         _ = try SettingsRow.new(title.get()).key(key).description(rates.get()).begin(ctx, @src());
         defer SettingsRow.end(ctx);
         var tag: Message = .{};
         tag.print("usage_override_delete_{d}", .{at});
-        if (try ymui.Button.wide(ctx, @src(), "Delete", .{
+        if (try titan.Button.wide(ctx, @src(), "Delete", .{
             .key = key,
             .tag = tag.get(),
             .variant = .secondary,
@@ -2760,11 +2760,11 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
         FIELD_TAGS,
         0..,
     ) |*field, title, hint, tag, at| {
-        const key: ymui.id.Key = .{ .number = at };
+        const key: titan.id.Key = .{ .number = at };
         _ = try SettingsRow.new(title).key(key).begin(ctx, @src());
         defer SettingsRow.end(ctx);
-        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &field.bytes, .len = field.len };
-        _ = try ymui.TextField.new(key)
+        var buffer: titan.TextField.TextBuffer = .{ .bytes = &field.bytes, .len = field.len };
+        _ = try titan.TextField.new(key)
             .value(&buffer)
             .tag(tag)
             .placeholder(hint)
@@ -2772,13 +2772,13 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
         field.len = @intCast(buffer.len);
     }
     if (page.form_error.len > 0) {
-        _ = try ymui.label(ctx, @src(), page.form_error.get(), .{
+        _ = try titan.label(ctx, @src(), page.form_error.get(), .{
             .tag = "usage_ov_error",
             .role = .small,
             .color = .danger,
         });
     }
-    if (try ymui.Button.wide(ctx, @src(), "Save override", .{ .tag = "usage_ov_save" })) {
+    if (try titan.Button.wide(ctx, @src(), "Save override", .{ .tag = "usage_ov_save" })) {
         page.submit();
         ctx.refresh(@src());
     }

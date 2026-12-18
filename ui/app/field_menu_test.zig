@@ -1,13 +1,13 @@
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const App = @import("app.zig").App;
 const testing = std.testing;
 const gpa = testing.allocator;
 
 const Screen = struct {
     app: App,
-    ctx: *ymui.Context,
-    t: ymui.testing.Testing,
+    ctx: *titan.Context,
+    t: titan.testing.Testing,
 
     fn init(screen: *Screen) !void {
         try screen.init_scaled(1);
@@ -18,7 +18,7 @@ const Screen = struct {
         errdefer screen.app.deinit();
         try screen.app.set_current("s_field");
         screen.app.focus = .composer;
-        screen.ctx = try ymui.Context.create(gpa, .{});
+        screen.ctx = try titan.Context.create(gpa, .{});
         errdefer screen.ctx.destroy(gpa);
         screen.t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, scale));
         errdefer screen.t.deinit();
@@ -36,8 +36,8 @@ const Screen = struct {
     }
 
     fn right_click(screen: *Screen, tag: []const u8) !void {
-        const point = try ymui.testing.Testing.center_of(screen.ctx, tag);
-        for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+        const point = try titan.testing.Testing.center_of(screen.ctx, tag);
+        for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
             try screen.t.push(.{ .mouse = .{
                 .button = .right,
                 .action = action,
@@ -74,11 +74,11 @@ test "field menu: the menu opens at the press point and stays inside the window"
         try screen.init_scaled(scale);
         defer screen.deinit();
         const prompt = screen.ctx.box_of(screen.ctx.find_tag("prompt").?).?;
-        const point: ymui.metrics.Point = .{
+        const point: titan.metrics.Point = .{
             .x = @floor(prompt.x + prompt.width / 3),
             .y = @floor(prompt.y + prompt.height / 2),
         };
-        for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+        for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
             try screen.t.push(.{ .mouse = .{
                 .button = .right,
                 .action = action,
@@ -302,7 +302,7 @@ test "field menu: all prompt rows draw above the unchanged page regions" {
     const regions = [_][]const u8{
         "prompt", "prompt_card", "composer_footer", "timeline", "main_tab",
     };
-    var boxes: [regions.len]ymui.metrics.Rect = undefined;
+    var boxes: [regions.len]titan.metrics.Rect = undefined;
     for (regions, &boxes) |tag, *box| box.* = screen.ctx.box_of(screen.ctx.find_tag(tag).?).?;
     try screen.open();
     for (regions, boxes) |tag, box| {

@@ -4,14 +4,14 @@
 //! and `ymui.TextField` from `palette.zig`).
 
 const std = @import("std");
-const ymui = @import("ymui");
+const titan = @import("titan");
 const dock = @import("dock.zig");
 const state = @import("state.zig");
 
-const Context = ymui.Context;
-const elements = ymui.elements;
+const Context = titan.Context;
+const elements = titan.elements;
 const div = elements.div;
-const DialogHeader = ymui.components.DialogHeader;
+const DialogHeader = titan.components.DialogHeader;
 
 const DIALOG_W: f32 = 400;
 
@@ -68,7 +68,7 @@ pub fn draw(
     dialog: *LayoutDialog,
     ctx: *Context,
     docks: *const state.Docks,
-) ymui.context.Error!void {
+) titan.context.Error!void {
     const metrics = &ctx.metrics;
     const pixel = metrics.unit == .pixel;
     const width_max = metrics.size.width - if (pixel) 48 * metrics.line / 20 else 4;
@@ -76,10 +76,10 @@ pub fn draw(
         if (pixel) DIALOG_W * metrics.line / 20 else DIALOG_W / 10,
         width_max,
     ));
-    const inner: ymui.element.Sizing = .{
+    const inner: titan.element.Sizing = .{
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
-    const modal = ymui.Dialog.new()
+    const modal = titan.Dialog.new()
         .tag("layout_save_dialog")
         .close_on_outside_press(false)
         .width(width)
@@ -94,7 +94,7 @@ pub fn draw(
         .close_tag = "layout_save_close",
     })) return dialog.close(ctx);
 
-    var text_buffer: ymui.TextField.TextBuffer = .{
+    var text_buffer: titan.TextField.TextBuffer = .{
         .bytes = &dialog.name_bytes,
         .len = dialog.name_len,
         .caret_to = if (dialog.focus_input) dialog.name_len else null,
@@ -104,7 +104,7 @@ pub fn draw(
         const column = try elements.open(ctx).begin_and_close(ctx, DialogHeader.body(inner)
             .at(@src()));
         defer column.end(ctx);
-        const input = try ymui.TextField.new(.none).value(&text_buffer)
+        const input = try titan.TextField.new(.none).value(&text_buffer)
             .tag("layout_name_input")
             .label("Layout name")
             .placeholder("Layout name")
@@ -117,7 +117,7 @@ pub fn draw(
         if (input.changed) dialog.error_kind = .none;
         if (input.submitted) submitted = true;
         if (dialog.error_kind != .none) {
-            _ = try ymui.label(ctx, @src(), dialog.error_kind.text(), .{
+            _ = try titan.label(ctx, @src(), dialog.error_kind.text(), .{
                 .role = .small,
                 .color = .warning,
                 .tag = "layout_name_error",
@@ -129,12 +129,12 @@ pub fn draw(
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(inner)
             .items_center().gap(.sm).pt(.md));
         defer row.end(ctx);
-        try ymui.spacer(ctx, @src(), .none);
-        if (try ymui.Button.wide(ctx, @src(), "Cancel", .{
+        try titan.spacer(ctx, @src(), .none);
+        if (try titan.Button.wide(ctx, @src(), "Cancel", .{
             .tag = "layout_save_cancel",
             .variant = .subtle,
         })) return dialog.close(ctx);
-        if (try ymui.Button.wide(ctx, @src(), "Save", .{
+        if (try titan.Button.wide(ctx, @src(), "Save", .{
             .tag = "layout_save_submit",
             .variant = .secondary,
         })) submitted = true;
