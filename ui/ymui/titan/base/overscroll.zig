@@ -37,9 +37,9 @@ pub const FlingState = struct {
     }
 
     /// Adds `velocity` (px/s) to a fling in the same direction; a push against the motion
-    /// replaces it. The result is clamped to `velocity_max`.
+    /// replaces it. The result is clamped to `velocity_max`. A NaN push is ignored.
     pub fn impulse(fling: *FlingState, velocity: f32) void {
-        assert(!std.math.isNan(velocity));
+        if (std.math.isNan(velocity)) return;
         const config = fling.config;
         assert(config.velocity_max > 0);
         const next = if (fling.velocity * velocity > 0) fling.velocity + velocity else velocity;
@@ -77,8 +77,11 @@ pub const OverscrollConfig = struct {
         .rest_velocity = 5,
     },
 
+    /// The bound of the displacement: 0 for an empty or a not finite viewport.
     pub fn limit(config: OverscrollConfig, viewport_extent: f32) f32 {
-        return @max(0, config.limit_ratio * viewport_extent);
+        const bound = config.limit_ratio * viewport_extent;
+        if (!std.math.isFinite(bound)) return 0;
+        return @max(0, bound);
     }
 
     /// The displacement for a pull of `excess` px past the edge. It rises with slope
@@ -86,7 +89,7 @@ pub const OverscrollConfig = struct {
     pub fn rubber_band(config: OverscrollConfig, excess: f32, viewport_extent: f32) f32 {
         assert(config.resistance > 0);
         const bound = config.limit(viewport_extent);
-        if (bound == 0) return 0;
+        if (bound == 0 or std.math.isNan(excess)) return 0;
         const scaled = config.resistance * @abs(excess) / bound;
         return std.math.copysign(bound * (1 - 1 / (1 + scaled)), excess);
     }
@@ -99,7 +102,7 @@ pub const OverscrollConfig = struct {
     ) f32 {
         assert(config.resistance > 0);
         const bound = config.limit(viewport_extent);
-        if (bound == 0) return 0;
+        if (bound == 0 or std.math.isNan(displacement)) return 0;
         const fraction = @min(@abs(displacement) / bound, 0.999);
         const magnitude = bound / config.resistance * (1 / (1 - fraction) - 1);
         return std.math.copysign(magnitude, displacement);
@@ -146,14 +149,15 @@ pub const OverscrollState = struct {
         };
     }
 
-    /// Sets the pull past the edge. With reduce motion, the edge clamps hard.
+    /// Sets the pull past the edge. With reduce motion, the edge clamps hard. A pull that is not
+    /// finite is ignored.
     pub fn pull_to(
         state: *OverscrollState,
         excess: f32,
         viewport_extent: f32,
         policy: MotionPolicy,
     ) void {
-        assert(!std.math.isNan(excess));
+        if (!std.math.isFinite(excess)) return;
         assert(viewport_extent >= 0);
         state.viewport_extent = viewport_extent;
         switch (policy) {
@@ -166,7 +170,8 @@ pub const OverscrollState = struct {
         state.boundary_displacement = state.config.rubber_band(excess, viewport_extent);
     }
 
-    /// Ends a pull: the displacement springs back to 0 from `velocity` (px/s).
+    /// Ends a pull: the displacement springs back to 0 from `velocity` (px/s). A velocity that
+    /// is not finite counts as 0.
     pub fn release(state: *OverscrollState, velocity: f32, policy: MotionPolicy) void {
         if (state.phase != .pulling) return;
         switch (policy) {
@@ -175,10 +180,14 @@ pub const OverscrollState = struct {
         }
         state.excess = 0;
         if (state.boundary_displacement == 0) return state.reset();
-        state.start_spring(state.boundary_displacement, velocity);
+        state.start_spring(
+            state.boundary_displacement,
+            if (std.math.isFinite(velocity)) velocity else 0,
+        );
     }
 
     /// A fling reached the edge with `velocity` (px/s): the content goes past the edge and back.
+    /// Reduce motion, a velocity that is not finite and an empty viewport give no bounce.
     pub fn bounce(
         state: *OverscrollState,
         velocity: f32,
@@ -187,8 +196,14 @@ pub const OverscrollState = struct {
     ) void {
         assert(viewport_extent >= 0);
         if (state.phase != .idle) return;
-        const scaled = velocity * state.config.bounce_velocity_scale * policy.bounce_scale();
-        if (scaled == 0) return state.reset();
+        switch (policy) {
+            .reduced => return state.reset(),
+            .full => {},
+        }
+        if (!std.math.isFinite(velocity)) return state.reset();
+        if (state.config.limit(viewport_extent) == 0) return state.reset();
+        const scaled = velocity * state.config.bounce_velocity_scale;
+        if (scaled == 0 or !std.math.isFinite(scaled)) return state.reset();
         state.viewport_extent = viewport_extent;
         state.start_spring(0, scaled);
     }
@@ -205,6 +220,10 @@ pub const OverscrollState = struct {
         }
         assert(state.side != 0);
         const bound = state.config.limit(state.viewport_extent);
+        if (bound == 0) {
+            state.reset();
+            return false;
+        }
         const value = state.spring.step(dt_s, .full);
         const displacement = std.math.clamp(value, -bound, bound);
         if (state.spring.is_settled() or displacement * state.side < 0) {
@@ -252,20 +271,25 @@ pub const AxisScroll = struct {
         assert(viewport_extent >= 0);
         assert(content_extent >= 0);
         lane.viewport_extent = viewport_extent;
+        lane.overscroll.viewport_extent = viewport_extent;
         lane.offset_max = @max(0, content_extent - viewport_extent);
         lane.offset = std.math.clamp(lane.offset, 0, lane.offset_max);
     }
 
-    /// A wheel notch: moves the offset and clamps at the edges, with no overscroll.
+    /// A wheel notch: moves the offset and clamps at the edges, with no overscroll. It ends a
+    /// fling and a spring back. A delta that is not finite is ignored.
     pub fn wheel(lane: *AxisScroll, delta: f32) void {
+        if (!std.math.isFinite(delta)) return;
         lane.fling.stop();
+        lane.overscroll.reset();
         lane.offset = std.math.clamp(lane.offset + delta, 0, lane.offset_max);
     }
 
     /// A precise (trackpad or touch) delta with the finger down: the part past an edge pulls the
-    /// rubber band. A grab during a spring back goes on from the shown displacement.
+    /// rubber band. A grab during a spring back goes on from the shown displacement. A delta
+    /// that is not finite is ignored.
     pub fn precise(lane: *AxisScroll, delta: f32, policy: MotionPolicy) void {
-        assert(!std.math.isNan(delta));
+        if (!std.math.isFinite(delta)) return;
         lane.fling.stop();
         const logical = lane.offset + lane.overscroll.current_excess() + delta;
         lane.offset = std.math.clamp(logical, 0, lane.offset_max);
@@ -503,4 +527,171 @@ test "titan: base wheel scroll clamps at the edges with no overscroll" {
     try testing.expect(!lane.is_active());
     lane.set_bounds(100, 120);
     try testing.expectEqual(20, lane.offset);
+}
+
+test "titan: base fling ignores bad frame gaps and velocities" {
+    const inf = std.math.inf(f32);
+    var fling: FlingState = .{};
+    fling.impulse(std.math.nan(f32));
+    try testing.expect(!fling.is_active());
+    fling.impulse(1000);
+    for ([_]f32{ 0, -1, -inf, std.math.nan(f32) }) |dt_s| {
+        try testing.expectEqual(0, fling.step(dt_s));
+        try testing.expectEqual(1000, fling.velocity);
+    }
+    var other = fling;
+    try testing.expectEqual(other.step(FLING_STEP_S_MAX), fling.step(inf));
+    try testing.expect(std.math.isFinite(fling.velocity));
+    fling.impulse(inf);
+    try testing.expectEqual(8000, fling.velocity);
+}
+
+test "titan: base rubber band and its inverse give 0 for bad input" {
+    const config: OverscrollConfig = .{};
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    try testing.expectEqual(0, config.rubber_band(nan, 400));
+    try testing.expectEqual(0, config.rubber_band_inverse(nan, 400));
+    try testing.expectEqual(0, config.rubber_band(100, nan));
+    try testing.expectEqual(0, config.rubber_band(100, inf));
+    try testing.expectEqual(0, config.rubber_band_inverse(100, inf));
+    try testing.expectEqual(0, config.limit(-10));
+    try testing.expect(config.rubber_band(inf, 400) <= config.limit(400));
+    try testing.expect(std.math.isFinite(config.rubber_band_inverse(inf, 400)));
+}
+
+test "titan: base overscroll spring back ignores bad frame gaps and velocities" {
+    var state: OverscrollState = .{};
+    state.pull_to(std.math.nan(f32), 400, .full);
+    state.pull_to(std.math.inf(f32), 400, .full);
+    try testing.expectEqual(OverscrollPhase.idle, state.phase);
+    state.pull_to(-120, 400, .full);
+    const pulled = state.boundary_displacement;
+    state.release(std.math.nan(f32), .full);
+    try testing.expect(state.is_active());
+    try testing.expectEqual(0, state.spring.velocity);
+    for ([_]f32{ 0, -1, -std.math.inf(f32), std.math.nan(f32) }) |dt_s| {
+        try testing.expect(state.step(dt_s, .full));
+        try testing.expectEqual(pulled, state.boundary_displacement);
+    }
+    var frames: u32 = 0;
+    while (state.step(std.math.inf(f32), .full)) : (frames += 1) {
+        try testing.expect(frames < 60);
+        try testing.expect(std.math.isFinite(state.boundary_displacement));
+    }
+    try testing.expectEqual(0, state.boundary_displacement);
+    try testing.expectEqual(OverscrollPhase.idle, state.phase);
+}
+
+test "titan: base bounce ignores bad velocities, an empty viewport and reduce motion" {
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    var state: OverscrollState = .{};
+    for ([_]f32{ nan, inf, -inf, 2000 }) |velocity| {
+        state.bounce(velocity, 400, .reduced);
+        try testing.expect(!state.is_active());
+        try testing.expectEqual(0, state.boundary_displacement);
+    }
+    for ([_]f32{ nan, inf, -inf }) |velocity| {
+        state.bounce(velocity, 400, .full);
+        try testing.expect(!state.is_active());
+        try testing.expect(!state.step(1.0 / 60.0, .full));
+    }
+    state.bounce(2000, 0, .full);
+    try testing.expect(!state.is_active());
+    state.bounce(2000, 400, .full);
+    try testing.expect(state.is_active());
+}
+
+test "titan: base wheel ignores a bad delta and ends a spring back" {
+    var lane: AxisScroll = .{};
+    lane.set_bounds(100, 250);
+    lane.wheel(40);
+    lane.wheel(std.math.nan(f32));
+    lane.wheel(std.math.inf(f32));
+    lane.precise(std.math.nan(f32), .full);
+    lane.precise(-std.math.inf(f32), .full);
+    try testing.expectEqual(40, lane.offset);
+    lane.precise(-100, .full);
+    lane.release(0, .full);
+    try testing.expect(lane.is_active());
+    lane.wheel(10);
+    try testing.expect(!lane.is_active());
+    try testing.expectEqual(10, lane.visual_offset());
+}
+
+/// Fails the build when a public type of `Namespace` can hold a pointer (so heap memory) or a
+/// public function takes an allocator. With neither, no call can allocate at any step count.
+fn expect_no_heap(comptime Namespace: type) void {
+    const decl_names = switch (@typeInfo(Namespace)) {
+        .@"struct" => |info| info.decl_names,
+        .@"enum" => |info| info.decl_names,
+        .@"union" => |info| info.decl_names,
+        else => return,
+    };
+    expect_no_pointer(Namespace);
+    for (decl_names) |name| {
+        const decl = @field(Namespace, name);
+        switch (@typeInfo(@TypeOf(decl))) {
+            .type => expect_no_heap(decl),
+            .@"fn" => |info| for (info.param_types) |Param| {
+                if (Param.? == std.mem.Allocator) {
+                    @compileError(@typeName(Namespace) ++ "." ++ name ++ " takes an allocator");
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn expect_no_pointer(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .pointer => @compileError(@typeName(T) ++ " is a pointer"),
+        .@"struct" => |info| for (info.field_types) |Field| expect_no_pointer(Field),
+        .@"union" => |info| for (info.field_types) |Field| expect_no_pointer(Field),
+        .array => |info| expect_no_pointer(info.child),
+        .optional => |info| expect_no_pointer(info.child),
+        else => {},
+    }
+}
+
+test "titan: base motion and scroll hold no heap memory and stay finite over 500 steps" {
+    comptime {
+        @setEvalBranchQuota(20_000);
+        expect_no_heap(reduce_motion);
+        expect_no_heap(motion);
+        expect_no_heap(@This());
+    }
+    var spring: motion.SpringState = .at(0, .bouncy);
+    var presence: motion.Presence = .{};
+    var scroll: KineticScroll = .{};
+    var motion_state: reduce_motion.ReduceMotionState = .{};
+    scroll.set_bounds(.{ .x = 300, .y = 200 }, .{ .x = 900, .y = 1000 });
+    var frames_active: u32 = 0;
+    for (0..500) |i| {
+        if (i % 100 == 50) _ = motion_state.set_system(.reduced);
+        if (i % 100 == 75) _ = motion_state.set_system(.full);
+        const policy = motion_state.effective();
+        if (i % 40 == 0) {
+            spring.retarget(@floatFromInt(i % 7), policy);
+            if (presence.is_mounted()) presence.hide(policy) else presence.show(policy);
+            scroll.scroll_by(.{ .x = -30, .y = 40 }, .precise, policy);
+            scroll.release(.{ .x = -900, .y = 2500 }, policy);
+        }
+        try testing.expect(std.math.isFinite(spring.step(FRAME_S, policy)));
+        _ = presence.step(16, policy);
+        if (scroll.step(FRAME_S, policy)) frames_active += 1;
+        try testing.expect(std.math.isFinite(scroll.visual_offset().x));
+        try testing.expect(std.math.isFinite(scroll.visual_offset().y));
+    }
+    try testing.expect(frames_active > 0);
+    // Then every part comes to rest, so an idle app asks for no frame.
+    for (0..600) |_| {
+        _ = spring.step(FRAME_S, .full);
+        _ = presence.step(16, .full);
+        _ = scroll.step(FRAME_S, .full);
+    }
+    try testing.expect(spring.is_settled());
+    try testing.expect(!presence.is_animating());
+    try testing.expect(!scroll.is_active());
 }

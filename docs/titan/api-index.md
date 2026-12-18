@@ -554,17 +554,17 @@ titan.base.motion.SUBSTEP_COUNT_MAX | const | ui/ymui/titan/base/motion.zig:65 |
 titan.base.motion.SpringState | struct | ui/ymui/titan/base/motion.zig:71 | const SpringState = struct { value, velocity, target, settled, config }
 titan.base.motion.SpringState.at | fn | ui/ymui/titan/base/motion.zig:79 | fn at(value: f32, config: SpringConfig) SpringState | A spring at rest at `value`.
 titan.base.motion.SpringState.is_settled | fn | ui/ymui/titan/base/motion.zig:83 | fn is_settled(spring: SpringState) bool
-titan.base.motion.SpringState.snap_to | fn | ui/ymui/titan/base/motion.zig:88 | fn snap_to(spring: *SpringState, target: f32) void | Puts the spring at rest on `target`.
-titan.base.motion.SpringState.retarget | fn | ui/ymui/titan/base/motion.zig:97 | fn retarget(spring: *SpringState, new_target: f32, policy: MotionPolicy) void | Changes the target and keeps the value and the velocity, so the motion has no jump.
-titan.base.motion.SpringState.step | fn | ui/ymui/titan/base/motion.zig:110 | fn step(spring: *SpringState, dt_s: f32, policy: MotionPolicy) f32 | Advances the spring by `dt_s` seconds (clamped to `STEP_S_MAX`) in equal substeps of at
-titan.base.motion.PresencePhase | enum | ui/ymui/titan/base/motion.zig:147 | const PresencePhase = enum(u8) { hidden, entering, visible, exiting }
-titan.base.motion.Presence | struct | ui/ymui/titan/base/motion.zig:151 | const Presence = struct { phase, progress, enter_ms, exit_ms, enter_easing, exit_easing } | Enter and exit of a dialog, popover or toast. `progress` goes from 0 (hidden) to 1 (visible);
-titan.base.motion.Presence.is_mounted | fn | ui/ymui/titan/base/motion.zig:160 | fn is_mounted(presence: Presence) bool | The part is in the tree: visible or on its way in or out.
-titan.base.motion.Presence.is_animating | fn | ui/ymui/titan/base/motion.zig:165 | fn is_animating(presence: Presence) bool | The part needs another frame.
-titan.base.motion.Presence.value | fn | ui/ymui/titan/base/motion.zig:173 | fn value(presence: Presence) f32 | The eased progress, for opacity or scale.
-titan.base.motion.Presence.show | fn | ui/ymui/titan/base/motion.zig:180 | fn show(presence: *Presence, policy: MotionPolicy) void
-titan.base.motion.Presence.hide | fn | ui/ymui/titan/base/motion.zig:191 | fn hide(presence: *Presence, policy: MotionPolicy) void
-titan.base.motion.Presence.step | fn | ui/ymui/titan/base/motion.zig:203 | fn step(presence: *Presence, dt_ms: u32, policy: MotionPolicy) bool | Advances by `dt_ms`. Returns true while another frame is needed.
+titan.base.motion.SpringState.snap_to | fn | ui/ymui/titan/base/motion.zig:88 | fn snap_to(spring: *SpringState, target: f32) void | Puts the spring at rest on `target`. A target that is not finite keeps the old target.
+titan.base.motion.SpringState.retarget | fn | ui/ymui/titan/base/motion.zig:98 | fn retarget(spring: *SpringState, new_target: f32, policy: MotionPolicy) void | Changes the target and keeps the value and the velocity, so the motion has no jump.
+titan.base.motion.SpringState.step | fn | ui/ymui/titan/base/motion.zig:113 | fn step(spring: *SpringState, dt_s: f32, policy: MotionPolicy) f32 | Advances the spring by `dt_s` seconds (clamped to `STEP_S_MAX`) in equal substeps of at
+titan.base.motion.PresencePhase | enum | ui/ymui/titan/base/motion.zig:154 | const PresencePhase = enum(u8) { hidden, entering, visible, exiting }
+titan.base.motion.Presence | struct | ui/ymui/titan/base/motion.zig:158 | const Presence = struct { phase, progress, enter_ms, exit_ms, enter_easing, exit_easing } | Enter and exit of a dialog, popover or toast. `progress` goes from 0 (hidden) to 1 (visible);
+titan.base.motion.Presence.is_mounted | fn | ui/ymui/titan/base/motion.zig:167 | fn is_mounted(presence: Presence) bool | The part is in the tree: visible or on its way in or out.
+titan.base.motion.Presence.is_animating | fn | ui/ymui/titan/base/motion.zig:172 | fn is_animating(presence: Presence) bool | The part needs another frame.
+titan.base.motion.Presence.value | fn | ui/ymui/titan/base/motion.zig:180 | fn value(presence: Presence) f32 | The eased progress, for opacity or scale.
+titan.base.motion.Presence.show | fn | ui/ymui/titan/base/motion.zig:187 | fn show(presence: *Presence, policy: MotionPolicy) void
+titan.base.motion.Presence.hide | fn | ui/ymui/titan/base/motion.zig:198 | fn hide(presence: *Presence, policy: MotionPolicy) void
+titan.base.motion.Presence.step | fn | ui/ymui/titan/base/motion.zig:210 | fn step(presence: *Presence, dt_ms: u32, policy: MotionPolicy) bool | Advances by `dt_ms`. Returns true while another frame is needed.
 titan.base.overscroll.Axis | enum | ui/ymui/titan/base/overscroll.zig:12 | const Axis = enum(u8) { x, y }
 titan.base.overscroll.FLING_STEP_S_MAX | const | ui/ymui/titan/base/overscroll.zig:15 | const FLING_STEP_S_MAX: f32 = 0.1 | A longer frame gap advances a fling by this much only.
 titan.base.overscroll.FlingConfig | struct | ui/ymui/titan/base/overscroll.zig:17 | const FlingConfig = struct { deceleration_rate, velocity_max, stop_velocity }
@@ -574,37 +574,37 @@ titan.base.overscroll.FlingState.stop | fn | ui/ymui/titan/base/overscroll.zig:3
 titan.base.overscroll.FlingState.impulse | fn | ui/ymui/titan/base/overscroll.zig:41 | fn impulse(fling: *FlingState, velocity: f32) void | Adds `velocity` (px/s) to a fling in the same direction; a push against the motion
 titan.base.overscroll.FlingState.step | fn | ui/ymui/titan/base/overscroll.zig:52 | fn step(fling: *FlingState, dt_s: f32) f32 | Advances by `dt_s` and returns the distance moved, in px. The distance is the exact
 titan.base.overscroll.OverscrollConfig | struct | ui/ymui/titan/base/overscroll.zig:65 | const OverscrollConfig = struct { resistance, limit_ratio, bounce_velocity_scale, spring }
-titan.base.overscroll.OverscrollConfig.limit | fn | ui/ymui/titan/base/overscroll.zig:80 | fn limit(config: OverscrollConfig, viewport_extent: f32) f32
-titan.base.overscroll.OverscrollConfig.rubber_band | fn | ui/ymui/titan/base/overscroll.zig:86 | fn rubber_band(config: OverscrollConfig, excess: f32, viewport_extent: f32) f32 | The displacement for a pull of `excess` px past the edge. It rises with slope
-titan.base.overscroll.OverscrollConfig.rubber_band_inverse | fn | ui/ymui/titan/base/overscroll.zig:95 | fn rubber_band_inverse(config: OverscrollConfig, displacement: f32, viewport_extent: f32) f32 | The pull that gives `displacement`, so a grab during a spring back has no jump.
-titan.base.overscroll.OverscrollPhase | enum | ui/ymui/titan/base/overscroll.zig:109 | const OverscrollPhase = enum(u8) { idle, pulling, releasing }
-titan.base.overscroll.OverscrollState | struct | ui/ymui/titan/base/overscroll.zig:111 | const OverscrollState = struct { axis, config, phase, excess, boundary_displacement, viewport_extent, side, spring }
-titan.base.overscroll.OverscrollState.is_active | fn | ui/ymui/titan/base/overscroll.zig:125 | fn is_active(state: OverscrollState) bool | The spring back runs: the app needs another frame. A held pull needs none.
-titan.base.overscroll.OverscrollState.reset | fn | ui/ymui/titan/base/overscroll.zig:129 | fn reset(state: *OverscrollState) void
-titan.base.overscroll.OverscrollState.current_excess | fn | ui/ymui/titan/base/overscroll.zig:138 | fn current_excess(state: OverscrollState) f32 | The pull that gives the current displacement, also during a spring back.
-titan.base.overscroll.OverscrollState.pull_to | fn | ui/ymui/titan/base/overscroll.zig:150 | fn pull_to(state: *OverscrollState, excess: f32, viewport_extent: f32, policy: MotionPolicy) void | Sets the pull past the edge. With reduce motion, the edge clamps hard.
-titan.base.overscroll.OverscrollState.release | fn | ui/ymui/titan/base/overscroll.zig:170 | fn release(state: *OverscrollState, velocity: f32, policy: MotionPolicy) void | Ends a pull: the displacement springs back to 0 from `velocity` (px/s).
-titan.base.overscroll.OverscrollState.bounce | fn | ui/ymui/titan/base/overscroll.zig:182 | fn bounce(state: *OverscrollState, velocity: f32, viewport_extent: f32, policy: MotionPolicy) void | A fling reached the edge with `velocity` (px/s): the content goes past the edge and back.
-titan.base.overscroll.OverscrollState.step | fn | ui/ymui/titan/base/overscroll.zig:197 | fn step(state: *OverscrollState, dt_s: f32, policy: MotionPolicy) bool | Advances a spring back by `dt_s`. Returns true while another frame is needed.
-titan.base.overscroll.AxisScroll | struct | ui/ymui/titan/base/overscroll.zig:235 | const AxisScroll = struct { offset, offset_max, viewport_extent, fling, overscroll } | One axis of a kinetic scroll: the offset in [0, offset_max], a fling and the edge overscroll.
-titan.base.overscroll.AxisScroll.visual_offset | fn | ui/ymui/titan/base/overscroll.zig:243 | fn visual_offset(lane: AxisScroll) f32 | The offset to draw: the scroll offset plus the displacement past the edge.
-titan.base.overscroll.AxisScroll.is_active | fn | ui/ymui/titan/base/overscroll.zig:247 | fn is_active(lane: AxisScroll) bool
-titan.base.overscroll.AxisScroll.set_bounds | fn | ui/ymui/titan/base/overscroll.zig:251 | fn set_bounds(lane: *AxisScroll, viewport_extent: f32, content_extent: f32) void
-titan.base.overscroll.AxisScroll.wheel | fn | ui/ymui/titan/base/overscroll.zig:260 | fn wheel(lane: *AxisScroll, delta: f32) void | A wheel notch: moves the offset and clamps at the edges, with no overscroll.
-titan.base.overscroll.AxisScroll.precise | fn | ui/ymui/titan/base/overscroll.zig:267 | fn precise(lane: *AxisScroll, delta: f32, policy: MotionPolicy) void | A precise (trackpad or touch) delta with the finger down: the part past an edge pulls the
-titan.base.overscroll.AxisScroll.release | fn | ui/ymui/titan/base/overscroll.zig:276 | fn release(lane: *AxisScroll, velocity: f32, policy: MotionPolicy) void | The finger lifts with `velocity` (px/s): a pull springs back, else the fling starts.
-titan.base.overscroll.AxisScroll.step | fn | ui/ymui/titan/base/overscroll.zig:282 | fn step(lane: *AxisScroll, dt_s: f32, policy: MotionPolicy) bool | Advances the fling and the spring back. Returns true while another frame is needed.
-titan.base.overscroll.ScrollSource | enum | ui/ymui/titan/base/overscroll.zig:297 | const ScrollSource = enum(u8) { wheel, precise }
-titan.base.overscroll.Vector | struct | ui/ymui/titan/base/overscroll.zig:299 | const Vector = struct { x, y }
-titan.base.overscroll.KineticScroll | struct | ui/ymui/titan/base/overscroll.zig:305 | const KineticScroll = struct { x, y } | Both axes of a scroll area.
-titan.base.overscroll.KineticScroll.axis_scroll | fn | ui/ymui/titan/base/overscroll.zig:309 | fn axis_scroll(scroll: *KineticScroll, axis: Axis) *AxisScroll
-titan.base.overscroll.KineticScroll.set_bounds | fn | ui/ymui/titan/base/overscroll.zig:316 | fn set_bounds(scroll: *KineticScroll, viewport: Vector, content: Vector) void
-titan.base.overscroll.KineticScroll.scroll_by | fn | ui/ymui/titan/base/overscroll.zig:321 | fn scroll_by(scroll: *KineticScroll, delta: Vector, source: ScrollSource, policy: MotionPolicy) void
-titan.base.overscroll.KineticScroll.release | fn | ui/ymui/titan/base/overscroll.zig:339 | fn release(scroll: *KineticScroll, velocity: Vector, policy: MotionPolicy) void
-titan.base.overscroll.KineticScroll.step | fn | ui/ymui/titan/base/overscroll.zig:345 | fn step(scroll: *KineticScroll, dt_s: f32, policy: MotionPolicy) bool | Advances both axes. Returns true while another frame is needed.
-titan.base.overscroll.KineticScroll.is_active | fn | ui/ymui/titan/base/overscroll.zig:351 | fn is_active(scroll: KineticScroll) bool
-titan.base.overscroll.KineticScroll.offset | fn | ui/ymui/titan/base/overscroll.zig:355 | fn offset(scroll: KineticScroll) Vector
-titan.base.overscroll.KineticScroll.visual_offset | fn | ui/ymui/titan/base/overscroll.zig:359 | fn visual_offset(scroll: KineticScroll) Vector
+titan.base.overscroll.OverscrollConfig.limit | fn | ui/ymui/titan/base/overscroll.zig:81 | fn limit(config: OverscrollConfig, viewport_extent: f32) f32 | The bound of the displacement: 0 for an empty or a not finite viewport.
+titan.base.overscroll.OverscrollConfig.rubber_band | fn | ui/ymui/titan/base/overscroll.zig:89 | fn rubber_band(config: OverscrollConfig, excess: f32, viewport_extent: f32) f32 | The displacement for a pull of `excess` px past the edge. It rises with slope
+titan.base.overscroll.OverscrollConfig.rubber_band_inverse | fn | ui/ymui/titan/base/overscroll.zig:98 | fn rubber_band_inverse(config: OverscrollConfig, displacement: f32, viewport_extent: f32) f32 | The pull that gives `displacement`, so a grab during a spring back has no jump.
+titan.base.overscroll.OverscrollPhase | enum | ui/ymui/titan/base/overscroll.zig:112 | const OverscrollPhase = enum(u8) { idle, pulling, releasing }
+titan.base.overscroll.OverscrollState | struct | ui/ymui/titan/base/overscroll.zig:114 | const OverscrollState = struct { axis, config, phase, excess, boundary_displacement, viewport_extent, side, spring }
+titan.base.overscroll.OverscrollState.is_active | fn | ui/ymui/titan/base/overscroll.zig:128 | fn is_active(state: OverscrollState) bool | The spring back runs: the app needs another frame. A held pull needs none.
+titan.base.overscroll.OverscrollState.reset | fn | ui/ymui/titan/base/overscroll.zig:132 | fn reset(state: *OverscrollState) void
+titan.base.overscroll.OverscrollState.current_excess | fn | ui/ymui/titan/base/overscroll.zig:141 | fn current_excess(state: OverscrollState) f32 | The pull that gives the current displacement, also during a spring back.
+titan.base.overscroll.OverscrollState.pull_to | fn | ui/ymui/titan/base/overscroll.zig:154 | fn pull_to(state: *OverscrollState, excess: f32, viewport_extent: f32, policy: MotionPolicy) void | Sets the pull past the edge. With reduce motion, the edge clamps hard. A pull that is not
+titan.base.overscroll.OverscrollState.release | fn | ui/ymui/titan/base/overscroll.zig:175 | fn release(state: *OverscrollState, velocity: f32, policy: MotionPolicy) void | Ends a pull: the displacement springs back to 0 from `velocity` (px/s). A velocity that
+titan.base.overscroll.OverscrollState.bounce | fn | ui/ymui/titan/base/overscroll.zig:191 | fn bounce(state: *OverscrollState, velocity: f32, viewport_extent: f32, policy: MotionPolicy) void | A fling reached the edge with `velocity` (px/s): the content goes past the edge and back.
+titan.base.overscroll.OverscrollState.step | fn | ui/ymui/titan/base/overscroll.zig:212 | fn step(state: *OverscrollState, dt_s: f32, policy: MotionPolicy) bool | Advances a spring back by `dt_s`. Returns true while another frame is needed.
+titan.base.overscroll.AxisScroll | struct | ui/ymui/titan/base/overscroll.zig:254 | const AxisScroll = struct { offset, offset_max, viewport_extent, fling, overscroll } | One axis of a kinetic scroll: the offset in [0, offset_max], a fling and the edge overscroll.
+titan.base.overscroll.AxisScroll.visual_offset | fn | ui/ymui/titan/base/overscroll.zig:262 | fn visual_offset(lane: AxisScroll) f32 | The offset to draw: the scroll offset plus the displacement past the edge.
+titan.base.overscroll.AxisScroll.is_active | fn | ui/ymui/titan/base/overscroll.zig:266 | fn is_active(lane: AxisScroll) bool
+titan.base.overscroll.AxisScroll.set_bounds | fn | ui/ymui/titan/base/overscroll.zig:270 | fn set_bounds(lane: *AxisScroll, viewport_extent: f32, content_extent: f32) void
+titan.base.overscroll.AxisScroll.wheel | fn | ui/ymui/titan/base/overscroll.zig:281 | fn wheel(lane: *AxisScroll, delta: f32) void | A wheel notch: moves the offset and clamps at the edges, with no overscroll. It ends a
+titan.base.overscroll.AxisScroll.precise | fn | ui/ymui/titan/base/overscroll.zig:291 | fn precise(lane: *AxisScroll, delta: f32, policy: MotionPolicy) void | A precise (trackpad or touch) delta with the finger down: the part past an edge pulls the
+titan.base.overscroll.AxisScroll.release | fn | ui/ymui/titan/base/overscroll.zig:300 | fn release(lane: *AxisScroll, velocity: f32, policy: MotionPolicy) void | The finger lifts with `velocity` (px/s): a pull springs back, else the fling starts.
+titan.base.overscroll.AxisScroll.step | fn | ui/ymui/titan/base/overscroll.zig:306 | fn step(lane: *AxisScroll, dt_s: f32, policy: MotionPolicy) bool | Advances the fling and the spring back. Returns true while another frame is needed.
+titan.base.overscroll.ScrollSource | enum | ui/ymui/titan/base/overscroll.zig:321 | const ScrollSource = enum(u8) { wheel, precise }
+titan.base.overscroll.Vector | struct | ui/ymui/titan/base/overscroll.zig:323 | const Vector = struct { x, y }
+titan.base.overscroll.KineticScroll | struct | ui/ymui/titan/base/overscroll.zig:329 | const KineticScroll = struct { x, y } | Both axes of a scroll area.
+titan.base.overscroll.KineticScroll.axis_scroll | fn | ui/ymui/titan/base/overscroll.zig:333 | fn axis_scroll(scroll: *KineticScroll, axis: Axis) *AxisScroll
+titan.base.overscroll.KineticScroll.set_bounds | fn | ui/ymui/titan/base/overscroll.zig:340 | fn set_bounds(scroll: *KineticScroll, viewport: Vector, content: Vector) void
+titan.base.overscroll.KineticScroll.scroll_by | fn | ui/ymui/titan/base/overscroll.zig:345 | fn scroll_by(scroll: *KineticScroll, delta: Vector, source: ScrollSource, policy: MotionPolicy) void
+titan.base.overscroll.KineticScroll.release | fn | ui/ymui/titan/base/overscroll.zig:363 | fn release(scroll: *KineticScroll, velocity: Vector, policy: MotionPolicy) void
+titan.base.overscroll.KineticScroll.step | fn | ui/ymui/titan/base/overscroll.zig:369 | fn step(scroll: *KineticScroll, dt_s: f32, policy: MotionPolicy) bool | Advances both axes. Returns true while another frame is needed.
+titan.base.overscroll.KineticScroll.is_active | fn | ui/ymui/titan/base/overscroll.zig:375 | fn is_active(scroll: KineticScroll) bool
+titan.base.overscroll.KineticScroll.offset | fn | ui/ymui/titan/base/overscroll.zig:379 | fn offset(scroll: KineticScroll) Vector
+titan.base.overscroll.KineticScroll.visual_offset | fn | ui/ymui/titan/base/overscroll.zig:383 | fn visual_offset(scroll: KineticScroll) Vector
 titan.base.positioner.Rect | struct | ui/ymui/titan/base/positioner.zig:6 | const Rect = struct { x, y, w, h }
 titan.base.positioner.Size | struct | ui/ymui/titan/base/positioner.zig:13 | const Size = struct { w, h }
 titan.base.positioner.Side | enum | ui/ymui/titan/base/positioner.zig:18 | const Side = enum(u8) { top, bottom, left, right }
@@ -1143,11 +1143,11 @@ titan.testing.SimRenderer | alias | ui/ymui/titan/testing/root.zig:34 | const Si
 titan.testing.animation | module | ui/ymui/titan/testing/root.zig:36 | const animation = @import("animation.zig")
 titan.testing.oracle | module | ui/ymui/titan/testing/root.zig:37 | const oracle = @import("oracle.zig")
 titan.testing.story | module | ui/ymui/titan/testing/root.zig:38 | const story = @import("story.zig")
-titan.testing.story.StoryCase | fn | ui/ymui/titan/testing/story.zig:17 | fn StoryCase(comptime Variant: type) type
-titan.testing.story.story_states | const | ui/ymui/titan/testing/story.zig:26 | const story_states = [_]recipe.InteractionState{ .{}, .{ .hovered = true }, .{ .active = true }, .{ .focus_visible = true }, .{ .selected = true }, .{ .disab... | The states each story shows: rest, then one interaction axis each.
-titan.testing.story.matrix | fn | ui/ymui/titan/testing/story.zig:41 | fn matrix(comptime Variant: type, comptime states: []const recipe.InteractionState) [case_count(Variant, states)]StoryCase(Variant) | Every variant x size x state case, made at compile time.
-titan.testing.story.ButtonStory | fn | ui/ymui/titan/testing/story.zig:61 | fn ButtonStory(comptime Ds: type) type | A frame with one button per variant and size of the design system of `Ds`.
-titan.testing.story.ButtonStory.run | fn | ui/ymui/titan/testing/story.zig:69 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
+titan.testing.story.StoryCase | fn | ui/ymui/titan/testing/story.zig:14 | fn StoryCase(comptime Variant: type) type
+titan.testing.story.story_states | const | ui/ymui/titan/testing/story.zig:23 | const story_states = [_]recipe.InteractionState{ .{}, .{ .hovered = true }, .{ .active = true }, .{ .focus_visible = true }, .{ .selected = true }, .{ .disab... | The states each story shows: rest, then one interaction axis each.
+titan.testing.story.matrix | fn | ui/ymui/titan/testing/story.zig:38 | fn matrix(comptime Variant: type, comptime states: []const recipe.InteractionState) [case_count(Variant, states)]StoryCase(Variant) | Every variant x size x state case, made at compile time.
+titan.testing.story.ButtonStory | fn | ui/ymui/titan/testing/story.zig:58 | fn ButtonStory(comptime Ds: type) type | A frame with one button per variant and size of the design system of `Ds`.
+titan.testing.story.ButtonStory.run | fn | ui/ymui/titan/testing/story.zig:66 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
 titan.tokens.loader.MAX_THEME_BYTES | const | ui/ymui/titan/tokens/loader.zig:20 | const MAX_THEME_BYTES: u32 = 512 * 1024
 titan.tokens.loader.MAX_THEME_ENTRIES | const | ui/ymui/titan/tokens/loader.zig:21 | const MAX_THEME_ENTRIES: u32 = 1024
 titan.tokens.loader.MAX_PATH_SEGMENTS | const | ui/ymui/titan/tokens/loader.zig:22 | const MAX_PATH_SEGMENTS: u32 = 8

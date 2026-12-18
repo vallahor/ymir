@@ -84,18 +84,19 @@ pub const SpringState = struct {
         return spring.settled;
     }
 
-    /// Puts the spring at rest on `target`.
+    /// Puts the spring at rest on `target`. A target that is not finite keeps the old target.
     pub fn snap_to(spring: *SpringState, target: f32) void {
-        spring.value = target;
-        spring.target = target;
+        if (std.math.isFinite(target)) spring.target = target;
+        spring.value = spring.target;
         spring.velocity = 0;
         spring.settled = true;
     }
 
     /// Changes the target and keeps the value and the velocity, so the motion has no jump.
-    /// With reduce motion, the spring goes to rest on the new target at once.
+    /// With reduce motion, the spring goes to rest on the new target at once. A target that is
+    /// not finite (an input fault) is ignored, so the spring can still settle.
     pub fn retarget(spring: *SpringState, new_target: f32, policy: MotionPolicy) void {
-        assert(!std.math.isNan(new_target));
+        if (!std.math.isFinite(new_target)) return;
         switch (policy) {
             .reduced => spring.snap_to(new_target),
             .full => {
@@ -106,7 +107,9 @@ pub const SpringState = struct {
     }
 
     /// Advances the spring by `dt_s` seconds (clamped to `STEP_S_MAX`) in equal substeps of at
-    /// most `SUBSTEP_S`, and returns the value. A settled spring does not change.
+    /// most `SUBSTEP_S`, and returns the value. A settled spring does not change. A gap that is
+    /// 0, negative or NaN does not move it; a value or velocity that is no longer finite (an
+    /// overflow) puts it at rest on the target, so it never runs unsettled forever.
     pub fn step(spring: *SpringState, dt_s: f32, policy: MotionPolicy) f32 {
         assert(spring.config.stiffness > 0);
         assert(spring.config.mass > 0);
@@ -135,6 +138,10 @@ pub const SpringState = struct {
             const force = -config.stiffness * (value - spring.target) - config.damping * velocity;
             velocity += force / config.mass * h;
             value += velocity * h;
+        }
+        if (!std.math.isFinite(value) or !std.math.isFinite(velocity)) {
+            spring.snap_to(spring.target);
+            return spring.value;
         }
         spring.value = value;
         spring.velocity = velocity;
@@ -344,6 +351,43 @@ test "titan: base spring clamps a long frame gap" {
     other.retarget(1, .full);
     try testing.expectEqual(other.step(STEP_S_MAX, .full), after_gap);
     try testing.expect(!std.math.isNan(after_gap));
+}
+
+test "titan: base spring ignores bad frame gaps and targets and recovers from overflow" {
+    const inf = std.math.inf(f32);
+    var spring: SpringState = .at(0, .snappy);
+    spring.retarget(1, .full);
+    for ([_]f32{ 0, -1, -inf, std.math.nan(f32) }) |dt_s| {
+        try testing.expectEqual(0, spring.step(dt_s, .full));
+        try testing.expectEqual(0, spring.velocity);
+        try testing.expect(!spring.is_settled());
+    }
+    var other: SpringState = .at(0, .snappy);
+    other.retarget(1, .full);
+    try testing.expectEqual(other.step(STEP_S_MAX, .full), spring.step(inf, .full));
+    spring.retarget(inf, .full);
+    spring.retarget(-inf, .full);
+    spring.retarget(std.math.nan(f32), .full);
+    spring.snap_to(std.math.nan(f32));
+    try testing.expectEqual(1, spring.target);
+    try testing.expectEqual(1, spring.value);
+    spring.retarget(3, .full);
+    var frames: u32 = 0;
+    while (!spring.is_settled()) : (frames += 1) {
+        try testing.expect(frames < 240);
+        try testing.expect(std.math.isFinite(spring.step(1.0 / 60.0, .full)));
+    }
+    try testing.expectEqual(3, spring.value);
+    // A velocity that overflows in the integration ends at rest on the target.
+    var wild: SpringState = .{
+        .value = 0,
+        .velocity = std.math.floatMax(f32),
+        .target = 5,
+        .settled = false,
+    };
+    try testing.expectEqual(5, wild.step(1.0 / 60.0, .full));
+    try testing.expectEqual(0, wild.velocity);
+    try testing.expect(wild.is_settled());
 }
 
 test "titan: base presence enters, shows, exits and hides" {
