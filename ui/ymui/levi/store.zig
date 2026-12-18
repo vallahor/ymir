@@ -688,6 +688,17 @@ pub const ScopeTable = struct {
         const next_active: u1 = self.spill_active ^ 1;
         const dst_buf = self.spill_bufs[next_active];
 
+        // Pre-flight capacity check before mutating any entry so CapacityExceeded leaves
+        // every live scope pointing at cur_buf intact.
+        const target_live: u16 = if (target.count > 4) target.count - 4 else 0;
+        var needed: u32 = @as(u32, target_live) + 1;
+        for (self.active_scopes[0..self.active_len]) |entry_idx| {
+            const e = &self.entries[entry_idx];
+            if (e == target or e.count <= 4) continue;
+            needed += @as(u32, e.count - 4);
+        }
+        if (needed > dst_buf.len) return error.CapacityExceeded;
+
         var dst: u32 = 0;
         for (self.active_scopes[0..self.active_len]) |entry_idx| {
             const e = &self.entries[entry_idx];
@@ -698,7 +709,6 @@ pub const ScopeTable = struct {
                 continue;
             }
             const live_spill: u16 = e.count - 4;
-            if (dst + live_spill > dst_buf.len) return error.CapacityExceeded;
             @memcpy(
                 dst_buf[dst .. dst + live_spill],
                 cur_buf[e.spill_start .. e.spill_start + live_spill],
@@ -708,9 +718,8 @@ pub const ScopeTable = struct {
             dst += live_spill;
         }
 
-        const target_live: u16 = if (target.count > 4) target.count - 4 else 0;
         const remaining: u32 = @intCast(dst_buf.len - dst);
-        if (remaining <= target_live) return error.CapacityExceeded;
+        std.debug.assert(remaining > target_live);
         const new_cap: u16 = @intCast(@min(@as(u32, desired_cap), remaining));
         if (target_live > 0) {
             @memcpy(
@@ -1735,3 +1744,39 @@ pub const LayoutStore = struct {
         return @import("snap.zig").round_tree(self, root, env);
     }
 };
+test "levi: ScopeTable spill exhaustion preserves prior live scopes" {
+    const testing = std.testing;
+    var table = try ScopeTable.init(testing.allocator, 16);
+    defer table.deinit(testing.allocator);
+
+    // Fill scope A with 4 inline + 12 spilled slots so spill buffer is partially occupied.
+    const scope_a = try table.get_or_create(1001);
+    var i: u32 = 0;
+    while (i < 16) : (i += 1) {
+        try table.push_slot(scope_a, @fromBackingInt(@intCast(i + 1)));
+    }
+    const spill_cap: usize = table.spill_bufs[0].len;
+
+    // Fill scope B until CapacityExceeded triggers compact_spills_for_grow failure.
+    const scope_b = try table.get_or_create(2002);
+    var hit_cap = false;
+    var j: u32 = 0;
+    while (j < spill_cap + 16) : (j += 1) {
+        table.push_slot(scope_b, @fromBackingInt(@intCast(1000 + j))) catch |err| {
+            try testing.expectEqual(error.CapacityExceeded, err);
+            hit_cap = true;
+            break;
+        };
+    }
+    try testing.expect(hit_cap);
+
+    // Scope A must still resolve every original slot intact after the failed compaction.
+    const found_a = try table.get_or_create(1001);
+    i = 0;
+    while (i < 16) : (i += 1) {
+        try testing.expectEqual(
+            @as(SlotId, @fromBackingInt(@intCast(i + 1))),
+            table.slot_at(found_a, @intCast(i)),
+        );
+    }
+}
