@@ -1,15 +1,17 @@
-# ymui kit: reusable components
+# Titan reusable components (migrated from ymui kit)
 
-The kit holds our own components in the gpui-kit style. Every screen uses them, so each widget
-has one implementation and a bug has one place to fix. The element API under the kit is in
-[ymui-elements.md](ymui-elements.md).
+The legacy `ui/ymui/titan/` folder and `ui/ymui/titan/components.zig` have moved into `ui/ymui/titan/`
+(WP9). For the design-system API and current catalog see [docs/titan/components.md](titan/components.md)
+and [docs/titan/api-index.md](titan/api-index.md). Every screen in `ui/app/` imports `titan` (L3)
+and `ui/app/components/` (L4) only, never `ymui` directly (`zig build layer_check`). The element
+API under Titan is in [ymui-elements.md](ymui-elements.md).
 
 ## Rules
 
-- One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
-  `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
-  also exports `Badge`, `Button`, `Clipboard`, `ContextMenu`, `IconButton`, `List`, `Markdown`,
-  `MeasuredList`, `Menu`, `Popover`, `ScrollArea`, `Spinner`, `Tag` and `Toggle` as `ymui.<Name>`.
+- One file per component under `ui/ymui/titan/{controls,overlays,containers,shell,content,layout}/<name>.zig`.
+  Re-export it from that folder's `root.zig`, `ui/ymui/titan/components.zig`, and
+  `ui/ymui/titan/root.zig` as `titan.<Name>` (and refresh `docs/titan/api-index.md` via
+  `zig build titan_index`). `ui/ymui/titan/` is deleted and `ui/ymui/root.zig` holds L1 core only.
 - An element component is a function that returns an `elements.Element`: a preset `div()`, or a
   `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
   `tooltip` and `on_click` apply to it.
@@ -38,8 +40,8 @@ files of `ui/app`:
 n=Button; git grep -n -E "(^|[^A-Za-z0-9_])$n\.[a-z_]+\(" -- 'ui/app/*.zig' ':!*_test.zig' | wc -l
 ```
 
-"Gallery" is the place that shows the component: `ui/ymui/ComponentsPage.zig` (element
-components) or `ui/ymui/gallery_kit.zig` (begin/end components).
+"Gallery" is the place that shows the component: `ui/ymui/titan/gallery/ComponentsPage.zig`
+(element components) or `ui/ymui/titan/gallery/gallery_kit.zig` (begin/end components).
 
 ## Summary
 
@@ -118,7 +120,7 @@ default 22, medium 28, large 32 (`metrics.ControlSize`).
   `Button.wide` is the toolbar inset.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:120
+// ui/ymui/titan/gallery/ComponentsPage.zig:120
 .child(Button.new("b_xs").tag("comp_b_xs").label("Compact 18").size(.xs))
 // ui/app/CleanupDialog.zig:699
 return ymui.Button.draw(ctx, @src(), label, .{
@@ -140,7 +142,7 @@ A square button with one icon, an optional tooltip and a loading spinner. The sh
 - Begin/end: `IconButton.button(ctx, @src(), icon, IconButton.Options)` with `.shape` and `.side`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:214
+// ui/ymui/titan/gallery/ComponentsPage.zig:214
 .child(IconButton.action("comp_kit_pin", .oct_pin, 24).tooltip("Pin"))
 // ui/app/sidebar.zig:2229-2235
 const pin_look: kit.IconButton.Options = .{
@@ -160,7 +162,7 @@ turning face: the loading state of `Button` and `IconButton` and a spinning `Ico
 - Chain: `Spinner.new(name)`, `.size`, `.disabled`. Begin/end: `Spinner.draw(ctx, @src(), options)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:271
+// ui/ymui/titan/gallery/ComponentsPage.zig:271
 .child(Spinner.new("comp_kit_spinner").size(.md).tag("comp_kit_spinner"))
 ```
 
@@ -174,7 +176,7 @@ A switch with a label. A click, Enter or Space flips it.
   when it flipped.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:272
+// ui/ymui/titan/gallery/ComponentsPage.zig:272
 .child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
 // ui/app/CodeChecks.zig:304
 if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
@@ -213,8 +215,8 @@ instance with `Clipboard.COMPONENT_TAG` (`"clipboard"`).
   `Feedback`: `.replace`, `.beside_before`, `.beside_after`).
 
 ```zig
-// ui/ymui/ComponentsPage.zig:274
-.child(Clipboard.new("ui/ymui/components.zig").tag("comp_kit_copy")),
+// ui/ymui/titan/gallery/ComponentsPage.zig:274
+.child(Clipboard.new("ui/ymui/titan/components.zig").tag("comp_kit_copy")),
 ```
 
 ### Picker
@@ -252,7 +254,7 @@ rounded hover/selection fills. A pick calls `on_change` with the index (`cx.even
   `.full_width`, `.tab_navigates`, `.show(ctx, src)`, or `.element()` with `.on_change`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:360
+// ui/ymui/titan/gallery/ComponentsPage.zig:360
 .child(Select.new(&page.kit_select, &SELECT_LABELS).element().tag("comp_kit_select")
 ```
 
@@ -350,7 +352,7 @@ events, no tab stop.
 - Chain: `Badge.new(text, tone)`. Begin/end: `Badge.draw(ctx, @src(), text, Badge.Options)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:321
+// ui/ymui/titan/gallery/ComponentsPage.zig:321
 .child(Badge.new("Online", .success).tag("comp_kit_badge"))
 // ui/app/ask_card.zig:1617
 try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
@@ -367,7 +369,7 @@ replaces `badge.tag`.
   `removed`); `Tag.remove_id` gives the close button's focus target.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:323
+// ui/ymui/titan/gallery/ComponentsPage.zig:323
 .child(Tag.new("Zig", .accent).tag("comp_kit_tag"))
 // ui/app/mention_chips.zig:483
 const res = try ymui.Tag.draw(ctx, src, label, .{
@@ -381,10 +383,10 @@ A key name in a small cap (a digit, Enter, Cmd+K): the chip look with mono text.
 - Chain: `KeyHint.new(name)`, `.disabled` (faint). Begin/end: `KeyHint.put(ctx, @src(), name, look)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:227
+// ui/ymui/titan/gallery/ComponentsPage.zig:227
 .child(KeyHint.new("Cmd+K"))
 // ui/app/ask_card.zig:1714
-try ymui.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
+try titan.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
 ```
 
 ### DiffStat
@@ -447,7 +449,7 @@ one pixel in pixels and none in cells.
 
 ```zig
 // ui/app/crumb_menu.zig:313
-try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
+try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
 ```
 
 ### CenterRow
@@ -493,7 +495,7 @@ color comes from `text_color` (`.text` without one), the glyph size from `icon_s
   (as tall as its row, the leading mark of a timeline row). Begin/end: `IconTile.put`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:210
+// ui/ymui/titan/gallery/ComponentsPage.zig:210
 .child(IconTile.new(.oct_folder, 20).text_color(.muted))
 // ui/app/sidebar.zig:1880
 try kit.IconTile.put(ctx, @src(), .oct_search, sizes.icon_tile, color, null);
@@ -508,9 +510,9 @@ The mark of a fold: down while open, right while closed, muted unless given a co
 
 ```zig
 // ui/app/diff_view.zig:2413
-.child(icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon))
+.child(icon_cell(pixels, titan.components.Chevron.new(file.open), sizes.row_icon))
 // ui/app/ask_card.zig:1090
-try ymui.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
+try titan.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
 ```
 
 ## Rows
@@ -637,10 +639,10 @@ is a div:
 - Chain: `OptionRow.new(OptionRow.Look)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:205
+// ui/ymui/titan/gallery/ComponentsPage.zig:205
 .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
 // ui/app/ask_card.zig:1598
-var row = try tree.begin(ctx, ymui.components.OptionRow.new(.{
+var row = try tree.begin(ctx, titan.components.OptionRow.new(.{
 ```
 
 ### ChoiceRow
@@ -732,7 +734,7 @@ records.
 - Chain: `RaisedCard.new()`, then `.child(...)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:205
+// ui/ymui/titan/gallery/ComponentsPage.zig:205
 const card = RaisedCard.new().tag("comp_kit_card").child(CenterRow.new()
 ```
 
@@ -781,7 +783,7 @@ A scrolling tab strip with one focus stop, and the panel of the selected tab.
 - Begin/end: `.show(ctx, @src())`, `Tabs.panel_begin`, `Tabs.panel_end`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:431-438
+// ui/ymui/titan/gallery/ComponentsPage.zig:431-438
 Tabs.new(&page.tab_selected, &TAB_LABELS)
     .variant(.underline)
     .disabled_items(&TAB_DISABLED)
@@ -836,7 +838,7 @@ for the self-contained queue (8 placements, 24 px edge inset, hover pause, Escap
   `show(ctx, @src(), &toasts)` or `begin(ctx, @src())` / `ToastHost.end(ctx)`.
 
 ```zig
-// ui/app/toasts.zig, ui/ymui/ComponentsPage.zig
+// ui/app/toasts.zig, ui/ymui/titan/gallery/ComponentsPage.zig
 const stack = try ToastHost.new().tag("toasts").padding(.xl).begin(ctx, @src());
 defer ToastHost.end(ctx);
 ```
@@ -851,7 +853,7 @@ one wake on the renderer clock.
   then `.show(ctx)` (or `.tooltip(...)` / `.tooltip_with(...)` on any `Element`).
 
 ```zig
-// ui/ymui/kit/tooltip.zig, ui/app/
+// ui/ymui/titan/tooltip.zig, ui/app/
 try Tooltip.new(id).text("Dismiss notice").side(.above).show(ctx);
 ```
 
@@ -870,7 +872,7 @@ when the card overflows the frame. Hover cards open and close on hover delays.
   `res.card != null`, `defer res.end(ctx);`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:516
+// ui/ymui/titan/gallery/ComponentsPage.zig:516
 Popover.new().width(200).height(72).element("comp_pop", &page.popover_open, trigger)
     .child(Label.new("Anchored popover content"))
 ```
@@ -884,7 +886,7 @@ allowed. Supports optional side sheets (`sheet`) and edge/corner resizing (`resi
 `size` in `Result` so the body reads one computed size.
 
 ```zig
-// ui/ymui/ComponentsPage.zig, ui/app/app.zig
+// ui/ymui/titan/gallery/ComponentsPage.zig, ui/app/app.zig
 const modal = Dialog.new().inset(margin).min_size(min).resizable(&size);
 if ((try modal.begin(ctx, @src(), &open)).card != null) { defer modal.end(ctx); ... }
 ```
@@ -902,7 +904,7 @@ cleanup dialogs use them.
   fired (`look.close_tag` tags it); `DialogHeader.body(width)` with `Tree.begin_and_close`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig section_kit
+// ui/ymui/titan/gallery/ComponentsPage.zig section_kit
 .child(DialogHeader.new("DialogHeader", .{
 // ui/app/EndSession.zig
 if (try DialogHeader.show(ctx, @src(), title, .{
@@ -920,7 +922,7 @@ shows only on an axis that overflows. The wheel and a bar drag clamp the offset 
   `content_size`, `horizontal_tag`, `vertical_tag`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:528-532
+// ui/ymui/titan/gallery/ComponentsPage.zig:528-532
 .child(ScrollArea.new(.{
     .height = .{ .fixed = 96 },
     .content_size = .{ .width = 360, .height = 240 },
@@ -940,7 +942,7 @@ rows of the visible window are drawn; keyboard, type-ahead and range picks work 
   `List.row_begin`/`row_end` for each row in `[first, end)`, then `List.end(ctx)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:520-522
+// ui/ymui/titan/gallery/ComponentsPage.zig:520-522
 List.virtual(Page, "vlist", &VIRTUAL_ROWS, &page.virtual_selection, .{
     .rows = 3,
 }, page, render_virtual_row).tag("comp_vlist"),
@@ -1009,13 +1011,13 @@ window with its own catalog composes the same parts: `rail_begin`/`rail_end`,
 `rail_row`, `hit_row`, and `body_begin`/`body_end`.
 
 ```zig
-// ui/ymui/kit/settings_page.zig:3
+// ui/ymui/titan/settings_page.zig:3
 SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @src())
 ```
 
 ## Other components in components.zig
 
-`ui/ymui/components.zig` also defines or re-exports these. They are not in `kit/` yet.
+`ui/ymui/titan/components.zig` also defines or re-exports these. They are not in `kit/` yet.
 
 | Component | Entry point | Gallery | ui/app uses |
 |---|---|---|---|

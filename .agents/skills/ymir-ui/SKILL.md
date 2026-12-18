@@ -142,21 +142,24 @@ not checked: hover (the chip has no hover state)
 
 ## 5. Write a screen with elements and the kit
 
-- K1. Build the screen as a tree: `div()` chains, `elements.text`, and kit components from
-  `ymui.components` (`docs/ymui-kit.md`). A view with listeners goes through
-  `elements.mount(ctx, V, view, render)` and `cx.listener(f)`. A part with no listener uses
+- K1. Build the screen as a tree: `div()` chains, `elements.text`, and components from
+  `titan.components` (`docs/titan/components.md`, `docs/ymui-kit.md`). A view with listeners goes
+  through `elements.mount(ctx, V, view, render)` and `cx.listener(f)`. A part with no listener uses
   `elements.open(ctx)`, `tree.begin`, `tree.lower` and `end` (`docs/ymui-elements.md`).
 - K2. Read the input first when an action in a row must take its click before the row:
   `ctx.make_id`, `element.interact`, then `div().with_id(id).hit(hit)`.
 - K3. Do not draw a widget by hand when the kit has it. Do not call removed widgets
   (`buttons.zig`, `IconAction`, `badge.kbd`, `progress.spinner`, `copy_button`,
   `component.toggle`, `shimmer_label`).
-- K4. Add a kit component only for a piece that repeats in 2 or more places. Deliver all of it:
-  `ui/ymui/kit/<name>.zig`; one re-export line in `ui/ymui/components.zig`; a kit test that you
-  saw red first; a `ComponentsPage` gallery entry; a row in `docs/ymui-kit.md`. Keep one
-  implementation per widget. Never wrap an old widget: move its callers and delete it.
+- K4. Add a reusable component only for a piece that repeats in 2 or more places. Deliver all of
+  it: `ui/ymui/titan/<folder>/<name>.zig` (`controls`, `overlays`, `containers`, `shell`, `content`
+  or `layout`); a re-export in that folder's `root.zig` and `ui/ymui/titan/components.zig`; a test
+  that you saw red first; a story or `ui/ymui/titan/gallery/ComponentsPage.zig` entry; and a
+  `zig build titan_index` refresh (`docs/titan/components.md`). App-specific pieces go in
+  `ui/app/components/`. Keep one implementation per widget. Never wrap an old widget: move its
+  callers and delete it.
 - K5. Before and after a conversion, record the frame of the old code and of the new code
-  (`ymui.testing` `record`, `Testing.recorded`) at s1 and s2, rest and hover.
+  (`titan.testing` `record`, `Testing.recorded`) at s1 and s2, rest and hover.
   **Pass**: the diff is empty; a difference needs a cited reason.
 - K6. For a change on the element path, run `zig build bench_elements -Doptimize=ReleaseFast --
   100 200`. Report the ns per frame, and 0 allocations per frame for each row.
@@ -202,11 +205,11 @@ switch, and the switch moves with the width of that row):
 ```zig
 _ = try SettingsRow.new(ch.id).begin(ctx, @src());
 defer SettingsRow.end(ctx);
-_ = try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = tag });
+_ = try titan.Toggle.draw(ctx, @src(), "", &on, .{ .tag = tag });
 if (ch.format.len > 0) {
     _ = try SettingsRow.new(fmt_title).begin(ctx, @src());
     defer SettingsRow.end(ctx);
-    _ = try ymui.Toggle.draw(ctx, @src(), "", &fmt_on, .{ .tag = fmt_tag });
+    _ = try titan.Toggle.draw(ctx, @src(), "", &fmt_on, .{ .tag = fmt_tag });
 }
 ```
 
@@ -214,11 +217,11 @@ Right (two sibling rows; each switch is the only thing in its control slot):
 
 ```zig
 _ = try SettingsRow.new(ch.id).begin(ctx, @src());
-_ = try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = tag });
+_ = try titan.Toggle.draw(ctx, @src(), "", &on, .{ .tag = tag });
 SettingsRow.end(ctx);
 if (ch.format.len > 0) {
     _ = try SettingsRow.new(fmt_title).begin(ctx, @src());
-    _ = try ymui.Toggle.draw(ctx, @src(), "", &fmt_on, .{ .tag = fmt_tag });
+    _ = try titan.Toggle.draw(ctx, @src(), "", &fmt_on, .{ .tag = fmt_tag });
     SettingsRow.end(ctx);
 }
 ```
