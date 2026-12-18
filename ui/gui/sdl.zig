@@ -636,6 +636,7 @@ pub extern "c" fn SDL_SetWindowHitTest(
 ) bool;
 pub extern "c" fn SDL_GetWindowDisplayScale(window: *SDL_Window) f32;
 pub extern "c" fn SDL_GetDisplayForWindow(window: *SDL_Window) SDL_DisplayID;
+pub extern "c" fn SDL_GetPrimaryDisplay() SDL_DisplayID;
 pub extern "c" fn SDL_GetCurrentDisplayMode(displayID: SDL_DisplayID) [*c]const SDL_DisplayMode;
 pub extern "c" fn SDL_FlashWindow(window: *SDL_Window, operation: SDL_FlashOperation) bool;
 
@@ -669,6 +670,8 @@ pub extern "c" fn SDL_SetRenderDrawColor(
 ) bool;
 pub extern "c" fn SDL_RenderClear(renderer: ?*SDL_Renderer) bool;
 pub extern "c" fn SDL_RenderFillRect(renderer: ?*SDL_Renderer, rect: ?*const SDL_FRect) bool;
+/// The SDL built-in 8x8 debug font: the perf HUD draws with it (no atlas, no allocation).
+pub extern "c" fn SDL_RenderDebugText(renderer: ?*SDL_Renderer, x: f32, y: f32, str: [*:0]const u8) bool;
 pub extern "c" fn SDL_RenderTexture(
     renderer: ?*SDL_Renderer,
     texture: ?*SDL_Texture,

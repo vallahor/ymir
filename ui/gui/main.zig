@@ -17,6 +17,7 @@
 //!
 //! `--metrics` logs waits, wakes, builds and presents. A bounded window of timing samples
 //! gives percentiles. See docs/metrics/gui-render.md for zone and counter boundaries.
+//! `--perf-hud` (or `YMIR_PERF_HUD=1`) draws the FPS, frame, pass, CPU and RSS overlay.
 //!
 //! Display flags for the window and the capture: `--reduce-motion` (every animation ends at
 //! once) and `--font-scale PERCENT` (50 to 300).
@@ -52,10 +53,11 @@ pub const std_options: std.Options = .{
 };
 
 const USAGE =
-    \\usage: ymir [-c] [--frames N] [--metrics] [--size WxH] [DISPLAY] [FOLDER]
+    \\usage: ymir [-c] [--frames N] [--metrics] [--perf-hud] [--size WxH] [DISPLAY] [FOLDER]
     \\       ymir -p PROMPT [--output-format text|json|stream-json] [--mode MODE]
     \\            [--model PROVIDER/ID] [--max-cost USD] [DIR]
-    \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--size WxH] [DISPLAY]
+    \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--perf-hud] [--size WxH]
+    \\            [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
     \\       --gallery takes [--page NAME]: one kit page (forms, values, choices, actions, canvas,
@@ -103,7 +105,11 @@ fn run_gui(init: std.process.Init, err_out: *std.Io.Writer) !u8 {
     }
     var large = gui.LargePageAllocator.init(init.gpa);
     var memory = gui.frame_stats.CountingAllocator.init(init.io, large.allocator());
-    const gpa = if (options.metrics) memory.allocator() else large.allocator();
+    if (init.environ_map.get("YMIR_PERF_HUD")) |value| {
+        if (gui.perf_hud.enabled_by_env(value)) options.perf_hud = true;
+    }
+    const counted = options.metrics or options.perf_hud;
+    const gpa = if (counted) memory.allocator() else large.allocator();
     switch (options.mode) {
         .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
@@ -176,6 +182,8 @@ const Arguments = struct {
     changed_max: u64 = 0,
     /// Write the frame stats of a window (`gui.frame_stats`) on the standard error.
     metrics: bool = false,
+    /// Draw the perf HUD overlay (`gui.perf_hud`); also `YMIR_PERF_HUD=1`.
+    perf_hud: bool = false,
     display: gui.settings.Display = .{},
     /// The script of `--headless`, and the session it starts in.
     script: []const u8 = "",
@@ -315,6 +323,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             });
         } else if (std.mem.eql(u8, arg, "--metrics")) {
             options.metrics = true;
+        } else if (std.mem.eql(u8, arg, "--perf-hud")) {
+            options.perf_hud = true;
         } else if (std.mem.eql(u8, arg, "--full-paint")) {
             options.paint_mode = .full;
         } else if (std.mem.eql(u8, arg, "--ephemeral")) {
@@ -395,6 +405,7 @@ fn show(
         const renderer = try gpa.create(Renderer);
         defer gpa.destroy(renderer);
         try renderer.init(gpa, io, window_options(title, options));
+        renderer.hud.enabled = options.perf_hud;
         defer renderer.deinit();
         if (@TypeOf(screen) == *ymui.gallery.Gallery) {
             try prepare_gallery_image(renderer, &screen.kit);
@@ -784,6 +795,7 @@ fn app_screen(
     const renderer = try gpa.create(Renderer);
     defer gpa.destroy(renderer);
     try renderer.init(gpa, io, window_options("ymir", options));
+    renderer.hud.enabled = options.perf_hud;
     defer renderer.deinit();
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
@@ -794,6 +806,7 @@ fn app_screen(
         switch (try app_loop(renderer, ctx, app, connection, &arena_state, .{
             .frames_max = options.frames_max,
             .report = report_or_null,
+            .memory = if (options.perf_hud) memory else null,
             .err_out = err_out,
             .project_folder = project_folder,
             .state_dir = persistence.directory(),
@@ -865,6 +878,8 @@ fn quit_of(go: ymir_app.QuitDialog.Go) gui.exit_report.QuitReason {
 const Loop = struct {
     frames_max: ?u32,
     report: ?*gui.frame_stats.Report,
+    /// The allocator boundary that counts the perf HUD's allocations per frame; null when off.
+    memory: ?*gui.frame_stats.CountingAllocator = null,
     err_out: *std.Io.Writer,
     project_folder: []const u8,
     state_dir: ?std.Io.Dir,
@@ -1091,6 +1106,8 @@ fn app_loop(
             @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
             app.composer.dialog_open = renderer.file_dialog_open or renderer.folder_dialog_open;
             app.wall_ms = std.Io.Timestamp.now(renderer.io, .real).toMilliseconds();
+            const allocations_before =
+                if (loop.memory) |memory| memory.snapshot().allocations else 0;
             const frame = renderer.draw(ctx, app, loop.report, reason) catch |err| switch (err) {
                 // A full budget after the build (the commands, a canvas) must not end the
                 // program. The window keeps its last frame; the next event draws again.
@@ -1119,6 +1136,9 @@ fn app_loop(
                 },
                 else => |other| return other,
             };
+            if (loop.memory) |memory| {
+                renderer.hud.note_allocations(memory.snapshot().allocations - allocations_before);
+            }
             const image_opened = @import("composer_image.zig").open(app, renderer);
             if (app.take_folder_picker()) {
                 picking_plugin = false;
@@ -1300,6 +1320,7 @@ fn app_loop(
             app.toasts.push(.info, warning, loop_now + toasts.ERROR_MS);
             pending = .intent;
         }
+        pressure_monitor.poll(loop_now);
         if (pressure_monitor.take_pressure()) |level| {
             _ = renderer.trim_caches(level);
             pending = .forced;

@@ -26,6 +26,7 @@ pub const system_font = @import("system_font.zig");
 pub const memory_pressure = @import("memory_pressure.zig");
 pub const pacing = @import("pacing.zig");
 pub const process_metrics = @import("process_metrics.zig");
+pub const perf_hud = @import("perf_hud.zig");
 pub const apple_speech = @import("apple_speech.zig");
 pub const a11y_platform = @import("a11y_platform.zig");
 pub const UpdateCheck = @import("UpdateCheck.zig");

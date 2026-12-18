@@ -4,6 +4,13 @@
 #define CLAY_IMPLEMENTATION
 #include "clay.h"
 
+// The layout elements (nodes) of the current layout: the perf HUD and the baseline bench
+// count them per frame.
+int32_t ymui_clay_layout_element_count(void) {
+    Clay_Context *context = Clay_GetCurrentContext();
+    if (!context) return 0;
+    return context->layoutElements.length;
+}
 // Keep the natural and minimum sizes of an empty replay slot. Its parent uses
 // both when it fits and shrinks the row during layout.
 void ymui_clay_intrinsic(uint32_t id, Clay_Dimensions sizes[2], bool restore) {

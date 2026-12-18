@@ -34,6 +34,8 @@ const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
 const memory_pressure = @import("memory_pressure.zig");
+const perf_hud = @import("perf_hud.zig");
+const process_metrics = @import("process_metrics.zig");
 const LinkWake = @import("ymir_client").Wake;
 const titlebar = @import("titlebar.zig");
 const assert = std.debug.assert;
@@ -188,6 +190,12 @@ pub const Renderer = struct {
     last_present_ms: ?u64 = null,
     /// Display refresh interval in ms (clamped 4..16 ms), synced on init and display change.
     refresh_ms: u64 = ymui.renderer.FRAME_INTERVAL_MS,
+    /// Always-on frame interval and GPU pass timings (`frame_stats.Timings`, no allocation).
+    timings: frame_stats.Timings = .{},
+    /// The perf HUD overlay (`perf_hud.zig`); off unless `--perf-hud` or `YMIR_PERF_HUD=1`.
+    hud: perf_hud.Hud = .{},
+    /// This process for the HUD's CPU and RSS sample; 0 until the first sample.
+    hud_pid: u32 = 0,
     /// Latest logical pointer coordinates (always updated even on filtered motion).
     pointer_position: ymui.metrics.Point = .{ .x = -1, .y = -1 },
     has_pointer: bool = false,
@@ -482,6 +490,15 @@ pub const Renderer = struct {
         r.refresh_ms = pacing.refresh_ms_for_hz(mode.*.refresh_rate);
     }
 
+    /// The refresh rate of the primary display in Hz; 0 when SDL reports none (no video).
+    pub fn primary_display_refresh_hz(r: *const Renderer) f32 {
+        _ = r;
+        const display_id = c.SDL_GetPrimaryDisplay();
+        if (display_id == 0) return 0;
+        const mode = c.SDL_GetCurrentDisplayMode(display_id) orelse return 0;
+        return mode.*.refresh_rate;
+    }
+
     /// Returns the latest pointer position when mouse events have been observed.
     pub fn latest_pointer(r: *const Renderer) ?ymui.metrics.Point {
         return if (r.has_pointer) r.pointer_position else null;
@@ -565,7 +582,15 @@ pub const Renderer = struct {
         }
         if (@hasField(@TypeOf(screen.*), "ui_font")) r.fonts.set_interface_size(screen.ui_font);
         if (@hasField(@TypeOf(screen.*), "code_font")) r.fonts.set_code_size(screen.code_font);
-        const item = report orelse return ymui.renderer.run_frame(ctx, r, screen);
+        const item = report orelse {
+            if (!r.hud.enabled) return ymui.renderer.run_frame(ctx, r, screen);
+            r.observing = true;
+            defer r.observing = false;
+            r.sample = .{};
+            const frame = try ymui.renderer.run_frame(ctx, r, screen);
+            r.note_hud_frame(&frame);
+            return frame;
+        };
         r.observing = true;
         defer r.observing = false;
         r.sample = .{};
@@ -574,6 +599,7 @@ pub const Renderer = struct {
         const frame = try ymui.renderer.run_frame(ctx, r, screen);
         r.zone_end(.frame, start);
         try item.add(&frame, &r.sample, reason, r.presents, r.atlas_use());
+        if (r.hud.enabled) r.note_hud_frame(&frame);
         var w: c_int = 0;
         var h: c_int = 0;
         var vsync: c_int = 0;
@@ -736,10 +762,71 @@ pub const Renderer = struct {
         };
     }
 
+    /// Shows or hides the perf HUD overlay.
+    pub fn toggle_perf_hud(r: *Renderer) void {
+        r.hud.toggle();
+    }
+
+    fn note_hud_frame(r: *Renderer, frame: *const Frame) void {
+        const nodes = ymui.clay.ymui_clay_layout_element_count();
+        r.hud.note_frame(.{
+            .layout_ns = r.sample.ns.get(.clay),
+            .paint_ns = r.sample.ns.get(.paint),
+            .nodes = @intCast(@max(nodes, 0)),
+            .commands = @intCast(frame.commands.len),
+            .atlas_resets = r.atlas.resets,
+        });
+    }
+
+    /// Draws the perf HUD lines over the back buffer with SDL's debug font, before the present.
+    fn draw_hud(r: *Renderer) Error!void {
+        if (!r.hud.enabled) return;
+        const now = r.now_ms();
+        if (r.hud.due(now)) {
+            if (r.hud_pid == 0) r.hud_pid = process_metrics.current_pid();
+            r.hud.refresh(now, &r.timings, process_metrics.sample_one(r.hud_pid));
+        }
+        const renderer = r.sdl_renderer;
+        var width_chars: usize = 0;
+        for (0..perf_hud.LINES) |index| {
+            width_chars = @max(width_chars, r.hud.line(@intCast(index)).len);
+        }
+        // The debug font is 8x8 logical pixels; the scale makes it sharp on HiDPI.
+        const glyph: f32 = 8;
+        const line_height: f32 = 10;
+        const box: c.SDL_FRect = .{
+            .x = @max(r.scale.logical.width - @as(f32, @floatFromInt(width_chars)) * glyph - 16, 0),
+            .y = 40,
+            .w = @as(f32, @floatFromInt(width_chars)) * glyph + 8,
+            .h = line_height * perf_hud.LINES + 6,
+        };
+        if (!c.SDL_SetRenderClipRect(renderer, null)) return sdl_error("SDL_SetRenderClipRect");
+        if (!c.SDL_SetRenderScale(renderer, r.scale.density, r.scale.density))
+            return sdl_error("SDL_SetRenderScale");
+        defer _ = c.SDL_SetRenderScale(renderer, 1, 1);
+        if (!c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND))
+            return sdl_error("SDL_SetRenderDrawBlendMode");
+        if (!c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 200)) return sdl_error("hud color");
+        if (!c.SDL_RenderFillRect(renderer, &box)) return sdl_error("hud box");
+        if (!c.SDL_SetRenderDrawColor(renderer, 120, 255, 140, 255)) return sdl_error("hud color");
+        for (0..perf_hud.LINES) |index| {
+            const y = box.y + 4 + line_height * @as(f32, @floatFromInt(index));
+            if (!c.SDL_RenderDebugText(renderer, box.x + 4, y, r.hud.line(@intCast(index)).ptr))
+                return sdl_error("SDL_RenderDebugText");
+        }
+    }
+
     pub fn end_frame(
         r: *Renderer,
         frame: *const Frame,
     ) (Error || paint.Painter(Backend).Error)!void {
+        const frame_begin = std.Io.Timestamp.now(r.io, .awake);
+        var submit_ns: u64 = 0;
+        defer {
+            const frame_end = std.Io.Timestamp.now(r.io, .awake);
+            const gpu_ns = frame_begin.durationTo(frame_end).toNanoseconds();
+            r.timings.record(frame_end, @intCast(@max(gpu_ns, 0)), submit_ns);
+        }
         const paint_start = r.zone_start();
         var backend: Backend = .{
             .calls = if (r.observing) &r.sample.calls else null,
@@ -785,13 +872,17 @@ pub const Renderer = struct {
         }
         r.placed_runs.finish_frame();
         r.zone_end(.paint, paint_start);
-        if (cached and r.last_paint.dirty_tiles == 0 and !r.expose_pending) {
+        // The HUD changes each frame: a frame with no dirty tile still presents under it.
+        if (cached and r.last_paint.dirty_tiles == 0 and !r.expose_pending and !r.hud.enabled) {
             // pacing counts this frame like a presented one.
             r.last_present_ms = r.now_ms();
         } else if (r.surface == null) {
             if (cached) try r.composite_target();
+            try r.draw_hud();
             const start = r.zone_start();
+            const submit = std.Io.Timestamp.now(r.io, .awake);
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
+            submit_ns = @intCast(@max(submit.untilNow(r.io, .awake).toNanoseconds(), 0));
             r.zone_end(.present, start);
             r.presents += 1;
             r.last_present_ms = r.now_ms();
@@ -799,8 +890,11 @@ pub const Renderer = struct {
             r.last_paint.output = .present;
         } else {
             if (cached) try r.composite_target();
+            try r.draw_hud();
             // A surface has no present: the draws only have to reach its pixels.
+            const submit = std.Io.Timestamp.now(r.io, .awake);
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
+            submit_ns = @intCast(@max(submit.untilNow(r.io, .awake).toNanoseconds(), 0));
             // The flush shows the frame, like a present: the pacing of host frames counts it.
             r.last_present_ms = r.now_ms();
             r.last_paint.output = .flush;

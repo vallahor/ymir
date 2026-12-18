@@ -294,6 +294,8 @@ pub extern fn Clay_SetMeasureTextFunction(function: MeasureTextFunction, user_da
 pub extern fn Clay__OpenElementWithId(id: ElementId) void;
 pub extern fn Clay__ConfigureOpenElementPtr(declaration: *const ElementDeclaration) void;
 pub extern fn Clay__CloseElement() void;
+/// The layout elements (nodes) of the current Clay layout.
+pub extern fn ymui_clay_layout_element_count() i32;
 pub extern fn ymui_open_text(text: String, config: TextElementConfig) u32;
 
 /// Sizes and offsets of the C types, in the order of the Zig list in the test below.

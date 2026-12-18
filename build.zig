@@ -1886,6 +1886,13 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .passthru = true,
     });
     add_gui_bench(b, opt, main_options, .{
+        .src = "tools/perf_baseline.zig",
+        .exe_name = "perf-baseline",
+        .step_name = "perf_baseline",
+        .desc = "Measure the GUI perf baseline and write a markdown report (--out PATH after --)",
+        .passthru = true,
+    });
+    add_gui_bench(b, opt, main_options, .{
         .src = "ui/gui/memory_bench.zig",
         .exe_name = "bench-memory",
         .step_name = "bench_memory",
