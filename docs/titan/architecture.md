@@ -13,9 +13,9 @@ scans `ui/` and fails on an import in the wrong direction; `zig build check` run
 | Layer | Name | Folder | Owns |
 |---|---|---|---|
 | L0 | Platform | `ui/gui/`, `ui/tui/` | windows, terminal, input devices, GPU or cell output |
-| L1 | Core | `ui/ymui/` (context, element tree, ids, events) | frames, hit tests, focus, the draw list |
+| L1 | Core | `ui/ymui/` (context, element tree, ids, events, primitives) | frames, hit tests, focus, the draw list (no generic widgets) |
 | L2 | Levi | `ui/ymui/levi/` | layout only: style, solver, caches, snapping |
-| L3 | Titan | `ui/ymui/titan/` | tokens, recipes, behaviors, controls, design systems |
+| L3 | Titan | `ui/ymui/titan/` (`controls/`, `overlays/`, `containers/`, `shell/`, `content/`, `layout/`, `gallery/`) | tokens, recipes, behaviors, reusable controls, design systems |
 | L4 | App components | `ui/app/components/` and the app folders | ymir widgets built from Titan |
 | L5 | Pages and layouts | `ui/app/` pages, layouts and state | screens, routes and app state |
 
@@ -25,6 +25,9 @@ Rules that keep the layers honest:
   calls and no platform types. A layout question that needs text size goes through the
   measure callback, never through a font import.
 - Titan imports Levi and the core. It never imports a platform folder or an app folder.
+- `ui/ymui/kit/` is deleted: all generic reusable components live in `ui/ymui/titan/`
+  (`controls/`, `overlays/`, `containers/`, `shell/`, `content/`, `layout/`, `gallery/`),
+  while `ui/ymui/` keeps only L1 core primitives and never imports `titan`.
 - App code (L4 and L5) imports `titan` and reaches the core only through what Titan
   re-exports. `tools/layer_lint_allow.zon` is empty and `ymir_app` does not import `ymui`,
   so direct core imports from `ui/app/` fail at compile time and in `zig build layer_check`.

@@ -27,6 +27,9 @@ a source file.
 - Use Titan when the piece has a look, a state or input. Use Levi directly only for pure box
   geometry (a custom layout container inside Titan, or a layout test).
 - A widget every app needs (button, menu, tabs) is a Titan control, not an app component.
+- `ui/ymui/kit/` is deleted: all generic reusable components live in `ui/ymui/titan/`
+  (`controls/`, `overlays/`, `containers/`, `shell/`, `content/`, `layout/`, `gallery/`),
+  and `ui/ymui/` keeps only L1 core primitives.
 
 ## 2. Build with a design system
 
