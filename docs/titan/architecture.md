@@ -26,8 +26,8 @@ Rules that keep the layers honest:
   measure callback, never through a font import.
 - Titan imports Levi and the core. It never imports a platform folder or an app folder.
 - App code (L4 and L5) imports `titan` and reaches the core only through what Titan
-  re-exports. The layer check keeps a shrinking allow list of the old direct imports; a new
-  file adds none.
+  re-exports. `tools/layer_lint_allow.zon` is empty and `ymir_app` does not import `ymui`,
+  so direct core imports from `ui/app/` fail at compile time and in `zig build layer_check`.
 - Every closed set (variant, part, state, size, role) is a Zig enum. Text is decoded once at
   the edge (theme file, settings) and is never compared inside a frame.
 

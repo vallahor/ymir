@@ -23,7 +23,7 @@ a source file.
 | Page state (selection, filters, view model) | `ui/app/state/` (L5) | core data only |
 
 - Imports go down only. `zig build layer_check` fails on a wrong import; `zig build check`
-  runs it too. Never add to its allow list.
+  runs it too. `tools/layer_lint_allow.zon` is empty; `ui/app/` must import `titan`, never `ymui`.
 - Use Titan when the piece has a look, a state or input. Use Levi directly only for pure box
   geometry (a custom layout container inside Titan, or a layout test).
 - A widget every app needs (button, menu, tabs) is a Titan control, not an app component.

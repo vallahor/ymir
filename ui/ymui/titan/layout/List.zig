@@ -20,16 +20,19 @@ pub const Mode = kit_list.Mode;
 pub const Selection = kit_list.Selection;
 pub const Measurement = kit_list.Measurement;
 pub const Options = kit_list.Options;
-pub const ListWindow = kit_list.ListWindow;
-pub const RowResult = kit_list.RowResult;
+pub const Window = kit_list.Window;
+pub const RowSlot = kit_list.RowSlot;
+pub const VirtualOptions = kit_list.VirtualOptions;
 pub const Result = kit_list.Result;
-pub const ListItem = kit_list.ListItem;
 
 pub const new = kit_list.new;
 pub const virtual = kit_list.virtual;
 pub const begin = kit_list.begin;
 pub const row_begin = kit_list.row_begin;
+pub const row_actions = kit_list.row_actions;
 pub const row_end = kit_list.row_end;
+pub const row_click = kit_list.row_click;
+pub const navigation_target = kit_list.navigation_target;
 pub const end = kit_list.end;
 
 /// Visible slice `[first..end]` of a uniform-height virtual list with top/bottom spacer heights

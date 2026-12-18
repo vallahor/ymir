@@ -14,6 +14,13 @@ pub const EnvEvent = sim.EnvEvent;
 pub const ScrollUnit = sim.ScrollUnit;
 pub const KeyTransition = sim.KeyTransition;
 
+pub const Testing = ymui.testing.Testing;
+pub const Script = ymui.testing.Script;
+pub const Driver = ymui.testing.Driver;
+pub const record = ymui.testing.record;
+pub const settle_frames = ymui.testing.settle_frames;
+pub const settle_frames_max = ymui.testing.settle_frames_max;
+pub const clipboard_bytes_max = ymui.testing.clipboard_bytes_max;
 pub const clock = @import("clock.zig");
 pub const TestScheduler = clock.TestScheduler;
 pub const TaskKind = clock.TaskKind;
