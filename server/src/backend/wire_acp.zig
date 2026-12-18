@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const wire = @import("wire.zig");
 const descriptor = @import("descriptor.zig");
+const public_usage = @import("../providers/public_usage.zig");
 
 pub const DEFAULT_TOOL_NAME = "mcp_ymir_codemode";
 pub const DEFAULT_LOGIN_HINT = "run `agy` once and sign in with Google";
@@ -906,6 +907,25 @@ fn decode_error_response(
             return;
         },
     };
+    if (kind == .prompt or kind == .steer_prompt) {
+        if (parse_quota_error(msg) orelse parse_quota_error(raw_err)) |quota| {
+            const quota_text = try format_quota_error(arena, quota);
+            try events.append(arena, .{
+                .limit = .{
+                    .text = quota_text,
+                    .resets_at = quota.resets_at_secs,
+                    .status = .rejected,
+                },
+            });
+            if (!self.has_pending_prompt()) {
+                self.clear_tools();
+                try events.append(arena, .{
+                    .turn_end = .{ .stop = .@"error", .message = quota_text },
+                });
+            }
+            return;
+        }
+    }
 
     const display = if (msg.len > 0)
         try arena.dupe(u8, msg)
@@ -1108,6 +1128,90 @@ fn append_set_config(
     try self.append_call(arena, lines, kind, "session/set_config_option", params.items);
 }
 
+const QuotaErrorInfo = struct {
+    resets_at_secs: i64 = 0,
+    reset_timestamp: []const u8 = "",
+    reset_delay: []const u8 = "",
+};
+
+fn format_quota_error(arena: Allocator, info: QuotaErrorInfo) Allocator.Error![]const u8 {
+    if (info.reset_timestamp.len > 0) {
+        return std.fmt.allocPrint(
+            arena,
+            "Antigravity quota exhausted (resets at {s})",
+            .{info.reset_timestamp},
+        );
+    }
+    if (info.reset_delay.len > 0) {
+        return std.fmt.allocPrint(
+            arena,
+            "Antigravity quota exhausted (retry in {s})",
+            .{info.reset_delay},
+        );
+    }
+    return arena.dupe(u8, "Antigravity quota exhausted");
+}
+
+/// Parses 429 quota error details from either HTTP JSON bodies (`"reason": "QUOTA_EXHAUSTED"`,
+/// `"quotaResetTimeStamp": "...Z"`) or Go map strings (`reason:QUOTA_EXHAUSTED`).
+fn parse_quota_error(text: []const u8) ?QuotaErrorInfo {
+    const reason = extract_kv_token(text, "reason");
+    const is_quota_reason = if (reason) |r|
+        std.mem.eql(u8, r, "QUOTA_EXHAUSTED") or std.mem.eql(u8, r, "RESOURCE_EXHAUSTED")
+    else
+        false;
+    const reset_ts = extract_kv_token(text, "quotaResetTimeStamp") orelse "";
+    const reset_delay = extract_kv_token(text, "quotaResetDelay") orelse
+        extract_kv_token(text, "retryDelay") orelse "";
+
+    if (!is_quota_reason and reset_ts.len == 0) return null;
+
+    const resets_at_secs: i64 = if (reset_ts.len > 0) blk: {
+        const ms = public_usage.iso_ms(reset_ts) orelse break :blk 0;
+        break :blk @divFloor(ms, 1000);
+    } else 0;
+
+    return .{
+        .resets_at_secs = resets_at_secs,
+        .reset_timestamp = if (resets_at_secs > 0) reset_ts else "",
+        .reset_delay = reset_delay,
+    };
+}
+
+/// Extracts a scalar token value for `key` from JSON (`"key": "val"`, escaped or unescaped) or
+/// Go map (`key:val`) text, stopping at JSON/Go-map delimiters.
+fn extract_kv_token(text: []const u8, key: []const u8) ?[]const u8 {
+    var search_from: usize = 0;
+    while (search_from < text.len) {
+        const rel = std.mem.indexOf(u8, text[search_from..], key) orelse return null;
+        const start = search_from + rel;
+        search_from = start + key.len;
+
+        if (start > 0) {
+            const prev = text[start - 1];
+            if (std.ascii.isAlphanumeric(prev) or prev == '_') continue;
+        }
+        var i = start + key.len;
+        if (i < text.len and text[i] == '\\') i += 1;
+        if (i < text.len and text[i] == '"') i += 1;
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) {}
+        if (i >= text.len or text[i] != ':') continue;
+        i += 1;
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) {}
+        if (i < text.len and text[i] == '\\') i += 1;
+        if (i < text.len and text[i] == '"') i += 1;
+
+        const val_start = i;
+        while (i < text.len) : (i += 1) {
+            switch (text[i]) {
+                '"', '\\', ',', '}', ']', ' ', '\t', '\r', '\n' => break,
+                else => {},
+            }
+        }
+        if (i > val_start) return text[val_start..i];
+    }
+    return null;
+}
 fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []const u8) []const u8 {
     // A present name decides: the title is written from the model's arguments, so a native
     // tool titled "Run echo codemode" must not pass as codemode.
@@ -2176,4 +2280,68 @@ test "wire_acp: oversized session/update text and tool result are capped" {
     const res_out = try adapter.decode(arena, res_line.items);
     try testing.expectEqual(@as(usize, 1), res_out.events.len);
     try testing.expectEqual(SESSION_UPDATE_TEXT_MAX_BYTES, res_out.events[0].tool_end.text.len);
+}
+test "wire_acp: 429 quota error in JSON or Go-map body preserves reset timestamp" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Cases = [_]struct {
+        msg: []const u8,
+        want_resets_at: i64,
+        want_substr: []const u8,
+    }{
+        .{
+            .msg = "HTTP 429: {\"error\":{\"code\":429,\"details\":[{\"reason\":\"QUOTA_EXHAUSTED\"," ++
+                "\"metadata\":{\"quotaResetTimeStamp\":\"2026-12-18T06:00:00Z\"}}]}}",
+            .want_resets_at = 1797573600,
+            .want_substr = "2026-12-18T06:00:00Z",
+        },
+        .{
+            .msg = "HTTP 429:\n{\n  \"reason\": \"QUOTA_EXHAUSTED\",\n" ++
+                "  \"quotaResetTimeStamp\": \"2026-12-18T06:00:00Z\"\n}",
+            .want_resets_at = 1797573600,
+            .want_substr = "2026-12-18T06:00:00Z",
+        },
+        .{
+            .msg = "API error 429: map[reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2026-12-18T06:00:00Z]",
+            .want_resets_at = 1797573600,
+            .want_substr = "2026-12-18T06:00:00Z",
+        },
+        .{
+            .msg = "{\"reason\": \"QUOTA_EXHAUSTED\", \"quotaResetDelay\": \"120s\"}",
+            .want_resets_at = 0,
+            .want_substr = "retry in 120s",
+        },
+    };
+
+    for (Cases) |tc| {
+        var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+        defer adapter.deinit();
+
+        _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo" } });
+        _ = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.30\"}}}",
+        );
+        _ = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}",
+        );
+        _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "hi" }} } });
+        const prompt_id = adapter.next_id;
+
+        var err_line: std.ArrayList(u8) = .empty;
+        try err_line.print(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603,\"message\":", .{prompt_id});
+        try wire.append_json_string(&err_line, arena, tc.msg);
+        try err_line.appendSlice(arena, "}}");
+
+        const out = try adapter.decode(arena, err_line.items);
+        try testing.expectEqual(@as(usize, 2), out.events.len);
+        try testing.expectEqual(wire.LimitStatus.rejected, out.events[0].limit.status);
+        try testing.expectEqual(tc.want_resets_at, out.events[0].limit.resets_at);
+        try testing.expect(std.mem.indexOf(u8, out.events[0].limit.text, tc.want_substr) != null);
+        try testing.expectEqual(wire.TurnStop.@"error", out.events[1].turn_end.stop);
+    }
 }
