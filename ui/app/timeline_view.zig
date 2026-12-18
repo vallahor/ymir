@@ -7226,7 +7226,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (window.end < count) {
         if (!cells) {
             if (ctx.box_of(outer)) |area_box| {
-                try draw_bottom_fade(ctx, area_box);
+                const remaining_px = @as(f32, @floatFromInt(count - window.end)) * ctx.metrics.line;
+                try draw_bottom_fade(ctx, area_box, remaining_px);
             }
         }
         if (try scroll_to_end(view, ctx, options.queued)) {
@@ -7825,21 +7826,30 @@ fn scroll_to_end(view: *View, ctx: *Context, queued: u32) Error!bool {
         if (pixels) pill = pill.popup_shadow();
         try tree.lower(ctx, pill);
     }
-    if (queued > 0) {
-        var tip_buf: [64]u8 = undefined;
-        const tip = if (queued == 1)
-            "1 queued message waiting at the bottom"
-        else
-            std.mem.print(&tip_buf, "{d} queued messages waiting at the bottom", .{queued}) catch
-                "Queued messages waiting at the bottom";
-        try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
-    }
+    var tip_buf: [64]u8 = undefined;
+    const tip = scroll_to_end_tooltip(&tip_buf, queued);
+    try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     titan.Overlay.end(ctx);
     return hit.fired();
 }
 
+pub fn scroll_to_end_tooltip(buf: []u8, queued: u32) []const u8 {
+    if (queued == 0) return "Jump to bottom";
+    return std.mem.print(buf, "Jump to bottom ({d} queued)", .{queued}) catch
+        "Jump to bottom (queued)";
+}
+
+/// Smoothly ramps the bottom fade opacity from 0 at the bottom edge to 1 at 6 lines away.
+pub fn bottom_fade_scale(distance_px: f32, line_height: f32) f32 {
+    if (distance_px <= 0 or line_height <= 0) return 0;
+    const ramp = line_height * 6.0;
+    return std.math.clamp(distance_px / ramp, 0.0, 1.0);
+}
+
 /// Subtle multi-step bottom gradient fade over the timeline tail when scrolled up.
-fn draw_bottom_fade(ctx: *Context, area: titan.metrics.Rect) Error!void {
+fn draw_bottom_fade(ctx: *Context, area: titan.metrics.Rect, distance_px: f32) Error!void {
+    const opacity = bottom_fade_scale(distance_px, ctx.metrics.line);
+    if (opacity <= 0) return;
     const total_h = @min(area.height * 0.25, ctx.metrics.line * 1.8);
     if (total_h <= 1 or area.width <= 0) return;
     const steps: usize = 6;
@@ -7851,11 +7861,11 @@ fn draw_bottom_fade(ctx: *Context, area: titan.metrics.Rect) Error!void {
     for (0..steps) |i| {
         const frac = @as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(steps));
         var rgba = base_rgba;
-        rgba.a = @intFromFloat(@round(frac * frac * 220.0));
+        rgba.a = @intFromFloat(@round(frac * frac * 220.0 * opacity));
         try tree.lower(ctx, div().at(@src()).key(i).tag("timeline_bottom_fade")
             .anchored().left(area.x).top(base_y + @as(f32, @floatFromInt(i)) * step_h)
             .w(.{ .fixed = area.width }).h(.{ .fixed = step_h + 0.5 })
-            .fill_override(rgba));
+            .bg(.background).fill_override(rgba));
     }
 }
 

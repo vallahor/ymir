@@ -1104,7 +1104,8 @@ fn text_x(list: titan.command.Frame, bytes: []const u8) ?f32 {
 
 const INDENT_GUIDES_MAX = 16;
 const IDENT_MATCHES_PER_LINE_MAX = 24;
-const IDENT_BYTES_MAX = 128;
+const IDENT_BYTES_MIN = 2;
+const IDENT_BYTES_MAX = 64;
 
 fn is_ident_start(byte: u8) bool {
     return std.ascii.isAlphabetic(byte) or byte == '_';
@@ -1115,7 +1116,7 @@ fn is_ident_byte(byte: u8) bool {
 }
 
 fn is_identifier(slice: []const u8) bool {
-    if (slice.len == 0 or slice.len > IDENT_BYTES_MAX) return false;
+    if (slice.len < IDENT_BYTES_MIN or slice.len > IDENT_BYTES_MAX) return false;
     if (!is_ident_start(slice[0])) return false;
     for (slice[1..]) |byte| {
         if (!is_ident_byte(byte)) return false;
@@ -1242,7 +1243,7 @@ fn selected_identifier(files: *const Files) ?[]const u8 {
         const lo = @min(s.anchor.byte, s.end.byte);
         const hi = @min(@max(s.anchor.byte, s.end.byte), @as(u32, @intCast(raw_line.len)));
         if (hi <= lo) return null;
-        const slice = raw_line[lo..hi];
+        const slice = std.mem.trim(u8, raw_line[lo..hi], " \t");
         return if (is_identifier(slice)) slice else null;
     }
     if (raw_line.len == 0) return null;
@@ -1292,7 +1293,7 @@ fn draw_ident_matches(
             if (!s.is_empty() and !s.lines and s.anchor.row == row and s.end.row == row) {
                 const slo = @min(s.anchor.byte, s.end.byte);
                 const shi = @max(s.anchor.byte, s.end.byte);
-                if (start == slo and end == shi) continue;
+                if (start >= slo and end <= shi) continue;
             }
         }
         const col_start = titan.markdown.tab_fwd(raw_line, start);
@@ -1306,7 +1307,7 @@ fn draw_ident_matches(
         try tree.lower(ctx, div().at(@src()).key(key).tag("file_ident_match")
             .anchored().left(x0).top(row_y)
             .w(.{ .fixed = x1 - x0 }).h(.{ .fixed = pitch })
-            .fill_override(rgba));
+            .bg(.accent).fill_override(rgba));
         drawn += 1;
     }
 }
@@ -1781,4 +1782,100 @@ test "files view: tree rows render file-type icons for zig and markdown files" {
     }
     try testing.expect(saw_zig);
     try testing.expect(saw_md);
+}
+
+fn count_ident_match_cmds(frame: titan.command.Frame) u32 {
+    var count: u32 = 0;
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .rectangle) continue;
+        const data = frame.user_data(cmd) orelse continue;
+        const tag = frame.text[data.tag.start..][0..data.tag.len];
+        if (std.mem.eql(u8, tag, "file_ident_match")) count += 1;
+    }
+    return count;
+}
+
+test "files view: matching identifiers highlight whole-word occurrences and skip active selection" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 360 }, 1));
+    defer t.deinit();
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{"ident.zig"});
+    try testing.expect(files.open(.{ .path = "ident.zig" }));
+    const src =
+        "const foo = 1; // foo\n" ++
+        "const foobar = my_foo + _foo + foo_bar;\n" ++
+        "return (foo) + foo;\n";
+    try files.receive_source(gpa, src, src.len, &.{});
+
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
+            try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+
+    // Select exact "foo" on line 0 (bytes 6..9): skips active selection, skips partial words
+    // (foobar, my_foo, _foo, foo_bar), highlights 1 match on line 0 and 2 matches on line 2.
+    files.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 0, .byte = 6 },
+        .end = .{ .row = 0, .byte = 9 },
+        .lines = false,
+        .dragging = false,
+    };
+    try testing.expectEqualStrings("foo", selected_identifier(&files).?);
+    const frame_exact = try titan.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(ctx.find_tag("file_ident_match") != null);
+    try testing.expectEqual(@as(u32, 3), count_ident_match_cmds(frame_exact));
+
+    // Selection with surrounding spaces (" foo ", bytes 5..10) trims to "foo" and skips itself.
+    files.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 0, .byte = 5 },
+        .end = .{ .row = 0, .byte = 10 },
+        .lines = false,
+        .dragging = false,
+    };
+    try testing.expectEqualStrings("foo", selected_identifier(&files).?);
+    const frame_trimmed = try titan.renderer.run_frame(ctx, &t, &screen);
+    try testing.expectEqual(@as(u32, 3), count_ident_match_cmds(frame_trimmed));
+
+    // Non-identifier selections (spaces/operators, digits, multi-line) produce no highlights.
+    files.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 0, .byte = 6 },
+        .end = .{ .row = 0, .byte = 13 },
+        .lines = false,
+        .dragging = false,
+    };
+    try testing.expectEqual(@as(?[]const u8, null), selected_identifier(&files));
+    const frame_expr = try titan.renderer.run_frame(ctx, &t, &screen);
+    try testing.expectEqual(@as(u32, 0), count_ident_match_cmds(frame_expr));
+
+    files.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 0, .byte = 12 },
+        .end = .{ .row = 0, .byte = 13 },
+        .lines = false,
+        .dragging = false,
+    };
+    try testing.expectEqual(@as(?[]const u8, null), selected_identifier(&files));
+
+    files.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 0, .byte = 6 },
+        .end = .{ .row = 1, .byte = 9 },
+        .lines = false,
+        .dragging = false,
+    };
+    try testing.expectEqual(@as(?[]const u8, null), selected_identifier(&files));
+    const frame_multi = try titan.renderer.run_frame(ctx, &t, &screen);
+    try testing.expectEqual(@as(u32, 0), count_ident_match_cmds(frame_multi));
 }

@@ -9592,3 +9592,60 @@ test "code line: neighbor spans of one role draw as one label" {
     try testing.expectEqual(name.x + name.width, close.x);
     try testing.expectError(error.LabelNotShown, label_box(&result, "("));
 }
+
+test "timeline bottom fade: absent at bottom, present when scrolled up and scales with distance" {
+    try testing.expectEqual(@as(f32, 0), timeline_view.bottom_fade_scale(0, 20));
+    try testing.expectEqual(@as(f32, 0), timeline_view.bottom_fade_scale(-10, 20));
+    const near = timeline_view.bottom_fade_scale(20, 20);
+    const mid = timeline_view.bottom_fade_scale(60, 20);
+    const far = timeline_view.bottom_fade_scale(200, 20);
+    try testing.expect(near > 0 and near < mid);
+    try testing.expect(mid < far);
+    try testing.expectEqual(@as(f32, 1.0), far);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+
+    const at_bottom = try f.record();
+    try testing.expect(std.mem.find(u8, at_bottom, "tag=timeline_bottom_fade") == null);
+
+    try wheel_up(&f);
+    const scrolled_up = try f.record();
+    try testing.expect(std.mem.find(u8, scrolled_up, "tag=timeline_bottom_fade") != null);
+}
+
+test "timeline scroll to end: tooltip shows Jump to bottom and queued count" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Jump to bottom",
+        timeline_view.scroll_to_end_tooltip(&buf, 0),
+    );
+    try testing.expectEqualStrings(
+        "Jump to bottom (1 queued)",
+        timeline_view.scroll_to_end_tooltip(&buf, 1),
+    );
+    try testing.expectEqualStrings(
+        "Jump to bottom (3 queued)",
+        timeline_view.scroll_to_end_tooltip(&buf, 3),
+    );
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    f.renderer.frame_ms = 0;
+    _ = try f.record();
+    try wheel_up(&f);
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "scroll_to_end");
+    _ = try f.record();
+    f.renderer.clock_ms += titan.tooltip.COLD_MS;
+    try testing.expect(try shows(&f, "\"Jump to bottom\""));
+
+    f.queued = 3;
+    try testing.expect(try shows(&f, "\"Jump to bottom (3 queued)\""));
+}
