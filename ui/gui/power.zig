@@ -101,6 +101,7 @@ const Windows = if (builtin.os.tag == .windows) struct {
 
 test "power: the SDL battery state and the OS saver make one source" {
     const expect = std.testing.expectEqual;
+    if (comptime builtin.os.tag == .windows) _ = &Windows.battery_saver;
     try expect(PowerSource.battery, from_sdl(c.SDL_POWERSTATE_ON_BATTERY));
     try expect(PowerSource.ac, from_sdl(c.SDL_POWERSTATE_NO_BATTERY));
     try expect(PowerSource.ac, from_sdl(c.SDL_POWERSTATE_CHARGING));

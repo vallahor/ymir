@@ -969,7 +969,13 @@ pub fn Painter(comptime Backend: type) type {
             const mask = p.resources.atlas.outside_disc(r).area;
             try p.upload();
             const bottom = box.y + box.height;
-            var area: Area = .{ .x = mask.x, .y = mask.y + r, .width = r, .height = r, .page = mask.page };
+            var area: Area = .{
+                .x = mask.x,
+                .y = mask.y + r,
+                .width = r,
+                .height = r,
+                .page = mask.page,
+            };
             var dest: PixelRect = .{
                 .x = box.x + box.width,
                 .y = bottom - r,
@@ -1140,7 +1146,13 @@ pub fn Painter(comptime Backend: type) type {
             const bottom = box.y + box.height - r;
             const quarters = [_]struct { Area, PixelRect }{
                 .{
-                    .{ .x = mask.x, .y = mask.y, .width = radius, .height = radius, .page = mask.page },
+                    .{
+                        .x = mask.x,
+                        .y = mask.y,
+                        .width = radius,
+                        .height = radius,
+                        .page = mask.page,
+                    },
                     .{ .x = box.x, .y = box.y, .width = r, .height = r },
                 },
                 .{

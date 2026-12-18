@@ -40,7 +40,7 @@ const Crop = bitpack struct(u64) {
     image: bool,
     color: bool = false,
     command: bool = false,
-    reserved: u3 = 0,
+    page: u3 = 0,
 };
 
 const Bank = struct {
@@ -241,6 +241,7 @@ pub const Cache = struct {
                     .image = source != null,
                     .color = if (source) |s| s.kind == .color else false,
                     .command = is_command,
+                    .page = if (source) |s| @intCast(s.page) else 0,
                 };
                 const i = bank.count;
                 bank.crops[i] = @bitCast(crop);
