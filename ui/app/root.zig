@@ -67,6 +67,7 @@ pub const frame = app.frame;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("pages/status_preview.zig");
     _ = @import("screens_test.zig");
     _ = @import("timeline_view_test.zig");
     _ = @import("timeline_rail.zig");

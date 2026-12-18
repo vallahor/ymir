@@ -8,6 +8,11 @@ const titan = @import("titan");
 /// The Titan API this design system is built on.
 pub const Titan = titan;
 
+pub const ymir_ds = @import("ymir_ds.zig");
+pub const YmirDS = ymir_ds.YmirDS;
+pub const Ymir = ymir_ds.Ymir;
+pub const StatusCard = @import("status_card.zig");
+
 test {
     std.testing.refAllDecls(@This());
 }
