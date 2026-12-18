@@ -625,7 +625,7 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
     try testing.expect(std.mem.find(
         u8,
         HEAD_MAIN,
-        "Delegate multi-step work via subagent.orchestrator{}",
+        "Delegate via declarative workflows",
     ) != null);
     try testing.expect(std.mem.find(u8, HEAD_MAIN, "do not duplicate child work") != null);
     try testing.expect(std.mem.find(
@@ -894,5 +894,9 @@ test "agent prompt: the head omits language_style and keeps the MUST and ONLY ru
             head,
             "run{} is ONLY for builds, tests, and project scripts",
         ) != null);
+        try testing.expect(std.mem.find(u8, head, "Lua 5.4 for data transforms") != null);
+        try testing.expect(std.mem.find(u8, head, "Lua 5.4 for loops") == null);
+        try testing.expect(std.mem.find(u8, head, "Never guess paths, symbols") != null);
+        try testing.expect(std.mem.find(u8, head, "Locate unknown paths") == null);
     }
 }

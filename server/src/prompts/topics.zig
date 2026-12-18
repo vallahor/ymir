@@ -795,6 +795,17 @@ pub fn card(topic: Topic) Card {
             \\  local ids = re.find_all(r.text, [=[yw_([0-9a-f]+)]=])
             \\  local cleaned = re.gsub(line, [=[(?i)\b(warn|error):\s*]=], "")
             \\  return { ids = ids:uniq(), cleaned = cleaned }
+            \\Extract/parse code blocks (no char loops; prefer symbols{} + ls:take(...) over (?m)):
+            \\  -- Committed >32 KB (no io.open):
+            \\  -- local ls = git{"show", "HEAD:" .. p}.stdout:split("\n")
+            \\  local ls = read{path=p}.lines
+            \\  return symbols{path=p, kind="defs"}:map(function(d)
+            \\    local body = ls:take(d.end_line - d.line + 1, d.line):join("\n")
+            \\    -- Strip comments (use (?m)^\s*//[^\n]* when strings hold URLs):
+            \\    local clean = re.gsub(body, [=[//[^\n]*]=], "")
+            \\    local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(json.decode)
+            \\    return { name = d.name, vals = vals }
+            \\  end)
             ,
         },
     };

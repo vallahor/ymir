@@ -321,3 +321,143 @@ Top-level `subagent.*` is not exposed in model codemode; all delegation and run 
 - Start / run: `workflow.start{name|path|code, args?}` (main, async) or `workflow.run{name|path|code, args?, inline?}`
 - Manage runs: `workflow.wait{ids}`, `workflow.status{id?}`, `workflow.cancel{id}`, `workflow.handoff{id}`, `workflow.list{}`, `workflow.cleanup{}`, `workflow.resume{ref}`, `workflow.patch{run, code}`
 - Agents inside workflows still finish with `done{}`. Author or port project `.zon` workflows with `help{load="workflow"}` or `skill{load="workflow-authoring"}`.
+
+## Refactoring and creation recipes
+
+### CM14. AST-bounded edits and single-call same-file batching
+
+Use `symbols{}` to get exact `d.line`..`d.end_line` bounds, then pass one `edit{path=p, edits={...}}` with disjoint pre-call ranges (prevents tag mismatches and broken closing braces). Pick a raw-string tag absent from the body (for example `[=body[...]=body]`):
+
+```lua
+local d = symbols{path = p, name = "parse_header"}.rows[1]
+edit{
+  path = p,
+  edits = {
+    {lines = {d.line, d.end_line}, replace = [=body[fn parse_header() void { ... }]=body]},
+    {line = 5, after = [=body[const MAX_HDR: usize = 64;]=body]},
+  },
+}
+return {check = check{paths = {p}}}
+```
+
+### CM15. Large files (>32 KB) without `io.open`
+
+Whole-file `read{path=p}` caps at `<=800` lines / `~32 KB`. Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
+
+```lua
+local r = read{path = p}
+local rest = (r.last < r.total) and read{path = p, lines = {{401, 800}, {801, 1200}}} or nil
+local full_committed = git{"show", "HEAD:" .. p}.stdout:split("\n")
+return {total = r.total, last = r.last, rest = rest, head_lines = #full_committed}
+```
+
+### CM16. Extract/parse code blocks without char loops
+
+Prefer `symbols{}` + `ls:take(...)` + `re.gsub` + `re.find_all` + `json.decode` over `while` char parsers or `(?m)` multiline regexes:
+
+```lua
+local ls = read{path = p}.lines -- or git{"show", "HEAD:" .. p}.stdout:split("\n") for >32 KB
+return symbols{path = p, kind = "defs"}:map(function(d)
+  local body = ls:take(d.end_line - d.line + 1, d.line):join("\n")
+  local clean = re.gsub(body, [=[(?m)^\s*//[^\n]*]=], "")
+  local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(json.decode)
+  return {name = d.name, vals = vals}
+end)
+```
+
+### CM17. Scaffold, wire import, and verify in 1 call (clone a neighbor first)
+
+Inspect a neighbor's imports and definitions first, then create the new module, wire its import, and verify in one call:
+
+```lua
+-- Discovery call: clone neighbor pattern
+return {
+  imports = symbols{kind = "imports", path = "server/src/foo.zig"},
+  example = read{path = "server/src/foo.zig", symbols = {"init", "run"}},
+}
+
+-- Creation call: scaffold + wire + check in 1 call
+write{path = "server/src/bar.zig", content = [=mod[const std = @import("std");
+pub fn run() void {}
+]=mod]}
+edit{path = "server/src/root.zig", line = 12, after = [=mod[pub const bar = @import("bar.zig");]=mod]}
+return {check = check{paths = {"server/src/bar.zig", "server/src/root.zig"}}}
+```
+
+### CM18. Caller impact map and dead-code audit
+
+Map every caller with `±3` lines of context in one call, or run `symbols{kind="refs"}` and `grep{}` in parallel to verify dead code (catching string/doc references too):
+
+```lua
+-- Caller impact map
+local callers = symbols{kind = "callers", name = "target_fn", path = "server/src"}
+return callers:map(function(c)
+  return {
+    path = c.path,
+    line = c.line,
+    enclosing = c.enclosing,
+    ctx = read{path = c.path, lines = {math.max(1, c.line - 3), c.line + 3}}.text,
+  }
+end)
+
+-- Dead-code audit (parallel AST refs + text grep)
+return {
+  refs = symbols{kind = "refs", name = "old_helper", path = "server/src"},
+  text = grep{pattern = "old_helper", path = "server/src"},
+}
+```
+
+### CM19. Move or rename a file and update AST imports
+
+- Tracked file in a git repo: move with `git{"mv", old_path, new_path}`.
+- Non-git directory or untracked file: move with `run{cmd={"mv", old_path, new_path}}`.
+- Then rewrite import strings via `symbols{kind="imports"}` + `edit{qid=..., kinds={"string"}}` + `check{}`:
+
+```lua
+git{"mv", "server/src/old.zig", "server/src/new.zig"} -- or run{cmd={"mv", old_path, new_path}} if untracked/non-git
+local imps = symbols{kind = "imports", path = "server/src", where = {target = {contains = "old.zig"}}}
+if imps.rows[1] then
+  edit{qid = imps.qid, find = "old.zig", with = "new.zig", kinds = {"string"}}
+end
+local touched = imps:uniq("path"):map("path")
+return {moved = "server/src/new.zig", check = check{paths = touched}}
+```
+
+### CM20. Check+inspect on fail and batch JSON/JSONL audit
+
+Save a full round trip on compile failures by reading `±6` lines around diagnostics in the same script, and audit many JSON/JSONL files in parallel with `try()` + `:partition()`:
+
+```lua
+-- Check + inspect on fail
+local c = check{paths = {p}, expect = "any"}
+if not c.ok then
+  return {
+    check = c,
+    ctx = c.items:take(5):map(function(it)
+      return {msg = it.message, code = read{path = it.path, lines = {math.max(1, it.line - 6), it.line + 6}}.text}
+    end),
+  }
+end
+return {check = c}
+
+-- Batch JSON/JSONL audit
+local res = files{path = "config", glob = "*.json"}:map(function(f)
+  return try(read{path = f.path, json = true})
+end):partition()
+return {ok = res.ok:map("path"), bad = res.err:map("error")}
+```
+
+### CM21. Cross-turn state, `db{select=...}` before `:pick()`, and `try()` on string tools
+
+- Persist computed data across turns with `store(key, val)` and `load(key)` instead of re-reading or re-parsing.
+- Push `select={...}` into `db{from=..., select={...}}` (and `files{}`/`symbols{}`/`grep{}`) before using `:pick()` so fewer columns cross the bridge.
+- Tools that return strings on success (`help{}`, `write{}`) return a string on ok and `{ok=false, ...}` on error; guard with `type(r) == "table" and r.ok == false` (never `r.ok == false` directly on a string, which throws):
+
+```lua
+store("audit_paths", paths)
+local saved = load("audit_paths")
+local open_items = db{from = "backlog", where = {state = "open"}, select = {"id", "text"}, limit = 10}
+local w = try(write{path = out_path, content = "ok\n"})
+local failed = (type(w) == "table" and w.ok == false)
+return {saved = #saved, open_items = open_items, write_failed = failed}
+```

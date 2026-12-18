@@ -272,7 +272,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "Run builds, tests, and project scripts (native fast-path for unambiguous " ++
             "reads; OS-neutral shell fallback with background jobs).",
-        .signature = "run{cmd|argv|job, cwd?, env?, timeout?, background?, wait?}",
+        .signature = "run{cmd|argv|job, cwd?, env?, timeout?, background?, wait?, expect?}",
         .example = "text(run{cmd=\"zig build check\"})",
         .tags = &.{ "shell", "command", "build", "exec", "run", "script", "process", "job" },
         .args = &.{
@@ -293,7 +293,8 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "Discover, run, manage, or author 3-tier .zon/.lua workflows " ++
             "(help{load=\"workflow\"} | skill{load=\"workflow-authoring\"}).",
-        .signature = "workflow.catalog{} | workflow.start|run{name|path|code, args?} | " ++
+        .signature = "workflow.catalog{match?, tag?, tier?} | " ++
+            "workflow.start|run{name|path|code, args?} | " ++
             "workflow.wait{ids} | workflow.status{} | workflow.cancel{id} | " ++
             "workflow.handoff{id} | workflow.list{} | workflow.cleanup{}",
         .example = "local c = workflow.catalog{}; local w = workflow.start{name=\"lane\", " ++

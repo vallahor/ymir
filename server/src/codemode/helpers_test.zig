@@ -1980,6 +1980,13 @@ test "codemode helpers: fmt, signature and contract" {
             .text = "nil",
         },
         .{
+            .source = "local s = signature('run') " ++
+                "return s:find('cwd?:string', 1, true) ~= nil and " ++
+                "s:find('expect?:\"ok\"|\"any\"|\"fail\"', 1, true) ~= nil and " ++
+                "s:find('-> {ok, exit, state, text, tail, ms, job?}', 1, true) ~= nil",
+            .text = "true",
+        },
+        .{
             .source = "return tostring(contract('fmt'))",
             .text =
             \\fmt args: unknown (signature("fmt") describes them)

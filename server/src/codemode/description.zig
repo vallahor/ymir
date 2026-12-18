@@ -224,6 +224,11 @@ const GIT_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- git{", .sources = &CORE_PIECES },
     .{
         .op = .replace,
+        .needle = ", or git{\"show\",\"HEAD:\"..p}",
+        .sources = &CORE_PIECES,
+    },
+    .{
+        .op = .replace,
         .needle = "if a.exit == 0 and b.ok then git{\"add\", \"-A\"}; " ++
             "git{\"commit\", \"-m\", \"Fix formatting\"} end; ",
         .sources = &.{prompts.DIRECT_PATTERNS_EDIT},
@@ -815,8 +820,22 @@ test "codemode description: structural integrity guards against prompt truncatio
     // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
     const main_desc = try build(arena, .{ .form = .main });
     // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
-    try testing.expect(main_desc.len >= 9_000 and main_desc.len <= 16_000);
-    try testing.expect(std.mem.find(u8, main_desc, "workflow.catalog{") != null);
+    try testing.expect(main_desc.len >= 9_000 and main_desc.len <= 18_000);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "workflow.catalog{match?, tag?, tier?=\"project\"|\"user\"|\"bundled\"}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "workflow.start{name=\"lane\", args={task=\"...\"}}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, main_desc, "cwd?, timeout?") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "pick a tag absent from body") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "Extract/parse (no char loops):") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "Verify+inspect on fail:") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "Query (files{}/db{} + QueryOpts):") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
     // Guard against regressions found in the codemode audits.
     try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);

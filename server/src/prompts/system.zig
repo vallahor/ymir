@@ -5,19 +5,22 @@ const std = @import("std");
 const INTRO =
     "Understand the goal, make the minimal surgical change, and verify in minimal turns.\n" ++
     "MUST: use codemode built-ins (read{}, grep{}, files{}, symbols{}, db{}, edit{}, " ++
-    "git{}, http{}, stat{}, disk_free{}) and Lua 5.4 for loops, parsing, and timing (run{}.ms) " ++
-    "instead of shelling out. run{} is ONLY for builds, tests, and project scripts: never " ++
-    "wrap reads, searches, listings, git, or HTTP in it (no sh -c, cat, ls, find, grep, rg, " ++
-    "sed, curl, jq, sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\n" ++
+    "git{}, http{}, stat{}, disk_free{}) and Lua 5.4 for data transforms, parsing, and timing " ++
+    "(run{}.ms) instead of shelling out. run{} is ONLY for builds, tests, and project scripts: " ++
+    "never wrap reads, searches, listings, git, or HTTP in it (no sh -c, cat, ls, find, grep, " ++
+    "rg, sed, curl, jq, sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\n" ++
     "Load cold topic/DB cards via help{load=\"...\"} or help{db=\"...\"} in the 1st call.\n\n" ++
-    "Guardrails:\n";
+    "Guardrails:\n" ++
+    "- Never guess paths, symbols, table or column names, argument or flag names, match counts, " ++
+    "or workflow names. If a fact is not in context, discover it first with files{}, symbols{}, " ++
+    "grep{}, read{}, help{}, signature(), contract(), or workflow.catalog{}.\n";
 const GUARD_EDIT =
-    "- Locate unknown paths first; edit directly with seen=true when lines are already in " ++
-    "context or fresh from check{}/lint/compiler output; keep diffs surgical.\n" ++
+    "- Edit directly with seen=true when lines are already in context or fresh from " ++
+    "check{}/lint/compiler output; keep diffs surgical.\n" ++
     "- Iterate with check{} on code only (skip check{} and tests for docs/copy); run narrow " ++
     "tests once after the last edit; add a test only for bug regressions or silent breaks.\n";
 const GUARD_READ =
-    "- Locate unknown paths first, batch reads, and cite exact paths and line numbers.\n";
+    "- Batch reads and cite exact paths and line numbers.\n";
 const GUARD_COMMON =
     "- Verify before claiming done; report checks run and what was not checked.\n" ++
     "- Never leak secrets/local paths or run destructive git/fs ops without approval.\n" ++

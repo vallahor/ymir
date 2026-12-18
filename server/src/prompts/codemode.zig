@@ -504,8 +504,9 @@ const READ_SHAPES =
     "outline?} -> table (each mode has .text):\n" ++
     "  path -> {path,content,text,lines,total,first,last}: content = raw file string; .lines = " ++
     "list of raw lines (lines={a,b} is 1-based inclusive; lines={{a,b},{c,d}} reads multiple " ++
-    "ranges in 1 call); text = N#tag refs for edits. Whole file up to 800 lines (huge files cut " ++
-    "with notice); for more use lines or tail=N (max 2000).\n" ++
+    "ranges in 1 call); text = N#tag refs for edits. Whole-file read caps at <=800 lines / " ++
+    "~32 KB (check r.last < r.total; for larger files use lines={{a,b},{c,d}}, tail=N (max " ++
+    "2000), or git{\"show\",\"HEAD:\"..p}).\n" ++
     "  paths={\"a\",\"b\"} | qid=g.qid -> {items={{path,content,text,total,first,last}},paths," ++
     "text} (up to 400 lines each).\n" ++
     "  json=true -> {data,json,text} (r.data.key); jsonl=true -> {rows,items,text} (1 decoded " ++
@@ -531,7 +532,7 @@ const CHECK_LINES =
     "no job); names={\"...\"} filters tests; return {tests=t} to emit .text banners.\n";
 /// The run{} line of both cores. Kept as 1 line so SHELL_CUTS drops it whole.
 const RUN_LINE =
-    "- run{cmd=\"str\"|{...}, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
+    "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,state,text,tail,ms,job?} (tail = last 30 lines): ok is true only when exit == 0 " ++
     "(no throw). Without timeout, >45s becomes a background job: ok=false, exit=-1, " ++
     "state=\"running\", job=J (does not abort script); pass timeout=N (<=3600s) for no job " ++
@@ -568,7 +569,7 @@ const CORE_QUERY =
     "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite & Ymir entities " ++
     "(sessions, runs, reports, handoffs, plans, backlog, lessons, commits, procs; of= scope, " ++
     "4000B cell cap). Call help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} or " ++
-    "help{load=\"db\"} FIRST for exact tables and SQL recipes (auto-deduped per session).\n";
+    "help{load=\"db\"} FIRST for exact tables and SQL recipes.\n";
 /// The 3 waits and run management calls for roles that delegate.
 fn wait_forms(comptime starter: []const u8) []const u8 {
     return "Waits (3 distinct calls; full fields/progress: help{load=\"waits\"}): " ++
@@ -591,8 +592,8 @@ pub const DIRECT_INTRO =
     "q:count() & q:count(pred) work); parenthesize literals: ({\"a\",\"b\"}):map(f). " ++
     "(b) try(expr). (c) `..` joins strings, numbers, and booleans (\"ok=\" .. r.ok; never " ++
     "++/+, never tostring(); nil fails). (d) Raw strings [=[...]=] or [=tag[...]=tag] " ++
-    "(close with BOTH ] brackets: {replace=[=e[...]=e]}; no \\ escapes, 1st \\n dropped; " ++
-    "never [[...]] around ]]).\n" ++
+    "(pick a tag absent from body; close with BOTH ] brackets: {replace=[=e[...]=e]}; no \\ " ++
+    "escapes, 1st \\n dropped; never [[...]] around ]]).\n" ++
     "Order & Output: consecutive read{}, grep{}, files{}, and symbols{} calls run in " ++
     "parallel (including inside return {...} and try(...)) until db{}, an effect, or a " ++
     "helper callback -- put all reads/searches first; effects run in order. End with " ++
@@ -642,11 +643,27 @@ const RECIPE_READS =
     "- Batch reads (1 call): return { a = read{path=\"a\"}, slices = read{path=\"big.zig\", " ++
     "lines={{1,80},{300,380}}}, rest = read{paths={\"b\",\"c\"}}, out = read{path=\"c\", " ++
     "outline=true}, hits = grep{pattern=\"sym\", path=\"src\", body=true} } -- never split <=800L.\n";
-const RECIPE_SYMBOLS =
+const RECIPE_SYMBOLS_BASE =
     "- AST jump & callers (symbols{} > grep/read): local s = symbols{path=\"src\", " ++
     "name=\"fn_name\"}; local d = s.rows[1]; return { def = d, code = d and " ++
     "read{path=d.path, lines={d.line, d.end_line}}, callers = symbols{kind=\"callers\", " ++
-    "name=\"fn_name\", path=\"src\"}:pick({\"path\",\"line\",\"enclosing\",\"snippet\"}) }\n";
+    "name=\"fn_name\", path=\"src\"}:pick({\"path\",\"line\",\"enclosing\",\"snippet\"}) }";
+const RECIPE_SYMBOLS_EDIT = RECIPE_SYMBOLS_BASE ++
+    "; then edit{path=d.path, lines={d.line, d.end_line}, replace=[=e[...]=e]}\n";
+const RECIPE_SYMBOLS_RO = RECIPE_SYMBOLS_BASE ++ "\n";
+const RECIPE_QUERY =
+    "- Query (files{}/db{} + QueryOpts): return { big = files{path=\"src\", glob=\"*.zig\", " ++
+    "where={lines={gt=300}}, select={\"path\",\"lines\"}, order=\"-lines\", limit=10}, " ++
+    "cols = db{from=\"backlog\", schema=true} }\n";
+const RECIPE_EXTRACT =
+    "- Extract/parse (no char loops): local ls = read{path=p}.lines; return symbols{path=p}" ++
+    ":map(function(d) return { name=d.name, vals=re.find_all(ls:take(d.end_line-d.line+1, " ++
+    "d.line):join(\"\\n\"), [=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(json.decode) } end)\n";
+const RECIPE_VERIFY_INSPECT =
+    "- Verify+inspect on fail: local c = check{paths={p}, expect=\"any\"}; if c.ok then " ++
+    "return { check = c } end; return { check = c, ctx = c.items:take(5):map(function(it) " ++
+    "return { msg=it.message, code=read{path=it.path, lines={math.max(1, it.line-6), " ++
+    "it.line+6}}.text } end) }\n";
 /// The batch-run recipe of both recipe lists. Prefix `\n- Batch runs (` matches SHELL_CUTS.
 const RECIPE_RUNS =
     "- Batch runs (expect=\"any\", timeout=N -> no job): return names:map(function(n) " ++
@@ -655,7 +672,9 @@ const RECIPE_RUNS =
     "\"passed|failed|FAIL\"}):take(-3):join(\" / \") } end)\n";
 /// The try(expr) recipes of both recipe lists.
 const RECIPE_TRY =
-    "- Parallel try: return { a = try(read{path=\"src/a.zig\"}), b = try(read{path=\"src/b.zig\"}) }\n" ++
+    "- Parallel try: return { a = try(read{path=\"src/a.zig\"}), " ++
+    "b = try(read{path=\"src/b.zig\"}) } | " ++
+    "fallback: try(read{path=\"cfg.json\", json=true}):or_else({data={}})\n" ++
     "- Fan-out skip fail: return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", " ++
     "path=p}) end):count_by(\"path\", 15)\n" ++
     "- Fan-out keep fail: local p = paths:map(function(p) return try(read{path=p}) end)" ++
@@ -666,17 +685,20 @@ pub const DIRECT_PATTERNS_EDIT =
     "\n" ++
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
-    RECIPE_SYMBOLS ++
+    RECIPE_SYMBOLS_EDIT ++
+    RECIPE_QUERY ++
+    RECIPE_EXTRACT ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=edit[...]=edit]}.\n" ++
     "- Multi-edit+Verify (1 call): edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, " ++
     "{line=c, after=[=e[...]=e]}}}; edit{path=p2, line=d, replace=[=e[...]=e]}; " ++
     "return { check = check{paths={p1,p2}} } -- fresh read{}/grep{} lines/\"N#tag\"; skip on docs.\n" ++
+    RECIPE_VERIFY_INSPECT ++
     "- Hits->files (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "return { hits = g, files = read{qid=g.qid} }\n" ++
     "- Bulk replace-all & AST rename: edit{path=\"src/a.zig\", find=\"old\", with=\"new\"} " ++
-    "(all matches in 1 file; omit expect unless guarding an exact count, or pass dry=true to " ++
-    "preview) | local refs = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", glob=\"*.zig\"}; " ++
-    "edit{qid=refs.qid, find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, kinds={\"code\"}}; " ++
+    "(all matches in 1 file; dry=true previews) | local refs = symbols{kind=\"refs\", " ++
+    "name=\"old_fn\", path=\"src\", glob=\"*.zig\"}; edit{qid=refs.qid, " ++
+    "find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, kinds={\"code\"}}; " ++
     "return { check = check{paths=refs:uniq(\"path\"):map(\"path\")} }\n" ++
     RECIPE_RUNS ++
     "- Independent checks (gate on a.exit == 0): local a = run{cmd={\"zig\",\"fmt\",\"--check\"," ++
@@ -691,9 +713,12 @@ pub const DIRECT_PATTERNS_RO =
     "\n" ++
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
-    RECIPE_SYMBOLS ++
+    RECIPE_SYMBOLS_RO ++
+    RECIPE_QUERY ++
+    RECIPE_EXTRACT ++
     "- Hits->files & batch diff (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "return { hits = g, files = read{qid=g.qid}, diff = git{staged=true, hunks=true} }.\n" ++
+    RECIPE_VERIFY_INSPECT ++
     RECIPE_RUNS ++
     "- Independent checks (gate on a.exit == 0): local a = run{cmd={\"zig\",\"fmt\",\"--check\"," ++
     "\"src/main.zig\"}, expect=\"any\"}; local b = check{paths={\"src/main.zig\"}, expect=\"any\"}; " ++
@@ -759,12 +784,13 @@ pub const DIRECT_DELEGATE_MAIN =
     "\n" ++
     "Delegation: all delegation runs via declarative .zon/.lua workflows; starts return .run " ++
     "(str) immediately; child end = mail; task = full brief.\n" ++
-    "Discover -> workflow.catalog{match?, tag?, tier?} -> {workflows,count,text} (3 tiers: " ++
-    ".ymir/workflows/*.zon > ~/.ymir/workflows/*.zon > bundled defaults: " ++
-    BUNDLED_WORKFLOW_NAMES ++ ").\n" ++
-    "Run -> workflow.start{name|path|code, args?} -> {run,text} (lane = code + check + " ++
-    "independent review; solo = code + check; tdd = red-green-review; issue_factory = loop " ++
-    "issues -> nested lane; author/port custom .zon: help{load=\"workflow\"} or " ++
+    "Discover -> workflow.catalog{match?, tag?, tier?=\"project\"|\"user\"|\"bundled\"} -> " ++
+    "{workflows,count,text} (3 tiers: .ymir/workflows/*.zon > ~/.ymir/workflows/*.zon > " ++
+    "bundled defaults: " ++ BUNDLED_WORKFLOW_NAMES ++ ").\n" ++
+    "Run -> workflow.start{name|path|code, args?} -> {run,text} (e.g. " ++
+    "workflow.start{name=\"lane\", args={task=\"...\"}}; lane = code + check + independent " ++
+    "review; solo = code + check; tdd = red-green-review; issue_factory = loop issues -> " ++
+    "nested lane; author/port custom .zon: help{load=\"workflow\"} or " ++
     "skill{load=\"workflow-authoring\"}).\n" ++
     "Plan (survives folds, <=8 steps; full schema/actions: help{load=\"plan\"}): " ++
     "create: local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan,id,text} " ++
@@ -783,9 +809,11 @@ pub const DIRECT_MAIN_RESTRICTED =
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\n" ++
-    "Delegation: discover workflows via workflow.catalog{} and run via " ++
-    "workflow.run{name|path|code, args?} -> {run,text} (bundled .zon: " ++
-    BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"} | skill{load=\"workflow-authoring\"}). " ++
+    "Delegation: discover workflows via workflow.catalog{match?, tag?, " ++
+    "tier?=\"project\"|\"user\"|\"bundled\"} and run via workflow.run{name|path|code, args?} " ++
+    "-> {run,text} (e.g. workflow.run{name=\"lane\", args={task=\"...\"}}; bundled .zon: " ++
+    BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"} | " ++
+    "skill{load=\"workflow-authoring\"}). " ++
     "Msg: msg{to?=parent, text} -> {resumed?,text}.\n" ++
     wait_forms("workflow.run") ++ "\n" ++
     done_guidance(.orchestrator);
