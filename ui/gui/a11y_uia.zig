@@ -41,7 +41,7 @@ pub const IID_FRAGMENT_ROOT = GUID.parse("{620ce2a5-ab8f-40a9-86cb-de3c75599b58}
 
 /// `ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading`: UIA calls the
 /// provider on the GUI thread that made it, so the tree view never changes during a call.
-pub const PROVIDER_OPTIONS: i32 = 0x1 | 0x20;
+pub const PROVIDER_OPTIONS: i32 = 0x2 | 0x20;
 /// `UiaAppendRuntimeId`: the runtime id starts with the host window's id.
 pub const APPEND_RUNTIME_ID: i32 = 3;
 /// `UiaRootObjectId`: the `WM_GETOBJECT` object id that asks for the UIA root.
@@ -126,7 +126,11 @@ const Win32 = if (builtin.os.tag == .windows) struct {
         module: *anyopaque,
         name: [*:0]const u8,
     ) callconv(.winapi) ?*const anyopaque;
-    extern "user32" fn SetWindowLongPtrW(window: HWND, index: i32, value: isize) callconv(.winapi) isize;
+    extern "user32" fn SetWindowLongPtrW(
+        window: HWND,
+        index: i32,
+        value: isize,
+    ) callconv(.winapi) isize;
     extern "user32" fn CallWindowProcW(
         previous: isize,
         window: HWND,
@@ -140,9 +144,16 @@ const Win32 = if (builtin.os.tag == .windows) struct {
         wparam: usize,
         lparam: isize,
     ) callconv(.winapi) isize;
-    extern "user32" fn SetPropW(window: HWND, name: [*:0]const u16, data: ?*anyopaque) callconv(.winapi) i32;
+    extern "user32" fn SetPropW(
+        window: HWND,
+        name: [*:0]const u16,
+        data: ?*anyopaque,
+    ) callconv(.winapi) i32;
     extern "user32" fn GetPropW(window: HWND, name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
-    extern "user32" fn RemovePropW(window: HWND, name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+    extern "user32" fn RemovePropW(
+        window: HWND,
+        name: [*:0]const u16,
+    ) callconv(.winapi) ?*anyopaque;
     extern "user32" fn ClientToScreen(window: HWND, point: *[2]i32) callconv(.winapi) i32;
     extern "user32" fn GetDpiForWindow(window: HWND) callconv(.winapi) u32;
 
@@ -257,7 +268,8 @@ fn integer(value: i32) Variant {
 }
 
 fn boolean(value: bool) Variant {
-    return .{ .tag = .boolean, .value = .{ .boolean = if (value) VARIANT_TRUE else VARIANT_FALSE } };
+    const raw: i16 = if (value) VARIANT_TRUE else VARIANT_FALSE;
+    return .{ .tag = .boolean, .value = .{ .boolean = raw } };
 }
 
 /// The value of one property; the caller owns a `BSTR` in it.
@@ -386,7 +398,8 @@ pub const Host = struct {
         if (notification.property) |property| {
             if (api.raise_property) |raise| {
                 const node = host.tree.node_at(index).*;
-                const value = property_variant(a11y_platform.uia_element(&host.tree, node), property);
+                const uia_el = a11y_platform.uia_element(&host.tree, node);
+                const value = property_variant(uia_el, property);
                 defer free_variant(value);
                 _ = raise(&element.simple, @backingInt(property), .{}, value);
             }
@@ -700,7 +713,12 @@ fn fragment_root(this: *Object, out: ?*?*Object) callconv(WINAPI) HRESULT {
     return element.give(.none, .fragment_root, slot);
 }
 
-fn root_element_from_point(this: *Object, x: f64, y: f64, out: ?*?*Object) callconv(WINAPI) HRESULT {
+fn root_element_from_point(
+    this: *Object,
+    x: f64,
+    y: f64,
+    out: ?*?*Object,
+) callconv(WINAPI) HRESULT {
     const slot = out orelse return E_POINTER;
     slot.* = null;
     const element = RootUnknown.of(this);

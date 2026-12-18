@@ -828,10 +828,11 @@ const Dbus = if (builtin.os.tag == .linux) struct {
         connection: ?*Connection = null,
 
         fn close(link: *Link) void {
-            const l = library() orelse return;
             if (link.connection) |conn| {
-                l.connection_close(conn);
-                l.connection_unref(conn);
+                if (library()) |l| {
+                    l.connection_close(conn);
+                    l.connection_unref(conn);
+                }
             }
             link.* = .{};
         }

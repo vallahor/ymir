@@ -924,7 +924,10 @@ const UiaProperty = fn (
     i32,
     ?*a11y_uia.Variant,
 ) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
-const UiaGet = fn (*a11y_uia.Object, ?*?*a11y_uia.Object) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
+const UiaGet = fn (
+    *a11y_uia.Object,
+    ?*?*a11y_uia.Object,
+) callconv(a11y_uia.WINAPI) a11y_uia.HRESULT;
 const UiaPoint = fn (
     *a11y_uia.Object,
     f64,
@@ -946,7 +949,8 @@ test "a11y platform: Windows UIA COM elements serve the scene and free on releas
     // The root answers the fragment root interface; a node does not.
     var found: ?*a11y_uia.Object = null;
     const query = uia_method(UiaQuery, &root.simple, a11y_uia.Slot.query);
-    try std.testing.expectEqual(a11y_uia.S_OK, query(&root.simple, &a11y_uia.IID_FRAGMENT_ROOT, &found));
+    const q_res = query(&root.simple, &a11y_uia.IID_FRAGMENT_ROOT, &found);
+    try std.testing.expectEqual(a11y_uia.S_OK, q_res);
     try std.testing.expectEqual(&root.fragment_root, found.?);
     try std.testing.expectEqual(1, uia_release(found.?));
 
@@ -980,7 +984,11 @@ test "a11y platform: Windows UIA COM elements serve the scene and free on releas
     var simple: ?*a11y_uia.Object = null;
     try std.testing.expectEqual(
         a11y_uia.S_OK,
-        uia_method(UiaQuery, composer, a11y_uia.Slot.query)(composer, &a11y_uia.IID_SIMPLE, &simple),
+        uia_method(UiaQuery, composer, a11y_uia.Slot.query)(
+            composer,
+            &a11y_uia.IID_SIMPLE,
+            &simple,
+        ),
     );
     var value: a11y_uia.Variant = .{};
     const property = uia_method(UiaProperty, simple.?, a11y_uia.Slot.simple_property_value);
@@ -996,7 +1004,11 @@ test "a11y platform: Windows UIA COM elements serve the scene and free on releas
 
     // A point inside the composer hits the composer.
     const box = tree.node_at(@fromBackingInt(14)).rect;
-    const from_point = uia_method(UiaPoint, &root.fragment_root, a11y_uia.Slot.root_element_from_point);
+    const from_point = uia_method(
+        UiaPoint,
+        &root.fragment_root,
+        a11y_uia.Slot.root_element_from_point,
+    );
     var hit: ?*a11y_uia.Object = null;
     const x: f64 = box.x + box.width / 2;
     const y: f64 = box.y + box.height / 2;
@@ -1010,7 +1022,10 @@ test "a11y platform: Windows UIA COM elements serve the scene and free on releas
         property(simple.?, control_type, &value),
     );
     host.detach();
-    try std.testing.expectEqual(a11y_uia.UIA_E_ELEMENTNOTAVAILABLE, navigate(&root.fragment, first_child, &none));
+    try std.testing.expectEqual(
+        a11y_uia.UIA_E_ELEMENTNOTAVAILABLE,
+        navigate(&root.fragment, first_child, &none),
+    );
     try std.testing.expectEqual(1, uia_release(simple.?));
     try std.testing.expectEqual(0, uia_release(composer));
     // The last element frees the host; the testing allocator reports any leak.
@@ -1024,7 +1039,8 @@ test "a11y platform: Windows UIA runtime ids and screen rectangles" {
         .{ .x = 10, .y = 20, .width = 30, .height = 40 },
         .{ .x = 100, .y = 200, .scale = 2 },
     );
-    try std.testing.expectEqual(a11y_uia.UiaRect{ .left = 120, .top = 240, .width = 60, .height = 80 }, rect);
+    const expected: a11y_uia.UiaRect = .{ .left = 120, .top = 240, .width = 60, .height = 80 };
+    try std.testing.expectEqual(expected, rect);
 }
 
 test "a11y platform: Linux AT-SPI names cut at a codepoint and a NUL" {
