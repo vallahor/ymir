@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-1700 entries.
+1717 entries.
 
 ## levi (497)
 
@@ -512,7 +512,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (1203)
+## titan (1220)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -1522,6 +1522,20 @@ titan.testing.oracle.ConformanceTable | fn | ui/ymui/titan/testing/oracle.zig:38
 titan.testing.oracle.ConformanceTable.Check | const | ui/ymui/titan/testing/oracle.zig:383 | const Check = *const fn (case: *const Case, diag: *Diagnostics) CheckError!void
 titan.testing.oracle.ConformanceTable.Report | struct | ui/ymui/titan/testing/oracle.zig:384 | const Report = struct { passed, failed, first_failed }
 titan.testing.oracle.ConformanceTable.run | fn | ui/ymui/titan/testing/oracle.zig:390 | fn run(cases: []const Case, check: Check, diag: *Diagnostics) Report
+titan.testing.perf.Metric | enum | ui/ymui/titan/testing/perf.zig:16 | const Metric = enum { frame_us, layout_us, allocations_per_frame, wakeups }
+titan.testing.perf.Sample | struct | ui/ymui/titan/testing/perf.zig:19 | const Sample = struct { frame_us, layout_us, allocations_per_frame, wakeups } | One measurement; a field that a measure does not cover stays 0.
+titan.testing.perf.Sample.get | fn | ui/ymui/titan/testing/perf.zig:25 | fn get(sample: Sample, metric: Metric) u64
+titan.testing.perf.Budget | struct | ui/ymui/titan/testing/perf.zig:33 | const Budget = struct { max, regression_percent_max } | The hard limit of each metric, and the growth over a stored baseline that still passes.
+titan.testing.perf.Budget.limit | fn | ui/ymui/titan/testing/perf.zig:38 | fn limit(budget: Budget, baseline: ?Sample, metric: Metric) u64 | The smaller of the hard limit and the baseline plus `regression_percent_max`.
+titan.testing.perf.Regression | struct | ui/ymui/titan/testing/perf.zig:46 | const Regression = struct { metric, measured, limit, baseline }
+titan.testing.perf.Regression.format | fn | ui/ymui/titan/testing/perf.zig:52 | fn format(regression: Regression, w: *std.Io.Writer) std.Io.Writer.Error!void
+titan.testing.perf.Diagnostics | struct | ui/ymui/titan/testing/perf.zig:62 | const Diagnostics = struct { regression }
+titan.testing.perf.expect_within | fn | ui/ymui/titan/testing/perf.zig:65 | fn expect_within(sample: Sample, budget: Budget, baseline: ?Sample, diagnostics: ?*Diagnostics) error{PerfRegression}!void | Fails with `error.PerfRegression` on the first metric above its limit and prints it.
+titan.testing.perf.CountingAllocator | struct | ui/ymui/titan/testing/perf.zig:92 | const CountingAllocator = struct { child, allocations } | An allocator that counts the allocations (new blocks, grows and remaps) of its child.
+titan.testing.perf.CountingAllocator.allocator | fn | ui/ymui/titan/testing/perf.zig:96 | fn allocator(counting: *CountingAllocator) Allocator
+titan.testing.perf.elapsed_us | fn | ui/ymui/titan/testing/perf.zig:144 | fn elapsed_us(io: std.Io, start: std.Io.Timestamp) u64 | Microseconds since `start`, on the awake clock.
+titan.testing.perf.measure_frames | fn | ui/ymui/titan/testing/perf.zig:152 | fn measure_frames(comptime App: type, h: *harness.TestHarness(App), app: *App, io: std.Io, counter: *const CountingAllocator, frames: u32) harness.TestHarnes... | Draws `frames` steady frames of a settled app and measures `frame_us` (mean),
+titan.testing.perf.measure_layout | fn | ui/ymui/titan/testing/perf.zig:175 | fn measure_layout(io: std.Io, store: *levi.LayoutStore, root: levi.SlotId, size: [2]f32, env: levi.LayoutEnv, passes: u32) levi.StoreError!Sample | Solves `root` `passes` times and returns the mean `layout_us`.
 titan.testing.query.NODES_MAX | const | ui/ymui/titan/testing/query.zig:19 | const NODES_MAX: u32 = 8192
 titan.testing.query.CLIP_DEPTH_MAX | const | ui/ymui/titan/testing/query.zig:20 | const CLIP_DEPTH_MAX: u32 = 64
 titan.testing.query.PATH_DEPTH_MAX | const | ui/ymui/titan/testing/query.zig:21 | const PATH_DEPTH_MAX: u32 = 64
@@ -1575,18 +1589,21 @@ titan.testing.SimRenderer | alias | ui/ymui/titan/testing/root.zig:34 | const Si
 titan.testing.animation | module | ui/ymui/titan/testing/root.zig:36 | const animation = @import("animation.zig")
 titan.testing.oracle | module | ui/ymui/titan/testing/root.zig:37 | const oracle = @import("oracle.zig")
 titan.testing.story | module | ui/ymui/titan/testing/root.zig:38 | const story = @import("story.zig")
+titan.testing.perf | module | ui/ymui/titan/testing/root.zig:39 | const perf = @import("perf.zig")
 titan.testing.story.StoryCase | fn | ui/ymui/titan/testing/story.zig:20 | fn StoryCase(comptime Variant: type) type
 titan.testing.story.story_states | const | ui/ymui/titan/testing/story.zig:29 | const story_states = [_]recipe.InteractionState{ .{}, .{ .hovered = true }, .{ .active = true }, .{ .focus_visible = true }, .{ .selected = true }, .{ .disab... | The states each story shows: rest, then one interaction axis each.
 titan.testing.story.matrix | fn | ui/ymui/titan/testing/story.zig:44 | fn matrix(comptime Variant: type, comptime states: []const recipe.InteractionState) [case_count(Variant, states)]StoryCase(Variant) | Every variant x size x state case, made at compile time.
 titan.testing.story.ButtonStory | fn | ui/ymui/titan/testing/story.zig:64 | fn ButtonStory(comptime Ds: type) type | A frame with one button per variant and size of the design system of `Ds`.
 titan.testing.story.ButtonStory.run | fn | ui/ymui/titan/testing/story.zig:72 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
-titan.testing.story.OverlayStory | fn | ui/ymui/titan/testing/story.zig:94 | fn OverlayStory(comptime Ds: type) type | A frame with one hover card, one combobox and one data grid of the design system of `Ds`.
-titan.testing.story.OverlayStory.run | fn | ui/ymui/titan/testing/story.zig:110 | fn run(story: *Story, ctx: *ymui.Context) data_grid.Error!void
-titan.testing.story.ShellStory | fn | ui/ymui/titan/testing/story.zig:126 | fn ShellStory(comptime Ds: type) type | A frame with one dock of the design system of `Ds`: two areas side by side.
-titan.testing.story.ShellStory.init | fn | ui/ymui/titan/testing/story.zig:141 | fn init(runtime: *core.Runtime, theme: *const Ds.Theme) dock.EditError!Story
-titan.testing.story.ShellStory.run | fn | ui/ymui/titan/testing/story.zig:148 | fn run(story: *Story, ctx: *ymui.Context) dock.Error!void
-titan.testing.story.WorkbenchStory | fn | ui/ymui/titan/testing/story.zig:162 | fn WorkbenchStory(comptime Ds: type) type | A frame with one code editor over `rope`, one app menu bar and one notification stack of
-titan.testing.story.WorkbenchStory.run | fn | ui/ymui/titan/testing/story.zig:186 | fn run(story: *Story, ctx: *ymui.Context) code_editor.Error!void
+titan.testing.story.ButtonCaseStory | fn | ui/ymui/titan/testing/story.zig:93 | fn ButtonCaseStory(comptime Ds: type) type | A frame with the one button of `case`: `selected`, `disabled` and `loading` come from the
+titan.testing.story.ButtonCaseStory.run | fn | ui/ymui/titan/testing/story.zig:102 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
+titan.testing.story.OverlayStory | fn | ui/ymui/titan/testing/story.zig:121 | fn OverlayStory(comptime Ds: type) type | A frame with one hover card, one combobox and one data grid of the design system of `Ds`.
+titan.testing.story.OverlayStory.run | fn | ui/ymui/titan/testing/story.zig:137 | fn run(story: *Story, ctx: *ymui.Context) data_grid.Error!void
+titan.testing.story.ShellStory | fn | ui/ymui/titan/testing/story.zig:153 | fn ShellStory(comptime Ds: type) type | A frame with one dock of the design system of `Ds`: two areas side by side.
+titan.testing.story.ShellStory.init | fn | ui/ymui/titan/testing/story.zig:168 | fn init(runtime: *core.Runtime, theme: *const Ds.Theme) dock.EditError!Story
+titan.testing.story.ShellStory.run | fn | ui/ymui/titan/testing/story.zig:175 | fn run(story: *Story, ctx: *ymui.Context) dock.Error!void
+titan.testing.story.WorkbenchStory | fn | ui/ymui/titan/testing/story.zig:189 | fn WorkbenchStory(comptime Ds: type) type | A frame with one code editor over `rope`, one app menu bar and one notification stack of
+titan.testing.story.WorkbenchStory.run | fn | ui/ymui/titan/testing/story.zig:213 | fn run(story: *Story, ctx: *ymui.Context) code_editor.Error!void
 titan.tokens.loader.MAX_THEME_BYTES | const | ui/ymui/titan/tokens/loader.zig:20 | const MAX_THEME_BYTES: u32 = 512 * 1024
 titan.tokens.loader.MAX_THEME_ENTRIES | const | ui/ymui/titan/tokens/loader.zig:21 | const MAX_THEME_ENTRIES: u32 = 1024
 titan.tokens.loader.MAX_PATH_SEGMENTS | const | ui/ymui/titan/tokens/loader.zig:22 | const MAX_PATH_SEGMENTS: u32 = 8

@@ -403,6 +403,20 @@ pub fn build(b: *std.Build) void {
     titan_index_run.addPassthruArgs();
     b.step("titan_index", "Write docs/titan/api-index.md and component-registry.md (-- --check)")
         .dependOn(&titan_index_run.step);
+    // `zig build compare_scenes -- --baseline DIR --current DIR --out DIR`: exit 0 pass,
+    // 1 visual regression, 2 cannot compare (tools/compare_scenes.zig).
+    const compare_scenes_run = b.addRunArtifact(tool_exe(b, "compare_scenes"));
+    compare_scenes_run.setCwd(b.path("."));
+    compare_scenes_run.addPassthruArgs();
+    compare_scenes_run.has_side_effects = true;
+    b.step("compare_scenes", "Compare two render_scenes runs (--baseline --current --out after --)")
+        .dependOn(&compare_scenes_run.step);
+    // `zig build ui_inspect_mcp -- [--socket PATH]`: the stdio MCP bridge to the live driver.
+    const ui_inspect_run = b.addRunArtifact(tool_exe(b, "ui_inspect_mcp"));
+    ui_inspect_run.addPassthruArgs();
+    ui_inspect_run.has_side_effects = true;
+    b.step("ui_inspect_mcp", "Run the stdio MCP bridge to the debug live-window driver")
+        .dependOn(&ui_inspect_run.step);
     const prim_run = gate_run(b, "primitives");
     prim_run.addPassthruArgs();
     b.step("primitives_classify", "Validate or classify paths via docs/architecture/primitives.zon")
@@ -634,9 +648,8 @@ pub fn build(b: *std.Build) void {
     }
     for (TOOL_ROOTS) |name| {
         const module = tool_module(b, name);
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
-            .root_module = module,
-        })).step);
+        const tool_test_run = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+        test_step.dependOn(&tool_test_run.step);
         check.dependOn(&b.addTest(.{ .root_module = module }).step);
         check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
@@ -1455,7 +1468,8 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         },
     });
     gui_test.dependOn(opt.levi_test_run);
-    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = titan_test })).step);
+    const titan_test_run = b.addRunArtifact(b.addTest(.{ .root_module = titan_test }));
+    gui_test.dependOn(&titan_test_run.step);
     add_client_check(opt, &b.addTest(.{ .root_module = titan }).step);
 
     opt.test_step.dependOn(gui_test);
@@ -1652,6 +1666,26 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .root_module = gui,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = gui }).step);
+    // The debug live-window driver (ui/gui/live_driver.zig): its socket code compiles in only
+    // in a Debug build with -Dlive_driver=true; any other build gets an empty stub.
+    const live_driver_flag = b.option(
+        bool,
+        "live_driver",
+        "Compile the debug live-window driver into Debug GUI builds (YMIR_UI_DRIVER opts in)",
+    ) orelse false;
+    const live_driver_options = b.addOptions();
+    live_driver_options.addOption(bool, "live_driver", live_driver_flag);
+    const live_driver = b.addModule("gui_live_driver", .{
+        .root_source_file = b.path("ui/gui/live_driver.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "live_driver_options", .module = live_driver_options.createModule() },
+        },
+    });
+    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = live_driver })).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = live_driver }).step);
 
     const gui_build_options = b.addOptions();
     gui_build_options.addOptionPathUntracked("source_root", b.path("."));
@@ -1961,6 +1995,21 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .desc = "Measure the GUI perf baseline and write a markdown report (--out PATH after --)",
         .passthru = true,
     });
+    // `zig build render_scenes -Dui=gui -- --out DIR`: the Titan story scenes as PNG goldens
+    // with a manifest (tools/render_scenes.zig); `zig build compare_scenes` compares two runs.
+    var scenes_options = main_options;
+    scenes_options.root_source_file = b.path("tools/render_scenes.zig");
+    const scenes_module = b.createModule(scenes_options);
+    scenes_module.addImport("titan", titan);
+    link_sdl3(b, scenes_module, opt.target);
+    const scenes_exe = b.addExecutable(.{ .name = "render-scenes", .root_module = scenes_module });
+    add_client_check(opt, &scenes_exe.step);
+    const scenes_run = b.addRunArtifact(scenes_exe);
+    scenes_run.setCwd(b.path("."));
+    scenes_run.addPassthruArgs();
+    scenes_run.has_side_effects = true;
+    b.step("render_scenes", "Render the Titan story scenes to PNG goldens (--out DIR after --)")
+        .dependOn(&scenes_run.step);
     add_gui_bench(b, opt, main_options, .{
         .src = "ui/gui/memory_bench.zig",
         .exe_name = "bench-memory",
@@ -2516,11 +2565,16 @@ const TOOL_ROOTS = [_][]const u8{
     "orchestration_bench",
     "layer_lint",
     "titan_index",
+    "compare_scenes",
+    "ui_inspect_mcp",
 };
 const SQLITE_TOOLS = std.StaticStringMap(void).initComptime(.{
     .{ "hostlink_probe", {} },
     .{ "branch_ledger", {} },
     .{ "orchestration_bench", {} },
+});
+const PNG_TOOLS = std.StaticStringMap(void).initComptime(.{
+    .{ "compare_scenes", {} },
 });
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -2530,6 +2584,10 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
         .optimize = .Debug,
     });
     module.addImport("safe_root", create_host_shared(b).safe_root);
+    // The scene compare decodes and writes PNG files with the GUI's pure-Zig codec.
+    if (PNG_TOOLS.has(name)) {
+        module.addAnonymousImport("png", .{ .root_source_file = b.path("ui/gui/png.zig") });
+    }
     if (b.graph.host.result.os.tag != .windows) module.link_libc = true;
     // Tools that read project.db share the server's SQLite module.
     if (SQLITE_TOOLS.has(name)) {

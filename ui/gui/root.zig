@@ -14,6 +14,7 @@ pub const input = @import("input.zig");
 pub const window = @import("window.zig");
 pub const png = @import("png.zig");
 pub const frame_diff = @import("frame_diff.zig");
+pub const SoftCanvas = @import("soft_canvas.zig");
 pub const frame_stats = @import("frame_stats.zig");
 pub const exit_report = @import("exit_report.zig");
 pub const memory_limits = @import("memory_limits.zig");
@@ -42,6 +43,7 @@ test {
     _ = @import("paste_image.zig");
     _ = input;
     _ = png;
+    _ = SoftCanvas;
     _ = frame_stats;
     _ = exit_report;
     _ = @import("exit_report_test.zig");

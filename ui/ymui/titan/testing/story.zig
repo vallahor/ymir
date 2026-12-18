@@ -88,6 +88,33 @@ pub fn ButtonStory(comptime Ds: type) type {
         }
     };
 }
+/// A frame with the one button of `case`: `selected`, `disabled` and `loading` come from the
+/// options; a test drives `hovered`, `active` and `focus_visible` with input.
+pub fn ButtonCaseStory(comptime Ds: type) type {
+    return struct {
+        runtime: *core.Runtime,
+        theme: *const Ds.Theme,
+        case: StoryCase(Ds.DesignSpec.ButtonVariant),
+        metrics: recipe.RecipeMetrics = .{},
+
+        const Story = @This();
+
+        pub fn run(story: *Story, ctx: *ymui.Context) parts.Error!void {
+            var frame = story.runtime.begin_frame(ctx, null);
+            var cx = Ds.context(&frame, story.theme);
+            const case = story.case;
+            _ = try Ds.Button.show(&cx, @src(), .{
+                .label = @tagName(case.variant),
+                .variant = case.variant,
+                .size = case.size,
+                .selected = case.state.selected,
+                .disabled = case.state.disabled,
+                .loading = case.state.loading,
+            });
+            story.metrics = story.runtime.end_frame();
+        }
+    };
+}
 
 const Ui = ds.With(ds.DefaultDesignSystem);
 /// A frame with one hover card, one combobox and one data grid of the design system of `Ds`.

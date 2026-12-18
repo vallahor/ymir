@@ -36,6 +36,7 @@ pub const SimRenderer = harness.SimRenderer;
 pub const animation = @import("animation.zig");
 pub const oracle = @import("oracle.zig");
 pub const story = @import("story.zig");
+pub const perf = @import("perf.zig");
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
