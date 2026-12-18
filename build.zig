@@ -387,7 +387,22 @@ pub fn build(b: *std.Build) void {
     // plugin check program on it.
     doc_check.addArg(b.graph.zig_exe);
     doc_check.addArtifactArg(tool_exe(b, "plugin_check"));
-    b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+    // The generated Titan API index and component registry (tools/titan_index.zig) must match
+    // the sources: `zig build titan_index` writes them, `doc_check` fails when they are stale.
+    const titan_index_exe = tool_exe(b, "titan_index");
+    const titan_index_check = b.addRunArtifact(titan_index_exe);
+    titan_index_check.addArg("--check");
+    titan_index_check.setCwd(b.path("."));
+    titan_index_check.has_side_effects = true;
+    const doc_check_step = b.step("doc_check", "Check the public docs");
+    doc_check_step.dependOn(&doc_check.step);
+    doc_check_step.dependOn(&titan_index_check.step);
+    const titan_index_run = b.addRunArtifact(titan_index_exe);
+    titan_index_run.setCwd(b.path("."));
+    titan_index_run.has_side_effects = true;
+    titan_index_run.addPassthruArgs();
+    b.step("titan_index", "Write docs/titan/api-index.md and component-registry.md (-- --check)")
+        .dependOn(&titan_index_run.step);
     const prim_run = gate_run(b, "primitives");
     prim_run.addPassthruArgs();
     b.step("primitives_classify", "Validate or classify paths via docs/architecture/primitives.zon")
@@ -2521,6 +2536,7 @@ const TOOL_ROOTS = [_][]const u8{
     "branch_ledger",
     "orchestration_bench",
     "layer_lint",
+    "titan_index",
 };
 const SQLITE_TOOLS = std.StaticStringMap(void).initComptime(.{
     .{ "hostlink_probe", {} },

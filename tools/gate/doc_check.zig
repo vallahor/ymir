@@ -206,6 +206,42 @@ pub const DOCS = [_]Doc{
             "Validation that decides done",
         },
     },
+    .{
+        .path = "docs/titan/architecture.md",
+        .headings = &.{ "Layers", "TUI and GUI from one tree", "Folders for app code" },
+    },
+    .{
+        .path = "docs/titan/levi.md",
+        .headings = &.{
+            "Style model",
+            "Caches",
+            "Device-pixel snapping",
+            "The zero-allocation invariant",
+        },
+    },
+    .{
+        .path = "docs/titan/design-system.md",
+        .headings = &.{
+            "Tokens",
+            "Make a design system",
+            "Recipes",
+            "Parts and slots",
+            "Keyed state",
+            "Scoped overrides",
+        },
+    },
+    .{
+        .path = "docs/titan/components.md",
+        .headings = &.{ "Catalog", "Use a control", "Add a control" },
+    },
+    .{
+        .path = "docs/titan/testing.md",
+        .headings = &.{ "Levels", "Windowless harness", "Time", "Oracles" },
+    },
+    .{
+        .path = "docs/titan/performance.md",
+        .headings = &.{ "Rules", "Targets", "Measure" },
+    },
 };
 
 /// Shared forbidden word list (AGENTS.md), defined in tools/gate/common.zig.

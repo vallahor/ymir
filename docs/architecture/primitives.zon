@@ -246,6 +246,28 @@
             .code = .{"ui/ymui/"},
             .docs = .{ "docs/ymui-elements.md", "docs/ymui-kit.md" },
         },
+        .{
+            .id = "levi_layout",
+            .group = .ui_shared,
+            .name = "Levi layout engine (L2)",
+            .summary = "Style model, flex/block/grid/absolute solver, layout caches, and device-pixel snapping.",
+            .review = .none,
+            .skill = .titan,
+            .test_filter = "levi",
+            .code = .{"ui/ymui/levi/"},
+            .docs = .{ "docs/titan/levi.md", "docs/design/levi.md" },
+        },
+        .{
+            .id = "titan_ds",
+            .group = .ui_shared,
+            .name = "Titan design-system framework (L3)",
+            .summary = "Tokens, recipes, parts and slots, keyed state, headless behaviors, controls, and test kit.",
+            .review = .none,
+            .skill = .titan,
+            .test_filter = "titan",
+            .code = .{"ui/ymui/titan/"},
+            .docs = .{ "docs/titan/design-system.md", "docs/titan/components.md", "docs/titan/testing.md" },
+        },
 
         // --- UI frontends ----------------------------------------------------
         .{
@@ -258,6 +280,17 @@
             .test_filter = "oneshot",
             .code = .{"ui/tui/"},
             .docs = .{"docs/quickstart.md"},
+        },
+        .{
+            .id = "app_components",
+            .group = .ui_frontends,
+            .name = "App components on Titan (L4)",
+            .summary = "Shared ymir widgets built from Titan controls for app layouts and pages.",
+            .review = .none,
+            .skill = .titan,
+            .test_filter = "app",
+            .code = .{"ui/app/components/"},
+            .docs = .{"docs/titan/architecture.md"},
         },
         .{
             .id = "gui_app",

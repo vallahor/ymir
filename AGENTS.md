@@ -2,13 +2,15 @@
 Operational rules, review policy, gate workflows, and cache management: [docs/development.md](docs/development.md).
 ## Index
 - `server/`: `ymir-server` (host and runners). The wire is the sole external contract.
-- `ui/client/` and `ui/ymui/`: shared wire client and Clay layout/component modules (no SDL or
-  GPU dependency); they talk to the server only through the wire.
+- `ui/client/` and `ui/ymui/`: shared wire client, UI core, Levi layout (L2), and Titan design
+  system (L3) (no SDL or GPU dependency); they talk to the server only through the wire.
 - `ui/tui/`, `ui/app/`, and `ui/gui/`: terminal UI (`ymir`) and desktop GUI (`ymir-gui`)
   frontends. Selectable with `-Dui=none|tui|gui|both` (default `tui`).
 - `tools/`: native Zig programs built and run via `build.zig` (move touched `tools/*.lua` to Zig).
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).
+- `docs/titan/`: UI layers L0-L5, Levi, design systems, testing, and the generated API index and
+  component registry (`zig build titan_index`; `doc_check` fails when they are stale).
 - `docs/architecture/model-text.md`: result formats a model reads (fx2/TOON); cite it before changing any output.
 - `docs/development.md` & `docs/codemode-fine-tuning.md`: coding, review, gate, and codemode fine-tuning/anti-regression rules.
 - `docs/testing.md`: testing policy, capability placement, contract tests, and test hygiene.
@@ -17,8 +19,9 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
   backend, default, or wording; also query `lessons{}`).
 
 ## Always-on rules
-- **Skills:** load `zig-lang` (`.agents/skills/zig-lang/SKILL.md`) before writing Zig; load
-  `engineering-checks` for lane coordination, integration, extraction, tests, and gates.
+- **Skills:** load `zig-lang` (`.agents/skills/zig-lang/SKILL.md`) before writing Zig; load `titan`
+  (`.agents/skills/titan/SKILL.md`) before writing UI code; load `engineering-checks` for lane
+  coordination, integration, extraction, tests, and gates.
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in
   `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).

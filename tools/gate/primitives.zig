@@ -29,6 +29,7 @@ pub const Skill = enum {
     none,
     zig_lang,
     ymir_ui,
+    titan,
 };
 
 pub const Group = struct {
@@ -379,7 +380,10 @@ pub fn classify_paths(
                 try matched.append(arena, prim);
             }
             if (prim.review == .policy) needs_policy = true;
-            if (prim.skill == .ymir_ui) needs_ui = true;
+            switch (prim.skill) {
+                .ymir_ui, .titan => needs_ui = true,
+                .none, .zig_lang => {},
+            }
         } else {
             try unmatched.append(arena, p);
         }

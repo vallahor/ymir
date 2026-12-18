@@ -2,6 +2,11 @@
 name: ymir-ui
 description: Load only for changes to drawn GUI pixels or TUI cells, including captures.
 ---
+Before you write or move screen code, load the `titan` skill (`.agents/skills/titan/SKILL.md`):
+it owns the layer rules (L0 platform, L1 core, L2 Levi in `ui/ymui/levi/`, L3 Titan in
+`ui/ymui/titan/`, L4 app components, L5 pages and layouts in `ui/app/`), component use and the
+frame budget. This skill only proves a drawn result. Sections 5 and 6 cover the old element and
+kit path; new screens use Titan controls and `docs/titan/`.
 
 # Verify a drawing change
 
