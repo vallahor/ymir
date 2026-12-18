@@ -11,9 +11,12 @@ const sqlite = @import("../store/sqlite.zig");
 const BUSY_TIMEOUT_MS: u31 = 250;
 const MAX_VALUE_BYTES: u31 = 256 * 1024;
 const CONVERSATIONS_REL_DIR = "antigravity-cli/conversations";
+/// Integer `step_type` written by `agy` 1.5.27+ for error steps in conversation SQLite DBs.
+const STEP_TYPE_ERROR: i64 = 17;
 
 pub const AbortReason = enum {
     quota,
+    transport_error,
     planner_aborted,
     error_step,
     empty,
@@ -104,9 +107,10 @@ const StepSignal = enum {
     none,
     planner_final,
     completed,
-    quota,
-    planner_aborted,
     error_step,
+    transport_error,
+    planner_aborted,
+    quota,
 };
 
 const EXACT_SIGNAL_MAP = std.StaticStringMap(StepSignal).initComptime(.{
@@ -174,6 +178,15 @@ const ABORT_SUBSTRINGS = [_][]const u8{
     "cancelled",
     "canceled",
     "interrupted",
+};
+
+const TRANSPORT_ERROR_SUBSTRINGS = [_][]const u8{
+    "there was a network issue connecting to the server",
+    "unexpected eof",
+    "stream idle timeout",
+    "context deadline exceeded",
+    "stream reading error",
+    ": eof",
 };
 
 const ERROR_SUBSTRINGS = [_][]const u8{
@@ -380,11 +393,18 @@ fn inspect_latest_step(
     var status_sig: StepSignal = .none;
     var error_sig: StepSignal = .none;
     var payload_sig: StepSignal = .none;
+    var raw_payload_sig: StepSignal = .none;
     var has_error_text = false;
     var has_payload_text = false;
 
     for (select_cols.items, 0..) |col, idx| {
         const col_idx: u32 = @intCast(idx);
+        if (col.role == .step_type and stmt.column_type(col_idx) == .integer) {
+            if (stmt.column_int(col_idx) == STEP_TYPE_ERROR) {
+                step_type_sig = merge_signal(step_type_sig, .error_step);
+            }
+            continue;
+        }
         const value = read_column_bytes(stmt, col_idx);
         const trimmed = std.mem.trim(u8, value, " \t\r\n");
         if (trimmed.len == 0) continue;
@@ -403,6 +423,7 @@ fn inspect_latest_step(
             .payload => {
                 has_payload_text = true;
                 payload_sig = merge_signal(payload_sig, classify_payload(arena, trimmed));
+                raw_payload_sig = merge_signal(raw_payload_sig, classify_raw_error_blob(value));
             },
             .order_key => {},
         }
@@ -413,6 +434,7 @@ fn inspect_latest_step(
         status_sig,
         error_sig,
         payload_sig,
+        raw_payload_sig,
         has_error_text,
         has_payload_text,
     );
@@ -460,10 +482,11 @@ fn resolve_signals(
     status_sig: StepSignal,
     error_sig: StepSignal,
     payload_sig: StepSignal,
+    raw_payload_sig: StepSignal,
     has_error_text: bool,
     has_payload_text: bool,
 ) TurnVerification {
-    // Explicit error or quota in dedicated error columns or structured status/type wins first.
+    // Explicit error, transport drop, or quota in dedicated columns wins first.
     if (step_type_sig == .quota or status_sig == .quota or error_sig == .quota) {
         return .{ .silent_abort = .quota };
     }
@@ -473,13 +496,21 @@ fn resolve_signals(
     {
         return .{ .silent_abort = .planner_aborted };
     }
+    if (step_type_sig == .transport_error or
+        status_sig == .transport_error or
+        error_sig == .transport_error)
+    {
+        return .{ .silent_abort = .transport_error };
+    }
     if (step_type_sig == .error_step or
         status_sig == .error_step or
         error_sig == .error_step or
         has_error_text)
     {
-        if (payload_sig == .quota) return .{ .silent_abort = .quota };
-        if (payload_sig == .planner_aborted) return .{ .silent_abort = .planner_aborted };
+        const detail = merge_signal(payload_sig, raw_payload_sig);
+        if (detail == .quota) return .{ .silent_abort = .quota };
+        if (detail == .planner_aborted) return .{ .silent_abort = .planner_aborted };
+        if (detail == .transport_error) return .{ .silent_abort = .transport_error };
         return .{ .silent_abort = .error_step };
     }
 
@@ -492,6 +523,7 @@ fn resolve_signals(
     if (status_sig == .completed) {
         if (payload_sig == .quota) return .{ .silent_abort = .quota };
         if (payload_sig == .planner_aborted) return .{ .silent_abort = .planner_aborted };
+        if (payload_sig == .transport_error) return .{ .silent_abort = .transport_error };
         if (payload_sig == .error_step) return .{ .silent_abort = .error_step };
         if (has_payload_text or step_type_sig == .completed or payload_sig == .planner_final) {
             return .verified_final;
@@ -502,6 +534,7 @@ fn resolve_signals(
     return switch (payload_sig) {
         .quota => .{ .silent_abort = .quota },
         .planner_aborted => .{ .silent_abort = .planner_aborted },
+        .transport_error => .{ .silent_abort = .transport_error },
         .error_step => .{ .silent_abort = .error_step },
         .planner_final => .verified_final,
         .completed => if (has_payload_text) .verified_final else .unavailable,
@@ -515,8 +548,9 @@ fn signal_rank(sig: StepSignal) u8 {
         .completed => 1,
         .planner_final => 2,
         .error_step => 3,
-        .planner_aborted => 4,
-        .quota => 5,
+        .transport_error => 4,
+        .planner_aborted => 5,
+        .quota => 6,
     };
 }
 
@@ -531,10 +565,19 @@ fn classify_token(raw: []const u8) StepSignal {
     if (EXACT_SIGNAL_MAP.get(lower)) |sig| return sig;
     if (contains_any_ci(raw, &QUOTA_SUBSTRINGS)) return .quota;
     if (contains_any_ci(raw, &ABORT_SUBSTRINGS)) return .planner_aborted;
+    if (contains_any_ci(raw, &TRANSPORT_ERROR_SUBSTRINGS)) return .transport_error;
     if (contains_any_ci(raw, &ERROR_SUBSTRINGS)) return .error_step;
     if (contains_ci(raw, "plannerfinal") or contains_ci(raw, "planner_final")) {
         return .planner_final;
     }
+    return .none;
+}
+
+/// Scans an opaque (e.g. protobuf) payload belonging to a known error step for specific failure
+/// classes. Only consulted when structured columns already mark the step as an error.
+fn classify_raw_error_blob(raw: []const u8) StepSignal {
+    if (contains_any_ci(raw, &QUOTA_SUBSTRINGS)) return .quota;
+    if (contains_any_ci(raw, &TRANSPORT_ERROR_SUBSTRINGS)) return .transport_error;
     return .none;
 }
 
@@ -567,8 +610,14 @@ fn classify_json_object(obj: std.json.ObjectMap) StepSignal {
         const role = JSON_FIELD_MAP.get(entry.key_ptr.*) orelse continue;
         switch (role) {
             .step_type => {
-                if (entry.value_ptr.* == .string) {
-                    type_sig = merge_signal(type_sig, classify_token(entry.value_ptr.string));
+                switch (entry.value_ptr.*) {
+                    .string => |s| {
+                        type_sig = merge_signal(type_sig, classify_token(s));
+                    },
+                    .integer => |n| {
+                        if (n == STEP_TYPE_ERROR) type_sig = merge_signal(type_sig, .error_step);
+                    },
+                    else => {},
                 }
             },
             .status => {
@@ -826,4 +875,65 @@ test "agy_db: verify_turn_completion resolves conversations/<id>.db" {
         TurnVerification.verified_final,
         verify_turn_completion(gpa, session_root, "conv-123"),
     );
+}
+test "agy_db: step_type 17 transport errors classify as transport_error without false positives" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Protobuf-like blob with trailing field tag byte '2' (0x32) after EOF.
+    const eof_db = try create_temp_db(
+        gpa,
+        &tmp,
+        "transport-eof.db",
+        "CREATE TABLE steps (step_type INTEGER, data BLOB);" ++
+            "INSERT INTO steps VALUES (17, CAST('There was a network issue connecting to the " ++
+            "server, please try again. request failed: Post \"https://example.invalid\": EOF2' " ++
+            "AS BLOB));",
+    );
+    defer gpa.free(eof_db);
+    try testing.expectEqual(
+        TurnVerification{ .silent_abort = .transport_error },
+        verify_db_path(gpa, eof_db),
+    );
+
+    const idle_db = try create_temp_db(
+        gpa,
+        &tmp,
+        "transport-idle.db",
+        "CREATE TABLE steps (step_type INTEGER, data BLOB);" ++
+            "INSERT INTO steps VALUES (17, CAST('API error (attempt 1): request failed: " ++
+            "stream idle timeout (5m0s): context deadline exceeded2' AS BLOB));",
+    );
+    defer gpa.free(idle_db);
+    try testing.expectEqual(
+        TurnVerification{ .silent_abort = .transport_error },
+        verify_db_path(gpa, idle_db),
+    );
+
+    // Unrecognized step_type 17 stays generic error_step.
+    const unknown_err_db = try create_temp_db(
+        gpa,
+        &tmp,
+        "step17-unknown.db",
+        "CREATE TABLE steps (step_type INTEGER, data BLOB);" ++
+            "INSERT INTO steps VALUES (17, CAST('opaque server crash' AS BLOB));",
+    );
+    defer gpa.free(unknown_err_db);
+    try testing.expectEqual(
+        TurnVerification{ .silent_abort = .error_step },
+        verify_db_path(gpa, unknown_err_db),
+    );
+
+    // A normal plannerFinal reply discussing unexpected EOF must NOT false-positive.
+    const prose_db = try create_temp_db(
+        gpa,
+        &tmp,
+        "final-prose.db",
+        "CREATE TABLE steps (type TEXT, status TEXT, payload TEXT);" ++
+            "INSERT INTO steps VALUES ('plannerFinal', 'completed', " ++
+            "'The crash was caused by stream reading error: unexpected EOF.');",
+    );
+    defer gpa.free(prose_db);
+    try testing.expectEqual(TurnVerification.verified_final, verify_db_path(gpa, prose_db));
 }

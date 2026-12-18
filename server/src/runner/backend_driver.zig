@@ -3954,6 +3954,7 @@ const AGY_LOG_DIAG_MAX_BYTES: usize = 240;
 fn agy_abort_reason_label(reason: backend.agy_db.AbortReason) []const u8 {
     return switch (reason) {
         .quota => "quota exhausted",
+        .transport_error => "network transport error (retryable)",
         .planner_aborted => "planner aborted",
         .error_step => "error step",
         .empty => "empty turn",
@@ -4232,6 +4233,19 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
             .expect_failure = true,
             .expect_warning_note = false,
             .expect_reason = "quota exhausted",
+        },
+        // 2b. Silent step_type 17 transport drop -> .failure mentioning retryable transport error.
+        .{
+            .sid = "sid-transport-silent",
+            .db_sql =
+            \\CREATE TABLE steps (id INTEGER PRIMARY KEY, step_type INTEGER, data BLOB);
+            \\INSERT INTO steps (step_type, data)
+            \\VALUES (17, CAST('API error (attempt 1): stream reading error: unexpected EOF' AS BLOB));
+            ,
+            .send_text = false,
+            .expect_failure = true,
+            .expect_warning_note = false,
+            .expect_reason = "network transport error (retryable)",
         },
         // 3. Silent planner_aborted with partial output -> warning .note + .done.
         .{
