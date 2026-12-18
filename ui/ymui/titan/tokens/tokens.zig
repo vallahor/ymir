@@ -531,7 +531,8 @@ pub const CompiledTheme = struct {
         const comp = &source.components;
         var component: ComponentTokens = undefined;
         for (std.enums.values(ControlSize)) |size| {
-            const height_px = @max(@as(f32, 1), comp.control_height_px.get(size) + density_height_delta(env.density));
+            const raw_h = comp.control_height_px.get(size) + density_height_delta(env.density);
+            const height_px = @max(@as(f32, 1), raw_h);
             component.control_height.set(size, if (cells) 1 else height_px * env.ui_scale);
             component.control_pad_x.set(size, space.get(comp.control_pad_x.get(size)));
             component.control_pad_y.set(
