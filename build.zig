@@ -922,7 +922,9 @@ fn test_runs(b: *std.Build, test_step: *std.Build.Step) []const *std.Build.Step.
             if (dependency.cast(std.Build.Step.Run)) |test_run| {
                 const compile = test_run.producer orelse continue;
                 if (compile.kind != .@"test") continue;
-                runs.append(b.allocator, test_run) catch @panic("OOM");
+                if (std.mem.indexOfScalar(*std.Build.Step.Run, runs.items, test_run) == null) {
+                    runs.append(b.allocator, test_run) catch @panic("OOM");
+                }
             } else if (dependency.tag == .top_level) {
                 if (depth == DEPTH_MAX) std.process.fatal("test_times: steps nest too deep", .{});
                 stack[depth] = dependency;

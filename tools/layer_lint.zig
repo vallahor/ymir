@@ -42,6 +42,12 @@ const MODULE_LAYERS = std.StaticStringMap(Layer).initComptime(.{
     .{ "levi", .levi },
     .{ "titan", .titan },
     .{ "ymir_app", .screens },
+    .{ "state_store", .platform },
+    .{ "oneshot", .platform },
+    .{ "pty", .platform },
+    .{ "io_threaded", .platform },
+    .{ "qa_audit", .screens },
+    .{ "stb_png", .screens },
 });
 
 const Target = union(enum) {
