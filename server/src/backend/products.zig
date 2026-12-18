@@ -212,6 +212,8 @@ pub const ANTIGRAVITY: Descriptor = .{
         "ANTIGRAVITY_HARNESS_PATH",
         // The ssh agent signs as the user; the model proxy profile also denies its socket.
         "SSH_AUTH_SOCK",
+        // Default sessions preserve OS keyring login; isolated storage sets this explicitly.
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     },
     .env_drop_prefix = &.{
         "GOOGLE_CLOUD_",
@@ -383,8 +385,9 @@ pub fn claude_extra_env(
     return out;
 }
 
-/// Returns extra environment entries for Antigravity. Default sessions return empty so macOS
-/// Keychain login stays intact; opt-in `isolated_storage` forces file storage and isolates
+/// Returns extra environment entries for Antigravity. Default sessions return empty so OS
+/// keyring login stays intact; opt-in `isolated_storage` sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+/// (required by `agy` 1.5.16+ / 1.5.30+ to bypass unified keyring sessions) and isolates
 /// `GEMINI_HOME` inside `session_dir`.
 pub fn agy_extra_env(
     arena: Allocator,
@@ -394,7 +397,7 @@ pub fn agy_extra_env(
     if (!isolated_storage) return &.{};
     const gemini_home = try std.fs.path.join(arena, &.{ session_dir, "gemini" });
     const out = try arena.alloc(EnvSet, 2);
-    out[0] = .{ .key = "AGY_ACP_FORCE_FILE_STORAGE", .value = "1" };
+    out[0] = .{ .key = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", .value = "1" };
     out[1] = .{ .key = "GEMINI_HOME", .value = gemini_home };
     return out;
 }
@@ -1028,6 +1031,7 @@ test "backend_products: env filtering drops API keys and sets oauth only when co
     try runner_env.put("ANTIGRAVITY_HARNESS_PATH", "/tmp/harness");
     try runner_env.put("GOOGLE_CLOUD_PROJECT", "proj-3");
     try runner_env.put("AGY_ACP_FORCE_FILE_STORAGE", "1");
+    try runner_env.put("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
 
     // Claude without configured oauth token:
     const no_oauth = try claude_extra_env(arena, null);
@@ -1088,6 +1092,7 @@ test "backend_products: env filtering drops API keys and sets oauth only when co
     try testing.expect(!env_has_key(agy_env, "ANTIGRAVITY_HARNESS_PATH"));
     try testing.expect(!env_has_key(agy_env, "GOOGLE_CLOUD_PROJECT"));
     try testing.expect(!env_has_key(agy_env, "AGY_ACP_FORCE_FILE_STORAGE"));
+    try testing.expect(!env_has_key(agy_env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
     try testing.expectEqualStrings("/tmp/agy/tmp", env_get_value(agy_env, "TMPDIR").?);
     try testing.expectEqualStrings("/Users/alice", env_get_value(agy_env, "HOME").?);
     try testing.expectEqualStrings(
@@ -1332,19 +1337,19 @@ test "backend_products: agy_extra_env isolated storage survives env_drop and pre
     const default_env = try agy_extra_env(arena, false, "/tmp/ymir/s1");
     try testing.expectEqual(@as(usize, 0), default_env.len);
 
-    // Opt-in (isolated_storage == true) sets AGY_ACP_FORCE_FILE_STORAGE=1 and GEMINI_HOME.
+    // Opt-in (isolated_storage == true) sets AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and GEMINI_HOME.
     const iso_env = try agy_extra_env(arena, true, "/tmp/ymir/s1");
     try testing.expectEqual(@as(usize, 2), iso_env.len);
-    try testing.expectEqualStrings("AGY_ACP_FORCE_FILE_STORAGE", iso_env[0].key);
+    try testing.expectEqualStrings("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", iso_env[0].key);
     try testing.expectEqualStrings("1", iso_env[0].value);
     try testing.expectEqualStrings("GEMINI_HOME", iso_env[1].key);
     try testing.expectEqualStrings("/tmp/ymir/s1/gemini", iso_env[1].value);
 
-    // Verify BackendChild.build_env drops inherited host GEMINI_HOME and AGY_ACP_* while keeping
-    // the explicit extra_env_set overrides.
+    // Verify BackendChild.build_env drops inherited host GEMINI_HOME, AGY_ACP_*, and
+    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE while keeping the explicit extra_env_set overrides.
     var runner_env: std.process.Environ.Map = .init(arena);
     try runner_env.put("GEMINI_HOME", "/host/gemini");
-    try runner_env.put("AGY_ACP_FORCE_FILE_STORAGE", "0");
+    try runner_env.put("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "0");
     try runner_env.put("AGY_ACP_INHERITED", "drop-me");
     try runner_env.put("PATH", "/usr/bin");
 
@@ -1356,7 +1361,7 @@ test "backend_products: agy_extra_env isolated storage survives env_drop and pre
         default_env,
     );
     try testing.expect(!env_has_key(built_default, "GEMINI_HOME"));
-    try testing.expect(!env_has_key(built_default, "AGY_ACP_FORCE_FILE_STORAGE"));
+    try testing.expect(!env_has_key(built_default, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
     try testing.expect(!env_has_key(built_default, "AGY_ACP_INHERITED"));
 
     const built_iso = try BackendChild.build_env(
@@ -1370,7 +1375,10 @@ test "backend_products: agy_extra_env isolated storage survives env_drop and pre
         "/tmp/ymir/s1/gemini",
         env_get_value(built_iso, "GEMINI_HOME").?,
     );
-    try testing.expectEqualStrings("1", env_get_value(built_iso, "AGY_ACP_FORCE_FILE_STORAGE").?);
+    try testing.expectEqualStrings(
+        "1",
+        env_get_value(built_iso, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE").?,
+    );
     try testing.expect(!env_has_key(built_iso, "AGY_ACP_INHERITED"));
 }
 test "backend_products: claude-code moves oversized codemode contract into system.md" {

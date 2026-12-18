@@ -467,7 +467,7 @@ pub const Config = struct {
     usage_recorder: usage_ledger.UsageRecorder = .none,
     /// Optional subagent run id included in `usage_ledger` dedupe keys.
     usage_run_id: []const u8 = "",
-    /// Opt-in isolated storage for Antigravity (`AGY_ACP_FORCE_FILE_STORAGE=1`, `--app-data-dir`,
+    /// Opt-in isolated storage for Antigravity (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, `--app-data-dir`,
     /// `GEMINI_HOME`). Default `false` preserves macOS Keychain login.
     isolated_storage: bool = false,
     /// Optional L4 child seam override for deterministic unit/integration tests.
