@@ -724,9 +724,9 @@ pub const SolveFrame = struct {
      - When a phase needs a child measured or laid out, it saves its step cursor in `SolveFrame.phase` and returns `.push_child`; if `work_stack.len == work_stack.capacity`, the driver returns `error.CapacityExceeded` (never clamping layout; `Context.recover_layout_error` grows the work stack between frames up to `MAX_WORK_STACK_CAP`).
      - When a phase returns `.done(output)`, the driver truncates `scratch` arenas back to `(items_base, lines_base, tracks_base)` (and `oof_base` if `is_containing_block`), stores `output` in `NodeCache`, pops the frame, and feeds `output` into the parent's `step(...)`.
 3. **Cumulative Device-Pixel Rounding Pass (`round_tree`):**
-   - Iterative explicit-stack pre-order pass from `root_slot` using `unrounded_pos` + `boxes` (because OOF positions were normalized to parent-relative coordinates in `oof_resolve`, `round_tree` handles in-flow and out-of-flow nodes uniformly in one walk!).
-   - Maintains running unrounded absolute `(parent_abs_x, parent_abs_y)` on the stack.
-   - Snaps every node's outer edges using `round_half_toward_zero(edge * scale_factor) / scale_factor` (`gpui/src/util.rs:140-161`) and snaps `inset` (`padding + border`). Skips subtrees whose cached absolute origin and snapped `BoxRect` are identical to the previous frame when `DIRTY == 0` and `(abs_x, abs_y)` did not move!
+   - Iterative explicit-stack pre-order pass from `root_slot` using **unsnapped** `unrounded_pos` and **unsnapped** `unrounded_size` (Layer 2 `NodeCache` always stores unsnapped `f32` sizes and positions; because OOF positions are normalized to parent-relative coordinates once the child's final flex/grid/block position is resolved in `oof_resolve`, `round_tree` handles in-flow and out-of-flow nodes uniformly in one walk).
+   - Maintains running unsnapped absolute `(parent_abs_x, parent_abs_y)` on the stack.
+   - Snaps every node's outer edges using `round_half_toward_zero(edge * scale_factor) / scale_factor` (`gpui/src/util.rs:140-161`) and snaps `inset` (`padding + border`). Skips a subtree only when `DIRTY == 0` AND its unsnapped `(abs_x, abs_y)` matches `prev_abs_origin` bit-for-bit, preserving 0.0-tolerance equivalence with a cold full solve.
 4. **End Frame GC (`end_frame`):**
    - Walks live scopes from the prior frame; any slot with `last_frame != frame_gen` is detached from its scope, its cold/grid/overflow indices are returned to their respective `FixedPool` freelists, and its `SlotId` is pushed onto `free_slots` (`evict_unrequested`, cf. `gpui/src/taffy.rs:248-253`).
 
@@ -785,7 +785,7 @@ pub const MeasureCtx = struct {
 | Scope table + freelists (`~24 B / slot` at 50% load) | ~24 B / slot | 96 KiB | 384 KiB | 1.50 MiB |
 | Cold pools (`BoxCold` 96 B @ 25% cap, `GridCold` 48 B @ 5% cap, `CacheOverflow` 160 B @ 10% cap) | ~42 B avg | 168 KiB | 672 KiB | 2.62 MiB |
 | `SolverScratch` (`work_stack` initial 256 growing between frames up to 4096, `flex_items` 4096, `flex_lines` 512, `grid_tracks` 512, `grid_items` 1024, `oof_queue` 256) | Fixed (steady state) | ~480 KiB | ~480 KiB | ~480 KiB |
-| Layer 1 `MeasureCache` (4,096 entries × (32 B key + 20 B val, parallel SoA arrays) + 8,192 × 2 B index) | Fixed | 224 KiB | 224 KiB | 224 KiB |
+| Layer 1 `MeasureCache` (4,096 entries × (40 B key + 20 B val, parallel SoA arrays) + 8,192 × 2 B index) | Fixed | 256 KiB | 256 KiB | 256 KiB |
 | Layer 3 Titan Subtree Replay Arena (configurable cap) | Fixed | 2.00 MiB | 4.00 MiB | 4.00 MiB |
 | **Total bounded steady-state footprint** | — | **~3.8 MiB** | **~9.2 MiB** | **~22.6 MiB** |
 
@@ -832,15 +832,17 @@ L0 Renderer: Tile Damage Grid + Scroll Blit + Texture Upload Skip (kept)
 
 Generalizes `ui/gui/measure_cache.zig:140-343` (`ParaCache`: 512 slots, 256 KiB ring, linear-probing open table with backward-shift delete) and replaces Clay's internal word-cache callback (`ui/ymui/context.zig:1648,1788-1793`). Modeled on GPUI's `request_keyed_measure` (`gpui/src/taffy.rs:270-314`, `window.rs:5865-5916`).
 
-- **Key (`MeasureCacheKey`, 32 B `extern struct`):**
+- **Key (`MeasureCacheKey`, 40 B `extern struct`):**
   - `id: u64` (stable element id path from `ui/ymui/id.zig:8-45`)
   - `content_version: u64` (caller-owned monotonic version or Wyhash of text content)
-  - `avail_width_bits: u32` (exact canonicalized `f32` bits via `@bitCast` with `-0.0` normalized to `+0.0` when `avail_width` is `.definite`, or `0` for `.min_content`/`.max_content`; never quantized inside the cache key, eliminating line-break boundary aliasing and guaranteeing bit-exact L1-on vs L1-off equivalence in `cache_oracle` §5.5; steady-state, scroll, and streaming frames pass bit-identical parent widths so hit rate remains near 100%)
+  - `known_width_bits: u32` (canonicalized `f32` bits when `known_width != null`, else `0`; presence bit in `avail_kind_flags`)
+  - `known_height_bits: u32` (canonicalized `f32` bits when `known_height != null`, else `0`; presence bit in `avail_kind_flags`)
+  - `avail_width_bits: u32` (exact canonicalized `f32` bits via `@bitCast` with `-0.0` normalized to `+0.0` when `avail_width` is `.definite`, or `0` for `.min_content`/`.max_content`; never quantized inside the cache key, eliminating line-break boundary aliasing and guaranteeing bit-exact L1-on vs L1-off equivalence in `cache_oracle` §5.5)
   - `font_key: u32` (`TextRole`, `TypeStyle`, `Modifiers`, `Wrap`, `Icon`)
   - `scale_bits: u32` (`@bitCast(scale_factor)`)
-  - `avail_kind_flags: u32` (packs `avail_width` tag `min_content | max_content | definite`, `avail_height` tag, `run_mode`, and occupied bit)
+  - `avail_kind_flags: u32` (packs `known_width`/`known_height` presence bits, `avail_width` tag `min_content | max_content | definite`, `avail_height` tag, `run_mode`, and occupied bit)
 - **Value (`MeasureResult`, 20 B `extern struct`):** `{ min_content_w: f32, max_content_w: f32, width: f32, height: f32, first_baseline: f32 }`.
-- **Storage & Eviction (52 B/entry, zero tail padding):** Parallel SoA ring buffers `keys: [4096]MeasureCacheKey` (128 KiB) + `vals: [4096]MeasureResult` (80 KiB) + `index: [8192]u16` open-addressed table (16 KiB) = **224 KiB** total, using the exact backward-shift deletion strategy proven in `ui/gui/measure_cache.zig:324-342`. Zero heap allocations per frame.
+- **Storage & Eviction (60 B/entry, zero tail padding):** Parallel SoA ring buffers `keys: [4096]MeasureCacheKey` (160 KiB) + `vals: [4096]MeasureResult` (80 KiB) + `index: [8192]u16` open-addressed table (16 KiB) = **256 KiB** total, using the exact backward-shift deletion strategy proven in `ui/gui/measure_cache.zig:324-342`. Zero heap allocations per frame.
 - **Invalidation:**
   - Single leaf changes `content_version` or `font_key` → automatic key miss; old entry ages out of ring.
   - `measure_gen` bump (font reload, DPI change) or `scale_factor` change → O(1) `clear()` resets ring head/tail/count and table slots.
@@ -860,9 +862,9 @@ Modeled on GPUI's `LayoutCache` / `acquire_node` (`gpui/src/taffy.rs:142-380`) c
     4. Propagate `HAS_ESCAPING_OOF` upward through `.static` containers (cleared at any positioned ancestor) so intermediate `.static` wrappers containing an `.absolute` descendant never silently skip OOF collection on a cache hit.
     5. On miss (`ordinal >= scope.len`), pop from `free_slots` (or bump `slot_count`), write style/children, mark `DIRTY | MUTATED_THIS_FRAME`.
 - **Per-Node 9-Bucket `NodeCache` (56 B inline + overflow pool):**
-  - Holds 1 `final_entry` (`RunMode.perform_layout`) and 1 inline `m0` measure entry (`RunMode.compute_size`) directly in `caches[slot]` (`56 B`), plus an optional `overflow_idx` into `cache_overflow_pool` for up to 8 additional measure constraint buckets (covering all combinations of `(known_w?, known_h?) × (avail_w, avail_h)` probed by Flex and Grid intrinsic sizing, cf. `rune-layout/src/cache/mod.rs:17-58`).
+  - Holds 1 `final_entry` (`RunMode.perform_layout`) and 1 inline `m0` measure entry (`RunMode.compute_size`) directly in `caches[slot]` (`56 B`, using compact packed keys storing unsnapped size + first baseline inline and keeping overflow content size in `BoxExtra`, matching Rune's `CompactFinalEntry`), plus an optional `overflow_idx` into `cache_overflow_pool` for up to 8 additional measure constraint buckets (covering all combinations of `(known_w?, known_h?) × (avail_w, avail_h)` probed by Flex and Grid intrinsic sizing, cf. `rune-layout/src/cache/mod.rs:17-58`).
   - Key per bucket: `(known_w_bits, known_h_bits, avail_w, avail_h, parent_size_mask)` where `parent_size_mask` ignores `parent_size` on axes that have no `%` dependence.
-  - On hit during `solve`: returns `LayoutOutput` immediately without touching children!
+  - On hit during `solve`: returns unsnapped `LayoutOutput` immediately without touching children; `round_tree` still applies cumulative device-pixel snapping from the current unsnapped `(abs_x, abs_y)`.
 - **Dead-Node GC & Global Environment Invalidation:**
   - At `end_frame()`, every `ScopeEntry` trims `slots[requested..old_len]` (`last_frame != frame_gen`), releases their `BoxCold`/`GridCold`/`CacheOverflow` handles, clears their `NodeCache`, and pushes their `SlotId`s to `free_slots` (removing empty scopes from `ScopeTable`).
   - Any `scale_factor`, `rem_px`, or `measure_gen` change clears all `NodeCache` entries in one linear pass (`@memset(caches, .{})`) while keeping the `SlotId` topology alive.
@@ -907,12 +909,12 @@ pub fn cached(
      - Pin the proxy leaf's style to `entry.recorded_size = (w, h)`: `width = .px(w)`, `height = .px(h)`, `min_width = .px(w)`, `max_width = .px(w)`, `min_height = .px(h)`, `max_height = .px(h)`, `flex_grow = 0`, `flex_shrink = 0`, `flex_basis = .px(w or h)`, `align_self = .flex_start`, `justify_self = .flex_start` (preserving only the subtree root's outer `margin` and `grid_col`/`grid_row` placement). This prevents default parent `align_items = .stretch`, `flex_grow`, or `flex_shrink` from distorting the proxy leaf away from `entry.recorded_size`.
      - Supply the entry's cached `(w, h, min_content_w, max_content_w, first_baseline)` as the leaf's `MeasureResult`.
   5. Record a lightweight `ReplayMarker { entry_index, slot_id }` in the frame's element stream.
-  6. **Post-solve geometry verification & deterministic fallback (before command emission in `Context.end`):**
-     - Compare `levi.box(marker.slot_id).size` against `entry.recorded_size` (exact match).
-     - **If mismatched** (e.g., an enclosing Grid track forced a different definite size, or a caller passed stale `constraints`): **never replay mismatched commands**.
-       - In debug builds and `cache_oracle`: fail immediately with `error.CachedSizeMismatch` so mis-keyed `titan.cached` call sites are caught at test time.
+  6. **Post-solve geometry & sub-pixel phase verification (before command emission in `Context.end`):**
+     - Compare Levi's **unsnapped** `unrounded_size` against `entry.recorded_unrounded_size` (exact match) AND compare the sub-pixel origin phase `fract(new_abs_origin * scale_factor)` against `entry.recorded_origin_phase` (bit-exact match). Requiring equal sub-pixel phase guarantees `(new_abs_origin - entry.recorded_origin) * scale_factor` is an exact integer number of device pixels, so translating recorded snapped commands by `delta` yields **0.0 bit-identical** device-pixel coordinates vs. a cold full pass in `cache_oracle`.
+     - **If size or sub-pixel phase mismatches** (e.g., an enclosing Grid track forced a different definite size, a sibling shifted the subtree by a fractional device pixel, or a caller passed stale `constraints`): **never replay mismatched commands**.
+       - In debug builds and `cache_oracle`: size mismatch fails immediately with `error.CachedSizeMismatch`; a pure sub-pixel phase shift falls back cleanly to a cache miss/rebuild (or records per-phase variants) so snapping stays 0.0-exact.
        - In release builds: evict the `SubtreeEntry`, mark `id` as `bypass_next_frame = true`, and return `.needs_rebuild` from `Context.end` so the host frame loop performs one clean immediate re-build of the frame before paint (`body` runs with live stack arguments, mirroring `Context.recover_layout_error` in `ui/ymui/context.zig:1497-1500`; `body` is never invoked mid-paint after its caller's stack frame has unwound).
-     - **If matched:** compute `delta = (new_box.x - entry.recorded_origin.x, new_box.y - entry.recorded_origin.y)` and replay:
+     - **If matched:** compute integer-device-pixel `delta = (new_box.x - entry.recorded_origin.x, new_box.y - entry.recorded_origin.y)` and replay:
        - Copy recorded `[]command.Command`, adding `delta` to every `cmd.box.{x, y}` and intersecting any internal `scissor_start` with the enclosing clip rect.
        - Copy recorded hit targets (`[]HitTarget`) and probe boxes shifted by `delta`, registering them in `ctx.ids` / `ctx.probes` so hover/click routing is identical to an uncached frame.
        - Copy recorded focus tab stops (`[]focus.TabStop`) preserving group/trap paths and tab order.
@@ -950,8 +952,7 @@ pub fn cached(
 
 ### 5.4 Layer 4 (Titan): Virtualization (`ui/ymui/titan/layout/`)
 
-Move `List` (`ui/ymui/kit/List.zig:1-35`), `MeasuredList` (`ui/ymui/kit/MeasuredList.zig:1-35`), and `ScrollArea` (`ui/ymui/kit/ScrollArea.zig:1-35`) into `ui/ymui/titan/layout/` (`titan-prompt.md` §2, §3.4):
-
+Move `List` (`ui/ymui/kit/List.zig:1-35`), `MeasuredList` (`ui/ymui/kit/MeasuredList.zig:1-35`), and `ScrollArea` (`ui/ymui/kit/ScrollArea.zig:1-35`) into `ui/ymui/titan/layout/` (`titan-prompt.md` §2, §3.4; references: GPUI `gpui/src/elements/{uniform_list.rs,list.rs}`, Rune `runtime/virtual_list/`):
 - **`List` (uniform row height):** Computes visible slice `[first..end]` (+ configurable overscan, e.g., 2 rows) directly from `scroll_offset / row_height` and `viewport_height`. Only visible items enter Levi; top and bottom spacer nodes supply total scroll height. Supports 100k+ rows in `O(visible_rows)` layout nodes.
 - **`MeasuredList` (variable row height):** Retains a bounded per-list height cache (`LayoutCache(CACHE_CAPACITY)`, `ui/ymui/kit/MeasuredList.zig:31-35`), keyed by row key + available width, and stores scroll position as `(anchor_row_index, pixel_offset_within_row)`. Resizing width or mutating rows above the viewport preserves visual anchor stability without jumping. Only `[first..end]` rows enter Levi; finished rows inside `[first..end]` additionally wrap in Layer 3 `titan.cached`.
 - **`ScrollArea`:** Two-axis scroll viewport backed by Levi `overflow = .scroll` + `BoxExtra.{content_width, content_height}`, exporting `ScrollHints` for L0 scroll-blit acceleration and translating child render/hit origins without re-solving Levi on wheel/trackpad scroll.
@@ -978,7 +979,7 @@ Before any cache layer (L1–L4) is turned on by default in WP7, extend `ui/gui/
 
 Levi replaces Clay in four controlled work packages (`titan-prompt.md` §6):
 
-1. **WP5 (Style model + Flex/Block/Absolute/Intrinsic/Snap + Clay Oracle):** Implement `ui/ymui/levi/` (features 1–8, 10–12 of §2.3) behind Titan. Keep Clay linked in tests only for the **Clay-vs-Levi differential oracle**.
+1. **WP5 (Style model + Flex/Block/Absolute/Intrinsic/Snap + Clay Oracle):** Implement `ui/ymui/levi/` (features 1–8, 10–12 of §2.3) behind Titan. Keep Clay linked in tests only for the **Clay-vs-Levi differential oracle** (explicitly verifying and documenting any Clay quirk such as Clay's percent sizing subtracting container padding and child gaps vs. CSS content-box percentages).
 2. **WP5b (Atomic Clay removal):** Once the Clay oracle passes all 5 scenes and Levi meets or beats the WP1 Clay performance baseline (`p50`/`p95` µs/frame, 0 allocations, memory), delete Clay in one atomic commit (§6.4).
 3. **WP6 (CSS Grid):** Implement `ui/ymui/levi/grid/` (feature 9 of §2.3), conformance cases, gallery stories, and goldens.
 4. **WP7 (4-Layer Caches + Extended `cache_oracle`):** Land the extended `cache_oracle` first, then turn on L1 Measure Cache → L2 Layout Cache → L4 Virtualization move to `titan/layout/` → L3 `titan.cached` on timeline turns, settings, sidebar, diff hunks, and markdown blocks.
@@ -1017,7 +1018,7 @@ All conformance test cases are **hand-authored directly from the CSS specificati
 | `flex_baseline_mixed` | Flexbox §9.4 | Row `200×60`, `align_items=baseline`; C0 `h=20 baseline=16`, C1 `h=36 baseline=28`, C2 `h=20 baseline=16 margin_top=auto` | Max ascent `28`: C0 `y=12`, C1 `y=0`; C2 skips baseline (`margin_top=auto`) → `y=40` |
 | `flex_margin_auto_center` | Flexbox §8.1 | Row `200×100`; C0 `60×40 margin=auto` | C0 `(70,30,60,40)` |
 | `flex_auto_min_overflow` | Flexbox §4.5 | Row `100×40`; C0 `grow=1 shrink=1 basis=0 overflow_x=scroll` with `300px` child, C1 `w=40px shrink=0` | C0 auto min-size floor is `0` (`overflow_x != .visible`) → free `100 - 40 = 60` → C0 `(0,0,60,40)` with `content_width=300`, C1 `(60,0,40,40)` |
-| `abs_insets_two_edge` | CSS Pos §3 | Relative `200×100` (`pad=10`); abs child `inset=(10,20,10,20)` | Padding box is `(0,0,200,100)` → child `(20,10,160,80)` |
+| `abs_insets_two_edge` | CSS Pos §3 | Relative `200×100` (`pad=10`); abs child `inset=Edges{ .left=20, .right=20, .top=10, .bottom=10 }` | Padding box is `(0,0,200,100)` → child `(20,10,160,80)` |
 | `abs_nearest_positioned` | CSS Pos §3 | Root `400×300` → `position=.relative` card at `(50,50,200,100)` → `position=.static` block wrapper at `(10,20,180,60)` inside card → `position=.absolute` badge `top=4,right=4,w=16,h=16` | Badge skips `.static` wrapper and anchors to `.relative` card padding box: `(180,4,16,16)` relative to card (`(230,54,16,16)` absolute) |
 | `display_none_excluded` | CSS Display §2 | Row `200×40`, `gap=10`; C0 `50×20`, C1 `display=none 50×20`, C2 `50×20` | C0 `(0,0,50,20)`, C1 `(0,0,0,0)`, C2 `(60,0,50,20)` (no double gap) |
 | `block_flow_margin_collapse` | CSS 2.2 §8.3.1 | Block `200×auto`; C0 `h=30 margin_bottom=20`, C1 `h=30 margin_top=12` | Collapsed gap `max(20,12)=20`: C0 `(0,0,200,30)`, C1 `(0,50,200,30)`, parent `h=80` |
@@ -1027,7 +1028,7 @@ All conformance test cases are **hand-authored directly from the CSS specificati
 | `grid_span_dense_auto` | Grid §8.5 | Grid `300×100`, `cols=[100px,100px,100px]`, `flow=row_dense`; I0 `col=span 2`, I1 `col=span 2`, I2 `auto` | I0 `(r0,c0..2)`, I1 wraps to `(r1,c0..2)`, I2 backfills `(r0,c2)` |
 | `intrinsic_min_max_content` | Sizing §4 | Row `w=min_content` & `w=max_content` with text `"hello world"` (`hello`=40, `world`=42, space=6) | `min_content=42`, `max_content=88` |
 | `aspect_ratio_clamped` | Sizing §4 | Box `w=200, h=auto, aspect_ratio=2.0, max_h=80` | Unclamped `h=100` → clamped `h=80`, resolved `(0,0,200,80)` |
-| `rem_scaling_gui_and_tui` | §2.3 #11 | Box `w=2.0rem, pad=0.5rem` at GUI `rem_px=16` vs `rem_px=24` vs TUI `rem_px=1` | GUI 1x: `w=32, pad=8`; GUI 1.5x: `w=48, pad=12`; TUI: `w=2, pad=1` (cell-snapped) |
+| `rem_scaling_gui_and_tui` | §2.3 #11 | Box `w=2.0rem, pad=0.5rem` at GUI `rem_px=16` vs `rem_px=24` vs TUI `rem_px=1` (`scale=1`) | GUI 1x: `w=32, pad=8`; GUI 1.5x: `w=48, pad=12`; TUI: `w=2, pad=0` (`0.5` snaps to `0` under `round_half_toward_zero`; `1.0rem` snaps to `1`) |
 | `dpi_cumulative_edge_snap` | §2.3 #12 | Row `100×20`, 3 equal `grow=1` children at `scale_factor=1.0`, `1.5`, `2.0` | `x0=0`, `x1=33.33..`, `x2=66.67..`, `x3=100`: at `1.0` widths `(33,34,33)`; at `1.5` `(33.33,33.33,33.33)` in exact device pixels `(50,50,50)` — zero gap/overlap |
 
 ### 6.3 Benchmarks and Acceptance Targets (3.5)
@@ -1074,7 +1075,7 @@ When the WP5 Clay-vs-Levi oracle passes all 5 scenes and Levi meets or beats the
 5. **Update third-party notices, registry, and instructions:**
    - `THIRD_PARTY.md:54-55`: remove Clay and `share/licenses/clay/`.
    - Verify `licenses/clay-LICENSE` is absent (Levi derives zero code or tables from Clay, so no Clay licence ships; per §7.1, if any Clay algorithm or table were ever derived line by line, `licenses/clay-LICENSE` would be retained with zlib clause 2 notice instead).
-   - `docs/architecture/primitives.zon:241-242` and `AGENTS.md:5`: update `ui/ymui` ownership summary from Clay to Levi.
+   - `docs/architecture/primitives.zon:241-242`, `AGENTS.md:5`, `docs/gui.md`, `docs/gui-gaps.md`, and `docs/ymui-elements.md`: update `ui/ymui` layout references from Clay to Levi (historical `docs/lessons/decisions/tui-and-gui-present-the-same-server-data-the-tui-uses-clay-a.md` is already marked superseded by `levi-replaces-clay-as-the-sole-native-zig-layout-engine.md`).
 6. **WP5b verification gate:**
    - Case-insensitive word/prefix grep `(?i)\bclay\b|clay_` across `ui/`, `tools/`, `server/`, `build.zig`, `build.zig.zon`, `THIRD_PARTY.md`, `AGENTS.md`, and `docs/architecture/primitives.zon` (excluding only historical `docs/design/`, `docs/lessons/`, and `docs/metrics/`) confirms **zero** remaining matches.
    - `zig build check`, `zig build gui -Dui=gui`, `zig build gui_test -Dui=gui`, `zig build release_dry`, `zig build doc_check`, and `zig build diff_lint -Dbase=main` all pass cleanly.
