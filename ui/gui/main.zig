@@ -801,6 +801,31 @@ fn app_screen(
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
     ctx.clipboard = gui.input.clipboard;
+    const is_headless = options.mode == .headless or
+        options.capture != null or
+        options.frames_max != null;
+    const window_handle = renderer.native_window_handle();
+    var notify_bridge = gui.native_notify.Bridge.init(
+        gui.native_notify.Backend.native(),
+        is_headless,
+    );
+    notify_bridge.window_handle = window_handle;
+    defer notify_bridge.deinit();
+    const native_menu = gui.native_menu;
+    var menu_bridge = native_menu.Bridge.init(
+        native_menu.Backend.native(),
+        is_headless,
+    );
+    defer menu_bridge.deinit(gpa);
+    var menu_desc_buf: [native_menu.DEFAULT_YMIR_DESCRIPTORS_MAX]native_menu.MenuDescriptor =
+        undefined;
+    if (native_menu.describe_default_menus(&menu_desc_buf)) |menu_descs| {
+        _ = menu_bridge.sync_descriptors(gpa, menu_descs, window_handle) catch |err| {
+            std.log.warn("Native menu sync failed: {t}", .{err});
+        };
+    } else |err| {
+        std.log.warn("Default menu description failed: {t}", .{err});
+    }
     var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
     const reason = while (true) {
@@ -813,6 +838,7 @@ fn app_screen(
             .state_dir = persistence.directory(),
             .state_root = persistence.root,
             .environ = init.environ_map,
+            .notify_bridge = &notify_bridge,
         })) {
             .quit => |reason| break reason,
             .reload => {
@@ -886,6 +912,7 @@ const Loop = struct {
     state_dir: ?std.Io.Dir,
     state_root: ?[]const u8,
     environ: *const std.process.Environ.Map,
+    notify_bridge: *gui.native_notify.Bridge,
 };
 
 fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8) void {
@@ -949,44 +976,6 @@ fn scan_startup_crashes(
     const found = toasts.scan_unseen_crashes(gpa, io, crash_dir, crash_path, &newest_buf);
     if (found.count > 0) toast_list.push_crash_notice(found.count, found.path, 0);
 }
-
-/// Delivers a macOS user notification via osascript off the UI thread without shell
-/// interpolation (src/gui/app_dialogs.odin:613).
-fn notify_macos(io: std.Io, title: []const u8, body: []const u8) void {
-    if (builtin.os.tag != .macos) return;
-    const Payload = struct {
-        io: std.Io,
-        title_buf: [128]u8 = undefined,
-        title_len: u8 = 0,
-        body_buf: [ymir_app.dialogs.ALERT_BODY_BYTES_MAX]u8 = undefined,
-        body_len: u16 = 0,
-
-        fn run(payload: @This()) void {
-            const script = "on run {t, m}\ndisplay notification m with title t\nend run";
-            const t = payload.title_buf[0..payload.title_len];
-            const b = payload.body_buf[0..payload.body_len];
-            var child = std.process.spawn(payload.io, .{
-                .argv = &.{ "/usr/bin/osascript", "-e", script, "--", t, b },
-                .stdin = .ignore,
-                .stdout = .ignore,
-                .stderr = .ignore,
-            }) catch return;
-            _ = child.wait(payload.io) catch |err| {
-                std.log.warn("Notification process wait failed: {t}", .{err});
-            };
-        }
-    };
-    var payload: Payload = .{ .io = io };
-    const t_len = @min(title.len, payload.title_buf.len);
-    const b_len = @min(body.len, payload.body_buf.len);
-    @memcpy(payload.title_buf[0..t_len], title[0..t_len]);
-    payload.title_len = @intCast(t_len);
-    @memcpy(payload.body_buf[0..b_len], body[0..b_len]);
-    payload.body_len = @intCast(b_len);
-    const thread = std.Thread.spawn(.{}, Payload.run, .{payload}) catch return;
-    thread.detach();
-}
-
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
 /// changed the app; after each frame it does what the frame asked (`link.perform`); before each
 /// wait it reads what the host sent, with no wait. The host watch wakes the wait when the host
@@ -1228,7 +1217,12 @@ fn app_loop(
                     renderer.now_ms(),
                 );
                 if (action.flash) renderer.flash_window();
-                if (action.system_notify) notify_macos(renderer.io, notice.title(), notice.body());
+                if (action.system_notify) {
+                    _ = loop.notify_bridge.send(.{
+                        .title = notice.title(),
+                        .body = notice.body(),
+                    });
+                }
             }
             const build_changed = perform_rebuild(
                 app,

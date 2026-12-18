@@ -578,6 +578,15 @@ pub const Renderer = struct {
         if (r.surface != null) return;
         _ = c.SDL_FlashWindow(r.window, c.SDL_FLASH_UNTIL_FOCUSED);
     }
+    /// Returns the read-only native window handle (`HWND` on Windows, `null` when offscreen
+    /// or on non-Windows platforms).
+    pub fn native_window_handle(r: *const Renderer) ?*anyopaque {
+        if (comptime builtin.os.tag != .windows) return null;
+        if (r.surface != null) return null;
+        const props = c.SDL_GetWindowProperties(r.window);
+        if (props == 0) return null;
+        return c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_WIN32_HWND_POINTER, null);
+    }
 
     pub fn draw(
         r: *Renderer,

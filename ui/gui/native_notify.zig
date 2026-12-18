@@ -142,17 +142,90 @@ pub const DbusPayload = struct {
     }
 };
 
-/// Returns true when the process environment marks a headless run (`YMIR_HEADLESS` or
-/// `YMIR_HEADLESS_REAL`).
-pub fn env_is_headless() bool {
-    if (builtin.os.tag == .windows) return false;
-    if (std.c.getenv("YMIR_HEADLESS")) |val| {
-        if (std.mem.span(val).len > 0) return true;
-    }
-    if (std.c.getenv("YMIR_HEADLESS_REAL")) |val| {
-        if (std.mem.span(val).len > 0) return true;
+/// Environment snapshot evaluated by `is_headless_from_env` across platforms.
+pub const HeadlessEnv = struct {
+    ymir_headless: ?[]const u8 = null,
+    ymir_headless_real: ?[]const u8 = null,
+    ci: ?[]const u8 = null,
+    display: ?[]const u8 = null,
+    wayland_display: ?[]const u8 = null,
+};
+
+fn is_truthy_env(value: ?[]const u8) bool {
+    const slice = value orelse return false;
+    if (slice.len == 0) return false;
+    if (slice.len == 1 and slice[0] == '0') return false;
+    if (std.ascii.eqlIgnoreCase(slice, "false")) return false;
+    if (std.ascii.eqlIgnoreCase(slice, "no")) return false;
+    if (std.ascii.eqlIgnoreCase(slice, "off")) return false;
+    return true;
+}
+
+fn has_nonempty_env(value: ?[]const u8) bool {
+    const slice = value orelse return false;
+    return slice.len > 0;
+}
+
+/// Pure cross-platform headless predicate used by both `native_notify` and `native_menu`:
+/// - Any OS: truthy `YMIR_HEADLESS`, `YMIR_HEADLESS_REAL`, or `CI`.
+/// - Linux: additionally headless when both `DISPLAY` and `WAYLAND_DISPLAY` are absent/empty.
+pub fn is_headless_from_env(os_tag: std.Target.Os.Tag, env: HeadlessEnv) bool {
+    if (is_truthy_env(env.ymir_headless)) return true;
+    if (is_truthy_env(env.ymir_headless_real)) return true;
+    if (is_truthy_env(env.ci)) return true;
+    if (os_tag == .linux) {
+        if (!has_nonempty_env(env.display) and !has_nonempty_env(env.wayland_display)) {
+            return true;
+        }
     }
     return false;
+}
+
+fn read_posix_env(name: [*:0]const u8) ?[]const u8 {
+    if (comptime builtin.os.tag == .windows) return null;
+    const raw = std.c.getenv(name) orelse return null;
+    return std.mem.span(raw);
+}
+
+const Win32Env = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn GetEnvironmentVariableA(
+        lpName: [*:0]const u8,
+        lpBuffer: [*]u8,
+        nSize: u32,
+    ) callconv(.winapi) u32;
+
+    fn read(name: [*:0]const u8, buf: []u8) ?[]const u8 {
+        const len = GetEnvironmentVariableA(name, buf.ptr, @intCast(buf.len));
+        if (len == 0) return null;
+        if (len >= buf.len) return "1";
+        return buf[0..len];
+    }
+} else struct {
+    fn read(_: [*:0]const u8, _: []u8) ?[]const u8 {
+        return null;
+    }
+};
+
+/// Returns true when the process environment marks a headless session (`YMIR_HEADLESS`,
+/// `YMIR_HEADLESS_REAL`, `CI`, or missing `DISPLAY`/`WAYLAND_DISPLAY` on Linux).
+pub fn env_is_headless() bool {
+    if (comptime builtin.os.tag == .windows) {
+        var b1: [64]u8 = undefined;
+        var b2: [64]u8 = undefined;
+        var b3: [64]u8 = undefined;
+        return is_headless_from_env(.windows, .{
+            .ymir_headless = Win32Env.read("YMIR_HEADLESS", &b1),
+            .ymir_headless_real = Win32Env.read("YMIR_HEADLESS_REAL", &b2),
+            .ci = Win32Env.read("CI", &b3),
+        });
+    }
+    return is_headless_from_env(builtin.os.tag, .{
+        .ymir_headless = read_posix_env("YMIR_HEADLESS"),
+        .ymir_headless_real = read_posix_env("YMIR_HEADLESS_REAL"),
+        .ci = read_posix_env("CI"),
+        .display = read_posix_env("DISPLAY"),
+        .wayland_display = read_posix_env("WAYLAND_DISPLAY"),
+    });
 }
 
 /// Maps `titan.overlays.NativeNotice.Urgency` onto a freedesktop D-Bus urgency hint byte (`0..2`).
@@ -375,11 +448,32 @@ pub const Bridge = struct {
         }
     }
 
+    /// Lightweight notification request for callers without a queued `NativeNotice`.
+    pub const SendRequest = struct {
+        title: []const u8,
+        body: []const u8 = "",
+        tag: []const u8 = "",
+        severity: Severity = .info,
+        urgency: Urgency = .normal,
+        action: []const u8 = "",
+    };
+
+    /// Dispatches a `SendRequest` through the active platform backend (or headless guard).
+    pub fn send(bridge: *Bridge, req: SendRequest) DispatchResult {
+        return bridge.dispatch_with_tag(.{
+            .id = @fromBackingInt(@intCast(0)),
+            .severity = req.severity,
+            .urgency = req.urgency,
+            .title = req.title,
+            .body = req.body,
+            .action = req.action,
+        }, req.tag);
+    }
+
     /// Dispatches a `titan.overlays.NativeNotice` with an empty tag.
     pub fn dispatch(bridge: *Bridge, notice: NativeNotice) DispatchResult {
         return bridge.dispatch_with_tag(notice, "");
     }
-
     /// Dispatches a `titan.overlays.NativeNotice` with an optional deduplication `tag`.
     pub fn dispatch_with_tag(
         bridge: *Bridge,
@@ -920,4 +1014,50 @@ test "native_notify: headless suppression and all Backend enum branches" {
     try std.testing.expectEqualStrings("Ready", mac_payload.title);
     try std.testing.expectEqualStrings("session-ready", mac_payload.tag);
     try std.testing.expect(!mac_payload.play_default_sound);
+}
+test "native_notify: is_headless_from_env covers YMIR_HEADLESS, CI, and Linux display vars" {
+    try std.testing.expect(!is_headless_from_env(.macos, .{}));
+    try std.testing.expect(!is_headless_from_env(.windows, .{}));
+    try std.testing.expect(is_headless_from_env(.macos, .{ .ymir_headless = "1" }));
+    try std.testing.expect(is_headless_from_env(.windows, .{ .ymir_headless = "1" }));
+    try std.testing.expect(is_headless_from_env(.macos, .{ .ymir_headless_real = "1" }));
+    try std.testing.expect(is_headless_from_env(.windows, .{ .ci = "true" }));
+    try std.testing.expect(!is_headless_from_env(.macos, .{ .ymir_headless = "0", .ci = "false" }));
+
+    // Linux is headless unless DISPLAY or WAYLAND_DISPLAY is non-empty.
+    try std.testing.expect(is_headless_from_env(.linux, .{}));
+    try std.testing.expect(is_headless_from_env(.linux, .{ .display = "", .wayland_display = "" }));
+    try std.testing.expect(!is_headless_from_env(.linux, .{ .display = ":0" }));
+    try std.testing.expect(!is_headless_from_env(.linux, .{ .wayland_display = "wayland-0" }));
+    try std.testing.expect(is_headless_from_env(.linux, .{ .display = ":0", .ci = "1" }));
+}
+
+test "native_notify: Bridge.send lifecycle in headless mode" {
+    var bridge = Bridge.init(Backend.native(), true);
+    defer bridge.deinit();
+
+    const r1 = bridge.send(.{
+        .title = "Turn complete",
+        .body = "Finished editing files",
+        .tag = "turn-complete",
+        .urgency = .high,
+    });
+    const r2 = bridge.send(.{
+        .title = "Build warning",
+        .body = "Unused variable",
+        .severity = .warning,
+    });
+
+    if (Backend.native() == .noop) {
+        try std.testing.expectEqual(DispatchStatus.noop, r1.status);
+        try std.testing.expectEqual(DispatchStatus.noop, r2.status);
+        try std.testing.expectEqual(@as(u64, 0), bridge.suppressed_count);
+    } else {
+        try std.testing.expectEqual(DispatchStatus.suppressed_headless, r1.status);
+        try std.testing.expectEqual(DispatchStatus.suppressed_headless, r2.status);
+        try std.testing.expectEqual(@as(u64, 2), bridge.suppressed_count);
+    }
+    try std.testing.expectEqual(@as(u64, 0), bridge.dispatched_count);
+    try std.testing.expectEqual(Urgency.high, r1.urgency);
+    try std.testing.expectEqual(Urgency.normal, r2.urgency);
 }

@@ -15,11 +15,152 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const log = std.log.scoped(.native_menu);
 
+const native_notify = @import("native_notify.zig");
+
 pub const app_menu_bar = titan.overlays.app_menu_bar;
 pub const MenuDescriptor = titan.overlays.MenuDescriptor;
 pub const MenuItem = app_menu_bar.MenuItem;
 pub const Menu = app_menu_bar.Menu;
 
+pub const HeadlessEnv = native_notify.HeadlessEnv;
+pub const is_headless_from_env = native_notify.is_headless_from_env;
+pub const env_is_headless = native_notify.env_is_headless;
+
+/// Closed set of Ymir top-level application menu command IDs.
+pub const Command = enum(u32) {
+    new_session = 1001,
+    close_window = 1002,
+    quit = 1003,
+    copy = 2001,
+    paste = 2002,
+    select_all = 2003,
+    toggle_sidebar = 3001,
+    toggle_right_panel = 3002,
+    command_palette = 3003,
+    settings = 4001,
+
+    pub fn id(cmd: Command) u32 {
+        return @backingInt(cmd);
+    }
+};
+
+/// Standard Ymir application menu tree synchronized at GUI startup.
+pub const DEFAULT_YMIR_MENUS = [_]Menu{
+    .{
+        .label = "File",
+        .items = &.{
+            .{
+                .label = "New Session",
+                .command = Command.new_session.id(),
+                .shortcut = "Primary+Shift+N",
+            },
+            .{
+                .label = "Close Window",
+                .command = Command.close_window.id(),
+                .shortcut = "Primary+W",
+            },
+            .{ .kind = .separator },
+            .{
+                .label = "Quit",
+                .command = Command.quit.id(),
+                .shortcut = "Primary+Q",
+            },
+        },
+    },
+    .{
+        .label = "Edit",
+        .items = &.{
+            .{ .label = "Copy", .command = Command.copy.id(), .shortcut = "Primary+C" },
+            .{ .label = "Paste", .command = Command.paste.id(), .shortcut = "Primary+V" },
+            .{
+                .label = "Select All",
+                .command = Command.select_all.id(),
+                .shortcut = "Primary+A",
+            },
+        },
+    },
+    .{
+        .label = "View",
+        .items = &.{
+            .{
+                .label = "Toggle Sidebar",
+                .command = Command.toggle_sidebar.id(),
+                .shortcut = "Primary+B",
+            },
+            .{
+                .label = "Toggle Right Panel",
+                .command = Command.toggle_right_panel.id(),
+                .shortcut = "Primary+D",
+            },
+            .{ .kind = .separator },
+            .{
+                .label = "Command Palette",
+                .command = Command.command_palette.id(),
+                .shortcut = "Primary+K",
+            },
+        },
+    },
+    .{
+        .label = "Help",
+        .items = &.{
+            .{
+                .label = "Settings",
+                .command = Command.settings.id(),
+                .shortcut = "Primary+,",
+            },
+        },
+    },
+};
+
+/// Upper bound of `MenuDescriptor` entries produced by `describe_default_menus`.
+pub const DEFAULT_YMIR_DESCRIPTORS_MAX: usize = 32;
+
+/// Serializes `DEFAULT_YMIR_MENUS` into `out` via `titan.overlays.app_menu_bar.describe`.
+pub fn describe_default_menus(
+    out: []MenuDescriptor,
+) error{CapacityExceeded}![]MenuDescriptor {
+    return app_menu_bar.describe(&DEFAULT_YMIR_MENUS, out);
+}
+
+/// Tag stamped on Ymir-managed top-level `NSMenuItem`s so re-syncs and `deinit` preserve
+/// SDL3's macOS Application menu item at index 0.
+const MACOS_MANAGED_MENU_TAG: isize = 0x594D_4952;
+
+/// Maps standard Ymir menu commands to safe macOS AppKit responder selectors.
+/// Only `Command.quit` maps to `"terminate:"`; in-app shortcuts (including `Cmd+W` for
+/// `app.close_key` and `Cmd+C/V/A` handled by SDL3) deliberately return `null` so AppKit's
+/// `performKeyEquivalent:` never intercepts them ahead of SDL3's `SDL_EVENT_KEY_DOWN`.
+pub fn macos_standard_selector(command: u32) ?[*:0]const u8 {
+    if (command == Command.quit.id()) return "terminate:";
+    return null;
+}
+
+/// Resolved AppKit item binding for a leaf `Node`.
+pub const MacosItemBinding = struct {
+    action_sel: ?[*:0]const u8,
+    shortcut: MacosShortcut,
+    enabled: bool,
+};
+
+/// Resolves the AppKit action selector, key equivalent, and enabled state for a leaf `Node`.
+/// Items without an AppKit action selector (`action_sel == null`) receive an empty key
+/// equivalent, zero modifier mask, and `enabled = false` so `performKeyEquivalent:` cannot
+/// swallow in-app shortcuts when `NSMenu.autoenablesItems` is disabled.
+pub fn macos_item_binding(node: Node) MacosItemBinding {
+    const action_sel = macos_standard_selector(node.command);
+    if (action_sel == null) {
+        return .{
+            .action_sel = null,
+            .shortcut = .{},
+            .enabled = false,
+        };
+    }
+    return .{
+        .action_sel = action_sel,
+        .shortcut = format_macos_shortcut(node.shortcut),
+        .enabled = node.enabled,
+    };
+}
 /// Closed set of supported native OS menu bar backends.
 pub const Backend = enum(u8) {
     macos_nsmenu,
@@ -711,7 +852,7 @@ pub const Bridge = struct {
     pub fn init(backend: Backend, headless: bool) Bridge {
         return .{
             .backend = backend,
-            .headless = headless,
+            .headless = headless or env_is_headless(),
         };
     }
 
@@ -721,6 +862,13 @@ pub const Bridge = struct {
             bridge.linux_last_layout = null;
         }
         if (comptime builtin.os.tag == .macos) {
+            if (!bridge.headless) {
+                if (MacosObjc.shared_application()) |app| {
+                    if (MacosObjc.send_obj(app, "mainMenu")) |existing| {
+                        MacosObjc.remove_managed_items(existing);
+                    }
+                }
+            }
             if (bridge.macos_main_menu) |menu_ptr| {
                 MacosObjc.release(menu_ptr);
                 bridge.macos_main_menu = null;
@@ -768,7 +916,7 @@ pub const Bridge = struct {
                 .revision = bridge.revision,
             };
         }
-        if (bridge.headless) {
+        if (bridge.headless or env_is_headless()) {
             bridge.items_synced = count;
             return .{
                 .backend = bridge.backend,
@@ -808,19 +956,32 @@ pub const Bridge = struct {
                 .revision = bridge.revision,
             };
         };
-        const main_menu = MacosObjc.build_menu_bar(roots) orelse {
-            return .{
-                .backend = .macos_nsmenu,
-                .status = .noop,
-                .items_synced = count,
-                .revision = bridge.revision,
+        if (MacosObjc.send_obj(app, "mainMenu")) |existing| {
+            MacosObjc.remove_managed_items(existing);
+            for (roots) |root| {
+                MacosObjc.append_top_level_node(existing, root);
+            }
+            // Drop any +1 ownership from an earlier fallback `build_menu_bar` call:
+            // `NSApp.mainMenu` already retains `existing` independently.
+            if (bridge.macos_main_menu) |prev| {
+                MacosObjc.release(prev);
+                bridge.macos_main_menu = null;
+            }
+        } else {
+            const main_menu = MacosObjc.build_menu_bar(roots) orelse {
+                return .{
+                    .backend = .macos_nsmenu,
+                    .status = .noop,
+                    .items_synced = count,
+                    .revision = bridge.revision,
+                };
             };
-        };
-        MacosObjc.send_set_obj(app, "setMainMenu:", main_menu);
-        if (bridge.macos_main_menu) |prev| {
-            MacosObjc.release(prev);
+            MacosObjc.send_set_obj(app, "setMainMenu:", main_menu);
+            if (bridge.macos_main_menu) |prev| {
+                MacosObjc.release(prev);
+            }
+            bridge.macos_main_menu = main_menu;
         }
-        bridge.macos_main_menu = main_menu;
         bridge.revision += 1;
         bridge.items_synced = count;
         return .{
@@ -952,11 +1113,21 @@ const MacosObjc = if (builtin.os.tag == .macos) struct {
         f(target, sel_registerName(sel), arg);
     }
 
+    fn send_isize(target: *anyopaque, sel: [*:0]const u8) isize {
+        const f: *const fn (*anyopaque, *anyopaque) callconv(.c) isize = @ptrCast(&objc_msgSend);
+        return f(target, sel_registerName(sel));
+    }
+
+    fn send_obj_isize(target: *anyopaque, sel: [*:0]const u8, arg: isize) ?*anyopaque {
+        const f: *const fn (*anyopaque, *anyopaque, isize) callconv(.c) ?*anyopaque =
+            @ptrCast(&objc_msgSend);
+        return f(target, sel_registerName(sel), arg);
+    }
+
     fn release(obj: *anyopaque) void {
         const f: *const fn (*anyopaque, *anyopaque) callconv(.c) void = @ptrCast(&objc_msgSend);
         f(obj, sel_registerName("release"));
     }
-
     fn shared_application() ?*anyopaque {
         const cls = objc_getClass("NSApplication") orelse return null;
         return send_obj(cls, "sharedApplication");
@@ -998,7 +1169,11 @@ const MacosObjc = if (builtin.os.tag == .macos) struct {
         return menu;
     }
 
-    fn new_menu_item(title: []const u8, key_equiv: []const u8) ?*anyopaque {
+    fn new_menu_item(
+        title: []const u8,
+        key_equiv: []const u8,
+        action_sel: ?[*:0]const u8,
+    ) ?*anyopaque {
         const cls = objc_getClass("NSMenuItem") orelse return null;
         const alloc_obj = send_obj(cls, "alloc") orelse return null;
         const ns_title = ns_string(title) orelse {
@@ -1018,11 +1193,12 @@ const MacosObjc = if (builtin.os.tag == .macos) struct {
             ?*anyopaque,
             *anyopaque,
         ) callconv(.c) ?*anyopaque = @ptrCast(&objc_msgSend);
+        const sel_ptr: ?*anyopaque = if (action_sel) |sel| sel_registerName(sel) else null;
         return init_fn(
             alloc_obj,
             sel_registerName("initWithTitle:action:keyEquivalent:"),
             ns_title,
-            null,
+            sel_ptr,
             ns_key,
         );
     }
@@ -1030,22 +1206,43 @@ const MacosObjc = if (builtin.os.tag == .macos) struct {
     fn build_menu_bar(roots: []const Node) ?*anyopaque {
         const bar = new_menu("") orelse return null;
         for (roots) |root| {
-            append_node(bar, root);
+            append_top_level_node(bar, root);
         }
         return bar;
     }
 
+    fn remove_managed_items(bar: *anyopaque) void {
+        const count = send_isize(bar, "numberOfItems");
+        var i: isize = count - 1;
+        while (i >= 0) : (i -= 1) {
+            const item = send_obj_isize(bar, "itemAtIndex:", i) orelse continue;
+            if (send_isize(item, "tag") == MACOS_MANAGED_MENU_TAG) {
+                send_set_isize(bar, "removeItemAtIndex:", i);
+            }
+        }
+    }
+
+    fn append_top_level_node(bar: *anyopaque, node: Node) void {
+        append_node_tagged(bar, node, MACOS_MANAGED_MENU_TAG);
+    }
+
     fn append_node(parent_menu: *anyopaque, node: Node) void {
+        append_node_tagged(parent_menu, node, null);
+    }
+
+    fn append_node_tagged(parent_menu: *anyopaque, node: Node, tag_override: ?isize) void {
         switch (node.kind) {
             .separator => {
                 const cls = objc_getClass("NSMenuItem") orelse return;
                 const sep = send_obj(cls, "separatorItem") orelse return;
+                if (tag_override) |tag| send_set_isize(sep, "setTag:", tag);
                 send_set_obj(parent_menu, "addItem:", sep);
             },
             .submenu => {
-                const item = new_menu_item(node.label, "") orelse return;
+                const item = new_menu_item(node.label, "", null) orelse return;
                 defer release(item);
                 send_set_bool(item, "setEnabled:", node.enabled);
+                if (tag_override) |tag| send_set_isize(item, "setTag:", tag);
                 const sub = new_menu(node.label) orelse return;
                 defer release(sub);
                 for (node.children) |child| {
@@ -1055,19 +1252,27 @@ const MacosObjc = if (builtin.os.tag == .macos) struct {
                 send_set_obj(parent_menu, "addItem:", item);
             },
             .action, .check => {
-                const sc = format_macos_shortcut(node.shortcut);
-                const item = new_menu_item(node.label, sc.key_equivalent()) orelse return;
+                const binding = macos_item_binding(node);
+                const item = new_menu_item(
+                    node.label,
+                    binding.shortcut.key_equivalent(),
+                    binding.action_sel,
+                ) orelse return;
                 defer release(item);
-                if (sc.modifier_mask != 0) {
-                    send_set_usize(item, "setKeyEquivalentModifierMask:", sc.modifier_mask);
+                if (binding.action_sel != null and binding.shortcut.modifier_mask != 0) {
+                    send_set_usize(
+                        item,
+                        "setKeyEquivalentModifierMask:",
+                        binding.shortcut.modifier_mask,
+                    );
                 }
-                send_set_bool(item, "setEnabled:", node.enabled);
+                send_set_bool(item, "setEnabled:", binding.enabled);
                 const state: isize = if (node.kind == .check and node.checked)
                     MACOS_STATE_ON
                 else
                     MACOS_STATE_OFF;
                 send_set_isize(item, "setState:", state);
-                send_set_isize(item, "setTag:", @intCast(node.command));
+                send_set_isize(item, "setTag:", tag_override orelse @intCast(node.command));
                 send_set_obj(parent_menu, "addItem:", item);
             },
         }
@@ -1503,5 +1708,81 @@ test "native_menu: headless bridge suppresses OS calls across all backends" {
         } else {
             try std.testing.expectEqual(SyncStatus.suppressed_headless, res.status);
         }
+    }
+}
+test "native_menu: env_is_headless parity via is_headless_from_env" {
+    try std.testing.expect(!is_headless_from_env(.macos, .{}));
+    try std.testing.expect(!is_headless_from_env(.windows, .{}));
+    try std.testing.expect(is_headless_from_env(.macos, .{ .ymir_headless = "1" }));
+    try std.testing.expect(is_headless_from_env(.windows, .{ .ci = "true" }));
+    try std.testing.expect(is_headless_from_env(.linux, .{}));
+    try std.testing.expect(!is_headless_from_env(.linux, .{ .display = ":0" }));
+    try std.testing.expect(!is_headless_from_env(.linux, .{ .wayland_display = "wayland-0" }));
+    try std.testing.expect(is_headless_from_env(.linux, .{ .display = ":0", .ci = "1" }));
+}
+
+test "native_menu: default Ymir menu descriptors sync cleanly in headless mode" {
+    const alloc = std.testing.allocator;
+    var desc_buf: [DEFAULT_YMIR_DESCRIPTORS_MAX]MenuDescriptor = undefined;
+    const descs = try describe_default_menus(&desc_buf);
+    try std.testing.expect(descs.len >= 14);
+
+    var bridge = Bridge.init(Backend.native(), true);
+    defer bridge.deinit(alloc);
+
+    const res = try bridge.sync_descriptors(alloc, descs, null);
+    try std.testing.expectEqual(Backend.native(), res.backend);
+    try std.testing.expectEqual(descs.len, res.items_synced);
+    if (Backend.native() == .noop) {
+        try std.testing.expectEqual(SyncStatus.noop, res.status);
+    } else {
+        try std.testing.expectEqual(SyncStatus.suppressed_headless, res.status);
+    }
+}
+
+test "native_menu: macOS selector and item binding prevent Cmd+W and in-app shortcut interception" {
+    // Only Quit maps to AppKit's standard `terminate:` selector.
+    const quit_sel = macos_standard_selector(Command.quit.id()) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("terminate:", std.mem.span(quit_sel));
+
+    const quit_binding = macos_item_binding(.{
+        .kind = .action,
+        .label = "Quit",
+        .shortcut = "Primary+Q",
+        .command = Command.quit.id(),
+        .enabled = true,
+    });
+    try std.testing.expect(quit_binding.action_sel != null);
+    try std.testing.expectEqualStrings("q", quit_binding.shortcut.key_equivalent());
+    try std.testing.expectEqual(MACOS_MOD_COMMAND, quit_binding.shortcut.modifier_mask);
+    try std.testing.expect(quit_binding.enabled);
+
+    // Close Window (Cmd+W) and all in-app commands must NOT bind selectors or key equivalents
+    // in NSMenu, so AppKit's performKeyEquivalent: never steals them from SDL3.
+    const in_app_cases = [_]struct { cmd: Command, label: []const u8, shortcut: []const u8 }{
+        .{ .cmd = .close_window, .label = "Close Window", .shortcut = "Primary+W" },
+        .{ .cmd = .new_session, .label = "New Session", .shortcut = "Primary+Shift+N" },
+        .{ .cmd = .copy, .label = "Copy", .shortcut = "Primary+C" },
+        .{ .cmd = .paste, .label = "Paste", .shortcut = "Primary+V" },
+        .{ .cmd = .select_all, .label = "Select All", .shortcut = "Primary+A" },
+        .{ .cmd = .toggle_sidebar, .label = "Toggle Sidebar", .shortcut = "Primary+B" },
+        .{ .cmd = .toggle_right_panel, .label = "Toggle Right Panel", .shortcut = "Primary+D" },
+        .{ .cmd = .command_palette, .label = "Command Palette", .shortcut = "Primary+K" },
+        .{ .cmd = .settings, .label = "Settings", .shortcut = "Primary+," },
+    };
+    for (in_app_cases) |case| {
+        try std.testing.expect(macos_standard_selector(case.cmd.id()) == null);
+        const binding = macos_item_binding(.{
+            .kind = .action,
+            .label = case.label,
+            .shortcut = case.shortcut,
+            .command = case.cmd.id(),
+            .enabled = true,
+        });
+        try std.testing.expect(binding.action_sel == null);
+        try std.testing.expectEqualStrings("", binding.shortcut.key_equivalent());
+        try std.testing.expectEqual(@as(usize, 0), binding.shortcut.modifier_mask);
+        try std.testing.expect(!binding.enabled);
     }
 }
