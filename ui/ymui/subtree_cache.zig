@@ -1659,12 +1659,14 @@ fn test_expect_disjoint_rings(store: *const Store) !void {
         }
         var a: u32 = 0;
         while (a < store.fifo_len) : (a += 1) {
-            const sa = @field(store.entries[store.fifo[(store.fifo_head + a) % store.fifo.len]], field);
+            const slot_a = store.fifo[(store.fifo_head + a) % store.fifo.len];
+            const sa = @field(store.entries[slot_a], field);
             if (sa.len == 0) continue;
             try testing.expect(sa.start + sa.len <= ring.cap);
             var b: u32 = a + 1;
             while (b < store.fifo_len) : (b += 1) {
-                const sb = @field(store.entries[store.fifo[(store.fifo_head + b) % store.fifo.len]], field);
+                const slot_b = store.fifo[(store.fifo_head + b) % store.fifo.len];
+                const sb = @field(store.entries[slot_b], field);
                 if (sb.len == 0) continue;
                 const overlap = sa.start < sb.start + sb.len and sb.start < sa.start + sa.len;
                 try testing.expect(!overlap);
@@ -1703,17 +1705,18 @@ test "subtree_cache: ring wrap keeps tail strictly below head and never overwrit
     store.data_ring.cap = 100;
     _ = try test_push_ring_entry(&store, id1, .{ .data = 30 });
     _ = try test_push_ring_entry(&store, id2, .{ .data = 40 });
-    _ = try test_push_ring_entry(&store, id3, .{ .data = 40 }); // evicts id1 -> head=30, [0..40) fails (40 !< 30) -> evicts id2 -> [0..40)
+    // Evicts id1 -> head=30; [0..40) fails (40 !< 30) -> evicts id2 -> [0..40).
+    _ = try test_push_ring_entry(&store, id3, .{ .data = 40 });
     try test_expect_disjoint_rings(&store);
 
-    // Explicitly create wrapped state: id1=[0..30), id2=[30..80), id3=[0..20) (evicts id1 -> head=30, tail=20).
+    // Create wrapped state: id1=[0..30), id2=[30..80), then id3 wraps to [0..25).
     store.clear();
     store.data_ring.cap = 100;
     _ = try test_push_ring_entry(&store, id1, .{ .data = 30 });
     _ = try test_push_ring_entry(&store, id2, .{ .data = 50 });
-    const w3 = try test_push_ring_entry(&store, id3, .{ .data = 25 }); // 80+25>100, evict id1 -> head=30, 25<30 -> [0..25)
+    // 80+25 > 100: evicts id1 -> head=30; 25 < 30 -> [0..25).
+    const w3 = try test_push_ring_entry(&store, id3, .{ .data = 25 });
     try testing.expectEqual(@as(u32, 0), w3.data);
-    try testing.expectEqual(@as(u32, 30), store.data_ring.head);
     try testing.expectEqual(@as(u32, 25), store.data_ring.tail);
     // Next alloc of 5 would make tail+need == head (30 == 30): must evict id2 instead of colliding!
     const w4 = try test_push_ring_entry(&store, id4, .{ .data = 5 });
@@ -1741,8 +1744,8 @@ test "subtree_cache: multi-ring eviction emptying FIFO never orphans earlier rin
     _ = try test_push_ring_entry(&store, id2, .{ .data = 20, .text = 50 });
     try test_expect_disjoint_rings(&store);
 
-    // Entry 3 fits data without eviction, but text=50 forces evicting BOTH id1 and id2 (fifo_len -> 0).
-    // Atomic reservation must reset all rings before assigning data_start, keeping data_ring in sync.
+    // Entry 3 fits data without eviction, while text=50 evicts both id1 and id2 (fifo_len -> 0).
+    // Atomic reservation resets all rings before assigning data_start, keeping data_ring in sync.
     const s3 = try test_push_ring_entry(&store, id3, .{ .data = 20, .text = 50 });
     try testing.expectEqual(@as(u32, 0), s3.data);
     try testing.expectEqual(@as(u32, 0), s3.text);

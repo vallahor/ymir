@@ -3220,15 +3220,24 @@ test "sidebar cache: focus toggle updates selected row cursor title color withou
     // Warm L3 cache on two frames with composer focused.
     try s.frame();
     try s.frame();
-    try T.expectEqual(@as(?ymui.command.ColorToken, .text), row_title_color(s.ctx, "Beta Session"));
+    try T.expectEqual(
+        @as(?ymui.command.ColorToken, .text),
+        row_title_color(s.ctx, "Beta Session"),
+    );
 
     // Move keyboard focus to sidebar programmatically (no pointer event on Beta Session).
     s.app.focus = .sidebar;
     try s.frame();
-    try T.expectEqual(@as(?ymui.command.ColorToken, .strong), row_title_color(s.ctx, "Beta Session"));
+    try T.expectEqual(
+        @as(?ymui.command.ColorToken, .strong),
+        row_title_color(s.ctx, "Beta Session"),
+    );
     // Warm focused state in L3, then return focus to composer.
     try s.frame();
     s.app.focus = .composer;
     try s.frame();
-    try T.expectEqual(@as(?ymui.command.ColorToken, .text), row_title_color(s.ctx, "Beta Session"));
+    try T.expectEqual(
+        @as(?ymui.command.ColorToken, .text),
+        row_title_color(s.ctx, "Beta Session"),
+    );
 }

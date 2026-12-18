@@ -7599,7 +7599,7 @@ test "timeline unseen: the divider counts each edited file once" {
     );
 }
 
-test "timeline TurnSelCache: overflow rejects caching and reset forces L3 miss instead of dropping runs" {
+test "timeline TurnSelCache: overflow rejects caching and reset forces L3 miss" {
     const testing = std.testing;
     const gpa = testing.allocator;
 
