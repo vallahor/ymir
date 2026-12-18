@@ -897,6 +897,11 @@ pub const Context = struct {
         return subtree_cache.cached(ctx, key, body, args);
     }
 
+    /// Invalidates any cached Layer 3 entry and aborts any pending in-frame record for `id`.
+    pub fn invalidate_subtree(ctx: *Context, id: Id) void {
+        ctx.subtrees.invalidate(id);
+    }
+
     pub fn levi_stats(ctx: *const Context) levi.StoreStats {
         return ctx.levi_frame.store.stats();
     }

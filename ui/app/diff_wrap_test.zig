@@ -332,3 +332,55 @@ test "diff wrap: resize rewraps rows and hover plus stays on first visual row" {
     _ = try t.settle(ctx, &screen);
     try testing.expectEqual(narrow_h, (try box_of(ctx, "diff_line_2")).height);
 }
+
+fn count_selection_rects(ctx: *const Context) usize {
+    var count: usize = 0;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .rectangle or cmd.data == .none) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        if (data.color == .text_selection) count += 1;
+    }
+    return count;
+}
+
+test "diff cache: char-range selection update and clear invalidate L3 cached row" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    try screen.view.load_ordered(&.{
+        .{ .path = "src/wrap.zig", .add = 1, .del = 1, .patch = WRAP_PATCH },
+    }, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 900, .height = 400 }, 1));
+    defer t.deinit();
+
+    // Warm the L3 cache across two frames with no selection.
+    _ = try t.settle(ctx, &screen);
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.subtree_cache_stats().frame_hits > 0);
+    const base_sel_rects = count_selection_rects(ctx);
+
+    // Apply a char-range selection programmatically (no pointer event on row 2).
+    screen.view.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 2, .byte = 0 },
+        .end = .{ .row = 2, .byte = 18 },
+        .lines = false,
+        .dragging = false,
+    };
+    _ = try t.settle(ctx, &screen);
+    const sel_rects_warm = count_selection_rects(ctx);
+    try testing.expect(sel_rects_warm > base_sel_rects);
+    // Warm the selected state in L3 too.
+    _ = try t.settle(ctx, &screen);
+
+    // Clear the selection programmatically (no pointer event) and confirm highlight disappears.
+    screen.view.body.selection = null;
+    _ = try t.settle(ctx, &screen);
+    const cleared_rects_warm = count_selection_rects(ctx);
+    ctx.set_cache_bypass(true);
+    _ = try t.settle(ctx, &screen);
+    const cleared_rects_cold = count_selection_rects(ctx);
+    try testing.expectEqual(cleared_rects_cold, cleared_rects_warm);
+    try testing.expectEqual(base_sel_rects, cleared_rects_warm);
+}

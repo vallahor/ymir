@@ -1069,14 +1069,21 @@ pub const Body = struct {
         hasher.update(std.mem.asBytes(&opts.side));
         hasher.update(std.mem.asBytes(&marked));
         hasher.update(std.mem.asBytes(&line_selected));
+        const has_selected = selected != null;
+        hasher.update(std.mem.asBytes(&has_selected));
+        if (selected) |range| hasher.update(std.mem.asBytes(&range));
         hasher.update(std.mem.asBytes(&gutter));
         hasher.update(std.mem.asBytes(&total_height));
         hasher.update(std.mem.asBytes(&g));
+        const has_width = opts.width != null;
+        hasher.update(std.mem.asBytes(&has_width));
         if (opts.width) |w| hasher.update(std.mem.asBytes(&w));
         hasher.update(std.mem.asBytes(&opts.marks.hits.len));
         if (opts.marks.hits.len > 0) {
             hasher.update(std.mem.sliceAsBytes(opts.marks.hits));
         }
+        const has_current = opts.marks.current != null;
+        hasher.update(std.mem.asBytes(&has_current));
         if (opts.marks.current) |cur| hasher.update(std.mem.asBytes(&cur));
         const DrawArgs = struct {
             tag: []const u8,

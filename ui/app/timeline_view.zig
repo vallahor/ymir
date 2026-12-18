@@ -639,9 +639,9 @@ pub const Choices = struct {
 /// Bounded zero-allocation replay cache of `Selection.Run` and skip IDs emitted by Layer 3
 /// cached turns so `selection.input_with_skips` sees exact text runs and chip skips on every frame.
 const TurnSelCache = struct {
-    const SLOTS = 64;
-    const RUNS_CAP = 512;
-    const SKIPS_CAP = 128;
+    const SLOTS = 128;
+    const RUNS_CAP = 1024;
+    const SKIPS_CAP = 256;
 
     const Slot = struct {
         id: ymui.Id = .none,
@@ -673,14 +673,23 @@ const TurnSelCache = struct {
         return null;
     }
 
+    fn evict_id(c: *TurnSelCache, id: ymui.Id) void {
+        for (&c.slots) |*s| {
+            if (s.id == id) s.id = .none;
+        }
+    }
+
     fn record(
         c: *TurnSelCache,
         id: ymui.Id,
         version: u64,
         runs: []const Selection.Run,
         skips: []const ymui.Id,
-    ) void {
-        if (runs.len > RUNS_CAP / 2 or skips.len > SKIPS_CAP / 2) return;
+    ) bool {
+        if (runs.len > RUNS_CAP / 2 or skips.len > SKIPS_CAP / 2) {
+            c.evict_id(id);
+            return false;
+        }
         const r_len: u16 = @intCast(runs.len);
         const s_len: u16 = @intCast(skips.len);
         if (c.run_cursor + r_len > RUNS_CAP) {
@@ -713,7 +722,7 @@ const TurnSelCache = struct {
                     .skip_start = s_start,
                     .skip_len = s_len,
                 };
-                return;
+                return true;
             }
         }
         c.slots[c.next_slot] = .{
@@ -725,6 +734,7 @@ const TurnSelCache = struct {
             .skip_len = s_len,
         };
         c.next_slot = (c.next_slot + 1) % SLOTS;
+        return true;
     }
 
     fn invalidate_run_range(c: *TurnSelCache, start: u16, end: u16) void {
@@ -748,7 +758,7 @@ const TurnSelCache = struct {
     }
 
     fn replay(c: *const TurnSelCache, sel: *Selection, id: ymui.Id, version: u64) void {
-        const s = c.find(id, version) orelse return;
+        const s = c.find(id, version).?;
         for (c.runs[s.run_start..][0..s.run_len]) |r| sel.add_run(r);
         for (c.skips[s.skip_start..][0..s.skip_len]) |sk| sel.add_skip(sk);
     }
@@ -6642,9 +6652,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         turn_end: u32,
                         row_next_start: u32,
                         shift_width: f32,
+                        ran: *bool,
                     };
                     const TurnBody = struct {
                         fn run(c: *Context, a: TurnArgs) Error!void {
+                            a.ran.* = true;
                             const group = try c.make_id(@src(), .{ .number = a.row.index });
                             var body_scope = try kit.Markdown.begin_body(
                                 c,
@@ -6715,6 +6727,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                             }
                         }
                     };
+                    var turn_ran = false;
                     const turn_args: TurnArgs = .{
                         .view = view,
                         .gpa = gpa,
@@ -6726,11 +6739,15 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         .turn_end = turn_end,
                         .row_next_start = row_next_start,
                         .shift_width = shift_width,
+                        .ran = &turn_ran,
                     };
                     if (!selecting_or_mouse and !finding and vis_count <= 24) {
-                        const hits_before = ctx.subtree_cache_stats().frame_hits;
+                        if (view.turn_sel_cache.find(turn_cache_id, turn_ver) == null) {
+                            ctx.invalidate_subtree(turn_cache_id);
+                        }
                         const runs_before = view.selection.count;
                         const skips_before = view.selection.skip_count;
+                        const skips_full_before = view.selection.skips_full;
                         try titan.cached(ctx, .{
                             .id = turn_cache_id,
                             .version = turn_ver,
@@ -6739,15 +6756,20 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                                 .avail_height = .max_content,
                             },
                         }, TurnBody.run, .{turn_args});
-                        if (ctx.subtree_cache_stats().frame_hits > hits_before) {
+                        if (!turn_ran) {
                             view.turn_sel_cache.replay(&view.selection, turn_cache_id, turn_ver);
                         } else {
-                            view.turn_sel_cache.record(
+                            const truncated = view.selection.count == view.selection.runs.len or
+                                (!skips_full_before and view.selection.skips_full);
+                            if (truncated or !view.turn_sel_cache.record(
                                 turn_cache_id,
                                 turn_ver,
                                 view.selection.runs[runs_before..view.selection.count],
                                 view.selection.skips[skips_before..view.selection.skip_count],
-                            );
+                            )) {
+                                view.turn_sel_cache.evict_id(turn_cache_id);
+                                ctx.invalidate_subtree(turn_cache_id);
+                            }
                         }
                     } else {
                         try TurnBody.run(ctx, turn_args);
@@ -6842,9 +6864,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         trail_actions: bool,
                         tz_offset_s: ?i64,
                         session: ?[]const u8,
+                        ran: *bool,
                     };
                     const UserBubbleBody = struct {
                         fn run(c: *Context, a: UserBubbleArgs) Error!void {
+                            a.ran.* = true;
                             try bubble(
                                 a.view,
                                 a.gpa,
@@ -6867,9 +6891,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                             );
                         }
                     };
-                    const hits_before = ctx.subtree_cache_stats().frame_hits;
+                    if (view.turn_sel_cache.find(user_cache_id, user_ver) == null) {
+                        ctx.invalidate_subtree(user_cache_id);
+                    }
+                    var user_ran = false;
                     const runs_before = view.selection.count;
                     const skips_before = view.selection.skip_count;
+                    const skips_full_before = view.selection.skips_full;
                     try titan.cached(ctx, .{
                         .id = user_cache_id,
                         .version = user_ver,
@@ -6892,16 +6920,22 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         .trail_actions = trail_actions,
                         .tz_offset_s = options.tz_offset_s,
                         .session = options.session,
+                        .ran = &user_ran,
                     }});
-                    if (ctx.subtree_cache_stats().frame_hits > hits_before) {
+                    if (!user_ran) {
                         view.turn_sel_cache.replay(&view.selection, user_cache_id, user_ver);
                     } else {
-                        view.turn_sel_cache.record(
+                        const truncated = view.selection.count == view.selection.runs.len or
+                            (!skips_full_before and view.selection.skips_full);
+                        if (truncated or !view.turn_sel_cache.record(
                             user_cache_id,
                             user_ver,
                             view.selection.runs[runs_before..view.selection.count],
                             view.selection.skips[skips_before..view.selection.skip_count],
-                        );
+                        )) {
+                            view.turn_sel_cache.evict_id(user_cache_id);
+                            ctx.invalidate_subtree(user_cache_id);
+                        }
                     }
                 } else {
                     try bubble(
@@ -7563,6 +7597,75 @@ test "timeline unseen: the divider counts each edited file once" {
         "New since last view — 1 turn · 1 file changed · 1 failed",
         format_timeline_unseen(&buf, &timeline, 0, 0),
     );
+}
+
+test "timeline TurnSelCache: overflow rejects caching and reset forces L3 miss instead of dropping runs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // Overflowing RUNS_CAP / 2 returns false and evicts any prior slot for the same id.
+    var cache: TurnSelCache = .{};
+    const id_a = ymui.id.make(.none, @src(), .{ .number = 1 });
+    var small_runs: [2]Selection.Run = .{
+        .{ .box = id_a, .start = .{ .row = .of(0), .revision = 1, .byte = 0 }, .end = 3 },
+        .{ .box = id_a, .start = .{ .row = .of(0), .revision = 1, .byte = 3 }, .end = 6 },
+    };
+    try testing.expect(cache.record(id_a, 10, &small_runs, &.{}));
+    try testing.expect(cache.find(id_a, 10) != null);
+    var big_runs: [TurnSelCache.RUNS_CAP / 2 + 1]Selection.Run = undefined;
+    @memset(&big_runs, small_runs[0]);
+    try testing.expect(!cache.record(id_a, 11, &big_runs, &.{}));
+    try testing.expect(cache.find(id_a, 10) == null);
+    try testing.expect(cache.find(id_a, 11) == null);
+
+    // End-to-end: after warming a turn in L3, clearing TurnSelCache must still populate runs.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const json = "{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":2},\"items\":[" ++
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"hello cached turn\"}}," ++
+        "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"answer line for selection cache\"}}]}";
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{
+        .ignore_unknown_fields = true,
+    });
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try timeline.load(arena.allocator(), snapshot);
+
+    var view: View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 500 }, 1));
+    defer t.deinit();
+
+    const Harness = struct {
+        view: *View,
+        timeline: *const Timeline,
+        pub fn run(h: *@This(), c: *Context) Error!void {
+            _ = try draw(h.view, gpa, h.timeline, c, .{
+                .lines = 25,
+                .focused = true,
+                .open = true,
+                .width = c.metrics.size.width,
+            });
+        }
+    };
+    var h: Harness = .{ .view = &view, .timeline = &timeline };
+    // Warm L3 cache over 3 frames so turns are recorded and hitting.
+    _ = try t.settle(ctx, &h);
+    _ = try t.settle(ctx, &h);
+    _ = try t.settle(ctx, &h);
+    const warm_runs = view.selection.count;
+    try testing.expect(warm_runs > 0);
+    try testing.expect(ctx.subtree_cache_stats().frame_hits > 0);
+
+    // Simulate TurnSelCache ring churn / eviction while L3 still retains the cached turns.
+    view.turn_sel_cache.reset();
+    _ = try t.settle(ctx, &h);
+    try testing.expectEqual(warm_runs, view.selection.count);
 }
 
 /// Left presses on drawn `.work` and `.turn_fold` rows (in the last layout) toggle them directly

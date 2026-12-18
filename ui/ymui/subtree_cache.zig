@@ -109,6 +109,61 @@ const RingCursor = struct {
         self.head = 0;
         self.tail = 0;
     }
+
+    fn can_fit(self: *const RingCursor, need: u32, fifo_empty: bool) bool {
+        if (need == 0) return true;
+        if (need > self.cap / 2) return false;
+        if (fifo_empty) return true;
+        if (self.tail >= self.head) {
+            if (self.tail + need <= self.cap) return true;
+            // Wrap to 0: keep tail strictly below head so tail == head never aliases full.
+            return need < self.head;
+        }
+        return self.tail + need < self.head;
+    }
+
+    fn alloc_checked(self: *RingCursor, need: u32, fifo_empty: bool) u32 {
+        if (need == 0) return self.tail;
+        if (fifo_empty) {
+            self.head = 0;
+            self.tail = need;
+            return 0;
+        }
+        if (self.tail >= self.head) {
+            if (self.tail + need <= self.cap) {
+                const start = self.tail;
+                self.tail = start + need;
+                return start;
+            }
+            assert(need < self.head);
+            self.tail = need;
+            return 0;
+        }
+        assert(self.tail + need < self.head);
+        const start = self.tail;
+        self.tail = start + need;
+        return start;
+    }
+};
+
+const RingNeeds = struct {
+    data: u32 = 0,
+    cmd: u32 = 0,
+    hit: u32 = 0,
+    stop: u32 = 0,
+    probe: u32 = 0,
+    state: u32 = 0,
+    text: u32 = 0,
+};
+
+const RingStarts = struct {
+    data: u32,
+    cmd: u32,
+    hit: u32,
+    stop: u32,
+    probe: u32,
+    state: u32,
+    text: u32,
 };
 
 const SubtreeEntry = struct {
@@ -640,34 +695,46 @@ pub const Store = struct {
         self.text_ring.head = oldest.text_span.start;
     }
 
-    fn ring_alloc(self: *Store, ring: *RingCursor, need: u32) ?u32 {
-        if (need == 0) return ring.tail;
-        if (need > ring.cap / 2) return null;
+    /// Evicts oldest FIFO entries until a slot is free and all 7 rings can fit simultaneously,
+    /// then advances every ring cursor atomically so no later eviction can reset an earlier ring.
+    fn reserve_rings(self: *Store, needs: RingNeeds) ?RingStarts {
         while (true) {
-            if (self.fifo_len == 0) {
-                ring.head = 0;
-                ring.tail = need;
-                return 0;
+            const empty = self.fifo_len == 0;
+            if (self.free_len > 0 and
+                self.data_ring.can_fit(needs.data, empty) and
+                self.cmd_ring.can_fit(needs.cmd, empty) and
+                self.hit_ring.can_fit(needs.hit, empty) and
+                self.stop_ring.can_fit(needs.stop, empty) and
+                self.probe_ring.can_fit(needs.probe, empty) and
+                self.state_ring.can_fit(needs.state, empty) and
+                self.text_ring.can_fit(needs.text, empty))
+            {
+                break;
             }
-            if (ring.tail >= ring.head) {
-                if (ring.tail + need <= ring.cap) {
-                    const start = ring.tail;
-                    ring.tail = start + need;
-                    return start;
-                }
-                // Wrap to 0: need [0..need) to stay strictly below head.
-                if (need <= ring.head) {
-                    ring.tail = need;
-                    return 0;
-                }
-            } else {
-                if (ring.tail + need <= ring.head) {
-                    const start = ring.tail;
-                    ring.tail = start + need;
-                    return start;
-                }
-            }
+            if (empty) return null;
             self.evict_oldest();
+        }
+        const empty = self.fifo_len == 0;
+        return .{
+            .data = self.data_ring.alloc_checked(needs.data, empty),
+            .cmd = self.cmd_ring.alloc_checked(needs.cmd, empty),
+            .hit = self.hit_ring.alloc_checked(needs.hit, empty),
+            .stop = self.stop_ring.alloc_checked(needs.stop, empty),
+            .probe = self.probe_ring.alloc_checked(needs.probe, empty),
+            .state = self.state_ring.alloc_checked(needs.state, empty),
+            .text = self.text_ring.alloc_checked(needs.text, empty),
+        };
+    }
+
+    /// Forces the next lookup for `id` to miss (without mutating FIFO/rings mid-frame)
+    /// and aborts any pending in-frame record for `id`.
+    pub fn invalidate(self: *Store, id: Id) void {
+        if (id == .none) return;
+        if (self.lookup_slot(id)) |slot| {
+            self.entries[slot].bypass_next = true;
+        }
+        for (self.records[0..self.records_len]) |*rec| {
+            if (rec.id == id) rec.aborted = true;
         }
     }
 
@@ -1212,21 +1279,24 @@ pub const Store = struct {
         if (self.lookup_slot(rec.id)) |old_slot| {
             self.invalidate_entry(old_slot, false);
         }
-        if (self.free_len == 0) {
-            self.evict_oldest();
-        }
-        if (self.free_len == 0) return;
+        // Reserve a slot and space in all 7 ring pools atomically (evicting oldest entries first).
+        const starts = self.reserve_rings(.{
+            .data = n_data,
+            .cmd = n_cmds,
+            .hit = n_hits,
+            .stop = n_stops,
+            .probe = n_probes,
+            .state = n_states,
+            .text = n_text,
+        }) orelse return;
+        const data_start = starts.data;
+        const cmd_start = starts.cmd;
+        const hit_start = starts.hit;
+        const stop_start = starts.stop;
+        const probe_start = starts.probe;
+        const state_start = starts.state;
+        const text_start = starts.text;
 
-        // Reserve space in every ring pool (evicting oldest FIFO entries as needed).
-        const data_start = self.ring_alloc(&self.data_ring, n_data) orelse return;
-        const cmd_start = self.ring_alloc(&self.cmd_ring, n_cmds) orelse return;
-        const hit_start = self.ring_alloc(&self.hit_ring, n_hits) orelse return;
-        const stop_start = self.ring_alloc(&self.stop_ring, n_stops) orelse return;
-        const probe_start = self.ring_alloc(&self.probe_ring, n_probes) orelse return;
-        const state_start = self.ring_alloc(&self.state_ring, n_states) orelse return;
-        const text_start = self.ring_alloc(&self.text_ring, n_text) orelse return;
-
-        if (self.free_len == 0) self.evict_oldest();
         self.free_len -= 1;
         const slot = self.free_slots[self.free_len];
 
@@ -1540,4 +1610,149 @@ pub fn CachedReturnError(comptime BodyFn: type) type {
         .error_union => |eu| eu.error_set || context.Error,
         else => context.Error,
     };
+}
+
+fn test_push_ring_entry(store: *Store, id: Id, needs: RingNeeds) !RingStarts {
+    const starts = store.reserve_rings(needs) orelse return error.OutOfSpace;
+    store.free_len -= 1;
+    const slot = store.free_slots[store.free_len];
+    store.entries[slot] = .{
+        .id = id,
+        .data_span = .{ .start = starts.data, .len = needs.data },
+        .cmd_span = .{ .start = starts.cmd, .len = needs.cmd },
+        .hit_span = .{ .start = starts.hit, .len = needs.hit },
+        .stop_span = .{ .start = starts.stop, .len = needs.stop },
+        .probe_span = .{ .start = starts.probe, .len = needs.probe },
+        .state_span = .{ .start = starts.state, .len = needs.state },
+        .text_span = .{ .start = starts.text, .len = needs.text },
+        .in_use = true,
+        .valid = true,
+    };
+    store.index_insert(id, slot);
+    store.fifo[store.fifo_tail] = slot;
+    store.fifo_tail = @intCast((store.fifo_tail + 1) % store.fifo.len);
+    store.fifo_len += 1;
+    store.live_count += 1;
+    return starts;
+}
+
+fn test_expect_disjoint_rings(store: *const Store) !void {
+    const testing = std.testing;
+    const rings = .{
+        .{ "data_span", store.data_ring },
+        .{ "cmd_span", store.cmd_ring },
+        .{ "hit_span", store.hit_ring },
+        .{ "stop_span", store.stop_ring },
+        .{ "probe_span", store.probe_ring },
+        .{ "state_span", store.state_ring },
+        .{ "text_span", store.text_ring },
+    };
+    inline for (rings) |pair| {
+        const field = pair[0];
+        const ring = pair[1];
+        if (store.fifo_len == 0) {
+            try testing.expectEqual(@as(u32, 0), ring.head);
+            try testing.expectEqual(@as(u32, 0), ring.tail);
+        } else {
+            const oldest = &store.entries[store.fifo[store.fifo_head]];
+            try testing.expectEqual(@field(oldest, field).start, ring.head);
+        }
+        var a: u32 = 0;
+        while (a < store.fifo_len) : (a += 1) {
+            const sa = @field(store.entries[store.fifo[(store.fifo_head + a) % store.fifo.len]], field);
+            if (sa.len == 0) continue;
+            try testing.expect(sa.start + sa.len <= ring.cap);
+            var b: u32 = a + 1;
+            while (b < store.fifo_len) : (b += 1) {
+                const sb = @field(store.entries[store.fifo[(store.fifo_head + b) % store.fifo.len]], field);
+                if (sb.len == 0) continue;
+                const overlap = sa.start < sb.start + sb.len and sb.start < sa.start + sa.len;
+                try testing.expect(!overlap);
+            }
+        }
+    }
+}
+
+test "subtree_cache: ring wrap keeps tail strictly below head and never overwrites live spans" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, 64);
+    defer store.deinit(testing.allocator);
+
+    // Shrink data_ring cap to exercise exact wrap boundaries quickly.
+    store.data_ring.cap = 100;
+    const id1 = id_file.make(.none, @src(), .{ .number = 1 });
+    const id2 = id_file.make(.none, @src(), .{ .number = 2 });
+    const id3 = id_file.make(.none, @src(), .{ .number = 3 });
+    const id4 = id_file.make(.none, @src(), .{ .number = 4 });
+    const id5 = id_file.make(.none, @src(), .{ .number = 5 });
+
+    // Fill [0..50) and [50..100).
+    _ = try test_push_ring_entry(&store, id1, .{ .data = 50 });
+    _ = try test_push_ring_entry(&store, id2, .{ .data = 50 });
+    try test_expect_disjoint_rings(&store);
+
+    // Wrap with need == 50 would hit head == 50 after evicting id1; strict `<` must also evict id2.
+    const s3 = try test_push_ring_entry(&store, id3, .{ .data = 50 });
+    try testing.expectEqual(@as(u32, 0), s3.data);
+    try testing.expect(store.lookup_slot(id1) == null);
+    try testing.expect(store.lookup_slot(id2) == null);
+    try test_expect_disjoint_rings(&store);
+
+    // Fill [0..30), [30..70), then wrap to [0..20) leaving head=30, tail=20.
+    store.clear();
+    store.data_ring.cap = 100;
+    _ = try test_push_ring_entry(&store, id1, .{ .data = 30 });
+    _ = try test_push_ring_entry(&store, id2, .{ .data = 40 });
+    _ = try test_push_ring_entry(&store, id3, .{ .data = 40 }); // evicts id1 -> head=30, [0..40) fails (40 !< 30) -> evicts id2 -> [0..40)
+    try test_expect_disjoint_rings(&store);
+
+    // Explicitly create wrapped state: id1=[0..30), id2=[30..80), id3=[0..20) (evicts id1 -> head=30, tail=20).
+    store.clear();
+    store.data_ring.cap = 100;
+    _ = try test_push_ring_entry(&store, id1, .{ .data = 30 });
+    _ = try test_push_ring_entry(&store, id2, .{ .data = 50 });
+    const w3 = try test_push_ring_entry(&store, id3, .{ .data = 25 }); // 80+25>100, evict id1 -> head=30, 25<30 -> [0..25)
+    try testing.expectEqual(@as(u32, 0), w3.data);
+    try testing.expectEqual(@as(u32, 30), store.data_ring.head);
+    try testing.expectEqual(@as(u32, 25), store.data_ring.tail);
+    // Next alloc of 5 would make tail+need == head (30 == 30): must evict id2 instead of colliding!
+    const w4 = try test_push_ring_entry(&store, id4, .{ .data = 5 });
+    try testing.expect(store.lookup_slot(id2) == null);
+    try testing.expectEqual(@as(u32, 25), w4.data);
+    // Subsequent alloc must remain strictly disjoint from id3 [0..25) and id4 [25..30).
+    _ = try test_push_ring_entry(&store, id5, .{ .data = 40 });
+    try test_expect_disjoint_rings(&store);
+}
+
+test "subtree_cache: multi-ring eviction emptying FIFO never orphans earlier ring spans" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, 64);
+    defer store.deinit(testing.allocator);
+
+    store.data_ring.cap = 200;
+    store.text_ring.cap = 100;
+    const id1 = id_file.make(.none, @src(), .{ .number = 10 });
+    const id2 = id_file.make(.none, @src(), .{ .number = 11 });
+    const id3 = id_file.make(.none, @src(), .{ .number = 12 });
+
+    // Entry 1 takes small data [0..20) and half text [0..50).
+    _ = try test_push_ring_entry(&store, id1, .{ .data = 20, .text = 50 });
+    // Entry 2 takes small data [20..40) and remaining text [50..100).
+    _ = try test_push_ring_entry(&store, id2, .{ .data = 20, .text = 50 });
+    try test_expect_disjoint_rings(&store);
+
+    // Entry 3 fits data without eviction, but text=50 forces evicting BOTH id1 and id2 (fifo_len -> 0).
+    // Atomic reservation must reset all rings before assigning data_start, keeping data_ring in sync.
+    const s3 = try test_push_ring_entry(&store, id3, .{ .data = 20, .text = 50 });
+    try testing.expectEqual(@as(u32, 0), s3.data);
+    try testing.expectEqual(@as(u32, 0), s3.text);
+    try testing.expectEqual(@as(u32, 0), store.data_ring.head);
+    try testing.expectEqual(@as(u32, 20), store.data_ring.tail);
+    try test_expect_disjoint_rings(&store);
+
+    // Another commit must allocate after id3's data span [0..20), never overwriting it.
+    const id4 = id_file.make(.none, @src(), .{ .number = 13 });
+    const s4 = try test_push_ring_entry(&store, id4, .{ .data = 20, .text = 40 });
+    try testing.expectEqual(@as(u32, 20), s4.data);
+    try test_expect_disjoint_rings(&store);
 }

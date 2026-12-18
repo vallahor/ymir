@@ -296,4 +296,5 @@ test {
     _ = @import("a11y_test.zig");
     _ = @import("levi_frame.zig");
     _ = @import("levi_frame_test.zig");
+    _ = @import("subtree_cache.zig");
 }

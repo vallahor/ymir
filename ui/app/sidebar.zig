@@ -3740,9 +3740,12 @@ fn draw_session(
         const assoc = collect_session_associations(app, index, title_or_id);
         var assoc_chip_buf: [sidebar_card.CHIP_BYTES_MAX]u8 = undefined;
         const assoc_chip = assoc.format_chip(&assoc_chip_buf);
-        const current = app.is_current(index) and app.active_subagent_tab() == null and
+        const is_current = app.is_current(index);
+        const current = is_current and app.active_subagent_tab() == null and
             !app.btw_active();
         const selected = app.selected == index and !app.btw_active();
+        const cursor = index == app.selected and frame.focused;
+        const raw_status = app.session_status(index);
         const pinned = state_file.is_pinned(app.ui_state.pinned_sessions.items, session_id);
         const collapsed = is_subagents_collapsed(app, index);
         const count = app.listed_subagent_count(index);
@@ -3766,14 +3769,20 @@ fn draw_session(
 
         var hasher = std.hash.Wyhash.init(0x5349_4445_524f_5731);
         hasher.update(session_id);
+        hasher.update(std.mem.asBytes(&index));
         hasher.update(title_or_id);
         hasher.update(reason);
         hasher.update(assoc_chip);
         hasher.update(age_str);
         hasher.update(proj_name);
         hasher.update(std.mem.asBytes(&status));
+        hasher.update(std.mem.asBytes(&raw_status));
+        hasher.update(std.mem.asBytes(&is_current));
         hasher.update(std.mem.asBytes(&current));
         hasher.update(std.mem.asBytes(&selected));
+        hasher.update(std.mem.asBytes(&cursor));
+        hasher.update(std.mem.asBytes(&frame.focused));
+        hasher.update(std.mem.asBytes(&session.has_reason));
         hasher.update(std.mem.asBytes(&pinned));
         hasher.update(std.mem.asBytes(&collapsed));
         hasher.update(std.mem.asBytes(&count));
@@ -3789,7 +3798,6 @@ fn draw_session(
         hasher.update(std.mem.asBytes(&clip_bottom));
         hasher.update(std.mem.asBytes(&row_gap));
         hasher.update(std.mem.asBytes(&sizes));
-
         const cache_id = try ctx.make_id(@src(), .{ .text = session_id });
         try titan.cached(ctx, .{
             .id = cache_id,

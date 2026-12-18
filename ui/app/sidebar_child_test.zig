@@ -3195,3 +3195,40 @@ test "sidebar pills: assoc and branch chips keep symmetric md insets at s1 and s
         try T.expectApproxEqAbs(b_left, b_right, 1.0 / density);
     }
 }
+
+fn row_title_color(ctx: *const ymui.Context, title: []const u8) ?ymui.command.ColorToken {
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const span = cmd.kind.text.text;
+        const text = ctx.text.items[span.start..][0..span.len];
+        if (std.mem.eql(u8, text, title)) return ctx.data.items[@backingInt(cmd.data)].color;
+    }
+    return null;
+}
+
+test "sidebar cache: focus toggle updates selected row cursor title color without pointer events" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "s0", .title = "Alpha Session", .status = .idle },
+        .{ .id = "s1", .title = "Beta Session", .status = .idle },
+    });
+    try s.app.set_current("s0");
+    s.app.selected = 1;
+    s.app.focus = .composer;
+
+    // Warm L3 cache on two frames with composer focused.
+    try s.frame();
+    try s.frame();
+    try T.expectEqual(@as(?ymui.command.ColorToken, .text), row_title_color(s.ctx, "Beta Session"));
+
+    // Move keyboard focus to sidebar programmatically (no pointer event on Beta Session).
+    s.app.focus = .sidebar;
+    try s.frame();
+    try T.expectEqual(@as(?ymui.command.ColorToken, .strong), row_title_color(s.ctx, "Beta Session"));
+    // Warm focused state in L3, then return focus to composer.
+    try s.frame();
+    s.app.focus = .composer;
+    try s.frame();
+    try T.expectEqual(@as(?ymui.command.ColorToken, .text), row_title_color(s.ctx, "Beta Session"));
+}
