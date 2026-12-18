@@ -456,11 +456,12 @@ const READ_SHAPES =
     "outline?} -> table (each mode has .text):\n" ++
     "  path -> {path,content,text,lines,total,first,last}: content = raw file string; .lines = " ++
     "list of raw lines (lines={a,b} is 1-based inclusive; lines={{a,b},{c,d}} reads multiple " ++
-    "ranges -> {mode,entries,text,total}, no .lines); text = N#tag refs for edits. Whole-file " ++
-    "read caps at <=800 lines / 48 KiB (check r.last < r.total; for larger files use " ++
-    "lines={{a,b},{c,d}} or tail=N (max 2000); or git{\"show\",\"HEAD:\"..p}).\n" ++
+    "ranges -> {mode,entries={{first,last,content,lines,text}},text,total}, no top-level .lines); " ++
+    "text = N#tag refs for edits. Whole-file read caps at <=800 lines / 48 KiB (check r.last < " ++
+    "r.total; for larger files use lines={{a,b},{c,d}} or tail=N (max 2000; refreshes read " ++
+    "state when un-filtered); or git{\"show\",\"HEAD:\"..p}).\n" ++
     "  paths={\"a\",\"b\"} | qid=g.qid -> {items={{path,content,text,total,first,last}},paths," ++
-    "text} (up to 400 lines each; cannot combine with lines=).\n" ++
+    "text} (up to 400 lines each; 0-hit qid -> empty items={}; cannot combine with lines=).\n" ++
     "  json=true -> {path,data,json,text} (r.data.key); jsonl=true -> {rows,items,text} " ++
     "(1 decoded object per non-blank line; r.rows[1].key; no r.jsonl).\n" ++
     "  outline=true | symbol=\"name\" | symbols={\"a\",\"b\"} -> {path,items={{name,first," ++
@@ -509,7 +510,8 @@ const CORE_QUERY =
     "lang?, ...QueryOpts} -> {rows,count,more,qid,text}: AST symbol query (skips " ++
     "comment/string noise); defs:{path,line,end_line,name,kind,enclosing,signature,text}, " ++
     "refs:{path,line,name,enclosing,kind,text}, callers:{path,line,enclosing,callee,snippet}, " ++
-    "imports:{path,line,target,kind,resolved_path}, calls:{path,line,callee,enclosing,text}.\n" ++
+    "imports:{path,line,target,kind,resolved_path}, calls:{path,line,callee,enclosing,text} " ++
+    "(name= filters exact callee).\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
     "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite & Ymir entities " ++
     "(of= scope). from= entities (sessions, runs, reports, handoffs, plans, backlog, lessons, " ++
@@ -567,7 +569,7 @@ const DIRECT_SHAPE =
     "into ok, rest into err). :or_else(val|fn) recovers nil/ok==false lazily (on " ++
     "primitives/strings use free-fn or_else(val, fb)).\n" ++
     "  :pick({\"name\",\"line\"}) -> list+receipt: keeps named fields + path & line if " ++
-    "present; strict (missing field throws); chains.\n" ++
+    "present; empty -> {}; strict (missing field throws); chains.\n" ++
     "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?). :first() -> 1st item|nil. " ++
     ":take(n|-n) or :take(n, start_idx) (1-based start). :count(pred?) (on str: count(s, pat) " ++
     "Lua %, count(s, lit, true) literal). :count_by(key_or_fn?, top?) -> {{key,count}} desc. " ++
@@ -577,61 +579,51 @@ const DIRECT_SHAPE =
     "{[k]=item}, :stats(key_or_fn?) -> {count,sum,min?,max?,avg?}.\n" ++
     "  Strings support :filter, :take, :count, :split, :trim, :replace.\n";
 const RECIPE_READS =
-    "- Batch reads (1 call): return { a = read{path=\"a\"}, slices = read{path=\"big.zig\", " ++
-    "lines={{1,80},{300,380}}}, rest = read{paths={\"b\",\"c\"}}, out = read{path=\"c\", " ++
-    "outline=true}, hits = grep{pattern=\"sym\", path=\"src\", body=true} } -- never split <=800L.\n";
-const RECIPE_SYMBOLS_BASE =
-    "- AST jump & callers (symbols{} > grep/read): local s = symbols{path=\"src\", " ++
-    "name=\"fn_name\"}; local d = s.rows[1]; return { def = d, code = d and " ++
-    "read{path=d.path, lines={d.line, d.end_line}}, callers = symbols{kind=\"callers\", " ++
-    "name=\"fn_name\", path=\"src\"}:pick({\"path\",\"line\",\"enclosing\",\"snippet\"}) }";
-const RECIPE_SYMBOLS_EDIT = RECIPE_SYMBOLS_BASE ++
-    "; then edit{path=d.path, lines={d.line, d.end_line}, replace=[=e[...]=e]}\n";
-const RECIPE_SYMBOLS_RO = RECIPE_SYMBOLS_BASE ++ "\n";
+    "- Batch reads: return { a = read{path=\"a\"}, sl = read{path=\"big.zig\", " ++
+    "lines={{1,80},{300,380}}}, bc = read{paths={\"b\",\"c\"}}, hits = grep{pattern=\"sym\", " ++
+    "path=\"src\", body=true} } -- never split <=800L.\n";
+const RECIPE_SYMBOLS =
+    "- AST jump & callers: local d = symbols{path=\"src\", name=\"fn\"}:first(); " ++
+    "return { def = d, code = d and read{path=d.path, lines={d.line, d.end_line}}, " ++
+    "callers = symbols{kind=\"callers\", name=\"fn\", path=\"src\"}:pick({\"enclosing\"," ++
+    "\"snippet\"}) }\n";
 const RECIPE_QUERY =
-    "- Query (files{}/db{} + QueryOpts): return { big = files{path=\"src\", glob=\"*.zig\", " ++
-    "where={lines={gt=300}}, select={\"path\",\"lines\"}, order=\"-lines\", limit=10}, " ++
-    "cols = db{from=\"backlog\", schema=true} }\n";
+    "- Query: return files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
+    "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}\n";
 const RECIPE_EXTRACT =
-    "- Extract/parse (no char loops; check r.last < r.total and slice >800L/48 KiB): " ++
-    "local r = read{path=p}; local ls = r.lines; return symbols{path=p}:map(function(d) " ++
-    "return { name=d.name, vals=re.find_all(ls:take(d.end_line-d.line+1, d.line):join(\"\\n\"), " ++
-    "[=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(function(s) return or_else(try(json.decode(s)), s) " ++
-    "end) } end)\n";
-/// The shell argv recipe of both recipe lists. Prefix `\n- Run argv from list:` matches SHELL_CUTS.
+    "- Extract (no char loops): local r = read{path=p}; local s = symbols{path=p}; " ++
+    "return s:map(function(d) return { name=d.name, vals=re.find_all(r.lines:take(" ++
+    "d.end_line-d.line+1, d.line):join(\"\\n\"), [=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(" ++
+    "function(x) return or_else(try(json.decode(x)), x) end) } end)\n";
+/// The shell argv recipe of both recipe lists. Prefix `\n- Run argv & expect:` matches SHELL_CUTS.
 const RECIPE_RUNS =
-    "- Run argv from list: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}} " ++
-    "(batch runs: help{load=\"data\"})\n";
+    "- Run argv & expect: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}} | local r = " ++
+    "run{cmd={\"zig\",\"build\",\"check\"}, expect=\"any\"}; if r.ok == false then return " ++
+    "{ exit=r.exit, tail=r.tail } end (batch runs: help{load=\"data\"})\n";
 /// The try(expr) recipes of both recipe lists.
 const RECIPE_TRY =
-    "- Parallel try: return { a = try(read{path=\"src/a.zig\"}), " ++
-    "b = try(read{path=\"src/b.zig\"}) } | " ++
-    "fallback: try(read{path=\"cfg.json\", json=true}):or_else({data={}})\n" ++
+    "- Parallel try & fallback: return { a = try(read{path=\"a\"}), cfg = " ++
+    "try(read{path=\"cfg.json\", json=true}):or_else({data={}}) }\n" ++
     "- Fan-out skip fail: return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", " ++
     "path=p}) end):count_by(\"path\", 15)\n" ++
     "- Fan-out keep fail: local p = paths:map(function(x) local r = try(read{path=x}); " ++
-    "return {ok=r.ok, path=x, content=r.content, error=r.error} end):partition(); " ++
-    "return { ok = p.ok:map(\"path\"), bad = p.err:map(function(e) return e.path..\": \"" ++
-    "..e.error end) }\n";
+    "return {ok=r.ok, path=x, err=r.error} end):partition(); return { ok = p.ok:map(\"path\"), " ++
+    "bad = p.err }\n";
 
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =
     "\n" ++
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
-    RECIPE_SYMBOLS_EDIT ++
+    RECIPE_SYMBOLS ++
     RECIPE_QUERY ++
     RECIPE_EXTRACT ++
-    "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=edit[...]=edit]}.\n" ++
-    "- Multi-edit (1 call): edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, " ++
-    "{line=c, after=[=e[...]=e]}}}; edit{path=p2, line=d, replace=[=e[...]=e]} -- fresh " ++
-    "read{}/grep{} lines/\"N#tag\".\n" ++
-    "- Hits->files (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
-    "return { hits = g, files = read{qid=g.qid} }\n" ++
-    "- Bulk replace-all & AST rename: edit{path=\"src/a.zig\", find=\"old\", with=\"new\"} " ++
-    "(all matches in 1 file; dry=true previews) | local refs = symbols{kind=\"refs\", " ++
-    "name=\"old_fn\", path=\"src\", glob=\"*.zig\"}; edit{qid=refs.qid, " ++
-    "find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, kinds={\"code\"}}\n" ++
+    "- Edit/insert (fresh lines/\"N#tag\"; insert via line+before|after, never replace): " ++
+    "edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, {line=\"c#tag\", " ++
+    "after=[=e[...]=e]}}}; edit{path=p2, line=d, before=[=e[...]=e]}\n" ++
+    "- AST rename: local refs = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", " ++
+    "glob=\"*.zig\"}; edit{qid=refs.qid, find=[=[\\bold_fn\\b]=], with=\"new_fn\", " ++
+    "regex=true, kinds={\"code\"}}\n" ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;
@@ -641,11 +633,11 @@ pub const DIRECT_PATTERNS_RO =
     "\n" ++
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
-    RECIPE_SYMBOLS_RO ++
+    RECIPE_SYMBOLS ++
     RECIPE_QUERY ++
     RECIPE_EXTRACT ++
-    "- Hits->files & batch diff (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
-    "return { hits = g, files = read{qid=g.qid}, diff = git{staged=true, hunks=true} }.\n" ++
+    "- Batch diff: return { hits = grep{pattern=\"sym\", path=\"src\"}, " ++
+    "diff = git{staged=true, hunks=true} }\n" ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;
@@ -661,9 +653,9 @@ pub const DIRECT_CORE_EDIT =
     "replace|before|after, edits?, seen?, force?, dry?}: lines+replace swaps inclusive a..b; " ++
     "line+before|after inserts; line+replace swaps 1 line. Whole lines (trailing \\n optional), " ++
     "no old text; replace=\"\" deletes; replace=\"\\n\" leaves 1 empty line. edits={{...}} " ++
-    "batches disjoint pre-call ops in any order (no sorting needed; lines renumber after " ++
-    "the call). seen=true (positional only, never with steps) skips read check after " ++
-    "write/fmt/run or for compiler/lint/diff lines.\n" ++
+    "batches disjoint pre-call ops in any order (before on a / after on b are disjoint from " ++
+    "replace {a,b}; lines renumber after the call). seen=true (positional only, never with " ++
+    "steps) skips read check after write/fmt/run or for compiler/lint/diff lines.\n" ++
     "  bulk:\n" ++
     "    replace-all: edit{path|paths|glob|qid, find=\"old\", with=\"new\", regex?=false, " ++
     "kinds?={\"code\"|\"comment\"|\"string\"}, expect?, dry?}: replaces every match of find with " ++

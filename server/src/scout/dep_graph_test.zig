@@ -206,3 +206,36 @@ test "dep_graph: callers supports glob, explicit files slice, and TOON fx2 group
     try testing.expectEqual(@as(usize, 1), jres.total);
     try testing.expectEqualStrings("other_fn", jres.rows[0].get("callee").?.string);
 }
+
+test "dep_graph: callers prefilter scans past files_max unrelated files" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    // Write 6 unrelated files that would exhaust files_max=3 without prefiltering.
+    for (0..6) |i| {
+        const name = try std.fmt.allocPrint(arena, "src/a_{d}.zig", .{i});
+        try write_file(io, tmp.dir, name, "pub fn unrelated() void {}\n");
+    }
+    try write_file(io, tmp.dir, "src/z_caller.zig",
+        \\const mod = @import("mod.zig");
+        \\pub fn run() void {
+        \\    mod.needle_fn();
+        \\}
+        \\
+    );
+
+    const res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "src",
+        .callee = "needle_fn",
+    }, .{ .files_max = 3 });
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), res.total);
+    try testing.expectEqualStrings("mod.needle_fn", res.rows[0].get("callee").?.string);
+}

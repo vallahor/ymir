@@ -203,7 +203,7 @@ Use `:partition(pred?) -> {ok, err}` to split `try()` failures (`ok == false` in
 matches in one pass, `:or_else(val|fn)` to recover `nil`/`ok == false` lazily, and
 `retry{attempts=N, fn=..., delay_ms?=0}` for flaky calls; `:pick({...})` supports both `p[1]` and
 `p.items[1]` and chains with any helper.
-`git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}` (run string ops on `.stdout`, e.g. `g.stdout:split("\n")`, not `g:split`); `run{}` returns `{ok, exit, state, text, tail, ms, job?}` (no `.stdout`; prefer `timeout=N` over `background=true`; `ok = true` only when `exit == 0`); `read{path=p, lines={{a,b},{c,d}}}` returns `{mode, entries, text, total}` (no `.lines`) and `paths`/`qid` cannot combine with `lines=`; `wait{mail=true}` returns a table `{woke, text, why?}`.
+`git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}` (run string ops on `.stdout`, e.g. `g.stdout:split("\n")`, not `g:split`); `run{}` returns `{ok, exit, state, text, tail, ms, job?}` (no `.stdout`; prefer `timeout=N` over `background=true`; `ok = true` only when `exit == 0`); `read{path=p, lines={{a,b},{c,d}}}` returns `{mode, entries={{first,last,content,lines,text}}, text, total}` (no top-level `.lines`), `read{path=p, tail=N}` (without `match=`) refreshes read state, `read{qid=g.qid}` on a 0-hit handle returns empty `items={}`, and `paths`/`qid` cannot combine with `lines=`; `wait{mail=true}` returns a table `{woke, text, why?}`.
 ```lua
 return {
   big = files{
@@ -220,7 +220,7 @@ return {
 
 ### CM7. Edit by positional `lines`/`line` + `#tag` with raw `[=tag[...]=tag]` brackets
 
-Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges). Prefer a
+Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Prefer a
 named tag absent from the body (`[=edit[...]=edit]`, `[=e[...]=e]`) over stacked `=` (`[==[`,
 `[=====[`), and close with both `]` brackets. Use `line=N, before|after=[=edit[...]=edit]` for pure
 insertions, and `lines={a,b}, replace=...` for replacements. `write{}`, formatters (`zig fmt`), and `run{}` commands that touch a file invalidate prior `read{}` snapshots: re-read or pass `seen=true` (positional only, never with `steps`) when lines come from fresh `check{}`/compiler/lint/diff output.

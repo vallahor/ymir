@@ -3090,7 +3090,17 @@ fn run_batch(
         break :blk copies;
     } else req.paths;
 
-    if (raw_paths.len == 0) return error.MissingTarget;
+    if (raw_paths.len == 0) {
+        if (req.qid != null) {
+            return .{
+                .mode = .batch,
+                .entries = &.{},
+                .text = "(0 files)\n",
+                .truncated = false,
+            };
+        }
+        return error.MissingTarget;
+    }
 
     var entries: std.ArrayList(ReadEntry) = .empty;
     var out: std.ArrayList(u8) = .empty;
@@ -4490,4 +4500,40 @@ test "unified_read: parallel batch matches the serial batch" {
     const dir: ReadRequest = .{ .paths = &folder };
     const dir_err = try expect_same_batch(arena, &c, root_dir, dir, 1 << 20);
     try testing.expectEqual(@as(?ReadError, error.IsDir), dir_err);
+}
+
+test "unified_read: valid 0-hit qid returns empty batch instead of MissingTarget" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var handles = query_session.VirtualHandleStore.init(testing.allocator);
+    defer handles.deinit();
+    _ = try handles.save_with_id(
+        "q0-empty",
+        .repo,
+        "{}",
+        "zero hits",
+        "{}",
+        0,
+        0,
+        0,
+        false,
+        &.{},
+    );
+
+    const ctx: ReadContext = .{
+        .io = io,
+        .root_path = root_path,
+        .handles = &handles,
+    };
+    const res = try execute(arena, &ctx, .{ .qid = "q0-empty" });
+    try testing.expectEqual(ReadMode.batch, res.mode);
+    try testing.expectEqual(@as(usize, 0), res.entries.len);
+    try testing.expect(!res.truncated);
 }

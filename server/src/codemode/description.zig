@@ -201,7 +201,7 @@ fn checked_cuts(comptime list: []const Cut) []const Cut {
 
 const SHELL_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- run{cmd=", .sources = &CORE_PIECES },
-    .{ .op = .drop_line, .needle = "\n- Run argv from list:", .sources = &PATTERN_PIECES },
+    .{ .op = .drop_line, .needle = "\n- Run argv & expect:", .sources = &PATTERN_PIECES },
     .{
         .op = .replace,
         .needle = ", db{from=\"procs\"}",
@@ -732,7 +732,7 @@ test "codemode description: capability projection preserves empty cache-hit" {
     try testing.expect(std.mem.find(
         u8,
         direct_locked,
-        "lines={{a,b},{c,d}} or tail=N (max 2000))",
+        "lines={{a,b},{c,d}} or tail=N (max 2000; refreshes read state when un-filtered))",
     ) != null);
 }
 
@@ -870,11 +870,11 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "cwd?, timeout?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "named tags absent from body") != null);
     try testing.expect(std.mem.find(u8, main_desc, "48 KiB") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "Extract/parse (no char loops;") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "or_else(try(json.decode(s)), s)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "Extract (no char loops):") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "or_else(try(json.decode(x)), x)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "Query (files{}/db{} + QueryOpts):") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "- Query: return files{") != null);
     try testing.expect(std.mem.find(u8, main_desc, "never poll; wait only when idle") != null);
     try testing.expect(std.mem.find(u8, main_desc, "over [==[") != null);
     try testing.expect(std.mem.find(u8, main_desc, "db{from=\"backlog\", schema=true}") != null);
@@ -949,7 +949,9 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "top-level only") != null);
     try testing.expect(std.mem.find(u8, main_desc, "single pattern -- no steps needed") != null);
     try testing.expect(std.mem.find(u8, main_desc, "omit expect unless guarding") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "AST jump & callers (symbols{} > grep/read)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "AST jump & callers:") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "entries={{first,last,content,lines,text}}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "0-hit qid -> empty items={}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "callers:{path,line,enclosing,callee,snippet}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "kinds={\"code\"}") != null);
 }
@@ -973,7 +975,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         "test r.ok == false (never `not r.ok`",
         "Pass expect=\"any\" on run/git",
         "pcall(f, x) -> ok, val",
-        "return { a = try(read{path=\"src/a.zig\"}), b = try(read{path=\"src/b.zig\"}) }",
+        "return { a = try(read{path=\"a\"}), cfg = try(read{path=\"cfg.json\", json=true}):or_else({data={}}) }",
         "parenthesize literals: ({\"a\",\"b\"}):map(f)",
         "return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", path=p}) end)" ++
             ":count_by(\"path\", 15)",
@@ -987,7 +989,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         ":stats(key_or_fn?) -> {count,sum,min?,max?,avg?}",
         "ok iff exit == 0 (no throw)",
         "(>45s bg jobs & run{job=J, wait?=seconds|true, kill?}: help{load=\"waits\"})",
-        "- Run argv from list: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}}",
+        "- Run argv & expect: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}}",
         "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?}",
         "[\"in\"]|one_of|any_of={...}; unknown op throws",
         "`return { k = v, ... }` (nil omitted)",
@@ -1063,8 +1065,8 @@ test "codemode description: error forms, result states and the cuts of their rec
             });
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
-            try testing.expect(std.mem.find(u8, desc, "- Parallel try:") != null);
-            const has_runs = std.mem.find(u8, desc, "- Run argv from list:") != null;
+            try testing.expect(std.mem.find(u8, desc, "- Parallel try & fallback:") != null);
+            const has_runs = std.mem.find(u8, desc, "- Run argv & expect:") != null;
             try testing.expectEqual(cap == .git, has_runs);
         }
     }

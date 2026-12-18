@@ -13779,3 +13779,109 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("1|true|true|src/a.zig:3|true", r.result.text);
 }
+
+test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers glob, and calls name" {
+    const cm_helpers = @import("helpers.zig");
+    const FakeCoord = struct {
+        last_buf: [512]u8 = undefined,
+        last_len: usize = 0,
+
+        fn last_args(self: *const @This()) []const u8 {
+            return self.last_buf[0..self.last_len];
+        }
+
+        fn call(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            _: cm_helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(args_json.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], args_json[0..n]);
+            self.last_len = n;
+            return .{
+                .text = "ok-query",
+                .details_json = "{\"rows\":[],\"count\":0,\"more\":0,\"qid\":\"q1-fa\",\"text\":\"ok-query\"}",
+            };
+        }
+    };
+
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "src");
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "src/demo.zig",
+        .data = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+    });
+
+    // 1. Boundary before + replace + after on the same replace range are disjoint and deterministic.
+    const r_bnd = try tree.run(
+        \\local f = read{path="src/demo.zig"}
+        \\edit{path="src/demo.zig", edits={
+        \\  {line=2, before="// before b"},
+        \\  {lines={2, 3}, replace="const b = 20;\nconst c = 30;"},
+        \\  {line=3, after="// after c"},
+        \\}}
+        \\return read{path="src/demo.zig"}.content
+    );
+    try testing.expect(!r_bnd.is_error);
+    try expect_has(
+        r_bnd.text,
+        "const a = 1;\n// before b\nconst b = 20;\nconst c = 30;\n// after c\nconst d = 4;\n",
+    );
+    // 2. External modification followed by read{tail=N} refreshes freshness for positional edit{}.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "src/demo.zig",
+        .data = "const a = 1;\nconst b = 20;\nconst c = 30;\nconst d = 40;\n",
+    });
+    const r_tail = try tree.run(
+        \\local t = read{path="src/demo.zig", tail=2}
+        \\edit{path="src/demo.zig", line=4, after="const e = 50;"}
+        \\return read{path="src/demo.zig"}.content
+    );
+    try testing.expect(!r_tail.is_error);
+    try expect_has(r_tail.text, "const e = 50;");
+    // 2b. read{tail=N, match=...} returns non-contiguous lines and must NOT authorize unseen gaps.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "src/demo.zig",
+        .data = "const a = 1;\n// unseen gap\nconst b = 2;\n// unseen gap 2\nconst c = 3;\n",
+    });
+    const r_tail_match = try tree.run(
+        \\local t = read{path="src/demo.zig", tail=4, match="const"}
+        \\edit{path="src/demo.zig", line=2, replace="// edited gap"}
+    );
+    try testing.expect(r_tail_match.is_error);
+
+    var coord: FakeCoord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.io = io;
+    const root = try tree.tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    o.root = root;
+    o.coordination = .{ .context = &coord, .call = FakeCoord.call };
+    // 3. :pick() on empty result with more=0 sets truncated=false (not Lua truthy 0).
+    try r.go(
+        \\local empty = { rows = {}, count = 0, more = 0 }
+        \\local picked = empty:pick({"enclosing"})
+        \\return picked.shown .. "|" .. picked.truncated
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("0|false", r.result.text);
+
+    // 4. symbols{kind="callers", glob="*.zig"} folds glob into path; kind="calls" maps name->callee.
+    try r.go("symbols{kind='callers', name='parse', path='src', glob='*.zig'}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"path\":\"src/**/*.zig\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\"") == null);
+
+    try r.go("symbols{kind='calls', name='parse', path='src'}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"callee\":\"parse\"") != null);
+}

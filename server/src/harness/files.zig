@@ -1952,6 +1952,14 @@ const ResolvedSplice = struct {
     new_count: u32 = 0,
 };
 
+fn pos_half_span(first: u32, last: u32, op: PosOp) struct { u64, u64 } {
+    return switch (op) {
+        .replace => .{ @as(u64, first) * 2, @as(u64, last) * 2 },
+        .before => .{ @as(u64, first) * 2 - 1, @as(u64, first) * 2 - 1 },
+        .after => .{ @as(u64, last) * 2 + 1, @as(u64, last) * 2 + 1 },
+    };
+}
+
 fn splice_asc(_: void, a: ResolvedSplice, b: ResolvedSplice) bool {
     if (a.start != b.start) return a.start < b.start;
     if (a.end != b.end) return a.end < b.end;
@@ -2102,10 +2110,13 @@ fn apply_position_edits(
     for (splices.items, 0..) |prev, i| {
         if (i + 1 >= splices.items.len) break;
         const curr = splices.items[i + 1];
-        const byte_overlap = prev.end > curr.start or
-            (prev.start == curr.start and (prev.start == prev.end or curr.start == curr.end));
-        const line_overlap = prev.is_position and curr.is_position and
-            prev.line_first <= curr.line_last and curr.line_first <= prev.line_last;
+        const both_empty = prev.start == prev.end and curr.start == curr.end;
+        const byte_overlap = prev.end > curr.start or (prev.start == curr.start and both_empty);
+        const line_overlap = if (prev.is_position and curr.is_position) blk: {
+            const pa = pos_half_span(prev.line_first, prev.line_last, prev.op);
+            const pb = pos_half_span(curr.line_first, curr.line_last, curr.op);
+            break :blk pa[0] <= pb[1] and pb[0] <= pa[1];
+        } else false;
         if (byte_overlap or line_overlap) {
             return fail(
                 arena,

@@ -94,6 +94,8 @@ pub const Bounds = struct {
     inline_bytes_max: u32 = 0,
     /// `0` resolves dynamically from `ContextBudget.active() orelse for_tier(.standard)`.
     body_bytes_max: u32 = 0,
+    /// Optional literal substring prefilter: files lacking it do not consume `files_max`.
+    contains_filter: []const u8 = "",
 
     pub fn active_budget() context_budget.ContextBudget {
         return context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);
@@ -625,7 +627,8 @@ pub fn discover_files(
 
     var ignore: Ignore = .{};
     var dirs_visited: usize = 0;
-
+    var files_scanned: usize = 0;
+    var scanned_bytes: usize = 0;
     const target_dir = if (walk_rel.len == 0) "." else walk_rel;
     const start_dir = root_dir.openDir(io, target_dir, .{ .iterate = true }) catch |err|
         switch (err) {
@@ -664,6 +667,8 @@ pub fn discover_files(
         bounds,
         0,
         &dirs_visited,
+        &files_scanned,
+        &scanned_bytes,
         &total_bytes,
         &truncated,
         &out,
@@ -771,6 +776,8 @@ fn walk_directory(
     bounds: Bounds,
     depth: usize,
     dirs_visited: *usize,
+    files_scanned: *usize,
+    scanned_bytes: *usize,
     total_bytes: *usize,
     truncated: *bool,
     out: *std.ArrayList(DiscoveredFile),
@@ -793,6 +800,14 @@ fn walk_directory(
     var it = dir.iterate();
     while (true) {
         if (out.items.len >= bounds.files_max or total_bytes.* >= bounds.total_bytes_max) {
+            truncated.* = true;
+            return;
+        }
+        const scan_max = @max(bounds.files_max, 8_192);
+        const scanned_bytes_max = @min(bounds.total_bytes_max *| 8, 128 * 1024 * 1024);
+        if (bounds.contains_filter.len > 0 and
+            (files_scanned.* >= scan_max or scanned_bytes.* >= scanned_bytes_max))
+        {
             truncated.* = true;
             return;
         }
@@ -847,6 +862,8 @@ fn walk_directory(
                 bounds,
                 depth + 1,
                 dirs_visited,
+                files_scanned,
+                scanned_bytes,
                 total_bytes,
                 truncated,
                 out,
@@ -872,6 +889,15 @@ fn walk_directory(
                 },
                 error.Skipped, error.Missing => continue,
             };
+            files_scanned.* += 1;
+            scanned_bytes.* += data.len;
+            if (bounds.contains_filter.len > 0 and
+                std.mem.find(u8, data, bounds.contains_filter) == null)
+            {
+                arena.free(data);
+                arena.free(rel_path);
+                continue;
+            }
             if (total_bytes.* + data.len > bounds.total_bytes_max) {
                 truncated.* = true;
                 return;
@@ -908,10 +934,16 @@ fn read_regular_file(
         error.StreamTooLong => error.TooBig,
         else => error.Skipped,
     };
-    if (data.len > bytes_max) return error.TooBig;
+    if (data.len > bytes_max) {
+        arena.free(data);
+        return error.TooBig;
+    }
     // Skip binary files (NUL byte in probe window)
     const probe = data[0..@min(data.len, 4096)];
-    if (std.mem.findScalar(u8, probe, 0) != null) return error.Skipped;
+    if (std.mem.findScalar(u8, probe, 0) != null) {
+        arena.free(data);
+        return error.Skipped;
+    }
     return data;
 }
 

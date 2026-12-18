@@ -11215,7 +11215,10 @@ fn execute_unified_read(
                 },
             };
         if (req.path) |raw_path| {
-            if (res.mode == .whole) {
+            if (res.mode == .whole or
+                (res.mode == .tail and req.match == null) or
+                (res.mode == .ranges and is_structured))
+            {
                 try record_unified_read_entries(
                     runner,
                     scratch_arena.allocator(),
@@ -11794,9 +11797,19 @@ const SimEdit = struct {
     text: []const u8,
 };
 
+fn pos_half_span(first: u32, last: u32, op: PosEditOp) struct { u64, u64 } {
+    return switch (op) {
+        .replace => .{ @as(u64, first) * 2, @as(u64, last) * 2 },
+        .before => .{ @as(u64, first) * 2 - 1, @as(u64, first) * 2 - 1 },
+        .after => .{ @as(u64, last) * 2 + 1, @as(u64, last) * 2 + 1 },
+    };
+}
+
 fn sim_edit_asc(_: void, a: SimEdit, b: SimEdit) bool {
-    if (a.first != b.first) return a.first < b.first;
-    return a.last < b.last;
+    const ha = pos_half_span(a.first, a.last, a.op);
+    const hb = pos_half_span(b.first, b.last, b.op);
+    if (ha[0] != hb[0]) return ha[0] < hb[0];
+    return ha[1] < hb[1];
 }
 
 const SimLineBound = struct {
@@ -12038,11 +12051,14 @@ const PosItemSpan = struct {
     index: usize,
     first: u32,
     last: u32,
+    op: PosEditOp,
 };
 
 fn pos_item_asc(_: void, a: PosItemSpan, b: PosItemSpan) bool {
-    if (a.first != b.first) return a.first < b.first;
-    if (a.last != b.last) return a.last < b.last;
+    const ha = pos_half_span(a.first, a.last, a.op);
+    const hb = pos_half_span(b.first, b.last, b.op);
+    if (ha[0] != hb[0]) return ha[0] < hb[0];
+    if (ha[1] != hb[1]) return ha[1] < hb[1];
     return a.index < b.index;
 }
 
@@ -12616,7 +12632,12 @@ fn prepare_single_file_edit(
             .op = op,
             .text = op_text,
         });
-        try spans.append(scratch, .{ .index = item_idx, .first = eff_first, .last = eff_last });
+        try spans.append(scratch, .{
+            .index = item_idx,
+            .first = eff_first,
+            .last = eff_last,
+            .op = op,
+        });
     }
 
     if (spans.items.len > 1) {
@@ -12625,7 +12646,9 @@ fn prepare_single_file_edit(
         while (si + 1 < spans.items.len) : (si += 1) {
             const prev = spans.items[si];
             const curr = spans.items[si + 1];
-            if (prev.last >= curr.first) {
+            const hp = pos_half_span(prev.first, prev.last, prev.op);
+            const hc = pos_half_span(curr.first, curr.last, curr.op);
+            if (hp[1] >= hc[0]) {
                 return eval.throw_at_caller(
                     ev,
                     try format_overlap_refusal(
@@ -14091,10 +14114,42 @@ fn grep_rows_to_lua(ev: *Eval, rows: unified_grep.Rows) LuaFailure!TableId {
     return rows_tbl;
 }
 
+fn is_shell_reserved_word(arg: []const u8) bool {
+    const words = [_][]const u8{
+        "!",    "{",      "}",    "case", "coproc", "do",       "done",
+        "elif", "else",   "esac", "fi",   "for",    "function", "if",
+        "in",   "select", "then", "time", "until",  "while",
+    };
+    for (words) |w| {
+        if (std.mem.eql(u8, arg, w)) return true;
+    }
+    return false;
+}
+
+fn is_safe_shell_word(arg: []const u8, idx: usize) bool {
+    if (arg.len == 0) return false;
+    if (idx == 0 and is_shell_reserved_word(arg)) return false;
+    const allow_eq = arg[0] == '-';
+    for (arg) |ch| {
+        const safe = std.ascii.isAlphanumeric(ch) or
+            switch (ch) {
+                '_', '.', '/', ':', ',', '@', '+', '-' => true,
+                '=' => allow_eq,
+                else => false,
+            };
+        if (!safe) return false;
+    }
+    return true;
+}
+
 fn quote_argv_for_shell(arena: Allocator, argv: []const []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (argv, 0..) |arg, idx| {
         if (idx > 0) try out.append(arena, ' ');
+        if (is_safe_shell_word(arg, idx)) {
+            try out.appendSlice(arena, arg);
+            continue;
+        }
         try out.append(arena, '\'');
         for (arg) |ch| {
             if (ch == '\'') {
@@ -14384,6 +14439,7 @@ fn is_extra_verification_cmd(cmd: []const u8) bool {
         "zig build doc_check",
         "zig build repo_lint",
         "zig fmt --check",
+        "zig test",
     };
     for (markers) |m| {
         if (std.mem.find(u8, cmd, m) != null) return true;
@@ -16871,4 +16927,35 @@ test "reference contract: expired or cancelled calls admit no jobs" {
         try testing.expectEqual(0, runner.handles.len);
         try testing.expectEqualStrings("", runner.err);
     }
+}
+
+test "codemode fine-tuning: quote_argv_for_shell and is_extra_verification_cmd" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const check_cmd = try quote_argv_for_shell(arena, &.{ "zig", "build", "check" });
+    try testing.expectEqualStrings("zig build check", check_cmd);
+    try testing.expect(is_extra_verification_cmd(check_cmd));
+
+    const test_cmd = try quote_argv_for_shell(arena, &.{ "zig", "test", "server/src/clock.zig" });
+    try testing.expectEqualStrings("zig test server/src/clock.zig", test_cmd);
+    try testing.expect(is_extra_verification_cmd(test_cmd));
+
+    const fmt_cmd = try quote_argv_for_shell(arena, &.{ "zig", "fmt", "--check", "a.zig" });
+    try testing.expectEqualStrings("zig fmt --check a.zig", fmt_cmd);
+    const quoted_cmd = try quote_argv_for_shell(arena, &.{ "zig", "build", "-Dfilter=my test", "", "it's" });
+    try testing.expectEqualStrings("zig build '-Dfilter=my test' '' 'it'\\''s'", quoted_cmd);
+
+    const env_cmd = try quote_argv_for_shell(arena, &.{ "X=1", "cat", "f" });
+    try testing.expectEqualStrings("'X=1' cat f", env_cmd);
+
+    const kw_cmd = try quote_argv_for_shell(arena, &.{ "time", "ls" });
+    try testing.expectEqualStrings("'time' ls", kw_cmd);
+
+    const flag_cmd = try quote_argv_for_shell(arena, &.{ "zig", "build", "-Dfilter=foo" });
+    try testing.expectEqualStrings("zig build -Dfilter=foo", flag_cmd);
+
+    try testing.expect(!is_extra_verification_cmd("echo hi"));
 }

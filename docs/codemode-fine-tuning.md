@@ -259,9 +259,11 @@ edits do not reintroduce solved failure modes:
    `use :, not .map`, `NEVER write for/ipairs/pairs/gmatch loops`, and `from=` entities take no
    `target=`).
 5. **One-line copy-and-adapt recipes & on-demand cold cards (Lesson 428):** Keep compact 1-line
-   recipes inline for hot-path patterns (Batch reads, AST jump & callers, Query, Extract/parse,
-   Insert, Multi-edit, Hits->files, Bulk replace-all & AST rename, Run argv from list, Parallel try,
-   Fan-out skip/keep fail). Keep low-frequency or repo-configured details (`plan`, `workflow`
+   recipes inline for hot-path patterns (Batch reads, AST jump & callers, Query, Extract,
+   Edit/insert, AST rename, Run argv & expect, Parallel try & fallback, Fan-out skip/keep fail;
+   `Hits->files` and `Bulk replace-all` remain in Core tools `read{qid=...}` and `edit` bulk
+   `replace-all` after Round 2 36/36 & Round 3 validation). Keep low-frequency or repo-configured
+   details (`plan`, `workflow`
    management, `waits` & `run{}` bg jobs, `ask_user` kinds, full `done` rules, `Batch runs`, `git`
    report mode, optional `check{}`/`tests{}` schemas — named once in `system.zig`'s end-of-edit
    guardrail — and edge-case helper details) in deduplicated

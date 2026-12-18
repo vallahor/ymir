@@ -137,6 +137,12 @@ pub fn execute(
     req: QueryRequest,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
+    const prefilter = if (req.table == .callers)
+        extract_callee_prefilter(req.callee, req.where)
+    else
+        "";
+    var disc_bounds = bounds;
+    if (prefilter.len > 0) disc_bounds.contains_filter = prefilter;
     const discovered = try file_query.discover_files(
         io,
         arena,
@@ -144,7 +150,7 @@ pub fn execute(
         req.path,
         req.files,
         null,
-        bounds,
+        disc_bounds,
     );
     if (discovered.error_text.len > 0) {
         return file_query.fail_result(discovered.error_text);
@@ -216,7 +222,6 @@ pub fn execute(
         .callers => {
             const body_cap = bounds.effective_body_bytes();
             // Optional literal prefilter when callee is known
-            const prefilter = extract_callee_prefilter(req.callee, req.where);
 
             for (discovered.files) |file| {
                 if (raw_rows.items.len >= bounds.rows_max) {
