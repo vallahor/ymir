@@ -1120,16 +1120,20 @@ pub const DbPricer = struct {
         model: []const u8,
         rate_model: ?[]const u8,
     ) ?Price {
-        var candidates: [6][]const u8 = undefined;
+        var candidates: [8][]const u8 = undefined;
         var count: usize = 0;
         if (rate_model) |rm| {
             add_candidate(&candidates, &count, rm);
             add_candidate(&candidates, &count, strip_rate_suffixes(rm));
-            add_candidate(&candidates, &count, normalize_rate_key(rm));
+            const norm_rm = normalize_rate_key(rm);
+            add_candidate(&candidates, &count, norm_rm);
+            if (rate_model_alias(norm_rm)) |alias| add_candidate(&candidates, &count, alias);
         }
         add_candidate(&candidates, &count, model);
         add_candidate(&candidates, &count, strip_rate_suffixes(model));
-        add_candidate(&candidates, &count, normalize_rate_key(model));
+        const norm_model = normalize_rate_key(model);
+        add_candidate(&candidates, &count, norm_model);
+        if (rate_model_alias(norm_model)) |alias| add_candidate(&candidates, &count, alias);
         var providers: [2][]const u8 = undefined;
         var provider_count: usize = 1;
         providers[0] = provider;
@@ -1166,7 +1170,29 @@ pub const DbPricer = struct {
         return any_fetched;
     }
 
-    fn add_candidate(candidates: *[6][]const u8, count: *usize, key: []const u8) void {
+    const RATE_MODEL_ALIASES = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "gemini-pro-orchestrator-argon", "gemini-4-argon" },
+        .{ "gemini-pro-orchestrator-g1-pro", "gemini-4-argon" },
+        .{ "gemini-pro-orchestrator-neon", "gemini-4-neon" },
+        .{ "gemini-pro-orchestrator", "gemini-4-carbon" },
+    });
+
+    /// Maps Antigravity model variants that share base model rates:
+    /// - Orchestrator aliases (`gemini-pro-orchestrator-*`) map to their underlying Gemini models.
+    /// - Gemini `-h` high-effort variants (e.g. `gemini-4-neon-h`) map to the base Gemini model,
+    ///   leaving non-Gemini `-h` models (e.g. `glm-4.7-h`) untouched.
+    fn rate_model_alias(bare: []const u8) ?[]const u8 {
+        if (RATE_MODEL_ALIASES.get(bare)) |mapped| return mapped;
+        if (std.mem.startsWith(u8, bare, "gemini-") and
+            std.mem.endsWith(u8, bare, "-h") and
+            bare.len > "gemini-".len + "-h".len)
+        {
+            return bare[0 .. bare.len - 2];
+        }
+        return null;
+    }
+
+    fn add_candidate(candidates: *[8][]const u8, count: *usize, key: []const u8) void {
         if (key.len == 0 or count.* >= candidates.len) return;
         for (candidates[0..count.*]) |existing| {
             if (std.mem.eql(u8, existing, key)) return;
@@ -1174,7 +1200,6 @@ pub const DbPricer = struct {
         candidates[count.*] = key;
         count.* += 1;
     }
-
     /// The row of `provider` and `model` (null inside: no row); null when the read failed.
     fn read(db: Db, arena: Allocator, provider: []const u8, model: []const u8) ??Price {
         return get(db, arena, provider, model) catch |err| {
@@ -1964,6 +1989,89 @@ test "spend prices: codex fallback and cross-provider model lookup order determi
     try testing.expectApproxEqAbs(
         @as(f64, 7),
         pricer.cost("codex", "gpt-5.4", tokens).?,
+        1e-12,
+    );
+}
+test "spend prices: antigravity Gemini -h variants and orchestrator models resolve base rates" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+
+    const rows = [_]PriceInput{
+        .{
+            .provider = "google",
+            .model = "gemini-4-neon",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 200,
+            .snapshot = "{\"rates\":{\"input\":1.5,\"output\":6}}",
+        },
+        .{
+            .provider = "google",
+            .model = "gemini-4-argon",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 200,
+            .snapshot = "{\"rates\":{\"input\":2.5,\"output\":10}}",
+        },
+        .{
+            .provider = "google",
+            .model = "gemini-4-carbon",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 200,
+            .snapshot = "{\"rates\":{\"input\":0.8,\"output\":3.2}}",
+        },
+        .{
+            .provider = "novita",
+            .model = "glm-4.7-h",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 200,
+            .snapshot = "{\"rates\":{\"input\":0.4,\"output\":1.6}}",
+        },
+        .{
+            .provider = "novita",
+            .model = "glm-4.7",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 200,
+            .snapshot = "{\"rates\":{\"input\":9.9,\"output\":9.9}}",
+        },
+    };
+    try replace_fetched(db, testing.allocator, SOURCE_URL, &rows, null);
+
+    var db_pricer: DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    const tokens: Tokens = .{ .input = 1_000_000 };
+
+    // Gemini -h variant resolves to base gemini-4-neon rate.
+    try testing.expectApproxEqAbs(
+        @as(f64, 1.5),
+        pricer.cost("antigravity", "gemini-4-neon-h", tokens).?,
+        1e-12,
+    );
+    // Orchestrator Argon, Neon, and Carbon resolve to their base Gemini rates.
+    try testing.expectApproxEqAbs(
+        @as(f64, 2.5),
+        pricer.cost("antigravity", "gemini-pro-orchestrator-argon", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 1.5),
+        pricer.cost("antigravity", "gemini-pro-orchestrator-neon", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.8),
+        pricer.cost("antigravity", "gemini-pro-orchestrator", tokens).?,
+        1e-12,
+    );
+    // Non-Gemini -h model keeps its own rate (does not fall back to glm-4.7).
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.4),
+        pricer.cost("novita", "glm-4.7-h", tokens).?,
         1e-12,
     );
 }
