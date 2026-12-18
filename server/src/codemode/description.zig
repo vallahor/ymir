@@ -1070,7 +1070,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         try testing.expect(std.mem.find(
             u8,
             done_desc,
-            "pass needs >=1 exit-0 check command & 0 failed checks",
+            "pass after file changes needs >=1 exit-0 check & 0 failed checks",
         ) != null);
         try testing.expect(std.mem.find(
             u8,
@@ -1078,4 +1078,11 @@ test "codemode description: error forms, result states and the cuts of their rec
             "signature(\"done\")",
         ) != null);
     }
+    const eval_desc = try build(arena, .{
+        .form = .subagent,
+        .report = true,
+        .done_profile = .{ .task = .eval },
+    });
+    try testing.expect(std.mem.find(u8, eval_desc, "pass after file changes") == null);
+    try testing.expect(std.mem.find(u8, eval_desc, "signature(\"done\")") != null);
 }

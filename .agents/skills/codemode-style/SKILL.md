@@ -356,7 +356,7 @@ return {total = r.total, last = r.last, rest = rest, head_lines = #full_committe
 
 ### CM16. Extract/parse code blocks without char loops
 
-Prefer `symbols{}` + `ls:take(...)` + `re.gsub` + `re.find_all` + `or_else(try(json.decode(s)), s)` over `while` char parsers or `(?m)` multiline regexes:
+Prefer `symbols{}` + `ls:take(...)` + `re.gsub` + `re.find_all` + `or_else(try(json.decode(s)), s)` over `while` char parsers or fragile whole-file multiline regexes:
 
 ```lua
 local r = read{path = p}

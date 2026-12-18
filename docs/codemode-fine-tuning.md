@@ -254,12 +254,17 @@ edits do not reintroduce solved failure modes:
    - **Regex & raw-string ergonomics:** Match literal `#` outside `(?x)` mode (`1f2f65808`),
      recommend `[=tag[...]=tag]` raw brackets, and ban `tostring()` (Lesson 414, `diff_lint`).
 4. **Targeted inline negation guards:** Keep concise `never ...` guards exclusively for empirically
-   observed model hallucinations (`never one_of`, `never tostring()`, `never try()` on
-   `run`/`git`/`check`/`tests`, `test r.ok==false, never not r.ok`, `({"a","b"}):map(f)` parens on
-   table literals, `never ipairs(r)`).
-5. **One-line copy-and-adapt recipes:** Keep compact 1-line recipes for the top multi-step patterns
-   (Batch reads, Edit+Verify, Hits->files, Batch runs, Independent checks, Independent sections with
-   `try(expr)`, Fan-out/collect, Chained pipelines).
+   observed model hallucinations (`never tostring()`, `never try()` on `run`/`git`,
+   `test r.ok == false` never `not r.ok`, `({"a","b"}):map(f)` parens on table literals,
+   `use :, not .map`, `never ipairs(r)`, and `from=` entities take no `target=`).
+5. **One-line copy-and-adapt recipes & on-demand cold cards:** Keep compact 1-line recipes inline
+   for hot-path patterns (Batch reads, AST jump & callers, Query, Extract/parse, Insert,
+   Multi-edit, Hits->files, Bulk replace-all & AST rename, Run argv from list, Parallel try,
+   Fan-out skip/keep fail). Keep low-frequency or repo-configured details (`plan`, `workflow`
+   management, `waits` & `run{}` bg jobs, `ask_user` kinds, full `done` rules, `Batch runs`, `git`
+   report mode, optional `check{}`/`tests{}`, and edge-case helper details) in deduplicated
+   on-demand `help{load="..."}` / `signature("...")` cards, and avoid leaking internal host/VM
+   algorithm details (such as `"bottom-up"` edit sorting or TOON rendering internals).
 6. **Canary-tier probes + natural human-style tasks + Fable 5.2 review:** Include a weak/fast canary
    (`sonnet-5-5` `low`) in multi-model probes, **never use `gemini-4-carbon`** (Lesson 427), run
    natural unguided tasks in throwaway worktrees after 100% synthetic pass (Lesson 416), and gate

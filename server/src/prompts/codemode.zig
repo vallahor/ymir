@@ -19,7 +19,7 @@ pub const DoneProfile = union(enum) {
 const DONE_HDR = "(flat top-level fields, never result={...}; " ++
     "host auto-fills checks/git/not_checked): ";
 const DONE_RULES =
-    "pass needs >=1 exit-0 check command & 0 failed checks (else explicit " ++
+    "pass after file changes needs >=1 exit-0 check & 0 failed checks (else explicit " ++
     "checks={{cmd=\"...\", exit=0}} or status=\"issues\"); " ++
     "full fields/examples: signature(\"done\").";
 /// Concise copy-ready `done{}` examples for agents that must finish with `done{}`.
@@ -37,8 +37,8 @@ pub fn done_guidance(profile: DoneProfile) []const u8 {
                 "status=\"issues\"|\"blocked\". " ++ DONE_RULES,
             .fix => "End with done{} " ++ DONE_HDR ++
                 "done{status=\"pass\", summary=\"fixed X\", cause=\"root cause\", " ++
-                "red_green={\"<test name>\"}} (red before fix & green after, or " ++
-                "red_green_verify=true). " ++ DONE_RULES,
+                "red_green={\"<test name>\"}} (tests{names={...}} red before fix & green after, " ++
+                "or red_green_verify=true). " ++ DONE_RULES,
             .review => "End review with done{} (never plain text; flat top-level fields, " ++
                 "never result={...}; host auto-fills checks): done{status=\"pass\", " ++
                 "verdict=\"approve\", summary=\"...\", " ++
@@ -57,7 +57,8 @@ pub fn done_guidance(profile: DoneProfile) []const u8 {
                 "never result={...}; host auto-fills checks): done{status=\"pass\", " ++
                 "verdict=\"pass\"|\"fail\", summary=\"...\", criteria={{text=\"...\", " ++
                 "verdict=\"pass\", evidence={cmd=\"...\"}}}} (add " ++
-                "rework={{criterion=\"1\", hint=\"...\"}} on fail). " ++ DONE_RULES,
+                "rework={{criterion=\"1\", hint=\"...\"}} on fail); " ++
+                "full fields/examples: signature(\"done\").",
             .summarize => "End summary with done{} (flat top-level fields, " ++
                 "never result={...}): done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
                 "done_since={{item=\"...\", evidence=\"<id>\"}}, next={}, cursor=\"<c>\"}; " ++

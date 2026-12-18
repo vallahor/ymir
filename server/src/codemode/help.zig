@@ -226,8 +226,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> {woke:boolean, text, " ++
         "why?, outcome?} (always a table; bare wait{mail=true} auto-outputs mail or " ++
         "timeout reason; untimed, default 30, max 120); call=N: only the answer to your call #N. " ++
-        "wait{seconds=N} with no ids waits for mail too. To wait for subagents, use " ++
-        "subagent.wait{ids={...}, seconds?}; runs= is a field of the wait{} of workflow code " ++
+        "wait{seconds=N} with no ids waits for mail too. To wait for runs, use " ++
+        "workflow.wait{ids={...}, seconds?}; runs= is a field of the wait{} of workflow code " ++
         "only. A job or a log: wait_for{job=...}." },
     .{ "changes", "changes{since?:cursor|ms, limit?:integer (max 50)} -> " ++
         "{items, cursor, cut, text}: commits, ended child runs, mail and checks in your " ++
