@@ -405,10 +405,14 @@ pub fn DataGrid(comptime Spec: type) type {
                 }
                 const resized =
                     try show_resize_handle(cx, size, variant, disabled, options, memory, column);
-                if (resized) |event| response = .{ .resized = event };
+                if (resized) |event| {
+                    cx.core.ui.refresh(@src());
+                    response = .{ .resized = event };
+                }
             }
             if (reorder) |event| {
                 memory.layout.move(event.from, event.to);
+                cx.core.ui.refresh(@src());
                 response = .{ .reordered = event };
             }
             return response;
@@ -544,6 +548,7 @@ pub fn DataGrid(comptime Spec: type) type {
                 if (picked) |visual_column| {
                     memory.active.row = visual_row;
                     memory.active.col = visual_column;
+                    cx.core.ui.refresh(@src());
                     response = select_row(options, memory, visual_row);
                 }
             }
@@ -657,7 +662,7 @@ pub fn DataGrid(comptime Spec: type) type {
             const row = memory.active.row;
             if (row < window.first) {
                 memory.scroll_y = @as(f32, @floatFromInt(row)) * options.row_height;
-            } else if (visible_rows > 0 and row >= window.first + visible_rows) {
+            } else if (visible_rows > 0 and row >= window.first +| visible_rows) {
                 const first = row + 1 - visible_rows;
                 memory.scroll_y = @as(f32, @floatFromInt(first)) * options.row_height;
             }

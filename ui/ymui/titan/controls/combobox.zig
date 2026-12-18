@@ -266,7 +266,10 @@ pub fn Combobox(comptime Spec: type) type {
                     matches[0..count],
                     match_disabled[0..count],
                 );
-                if (picked) |index| response = select(memory, &options, index);
+                if (picked) |index| {
+                    cx.core.ui.refresh(@src());
+                    response = select(memory, &options, index);
+                }
             }
             return response;
         }
