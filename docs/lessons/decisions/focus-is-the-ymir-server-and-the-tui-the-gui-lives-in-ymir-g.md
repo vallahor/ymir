@@ -16,4 +16,4 @@ The user can reach the UI from the current app and wants the core first.
 
 User 2026-12-10: focus 100% on ymir-server and ymir-tui. No GUI lanes, captures or GUI checks in the queue; ../ymir-gui only follows the wire when a server change breaks its build.
 
-Superseded for the desktop GUI by the-desktop-gui-is-rebuilt-in-rust-on-rune-in-gui.md (2026-12-16).
+Superseded for the desktop GUI by the-desktop-gui-is-100-percent-zig-no-rust.md (2026-12-18).

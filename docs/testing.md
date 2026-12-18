@@ -150,7 +150,7 @@ Ymir's test build is designed so inner-loop checks take seconds without weakenin
   - Prefer ordinary configurable timeouts (`runner --lock-wait-ms`, `SpawnOptions.lock_wait_ms`)
     over sleeping 10–15 s in live contention tests, and pin tiny executables on RAM disks instead
     of copying the 200+ MiB debug test binary.
-  - Default `-Dui` is `tui` (skipping the legacy Zig `ui/gui/` SDL build during the Rust GUI port;
+  - Default `-Dui` is `tui` (skipping the `ui/gui/` SDL build unless working on the GUI;
     pass `-Dui=gui` or `-Dui=both` when touching `ui/gui/`). Note: Zig 0.17.1's self-hosted
     backend (`.use_llvm = false`) is not usable on macOS aarch64 for C-linked leaf test binaries.
 ## Handoff reporting

@@ -80,8 +80,7 @@ A local model server that speaks the OpenAI chat API is one more descriptor. See
 ## Clients
 
 - `ymir`: the terminal client (TUI and `-p` one-shot mode).
-- `ymir-gui`: the desktop GUI (`zig build -Dui=gui` or `zig build run_gui`; experimental Rust/Rune GUI under `gui/` via
-  `zig build run_gui_rs`).
+- `ymir-gui`: the desktop GUI (`zig build -Dui=gui` or `zig build run_gui`).
 - Any program that speaks the wire is a client. [docs/wire.md](docs/wire.md) has the methods, the events and a
   minimal client in Lua.
 

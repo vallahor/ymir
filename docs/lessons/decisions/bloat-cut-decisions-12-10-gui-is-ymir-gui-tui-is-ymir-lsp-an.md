@@ -16,4 +16,4 @@ User 2026-12-10 answered each conflict.
 
 GUI stays as binary ymir-gui; TUI becomes ymir, a terminal agent like OpenCode. fff stays mandatory (fff AI mode; lesson 1). Vault: pending explanation (MCP HTTP egress uses it). Delete server/src/lsp; MCP stays (not integrated yet). Native workflow strategies become a short intro plus a Lua guide. pr{}/issue{} leave codemode (external tools). A native plugin only for work beyond codemode+harness, and only when used.
 
-Superseded for the desktop GUI by the-desktop-gui-is-rebuilt-in-rust-on-rune-in-gui.md (2026-12-16).
+Superseded for the desktop GUI by the-desktop-gui-is-100-percent-zig-no-rust.md (2026-12-18).
