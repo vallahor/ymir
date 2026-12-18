@@ -64,12 +64,14 @@ pub const ConfigError = error{
     PathTooLong,
     PathHasNul,
     PathHasNoParent,
+    PathEndsInSeparator,
 };
 
 pub const ParseError = error{
     RequestTooLarge,
     BadJson,
     BadVersion,
+    UnknownMethod,
     BadParams,
     TooManyOps,
     OutOfMemory,
@@ -79,6 +81,7 @@ pub const ParseError = error{
 pub const ErrorCode = enum(i32) {
     parse_error = -32700,
     invalid_request = -32600,
+    method_not_found = -32601,
     invalid_params = -32602,
     host_error = -32000,
 };
@@ -98,12 +101,14 @@ pub fn parse_transport(value: []const u8) ConfigError!Transport {
     return .{ .socket = path };
 }
 
-/// An absolute path that fits `sun_path` with its NUL and has a parent directory.
+/// An absolute path to a file (no trailing separator) that fits `sun_path` with its NUL and has
+/// a parent directory.
 pub fn validate_socket_path(path: []const u8) ConfigError!void {
     if (path.len == 0) return error.PathEmpty;
     if (std.mem.findScalar(u8, path, 0) != null) return error.PathHasNul;
     if (path.len > SOCKET_PATH_MAX) return error.PathTooLong;
     if (!std.fs.path.isAbsolute(path)) return error.PathRelative;
+    if (std.fs.path.isSep(path[path.len - 1])) return error.PathEndsInSeparator;
     const parent = std.fs.path.dirname(path) orelse return error.PathHasNoParent;
     if (parent.len == 0) return error.PathHasNoParent;
 }
@@ -111,7 +116,7 @@ pub fn validate_socket_path(path: []const u8) ConfigError!void {
 const WireRequest = struct {
     jsonrpc: []const u8,
     id: i64,
-    method: Method,
+    method: []const u8,
     params: std.json.Value = .null,
 };
 
@@ -119,14 +124,23 @@ const SendInputParams = struct { ops: []const sim.InputOp };
 
 /// Decodes one request line. The result lives in `arena`.
 pub fn parse_request(arena: std.mem.Allocator, line: []const u8) ParseError!Parsed {
+    var id: ?i64 = null;
+    return parse_request_id(arena, line, &id);
+}
+
+/// Like `parse_request`, and sets `id` as soon as the line has one, so that an error reply
+/// after that point can echo it.
+fn parse_request_id(arena: std.mem.Allocator, line: []const u8, id: *?i64) ParseError!Parsed {
     if (line.len > REQUEST_BYTES_MAX) return error.RequestTooLarge;
     const wire = std.json.parseFromSliceLeaky(WireRequest, arena, line, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadJson,
         };
+    id.* = wire.id;
     if (!std.mem.eql(u8, wire.jsonrpc, "2.0")) return error.BadVersion;
-    const request: Request = switch (wire.method) {
+    const method = std.meta.stringToEnum(Method, wire.method) orelse return error.UnknownMethod;
+    const request: Request = switch (method) {
         .inspect_tree => .inspect_tree,
         .query_state => .query_state,
         .send_input => blk: {
@@ -163,6 +177,7 @@ fn parse_error_code(err: ParseError) ErrorCode {
     return switch (err) {
         error.BadJson, error.RequestTooLarge, error.OutOfMemory => .parse_error,
         error.BadVersion => .invalid_request,
+        error.UnknownMethod => .method_not_found,
         error.BadParams, error.TooManyOps => .invalid_params,
     };
 }
@@ -178,8 +193,9 @@ pub fn handle_line(
     line: []const u8,
     out: *std.Io.Writer,
 ) error{ WriteFailed, OutOfMemory }!void {
-    const parsed = parse_request(arena, line) catch |err| {
-        return write_error(out, null, parse_error_code(err), @errorName(err));
+    var id: ?i64 = null;
+    const parsed = parse_request_id(arena, line, &id) catch |err| {
+        return write_error(out, id, parse_error_code(err), @errorName(err));
     };
     var result: std.Io.Writer.Allocating = .init(arena);
     const host_result = switch (parsed.request) {
@@ -253,7 +269,8 @@ pub const Live = if (enabled) struct {
         std.Io.Dir.SetFilePermissionsError || error{ UnsafeDirectory, NameTooLong };
 
     /// Listens on `path` after the directory check: the parent is made 0o700 when missing and
-    /// refused when another user can enter it; the socket gets mode 0o600.
+    /// refused when it is a symbolic link or another user can enter it; the socket gets mode
+    /// 0o600. A failure after the bind closes the server and removes the socket file.
     pub fn listen(io: std.Io, path: []const u8) ListenError!std.Io.net.Server {
         try validate_socket_path(path);
         const cwd = std.Io.Dir.cwd();
@@ -263,12 +280,17 @@ pub const Live = if (enabled) struct {
                 error.PathAlreadyExists => {},
                 else => |rest| return rest,
             };
-            const stat = try cwd.statFile(io, parent, .{});
+            // Do not follow a link: the check must apply to the directory the path names.
+            const stat = try cwd.statFile(io, parent, .{ .follow_symlinks = false });
             if (stat.kind != .directory) return error.UnsafeDirectory;
             if (stat.permissions.toMode() & 0o077 != 0) return error.UnsafeDirectory;
         }
         const address = try std.Io.net.UnixAddress.init(path);
-        const server = try address.listen(io, .{});
+        var server = try address.listen(io, .{});
+        errdefer {
+            server.deinit(io);
+            cwd.deleteFile(io, path) catch {};
+        }
         if (native_os != .windows) {
             try cwd.setFilePermissions(io, path, .fromMode(0o600), .{});
         }
@@ -320,8 +342,13 @@ test "live_driver: the transport comes only from the variable and checks the soc
     try std.testing.expectEqual(@as(?Transport, null), try transport_from_env(&environ));
     try environ.put(ENV_NAME, "stdin");
     try std.testing.expectEqual(Transport.stdin, (try transport_from_env(&environ)).?);
-    const socket = try parse_transport("socket:/tmp/ymir-ui/driver.sock");
-    try std.testing.expectEqualStrings("/tmp/ymir-ui/driver.sock", socket.socket);
+    const socket_path = if (native_os == .windows)
+        "C:\\ymir-ui\\driver.sock"
+    else
+        "/tmp/ymir-ui/driver.sock";
+    const socket = try parse_transport("socket:" ++ socket_path);
+    try std.testing.expectEqualStrings(socket_path, socket.socket);
+    try std.testing.expectError(error.PathEndsInSeparator, validate_socket_path("/tmp/ymir/"));
     try std.testing.expectError(error.UnknownTransport, parse_transport("tcp:127.0.0.1:1"));
     try std.testing.expectError(error.PathEmpty, parse_transport("socket:"));
     try std.testing.expectError(error.PathRelative, validate_socket_path("run/driver.sock"));
@@ -405,11 +432,57 @@ test "live_driver: bad requests get JSON-RPC errors and the serve loop keeps goi
     try std.testing.expectEqual(5, served);
     try std.testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"BadJson"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"BadVersion"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"BadJson"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"BadParams"}}
+        \\{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"BadVersion"}}
+        \\{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"UnknownMethod"}}
+        \\{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"BadParams"}}
         \\{"jsonrpc":"2.0","id":4,"result":{"focused":null}}
         \\
     , out.written());
     try std.testing.expectEqual(0, host.ops.items.len);
+}
+test "live_driver: listen makes a 0o700 directory and a 0o600 socket and refuses unsafe parents" {
+    if (comptime enabled and native_os != .windows) {
+        try listen_checks();
+    } else {
+        return error.SkipZigTest;
+    }
+}
+
+/// Runs only in the gated build; the paths stay under /tmp so that they fit `sun_path`.
+fn listen_checks() !void {
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var random: [6]u8 = undefined;
+    io.random(&random);
+    var root_buffer: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buffer, "/tmp/ymir-live-{s}", .{
+        &std.fmt.bytesToHex(random, .lower),
+    });
+    try cwd.createDir(io, root, .fromMode(0o700));
+    defer cwd.deleteTree(io, root) catch {};
+
+    var fresh_buffer: [128]u8 = undefined;
+    const fresh = try std.fmt.bufPrint(&fresh_buffer, "{s}/fresh/driver.sock", .{root});
+    var server = try Live.listen(io, fresh);
+    defer server.deinit(io);
+    const fresh_dir = std.fs.path.dirname(fresh).?;
+    const dir_stat = try cwd.statFile(io, fresh_dir, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u32, 0o700), dir_stat.permissions.toMode() & 0o777);
+    const socket_stat = try cwd.statFile(io, fresh, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u32, 0o600), socket_stat.permissions.toMode() & 0o777);
+
+    var loose_buffer: [128]u8 = undefined;
+    const loose_dir = try std.fmt.bufPrint(&loose_buffer, "{s}/loose", .{root});
+    try cwd.createDir(io, loose_dir, .fromMode(0o755));
+    try cwd.setFilePermissions(io, loose_dir, .fromMode(0o755), .{});
+    var loose_path_buffer: [128]u8 = undefined;
+    const loose = try std.fmt.bufPrint(&loose_path_buffer, "{s}/driver.sock", .{loose_dir});
+    try std.testing.expectError(error.UnsafeDirectory, Live.listen(io, loose));
+
+    var link_buffer: [128]u8 = undefined;
+    const link_dir = try std.fmt.bufPrint(&link_buffer, "{s}/link", .{root});
+    try cwd.symLink(io, fresh_dir, link_dir, .{});
+    var link_path_buffer: [128]u8 = undefined;
+    const linked = try std.fmt.bufPrint(&link_path_buffer, "{s}/driver.sock", .{link_dir});
+    try std.testing.expectError(error.UnsafeDirectory, Live.listen(io, linked));
 }

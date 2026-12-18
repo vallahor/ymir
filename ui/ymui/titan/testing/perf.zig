@@ -146,9 +146,10 @@ pub fn elapsed_us(io: std.Io, start: std.Io.Timestamp) u64 {
     return @intCast(@max(us, 0));
 }
 
-/// Draws `frames` steady frames of a settled app and measures `frame_us` (mean),
-/// `allocations_per_frame` (mean, from the counter the harness allocates through) and the
-/// `wakeups` the frames asked for. `layout_us` is left to `measure_layout`.
+/// Draws one unmeasured frame and then `frames` steady frames of a settled app, and measures
+/// `frame_us` (mean), `allocations_per_frame` (mean rounded up, from the counter the harness
+/// allocates through) and the `wakeups` the frames asked for. `layout_us` is left to
+/// `measure_layout`.
 pub fn measure_frames(
     comptime App: type,
     h: *harness.TestHarness(App),
@@ -159,6 +160,8 @@ pub fn measure_frames(
 ) harness.TestHarness(App).Error!Sample {
     std.debug.assert(frames > 0);
     _ = try h.settle(app);
+    // One frame that is not measured: the first frame after the settle sizes the frame buffers.
+    _ = try h.frame(app);
     const allocations_before = counter.allocations;
     const wakeups_before = h.stats.wakeups;
     const start: std.Io.Timestamp = .now(io, .awake);
@@ -166,7 +169,12 @@ pub fn measure_frames(
     const total_us = elapsed_us(io, start);
     return .{
         .frame_us = @divFloor(total_us, frames),
-        .allocations_per_frame = @divFloor(counter.allocations - allocations_before, frames),
+        // Round up: one allocation in `frames` frames must not pass a budget of zero.
+        .allocations_per_frame = std.math.divCeil(
+            u64,
+            counter.allocations - allocations_before,
+            frames,
+        ) catch unreachable,
         .wakeups = h.stats.wakeups - wakeups_before,
     };
 }

@@ -20,9 +20,10 @@ const FILE_BYTES_MAX = 64 * 1024 * 1024;
 /// A pixel differs when one RGB channel moves by more than `channel_max`; an image fails when
 /// the differing pixels are more than `max_diff_fraction` of it, and warns when it has
 /// differing pixels below that fraction. Renders of one OS with the software renderer must be
-/// exact; GPU and cross-platform renders get a small tolerance.
+/// exact (no differing pixel at all); GPU and cross-platform renders get a small tolerance.
 pub const Thresholds = struct {
     same_platform_software_channel_max: u8 = 0,
+    same_platform_software_max_diff_fraction: f64 = 0,
     same_platform_gpu_channel_max: u8 = 2,
     same_platform_max_diff_fraction: f64 = 0.0005,
     cross_platform_channel_max: u8 = 8,
@@ -46,7 +47,10 @@ pub const Thresholds = struct {
                 thresholds.same_platform_software_channel_max
             else
                 thresholds.same_platform_gpu_channel_max,
-            .max_diff_fraction = thresholds.same_platform_max_diff_fraction,
+            .max_diff_fraction = if (software)
+                thresholds.same_platform_software_max_diff_fraction
+            else
+                thresholds.same_platform_max_diff_fraction,
         };
     }
 };
@@ -342,8 +346,10 @@ fn compare_image(
         entry.status = .pass;
         return entry;
     }
-    const baseline = try decode(arena, baseline_bytes, context.baseline_root, diagnostics);
-    const current = try decode(arena, current_bytes, context.current_root, diagnostics);
+    const baseline_path = try std.fs.path.join(arena, &.{ context.baseline_root, file });
+    const current_path = try std.fs.path.join(arena, &.{ context.current_root, file });
+    const baseline = try decode(arena, baseline_bytes, baseline_path, diagnostics);
+    const current = try decode(arena, current_bytes, current_path, diagnostics);
     if (baseline.width != current.width or baseline.height != current.height) {
         entry.status = .size_mismatch;
         return entry;
@@ -539,14 +545,26 @@ const TestScene = struct {
 
     /// Writes `<root>/scene@1x-default-dark.png` (4x4 of `color`) and its manifest.
     fn write(scene: *TestScene, root: []const u8, color: [4]u8) !void {
+        return scene.write_image(root, 4, color, null);
+    }
+
+    /// Writes a `side`x`side` image of `color` (pixel 0 is `first` when set) and its manifest.
+    fn write_image(
+        scene: *TestScene,
+        root: []const u8,
+        side: u32,
+        color: [4]u8,
+        first: ?[4]u8,
+    ) !void {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         const dir = scene.tmp.dir;
         try dir.createDirPath(io, root);
-        var image: png.Image = try .init(gpa, 4, 4);
+        var image: png.Image = try .init(gpa, side, side);
         defer image.deinit(gpa);
         var offset: usize = 0;
         while (offset < image.pixels.len) : (offset += 4) image.pixels[offset..][0..4].* = color;
+        if (first) |pixel| image.pixels[0..4].* = pixel;
         var bytes: std.Io.Writer.Allocating = .init(gpa);
         defer bytes.deinit();
         try png.encode(gpa, image, &bytes.writer);
@@ -560,8 +578,8 @@ const TestScene = struct {
             .theme = "default",
             .mode = .dark,
             .scale = 1,
-            .width = 4,
-            .height = 4,
+            .width = side,
+            .height = side,
             .sha256 = &scene_manifest.sha256_hex(bytes.written()),
         }};
         const manifest: Manifest = .{
@@ -628,6 +646,16 @@ test "compare_scenes: a pixel diff exits 1 with a diff image and a markdown fail
     try std.testing.expect(std.mem.find(u8, md, "## Failures\n\n- `scene@1x-default-dark.png` " ++
         "(scene): fail, 16 px differ (100.0000%), max channel delta 1, bbox 0,0 4x4, " ++
         "diff `scene@1x-default-dark-diff.png`\n") != null);
+}
+test "compare_scenes: one changed pixel of a large software render fails" {
+    var scene: TestScene = .init();
+    defer scene.deinit();
+    // 48x48 = 2304 px: one pixel is below the GPU fraction, but software renders must be exact.
+    try scene.write_image("base", 48, .{ 10, 20, 30, 255 }, null);
+    try scene.write_image("cur", 48, .{ 10, 20, 30, 255 }, .{ 11, 20, 30, 255 });
+    const code = run(std.testing.allocator, std.testing.io, scene.tmp.dir, TEST_PATHS, .{});
+    try std.testing.expectEqual(ExitCode.regression, code);
+    try std.testing.expect(scene.exists("out/scene@1x-default-dark-diff.png"));
 }
 
 test "compare_scenes: a missing or corrupt manifest exits 2" {

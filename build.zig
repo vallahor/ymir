@@ -1686,6 +1686,20 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     });
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = live_driver })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = live_driver }).step);
+    // The same tests with the gate open, so the socket code (Live.listen) compiles and runs.
+    const live_driver_on_options = b.addOptions();
+    live_driver_on_options.addOption(bool, "live_driver", true);
+    const live_driver_on = b.createModule(.{
+        .root_source_file = b.path("ui/gui/live_driver.zig"),
+        .target = opt.target,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "live_driver_options", .module = live_driver_on_options.createModule() },
+        },
+    });
+    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = live_driver_on })).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = live_driver_on }).step);
 
     const gui_build_options = b.addOptions();
     gui_build_options.addOptionPathUntracked("source_root", b.path("."));
