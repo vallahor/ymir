@@ -333,7 +333,9 @@ test "titan: a theme file restyles design-system recipes and extensions with no 
     const arena = arena_state.allocator();
     var diag: tokens.loader.Diagnostics = .{};
     var source: Acme.ThemeSource = .{};
-    const before = try Acme.Theme.compile(&source, .{});
+    // Four compiled themes do not fit on the test stack: they live in the arena.
+    const before = try arena.create(Acme.Theme);
+    try Acme.Theme.compile_into(before, &source, .{});
     const json =
         \\{"extensions": {"acme": {
         \\   "colors": {"dark": {"glow": "#123456"}},
@@ -341,16 +343,17 @@ test "titan: a theme file restyles design-system recipes and extensions with no 
         \\ "recipes": {"button": {"variants": {"elevated_glow": {"root": {"radius": "full"}}}}}}
     ;
     try source.load(arena, .json, json, &diag);
-    const after = try Acme.Theme.compile(&source, .{});
+    const after = try arena.create(Acme.Theme);
+    try Acme.Theme.compile_into(after, &source, .{});
     const glow = tokens.rgb(0x123456);
     try std.testing.expect(tokens.rgba_eql(glow, after.extra_colors.get(.glow)));
-    const card = card_style(&after, .root);
+    const card = card_style(after, .root);
     try std.testing.expectEqual(21, card.pad_x);
     try std.testing.expect(tokens.rgba_eql(glow, card.fill));
-    const card_before = card_style(&before, .root);
+    const card_before = card_style(before, .root);
     try std.testing.expect(card_before.pad_x != 21);
-    const launch = button_style(&after, .elevated_glow, .root);
-    const launch_before = button_style(&before, .elevated_glow, .root);
+    const launch = button_style(after, .elevated_glow, .root);
+    const launch_before = button_style(before, .elevated_glow, .root);
     try std.testing.expect(launch.radius != launch_before.radius);
     try std.testing.expect(tokens.rgba_eql(glow, launch.fill));
 
@@ -362,16 +365,18 @@ test "titan: a theme file restyles design-system recipes and extensions with no 
         \\} }
     ;
     try source.load(arena, .zon, zon, &diag);
-    const zoned = try Acme.Theme.compile(&source, .{});
-    const header = card_style(&zoned, .header);
+    const zoned = try arena.create(Acme.Theme);
+    try Acme.Theme.compile_into(zoned, &source, .{});
+    const header = card_style(zoned, .header);
     try std.testing.expectEqual(9, header.gap);
-    try std.testing.expectEqual(7, button_style(&zoned, .primary, .label).pad_x);
+    try std.testing.expectEqual(7, button_style(zoned, .primary, .label).pad_x);
 
     // A foreign namespace is ignored cleanly so shared theme files work across design systems.
     const foreign =
         \\{"extensions": {"other": {"colors": {"dark": {"glow": "#ffffff"}}}}}
     ;
     try source.load(arena, .json, foreign, &diag);
-    const kept = try Acme.Theme.compile(&source, .{});
+    const kept = try arena.create(Acme.Theme);
+    try Acme.Theme.compile_into(kept, &source, .{});
     try std.testing.expect(tokens.rgba_eql(glow, kept.extra_colors.get(.glow)));
 }

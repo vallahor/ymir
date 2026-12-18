@@ -12,6 +12,10 @@ const parts = @import("../parts.zig");
 const harness = @import("harness.zig");
 const data_grid = @import("../containers/data_grid.zig");
 const dock = @import("../shell/dock.zig");
+const Rope = @import("../content/rope.zig");
+const code_editor = @import("../content/code_editor.zig");
+const app_menu_bar = @import("../overlays/app_menu_bar.zig");
+const notifications = @import("../overlays/notifications.zig");
 
 pub fn StoryCase(comptime Variant: type) type {
     return struct {
@@ -149,6 +153,47 @@ pub fn ShellStory(comptime Ds: type) type {
                 .state = &story.state,
                 .panels = .{ .context = story, .title = title },
             });
+            story.metrics = story.runtime.end_frame();
+        }
+    };
+}
+/// A frame with one code editor over `rope`, one app menu bar and one notification stack of
+/// the design system of `Ds`.
+pub fn WorkbenchStory(comptime Ds: type) type {
+    return struct {
+        runtime: *core.Runtime,
+        theme: *const Ds.Theme,
+        rope: *Rope,
+        editor: code_editor.EditorState = .{},
+        queue: notifications.NotificationQueue = .empty,
+        metrics: recipe.RecipeMetrics = .{},
+
+        const Story = @This();
+        const menus = [_]app_menu_bar.Menu{
+            .{ .label = "File", .items = &.{
+                .{ .label = "Save", .command = 1, .shortcut = "Ctrl+S" },
+                .{ .kind = .separator },
+                .{ .label = "Quit", .command = 2 },
+            } },
+            .{ .label = "View", .items = &.{
+                .{ .label = "Wrap", .command = 3, .kind = .check, .checked = true },
+            } },
+        };
+        const diagnostics = [_]code_editor.Diagnostic{
+            .{ .line = 0, .severity = .warning, .message = "unused" },
+        };
+
+        pub fn run(story: *Story, ctx: *ymui.Context) code_editor.Error!void {
+            var frame = story.runtime.begin_frame(ctx, null);
+            var cx = Ds.context(&frame, story.theme);
+            _ = try Ds.AppMenuBar.show(&cx, @src(), .{ .menus = &menus });
+            _ = try Ds.CodeEditor.show(&cx, @src(), .{
+                .label = "Source",
+                .rope = story.rope,
+                .state = &story.editor,
+                .diagnostics = &diagnostics,
+            });
+            _ = try Ds.Notifications.show(&cx, @src(), .{ .queue = &story.queue });
             story.metrics = story.runtime.end_frame();
         }
     };

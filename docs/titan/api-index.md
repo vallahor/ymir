@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-1524 entries.
+1700 entries.
 
 ## levi (497)
 
@@ -512,7 +512,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (1027)
+## titan (1203)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -688,6 +688,9 @@ titan.base.undo_history.UndoHistory.can_redo | fn | ui/ymui/titan/base/undo_hist
 titan.base.undo_history.UndoHistory.undo_count | fn | ui/ymui/titan/base/undo_history.zig:94 | fn undo_count(history: *const History) u32
 titan.base.undo_history.UndoHistory.redo_count | fn | ui/ymui/titan/base/undo_history.zig:98 | fn redo_count(history: *const History) u32
 titan.base.undo_history.UndoHistory.clear | fn | ui/ymui/titan/base/undo_history.zig:102 | fn clear(history: *History) void
+titan.base.undo_history.UndoHistory.step_back | fn | ui/ymui/titan/base/undo_history.zig:112 | fn step_back(history: *History) ?*const T | For a history of operations (an entry holds a change, not a state): steps back one
+titan.base.undo_history.UndoHistory.step_forward | fn | ui/ymui/titan/base/undo_history.zig:120 | fn step_forward(history: *History) ?*const T | For a history of operations: steps forward one entry and returns it to apply again.
+titan.base.undo_history.UndoHistory.newest | fn | ui/ymui/titan/base/undo_history.zig:131 | fn newest(history: *History) ?*T | The newest undo entry when no redo entry waits, to extend it in place (a typed word
 titan.containers.data_grid.Error | error_set | ui/ymui/titan/containers/data_grid.zig:21 | const Error = parts.Error || error{CapacityExceeded} | The control errors and a limit of this component.
 titan.containers.data_grid.COLUMNS_MAX | const | ui/ymui/titan/containers/data_grid.zig:27 | const COLUMNS_MAX = 32
 titan.containers.data_grid.SELECTION_ROWS_MAX | const | ui/ymui/titan/containers/data_grid.zig:29 | const SELECTION_ROWS_MAX: u32 = 1 << 17 | The most rows a row selection holds.
@@ -735,6 +738,81 @@ titan.containers.SortState | alias | ui/ymui/titan/containers/root.zig:11 | cons
 titan.containers.RowSelection | alias | ui/ymui/titan/containers/root.zig:12 | const RowSelection = data_grid.RowSelection
 titan.containers.visible_window | alias | ui/ymui/titan/containers/root.zig:13 | const visible_window = data_grid.visible_window
 titan.containers.sort_order | alias | ui/ymui/titan/containers/root.zig:14 | const sort_order = data_grid.sort_order
+titan.content.code_editor.LINE_BYTES_MAX | const | ui/ymui/titan/content/code_editor.zig:23 | const LINE_BYTES_MAX: u32 = 1024 | The most bytes of one line that the editor draws; the rest of a longer line is cut.
+titan.content.code_editor.VISIBLE_LINES_MAX | const | ui/ymui/titan/content/code_editor.zig:24 | const VISIBLE_LINES_MAX: u32 = 256
+titan.content.code_editor.RUNS_MAX | const | ui/ymui/titan/content/code_editor.zig:26 | const RUNS_MAX: u32 = 48 | The most text runs of one line; past it the rest of the line is one run.
+titan.content.code_editor.EDIT_BYTES_MAX | const | ui/ymui/titan/content/code_editor.zig:28 | const EDIT_BYTES_MAX: u32 = 256 | The most bytes (removed and inserted) of one undo entry; a larger edit clears the history.
+titan.content.code_editor.HISTORY_CAPACITY | const | ui/ymui/titan/content/code_editor.zig:29 | const HISTORY_CAPACITY: u32 = 64
+titan.content.code_editor.EditError | error_set | ui/ymui/titan/content/code_editor.zig:32 | const EditError = std.mem.Allocator.Error || error{TooLarge} | An edit that could not happen: no memory, or a text over `Rope.BYTES_MAX`.
+titan.content.code_editor.Error | error_set | ui/ymui/titan/content/code_editor.zig:33 | const Error = parts.Error || EditError || error{CapacityExceeded}
+titan.content.code_editor.Severity | enum | ui/ymui/titan/content/code_editor.zig:36 | const Severity = enum(u8) { error_diag, warning, info, hint } | The severity of a diagnostic; `error_diag` because `error` is a keyword.
+titan.content.code_editor.Severity.marker | fn | ui/ymui/titan/content/code_editor.zig:42 | fn marker(severity: Severity) []const u8
+titan.content.code_editor.Diagnostic | struct | ui/ymui/titan/content/code_editor.zig:53 | const Diagnostic = struct { line, severity, message } | A diagnostic on one line. A slice of them is sorted by `line`.
+titan.content.code_editor.HighlightKind | enum | ui/ymui/titan/content/code_editor.zig:59 | const HighlightKind = enum(u8) { plain, keyword, string, comment, number, type_name, function, punctuation }
+titan.content.code_editor.Span | struct | ui/ymui/titan/content/code_editor.zig:73 | const Span = struct { start, end, kind } | A highlighted byte range of the document. A slice of spans is sorted by `start`, the spans
+titan.content.code_editor.Edit | struct | ui/ymui/titan/content/code_editor.zig:80 | const Edit = struct { offset, removed_len, inserted_len, bytes } | One undoable edit: the bytes `removed` at `offset` became the bytes `inserted`.
+titan.content.code_editor.History | const | ui/ymui/titan/content/code_editor.zig:95 | const History = undo_history.UndoHistory(Edit, HISTORY_CAPACITY)
+titan.content.code_editor.Cursor | struct | ui/ymui/titan/content/code_editor.zig:98 | const Cursor = struct { offset, anchor, line } | The caret: `offset` moves, `anchor` holds the other end of the selection.
+titan.content.code_editor.Edited | struct | ui/ymui/titan/content/code_editor.zig:105 | const Edited = struct { start, removed, inserted, version } | What one edit did to the document.
+titan.content.code_editor.EditorResponse | union | ui/ymui/titan/content/code_editor.zig:112 | const EditorResponse = union(enum) { none, cursor_moved, edited, scrolled }
+titan.content.code_editor.EditorState | struct | ui/ymui/titan/content/code_editor.zig:121 | const EditorState = struct { cursor, anchor, first_line, goal_column, history, shown_first, shown_len, line_ids, content_ids } | The editor state across frames, owned by the caller next to its rope.
+titan.content.code_editor.EditorState.selection | fn | ui/ymui/titan/content/code_editor.zig:134 | fn selection(state: *const EditorState) Rope.ByteRange
+titan.content.code_editor.EditorState.has_selection | fn | ui/ymui/titan/content/code_editor.zig:141 | fn has_selection(state: *const EditorState) bool
+titan.content.code_editor.CodeEditor | fn | ui/ymui/titan/content/code_editor.zig:146 | fn CodeEditor(comptime Spec: type) type
+titan.content.code_editor.CodeEditor.Part | alias | ui/ymui/titan/content/code_editor.zig:148 | const Part = catalog.CodeEditorPart
+titan.content.code_editor.CodeEditor.Variant | alias | ui/ymui/titan/content/code_editor.zig:149 | const Variant = catalog.CodeEditorVariant
+titan.content.code_editor.CodeEditor.Cx | const | ui/ymui/titan/content/code_editor.zig:150 | const Cx = ds.DsContext(Spec)
+titan.content.code_editor.CodeEditor.Overrides | const | ui/ymui/titan/content/code_editor.zig:151 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.content.code_editor.CodeEditor.Slots | const | ui/ymui/titan/content/code_editor.zig:152 | const Slots = parts.PartSlots(Cx, Part)
+titan.content.code_editor.CodeEditor.a11y_role | const | ui/ymui/titan/content/code_editor.zig:154 | const a11y_role: ymui.command.Semantic = .text_field | A multi-line text area: ymui names it a text field.
+titan.content.code_editor.CodeEditor.diagnostic_role | const | ui/ymui/titan/content/code_editor.zig:155 | const diagnostic_role: ymui.command.Semantic = .status
+titan.content.code_editor.CodeEditor.component_name | const | ui/ymui/titan/content/code_editor.zig:156 | const component_name = "code_editor"
+titan.content.code_editor.CodeEditor.Response | alias | ui/ymui/titan/content/code_editor.zig:157 | const Response = EditorResponse
+titan.content.code_editor.CodeEditor.Options | struct | ui/ymui/titan/content/code_editor.zig:159 | const Options = struct { label, rope, state, gpa, diagnostics, highlights, visible_lines, key, tag, variant, size, disabled, overrides, slots }
+titan.content.code_editor.CodeEditor.show | fn | ui/ymui/titan/content/code_editor.zig:187 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!EditorResponse
+titan.content.code_editor.column_of | fn | ui/ymui/titan/content/code_editor.zig:513 | fn column_of(rope: *const Rope, offset: u32) u32 | The codepoints from the start of the line to `offset`, at most `LINE_BYTES_MAX`.
+titan.content.code_editor.offset_at_column | fn | ui/ymui/titan/content/code_editor.zig:523 | fn offset_at_column(rope: *const Rope, line: u32, column: u32) u32 | The offset of `column` in `line`, or the line end when the line is shorter.
+titan.content.code_editor.apply_key | fn | ui/ymui/titan/content/code_editor.zig:630 | fn apply_key(rope: *Rope, state: *EditorState, gpa: ?std.mem.Allocator, visible: u32, key: ymui.event.Key, text: []const u8) EditError!?EditorResponse | What `key` does to the editor; null when the editor does not take it.
+titan.content.Rope | module | ui/ymui/titan/content/root.zig:6 | const Rope = @import("rope.zig")
+titan.content.code_editor | module | ui/ymui/titan/content/root.zig:7 | const code_editor = @import("code_editor.zig")
+titan.content.CodeEditor | alias | ui/ymui/titan/content/root.zig:8 | const CodeEditor = code_editor.CodeEditor
+titan.content.EditorState | alias | ui/ymui/titan/content/root.zig:9 | const EditorState = code_editor.EditorState
+titan.content.rope.CHUNK_BYTES_MAX | const | ui/ymui/titan/content/rope.zig:16 | const CHUNK_BYTES_MAX: u32 = 256
+titan.content.rope.CHUNK_BYTES_MIN | const | ui/ymui/titan/content/rope.zig:18 | const CHUNK_BYTES_MIN: u32 = 64 | A leaf other than the root holds at least this many bytes.
+titan.content.rope.BRANCH_CHILDREN_MAX | const | ui/ymui/titan/content/rope.zig:21 | const BRANCH_CHILDREN_MAX: u32 = 16
+titan.content.rope.BRANCH_CHILDREN_MIN | const | ui/ymui/titan/content/rope.zig:23 | const BRANCH_CHILDREN_MIN: u32 = 4 | A branch other than the root holds at least this many children.
+titan.content.rope.DEPTH_MAX | const | ui/ymui/titan/content/rope.zig:25 | const DEPTH_MAX: u32 = 24 | Branch levels over the leaves; the minimum fill keeps a 4 GiB text far below it.
+titan.content.rope.BYTES_MAX | const | ui/ymui/titan/content/rope.zig:26 | const BYTES_MAX: u32 = std.math.maxInt(u32) - 1
+titan.content.rope.NodeIndex | enum | ui/ymui/titan/content/rope.zig:38 | const NodeIndex = enum(u32) { none, _ }
+titan.content.rope.Summary | struct | ui/ymui/titan/content/rope.zig:54 | const Summary = struct { bytes, newlines, chars } | The totals of a subtree.
+titan.content.rope.Summary.of | fn | ui/ymui/titan/content/rope.zig:59 | fn of(text: []const u8) Summary
+titan.content.rope.LineRange | struct | ui/ymui/titan/content/rope.zig:76 | const LineRange = struct { from, to } | Lines `from` to `to`, both included.
+titan.content.rope.ByteRange | struct | ui/ymui/titan/content/rope.zig:78 | const ByteRange = struct { start, end } | Bytes `start` to `end`, `end` excluded.
+titan.content.rope.InsertError | error_set | ui/ymui/titan/content/rope.zig:80 | const InsertError = Allocator.Error || error{ OutOfBounds, NotCharBoundary, InvalidUtf8, TooLarge }
+titan.content.rope.DeleteError | error_set | ui/ymui/titan/content/rope.zig:86 | const DeleteError = error{ OutOfBounds, NotCharBoundary, InvalidRange }
+titan.content.rope.SliceError | error_set | ui/ymui/titan/content/rope.zig:87 | const SliceError = error{ OutOfBounds, NotCharBoundary, InvalidRange, BufferTooSmall }
+titan.content.rope.LineError | error_set | ui/ymui/titan/content/rope.zig:88 | const LineError = error{OutOfBounds}
+titan.content.rope.CheckError | error_set | ui/ymui/titan/content/rope.zig:89 | const CheckError = error{Corrupt}
+titan.content.rope.init | fn | ui/ymui/titan/content/rope.zig:169 | fn init(gpa: Allocator) Allocator.Error!Rope
+titan.content.rope.from_text | fn | ui/ymui/titan/content/rope.zig:177 | fn from_text(gpa: Allocator, text: []const u8) InsertError!Rope | A rope that holds `text`, with no dirty lines.
+titan.content.rope.deinit | fn | ui/ymui/titan/content/rope.zig:185 | fn deinit(rope: *Rope, gpa: Allocator) void
+titan.content.rope.summary | fn | ui/ymui/titan/content/rope.zig:190 | fn summary(rope: *const Rope) Summary
+titan.content.rope.byte_len | fn | ui/ymui/titan/content/rope.zig:194 | fn byte_len(rope: *const Rope) u32
+titan.content.rope.char_count | fn | ui/ymui/titan/content/rope.zig:198 | fn char_count(rope: *const Rope) u32
+titan.content.rope.line_count | fn | ui/ymui/titan/content/rope.zig:203 | fn line_count(rope: *const Rope) u32 | The lines: one more than the newlines (an empty text has one empty line).
+titan.content.rope.depth | fn | ui/ymui/titan/content/rope.zig:208 | fn depth(rope: *const Rope) u32 | The branch levels over the leaves: each lookup visits `depth() + 1` nodes.
+titan.content.rope.is_char_boundary | fn | ui/ymui/titan/content/rope.zig:213 | fn is_char_boundary(rope: *const Rope, offset: u32) bool | True at 0, at the end, and before the first byte of a codepoint.
+titan.content.rope.next_boundary | fn | ui/ymui/titan/content/rope.zig:221 | fn next_boundary(rope: *const Rope, offset: u32) u32 | The boundary after the codepoint at `offset`.
+titan.content.rope.prev_boundary | fn | ui/ymui/titan/content/rope.zig:234 | fn prev_boundary(rope: *const Rope, offset: u32) u32 | The boundary before the codepoint that ends at `offset`.
+titan.content.rope.line_of_byte | fn | ui/ymui/titan/content/rope.zig:247 | fn line_of_byte(rope: *const Rope, offset: u32) LineError!u32 | The line of the byte at `offset`: the newlines before it.
+titan.content.rope.line_start | fn | ui/ymui/titan/content/rope.zig:275 | fn line_start(rope: *const Rope, line: u32) LineError!u32 | The byte where `line` starts.
+titan.content.rope.line_byte_range | fn | ui/ymui/titan/content/rope.zig:282 | fn line_byte_range(rope: *const Rope, line: u32) LineError!ByteRange | The bytes of `line`, its newline excluded.
+titan.content.rope.slice_into | fn | ui/ymui/titan/content/rope.zig:291 | fn slice_into(rope: *const Rope, start: u32, end: u32, out: []u8) SliceError![]u8 | Copies bytes `start` to `end` into `out` and returns the copied part.
+titan.content.rope.insert | fn | ui/ymui/titan/content/rope.zig:314 | fn insert(rope: *Rope, gpa: Allocator, offset: u32, text: []const u8) InsertError!void | Inserts `text` at `offset`. On an error the text is unchanged.
+titan.content.rope.delete | fn | ui/ymui/titan/content/rope.zig:341 | fn delete(rope: *Rope, start: u32, end: u32) DeleteError!void | Deletes bytes `start` to `end`. Takes no memory.
+titan.content.rope.take_dirty | fn | ui/ymui/titan/content/rope.zig:365 | fn take_dirty(rope: *Rope) ?LineRange | The lines changed since the last call, in the lines of the current text; null when none.
+titan.content.rope.dirty_lines | fn | ui/ymui/titan/content/rope.zig:372 | fn dirty_lines(rope: *const Rope) ?LineRange
+titan.content.rope.check | fn | ui/ymui/titan/content/rope.zig:379 | fn check(rope: *const Rope) CheckError!void | Checks every summary, fill and depth; for tests and debug builds.
 titan.controls.badge.Badge | fn | ui/ymui/titan/controls/badge.zig:11 | fn Badge(comptime Spec: type) type
 titan.controls.badge.Badge.Part | alias | ui/ymui/titan/controls/badge.zig:13 | const Part = catalog.BadgePart
 titan.controls.badge.Badge.Variant | alias | ui/ymui/titan/controls/badge.zig:14 | const Variant = Spec.BadgeVariant
@@ -767,13 +845,19 @@ titan.controls.catalog.HoverCardPart | enum | ui/ymui/titan/controls/catalog.zig
 titan.controls.catalog.ComboboxPart | enum | ui/ymui/titan/controls/catalog.zig:8 | const ComboboxPart = enum(u8) { root, input, popup, item, empty }
 titan.controls.catalog.DataGridPart | enum | ui/ymui/titan/controls/catalog.zig:9 | const DataGridPart = enum(u8) { root, header, header_cell, resize_handle, body, row, cell }
 titan.controls.catalog.DockPart | enum | ui/ymui/titan/controls/catalog.zig:18 | const DockPart = enum(u8) { root, split, divider, area, tab_bar, tab, zoom, body }
-titan.controls.catalog.ButtonVariant | enum | ui/ymui/titan/controls/catalog.zig:20 | const ButtonVariant = enum(u8) { primary, secondary, subtle, danger, link }
-titan.controls.catalog.ToggleVariant | enum | ui/ymui/titan/controls/catalog.zig:21 | const ToggleVariant = enum(u8) { standard }
-titan.controls.catalog.BadgeVariant | enum | ui/ymui/titan/controls/catalog.zig:22 | const BadgeVariant = enum(u8) { neutral, accent, success, warning, danger }
-titan.controls.catalog.HoverCardVariant | enum | ui/ymui/titan/controls/catalog.zig:23 | const HoverCardVariant = enum(u8) { standard }
-titan.controls.catalog.ComboboxVariant | enum | ui/ymui/titan/controls/catalog.zig:24 | const ComboboxVariant = enum(u8) { standard }
-titan.controls.catalog.DataGridVariant | enum | ui/ymui/titan/controls/catalog.zig:25 | const DataGridVariant = enum(u8) { standard }
-titan.controls.catalog.DockVariant | enum | ui/ymui/titan/controls/catalog.zig:26 | const DockVariant = enum(u8) { standard }
+titan.controls.catalog.CodeEditorPart | enum | ui/ymui/titan/controls/catalog.zig:19 | const CodeEditorPart = enum(u8) { root, gutter, line_number, diagnostic, content, line, caret, selection }
+titan.controls.catalog.AppMenuBarPart | enum | ui/ymui/titan/controls/catalog.zig:29 | const AppMenuBarPart = enum(u8) { root, title, popup, item, shortcut, check, separator }
+titan.controls.catalog.NotificationsPart | enum | ui/ymui/titan/controls/catalog.zig:30 | const NotificationsPart = enum(u8) { root, toast, title, body, action, close }
+titan.controls.catalog.ButtonVariant | enum | ui/ymui/titan/controls/catalog.zig:32 | const ButtonVariant = enum(u8) { primary, secondary, subtle, danger, link }
+titan.controls.catalog.ToggleVariant | enum | ui/ymui/titan/controls/catalog.zig:33 | const ToggleVariant = enum(u8) { standard }
+titan.controls.catalog.BadgeVariant | enum | ui/ymui/titan/controls/catalog.zig:34 | const BadgeVariant = enum(u8) { neutral, accent, success, warning, danger }
+titan.controls.catalog.HoverCardVariant | enum | ui/ymui/titan/controls/catalog.zig:35 | const HoverCardVariant = enum(u8) { standard }
+titan.controls.catalog.ComboboxVariant | enum | ui/ymui/titan/controls/catalog.zig:36 | const ComboboxVariant = enum(u8) { standard }
+titan.controls.catalog.DataGridVariant | enum | ui/ymui/titan/controls/catalog.zig:37 | const DataGridVariant = enum(u8) { standard }
+titan.controls.catalog.DockVariant | enum | ui/ymui/titan/controls/catalog.zig:38 | const DockVariant = enum(u8) { standard }
+titan.controls.catalog.CodeEditorVariant | enum | ui/ymui/titan/controls/catalog.zig:39 | const CodeEditorVariant = enum(u8) { standard }
+titan.controls.catalog.AppMenuBarVariant | enum | ui/ymui/titan/controls/catalog.zig:40 | const AppMenuBarVariant = enum(u8) { standard }
+titan.controls.catalog.NotificationsVariant | enum | ui/ymui/titan/controls/catalog.zig:41 | const NotificationsVariant = enum(u8) { standard }
 titan.controls.combobox.Error | error_set | ui/ymui/titan/controls/combobox.zig:17 | const Error = parts.Error || error{CapacityExceeded} | The control errors and a limit of this component.
 titan.controls.combobox.OPTIONS_MAX | const | ui/ymui/titan/controls/combobox.zig:24 | const OPTIONS_MAX = 512 | The most options one combobox shows; more is `error.CapacityExceeded`.
 titan.controls.combobox.QUERY_BYTES_MAX | const | ui/ymui/titan/controls/combobox.zig:26 | const QUERY_BYTES_MAX = 128 | The longest query in bytes; typed bytes over it are dropped.
@@ -808,11 +892,14 @@ titan.controls.HoverCardPart | alias | ui/ymui/titan/controls/root.zig:12 | cons
 titan.controls.ComboboxPart | alias | ui/ymui/titan/controls/root.zig:13 | const ComboboxPart = catalog.ComboboxPart
 titan.controls.DataGridPart | alias | ui/ymui/titan/controls/root.zig:14 | const DataGridPart = catalog.DataGridPart
 titan.controls.DockPart | alias | ui/ymui/titan/controls/root.zig:15 | const DockPart = catalog.DockPart
-titan.controls.Button | alias | ui/ymui/titan/controls/root.zig:16 | const Button = @import("button.zig").Button
-titan.controls.Toggle | alias | ui/ymui/titan/controls/root.zig:17 | const Toggle = @import("toggle.zig").Toggle
-titan.controls.Badge | alias | ui/ymui/titan/controls/root.zig:18 | const Badge = @import("badge.zig").Badge
-titan.controls.combobox | module | ui/ymui/titan/controls/root.zig:19 | const combobox = @import("combobox.zig")
-titan.controls.Combobox | alias | ui/ymui/titan/controls/root.zig:20 | const Combobox = combobox.Combobox
+titan.controls.CodeEditorPart | alias | ui/ymui/titan/controls/root.zig:16 | const CodeEditorPart = catalog.CodeEditorPart
+titan.controls.AppMenuBarPart | alias | ui/ymui/titan/controls/root.zig:17 | const AppMenuBarPart = catalog.AppMenuBarPart
+titan.controls.NotificationsPart | alias | ui/ymui/titan/controls/root.zig:18 | const NotificationsPart = catalog.NotificationsPart
+titan.controls.Button | alias | ui/ymui/titan/controls/root.zig:19 | const Button = @import("button.zig").Button
+titan.controls.Toggle | alias | ui/ymui/titan/controls/root.zig:20 | const Toggle = @import("toggle.zig").Toggle
+titan.controls.Badge | alias | ui/ymui/titan/controls/root.zig:21 | const Badge = @import("badge.zig").Badge
+titan.controls.combobox | module | ui/ymui/titan/controls/root.zig:22 | const combobox = @import("combobox.zig")
+titan.controls.Combobox | alias | ui/ymui/titan/controls/root.zig:23 | const Combobox = combobox.Combobox
 titan.controls.toggle.Toggle | fn | ui/ymui/titan/controls/toggle.zig:14 | fn Toggle(comptime Spec: type) type
 titan.controls.toggle.Toggle.Part | alias | ui/ymui/titan/controls/toggle.zig:16 | const Part = catalog.TogglePart
 titan.controls.toggle.Toggle.Cx | const | ui/ymui/titan/controls/toggle.zig:17 | const Cx = ds.DsContext(Spec)
@@ -851,80 +938,89 @@ titan.core.CoreContext.metrics | fn | ui/ymui/titan/core.zig:199 | fn metrics(co
 titan.core.CoreContext.timer_start | fn | ui/ymui/titan/core.zig:203 | fn timer_start(core: *const CoreContext) i96
 titan.core.CoreContext.timer_stop | fn | ui/ymui/titan/core.zig:208 | fn timer_stop(core: *CoreContext, start: i96, caller_patch: bool) void
 titan.core.box_options | fn | ui/ymui/titan/core.zig:264 | fn box_options(ui: *const ymui.Context, style: *const recipe.ResolvedStyle, meta: BoxMeta) element.BoxOptions | Maps a resolved style onto the ymui box options.
-titan.ds.Error | alias | ui/ymui/titan/ds.zig:28 | const Error = parts.Error
-titan.ds.NoExtraColor | enum | ui/ymui/titan/ds.zig:30 | const NoExtraColor = enum(u8) { none } | The extra color roles of a design system that adds none.
-titan.ds.DefaultDesignSystem | struct | ui/ymui/titan/ds.zig:35 | const DefaultDesignSystem = struct { } | The design system of `titan.ui`: the default variants and the default recipes.
-titan.ds.DefaultDesignSystem.default_button_variant | const | ui/ymui/titan/ds.zig:36 | const default_button_variant: catalog.ButtonVariant = .secondary
-titan.ds.DefaultDesignSystem.default_control_size | const | ui/ymui/titan/ds.zig:37 | const default_control_size: ControlSize = .md
-titan.ds.validate_design_system | fn | ui/ymui/titan/ds.zig:41 | fn validate_design_system(comptime DS: type) void | Checks the declarations of `DS` with a clear message per fault.
-titan.ds.DesignSystemSpec | fn | ui/ymui/titan/ds.zig:78 | fn DesignSystemSpec(comptime DS: type) type
-titan.ds.DesignSystemSpec.DesignSystem | alias | ui/ymui/titan/ds.zig:80 | const DesignSystem = DS
-titan.ds.DesignSystemSpec.ExtraColorRole | const | ui/ymui/titan/ds.zig:81 | const ExtraColorRole = if (@hasDecl(DS, "ExtraColorRole")) DS.ExtraColorRole else NoExtraColor
-titan.ds.DesignSystemSpec.ButtonVariant | const | ui/ymui/titan/ds.zig:85 | const ButtonVariant = if (@hasDecl(DS, "ButtonVariant")) DS.ButtonVariant else catalog.ButtonVariant
-titan.ds.DesignSystemSpec.BadgeVariant | const | ui/ymui/titan/ds.zig:89 | const BadgeVariant = if (@hasDecl(DS, "BadgeVariant")) DS.BadgeVariant else catalog.BadgeVariant
-titan.ds.DesignSystemSpec.default_button_variant | const | ui/ymui/titan/ds.zig:94 | const default_button_variant: ButtonVariant = if (has_default_variant) DS.default_button_variant else DefaultDesignSystem.default_button_variant
-titan.ds.DesignSystemSpec.default_control_size | const | ui/ymui/titan/ds.zig:98 | const default_control_size: ControlSize = if (@hasDecl(DS, "default_control_size")) DS.default_control_size else DefaultDesignSystem.default_control_size
-titan.ds.DesignSystemSpec.theme_extension_namespace | const | ui/ymui/titan/ds.zig:102 | const theme_extension_namespace: []const u8 = if (@hasDecl(DS, "theme_extension_namespace")) DS.theme_extension_namespace else ""
-titan.ds.DesignSystemSpec.CustomRecipes | const | ui/ymui/titan/ds.zig:109 | const CustomRecipes = if (@hasDecl(DS, "CustomRecipes")) DS.CustomRecipes else struct {}
-titan.ds.DesignSystemSpec.ButtonRecipe | const | ui/ymui/titan/ds.zig:114 | const ButtonRecipe = recipes.ButtonRecipe(ExtraColorRole, ButtonVariant)
-titan.ds.DesignSystemSpec.ToggleRecipe | const | ui/ymui/titan/ds.zig:115 | const ToggleRecipe = recipes.ToggleRecipe(ExtraColorRole)
-titan.ds.DesignSystemSpec.BadgeRecipe | const | ui/ymui/titan/ds.zig:116 | const BadgeRecipe = recipes.BadgeRecipe(ExtraColorRole, BadgeVariant)
-titan.ds.DesignSystemSpec.HoverCardRecipe | const | ui/ymui/titan/ds.zig:117 | const HoverCardRecipe = recipes.HoverCardRecipe(ExtraColorRole)
-titan.ds.DesignSystemSpec.ComboboxRecipe | const | ui/ymui/titan/ds.zig:118 | const ComboboxRecipe = recipes.ComboboxRecipe(ExtraColorRole)
-titan.ds.DesignSystemSpec.DataGridRecipe | const | ui/ymui/titan/ds.zig:119 | const DataGridRecipe = recipes.DataGridRecipe(ExtraColorRole)
-titan.ds.DesignSystemSpec.DockRecipe | const | ui/ymui/titan/ds.zig:120 | const DockRecipe = recipes.DockRecipe(ExtraColorRole)
-titan.ds.DesignSystemSpec.button_recipe | fn | ui/ymui/titan/ds.zig:122 | fn button_recipe() ButtonRecipe
-titan.ds.DesignSystemSpec.toggle_recipe | fn | ui/ymui/titan/ds.zig:127 | fn toggle_recipe() ToggleRecipe
-titan.ds.DesignSystemSpec.badge_recipe | fn | ui/ymui/titan/ds.zig:132 | fn badge_recipe() BadgeRecipe
-titan.ds.DesignSystemSpec.hover_card_recipe | fn | ui/ymui/titan/ds.zig:136 | fn hover_card_recipe() HoverCardRecipe
-titan.ds.DesignSystemSpec.combobox_recipe | fn | ui/ymui/titan/ds.zig:141 | fn combobox_recipe() ComboboxRecipe
-titan.ds.DesignSystemSpec.data_grid_recipe | fn | ui/ymui/titan/ds.zig:146 | fn data_grid_recipe() DataGridRecipe
-titan.ds.DesignSystemSpec.dock_recipe | fn | ui/ymui/titan/ds.zig:150 | fn dock_recipe() DockRecipe
-titan.ds.DesignSystemSpec.derive_extra_colors | fn | ui/ymui/titan/ds.zig:155 | fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(ExtraColorRole, Rgba)
-titan.ds.ComponentId | fn | ui/ymui/titan/ds.zig:170 | fn ComponentId(comptime Spec: type) type | The ids of the custom recipes of `Spec`, one per declaration of `Spec.CustomRecipes`.
-titan.ds.ThemeBundle | fn | ui/ymui/titan/ds.zig:194 | fn ThemeBundle(comptime Spec: type) type | The editable data of a design-system theme: the core source, the extension colors and every
-titan.ds.ThemeBundle.LoadError | error_set | ui/ymui/titan/ds.zig:209 | const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError
-titan.ds.ThemeBundle.load | fn | ui/ymui/titan/ds.zig:214 | fn load(bundle: *Bundle, arena: std.mem.Allocator, format: loader.Format, bytes: []const u8, diag: *loader.Diagnostics) LoadError!void | Applies every entry of a theme file: core tokens, `recipes.<button|toggle|badge>...`,
-titan.ds.CompiledTheme | fn | ui/ymui/titan/ds.zig:370 | fn CompiledTheme(comptime Spec: type) type | A design-system theme compiled for one environment: every recipe baked into flat tables.
-titan.ds.CompiledTheme.CompileError | alias | ui/ymui/titan/ds.zig:387 | const CompileError = tokens.ResolveError
-titan.ds.CompiledTheme.compile_into | fn | ui/ymui/titan/ds.zig:389 | fn compile_into(theme: *Theme, source: *const Bundle, env: tokens.ThemeEnv) CompileError!void
-titan.ds.CompiledTheme.compile | fn | ui/ymui/titan/ds.zig:423 | fn compile(source: *const Bundle, env: tokens.ThemeEnv) CompileError!Theme
-titan.ds.Overrides | fn | ui/ymui/titan/ds.zig:432 | fn Overrides(comptime Spec: type) type | Scoped overrides of one design system.
-titan.ds.DsContext | fn | ui/ymui/titan/ds.zig:445 | fn DsContext(comptime Spec: type) type | The context of the controls of `Spec`: the non-generic core context and the active theme.
-titan.ds.DsContext.DesignSpec | alias | ui/ymui/titan/ds.zig:453 | const DesignSpec = Spec
-titan.ds.DsContext.ds_id | fn | ui/ymui/titan/ds.zig:454 | fn ds_id() state.TypeId
-titan.ds.DsContext.use_state | fn | ui/ymui/titan/ds.zig:458 | fn use_state(cx: *Cx, comptime T: type, initial: T) Error!*T
-titan.ds.DsContext.use_keyed_state | fn | ui/ymui/titan/ds.zig:462 | fn use_keyed_state(cx: *Cx, comptime T: type, tag: u32, initial: T) Error!*T
-titan.ds.DsContext.OverrideGuard | struct | ui/ymui/titan/ds.zig:466 | const OverrideGuard = struct { scope_guard, prev_theme }
-titan.ds.DsContext.push_overrides | fn | ui/ymui/titan/ds.zig:471 | fn push_overrides(cx: *Cx, overrides: Overrides(Spec)) Error!OverrideGuard
-titan.ds.DsContext.pop_overrides | fn | ui/ymui/titan/ds.zig:492 | fn pop_overrides(cx: *Cx, guard: OverrideGuard) void
-titan.ds.DsContext.default_button_variant | fn | ui/ymui/titan/ds.zig:497 | fn default_button_variant(cx: *const Cx) Spec.ButtonVariant
-titan.ds.DsContext.control_size | fn | ui/ymui/titan/ds.zig:503 | fn control_size(cx: *const Cx, wanted: ?ControlSize) ControlSize
-titan.ds.DsContext.scope_disabled | fn | ui/ymui/titan/ds.zig:508 | fn scope_disabled(cx: *const Cx) bool
-titan.ds.DsContext.extra_color | fn | ui/ymui/titan/ds.zig:512 | fn extra_color(cx: *const Cx, role: Extra) Rgba
-titan.ds.DsContext.resolve | fn | ui/ymui/titan/ds.zig:517 | fn resolve(cx: *Cx, comptime R: type, table: *const recipe.BakedRecipeTable(R), source: *const R, variant: R.VariantEnum, size: ControlSize, interaction: rec... | Resolves one part of a built-in or custom recipe and counts the lookup.
-titan.ds.DsContext.resolve_custom | fn | ui/ymui/titan/ds.zig:544 | fn resolve_custom(cx: *Cx, comptime id: ComponentId(Spec), variant: CustomRecipeOf(Spec, @tagName(id)).VariantEnum, size: ControlSize, interaction: recipe.In... | Resolves a part of the custom recipe `id`.
-titan.ds.DsContext.record | fn | ui/ymui/titan/ds.zig:567 | fn record(cx: *Cx, element_id: ymui.Id, component: []const u8, variant: []const u8, size: ControlSize, interaction: recipe.InteractionState, part: []const u8... | Records where one part of a control got its look.
-titan.ds.With | fn | ui/ymui/titan/ds.zig:596 | fn With(comptime DS: type) type | The controls and types of the design system `DS`.
-titan.ds.With.DesignSystem | alias | ui/ymui/titan/ds.zig:600 | const DesignSystem = DS
-titan.ds.With.DesignSpec | alias | ui/ymui/titan/ds.zig:601 | const DesignSpec = Spec
-titan.ds.With.Theme | const | ui/ymui/titan/ds.zig:602 | const Theme = CompiledTheme(Spec)
-titan.ds.With.ThemeSource | const | ui/ymui/titan/ds.zig:603 | const ThemeSource = ThemeBundle(Spec)
-titan.ds.With.ThemeRegistry | const | ui/ymui/titan/ds.zig:604 | const ThemeRegistry = scope.ThemeRegistry(Theme, ThemeSource)
-titan.ds.With.ScopeOverrides | const | ui/ymui/titan/ds.zig:605 | const ScopeOverrides = Overrides(Spec)
-titan.ds.With.Context | const | ui/ymui/titan/ds.zig:606 | const Context = DsContext(Spec)
-titan.ds.With.StylePatch | const | ui/ymui/titan/ds.zig:607 | const StylePatch = recipe.StylePatch(Spec.ExtraColorRole)
-titan.ds.With.CustomId | const | ui/ymui/titan/ds.zig:608 | const CustomId = ComponentId(Spec)
-titan.ds.With.PartOverrides | fn | ui/ymui/titan/ds.zig:610 | fn PartOverrides(comptime Part: type) type
-titan.ds.With.PartSlots | fn | ui/ymui/titan/ds.zig:614 | fn PartSlots(comptime Part: type) type
-titan.ds.With.Button | const | ui/ymui/titan/ds.zig:618 | const Button = button_file.Button(Spec)
-titan.ds.With.Toggle | const | ui/ymui/titan/ds.zig:619 | const Toggle = toggle_file.Toggle(Spec)
-titan.ds.With.Badge | const | ui/ymui/titan/ds.zig:620 | const Badge = badge_file.Badge(Spec)
-titan.ds.With.HoverCard | const | ui/ymui/titan/ds.zig:621 | const HoverCard = hover_card_file.HoverCard(Spec)
-titan.ds.With.Combobox | const | ui/ymui/titan/ds.zig:622 | const Combobox = combobox_file.Combobox(Spec)
-titan.ds.With.DataGrid | const | ui/ymui/titan/ds.zig:623 | const DataGrid = data_grid_file.DataGrid(Spec)
-titan.ds.With.Dock | const | ui/ymui/titan/ds.zig:624 | const Dock = dock_file.Dock(Spec)
-titan.ds.With.context | fn | ui/ymui/titan/ds.zig:626 | fn context(core: *core_file.CoreContext, theme: *const Theme) Context
+titan.ds.Error | alias | ui/ymui/titan/ds.zig:31 | const Error = parts.Error
+titan.ds.NoExtraColor | enum | ui/ymui/titan/ds.zig:33 | const NoExtraColor = enum(u8) { none } | The extra color roles of a design system that adds none.
+titan.ds.DefaultDesignSystem | struct | ui/ymui/titan/ds.zig:38 | const DefaultDesignSystem = struct { } | The design system of `titan.ui`: the default variants and the default recipes.
+titan.ds.DefaultDesignSystem.default_button_variant | const | ui/ymui/titan/ds.zig:39 | const default_button_variant: catalog.ButtonVariant = .secondary
+titan.ds.DefaultDesignSystem.default_control_size | const | ui/ymui/titan/ds.zig:40 | const default_control_size: ControlSize = .md
+titan.ds.validate_design_system | fn | ui/ymui/titan/ds.zig:44 | fn validate_design_system(comptime DS: type) void | Checks the declarations of `DS` with a clear message per fault.
+titan.ds.DesignSystemSpec | fn | ui/ymui/titan/ds.zig:81 | fn DesignSystemSpec(comptime DS: type) type
+titan.ds.DesignSystemSpec.DesignSystem | alias | ui/ymui/titan/ds.zig:83 | const DesignSystem = DS
+titan.ds.DesignSystemSpec.ExtraColorRole | const | ui/ymui/titan/ds.zig:84 | const ExtraColorRole = if (@hasDecl(DS, "ExtraColorRole")) DS.ExtraColorRole else NoExtraColor
+titan.ds.DesignSystemSpec.ButtonVariant | const | ui/ymui/titan/ds.zig:88 | const ButtonVariant = if (@hasDecl(DS, "ButtonVariant")) DS.ButtonVariant else catalog.ButtonVariant
+titan.ds.DesignSystemSpec.BadgeVariant | const | ui/ymui/titan/ds.zig:92 | const BadgeVariant = if (@hasDecl(DS, "BadgeVariant")) DS.BadgeVariant else catalog.BadgeVariant
+titan.ds.DesignSystemSpec.default_button_variant | const | ui/ymui/titan/ds.zig:97 | const default_button_variant: ButtonVariant = if (has_default_variant) DS.default_button_variant else DefaultDesignSystem.default_button_variant
+titan.ds.DesignSystemSpec.default_control_size | const | ui/ymui/titan/ds.zig:101 | const default_control_size: ControlSize = if (@hasDecl(DS, "default_control_size")) DS.default_control_size else DefaultDesignSystem.default_control_size
+titan.ds.DesignSystemSpec.theme_extension_namespace | const | ui/ymui/titan/ds.zig:105 | const theme_extension_namespace: []const u8 = if (@hasDecl(DS, "theme_extension_namespace")) DS.theme_extension_namespace else ""
+titan.ds.DesignSystemSpec.CustomRecipes | const | ui/ymui/titan/ds.zig:112 | const CustomRecipes = if (@hasDecl(DS, "CustomRecipes")) DS.CustomRecipes else struct {}
+titan.ds.DesignSystemSpec.ButtonRecipe | const | ui/ymui/titan/ds.zig:117 | const ButtonRecipe = recipes.ButtonRecipe(ExtraColorRole, ButtonVariant)
+titan.ds.DesignSystemSpec.ToggleRecipe | const | ui/ymui/titan/ds.zig:118 | const ToggleRecipe = recipes.ToggleRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.BadgeRecipe | const | ui/ymui/titan/ds.zig:119 | const BadgeRecipe = recipes.BadgeRecipe(ExtraColorRole, BadgeVariant)
+titan.ds.DesignSystemSpec.HoverCardRecipe | const | ui/ymui/titan/ds.zig:120 | const HoverCardRecipe = recipes.HoverCardRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.ComboboxRecipe | const | ui/ymui/titan/ds.zig:121 | const ComboboxRecipe = recipes.ComboboxRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.DataGridRecipe | const | ui/ymui/titan/ds.zig:122 | const DataGridRecipe = recipes.DataGridRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.DockRecipe | const | ui/ymui/titan/ds.zig:123 | const DockRecipe = recipes.DockRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.CodeEditorRecipe | const | ui/ymui/titan/ds.zig:124 | const CodeEditorRecipe = recipes.CodeEditorRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.AppMenuBarRecipe | const | ui/ymui/titan/ds.zig:125 | const AppMenuBarRecipe = recipes.AppMenuBarRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.NotificationsRecipe | const | ui/ymui/titan/ds.zig:126 | const NotificationsRecipe = recipes.NotificationsRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.code_editor_recipe | fn | ui/ymui/titan/ds.zig:128 | fn code_editor_recipe() CodeEditorRecipe
+titan.ds.DesignSystemSpec.app_menu_bar_recipe | fn | ui/ymui/titan/ds.zig:133 | fn app_menu_bar_recipe() AppMenuBarRecipe
+titan.ds.DesignSystemSpec.notifications_recipe | fn | ui/ymui/titan/ds.zig:138 | fn notifications_recipe() NotificationsRecipe
+titan.ds.DesignSystemSpec.button_recipe | fn | ui/ymui/titan/ds.zig:143 | fn button_recipe() ButtonRecipe
+titan.ds.DesignSystemSpec.toggle_recipe | fn | ui/ymui/titan/ds.zig:148 | fn toggle_recipe() ToggleRecipe
+titan.ds.DesignSystemSpec.badge_recipe | fn | ui/ymui/titan/ds.zig:153 | fn badge_recipe() BadgeRecipe
+titan.ds.DesignSystemSpec.hover_card_recipe | fn | ui/ymui/titan/ds.zig:157 | fn hover_card_recipe() HoverCardRecipe
+titan.ds.DesignSystemSpec.combobox_recipe | fn | ui/ymui/titan/ds.zig:162 | fn combobox_recipe() ComboboxRecipe
+titan.ds.DesignSystemSpec.data_grid_recipe | fn | ui/ymui/titan/ds.zig:167 | fn data_grid_recipe() DataGridRecipe
+titan.ds.DesignSystemSpec.dock_recipe | fn | ui/ymui/titan/ds.zig:171 | fn dock_recipe() DockRecipe
+titan.ds.DesignSystemSpec.derive_extra_colors | fn | ui/ymui/titan/ds.zig:176 | fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(ExtraColorRole, Rgba)
+titan.ds.ComponentId | fn | ui/ymui/titan/ds.zig:191 | fn ComponentId(comptime Spec: type) type | The ids of the custom recipes of `Spec`, one per declaration of `Spec.CustomRecipes`.
+titan.ds.ThemeBundle | fn | ui/ymui/titan/ds.zig:215 | fn ThemeBundle(comptime Spec: type) type | The editable data of a design-system theme: the core source, the extension colors and every
+titan.ds.ThemeBundle.LoadError | error_set | ui/ymui/titan/ds.zig:233 | const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError
+titan.ds.ThemeBundle.load | fn | ui/ymui/titan/ds.zig:238 | fn load(bundle: *Bundle, arena: std.mem.Allocator, format: loader.Format, bytes: []const u8, diag: *loader.Diagnostics) LoadError!void | Applies every entry of a theme file: core tokens, `recipes.<button|toggle|badge>...`,
+titan.ds.CompiledTheme | fn | ui/ymui/titan/ds.zig:415 | fn CompiledTheme(comptime Spec: type) type | A design-system theme compiled for one environment: every recipe baked into flat tables.
+titan.ds.CompiledTheme.CompileError | alias | ui/ymui/titan/ds.zig:435 | const CompileError = tokens.ResolveError
+titan.ds.CompiledTheme.compile_into | fn | ui/ymui/titan/ds.zig:437 | fn compile_into(theme: *Theme, source: *const Bundle, env: tokens.ThemeEnv) CompileError!void
+titan.ds.CompiledTheme.compile | fn | ui/ymui/titan/ds.zig:478 | fn compile(source: *const Bundle, env: tokens.ThemeEnv) CompileError!Theme
+titan.ds.Overrides | fn | ui/ymui/titan/ds.zig:487 | fn Overrides(comptime Spec: type) type | Scoped overrides of one design system.
+titan.ds.DsContext | fn | ui/ymui/titan/ds.zig:500 | fn DsContext(comptime Spec: type) type | The context of the controls of `Spec`: the non-generic core context and the active theme.
+titan.ds.DsContext.DesignSpec | alias | ui/ymui/titan/ds.zig:508 | const DesignSpec = Spec
+titan.ds.DsContext.ds_id | fn | ui/ymui/titan/ds.zig:509 | fn ds_id() state.TypeId
+titan.ds.DsContext.use_state | fn | ui/ymui/titan/ds.zig:513 | fn use_state(cx: *Cx, comptime T: type, initial: T) Error!*T
+titan.ds.DsContext.use_keyed_state | fn | ui/ymui/titan/ds.zig:517 | fn use_keyed_state(cx: *Cx, comptime T: type, tag: u32, initial: T) Error!*T
+titan.ds.DsContext.OverrideGuard | struct | ui/ymui/titan/ds.zig:521 | const OverrideGuard = struct { scope_guard, prev_theme }
+titan.ds.DsContext.push_overrides | fn | ui/ymui/titan/ds.zig:526 | fn push_overrides(cx: *Cx, overrides: Overrides(Spec)) Error!OverrideGuard
+titan.ds.DsContext.pop_overrides | fn | ui/ymui/titan/ds.zig:547 | fn pop_overrides(cx: *Cx, guard: OverrideGuard) void
+titan.ds.DsContext.default_button_variant | fn | ui/ymui/titan/ds.zig:552 | fn default_button_variant(cx: *const Cx) Spec.ButtonVariant
+titan.ds.DsContext.control_size | fn | ui/ymui/titan/ds.zig:558 | fn control_size(cx: *const Cx, wanted: ?ControlSize) ControlSize
+titan.ds.DsContext.scope_disabled | fn | ui/ymui/titan/ds.zig:563 | fn scope_disabled(cx: *const Cx) bool
+titan.ds.DsContext.extra_color | fn | ui/ymui/titan/ds.zig:567 | fn extra_color(cx: *const Cx, role: Extra) Rgba
+titan.ds.DsContext.resolve | fn | ui/ymui/titan/ds.zig:572 | fn resolve(cx: *Cx, comptime R: type, table: *const recipe.BakedRecipeTable(R), source: *const R, variant: R.VariantEnum, size: ControlSize, interaction: rec... | Resolves one part of a built-in or custom recipe and counts the lookup.
+titan.ds.DsContext.resolve_custom | fn | ui/ymui/titan/ds.zig:599 | fn resolve_custom(cx: *Cx, comptime id: ComponentId(Spec), variant: CustomRecipeOf(Spec, @tagName(id)).VariantEnum, size: ControlSize, interaction: recipe.In... | Resolves a part of the custom recipe `id`.
+titan.ds.DsContext.record | fn | ui/ymui/titan/ds.zig:622 | fn record(cx: *Cx, element_id: ymui.Id, component: []const u8, variant: []const u8, size: ControlSize, interaction: recipe.InteractionState, part: []const u8... | Records where one part of a control got its look.
+titan.ds.With | fn | ui/ymui/titan/ds.zig:651 | fn With(comptime DS: type) type | The controls and types of the design system `DS`.
+titan.ds.With.DesignSystem | alias | ui/ymui/titan/ds.zig:655 | const DesignSystem = DS
+titan.ds.With.DesignSpec | alias | ui/ymui/titan/ds.zig:656 | const DesignSpec = Spec
+titan.ds.With.Theme | const | ui/ymui/titan/ds.zig:657 | const Theme = CompiledTheme(Spec)
+titan.ds.With.ThemeSource | const | ui/ymui/titan/ds.zig:658 | const ThemeSource = ThemeBundle(Spec)
+titan.ds.With.ThemeRegistry | const | ui/ymui/titan/ds.zig:659 | const ThemeRegistry = scope.ThemeRegistry(Theme, ThemeSource)
+titan.ds.With.ScopeOverrides | const | ui/ymui/titan/ds.zig:660 | const ScopeOverrides = Overrides(Spec)
+titan.ds.With.Context | const | ui/ymui/titan/ds.zig:661 | const Context = DsContext(Spec)
+titan.ds.With.StylePatch | const | ui/ymui/titan/ds.zig:662 | const StylePatch = recipe.StylePatch(Spec.ExtraColorRole)
+titan.ds.With.CustomId | const | ui/ymui/titan/ds.zig:663 | const CustomId = ComponentId(Spec)
+titan.ds.With.PartOverrides | fn | ui/ymui/titan/ds.zig:665 | fn PartOverrides(comptime Part: type) type
+titan.ds.With.PartSlots | fn | ui/ymui/titan/ds.zig:669 | fn PartSlots(comptime Part: type) type
+titan.ds.With.Button | const | ui/ymui/titan/ds.zig:673 | const Button = button_file.Button(Spec)
+titan.ds.With.Toggle | const | ui/ymui/titan/ds.zig:674 | const Toggle = toggle_file.Toggle(Spec)
+titan.ds.With.Badge | const | ui/ymui/titan/ds.zig:675 | const Badge = badge_file.Badge(Spec)
+titan.ds.With.HoverCard | const | ui/ymui/titan/ds.zig:676 | const HoverCard = hover_card_file.HoverCard(Spec)
+titan.ds.With.Combobox | const | ui/ymui/titan/ds.zig:677 | const Combobox = combobox_file.Combobox(Spec)
+titan.ds.With.DataGrid | const | ui/ymui/titan/ds.zig:678 | const DataGrid = data_grid_file.DataGrid(Spec)
+titan.ds.With.Dock | const | ui/ymui/titan/ds.zig:679 | const Dock = dock_file.Dock(Spec)
+titan.ds.With.CodeEditor | const | ui/ymui/titan/ds.zig:680 | const CodeEditor = code_editor_file.CodeEditor(Spec)
+titan.ds.With.AppMenuBar | const | ui/ymui/titan/ds.zig:681 | const AppMenuBar = app_menu_bar_file.AppMenuBar(Spec)
+titan.ds.With.Notifications | const | ui/ymui/titan/ds.zig:682 | const Notifications = notifications_file.Notifications(Spec)
+titan.ds.With.context | fn | ui/ymui/titan/ds.zig:684 | fn context(core: *core_file.CoreContext, theme: *const Theme) Context
 titan.inspector.INSPECTOR_RECORDS_MAX | const | ui/ymui/titan/inspector.zig:12 | const INSPECTOR_RECORDS_MAX: u32 = 512
 titan.inspector.ProvenanceRecord | struct | ui/ymui/titan/inspector.zig:14 | const ProvenanceRecord = struct { element_id, component, variant, size, state, part, fill_token, text_token, border_token, radius_token, fill }
 titan.inspector.Inspector | struct | ui/ymui/titan/inspector.zig:28 | const Inspector = struct { records, len, dropped }
@@ -936,6 +1032,30 @@ titan.inspector.Inspector.at | fn | ui/ymui/titan/inspector.zig:61 | fn at(inspe
 titan.inspector.Inspector.dump | fn | ui/ymui/titan/inspector.zig:76 | fn dump(inspector: *const Inspector, writer: *std.Io.Writer) std.Io.Writer.Error!void
 titan.inspector.token_name | fn | ui/ymui/titan/inspector.zig:95 | fn token_name(comptime Extra: type, ref: recipe.TokenRef) []const u8 | The display name of a token reference; `Extra` names the design-system roles.
 titan.inspector.dump_state | fn | ui/ymui/titan/inspector.zig:114 | fn dump_state(store: *const state.KeyedStateStore, writer: *std.Io.Writer) std.Io.Writer.Error!void | Every keyed value that lives in `store`, one line each.
+titan.overlays.app_menu_bar.MENUS_MAX | const | ui/ymui/titan/overlays/app_menu_bar.zig:22 | const MENUS_MAX: u32 = 16
+titan.overlays.app_menu_bar.ITEMS_MAX | const | ui/ymui/titan/overlays/app_menu_bar.zig:23 | const ITEMS_MAX: u32 = 64
+titan.overlays.app_menu_bar.Error | error_set | ui/ymui/titan/overlays/app_menu_bar.zig:25 | const Error = parts.Error || error{CapacityExceeded}
+titan.overlays.app_menu_bar.ItemKind | enum | ui/ymui/titan/overlays/app_menu_bar.zig:27 | const ItemKind = enum(u8) { action, check, separator }
+titan.overlays.app_menu_bar.MenuItem | struct | ui/ymui/titan/overlays/app_menu_bar.zig:29 | const MenuItem = struct { label, command, shortcut, kind, disabled, checked }
+titan.overlays.app_menu_bar.Menu | struct | ui/ymui/titan/overlays/app_menu_bar.zig:44 | const Menu = struct { label, items, disabled }
+titan.overlays.app_menu_bar.MenuDescriptor | struct | ui/ymui/titan/overlays/app_menu_bar.zig:51 | const MenuDescriptor = struct { menu, item, kind, label, shortcut, command, enabled, checked } | One entry of the native menu bar: a menu title (`item == null`) or an item of `menu`.
+titan.overlays.app_menu_bar.MenuDescriptor.Kind | enum | ui/ymui/titan/overlays/app_menu_bar.zig:52 | const Kind = enum(u8) { title, action, check, separator }
+titan.overlays.app_menu_bar.describe | fn | ui/ymui/titan/overlays/app_menu_bar.zig:65 | fn describe(menus: []const Menu, out: []MenuDescriptor) error{CapacityExceeded}![]MenuDescriptor | Writes the menus as native entries into `out`: each title, then its items in order.
+titan.overlays.app_menu_bar.Activated | struct | ui/ymui/titan/overlays/app_menu_bar.zig:107 | const Activated = struct { menu, item, command }
+titan.overlays.app_menu_bar.MenuBarResponse | union | ui/ymui/titan/overlays/app_menu_bar.zig:113 | const MenuBarResponse = union(enum) { none, opened, closed, activated }
+titan.overlays.app_menu_bar.Memory | struct | ui/ymui/titan/overlays/app_menu_bar.zig:121 | const Memory = struct { active, open, title, item, title_ids, popup_id } | The bar state across frames.
+titan.overlays.app_menu_bar.AppMenuBar | fn | ui/ymui/titan/overlays/app_menu_bar.zig:279 | fn AppMenuBar(comptime Spec: type) type
+titan.overlays.app_menu_bar.AppMenuBar.Part | alias | ui/ymui/titan/overlays/app_menu_bar.zig:281 | const Part = catalog.AppMenuBarPart
+titan.overlays.app_menu_bar.AppMenuBar.Variant | alias | ui/ymui/titan/overlays/app_menu_bar.zig:282 | const Variant = catalog.AppMenuBarVariant
+titan.overlays.app_menu_bar.AppMenuBar.Cx | const | ui/ymui/titan/overlays/app_menu_bar.zig:283 | const Cx = ds.DsContext(Spec)
+titan.overlays.app_menu_bar.AppMenuBar.Overrides | const | ui/ymui/titan/overlays/app_menu_bar.zig:284 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.overlays.app_menu_bar.AppMenuBar.Slots | const | ui/ymui/titan/overlays/app_menu_bar.zig:285 | const Slots = parts.PartSlots(Cx, Part)
+titan.overlays.app_menu_bar.AppMenuBar.a11y_role | const | ui/ymui/titan/overlays/app_menu_bar.zig:287 | const a11y_role: ymui.command.Semantic = .menu | The bar and each open menu; ymui has no menu bar role, a bar is a menu of titles.
+titan.overlays.app_menu_bar.AppMenuBar.item_role | const | ui/ymui/titan/overlays/app_menu_bar.zig:288 | const item_role: ymui.command.Semantic = .menu_item
+titan.overlays.app_menu_bar.AppMenuBar.component_name | const | ui/ymui/titan/overlays/app_menu_bar.zig:289 | const component_name = "app_menu_bar"
+titan.overlays.app_menu_bar.AppMenuBar.Response | alias | ui/ymui/titan/overlays/app_menu_bar.zig:290 | const Response = MenuBarResponse
+titan.overlays.app_menu_bar.AppMenuBar.Options | struct | ui/ymui/titan/overlays/app_menu_bar.zig:292 | const Options = struct { label, menus, key, tag, variant, size, disabled, overrides, slots }
+titan.overlays.app_menu_bar.AppMenuBar.show | fn | ui/ymui/titan/overlays/app_menu_bar.zig:310 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!MenuBarResponse
 titan.overlays.hover_card.Phase | enum | ui/ymui/titan/overlays/hover_card.zig:22 | const Phase = enum(u8) { closed, opening, open, closing }
 titan.overlays.hover_card.Timing | struct | ui/ymui/titan/overlays/hover_card.zig:25 | const Timing = struct { phase, due_ms, suppressed } | The open and close timers of a hover card on a clock in milliseconds.
 titan.overlays.hover_card.Timing.Input | struct | ui/ymui/titan/overlays/hover_card.zig:32 | const Input = struct { now_ms, hovered, dismissed, open_delay_ms, close_delay_ms }
@@ -954,10 +1074,58 @@ titan.overlays.hover_card.HoverCard.Response | union | ui/ymui/titan/overlays/ho
 titan.overlays.hover_card.HoverCard.Memory | struct | ui/ymui/titan/overlays/hover_card.zig:110 | const Memory = struct { timing, presence, stepped_ms, surface } | The kept timers and the enter and exit motion of one hover card.
 titan.overlays.hover_card.HoverCard.Options | struct | ui/ymui/titan/overlays/hover_card.zig:118 | const Options = struct { label, content, key, tag, variant, size, disabled, open_delay_ms, close_delay_ms, side, @"align", surface_size, motion, overrides, s...
 titan.overlays.hover_card.HoverCard.show | fn | ui/ymui/titan/overlays/hover_card.zig:139 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) parts.Error!Response
+titan.overlays.notifications.NOTICES_MAX | const | ui/ymui/titan/overlays/notifications.zig:20 | const NOTICES_MAX: u32 = 8
+titan.overlays.notifications.TITLE_BYTES_MAX | const | ui/ymui/titan/overlays/notifications.zig:21 | const TITLE_BYTES_MAX: u32 = 96
+titan.overlays.notifications.BODY_BYTES_MAX | const | ui/ymui/titan/overlays/notifications.zig:22 | const BODY_BYTES_MAX: u32 = 256
+titan.overlays.notifications.ACTION_BYTES_MAX | const | ui/ymui/titan/overlays/notifications.zig:23 | const ACTION_BYTES_MAX: u32 = 32
+titan.overlays.notifications.DURATION_MS_DEFAULT | const | ui/ymui/titan/overlays/notifications.zig:25 | const DURATION_MS_DEFAULT: u32 = 5000 | The time a notice stays when the caller gives none.
+titan.overlays.notifications.Error | error_set | ui/ymui/titan/overlays/notifications.zig:27 | const Error = parts.Error || error{CapacityExceeded}
+titan.overlays.notifications.Severity | enum | ui/ymui/titan/overlays/notifications.zig:29 | const Severity = enum(u8) { info, success, warning, danger }
+titan.overlays.notifications.Severity.politeness | fn | ui/ymui/titan/overlays/notifications.zig:35 | fn politeness(severity: Severity) live_region.Politeness
+titan.overlays.notifications.NoticeId | enum | ui/ymui/titan/overlays/notifications.zig:43 | const NoticeId = enum(u32) { none, _ }
+titan.overlays.notifications.NoticeSpec | struct | ui/ymui/titan/overlays/notifications.zig:49 | const NoticeSpec = struct { severity, title, body, action, duration_ms } | What the caller asks to show.
+titan.overlays.notifications.Notice | struct | ui/ymui/titan/overlays/notifications.zig:59 | const Notice = struct { id, severity, duration_ms, deadline_ms, title_len, action_len, body_len, title_bytes, body_bytes, action_bytes }
+titan.overlays.notifications.Notice.title | fn | ui/ymui/titan/overlays/notifications.zig:72 | fn title(notice: *const Notice) []const u8
+titan.overlays.notifications.Notice.body | fn | ui/ymui/titan/overlays/notifications.zig:76 | fn body(notice: *const Notice) []const u8
+titan.overlays.notifications.Notice.action | fn | ui/ymui/titan/overlays/notifications.zig:80 | fn action(notice: *const Notice) []const u8
+titan.overlays.notifications.Notice.native | fn | ui/ymui/titan/overlays/notifications.zig:85 | fn native(notice: *const Notice) NativeNotice | The notice as an operating system notification; the slices point into the notice.
+titan.overlays.notifications.NativeNotice | struct | ui/ymui/titan/overlays/notifications.zig:102 | const NativeNotice = struct { id, severity, urgency, title, body, action } | A notice for the platform layer to post as a native notification.
+titan.overlays.notifications.NativeNotice.Urgency | enum | ui/ymui/titan/overlays/notifications.zig:103 | const Urgency = enum(u8) { normal, high, critical }
+titan.overlays.notifications.PushError | error_set | ui/ymui/titan/overlays/notifications.zig:113 | const PushError = error{ TitleTooLong, BodyTooLong, ActionTooLong, EmptyTitle }
+titan.overlays.notifications.Pushed | struct | ui/ymui/titan/overlays/notifications.zig:115 | const Pushed = struct { id, evicted }
+titan.overlays.notifications.NotificationQueue | struct | ui/ymui/titan/overlays/notifications.zig:122 | const NotificationQueue = struct { notices, len, next_id, paused, paused_at_ms } | The notices in arrival order, oldest first. No allocation.
+titan.overlays.notifications.NotificationQueue.empty | const | ui/ymui/titan/overlays/notifications.zig:130 | const empty: NotificationQueue = .{}
+titan.overlays.notifications.NotificationQueue.items | fn | ui/ymui/titan/overlays/notifications.zig:132 | fn items(queue: *const NotificationQueue) []const Notice
+titan.overlays.notifications.NotificationQueue.push | fn | ui/ymui/titan/overlays/notifications.zig:138 | fn push(queue: *NotificationQueue, now_ms: u64, spec: NoticeSpec, live: ?*live_region.LiveRegion) PushError!Pushed | Adds a notice at `now_ms`. A full queue drops its oldest notice. With `live`, the title
+titan.overlays.notifications.NotificationQueue.dismiss | fn | ui/ymui/titan/overlays/notifications.zig:177 | fn dismiss(queue: *NotificationQueue, id: NoticeId) bool | Removes notice `id`; false when it is not there.
+titan.overlays.notifications.NotificationQueue.find | fn | ui/ymui/titan/overlays/notifications.zig:183 | fn find(queue: *const NotificationQueue, id: NoticeId) ?*const Notice
+titan.overlays.notifications.NotificationQueue.set_paused | fn | ui/ymui/titan/overlays/notifications.zig:189 | fn set_paused(queue: *NotificationQueue, now_ms: u64, paused: bool) void | Stops or starts the timers. A start moves each deadline by the paused time.
+titan.overlays.notifications.NotificationQueue.expire | fn | ui/ymui/titan/overlays/notifications.zig:205 | fn expire(queue: *NotificationQueue, now_ms: u64) ?NoticeId | Removes the first notice whose time is over at `now_ms`; null when none is due.
+titan.overlays.notifications.NotificationQueue.next_due_ms | fn | ui/ymui/titan/overlays/notifications.zig:217 | fn next_due_ms(queue: *const NotificationQueue) ?u64 | The next time a notice leaves; null while paused or when no notice has a timer.
+titan.overlays.notifications.NotificationResponse | union | ui/ymui/titan/overlays/notifications.zig:255 | const NotificationResponse = union(enum) { none, expired, dismissed, action }
+titan.overlays.notifications.Memory | struct | ui/ymui/titan/overlays/notifications.zig:263 | const Memory = struct { stack_id }
+titan.overlays.notifications.Notifications | fn | ui/ymui/titan/overlays/notifications.zig:267 | fn Notifications(comptime Spec: type) type
+titan.overlays.notifications.Notifications.Part | alias | ui/ymui/titan/overlays/notifications.zig:269 | const Part = catalog.NotificationsPart
+titan.overlays.notifications.Notifications.Variant | alias | ui/ymui/titan/overlays/notifications.zig:270 | const Variant = catalog.NotificationsVariant
+titan.overlays.notifications.Notifications.Cx | const | ui/ymui/titan/overlays/notifications.zig:271 | const Cx = ds.DsContext(Spec)
+titan.overlays.notifications.Notifications.Overrides | const | ui/ymui/titan/overlays/notifications.zig:272 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.overlays.notifications.Notifications.Slots | const | ui/ymui/titan/overlays/notifications.zig:273 | const Slots = parts.PartSlots(Cx, Part)
+titan.overlays.notifications.Notifications.a11y_role | const | ui/ymui/titan/overlays/notifications.zig:276 | const a11y_role: ymui.command.Semantic = .status | Each toast is a status; ymui has no alert role, so a warning or danger toast is a
+titan.overlays.notifications.Notifications.component_name | const | ui/ymui/titan/overlays/notifications.zig:277 | const component_name = "notifications"
+titan.overlays.notifications.Notifications.Response | alias | ui/ymui/titan/overlays/notifications.zig:278 | const Response = NotificationResponse
+titan.overlays.notifications.Notifications.Options | struct | ui/ymui/titan/overlays/notifications.zig:280 | const Options = struct { label, queue, x, y, key, tag, variant, size, overrides, slots }
+titan.overlays.notifications.Notifications.show | fn | ui/ymui/titan/overlays/notifications.zig:299 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!NotificationResponse
 titan.overlays.hover_card | module | ui/ymui/titan/overlays/root.zig:6 | const hover_card = @import("hover_card.zig")
 titan.overlays.HoverCard | alias | ui/ymui/titan/overlays/root.zig:7 | const HoverCard = hover_card.HoverCard
 titan.overlays.HoverCardPhase | alias | ui/ymui/titan/overlays/root.zig:8 | const HoverCardPhase = hover_card.Phase
 titan.overlays.HoverCardTiming | alias | ui/ymui/titan/overlays/root.zig:9 | const HoverCardTiming = hover_card.Timing
+titan.overlays.app_menu_bar | module | ui/ymui/titan/overlays/root.zig:10 | const app_menu_bar = @import("app_menu_bar.zig")
+titan.overlays.AppMenuBar | alias | ui/ymui/titan/overlays/root.zig:11 | const AppMenuBar = app_menu_bar.AppMenuBar
+titan.overlays.MenuDescriptor | alias | ui/ymui/titan/overlays/root.zig:12 | const MenuDescriptor = app_menu_bar.MenuDescriptor
+titan.overlays.notifications | module | ui/ymui/titan/overlays/root.zig:13 | const notifications = @import("notifications.zig")
+titan.overlays.Notifications | alias | ui/ymui/titan/overlays/root.zig:14 | const Notifications = notifications.Notifications
+titan.overlays.NotificationQueue | alias | ui/ymui/titan/overlays/root.zig:15 | const NotificationQueue = notifications.NotificationQueue
+titan.overlays.NativeNotice | alias | ui/ymui/titan/overlays/root.zig:16 | const NativeNotice = notifications.NativeNotice
 titan.parts.Error | error_set | ui/ymui/titan/parts.zig:9 | const Error = ymui.context.Error || error{ StateFull, TypeMismatch, OverrideStackFull, ProviderStackFull, DesignSystemSlotsFull, ElementScopeFull }
 titan.parts.PartOverrides | fn | ui/ymui/titan/parts.zig:18 | fn PartOverrides(comptime Extra: type, comptime Part: type) type
 titan.parts.patch_of | fn | ui/ymui/titan/parts.zig:27 | fn patch_of(comptime Extra: type, comptime Part: type, overrides: *const PartOverrides(Extra, Part), part: Part) ?*const recipe.StylePatch(Extra) | The caller patch of `part`, or null.
@@ -1019,13 +1187,19 @@ titan.recipes.HoverCardRecipe | fn | ui/ymui/titan/recipes.zig:23 | fn HoverCard
 titan.recipes.ComboboxRecipe | fn | ui/ymui/titan/recipes.zig:27 | fn ComboboxRecipe(comptime Extra: type) type
 titan.recipes.DataGridRecipe | fn | ui/ymui/titan/recipes.zig:31 | fn DataGridRecipe(comptime Extra: type) type
 titan.recipes.DockRecipe | fn | ui/ymui/titan/recipes.zig:34 | fn DockRecipe(comptime Extra: type) type
-titan.recipes.default_button_for | fn | ui/ymui/titan/recipes.zig:42 | fn default_button_for(comptime Extra: type, comptime Variant: type) ButtonRecipe(Extra, Variant)
-titan.recipes.default_toggle_for | fn | ui/ymui/titan/recipes.zig:131 | fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra)
-titan.recipes.default_badge_for | fn | ui/ymui/titan/recipes.zig:187 | fn default_badge_for(comptime Extra: type, comptime Variant: type) BadgeRecipe(Extra, Variant)
-titan.recipes.default_hover_card_for | fn | ui/ymui/titan/recipes.zig:215 | fn default_hover_card_for(comptime Extra: type) HoverCardRecipe(Extra)
-titan.recipes.default_combobox_for | fn | ui/ymui/titan/recipes.zig:252 | fn default_combobox_for(comptime Extra: type) ComboboxRecipe(Extra)
-titan.recipes.default_data_grid_for | fn | ui/ymui/titan/recipes.zig:307 | fn default_data_grid_for(comptime Extra: type) DataGridRecipe(Extra)
-titan.recipes.default_dock_for | fn | ui/ymui/titan/recipes.zig:358 | fn default_dock_for(comptime Extra: type) DockRecipe(Extra)
+titan.recipes.CodeEditorRecipe | fn | ui/ymui/titan/recipes.zig:37 | fn CodeEditorRecipe(comptime Extra: type) type
+titan.recipes.AppMenuBarRecipe | fn | ui/ymui/titan/recipes.zig:40 | fn AppMenuBarRecipe(comptime Extra: type) type
+titan.recipes.NotificationsRecipe | fn | ui/ymui/titan/recipes.zig:43 | fn NotificationsRecipe(comptime Extra: type) type
+titan.recipes.default_button_for | fn | ui/ymui/titan/recipes.zig:56 | fn default_button_for(comptime Extra: type, comptime Variant: type) ButtonRecipe(Extra, Variant)
+titan.recipes.default_toggle_for | fn | ui/ymui/titan/recipes.zig:145 | fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra)
+titan.recipes.default_badge_for | fn | ui/ymui/titan/recipes.zig:201 | fn default_badge_for(comptime Extra: type, comptime Variant: type) BadgeRecipe(Extra, Variant)
+titan.recipes.default_hover_card_for | fn | ui/ymui/titan/recipes.zig:229 | fn default_hover_card_for(comptime Extra: type) HoverCardRecipe(Extra)
+titan.recipes.default_combobox_for | fn | ui/ymui/titan/recipes.zig:266 | fn default_combobox_for(comptime Extra: type) ComboboxRecipe(Extra)
+titan.recipes.default_data_grid_for | fn | ui/ymui/titan/recipes.zig:321 | fn default_data_grid_for(comptime Extra: type) DataGridRecipe(Extra)
+titan.recipes.default_dock_for | fn | ui/ymui/titan/recipes.zig:372 | fn default_dock_for(comptime Extra: type) DockRecipe(Extra)
+titan.recipes.default_code_editor_for | fn | ui/ymui/titan/recipes.zig:422 | fn default_code_editor_for(comptime Extra: type) CodeEditorRecipe(Extra)
+titan.recipes.default_app_menu_bar_for | fn | ui/ymui/titan/recipes.zig:459 | fn default_app_menu_bar_for(comptime Extra: type) AppMenuBarRecipe(Extra)
+titan.recipes.default_notifications_for | fn | ui/ymui/titan/recipes.zig:512 | fn default_notifications_for(comptime Extra: type) NotificationsRecipe(Extra)
 titan.levi | module | ui/ymui/titan/root.zig:10 | const levi = @import("levi")
 titan.base | module | ui/ymui/titan/root.zig:12 | const base = @import("base/root.zig")
 titan.tokens | module | ui/ymui/titan/root.zig:13 | const tokens = @import("tokens/root.zig")
@@ -1401,16 +1575,18 @@ titan.testing.SimRenderer | alias | ui/ymui/titan/testing/root.zig:34 | const Si
 titan.testing.animation | module | ui/ymui/titan/testing/root.zig:36 | const animation = @import("animation.zig")
 titan.testing.oracle | module | ui/ymui/titan/testing/root.zig:37 | const oracle = @import("oracle.zig")
 titan.testing.story | module | ui/ymui/titan/testing/root.zig:38 | const story = @import("story.zig")
-titan.testing.story.StoryCase | fn | ui/ymui/titan/testing/story.zig:16 | fn StoryCase(comptime Variant: type) type
-titan.testing.story.story_states | const | ui/ymui/titan/testing/story.zig:25 | const story_states = [_]recipe.InteractionState{ .{}, .{ .hovered = true }, .{ .active = true }, .{ .focus_visible = true }, .{ .selected = true }, .{ .disab... | The states each story shows: rest, then one interaction axis each.
-titan.testing.story.matrix | fn | ui/ymui/titan/testing/story.zig:40 | fn matrix(comptime Variant: type, comptime states: []const recipe.InteractionState) [case_count(Variant, states)]StoryCase(Variant) | Every variant x size x state case, made at compile time.
-titan.testing.story.ButtonStory | fn | ui/ymui/titan/testing/story.zig:60 | fn ButtonStory(comptime Ds: type) type | A frame with one button per variant and size of the design system of `Ds`.
-titan.testing.story.ButtonStory.run | fn | ui/ymui/titan/testing/story.zig:68 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
-titan.testing.story.OverlayStory | fn | ui/ymui/titan/testing/story.zig:90 | fn OverlayStory(comptime Ds: type) type | A frame with one hover card, one combobox and one data grid of the design system of `Ds`.
-titan.testing.story.OverlayStory.run | fn | ui/ymui/titan/testing/story.zig:106 | fn run(story: *Story, ctx: *ymui.Context) data_grid.Error!void
-titan.testing.story.ShellStory | fn | ui/ymui/titan/testing/story.zig:122 | fn ShellStory(comptime Ds: type) type | A frame with one dock of the design system of `Ds`: two areas side by side.
-titan.testing.story.ShellStory.init | fn | ui/ymui/titan/testing/story.zig:137 | fn init(runtime: *core.Runtime, theme: *const Ds.Theme) dock.EditError!Story
-titan.testing.story.ShellStory.run | fn | ui/ymui/titan/testing/story.zig:144 | fn run(story: *Story, ctx: *ymui.Context) dock.Error!void
+titan.testing.story.StoryCase | fn | ui/ymui/titan/testing/story.zig:20 | fn StoryCase(comptime Variant: type) type
+titan.testing.story.story_states | const | ui/ymui/titan/testing/story.zig:29 | const story_states = [_]recipe.InteractionState{ .{}, .{ .hovered = true }, .{ .active = true }, .{ .focus_visible = true }, .{ .selected = true }, .{ .disab... | The states each story shows: rest, then one interaction axis each.
+titan.testing.story.matrix | fn | ui/ymui/titan/testing/story.zig:44 | fn matrix(comptime Variant: type, comptime states: []const recipe.InteractionState) [case_count(Variant, states)]StoryCase(Variant) | Every variant x size x state case, made at compile time.
+titan.testing.story.ButtonStory | fn | ui/ymui/titan/testing/story.zig:64 | fn ButtonStory(comptime Ds: type) type | A frame with one button per variant and size of the design system of `Ds`.
+titan.testing.story.ButtonStory.run | fn | ui/ymui/titan/testing/story.zig:72 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
+titan.testing.story.OverlayStory | fn | ui/ymui/titan/testing/story.zig:94 | fn OverlayStory(comptime Ds: type) type | A frame with one hover card, one combobox and one data grid of the design system of `Ds`.
+titan.testing.story.OverlayStory.run | fn | ui/ymui/titan/testing/story.zig:110 | fn run(story: *Story, ctx: *ymui.Context) data_grid.Error!void
+titan.testing.story.ShellStory | fn | ui/ymui/titan/testing/story.zig:126 | fn ShellStory(comptime Ds: type) type | A frame with one dock of the design system of `Ds`: two areas side by side.
+titan.testing.story.ShellStory.init | fn | ui/ymui/titan/testing/story.zig:141 | fn init(runtime: *core.Runtime, theme: *const Ds.Theme) dock.EditError!Story
+titan.testing.story.ShellStory.run | fn | ui/ymui/titan/testing/story.zig:148 | fn run(story: *Story, ctx: *ymui.Context) dock.Error!void
+titan.testing.story.WorkbenchStory | fn | ui/ymui/titan/testing/story.zig:162 | fn WorkbenchStory(comptime Ds: type) type | A frame with one code editor over `rope`, one app menu bar and one notification stack of
+titan.testing.story.WorkbenchStory.run | fn | ui/ymui/titan/testing/story.zig:186 | fn run(story: *Story, ctx: *ymui.Context) code_editor.Error!void
 titan.tokens.loader.MAX_THEME_BYTES | const | ui/ymui/titan/tokens/loader.zig:20 | const MAX_THEME_BYTES: u32 = 512 * 1024
 titan.tokens.loader.MAX_THEME_ENTRIES | const | ui/ymui/titan/tokens/loader.zig:21 | const MAX_THEME_ENTRIES: u32 = 1024
 titan.tokens.loader.MAX_PATH_SEGMENTS | const | ui/ymui/titan/tokens/loader.zig:22 | const MAX_PATH_SEGMENTS: u32 = 8

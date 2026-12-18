@@ -106,6 +106,34 @@ pub fn UndoHistory(comptime T: type, comptime CAPACITY: u32) type {
             history.last_push_ms = null;
         }
 
+        /// For a history of operations (an entry holds a change, not a state): steps back one
+        /// entry and returns it. The entry stays in its slot as the next redo entry, so the
+        /// caller applies its inverse to undo it.
+        pub fn step_back(history: *History) ?*const T {
+            if (history.undo_len == 0) return null;
+            history.last_push_ms = null;
+            history.undo_len -= 1;
+            return &history.slots[history.slot(history.undo_len)];
+        }
+
+        /// For a history of operations: steps forward one entry and returns it to apply again.
+        pub fn step_forward(history: *History) ?*const T {
+            if (history.undo_len == history.total_len) return null;
+            history.last_push_ms = null;
+            const index = history.slot(history.undo_len);
+            history.undo_len += 1;
+            assert(history.undo_len <= history.total_len);
+            return &history.slots[index];
+        }
+
+        /// The newest undo entry when no redo entry waits, to extend it in place (a typed word
+        /// as one step of an operation history); null otherwise.
+        pub fn newest(history: *History) ?*T {
+            if (history.undo_len == 0) return null;
+            if (history.total_len != history.undo_len) return null;
+            return &history.slots[history.slot(history.undo_len - 1)];
+        }
+
         fn within_window(history: *const History, now_ms: u64) bool {
             const window = history.coalesce_window_ms orelse return false;
             const last = history.last_push_ms orelse return false;
@@ -168,4 +196,22 @@ test "titan: undo history evicts the oldest at capacity and coalesces in the win
     try std.testing.expectEqual(0, typed.undo(3));
     // An undo ends the window.
     try std.testing.expectEqual(Pushed.recorded, typed.push(0, 101));
+}
+
+test "titan: undo history steps over an operation log and extends the newest entry" {
+    var history: UndoHistory(u32, 4) = .init(null);
+    try std.testing.expectEqual(null, history.step_back());
+    try std.testing.expectEqual(null, history.newest());
+    _ = history.push(10, 0);
+    _ = history.push(20, 0);
+    history.newest().?.* = 21;
+    try std.testing.expectEqual(21, history.step_back().?.*);
+    // With a redo entry waiting, the newest entry is not extended.
+    try std.testing.expectEqual(null, history.newest());
+    try std.testing.expectEqual(10, history.step_back().?.*);
+    try std.testing.expectEqual(null, history.step_back());
+    try std.testing.expectEqual(10, history.step_forward().?.*);
+    try std.testing.expectEqual(21, history.step_forward().?.*);
+    try std.testing.expectEqual(null, history.step_forward());
+    try std.testing.expectEqual(2, history.undo_count());
 }

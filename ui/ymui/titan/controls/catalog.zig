@@ -16,6 +16,18 @@ pub const DataGridPart = enum(u8) {
     cell,
 };
 pub const DockPart = enum(u8) { root, split, divider, area, tab_bar, tab, zoom, body };
+pub const CodeEditorPart = enum(u8) {
+    root,
+    gutter,
+    line_number,
+    diagnostic,
+    content,
+    line,
+    caret,
+    selection,
+};
+pub const AppMenuBarPart = enum(u8) { root, title, popup, item, shortcut, check, separator };
+pub const NotificationsPart = enum(u8) { root, toast, title, body, action, close };
 
 pub const ButtonVariant = enum(u8) { primary, secondary, subtle, danger, link };
 pub const ToggleVariant = enum(u8) { standard };
@@ -24,3 +36,6 @@ pub const HoverCardVariant = enum(u8) { standard };
 pub const ComboboxVariant = enum(u8) { standard };
 pub const DataGridVariant = enum(u8) { standard };
 pub const DockVariant = enum(u8) { standard };
+pub const CodeEditorVariant = enum(u8) { standard };
+pub const AppMenuBarVariant = enum(u8) { standard };
+pub const NotificationsVariant = enum(u8) { standard };

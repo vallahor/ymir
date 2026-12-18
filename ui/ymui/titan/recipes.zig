@@ -34,6 +34,20 @@ pub fn DataGridRecipe(comptime Extra: type) type {
 pub fn DockRecipe(comptime Extra: type) type {
     return recipe.Recipe(Extra, catalog.DockVariant, ControlSize, catalog.DockPart);
 }
+pub fn CodeEditorRecipe(comptime Extra: type) type {
+    return recipe.Recipe(Extra, catalog.CodeEditorVariant, ControlSize, catalog.CodeEditorPart);
+}
+pub fn AppMenuBarRecipe(comptime Extra: type) type {
+    return recipe.Recipe(Extra, catalog.AppMenuBarVariant, ControlSize, catalog.AppMenuBarPart);
+}
+pub fn NotificationsRecipe(comptime Extra: type) type {
+    return recipe.Recipe(
+        Extra,
+        catalog.NotificationsVariant,
+        ControlSize,
+        catalog.NotificationsPart,
+    );
+}
 
 fn has_variant(comptime Variant: type, comptime name: []const u8) bool {
     return @hasField(Variant, name);
@@ -401,6 +415,139 @@ pub fn default_dock_for(comptime Extra: type) DockRecipe(Extra) {
     );
     r.states.getPtr(.focus_visible).set(
         .zoom,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    return r;
+}
+pub fn default_code_editor_for(comptime Extra: type) CodeEditorRecipe(Extra) {
+    var r: CodeEditorRecipe(Extra) = .{};
+    r.base.set(.root, .{
+        .fill = .{ .core = .surface },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .layout = .{ .direction = .column },
+    });
+    r.base.set(.line, .{ .layout = .{ .direction = .row, .align_items = .center } });
+    r.base.set(.gutter, .{
+        .fill = .{ .core = .surface_sunken },
+        .pad_x = .{ .token = .sm },
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.line_number, .{ .text_color = .{ .core = .ink_muted }, .type_role = .code });
+    r.base.set(.diagnostic, .{ .text_color = .{ .core = .ink_muted }, .type_role = .code });
+    r.base.set(.content, .{
+        .text_color = .{ .core = .ink },
+        .type_role = .code,
+        .pad_x = .{ .token = .sm },
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.caret, .{ .fill = .{ .core = .accent_bg }, .pad_x = .{ .token = .xxs } });
+    r.base.set(.selection, .{
+        .fill = .{ .core = .accent_bg },
+        .text_color = .{ .core = .accent_fg },
+        .type_role = .code,
+    });
+    r.states.getPtr(.selected).set(.line, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.selected).set(.line_number, .{ .text_color = .{ .core = .ink } });
+    r.states.getPtr(.focus_visible).set(
+        .root,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    return r;
+}
+
+pub fn default_app_menu_bar_for(comptime Extra: type) AppMenuBarRecipe(Extra) {
+    var r: AppMenuBarRecipe(Extra) = .{};
+    r.base.set(.root, .{
+        .fill = .{ .core = .surface_sunken },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.title, .{
+        .text_color = .{ .core = .ink },
+        .type_role = .control,
+        .pad_x = .{ .token = .sm },
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.popup, .{
+        .fill = .{ .core = .surface },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .radius = .sm,
+        .shadow = .overlay,
+        .layout = .{ .direction = .column },
+    });
+    r.base.set(.item, .{
+        .text_color = .{ .core = .ink },
+        .type_role = .control,
+        .pad_x = .{ .token = .sm },
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.shortcut, .{
+        .text_color = .{ .core = .ink_muted },
+        .type_role = .caption,
+        .pad_x = .{ .token = .md },
+    });
+    r.base.set(.check, .{ .text_color = .{ .core = .accent_fg }, .type_role = .control });
+    r.base.set(.separator, .{ .fill = .{ .core = .border_default }, .pad_y = .{ .token = .xxs } });
+    r.states.getPtr(.hovered).set(.title, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.selected).set(.title, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.open).set(
+        .title,
+        .{ .fill = .{ .core = .surface }, .type_role = .label_strong },
+    );
+    r.states.getPtr(.selected).set(.item, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.disabled).set(
+        .item,
+        .{ .text_color = .{ .core = .ink_faint }, .cursor = .default },
+    );
+    return r;
+}
+
+pub fn default_notifications_for(comptime Extra: type) NotificationsRecipe(Extra) {
+    var r: NotificationsRecipe(Extra) = .{};
+    r.base.set(.root, .{ .layout = .{ .direction = .column } });
+    r.base.set(.toast, .{
+        .fill = .{ .core = .surface },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .radius = .sm,
+        .shadow = .overlay,
+        .pad_x = .{ .token = .md },
+        .pad_y = .{ .token = .sm },
+        .layout = .{ .direction = .column },
+    });
+    r.base.set(.title, .{ .text_color = .{ .core = .ink }, .type_role = .label_strong });
+    r.base.set(.body, .{ .text_color = .{ .core = .ink_muted }, .type_role = .control });
+    r.base.set(.action, .{
+        .text_color = .{ .core = .accent_fg },
+        .type_role = .control,
+        .pad_x = .{ .token = .sm },
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.close, .{
+        .text_color = .{ .core = .ink_muted },
+        .type_role = .control,
+        .pad_x = .{ .token = .sm },
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.states.getPtr(.hovered).set(.action, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.hovered).set(.close, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.focus_visible).set(
+        .action,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    r.states.getPtr(.focus_visible).set(
+        .close,
         .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
     );
     return r;

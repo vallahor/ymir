@@ -24,6 +24,9 @@ const hover_card_file = @import("overlays/hover_card.zig");
 const combobox_file = @import("controls/combobox.zig");
 const data_grid_file = @import("containers/data_grid.zig");
 const dock_file = @import("shell/dock.zig");
+const code_editor_file = @import("content/code_editor.zig");
+const app_menu_bar_file = @import("overlays/app_menu_bar.zig");
+const notifications_file = @import("overlays/notifications.zig");
 
 pub const Error = parts.Error;
 /// The extra color roles of a design system that adds none.
@@ -118,6 +121,24 @@ pub fn DesignSystemSpec(comptime DS: type) type {
         pub const ComboboxRecipe = recipes.ComboboxRecipe(ExtraColorRole);
         pub const DataGridRecipe = recipes.DataGridRecipe(ExtraColorRole);
         pub const DockRecipe = recipes.DockRecipe(ExtraColorRole);
+        pub const CodeEditorRecipe = recipes.CodeEditorRecipe(ExtraColorRole);
+        pub const AppMenuBarRecipe = recipes.AppMenuBarRecipe(ExtraColorRole);
+        pub const NotificationsRecipe = recipes.NotificationsRecipe(ExtraColorRole);
+
+        pub fn code_editor_recipe() CodeEditorRecipe {
+            if (@hasDecl(DS, "code_editor_recipe")) return DS.code_editor_recipe();
+            return recipes.default_code_editor_for(ExtraColorRole);
+        }
+
+        pub fn app_menu_bar_recipe() AppMenuBarRecipe {
+            if (@hasDecl(DS, "app_menu_bar_recipe")) return DS.app_menu_bar_recipe();
+            return recipes.default_app_menu_bar_for(ExtraColorRole);
+        }
+
+        pub fn notifications_recipe() NotificationsRecipe {
+            if (@hasDecl(DS, "notifications_recipe")) return DS.notifications_recipe();
+            return recipes.default_notifications_for(ExtraColorRole);
+        }
 
         pub fn button_recipe() ButtonRecipe {
             if (@hasDecl(DS, "button_recipe")) return DS.button_recipe();
@@ -204,6 +225,9 @@ pub fn ThemeBundle(comptime Spec: type) type {
         combobox: Spec.ComboboxRecipe = Spec.combobox_recipe(),
         data_grid: Spec.DataGridRecipe = Spec.data_grid_recipe(),
         dock: Spec.DockRecipe = Spec.dock_recipe(),
+        code_editor: Spec.CodeEditorRecipe = Spec.code_editor_recipe(),
+        app_menu_bar: Spec.AppMenuBarRecipe = Spec.app_menu_bar_recipe(),
+        notifications: Spec.NotificationsRecipe = Spec.notifications_recipe(),
         custom: CustomStruct(Spec, false) = default_custom(Spec),
         const Bundle = @This();
         pub const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError;
@@ -249,6 +273,9 @@ pub fn ThemeBundle(comptime Spec: type) type {
                         combobox,
                         data_grid,
                         dock,
+                        code_editor,
+                        app_menu_bar,
+                        notifications,
                     };
                     const rest = path[2..];
                     switch (try loader.name_of(Builtin, path[1])) {
@@ -291,6 +318,24 @@ pub fn ThemeBundle(comptime Spec: type) type {
                         .dock => try loader.apply_recipe(
                             Spec.DockRecipe,
                             &bundle.dock,
+                            rest,
+                            value,
+                        ),
+                        .code_editor => try loader.apply_recipe(
+                            Spec.CodeEditorRecipe,
+                            &bundle.code_editor,
+                            rest,
+                            value,
+                        ),
+                        .app_menu_bar => try loader.apply_recipe(
+                            Spec.AppMenuBarRecipe,
+                            &bundle.app_menu_bar,
+                            rest,
+                            value,
+                        ),
+                        .notifications => try loader.apply_recipe(
+                            Spec.NotificationsRecipe,
+                            &bundle.notifications,
                             rest,
                             value,
                         ),
@@ -381,6 +426,9 @@ pub fn CompiledTheme(comptime Spec: type) type {
         combobox: recipe.BakedRecipeTable(Spec.ComboboxRecipe),
         data_grid: recipe.BakedRecipeTable(Spec.DataGridRecipe),
         dock: recipe.BakedRecipeTable(Spec.DockRecipe),
+        code_editor: recipe.BakedRecipeTable(Spec.CodeEditorRecipe),
+        app_menu_bar: recipe.BakedRecipeTable(Spec.AppMenuBarRecipe),
+        notifications: recipe.BakedRecipeTable(Spec.NotificationsRecipe),
         custom: CustomStruct(Spec, true),
 
         const Theme = @This();
@@ -411,6 +459,13 @@ pub fn CompiledTheme(comptime Spec: type) type {
             theme.combobox.bake(&theme.recipes.combobox, &theme.core, &theme.extra_colors);
             theme.data_grid.bake(&theme.recipes.data_grid, &theme.core, &theme.extra_colors);
             theme.dock.bake(&theme.recipes.dock, &theme.core, &theme.extra_colors);
+            theme.code_editor.bake(&theme.recipes.code_editor, &theme.core, &theme.extra_colors);
+            theme.app_menu_bar.bake(&theme.recipes.app_menu_bar, &theme.core, &theme.extra_colors);
+            theme.notifications.bake(
+                &theme.recipes.notifications,
+                &theme.core,
+                &theme.extra_colors,
+            );
             inline for (@typeInfo(Spec.CustomRecipes).@"struct".decl_names) |name| {
                 @field(theme.custom, name).bake(
                     &@field(theme.recipes.custom, name),
@@ -622,6 +677,9 @@ pub fn With(comptime DS: type) type {
         pub const Combobox = combobox_file.Combobox(Spec);
         pub const DataGrid = data_grid_file.DataGrid(Spec);
         pub const Dock = dock_file.Dock(Spec);
+        pub const CodeEditor = code_editor_file.CodeEditor(Spec);
+        pub const AppMenuBar = app_menu_bar_file.AppMenuBar(Spec);
+        pub const Notifications = notifications_file.Notifications(Spec);
 
         pub fn context(core: *core_file.CoreContext, theme: *const Theme) Context {
             return .{ .core = core, .theme = theme };
