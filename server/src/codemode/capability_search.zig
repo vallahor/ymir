@@ -149,8 +149,8 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "edit",
         .kind = .builtin,
         .summary = "Edit files by line range (optional N#tag anchor), insert before/after, " ++
-            "bottom-up edits={...} (<=64/call), or bulk replace-all (find/with, kinds, optional " ++
-            "top-level expect?, dry=true; <=1 MiB/file).",
+            "batched edits={...} (<=64/call, any order), or bulk replace-all (find/with, kinds, " ++
+            "optional top-level expect?, dry=true; <=1 MiB/file).",
         .signature = "edit{path, lines={a,b}, replace=..., seen?, force?} | " ++
             "edit{path, line=N, before|after=..., seen?, force?} | " ++
             "edit{path, edits={{...}}, seen?, force?} | " ++

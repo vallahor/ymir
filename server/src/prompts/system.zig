@@ -18,9 +18,10 @@ const INTRO =
     "workflow.catalog{}.\n";
 const GUARD_EDIT =
     "- Edit directly with seen=true when lines are already in context or fresh from " ++
-    "check{}/lint/compiler output; keep diffs surgical.\n" ++
-    "- Iterate with check{} on code only (skip check{} and tests for docs/copy); run narrow " ++
-    "tests once after the last edit; add a test only for bug regressions or silent breaks.\n";
+    "lint/compiler output; keep diffs surgical.\n" ++
+    "- Iterate with compile/type checks via run{} on code only (skip checks and tests " ++
+    "for docs/copy); run narrow tests once after the last edit; add a test only for bug " ++
+    "regressions or silent breaks.\n";
 const GUARD_READ =
     "- Batch reads and cite exact paths and line numbers.\n";
 const GUARD_COMMON =
@@ -69,8 +70,8 @@ pub const PROMPT_GUIDE = "\nBefore the first edit, write one line `Done when: <c
 /// The verify-and-read template line (the outcome piece `tpl` without `guide`): after the
 /// common head, before the role text.
 pub const OUTCOME_TPL = "One call: verify, and in the same script read the failing lines if " ++
-    "it fails: local r=tests{...}; if not r.ok then <read the failure ranges with " ++
-    "lines={a,b}> end";
+    "it fails: local r=run{cmd=..., expect=\"any\"}; if r.exit ~= 0 then <read the " ++
+    "failure ranges with lines={a,b}> end";
 
 /// System prompt for context-fold summarization requests.
 pub const SUMMARY_SYSTEM =

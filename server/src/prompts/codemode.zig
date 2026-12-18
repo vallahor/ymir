@@ -14,105 +14,54 @@ pub const DoneProfile = union(enum) {
     task: TaskKind,
 };
 
-/// Shared `done{}` validation rules shown across reporting profiles so pass/issues/checks
-/// refusals never surprise an agent.
-const DONE_CHECKS_RULE =
-    "a pass of a run that changed files needs at least 1 check with exit 0, and status=\"pass\" " ++
-    "fails if any recorded check/tests/run exited non-zero: pass explicit passing " ++
-    "checks={{cmd=\"...\", exit=0}} if an earlier or unrelated command failed, else use " ++
-    "status=\"issues\"; issues={\"...\"} and not_checked={\"...\"} take plain string lists " ++
-    "(never tables).";
+/// Shared `done{}` header & compact check rule across reporting profiles
+/// (full rules: signature("done")).
+const DONE_HDR = "(flat top-level fields, never result={...}; " ++
+    "host auto-fills checks/git/not_checked): ";
+const DONE_RULES =
+    "pass needs >=1 exit-0 check command & 0 failed checks (else explicit " ++
+    "checks={{cmd=\"...\", exit=0}} or status=\"issues\"); " ++
+    "full fields/examples: signature(\"done\").";
 /// Concise copy-ready `done{}` examples for agents that must finish with `done{}`.
 pub fn done_guidance(profile: DoneProfile) []const u8 {
     return switch (profile) {
-        .generic => "End work with done{} in codemode (flat top-level fields, never " ++
-            "result={...}; host auto-fills checks, red_green, git, not_checked):\n" ++
-            "  -- pass: done{status=\"pass\", summary=\"what changed and verified\"}\n" ++
-            "  -- issues/blocked: done{status=\"issues\", summary=\"...\", issues={\"...\"}, " ++
-            "not_checked={\"...\"}} | done{status=\"blocked\", summary=\"what stops you and " ++
-            "what you need\"}\n" ++
-            "  -- rules: " ++ DONE_CHECKS_RULE,
-        .orchestrator => "End work with done{} in codemode after all children finish " ++
-            "(flat top-level fields, never result={...}; host auto-fills checks, red_green, " ++
-            "git, not_checked):\n" ++
-            "  -- pass: done{status=\"pass\", summary=\"slices merged, verdicts, checks\"}\n" ++
-            "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
-            "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-            "summary=\"what stops you and what you need\"}\n" ++
-            "  -- rules: " ++ DONE_CHECKS_RULE,
+        .generic => "End with done{} " ++ DONE_HDR ++
+            "done{status=\"pass\", summary=\"what changed and verified\"} | " ++
+            "status=\"issues\"|\"blocked\". " ++ DONE_RULES,
+        .orchestrator => "End after children finish with done{} " ++ DONE_HDR ++
+            "done{status=\"pass\", summary=\"slices merged, verdicts, checks\"} | " ++
+            "status=\"issues\"|\"blocked\". " ++ DONE_RULES,
         .task => |kind| switch (kind) {
-            .code, .integrate, .docs => "End work with done{} in codemode (flat top-level " ++
-                "fields, never result={...}; host auto-fills checks, red_green, git, " ++
-                "not_checked):\n" ++
-                "  -- pass: done{status=\"pass\", summary=\"implemented X; verified Y\"}\n" ++
-                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
-                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-                "summary=\"what stops you and what you need\"}\n" ++
-                "  -- rules: " ++ DONE_CHECKS_RULE,
-            .fix => "End work with done{} in codemode (flat top-level fields, never " ++
-                "result={...}; host auto-fills checks, git, not_checked):\n" ++
-                "  -- pass: done{status=\"pass\", summary=\"fixed X\", cause=\"root cause\", " ++
-                "red_green={\"<test name>\"}, checks={{cmd=\"...\", exit=0}}} " ++
-                "(red_green needs tests{names={...}} red before fix & green after, or " ++
-                "red_green_verify=true; else status=\"issues\")\n" ++
-                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
-                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-                "summary=\"what stops you and what you need\"}\n" ++
-                "  -- rules: " ++ DONE_CHECKS_RULE,
-            .review => "End review with done{} in codemode (never plain text alone; flat " ++
-                "top-level fields, never result={...}; always include " ++
-                "verdict=\"approve\"|\"changes\"; host auto-fills recorded checks):\n" ++
-                "  -- approve: done{status=\"pass\", verdict=\"approve\", " ++
-                "summary=\"verified diff; no blockers\", " ++
-                "notes={{text=\"...\", owner=\"reviewer\"}}}\n" ++
-                "  -- changes: done{status=\"pass\", verdict=\"changes\", " ++
-                "summary=\"1 blocker\", " ++
-                "blockers={{path=\"src/a.zig\", line=12, why=\"...\"}}}\n" ++
-                "  -- issues (when a check exited non-zero): done{status=\"issues\", " ++
-                "verdict=\"approve\"|\"changes\", summary=\"...\", issues={\"...\"}, " ++
-                "not_checked={\"...\"}}\n" ++
-                "  -- blocked: done{status=\"blocked\", summary=\"what stopped the review\"}\n" ++
-                "  -- rules: " ++ DONE_CHECKS_RULE,
-            .investigate => "End work with done{} in codemode (flat top-level fields, " ++
-                "never result={...}; host auto-fills recorded checks):\n" ++
-                "  -- pass: done{status=\"pass\", summary=\"short answer\", " ++
-                "answer=\"full answer\", " ++
-                "findings={{path=\"src/a.zig\", line=12, claim=\"...\", evidence=\"...\"}}}\n" ++
-                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
-                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-                "summary=\"what stops you\"}\n" ++
-                "  -- rules: " ++ DONE_CHECKS_RULE,
-            .design => "End work with done{} in codemode (flat top-level fields, " ++
-                "never result={...}; host auto-fills recorded checks):\n" ++
-                "  -- pass: done{status=\"pass\", summary=\"wrote design doc\", " ++
-                "doc_path=\"docs/x.md\", " ++
-                "slices={{title=\"slice 1\", accept=\"check passes\", " ++
-                "files={\"src/a.zig\"}}}}\n" ++
-                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
-                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-                "summary=\"what stops you\"}\n" ++
-                "  -- rules: " ++ DONE_CHECKS_RULE,
-            .eval => "End eval with done{} in codemode (never plain text alone; flat " ++
-                "top-level fields, never result={...}; always include " ++
-                "verdict=\"pass\"|\"fail\" and criteria):\n" ++
-                "  -- pass: done{status=\"pass\", verdict=\"pass\", " ++
-                "summary=\"all criteria met\", " ++
-                "criteria={{text=\"criterion 1\", verdict=\"pass\", " ++
-                "evidence={cmd=\"...\"}}}}\n" ++
-                "  -- fail: done{status=\"pass\", verdict=\"fail\", " ++
-                "summary=\"1 criterion failed\", " ++
-                "criteria={{text=\"criterion 1\", verdict=\"fail\", " ++
-                "evidence={path=\"src/a.zig\", line=12}}}, " ++
-                "rework={{criterion=\"1\", hint=\"...\"}}\n" ++
-                "  -- issues/blocked: done{status=\"issues\", verdict=\"fail\", summary=\"...\", " ++
-                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
-                "summary=\"what stopped eval\"} (issues/not_checked take string lists)",
-            .summarize => "End summary with done{} in codemode (flat top-level fields, " ++
-                "never result={...}):\n" ++
-                "  -- pass: done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
-                "done_since={{item=\"...\", evidence=\"<item id>\"}}, blockers={}, " ++
-                "decisions_needed={}, next={}, cursor=\"<cursor>\"}\n" ++
-                "  -- blocked: done{status=\"blocked\", summary=\"what stopped summary\"}",
+            .code, .integrate, .docs => "End with done{} " ++ DONE_HDR ++
+                "done{status=\"pass\", summary=\"implemented X; verified Y\"} | " ++
+                "status=\"issues\"|\"blocked\". " ++ DONE_RULES,
+            .fix => "End with done{} " ++ DONE_HDR ++
+                "done{status=\"pass\", summary=\"fixed X\", cause=\"root cause\", " ++
+                "red_green={\"<test name>\"}} (red before fix & green after, or " ++
+                "red_green_verify=true). " ++ DONE_RULES,
+            .review => "End review with done{} (never plain text; flat top-level fields, " ++
+                "never result={...}; host auto-fills checks): done{status=\"pass\", " ++
+                "verdict=\"approve\", summary=\"...\", " ++
+                "notes={{text=\"...\", owner=\"reviewer\"}}} | verdict=\"changes\", " ++
+                "blockers={{path=\"src/a.zig\", line=12, why=\"...\"}}. " ++
+                DONE_RULES,
+            .investigate => "End with done{} " ++ DONE_HDR ++
+                "done{status=\"pass\", summary=\"...\", answer=\"full answer\", " ++
+                "findings={{path=\"src/a.zig\", line=12, claim=\"...\", evidence=\"...\"}}}. " ++
+                DONE_RULES,
+            .design => "End with done{} " ++ DONE_HDR ++
+                "done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
+                "slices={{title=\"slice 1\", accept=\"...\", files={\"src/a.zig\"}}}}. " ++
+                DONE_RULES,
+            .eval => "End eval with done{} (never plain text; flat top-level fields, " ++
+                "never result={...}; host auto-fills checks): done{status=\"pass\", " ++
+                "verdict=\"pass\"|\"fail\", summary=\"...\", criteria={{text=\"...\", " ++
+                "verdict=\"pass\", evidence={cmd=\"...\"}}}} (add " ++
+                "rework={{criterion=\"1\", hint=\"...\"}} on fail). " ++ DONE_RULES,
+            .summarize => "End summary with done{} (flat top-level fields, " ++
+                "never result={...}): done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+                "done_since={{item=\"...\", evidence=\"<id>\"}}, next={}, cursor=\"<c>\"}; " ++
+                "full fields/examples: signature(\"done\").",
         },
     };
 }
@@ -183,8 +132,9 @@ const FILES_WRITE =
     ". MUST: after a read, edit by position: edit{path, lines={a,b}, replace=...} | " ++
     "edit{path, line=N, before|after=...} | edit{path, edits={{lines={a,b}, replace=...}, " ++
     "{line=N, before|after=...}}} (inclusive lines from read{}; validated before the file is " ++
-    "written; edits={...} applies disjoint ranges bottom-up against the same snapshot, highest " ++
-    "lines first). write{}, formatters (e.g. zig fmt), and any run{} command that modifies a " ++
+    "written; edits={...} applies disjoint pre-call ranges in any order against the same " ++
+    "snapshot (no sorting needed)). write{}, formatters (e.g. zig fmt), and any run{} command " ++
+    "that modifies a " ++
     "file invalidate prior read{} snapshots: re-read target lines (read{path, lines={a,b}}) " ++
     "before edit{}, or pass seen=true|\"lint\" (e.g. edit{path=p, lines={a,b}, replace=..., " ++
     "seen=true}, top-level or per item) when lines come from fresh check/compiler/lint/diff " ++
@@ -522,23 +472,11 @@ const GREP_LINE =
     "patterns={\"a\",\"b\"} matches any. path = dir or 1 file; glob=\"*.zig\"; context=N; " ++
     "body=true includes whole definition; qid = hit files for read{qid=g.qid}. Zero hits: " ++
     "rows={}, count=0, total=0 (not an error).\n";
-/// The check{} and tests{} lines of both cores.
-const CHECK_LINES =
-    "- check{paths?={...}, expect?} -> {ok,report,items,text}: project compile/lint checks " ++
-    "(no paths: whole project); items={{path,line,col?,severity,message}}; no .exit field " ++
-    "(read r.ok).\n" ++
-    "- tests{packages?, names?, seconds?, expect?} -> {ok,passed,failed,exit,text} (+skipped," ++
-    "timed_out,failures={{name,path?,line?,message}}): sync test runner (seconds? timeout, " ++
-    "no job); names={\"...\"} filters tests; return {tests=t} to emit .text banners.\n";
 /// The run{} line of both cores. Kept as 1 line so SHELL_CUTS drops it whole.
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,state,text,tail,ms,job?} (tail = last 30 lines): ok is true only when exit == 0 " ++
-    "(no throw). Without timeout, >45s becomes a background job: ok=false, exit=-1, " ++
-    "state=\"running\", job=J (does not abort script); pass timeout=N (<=3600s) for no job " ++
-    "(timeout -> state=\"timed_out\", ok=false). Manage jobs: " ++
-    "run{job=J, wait?=seconds|true, kill?} -> {state,exit?,tail,text}; bg/log waits: " ++
-    "help{load=\"waits\"}.\n";
+    "{ok,exit,state,text,tail,ms,job?} (tail = last 30 lines): ok iff exit == 0 (no throw); " ++
+    "pass timeout=N (<=3600s) for no bg job (>45s bg jobs & run{job=J}: help{load=\"waits\"}).\n";
 /// Lua & pattern notes of both cores (full regex syntax lives in help{load="regex"}).
 const LUA_LINE =
     "Lua: fields marked ? or absent row cols (dir has no lines) can be nil -> (r.exit or \"-\"). " ++
@@ -548,7 +486,7 @@ const LUA_LINE =
     "Patterns: grep{}, filter({match=...}), and re.* " ++
     "(re.find(s,pat,init?,flags?)->s,e,caps...|nil, " ++
     "re.find_all(s,pat,flags?)->list (str; caps[] if >=2 groups), " ++
-    "re.gsub(s,pat,repl,n?,flags?)->str,count) use linear-time RE2 regex in [=tag[...]=tag] or " ++
+    "re.gsub(s,pat,repl,n?,flags?)->str,count) use RE2 regex in [=tag[...]=tag] or " ++
     "[=[...]=]; string.* and count(str, pat) use Lua % patterns (literal: s:find(\"x\", 1, " ++
     "true), count(s, \"\\n\", true)). Full regex flags: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
@@ -561,60 +499,51 @@ const CORE_QUERY =
     "cols); continue=r.qid (next page); full=true; guard empty with if r.rows[1] then ... or " ++
     "r:first(); read hits: read{qid=r.qid}.\n" ++
     "- files{path?=\".\", glob?, depth?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
-    "recursive file/dir listing (parallel-safe); depth=1 lists direct children; " ++
+    "recursive file/dir listing; depth=1 lists direct children; " ++
     "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes).\n" ++
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, glob?, " ++
-    "lang?, ...QueryOpts} -> {rows,count,more,qid,text}: AST symbol query (parallel-safe, skips " ++
+    "lang?, ...QueryOpts} -> {rows,count,more,qid,text}: AST symbol query (skips " ++
     "comment/string noise); defs:{path,line,end_line,name,kind,enclosing,signature,text}, " ++
     "refs:{path,line,name,enclosing,kind,text}, callers:{path,line,enclosing,callee,snippet}, " ++
     "imports:{path,line,target,kind,resolved_path}, calls:{path,line,callee,enclosing,text}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
     "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite & Ymir entities " ++
-    "(of= scope, 4000B cell cap). Virtual from= entities (sessions, runs, reports, handoffs, " ++
-    "plans, backlog, lessons, commits, procs) auto-route with NO target=; never combine " ++
-    "target= + from= + schema=true (use db{from=\"backlog\", schema=true} or " ++
-    "db{target=\"planner\", schema=true}). Call " ++
+    "(of= scope). from= entities (sessions, runs, reports, handoffs, plans, backlog, lessons, " ++
+    "commits, procs) take NO target=; never combine target= + from= + schema=true (use " ++
+    "db{from=\"backlog\", schema=true} or db{target=\"planner\", schema=true}). Call " ++
     "help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} or help{load=\"db\"} FIRST for " ++
     "exact tables and SQL recipes.\n";
 /// The 3 waits and run management calls for roles that delegate.
 fn wait_forms(comptime starter: []const u8) []const u8 {
-    return "Waits (3 distinct calls; full fields/progress: help{load=\"waits\"}): " ++
-        "mail: local m = wait{mail=true, seconds?=30} -> {woke,text,why?} (<=120s; " ++
-        "child end = mail). children: workflow.wait{ids={...}, mail?, seconds?=30} (" ++
-        starter ++ " .run IDs) -> {[id]={state,report?,verdict?,text}, woke_by?}. " ++
-        "job/log: wait_for{job=J, seconds?=120} | wait_for{path, match, seconds?}. Never poll " ++
-        "children (wait only when idle).\n" ++
-        "Manage: workflow.status{id?} -> {...,text} | workflow.cancel{id, force?, reason?} -> " ++
-        "{text} | workflow.handoff{id} -> {text} | workflow.list{} | workflow.cleanup{} | " ++
-        "workflow.resume{ref} | workflow.patch{run, code}.";
+    return "Waits (never poll; wait only when idle; full fields: help{load=\"waits\"}): " ++
+        "wait{mail=true, seconds?=30} | workflow.wait{ids={...}} (" ++
+        starter ++ " .run IDs) | wait_for{job=J}.\n" ++
+        "Manage: workflow.status/cancel/handoff/list/cleanup/resume/patch " ++
+        "(full API: help{load=\"workflow\"}).";
 }
 
 /// Crisp mental-model header: VM extensions, Parallelism, Output, Errors, and Closed-World rules.
 pub const DIRECT_INTRO =
-    "Bounded Lua 5.4 over bare Ymir globals (no require, no os.execute/io.popen). VM " ++
+    "Lua 5.4 over bare Ymir globals (no require, no os.execute/io.popen). VM " ++
     "extensions: (a) `:` calls data helpers as methods on any list, string, or tool result " ++
-    "(d.map is nil; callable fields win, non-callable fields like q.count fall back to helper: " ++
-    "q:count() & q:count(pred) work); parenthesize literals: ({\"a\",\"b\"}):map(f). " ++
+    "(use :, not .map; parenthesize literals: ({\"a\",\"b\"}):map(f)). " ++
     "(b) try(expr). (c) `..` joins strings, numbers, and booleans (\"ok=\" .. r.ok; never " ++
-    "++/+, never tostring(); nil fails). (d) Raw strings: prefer named [=tag[...]=tag] (or " ++
-    "[=[...]=]); pick a tag absent from body ([=e[...]=e], [=wf[...]=wf]) over stacking = " ++
-    "([==[, [=====[) so delimiters never miscount or collide; close with BOTH ] brackets " ++
-    "({replace=[=e[...]=e]}); no \\ escapes, 1st \\n dropped; never [[...]] around ]].\n" ++
+    "++/+, never tostring(); nil fails). (d) Raw strings: [=tag[...]=tag] (prefer named tags " ++
+    "absent from body like [=e[...]=e] over [==[; close with BOTH ] brackets; no \\ escapes, " ++
+    "1st \\n dropped; never [[...]] around ]]).\n" ++
     "Order & Output: consecutive read{}, grep{}, files{}, and symbols{} calls run in " ++
-    "parallel (including inside return {...} and try(...)) until db{}, an effect, or a " ++
-    "helper callback -- put all reads/searches first; effects run in order. End with " ++
-    "`return { k = v, ... }`: prints sorted === k === blocks (tool -> .text, table/list -> " ++
-    "TOON, nil omitted). text()/print() emit side-channel and return nil (join .. r.text, " ++
-    "never .. text(r)). Minimize turns: 1 call " ++
+    "parallel -- put reads/searches first; effects run in order. End with " ++
+    "`return { k = v, ... }` (nil omitted). text()/print() emit side-channel and return nil " ++
+    "(join .. r.text, never .. text(r)). Minimize turns: 1 call " ++
     "per known edit, <=2 for multi-file.\n" ++
     "Errors & Stop rule: throws (missing file, refused edit, bad arg) stop at once (writes " ++
     "stay; resume{run=\"rN\", ...}). Wrap throwing calls with try(expr) (1 expr, never " ++
     "try(f, x)): ok -> value (adds ok=true if absent); err -> {ok=false, text, error, " ++
     "rows={}, items={}, lines={}}; test r.ok == false (never `not r.ok`; only plain lists " ++
-    "have ok == nil; .ok on str/num throws). Failed run/check/tests default expect=\"ok\" " ++
+    "have ok == nil; .ok on str/num throws). Failed run defaults to expect=\"ok\" " ++
     "(returns ok=false and stops before next effect unless you read r.ok/r.exit/r.tail). " ++
-    "Pass expect=\"any\" on run/git/check/tests to continue with fields intact (never try() " ++
-    "those 4; expect=\"fail\"/dry: help{load=\"expect\"}). retry{attempts=N, fn=fn, delay_ms?=0} " ++
+    "Pass expect=\"any\" on run/git to continue with fields intact (never try() run/git; " ++
+    "expect=\"fail\"/dry: help{load=\"expect\"}). retry{attempts=N, fn=fn, delay_ms?=0} " ++
     "retries throws/ok==false (1..10). pcall(f, x) -> ok, val catches refusals.\n" ++
     "Closed world: only listed args, finite a|b|c enums, and discovered paths/cols/tables " ++
     "exist (else throws). Sig: a? optional, a?=v default, a|b pick 1, {{...}} list, ->{a,b?}.";
@@ -633,16 +562,15 @@ const DIRECT_SHAPE =
     ":partition(pred?) -> {ok,err} (no pred: splits try() ok==false into err; with pred: matches " ++
     "into ok, rest into err). :or_else(val|fn) recovers nil/ok==false lazily (on " ++
     "primitives/strings use free-fn or_else(val, fb)).\n" ++
-    "  :pick({\"name\",\"line\"}) -> list+receipt ({[1..n], items, total, text}): keeps named " ++
-    "fields + path & line if present; strict (missing field throws; empty -> total=0); chains " ++
-    "with any helper.\n" ++
-    "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?) (nil last, stable). :first() -> 1st item|nil. " ++
+    "  :pick({\"name\",\"line\"}) -> list+receipt: keeps named fields + path & line if " ++
+    "present; strict (missing field throws); chains.\n" ++
+    "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?). :first() -> 1st item|nil. " ++
     ":take(n|-n) or :take(n, start_idx) (1-based start). :count(pred?) (on str: count(s, pat) " ++
     "Lua %, count(s, lit, true) literal). :count_by(key_or_fn?, top?) -> {{key,count}} desc. " ++
-    ":uniq(key_or_fn?), :sum(key_or_fn?), keys(tbl) (sorted), values(tbl), " ++
+    ":uniq(key_or_fn?), :sum(key_or_fn?), keys(tbl), values(tbl), " ++
     "s:split(sep?=\"\\n\"), :join(sep?=\"\\n\").\n" ++
     "  Keyed (end chain): :group_by(key_or_fn?) -> {[k]=list}, :index_by(key_or_fn) -> " ++
-    "{[k]=item} (last wins), :stats(key_or_fn?) -> {count,sum,min?,max?,avg?}.\n" ++
+    "{[k]=item}, :stats(key_or_fn?) -> {count,sum,min?,max?,avg?}.\n" ++
     "  Strings support :filter, :take, :count, :split, :trim, :replace.\n";
 const RECIPE_READS =
     "- Batch reads (1 call): return { a = read{path=\"a\"}, slices = read{path=\"big.zig\", " ++
@@ -666,18 +594,10 @@ const RECIPE_EXTRACT =
     "return { name=d.name, vals=re.find_all(ls:take(d.end_line-d.line+1, d.line):join(\"\\n\"), " ++
     "[=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(function(s) return or_else(try(json.decode(s)), s) " ++
     "end) } end)\n";
-const RECIPE_VERIFY_INSPECT =
-    "- Verify+inspect on fail: local c = check{paths={p}, expect=\"any\"}; if c.ok then " ++
-    "return { check = c } end; return { check = c, ctx = c.items:take(5):map(function(it) " ++
-    "return { msg=it.message, code=read{path=it.path, lines={math.max(1, it.line-6), " ++
-    "it.line+6}}.text } end) }\n";
-/// The batch-run recipe of both recipe lists. Prefix `\n- Batch runs (` matches SHELL_CUTS.
+/// The shell argv recipe of both recipe lists. Prefix `\n- Run argv from list:` matches SHELL_CUTS.
 const RECIPE_RUNS =
-    "- Batch runs (expect=\"any\", timeout=N -> no job): return names:map(function(n) " ++
-    "local r = run{cmd={\"zig\",\"build\",\"test\",\"-Dfilter=\"..n}, timeout=300, " ++
-    "expect=\"any\"}; return { f = n, ok = (r.exit == 0), log = r.text:filter({match=" ++
-    "\"passed|failed|FAIL\"}):take(-3):join(\" / \") } end) | " ++
-    "argv from list: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}}\n";
+    "- Run argv from list: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}} " ++
+    "(batch runs: help{load=\"data\"})\n";
 /// The try(expr) recipes of both recipe lists.
 const RECIPE_TRY =
     "- Parallel try: return { a = try(read{path=\"src/a.zig\"}), " ++
@@ -699,17 +619,15 @@ pub const DIRECT_PATTERNS_EDIT =
     RECIPE_QUERY ++
     RECIPE_EXTRACT ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=edit[...]=edit]}.\n" ++
-    "- Multi-edit+Verify (1 call): edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, " ++
-    "{line=c, after=[=e[...]=e]}}}; edit{path=p2, line=d, replace=[=e[...]=e]}; " ++
-    "return { check = check{paths={p1,p2}} } -- fresh read{}/grep{} lines/\"N#tag\"; skip on docs.\n" ++
-    RECIPE_VERIFY_INSPECT ++
+    "- Multi-edit (1 call): edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, " ++
+    "{line=c, after=[=e[...]=e]}}}; edit{path=p2, line=d, replace=[=e[...]=e]} -- fresh " ++
+    "read{}/grep{} lines/\"N#tag\".\n" ++
     "- Hits->files (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "return { hits = g, files = read{qid=g.qid} }\n" ++
     "- Bulk replace-all & AST rename: edit{path=\"src/a.zig\", find=\"old\", with=\"new\"} " ++
     "(all matches in 1 file; dry=true previews) | local refs = symbols{kind=\"refs\", " ++
     "name=\"old_fn\", path=\"src\", glob=\"*.zig\"}; edit{qid=refs.qid, " ++
-    "find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, kinds={\"code\"}}; " ++
-    "return { check = check{paths=refs:uniq(\"path\"):map(\"path\")} }\n" ++
+    "find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, kinds={\"code\"}}\n" ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;
@@ -724,7 +642,6 @@ pub const DIRECT_PATTERNS_RO =
     RECIPE_EXTRACT ++
     "- Hits->files & batch diff (1 call): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "return { hits = g, files = read{qid=g.qid}, diff = git{staged=true, hunks=true} }.\n" ++
-    RECIPE_VERIFY_INSPECT ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;
@@ -740,9 +657,9 @@ pub const DIRECT_CORE_EDIT =
     "replace|before|after, edits?, seen?, force?, dry?}: lines+replace swaps inclusive a..b; " ++
     "line+before|after inserts; line+replace swaps 1 line. Whole lines (trailing \\n optional), " ++
     "no old text; replace=\"\" deletes; replace=\"\\n\" leaves 1 empty line. edits={{...}} " ++
-    "batches disjoint pre-call ops in any order (applied bottom-up); later lines renumber. " ++
-    "seen=true skips read check (check{}/compiler/diff lines only).\n" ++
-    "  bulk (<=1 MiB/file; larger files use positional edits={...}, <=64/call):\n" ++
+    "batches disjoint pre-call ops in any order (no sorting needed; lines renumber after " ++
+    "the call). seen=true skips read check (compiler/lint/diff lines only).\n" ++
+    "  bulk:\n" ++
     "    replace-all: edit{path|paths|glob|qid, find=\"old\", with=\"new\", regex?=false, " ++
     "kinds?={\"code\"|\"comment\"|\"string\"}, expect?, dry?}: replaces every match of find with " ++
     "with (single pattern -- no steps needed).\n" ++
@@ -753,11 +670,9 @@ pub const DIRECT_CORE_EDIT =
     "edits_applied/files_changed without writing, written=false).\n" ++
     "- write{path, content} -> string receipt (not table; creates/replaces); " ++
     "write{path, append=\"text\"}.\n" ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} | git{staged?, hunks?, base?, range?} " ++
-    "-> {ok,exit,text,stdout,stderr}: argv list with no shell (git{\"add\",\"-A\"}; " ++
-    "git{\"commit\",\"-m\",MSG}; git{\"mv\",a,b}; git{\"rm\",p}; git{\"push\"}; named opts follow " ++
-    "list: dir, expect=\"any\") or named-key report mode (help{load=\"git\"}).\n" ++
-    CHECK_LINES ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: " ++
+    "argv list, no shell (add/commit/mv/rm/push; opts: dir, expect=\"any\"); " ++
+    "report mode: help{load=\"git\"}.\n" ++
     RUN_LINE ++
     LUA_LINE;
 pub const DIRECT_CORE_RO =
@@ -766,11 +681,9 @@ pub const DIRECT_CORE_RO =
     READ_SHAPES ++
     GREP_LINE ++
     CORE_QUERY ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} | git{staged?, hunks?, base?, range?} " ++
-    "-> {ok,exit,text,stdout,stderr}: argv list with no shell (git{\"log\",\"--oneline\",\"-n\"," ++
-    "\"5\"}; git{\"diff\",\"A..B\",\"--stat\"}; git{\"show\",\"REV:PATH\"}; opts: dir, " ++
-    "expect=\"any\") or named-key report mode (help{load=\"git\"}).\n" ++
-    CHECK_LINES ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: " ++
+    "argv list, no shell (log/diff/show; opts: dir, expect=\"any\"); " ++
+    "report mode: help{load=\"git\"}.\n" ++
     RUN_LINE ++
     LUA_LINE ++
     "\n" ++
@@ -779,36 +692,32 @@ pub const DIRECT_CORE_RO =
 pub const DIRECT_JIT =
     "\n" ++
     "More: stat{path}, disk_free{path?}, db{from=\"procs\"} (details: signature(\"name\")).\n" ++
-    "On-demand help{} -> string (auto-deduped per session; repeat says already loaded): " ++
+    "On-demand help{} -> string (deduped per session): " ++
     "help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | " ++
     "help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\"). " ++
     "Topics: db, db_session, db_project, db_planner, db_ymir, data, regex, expect, plan, waits, " ++
     "git, lessons, workflow, http.";
 pub const DIRECT_DELEGATE_MAIN =
     "\n" ++
-    "Delegation: all delegation runs via declarative .zon/.lua workflows; starts return .run " ++
+    "Delegation: all delegation runs via workflows; starts return .run " ++
     "(str) immediately; child end = mail; task = full brief.\n" ++
     "Discover -> workflow.catalog{match?, tag?, tier?:\"project\"|\"user\"|\"bundled\"} -> " ++
-    "{workflows,count,text} (3 tiers: .ymir/workflows/*.zon > ~/.ymir/workflows/*.zon > " ++
-    "bundled defaults: " ++ BUNDLED_WORKFLOW_NAMES ++ ").\n" ++
+    "{workflows,count,text} (bundled: " ++ BUNDLED_WORKFLOW_NAMES ++
+    "; authoring/tiers: help{load=\"workflow\"}).\n" ++
     "Run -> workflow.start{name|path|code, args?} -> {run,text} (e.g. " ++
     "workflow.start{name=\"lane\", args={task=\"...\"}}; lane = code + check + independent " ++
     "review; solo = code + check; tdd = red-green-review; issue_factory = loop issues -> " ++
     "nested lane).\n" ++
-    "Plan (survives folds, <=8 steps; full schema/actions: help{load=\"plan\"}): " ++
-    "create: local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan,id,text} " ++
-    "(step 1 starts active; " ++ PLAN_STEP_FORM ++ " Never description/acceptance/check/verify). " ++
-    "update: plan{step=N, state?=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", notes?, " ++
-    "checks?} (never summary/title). show: plan{action=\"show\", step?}.\n" ++
-    "Ask: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, kind?=\"choice\"|" ++
-    "\"confirm\"|\"number\"|\"rank\"|\"text\"}}} -> string. " ++
+    "Plan (survives folds, <=8 steps): plan{title=\"...\", steps={...}} | " ++
+    "plan{step=N, state=\"done\"} (full schema/actions: help{load=\"plan\"}).\n" ++
+    "Ask: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}} -> string " ++
+    "(kinds/opts: signature(\"ask_user\")). " ++
     "Msg: msg{to, text} -> {resumed?,text} (resumes ended child).\n" ++
     wait_forms("workflow.start");
 pub const DIRECT_MAIN_RESTRICTED =
     "\n" ++
-    "Coordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
-    "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}} -> string; " ++
-    "local m = wait{mail=true, seconds?=30} -> {woke,text,why?}.";
+    "Coordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}} -> string " ++
+    "(signature(\"ask_user\")); local m = wait{mail=true, seconds?=30} -> {woke,text,why?}.";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\n" ++

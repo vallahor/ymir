@@ -478,7 +478,7 @@ return {saved = #saved, open_items = open_items, write_failed = failed}
 
 - **Build `argv` from a list (`table.unpack`):** `table.unpack(paths)` avoids manual `for` loops when passing a list of paths to `run{cmd=...}`. In Lua 5.4, `table.unpack` expands all elements **only** in the last table slot.
 - **Concat & dedupe lists:** `({list_a, list_b}):flat_map():uniq()` joins and deduplicates lists without `for`.
-- **2-line `tests{}` -> `git{"commit"}` short-circuit:** `tests{}` defaults to `expect="ok"`, so a failed test run stops the script before `git{"commit", ...}` with no `if t.ok` branch needed.
+- **2-line `run{}` -> `git{"commit"}` short-circuit:** `run{}` defaults to `expect="ok"`, so a failed check/test run stops the script before `git{"commit", ...}` with no `if r.ok` branch needed (`check{}` and `tests{}` are optional repo-configured helpers discoverable via `signature("check")` / `signature("tests")`, while `run{}` works in every workspace).
 - **Homonym-safe multi-file rename:** query `symbols{kind="defs", ...}` first to exclude unrelated homonyms in other modules, then preview with `edit{paths=..., regex=true, kinds={"code"}, dry=true}`.
 - **File-only size queries:** include `kind="file"` in `files{where=...}` so directories (which lack `lines`/`bytes`) are excluded cleanly.
 
@@ -512,7 +512,7 @@ return {fmt = fmt, big = big, plan = plan}
 ```
 
 ```lua
--- 2-line tests{} -> git{"commit"} short-circuit (default expect="ok" stops on test failure)
-local t = tests{names = {"codemode description"}}
-return {tests = t, commit = git{"commit", "-am", "Fix X"}}
+-- 2-line run{} -> git{"commit"} short-circuit (default expect="ok" stops on non-zero exit)
+local r = run{cmd = {"zig", "build", "test_server_unit", "-Dfixtures=false", "-Dfilter=codemode description"}, timeout = 300}
+return {tests = r, commit = git{"commit", "-am", "Fix X"}}
 ```

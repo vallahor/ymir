@@ -501,9 +501,8 @@ pub fn card(topic: Topic) Card {
             \\     script.
             \\   - expect="fail": a success is the error. No other word is valid.
             \\   - always=true: the call also does not short-circuit in a sequence.
-            \\   - run{} with no timeout that still runs after 45 s returns ok=true, exit=-1,
-            \\     state="running": not a pass. The pass test is r.exit == 0, never r.ok alone;
-            \\     or pass timeout=N.
+            \\   - run{} with no timeout that still runs after 45 s returns ok=false, exit=-1,
+            \\     state="running": not a pass. The pass test is r.exit == 0, or pass timeout=N.
             \\   - check{} has no .exit field: read r.ok. tests{} has .exit.
             \\2. try(expr) on a read, a grep, a query, a helper or a fan-out:
             \\   - It takes exactly 1 expression: try(read{path="a"}) or try(f(x)).
@@ -680,29 +679,32 @@ pub fn card(topic: Topic) Card {
         },
         .waits => .{
             .topic = .waits,
-            .title = "Waits, background jobs & probes (wait, wait_for, run{job}, procs, stat)",
+            .title = "Waits, background jobs & probes " ++
+                "(wait, wait_for, run{job}, db{from=\"procs\"}, stat)",
             .summary = "Exact signatures, return fields, and progress rules for waits and jobs.",
             .body =
             \\Rule: never poll. The end of a child comes as pushed mail. Do your own work, and
-            \\call a wait only when no work is left. Do not call a wait or subagent.status in a
+            \\call a wait only when no work is left. Do not call a wait or workflow.status in a
             \\loop.
             \\Signatures & return fields (strict -- unknown args or fields throw):
             \\  - local m = wait{mail=true, seconds?=30} -> {woke, text, why?, outcome?}:
             \\    always a table; m.woke is true when mail arrived, false on timeout. Max 120 s.
             \\    wait{seconds=N} is the same call.
-            \\  - subagent.wait{ids={"r1","r2"}, mail?=false, seconds?=30} ->
+            \\  - workflow.wait{ids={"r1","r2"}, mail?=false, seconds?=30} ->
             \\      {[id]={id, state, phase?, reason?, report?, verdict?, text},
             \\       notice?, woke_by?, mail?}
             \\    It returns as soon as ANY listed run ends, or after seconds (max 120); to
             \\    wait for multiple runs, inspect which IDs are still live and call
-            \\    subagent.wait again on the remaining IDs. w[id].text is the printable
+            \\    workflow.wait again on the remaining IDs. w[id].text is the printable
             \\    status; w[id].report is there after the end of that run. mail=true also
             \\    returns on mail; woke_by is "mail"|"run"|"timeout".
-            \\  - run{cmd, background=true} -> {ok=false, exit=-1, state="running", job, text},
+            \\  - run{cmd, background=true} -> {ok=false, exit=-1, state="running", job=J, text},
             \\    at once (does not abort script).
-            \\    A run{} with no timeout that still runs after 45 s returns the same job result:
-            \\    ok=false, state="running". timeout=N seconds (max 3600) ends the command at N and makes no job.
-            \\    state is "running"|"ended"|"timeout"|"cancelled"; exit is there after the end.
+            \\    Without timeout, >45 s becomes a background job: ok=false, exit=-1,
+            \\    state="running", job=J (does not abort script); pass timeout=N (<=3600s)
+            \\    for no job (timeout -> state="timed_out", ok=false).
+            \\  - Manage jobs: run{job=J, wait?=seconds|true, kill?} -> {state, exit?, tail, text}
+            \\    (state is "running"|"ended"|"timeout"|"cancelled"; exit is there after the end).
             \\  - wait_for{job="b1", seconds?=120, every?=2, match?, regex?, fail?,
             \\      progress?, idle_seconds?, max_seconds?} ->
             \\      {found, reason, seconds, line?, tail, text, job?, producer_state?, exit?}
@@ -711,8 +713,9 @@ pub fn card(topic: Topic) Card {
             \\    NOTE: max_seconds and positive idle_seconds REQUIRE progress="<regex (\d+)>"!
             \\    Without progress, pass only seconds=N (max 120), and wait again when
             \\    reason == "timeout".
-            \\  - procs{match?, regex?} ->
-            \\      {items={{pid, ppid, etime, rss_kb, job?, command}}, text}
+            \\  - db{from="procs", where?, select?, order?, limit?} ->
+            \\      {rows={{pid, ppid, pgid, state, etime, name, cmd, job?, owned, rss_kb}},
+            \\       count, more, qid, text}
             \\  - stat{path} -> {path, exists, kind?, size?, is_file, is_dir, mtime_ns?, text}
             \\  - disk_free{path?} -> {path, free_bytes, total_bytes, text}
             \\Recipes:
@@ -720,7 +723,7 @@ pub fn card(topic: Topic) Card {
             \\  local w = wait_for{job=j.job, seconds=120}
             \\  return { found = w.found, reason = w.reason, exit = w.exit, tail = w.tail }
             \\
-            \\  local w = subagent.wait{ids={a.run, b.run}, seconds=120}
+            \\  local w = workflow.wait{ids={a.run, b.run}, seconds=120}
             \\  return { a = w[a.run].state, b = w[b.run].state, woke_by = w.woke_by }
             \\
             \\  local m = wait{mail=true, seconds=60}
@@ -742,33 +745,35 @@ pub fn card(topic: Topic) Card {
             \\Actions:
             \\  - create: local pl = plan{title="...", summary?="...", steps={...}} -> {plan, id, text}
             \\    Step 1 starts active (do not re-activate it).
-            \\    A step is a string or {title="..." (required), summary?="...", accept?={"..."},
-            \\    needs?={1}, uses?={1}, who?="..."} (never description/acceptance/check/verify).
-            \\  - update: plan{step=N, state?="todo"|"active"|"done"|"skipped"|"blocked", brief?="...",
-            \\    accept?={...}, notes?="...", checks?={{n=1, pass=true, note?="..."}}}
-            \\    (brief replaces step text; never pass summary or title on an update).
-            \\  - add step: plan{action="step", title="...", summary?="..."} appends a todo step
-            \\    (never combine title with state, brief, notes, or checks).
-            \\  - read: plan{action="show", step?} | plan{action="list"}.
-            \\  - record:
-            \\    plan{action="entry", step=N, kind="task"|"report"|"review"|"fix", text="...",
-            \\         verdict?="approve"|"changes"} (kind="review" requires verdict)
-            \\    plan{action="decide", what="...", why="...", evidence="sha, file:line, or URL",
-            \\         result?="..."}
-            \\  - end: plan{action="drop", plan?} ends an unfinished plan.
-            \\    action="continuation" is ONLY for an explicit user request.
-            \\Recipes:
-            \\  local pl = plan{
-            \\    title = "Fix auth timeout",
-            \\    steps = {
-            \\      {title = "Inspect client retry loop", accept = {"Root cause identified"}},
-            \\      {title = "Patch retry and add test", accept = {"check and unit test pass"}, needs = {1}},
-            \\    },
-            \\  }
-            \\  return { plan = pl }
             \\
-            \\  plan{step=1, state="done", checks={{n=1, pass=true, note="Found missing deadline"}}}
-            \\  return { next = plan{step=2, state="active"} }
+            ++ "    " ++ prompts.PLAN_STEP_FORM ++
+                " (never description/acceptance/check/verify).\n" ++
+                \\  - update: plan{step=N, state?="todo"|"active"|"done"|"skipped"|"blocked",
+                \\    brief?="...", accept?={...}, notes?="...",
+                \\    checks?={{n=1, pass=true, note?="..."}}}
+                \\    (brief replaces step text; never pass summary or title on an update).
+                \\  - add step: plan{action="step", title="...", summary?="..."} appends a todo step
+                \\    (never combine title with state, brief, notes, or checks).
+                \\  - read: plan{action="show", step?} | plan{action="list"}.
+                \\  - record:
+                \\    plan{action="entry", step=N, kind="task"|"report"|"review"|"fix", text="...",
+                \\         verdict?="approve"|"changes"} (kind="review" requires verdict)
+                \\    plan{action="decide", what="...", why="...",
+                \\         evidence="sha, file:line, or URL", result?="..."}
+                \\  - end: plan{action="drop", plan?} ends an unfinished plan.
+                \\    action="continuation" is ONLY for an explicit user request.
+                \\Recipes:
+                \\  local pl = plan{
+                \\    title = "Fix auth timeout",
+                \\    steps = {
+                \\      {title = "Inspect client retry loop", accept = {"Root cause identified"}},
+                \\      {title = "Patch retry and add test", accept = {"tests pass"}, needs = {1}},
+                \\    },
+                \\  }
+                \\  return { plan = pl }
+                \\
+                \\  plan{step=1, state="done", checks={{n=1, pass=true, note="Found deadline"}}}
+                \\  return { next = plan{step=2, state="active"} }
             ,
         },
         .regex => .{
@@ -854,4 +859,31 @@ test "topics: every bundled workflow is in the prompts and in the workflow help"
     try testing.expect(std.mem.find(u8, signature, prompts.NATIVE_ARGS_COMMON) != null);
     const plan = help.SIGNATURES.get("plan") orelse return error.SignatureMissing;
     try testing.expect(std.mem.find(u8, plan, "{title=\"...\" (required)") != null);
+    const plan_body = card(.plan).body;
+    try testing.expect(std.mem.find(u8, plan_body, prompts.PLAN_STEP_FORM) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        plan_body,
+        "never description/acceptance/check/verify",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        plan_body,
+        "never pass summary or title on an update",
+    ) != null);
+    try testing.expect(std.mem.find(u8, plan_body, "action=\"step\"") != null);
+    const waits_body = card(.waits).body;
+    try testing.expect(std.mem.find(u8, waits_body, "workflow.wait") != null);
+    try testing.expect(std.mem.find(u8, waits_body, "workflow.status") != null);
+    try testing.expect(std.mem.find(u8, waits_body, "db{from=\"procs\"") != null);
+    try testing.expect(std.mem.find(u8, waits_body, "subagent.wait") == null);
+    try testing.expect(std.mem.find(u8, waits_body, "subagent.status") == null);
+    try testing.expect(std.mem.find(u8, waits_body, "ok=false, exit=-1") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        waits_body,
+        "run{job=J, wait?=seconds|true, kill?}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, card(.expect).body, "ok=true, exit=-1") == null);
+    try testing.expect(std.mem.find(u8, card(.expect).body, "ok=false, exit=-1") != null);
 }
