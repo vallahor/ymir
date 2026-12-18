@@ -202,7 +202,6 @@ fn checked_cuts(comptime list: []const Cut) []const Cut {
 const SHELL_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- run{cmd=", .sources = &CORE_PIECES },
     .{ .op = .drop_line, .needle = "\n- Batch runs (", .sources = &PATTERN_PIECES },
-    .{ .op = .drop_line, .needle = "\n- Independent checks (", .sources = &PATTERN_PIECES },
     .{
         .op = .replace,
         .needle = ", db{from=\"procs\"}",
@@ -224,14 +223,8 @@ const GIT_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- git{", .sources = &CORE_PIECES },
     .{
         .op = .replace,
-        .needle = ", or git{\"show\",\"HEAD:\"..p}",
+        .needle = "; or git{\"show\",\"HEAD:\"..p}",
         .sources = &CORE_PIECES,
-    },
-    .{
-        .op = .replace,
-        .needle = "if a.exit == 0 and b.ok then git{\"add\", \"-A\"}; " ++
-            "git{\"commit\", \"-m\", \"Fix formatting\"} end; ",
-        .sources = &.{prompts.DIRECT_PATTERNS_EDIT},
     },
     .{
         .op = .replace,
@@ -239,6 +232,9 @@ const GIT_CUTS = checked_cuts(&.{
         .sources = &.{prompts.DIRECT_PATTERNS_RO},
     },
     .{ .op = .replace, .needle = "git, ", .sources = &.{prompts.DIRECT_JIT} },
+});
+const SUBAGENT_CUTS = checked_cuts(&.{
+    .{ .op = .replace, .needle = ", workflow", .sources = &.{prompts.DIRECT_JIT} },
 });
 /// The cuts of one capability. The switch has no `else`: a new capability does not compile
 /// before its cuts are decided.
@@ -248,8 +244,7 @@ fn cuts(cap: Capability) []const Cut {
         .write => WRITE_CUTS,
         .http => HTTP_CUTS,
         .git => GIT_CUTS,
-        // `build` selects the role tail without delegation (`can_delegate`): nothing to cut.
-        .subagent => &.{},
+        .subagent => SUBAGENT_CUTS,
         // No direct piece names an MCP call.
         .mcp => &.{},
     };
@@ -649,7 +644,8 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         direct_main,
         "workflow.start{name|path|code, args?} -> {run,text}",
     ) != null);
-    try testing.expect(std.mem.find(u8, direct_main, "skill{load=\"workflow-authoring\"}") != null);
+    try testing.expect(std.mem.find(u8, direct_main, ", workflow") != null);
+    try testing.expect(std.mem.find(u8, direct_orch, "skill{load=\"workflow-authoring\"}") != null);
     try testing.expect(std.mem.find(u8, direct_main, "workflow.handoff{id}") != null);
     try testing.expect(std.mem.find(
         u8,
@@ -698,6 +694,12 @@ test "codemode description: capability projection preserves empty cache-hit" {
     try testing.expect(std.mem.find(u8, direct_locked, "- edit{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "- write{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "subagent.") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "workflow") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_locked,
+        "lines={{a,b},{c,d}} or tail=N (max 2000))",
+    ) != null);
 }
 
 test "codemode description: tailored done{} examples go only to agents that use done{}" {
@@ -839,6 +841,15 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "Verify+inspect on fail:") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Query (files{}/db{} + QueryOpts):") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "over stacking =") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "db{from=\"backlog\", schema=true}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "re.find_all(s,pat,flags?)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "or_else(val, fb)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "no .path") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "written=false") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":take(n, start_idx) (1-based start)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":first() -> 1st item|nil") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ", workflow") != null);
     // Guard against regressions found in the codemode audits.
     try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);
     try testing.expect(std.mem.find(u8, main_desc, "jsonl=true -> {rows,items,text}") != null);
@@ -923,7 +934,6 @@ test "codemode description: error forms, result states and the cuts of their rec
         "pcall(f, x) -> ok, val",
         "return { a = try(read{path=\"src/a.zig\"}), b = try(read{path=\"src/b.zig\"}) }",
         "parenthesize literals: ({\"a\",\"b\"}):map(f)",
-        ":sort_by(\"line\", \"desc\"):take(10):pick({\"path\",\"line\",\"text\"})",
         "return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", path=p}) end)" ++
             ":count_by(\"path\", 15)",
         "on any list, string, or tool result",
@@ -938,7 +948,6 @@ test "codemode description: error forms, result states and the cuts of their rec
         "ok=false, exit=-1, state=\"running\", job=J",
         "ok is true only when exit == 0",
         "- Batch runs (expect=\"any\"",
-        "- Independent checks (gate on a.exit == 0)",
         "tests{packages?, names?, seconds?, expect?} -> {ok,passed,failed,exit,text}",
         "no .exit field",
         "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?}",
@@ -978,8 +987,8 @@ test "codemode description: error forms, result states and the cuts of their rec
         try testing.expectEqual(1, std.mem.count(u8, desc, "no .exit field"));
     }
 
-    // The edit form commits after the 2 checks pass; a read-only form has no commit.
-    const commit = "if a.exit == 0 and b.ok then git{\"add\", \"-A\"}";
+    // The edit form shows write git/edit rules; read-only forms omit git writes and show read git.
+    const commit = "git{\"commit\",\"-m\",MSG}";
     const edit_desc = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.find(u8, edit_desc, commit) != null);
     try testing.expect(std.mem.find(u8, edit_desc, "replace=\"\" deletes") != null);
@@ -994,7 +1003,7 @@ test "codemode description: error forms, result states and the cuts of their rec
     }) |opts| {
         const desc = try build(arena, opts);
         try testing.expect(std.mem.find(u8, desc, commit) == null);
-        try testing.expect(std.mem.find(u8, desc, "return { fmt = a, check = b }") != null);
+        try testing.expect(std.mem.find(u8, desc, "git{\"show\",\"REV:PATH\"}") != null);
     }
 
     // With a capability off, no recipe keeps a call of it, and the try(expr) recipes stay.
@@ -1011,8 +1020,8 @@ test "codemode description: error forms, result states and the cuts of their rec
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
             try testing.expect(std.mem.find(u8, desc, "- Parallel try:") != null);
-            const has_checks = std.mem.find(u8, desc, "return { fmt = a, check = b }") != null;
-            try testing.expectEqual(cap == .git, has_checks);
+            const has_runs = std.mem.find(u8, desc, "- Batch runs (expect=\"any\"") != null;
+            try testing.expectEqual(cap == .git, has_runs);
         }
     }
 

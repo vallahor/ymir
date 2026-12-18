@@ -14298,7 +14298,8 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         "expect",  "always",     "structured",
     };
     const RUN_FIELDS_TEXT =
-        "cmd, command, argv, cwd, timeout, background, job, wait, kill, status_only, dir, env";
+        "cmd, command, argv, cwd, timeout, background, job, wait, kill, status_only, expect, " ++
+        "dir, env";
     const shell_tool = runner.catalog.find("bash") orelse runner.catalog.find("powershell");
     const has_schema_props = if (shell_tool) |st|
         std.mem.indexOf(u8, st.schema_json, "\"properties\"") != null

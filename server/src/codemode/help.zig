@@ -670,9 +670,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
         "env?:table, timeout?:integer, background?:boolean, job?:string, " ++
         "wait?:integer|boolean, kill?:boolean, status_only?:boolean, " ++
-        "expect?:\"ok\"|\"any\"|\"fail\"} -> {ok, exit, state, text, tail, ms, job?} " ++
-        "({text, ok, exit, ms, timed_out, job, state} with {structured=true}). Native fast-path " ++
-        "for unambiguous reads; OS-neutral shell fallback for builds/tests." },
+        "expect?:\"ok\"|\"any\"|\"fail\"} -> {ok, exit, state, text, tail, ms, job?}. " ++
+        "Native fast-path for unambiguous reads; OS-neutral shell fallback for builds/tests." },
     .{ "signature", "signature(name:string) -> string: the call form of a tool or helper, its fields and " ++
         "what it returns. \"-> 2 values\" means several values, not a table: local a, b = " ++
         "f{...}." },
