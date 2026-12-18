@@ -68,7 +68,14 @@ test "titan: code editor over 10000 lines draws the window, edits, undoes and al
     defer rope.deinit(gpa);
     try testing.expectEqual(10_001, rope.line_count());
     _ = rope.take_dirty();
-    var app: EditorApp = .{ .runtime = &runtime, .theme = &theme, .rope = &rope, .gpa = gpa };
+    // The editor takes its edit memory from the failing allocator too: a steady frame that
+    // allocated through either path would fail.
+    var app: EditorApp = .{
+        .runtime = &runtime,
+        .theme = &theme,
+        .rope = &rope,
+        .gpa = failing.allocator(),
+    };
     var h: harness.TestHarness(EditorApp) = try .init(gpa, .{});
     defer h.deinit();
     _ = try h.settle(&app);
@@ -99,12 +106,19 @@ test "titan: code editor over 10000 lines draws the window, edits, undoes and al
     const second = try rope.line_byte_range(1);
     try testing.expectEqualStrings("line 1!", try rope.slice_into(second.start, second.end, &out));
     try testing.expectEqual(Rope.LineRange{ .from = 1, .to = 1 }, rope.take_dirty().?);
-    _ = try h.key(&app, .codepoint, .{ .ctrl = true });
     _ = try h.key(&app, .page_down, .none);
     try testing.expectEqual(21, try rope.line_of_byte(app.state.cursor));
     try testing.expect(app.state.first_line > 0);
     _ = try h.key(&app, .home, .{ .ctrl = true });
     try testing.expectEqual(0, app.state.first_line);
+}
+/// Ctrl with a letter, the way a driver sends a command key.
+fn command_key(codepoint: u21, shift: bool) ymui.sim.InputOp {
+    return .{ .key = .{
+        .code = .codepoint,
+        .codepoint = codepoint,
+        .mods = .{ .ctrl = true, .shift = shift },
+    } };
 }
 
 test "titan: code editor undoes a typed edit through the harness" {
@@ -126,7 +140,13 @@ test "titan: code editor undoes a typed edit through the harness" {
     try testing.expectEqualStrings("abcde\n", try rope.slice_into(0, rope.byte_len(), &out));
     _ = try h.key(&app, .backspace, .none);
     try testing.expectEqualStrings("abcd\n", try rope.slice_into(0, rope.byte_len(), &out));
-    _ = try h.key(&app, .codepoint, .{ .ctrl = true });
+    _ = try h.settle_with(&app, &.{command_key('z', false)});
+    try testing.expectEqualStrings("abcde\n", try rope.slice_into(0, rope.byte_len(), &out));
+    _ = try h.settle_with(&app, &.{command_key('z', false)});
+    try testing.expectEqualStrings("abc\n", try rope.slice_into(0, rope.byte_len(), &out));
+    _ = try h.settle_with(&app, &.{command_key('z', true)});
+    try testing.expectEqualStrings("abcde\n", try rope.slice_into(0, rope.byte_len(), &out));
+    _ = try h.settle_with(&app, &.{command_key('y', false)});
     try testing.expectEqualStrings("abcd\n", try rope.slice_into(0, rope.byte_len(), &out));
     // The wheel scrolls up to the last line and back to the top, clamped at both ends.
     _ = try h.scroll(&app, .by_role(.text_field, "Source"), 0, -3);

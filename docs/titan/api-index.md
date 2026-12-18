@@ -755,24 +755,24 @@ titan.content.code_editor.History | const | ui/ymui/titan/content/code_editor.zi
 titan.content.code_editor.Cursor | struct | ui/ymui/titan/content/code_editor.zig:98 | const Cursor = struct { offset, anchor, line } | The caret: `offset` moves, `anchor` holds the other end of the selection.
 titan.content.code_editor.Edited | struct | ui/ymui/titan/content/code_editor.zig:105 | const Edited = struct { start, removed, inserted, version } | What one edit did to the document.
 titan.content.code_editor.EditorResponse | union | ui/ymui/titan/content/code_editor.zig:112 | const EditorResponse = union(enum) { none, cursor_moved, edited, scrolled }
-titan.content.code_editor.EditorState | struct | ui/ymui/titan/content/code_editor.zig:121 | const EditorState = struct { cursor, anchor, first_line, goal_column, history, shown_first, shown_len, line_ids, content_ids } | The editor state across frames, owned by the caller next to its rope.
-titan.content.code_editor.EditorState.selection | fn | ui/ymui/titan/content/code_editor.zig:134 | fn selection(state: *const EditorState) Rope.ByteRange
-titan.content.code_editor.EditorState.has_selection | fn | ui/ymui/titan/content/code_editor.zig:141 | fn has_selection(state: *const EditorState) bool
-titan.content.code_editor.CodeEditor | fn | ui/ymui/titan/content/code_editor.zig:146 | fn CodeEditor(comptime Spec: type) type
-titan.content.code_editor.CodeEditor.Part | alias | ui/ymui/titan/content/code_editor.zig:148 | const Part = catalog.CodeEditorPart
-titan.content.code_editor.CodeEditor.Variant | alias | ui/ymui/titan/content/code_editor.zig:149 | const Variant = catalog.CodeEditorVariant
-titan.content.code_editor.CodeEditor.Cx | const | ui/ymui/titan/content/code_editor.zig:150 | const Cx = ds.DsContext(Spec)
-titan.content.code_editor.CodeEditor.Overrides | const | ui/ymui/titan/content/code_editor.zig:151 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
-titan.content.code_editor.CodeEditor.Slots | const | ui/ymui/titan/content/code_editor.zig:152 | const Slots = parts.PartSlots(Cx, Part)
-titan.content.code_editor.CodeEditor.a11y_role | const | ui/ymui/titan/content/code_editor.zig:154 | const a11y_role: ymui.command.Semantic = .text_field | A multi-line text area: ymui names it a text field.
-titan.content.code_editor.CodeEditor.diagnostic_role | const | ui/ymui/titan/content/code_editor.zig:155 | const diagnostic_role: ymui.command.Semantic = .status
-titan.content.code_editor.CodeEditor.component_name | const | ui/ymui/titan/content/code_editor.zig:156 | const component_name = "code_editor"
-titan.content.code_editor.CodeEditor.Response | alias | ui/ymui/titan/content/code_editor.zig:157 | const Response = EditorResponse
-titan.content.code_editor.CodeEditor.Options | struct | ui/ymui/titan/content/code_editor.zig:159 | const Options = struct { label, rope, state, gpa, diagnostics, highlights, visible_lines, key, tag, variant, size, disabled, overrides, slots }
-titan.content.code_editor.CodeEditor.show | fn | ui/ymui/titan/content/code_editor.zig:187 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!EditorResponse
-titan.content.code_editor.column_of | fn | ui/ymui/titan/content/code_editor.zig:513 | fn column_of(rope: *const Rope, offset: u32) u32 | The codepoints from the start of the line to `offset`, at most `LINE_BYTES_MAX`.
-titan.content.code_editor.offset_at_column | fn | ui/ymui/titan/content/code_editor.zig:523 | fn offset_at_column(rope: *const Rope, line: u32, column: u32) u32 | The offset of `column` in `line`, or the line end when the line is shorter.
-titan.content.code_editor.apply_key | fn | ui/ymui/titan/content/code_editor.zig:630 | fn apply_key(rope: *Rope, state: *EditorState, gpa: ?std.mem.Allocator, visible: u32, key: ymui.event.Key, text: []const u8) EditError!?EditorResponse | What `key` does to the editor; null when the editor does not take it.
+titan.content.code_editor.EditorState | struct | ui/ymui/titan/content/code_editor.zig:121 | const EditorState = struct { cursor, anchor, first_line, goal_column, history, rope_version, shown_first, shown_len, line_ids, content_ids } | The editor state across frames, owned by the caller next to its rope.
+titan.content.code_editor.EditorState.selection | fn | ui/ymui/titan/content/code_editor.zig:137 | fn selection(state: *const EditorState) Rope.ByteRange
+titan.content.code_editor.EditorState.has_selection | fn | ui/ymui/titan/content/code_editor.zig:144 | fn has_selection(state: *const EditorState) bool
+titan.content.code_editor.CodeEditor | fn | ui/ymui/titan/content/code_editor.zig:149 | fn CodeEditor(comptime Spec: type) type
+titan.content.code_editor.CodeEditor.Part | alias | ui/ymui/titan/content/code_editor.zig:151 | const Part = catalog.CodeEditorPart
+titan.content.code_editor.CodeEditor.Variant | alias | ui/ymui/titan/content/code_editor.zig:152 | const Variant = catalog.CodeEditorVariant
+titan.content.code_editor.CodeEditor.Cx | const | ui/ymui/titan/content/code_editor.zig:153 | const Cx = ds.DsContext(Spec)
+titan.content.code_editor.CodeEditor.Overrides | const | ui/ymui/titan/content/code_editor.zig:154 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.content.code_editor.CodeEditor.Slots | const | ui/ymui/titan/content/code_editor.zig:155 | const Slots = parts.PartSlots(Cx, Part)
+titan.content.code_editor.CodeEditor.a11y_role | const | ui/ymui/titan/content/code_editor.zig:157 | const a11y_role: ymui.command.Semantic = .text_field | A multi-line text area: ymui names it a text field.
+titan.content.code_editor.CodeEditor.diagnostic_role | const | ui/ymui/titan/content/code_editor.zig:158 | const diagnostic_role: ymui.command.Semantic = .status
+titan.content.code_editor.CodeEditor.component_name | const | ui/ymui/titan/content/code_editor.zig:159 | const component_name = "code_editor"
+titan.content.code_editor.CodeEditor.Response | alias | ui/ymui/titan/content/code_editor.zig:160 | const Response = EditorResponse
+titan.content.code_editor.CodeEditor.Options | struct | ui/ymui/titan/content/code_editor.zig:162 | const Options = struct { label, rope, state, gpa, diagnostics, highlights, visible_lines, key, tag, variant, size, disabled, overrides, slots }
+titan.content.code_editor.CodeEditor.show | fn | ui/ymui/titan/content/code_editor.zig:190 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!EditorResponse
+titan.content.code_editor.column_of | fn | ui/ymui/titan/content/code_editor.zig:528 | fn column_of(rope: *const Rope, offset: u32) u32 | The codepoints from the start of the line to `offset`, at most `LINE_BYTES_MAX`.
+titan.content.code_editor.offset_at_column | fn | ui/ymui/titan/content/code_editor.zig:538 | fn offset_at_column(rope: *const Rope, line: u32, column: u32) u32 | The offset of `column` in `line`, or the line end when the line is shorter.
+titan.content.code_editor.apply_key | fn | ui/ymui/titan/content/code_editor.zig:645 | fn apply_key(rope: *Rope, state: *EditorState, gpa: ?std.mem.Allocator, visible: u32, key: ymui.event.Key, text: []const u8) EditError!?EditorResponse | What `key` does to the editor; null when the editor does not take it.
 titan.content.Rope | module | ui/ymui/titan/content/root.zig:6 | const Rope = @import("rope.zig")
 titan.content.code_editor | module | ui/ymui/titan/content/root.zig:7 | const code_editor = @import("code_editor.zig")
 titan.content.CodeEditor | alias | ui/ymui/titan/content/root.zig:8 | const CodeEditor = code_editor.CodeEditor
@@ -809,10 +809,10 @@ titan.content.rope.line_start | fn | ui/ymui/titan/content/rope.zig:275 | fn lin
 titan.content.rope.line_byte_range | fn | ui/ymui/titan/content/rope.zig:282 | fn line_byte_range(rope: *const Rope, line: u32) LineError!ByteRange | The bytes of `line`, its newline excluded.
 titan.content.rope.slice_into | fn | ui/ymui/titan/content/rope.zig:291 | fn slice_into(rope: *const Rope, start: u32, end: u32, out: []u8) SliceError![]u8 | Copies bytes `start` to `end` into `out` and returns the copied part.
 titan.content.rope.insert | fn | ui/ymui/titan/content/rope.zig:314 | fn insert(rope: *Rope, gpa: Allocator, offset: u32, text: []const u8) InsertError!void | Inserts `text` at `offset`. On an error the text is unchanged.
-titan.content.rope.delete | fn | ui/ymui/titan/content/rope.zig:341 | fn delete(rope: *Rope, start: u32, end: u32) DeleteError!void | Deletes bytes `start` to `end`. Takes no memory.
-titan.content.rope.take_dirty | fn | ui/ymui/titan/content/rope.zig:365 | fn take_dirty(rope: *Rope) ?LineRange | The lines changed since the last call, in the lines of the current text; null when none.
-titan.content.rope.dirty_lines | fn | ui/ymui/titan/content/rope.zig:372 | fn dirty_lines(rope: *const Rope) ?LineRange
-titan.content.rope.check | fn | ui/ymui/titan/content/rope.zig:379 | fn check(rope: *const Rope) CheckError!void | Checks every summary, fill and depth; for tests and debug builds.
+titan.content.rope.delete | fn | ui/ymui/titan/content/rope.zig:342 | fn delete(rope: *Rope, start: u32, end: u32) DeleteError!void | Deletes bytes `start` to `end`. Takes no memory.
+titan.content.rope.take_dirty | fn | ui/ymui/titan/content/rope.zig:374 | fn take_dirty(rope: *Rope) ?LineRange | The lines changed since the last call, in the lines of the current text; null when none.
+titan.content.rope.dirty_lines | fn | ui/ymui/titan/content/rope.zig:381 | fn dirty_lines(rope: *const Rope) ?LineRange
+titan.content.rope.check | fn | ui/ymui/titan/content/rope.zig:388 | fn check(rope: *const Rope) CheckError!void | Checks every summary, fill and depth; for tests and debug builds.
 titan.controls.badge.Badge | fn | ui/ymui/titan/controls/badge.zig:11 | fn Badge(comptime Spec: type) type
 titan.controls.badge.Badge.Part | alias | ui/ymui/titan/controls/badge.zig:13 | const Part = catalog.BadgePart
 titan.controls.badge.Badge.Variant | alias | ui/ymui/titan/controls/badge.zig:14 | const Variant = Spec.BadgeVariant
@@ -1044,18 +1044,18 @@ titan.overlays.app_menu_bar.describe | fn | ui/ymui/titan/overlays/app_menu_bar.
 titan.overlays.app_menu_bar.Activated | struct | ui/ymui/titan/overlays/app_menu_bar.zig:107 | const Activated = struct { menu, item, command }
 titan.overlays.app_menu_bar.MenuBarResponse | union | ui/ymui/titan/overlays/app_menu_bar.zig:113 | const MenuBarResponse = union(enum) { none, opened, closed, activated }
 titan.overlays.app_menu_bar.Memory | struct | ui/ymui/titan/overlays/app_menu_bar.zig:121 | const Memory = struct { active, open, title, item, title_ids, popup_id } | The bar state across frames.
-titan.overlays.app_menu_bar.AppMenuBar | fn | ui/ymui/titan/overlays/app_menu_bar.zig:279 | fn AppMenuBar(comptime Spec: type) type
-titan.overlays.app_menu_bar.AppMenuBar.Part | alias | ui/ymui/titan/overlays/app_menu_bar.zig:281 | const Part = catalog.AppMenuBarPart
-titan.overlays.app_menu_bar.AppMenuBar.Variant | alias | ui/ymui/titan/overlays/app_menu_bar.zig:282 | const Variant = catalog.AppMenuBarVariant
-titan.overlays.app_menu_bar.AppMenuBar.Cx | const | ui/ymui/titan/overlays/app_menu_bar.zig:283 | const Cx = ds.DsContext(Spec)
-titan.overlays.app_menu_bar.AppMenuBar.Overrides | const | ui/ymui/titan/overlays/app_menu_bar.zig:284 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
-titan.overlays.app_menu_bar.AppMenuBar.Slots | const | ui/ymui/titan/overlays/app_menu_bar.zig:285 | const Slots = parts.PartSlots(Cx, Part)
-titan.overlays.app_menu_bar.AppMenuBar.a11y_role | const | ui/ymui/titan/overlays/app_menu_bar.zig:287 | const a11y_role: ymui.command.Semantic = .menu | The bar and each open menu; ymui has no menu bar role, a bar is a menu of titles.
-titan.overlays.app_menu_bar.AppMenuBar.item_role | const | ui/ymui/titan/overlays/app_menu_bar.zig:288 | const item_role: ymui.command.Semantic = .menu_item
-titan.overlays.app_menu_bar.AppMenuBar.component_name | const | ui/ymui/titan/overlays/app_menu_bar.zig:289 | const component_name = "app_menu_bar"
-titan.overlays.app_menu_bar.AppMenuBar.Response | alias | ui/ymui/titan/overlays/app_menu_bar.zig:290 | const Response = MenuBarResponse
-titan.overlays.app_menu_bar.AppMenuBar.Options | struct | ui/ymui/titan/overlays/app_menu_bar.zig:292 | const Options = struct { label, menus, key, tag, variant, size, disabled, overrides, slots }
-titan.overlays.app_menu_bar.AppMenuBar.show | fn | ui/ymui/titan/overlays/app_menu_bar.zig:310 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!MenuBarResponse
+titan.overlays.app_menu_bar.AppMenuBar | fn | ui/ymui/titan/overlays/app_menu_bar.zig:312 | fn AppMenuBar(comptime Spec: type) type
+titan.overlays.app_menu_bar.AppMenuBar.Part | alias | ui/ymui/titan/overlays/app_menu_bar.zig:314 | const Part = catalog.AppMenuBarPart
+titan.overlays.app_menu_bar.AppMenuBar.Variant | alias | ui/ymui/titan/overlays/app_menu_bar.zig:315 | const Variant = catalog.AppMenuBarVariant
+titan.overlays.app_menu_bar.AppMenuBar.Cx | const | ui/ymui/titan/overlays/app_menu_bar.zig:316 | const Cx = ds.DsContext(Spec)
+titan.overlays.app_menu_bar.AppMenuBar.Overrides | const | ui/ymui/titan/overlays/app_menu_bar.zig:317 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.overlays.app_menu_bar.AppMenuBar.Slots | const | ui/ymui/titan/overlays/app_menu_bar.zig:318 | const Slots = parts.PartSlots(Cx, Part)
+titan.overlays.app_menu_bar.AppMenuBar.a11y_role | const | ui/ymui/titan/overlays/app_menu_bar.zig:320 | const a11y_role: ymui.command.Semantic = .menu | The bar and each open menu; ymui has no menu bar role, a bar is a menu of titles.
+titan.overlays.app_menu_bar.AppMenuBar.item_role | const | ui/ymui/titan/overlays/app_menu_bar.zig:321 | const item_role: ymui.command.Semantic = .menu_item
+titan.overlays.app_menu_bar.AppMenuBar.component_name | const | ui/ymui/titan/overlays/app_menu_bar.zig:322 | const component_name = "app_menu_bar"
+titan.overlays.app_menu_bar.AppMenuBar.Response | alias | ui/ymui/titan/overlays/app_menu_bar.zig:323 | const Response = MenuBarResponse
+titan.overlays.app_menu_bar.AppMenuBar.Options | struct | ui/ymui/titan/overlays/app_menu_bar.zig:325 | const Options = struct { label, menus, key, tag, variant, size, disabled, overrides, slots }
+titan.overlays.app_menu_bar.AppMenuBar.show | fn | ui/ymui/titan/overlays/app_menu_bar.zig:343 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!MenuBarResponse
 titan.overlays.hover_card.Phase | enum | ui/ymui/titan/overlays/hover_card.zig:22 | const Phase = enum(u8) { closed, opening, open, closing }
 titan.overlays.hover_card.Timing | struct | ui/ymui/titan/overlays/hover_card.zig:25 | const Timing = struct { phase, due_ms, suppressed } | The open and close timers of a hover card on a clock in milliseconds.
 titan.overlays.hover_card.Timing.Input | struct | ui/ymui/titan/overlays/hover_card.zig:32 | const Input = struct { now_ms, hovered, dismissed, open_delay_ms, close_delay_ms }

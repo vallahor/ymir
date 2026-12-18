@@ -523,16 +523,25 @@ pub fn scan_component(
             const field = std.meta.stringToEnum(ComponentDecl, decl_name) orelse continue;
             var inner_buffer: [2]Ast.Node.Index = undefined;
             const inner_container = tree.fullContainerDecl(&inner_buffer, node);
-            const members = if (inner_container) |c| c.ast.members else &.{};
             const text = tree.getNodeSource(node);
             switch (field) {
                 .component_name => component.name = std.mem.trim(u8, text, "\""),
                 .a11y_role => component.a11y_role = std.mem.trimStart(u8, text, "."),
                 .Part => component.part_set = last_segment(text),
                 .Variant => component.variant_set = last_segment(text),
-                .Response => component.response = try container_fields(arena, &tree, members),
-                .Options => component.options = try container_fields(arena, &tree, members),
-                .Memory => component.memory = try container_fields(arena, &tree, members),
+                .Response, .Options, .Memory => {
+                    // An alias (`Response = EditorResponse`) names a container of the file.
+                    const fields = if (inner_container) |c|
+                        try container_fields(arena, &tree, c.ast.members)
+                    else
+                        try root_container_fields(arena, &tree, text);
+                    switch (field) {
+                        .Response => component.response = fields,
+                        .Options => component.options = fields,
+                        .Memory => component.memory = fields,
+                        else => unreachable,
+                    }
+                },
             }
         }
         if (component.name.len == 0) continue;
@@ -541,6 +550,22 @@ pub fn scan_component(
 }
 
 const ComponentDecl = enum { component_name, a11y_role, Part, Variant, Response, Options, Memory };
+/// The fields of the file-scope container `name`; empty when the file has none of that name.
+fn root_container_fields(
+    arena: Allocator,
+    tree: *const Ast,
+    name: []const u8,
+) Allocator.Error![]const Field {
+    for (tree.rootDecls()) |member| {
+        const decl = tree.fullVarDecl(member) orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
+        const node = decl.ast.init_node.unwrap() orelse continue;
+        var buffer: [2]Ast.Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, node) orelse return &.{};
+        return container_fields(arena, tree, container.ast.members);
+    }
+    return &.{};
+}
 
 fn last_segment(text: []const u8) []const u8 {
     const dot = std.mem.findScalarLast(u8, text, '.') orelse return text;
@@ -814,13 +839,14 @@ test "titan_index: a control gives its name, role, sets, options and states" {
     const arena = arena_state.allocator();
     const source =
         \\//! Chip: a small label.
+        \\pub const ChipResponse = union(enum) { none, pressed: Id };
         \\pub fn Chip(comptime Spec: type) type {
         \\    return struct {
         \\        pub const Part = catalog.ChipPart;
         \\        pub const Variant = Spec.ChipVariant;
         \\        pub const a11y_role: Semantic = .status;
         \\        pub const component_name = "chip";
-        \\        pub const Response = union(enum) { none, pressed: Id };
+        \\        pub const Response = ChipResponse;
         \\        pub const Options = struct { label: []const u8, disabled: bool = false };
         \\        pub fn show(cx: *Cx) void {
         \\            const s: recipe.InteractionState = .{ .hovered = f(.{ .x = 1 }),

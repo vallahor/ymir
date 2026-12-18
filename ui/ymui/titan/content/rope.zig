@@ -319,8 +319,9 @@ pub fn insert(rope: *Rope, gpa: Allocator, offset: u32, text: []const u8) Insert
     if (text.len == 0) return;
     const from_line = rope.line_of_byte(offset) catch unreachable;
     var at = offset;
-    // The pieces before a failed reservation go again: delete takes no memory.
-    errdefer rope.delete(offset, at) catch unreachable;
+    // The pieces before a failed reservation go again: removing bytes takes no memory, and the
+    // version and the dirty lines stay as they were.
+    errdefer rope.remove_range(offset, at);
     var rest = text;
     while (rest.len > 0) {
         var take: usize = @min(rest.len, PIECE_BYTES_MAX);
@@ -346,6 +347,16 @@ pub fn delete(rope: *Rope, start: u32, end: u32) DeleteError!void {
     if (start == end) return;
     const from_line = rope.line_of_byte(start) catch unreachable;
     const end_line = rope.line_of_byte(end) catch unreachable;
+    rope.remove_range(start, end);
+    rope.mark_dirty(from_line, from_line, @as(i64, from_line) - end_line);
+    rope.version += 1;
+}
+
+/// Removes bytes `start` to `end` (checked boundaries) with no change to the version or the
+/// dirty lines. Takes no memory.
+fn remove_range(rope: *Rope, start: u32, end: u32) void {
+    assert(start <= end);
+    assert(rope.is_char_boundary(start) and rope.is_char_boundary(end));
     var stop = end;
     while (stop > start) {
         var path: Path = .{};
@@ -357,8 +368,6 @@ pub fn delete(rope: *Rope, start: u32, end: u32) DeleteError!void {
         rope.rebalance_path(&path, found.leaf);
         stop = leaf_start + from;
     }
-    rope.mark_dirty(from_line, from_line, @as(i64, from_line) - end_line);
-    rope.version += 1;
 }
 
 /// The lines changed since the last call, in the lines of the current text; null when none.
@@ -902,8 +911,12 @@ fn insert_all(gpa: Allocator) !void {
     piece[450] = '\n';
     for (0..8) |_| {
         const before = rope.byte_len();
+        const version = rope.version;
+        const dirty = rope.dirty_lines();
         rope.insert(gpa, before / 2, &piece) catch |err| {
             try testing.expectEqual(before, rope.byte_len());
+            try testing.expectEqual(version, rope.version);
+            try testing.expectEqual(dirty, rope.dirty_lines());
             try rope.check();
             return err;
         };

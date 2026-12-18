@@ -125,6 +125,9 @@ pub const EditorState = struct {
     /// The column (in codepoints) that Up and Down keep across short lines.
     goal_column: ?u32 = null,
     history: History = .init(null),
+    /// The rope version this state last saw; another value means the rope changed outside the
+    /// editor and the history offsets no longer hold.
+    rope_version: u64 = 0,
     /// The line boxes of the last frame, for a press that places the caret.
     shown_first: u32 = 0,
     shown_len: u32 = 0,
@@ -218,8 +221,14 @@ pub fn CodeEditor(comptime Spec: type) type {
             if (response == .cursor_moved or response == .edited) {
                 reveal_cursor(rope, state, visible);
             }
-            // The highlight spans of this frame were made for the text before the edit.
-            if (response == .edited) ui.refresh(@src());
+            state.rope_version = rope.version;
+            // The highlight spans of this frame were made for the text before the edit: their
+            // offsets can fall inside a codepoint. Draw plain text now and again with new spans.
+            var drawn = options;
+            if (response == .edited) {
+                drawn.highlights = &.{};
+                ui.refresh(@src());
+            }
 
             const interaction: recipe.InteractionState = .{
                 .hovered = status.hovered,
@@ -259,7 +268,7 @@ pub fn CodeEditor(comptime Spec: type) type {
                 {
                     diagnostic = &diagnostics[diagnostic_index];
                 }
-                try draw_line(cx, look, &options, line, diagnostic);
+                try draw_line(cx, look, &drawn, line, diagnostic);
             }
             return response;
         }
@@ -491,8 +500,14 @@ fn first_span(spans: []const Span, offset: u32) usize {
     return low;
 }
 
-/// Keeps the cursor, the anchor and the first line inside a rope that changed outside.
+/// Keeps the cursor, the anchor and the first line inside a rope that changed outside, and
+/// drops the history whose offsets were for the old text.
 fn clamp_state(rope: *const Rope, state: *EditorState) void {
+    if (state.rope_version != rope.version) {
+        state.history.clear();
+        state.goal_column = null;
+        state.rope_version = rope.version;
+    }
     const len = rope.byte_len();
     state.cursor = boundary_at_or_before(rope, @min(state.cursor, len));
     state.anchor = boundary_at_or_before(rope, @min(state.anchor, len));
@@ -895,7 +910,6 @@ test "titan: code editor keys move, edit, undo and redo over a rope" {
     const edited = (try apply_key(&rope, &state, gpa, 10, press(.backspace, .none), "")).?;
     try testing.expectEqual(13, edited.edited.removed);
     try testing.expectEqual(3, rope.line_count() - 1);
-    _ = try apply_key(&rope, &state, gpa, 10, press(.codepoint, .{ .ctrl = true }), "");
     const undo_key: ymui.event.Key = .{
         .code = .codepoint,
         .codepoint = 'z',
@@ -937,4 +951,28 @@ test "titan: code editor keeps the goal column and steps over multibyte codepoin
     _ = try apply_key(&rope, &state, gpa, 10, press(.backspace, .none), "");
     try testing.expectEqual(rope.byte_len(), state.cursor);
     try testing.expect(rope.is_char_boundary(state.cursor));
+}
+test "titan: code editor drops its history when the rope changes outside it" {
+    const gpa = testing.allocator;
+    var rope: Rope = try .from_text(gpa, "abc\n");
+    defer rope.deinit(gpa);
+    var state: EditorState = .{};
+    clamp_state(&rope, &state);
+    _ = try apply_key(&rope, &state, gpa, 10, press(.end, .none), "");
+    const typed: ymui.event.Key = .{ .code = .codepoint, .codepoint = 'x' };
+    _ = try apply_key(&rope, &state, gpa, 10, typed, "xyz");
+    state.rope_version = rope.version;
+    try testing.expectEqual(1, state.history.undo_count());
+    // The owner cuts the text under the editor: the typed entry no longer fits it.
+    try rope.delete(0, 6);
+    clamp_state(&rope, &state);
+    try testing.expectEqual(0, state.history.undo_count());
+    try testing.expectEqual(rope.byte_len(), state.cursor);
+    const undo_key: ymui.event.Key = .{
+        .code = .codepoint,
+        .codepoint = 'z',
+        .mods = .{ .ctrl = true },
+    };
+    try testing.expectEqual(null, try apply_key(&rope, &state, gpa, 10, undo_key, ""));
+    try expect_text(&rope, "\n");
 }

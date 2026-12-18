@@ -135,13 +135,13 @@ Toggle (a switch): the press and toggle behaviors, the toggle recipe, four parts
 
 AppMenuBar: the top menu bar of an app (File, Edit, View, ...). A press on a title opens its menu; while one is open, the pointer over another title opens that one. F10 makes the bar active from the keyboard and Alt with the first letter of a title opens that menu. Left and Right move between titles, Down, Enter or Space open the highlighted one, Up and Down move over the items (separators and disabled items are skipped), Enter picks the active item, Escape closes the menu...
 
-- Type: `AppMenuBar(Spec)` at `ui/ymui/titan/overlays/app_menu_bar.zig:279`
+- Type: `AppMenuBar(Spec)` at `ui/ymui/titan/overlays/app_menu_bar.zig:312`
 - Call: `try Ds.AppMenuBar.show(cx, @src(), .{ .menus = ... })`
 - Accessible role: `menu`
 - Variants (`catalog.AppMenuBarVariant`): `standard`
 - Parts (`catalog.AppMenuBarPart`): `root`, `title`, `popup`, `item`, `shortcut`, `check`, `separator`
 - States: `disabled`, `open`, `focused`, `hovered`, `focus_visible`, `selected`, `checked`
-- Response:
+- Response: `none`, `opened: u32`, `closed`, `activated: Activated`
 
 | Option | Type | Default |
 |---|---|---|
@@ -196,7 +196,7 @@ Notifications: a bounded queue of toasts and the view that shows it. Each notice
 - Variants (`catalog.NotificationsVariant`): `standard`
 - Parts (`catalog.NotificationsPart`): `root`, `toast`, `title`, `body`, `action`, `close`
 - States: `hovered`, `invalid`, `active`, `focused`, `focus_visible`
-- Response:
+- Response: `none`, `expired: NoticeId`, `dismissed: NoticeId`, `action: NoticeId`
 
 | Option | Type | Default |
 |---|---|---|
@@ -279,13 +279,13 @@ Dock: panels in tab groups (areas) inside a tree of horizontal and vertical spli
 
 CodeEditor: a virtual code view and editor over a `Rope`. It draws only the lines from `first_line` to `first_line + visible_lines`: a gutter with the line number and the diagnostic marker of each line, then the line text in runs cut at highlight spans, the selection and the caret. The caller owns the rope and the `EditorState` (cursor, selection, scroll and the undo history of edits); the editor reads keys only while it has focus. Arrows, Home, End, Page Up and Page Down ...
 
-- Type: `CodeEditor(Spec)` at `ui/ymui/titan/content/code_editor.zig:146`
+- Type: `CodeEditor(Spec)` at `ui/ymui/titan/content/code_editor.zig:149`
 - Call: `try Ds.CodeEditor.show(cx, @src(), .{ .label = ..., .rope = ..., .state = ... })`
 - Accessible role: `text_field`
 - Variants (`catalog.CodeEditorVariant`): `standard`
 - Parts (`catalog.CodeEditorPart`): `root`, `gutter`, `line_number`, `diagnostic`, `content`, `line`, `caret`, `selection`
 - States: `hovered`, `focused`, `focus_visible`, `disabled`
-- Response:
+- Response: `none`, `cursor_moved: Cursor`, `edited: Edited`, `scrolled: u32`
 
 | Option | Type | Default |
 |---|---|---|

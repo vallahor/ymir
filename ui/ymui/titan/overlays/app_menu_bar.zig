@@ -217,12 +217,45 @@ fn close_all(memory: *Memory) MenuBarResponse {
     memory.item = null;
     return if (was_open) .closed else .none;
 }
+fn any_enabled(menus: []const Menu) bool {
+    for (menus[0..@min(menus.len, MENUS_MAX)]) |menu| {
+        if (!menu.disabled) return true;
+    }
+    return false;
+}
+
+/// Keeps the stored indices inside `menus`, which can shrink or disable entries across frames.
+fn reconcile(memory: *Memory, menus: []const Menu) void {
+    const count: u32 = @intCast(@min(menus.len, MENUS_MAX));
+    if (count == 0 or !any_enabled(menus)) {
+        _ = close_all(memory);
+        memory.title = 0;
+        return;
+    }
+    if (memory.title >= count) memory.title = count - 1;
+    if (menus[memory.title].disabled) memory.title = step_title(menus, memory.title, true);
+    assert(!menus[memory.title].disabled);
+    if (memory.open) |open| {
+        if (open >= count or menus[open].disabled) {
+            memory.open = null;
+            memory.item = null;
+        }
+    }
+    const open = memory.open orelse {
+        memory.item = null;
+        return;
+    };
+    const item = memory.item orelse return;
+    const items = menus[open].items;
+    if (item >= items.len or !items[item].takes_focus()) memory.item = null;
+}
 
 /// What one key command does to the bar.
 fn apply(memory: *Memory, menus: []const Menu, command: Command) ?MenuBarResponse {
     switch (command) {
         .toggle_bar => {
             if (memory.active) return close_all(memory);
+            if (!any_enabled(menus)) return null;
             memory.active = true;
             memory.title = step_title(menus, @intCast(menus.len - 1), true);
             return .none;
@@ -322,6 +355,7 @@ pub fn AppMenuBar(comptime Spec: type) type {
             const ui = cx.core.ui;
             const id = try cx.core.make_id(src, options.key);
             const memory = try cx.core.state_at(Memory, id, 0, .{});
+            reconcile(memory, options.menus);
             var response: MenuBarResponse = .none;
             if (disabled or options.menus.len == 0) {
                 response = close_all(memory);
@@ -384,6 +418,8 @@ pub fn AppMenuBar(comptime Spec: type) type {
             } else if (status.hovered and memory.open != null and memory.open != title) {
                 response = open_menu(memory, options.menus, title);
             }
+            // The root and the titles before this one were drawn with the old open menu.
+            if (response != .none) cx.core.ui.refresh(@src());
             const state: recipe.InteractionState = .{
                 .hovered = status.hovered,
                 .focused = status.focused,
@@ -469,7 +505,11 @@ pub fn AppMenuBar(comptime Spec: type) type {
             const item_id = try cx.core.make_id(@src(), .{ .number = index });
             const status = try cx.core.interact(@src(), item_id, item.disabled);
             var response: MenuBarResponse = .none;
-            if (status.hovered and !item.disabled) memory.item = index;
+            if (status.hovered and !item.disabled and memory.item != index) {
+                memory.item = index;
+                // The items before this one were drawn with the old active item.
+                cx.core.ui.refresh(@src());
+            }
             if (status.pressed() and !item.disabled) {
                 _ = close_all(memory);
                 // The menu was drawn open this frame.
@@ -627,6 +667,26 @@ test "titan: app menu bar keys open, move, skip and pick items" {
     try testing.expectEqual(null, apply(&memory, &test_menus, .{ .mnemonic = 'z' }));
 }
 
+test "titan: app menu bar keeps its indices inside menus that shrink or turn off" {
+    var memory: Memory = .{};
+    _ = apply(&memory, &test_menus, .{ .mnemonic = 'v' });
+    try testing.expectEqual(2, memory.open);
+    try testing.expectEqual(0, memory.item);
+    // The open View menu leaves the list: the bar closes it and keeps a title that exists.
+    reconcile(&memory, test_menus[0..1]);
+    try testing.expectEqual(null, memory.open);
+    try testing.expectEqual(null, memory.item);
+    try testing.expectEqual(0, memory.title);
+    const reopened: MenuBarResponse = .{ .opened = 0 };
+    try testing.expectEqual(reopened, apply(&memory, test_menus[0..1], .next_item).?);
+    // With every menu off, F10 makes nothing active and Down opens nothing.
+    const off = [_]Menu{.{ .label = "File", .disabled = true, .items = test_menus[0].items }};
+    reconcile(&memory, &off);
+    try testing.expect(!memory.active);
+    try testing.expectEqual(null, apply(&memory, &off, .toggle_bar));
+    try testing.expectEqual(null, apply(&memory, &off, .next_item));
+    try testing.expectEqual(null, apply(&memory, &off, .pick));
+}
 test "titan: app menu bar describes its menus for a native menu bar" {
     var out: [9]MenuDescriptor = undefined;
     const entries = try describe(&test_menus, &out);
