@@ -172,6 +172,7 @@ pub fn TestHarness(comptime App: type) type {
         /// Draws frames until the app asks for no refresh; each later frame is one frame time
         /// later. Returns the frames drawn.
         pub fn settle(h: *Harness, app: *App) Error!u32 {
+            h.fired.clearRetainingCapacity();
             _ = try h.frame(app);
             var frames: u32 = 1;
             while (h.refresh_pending) {
@@ -188,17 +189,35 @@ pub fn TestHarness(comptime App: type) type {
             return h.settle(app);
         }
 
-        /// Moves the clock by `ms` in frame steps; draws the frames the app asked for.
+        /// Moves the clock by `ms` along exact chronological task/refresh deadlines.
         pub fn advance(h: *Harness, app: *App, ms: u64) Error!u32 {
             h.fired.clearRetainingCapacity();
-            var remaining = ms;
+            const target_ns = h.sim.scheduler.now_ns() +| (ms *| clock.NS_PER_MS);
+            const frame_ns = @max(h.frame_ms, 1) *| clock.NS_PER_MS;
             var frames: u32 = 0;
-            const steps = @divFloor(ms, @max(h.frame_ms, 1)) + 1;
-            for (0..steps) |_| {
-                if (remaining == 0) break;
-                const step = @min(remaining, h.frame_ms);
-                try h.tick(step);
-                remaining -= step;
+            for (0..IDLE_STEPS_MAX) |_| {
+                const now = h.sim.scheduler.now_ns();
+                const next_task = h.sim.scheduler.next_due_ns();
+                const next_refresh: ?u64 = if (h.refresh_pending and !h.occluded)
+                    now +| frame_ns
+                else
+                    null;
+                const next_due: ?u64 = if (next_task != null and next_refresh != null)
+                    @min(next_task.?, next_refresh.?)
+                else
+                    next_task orelse next_refresh;
+                const due = next_due orelse break;
+                if (due > target_ns) break;
+                try h.fire(h.sim.scheduler.advance(due - now));
+                frames += try h.wake_frame(app);
+                if (due == target_ns and !h.needs_frame()) {
+                    const more = h.sim.scheduler.next_due_ns() orelse break;
+                    if (more > target_ns) break;
+                }
+            }
+            const final_now = h.sim.scheduler.now_ns();
+            if (target_ns > final_now) {
+                try h.fire(h.sim.scheduler.advance(target_ns - final_now));
                 frames += try h.wake_frame(app);
             }
             return frames;
@@ -213,6 +232,7 @@ pub fn TestHarness(comptime App: type) type {
 
         /// One frame time later, one frame.
         pub fn step_frame(h: *Harness, app: *App) Error!Frame {
+            h.fired.clearRetainingCapacity();
             try h.tick(h.frame_ms);
             if (h.needs_frame()) h.stats.wakeups += 1;
             return h.frame(app);

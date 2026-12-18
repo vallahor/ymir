@@ -101,6 +101,7 @@ fn expect_commands(
 
 fn same_command(fa: *const Frame, fb: *const Frame, x: *const Command, y: *const Command) bool {
     return std.meta.eql(x.box, y.box) and x.z == y.z and
+        x.surface_distance == y.surface_distance and
         same_kind(fa, fb, x.kind, y.kind) and same_user_data(fa, fb, x, y);
 }
 
@@ -123,12 +124,20 @@ fn report_command(
         diag.mismatch(path, .commands, .{ .integer = x.z }, .{ .integer = y.z });
     } else if (!same_kind(fa, fb, x.kind, y.kind)) {
         switch (x.kind) {
-            .text => |p| diag.mismatch(
-                path,
-                .commands,
-                .{ .text = fa.bytes(p.text) },
-                .{ .text = fb.bytes(y.kind.text.text) },
-            ),
+            .text => |p| {
+                const ta = fa.bytes(p.text);
+                const tb = fb.bytes(y.kind.text.text);
+                if (std.mem.eql(u8, ta, tb)) {
+                    diag.mismatch(
+                        path,
+                        .commands,
+                        .{ .text = "text attributes" },
+                        .{ .text = "other text attributes" },
+                    );
+                } else {
+                    diag.mismatch(path, .commands, .{ .text = ta }, .{ .text = tb });
+                }
+            },
             else => diag.mismatch(
                 path,
                 .commands,
@@ -214,11 +223,18 @@ fn same_user_data(fa: *const Frame, fb: *const Frame, x: *const Command, y: *con
     if (da == null or db == null) return da == null and db == null;
     const p = da.?;
     const q = db.?;
-    return p.id == q.id and p.parent == q.parent and p.semantic == q.semantic and
-        @as(u8, @bitCast(p.semantic_state)) == @as(u8, @bitCast(q.semantic_state)) and
-        std.mem.eql(u8, fa.bytes(p.label), fb.bytes(q.label)) and
-        std.mem.eql(u8, fa.bytes(p.value), fb.bytes(q.value)) and
-        std.mem.eql(u8, fa.bytes(p.tag), fb.bytes(q.tag));
+    if (!std.mem.eql(u8, fa.bytes(p.label), fb.bytes(q.label))) return false;
+    if (!std.mem.eql(u8, fa.bytes(p.value), fb.bytes(q.value))) return false;
+    if (!std.mem.eql(u8, fa.bytes(p.contents), fb.bytes(q.contents))) return false;
+    if (!std.mem.eql(u8, fa.bytes(p.link), fb.bytes(q.link))) return false;
+    if (!std.mem.eql(u8, fa.bytes(p.tag), fb.bytes(q.tag))) return false;
+    var p_rest = p.*;
+    p_rest.label = q.label;
+    p_rest.value = q.value;
+    p_rest.contents = q.contents;
+    p_rest.link = q.link;
+    p_rest.tag = q.tag;
+    return std.meta.eql(p_rest, q.*);
 }
 
 fn expect_rects(
@@ -272,7 +288,12 @@ fn expect_tab_stops(
     }
     for (sa, sb, 0..) |x, y, index| {
         if (same_tab_stop(x, y)) continue;
-        diag.mismatch("tabs", .tab_stops, .{ .integer = @intCast(index) }, .{ .text = "other stop" });
+        diag.mismatch(
+            "tabs",
+            .tab_stops,
+            .{ .integer = @intCast(index) },
+            .{ .text = "other stop" },
+        );
         return error.OracleMismatch;
     }
     if (a.tabs.visible != b.tabs.visible) {
