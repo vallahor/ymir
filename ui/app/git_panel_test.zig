@@ -48,6 +48,21 @@ const Harness = struct {
     fn shows(h: *Harness, needle: []const u8) bool {
         return std.mem.find(u8, h.t.recorded(), needle) != null;
     }
+    fn shows_tagged_wrapped(h: *const Harness, tag: []const u8, needle: []const u8) !bool {
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(gpa);
+        for (h.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text or cmd.data == .none) continue;
+            const d = h.ctx.data.items[@backingInt(cmd.data)];
+            if (d.tag.len == 0) continue;
+            const cmd_tag = h.ctx.text.items[d.tag.start..][0..d.tag.len];
+            if (!std.mem.eql(u8, cmd_tag, tag)) continue;
+            if (joined.items.len > 0) try joined.append(gpa, ' ');
+            const span = cmd.kind.text.text;
+            try joined.appendSlice(gpa, h.ctx.text.items[span.start..][0..span.len]);
+        }
+        return std.mem.find(u8, joined.items, needle) != null;
+    }
 };
 
 // reference: src/gui/app_git_panel.odin:35-60
@@ -467,7 +482,13 @@ test "git_panel: Worktrees tab lists entries, badges, open, merge, and dirty for
     // Remove on dirty worktree asks force confirmation (force = true).
     try h.click("git_wt_remove_2");
     try testing.expectEqual(git_panel.Confirm.force_remove_tree, h.panel.confirm);
-    try testing.expect(h.shows("has uncommitted changes. Force remove?"));
+    const strip_id = h.ctx.find_tag("git_confirm_strip") orelse return error.TestUnexpectedResult;
+    const strip_box = h.ctx.box_of(strip_id) orelse return error.TestUnexpectedResult;
+    try testing.expect(strip_box.width <= 640);
+    try testing.expect(try h.shows_tagged_wrapped(
+        "git_confirm_msg",
+        "has uncommitted changes. Force remove?",
+    ));
     try h.click("git_confirm_yes");
     const rm_dirty = h.panel.take_action() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("/repo-feat-dirty", rm_dirty.remove_worktree.path);

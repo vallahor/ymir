@@ -3045,6 +3045,11 @@ fn search_build(
         .child(kit.IconTile.new(.oct_search, sizes.icon_tile).text_color(color));
     if (pixels) field = field.pl(.row_gap).pr(.md);
     if (caption.len > 0) {
+        if (!pixels) {
+            const gap: f32 = @floatFromInt(ctx.metrics.space(.md));
+            const cap_w: f32 = @floatFromInt(caption.len);
+            field = field.min_w(sizes.icon_tile + gap + cap_w);
+        }
         field = field.child(elements.text(caption).text_color(color).whitespace_nowrap());
     }
     try tree.lower(ctx, field);

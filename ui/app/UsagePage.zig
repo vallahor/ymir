@@ -2492,6 +2492,7 @@ fn draw_model_dialog(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error
     })) {
         dlg.deinit();
         ctx.refresh(@src());
+        head.end(ctx);
         return;
     }
     head.end(ctx);
@@ -2685,6 +2686,7 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Er
     })) {
         page.overrides_open = false;
         ctx.refresh(@src());
+        head.end(ctx);
         return;
     }
     head.end(ctx);

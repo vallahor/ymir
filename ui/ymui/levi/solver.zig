@@ -48,7 +48,7 @@ pub fn solve_unrounded(
         .run_mode = .perform_layout,
     };
 
-    if (try push_or_resolve(store, root, root_input, true, env, measure_ctx)) |imm| {
+    if (try push_or_resolve(store, root, root_input, true, false, env, measure_ctx)) |imm| {
         return imm;
     }
 
@@ -77,6 +77,7 @@ pub fn solve_unrounded(
                             req.slot,
                             req.input,
                             req.is_containing_block,
+                            req.cache_checked,
                             env,
                             measure_ctx,
                         );
@@ -124,6 +125,7 @@ pub fn solve_unrounded(
                             req.slot,
                             req.input,
                             req.is_containing_block,
+                            false,
                             env,
                             measure_ctx,
                         );
@@ -167,6 +169,7 @@ pub fn solve_unrounded(
                             req.slot,
                             req.input,
                             req.is_containing_block,
+                            false,
                             env,
                             measure_ctx,
                         );
@@ -207,6 +210,7 @@ pub fn solve_unrounded(
                             req.slot,
                             req.input,
                             req.is_containing_block,
+                            false,
                             env,
                             measure_ctx,
                         );
@@ -245,6 +249,7 @@ fn push_or_resolve(
     slot: SlotId,
     input: LayoutInput,
     is_containing_block: bool,
+    cache_checked: bool,
     env: LayoutEnv,
     measure_ctx: ?MeasureCtx,
 ) SolveError!?LayoutOutput {
@@ -258,8 +263,10 @@ fn push_or_resolve(
         return LayoutOutput{};
     }
 
-    if (store.probe_node_cache(slot, input)) |cached| {
-        return cached;
+    if (!cache_checked) {
+        if (store.probe_node_cache(slot, input)) |cached| {
+            return cached;
+        }
     }
 
     store.solved_nodes_last_frame += 1;

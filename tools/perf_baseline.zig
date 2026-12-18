@@ -139,7 +139,6 @@ const Bench = struct {
             return err;
         };
         var built_frame = try ymui.context.end_observed(bench.ctx, r);
-        const nodes = ymui.clay.ymui_clay_layout_element_count();
         try r.end_frame(&built_frame);
         const frame_ns = start.untilNow(bench.io, .awake).toNanoseconds();
         const allocations = bench.counter.snapshot().allocations - allocations_before;
@@ -149,7 +148,7 @@ const Bench = struct {
         return .{
             .layout_ns = r.sample.ns.get(.clay),
             .frame_ns = @intCast(@max(frame_ns, 0)),
-            .nodes = @intCast(@max(nodes, 0)),
+            .nodes = built_frame.layout_nodes,
             .commands = @intCast(built_frame.commands.len),
             .allocations = allocations,
         };

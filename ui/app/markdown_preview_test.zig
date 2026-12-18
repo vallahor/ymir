@@ -353,8 +353,8 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\text 615,7 14x14 role=ui color=muted "⧉" icon=copy
     \\text 14,31 12x12 role=ui color=text "◉" icon=eye
     \\text 30,29 48x16 role=ui color=text "Source"
-    \\scissor_start 8,50 624x960
-    \\scissor_start 8,50 624x960
+    \\scissor_start 8,50 624x906
+    \\scissor_start 8,50 624x906
     \\text 8,50 132x24 role=h1 color=strong "Heading One"
     \\text 8,97 110x20 role=h2 color=strong "Heading Two"
     \\text 8,140.5 117x18 role=h3 color=strong "Heading Three"
@@ -417,13 +417,13 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x910
+    \\scissor_start 8,50 624x906
     \\rectangle 98,497.5 1x100.5 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x910
+    \\scissor_start 8,50 624x906
     \\rectangle 8,531 164x1 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x910
+    \\scissor_start 8,50 624x906
     \\rectangle 8,564.5 164x1 color=border radius=none
     \\scissor_end 0,0 0x0
     \\
@@ -439,8 +439,8 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\text 1230,14 28x28 role=ui color=muted "⧉" icon=copy
     \\text 28,62 24x24 role=ui color=text "◉" icon=eye
     \\text 60,66 48x16 role=ui color=text "Source"
-    \\scissor_start 16,100 1248x1920
-    \\scissor_start 16,100 1248x1920
+    \\scissor_start 16,100 1248x1812
+    \\scissor_start 16,100 1248x1812
     \\text 16,100 132x24 role=h1 color=strong "Heading One"
     \\text 16,194 110x20 role=h2 color=strong "Heading Two"
     \\text 16,281 117x18 role=h3 color=strong "Heading Three"
@@ -503,13 +503,13 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1820
+    \\scissor_start 16,100 1248x1812
     \\rectangle 130,995 2x201 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1820
+    \\scissor_start 16,100 1248x1812
     \\rectangle 16,1062 216x2 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1820
+    \\scissor_start 16,100 1248x1812
     \\rectangle 16,1129 216x2 color=border radius=none
     \\scissor_end 0,0 0x0
     \\

@@ -670,9 +670,16 @@ test "settings window: About lists the host's built-in grammars when expanded" {
                 if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
                 const span = cmd.kind.text.text;
                 const bytes = s.ctx.text.items[span.start..][0..span.len];
-                for (expected, &seen) |text, *visible| {
-                    if (!std.mem.eql(u8, text, bytes)) continue;
+                for (expected, &seen, 0..) |text, *visible, idx| {
                     const box = cmd.box;
+                    const narrow_repo = idx == 4 and metrics.size.width < WIDE.size.width;
+                    const matched = if (narrow_repo)
+                        std.mem.startsWith(u8, bytes, "…") and
+                            std.mem.endsWith(u8, bytes, "tree-sitter-odin") and
+                            box.x + box.width <= bounds.x + bounds.width
+                    else
+                        std.mem.eql(u8, text, bytes);
+                    if (!matched) continue;
                     if (box.y < bounds.y or box.y + box.height > bounds.y + bounds.height) continue;
                     visible.* = box;
                 }

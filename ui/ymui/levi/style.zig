@@ -1693,7 +1693,11 @@ fn unpack_len_f16(
     };
 }
 
-pub fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle {
+pub inline fn unpack(
+    hot: HotStyle,
+    cold: ?*const BoxCold,
+    ov: ?*const OverflowSizes,
+) DecodedStyle {
     const padding: Edges(Length) = if (hot.cold_flags.has_overflow_sizes and ov != null)
         ov.?.padding
     else blk: {

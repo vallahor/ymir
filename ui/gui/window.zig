@@ -701,6 +701,28 @@ pub const Renderer = struct {
         }
         return result.fit;
     }
+    pub fn para_advances(
+        r: *Renderer,
+        kind: ymui.metrics.LabelType,
+        text: []const u8,
+    ) ?[]const f32 {
+        const start = r.zone_start();
+        if (start != null) {
+            r.sample.measure_calls += 1;
+        }
+        defer r.zone_end(.measure, start);
+        const result = r.para_cache.advances(
+            &r.measure_state,
+            &r.fonts,
+            kind,
+            text,
+            r.scale,
+        );
+        if (start != null and result.outcome != .hit) {
+            r.sample.measure_bytes += text.len;
+        }
+        return result.xs;
+    }
 
     /// A change of the density, the ui scale or the fonts since the last frame starts a new
     /// measure generation.
@@ -765,11 +787,10 @@ pub const Renderer = struct {
     }
 
     fn note_hud_frame(r: *Renderer, frame: *const Frame) void {
-        const nodes = ymui.clay.ymui_clay_layout_element_count();
         r.hud.note_frame(.{
             .layout_ns = r.sample.ns.get(.clay),
             .paint_ns = r.sample.ns.get(.paint),
-            .nodes = @intCast(@max(nodes, 0)),
+            .nodes = frame.layout_nodes,
             .commands = @intCast(frame.commands.len),
             .atlas_resets = r.atlas.resets,
         });

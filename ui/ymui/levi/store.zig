@@ -367,8 +367,6 @@ pub const MeasureCache = struct {
         const vals = try gpa.alloc(MeasureResult, cap_pow2);
         errdefer gpa.free(vals);
         const index = try gpa.alloc(u16, table_len);
-        @memset(keys, .{});
-        @memset(vals, .{});
         @memset(index, EMPTY);
         return .{
             .keys = keys,
@@ -517,8 +515,15 @@ pub const CacheBucketKey = extern struct {
             a.flags == b.flags;
     }
 
-    pub fn hash64(self: CacheBucketKey) u64 {
-        return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, std.mem.asBytes(&self));
+    pub inline fn hash64(self: CacheBucketKey) u64 {
+        const a: u64 = (@as(u64, self.known_w_bits) << 32) | self.known_h_bits;
+        const b: u64 = (@as(u64, self.avail_w_bits) << 32) | self.avail_h_bits;
+        const c: u64 = (@as(u64, self.parent_w_bits) << 32) | self.parent_h_bits;
+        var h: u64 = 0x9e37_79b9_7f4a_7c15 ^ @as(u64, self.flags);
+        h = (h ^ a) *% 0xbf58_476d_1ce4_e5b9;
+        h = (h ^ (h >> 30) ^ b) *% 0x94d0_49bb_1331_11eb;
+        h = (h ^ (h >> 27) ^ c) *% 0x9e37_79b9_7f4a_7c15;
+        return h ^ (h >> 31);
     }
 };
 
@@ -571,7 +576,6 @@ pub const CacheOverflowSlab = extern struct {
 
 pub const ScopeEntry = struct {
     id_path: u64 = 0,
-    occupied: bool = false,
     requested: u16 = 0,
     count: u16 = 0,
     inline_slots: [4]SlotId = .{ .none, .none, .none, .none },
@@ -582,6 +586,7 @@ pub const ScopeEntry = struct {
 
 pub const ScopeTable = struct {
     entries: []ScopeEntry,
+    occupied_bits: []u64,
     mask: usize,
     active_scopes: []u32,
     active_len: u32 = 0,
@@ -589,22 +594,37 @@ pub const ScopeTable = struct {
     spill_active: u1 = 0,
     spill_len: u32 = 0,
 
+    pub inline fn is_occupied(self: *const ScopeTable, pos: usize) bool {
+        return ((self.occupied_bits[pos >> 6] >> @as(u6, @truncate(pos))) & 1) != 0;
+    }
+
+    inline fn set_occupied(self: *ScopeTable, pos: usize, val: bool) void {
+        const bit = @as(u64, 1) << @as(u6, @truncate(pos));
+        if (val) {
+            self.occupied_bits[pos >> 6] |= bit;
+        } else {
+            self.occupied_bits[pos >> 6] &= ~bit;
+        }
+    }
+
     pub fn init(gpa: std.mem.Allocator, slot_cap: u32) std.mem.Allocator.Error!ScopeTable {
         const min_cap = @max(@as(usize, 64), @as(usize, slot_cap) * 2);
         const cap_pow2 = std.math.ceilPowerOfTwo(usize, min_cap) catch
             return error.OutOfMemory;
         const entries = try gpa.alloc(ScopeEntry, cap_pow2);
         errdefer gpa.free(entries);
+        const words = (cap_pow2 + 63) / 64;
+        const occupied_bits = try gpa.alloc(u64, words);
+        errdefer gpa.free(occupied_bits);
         const active_scopes = try gpa.alloc(u32, slot_cap);
         errdefer gpa.free(active_scopes);
         const spill_a = try gpa.alloc(SlotId, slot_cap);
         errdefer gpa.free(spill_a);
         const spill_b = try gpa.alloc(SlotId, slot_cap);
-        @memset(entries, .{});
-        @memset(spill_a, .none);
-        @memset(spill_b, .none);
+        @memset(occupied_bits, 0);
         return .{
             .entries = entries,
+            .occupied_bits = occupied_bits,
             .mask = cap_pow2 - 1,
             .active_scopes = active_scopes,
             .spill_bufs = .{ spill_a, spill_b },
@@ -613,6 +633,7 @@ pub const ScopeTable = struct {
 
     pub fn deinit(self: *ScopeTable, gpa: std.mem.Allocator) void {
         gpa.free(self.entries);
+        gpa.free(self.occupied_bits);
         gpa.free(self.active_scopes);
         gpa.free(self.spill_bufs[0]);
         gpa.free(self.spill_bufs[1]);
@@ -630,15 +651,17 @@ pub const ScopeTable = struct {
         var pos = start;
         var probes: usize = 0;
         while (probes <= self.mask) : (probes += 1) {
-            const e = &self.entries[pos];
-            if (!e.occupied) {
+            if (!self.is_occupied(pos)) {
                 if (self.active_len >= self.active_scopes.len) return error.CapacityExceeded;
                 const a_idx = self.active_len;
-                e.* = .{ .id_path = id_path, .occupied = true, .active_idx = a_idx };
+                const e = &self.entries[pos];
+                e.* = .{ .id_path = id_path, .active_idx = a_idx };
+                self.set_occupied(pos, true);
                 self.active_scopes[a_idx] = @intCast(pos);
                 self.active_len += 1;
                 return e;
             }
+            const e = &self.entries[pos];
             if (e.id_path == id_path) return e;
             pos = (pos + 1) & self.mask;
         }
@@ -649,7 +672,7 @@ pub const ScopeTable = struct {
     /// backward-shift deletion in `entries`, keeping all open-addressing probe chains intact.
     pub fn remove_at(self: *ScopeTable, del_pos: u32) void {
         const del_usize: usize = del_pos;
-        std.debug.assert(self.entries[del_usize].occupied);
+        std.debug.assert(self.is_occupied(del_usize));
         const a_idx = self.entries[del_usize].active_idx;
         self.active_len -= 1;
         if (a_idx < self.active_len) {
@@ -660,7 +683,7 @@ pub const ScopeTable = struct {
 
         var hole: usize = del_usize;
         var cur: usize = (hole + 1) & self.mask;
-        while (self.entries[cur].occupied) {
+        while (self.is_occupied(cur)) {
             const home: usize = @intCast(mix_u64(self.entries[cur].id_path) & self.mask);
             const dist_cur = (cur -% home) & self.mask;
             const dist_hole = (cur -% hole) & self.mask;
@@ -671,7 +694,7 @@ pub const ScopeTable = struct {
             }
             cur = (cur + 1) & self.mask;
         }
-        self.entries[hole] = .{};
+        self.set_occupied(hole, false);
     }
 
     pub fn slot_at(self: *const ScopeTable, entry: *const ScopeEntry, ordinal: u16) SlotId {
@@ -770,6 +793,7 @@ pub const ScopeTable = struct {
 
     pub fn memory_bytes(self: *const ScopeTable) usize {
         return self.entries.len * @sizeOf(ScopeEntry) +
+            self.occupied_bits.len * @sizeOf(u64) +
             self.active_scopes.len * @sizeOf(u32) +
             (self.spill_bufs[0].len + self.spill_bufs[1].len) * @sizeOf(SlotId);
     }
@@ -799,7 +823,9 @@ pub const FlexItem = struct {
     needs_base_measure: bool = false,
     needs_min_content: bool = false,
     needs_cross_measure: bool = false,
+    is_empty_leaf: bool = false,
     basis_is_min_content: bool = false,
+    did_perform_in_base: bool = false,
     margin_main_start: f32 = 0,
     margin_main_end: f32 = 0,
     margin_cross_start: f32 = 0,
@@ -891,6 +917,7 @@ pub const FlexState = struct {
     contain_size: bool = false,
     style_main_is_min: bool = false,
     style_main_is_max: bool = false,
+    has_abs_children: bool = false,
 };
 
 pub const BlockStage = enum(u8) {
@@ -1330,19 +1357,8 @@ pub const LayoutStore = struct {
         errdefer measure_cache.deinit(gpa);
         const scratch = try SolverScratch.init(gpa, cfg);
 
-        @memset(meta, .{});
-        @memset(styles, .{});
-        @memset(caches, .{});
-        @memset(boxes, .{});
-        @memset(box_extras, .{});
-        @memset(unrounded_pos, .{ 0, 0 });
-        @memset(unrounded_size, .{ 0, 0 });
-        @memset(unrounded_inset, .{ 0, 0, 0, 0 });
-        @memset(slot_ids, 0);
-        @memset(last_frame, 0);
-        @memset(measure_keys, .{});
-        @memset(subtree_hashes, 0);
-
+        // Slots are initialized lazily in `alloc_slot()` as `slot_count` grows,
+        // avoiding upfront page faults across unused capacity.
         return .{
             .meta = meta,
             .styles = styles,
@@ -1579,6 +1595,19 @@ pub const LayoutStore = struct {
         if (self.slot_count >= self.slot_capacity) return error.CapacityExceeded;
         const id = self.slot_count;
         self.slot_count += 1;
+        const s_idx: usize = id;
+        self.meta[s_idx] = .{};
+        self.styles[s_idx] = .{};
+        self.caches[s_idx] = .{};
+        self.boxes[s_idx] = .{};
+        self.box_extras[s_idx] = .{};
+        self.unrounded_pos[s_idx] = .{ 0, 0 };
+        self.unrounded_size[s_idx] = .{ 0, 0 };
+        self.unrounded_inset[s_idx] = .{ 0, 0, 0, 0 };
+        self.slot_ids[s_idx] = 0;
+        self.last_frame[s_idx] = 0;
+        self.measure_keys[s_idx] = .{};
+        self.subtree_hashes[s_idx] = 0;
         return SlotId.from_u32(id);
     }
 
@@ -2041,6 +2070,22 @@ pub const LayoutStore = struct {
         }
     }
 
+    /// Looks up the first slot currently registered for `id_path`, if any.
+    pub inline fn lookup_slot(self: *const LayoutStore, id_path: u64) ?SlotId {
+        var pos: usize = @intCast(mix_u64(id_path) & self.scopes.mask);
+        var probes: usize = 0;
+        while (probes <= self.scopes.mask) : (probes += 1) {
+            if (!self.scopes.is_occupied(pos)) return null;
+            const e = self.scopes.entries[pos];
+            if (e.id_path == id_path) {
+                if (e.count == 0) return null;
+                return e.inline_slots[0];
+            }
+            pos = (pos + 1) & self.scopes.mask;
+        }
+        return null;
+    }
+
     pub inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId {
         const m = self.meta[slot.idx()];
         const len = m.child_len();
@@ -2048,7 +2093,7 @@ pub const LayoutStore = struct {
         return self.curr_children[m.child_start .. m.child_start + len];
     }
 
-    pub fn decode_style(self: *const LayoutStore, slot: SlotId) DecodedStyle {
+    pub inline fn decode_style(self: *const LayoutStore, slot: SlotId) DecodedStyle {
         const hot = self.styles[slot.idx()];
         if (hot.cold_index == .none) {
             return st.unpack(hot, null, null);
@@ -2117,22 +2162,20 @@ pub const LayoutStore = struct {
 
     // --- Layer 2 NodeCache lookup & store ---
 
-    pub fn probe_node_cache(
+    pub inline fn probe_node_cache(
         self: *LayoutStore,
         slot: SlotId,
         input: LayoutInput,
     ) ?LayoutOutput {
         const s_idx = slot.idx();
-        const m = self.meta[s_idx];
-        if (input.run_mode == .perform_layout and m.has_escaping_oof()) {
-            self.l2_misses += 1;
-            return null;
-        }
-        const key = CacheBucketKey.make(input);
-        const kh = key.hash64();
         const c = &self.caches[s_idx];
         if (input.run_mode == .perform_layout) {
-            if (c.final_entry.flags == NodeCache.VALID and c.final_entry.key_hash == kh) {
+            if (c.final_entry.flags != NodeCache.VALID or self.meta[s_idx].has_escaping_oof()) {
+                self.l2_misses += 1;
+                return null;
+            }
+            const kh = CacheBucketKey.make(input).hash64();
+            if (c.final_entry.key_hash == kh) {
                 self.l2_hits += 1;
                 const ex = self.box_extras[s_idx];
                 return .{
@@ -2147,6 +2190,12 @@ pub const LayoutStore = struct {
             return null;
         }
         // compute_size
+        if (c.m0.flags != NodeCache.VALID and c.overflow_idx == NodeCache.NONE) {
+            self.l2_misses += 1;
+            return null;
+        }
+        const key = CacheBucketKey.make(input);
+        const kh = key.hash64();
         if (c.m0.flags == NodeCache.VALID and c.m0.key_hash == kh) {
             self.l2_hits += 1;
             return .{

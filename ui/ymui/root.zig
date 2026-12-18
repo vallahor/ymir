@@ -7,6 +7,7 @@
 const std = @import("std");
 
 pub const clay = @import("clay.zig");
+pub const levi_frame = @import("levi_frame.zig");
 pub const metrics = @import("metrics.zig");
 pub const event = @import("event.zig");
 pub const command = @import("command.zig");
@@ -293,4 +294,6 @@ test {
     _ = @import("kit_test.zig");
     _ = @import("a11y_test.zig");
     _ = @import("levi_oracle_test.zig");
+    _ = @import("levi_frame.zig");
+    _ = @import("levi_frame_test.zig");
 }

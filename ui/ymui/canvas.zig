@@ -589,12 +589,9 @@ fn valid_paint(paint: command.ShapePaint) bool {
     return true;
 }
 
-/// Expand in Clay order, using the new placement and keeping the parent's scissor active.
+/// Expand in layout order, using the new placement and keeping the parent's scissor active.
 pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Error!bool {
     if (source.command_type != .custom or source.user_data == null) return false;
-    const token = @intFromPtr(source.render_data.custom.custom_data);
-    if (token < MARKER or token - MARKER >= ctx.canvas.recordings.items.len) return false;
-    const record = ctx.canvas.recordings.items[token - MARKER];
     const bounds = source.bounding_box;
     const box: Rect = .{
         .x = bounds.x,
@@ -602,6 +599,19 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
         .width = bounds.width,
         .height = bounds.height,
     };
+    return draw_marker_box(ctx, source.render_data.custom.custom_data, box, source.z_index);
+}
+
+/// Expand recorded canvas ops directly for a custom marker at `box` and `z` (Clay or Levi).
+pub fn draw_marker_box(
+    ctx: *Context,
+    custom_data: ?*anyopaque,
+    box: Rect,
+    z: i16,
+) context.Error!bool {
+    const token = @intFromPtr(custom_data);
+    if (token < MARKER or token - MARKER >= ctx.canvas.recordings.items.len) return false;
+    const record = ctx.canvas.recordings.items[token - MARKER];
     if (record.previous) |old| {
         if (old.width != box.width or old.height != box.height) ctx.refresh(record.src);
     }
@@ -610,7 +620,7 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
     if (ctx.commands.items.len + count_ops + 2 > ctx.options.commands_max)
         return error.CommandsFull;
     var clip = scissor(box);
-    clip.z = source.z_index;
+    clip.z = z;
     ctx.commands.appendAssumeCapacity(clip);
     for (ctx.canvas.ops.items[record.first..record.end]) |op| {
         var item = op;

@@ -2036,7 +2036,7 @@ test "layout error: text measurement overflow grows capacity and recovers on the
         .target = .offscreen,
     });
     defer renderer.deinit();
-    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true, .backend = .clay });
     defer ctx.destroy(gpa);
     var screen: Screen = .{};
     var err_buf: [1024]u8 = undefined;
@@ -2119,6 +2119,7 @@ test "layout error: capacity at max bound keeps dropping frames with one log lin
     defer renderer.deinit();
     const ctx = try Context.create(gpa, .{
         .reduce_motion = true,
+        .backend = .clay,
         .clay_measure_words_max = ymui.context.CLAY_MEASURE_WORDS_MAX,
     });
     defer ctx.destroy(gpa);

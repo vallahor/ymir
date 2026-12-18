@@ -919,6 +919,8 @@ pub const Frame = struct {
     nested_settings_row_source: ?std.lang.SourceLocation = null,
     /// The first Toggle with an empty label outside a titled SettingsRow. Not in the frame record.
     unnamed_toggle_source: ?std.lang.SourceLocation = null,
+    /// Total layout nodes processed in this frame (for perf HUD and baseline benches).
+    layout_nodes: u32 = 0,
 
     pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
         return frame.shapes[@backingInt(index)];

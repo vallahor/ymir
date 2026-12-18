@@ -2724,7 +2724,7 @@ fn draw_toolbar(
             .tag("diff_toolbar_compact").flex_col().w(.grow));
         defer column.end(ctx);
         const first = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
-            .tag("diff_toolbar").py(if (cells) .sm else .none).gap(row_gap)
+            .tag("diff_toolbar").gap(row_gap)
             .border(.thin).border_sides(bottom_line).overlay_border());
         pass.part = .items;
         try mount_toolbar(ctx, &pass, measure);
@@ -2739,7 +2739,7 @@ fn draw_toolbar(
         return !std.meta.eql(before, controls(view));
     }
     const row = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
-        .tag("diff_toolbar").py(if (cells) .sm else .none).gap(row_gap)
+        .tag("diff_toolbar").gap(row_gap)
         .border(.thin).border_sides(bottom_line).overlay_border());
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
@@ -2810,7 +2810,8 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
     const sizes = pass.sizes;
     const m = window.metrics_of();
     const gap: ymui.metrics.Space = if (m.unit == .pixel) .sm else .xs;
-    var row = div().flex_row().w(.{ .percent = 1.0 }).h(.grow).gap(gap).items_center();
+    var row = div().flex_row().w(.{ .percent = 1.0 }).h(.grow).gap(gap);
+    if (sizes.toolbar > 1) row = row.items_center();
     if (pass.part == .views) return row.child(toolbar_views(pass, window, cx));
     var source_picker = Picker.new("source").tag("source").label(pass.source).no_tab_stop()
         .h(.{ .fixed = sizes.label_button }).on_click(cx.listener(toggle_source_menu));
@@ -3055,10 +3056,11 @@ fn draw_subagent_source_context(
 
 /// A row of the toolbar's height: side insets, items on its center line, clipped at its edge.
 fn toolbar_row(sizes: Sizes) Element {
-    return div().w(.grow).h(.{ .fixed = sizes.toolbar }).px(.toolbar_pad).gap(.sm)
-        .items_center().overflow_x_hidden();
+    var row = div().w(.grow).h(.{ .fixed = sizes.toolbar }).px(.toolbar_pad).gap(.sm)
+        .overflow_x_hidden();
+    if (sizes.toolbar > 1) row = row.items_center();
+    return row;
 }
-
 /// Tail-clips `text` at a UTF-8 boundary with binary search so `"…tail"` fits in `budget`.
 /// reference: src/gui/app_panel.odin:531-544 (subagent_source_detail.draw)
 pub fn clip_tail_utf8(

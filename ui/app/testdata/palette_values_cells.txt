@@ -69,15 +69,15 @@ text 14,1 17x1 z=20 role=ui color=accent "Settings › search" tag=palette_path
 text 33,1 1x1 z=20 role=ui color=focus "▏"
 scissor_start 14,2 72x1 z=20
 rectangle 14,2 72x1 z=20 color=selection radius=none tag=palette_selected
-text 14,2 1x0 z=20 role=ui color=accent " "
+text 14,2 1x1 z=20 role=ui color=accent " "
 text 16,2 3x1 z=20 role=ui color=strong "fff"
 scissor_end 0,0 0x0
 scissor_start 14,3 72x1 z=20
-text 14,3 1x0 z=20 role=ui color=accent " "
+text 14,3 1x1 z=20 role=ui color=accent " "
 text 16,3 2x1 z=20 role=ui color=text "rg"
 scissor_end 0,0 0x0
 scissor_start 14,4 72x1 z=20
-text 14,4 1x0 z=20 role=ui color=accent " "
+text 14,4 1x1 z=20 role=ui color=accent " "
 text 16,4 7x1 z=20 role=ui color=text "builtin"
 scissor_end 0,0 0x0
 text 14,5 45x1 z=20 role=ui color=faint "type to filter · ↑↓ · Enter choose · Esc back"

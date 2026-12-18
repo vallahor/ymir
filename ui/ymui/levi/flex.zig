@@ -26,8 +26,26 @@ pub const FlexStep = union(enum) {
         slot: SlotId,
         input: LayoutInput,
         is_containing_block: bool,
+        cache_checked: bool = false,
     },
 };
+
+inline fn resolve_hot_dim_opt(
+    tag: st.InlineDimTag,
+    val: f32,
+    parent_dim: ?f32,
+    inset_sum: f32,
+    bs: st.BoxSizing,
+) ?f32 {
+    return switch (tag) {
+        .auto, .cold => null,
+        .px => intr.to_border_box(val, inset_sum, bs),
+        .percent => if (parent_dim) |p|
+            intr.to_border_box(p * val, inset_sum, bs)
+        else
+            null,
+    };
+}
 
 pub fn begin_flex(
     store: *LayoutStore,
@@ -180,21 +198,147 @@ pub fn begin_flex(
     const items_start = store.scratch.flex_items_len;
     const children = store.children_of(slot);
     var has_nonzero_order = false;
+    var has_abs_children = false;
 
     for (children) |c_slot| {
-        const c_meta = store.meta[c_slot.idx()];
+        const c_idx = c_slot.idx();
+        const c_meta = store.meta[c_idx];
         if (c_meta.is_display_none()) {
             if (input.run_mode == .perform_layout) {
                 intr.zero_display_none(store, c_slot);
             }
             continue;
         }
-        const cd = store.decode_style(c_slot);
-        if (cd.position == .absolute) continue;
+        const c_hot = store.styles[c_idx];
+        if (c_hot.box_flags.position == .absolute) {
+            has_abs_children = true;
+            continue;
+        }
 
         if (store.scratch.flex_items_len >= store.scratch.flex_items.len) {
             return error.CapacityExceeded;
         }
+
+        const is_empty_leaf = c_meta.child_len() == 0 and !c_meta.has_measure();
+
+        if (c_hot.cold_index == .none and c_hot.flow_flags.pad_pct_mask == 0) {
+            const c_h_inset = @max(0, @as(f32, @floatCast(c_hot.pad_f16[0]))) +
+                @max(0, @as(f32, @floatCast(c_hot.pad_f16[1])));
+            const c_v_inset = @max(0, @as(f32, @floatCast(c_hot.pad_f16[2]))) +
+                @max(0, @as(f32, @floatCast(c_hot.pad_f16[3])));
+            const c_main_inset = if (is_row) c_h_inset else c_v_inset;
+            const c_cross_inset = if (is_row) c_v_inset else c_h_inset;
+            const bs = c_hot.align_flags.box_sizing;
+            const lt = c_hot.len_tags;
+
+            const main_tag = if (is_row) lt.width else lt.height;
+            const main_val = if (is_row) c_hot.width_val else c_hot.height_val;
+            const cross_tag = if (is_row) lt.height else lt.width;
+            const cross_val = if (is_row) c_hot.height_val else c_hot.width_val;
+            const min_m_tag = if (is_row) lt.min_w else lt.min_h;
+            const min_m_val: f32 = @floatCast(if (is_row) c_hot.min_w_f16 else c_hot.min_h_f16);
+            const max_m_tag = if (is_row) lt.max_w else lt.max_h;
+            const max_m_val: f32 = @floatCast(if (is_row) c_hot.max_w_f16 else c_hot.max_h_f16);
+            const min_c_tag = if (is_row) lt.min_h else lt.min_w;
+            const min_c_val: f32 = @floatCast(if (is_row) c_hot.min_h_f16 else c_hot.min_w_f16);
+            const max_c_tag = if (is_row) lt.max_h else lt.max_w;
+            const max_c_val: f32 = @floatCast(if (is_row) c_hot.max_h_f16 else c_hot.max_w_f16);
+
+            const explicit_min_main = resolve_hot_dim_opt(
+                min_m_tag,
+                min_m_val,
+                inner_main_opt,
+                c_main_inset,
+                bs,
+            );
+            const c_max_main = resolve_hot_dim_opt(
+                max_m_tag,
+                max_m_val,
+                inner_main_opt,
+                c_main_inset,
+                bs,
+            ) orelse std.math.inf(f32);
+            const c_min_cross = resolve_hot_dim_opt(
+                min_c_tag,
+                min_c_val,
+                inner_cross_opt,
+                c_cross_inset,
+                bs,
+            ) orelse c_cross_inset;
+            const c_max_cross = resolve_hot_dim_opt(
+                max_c_tag,
+                max_c_val,
+                inner_cross_opt,
+                c_cross_inset,
+                bs,
+            ) orelse std.math.inf(f32);
+            const c_def_main = resolve_hot_dim_opt(
+                main_tag,
+                main_val,
+                inner_main_opt,
+                c_main_inset,
+                bs,
+            );
+            const c_def_cross = resolve_hot_dim_opt(
+                cross_tag,
+                cross_val,
+                inner_cross_opt,
+                c_cross_inset,
+                bs,
+            );
+            const overflow_main = if (is_row)
+                c_hot.flow_flags.overflow_x
+            else
+                c_hot.flow_flags.overflow_y;
+            const overflow_cross = if (is_row)
+                c_hot.flow_flags.overflow_y
+            else
+                c_hot.flow_flags.overflow_x;
+
+            var item: FlexItem = .{
+                .slot = c_slot,
+                .align_self = c_hot.align_flags.align_self.resolve(d.align_items),
+                .overflow_main = overflow_main,
+                .overflow_cross = overflow_cross,
+                .cross_is_auto = cross_tag == .auto,
+                .is_empty_leaf = is_empty_leaf,
+                .flex_grow = @max(0, @as(f32, @floatCast(c_hot.flex_grow_f16))),
+                .flex_shrink = @max(0, @as(f32, @floatCast(c_hot.flex_shrink_f16))),
+                .min_main = explicit_min_main orelse c_main_inset,
+                .max_main = c_max_main,
+                .min_cross = c_min_cross,
+                .max_cross = c_max_cross,
+                .definite_cross = c_def_cross,
+                .main_inset = c_main_inset,
+                .cross_inset = c_cross_inset,
+                .box_sizing = bs,
+            };
+
+            if (explicit_min_main == null and
+                min_m_tag == .auto and overflow_main == .visible and !is_empty_leaf)
+            {
+                item.needs_min_content = true;
+            }
+
+            if (c_hot.align_flags.basis_is_zero) {
+                item.flex_base_size = c_main_inset;
+                item.needs_base_measure = false;
+            } else if (c_def_main) |dm| {
+                item.flex_base_size = dm;
+                item.needs_base_measure = false;
+            } else if (is_empty_leaf) {
+                item.flex_base_size = c_main_inset;
+                item.needs_base_measure = false;
+            } else {
+                item.needs_base_measure = true;
+            }
+
+            store.scratch.flex_items[store.scratch.flex_items_len] = item;
+            store.scratch.flex_items_len += 1;
+            continue;
+        }
+
+        const cd = store.decode_style(c_slot);
 
         const c_inset = intr.resolve_inset(cd, inner_w_opt, env);
         const c_h_inset = c_inset[0] + c_inset[2];
@@ -260,7 +404,6 @@ pub fn begin_flex(
 
         const overflow_main = if (is_row) cd.overflow_x else cd.overflow_y;
         const overflow_cross = if (is_row) cd.overflow_y else cd.overflow_x;
-        const is_empty_leaf = c_meta.child_len() == 0 and !c_meta.has_measure();
 
         var item: FlexItem = .{
             .slot = c_slot,
@@ -273,6 +416,7 @@ pub fn begin_flex(
             .cross_auto_start = if (is_row) cd.margin.top.is_auto() else cd.margin.left.is_auto(),
             .cross_auto_end = if (is_row) cd.margin.bottom.is_auto() else cd.margin.right.is_auto(),
             .cross_is_auto = c_cross_dim == .auto,
+            .is_empty_leaf = is_empty_leaf,
             .margin_main_start = if (is_row) ml else mt,
             .margin_main_end = if (is_row) mr else mb,
             .margin_cross_start = if (is_row) mt else ml,
@@ -395,6 +539,7 @@ pub fn begin_flex(
         .contain_size = d.contain_size,
         .style_main_is_min = style_main_is_min,
         .style_main_is_max = style_main_is_max,
+        .has_abs_children = has_abs_children,
     };
 }
 
@@ -444,6 +589,9 @@ pub fn step_flex(
         switch (state.stage) {
             .measure_base => {
                 prev.flex_base_size = if (state.is_row) out.width else out.height;
+                if (prev.did_perform_in_base) {
+                    prev.first_baseline = out.first_baseline;
+                }
             },
             .measure_min_content => {
                 const mc = if (state.is_row) out.width else out.height;
@@ -508,20 +656,27 @@ pub fn step_flex(
     while (true) {
         switch (state.stage) {
             .measure_base => {
+                const inner_w_opt: ?f32 = if (state.is_row)
+                    (if (state.definite_main) |dm| @max(0, dm - h_inset) else null)
+                else
+                    (if (state.definite_cross) |dc| @max(0, dc - h_inset) else null);
+                const inner_h_opt: ?f32 = if (state.is_row)
+                    (if (state.definite_cross) |dc| @max(0, dc - v_inset) else null)
+                else
+                    (if (state.definite_main) |dm| @max(0, dm - v_inset) else null);
+                const unconstrained_main = state.definite_main == null and
+                    state.min_main <= main_inset and
+                    !std.math.isFinite(state.max_main);
+                const base_single_pass_ok = input.run_mode == .perform_layout and
+                    !state.is_wrap and
+                    (!state.is_row or state.definite_main != null) and
+                    state.avail_main != .min_content;
+
                 while (state.item_cursor < state.items_end) {
                     const idx_item = state.item_cursor;
                     state.item_cursor += 1;
                     const item = &store.scratch.flex_items[idx_item];
                     if (!item.needs_base_measure) continue;
-
-                    const inner_w_opt: ?f32 = if (state.is_row)
-                        (if (state.definite_main) |dm| @max(0, dm - h_inset) else null)
-                    else
-                        (if (state.definite_cross) |dc| @max(0, dc - h_inset) else null);
-                    const inner_h_opt: ?f32 = if (state.is_row)
-                        (if (state.definite_cross) |dc| @max(0, dc - v_inset) else null)
-                    else
-                        (if (state.definite_main) |dm| @max(0, dm - v_inset) else null);
 
                     // Compute cross hint (especially stretched width for column flex text!).
                     var known_cross: ?f32 = item.definite_cross;
@@ -552,30 +707,97 @@ pub fn step_flex(
                             item.margin_cross_start + item.margin_cross_end,
                         );
 
+                    const cross_ok = known_cross != null and
+                        (item.definite_cross == null or
+                            (item.definite_cross.? >= item.min_cross and
+                                item.definite_cross.? <= item.max_cross));
+                    const main_fixed = (item.flex_grow == 0 and item.flex_shrink == 0) or
+                        unconstrained_main;
+                    const can_single_pass = base_single_pass_ok and
+                        cross_ok and
+                        main_fixed and
+                        !item.needs_min_content and
+                        !item.basis_is_min_content and
+                        item.min_main <= item.main_inset and
+                        !std.math.isFinite(item.max_main) and
+                        !store.meta[item.slot.idx()].has_escaping_oof();
+                    item.did_perform_in_base = can_single_pass;
+                    const child_input: LayoutInput = .{
+                        .known_width = if (state.is_row) null else known_cross,
+                        .known_height = if (state.is_row) known_cross else null,
+                        .parent_width = inner_w_opt,
+                        .parent_height = inner_h_opt,
+                        .avail_width = if (state.is_row)
+                            child_avail_main
+                        else
+                            child_avail_cross,
+                        .avail_height = if (state.is_row)
+                            child_avail_cross
+                        else
+                            child_avail_main,
+                        .run_mode = if (can_single_pass)
+                            .perform_layout
+                        else
+                            .compute_size,
+                    };
+                    if (store.probe_node_cache(item.slot, child_input)) |out| {
+                        item.flex_base_size = if (state.is_row) out.width else out.height;
+                        if (item.did_perform_in_base) {
+                            item.first_baseline = out.first_baseline;
+                        }
+                        continue;
+                    }
                     return .{
                         .push_child = .{
                             .slot = item.slot,
-                            .input = .{
-                                .known_width = if (state.is_row) null else known_cross,
-                                .known_height = if (state.is_row) known_cross else null,
-                                .parent_width = inner_w_opt,
-                                .parent_height = inner_h_opt,
-                                .avail_width = if (state.is_row)
-                                    child_avail_main
-                                else
-                                    child_avail_cross,
-                                .avail_height = if (state.is_row)
-                                    child_avail_cross
-                                else
-                                    child_avail_main,
-                                .run_mode = .compute_size,
-                            },
+                            .input = child_input,
                             .is_containing_block = is_cb(store, item.slot),
+                            .cache_checked = true,
                         },
                     };
                 }
-                state.stage = .measure_min_content;
-                state.item_cursor = state.items_start;
+                // Skip min_content probes when single-line container will not shrink any item
+                // and every auto-min item's flex_base_size came from content measurement.
+                var skip_min_content = !state.is_wrap;
+                if (skip_min_content) {
+                    const items = store.scratch.flex_items[state.items_start..state.items_end];
+                    var hyp_sum: f32 = if (items.len > 1)
+                        state.gap_main * @as(f32, @floatFromInt(items.len - 1))
+                    else
+                        0;
+                    const limit: f32 = if (state.definite_main) |dm|
+                        @max(0, dm - main_inset)
+                    else if (std.math.isFinite(state.max_main))
+                        @max(0, state.max_main - main_inset)
+                    else
+                        std.math.inf(f32);
+                    for (items) |*it| {
+                        if (it.needs_min_content and !it.needs_base_measure) {
+                            skip_min_content = false;
+                            break;
+                        }
+                        const h = intr.clamp_min_max(
+                            it.flex_base_size,
+                            it.min_main,
+                            it.max_main,
+                        );
+                        hyp_sum += h + it.margin_main_start + it.margin_main_end;
+                    }
+                    if (hyp_sum > limit + 1e-4) skip_min_content = false;
+                }
+                if (skip_min_content) {
+                    const any_cross = try resolve_lines_and_flex_lengths(
+                        store,
+                        state,
+                        main_inset,
+                        cross_inset,
+                    );
+                    state.stage = .measure_cross;
+                    state.item_cursor = if (any_cross) state.items_start else state.items_end;
+                } else {
+                    state.stage = .measure_min_content;
+                    state.item_cursor = state.items_start;
+                }
             },
 
             .measure_min_content => {
@@ -594,33 +816,55 @@ pub fn step_flex(
                     else
                         (if (state.definite_main) |dm| @max(0, dm - v_inset) else null);
 
+                    const child_input: LayoutInput = .{
+                        .known_width = if (state.is_row) null else item.definite_cross,
+                        .known_height = if (state.is_row) item.definite_cross else null,
+                        .parent_width = inner_w_opt,
+                        .parent_height = inner_h_opt,
+                        .avail_width = if (state.is_row) .min_content else state.avail_cross,
+                        .avail_height = if (state.is_row) state.avail_cross else .min_content,
+                        .run_mode = .compute_size,
+                    };
+                    if (store.probe_node_cache(item.slot, child_input)) |out| {
+                        const mc = if (state.is_row) out.width else out.height;
+                        const cd = store.decode_style(item.slot);
+                        const inner_m: ?f32 = if (state.definite_main) |dm|
+                            @max(0, dm - main_inset)
+                        else
+                            null;
+                        const spec_dim = if (state.is_row) cd.width else cd.height;
+                        const spec = intr.resolve_dim_border_box(
+                            spec_dim,
+                            inner_m,
+                            item.main_inset,
+                            cd.box_sizing,
+                            env,
+                        );
+                        var auto_min = mc;
+                        if (spec) |sv| auto_min = @min(auto_min, sv);
+                        auto_min = @min(auto_min, item.max_main);
+                        item.min_main = @max(item.main_inset, auto_min);
+                        continue;
+                    }
                     return .{
                         .push_child = .{
                             .slot = item.slot,
-                            .input = .{
-                                .known_width = if (state.is_row) null else item.definite_cross,
-                                .known_height = if (state.is_row) item.definite_cross else null,
-                                .parent_width = inner_w_opt,
-                                .parent_height = inner_h_opt,
-                                .avail_width = if (state.is_row)
-                                    .min_content
-                                else
-                                    state.avail_cross,
-                                .avail_height = if (state.is_row)
-                                    state.avail_cross
-                                else
-                                    .min_content,
-                                .run_mode = .compute_size,
-                            },
+                            .input = child_input,
                             .is_containing_block = is_cb(store, item.slot),
+                            .cache_checked = true,
                         },
                     };
                 }
 
                 // Transition: collect flex lines and resolve flexible lengths (CSS §9.3 & §9.7).
-                try resolve_lines_and_flex_lengths(store, state, main_inset, cross_inset);
+                const any_cross = try resolve_lines_and_flex_lengths(
+                    store,
+                    state,
+                    main_inset,
+                    cross_inset,
+                );
                 state.stage = .measure_cross;
-                state.item_cursor = state.items_start;
+                state.item_cursor = if (any_cross) state.items_start else state.items_end;
             },
 
             .measure_cross => {
@@ -655,31 +899,51 @@ pub fn step_flex(
                         item.margin_cross_start + item.margin_cross_end,
                     );
 
+                    const child_input: LayoutInput = .{
+                        .known_width = if (state.is_row)
+                            item.target_main_size
+                        else
+                            item.definite_cross,
+                        .known_height = if (state.is_row)
+                            item.definite_cross
+                        else
+                            item.target_main_size,
+                        .parent_width = pw_opt,
+                        .parent_height = ph_opt,
+                        .avail_width = if (state.is_row)
+                            .{ .definite = item.target_main_size }
+                        else
+                            child_avail_cross,
+                        .avail_height = if (state.is_row)
+                            child_avail_cross
+                        else
+                            .{ .definite = item.target_main_size },
+                        .run_mode = .compute_size,
+                    };
+                    if (store.probe_node_cache(item.slot, child_input)) |out| {
+                        if (item.definite_cross) |dc| {
+                            item.hyp_cross_size = intr.clamp_min_max(
+                                dc,
+                                item.min_cross,
+                                item.max_cross,
+                            );
+                        } else {
+                            const raw_c = if (state.is_row) out.height else out.width;
+                            item.hyp_cross_size = intr.clamp_min_max(
+                                raw_c,
+                                item.min_cross,
+                                item.max_cross,
+                            );
+                        }
+                        item.first_baseline = out.first_baseline;
+                        continue;
+                    }
                     return .{
                         .push_child = .{
                             .slot = item.slot,
-                            .input = .{
-                                .known_width = if (state.is_row)
-                                    item.target_main_size
-                                else
-                                    item.definite_cross,
-                                .known_height = if (state.is_row)
-                                    item.definite_cross
-                                else
-                                    item.target_main_size,
-                                .parent_width = pw_opt,
-                                .parent_height = ph_opt,
-                                .avail_width = if (state.is_row)
-                                    .{ .definite = item.target_main_size }
-                                else
-                                    child_avail_cross,
-                                .avail_height = if (state.is_row)
-                                    child_avail_cross
-                                else
-                                    .{ .definite = item.target_main_size },
-                                .run_mode = .compute_size,
-                            },
+                            .input = child_input,
                             .is_containing_block = is_cb(store, item.slot),
+                            .cache_checked = true,
                         },
                     };
                 }
@@ -705,51 +969,149 @@ pub fn step_flex(
             },
 
             .perform_children => {
-                if (state.item_cursor < state.items_end) {
+                const inner_w = @max(0, state.final_w - h_inset);
+                const inner_h = @max(0, state.final_h - v_inset);
+                while (state.item_cursor < state.items_end) {
                     const idx_item = state.item_cursor;
                     state.item_cursor += 1;
                     const item = &store.scratch.flex_items[idx_item];
-                    const inner_w = @max(0, state.final_w - h_inset);
-                    const inner_h = @max(0, state.final_h - v_inset);
-
-                    state.child_oof_base = store.scratch.oof_len;
-
                     const kw = if (state.is_row) item.target_main_size else item.target_cross_size;
                     const kh = if (state.is_row) item.target_cross_size else item.target_main_size;
+
+                    const c_idx = item.slot.idx();
+                    if (item.did_perform_in_base) {
+                        const sz = store.unrounded_size[c_idx];
+                        if (@abs(sz[0] - kw) <= 1e-3 and @abs(sz[1] - kh) <= 1e-3) {
+                            store.unrounded_pos[c_idx] = .{ item.pos_x, item.pos_y };
+                            const ex = store.box_extras[c_idx];
+                            const c_ov_x = if (state.is_row)
+                                item.overflow_main
+                            else
+                                item.overflow_cross;
+                            const c_ov_y = if (state.is_row)
+                                item.overflow_cross
+                            else
+                                item.overflow_main;
+                            const ext_w = if (c_ov_x == .visible)
+                                @max(sz[0], ex.content_width)
+                            else
+                                sz[0];
+                            const ext_h = if (c_ov_y == .visible)
+                                @max(sz[1], ex.content_height)
+                            else
+                                sz[1];
+                            state.content_w = @max(
+                                state.content_w,
+                                item.pos_x + ext_w + state.inset[2],
+                            );
+                            state.content_h = @max(
+                                state.content_h,
+                                item.pos_y + ext_h + state.inset[3],
+                            );
+                            continue;
+                        }
+                    }
+
+                    // Fast path for empty leaves without cold styles: write resolved geometry
+                    // directly without round-tripping through solver stack & L2 cache hashing.
+                    const c_meta = store.meta[c_idx];
+                    const c_hot = store.styles[c_idx];
+                    if (c_meta.child_len() == 0 and !c_meta.has_measure() and
+                        c_hot.cold_index == .none and c_hot.flow_flags.pad_pct_mask == 0)
+                    {
+                        if (c_meta.is_dirty()) {
+                            store.solved_nodes_last_frame += 1;
+                            store.meta[c_idx].set_flag(store_mod.SlotMeta.FLAG_DIRTY, false);
+                        }
+                        store.unrounded_pos[c_idx] = .{ item.pos_x, item.pos_y };
+                        store.unrounded_size[c_idx] = .{ kw, kh };
+                        store.unrounded_inset[c_idx] = .{
+                            @max(0, @as(f32, @floatCast(c_hot.pad_f16[0]))),
+                            @max(0, @as(f32, @floatCast(c_hot.pad_f16[2]))),
+                            @max(0, @as(f32, @floatCast(c_hot.pad_f16[1]))),
+                            @max(0, @as(f32, @floatCast(c_hot.pad_f16[3]))),
+                        };
+                        store.box_extras[c_idx] = .{
+                            .content_width = kw,
+                            .content_height = kh,
+                            .first_baseline = std.math.nan(f32),
+                            .flags = 0,
+                        };
+                        state.content_w = @max(state.content_w, item.pos_x + kw + state.inset[2]);
+                        state.content_h = @max(state.content_h, item.pos_y + kh + state.inset[3]);
+                        continue;
+                    }
+
+                    const child_input: LayoutInput = .{
+                        .known_width = kw,
+                        .known_height = kh,
+                        .parent_width = inner_w,
+                        .parent_height = inner_h,
+                        .avail_width = .{ .definite = kw },
+                        .avail_height = .{ .definite = kh },
+                        .run_mode = .perform_layout,
+                    };
+                    if (store.probe_node_cache(item.slot, child_input)) |out| {
+                        store.unrounded_pos[c_idx] = .{ item.pos_x, item.pos_y };
+                        const c_ov_x = if (state.is_row)
+                            item.overflow_main
+                        else
+                            item.overflow_cross;
+                        const c_ov_y = if (state.is_row)
+                            item.overflow_cross
+                        else
+                            item.overflow_main;
+                        const ext_w = if (c_ov_x == .visible)
+                            @max(out.width, out.content_width)
+                        else
+                            out.width;
+                        const ext_h = if (c_ov_y == .visible)
+                            @max(out.height, out.content_height)
+                        else
+                            out.height;
+                        state.content_w = @max(
+                            state.content_w,
+                            item.pos_x + ext_w + state.inset[2],
+                        );
+                        state.content_h = @max(
+                            state.content_h,
+                            item.pos_y + ext_h + state.inset[3],
+                        );
+                        if (std.math.isNan(item.first_baseline)) {
+                            item.first_baseline = out.first_baseline;
+                        }
+                        continue;
+                    }
+
+                    state.child_oof_base = store.scratch.oof_len;
 
                     return .{
                         .push_child = .{
                             .slot = item.slot,
-                            .input = .{
-                                .known_width = kw,
-                                .known_height = kh,
-                                .parent_width = inner_w,
-                                .parent_height = inner_h,
-                                .avail_width = .{ .definite = kw },
-                                .avail_height = .{ .definite = kh },
-                                .run_mode = .perform_layout,
-                            },
+                            .input = child_input,
                             .is_containing_block = is_cb(store, item.slot),
+                            .cache_checked = true,
                         },
                     };
                 }
-
                 // All in-flow children done: enqueue direct absolute children.
-                const children = store.children_of(slot);
-                for (children) |c_slot| {
-                    if (store.meta[c_slot.idx()].is_display_none()) continue;
-                    if (store.styles[c_slot.idx()].box_flags.position != .absolute) continue;
-                    if (store.scratch.oof_len >= store.scratch.oof_queue.len) {
-                        return error.CapacityExceeded;
+                if (state.has_abs_children) {
+                    const children = store.children_of(slot);
+                    for (children) |c_slot| {
+                        if (store.meta[c_slot.idx()].is_display_none()) continue;
+                        if (store.styles[c_slot.idx()].box_flags.position != .absolute) continue;
+                        if (store.scratch.oof_len >= store.scratch.oof_queue.len) {
+                            return error.CapacityExceeded;
+                        }
+                        store.scratch.oof_queue[store.scratch.oof_len] = .{
+                            .slot = c_slot,
+                            .parent_offset_x = 0,
+                            .parent_offset_y = 0,
+                            .static_local_x = state.inset[0],
+                            .static_local_y = state.inset[1],
+                        };
+                        store.scratch.oof_len += 1;
                     }
-                    store.scratch.oof_queue[store.scratch.oof_len] = .{
-                        .slot = c_slot,
-                        .parent_offset_x = 0,
-                        .parent_offset_y = 0,
-                        .static_local_x = state.inset[0],
-                        .static_local_y = state.inset[1],
-                    };
-                    store.scratch.oof_len += 1;
                 }
 
                 const cw = @max(state.final_w, state.content_w);
@@ -785,7 +1147,7 @@ fn resolve_lines_and_flex_lengths(
     state: *FlexState,
     main_inset: f32,
     cross_inset: f32,
-) StoreError!void {
+) StoreError!bool {
     const items = store.scratch.flex_items[state.items_start..state.items_end];
     for (items) |*item| {
         item.hyp_main_size = intr.clamp_min_max(item.flex_base_size, item.min_main, item.max_main);
@@ -872,12 +1234,12 @@ fn resolve_lines_and_flex_lengths(
         else
             intr.clamp_min_max(hyp_sum, min_inner_main, max_inner_main);
 
-        resolve_flexible_lengths_line(line_items, line_target, gaps);
-
-        var resolved_sum: f32 = gaps;
-        for (line_items) |it| {
-            resolved_sum += it.target_main_size + it.margin_main_start + it.margin_main_end;
-        }
+        const resolved_sum = resolve_flexible_lengths_line(
+            line_items,
+            line_target,
+            gaps,
+            hyp_sum,
+        );
         max_line_main = @max(max_line_main, resolved_sum);
     }
 
@@ -887,9 +1249,9 @@ fn resolve_lines_and_flex_lengths(
         intr.clamp_min_max(max_line_main, min_inner_main, max_inner_main);
 
     // Prepare which items need Stage 3 (`measure_cross`).
+    var any_needs_cross = false;
     for (items) |*item| {
-        const c_meta = store.meta[item.slot.idx()];
-        const is_empty_leaf = c_meta.child_len() == 0 and !c_meta.has_measure();
+        const is_empty_leaf = item.is_empty_leaf;
         const needs_baseline = state.is_row and
             item.align_self == .baseline and
             !item.cross_auto_start and !item.cross_auto_end and
@@ -897,6 +1259,7 @@ fn resolve_lines_and_flex_lengths(
 
         if (needs_baseline) {
             item.needs_cross_measure = true;
+            any_needs_cross = true;
             continue;
         }
 
@@ -958,15 +1321,18 @@ fn resolve_lines_and_flex_lengths(
         }
 
         item.needs_cross_measure = true;
+        any_needs_cross = true;
     }
+    return any_needs_cross;
 }
 
 /// CSS Flexbox §9.7 iterative freeze-and-redistribute loop (guaranteed <= N+1 iterations).
-fn resolve_flexible_lengths_line(line_items: []FlexItem, line_target: f32, gaps: f32) void {
-    var hyp_outer_sum: f32 = gaps;
-    for (line_items) |it| {
-        hyp_outer_sum += it.hyp_main_size + it.margin_main_start + it.margin_main_end;
-    }
+fn resolve_flexible_lengths_line(
+    line_items: []FlexItem,
+    line_target: f32,
+    gaps: f32,
+    hyp_outer_sum: f32,
+) f32 {
     const using_grow = hyp_outer_sum < line_target;
 
     var unfrozen_count: usize = 0;
@@ -1063,6 +1429,11 @@ fn resolve_flexible_lengths_line(line_items: []FlexItem, line_target: f32, gaps:
             break;
         }
     }
+    var resolved_sum: f32 = gaps;
+    for (line_items) |it| {
+        resolved_sum += it.target_main_size + it.margin_main_start + it.margin_main_end;
+    }
+    return resolved_sum;
 }
 
 fn finalize_cross_and_positions(

@@ -205,17 +205,22 @@ pub const ParaCache = struct {
         cache.write_pos = 0;
     }
 
-    /// Supply the window's MeasureState after its frame update. A resize alone retains entries.
-    pub fn fit_from(
+    pub const AdvancesResult = struct {
+        xs: ?[]const f32,
+        evicted: bool = false,
+        outcome: ParaOutcome,
+    };
+
+    /// Returns cached per-byte cumulative advances for `text` (shaping once on miss).
+    /// Returns `null` when `text` is empty or exceeds `PARA_SHAPE_MAX`.
+    pub fn advances(
         cache: *ParaCache,
         state: *const paint.MeasureState,
         fonts: *const font.Fonts,
         label: metrics.LabelType,
         text: []const u8,
-        from_byte: usize,
-        max_width: f32,
         scale: paint.Scale,
-    ) ParaResult {
+    ) AdvancesResult {
         if (cache.generation != state.generation or
             cache.density != scale.density or
             cache.ui != scale.ui)
@@ -225,14 +230,8 @@ pub const ParaCache = struct {
             cache.density = scale.density;
             cache.ui = scale.ui;
         }
-        if (text.len == 0 or from_byte >= text.len or max_width < 0) {
-            return .{ .fit = .{ .len = 0, .width = 0 }, .outcome = .bypass };
-        }
-        if (text.len > PARA_SHAPE_MAX) {
-            return .{
-                .fit = paint.fit_from_uncached(fonts, label, text, from_byte, max_width, scale),
-                .outcome = .bypass,
-            };
+        if (text.len == 0 or text.len > PARA_SHAPE_MAX) {
+            return .{ .xs = null, .outcome = .bypass };
         }
 
         const seed = (@as(u64, @backingInt(label.role)) << 8) | @backingInt(label.style);
@@ -250,9 +249,8 @@ pub const ParaCache = struct {
                 std.meta.eql(entry.label, label) and
                 std.mem.eql(u8, cache.bytes[entry.offset..][0..entry.len], text))
             {
-                const xs_slice = cache.xs[entry.offset..][0..entry.len];
                 return .{
-                    .fit = fit_from_xs(text, xs_slice, from_byte, max_width),
+                    .xs = cache.xs[entry.offset..][0..entry.len],
                     .outcome = .hit,
                 };
             }
@@ -299,9 +297,41 @@ pub const ParaCache = struct {
         };
         cache.insert_into_table(home, slot);
         return .{
-            .fit = fit_from_xs(text, xs_slice, from_byte, max_width),
+            .xs = xs_slice,
             .evicted = evicted,
             .outcome = .miss,
+        };
+    }
+
+    /// Supply the window's MeasureState after its frame update. A resize alone retains entries.
+    pub fn fit_from(
+        cache: *ParaCache,
+        state: *const paint.MeasureState,
+        fonts: *const font.Fonts,
+        label: metrics.LabelType,
+        text: []const u8,
+        from_byte: usize,
+        max_width: f32,
+        scale: paint.Scale,
+    ) ParaResult {
+        if (text.len == 0 or from_byte >= text.len or max_width < 0) {
+            return .{ .fit = .{ .len = 0, .width = 0 }, .outcome = .bypass };
+        }
+        if (text.len > PARA_SHAPE_MAX) {
+            return .{
+                .fit = paint.fit_from_uncached(fonts, label, text, from_byte, max_width, scale),
+                .outcome = .bypass,
+            };
+        }
+        const adv = cache.advances(state, fonts, label, text, scale);
+        const xs_slice = adv.xs orelse return .{
+            .fit = paint.fit_from_uncached(fonts, label, text, from_byte, max_width, scale),
+            .outcome = .bypass,
+        };
+        return .{
+            .fit = fit_from_xs(text, xs_slice, from_byte, max_width),
+            .evicted = adv.evicted,
+            .outcome = adv.outcome,
         };
     }
 

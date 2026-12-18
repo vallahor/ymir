@@ -15,9 +15,9 @@ pub const Error = error{ OutOfMemory, CaptureFull };
 fn write_tree(ctx: *const Context, w: *Writer, index: ?*Index, profile: bool) Writer.Error!void {
     std.debug.assert(!ctx.in_frame);
     const clay = @import("clay.zig");
-    const previous = clay.Clay_GetCurrentContext();
-    clay.Clay_SetCurrentContext(ctx.clay_context);
-    defer clay.Clay_SetCurrentContext(previous);
+    const previous = if (ctx.options.backend == .clay) clay.Clay_GetCurrentContext() else null;
+    if (ctx.options.backend == .clay) clay.Clay_SetCurrentContext(ctx.clay_context);
+    defer if (ctx.options.backend == .clay) clay.Clay_SetCurrentContext(previous);
     try w.print("{{\"duplicate_ids\":{d},\"elements\":[", .{ctx.duplicate_ids});
     for (ctx.data.items, 0..) |*data, i| {
         if (i != 0) try w.writeByte(',');

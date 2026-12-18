@@ -262,7 +262,7 @@ pub fn closed(ctx: *Context, id: Id) void {
     if (row.id != id) return;
     assert(ctx.views.active_depth == 0 or
         ctx.views.active_stack[ctx.views.active_depth - 1] != slot);
-    if (ctx.clay_error == null)
+    if (ctx.options.backend == .clay and ctx.clay_error == null)
         ymui_clay_intrinsic(id.clay_id().id, &row.intrinsic, row.mode == .replay);
     ctx.views.closing_depth -= 1;
 }
@@ -320,10 +320,17 @@ fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error
     }
     ctx.tabs.stops.appendSliceAssumeCapacity(s.stops[0..s.count.stops]);
     const marker = @import("id.zig").make(row.id, @src(), .none);
-    clay.Clay__OpenElementWithId(marker.clay_id());
-    const token = @as(usize, @backingInt(slot)) + 1;
-    clay.Clay__ConfigureOpenElementPtr(&.{ .custom = .{ .custom_data = @ptrFromInt(token) } });
-    clay.Clay__CloseElement();
+    switch (ctx.options.backend) {
+        .levi => ctx.open_view_marker(marker, @backingInt(slot), row.intrinsic[0]),
+        .clay => {
+            clay.Clay__OpenElementWithId(marker.clay_id());
+            const token = @as(usize, @backingInt(slot)) + 1;
+            clay.Clay__ConfigureOpenElementPtr(&.{
+                .custom = .{ .custom_data = @ptrFromInt(token) },
+            });
+            clay.Clay__CloseElement();
+        },
+    }
 }
 
 /// Expand in Clay order, inside the current clip and before the row's border.
@@ -331,7 +338,13 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
     if (source.command_type != .custom or source.user_data != null) return false;
     const token = @intFromPtr(source.render_data.custom.custom_data);
     if (token == 0 or token > VIEWS_MAX) return false;
-    const row = &ctx.views.rows[token - 1];
+    return draw_marker_slot(ctx, @intCast(token - 1));
+}
+
+/// Expand a replayed view slot directly (shared by Clay and Levi emitters).
+pub fn draw_marker_slot(ctx: *Context, slot_index: u8) context.Error!bool {
+    if (slot_index >= VIEWS_MAX) return false;
+    const row = &ctx.views.rows[slot_index];
     assert(row.mode == .replay);
     const box = ctx.clay_box(row.id) orelse return true;
     const s = &row.snapshot;
@@ -477,5 +490,13 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
         row.live = row.live or ctx.pointer_in(box);
         row.valid = true;
         row.box = box;
+        if (ctx.options.backend == .levi) {
+            const raw = ctx.unrounded_size_of(row.id) orelse metrics.Size{
+                .width = box.width,
+                .height = box.height,
+            };
+            row.intrinsic[0] = .{ .width = raw.width, .height = raw.height };
+            row.intrinsic[1] = row.intrinsic[0];
+        }
     }
 }

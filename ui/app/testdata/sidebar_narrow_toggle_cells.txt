@@ -15,24 +15,24 @@ text 2,1 6x1 role=ui color=muted "Search"
 text 8,1 1x1 role=ui color=muted "◉" icon=eye
 text 9,1 1x1 role=ui color=muted "⊞" icon=folder_plus
 text 10,1 1x1 role=ui color=muted "✎" icon=square_pen
-scissor_start 0,2 11x7
-rectangle 0,2 11x4 color=background radius=round
+scissor_start 0,2 7x7
+rectangle 0,2 7x4 color=background radius=round
 text 0,2 1x1 role=ui color=muted "▱" icon=oct_folder
-scissor_start 2,2 7x1
+scissor_start 2,2 3x1
 text 2,2 8x1 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 10,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
+text 6,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 text 2,3 1x1 role=ui color=accent "△" icon=pyramid
-scissor_start 4,3.5 0x0
+scissor_start 4,3 0x1
 scissor_end 0,0 0x0
 text 5,3 7x1 role=small color=accent "running"
-rectangle 0,4 11x1 color=selection radius=round tag=session_1
+rectangle 0,4 7x1 color=selection radius=round tag=session_1
 text 2,4 1x1 role=ui color=focus "●"
-scissor_start 4,4.5 2x0
+scissor_start 3,4 0x1
 scissor_end 0,0 0x0
-text 7,4 4x1 role=small color=faint "idle"
+text 4,4 4x1 role=small color=faint "idle"
 text 2,5 1x1 role=ui color=warning "△" icon=pyramid
-scissor_start 4,5.5 0x0
+scissor_start 4,5 0x1
 scissor_end 0,0 0x0
 text 5,5 11x1 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
