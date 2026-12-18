@@ -467,8 +467,8 @@ pub const Config = struct {
     usage_recorder: usage_ledger.UsageRecorder = .none,
     /// Optional subagent run id included in `usage_ledger` dedupe keys.
     usage_run_id: []const u8 = "",
-    /// Opt-in isolated storage for Antigravity (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, `--app-data-dir`,
-    /// `GEMINI_HOME`). Default `false` preserves macOS Keychain login.
+    /// Opt-in isolated storage for Antigravity (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`,
+    /// `--app-data-dir`, `GEMINI_HOME`). Default `false` preserves OS keyring login.
     isolated_storage: bool = false,
     /// Optional L4 child seam override for deterministic unit/integration tests.
     test_child_ops: ?Session.ChildOps = null,
@@ -4244,7 +4244,7 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
             .db_sql =
             \\CREATE TABLE steps (id INTEGER PRIMARY KEY, step_type INTEGER, data BLOB);
             \\INSERT INTO steps (step_type, data)
-            \\VALUES (17, CAST('API error (attempt 1): stream reading error: unexpected EOF' AS BLOB));
+            \\VALUES (17, CAST('API error: stream reading error: unexpected EOF' AS BLOB));
             ,
             .send_text = false,
             .expect_failure = true,

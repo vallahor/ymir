@@ -25,7 +25,8 @@ pub const SESSION_UPDATE_TEXT_MAX_BYTES: usize = 256 * 1024;
 pub const CONVERSATION_LOST_ERROR =
     "Antigravity: conversation not found; a new conversation starts.";
 pub const INLINE_MEDIA_BUDGET_ERROR =
-    "Antigravity: conversation exceeded the 24 MiB inline media limit; a fresh conversation starts.";
+    "Antigravity: conversation exceeded the 24 MiB inline media limit; " ++
+    "a fresh conversation starts.";
 
 const AUTH_REQUIRED_CODE: i64 = -32000;
 const RESOURCE_NOT_FOUND_CODE: i64 = -32002;
@@ -1180,10 +1181,15 @@ fn format_quota_error(arena: Allocator, info: QuotaErrorInfo) Allocator.Error![]
 
 /// Parses 429 quota error details from either HTTP JSON bodies (`"reason": "QUOTA_EXHAUSTED"`,
 /// `"quotaResetTimeStamp": "...Z"`) or Go map strings (`reason:QUOTA_EXHAUSTED`).
+const QuotaReason = enum {
+    QUOTA_EXHAUSTED,
+    RESOURCE_EXHAUSTED,
+};
+
 fn parse_quota_error(text: []const u8) ?QuotaErrorInfo {
     const reason = extract_kv_token(text, "reason");
     const is_quota_reason = if (reason) |r|
-        std.mem.eql(u8, r, "QUOTA_EXHAUSTED") or std.mem.eql(u8, r, "RESOURCE_EXHAUSTED")
+        std.meta.stringToEnum(QuotaReason, r) != null
     else
         false;
     const reset_ts = extract_kv_token(text, "quotaResetTimeStamp") orelse "";
@@ -2334,7 +2340,8 @@ test "wire_acp: 429 quota error in JSON or Go-map body preserves reset timestamp
         want_substr: []const u8,
     }{
         .{
-            .msg = "HTTP 429: {\"error\":{\"code\":429,\"details\":[{\"reason\":\"QUOTA_EXHAUSTED\"," ++
+            .msg = "HTTP 429: {\"error\":{\"code\":429,\"details\":[" ++
+                "{\"reason\":\"QUOTA_EXHAUSTED\"," ++
                 "\"metadata\":{\"quotaResetTimeStamp\":\"2026-12-18T06:00:00Z\"}}]}}",
             .want_resets_at = 1797573600,
             .want_substr = "2026-12-18T06:00:00Z",
@@ -2346,7 +2353,8 @@ test "wire_acp: 429 quota error in JSON or Go-map body preserves reset timestamp
             .want_substr = "2026-12-18T06:00:00Z",
         },
         .{
-            .msg = "API error 429: map[reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2026-12-18T06:00:00Z]",
+            .msg = "API error 429: map[reason:QUOTA_EXHAUSTED " ++
+                "quotaResetTimeStamp:2026-12-18T06:00:00Z]",
             .want_resets_at = 1797573600,
             .want_substr = "2026-12-18T06:00:00Z",
         },
@@ -2375,7 +2383,11 @@ test "wire_acp: 429 quota error in JSON or Go-map body preserves reset timestamp
         const prompt_id = adapter.next_id;
 
         var err_line: std.ArrayList(u8) = .empty;
-        try err_line.print(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603,\"message\":", .{prompt_id});
+        try err_line.print(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603,\"message\":",
+            .{prompt_id},
+        );
         try wire.append_json_string(&err_line, arena, tc.msg);
         try err_line.appendSlice(arena, "}}");
 
@@ -2406,7 +2418,10 @@ test "wire_acp: inline media budget exceeded opens a fresh session and surfaces 
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-media-old\"}}",
     );
 
-    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "inspect next image" }} } });
+    _ = try adapter.encode(
+        arena,
+        .{ .prompt = .{ .blocks = &.{.{ .text = "inspect next image" }} } },
+    );
     const prompt_id = adapter.next_id;
 
     const out = try adapter.decode(
@@ -2439,7 +2454,7 @@ test "wire_acp: inline media budget exceeded opens a fresh session and surfaces 
     try testing.expectEqual(@as(usize, 1), ready_out.events.len);
     try testing.expectEqualStrings("s-media-new", ready_out.events[0].ready.session_id);
 }
-test "wire_acp: live config_option_update learns per-model thinking levels and keeps desired level" {
+test "wire_acp: config_option_update learns thinking levels and keeps desired level" {
     var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
     defer adapter.deinit();
 
