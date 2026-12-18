@@ -976,7 +976,14 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
         };
         // Custom paint can add its own clips. Only this loop sees frame command boundaries.
         if (@hasDecl(Target, "frame_scissor")) switch (command.kind) {
-            .scissor_start, .scissor_end => target.frame_scissor(),
+            .scissor_start, .scissor_end => {
+                const Ret = @typeInfo(@TypeOf(Target.frame_scissor)).@"fn".return_type.?;
+                if (@typeInfo(Ret) == .error_union) {
+                    try target.frame_scissor();
+                } else {
+                    target.frame_scissor();
+                }
+            },
             else => {},
         };
         switch (command.kind) {

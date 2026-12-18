@@ -1731,10 +1731,10 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        pub fn frame_scissor(p: *P) void {
-            // Called between dispatches only: no GPU shape waits to be drawn.
-            if (comptime has_gpu_batch) assert(p.gpu_run.len == 0);
-            if (@hasDecl(Backend, "frame_scissor")) p.backend.frame_scissor();
+        pub fn frame_scissor(p: *P) Error!void {
+            if (!@hasDecl(Backend, "frame_scissor")) return;
+            try p.flush_gpu();
+            p.backend.frame_scissor();
         }
 
         /// A clip is the box inside the clip around it.

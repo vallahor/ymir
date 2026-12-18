@@ -2424,3 +2424,130 @@ test "gui paint: GPU linear/radial gradients and SDF shape conversion with fallb
         .stroke = RED,
     }, &line_pts, 1));
 }
+test "gui paint: GPU batch flushes cleanly across frame_scissor and scissor boundaries" {
+    const gpu_shapes = @import("gpu_shapes.zig");
+    const BatchProbe = struct {
+        const Self = @This();
+        pub const Error = error{OutOfMemory};
+        const Event = enum { batch, clip, frame_scissor };
+
+        events: std.ArrayList(Event) = .empty,
+        batch_sizes: std.ArrayList(usize) = .empty,
+
+        fn deinit(b: *Self) void {
+            b.events.deinit(gpa);
+            b.batch_sizes.deinit(gpa);
+        }
+
+        pub fn gpu_active(_: *const Self) bool {
+            return true;
+        }
+
+        pub fn gpu_shape(_: *Self, _: gpu_shapes.Cmd, _: PixelRect) Error!void {
+            unreachable;
+        }
+
+        pub fn gpu_shape_batch(
+            b: *Self,
+            cmds: []const gpu_shapes.Cmd,
+            _: []const PixelRect,
+        ) Error!void {
+            try b.events.append(gpa, .batch);
+            try b.batch_sizes.append(gpa, cmds.len);
+        }
+
+        pub fn frame_scissor(b: *Self) void {
+            b.events.append(gpa, .frame_scissor) catch unreachable;
+        }
+
+        pub fn fill(_: *Self, _: PixelRect, _: Rgba) Error!void {}
+        pub fn clip(b: *Self, _: ?PixelRect) Error!void {
+            try b.events.append(gpa, .clip);
+        }
+        pub fn flush(_: *Self) Error!void {}
+        pub fn upload(_: *Self, _: *const font.Atlas, _: font.Area) Error!void {}
+        pub fn image(_: *Self, _: font.Area, _: PixelRect, _: Rgba) Error!void {}
+    };
+
+    const NoHookBatchProbe = struct {
+        const Self = @This();
+        pub const Error = error{OutOfMemory};
+
+        batches: usize = 0,
+        shapes: usize = 0,
+        clips: usize = 0,
+
+        pub fn gpu_active(_: *const Self) bool {
+            return true;
+        }
+
+        pub fn gpu_shape(_: *Self, _: gpu_shapes.Cmd, _: PixelRect) Error!void {
+            unreachable;
+        }
+
+        pub fn gpu_shape_batch(
+            b: *Self,
+            cmds: []const gpu_shapes.Cmd,
+            _: []const PixelRect,
+        ) Error!void {
+            b.batches += 1;
+            b.shapes += cmds.len;
+        }
+
+        pub fn fill(_: *Self, _: PixelRect, _: Rgba) Error!void {}
+        pub fn clip(b: *Self, _: ?PixelRect) Error!void {
+            b.clips += 1;
+        }
+        pub fn flush(_: *Self) Error!void {}
+        pub fn upload(_: *Self, _: *const font.Atlas, _: font.Area) Error!void {}
+        pub fn image(_: *Self, _: font.Area, _: PixelRect, _: Rgba) Error!void {}
+    };
+
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+
+    const blue: Rgba = .{ .r = 20, .g = 80, .b = 220, .a = 200 };
+    const commands = [_]Command{
+        .{
+            .box = .{ .x = 10, .y = 10, .width = 80, .height = 30 },
+            .kind = .{ .rectangle = .{ .color = blue, .radius = 8 } },
+        },
+        .{
+            .box = .{ .x = 0, .y = 0, .width = 200, .height = 200 },
+            .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
+        },
+        .{
+            .box = .{ .x = 20, .y = 50, .width = 80, .height = 30 },
+            .kind = .{ .rectangle = .{ .color = RED, .radius = 8 } },
+        },
+        .{
+            .box = .{ .x = 0, .y = 0, .width = 200, .height = 200 },
+            .kind = .scissor_end,
+        },
+    };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
+
+    var hook_probe: BatchProbe = .{};
+    defer hook_probe.deinit();
+    try paint.paint(&frame, &hook_probe, fixture.resources(), scale_of(2), RED);
+    try std.testing.expectEqualSlices(BatchProbe.Event, &.{
+        .batch,
+        .frame_scissor,
+        .clip,
+        .batch,
+        .frame_scissor,
+        .clip,
+    }, hook_probe.events.items);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, hook_probe.batch_sizes.items);
+
+    var no_hook_probe: NoHookBatchProbe = .{};
+    try paint.paint(&frame, &no_hook_probe, fixture.resources(), scale_of(2), RED);
+    try std.testing.expectEqual(@as(usize, 2), no_hook_probe.batches);
+    try std.testing.expectEqual(@as(usize, 2), no_hook_probe.shapes);
+    try std.testing.expectEqual(@as(usize, 2), no_hook_probe.clips);
+}
