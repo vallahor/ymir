@@ -1,6 +1,6 @@
 # Titan Test Engine — Architecture and API Design (WP4b & WP9b)
 
-Date: 2026-12-18 · Scope: Architecture and Zig 0.18 API design for **WP4b — Test engine core** (`ui/ymui/titan/testing/` plus minimal L0 hooks in `ui/gui/`) and design preview for **WP9b — Test engine rest** (visual golden catalog tools, debug live-window driver, and performance regression suite).
+Date: 2026-12-18 · Scope: Architecture and Zig 0.18 API design for **WP4b — Test engine core** (`ui/ymui/sim.zig`, `ui/ymui/levi/test_harness.zig`, `ui/ymui/titan/testing/`, plus minimal L0 hooks in `ui/gui/`) and design preview for **WP9b — Test engine rest** (visual golden catalog tools, debug live-window driver, and performance regression suite).
 
 ## Sources and Design References Inspected
 
@@ -45,9 +45,10 @@ Date: 2026-12-18 · Scope: Architecture and Zig 0.18 API design for **WP4b — T
 The Titan test engine validates Levi layout, Titan components, themes, animations, caches, and L0 rendering in **seconds** without opening a window, sleeping on a wall clock, or relying solely on opaque pixel diffs. It obeys five repository invariants:
 
 1. **Upward-only layer boundaries (`titan-prompt.md` §2):**
+   - **L1 (`ui/ymui/sim.zig`):** Hosts the shared simulation primitives (`VirtualClock`, `InputDriver`, `InputOp`, `EnvEvent`, `QueuedEnvEvent`, `DragOptions`, `ScrollUnit`, `KeyTransition`, `ThemeMode`, `Contrast`) alongside `ui/ymui/event.zig` and `ui/ymui/testing.zig`. Imports only `std` and L1 `ymui.{event, metrics}` — zero L2/L3/L0 dependency.
    - **L2 (`ui/ymui/levi/`):** Pure layout harness (`ui/ymui/levi/test_harness.zig`) and conformance tests import only `std` and `levi` — zero `ymui.Context`, zero Titan, zero SDL.
-   - **L3 (`ui/ymui/titan/testing/`):** Imports L1 (`ymui`), L2 (`levi`, re-exporting `levi.test_harness` as `titan.testing.layout`), and L3 (`titan`), with zero dependency on L0 (`ui/gui/`, SDL3, `ui/tui/`) or L5 (`ui/app/`).
-   - **L0 (`ui/gui/`):** Runner/test entry points (`headless_run.zig`, `cache_oracle.zig`) import `titan.testing.{input, clock, oracle}`; L0 core platform hooks (`live_driver.zig` in WP9b) operate strictly on L1 `ymui.event.EventList` and opaque window callbacks so L0 library code never imports upward into L3.
+   - **L3 (`ui/ymui/titan/testing/`):** Imports L1 (`ymui`, re-exporting `ymui.sim.VirtualClock` from `titan.testing.clock` and `ymui.sim.{InputDriver, InputOp, EnvEvent, ...}` from `titan.testing.input`), L2 (`levi`, re-exporting `levi.test_harness` as `titan.testing.layout`), and L3 (`titan`), with zero dependency on L0 (`ui/gui/`, SDL3, `ui/tui/`) or L5 (`ui/app/`).
+   - **L0 (`ui/gui/`):** Platform runners and test hooks (`headless_run.zig`, `cache_oracle.zig`, and WP9b `live_driver.zig`) import **only L0 (`gui`) and L1 (`ymui`, including `ymui.sim`)** — never importing upward into L3 `titan.testing`. Full-stack integration tests that pair L0 pixel capture with L3 `titan.testing.oracle` live in top-level test entry points under `ui/tests/` (entry points may import L0 + L3 + L5 per `titan-prompt.md:37,42`).
    - **CLI tools (`tools/`):** Native Zig 0.18 executables (`tools/render_scenes.zig`, `tools/compare_scenes.zig`, `tools/ui_inspect_mcp.zig`) wired into `build.zig` (never Lua or shell scripts).
 2. **No invasive test-only production code (`docs/testing.md:94-114`):**
    - Production modules accept explicit dependencies at construction (`Clock` / `now_ms`, `MeasureCtx`, `EventList`, `FrameHooks`) rather than `if (builtin.is_test)` logic forks or `*_for_test` methods.
@@ -66,6 +67,9 @@ The Titan test engine validates Levi layout, Titan components, themes, animation
 ### 1.2 Directory Layout and Module Graph
 
 ```text
+ui/ymui/
+  sim.zig                     # §4 & §6 Shared L1 VirtualClock + InputDriver + InputOp + EnvEvent (zero L2/L3/L0)
+
 ui/ymui/levi/
   test_harness.zig            # §2 Pure L2 Levi layout harness + FixedFontMeasure (zero L1/L3/SDL)
   conformance_test.zig        # Hand-authored CSS conformance suite (pure L2, no L1/L3/L0)
@@ -75,17 +79,20 @@ ui/ymui/titan/testing/
   root.zig                    # Public namespace re-exports (`titan.testing`, including `pub const layout = levi.test_harness`)
   harness.zig                 # §3 Windowless TestHarness(DS) + FrameSnapshot + Query + NodeView
   diagnostics.zig             # §3 Rich node-path expected-vs-actual diff formatter (*std.Io.Writer)
-  clock.zig                   # §4 VirtualClock + TestScheduler (timers, tasks, seeded PRNG)
+  clock.zig                   # §4 Re-exports `ymui.sim.VirtualClock` + L3 `TestScheduler` (timers, tasks, seeded PRNG)
   motion.zig                  # §5 TimelineSampler + MotionWitnesses + IdleProbe
-  input.zig                   # §6 Unified InputDriver + InputOp + EnvEvent
-  oracle.zig                  # §7 Dual-pass cache oracle (L1-L4), CacheVerifyMode, conformance runner
+  input.zig                   # §6 Re-exports `ymui.sim.{InputDriver, InputOp, EnvEvent, ...}` + L3 token helpers
+  oracle.zig                  # §7 Windowless L1-L4 dual-pass cache oracle, CacheVerifyMode, conformance runner
   story.zig                   # §8.1 Story trait & variant×size×state catalog registration (WP8/WP9b)
   perf.zig                    # §8.3 PerfHarness + baseline JSON comparator (WP9b)
 
 ui/gui/
-  headless_run.zig            # Entry point consuming `titan.testing.input` & `titan.testing.clock.VirtualClock`
-  cache_oracle.zig            # Test entry point extending L0 pixel & damage oracle with `titan.testing.oracle`
-  live_driver.zig             # §8.2 Debug-only L0 in-process window driver hook (WP9b, L1 event contract only)
+  headless_run.zig            # L0 headless runner consuming L1 `ymui.sim.{InputDriver, VirtualClock}` (zero L3 import)
+  cache_oracle.zig            # L0 pixel & damage oracle using L0 `gui` + L1 `ymui.sim` (zero L3 import)
+  live_driver.zig             # §8.2 Debug-only L0 in-process window driver hook (WP9b, L1 `ymui.sim` + `EventList` only)
+
+ui/tests/
+  gui_cache_oracle_test.zig   # Entry-point integration test pairing L0 pixel capture with L3 `titan.testing.oracle`
 
 tools/
   render_scenes.zig           # §8.1 Offscreen PNG catalog renderer + manifest.json (WP9b)
@@ -96,11 +103,12 @@ tools/
 Import direction diagram:
 
 ```text
-L5 ui/app/tests        ──► L3 titan + titan.testing
-GUI entry/test runners ──► L0 gui + L3 titan.testing.{input, clock, oracle}
-L3 titan.testing       ──► L3 titan + L2 levi (+ levi.test_harness) + L1 ymui   (zero SDL / L0)
-L2 levi (+ tests)      ──► L2 levi + std only                                   (zero L1 / L3 / L0)
-tools/                 ──► L0 gui (render_scenes) | std only (compare_scenes, ui_inspect_mcp)
+Entry points (`ui/tests/`, `ymir-gui`) ──► L5 ui/app + L3 titan (+ titan.testing) + L0 gui
+L5 ui/app/tests                        ──► L3 titan + titan.testing (zero L0)
+L3 titan.testing                       ──► L3 titan + L2 levi (+ levi.test_harness) + L1 ymui (+ ymui.sim) (zero L0)
+L2 levi (+ tests)                      ──► L2 levi + std only                                               (zero L1/L3/L0)
+L0 ui/gui/ (`headless_run`, `cache_oracle`, `live_driver`) ──► L0 gui + L1 ymui (+ ymui.sim)                (zero L3)
+tools/                                 ──► L0 gui (render_scenes) | std only (compare_scenes, ui_inspect_mcp)
 ```
 
 ### 1.3 WP4b vs. WP9b Split
@@ -109,9 +117,8 @@ WP4b ships **before** Levi implementation (WP5) and design-system machinery (WP8
 
 | Work Package | `titan-prompt.md` §5.3 Items | Deliverables | Build Steps |
 |---|---|---|---|
-| **WP4b — Test engine core** | #1, #2, #3, #4, #5, #7 | `levi/test_harness.zig`, `titan/testing/{root,harness,diagnostics,clock,motion,input,oracle}.zig`, `headless_run.zig` `InputDriver`/`VirtualClock` adoption, `cache_oracle.zig` extension, 1 real Titan + 1 L4 example test per core kind | `zig build test_levi`, `zig build test_titan`, `zig build test_gui_oracle -Dui=gui` |
+| **WP4b — Test engine core** | #1, #2, #3, #4, #5, #7 | `ymui/sim.zig`, `levi/test_harness.zig`, `titan/testing/{root,harness,diagnostics,clock,motion,input,oracle}.zig`, `headless_run.zig` L1 `ymui.sim` adoption, `cache_oracle.zig` L0 damage extension + `ui/tests/gui_cache_oracle_test.zig`, 1 real Titan + 1 L4 example test per core kind | `zig build test_levi`, `zig build test_titan`, `zig build test_gui_oracle -Dui=gui` |
 | **WP9b — Test engine rest** | #6, #8, #9, #10 | `tools/render_scenes.zig`, `tools/compare_scenes.zig`, per-OS golden baselines, `ui/gui/live_driver.zig`, `tools/ui_inspect_mcp.zig`, `titan/testing/perf.zig` + baselines, full speed-budget enforcement and runner timing summary | `zig build render_scenes`, `zig build compare_scenes`, `zig build test_titan_perf -Doptimize=ReleaseFast`, `zig build ui_inspect_mcp` |
-
 ---
 
 ## 2. Pure Layout Test Harness (§5.3 #1)
@@ -284,7 +291,7 @@ Instead of testing components only through flat command-line text dumps (`ui/ymu
   1. **Layout & geometry (Levi):** `rect` (snapped logical rect), `unrounded_rect`, `content_size`, `clip_rect` (intersection of active scissor/clip stack), `visible` (`clip_rect` intersection is non-empty and not `display: none` or `opacity == 0`), `clipped` (`rect` extends outside `clip_rect`), `z_index`.
   2. **Interaction & focus (L1 `Context` & `focus.zig`):** `focused`, `focus_visible`, `hovered`, `pressed`, `hit_testable` (present in top hit zone at its visible center without being occluded by a higher-z `Occluder`).
   3. **Accessibility (`ui/ymui/a11y.zig`):** `role: a11y.Role`, `name: []const u8`, `value: []const u8`, `a11y_state: a11y.State` (`on`, `selected`, `disabled`, `focused`, `expanded`, `invalid`).
-  4. **Visual provenance (`docs/design/titan-design-system.md:1378-1391`):** `component`, `recipe`, `variant`, `size`, `part`, `interaction_state`, `fill_token`, `text_token`, `border_token`, `radius_token`, `resolved_bg: Color`, `resolved_fg: Color`, `cached_by_subtree: ?Id`, `source: std.lang.SourceLocation`.
+  4. **Visual provenance & resolved paint (`docs/design/titan-design-system.md:1378-1391`):** Carries `provenance: titan.Provenance` verbatim (`element_id`, `component`, `variant`, `size`, `part`, `state: InteractionState`, `fill_token`, `text_token`, `border_token`, `radius_token`, `source`, `cached_by_subtree`), plus three frame-joined fields materialized onto `NodeView` from the recipe table and emitted `ymui.command.Command` stream: `recipe: []const u8` (recipe name registered for `component`), `resolved_bg: ?ymui.command.Color`, and `resolved_fg: ?ymui.command.Color`.
 
 ### 3.2 Zig 0.18 Query & Assertion API
 
@@ -329,6 +336,12 @@ pub const NodeView = struct {
     name: []const u8,
     value: []const u8,
     a11y_state: ymui.a11y.State,
+    /// Recipe name joined from the design system's recipe registry for `provenance.component`.
+    recipe: []const u8,
+    /// Resolved paint colors joined from the element's emitted `Command` records (null if unpainted).
+    resolved_bg: ?ymui.command.Color,
+    resolved_fg: ?ymui.command.Color,
+    /// Exact inspector provenance record (`docs/design/titan-design-system.md:1378-1391`).
     provenance: titan.Provenance,
 };
 
@@ -384,12 +397,13 @@ pub const HarnessOptions = struct {
 pub fn TestHarness(comptime DS: type) type {
     return struct {
         const Self = @This();
+        pub const FrameFn = *const fn (ctx: *titan.Context(DS)) anyerror!void;
 
         gpa: std.mem.Allocator,
         ctx: *titan.Context(DS),
-        clock: clock_mod.VirtualClock,
+        clock: ymui.sim.VirtualClock,
         scheduler: clock_mod.TestScheduler,
-        input: input_mod.InputDriver,
+        input: ymui.sim.InputDriver,
         font: titan.levi.test_harness.FixedFontMeasure,
         snapshot_arena: std.heap.ArenaAllocator,
         last_snapshot: ?FrameSnapshot = null,
@@ -410,15 +424,39 @@ pub fn TestHarness(comptime DS: type) type {
             self.* = undefined;
         }
 
-        /// Executes exactly one frame with currently queued input and updates `last_snapshot`.
-        pub fn frame(self: *Self, build_fn: anytype) !FrameSnapshot {
+        /// Executes exactly one stateless frame with currently queued input, syncs `end_observed`
+        /// (`refresh` / `wake_at_ms`) into `scheduler` (§4.1 #3), and updates `last_snapshot`.
+        pub fn frame(self: *Self, build_fn: FrameFn) !FrameSnapshot {
             _ = .{ self, build_fn };
             unreachable;
         }
 
-        /// Pumps frames and due timers until no refresh or ready task remains.
-        pub fn settle(self: *Self, build_fn: anytype, max_frames: u32) !u32 {
+        /// Executes one frame with caller-owned typed state (no `anytype`, no stored callback).
+        pub fn frame_with(
+            self: *Self,
+            comptime State: type,
+            state: *State,
+            build_fn: *const fn (ctx: *titan.Context(DS), state: *State) anyerror!void,
+        ) !FrameSnapshot {
+            _ = .{ self, state, build_fn };
+            unreachable;
+        }
+
+        /// Pumps stateless frames and due scheduler tasks until quiescent or `max_frames` is reached.
+        pub fn settle(self: *Self, build_fn: FrameFn, max_frames: u32) !u32 {
             _ = .{ self, build_fn, max_frames };
+            unreachable;
+        }
+
+        /// Pumps stateful frames and due scheduler tasks until quiescent or `max_frames` is reached.
+        pub fn settle_with(
+            self: *Self,
+            comptime State: type,
+            state: *State,
+            build_fn: *const fn (ctx: *titan.Context(DS), state: *State) anyerror!void,
+            max_frames: u32,
+        ) !u32 {
+            _ = .{ self, state, build_fn, max_frames };
             unreachable;
         }
 
@@ -499,20 +537,29 @@ When `one(q)` fails with `error.NotFound`, `diagnostics.zig` prints the query pr
 
 ### 4.1 Design Principles
 
-Today, time is fragmented across `ui/ymui/testing.zig:250` (`Testing.clock_ms += frame_ms`) and `ui/gui/headless_run.zig:255-341` (`Screen.Clock` union), neither of which models pending timers, background tasks, or randomized task interleavings. Following the deterministic scheduling architecture of GPUI (`gpui_scheduler/src/test_scheduler.rs:34,438-447,718`) and `HeadlessEmbed::frame(dt)` (`rune-embed/src/headless.rs:168`), Titan introduces one shared `VirtualClock` + `TestScheduler` used across unit tests, `TestHarness`, and scripted `headless_run.zig`.
+Today, time is fragmented across `ui/ymui/testing.zig:250` (`Testing.clock_ms += frame_ms`) and `ui/gui/headless_run.zig:255-341` (`Screen.Clock` union), neither of which models pending timers, background tasks, or randomized task interleavings. Following the deterministic scheduling architecture of GPUI (`gpui_scheduler/src/test_scheduler.rs:34,438-447,718`) and `HeadlessEmbed::frame(dt)` (`rune-embed/src/headless.rs:168`), Titan introduces a shared L1 `VirtualClock` (`ui/ymui/sim.zig`) paired with an L3 `TestScheduler` (`ui/ymui/titan/testing/clock.zig`) used across unit tests, `TestHarness`, and scripted `headless_run.zig`.
 
 1. **Zero real sleeps:** Time advances **only** when the test explicitly calls `advance(ms)`, `advance_ns(ns)`, `advance_to_next_timer()`, or `step_frame(dt_ms)`.
-2. **Chronological timer draining:** Advancing `clock` by `500 ms` does **not** jump straight to `t + 500` if a tooltip timer expires at `t + 300 ms` or a debounce fires at `t + 150 ms` — `advance` pops and executes every timer in exact expiration order, advancing `clock` to each timer's exact timestamp before running its callback (matching `test_scheduler.rs:447-465`), then finally lands at `t + 500 ms`.
-3. **Frame wakeup unification:** `ymui.Context.wake_at(due_ms, src)` (`ui/ymui/context.zig:1451-1460`) and `ctx.refresh(src)` (`:1425-1434`) register deadlines directly with `TestScheduler`, so `advance_to_next_timer()` wakes up for animations, caret blinks, tooltip delays, and debounced callbacks identically.
-4. **Seeded PRNG task interleavings:** Equal-priority ready tasks (or timers sharing the same expiration timestamp) are popped in deterministic pseudo-random order using `std.Random.DefaultPrng.init(seed)` when `randomize_order = true`. Any failure prints `seed=0x{x}` so flaky interleavings reproduce 100% reliably via `-Dtest-seed=...` or passing `.seed = ...` in `HarnessOptions`.
+2. **Chronological timer draining:** Advancing `clock` by `500 ms` does **not** jump straight to `t + 500` if a tooltip timer expires at `t + 300 ms` or a debounce fires at `t + 150 ms` — the scheduler always drains ready items in strict `(due_ns, priority, seq)` order (even if `VirtualClock` was stepped past several deadlines via `step_frame` or `advance_ms`), advances `clock` to each timer's exact `due_ns`, and exposes `item.due_ns` as the firing timestamp (matching `test_scheduler.rs:447-465`), then finally lands at `t + 500 ms`.
+3. **Frame wakeup unification across L1 -> L3 (no upward import from L1 `Context`):** L1 `ymui.Context` (`ui/ymui/context.zig:499-500,1425-1460`) never imports or calls L3 `TestScheduler`; it only records `ctx.refresh_source` (via `ctx.refresh(src)`) and `ctx.wake_at_ms` (via `ctx.wake_at(time_ms, src)`, plus `ctx.wake_source: ?std.lang.SourceLocation` added in WP4b) and surfaces them in `Context.end_observed` (`ui/ymui/context.zig:2051-2052`). After every frame, `TestHarness` inspects `observed.refresh` and `observed.wake_at_ms` and schedules (replacing any prior pending `.frame_wake`) a `.frame_wake` item on `TestScheduler`: `delay_ns = 0` when `observed.refresh != null`, or `due_ns = wake_at_ms * std.time.ns_per_ms` when `observed.wake_at_ms != null`. `advance_to_next_timer()` therefore wakes up for animations, caret blinks, tooltip delays, and debounced callbacks identically while preserving strict layer isolation.
+4. **Seeded PRNG task interleavings:** Ready items sharing the exact same `(due_ns, priority)` are popped in strict FIFO `seq` order by default, or in deterministic pseudo-random order using `std.Random.DefaultPrng.init(seed)` when `randomize_order = true`. Any failure prints `seed=0x{x}` so flaky interleavings reproduce 100% reliably via `-Dtest-seed=...` or passing `.seed = ...` in `HarnessOptions`.
+5. **Data-layout & steady-state invariants (D4, C2, M3):** `ScheduledItem` stores pure value fields (`kind: TaskKind`, `payload: PayloadIdx`) with zero stored pointers or callbacks (`*anyopaque` / function pointers); `TestScheduler` stores no `*VirtualClock` field and instead receives `clock: *VirtualClock` per call. `pending` is bounded by `SchedulerConfig.max_pending` and pre-reserved in `init` so steady-state `schedule()` performs zero heap allocations (`appendAssumeCapacity`).
 
-### 4.2 Zig 0.18 API (`ui/ymui/titan/testing/clock.zig`)
+### 4.2 Zig 0.18 API (L1 `ui/ymui/sim.zig` + L3 `ui/ymui/titan/testing/clock.zig`)
+
+`VirtualClock` lives in **L1 `ui/ymui/sim.zig`** (shared directly by `ui/gui/headless_run.zig` and re-exported by `ui/ymui/titan/testing/clock.zig`) with the exact non-zero origin `1_000_000 ms` (`1_000_000_000_000 ns`) from `ui/gui/headless_run.zig:91` so adopting the shared clock never shifts scripted timers or golden captures:
 
 ```zig
+// In L1: ui/ymui/sim.zig (re-exported by ui/ymui/titan/testing/clock.zig)
 const std = @import("std");
 
+/// Non-zero virtual clock origin matching `ui/gui/headless_run.zig:91` (`VIRTUAL_CLOCK_START_MS`)
+/// so `0` keeps its unset sentinel meaning in timers without shifting scripted runs or goldens.
+pub const VIRTUAL_CLOCK_START_MS: u64 = 1_000_000;
+pub const VIRTUAL_CLOCK_START_NS: u64 = VIRTUAL_CLOCK_START_MS * std.time.ns_per_ms; // 1_000_000_000_000 ns
+
 pub const VirtualClock = struct {
-    now_ns_val: u64 = 1_000_000_000, // 1000 ms non-zero origin (matches headless_run VIRTUAL_CLOCK_START_MS)
+    now_ns_val: u64 = VIRTUAL_CLOCK_START_NS,
 
     pub fn now_ns(self: *const VirtualClock) u64 {
         return self.now_ns_val;
@@ -535,6 +582,18 @@ pub const VirtualClock = struct {
         self.now_ns_val = target_ns;
     }
 };
+```
+
+`TestScheduler` lives in **L3 `ui/ymui/titan/testing/clock.zig`**. It is pull-based and completely free of stored callbacks or stored pointers (D4): `TestHarness` (or any standalone test) pulls due `ScheduledItem` values and resolves `(item.kind, item.payload)` with an exhaustive `switch (item.kind)` using `item.due_ns` as the exact firing timestamp:
+
+```zig
+// In L3: ui/ymui/titan/testing/clock.zig
+const std = @import("std");
+const ymui = @import("ymui");
+
+pub const VirtualClock = ymui.sim.VirtualClock;
+pub const VIRTUAL_CLOCK_START_MS = ymui.sim.VIRTUAL_CLOCK_START_MS;
+pub const VIRTUAL_CLOCK_START_NS = ymui.sim.VIRTUAL_CLOCK_START_NS;
 
 pub const TaskPriority = enum(u8) { high, normal, low };
 
@@ -546,44 +605,54 @@ pub const TaskKind = enum(u8) {
     background_io,
 };
 
-pub const TaskFn = *const fn (ctx: *anyopaque, now_ns: u64) void;
+/// Typed index into the harness's kind-specific payload table (D2/D4: never a raw pointer or callback).
+pub const PayloadIdx = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+};
 
 pub const ScheduledItem = struct {
     id: u64,
+    seq: u64,
     due_ns: u64,
     priority: TaskPriority = .normal,
     kind: TaskKind = .timer,
+    payload: PayloadIdx = .none,
+    /// Static literal label for diagnostics.
     tag: []const u8 = "",
     src: std.lang.SourceLocation,
-    ctx: *anyopaque,
-    run_fn: TaskFn,
 };
 
 pub const SchedulerConfig = struct {
     seed: u64 = 0x5449_5441_4E01,
     randomize_order: bool = false,
     max_idle_steps: u32 = 1024,
+    /// Hard queue bound pre-reserved in `init` (C2 bounded queue, M3 zero steady-state allocs).
+    max_pending: u32 = 4096,
 };
 
 pub const TestScheduler = struct {
     gpa: std.mem.Allocator,
-    clock: *VirtualClock,
     prng: std.Random.DefaultPrng,
     config: SchedulerConfig,
     next_id: u64 = 1,
+    next_seq: u64 = 1,
     pending: std.ArrayList(ScheduledItem) = .empty,
     executed_count: u64 = 0,
-    /// Set if `run_until_idle` exceeds `max_idle_steps` (identifies the infinite loop culprit).
+    /// Set to the next ready item's `src` before returning `error.DidNotSettle` (pinpoints infinite loops).
     last_src: ?std.lang.SourceLocation = null,
 
+    pub const ScheduleError = error{QueueFull};
     pub const IdleError = error{DidNotSettle};
 
-    pub fn init(gpa: std.mem.Allocator, clock: *VirtualClock, config: SchedulerConfig) TestScheduler {
+    pub fn init(gpa: std.mem.Allocator, config: SchedulerConfig) std.mem.Allocator.Error!TestScheduler {
+        var pending: std.ArrayList(ScheduledItem) = .empty;
+        try pending.ensureTotalCapacity(gpa, config.max_pending);
         return .{
             .gpa = gpa,
-            .clock = clock,
             .prng = .init(config.seed),
             .config = config,
+            .pending = pending,
         };
     }
 
@@ -592,30 +661,53 @@ pub const TestScheduler = struct {
         self.* = undefined;
     }
 
-    /// Schedules work at `clock.now_ns() + delay_ns`. Returns a cancellable handle id.
+    /// Schedules work at `clock.now_ns() + delay_ns` with zero heap allocation (pre-reserved to `max_pending`).
     pub fn schedule(
         self: *TestScheduler,
+        clock: *const VirtualClock,
         delay_ns: u64,
         priority: TaskPriority,
         kind: TaskKind,
+        payload: PayloadIdx,
         tag: []const u8,
         src: std.lang.SourceLocation,
-        ctx: *anyopaque,
-        run_fn: TaskFn,
-    ) std.mem.Allocator.Error!u64 {
+    ) ScheduleError!u64 {
+        if (self.pending.items.len >= self.config.max_pending) return error.QueueFull;
         const id = self.next_id;
         self.next_id += 1;
-        try self.pending.append(self.gpa, .{
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        self.pending.appendAssumeCapacity(.{
             .id = id,
-            .due_ns = self.clock.now_ns() +| delay_ns,
+            .seq = seq,
+            .due_ns = clock.now_ns() +| delay_ns,
             .priority = priority,
             .kind = kind,
+            .payload = payload,
             .tag = tag,
             .src = src,
-            .ctx = ctx,
-            .run_fn = run_fn,
         });
         return id;
+    }
+
+    /// Schedules or replaces the single pending `.frame_wake` item harvested from `Context.end_observed`.
+    pub fn schedule_frame_wake(
+        self: *TestScheduler,
+        clock: *const VirtualClock,
+        due_ns: u64,
+        src: std.lang.SourceLocation,
+    ) ScheduleError!u64 {
+        var i: usize = 0;
+        while (i < self.pending.items.len) {
+            if (self.pending.items[i].kind == .frame_wake) {
+                _ = self.pending.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        const now = clock.now_ns();
+        const delay = if (due_ns > now) due_ns - now else 0;
+        return self.schedule(clock, delay, .high, .frame_wake, .none, "frame_wake", src);
     }
 
     pub fn cancel(self: *TestScheduler, id: u64) bool {
@@ -628,78 +720,115 @@ pub const TestScheduler = struct {
         return false;
     }
 
-    /// Runs all tasks with `due_ns <= clock.now_ns()` until quiescent.
-    pub fn run_until_idle(self: *TestScheduler) IdleError!u32 {
-        var steps: u32 = 0;
-        while (self.pop_ready()) |item| {
-            if (steps >= self.config.max_idle_steps) return error.DidNotSettle;
-            self.last_src = item.src;
-            item.run_fn(item.ctx, self.clock.now_ns());
-            self.executed_count += 1;
-            steps += 1;
+    /// Pulls the next ready item (`due_ns <= clock.now_ns()`) for an idle-drain loop.
+    /// Checks `steps.* >= max_idle_steps` BEFORE popping so an unexecuted item is never dropped.
+    pub fn next_idle_item(
+        self: *TestScheduler,
+        clock: *const VirtualClock,
+        steps: *u32,
+    ) IdleError!?ScheduledItem {
+        const idx = self.peek_ready_index(clock.now_ns()) orelse return null;
+        if (steps.* >= self.config.max_idle_steps) {
+            self.last_src = self.pending.items[idx].src;
+            return error.DidNotSettle;
         }
-        return steps;
+        const item = self.pending.swapRemove(idx);
+        self.last_src = item.src;
+        self.executed_count += 1;
+        steps.* += 1;
+        return item;
     }
 
-    /// Jumps to the earliest pending timer's `due_ns`, runs due work, and returns the elapsed ns (or null if empty).
-    pub fn advance_to_next_timer(self: *TestScheduler) IdleError!?u64 {
+    /// Advances `clock` chronologically up to `target_ns`, yielding each ready item in `(due_ns, priority, seq)`
+    /// order so the caller handles it at `item.due_ns`. Sets `clock` to `target_ns` once drained and returns null.
+    pub fn next_until(
+        self: *TestScheduler,
+        clock: *VirtualClock,
+        target_ns: u64,
+        steps: *u32,
+    ) IdleError!?ScheduledItem {
+        if (try self.next_idle_item(clock, steps)) |item| return item;
+        if (self.earliest_due_ns()) |next_due| {
+            if (next_due <= target_ns) {
+                if (next_due > clock.now_ns()) clock.set_ns(next_due);
+                return try self.next_idle_item(clock, steps);
+            }
+        }
+        if (target_ns > clock.now_ns()) clock.set_ns(target_ns);
+        return null;
+    }
+
+    /// Jumps `clock` to the earliest pending timer's `due_ns` (if ahead of `now_ns`) and returns
+    /// the elapsed ns, or `null` if no pending timers exist. Follow with `next_idle_item` to drain.
+    pub fn jump_to_next_timer(self: *const TestScheduler, clock: *VirtualClock) ?u64 {
         const next_due = self.earliest_due_ns() orelse return null;
-        const start = self.clock.now_ns();
-        if (next_due > start) self.clock.set_ns(next_due);
-        _ = try self.run_until_idle();
-        return self.clock.now_ns() - start;
+        const start = clock.now_ns();
+        if (next_due > start) clock.set_ns(next_due);
+        return clock.now_ns() - start;
     }
 
-    /// Advances by `delta_ms`, executing every intermediate timer in chronological order.
-    pub fn advance(self: *TestScheduler, delta_ms: u64) IdleError!u32 {
-        const target_ns = self.clock.now_ns() +| (delta_ms *| std.time.ns_per_ms);
-        var total_steps: u32 = 0;
-        while (true) {
-            total_steps += try self.run_until_idle();
-            const next_due = self.earliest_due_ns() orelse break;
-            if (next_due > target_ns) break;
-            self.clock.set_ns(next_due);
-        }
-        if (target_ns > self.clock.now_ns()) self.clock.set_ns(target_ns);
-        total_steps += try self.run_until_idle();
-        return total_steps;
-    }
-
-    fn earliest_due_ns(self: *const TestScheduler) ?u64 {
+    pub fn earliest_due_ns(self: *const TestScheduler) ?u64 {
         if (self.pending.items.len == 0) return null;
         var min_due: u64 = self.pending.items[0].due_ns;
         for (self.pending.items[1..]) |item| min_due = @min(min_due, item.due_ns);
         return min_due;
     }
 
-    fn pop_ready(self: *TestScheduler) ?ScheduledItem {
-        const now = self.clock.now_ns();
+    /// Selects the next ready item strictly ordered by `(due_ns, priority, seq)` — immune to `swapRemove`
+    /// scrambling. When `randomize_order == true`, breaks ties among equal `(due_ns, priority)` with `prng`.
+    fn peek_ready_index(self: *TestScheduler, now_ns: u64) ?usize {
+        var min_due: u64 = std.math.maxInt(u64);
         var best_prio: u8 = std.math.maxInt(u8);
-        var ready_count: usize = 0;
-        for (self.pending.items) |item| {
-            if (item.due_ns > now) continue;
-            const p = @backingInt(item.priority);
-            if (p < best_prio) {
-                best_prio = p;
-                ready_count = 1;
-            } else if (p == best_prio) {
-                ready_count += 1;
+        var tied_count: usize = 0;
+        var best_seq: u64 = std.math.maxInt(u64);
+        var best_idx: ?usize = null;
+
+        for (self.pending.items, 0..) |item, i| {
+            if (item.due_ns > now_ns) continue;
+            const prio = @backingInt(item.priority);
+            if (item.due_ns < min_due or (item.due_ns == min_due and prio < best_prio)) {
+                min_due = item.due_ns;
+                best_prio = prio;
+                tied_count = 1;
+                best_seq = item.seq;
+                best_idx = i;
+            } else if (item.due_ns == min_due and prio == best_prio) {
+                tied_count += 1;
+                if (item.seq < best_seq) {
+                    best_seq = item.seq;
+                    best_idx = i;
+                }
             }
         }
-        if (ready_count == 0) return null;
-        const pick: usize = if (self.config.randomize_order and ready_count > 1)
-            self.prng.random().uintLessThan(usize, ready_count)
-        else
-            0;
+        if (tied_count == 0) return null;
+        if (!self.config.randomize_order or tied_count == 1) return best_idx;
+
+        const pick = self.prng.random().uintLessThan(usize, tied_count);
         var seen: usize = 0;
         for (self.pending.items, 0..) |item, i| {
-            if (item.due_ns > now or @backingInt(item.priority) != best_prio) continue;
-            if (seen == pick) return self.pending.swapRemove(i);
+            if (item.due_ns != min_due or @backingInt(item.priority) != best_prio) continue;
+            if (seen == pick) return i;
             seen += 1;
         }
         unreachable;
     }
 };
+```
+
+Harness dispatch loop (runs inside `TestHarness.advance`, `advance_to_next_timer`, and `run_until_idle`, passing `item.due_ns` — never a later `clock.now_ns()` — into each handler):
+
+```zig
+var steps: u32 = 0;
+const target_ns = self.clock.now_ns() +| (delta_ms *| std.time.ns_per_ms);
+while (try self.scheduler.next_until(&self.clock, target_ns, &steps)) |item| {
+    switch (item.kind) {
+        .frame_wake => self.frame_wake_due_ns = item.due_ns,
+        .timer => self.fire_timer(item.payload, item.due_ns),
+        .debounce => self.fire_debounce(item.payload, item.due_ns),
+        .stream_chunk => self.deliver_stream_chunk(item.payload, item.due_ns),
+        .background_io => self.complete_background_io(item.payload, item.due_ns),
+    }
+}
 ```
 
 ### 4.3 Concrete Microsecond Test Patterns
@@ -818,30 +947,37 @@ Every animated Titan component (collapsible, drawer, toast, popover fade, hover 
 
 Today, input generation is split between `ui/ymui/testing.zig:29-107` (`Script`: limited to `click`, `type_char`, `press_key`, `write_text`, `paste`, `click_tag`, `move_to`) and `ui/gui/headless_run.zig` (which constructs `ymui.EventList` entries directly for drag, wheel, resize, density, window hide/show, and drop). Neither supports full IME composition sequences, theme changes, scale-factor changes, or occlusion events through a shared typed API.
 
-`titan/testing/input.zig` defines **one closed `InputDriver` API** that produces `ymui.event.EventList` events plus typed `EnvEvent` mutations. All three consumers lower into it:
+L1 `ui/ymui/sim.zig` defines **one closed `InputDriver` API** (re-exported by L3 `ui/ymui/titan/testing/input.zig`) that produces `ymui.event.EventList` events plus typed `EnvEvent` mutations. Because it lives in L1 alongside `ui/ymui/event.zig`, all three consumers lower into it without violating layer boundaries:
 
-1. **Unit & component tests (`TestHarness`):** Direct Zig method calls (`h.input.press_chord("cmd+k")`, `h.input.ime_preedit("nihon", 5)`, `h.input.scroll_at(pt, 0, -3.5, .pixels)`).
-2. **`ui/gui/headless_run.zig`:** Translates every parsed `headless.CommandKind` (`ui/gui/headless.zig:382-459`) into `InputDriver` calls, eliminating duplicated event-packing logic and keeping scripted runs 100% consistent with unit tests.
-3. **WP9b live-window driver (`ui/gui/live_driver.zig`):** Decodes JSON-RPC socket commands into the exact same `InputOp` union and injects them into the live window's `EventList` / `DisplayState`.
+1. **Unit & component tests (`TestHarness`):** Direct Zig method calls via `titan.testing.input` (`h.input.press_chord("cmd+k")`, `h.input.ime_preedit("nihon", 5)`, `h.input.scroll_at(pt, 0, -3.5, .pixels)`).
+2. **`ui/gui/headless_run.zig`:** Imports L1 `ymui.sim.InputDriver` directly (zero L3 import) and translates every parsed `headless.CommandKind` (`ui/gui/headless.zig:382-459`) into `InputDriver` calls, eliminating duplicated event-packing logic and keeping scripted runs 100% consistent with unit tests.
+3. **WP9b live-window driver (`ui/gui/live_driver.zig`):** Decodes JSON-RPC socket commands into the exact same L1 `ymui.sim.InputOp` union and injects them into the live window's `InputDriver` / `EventList` / `DisplayState`.
 
-### 6.2 Closed Types and API (`ui/ymui/titan/testing/input.zig`)
+### 6.2 Closed Types and API (L1 `ui/ymui/sim.zig`, re-exported by `ui/ymui/titan/testing/input.zig`)
+
+WP4b extends `ui/ymui/event.zig:65` (`pub const KeyAction = enum(u8) { press, repeat, release };`) so key-up transitions flow natively through `ymui.event.Key` instead of being silently dropped.
 
 ```zig
+// In L1: ui/ymui/sim.zig (imports only `std` and L1 `ymui.{event, metrics}`)
 const std = @import("std");
-const ymui = @import("ymui");
-const titan = @import("titan");
+const event = @import("event.zig");
+const metrics = @import("metrics.zig");
 
 pub const ScrollUnit = enum(u8) { lines, pixels };
 
 pub const KeyTransition = enum(u8) { press, repeat, release };
+
+/// L1-native theme mode & contrast enums (mapped 1:1 with `titan.tokens.{ThemeMode, Contrast}`).
+pub const ThemeMode = enum(u8) { dark, light };
+pub const Contrast = enum(u8) { normal, high };
 
 pub const EnvEvent = union(enum) {
     resize: struct { width: f32, height: f32 },
     scale_factor: struct { density: f32 },
     theme: struct {
         theme_id: []const u8,
-        mode: titan.tokens.ThemeMode,
-        contrast: titan.tokens.Contrast = .normal,
+        mode: ThemeMode,
+        contrast: Contrast = .normal,
     },
     focus: struct { focused: bool },
     occlusion: struct { occluded: bool },
@@ -853,26 +989,29 @@ pub const QueuedEnvEvent = union(enum) {
     resize: struct { width: f32, height: f32 },
     scale_factor: struct { density: f32 },
     theme: struct {
-        theme_id: ymui.event.Span,
-        mode: titan.tokens.ThemeMode,
-        contrast: titan.tokens.Contrast = .normal,
+        theme_id: event.Span,
+        mode: ThemeMode,
+        contrast: Contrast,
     },
     focus: struct { focused: bool },
     occlusion: struct { occluded: bool },
     reduce_motion: struct { enabled: bool },
 };
+
 pub const DragOptions = struct {
-    button: ymui.event.MouseButton = .left,
-    mods: ymui.event.Modifiers = .none,
+    button: event.MouseButton = .left,
+    mods: event.Modifiers = .none,
     steps: u16 = 8,
     step_ms: u32 = 16,
 };
 
 pub const InputOp = union(enum) {
+    /// Sets persistent held modifiers merged into all subsequent key, pointer, wheel, and pinch ops.
+    set_held_mods: event.Modifiers,
     key: struct {
-        code: ymui.event.KeyCode,
+        code: event.KeyCode,
         codepoint: u21 = 0,
-        mods: ymui.event.Modifiers = .none,
+        mods: event.Modifiers = .none,
         transition: KeyTransition = .press,
         text: []const u8 = "",
     },
@@ -881,27 +1020,33 @@ pub const InputOp = union(enum) {
     ime_preedit: struct { text: []const u8, cursor_bytes: u32 },
     ime_commit: []const u8,
     ime_cancel,
-    pointer_move: struct { pos: ymui.metrics.Point, mods: ymui.event.Modifiers = .none, button: ?ymui.event.MouseButton = null },
-    pointer_press: struct { pos: ymui.metrics.Point, button: ymui.event.MouseButton = .left, mods: ymui.event.Modifiers = .none, clicks: u8 = 1 },
-    pointer_release: struct { pos: ymui.metrics.Point, button: ymui.event.MouseButton = .left, mods: ymui.event.Modifiers = .none, clicks: u8 = 1 },
-    scroll: struct { pos: ymui.metrics.Point, dx: f32, dy: f32, unit: ScrollUnit = .lines, mods: ymui.event.Modifiers = .none },
-    pinch: struct { pos: ymui.metrics.Point, scale: f32, mods: ymui.event.Modifiers = .none },
-    drop_file: struct { path: []const u8, pos: ymui.metrics.Point, source: ymui.event.Drop.Source = .pointer },
+    pointer_move: struct { pos: metrics.Point, mods: event.Modifiers = .none, button: ?event.MouseButton = null },
+    pointer_press: struct { pos: metrics.Point, button: event.MouseButton = .left, mods: event.Modifiers = .none, clicks: u8 = 1 },
+    pointer_release: struct { pos: metrics.Point, button: event.MouseButton = .left, mods: event.Modifiers = .none, clicks: u8 = 1 },
+    /// Wheel scroll in `ymui` sign convention (`dy > 0` scrolls down, `dx > 0` scrolls right).
+    scroll: struct { pos: metrics.Point, dx: f32, dy: f32, unit: ScrollUnit = .lines, mods: event.Modifiers = .none },
+    pinch: struct { pos: metrics.Point, scale: f32, mods: event.Modifiers = .none },
+    drop_file: struct { path: []const u8, pos: metrics.Point, source: event.Drop.Source = .pointer },
     env: EnvEvent,
 };
 
+fn join_mods(a: event.Modifiers, b: event.Modifiers) event.Modifiers {
+    return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
+}
+
 pub const InputDriver = struct {
     gpa: std.mem.Allocator,
-    events: ymui.event.EventList = .empty,
+    events: event.EventList = .empty,
     env_queue: std.ArrayList(QueuedEnvEvent) = .empty,
     env_strings: std.ArrayList(u8) = .empty,
-    pointer_pos: ymui.metrics.Point = .{ .x = 0, .y = 0 },
-    pressed_button: ?ymui.event.MouseButton = null,
-    active_mods: ymui.event.Modifiers = .none,
+    pointer_pos: metrics.Point = .{ .x = 0, .y = 0 },
+    pressed_button: ?event.MouseButton = null,
+    /// Persistent held modifiers (`hold` in headless scripts), merged into every key/pointer/wheel/pinch op.
+    active_mods: event.Modifiers = .none,
     /// Pixels per logical scroll line when converting `.pixels` deltas for line-based handlers.
     line_height_px: f32 = 20.0,
 
-    pub const Error = ymui.event.Error || error{ InvalidUtf8, UnknownKey };
+    pub const Error = event.Error || error{ InvalidUtf8, UnknownKey };
 
     pub fn init(gpa: std.mem.Allocator) InputDriver {
         return .{ .gpa = gpa };
@@ -920,23 +1065,37 @@ pub const InputDriver = struct {
         self.env_strings.clearRetainingCapacity();
     }
 
-    pub fn env_text(self: *const InputDriver, span: ymui.event.Span) []const u8 {
+    pub fn set_held_mods(self: *InputDriver, mods: event.Modifiers) void {
+        self.active_mods = mods;
+    }
+
+    pub fn env_text(self: *const InputDriver, span: event.Span) []const u8 {
         if (span.len == 0) return "";
         return self.env_strings.items[span.start..][0..span.len];
     }
+
     pub fn emit(self: *InputDriver, op: InputOp) Error!void {
         switch (op) {
+            .set_held_mods => |mods| self.active_mods = mods,
             .key => |k| {
-                const span = if (k.text.len > 0) try self.events.append_text(self.gpa, k.text) else ymui.event.Span.empty;
-                if (k.transition != .release) {
-                    try self.events.append(self.gpa, .{ .key = .{
-                        .code = k.code,
-                        .codepoint = k.codepoint,
-                        .mods = k.mods,
-                        .action = if (k.transition == .repeat) .repeat else .press,
-                        .text = span,
-                    } });
-                }
+                const action: event.KeyAction = switch (k.transition) {
+                    .press => .press,
+                    .repeat => .repeat,
+                    .release => .release,
+                };
+                // Key releases carry no typed text, but still emit `.action = .release` so held keys
+                // and push-to-talk shortcuts receive their release edge (`headless_run.zig:3896-3899`).
+                const span = if (k.transition != .release and k.text.len > 0)
+                    try self.events.append_text(self.gpa, k.text)
+                else
+                    event.Span.empty;
+                try self.events.append(self.gpa, .{ .key = .{
+                    .code = k.code,
+                    .codepoint = k.codepoint,
+                    .mods = join_mods(k.mods, self.active_mods),
+                    .action = action,
+                    .text = span,
+                } });
             },
             .text => |utf8| try self.type_utf8(utf8),
             .paste => |p| {
@@ -953,15 +1112,23 @@ pub const InputDriver = struct {
                 try self.events.append(self.gpa, .{ .compose = .{ .text = .empty, .cursor = 0 } });
                 if (committed.len > 0) {
                     const span = try self.events.append_text(self.gpa, committed);
-                    try self.events.append(self.gpa, .{ .key = .{ .code = .codepoint, .text = span } });
+                    try self.events.append(self.gpa, .{ .key = .{
+                        .code = .codepoint,
+                        .codepoint = 0,
+                        .mods = self.active_mods,
+                        .action = .press,
+                        .text = span,
+                    } });
                 }
             },
-            .ime_cancel => try self.events.append(self.gpa, .{ .compose = .{ .text = .empty, .cursor = 0 } }),
+            .ime_cancel => {
+                try self.events.append(self.gpa, .{ .compose = .{ .text = .empty, .cursor = 0 } });
+            },
             .pointer_move => |m| {
                 self.pointer_pos = m.pos;
                 try self.events.append_motion(self.gpa, .{
                     .position = m.pos,
-                    .mods = m.mods,
+                    .mods = join_mods(m.mods, self.active_mods),
                     .button = m.button orelse self.pressed_button,
                 });
             },
@@ -972,7 +1139,7 @@ pub const InputDriver = struct {
                     .button = p.button,
                     .action = .press,
                     .position = p.pos,
-                    .mods = p.mods,
+                    .mods = join_mods(p.mods, self.active_mods),
                     .clicks = p.clicks,
                 } });
             },
@@ -983,24 +1150,33 @@ pub const InputDriver = struct {
                     .button = r.button,
                     .action = .release,
                     .position = r.pos,
-                    .mods = r.mods,
+                    .mods = join_mods(r.mods, self.active_mods),
                     .clicks = r.clicks,
                 } });
             },
             .scroll => |s| {
+                const mods = join_mods(s.mods, self.active_mods);
+                // Always emit motion at the scroll target before wheel so hover/scroll hit-testing
+                // matches `ui/gui/headless_run.zig:3883`.
+                self.pointer_pos = s.pos;
+                try self.events.append_motion(self.gpa, .{
+                    .position = s.pos,
+                    .mods = mods,
+                    .button = self.pressed_button,
+                });
                 const factor: f32 = switch (s.unit) {
                     .lines => 1.0,
                     .pixels => 1.0 / self.line_height_px,
                 };
                 try self.events.append_wheel(self.gpa, .{
                     .position = s.pos,
-                    .mods = s.mods,
+                    .mods = mods,
                     .delta = .{ .x = s.dx * factor, .y = s.dy * factor },
                 });
             },
             .pinch => |p| try self.events.append(self.gpa, .{ .pinch = .{
                 .position = p.pos,
-                .mods = p.mods,
+                .mods = join_mods(p.mods, self.active_mods),
                 .scale = p.scale,
             } }),
             .drop_file => |d| {
@@ -1039,7 +1215,7 @@ pub const InputDriver = struct {
         }
     }
 
-    pub fn click(self: *InputDriver, pos: ymui.metrics.Point) Error!void {
+    pub fn click(self: *InputDriver, pos: metrics.Point) Error!void {
         try self.emit(.{ .pointer_move = .{ .pos = pos } });
         try self.emit(.{ .pointer_press = .{ .pos = pos, .button = .left, .clicks = 1 } });
         try self.emit(.{ .pointer_release = .{ .pos = pos, .button = .left, .clicks = 1 } });
@@ -1063,30 +1239,30 @@ pub const InputDriver = struct {
 };
 ```
 
-*Note on `KeyAction.release`:* Today `ui/ymui/event.zig:65` defines `pub const KeyAction = enum(u8) { press, repeat };`. When WP4b/WP11 extends `KeyAction` with `.release` (needed for key-up shortcuts and `headless.zig`'s `key-up` command), `InputOp.key` forwards `.release` directly without breaking any existing callers.
+### 6.3 Lossless Mapping of `ui/gui/headless.zig` Commands to `InputDriver`
 
-### 6.3 Mapping `ui/gui/headless.zig` Commands to `InputDriver`
+Every existing script command in `ui/gui/headless_run.zig:3475-3573,3879-3919` lowers losslessly into `ymui.sim.InputDriver` with identical event order, modifier merging, and coordinate sign conventions:
 
-| `headless.zig` Command (`:382-459`) | Lowered `InputDriver` Call(s) |
+| `headless.zig` Command (`:382-459`) | Lowered `InputDriver` Call(s) & Exact Semantics |
 |---|---|
-| `move`, `click`, `rclick`, `dclick`, `down`, `up` | `pointer_move`, `pointer_press`, `pointer_release` (`clicks = 1\|2`, `button = .left\|.right`) |
-| `drag` | Multi-frame loop: `pointer_press` -> `steps` × (`advance(step_ms)` + `pointer_move` with `button`) -> `pointer_release` |
-| `wheel` | `scroll{ .pos, .dx, .dy, .unit = .lines\|.pixels, .mods }` |
-| `key`, `key-up`, `hold`, `type`, `paste` | `press_chord`, `key{ .transition = .release }`, `type_utf8`, `paste` |
+| `move`, `click`, `rclick`, `dclick`, `down`, `up` | Always `pointer_move{ .pos, .mods }` first, then `pointer_press` / `pointer_release` (`clicks = 1\|2`, `button = .left\|.right`); per-command `mods` are merged with `active_mods` (`headless_run.zig:3482-3516`) |
+| `drag` | `pointer_move(start)` -> `pointer_press(start, .left)` -> settle -> `DRAG_STEPS` × (`pointer_move` with `button = .left` + settle) -> `pointer_release(end, .left)` (all merging `active_mods`, `headless_run.zig:3520-3555`) |
+| `wheel TARGET DY [DX]` | `scroll{ .pos = point_of(at), .dx = item.dx, .dy = -item.dy, .unit = .lines, .mods = .none }` — preserves both the script `dy` sign flip (`headless_run.zig:3884-3886`: script `dy > 0` scrolls up, `ymui` `dy > 0` scrolls down) and the preceding `.motion` at `pos` with `active_mods` emitted by `emit(.scroll)` (`headless_run.zig:3883`) |
+| `hold <mods>` | `set_held_mods(modifiers_of(mods))` — sets `InputDriver.active_mods` (replacing `runner.held` at `headless_run.zig:626,3900`), merged into all subsequent key, pointer, wheel, and pinch ops |
+| `key <chords...>` | Per chord: `key{ .code, .codepoint, .mods, .transition = .press, .text }` (merged with `active_mods`, `headless_run.zig:3557-3573`) |
+| `key-up <chords...>` | Per chord: `key{ .code, .codepoint, .mods, .transition = .release, .text = "" }` — emits `ymui.event.KeyAction.release` (merged with `active_mods`), ending held keys and push-to-talk shortcuts such as `ui/gui/testdata/headless/mic.txt:41-47` |
+| `type`, `paste` | `type_utf8(text)`, `paste{ .text, .truncated }` |
 | `size`, `density`, `scale`, `window hide\|show` | `env(.resize)`, `env(.scale_factor)`, `env(.occlusion)` / `env(.focus)` |
 | `drop` | `drop_file` |
 | *(new script verbs enabled by WP4b)* `ime-preedit`, `ime-commit`, `ime-cancel`, `theme`, `reduce-motion` | `ime_preedit`, `ime_commit`, `ime_cancel`, `env(.theme)`, `env(.reduce_motion)` |
-
----
 
 ## 7. Oracles (§5.3 #7)
 
 Three independent differential oracles prevent silent regressions across caching, layout, and incremental rendering.
 
-### 7.1 Cache Equivalence Oracle (`titan/testing/oracle.zig` + `ui/gui/cache_oracle.zig`)
+### 7.1 Cache Equivalence Oracle (`titan/testing/oracle.zig` + `ui/tests/gui_cache_oracle_test.zig`)
 
-Extends `ui/gui/cache_oracle.zig:1-305` and implements `docs/design/levi.md` §5.5 (`:961-974`), incorporating Rune's opt-in per-hit verification model (`rune/src/memo/verify.rs:35-81`).
-
+Complements the L0 pixel oracle (`ui/gui/cache_oracle.zig:1-305`, strictly L0 + L1) and implements `docs/design/levi.md` §5.5 (`:961-974`), incorporating Rune's opt-in per-hit verification model (`rune/src/memo/verify.rs:35-81`). Windowless L1–L4 cache verification runs inside L3 `zig build test_titan`; full-stack L0+L3+L5 pixel-plus-frame verification lives in the top-level entry point `ui/tests/gui_cache_oracle_test.zig` so `ui/gui/` never imports L3.
 #### Dual-Pass Windowless Frame Oracle (`CacheOracle`)
 
 Runs identical scripted multi-frame sequences (idle, hover sweep, keyboard Tab traversal, click, wheel scroll, resize, scale change, theme switch, streaming append, animation start/settle) through two isolated instances of `TestHarness(DS)`:
@@ -1225,13 +1401,12 @@ Combines Rune's cross-platform user-only socket/pipe transport and optional MCP 
   3. **User-only transport ACLs:**
      - macOS/Linux: creates parent dir `0o700`, binds Unix domain socket with `0o600`, validates path against empty/NUL/trailing-slash and platform `SUN_PATH_MAX` (`103` bytes macOS/BSD, `107` bytes Linux), supporting long paths via safe short temp alias without mutating process-global CWD.
      - Windows: local named pipe `\\.\pipe\ymir-ui-<pid>` with explicit current-user-only security descriptor (max 256 UTF-16 code units).
-- **Non-disruptive in-process driving:**
-  - Injects events directly into the window's `InputDriver` / `EventList` without moving the OS cursor or stealing macOS foreground activation (opt-in `YMIR_UI_DRIVER_FOREGROUND=1` restores normal activation).
+- **Non-disruptive in-process driving (L0 + L1 boundary):**
+  - `ui/gui/live_driver.zig` injects decoded L1 `ymui.sim.InputOp` commands directly into the window's `ymui.sim.InputDriver` / `EventList` without moving the OS cursor or stealing macOS foreground activation (opt-in `YMIR_UI_DRIVER_FOREGROUND=1` restores normal activation) and without importing L3 `titan.testing`. The app entry point (`ymir-gui` main) supplies the read-only layout/a11y query callback at startup.
   - Supports `live_driver.deny_input(window_id)` for sensitive dialogs (API keys, credentials, destructive confirmations): input commands fail with `error.InputDenied`, while read-only layout queries remain explicit.
 - **Line-delimited JSON-RPC 2.0 protocol (bounded: 1 MiB request cap, 8 MiB reply cap):**
   - `query` (takes the same `Query` filter as §3.2 -> returns matching `NodeView` JSON with rect, a11y, and provenance),
-  - `input` (takes any serialized `InputOp` from §6.2 — click by `id_path`/role/name, type, IME compose, drag, scroll, resize, theme switch),
-  - `wait_idle` / `wait_node` (bounded timeout `<= 300 s`),
+  - `input` (takes any serialized L1 `ymui.sim.InputOp` from §6.2 — click by `id_path`/role/name, type, IME compose, drag, scroll, resize, theme switch),
   - `screenshot` (captures GPU/software surface to PNG path and returns `{ width, height, scale, path }`),
   - `record_start` / `record_stop` (captures PNG sequence or motion trace JSON for visual/motion post-mortem).
 - **Optional MCP stdio adapter (`tools/ui_inspect_mcp.zig`, `zig build ui_inspect_mcp`):** Thin stateless Zig stdio bridge translating MCP `tools/call` JSON-RPC requests into the live driver socket so agents can inspect and drive a running debug `ymir-gui` session safely.
@@ -1264,7 +1439,7 @@ Every suite fits `docs/testing.md`'s leaf-root, runtime `-Dfilter`, and parallel
 | **Single Titan component test** | **< 10 ms** | `zig build test_titan -Dfilter=<name>` | `ui/ymui/titan/` (L1+L2+L3, zero SDL) | ~1 s filter switch via `test_impact` | Debug (scratch arena) |
 | **Full Titan component suite** | **< 10 s** | `zig build test_titan` | `ui/ymui/titan/` + `ui/app/components/` | 4 parallel shards via `test_shards` | Debug |
 | **Windowless cache & motion oracles** | **< 10 s** (included in `test_titan`) | `zig build test_titan -Dfilter=oracle` | `titan.testing.{oracle,motion}` (zero SDL) | Runtime `-Dfilter`, sharded | Debug (`CacheVerifyMode.strict_every = 1`) |
-| **L0 pixel cache & damage oracle** | **< 15 s** | `zig build test_gui_oracle -Dui=gui` | `ui/gui/cache_oracle.zig` (SDL software) | Runtime `-Dfilter` | Debug (optional Metal opt-in) |
+| **L0 pixel cache & damage oracle** | **< 15 s** | `zig build test_gui_oracle -Dui=gui` | `ui/gui/cache_oracle.zig` (L0+L1) + `ui/tests/gui_cache_oracle_test.zig` (entry point) | Runtime `-Dfilter` | Debug (optional Metal opt-in) |
 | **Visual golden catalog (WP9b)** | **< 60 s per OS** | `zig build render_scenes && zig build compare_scenes` | `tools/{render,compare}_scenes.zig` + L0 | `--scene` / `--theme` / `--scale` filters; multi-threaded scene workers | ReleaseFast / CI per-OS |
 | **Perf regression suite (WP9b)** | **< 15 s** | `zig build test_titan_perf -Doptimize=ReleaseFast` | `ui/ymui/titan/testing/perf.zig` | `--scene` filter | ReleaseFast only (never assert timing in Debug) |
 
@@ -1272,15 +1447,15 @@ Every suite fits `docs/testing.md`'s leaf-root, runtime `-Dfilter`, and parallel
 
 ## 9. Acceptance Criteria Traceability (§5.3)
 
-| §5.3 Requirement | Delivered In | Concrete Verification Examples (AC: 1 Titan component + 1 L4 app component) |
+| §5.3 Requirement | Delivered In | Concrete Verification Examples (AC: 1 real Titan component + 1 L4 app component) |
 |---|---|---|
-| **1. Pure layout tests** | WP4b (`levi/test_harness.zig`, `conformance_test.zig`) | Table-driven CSS conformance cases + `FixedFontMeasure` wrapping in `< 1 s` |
+| **1. Pure layout tests** | WP4b (`levi/test_harness.zig`, `conformance_test.zig`) | Pure L2 Levi layout trees for `titan.Button` (icon + label + trailing badge flex row) & `app.components.SideRow` (truncated title + unread badge + timestamp row), plus table-driven CSS conformance cases & `FixedFontMeasure` wrapping in `< 1 s` |
 | **2. Windowless component harness & query tree** | WP4b (`harness.zig`, `diagnostics.zig`) | `titan.Button` (L3) & `app.components.SideRow` (L4): assert rect, clip, z, focus, a11y role/name, and `(recipe, part, token)` provenance |
-| **3. Virtual clock & deterministic scheduler** | WP4b (`clock.zig`) | `titan.Tooltip` 400 ms hover delay + `app.components.Composer` debounced autocomplete + seeded interleaving |
+| **3. Virtual clock & deterministic scheduler** | WP4b (`ymui/sim.zig`, `titan/testing/clock.zig`) | `titan.Tooltip` 400 ms hover delay & `app.components.Composer` 250 ms debounced autocomplete + seeded task interleaving |
 | **4. Animation & idle-frame checks** | WP4b (`motion.zig`) | `titan.Collapsible` expand curve (monotonic, end-state, duration, reduce-motion snap, `wakeups == 0` over 5 s idle) & `app.components.SideRow` hover fade |
-| **5. Unified input simulation API** | WP4b (`input.zig`, `headless_run.zig`) | `titan.TextField` UTF-8 + IME preedit/commit + paste + focus/scale/theme change; shared with `ui/gui/testdata/headless/` |
-| **6. Visual goldens & report** | WP9b (`render_scenes.zig`, `compare_scenes.zig`) | Full `Button` & `SideRow` `variant × size × state` catalog across light/dark themes, `report.md` + `report.json`, exit 0/1/2 |
-| **7. Oracles (cache, conformance, damage)** | WP4b (`oracle.zig`, `cache_oracle.zig`, `clay_oracle_test.zig`) | Dual-pass L1–L4 bit-equal frame oracle on `Button` & `SideRow`, CSS conformance oracle, WP5 Clay oracle, L0 damage soundness/tightness |
-| **8. Live-window driver** | WP9b (`live_driver.zig`, `ui_inspect_mcp.zig`) | Debug-only user-only socket/pipe driving real `ymir-gui` window without foreground steal; `deny_input` verified |
-| **9. Performance regression tests** | WP9b (`perf.zig`) | 5 canonical scenes + gallery measured in `ReleaseFast` vs per-OS baseline; 0 allocs/frame & 0 idle wakeups enforced |
+| **5. Unified input simulation API** | WP4b (`ymui/sim.zig`, `titan/testing/input.zig`, `headless_run.zig`) | `titan.TextField` (UTF-8, IME preedit/commit, paste, focus/scale/theme change) & `app.components.Composer` (IME compose, multiline paste, `hold` + chord shortcuts, wheel scroll); shared losslessly with `ui/gui/testdata/headless/` |
+| **6. Visual goldens & report** | WP9b (`render_scenes.zig`, `compare_scenes.zig`) | Full `titan.Button` & `app.components.SideRow` `variant × size × state` catalog across light/dark themes, `report.md` + `report.json`, exit 0/1/2 |
+| **7. Oracles (cache, conformance, damage)** | WP4b (`oracle.zig`, `cache_oracle.zig`, `gui_cache_oracle_test.zig`, `clay_oracle_test.zig`) | Dual-pass L1–L4 bit-equal frame oracle on `titan.Button` & `app.components.SideRow`, CSS conformance oracle, WP5 Clay oracle, L0 damage soundness/tightness |
+| **8. Live-window driver** | WP9b (`live_driver.zig`, `ui_inspect_mcp.zig`) | Debug-only user-only socket/pipe driving real `ymir-gui` window without foreground steal: `titan.Select` (open/choose option in Settings) & `app.components.Composer` (focus, type, submit, screenshot); `deny_input` verified on API-key modal |
+| **9. Performance regression tests** | WP9b (`perf.zig`) | `titan.Button` / `titan.List` gallery matrix scene & `app.components.TimelineTurn` + `app.components.SideRow` (1,000-row virtualized session + streaming turn) scenes measured in `ReleaseFast` vs per-OS baseline; `0` allocs/frame & `0` idle wakeups enforced |
 | **10. Speed targets & `-Dfilter` / shards** | WP4b (core) & WP9b (full) | Runner prints wall time vs budget; `< 1 s` pure layout, `< 10 ms` single component, `< 10 s` full component suite, `< 60 s` goldens |
