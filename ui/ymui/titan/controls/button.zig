@@ -18,7 +18,15 @@ pub fn Button(comptime Spec: type) type {
         pub const a11y_role: ymui.command.Semantic = .button;
         pub const component_name = "button";
 
-        pub const Response = enum(u8) { idle, pressed };
+        pub const Response = union(enum) {
+            none,
+            hovered: ymui.Id,
+            pressed: ymui.Id,
+
+            pub fn is_pressed(response: Response) bool {
+                return response == .pressed;
+            }
+        };
 
         /// Kept per button across frames.
         pub const Memory = struct { presses: u32 = 0 };
@@ -64,8 +72,10 @@ pub fn Button(comptime Spec: type) type {
                 .tag = options.tag,
                 .state = interaction,
             });
+            defer cx.core.close_box();
             cx.record(id, component_name, @tagName(variant), size, interaction, "root", &root);
             try cx.core.push_element_scope(id);
+            defer cx.core.pop_element_scope(id);
             inline for (.{ Part.leading, Part.label, Part.trailing }) |part| {
                 const style = resolve(cx, variant, size, interaction, part, &options.overrides);
                 if (parts.slot_of(Cx, Part, &options.slots, part)) |slot| {
@@ -83,9 +93,9 @@ pub fn Button(comptime Spec: type) type {
                     );
                 }
             }
-            cx.core.pop_element_scope(id);
-            cx.core.close_box();
-            return if (status.pressed()) .pressed else .idle;
+            if (status.pressed()) return .{ .pressed = id };
+            if (status.hovered) return .{ .hovered = id };
+            return .none;
         }
 
         pub fn resolve(

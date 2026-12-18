@@ -53,6 +53,7 @@ pub fn Badge(comptime Spec: type) type {
                 .tag = options.tag,
                 .state = interaction,
             });
+            defer cx.core.close_box();
             cx.record(
                 id,
                 component_name,
@@ -63,13 +64,12 @@ pub fn Badge(comptime Spec: type) type {
                 &root,
             );
             try cx.core.push_element_scope(id);
+            defer cx.core.pop_element_scope(id);
             if (parts.slot_of(Cx, Part, &options.slots, .label)) |slot| {
                 try slot.invoke(cx, .{ .part = .label, .style = &label, .state = interaction });
             } else {
                 _ = try cx.core.text(@src(), .none, options.label, &label);
             }
-            cx.core.pop_element_scope(id);
-            cx.core.close_box();
             return .shown;
         }
 

@@ -536,11 +536,16 @@ pub fn BakedRecipeTable(comptime R: type) type {
             const si = std.enums.EnumIndexer(ControlSize).indexOf(size);
             const pi = std.enums.EnumIndexer(Part).indexOf(part);
             var style = table.rest[vi][si][pi];
-            const suppress_pointer = state.disabled or state.loading;
-            if (state.bits() != 0) {
+            // A disabled or loading control takes no pointer look: hover and press are off for
+            // the state layers and for the compound rules alike.
+            var effective = state;
+            if (state.disabled or state.loading) {
+                effective.hovered = false;
+                effective.active = false;
+            }
+            if (effective.bits() != 0) {
                 for (std.enums.values(StateAxis), 0..) |axis, ai| {
-                    if (!state.has(axis)) continue;
-                    if (suppress_pointer and (axis == .hovered or axis == .active)) continue;
+                    if (!effective.has(axis)) continue;
                     table.states[si][ai][pi].apply(&style, core);
                 }
             }
@@ -549,8 +554,8 @@ pub fn BakedRecipeTable(comptime R: type) type {
                 if (rule.part != part) continue;
                 if (rule.variant) |v| if (v != variant) continue;
                 if (rule.size) |s| if (s != size) continue;
-                if (!state.covers(rule.require_states)) continue;
-                if (state.meets(rule.forbid_states)) continue;
+                if (!effective.covers(rule.require_states)) continue;
+                if (effective.meets(rule.forbid_states)) continue;
                 const concrete = concretize(Extra, &rule.patch, core, extra_colors, size);
                 concrete.apply(&style, core);
             }

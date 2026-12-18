@@ -197,7 +197,8 @@ pub const KeyedStateStore = struct {
         return evicted;
     }
 
-    /// The value of `key`, made from `initial` the first time.
+    /// The value of `key`, made from `initial` the first time. A full tier (and, for a small
+    /// value, a full medium tier too) is `error.StateFull`; no live slot changes then.
     pub fn get_or_init(
         store: *KeyedStateStore,
         comptime T: type,
@@ -205,16 +206,16 @@ pub const KeyedStateStore = struct {
         initial: T,
     ) Error!*T {
         comptime check_type(T);
-        assert(key.type_id == type_id(T));
+        if (key.type_id != type_id(T)) return error.TypeMismatch;
         if (store.find(key)) |entry| {
             const meta = store.meta_of_mut(entry.handle);
-            if (meta.size_bytes != @sizeOf(T)) return error.TypeMismatch;
+            try check_meta(T, meta, key);
             store.mark_seen(meta);
             return store.value_ptr(T, entry.handle);
         }
         const tier: SlabTier = if (@sizeOf(T) <= SMALL_SLOT_BYTES) .small else .medium;
-        const index = store.take_slot(tier) orelse return error.StateFull;
-        const handle: Handle = .{ .tier = tier, .index = index };
+        const handle = store.take_slot(tier) orelse return error.StateFull;
+        assert(@sizeOf(T) <= tier_bytes(handle.tier));
         const meta = store.meta_of_mut(handle);
         meta.* = .{
             .key = key,
@@ -238,8 +239,9 @@ pub const KeyedStateStore = struct {
     /// The value of `key` if it lives, without marking it seen.
     pub fn peek(store: *KeyedStateStore, comptime T: type, key: StateKey) Error!?*T {
         comptime check_type(T);
+        if (key.type_id != type_id(T)) return error.TypeMismatch;
         const entry = store.find(key) orelse return null;
-        if (store.meta_of(entry.handle).size_bytes != @sizeOf(T)) return error.TypeMismatch;
+        try check_meta(T, store.meta_of(entry.handle), key);
         return store.value_ptr(T, entry.handle);
     }
 
@@ -314,6 +316,21 @@ pub const KeyedStateStore = struct {
             @compileError("titan state: " ++ @typeName(T) ++ " needs more than 16-byte alignment");
         }
     }
+    /// Checks the slot record against `T` in every build mode, so slot bytes are never read as
+    /// a type they do not hold.
+    fn check_meta(comptime T: type, meta: *const Meta, key: StateKey) Error!void {
+        if (!meta.key.eql(key)) return error.TypeMismatch;
+        if (meta.key.type_id != type_id(T)) return error.TypeMismatch;
+        if (meta.size_bytes != @sizeOf(T)) return error.TypeMismatch;
+        if (meta.align_bytes != @alignOf(T)) return error.TypeMismatch;
+    }
+
+    fn tier_bytes(tier: SlabTier) u32 {
+        return switch (tier) {
+            .small => SMALL_SLOT_BYTES,
+            .medium => MEDIUM_SLOT_BYTES,
+        };
+    }
 
     fn deinit_of(comptime T: type) ?*const fn (*anyopaque) void {
         if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "deinit")) return null;
@@ -328,6 +345,8 @@ pub const KeyedStateStore = struct {
 
     fn mark_seen(store: *KeyedStateStore, meta: *Meta) void {
         meta.last_frame = store.frame;
+        // A direct use again means a cached subtree no longer keeps the value alive.
+        meta.kept_alive_by_cache = false;
         if (store.recording) store.record(meta.key);
     }
 
@@ -338,11 +357,12 @@ pub const KeyedStateStore = struct {
     }
 
     fn value_ptr(store: *KeyedStateStore, comptime T: type, handle: Handle) *T {
-        const bytes: *align(SLOT_ALIGN) [MEDIUM_SLOT_BYTES]u8 = switch (handle.tier) {
-            .small => @ptrCast(&store.small[handle.index].bytes),
+        assert(@sizeOf(T) <= tier_bytes(handle.tier));
+        const bytes: [*]align(SLOT_ALIGN) u8 = switch (handle.tier) {
+            .small => &store.small[handle.index].bytes,
             .medium => &store.medium[handle.index].bytes,
         };
-        return @ptrCast(@alignCast(bytes));
+        return @ptrCast(bytes);
     }
 
     fn meta_of(store: *const KeyedStateStore, handle: Handle) *const Meta {
@@ -359,22 +379,16 @@ pub const KeyedStateStore = struct {
         };
     }
 
-    fn take_slot(store: *KeyedStateStore, tier: SlabTier) ?u32 {
-        switch (tier) {
-            .small => {
-                if (store.small_free_len > 0) {
-                    store.small_free_len -= 1;
-                    return store.small_free[store.small_free_len];
-                }
-                // A small value may take a medium slot when the small tier is full.
-                return store.take_slot(.medium);
-            },
-            .medium => {
-                if (store.medium_free_len == 0) return null;
-                store.medium_free_len -= 1;
-                return store.medium_free[store.medium_free_len];
-            },
+    /// A free slot of `tier`. A small value may take a medium slot when the small tier is
+    /// full; the handle then names the medium tier.
+    fn take_slot(store: *KeyedStateStore, tier: SlabTier) ?Handle {
+        if (tier == .small and store.small_free_len > 0) {
+            store.small_free_len -= 1;
+            return .{ .tier = .small, .index = store.small_free[store.small_free_len] };
         }
+        if (store.medium_free_len == 0) return null;
+        store.medium_free_len -= 1;
+        return .{ .tier = .medium, .index = store.medium_free[store.medium_free_len] };
     }
 
     fn run_deinit(store: *KeyedStateStore, handle: Handle) void {
@@ -585,4 +599,64 @@ test "titan: keyed state does not allocate after init" {
         _ = store.end_frame();
     }
     try std.testing.expect(!failing.has_induced_failure);
+}
+test "titan: keyed state keeps small values apart when they spill into the medium tier" {
+    var store: KeyedStateStore = try .init(
+        std.testing.allocator,
+        .{ .small_slots_max = 1, .medium_slots_max = 4, .keep_frames = 1 },
+    );
+    defer store.deinit(std.testing.allocator);
+    const COUNT = 5;
+    store.begin_frame();
+    for (0..COUNT) |i| {
+        const key: StateKey = .{ .id = @fromBackingInt(i + 1), .type_id = type_id(u32) };
+        const value = try store.get_or_init(u32, key, @intCast(100 + i));
+        try std.testing.expectEqual(100 + i, value.*);
+    }
+    try std.testing.expectError(
+        error.StateFull,
+        store.get_or_init(u32, .{ .id = @fromBackingInt(99), .type_id = type_id(u32) }, 0),
+    );
+    // No value overwrote another.
+    for (0..COUNT) |i| {
+        const key: StateKey = .{ .id = @fromBackingInt(i + 1), .type_id = type_id(u32) };
+        const value = (try store.peek(u32, key)).?;
+        try std.testing.expectEqual(100 + i, value.*);
+    }
+    var medium_seen: u32 = 0;
+    var it = store.iter_live();
+    while (it.next()) |entry| {
+        if (entry.tier == .medium) medium_seen += 1;
+    }
+    try std.testing.expectEqual(4, medium_seen);
+    // Each slot goes back to its own tier: the store fills up again with no fault.
+    for (0..3) |_| {
+        store.begin_frame();
+        _ = store.end_frame();
+    }
+    try std.testing.expectEqual(0, store.live_count());
+    store.begin_frame();
+    for (0..COUNT) |i| {
+        const key: StateKey = .{ .id = @fromBackingInt(i + 10), .type_id = type_id(u32) };
+        _ = try store.get_or_init(u32, key, 0);
+    }
+    try std.testing.expectEqual(COUNT, store.live_count());
+}
+
+test "titan: keyed state refuses a type that does not match the slot" {
+    const A = struct { x: u32 };
+    const B = struct { y: u32 };
+    var store: KeyedStateStore = try .init(
+        std.testing.allocator,
+        .{ .small_slots_max = 2, .medium_slots_max = 1 },
+    );
+    defer store.deinit(std.testing.allocator);
+    store.begin_frame();
+    const key_b: StateKey = .{ .id = @fromBackingInt(7), .type_id = type_id(B) };
+    _ = try store.get_or_init(B, key_b, .{ .y = 3 });
+    // Same size and alignment, other type: refused in every build mode.
+    try std.testing.expectError(error.TypeMismatch, store.peek(A, key_b));
+    try std.testing.expectError(error.TypeMismatch, store.get_or_init(A, key_b, .{ .x = 0 }));
+    try std.testing.expectEqual(3, (try store.peek(B, key_b)).?.y);
+    try std.testing.expectEqual(1, store.live_count());
 }

@@ -99,43 +99,46 @@ const ActionCard = struct {
             &root,
             .{ .semantic = .group, .accessible_label = options.title, .tag = "action_card" },
         );
+        defer cx.core.close_box();
         cx.record(id, "action_card", "standard", .md, .{}, "root", &root);
         try cx.core.push_element_scope(id);
+        defer cx.core.pop_element_scope(id);
         const memory = try cx.use_state(Memory, .{});
         var response: Response = .idle;
 
         const header = cx.resolve_custom(.action_card, .standard, .md, .{}, .header, null);
-        _ = try cx.core.open_part(@src(), .none, &header);
-        _ = try Acme.Badge.show(cx, @src(), .{
-            .label = if (memory.armed) "hot" else "info",
-            .variant = if (memory.armed) .hot else .info,
-            .size = .sm,
-        });
-        const armed = try Acme.Toggle.show(cx, @src(), .{
-            .label = "Armed",
-            .value = &memory.armed,
-        });
-        if (armed == .changed) {
-            response = .{ .armed_changed = memory.armed };
+        {
+            _ = try cx.core.open_part(@src(), .none, &header);
+            defer cx.core.close_box();
+            _ = try Acme.Badge.show(cx, @src(), .{
+                .label = if (memory.armed) "hot" else "info",
+                .variant = if (memory.armed) .hot else .info,
+                .size = .sm,
+            });
+            const armed = try Acme.Toggle.show(cx, @src(), .{
+                .label = "Armed",
+                .value = &memory.armed,
+            });
+            if (armed == .changed) {
+                response = .{ .armed_changed = armed.checked() };
+            }
         }
-        cx.core.close_box();
 
         const actions = cx.resolve_custom(.action_card, .standard, .md, .{}, .actions, null);
-        _ = try cx.core.open_part(@src(), .none, &actions);
-        const launch = try Acme.Button.show(cx, @src(), .{
-            .label = "Launch",
-            .variant = .elevated_glow,
-            .disabled = !memory.armed,
-        });
-        if (launch == .pressed) {
-            memory.launches += 1;
-            response = .{ .launched = memory.launches };
+        {
+            _ = try cx.core.open_part(@src(), .none, &actions);
+            defer cx.core.close_box();
+            const launch = try Acme.Button.show(cx, @src(), .{
+                .label = "Launch",
+                .variant = .elevated_glow,
+                .disabled = !memory.armed,
+            });
+            if (launch.is_pressed()) {
+                memory.launches += 1;
+                response = .{ .launched = memory.launches };
+            }
+            _ = try Acme.Button.show(cx, @src(), .{ .label = "Details" });
         }
-        _ = try Acme.Button.show(cx, @src(), .{ .label = "Details" });
-        cx.core.close_box();
-
-        cx.core.pop_element_scope(id);
-        cx.core.close_box();
         return response;
     }
 };
@@ -201,14 +204,15 @@ test "titan: external design system adds a color, a variant and a composed compo
     try std.testing.expectEqual(ActionCard.Response{ .launched = 1 }, app.last);
     _ = try h.settle(&app);
 
-    // The inspector lists the card memory, the toggle value and the button press counts.
+    // The inspector lists the card memory and the button press counts. The toggle value is
+    // caller-owned (the card memory), so the toggle takes no keyed state slot.
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     try titan.inspector.dump_state(&runtime.store, &writer);
     const dump = writer.buffered();
     try std.testing.expect(std.mem.find(u8, dump, "Memory") != null);
-    try std.testing.expect(std.mem.find(u8, dump, "base.toggle.Toggle") != null);
-    try std.testing.expectEqual(4, runtime.store.live_count());
+    try std.testing.expect(std.mem.find(u8, dump, "base.toggle.Toggle") == null);
+    try std.testing.expectEqual(3, runtime.store.live_count());
 }
 
 test "titan: external design system frames match a cold render and do not allocate" {
@@ -257,4 +261,117 @@ test "titan: external design system frames match a cold render and do not alloca
         .{},
         &diag,
     );
+}
+const LooseApp = struct {
+    runtime: *titan.Runtime,
+    theme: *const Acme.Theme,
+    last: ?Acme.Toggle.Response = null,
+
+    pub fn run(app: *LooseApp, ctx: *ymui.Context) titan.parts.Error!void {
+        var frame = app.runtime.begin_frame(ctx, null);
+        var cx = Acme.context(&frame, app.theme);
+        app.last = try Acme.Toggle.show(&cx, @src(), .{ .label = "Loose" });
+        _ = app.runtime.end_frame();
+    }
+};
+
+test "titan: an uncontrolled toggle reports its value in the response" {
+    const gpa = std.testing.allocator;
+    var runtime: titan.Runtime = try .init(gpa, .{});
+    defer runtime.deinit(gpa);
+    const theme = try Acme.Theme.compile(&.{}, .{});
+    var app: LooseApp = .{ .runtime = &runtime, .theme = &theme };
+    var h: titan.testing.TestHarness(LooseApp) = try .init(gpa, .{});
+    defer h.deinit();
+    _ = try h.settle(&app);
+    try std.testing.expectEqual(Acme.Toggle.Response{ .unchanged = .off }, app.last.?);
+    _ = try h.click(&app, .by_role(.toggle, "Loose"));
+    try std.testing.expectEqual(Acme.Toggle.Response{ .changed = .on }, app.last.?);
+    try std.testing.expect(app.last.?.checked());
+    _ = try h.settle(&app);
+    try std.testing.expectEqual(Acme.Toggle.Response{ .unchanged = .on }, app.last.?);
+    // The value lives in the keyed state store.
+    try std.testing.expectEqual(1, runtime.store.live_count());
+}
+
+const AcmeButtonPart = titan.recipes.ButtonRecipe(
+    AcmeDS.ExtraColorRole,
+    AcmeDS.ButtonVariant,
+).PartEnum;
+
+fn card_style(theme: *const Acme.Theme, part: AcmeDS.CardPart) titan.recipe.ResolvedStyle {
+    return theme.custom.action_card.resolve(
+        &theme.recipes.custom.action_card,
+        &theme.core,
+        &theme.extra_colors,
+        .standard,
+        .md,
+        .{},
+        part,
+        null,
+    );
+}
+
+fn button_style(
+    theme: *const Acme.Theme,
+    variant: AcmeDS.ButtonVariant,
+    part: AcmeButtonPart,
+) titan.recipe.ResolvedStyle {
+    return theme.button.resolve(
+        &theme.recipes.button,
+        &theme.core,
+        &theme.extra_colors,
+        variant,
+        .md,
+        .{},
+        part,
+        null,
+    );
+}
+test "titan: a theme file restyles design-system recipes and extensions with no code change" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: tokens.loader.Diagnostics = .{};
+    var source: Acme.ThemeSource = .{};
+    const before = try Acme.Theme.compile(&source, .{});
+    const json =
+        \\{"extensions": {"acme": {
+        \\   "colors": {"dark": {"glow": "#123456"}},
+        \\   "recipes": {"action_card": {"base": {"root": {"pad_x": 21, "fill": "glow"}}}}}},
+        \\ "recipes": {"button": {"variants": {"elevated_glow": {"root": {"radius": "full"}}}}}}
+    ;
+    try source.load(arena, .json, json, &diag);
+    const after = try Acme.Theme.compile(&source, .{});
+    const glow = tokens.rgb(0x123456);
+    try std.testing.expect(tokens.rgba_eql(glow, after.extra_colors.get(.glow)));
+    const card = card_style(&after, .root);
+    try std.testing.expectEqual(21, card.pad_x);
+    try std.testing.expect(tokens.rgba_eql(glow, card.fill));
+    const card_before = card_style(&before, .root);
+    try std.testing.expect(card_before.pad_x != 21);
+    const launch = button_style(&after, .elevated_glow, .root);
+    const launch_before = button_style(&before, .elevated_glow, .root);
+    try std.testing.expect(launch.radius != launch_before.radius);
+    try std.testing.expect(tokens.rgba_eql(glow, launch.fill));
+
+    // ZON writes numbers as text; a numeric pixel value still applies.
+    const zon =
+        \\.{ .entries = .{
+        \\    .{ .path = "extensions.acme.recipes.action_card.base.header.gap", .value = "9" },
+        \\    .{ .path = "recipes.button.base.label.pad_x", .value = "7" },
+        \\} }
+    ;
+    try source.load(arena, .zon, zon, &diag);
+    const zoned = try Acme.Theme.compile(&source, .{});
+    const header = card_style(&zoned, .header);
+    try std.testing.expectEqual(9, header.gap);
+    try std.testing.expectEqual(7, button_style(&zoned, .primary, .label).pad_x);
+
+    // A foreign namespace is refused and the source keeps its values.
+    const foreign = "{\"extensions\": {\"other\": {\"colors\": {\"dark\": {\"glow\": \"#ffffff\"}}}}}";
+    try std.testing.expectError(error.WrongNamespace, source.load(arena, .json, foreign, &diag));
+    try std.testing.expectEqual(.wrong_namespace, diag.reason);
+    const kept = try Acme.Theme.compile(&source, .{});
+    try std.testing.expect(tokens.rgba_eql(glow, kept.extra_colors.get(.glow)));
 }

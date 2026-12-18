@@ -8,6 +8,7 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const tokens = @import("tokens/tokens.zig");
+const loader = @import("tokens/loader.zig");
 const recipe = @import("recipe.zig");
 const recipes = @import("recipes.zig");
 const catalog = @import("controls/catalog.zig");
@@ -170,6 +171,118 @@ pub fn ThemeBundle(comptime Spec: type) type {
         toggle: Spec.ToggleRecipe = Spec.toggle_recipe(),
         badge: Spec.BadgeRecipe = Spec.badge_recipe(),
         custom: CustomStruct(Spec, false) = default_custom(Spec),
+        const Bundle = @This();
+        pub const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError;
+
+        /// Applies every entry of a theme file: core tokens, `recipes.<button|toggle|badge>...`,
+        /// `extensions.<ns>.colors.<mode>.<role>` and `extensions.<ns>.recipes.<custom>...`.
+        /// On any error `bundle` is unchanged and `diag` names the entry.
+        pub fn load(
+            bundle: *Bundle,
+            arena: std.mem.Allocator,
+            format: loader.Format,
+            bytes: []const u8,
+            diag: *loader.Diagnostics,
+        ) LoadError!void {
+            const entries = try loader.parse_entries(arena, format, bytes, diag);
+            var candidate = bundle.*;
+            for (entries, 0..) |*entry, i| {
+                candidate.apply_entry(entry.path(), entry.value) catch |err| {
+                    diag.set(loader.reason_of(err), @intCast(i), entry.segments[0]);
+                    return err;
+                };
+            }
+            try candidate.validate(diag);
+            bundle.* = candidate;
+        }
+
+        fn apply_entry(
+            bundle: *Bundle,
+            path: []const []const u8,
+            value: loader.Value,
+        ) loader.DecodeError!void {
+            if (try loader.apply_core(&bundle.core, path, value)) return;
+            const section = std.meta.stringToEnum(loader.Section, path[0]) orelse
+                return error.UnknownSection;
+            switch (section) {
+                .recipes => {
+                    if (path.len < 2) return error.PathTooShort;
+                    const Builtin = enum { button, toggle, badge };
+                    const rest = path[2..];
+                    switch (try loader.name_of(Builtin, path[1])) {
+                        .button => try loader.apply_recipe(
+                            Spec.ButtonRecipe,
+                            &bundle.button,
+                            rest,
+                            value,
+                        ),
+                        .toggle => try loader.apply_recipe(
+                            Spec.ToggleRecipe,
+                            &bundle.toggle,
+                            rest,
+                            value,
+                        ),
+                        .badge => try loader.apply_recipe(Spec.BadgeRecipe, &bundle.badge, rest, value),
+                    }
+                },
+                .extensions => {
+                    if (path.len < 3) return error.PathTooShort;
+                    const namespace = Spec.theme_extension_namespace;
+                    // The namespace is file text checked against the spec, at the edge.
+                    if (namespace.len == 0 or !std.mem.eql(u8, path[1], namespace)) {
+                        return error.WrongNamespace;
+                    }
+                    const Kind = enum { colors, recipes };
+                    switch (try loader.name_of(Kind, path[2])) {
+                        .colors => try loader.apply_extra_color(
+                            Extra,
+                            &bundle.extra_colors,
+                            path[3..],
+                            value,
+                        ),
+                        .recipes => {
+                            if (path.len < 4) return error.PathTooShort;
+                            try bundle.apply_custom(path[3], path[4..], value);
+                        },
+                    }
+                },
+                else => return error.UnknownSection,
+            }
+        }
+
+        fn apply_custom(
+            bundle: *Bundle,
+            name: []const u8,
+            rest: []const []const u8,
+            value: loader.Value,
+        ) loader.DecodeError!void {
+            const names = @typeInfo(Spec.CustomRecipes).@"struct".decl_names;
+            if (comptime names.len == 0) return error.UnknownName;
+            switch (try loader.name_of(ComponentId(Spec), name)) {
+                inline else => |id| try loader.apply_recipe(
+                    CustomRecipeOf(Spec, @tagName(id)),
+                    &@field(bundle.custom, @tagName(id)),
+                    rest,
+                    value,
+                ),
+            }
+        }
+
+        /// Resolves both modes once, so an alias cycle is a load error, not a frame error.
+        fn validate(bundle: *const Bundle, diag: *loader.Diagnostics) tokens.ResolveError!void {
+            try loader.validate(&bundle.core, diag);
+            const palette = &bundle.core.primitives.palette;
+            for (std.enums.values(tokens.ThemeMode)) |mode| {
+                const mode_colors = bundle.core.colors.getPtrConst(mode);
+                for (std.enums.values(Extra)) |role| {
+                    const value = bundle.extra_colors.getPtrConst(mode).get(role) orelse continue;
+                    _ = tokens.resolve_value(mode_colors, palette, value) catch |err| {
+                        diag.set(.alias_cycle, 0, @tagName(role));
+                        return err;
+                    };
+                }
+            }
+        }
     };
 }
 
@@ -439,4 +552,35 @@ test "titan: design system spec fills defaults and keeps custom enums" {
         null,
     );
     try std.testing.expect(tokens.rgba_eql(theme.core.color(.accent_bg), style.fill));
+}
+test "titan: a disabled or loading button takes no hover or press look" {
+    const Plain = With(struct {});
+    const theme = try Plain.Theme.compile(&.{}, .{});
+    const Probe = struct {
+        fn fill(t: *const Plain.Theme, interaction: recipe.InteractionState) Rgba {
+            return t.button.resolve(
+                &t.recipes.button,
+                &t.core,
+                &t.extra_colors,
+                .primary,
+                .md,
+                interaction,
+                .root,
+                null,
+            ).fill;
+        }
+    };
+    // The hover and press rules of the primary button are dynamic compound rules.
+    try std.testing.expect(!tokens.rgba_eql(
+        Probe.fill(&theme, .{}),
+        Probe.fill(&theme, .{ .hovered = true }),
+    ));
+    try std.testing.expect(tokens.rgba_eql(
+        Probe.fill(&theme, .{ .disabled = true }),
+        Probe.fill(&theme, .{ .disabled = true, .hovered = true, .active = true }),
+    ));
+    try std.testing.expect(tokens.rgba_eql(
+        Probe.fill(&theme, .{ .loading = true }),
+        Probe.fill(&theme, .{ .loading = true, .hovered = true, .active = true }),
+    ));
 }

@@ -81,7 +81,13 @@ pub const ParseError = error{
     InvalidSyntax,
     OutOfMemory,
 };
-pub const DecodeError = error{ UnknownSection, UnknownName, InvalidValue, PathTooShort };
+pub const DecodeError = error{
+    UnknownSection,
+    UnknownName,
+    InvalidValue,
+    PathTooShort,
+    WrongNamespace,
+};
 
 /// The core sections of a file; `recipes` and `extensions` go to the design-system layer.
 pub const Section = enum(u8) {
@@ -489,6 +495,8 @@ fn space_ref(value: Value) DecodeError!recipe.SpaceRef {
     switch (value) {
         .number => return .{ .px = try number_of(value) },
         .text => |text| {
+            // ZON writes every value as text: a leading digit is a pixel count.
+            if (starts_with_digit(text)) return .{ .px = try number_of(value) };
             const Named = enum { control_pad_x, control_pad_y, control_gap };
             if (std.meta.stringToEnum(Named, text)) |named| return switch (named) {
                 .control_pad_x => .control_pad_x,
@@ -504,6 +512,7 @@ fn height_ref(value: Value) DecodeError!recipe.HeightRef {
     switch (value) {
         .number => return .{ .px = try number_of(value) },
         .text => |text| {
+            if (starts_with_digit(text)) return .{ .px = try number_of(value) };
             const Named = enum { auto, control };
             if (std.meta.stringToEnum(Named, text)) |named| return switch (named) {
                 .auto => .auto,
@@ -512,6 +521,9 @@ fn height_ref(value: Value) DecodeError!recipe.HeightRef {
             return .{ .control_size = try name_of(tokens.ControlSize, text) };
         },
     }
+}
+fn starts_with_digit(text: []const u8) bool {
+    return text.len > 0 and std.ascii.isDigit(text[0]);
 }
 
 /// Writes every level-2 and level-3 token of `theme`, one `name value` line each.
@@ -606,6 +618,7 @@ pub fn reason_of(err: DecodeError) Reason {
         error.UnknownName => .unknown_name,
         error.InvalidValue => .bad_value,
         error.PathTooShort => .path_too_short,
+        error.WrongNamespace => .wrong_namespace,
     };
 }
 
