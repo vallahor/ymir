@@ -1,5 +1,5 @@
 //! Elements as values: a screen builds a tree of elements with chained methods, then the tree
-//! lowers to the same Clay declarations and render commands as the begin/end API. The API
+//! lowers to the same layout declarations and render commands as the begin/end API. The API
 //! follows the element builders of gpui (https://github.com/gpui-ce/gpui-ce,
 //! crates/gpui/src/elements/div.rs and crates/gpui/src/styled.rs): `div()`, `child`, `children`,
 //! the Tailwind-like layout and paint methods, `on_click` with `cx.listener`, `cx.notify`.
@@ -22,7 +22,7 @@ const metrics = @import("metrics.zig");
 const command = @import("command.zig");
 const event_file = @import("event.zig");
 const id_file = @import("id.zig");
-const clay = @import("clay.zig");
+const layout_types = @import("layout_types.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const style_file = @import("style.zig");
@@ -71,7 +71,7 @@ pub const Element = enum(u32) {
     none = std.math.maxInt(u32),
     _,
 
-    // Layout. Clay lays out every box as a flex box; `flex` keeps the gpui spelling.
+    // Layout. Levi lays out every box as a flex box; `flex` keeps the gpui spelling.
     pub fn flex(e: Element) Element {
         return e;
     }
@@ -159,7 +159,8 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.padding.right = space;
         return e;
     }
-    /// Clay has no margin: a margin lowers to a plain box around the element with this padding.
+    /// The declaration has no margin: a margin lowers to a plain box around the element with
+    /// this padding.
     pub fn m(e: Element, space: Space) Element {
         if (node_of(e)) |n| n.margin = .all(space);
         return e;
@@ -823,7 +824,7 @@ pub const ViewIndex = enum(u16) { _ };
 pub const ListenerIndex = enum(u32) { none = std.math.maxInt(u32), _ };
 
 /// An element that lowers itself: a component around a begin/end widget. `lower` opens and
-/// closes its own Clay elements under `id`; `data` is an index into a per-frame slot that the
+/// closes its own layout elements under `id`; `data` is an index into a per-frame slot that the
 /// component owns. Its children (`child`) lower with `Window.lower`.
 pub const Widget = struct {
     lower: *const fn (ctx: *Context, window: *Window, id: Id, node: Element) Error!void,
@@ -1029,7 +1030,7 @@ const Extra = struct {
     inset_x: ?f32 = null,
     inset_y: ?f32 = null,
     /// The caller's scroll offset of the children (`child_offset`).
-    child_offset: clay.Vector2 = .{},
+    child_offset: layout_types.Vector2 = .{},
     /// The bottom join from `join`.
     join: command.BottomJoin = .none,
     /// The paint inset from `paint_inset_y`.
@@ -1043,7 +1044,7 @@ const PadExact = struct { top: f32, right: f32, bottom: f32, left: f32 };
 
 /// Where a floating box attaches (`anchored`), its offset and its layer.
 const Float = struct {
-    to: clay.AttachTo = .none,
+    to: layout_types.AttachTo = .none,
     x: f32 = 0,
     y: f32 = 0,
     layer: Layer = .page,
@@ -2437,7 +2438,7 @@ const Look = struct {
     radius: Radius,
 };
 
-/// The Clay declaration of a div: the one `element.box_declaration` makes from `box_options`.
+/// The layout declaration of a div: the one `element.box_declaration` makes from `box_options`.
 fn div_declaration(
     ctx: *const Context,
     node: *const Node,
@@ -2445,7 +2446,7 @@ fn div_declaration(
     width: Sizing,
     height: Sizing,
     look: Look,
-) clay.ElementDeclaration {
+) layout_types.ElementDeclaration {
     const frame_metrics = &ctx.metrics;
     const pixel = frame_metrics.unit == .pixel;
     var padding: [4]u16 = undefined;

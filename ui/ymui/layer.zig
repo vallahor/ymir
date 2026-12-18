@@ -1,11 +1,11 @@
 //! Deferred layers: a toast, a menu or a modal is declared next to its opener, where its state
-//! lives, and draws after the page, in the order of the layers' priority (Clay floats it with
+//! lives, and draws after the page, in the order of the layers' priority (Levi floats it with
 //! the layer's z). Its box occludes the layers under it from the next frame: nothing there
 //! takes hover, clicks or the wheel. A modal is a trap for Tab and can have a backdrop that
 //! covers the whole frame.
 
 const std = @import("std");
-const clay = @import("clay.zig");
+const layout_types = @import("layout_types.zig");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const element = @import("element.zig");
@@ -156,7 +156,7 @@ pub const Spec = struct {
     },
 };
 
-fn attach_points(placement: Placement) clay.FloatingAttachPoints {
+fn attach_points(placement: Placement) layout_types.FloatingAttachPoints {
     return switch (placement) {
         .center => .{ .element = .center_center, .parent = .center_center },
         .top => .{ .element = .center_top, .parent = .center_top },
@@ -183,7 +183,7 @@ fn anchor_offset(
     parent: metrics.Rect,
     card: metrics.Size,
     window: metrics.Size,
-) clay.Vector2 {
+) layout_types.Vector2 {
     const x = if (placement == .below_right) parent.x + parent.width - card.width else parent.x;
     const above = parent.y - card.height;
     const below = parent.y + parent.height;
@@ -201,9 +201,9 @@ fn anchor_offset(
 pub const Anchor = struct {
     id: Id,
     placement: Placement,
-    offset: clay.Vector2,
+    offset: layout_types.Vector2,
 
-    /// A resized or moved opener may change the best offset after Clay solves this frame.
+    /// A resized or moved opener may change the best offset after Levi solves this frame.
     pub fn settle(anchor: Anchor, ctx: *Context, card: metrics.Rect) void {
         const parent = ctx.box_of(anchor.id) orelse return;
         const size: metrics.Size = .{ .width = card.width, .height = card.height };
@@ -214,7 +214,7 @@ pub const Anchor = struct {
     }
 };
 
-fn cap_axis(axis: *clay.SizingAxis, extent: f32) void {
+fn cap_axis(axis: *layout_types.SizingAxis, extent: f32) void {
     switch (axis.type) {
         .percent => {}, // Relative to the opener.
         .fit, .grow, .fixed => {
@@ -230,7 +230,7 @@ fn open_layer(ctx: *Context, src: SourceLocation, options: Spec) Error!Id {
     const shadow = options.shadow orelse
         (options.card.popup_shadow or options.layer == .menu or options.layer == .modal);
     const trap = options.trap orelse (options.layer == .modal);
-    var floating: clay.FloatingElementConfig = .{
+    var floating: layout_types.FloatingElementConfig = .{
         .z_index = options.layer.z(),
         .attach_points = if (options.backdrop) .{} else attach_points(options.placement),
         .attach_to = if (on_frame(options.placement)) .root else .parent,
@@ -275,7 +275,7 @@ fn open_layer(ctx: *Context, src: SourceLocation, options: Spec) Error!Id {
                     window,
                 );
             }
-            // A fit-sized popup first needs its Clay measure. Settle on its corrected edge.
+            // A fit-sized popup first needs its Levi measure. Settle on its corrected edge.
             if (prior == null or parent == null) ctx.refresh(@src());
         }
         const tag = try ctx.add_tag(id, options.card.tag);

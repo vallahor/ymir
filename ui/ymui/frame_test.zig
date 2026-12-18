@@ -64,13 +64,13 @@ const ClippedRow = struct {
     }
 };
 
-// no reference test: Clay clip bookkeeping is specific to the Zig renderer.
+// no reference test: clip bookkeeping is specific to the Zig renderer.
 test "ymui frame: virtual rows retire unused clip containers" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var view: Testing = .init(gpa, .cells(20, 5));
     defer view.deinit();
-    const rows_max = 120; // Clay reserves 100 clip containers.
+    const rows_max = 120;
     for (0..rows_max) |index| {
         _ = try renderer.run_frame(ctx, &view, ClippedRow{ .index = @intCast(index) });
     }
@@ -254,7 +254,7 @@ fn first_text_width(frame: anytype) !f32 {
     return error.NoText;
 }
 
-test "ymui frame: a new measure generation drops the text measures Clay keeps" {
+test "ymui frame: a new measure generation drops the text measures Levi keeps" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var scaled: ScaledRenderer = .{ .t = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1)) };
@@ -645,7 +645,7 @@ const ClipRows = struct {
 };
 
 // no reference test: git grep -n -E 'scroll_container|clip' a0301b53d -- src/gui
-//   (the reference draws with no Clay layer; audit 1202 B1 restart crash is the source)
+//   (the reference draws with no layout layer; audit 1202 B1 restart crash is the source)
 test "ymui frame: clip elements of a full page and of a changed page lay out" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -654,12 +654,12 @@ test "ymui frame: clip elements of a full page and of a changed page lay out" {
     // A view change: the clips of the last frame and of this frame are open together.
     _ = try renderer.run_frame(ctx, &t, ClipRows{ .first = 0, .count = 80 });
     _ = try renderer.run_frame(ctx, &t, ClipRows{ .first = 80, .count = 80 });
-    try std.testing.expectEqual(0, ctx.clay_error_count);
+    try std.testing.expectEqual(0, ctx.layout_error_count);
     _ = try renderer.run_frame(ctx, &t, ClipRows{ .first = 0, .count = 300 });
-    try std.testing.expectEqual(0, ctx.clay_error_count);
+    try std.testing.expectEqual(0, ctx.layout_error_count);
 }
 
-test "ymui frame: hashmap capacity overflow grows bounded clay capacity and recovers" {
+test "ymui frame: Levi store capacity overflow grows bounded layout capacity and recovers" {
     const ManyKeys = struct {
         base: u32,
         count: u32,
@@ -680,38 +680,37 @@ test "ymui frame: hashmap capacity overflow grows bounded clay capacity and reco
 
     const ctx = try Context.create(gpa, .{
         .elements_max = 128,
-        .clay_elements_max = 128,
-        .clay_measure_words_max = 256,
+        .layout_elements_max = 128,
     });
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(40, 40));
     defer t.deinit();
 
-    // Frame 1 inserts 80 ids; frame 2 inserts 80 different ids before Clay prunes frame 1,
-    // overflowing the 128-slot Clay hashmap.
+    // Frame 1 inserts 80 ids; frame 2 inserts 80 different ids while the Levi store keeps
+    // frame 1, overflowing the 128-slot layout store.
     _ = try renderer.run_frame(ctx, &t, ManyKeys{ .base = 0, .count = 80 });
     try std.testing.expectError(
         error.LayoutFailed,
         renderer.run_frame(ctx, &t, ManyKeys{ .base = 1000, .count = 80 }),
     );
-    try std.testing.expectEqual(.hash_map_capacity_exceeded, ctx.clay_error.?);
+    try std.testing.expectEqual(.hash_map_capacity_exceeded, ctx.layout_error.?);
 
     var err_buf: [1024]u8 = undefined;
     var err_writer: std.Io.Writer = .fixed(&err_buf);
     try std.testing.expect(ctx.recover_layout_error(gpa, &err_writer));
-    try std.testing.expectEqual(@as(u32, 256), ctx.clay_elements_max);
+    try std.testing.expectEqual(@as(u32, 256), ctx.layout_elements_max);
     try std.testing.expect(std.mem.startsWith(
         u8,
         err_writer.buffered(),
         "ymir: layout error: hash_map_capacity_exceeded: ",
     ));
 
-    // Retrying the same frame succeeds with the grown Clay context.
+    // Retrying the same frame succeeds with the grown Levi frame.
     _ = try renderer.run_frame(ctx, &t, ManyKeys{ .base = 1000, .count = 80 });
-    try std.testing.expectEqual(0, ctx.clay_error_count);
+    try std.testing.expectEqual(0, ctx.layout_error_count);
 }
 
-test "ymui frame: non-capacity clay errors do not grow capacity and log once per kind" {
+test "ymui frame: non-capacity layout errors do not grow capacity and log once per kind" {
     const BadPercent = struct {
         pub fn run(_: @This(), ctx: *Context) Error!void {
             _ = try element.box_begin(ctx, @src(), .{ .width = .{ .percent = 1.5 } });
@@ -744,8 +743,7 @@ test "ymui frame: non-capacity clay errors do not grow capacity and log once per
         try std.testing.expect(!ctx.recover_layout_error(gpa, &err_writer));
     }
 
-    try std.testing.expectEqual(context.CLAY_ELEMENTS_DEFAULT, ctx.clay_elements_max);
-    try std.testing.expectEqual(context.CLAY_MEASURE_WORDS_DEFAULT, ctx.clay_measure_words_max);
+    try std.testing.expectEqual(context.LAYOUT_ELEMENTS_DEFAULT, ctx.layout_elements_max);
     const logged = err_writer.buffered();
     try std.testing.expect(
         std.mem.indexOf(u8, logged, "ymir: layout error: percentage_over_1: ") != null,

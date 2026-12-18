@@ -341,7 +341,7 @@ test "layer lint: levi imports only std, builtin and its own files" {
     try expect_scan("ymui/levi/flex.zig",
         \\const a = @import("ymui");
         \\const b = @import("titan");
-        \\const c = @import("clay");
+        \\const c = @import("sdl3");
         \\const d = @import("ymir_client");
         \\const e = @import("gui");
         \\const f = @import("ymir_app");

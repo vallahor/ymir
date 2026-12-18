@@ -130,7 +130,7 @@ pub fn new(
             else
                 .grow;
 
-            // Read the previous frame's laid-out box before opening `id` into Clay.
+            // Read the previous frame's laid-out box before opening `id` into Levi.
             const prev_box = ctx.box_of(id);
             const has_box = if (prev_box) |b| b.width > 0 and b.height > 0 else false;
             if (o.height == null and !has_box) ctx.refresh(@src());

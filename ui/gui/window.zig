@@ -788,7 +788,7 @@ pub const Renderer = struct {
 
     fn note_hud_frame(r: *Renderer, frame: *const Frame) void {
         r.hud.note_frame(.{
-            .layout_ns = r.sample.ns.get(.clay),
+            .layout_ns = r.sample.ns.get(.layout),
             .paint_ns = r.sample.ns.get(.paint),
             .nodes = frame.layout_nodes,
             .commands = @intCast(frame.commands.len),

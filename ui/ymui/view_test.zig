@@ -62,7 +62,7 @@ const Probe = struct {
     }
 };
 
-/// Compare the public geometry while its Clay context is current, not after the other frame.
+/// Compare the public geometry while its context is current, not after the other frame.
 fn compare_frame(full: *Probe, full_row: *Row, kept: *Probe, kept_row: *Row) !void {
     try full.frame(full_row);
     const expected = try Testing.center_of(full.ctx, "open");

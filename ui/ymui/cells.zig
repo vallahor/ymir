@@ -15,7 +15,7 @@ pub const CellRect = struct {
     height: i32,
 };
 
-/// Clay splits space in floats (10 cells for 3 children give 3.33 each). The edges round, not
+/// Levi splits space in floats (10 cells for 3 children give 3.33 each). The edges round, not
 /// the widths, so neighbours neither overlap nor leave a gap: a box is from `round(x)` to
 /// `round(x + width)`.
 pub fn round_edges(rect: metrics.Rect) CellRect {

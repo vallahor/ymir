@@ -159,7 +159,7 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
     const stacked = options.control_below or
         (options.title.len > 0 and measured + room > row_width);
     const gap = if (stacked) stack_gap else control_gap;
-    // A whole width for the text beside the control: Clay compresses a grow column that its
+    // A whole width for the text beside the control: Levi compresses a grow column that its
     // text overfills only to within its epsilon (0.01), and that fraction moves the control off
     // the cell grid, where a press on its first cell misses it. 0: no limit.
     const text_width: f32 = if (row_box != null and !stacked and measured > 0)

@@ -1446,7 +1446,7 @@ Profiler modal) can account for many missing actions.
 
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
-| Clay frame, nested IDs and flex layout | `src/ui/clay.odin:95` | done | `ui/ymui/context.zig:753` One immediate context builds the tree; Clay measures before command dispatch. | M | Clay |
+| Layout frame, nested IDs and flex layout | `src/ui/clay.odin:95` | done | `ui/ymui/context.zig:753` One immediate context builds the tree; Levi measures before command dispatch. | M | Levi |
 | Call-site IDs and loop keys (G1) | `docs/design/zig-port/15-gui.md:40` | done | `ui/ymui/context.zig:312` Mixes scope, source and key; detects duplicate IDs in one frame. | S | element declarations |
 | Point/cell spacing and size tokens | `src/ymui/layout.odin:51` | done | `ui/ymui/metrics.zig:154` The same controls take cell or pixel metrics; includes borders, radii and line height. | S | renderer metrics |
 | Button, label and icon activation | `src/ymui/components.odin:195` | done | `ui/ymui/element.zig:332` Shared hit state drives pointer/keyboard activation and disabled styling; icon buttons use the same path. | S | input match |
@@ -1456,14 +1456,14 @@ Profiler modal) can account for many missing actions.
 | Spacing and dividers | `src/ymui/components.odin:217` | done | `ui/ymui/component.zig:38` Spacer and divider use the active metrics. | S | renderer metrics |
 | Slider: click track or drag knob | `src/ui/clay_widgets.odin:33` | done | `ui/ymui/slider.zig:88` Bounded linear/logarithmic slider supports track click, knob drag, integer/range modes, and keyboard stepping. | S | capture and styling |
 | State style refinements | `src/ymui/style.odin:52` | done | `ui/ymui/style.zig:57` Resolves visual state and style tokens before opening the element. | S | theme tokens |
-| Hover color after layout moves the control | `src/ui/clay_late.odin:41` | missing | `ui/ymui/element.zig:1` Interaction resolves hover from the previous frame's box; no post-layout hover re-evaluation pass. | M | Clay end pass |
+| Hover color after layout moves the control | `src/ui/clay_late.odin:41` | missing | `ui/ymui/element.zig:1` Interaction resolves hover from the previous frame's box; no post-layout hover re-evaluation pass. | M | Levi end pass |
 | Ordered event list and consumed events (G2) | `docs/design/zig-port/15-gui.md:50` | done | `ui/ymui/context.zig:479` Match separates focus, capture, clip and higher layers; handle marks the event and names the source. | M | input translation |
 | Synthetic focus before press (G3) | `docs/design/zig-port/15-gui.md:66` | done | `ui/ymui/context.zig:517` Taking pointer focus leaves the press for a different control. | S | ordered events |
 | Pointer capture (G4) | `docs/design/zig-port/15-gui.md:73` | done | `ui/ymui/component_test.zig:402` A text-selection drag continues outside the field. Not an element transfer. | S | context capture |
 | Element drag between targets | `src/gui/app_sidebar.odin:671` | done | `ui/ymui/drag.zig:45` Typed `drag.source` / `drag.over` / `drag.take` / `drag.preview` (`Name = { tab, splitter }`) handles drag-and-drop transfer and insertion previews. | M | capture and hit tests |
 | Tab groups, traps and focus return | `src/ymui/focus.odin:113` | done | `ui/ymui/focus.zig:121` Tab and reverse Tab order groups; the current modal traps focus and a disappearing stop restores it. | S | focus registry |
 | Keyboard-only focus ring and activation | `src/ymui/focus.odin:81` | done | `ui/ymui/context.zig:556` Tab shows the ring; Enter or Space activates a non-field stop. | S | focus registry |
-| Deferred popup stacking | `src/ymui/deferred.odin:17` | done | `ui/ymui/layer.zig:95` Floats draw above their opener by priority; modal backdrop and focus trap available. | S | Clay floats |
+| Deferred popup stacking | `src/ymui/deferred.odin:17` | done | `ui/ymui/layer.zig:95` Floats draw above their opener by priority; modal backdrop and focus trap available. | S | Levi floats |
 | Input occlusion | `src/ymui/occlude.odin:11` | done | `ui/ymui/context.zig:497` Higher-layer boxes reject lower-layer hit tests; new layers can suppress opener-frame presses. | S | layer registry |
 | Reusable menu keyboard highlight | `src/ui/menu.odin:27` | done | `ui/ymui/kit/menu.zig:88` Shared `Menu` / `ContextMenu` provides hover-to-key handoff, wrapping, submenus, and reveal. | M | popup selection model |
 | Filterable dropdown control | `src/ui/dropdown.odin:64` | done | `ui/ymui/kit/select.zig:106` Shared `Select` with `.filter` (`ui/ymui/kit/select.zig:119`) and `Picker` (`ui/ymui/kit/picker.zig:26`) provide reusable filterable dropdowns. | M | menu and text input |

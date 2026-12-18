@@ -1,12 +1,12 @@
 //! The ui layer shared by the TUI and the GUI. A renderer gives it the metrics and the events
 //! of a frame; screens call the elements with tokens (spacing, borders, color tokens, text
-//! roles); Clay computes the boxes in the renderer's unit; the frame ends as render commands
+//! roles); Levi computes the boxes in the renderer's unit; the frame ends as render commands
 //! with our user data, which a renderer (cells, pixels or the testing recorder) draws. It
 //! imports no server code: the clients use the wire.
 
 const std = @import("std");
 
-pub const clay = @import("clay.zig");
+pub const layout_types = @import("layout_types.zig");
 pub const levi_frame = @import("levi_frame.zig");
 pub const metrics = @import("metrics.zig");
 pub const event = @import("event.zig");
@@ -293,7 +293,6 @@ test {
     _ = @import("selection.zig");
     _ = @import("kit_test.zig");
     _ = @import("a11y_test.zig");
-    _ = @import("levi_oracle_test.zig");
     _ = @import("levi_frame.zig");
     _ = @import("levi_frame_test.zig");
 }

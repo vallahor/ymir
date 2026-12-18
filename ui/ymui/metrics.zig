@@ -1,4 +1,4 @@
-//! The units of a frame. Clay has no unit of its own: each renderer gives a Metrics value at the
+//! The units of a frame. Levi has no unit of its own: each renderer gives a Metrics value at the
 //! start of a frame (cells for the TUI, logical pixels for the GUI), and the ui layer turns the
 //! tokens of the elements (spacing, borders, radius) into numbers with it. Screens and
 //! components use the tokens only.
@@ -359,7 +359,7 @@ pub const Metrics = struct {
         return @round(logical * metrics.line / 20);
     }
 
-    /// `px` as a whole Clay length (a padding or a gap).
+    /// `px` as a whole layout length (a padding or a gap).
     pub fn px_u16(metrics: *const Metrics, logical: f32, in_cells: f32) u16 {
         return @intFromFloat(@max(0, @min(65535, metrics.px(logical, in_cells))));
     }

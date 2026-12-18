@@ -86,7 +86,7 @@ const Screen = struct {
     }
 };
 
-test "gui image_store: paint a registered PNG crop through the Clay clip" {
+test "gui image_store: paint a registered PNG crop through the Levi clip" {
     var encoded = try sample_png();
     defer encoded.deinit();
     var store: ImageStore = .init(.{});

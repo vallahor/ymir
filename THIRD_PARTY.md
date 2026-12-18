@@ -50,9 +50,23 @@ The release includes both licences.
 | SQLite | amalgamation 3.51.0 | ymir-server on Linux and Windows (macOS uses the system library) | public domain | none: the source says the author disclaims copyright |
 | fff (`libfff_c`) | 0.11.0 | beside ymir-server in a release | MIT | `licenses/fff-LICENSE` |
 | stb_image, stb_image_resize2, stb_image_write | v2.32, v2.50, v1.18 (`server/vendor/stb/ORIGIN.md`) | ymir-server | MIT or public domain | `server/vendor/stb/LICENSE` (release: `stb_image-LICENSE`) |
+
 A release has `ymir-server`, `ymir-tui`, and `ymir` (on Windows, `ymir-server.exe`), plus `libfff_c` and the
-server and TUI licences in `licenses/`. The desktop GUI (`ymir-gui`) installs its licences (SDL3, Clay,
-stb, fonts, icons, themes, and sherpa-onnx) under `share/licenses/ymir-gui/` and `share/licenses/clay/`.
+server and TUI licences in `licenses/`. The desktop GUI (`ymir-gui`) installs its licences (SDL3, stb, fonts,
+icons, themes, and sherpa-onnx) under `share/licenses/ymir-gui/`.
+
+## Design references (no code shipped)
+
+The Levi layout engine (`ui/ymui/levi/`) and the Titan UI layers (`ui/ymui/titan/`) are written in Zig for
+ymir. These projects were read as design references only: we took the model and the behavior, and no code,
+tables or tests of them are in ymir or in a binary.
+
+| Project | Source | Licence | Pinned revision | What we took |
+| --- | --- | --- | --- | --- |
+| GPUI (Zed Industries) | https://github.com/zed-industries/gpui | Apache-2.0 | `272c7ad7bb4a` | The element and style model, the cross-frame layout cache keyed by element id, view replay, pixel snapping, container queries |
+| gpui-component | https://github.com/longbridge/gpui-component | Apache-2.0 | `3cd7ee629fb3` | The component catalog and the theme and variant model of the Titan controls |
+| Rune (Anomaly), with `rune-layout` | https://github.com/anomalyco/rune | MIT | `f993510d` | The struct-of-arrays layout store, hot and cold style storage, the compact per-node cache, the explicit-stack solver |
+| Taffy | https://github.com/DioxusLabs/taffy | MIT | none (behavior only) | The CSS flexbox, grid and block behavior that Levi's hand-written conformance tests check |
 
 ## Flags
 

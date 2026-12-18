@@ -4,7 +4,7 @@
 //! the tokens into numbers.
 
 const std = @import("std");
-const clay = @import("clay.zig");
+const layout_types = @import("layout_types.zig");
 const metrics = @import("metrics.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
@@ -148,7 +148,7 @@ pub const LabelOptions = struct {
     link: []const u8 = "",
 };
 
-pub fn sizing_axis(sizing: Sizing) clay.SizingAxis {
+pub fn sizing_axis(sizing: Sizing) layout_types.SizingAxis {
     return switch (sizing) {
         .fit => .{ .type = .fit },
         .grow => .{ .type = .grow },
@@ -158,7 +158,7 @@ pub fn sizing_axis(sizing: Sizing) clay.SizingAxis {
 }
 
 /// `sizing_axis` with the bounds of a `fit` or `grow` size; other sizes keep their own.
-pub fn sizing_axis_bounded(sizing: Sizing, min: f32, max: f32) clay.SizingAxis {
+pub fn sizing_axis_bounded(sizing: Sizing, min: f32, max: f32) layout_types.SizingAxis {
     std.debug.assert(min >= 0);
     std.debug.assert(max == 0 or max >= min);
     var axis = sizing_axis(sizing);
@@ -174,13 +174,13 @@ pub fn sizing_axis_bounded(sizing: Sizing, min: f32, max: f32) clay.SizingAxis {
 }
 
 /// The padding of a box. A bordered box keeps at least the border's width inside on each
-/// side: Clay draws a border over the box, and in cells it would cover the content.
+/// side: the layout draws a border over the box, and in cells it would cover the content.
 pub fn box_padding(frame_metrics: *const Metrics, padding: metrics.Space, border: metrics.BorderKind) u16 {
     return @max(frame_metrics.space(padding), frame_metrics.border(border));
 }
 
-/// The Clay declaration of a box in the frame's unit.
-pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDeclaration {
+/// The layout declaration of a box in the frame's unit.
+pub fn box_declaration(ctx: *const Context, options: BoxOptions) layout_types.ElementDeclaration {
     const frame_metrics = &ctx.metrics;
     const horizontal = options.padding_x orelse options.padding;
     const vertical = options.padding_y orelse options.padding;
@@ -389,7 +389,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
     const link = if (options.link.len > 0) try ctx.add_text(options.link) else no_link;
     try ctx.text_element(id, text, .{
         .text_color = ctx.rgba_of(options.color),
-        // The frame's text colors come from the user data (`code`), not from Clay's.
+        // The frame's text colors come from the user data (`code`), not from the layout's.
         .wrap_mode = switch (options.wrap) {
             .words => .words,
             .newlines => .newlines,

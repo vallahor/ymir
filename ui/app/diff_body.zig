@@ -1040,7 +1040,7 @@ pub const Body = struct {
         const theme = &ctx.options.theme;
         const row_fill: Color = if (marked) .selection else fill;
         const row_tint: ?Rgba = if (line_selected and pixels) theme.diff_selection_bg else null;
-        // A row is no clip container (the list clips): Clay keeps at most 100 clip containers,
+        // A row is no clip container (the list clips): Levi keeps at most 100 clip containers,
         // also those of the last frame, and a far jump gives each row a new id. The reference
         // clips only scrolled text (src/gui/app_diff.odin:1093).
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable

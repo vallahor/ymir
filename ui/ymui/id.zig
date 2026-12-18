@@ -3,17 +3,16 @@
 //! two ids; a call in a loop needs a key, or its ids repeat (the context counts and logs that).
 
 const std = @import("std");
-const clay = @import("clay.zig");
 
 pub const Id = enum(u64) {
     none = 0,
     _,
 
-    /// Clay's 32-bit element id: the two halves folded.
-    pub fn clay_id(id: Id) clay.ElementId {
+    /// The 32-bit element id: the two halves folded, never 0.
+    pub fn short_id(id: Id) u32 {
         const value = @backingInt(id);
         const folded: u32 = @truncate(value ^ (value >> 32));
-        return .{ .id = if (folded == 0) 1 else folded };
+        return if (folded == 0) 1 else folded;
     }
 };
 
@@ -53,5 +52,5 @@ test "ymui id: two lines, two keys and two parents give two ids" {
     try std.testing.expect(make(.none, src, .{ .text = "a" }) != make(.none, src, .{ .text = "b" }));
     try std.testing.expect(make(first, src, .none) != make(second, src, .none));
     try std.testing.expectEqual(make(first, src, .none), make(first, src, .none));
-    try std.testing.expect(make(.none, src, .none).clay_id().id != 0);
+    try std.testing.expect(make(.none, src, .none).short_id() != 0);
 }

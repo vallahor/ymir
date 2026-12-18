@@ -2541,7 +2541,7 @@ pub fn empty_state_text(view: *const DiffView, buffer: *[192]u8) []const u8 {
     return std.mem.print(buffer, "No changes vs {s}", .{base_name}) catch "No changes vs HEAD";
 }
 
-/// Layout widths of the toolbar's non-shrinking clusters, measured from Clay's own boxes.
+/// Layout widths of the toolbar's non-shrinking clusters, measured from Levi's own boxes.
 const ToolbarMeasure = struct {
     content_key: u64 = 0,
     measured: bool = false,
@@ -2562,7 +2562,7 @@ const ToolbarFit = struct {
     head_width: f32,
 };
 
-/// Fits the toolbar to `pane_width` using Clay's measured cluster widths: the head branch and
+/// Fits the toolbar to `pane_width` using Levi's measured cluster widths: the head branch and
 /// source label ellipsize first down to their minimums, then the view toggles move to a second
 /// compact row so the right cluster (counts, stale, refresh, expand/collapse) never clips.
 /// reference: src/gui/app_panel.odin:279-445 (toolbar_rows, toolbar_items, toolbar_views)
@@ -2622,7 +2622,7 @@ fn toolbar_fit(
     };
 }
 
-/// Harvests the toolbar cluster widths from Clay's previous layout pass when the content matches.
+/// Harvests the toolbar cluster widths from Levi's previous layout pass when the content matches.
 fn sync_toolbar_measure(
     ctx: *const Context,
     measure: *ToolbarMeasure,
@@ -3540,7 +3540,7 @@ fn draw_files(
         list_width;
     const right_w: f32 = if (view.split) @max(0, list_width - left_w - divider_w) else 0;
 
-    // A list that was not in the last layout has a zero box until Clay lays it out: after a
+    // A list that was not in the last layout has a zero box until Levi lays it out: after a
     // switch from the file tab the next frame draws its rows.
     if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const body = &view.body;

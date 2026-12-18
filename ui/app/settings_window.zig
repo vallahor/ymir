@@ -666,7 +666,7 @@ pub const Window = struct {
             (window.schema_page == .chat and client_settings.has_focused_trigger(ctx.focus)) or
             (window.schema_page == .providers and palette.providers.has_focused_field(ctx.focus));
         if (sizes.narrow) {
-            // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
+            // A fixed height: the body is the one box that Levi compresses, to the exact pixel.
             var search_tree = elements.open(ctx);
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .h(.{ .fixed = sizes.search }).px(.sm).py(.xs).bg(.surface));

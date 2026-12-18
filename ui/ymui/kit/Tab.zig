@@ -239,7 +239,7 @@ fn icon_of(icon: Icon, ink: ColorToken, size: command.IconSize) Element {
     return components.Icon.new(icon).icon_size(size).text_color(ink);
 }
 
-/// Opens the active tab at the bottom. Clay paints a border after the children, so the strip
+/// Opens the active tab at the bottom. Levi paints a border after the children, so the strip
 /// line lies over the tab; a floating box paints after it. Its fill covers the line between
 /// the two sides, and its own side borders keep the corners where the sides meet the line.
 fn opening(ctx: *Context) Error!void {

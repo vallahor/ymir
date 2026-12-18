@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const levi = @import("levi");
-const clay = @import("clay.zig");
+const layout_types = @import("layout_types.zig");
 const metrics = @import("metrics.zig");
 const event = @import("event.zig");
 const command = @import("command.zig");
@@ -86,11 +86,11 @@ const Node = struct {
         return self.flags.kind;
     }
 
-    inline fn text_wrap(self: Node) clay.TextWrapMode {
+    inline fn text_wrap(self: Node) layout_types.TextWrapMode {
         return @fromBackingInt(@as(u8, self.flags.text_wrap));
     }
 
-    inline fn text_align(self: Node) clay.TextAlignment {
+    inline fn text_align(self: Node) layout_types.TextAlignment {
         return @fromBackingInt(@as(u8, self.flags.text_align));
     }
 };
@@ -99,15 +99,15 @@ const Node = struct {
 /// custom paint hooks).
 const NodeExtra = struct {
     custom_data: ?*anyopaque = null,
-    border: clay.BorderElementConfig = .{},
+    border: layout_types.BorderElementConfig = .{},
     clip_offset: [2]f32 = .{ 0, 0 },
     child_gap: u16 = 0,
 };
 
 /// Cold payload for floating overlay roots (typically 1..16 per frame).
 const FloatRecord = struct {
-    layout: clay.LayoutConfig = .{},
-    floating: clay.FloatingElementConfig = .{},
+    layout: layout_types.LayoutConfig = .{},
+    floating: layout_types.FloatingElementConfig = .{},
     aspect_ratio: f32 = 0,
     children_start: u32 = 0,
     children_len: u32 = 0,
@@ -116,7 +116,7 @@ const FloatRecord = struct {
 const OpenFrame = struct {
     node_idx: u32,
     child_slots_start: u32,
-    layout: clay.LayoutConfig,
+    layout: layout_types.LayoutConfig,
     aspect_ratio: f32,
     is_row: bool,
     cross_aligned: bool,
@@ -181,7 +181,7 @@ pub const LeviFrame = struct {
     extras: []NodeExtra,
     floats: []FloatRecord,
     node_rects: []Rect,
-    node_clay_ids: []u32,
+    node_short_ids: []u32,
     slot_stack: []levi.SlotId,
     float_children: []levi.SlotId,
     open_stack: []OpenFrame,
@@ -252,8 +252,8 @@ pub const LeviFrame = struct {
         errdefer gpa.free(floats);
         const node_rects = try gpa.alloc(Rect, nodes_cap);
         errdefer gpa.free(node_rects);
-        const node_clay_ids = try gpa.alloc(u32, nodes_cap);
-        errdefer gpa.free(node_clay_ids);
+        const node_short_ids = try gpa.alloc(u32, nodes_cap);
+        errdefer gpa.free(node_short_ids);
         const slot_stack = try gpa.alloc(levi.SlotId, nodes_cap);
         errdefer gpa.free(slot_stack);
         const float_children = try gpa.alloc(levi.SlotId, float_children_cap);
@@ -276,7 +276,7 @@ pub const LeviFrame = struct {
             .extras = extras,
             .floats = floats,
             .node_rects = node_rects,
-            .node_clay_ids = node_clay_ids,
+            .node_short_ids = node_short_ids,
             .slot_stack = slot_stack,
             .float_children = float_children,
             .open_stack = open_stack,
@@ -299,7 +299,7 @@ pub const LeviFrame = struct {
         gpa.free(self.open_stack);
         gpa.free(self.float_children);
         gpa.free(self.slot_stack);
-        gpa.free(self.node_clay_ids);
+        gpa.free(self.node_short_ids);
         gpa.free(self.node_rects);
         gpa.free(self.floats);
         gpa.free(self.extras);
@@ -340,7 +340,7 @@ pub const LeviFrame = struct {
             .width = m.size.width,
             .height = m.size.height,
         };
-        const root_layout: clay.LayoutConfig = .{
+        const root_layout: layout_types.LayoutConfig = .{
             .sizing = .{
                 .width = .{
                     .type = .fixed,
@@ -433,7 +433,7 @@ pub const LeviFrame = struct {
         self: *LeviFrame,
         ctx: *Context,
         id: Id,
-        decl: clay.ElementDeclaration,
+        decl: layout_types.ElementDeclaration,
         data_index: DataIndex,
     ) void {
         // Validate declaration percentages match ymui's [0, 1] contract.
@@ -505,11 +505,11 @@ pub const LeviFrame = struct {
             .data_index = data_index,
             .parent_node = parent_idx,
             .bg_rgba = if (decl.background_color.a > 0)
-                rgba_from_clay(decl.background_color)
+                rgba_from_layout(decl.background_color)
             else
                 .{},
             .overlay_rgba = if (decl.overlay_color.a > 0)
-                rgba_from_clay(decl.overlay_color)
+                rgba_from_layout(decl.overlay_color)
             else
                 .{},
             .radius_tl = decl.corner_radius.top_left,
@@ -525,7 +525,7 @@ pub const LeviFrame = struct {
                 .square_bottom = sq_bottom,
             },
         };
-        self.node_clay_ids[node_idx] = if (id != .none) id.clay_id().id else 0;
+        self.node_short_ids[node_idx] = if (id != .none) id.short_id() else 0;
         if (ctx.ids.getPtr(id)) |entry| {
             entry.layout_id = node_idx;
         }
@@ -650,7 +650,7 @@ pub const LeviFrame = struct {
         ctx: *Context,
         id: Id,
         span: Span,
-        config: clay.TextElementConfig,
+        config: layout_types.TextElementConfig,
         data_index: DataIndex,
     ) void {
         if (self.nodes_len >= self.nodes.len or self.slot_stack_len >= self.slot_stack.len) {
@@ -673,7 +673,7 @@ pub const LeviFrame = struct {
                 .text_align = @intCast(@backingInt(config.text_alignment)),
             },
         };
-        self.node_clay_ids[node_idx] = if (id != .none) id.clay_id().id else 0;
+        self.node_short_ids[node_idx] = if (id != .none) id.short_id() else 0;
 
         if (ctx.ids.getPtr(id)) |entry| {
             entry.layout_id = node_idx;
@@ -769,7 +769,7 @@ pub const LeviFrame = struct {
                 self.nodes[node_idx].text_w = sz.width;
                 self.nodes[node_idx].text_line_h = sz.height;
                 self.nodes[node_idx].flags.has_fast_text = true;
-                const wrap_none: u2 = @intCast(@backingInt(clay.TextWrapMode.none));
+                const wrap_none: u2 = @intCast(@backingInt(layout_types.TextWrapMode.none));
                 self.nodes[node_idx].flags.text_wrap = wrap_none;
             } else {
                 // Pre-warm ParaCache outside solve() and cache fast single-paragraph metrics.
@@ -833,13 +833,13 @@ pub const LeviFrame = struct {
     }
 
     /// Inserts a view replay marker leaf inside the currently open row container.
-    /// Replaces Clay's `ymui_clay_intrinsic` by giving the marker leaf the saved inner size.
+    /// Gives the marker leaf the inner size that the row measured when it was recorded.
     pub fn open_view_marker(
         self: *LeviFrame,
         ctx: *Context,
         marker_id: Id,
         slot_index: u8,
-        saved_outer: clay.Dimensions,
+        saved_outer: layout_types.Dimensions,
     ) void {
         if (self.nodes_len >= self.nodes.len or self.slot_stack_len >= self.slot_stack.len) {
             self.fail(ctx, .elements_capacity_exceeded, "Levi view marker capacity exceeded");
@@ -863,7 +863,7 @@ pub const LeviFrame = struct {
             .view_slot = slot_index,
         };
         self.append_child(parent_idx, node_idx);
-        self.node_clay_ids[node_idx] = 0;
+        self.node_short_ids[node_idx] = 0;
 
         const style: levi.Style = .{
             .display = .flex,
@@ -1669,7 +1669,7 @@ pub const LeviFrame = struct {
         self: *LeviFrame,
         ctx: *Context,
         node: Node,
-        flt: clay.FloatingElementConfig,
+        flt: layout_types.FloatingElementConfig,
     ) ?Rect {
         return switch (flt.attach_to) {
             .none, .root => .{
@@ -1692,7 +1692,7 @@ pub const LeviFrame = struct {
                 if (target_id != 0 and self.nodes_len > 1) {
                     if (std.mem.indexOfScalar(
                         u32,
-                        self.node_clay_ids[1..self.nodes_len],
+                        self.node_short_ids[1..self.nodes_len],
                         target_id,
                     )) |rel| {
                         break :blk self.node_rects[rel + 1];
@@ -1717,7 +1717,7 @@ pub const LeviFrame = struct {
     fn floating_clip_rect(
         self: *const LeviFrame,
         node: Node,
-        flt: clay.FloatingElementConfig,
+        flt: layout_types.FloatingElementConfig,
     ) ?FloatingClip {
         var cur: u32 = switch (flt.attach_to) {
             .parent => node.parent_node,
@@ -1726,7 +1726,7 @@ pub const LeviFrame = struct {
                 if (target_id != 0 and self.nodes_len > 1) {
                     if (std.mem.indexOfScalar(
                         u32,
-                        self.node_clay_ids[1..self.nodes_len],
+                        self.node_short_ids[1..self.nodes_len],
                         target_id,
                     )) |rel| {
                         break :blk @intCast(rel + 1);
@@ -1785,7 +1785,12 @@ pub const LeviFrame = struct {
         parent.child_count += 1;
     }
 
-    fn fail(self: *LeviFrame, ctx: *Context, kind: clay.ErrorType, detail: []const u8) void {
+    fn fail(
+        self: *LeviFrame,
+        ctx: *Context,
+        kind: layout_types.LayoutError,
+        detail: []const u8,
+    ) void {
         self.has_error = true;
         ctx.record_layout_error(kind, detail);
     }
@@ -1801,7 +1806,7 @@ const ParentInfo = struct {
 };
 
 fn lower_container_style(
-    layout: clay.LayoutConfig,
+    layout: layout_types.LayoutConfig,
     clip_x: bool,
     clip_y: bool,
     aspect_ratio: f32,
@@ -1886,7 +1891,7 @@ fn lower_container_style(
 
 fn apply_axis(
     s: *levi.Style,
-    axis: clay.SizingAxis,
+    axis: layout_types.SizingAxis,
     is_width: bool,
     is_main: bool,
     has_parent: bool,
@@ -1956,7 +1961,7 @@ fn apply_axis(
 
 fn apply_floating_axis(
     s: *levi.Style,
-    axis: clay.SizingAxis,
+    axis: layout_types.SizingAxis,
     is_width: bool,
     anchor_dim: f32,
 ) void {
@@ -1990,7 +1995,7 @@ fn apply_floating_axis(
     }
 }
 
-fn invalid_percent(axis: clay.SizingAxis) bool {
+fn invalid_percent(axis: layout_types.SizingAxis) bool {
     return axis.type == .percent and (axis.size.percent > 1.0 or axis.size.percent < 0.0);
 }
 
@@ -1998,8 +2003,8 @@ fn invalid_percent(axis: clay.SizingAxis) bool {
 
 fn pack_font_key(
     data: UserData,
-    wrap: clay.TextWrapMode,
-    alignment: clay.TextAlignment,
+    wrap: layout_types.TextWrapMode,
+    alignment: layout_types.TextAlignment,
 ) u32 {
     return (@as(u32, @backingInt(data.role))) |
         (@as(u32, @backingInt(data.type_style)) << 4) |
@@ -2223,7 +2228,7 @@ const WrappedLine = struct {
     width: f32,
 };
 
-/// Iterative word-wrapper for one newline-free paragraph, matching Clay's `.words` break rules:
+/// Iterative word-wrapper for one newline-free paragraph, with the `.words` break rules:
 /// splits only on ASCII `' '`, keeps at least one word per line (never breaks mid-word), trims
 /// the separating space at soft wrap breaks, and uses `MeasureText.fit_from` (`ParaCache`) when
 /// available for O(len) shaping-free wrapping.
@@ -2553,7 +2558,7 @@ fn note_scroll_hint(
     }
 }
 
-fn attach_point_offset(ap: clay.AttachPoint, w: f32, h: f32) [2]f32 {
+fn attach_point_offset(ap: layout_types.AttachPoint, w: f32, h: f32) [2]f32 {
     return switch (ap) {
         .left_top => .{ 0, 0 },
         .left_center => .{ 0, h * 0.5 },
@@ -2567,7 +2572,7 @@ fn attach_point_offset(ap: clay.AttachPoint, w: f32, h: f32) [2]f32 {
     };
 }
 
-fn align_offset_x(alignment: clay.TextAlignment, box_w: f32, line_w: f32) f32 {
+fn align_offset_x(alignment: layout_types.TextAlignment, box_w: f32, line_w: f32) f32 {
     return switch (alignment) {
         .left => 0,
         .center => (box_w - line_w) * 0.5,
@@ -2575,7 +2580,7 @@ fn align_offset_x(alignment: clay.TextAlignment, box_w: f32, line_w: f32) f32 {
     };
 }
 
-fn rgba_from_clay(color: clay.Color) command.Rgba {
+fn rgba_from_layout(color: layout_types.Color) command.Rgba {
     return .{
         .r = @intFromFloat(color.r),
         .g = @intFromFloat(color.g),
@@ -2589,7 +2594,7 @@ fn rects_overlap(a: Rect, b: Rect) bool {
         a.y < b.y + b.height and a.y + a.height > b.y;
 }
 
-fn resolve_empty_floating_axis(axis: clay.SizingAxis, anchor_dim: f32, pad: f32) f32 {
+fn resolve_empty_floating_axis(axis: layout_types.SizingAxis, anchor_dim: f32, pad: f32) f32 {
     return switch (axis.type) {
         .fixed => @max(pad, @max(0, axis.size.min_max.min)),
         .fit => blk: {

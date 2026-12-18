@@ -142,7 +142,7 @@ pub const Violation = struct {
     pub fn write(v: *const Violation, out: *std.Io.Writer) std.Io.Writer.Error!void {
         const name_a = if (v.tag_a_len > 0) v.tag_a() else @tagName(v.semantic_a);
         switch (v.kind) {
-            .layout_error => try out.print("layout_error: clay error count={d}", .{
+            .layout_error => try out.print("layout_error: layout error count={d}", .{
                 v.duplicate_count,
             }),
             .duplicate_id, .hover_duplicate_id => {
@@ -476,7 +476,7 @@ fn format_source(buf: *[SOURCE_TEXT_MAX]u8, src: std.lang.SourceLocation) u8 {
 }
 
 /// Inspect the last rendered frame held in `ctx` for structural layout invariants:
-/// 1. Zero Clay layout errors (`ctx.clay_error_count == 0`).
+/// 1. Zero Levi layout errors (`ctx.layout_error_count == 0`).
 /// 2. Zero duplicate element IDs (`ctx.duplicate_ids == 0`).
 /// 3. Zero visible interactive targets with zero/negative area (`w <= 0` or `h <= 0`).
 /// 4. No visible interactive control overflowing viewport or unclipped parent container.
@@ -492,10 +492,10 @@ pub fn audit_frame(
         .duplicate_ids = ctx.duplicate_ids,
     };
 
-    if (ctx.clay_error_count > 0) {
+    if (ctx.layout_error_count > 0) {
         report.add(.{
             .kind = .layout_error,
-            .duplicate_count = ctx.clay_error_count,
+            .duplicate_count = ctx.layout_error_count,
         });
     }
 
@@ -816,8 +816,8 @@ pub fn audit_hover_sweep(
         try driver.move_and_settle(target.center);
         report.hover_targets_swept += 1;
 
-        if (ctx.clay_error_count > 0) {
-            report.add(.{ .kind = .layout_error, .duplicate_count = ctx.clay_error_count });
+        if (ctx.layout_error_count > 0) {
+            report.add(.{ .kind = .layout_error, .duplicate_count = ctx.layout_error_count });
         }
 
         if (ctx.duplicate_ids > 0) {
@@ -945,7 +945,7 @@ pub const Harness = struct {
         const ctx = try Context.create(gpa, .{
             .elements_max = 16384,
             .commands_max = 32768,
-            .clay_elements_max = 32768,
+            .layout_elements_max = 32768,
             .reduce_motion = true,
         });
         errdefer ctx.destroy(gpa);

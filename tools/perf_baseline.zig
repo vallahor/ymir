@@ -1,4 +1,4 @@
-//! The GUI perf baseline (WP1): measures the Clay/ymui/GUI frame path in one process on the
+//! The GUI perf baseline (WP1): measures the Levi/ymui/GUI frame path in one process on the
 //! offscreen renderer and writes a markdown report (`--out PATH`, default `DEFAULT_OUT`).
 //! Run it in ReleaseFast: `zig build perf_baseline -Dui=gui -Doptimize=ReleaseFast`.
 //! Every later work package compares its numbers with this report.
@@ -146,7 +146,7 @@ const Bench = struct {
         const kept = gui.memory_limits.FRAME_ARENA_KEPT_BYTES;
         _ = bench.frame_arena.reset(.{ .retain_with_limit = kept });
         return .{
-            .layout_ns = r.sample.ns.get(.clay),
+            .layout_ns = r.sample.ns.get(.layout),
             .frame_ns = @intCast(@max(frame_ns, 0)),
             .nodes = built_frame.layout_nodes,
             .commands = @intCast(built_frame.commands.len),
@@ -474,8 +474,8 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\
         \\## Frame scenes (section 3.5)
         \\
-        \\Layout is the Clay layout zone (`Clay_EndLayout`); frame is build + layout + paint +
-        \\composite + flush. Nodes are Clay layout elements, commands are render commands,
+        \\Layout is the Levi layout zone (`LeviFrame.solve`); frame is build + layout + paint +
+        \\composite + flush. Nodes are Levi layout nodes, commands are render commands,
         \\allocations are heap allocations per frame through the counting allocator.
         \\
         \\

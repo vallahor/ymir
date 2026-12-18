@@ -1417,9 +1417,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         return gui_step;
     }
     const shared_ui = maybe_shared.?;
-    const clay_source = b.lazyDependency("clay", .{}) orelse return gui_step;
-    const clay_lib = build_clay_library(b, clay_source, opt.target);
-    const clay_license = clay_source.path("LICENSE.md");
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
         .target = opt.target,
@@ -1434,8 +1431,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .link_libc = true,
         .imports = &.{.{ .name = "ymir_client", .module = shared_ui.client_test }},
     });
-    ymui.linkLibrary(clay_lib);
-    ymui_test.linkLibrary(clay_lib);
     // The layers above the core (docs/design/levi.md section 1.2): Levi (L2) under the core,
     // Titan (L3) over it. One Levi serves both core variants.
     const levi = opt.levi;
@@ -1864,7 +1859,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .main_options = main_options,
             .strip = opt.strip,
             .target = opt.target,
-        }, stb, clay_license);
+        }, stb);
         b.getInstallStep().dependOn(gui_step);
         return gui_step;
     }
@@ -1992,7 +1987,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .main_options = main_options,
         .strip = opt.strip,
         .target = opt.target,
-    }, stb, clay_license);
+    }, stb);
     b.getInstallStep().dependOn(gui_step);
     add_macos_app(b, opt, exe);
     const idle = b.addRunArtifact(b.addExecutable(.{
@@ -2106,7 +2101,6 @@ fn install_gui(
     gui_step: *std.Build.Step,
     gui_install: GuiInstall,
     stb: *std.Build.Dependency,
-    clay_license: std.Build.LazyPath,
 ) *std.Build.Step.Compile {
     var main_options = gui_install.main_options;
     main_options.strip = gui_install.strip;
@@ -2116,7 +2110,6 @@ fn install_gui(
     if (exe.rootModuleTarget().os.tag == .windows) exe.stack_size = GUI_WINDOWS_STACK_BYTES;
     gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
-    gui_step.dependOn(&b.addInstallFile(clay_license, "share/licenses/clay/LICENSE.md").step);
     const licences = [_]struct { std.Build.LazyPath, []const u8 }{
         .{ b.path("licenses/SDL-LICENSE.txt"), "SDL-LICENSE.txt" },
         .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
@@ -2350,20 +2343,6 @@ fn fonts_module(
         \\
     );
     return b.createModule(.{ .root_source_file = root });
-}
-
-fn build_clay_library(
-    b: *std.Build,
-    source: *std.Build.Dependency,
-    target: std.Build.ResolvedTarget,
-) *std.Build.Step.Compile {
-    const library = c_library(b, target, "clay");
-    library.root_module.addIncludePath(source.path("."));
-    library.root_module.addCSourceFile(.{
-        .file = b.path("ui/ymui/clay.c"),
-        .flags = &.{"-std=c11"},
-    });
-    return library;
 }
 
 const GuiTool = enum { gui_pacing_probe, gui_scroll_probe, gui_idle, icon_glyphs };

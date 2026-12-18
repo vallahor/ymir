@@ -54,7 +54,7 @@ test "levi_frame: between_children borders and overlay_color emit in order" {
         }
     };
 
-    const ctx = try Context.create(gpa, .{ .backend = .levi });
+    const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(40, 10));
     defer t.deinit();
@@ -134,7 +134,7 @@ test "levi_frame: floating z-order, attach points, and clip_to attached_parent" 
         }
     };
 
-    const ctx = try Context.create(gpa, .{ .backend = .levi });
+    const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(40, 20));
     defer t.deinit();

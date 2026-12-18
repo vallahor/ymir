@@ -148,3 +148,5 @@ Zig programs in `build.zig` and `tools/` ([docs/development.md](docs/development
 ## Licence
 
 MIT: [LICENSE](LICENSE). The licences of the packages that ymir uses: [THIRD_PARTY.md](THIRD_PARTY.md).
+The Levi layout engine and the Titan UI layers take design ideas, and no code, from GPUI, gpui-component, Rune and
+Taffy: see "Design references" in [THIRD_PARTY.md](THIRD_PARTY.md).

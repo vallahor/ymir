@@ -1,11 +1,11 @@
 //! Retain the children of a single row. The caller opens and closes the same root on every
-//! frame. A clean row has one Clay marker instead of its children. Clay still places the
+//! frame. A clean row has one layout marker instead of its children. Levi still places the
 //! root among its siblings; at the marker we insert the recorded commands at that position.
 //! The key includes constraints supplied by the parent. Keep floating layers, scroll offsets
 //! and effects needed by the rest of the application outside a view.
 const std = @import("std");
-const clay = @import("clay.zig");
 const context = @import("context.zig");
+const layout_types = @import("layout_types.zig");
 const cmd = @import("command.zig");
 const metrics = @import("metrics.zig");
 const focus = @import("focus.zig");
@@ -58,7 +58,7 @@ const Row = struct {
     first: Indexes = undefined,
     limit: Indexes = undefined,
     box: Rect = .{},
-    intrinsic: [2]clay.Dimensions = .{ .{}, .{} },
+    intrinsic: [2]layout_types.Dimensions = .{ .{}, .{} },
     path: [focus.group_depth_max]u16 = @splat(0),
     traps: [focus.group_depth_max]u16 = @splat(0),
     depth: u8 = 0,
@@ -254,7 +254,6 @@ fn owns_input(row: *const Row, focused: Id, capture_id: Id) bool {
     return false;
 }
 
-extern fn ymui_clay_intrinsic(id: u32, sizes: *[2]clay.Dimensions, restore: bool) void;
 pub fn closed(ctx: *Context, id: Id) void {
     if (ctx.views.closing_depth == 0) return;
     const slot = ctx.views.closing_stack[ctx.views.closing_depth - 1];
@@ -262,8 +261,6 @@ pub fn closed(ctx: *Context, id: Id) void {
     if (row.id != id) return;
     assert(ctx.views.active_depth == 0 or
         ctx.views.active_stack[ctx.views.active_depth - 1] != slot);
-    if (ctx.options.backend == .clay and ctx.clay_error == null)
-        ymui_clay_intrinsic(id.clay_id().id, &row.intrinsic, row.mode == .replay);
     ctx.views.closing_depth -= 1;
 }
 
@@ -320,33 +317,16 @@ fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error
     }
     ctx.tabs.stops.appendSliceAssumeCapacity(s.stops[0..s.count.stops]);
     const marker = @import("id.zig").make(row.id, @src(), .none);
-    switch (ctx.options.backend) {
-        .levi => ctx.open_view_marker(marker, @backingInt(slot), row.intrinsic[0]),
-        .clay => {
-            clay.Clay__OpenElementWithId(marker.clay_id());
-            const token = @as(usize, @backingInt(slot)) + 1;
-            clay.Clay__ConfigureOpenElementPtr(&.{
-                .custom = .{ .custom_data = @ptrFromInt(token) },
-            });
-            clay.Clay__CloseElement();
-        },
-    }
+    ctx.open_view_marker(marker, @backingInt(slot), row.intrinsic[0]);
 }
 
-/// Expand in Clay order, inside the current clip and before the row's border.
-pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Error!bool {
-    if (source.command_type != .custom or source.user_data != null) return false;
-    const token = @intFromPtr(source.render_data.custom.custom_data);
-    if (token == 0 or token > VIEWS_MAX) return false;
-    return draw_marker_slot(ctx, @intCast(token - 1));
-}
-
-/// Expand a replayed view slot directly (shared by Clay and Levi emitters).
+/// Expand a replayed view slot in layout order, inside the current clip and before the row's
+/// border.
 pub fn draw_marker_slot(ctx: *Context, slot_index: u8) context.Error!bool {
     if (slot_index >= VIEWS_MAX) return false;
     const row = &ctx.views.rows[slot_index];
     assert(row.mode == .replay);
-    const box = ctx.clay_box(row.id) orelse return true;
+    const box = ctx.layout_box(row.id) orelse return true;
     const s = &row.snapshot;
     if (ctx.commands.items.len + s.commands_len > ctx.options.commands_max)
         return error.CommandsFull;
@@ -461,7 +441,7 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
     for (ctx.views.rows) |*row| {
         if (row.mode != .build and row.mode != .compare) continue;
         row.valid = false;
-        const box = ctx.clay_box(row.id) orelse continue;
+        const box = ctx.layout_box(row.id) orelse continue;
         // A culled row may have an incomplete draw list. Never retain a partial recording.
         if (box.x < 0 or box.y < 0 or box.x + box.width > ctx.metrics.size.width or
             box.y + box.height > ctx.metrics.size.height) continue;
@@ -490,13 +470,11 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
         row.live = row.live or ctx.pointer_in(box);
         row.valid = true;
         row.box = box;
-        if (ctx.options.backend == .levi) {
-            const raw = ctx.unrounded_size_of(row.id) orelse metrics.Size{
-                .width = box.width,
-                .height = box.height,
-            };
-            row.intrinsic[0] = .{ .width = raw.width, .height = raw.height };
-            row.intrinsic[1] = row.intrinsic[0];
-        }
+        const raw = ctx.unrounded_size_of(row.id) orelse metrics.Size{
+            .width = box.width,
+            .height = box.height,
+        };
+        row.intrinsic[0] = .{ .width = raw.width, .height = raw.height };
+        row.intrinsic[1] = row.intrinsic[0];
     }
 }

@@ -73,7 +73,7 @@ test "gui settings: the context has the element budget of a window and draws wha
     const options = (Display{ .reduce_motion = true }).context_options();
     try std.testing.expectEqual(ymui.context.WINDOW_ELEMENTS_MAX, options.elements_max);
     try std.testing.expect(options.commands_max >= options.elements_max);
-    try std.testing.expect(options.clay_elements_max >= options.elements_max);
+    try std.testing.expect(options.layout_elements_max >= options.elements_max);
     try std.testing.expect(options.draw_on_overflow);
     try std.testing.expect(options.reduce_motion);
 }

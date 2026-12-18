@@ -1769,7 +1769,7 @@ const Runner = struct {
             return runner.fail("usage fill or pace tick has the wrong position");
     }
 
-    fn rgb_of(color: ymui.clay.Color) [3]u8 {
+    fn rgb_of(color: ymui.layout_types.Color) [3]u8 {
         return .{ @intFromFloat(color.r), @intFromFloat(color.g), @intFromFloat(color.b) };
     }
     const HoverDriver = struct {

@@ -306,7 +306,7 @@ test "sidebar subagent tree: the indent stops at the fourth level" {
     var s = try Screen.init();
     defer s.deinit();
     try full_tree(&s);
-    try T.expectEqual(0, s.ctx.clay_error_count);
+    try T.expectEqual(0, s.ctx.layout_error_count);
     const list = s.ctx.box_of(s.ctx.find_tag("sessions") orelse return error.TagNotFound) orelse
         return error.TagNotFound;
     const first = try s.text_box("child_0_0", "audit subagent");

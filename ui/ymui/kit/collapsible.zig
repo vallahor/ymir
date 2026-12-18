@@ -353,7 +353,7 @@ fn body_begin(ctx: *Context, part: f32) Error!void {
     const viewport = try ctx.make_id(@src(), .none);
     const content = try ctx.make_id(@src(), .none);
     const natural = if (ctx.box_of(content)) |box| box.height else 0;
-    // Clay treats a zero maximum as unbounded. A subpixel minimum keeps the body clipped.
+    // Levi treats a zero maximum as unbounded. A subpixel minimum keeps the body clipped.
     const height = @max(1.0 / 1024.0, natural * part);
     try element.box_open(ctx, viewport, .{
         .direction = .column,

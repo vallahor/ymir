@@ -238,8 +238,8 @@
         .{
             .id = "ymui_layout",
             .group = .ui_shared,
-            .name = "Clay layout and component kit",
-            .summary = "Renderer-independent Clay layout, elements, themes, and component kit.",
+            .name = "Levi frame layout and component kit",
+            .summary = "Renderer-independent Levi frame layout, elements, themes, and component kit.",
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "ymui",

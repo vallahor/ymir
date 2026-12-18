@@ -375,33 +375,37 @@ test "missing: a same-name path is shown without an absolute prefix" {
     );
     // Under the home (a package store such as `.zig-pkg`): `~`, never the user's folder.
     try testing.expectEqualStrings(
-        "~/.zig-pkg/clay/src/a.zig",
-        try shown_path(arena, &context, "/accounts/dev/.zig-pkg/clay", "/accounts/dev/.zig-pkg/" ++
-            "clay/src/a.zig"),
+        "~/.zig-pkg/demo_pkg/src/a.zig",
+        try shown_path(
+            arena,
+            &context,
+            "/accounts/dev/.zig-pkg/demo_pkg",
+            "/accounts/dev/.zig-pkg/demo_pkg/src/a.zig",
+        ),
     );
     // No home is known: the part below the checkout.
     const bare_context: files.Context = .{ .io = testing.io, .root = "/work/checkout/server" };
     const stored = try shown_path(
         arena,
         &bare_context,
-        "/accounts/dev/.zig-pkg/clay",
-        "/accounts/dev/.zig-pkg/clay/src/a.zig",
+        "/accounts/dev/.zig-pkg/demo_pkg",
+        "/accounts/dev/.zig-pkg/demo_pkg/src/a.zig",
     );
     try testing.expectEqualStrings("src/a.zig", stored);
     // A library root of the call shows its name.
     const library_context: files.Context = .{
         .io = testing.io,
         .root = "/work/checkout/server",
-        .library_root = "/accounts/dev/.zig-pkg/clay",
-        .library_name = "clay",
+        .library_root = "/accounts/dev/.zig-pkg/demo_pkg",
+        .library_name = "demo_pkg",
     };
     const named = try shown_path(
         arena,
         &library_context,
-        "/accounts/dev/.zig-pkg/clay",
-        "/accounts/dev/.zig-pkg/clay/src/a.zig",
+        "/accounts/dev/.zig-pkg/demo_pkg",
+        "/accounts/dev/.zig-pkg/demo_pkg/src/a.zig",
     );
-    try testing.expectEqualStrings("clay:src/a.zig", named);
+    try testing.expectEqualStrings("demo_pkg:src/a.zig", named);
     for ([_][]const u8{ stored, named }) |text| {
         try testing.expect(!std.fs.path.isAbsolute(text));
         try testing.expectEqual(null, std.mem.find(u8, text, "accounts"));

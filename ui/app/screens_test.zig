@@ -3146,7 +3146,7 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
 fn expect_right_pane_pixels(record: []const u8) !void {
     // The reference insets the 380 px card by 12 px on each side, then cuts off
     // the 20 px close control, two 12 px gaps and the measured 136 px action.
-    // That leaves 176 px for the message. Clay stops distributing space within
+    // That leaves 176 px for the message. Levi stops distributing space within
     // 0.01 px of the target. Check those three coordinates, and no others, with
     // that tolerance: both records paint the same pixels at density 1.
     const message_x = 1004 + 12;

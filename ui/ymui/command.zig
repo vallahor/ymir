@@ -1,5 +1,5 @@
-//! The output of a frame: Clay's render commands with our user data, and the dispatch that
-//! sends each command to a renderer. The user data holds what Clay does not know: the element
+//! The output of a frame: Levi's render commands with our user data, and the dispatch that
+//! sends each command to a renderer. The user data holds what Levi does not know: the element
 //! id, the text role, the modifiers and the color tokens. A command names its user data by an
 //! index into the frame's data list.
 
@@ -538,7 +538,7 @@ pub const IconSize = enum(u2) {
     }
 };
 
-/// What a command carries beyond Clay's data. A box and its texts each have one.
+/// What a command carries beyond Levi's data. A box and its texts each have one.
 pub const UserData = struct {
     id: Id = .none,
     parent: Id = .none,
@@ -642,7 +642,7 @@ pub const ComposerHill = struct { scale: f32, color: Rgba };
 pub const PopupShadow = struct { color: Rgba, radius: f32, blur: f32, offset_y: f32 };
 
 pub const Command = struct {
-    /// In the unit of the frame's metrics, as Clay computed it (not rounded).
+    /// In the unit of the frame's metrics, as Levi computed it (not rounded).
     box: Rect,
     z: i16 = 0,
     data: DataIndex = .none,

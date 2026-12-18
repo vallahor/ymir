@@ -1,14 +1,15 @@
 //! The immediate-mode context. A frame is `begin(ctx, input)`, then element calls (each with
-//! `@src()` first), then `end(ctx)`, which gives the render commands. Clay computes the
-//! boxes; the context keeps what Clay does not: the ids and their scopes, the user data of each
-//! command, the frame's text, the focus and the pointer capture, the retained state and the
+//! `@src()` first), then `end(ctx)`, which gives the render commands. Levi computes the
+//! boxes; the context keeps what the layout does not: the ids and their scopes, the user data of
+//! each command, the frame's text, the focus and the pointer capture, the retained state and the
 //! refresh requests.
 //!
 //! All the memory is taken at `create`: a frame does not allocate. Each list has a limit
 //! (`Options`) and a frame that passes one gets an error.
 
 const std = @import("std");
-const clay = @import("clay.zig");
+const layout_types = @import("layout_types.zig");
+const LayoutError = layout_types.LayoutError;
 const metrics_file = @import("metrics.zig");
 const event_file = @import("event.zig");
 const command = @import("command.zig");
@@ -45,34 +46,23 @@ const Key = id_file.Key;
 const SourceLocation = std.lang.SourceLocation;
 const legacy_ids = @import("legacy_ids.zig");
 
-/// Clay's default element / hashmap / render-command capacity.
-pub const CLAY_ELEMENTS_DEFAULT: u32 = 8192;
-/// Bounded maximum Clay element capacity when recovering from capacity errors (~40 MiB arena).
-pub const CLAY_ELEMENTS_MAX: u32 = 65536;
+/// The default Levi node and layout store capacity.
+pub const LAYOUT_ELEMENTS_DEFAULT: u32 = 8192;
+/// Bounded maximum Levi node capacity when recovering from capacity errors.
+pub const LAYOUT_ELEMENTS_MAX: u32 = 65536;
 /// The elements of one frame of a desktop window. A code line draws up to 64 parts, so the
 /// default budget ends at about 60 visible lines of dense code. A tall window shows more than
 /// 100 lines in each of two panes (the timeline and a diff or a file): 2 * 108 * 64 parts.
 pub const WINDOW_ELEMENTS_MAX: u32 = 16384;
-/// Clay's default persistent text-measurement word cache capacity.
-pub const CLAY_MEASURE_WORDS_DEFAULT: u32 = 16384;
-/// Bounded maximum Clay text-measurement word cache capacity (~2.6 MiB words buffer).
-pub const CLAY_MEASURE_WORDS_MAX: u32 = 131072;
-/// Longest Clay error text kept for layout error reporting.
-pub const CLAY_ERROR_TEXT_MAX: usize = 512;
-/// Active layout backend. `.levi` is the native Zig layout engine (default); `.clay` remains
-/// available temporarily for differential tests until Clay is removed in WP5b.
-pub const LayoutBackend = enum { levi, clay };
+/// Longest layout error text kept for layout error reporting.
+pub const LAYOUT_ERROR_TEXT_MAX: usize = 512;
 
 pub const Options = struct {
-    /// Active layout solver backend (default: native Zig Levi).
-    backend: LayoutBackend = .levi,
-    /// Elements and texts of one frame (bounded by `clay_elements_max`).
+    /// Elements and texts of one frame (bounded by `layout_elements_max`).
     elements_max: u32 = 4096,
     commands_max: u32 = 8192,
-    /// Clay's element, hashmap, and command limit; grows up to `CLAY_ELEMENTS_MAX`.
-    clay_elements_max: u32 = CLAY_ELEMENTS_DEFAULT,
-    /// Clay's persistent measured-word cache capacity; grows up to `CLAY_MEASURE_WORDS_MAX`.
-    clay_measure_words_max: u32 = CLAY_MEASURE_WORDS_DEFAULT,
+    /// Levi's node and layout store limit; grows up to `LAYOUT_ELEMENTS_MAX`.
+    layout_elements_max: u32 = LAYOUT_ELEMENTS_DEFAULT,
     events_max: u32 = 4096,
     /// The frame's text: the events' text and the texts of the elements.
     text_bytes_max: u32 = 1 << 20,
@@ -101,17 +91,17 @@ pub const Options = struct {
     /// elements, draws what fits, logs the overflow once and returns the frame, not the error.
     draw_on_overflow: bool = false,
 
-    /// The budget of a desktop window: a frame of visible lines only, each line dense. Clay
+    /// The budget of a desktop window: a frame of visible lines only, each line dense. Levi
     /// starts at the same count and grows on demand (`Context.recover_layout_error`).
     pub const window: Options = .{
         .elements_max = WINDOW_ELEMENTS_MAX,
         .commands_max = 2 * WINDOW_ELEMENTS_MAX,
-        .clay_elements_max = WINDOW_ELEMENTS_MAX,
+        .layout_elements_max = WINDOW_ELEMENTS_MAX,
     };
 };
 
 comptime {
-    assert(WINDOW_ELEMENTS_MAX <= CLAY_ELEMENTS_MAX);
+    assert(WINDOW_ELEMENTS_MAX <= LAYOUT_ELEMENTS_MAX);
 }
 
 /// Cap band in logical pixels relative to the top of the supplied line slot.
@@ -123,7 +113,7 @@ pub const FitResult = struct {
     width: f32,
 };
 
-/// The renderer's text measure in the frame's unit. It is the Clay measure callback, so the
+/// The renderer's text measure in the frame's unit. Levi measures text with it, so the
 /// context holds it from `begin` to `end` only.
 pub const MeasureText = struct {
     function: *const fn (renderer: *anyopaque, role: TextRole, text: []const u8) Size,
@@ -420,20 +410,17 @@ pub const Context = struct {
     options: Options,
     views: view.Store,
     clipboard: Clipboard = .unavailable,
-    clay_memory: []align(64) u8 = &.{},
-    clay_context: ?*clay.Context = null,
-    levi_frame: ?LeviFrame = null,
-    clay_elements_max: u32,
-    clay_measure_words_max: u32,
-    clay_error: ?clay.ErrorType = null,
-    clay_error_count: u32 = 0,
-    clay_error_text_buf: [CLAY_ERROR_TEXT_MAX]u8 = undefined,
-    clay_error_text_len: u16 = 0,
-    clay_error_logged: std.EnumSet(clay.ErrorType) = .empty,
+    levi_frame: LeviFrame,
+    layout_elements_max: u32,
+    layout_error: ?LayoutError = null,
+    layout_error_count: u32 = 0,
+    layout_error_text_buf: [LAYOUT_ERROR_TEXT_MAX]u8 = undefined,
+    layout_error_text_len: u16 = 0,
+    layout_error_logged: std.EnumSet(LayoutError) = .empty,
 
     metrics: Metrics = .cells(0, 0),
     measure: ?MeasureText = null,
-    /// The generation of the measures in Clay's text cache.
+    /// The generation of the text measures that the layout keeps.
     measure_generation: u32 = 0,
     now_ms: u64 = 0,
     /// The width at the left of the top strip that the window's own buttons take (`Input`).
@@ -445,7 +432,7 @@ pub const Context = struct {
     frame_index: u64 = 0,
 
     events: std.ArrayList(Event),
-    /// Fixed capacity: Clay holds pointers into it until `end`.
+    /// Fixed capacity: the layout reads spans of it until `end`.
     text: std.ArrayList(u8),
     data: std.ArrayList(UserData),
     commands: std.ArrayList(Command),
@@ -570,31 +557,14 @@ pub const Context = struct {
     };
 
     pub fn create(gpa: std.mem.Allocator, options: Options) error{OutOfMemory}!*Context {
-        assert(options.clay_elements_max > 0 and options.clay_elements_max <= CLAY_ELEMENTS_MAX);
-        assert(options.elements_max <= options.clay_elements_max);
-        assert(options.clay_measure_words_max >= 32 and
-            options.clay_measure_words_max <= CLAY_MEASURE_WORDS_MAX);
-        assert(options.clay_measure_words_max / 32 <= options.clay_elements_max);
+        assert(options.layout_elements_max > 0 and
+            options.layout_elements_max <= LAYOUT_ELEMENTS_MAX);
+        assert(options.elements_max <= options.layout_elements_max);
         assert(options.depth_max > 0);
         const ctx = try gpa.create(Context);
         errdefer gpa.destroy(ctx);
-        var clay_memory: []align(64) u8 = &.{};
-        var levi_frame: ?LeviFrame = null;
-        if (options.backend == .clay) {
-            // A clip record for each element of the last frame and of this one.
-            const clips_max: i32 = @intCast(2 * options.elements_max);
-            const clay_bytes = clay.ymui_clay_min_memory_size(
-                @intCast(options.clay_elements_max),
-                @intCast(options.clay_measure_words_max),
-            ) + clay.ymui_clay_clips_bytes(clips_max);
-            clay_memory = try gpa.alignedAlloc(u8, .@"64", clay_bytes);
-        } else {
-            levi_frame = try LeviFrame.init(gpa, options.clay_elements_max, options.depth_max);
-        }
-        errdefer {
-            if (clay_memory.len > 0) gpa.free(clay_memory);
-            if (levi_frame) |*lf| lf.deinit(gpa);
-        }
+        var levi_frame = try LeviFrame.init(gpa, options.layout_elements_max, options.depth_max);
+        errdefer levi_frame.deinit(gpa);
         var events: std.ArrayList(Event) = try .initCapacity(gpa, options.events_max);
         errdefer events.deinit(gpa);
         var text: std.ArrayList(u8) = try .initCapacity(gpa, options.text_bytes_max);
@@ -642,43 +612,11 @@ pub const Context = struct {
         var window: elements.Window = try .init(gpa, options.elements_max, elements.TEXT_BYTES_MAX);
         errdefer window.deinit(gpa);
 
-        // Clay can call the error handler from `Clay_Initialize`.
-        ctx.clay_error = null;
-        ctx.clay_error_count = 0;
-        ctx.clay_error_text_len = 0;
-        var clay_context: ?*clay.Context = null;
-        if (options.backend == .clay) {
-            const clips_max: i32 = @intCast(2 * options.elements_max);
-            const arena = clay.Clay_CreateArenaWithCapacityAndMemory(
-                clay_memory.len,
-                clay_memory.ptr,
-            );
-            const previous = clay.Clay_GetCurrentContext();
-            clay_context = clay.ymui_clay_initialize(
-                arena,
-                .{},
-                .{
-                    .error_handler_function = on_clay_error,
-                    .user_data = ctx,
-                },
-                @intCast(options.clay_elements_max),
-                @intCast(options.clay_measure_words_max),
-            ) orelse return error.OutOfMemory;
-            if (!clay.ymui_clay_clips_capacity(clips_max)) {
-                if (previous != null) clay.Clay_SetCurrentContext(previous);
-                return error.OutOfMemory;
-            }
-            // Clay makes the new context current; the caller's current one stays.
-            if (previous != null) clay.Clay_SetCurrentContext(previous);
-        }
         ctx.* = .{
             .options = options,
             .views = views,
-            .clay_memory = clay_memory,
-            .clay_context = clay_context,
             .levi_frame = levi_frame,
-            .clay_elements_max = options.clay_elements_max,
-            .clay_measure_words_max = options.clay_measure_words_max,
+            .layout_elements_max = options.layout_elements_max,
             .events = events,
             .text = text,
             .data = data,
@@ -707,10 +645,7 @@ pub const Context = struct {
 
     pub fn destroy(ctx: *Context, gpa: std.mem.Allocator) void {
         assert(!ctx.in_frame);
-        if (ctx.clay_context) |cc| {
-            if (clay.Clay_GetCurrentContext() == cc) clay.Clay_SetCurrentContext(null);
-        }
-        if (ctx.levi_frame) |*lf| lf.deinit(gpa);
+        ctx.levi_frame.deinit(gpa);
         ctx.window.deinit(gpa);
         ctx.views.deinit(gpa);
         ctx.track_rects_buf.deinit(gpa);
@@ -733,12 +668,11 @@ pub const Context = struct {
         ctx.data.deinit(gpa);
         ctx.text.deinit(gpa);
         ctx.events.deinit(gpa);
-        if (ctx.clay_memory.len > 0) gpa.free(ctx.clay_memory);
         gpa.destroy(ctx);
     }
 
     /// The id of an element at `src` in the current scope. A second equal id in one frame is
-    /// counted and logged, and gets a new id, so Clay sees no duplicate.
+    /// counted and logged, and gets a new id, so the layout sees no duplicate.
     pub fn make_id(ctx: *Context, src: SourceLocation, key: Key) Error!Id {
         assert(ctx.in_frame);
         const parent: Id = if (ctx.scope.items.len > 0) ctx.scope.items[ctx.scope.items.len - 1] else .none;
@@ -800,7 +734,7 @@ pub const Context = struct {
         ctx.ids.putAssumeCapacityNoClobber(id, .{
             .source = src,
             .parent = parent,
-            .layout_id = if (ctx.options.backend == .levi) levi_frame_mod.NONE else id.clay_id().id,
+            .layout_id = levi_frame_mod.NONE,
             .layer = ctx.layer,
         });
         return id;
@@ -816,9 +750,14 @@ pub const Context = struct {
         return @fromBackingInt(index);
     }
 
-    /// Opens an element: Clay gets the declaration, and the element becomes the id scope of
+    /// Opens an element: Levi gets the declaration, and the element becomes the id scope of
     /// the elements in it until `close`.
-    pub fn open(ctx: *Context, id: Id, declaration: clay.ElementDeclaration, data: UserData) Error!void {
+    pub fn open(
+        ctx: *Context,
+        id: Id,
+        declaration: layout_types.ElementDeclaration,
+        data: UserData,
+    ) Error!void {
         assert(ctx.in_frame);
         assert(id != .none);
         if (ctx.scope.items.len >= ctx.options.depth_max) return error.TooDeep;
@@ -827,17 +766,10 @@ pub const Context = struct {
         const index = try ctx.add_data(with_data);
         var element = declaration;
         element.user_data = encode(index);
-        // Clay emits the custom face before its children. Carry the index, not a data pointer.
+        // The custom face draws before its children. Carry the index, not a data pointer.
         if (data.composer_hill != null) element.custom.custom_data = element.user_data;
         if (data.image != null) element.image.image_data = element.user_data;
-        switch (ctx.options.backend) {
-            .levi => ctx.levi_frame.?.open(ctx, id, element, index),
-            .clay => {
-                const clay_id = id.clay_id();
-                clay.Clay__OpenElementWithId(.{ .id = clay_id.id, .base_id = clay_id.id });
-                clay.Clay__ConfigureOpenElementPtr(&element);
-            },
-        }
+        ctx.levi_frame.open(ctx, id, element, index);
         if (ctx.ids.getPtr(id)) |decl| {
             decl.clip_parent = switch (declaration.floating.attach_to) {
                 .none => ctx.scope.getLastOrNull() orelse .none,
@@ -857,10 +789,7 @@ pub const Context = struct {
         assert(ctx.in_frame);
         assert(ctx.scope.items.len > 0);
         const id = ctx.scope.pop().?;
-        switch (ctx.options.backend) {
-            .levi => ctx.levi_frame.?.close(ctx),
-            .clay => clay.Clay__CloseElement(),
-        }
+        ctx.levi_frame.close(ctx);
         view.closed(ctx, id);
     }
 
@@ -869,7 +798,7 @@ pub const Context = struct {
         ctx: *Context,
         id: Id,
         bytes: []const u8,
-        config: clay.TextElementConfig,
+        config: layout_types.TextElementConfig,
         data: UserData,
     ) Error!void {
         assert(ctx.in_frame);
@@ -881,7 +810,7 @@ pub const Context = struct {
         const index = try ctx.add_data(with_data);
         var text_config = config;
         text_config.user_data = encode(index);
-        // Keep differently sized labels apart in Clay's measurement cache.
+        // Keep differently sized labels apart in the measure cache.
         text_config.font_id = (@as(u16, @backingInt(data.icon_size)) << 13) |
             (@as(u16, @backingInt(data.type_style)) << 11) |
             (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
@@ -889,49 +818,36 @@ pub const Context = struct {
         const decl = ctx.ids.getPtr(id).?;
         decl.text_data = index;
         decl.clip_parent = ctx.scope.getLastOrNull() orelse .none;
-        switch (ctx.options.backend) {
-            .levi => ctx.levi_frame.?.text_element(ctx, id, span, text_config, index),
-            .clay => {
-                decl.layout_id = clay.ymui_open_text(.{
-                    .length = @intCast(span.len),
-                    .chars = ctx.text.items.ptr + span.start,
-                }, text_config);
-            },
-        }
+        ctx.levi_frame.text_element(ctx, id, span, text_config, index);
     }
 
     pub fn open_view_marker(
         ctx: *Context,
         marker_id: Id,
         slot_index: u8,
-        saved_outer: clay.Dimensions,
+        saved_outer: layout_types.Dimensions,
     ) void {
         assert(ctx.in_frame);
-        assert(ctx.options.backend == .levi);
-        ctx.levi_frame.?.open_view_marker(ctx, marker_id, slot_index, saved_outer);
+        ctx.levi_frame.open_view_marker(ctx, marker_id, slot_index, saved_outer);
     }
 
     pub fn unrounded_size_of(ctx: *const Context, id: Id) ?Size {
-        if (ctx.options.backend != .levi) return null;
         const decl = ctx.ids.getPtr(id) orelse return null;
-        return ctx.levi_frame.?.unrounded_size_of(decl.layout_id);
+        return ctx.levi_frame.unrounded_size_of(decl.layout_id);
     }
 
     pub fn layout_element_count(ctx: *const Context) u32 {
-        return switch (ctx.options.backend) {
-            .levi => ctx.levi_frame.?.element_count(),
-            .clay => @intCast(@max(clay.ymui_clay_layout_element_count(), 0)),
-        };
+        return ctx.levi_frame.element_count();
     }
 
-    pub fn record_layout_error(ctx: *Context, kind: clay.ErrorType, detail: []const u8) void {
-        if (ctx.clay_error == null) {
-            ctx.clay_error = kind;
-            const len = @min(detail.len, ctx.clay_error_text_buf.len);
-            @memcpy(ctx.clay_error_text_buf[0..len], detail[0..len]);
-            ctx.clay_error_text_len = @intCast(len);
+    pub fn record_layout_error(ctx: *Context, kind: LayoutError, detail: []const u8) void {
+        if (ctx.layout_error == null) {
+            ctx.layout_error = kind;
+            const len = @min(detail.len, ctx.layout_error_text_buf.len);
+            @memcpy(ctx.layout_error_text_buf[0..len], detail[0..len]);
+            ctx.layout_error_text_len = @intCast(len);
         }
-        ctx.clay_error_count += 1;
+        ctx.layout_error_count += 1;
         log.debug("layout: {t}: {s}", .{ kind, detail });
     }
 
@@ -983,7 +899,7 @@ pub const Context = struct {
         return .{ .start = start, .len = @intCast(bytes.len) };
     }
 
-    pub fn rgba_of(ctx: *const Context, token: command.ColorToken) clay.Color {
+    pub fn rgba_of(ctx: *const Context, token: command.ColorToken) layout_types.Color {
         const color = ctx.options.theme.rgba(token);
         return .{
             .r = @floatFromInt(color.r),
@@ -1064,28 +980,12 @@ pub const Context = struct {
 
     /// The box of an element in the last layout, or null when it was not in it.
     pub fn box_of(ctx: *const Context, id: Id) ?Rect {
-        if (ctx.options.backend == .clay) assert(clay.Clay_GetCurrentContext() == ctx.clay_context);
-        return ctx.views.boxes.get(id) orelse ctx.clay_box(id);
+        return ctx.views.boxes.get(id) orelse ctx.layout_box(id);
     }
 
-    pub fn clay_box(ctx: *const Context, id: Id) ?Rect {
-        return switch (ctx.options.backend) {
-            .levi => ctx.levi_frame.?.box_of(id),
-            .clay => blk: {
-                const layout_id = if (ctx.ids.getPtr(id)) |decl|
-                    decl.layout_id
-                else
-                    id.clay_id().id;
-                break :blk layout_box(layout_id);
-            },
-        };
-    }
-
-    fn layout_box(layout_id: u32) ?Rect {
-        const data = clay.Clay_GetElementData(.{ .id = layout_id });
-        if (!data.found) return null;
-        const box = data.bounding_box;
-        return .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height };
+    /// The box of an element in the last Levi layout, without the view cache.
+    pub fn layout_box(ctx: *const Context, id: Id) ?Rect {
+        return ctx.levi_frame.box_of(id);
     }
 
     /// The events of this frame: elements read them and mark what they take.
@@ -1369,26 +1269,20 @@ pub const Context = struct {
 
     /// The target of an element in the current layer, with its box and clip from the last layout.
     pub fn target_of(ctx: *const Context, id: Id) ?Target {
-        if (ctx.options.backend == .clay) assert(clay.Clay_GetCurrentContext() == ctx.clay_context);
         const ids = if (ctx.in_frame) &ctx.previous_ids else &ctx.ids;
         const decl = ids.getPtr(id) orelse {
             const box = ctx.box_of(id) orelse return null;
             return .{ .id = id, .box = box, .layer = ctx.layer };
         };
-        const box = ctx.views.boxes.get(id) orelse switch (ctx.options.backend) {
-            .levi => ctx.levi_frame.?.box_of(id),
-            .clay => layout_box(decl.layout_id),
-        } orelse return null;
+        const box = ctx.views.boxes.get(id) orelse ctx.levi_frame.box_of(id) orelse return null;
         var target: Target = .{ .id = id, .box = box, .layer = ctx.layer };
         var parent = decl.clip_parent;
         for (0..ctx.options.depth_max) |_| {
             if (parent == .none) break;
             const ancestor = ids.getPtr(parent) orelse break;
             if (ancestor.clip_x or ancestor.clip_y) {
-                const clip = ctx.views.boxes.get(parent) orelse switch (ctx.options.backend) {
-                    .levi => ctx.levi_frame.?.box_of(parent),
-                    .clay => layout_box(ancestor.layout_id),
-                } orelse {
+                const clip = ctx.views.boxes.get(parent) orelse
+                    ctx.levi_frame.box_of(parent) orelse {
                     target.clip = .{};
                     return target;
                 };
@@ -1601,54 +1495,31 @@ pub const Context = struct {
         tips.clear_state(&ctx.tooltip_state);
     }
 
-    /// Text of the first Clay error recorded during the last frame.
-    pub fn clay_error_text(ctx: *const Context) []const u8 {
-        return ctx.clay_error_text_buf[0..ctx.clay_error_text_len];
+    /// Text of the first layout error recorded during the last frame.
+    pub fn layout_error_text(ctx: *const Context) []const u8 {
+        return ctx.layout_error_text_buf[0..ctx.layout_error_text_len];
     }
 
-    /// Reports a Clay layout error once per error kind to `err_out`, and grows Clay capacity
-    /// (bounded by `CLAY_ELEMENTS_MAX` and `CLAY_MEASURE_WORDS_MAX`) when the error is a
-    /// capacity error. Returns true when capacity grew so the caller can retry on the next frame.
+    /// Reports a Levi layout error once per error kind to `err_out`, and grows the Levi
+    /// capacity (bounded by `LAYOUT_ELEMENTS_MAX`) when the error is a capacity error.
+    /// Returns true when capacity grew so the caller can retry on the next frame.
     pub fn recover_layout_error(
         ctx: *Context,
         gpa: std.mem.Allocator,
         err_out: *std.Io.Writer,
     ) bool {
         assert(!ctx.in_frame);
-        const kind = ctx.clay_error orelse return false;
-        if (!ctx.clay_error_logged.contains(kind)) {
-            ctx.clay_error_logged.insert(kind);
-            write_layout_error(err_out, kind, ctx.clay_error_text()) catch |err| {
+        const kind = ctx.layout_error orelse return false;
+        if (!ctx.layout_error_logged.contains(kind)) {
+            ctx.layout_error_logged.insert(kind);
+            write_layout_error(err_out, kind, ctx.layout_error_text()) catch |err| {
                 log.warn("layout error write failed: {t}", .{err});
             };
         }
         if (!is_capacity_error(kind)) return false;
-
-        var new_elements = ctx.clay_elements_max;
-        var new_words = ctx.clay_measure_words_max;
-        switch (kind) {
-            .text_measurement_capacity_exceeded => {
-                if (ctx.clay_measure_words_max >= CLAY_MEASURE_WORDS_MAX) return false;
-                new_words = @min(ctx.clay_measure_words_max * 2, CLAY_MEASURE_WORDS_MAX);
-                new_elements = @max(new_elements, new_words / 32);
-            },
-            .arena_capacity_exceeded,
-            .elements_capacity_exceeded,
-            .hash_map_capacity_exceeded,
-            => {
-                if (ctx.clay_elements_max >= CLAY_ELEMENTS_MAX) return false;
-                new_elements = @min(ctx.clay_elements_max * 2, CLAY_ELEMENTS_MAX);
-                new_words = @min(
-                    @max(ctx.clay_measure_words_max, new_elements * 2),
-                    CLAY_MEASURE_WORDS_MAX,
-                );
-            },
-            else => unreachable,
-        }
-        return switch (ctx.options.backend) {
-            .levi => ctx.grow_levi(gpa, new_elements),
-            .clay => ctx.grow_clay(gpa, new_elements, new_words),
-        };
+        if (ctx.layout_elements_max >= LAYOUT_ELEMENTS_MAX) return false;
+        const new_elements = @min(ctx.layout_elements_max * 2, LAYOUT_ELEMENTS_MAX);
+        return ctx.grow_levi(gpa, new_elements);
     }
 
     fn grow_levi(ctx: *Context, gpa: std.mem.Allocator, new_elements: u32) bool {
@@ -1657,97 +1528,34 @@ pub const Context = struct {
             ctx.commands.ensureTotalCapacity(gpa, new_commands_max) catch return false;
         }
         const grown = LeviFrame.init(gpa, new_elements, ctx.options.depth_max) catch return false;
-        if (ctx.levi_frame) |*old| old.deinit(gpa);
+        ctx.levi_frame.deinit(gpa);
         ctx.levi_frame = grown;
-        ctx.clay_elements_max = new_elements;
+        ctx.layout_elements_max = new_elements;
         ctx.options.commands_max = new_commands_max;
         ctx.motion_scope = .all;
         return true;
-    }
-
-    fn grow_clay(
-        ctx: *Context,
-        gpa: std.mem.Allocator,
-        new_elements: u32,
-        new_words: u32,
-    ) bool {
-        const new_commands_max = @max(ctx.options.commands_max, new_elements);
-        if (new_commands_max > ctx.options.commands_max) {
-            ctx.commands.ensureTotalCapacity(gpa, new_commands_max) catch return false;
-        }
-        const clips_max: i32 = @intCast(@max(2 * ctx.options.elements_max, new_elements));
-        const clay_bytes = clay.ymui_clay_min_memory_size(
-            @intCast(new_elements),
-            @intCast(new_words),
-        ) + clay.ymui_clay_clips_bytes(clips_max);
-        const new_memory = gpa.alignedAlloc(u8, .@"64", clay_bytes) catch return false;
-
-        const previous = clay.Clay_GetCurrentContext();
-        const was_current = previous == ctx.clay_context;
-        const arena = clay.Clay_CreateArenaWithCapacityAndMemory(new_memory.len, new_memory.ptr);
-        const new_clay_context = clay.ymui_clay_initialize(
-            arena,
-            .{},
-            .{
-                .error_handler_function = on_clay_error,
-                .user_data = ctx,
-            },
-            @intCast(new_elements),
-            @intCast(new_words),
-        ) orelse {
-            if (previous != null) clay.Clay_SetCurrentContext(previous);
-            gpa.free(new_memory);
-            return false;
-        };
-        if (!clay.ymui_clay_clips_capacity(clips_max)) {
-            if (previous != null) clay.Clay_SetCurrentContext(previous);
-            gpa.free(new_memory);
-            return false;
-        }
-        if (!was_current) clay.Clay_SetCurrentContext(previous);
-
-        gpa.free(ctx.clay_memory);
-        ctx.clay_memory = new_memory;
-        ctx.clay_context = new_clay_context;
-        ctx.clay_elements_max = new_elements;
-        ctx.clay_measure_words_max = new_words;
-        ctx.options.commands_max = new_commands_max;
-        ctx.motion_scope = .all;
-        return true;
-    }
-
-    fn span_of(ctx: *const Context, slice: clay.StringSlice) Span {
-        if (slice.length == 0) return .empty;
-        const base = @intFromPtr(ctx.text.items.ptr);
-        const start = @intFromPtr(slice.chars.?) - base;
-        const len: usize = @intCast(slice.length);
-        assert(start + len <= ctx.text.items.len);
-        return .{ .start = @intCast(start), .len = @intCast(len) };
     }
 };
 
 fn write_layout_error(
     err_out: *std.Io.Writer,
-    kind: clay.ErrorType,
+    kind: LayoutError,
     detail: []const u8,
 ) std.Io.Writer.Error!void {
     try err_out.print("ymir: layout error: {t}: {s}\n", .{ kind, detail });
     try err_out.flush();
 }
 
-/// True when a Clay error comes from an internal arena, element, hashmap, or text cache limit.
-pub fn is_capacity_error(kind: clay.ErrorType) bool {
+/// True when a layout error comes from a Levi node, store, or solver limit.
+pub fn is_capacity_error(kind: LayoutError) bool {
     return switch (kind) {
         .arena_capacity_exceeded,
         .elements_capacity_exceeded,
-        .text_measurement_capacity_exceeded,
         .hash_map_capacity_exceeded,
         => true,
-        .text_measurement_function_not_provided,
         .duplicate_id,
         .floating_container_parent_not_found,
         .percentage_over_1,
-        .internal_error,
         .unbalanced_open_close,
         => false,
     };
@@ -1755,58 +1563,6 @@ pub fn is_capacity_error(kind: clay.ErrorType) bool {
 
 fn encode(index: DataIndex) ?*anyopaque {
     return @ptrFromInt(@as(usize, @backingInt(index)) + 1);
-}
-
-fn decode(pointer: ?*anyopaque) DataIndex {
-    const value = @intFromPtr(pointer);
-    if (value == 0) return .none;
-    return @fromBackingInt(@as(u32, @intCast(value - 1)));
-}
-
-fn on_clay_error(error_data: clay.ErrorData) callconv(.c) void {
-    const ctx: *Context = @ptrCast(@alignCast(error_data.user_data.?));
-    const text = error_data.error_text;
-    const bytes = if (text.chars) |chars| chars[0..@intCast(text.length)] else "";
-    if (ctx.clay_error == null) {
-        ctx.clay_error = error_data.error_type;
-        const len = @min(bytes.len, ctx.clay_error_text_buf.len);
-        @memcpy(ctx.clay_error_text_buf[0..len], bytes[0..len]);
-        ctx.clay_error_text_len = @intCast(len);
-    }
-    ctx.clay_error_count += 1;
-    log.debug("clay: {t}: {s}", .{ error_data.error_type, bytes });
-}
-
-fn measure_text(
-    slice: clay.StringSlice,
-    config: *clay.TextElementConfig,
-    user_data: ?*anyopaque,
-) callconv(.c) clay.Dimensions {
-    const ctx: *Context = @ptrCast(@alignCast(user_data.?));
-    const index = decode(config.user_data);
-    const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
-    if (data.icon != .none and ctx.metrics.unit == .pixel) {
-        const side = data.icon_size.pixels(data.icon) * ctx.metrics.line / 20;
-        return .{ .width = side, .height = side };
-    }
-    const bytes = if (slice.chars) |chars| chars[0..@intCast(slice.length)] else "";
-    const measure = ctx.measure.?;
-    const kind: metrics_file.LabelType = .{ .role = data.role, .style = data.type_style };
-    var size = measure.label(kind, bytes);
-    // Clay asks for one word at a time. Round once per complete label, not once per
-    // fragment: rounding the fragments would move the last word of a long line.
-    if (ctx.metrics.density > 0 and index != .none and bytes.len > 0) {
-        if (data.text_width == .advance) return .{ .width = size.width, .height = size.height };
-        const all = ctx.event_text(data.contents);
-        if (bytes.ptr + bytes.len == all.ptr + all.len) {
-            const raw = if (bytes.len == all.len)
-                size.width
-            else
-                measure.label(kind, all).width;
-            size.width += ctx.metrics.text_width(raw) - raw;
-        }
-    }
-    return .{ .width = size.width, .height = size.height };
 }
 
 /// What `tab_stop` answers for this frame.
@@ -1818,7 +1574,7 @@ pub const TabHit = struct {
     activated: bool = false,
 };
 
-/// Starts a frame: copies the events and their text, and opens Clay's layout.
+/// Starts a frame: copies the events and their text, and opens the Levi frame.
 pub fn begin(ctx: *Context, input: Input) Error!void {
     assert(!ctx.in_frame);
     ctx.events.clearRetainingCapacity();
@@ -1848,9 +1604,9 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.refresh_source = null;
     ctx.redo = false;
     ctx.wake_at_ms = null;
-    ctx.clay_error = null;
-    ctx.clay_error_count = 0;
-    ctx.clay_error_text_len = 0;
+    ctx.layout_error = null;
+    ctx.layout_error_count = 0;
+    ctx.layout_error_text_len = 0;
     ctx.tabs.begin_frame();
     ctx.window.begin_frame();
     ctx.pointer_focus.clearRetainingCapacity();
@@ -1915,34 +1671,11 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.now_ms = input.now_ms;
     ctx.title_inset = input.title_inset;
     ctx.in_frame = true;
-    switch (ctx.options.backend) {
-        .levi => {
-            ctx.measure_generation = input.measure.generation;
-            ctx.levi_frame.?.begin_frame(input.metrics, input.measure.generation);
-        },
-        .clay => {
-            clay.Clay_SetCurrentContext(ctx.clay_context);
-            clay.Clay_SetLayoutDimensions(.{
-                .width = input.metrics.size.width,
-                .height = input.metrics.size.height,
-            });
-            clay.Clay_SetMeasureTextFunction(measure_text, ctx);
-            // Clay keeps the measure of a text across frames: a new measure drops them.
-            if (input.measure.generation != ctx.measure_generation) {
-                clay.Clay_ResetMeasureTextCache();
-                ctx.measure_generation = input.measure.generation;
-            }
-            const pointer = ctx.pointer_position;
-            clay.Clay_SetPointerState(.{ .x = pointer.x, .y = pointer.y }, ctx.pointer_down);
-            // Retire unused clip containers before Clay reuses the previous layout's storage.
-            // The app owns scrolling; give Clay neither drag nor wheel input.
-            clay.Clay_UpdateScrollContainers(false, .{ .x = 0, .y = 0 }, 0);
-            clay.Clay_BeginLayout();
-        },
-    }
+    ctx.measure_generation = input.measure.generation;
+    ctx.levi_frame.begin_frame(input.metrics, input.measure.generation);
 }
 
-/// Ends a frame: Clay computes the layout, and the frame holds its commands. The frame stays
+/// Ends a frame: Levi computes the layout, and the frame holds its commands. The frame stays
 /// valid until the next `begin`.
 /// The probes of a frame read the boxes of the frame before it. An element that is new in this
 /// frame, or a probed box that moved, has no probe at its place now: each pointer move draws
@@ -2060,21 +1793,13 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     end_focus(ctx);
     defer ctx.measure = null;
     const start = if (@TypeOf(observer) != void) observer.zone_start() else {};
-    var clay_commands: clay.RenderCommandArray = .{
-        .capacity = 0,
-        .length = 0,
-        .internal_array = null,
-    };
-    switch (ctx.options.backend) {
-        .levi => ctx.levi_frame.?.solve(ctx),
-        .clay => clay_commands = clay.Clay_EndLayout(0),
-    }
-    if (@TypeOf(observer) != void) observer.zone_end(.clay, start);
+    ctx.levi_frame.solve(ctx);
+    if (@TypeOf(observer) != void) observer.zone_end(.layout, start);
     ctx.in_frame = false;
     ctx.store.sweep();
     ctx.frame_index += 1;
     errdefer ctx.views.cancel();
-    if (ctx.clay_error_count > 0) return error.LayoutFailed;
+    if (ctx.layout_error_count > 0) return error.LayoutFailed;
 
     ctx.views.boxes.clearRetainingCapacity();
     ctx.occluders.clearRetainingCapacity();
@@ -2090,88 +1815,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     place_caret(ctx);
 
     var hints: command.ScrollHints = .{};
-    switch (ctx.options.backend) {
-        .levi => try ctx.levi_frame.?.emit_commands(ctx, &hints),
-        .clay => {
-            const length: usize = @intCast(clay_commands.length);
-            if (length > ctx.options.commands_max) return error.CommandsFull;
-            var viewport_boxes: [command.ScrollHints.MAX_REGIONS]?Rect = @splat(null);
-            var viewport_offsets: [command.ScrollHints.MAX_REGIONS]f32 = @splat(0);
-            var viewport_added: [command.ScrollHints.MAX_REGIONS]bool = @splat(false);
-            var viewport_count: usize = 0;
-            if (ctx.scroll_viewport_count > 0) {
-                for (ctx.scroll_viewports[0..ctx.scroll_viewport_count]) |v| {
-                    viewport_boxes[viewport_count] = ctx.box_of(v.id);
-                    viewport_offsets[viewport_count] = v.offset_y;
-                    viewport_count += 1;
-                }
-            } else if (ctx.scroll_viewport) |v| {
-                viewport_boxes[0] = ctx.box_of(v.id);
-                viewport_offsets[0] = v.offset_y;
-                viewport_count = 1;
-            }
-            for (0..length) |index| {
-                const source = &clay_commands.internal_array.?[index];
-                if (try view.draw_marker(ctx, source)) continue;
-                if (try Canvas.draw_marker(ctx, source)) continue;
-                var item = convert(ctx, source) orelse continue;
-                if (item.kind == .scissor_start and item.data == .none) {
-                    clip_floating_root(
-                        ctx,
-                        clay_commands.internal_array.?[index + 1 .. length],
-                        &item.box,
-                    );
-                }
-                if (ctx.shadows and item.kind == .rectangle and item.data != .none and
-                    ctx.data.items[@backingInt(item.data)].popup_shadow)
-                {
-                    const scale = ctx.metrics.line / 20;
-                    const toast = item.z == Layer.toast.z() and ctx.metrics.unit == .pixel;
-                    const offset_y: f32 = if (toast) 2 else 6;
-                    var shadow = item;
-                    shadow.kind = .{ .custom = .{ .popup_shadow = .{
-                        .color = .{ .a = if (toast) 64 else 110 },
-                        .radius = item.kind.rectangle.radius,
-                        .blur = @as(f32, if (toast) 4 else 12) * scale,
-                        .offset_y = if (ctx.metrics.unit == .cell) 1 else offset_y * scale,
-                    } } };
-                    if (ctx.commands.items.len >= ctx.options.commands_max) {
-                        return error.CommandsFull;
-                    }
-                    ctx.commands.appendAssumeCapacity(shadow);
-                }
-                if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
-                ctx.commands.appendAssumeCapacity(item);
-                if (item.kind == .scissor_start) {
-                    for (0..viewport_count) |slot| {
-                        if (viewport_added[slot]) continue;
-                        if (viewport_boxes[slot]) |box| {
-                            if (std.meta.eql(box, item.box)) {
-                                hints.add(.{ .box = box, .offset_y = viewport_offsets[slot] });
-                                viewport_added[slot] = true;
-                            }
-                        }
-                    }
-                }
-                if (item.kind != .text or item.data == .none) continue;
-                if (ctx.data.items[@backingInt(item.data)].shine) |sweep| {
-                    const left = sweep.left(item.box.width);
-                    if (left >= item.box.width or left + sweep.width <= 0) continue;
-                    var overlay = item;
-                    overlay.kind = .{ .custom = .{ .shimmer = .{
-                        .sweep = sweep,
-                        .text = item.kind.text.text,
-                        .base = item.kind.text.color,
-                        .peak = ctx.options.theme.rgba(.strong),
-                    } } };
-                    if (ctx.commands.items.len == ctx.options.commands_max) {
-                        return error.CommandsFull;
-                    }
-                    ctx.commands.appendAssumeCapacity(overlay);
-                }
-            }
-        },
-    }
+    try ctx.levi_frame.emit_commands(ctx, &hints);
     try view.finish_frame(ctx);
     settle_probes(ctx);
     export_motion_filter(ctx);
@@ -2282,10 +1926,7 @@ pub fn cancel(ctx: *Context) void {
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer = .page;
     while (ctx.scope.items.len > 0) ctx.close();
-    switch (ctx.options.backend) {
-        .levi => ctx.levi_frame.?.cancel(),
-        .clay => _ = clay.Clay_EndLayout(0),
-    }
+    ctx.levi_frame.cancel();
     ctx.in_frame = false;
     ctx.measure = null;
 }
@@ -2303,17 +1944,8 @@ pub fn close_overflowed(ctx: *Context) void {
     assert(ctx.views.closing_depth == 0);
 }
 
-fn rgba(color: clay.Color) command.Rgba {
-    return .{
-        .r = @intFromFloat(color.r),
-        .g = @intFromFloat(color.g),
-        .b = @intFromFloat(color.b),
-        .a = @intFromFloat(color.a),
-    };
-}
-
 /// A uniform border belongs under its own filled surface, not over the children. Keep the
-/// semantic commands (also used by the inspector) and bind the two native draws. Clay gives
+/// semantic commands (also used by the inspector) and bind the two native draws. Levi gives
 /// a distinct DataIndex to each box even when coordinates and element bounds coincide.
 fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) void {
     const none = std.math.maxInt(u32);
@@ -2396,31 +2028,6 @@ test "surface pairing: equal sibling bounds do not join owners or clip scopes" {
     }
 }
 
-fn image_data(
-    ctx: *const Context,
-    render: clay.ImageRenderData,
-    box: *Rect,
-) command.Image {
-    // Clay carries an encoded frame index, never a pointer to an image or its bytes.
-    const encoded = @intFromPtr(render.image_data);
-    if (encoded > 0 and encoded <= ctx.data.items.len) {
-        if (ctx.data.items[encoded - 1].image) |image| {
-            var payload = image.payload;
-            if (payload.fallback) |*fallback| fallback.box = box.*;
-            if (image.box) |dest| {
-                box.* = .{
-                    .x = box.x + dest.x,
-                    .y = box.y + dest.y,
-                    .width = dest.width,
-                    .height = dest.height,
-                };
-            }
-            return payload;
-        }
-    }
-    return .{ .color = rgba(render.background_color) };
-}
-
 pub fn ink_slot_of(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
     return ink_slot(ctx, data, box);
 }
@@ -2453,106 +2060,4 @@ fn ink_slot(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
             return .{ .offset_y = target.y - box.y, .height = target.height, .center = .middle };
         },
     }
-}
-
-/// Clay clips a floating root to the box of its clip element alone, which can reach past an
-/// outer viewport (a bar attached to a box that the timeline cuts would paint over the status
-/// bar). Cut the scissor to the clips around that element too, as `target_of` does for hits.
-/// `rest` holds the commands after the scissor; the first with user data is in the root.
-fn clip_floating_root(ctx: *const Context, rest: []const clay.RenderCommand, box: *Rect) void {
-    assert(!ctx.in_frame);
-    const inside: Id = for (rest) |*next| {
-        if (next.command_type == .scissor_end) return;
-        const index = decode(next.user_data);
-        if (index != .none) break ctx.data.items[@backingInt(index)].id;
-    } else return;
-    var current = inside;
-    for (0..ctx.options.depth_max) |_| {
-        const decl = ctx.ids.getPtr(current) orelse return;
-        current = decl.clip_parent;
-        if (current == .none) return;
-        const ancestor = ctx.ids.getPtr(current) orelse return;
-        if (!ancestor.clip_x and !ancestor.clip_y) continue;
-        const target = ctx.target_of(current) orelse return;
-        if (!std.meta.eql(target.box, box.*)) continue;
-        const visible = target.clip orelse return;
-        box.* = visible;
-        return;
-    }
-}
-
-fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
-    const index = decode(source.user_data);
-    const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
-    const theme = &ctx.options.theme;
-    const render = &source.render_data;
-    const clay_box = source.bounding_box;
-    var box: Rect = .{
-        .x = clay_box.x,
-        .y = clay_box.y,
-        .width = clay_box.width,
-        .height = clay_box.height,
-    };
-    const kind: Command.Kind = switch (source.command_type) {
-        .none => return null,
-        .rectangle => .{ .rectangle = .{
-            .color = color: {
-                var fill = data.fill_override orelse theme.rgba(data.color);
-                fill.a = @min(fill.a, data.fill_alpha_max);
-                break :color fill;
-            },
-            .radius = render.rectangle.corner_radius.top_left,
-            .square_bottom = render.rectangle.corner_radius.top_left >
-                render.rectangle.corner_radius.bottom_left,
-            .join_radius = if (data.join == .none) 0 else ctx.metrics.radius(.inner),
-            .flush_left = if (data.join == .flush_left) ctx.metrics.radius(.card) else 0,
-        } },
-        .border => .{ .border = .{
-            .color = data.border_override orelse theme.rgba(data.border_color),
-            .width = .{
-                .left = render.border.width.left,
-                .right = render.border.width.right,
-                .top = render.border.width.top,
-                .bottom = render.border.width.bottom,
-            },
-            .radius = render.border.corner_radius.top_left,
-            .dash = data.border_dash,
-        } },
-        .text => painted: {
-            var color = data.ink_override orelse theme.text_rgba(data.color, data.code);
-            color.a = @intCast(@divTrunc(@as(u16, color.a) * data.text_opacity + 127, 255));
-            break :painted .{ .text = .{
-                .text = ctx.span_of(render.text.string_contents),
-                .color = color,
-                .ink_slot = ink_slot(ctx, data, box),
-            } };
-        },
-        .image => .{ .image = image_data(ctx, render.image, &box) },
-        .scissor_start => .{ .scissor_start = .{
-            .horizontal = render.clip.horizontal,
-            .vertical = render.clip.vertical,
-        } },
-        .scissor_end => .scissor_end,
-        .overlay_color_start => .{ .overlay_start = .{ .color = rgba(render.overlay_color.color) } },
-        .overlay_color_end => .overlay_end,
-        .custom => .{ .custom = if (data.composer_hill) |hill|
-            .{ .composer_hill = hill }
-        else
-            .{ .color = rgba(render.custom.background_color) } },
-    };
-    if (kind == .rectangle and data.snap_fill_origin) {
-        box.x = @round(box.x);
-        box.y = @round(box.y);
-    }
-    if (kind == .rectangle or kind == .border) {
-        const inset = @min(data.paint_inset_y, box.height / 2);
-        box.y += inset;
-        box.height -= 2 * inset;
-    }
-    return .{
-        .box = box,
-        .z = source.z_index,
-        .data = index,
-        .kind = kind,
-    };
 }

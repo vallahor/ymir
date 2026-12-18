@@ -25,7 +25,7 @@ const Rgba = ymui.command.Rgba;
 const Caret = ymui.command.Caret;
 const Area = font.Area;
 
-/// The deepest nesting of clips: Clay nests one per scroll area.
+/// The deepest nesting of clips: Levi nests one per scroll area.
 pub const CLIP_DEPTH_MAX = 32;
 const SHAPE_TILES_MAX = 512;
 /// Segments per quarter circle of a dashed border's corner.
@@ -37,7 +37,7 @@ comptime {
 /// The width of a bar caret and the height of an underline caret, in logical pixels.
 pub const CARET_PIXELS: f32 = 2;
 const UI_LEADING_POINTS: f32 = 5;
-/// A coordinate past this many physical pixels is cut: Clay gives finite boxes, so this only
+/// A coordinate past this many physical pixels is cut: Levi gives finite boxes, so this only
 /// guards the cast.
 const COORDINATE_MAX: f32 = 1 << 24;
 
@@ -1733,7 +1733,7 @@ pub fn Painter(comptime Backend: type) type {
         ) Error!void {
             var storage: ymui.command.PaintBands = undefined;
             const bands = switch (effect) {
-                .color => return, // Clay can emit a custom color with no drawing operation.
+                .color => return, // Levi can emit a custom color with no drawing operation.
                 .composer_hill => |hill| return p.composer_hill(item.box, hill),
                 .shimmer => |shine| shine.bands(item.box, &storage),
                 .popup_shadow => |shadow| blk: {

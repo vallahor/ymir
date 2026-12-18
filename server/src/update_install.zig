@@ -777,7 +777,7 @@ fn sums_of(arena: Allocator, archive: []const u8) ![]const u8 {
 const NEW_FILES = [_]File{
     .{ .name = "LICENSE", .data = "MIT" },
     .{ .name = "libfff_c.so", .data = "new fff" },
-    .{ .name = "licenses/clay-LICENSE.md", .data = "zlib" },
+    .{ .name = "licenses/fff-LICENSE", .data = "MIT" },
     .{ .name = "ymir-server", .data = "new server" },
     .{ .name = "ymir-tui", .data = "new tui" },
 };

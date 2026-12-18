@@ -1998,113 +1998,30 @@ test "layout error: duplicate id drops the frame, logs once, and draws the next 
     );
 }
 
-test "layout error: text measurement overflow grows capacity and recovers on the next frame" {
-    const Screen = struct {
-        step: u32 = 0,
-
-        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
-            self.step += 1;
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .grow,
-                .direction = .column,
-                .fill = .accent,
-            });
-            defer ymui.box_end(ctx);
-            var line_buf: [512]u8 = undefined;
-            for (0..260) |row| {
-                var pos: usize = 0;
-                const prefix = std.fmt.bufPrint(line_buf[pos..], "r{d}", .{row}) catch unreachable;
-                pos += prefix.len;
-                for (0..64) |_| {
-                    @memcpy(line_buf[pos .. pos + 2], " w");
-                    pos += 2;
-                }
-                _ = try ymui.label(ctx, @src(), line_buf[0..pos], .{
-                    .key = .{ .number = row },
-                    .wrap = .none,
-                });
-            }
-        }
-    };
-
-    var renderer: gui.window.Renderer = undefined;
-    try renderer.init(gpa, std.testing.io, .{
-        .width = 320,
-        .height = 200,
-        .density = 1,
-        .target = .offscreen,
-    });
-    defer renderer.deinit();
-    const ctx = try Context.create(gpa, .{ .reduce_motion = true, .backend = .clay });
-    defer ctx.destroy(gpa);
-    var screen: Screen = .{};
-    var err_buf: [1024]u8 = undefined;
-    var err_writer: std.Io.Writer = .fixed(&err_buf);
-    // Frame 1 overflows Clay's default 16384-word cache and is dropped while capacity grows.
-    const first_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
-    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, first_run);
-    try std.testing.expectEqual(@as(u32, 1), screen.step);
-    try std.testing.expectEqual(.none, renderer.last_paint.output);
-    try std.testing.expectEqual(
-        ymui.context.CLAY_MEASURE_WORDS_DEFAULT * 2,
-        ctx.clay_measure_words_max,
-    );
-
-    // Frame 2 retries the exact same heavy screen and paints cleanly.
-    const second_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
-    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, second_run);
-    try std.testing.expectEqual(@as(u32, 2), screen.step);
-    try std.testing.expectEqual(.flush, renderer.last_paint.output);
-    try std.testing.expectEqual(@as(u32, 0), ctx.clay_error_count);
-    const logged = err_writer.buffered();
-    try expect(std.mem.startsWith(
-        u8,
-        logged,
-        "ymir: layout error: text_measurement_capacity_exceeded: ",
-    ));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
-}
-
-test "layout error: capacity at max bound keeps dropping frames with one log line" {
+test "layout error: Levi store overflow grows capacity and recovers on the next frame" {
     const Screen = struct {
         step: u32 = 0,
 
         pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
             defer self.step += 1;
-            if (self.step == 2) {
-                _ = try ymui.box_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .height = .grow,
-                    .fill = .surface,
-                });
-                ymui.box_end(ctx);
-                return;
-            }
-            // Exceed CLAY_MEASURE_WORDS_MAX (131072) in one frame: 1024 labels x 130 words.
+            // Step 1 keys new boxes while the Levi store still keeps the boxes of step 0:
+            // 2 * 200 slots overflow the 256-slot store. Step 2 retries the same keys.
+            const base: u32 = if (self.step == 0) 0 else 1000;
+            // The retry fills the column so its paint differs from the paint of step 0.
             _ = try ymui.box_begin(ctx, @src(), .{
+                .direction = .column,
                 .width = .grow,
                 .height = .grow,
-                .direction = .column,
+                .fill = if (self.step == 0) .none else .surface,
             });
             defer ymui.box_end(ctx);
-            var line_buf: [512]u8 = undefined;
-            for (0..1024) |row| {
-                var pos: usize = 0;
-                const prefix = std.fmt.bufPrint(
-                    line_buf[pos..],
-                    "s{d}_{d}",
-                    .{ self.step, row },
-                ) catch unreachable;
-                pos += prefix.len;
-                for (0..129) |_| {
-                    @memcpy(line_buf[pos .. pos + 2], " w");
-                    pos += 2;
-                }
-                _ = try ymui.label(ctx, @src(), line_buf[0..pos], .{
-                    .key = .{ .number = row },
-                    .wrap = .none,
+            for (base..base + 200) |key| {
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .key = .{ .number = key },
+                    .width = .{ .fixed = 1 },
+                    .height = .{ .fixed = 1 },
                 });
+                ymui.box_end(ctx);
             }
         }
     };
@@ -2119,27 +2036,98 @@ test "layout error: capacity at max bound keeps dropping frames with one log lin
     defer renderer.deinit();
     const ctx = try Context.create(gpa, .{
         .reduce_motion = true,
-        .backend = .clay,
-        .clay_measure_words_max = ymui.context.CLAY_MEASURE_WORDS_MAX,
+        .elements_max = 256,
+        .layout_elements_max = 256,
     });
     defer ctx.destroy(gpa);
     var screen: Screen = .{};
     var err_buf: [1024]u8 = undefined;
     var err_writer: std.Io.Writer = .fixed(&err_buf);
+    const fits_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, fits_run);
+    try std.testing.expectEqual(.flush, renderer.last_paint.output);
+
+    // Frame 2 overflows the Levi store and is dropped (the last paint stays) while capacity
+    // grows.
+    const dropped_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, dropped_run);
+    try std.testing.expectEqual(@as(u32, 2), screen.step);
+    try std.testing.expectEqual(@as(u32, 512), ctx.layout_elements_max);
+
+    // Frame 3 retries the exact same screen and paints cleanly.
+    const second_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, second_run);
+    try std.testing.expectEqual(@as(u32, 3), screen.step);
+    try std.testing.expectEqual(.flush, renderer.last_paint.output);
+    try std.testing.expectEqual(@as(u32, 0), ctx.layout_error_count);
+    const logged = err_writer.buffered();
+    try expect(std.mem.startsWith(
+        u8,
+        logged,
+        "ymir: layout error: hash_map_capacity_exceeded: ",
+    ));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+}
+
+test "layout error: capacity at max bound keeps dropping frames with one log line" {
+    const box_count = 34000;
+    const Screen = struct {
+        step: u32 = 0,
+
+        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            defer self.step += 1;
+            if (self.step == 2) {
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .width = .grow,
+                    .height = .grow,
+                    .fill = .surface,
+                });
+                ymui.box_end(ctx);
+                return;
+            }
+            // One column of this many boxes exceeds the Levi solver even at LAYOUT_ELEMENTS_MAX.
+            _ = try ymui.box_begin(ctx, @src(), .{ .direction = .column });
+            defer ymui.box_end(ctx);
+            for (0..box_count) |key| {
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .key = .{ .number = key },
+                    .width = .{ .fixed = 1 },
+                    .height = .{ .fixed = 1 },
+                });
+                ymui.box_end(ctx);
+            }
+        }
+    };
+
+    var renderer: gui.window.Renderer = undefined;
+    try renderer.init(gpa, std.testing.io, .{
+        .width = 320,
+        .height = 200,
+        .density = 1,
+        .target = .offscreen,
+    });
+    defer renderer.deinit();
+    const ctx = try Context.create(gpa, .{
+        .reduce_motion = true,
+        .elements_max = box_count + 64,
+        .layout_elements_max = ymui.context.LAYOUT_ELEMENTS_MAX,
+    });
+    defer ctx.destroy(gpa);
+    var screen: Screen = .{};
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: std.Io.Writer = .fixed(&err_buf);
+
     // Two overflowing frames at the max bound both drop with only one log line.
     const dropped_run = try gui.window.run(&renderer, ctx, &screen, 2, null, &err_writer);
     try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, dropped_run);
     try std.testing.expectEqual(@as(u32, 2), screen.step);
     try std.testing.expectEqual(.none, renderer.last_paint.output);
-    try std.testing.expectEqual(
-        ymui.context.CLAY_MEASURE_WORDS_MAX,
-        ctx.clay_measure_words_max,
-    );
+    try std.testing.expectEqual(ymui.context.LAYOUT_ELEMENTS_MAX, ctx.layout_elements_max);
     const logged = err_writer.buffered();
     try expect(std.mem.startsWith(
         u8,
         logged,
-        "ymir: layout error: text_measurement_capacity_exceeded: ",
+        "ymir: layout error: arena_capacity_exceeded: ",
     ));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
 

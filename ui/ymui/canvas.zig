@@ -1,8 +1,7 @@
 //! Draw in local coordinates, in cells or logical pixels. The last layout supplies the
-//! size; the new layout places and clips the recorded drawing in Clay paint order.
+//! size; the new layout places and clips the recorded drawing in layout paint order.
 
 const std = @import("std");
-const clay = @import("clay.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -589,20 +588,7 @@ fn valid_paint(paint: command.ShapePaint) bool {
     return true;
 }
 
-/// Expand in layout order, using the new placement and keeping the parent's scissor active.
-pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Error!bool {
-    if (source.command_type != .custom or source.user_data == null) return false;
-    const bounds = source.bounding_box;
-    const box: Rect = .{
-        .x = bounds.x,
-        .y = bounds.y,
-        .width = bounds.width,
-        .height = bounds.height,
-    };
-    return draw_marker_box(ctx, source.render_data.custom.custom_data, box, source.z_index);
-}
-
-/// Expand recorded canvas ops directly for a custom marker at `box` and `z` (Clay or Levi).
+/// Expand recorded canvas ops directly for a custom marker at `box` and `z`.
 pub fn draw_marker_box(
     ctx: *Context,
     custom_data: ?*anyopaque,

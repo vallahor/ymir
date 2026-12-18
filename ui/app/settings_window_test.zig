@@ -87,7 +87,7 @@ const Screen = struct {
     fn rect(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         if (s.ctx.box_of(id)) |box| return box;
-        // Clay creates its own text IDs. The draw command keeps the label's UI ID and bounds.
+        // Levi creates its own text IDs. The draw command keeps the label's UI ID and bounds.
         for (s.ctx.commands.items) |item| {
             if (item.kind != .text or item.data == .none) continue;
             if (s.ctx.data.items[@backingInt(item.data)].id == id) return item.box;
@@ -1736,7 +1736,7 @@ test "settings window: a click on a segment writes the setting" {
         // The last option, at the right end of the frame.
         const frame = try s.rect("search");
 
-        // The control starts on a whole pixel: Clay leaves no fraction of its compression.
+        // The control starts on a whole pixel: Levi leaves no fraction of its compression.
         try testing.expectEqual(@floor(frame.x), frame.x);
         try s.renderer.click(.{ .x = frame.x + frame.width - 8, .y = frame.y + frame.height / 2 });
         try s.settle();

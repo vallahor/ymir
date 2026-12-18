@@ -107,7 +107,7 @@ const CreditGroup = struct {
 const CREDIT_GROUPS = [_]CreditGroup{
     .{
         .title = "UI and rendering",
-        .summary = "Clay (Zlib) · SDL3 (Zlib) · stb_truetype (MIT or public domain)",
+        .summary = "SDL3 (Zlib) · stb_truetype (MIT or public domain)",
     },
     .{
         .title = "Fonts",

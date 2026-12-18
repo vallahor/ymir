@@ -158,13 +158,6 @@
             .version = "1.1.2",
             .paths = .{ "src", "queries" },
         },
-        .clay = .{
-            .url = "https://github.com/nicbarker/clay/archive/e6cc36941ab2af5d81107617039d6f527a1c660b.tar.gz",
-            .hash = "clay-0.0.0-__8AANClBACaCmjW47hEyBG-OD2y8Vzx2hV3toUTfNCD",
-            .version = "0.0.0",
-            .paths = .{ "clay.h", "LICENSE.md" },
-            .lazy = true,
-        },
         .stb = .{
             .url = "https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz",
             .hash = "stb-0.0.0-__8AADo7AwB343qrc7nvtoX6U2rXZ1hZCMVqCTXQDnFO",

@@ -2,7 +2,7 @@
 
 `ui/ymui/elements.zig` (exported as `ymui.elements`) builds a screen as a tree of element values
 with chained methods, in the style of gpui (`div()`, `child`, `on_click(cx.listener(...))`,
-`cx.notify()`). The tree lowers to the same Clay declarations and render commands as the
+`cx.notify()`). The tree lowers to the same layout declarations and render commands as the
 begin/end API, so both APIs give the same frame record for the same screen
 (`elements_test.zig`: "a screen gives the same record as the begin/end API"). The reusable
 components on top of it are in [ymui-kit.md](ymui-kit.md).
@@ -216,7 +216,7 @@ pub fn put(ctx: *Context, comptime src: SourceLocation, name: []const u8, look: 
 - No frame allocates (`elements_test.zig`: "frames after the first allocate nothing"). A full
   array makes the builder return `.none`, on which every method does nothing, and `mount`
   returns `error.ElementsFull` or `error.TextFull`.
-- A text keeps the caller's bytes until `mount` returns; Clay copies them into the frame text.
+- A text keeps the caller's bytes until `mount` returns; the context copies them into the frame text.
 - The builders find the window through a thread-local set by `mount` and `open`, so `div()`
   takes no argument. Builders run only inside `render` or an open `Tree`.
 
@@ -240,9 +240,9 @@ pub fn put(ctx: *Context, comptime src: SourceLocation, name: []const u8, look: 
 
 | Element | Begin/end call |
 |---|---|
-| `div` | `ctx.open` with its Clay declaration (`div_declaration`) |
-| `anchored` | the Clay `floating` of the declaration: attach to the root, offset, z, pointer |
-| `attached` | the same Clay `floating`, attached to the parent |
+| `div` | `ctx.open` with its layout declaration (`div_declaration`) |
+| `anchored` | the `floating` of the declaration: attach to the root, offset, z, pointer |
+| `attached` | the same `floating`, attached to the parent |
 | `div` with `style` | `element.resolve_hover` + `element.styled_open` (the look of a button) |
 | `control(size)` | the box rules of a button: height, side padding, centered content |
 | `text` | `ctx.text_element` with the inherited color, role, opacity and focus mark |
@@ -278,7 +278,7 @@ frames each, so a slow spell of the machine hits all of them. The table gives th
 - The element API is about 7 % faster on this piece; each of the 5 runs gives the same order
   (new 5 to 9 % faster on the best batch and on the mean).
 - The build of the tree costs about 3.4 µs (17 ns per chip). The lowering wins it back and more:
-  - A div goes straight to `ctx.open` with its Clay declaration (`div_declaration`), not through
+  - A div goes straight to `ctx.open` with its layout declaration (`div_declaration`), not through
     `element.BoxOptions`, `box_declaration` and `styled_open`.
   - A text goes straight to `ctx.text_element`, not through `element.LabelOptions`.
   - An element named by its position or by a text gets its id from one hash of 8 bytes

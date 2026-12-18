@@ -9705,7 +9705,7 @@ fn draw_line(
                     .child(if (tail.len > 0) muted_text(tail) else .none));
             }
             if (expanded) {
-                // Clay starts an oversized label at the lane edge. Reserve the distance
+                // Levi starts an oversized label at the lane edge. Reserve the distance
                 // from the centered glyph's left edge to the end of the disclosure lane.
                 const arrow: ymui.command.Icon = .chevron_down;
                 const width = if (ctx.metrics.unit == .cell)

@@ -173,7 +173,7 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         .width = .grow,
         .height = if (options.scrolls) .grow else .fit,
         .align_x = options.align_x,
-        // No clip on x: Clay would size the grow column to the unwrapped text.
+        // No clip on x: Levi would size the grow column to the unwrapped text.
         .clip_y = options.scrolls,
     }, .{ .left = margin, .right = right_margin, .offset_y = -state.offset });
     if (options.scrolls) {
@@ -188,7 +188,7 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
     if (options.scrolls) if (view) |box| {
         try scroll.VerticalBar.draw(ctx, try ctx.make_id(bar_src(), .none), "page_vbar", box, vbar);
     };
-    // Clay sizes the column in this frame: a width from the last layout would lag a resize.
+    // Levi sizes the column in this frame: a width from the last layout would lag a resize.
     const made = try ctx.make_id(content_src(), .none);
     assert(made == content);
     const width_max: f32 = if (options.max_width) |limit|

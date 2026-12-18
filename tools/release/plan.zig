@@ -311,7 +311,7 @@ pub const LICENSES = [_]Licence{
 pub const NOT_LINKED = [_]struct { []const u8, []const []const u8 }{
     .{
         "Zig GUI dependencies, not shipped in server/TUI releases",
-        &.{ "clay", "stb", "font_sans", "font_mono" },
+        &.{ "stb", "font_sans", "font_mono" },
     },
 };
 
@@ -531,7 +531,7 @@ test "release plan: each dependency is linked, not linked or unknown" {
     try testing.expectEqual(Dependency.linked, dependency_kind("tree_sitter"));
     try testing.expectEqual(Dependency.linked, dependency_kind("grammar_zig"));
     try testing.expectEqual(Dependency.linked, dependency_kind("fff_win32_x64"));
-    try testing.expectEqual(Dependency.not_linked, dependency_kind("clay"));
+    try testing.expectEqual(Dependency.not_linked, dependency_kind("stb"));
     try testing.expectEqual(Dependency.unknown, dependency_kind("unknown_pkg"));
 }
 // .ymir/local/runs/yw_c98b5339d2124914/dry-lua.txt and dry-zig.txt
