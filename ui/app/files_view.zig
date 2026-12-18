@@ -1223,7 +1223,7 @@ fn draw_indent_guides(
             try tree.lower(ctx, div().at(@src()).key(key).tag("file_indent_guide")
                 .anchored().left(x).top(row_y)
                 .w(.{ .fixed = guide_w }).h(.{ .fixed = pitch })
-                .fill_override(rgba));
+                .bg(.border).fill_override(rgba));
             drawn += 1;
         }
     }

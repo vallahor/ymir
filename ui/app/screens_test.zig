@@ -3970,3 +3970,98 @@ test "app settings: images_full_resolution defaults false and syncs to composer 
     try testing.expect(app.composer.images.full_resolution);
     try testing.expect(app.images.full_resolution);
 }
+test "app hotkeys: F1/F2/F5 toggle debug overlay, cache, and reload outside terminal focus" {
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    app.rebuild.set_source("/tmp/src", true);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, pixels_wide);
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.debug_overlay);
+    try testing.expect(app.debug_stats.cache_enabled);
+    try testing.expect(!ctx.cache_bypass);
+    try testing.expect(ctx.find_tag("debug_overlay") == null);
+
+    // F1 toggles the debug overlay on and off.
+    try t.press_key(.f1, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.debug_overlay);
+    try testing.expect(ctx.find_tag("debug_overlay") != null);
+
+    // F2 toggles the runtime cache flag in DebugStats and bypasses ymui caches.
+    try t.press_key(.f2, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.debug_stats.cache_enabled);
+    try testing.expect(ctx.cache_bypass);
+    // F5 respects the busy-guard when a session is running, and triggers reload when idle.
+    try testing.expect(app.reload_busy());
+    try testing.expectEqual(.idle, app.rebuild.step);
+    try t.press_key(.f5, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(.idle, app.rebuild.step);
+
+    try app.set_sessions(&.{});
+    try testing.expect(!app.reload_busy());
+    try t.press_key(.f5, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(.reload_asked, app.rebuild.step);
+    app.rebuild.step = .idle;
+    // While a terminal tab has focus in the right pane, F1/F2/F5 go to the terminal as ANSI
+    // sequences and do not trigger app hotkeys.
+    app.terminals.available = true;
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = '`', .mods = .{ .ctrl = true } } });
+    _ = try t.settle(ctx, &app);
+    const tab = app.terminals.active() orelse return error.NoTerminal;
+    const overlay_before = app.debug_overlay;
+    const cache_before = app.debug_stats.cache_enabled;
+    try t.press_key(.f1, .{});
+    try t.press_key(.f2, .{});
+    try t.press_key(.f5, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(overlay_before, app.debug_overlay);
+    try testing.expectEqual(cache_before, app.debug_stats.cache_enabled);
+    try testing.expectEqual(!cache_before, ctx.cache_bypass);
+    try testing.expectEqual(.idle, app.rebuild.step);
+    try testing.expectEqualStrings("\x1bOP\x1bOQ\x1b[15~", tab.input.items);
+}
+
+test "app timeline: live queued count propagates to scroll-to-end pill and tooltip" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena.allocator(),
+        snapshot_json,
+        .{},
+    );
+    try app.timeline.load(arena.allocator(), snapshot);
+    app.focus = .timeline;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 320 }, 1));
+    defer t.deinit();
+
+    try app.pending.reserve_prompt(gpa, "queued follow-up 1");
+    _ = app.pending.push("queued follow-up 1");
+    try app.pending.reserve_prompt(gpa, "queued follow-up 2");
+    _ = app.pending.push("queued follow-up 2");
+    _ = try t.settle(ctx, &app);
+
+    for (0..5) |_| try t.press_key(.up, .{});
+    _ = try t.settle(ctx, &app);
+
+    try testing.expectEqual(@as(u32, 2), app.queue_seen);
+    try testing.expect(ctx.find_tag("scroll_to_end") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Scroll to end · 2 queued") != null);
+    try testing.expectEqualStrings(
+        "Jump to bottom (2 queued)",
+        try toolbar_tip(&t, ctx, &app, "scroll_to_end"),
+    );
+}

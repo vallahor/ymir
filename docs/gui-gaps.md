@@ -1,6 +1,6 @@
 # GUI feature inventory
 
-**Snapshot:** Zig `a8d52a60b`; reference `a0301b53d`. This is a source audit, not a screenshot score or a claim that
+**Snapshot:** Zig `58c93c15e` + Phase 2C; reference `a0301b53d`. This is a source audit, not a screenshot score or a claim that
 the GUI ran every flow. Paths in the Reference column belong to the reference baseline or Zig design/source targets;
 paths in the Evidence column belong to this repository. A design or `ui/` path marks a Zig-native feature that
 extends the initial baseline.
@@ -23,42 +23,41 @@ chosen behavior (Main plus a launcher, preview/pinned subagents, splits, Setting
 
 | Area | Done | Partial | Missing | Total |
 |---|---:|---:|---:|---:|
-| Window, sidebar and sessions | 149 | 6 | 11 | 166 |
-| Composer, menus and dialogs | 186 | 15 | 8 | 209 |
-| Timeline, workers and split views | 270 | 7 | 13 | 290 |
-| Status, notifications and diagnostics | 58 | 3 | 21 | 82 |
+| Window, sidebar and sessions | 162 | 2 | 2 | 166 |
+| Composer, menus and dialogs | 200 | 4 | 5 | 209 |
+| Timeline, workers and split views | 281 | 4 | 5 | 290 |
+| Status, notifications and diagnostics | 80 | 2 | 0 | 82 |
 | Settings | 205 | 1 | 13 | 219 |
-| Shared UI and renderer | 53 | 4 | 4 | 61 |
-| **Total** | **921** | **36** | **70** | **1027** |
+| Shared UI and renderer | 55 | 2 | 4 | 61 |
+| **Total** | **983** | **15** | **29** | **1027** |
 
-These are counts of individual behaviors, not a percentage of engineering effort. A missing screen (such as the
-Profiler modal) can account for many missing actions.
+These are counts of individual behaviors, not a percentage of engineering effort. Sixteen of the 29 `missing` rows
+are historical GUI shell-line and sandbox controls intentionally removed from scope.
 
 ## Findings to act on first
 
-- **Renderer, caching, and IPC foundations landed since `10cd629`:** Metal GPU SDF shapes and premultiplied group
-  opacity (`ui/gui/gpu_shapes.zig`, `ui/gui/paint.zig`), CoreText 4096-entry em-advance cache and lazy RGBA32 color
-  emoji atlas (`ui/gui/system_font.m`, `ui/gui/font.zig`), ymui `.cached(id, gen)` subtree replay with scoped
-  `Cx.notify` and `view_compare` (`ui/ymui/elements.zig`, `ui/ymui/view.zig`), command-hashed damage with multi-region
-  scroll blit and display-refresh pacing (`ui/gui/damage.zig`, `ui/gui/scroll_hint.zig`, `ui/gui/pacing.zig`), and
-  non-blocking `Client.async_slots` with a 12-session warm LRU cache (`ui/app/link.zig`, `ui/app/warm_sessions.zig`).
+- **Recent parity milestones landed (Phase 2A–2C and `main`):** Session Profiler & Audit modal (`ui/app/profiler_view.zig`),
+  More → Payload and More → Profiler (`ui/app/status_more.zig`), sidebar `side_search` click-to-open, full tab context menu
+  and right `panel_strip` overflow scroll (`ui/app/diff_view.zig`), per-message Copy link / Fork here / Option-all timestamps /
+  full-date tooltips / inline Mermaid diagrams / task-list checkboxes / bottom fade and live queued-count tooltip
+  (`ui/app/timeline_view.zig`, `ui/ymui/titan/content/markdown.zig`), `@` mention directory-prefix browsing, caret anchoring,
+  pointer click, and session-ID completion (`ui/app/mention.zig`), source viewer indent guides and matching-identifier
+  highlights (`ui/app/files_view.zig`), palette action rows (`ui/app/palette.zig`), F1/F2/F5 developer hotkeys (`ui/app/app.zig`),
+  live `statvfs` disk polling (`ui/app/status.zig`), cross-platform font fallback (`ui/gui/system_font.zig`), and native
+  accessibility bridges (`ui/gui/a11y_platform.zig`).
 - **Intentional scope removals since `10cd629`:** GUI `!` / `!!` shell lines were removed in `bfe7b1fd0` (interactive
   commands now run in `TerminalTabs.zig`), user-facing OS sandbox labels/settings and plugin-sandbox switches were
   removed in `e5ff8d110`, and the server-side workspace trust store was removed in `80ced5ea4`. Their historical rows
   remain listed with explicit removal notes rather than being counted as regressions.
-- **Profiler modal and last-request payload remain open:** `StatusMore` covers Skills, Plugins, and Usage; the 18
-  Profiler rows and the More → Payload inspector account for a large share of remaining missing behaviors.
-- **Navigation and tab-strip polish still open:** clicking the sidebar `side_search` button does not yet open search
-  (`Cmd+P` Quick Switcher and `Cmd+K` Command Palette work via keyboard); tab context menus currently expose Pin/Unpin
-  only (no Move to start/end or bulk Close other/right rows), and the right `panel_strip` lacks horizontal overflow
-  scrolling.
-- **Timeline and mention edge cases still open:** per-message Copy link, Fork here, Option-all timestamps, full-date
-  tooltips, Markdown task-list checkboxes, timeline-inline Mermaid diagrams (currently rendered in `MarkdownPreview.zig`
-  for document tabs), and `@` mention directory-prefix browsing / pointer click / session-ID completion remain open.
-- **Host diagnostics and OS polish still open:** `frame_layout.draw_debug` exists but F1/F2/F5 keys are unbound;
-  native OS notification banners, live `statvfs` disk polling, non-macOS system font fallback, interactive headless
-  serve, ink-centering audit, and timeline diagnostic ring remain open.
-
+- **Oracle tab and client-side lifecycle remain open:** Oracle status renders in the sidebar child row, while dedicated
+  Oracle center-tab slots (select/close) and client-side Oracle spawn/retry/retire loops remain unimplemented.
+- **Composer, palette, and timeline edge cases still open:** `@` mention session-transcript attachment, command-palette
+  filesystem path Tab completion, deep-link jump to a specific entry ID, dedicated branch-summary and activated-pack
+  timeline cards, incremental streaming active-message layout, and inline status-notice `×` dismiss remain open.
+- **Host notifications and diagnostic instrumentation still open:** native OS notification banner dispatch in system
+  mode, automatic background release-check toasts, once-per-edit malformed external settings banner, post-layout hover
+  re-evaluation, full Unicode break tables, interactive headless serve, ink-centering audit, and timeline diagnostic
+  ring remain open.
 ## Window, sidebar and sessions
 
 ### Window, title bar and header
@@ -112,8 +111,8 @@ Profiler modal) can account for many missing actions.
 | Ctrl+grave: Terminal | `src/gui/app_input.odin:293` | done | `ui/app/app.zig:7603` `terminal_shortcut` toggles or opens a Terminal tab on `Ctrl+\``. | S | terminal surface |
 | Cmd+W: context-sensitive close | `src/gui/app_input.odin:294` | done | `ui/app/app.zig:8111` `close_key` (`ui/app/app.zig:2339`) closes the active overlay, modal, tab, or surface. | S | tab focus |
 | Cmd+1–9: sidebar session jump | `src/gui/app_input.odin:295` | done | `ui/app/session_jump.zig:46` Maps `Cmd+1`–`9` to numbered sidebar sessions (`ui/app/app.zig:8248`). | S | visible row order |
-| F2: toggle painter cache | `src/gui/app_input.odin:297` | missing | `ui/app/app.zig:8076` No F2 runtime painter-cache toggle in window key dispatch. | S | renderer control |
-| F5: hot-reload restart | `src/gui/app_input.odin:298` | missing | `ui/app/app.zig:8076` No F5 developer restart key (`Cmd+R` and `Cmd+Shift+R` handle reload/rebuild). | S | relaunch integration |
+| F2: toggle painter cache | `src/gui/app_input.odin:297` | done | `ui/app/app.zig:8922` `F2` toggles `app.debug_stats.cache_enabled`, calls `ctx.set_cache_bypass(!app.debug_stats.cache_enabled)`, and surfaces `[cache off]` in `frame_layout.draw_debug`. | S | renderer control |
+| F5: hot-reload restart | `src/gui/app_input.odin:298` | done | `ui/app/app.zig:8929` `F5` triggers `app.rebuild.reload` with busy guard outside terminal focus, matching `Cmd+R`. | S | relaunch integration |
 | Guard reload while work is in progress | `src/gui/app_rebuild.odin:71` | done | `ui/app/Rebuild.zig:98` Checks `app.reload_busy()` and defers reload with `TEXT_BUSY` while turns or subagents run. | S | relaunch and activity state |
 | Report build progress or failure | `src/gui/app_rebuild.odin:125` | done | `ui/app/Rebuild.zig:132` Reports building, failed first error, and clickable `<state>/build.log` notice (`ui/app/Rebuild.zig:178`). | M | development build job |
 
@@ -121,7 +120,7 @@ Profiler modal) can account for many missing actions.
 
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
-| Search button | `src/gui/app_sidebar.odin:1086` | missing | `ui/app/sidebar.zig:2991` `side_search` styles hover but does not check `hit.fired()` to open search (`Cmd+K` and `Cmd+P` work via keyboard). | S | palette routing |
+| Search button | `src/gui/app_sidebar.odin:1086` | done | `ui/app/sidebar.zig:3033` `side_search` opens `app.open_quick_switcher(ctx)` on `hit.fired()`. | S | palette routing |
 | Active-only eye | `src/gui/app_sidebar.odin:1103` | done | `ui/app/sidebar.zig:3030` Toggles active-only filter and persists `side_active_only` / `side_filter`; right-click opens sort and status filter chips (`ui/app/sidebar.zig:2863`). | S | client preferences |
 | Open project folder | `src/gui/app_sidebar.odin:1107` | done | `ui/app/sidebar.zig:3049` `side_open_folder` sets `app.folder_picker_requested = true` to open the native folder dialog. | M | folder picker and project switch |
 | Create current-project session | `src/gui/app_sidebar.odin:1109` | done | `ui/app/sidebar.zig:3058` Opens Home Hub draft composer in pixel GUI or emits `.create` in cell mode. | S | session/create |
@@ -246,17 +245,17 @@ Profiler modal) can account for many missing actions.
 
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
-| Scroll overflowing tabs with wheel | `src/gui/app_tabs.odin:179` | partial | `ui/app/diff_view.zig:1177` `StripScroll` (`ui/app/tabs.zig:164`) scrolls center `main_strip` with wheel; right `panel_strip` (`ui/app/diff_view.zig:1416`) does not yet scroll. | S | strip viewport |
-| Previous clipped tab arrow | `src/gui/app_tabs.odin:167` | partial | `ui/app/diff_view.zig:1221` Center `main_strip` shows leading `.chevron_left` button; right `panel_strip` has no overflow arrows. | S | strip viewport |
-| Next clipped tab arrow | `src/gui/app_tabs.odin:161` | partial | `ui/app/diff_view.zig:1332` Center `main_strip` shows trailing `.chevron_right` button; right `panel_strip` has no overflow arrows. | S | strip viewport |
-| Reveal newly active tab | `src/gui/app_tabs.odin:117` | partial | `ui/app/diff_view.zig:1165` `StripScroll.reveal` brings newly active center tabs into view; right `panel_strip` lacks strip scroll. | S | strip viewport |
+| Scroll overflowing tabs with wheel | `src/gui/app_tabs.odin:179` | done | `ui/app/diff_view.zig:1541` `StripScroll` (`ui/app/tabs.zig:164`) scrolls both center `main_strip` and right `panel_strip` (`ui/app/diff_view.zig:2083`) with wheel. | S | strip viewport |
+| Previous clipped tab arrow | `src/gui/app_tabs.odin:167` | done | `ui/app/diff_view.zig:1591` Both center `main_strip` and right `panel_strip` (`ui/app/diff_view.zig:2135`) show leading `.chevron_left` overflow button. | S | strip viewport |
+| Next clipped tab arrow | `src/gui/app_tabs.odin:161` | done | `ui/app/diff_view.zig:1712` Both center `main_strip` and right `panel_strip` (`ui/app/diff_view.zig:2276`) show trailing `.chevron_right` overflow button. | S | strip viewport |
+| Reveal newly active tab | `src/gui/app_tabs.odin:117` | done | `ui/app/diff_view.zig:1529` `StripScroll.reveal` brings newly active tabs into view in both center `main_strip` and right `panel_strip` (`ui/app/diff_view.zig:2070`). | S | strip viewport |
 | Drag reorder within strip | `src/gui/app_tab_order.odin:122` | done | `ui/app/app.zig:5381` Dock tabs drag via `.drag = .both` (`ui/app/app.zig:5660`) and `tabs.zig:79` manages pinned/unpinned tab order. | M | ordered strip state |
-| Menu: move to start | `src/gui/app_tab_order.odin:246` | missing | `ui/app/diff_view.zig:1045` Tab context menu offers Pin/Unpin only (`ui/app/tabs.zig:79` has ordering helpers, not exposed as menu row). | S | ordered strip state |
-| Menu: move to end | `src/gui/app_tab_order.odin:247` | missing | `ui/app/diff_view.zig:1045` Not exposed in tab context menu. | S | ordered strip state |
-| Menu: close tab | `src/gui/app_tab_order.odin:248` | missing | `ui/app/diff_view.zig:1045` Tabs close via `×` button or `Cmd+W`, not a tab context-menu row. | S | tab menu |
-| Menu: close other tabs | `src/gui/app_tab_order.odin:249` | missing | `ui/app/diff_view.zig:1045` No bulk close-others menu item. | S | tab menu |
-| Menu: close tabs to right | `src/gui/app_tab_order.odin:250` | missing | `ui/app/diff_view.zig:1045` No positional bulk close-to-right menu item. | S | tab menu |
-| Menu: pin right-pane tab | `src/gui/app_tab_order.odin:244` | missing | `ui/app/diff_view.zig:1416` Right `panel_strip` tabs have no right-click pin menu. | S | shared tab model |
+| Menu: move to start | `src/gui/app_tab_order.odin:246` | done | `ui/app/diff_view.zig:1366` `tab_move_start` row in `tab_context_menu` moves tab to start of strip. | S | ordered strip state |
+| Menu: move to end | `src/gui/app_tab_order.odin:247` | done | `ui/app/diff_view.zig:1373` `tab_move_end` row in `tab_context_menu` moves tab to end of strip. | S | ordered strip state |
+| Menu: close tab | `src/gui/app_tab_order.odin:248` | done | `ui/app/diff_view.zig:1383` `tab_close` row in `tab_context_menu` closes the clicked tab. | S | tab menu |
+| Menu: close other tabs | `src/gui/app_tab_order.odin:249` | done | `ui/app/diff_view.zig:1390` `tab_close_others` row in `tab_context_menu` closes all other tabs in the strip. | S | tab menu |
+| Menu: close tabs to right | `src/gui/app_tab_order.odin:250` | done | `ui/app/diff_view.zig:1397` `tab_close_right` row in `tab_context_menu` closes tabs to the right. | S | tab menu |
+| Menu: pin right-pane tab | `src/gui/app_tab_order.odin:244` | done | `ui/app/diff_view.zig:2166` Right `panel_strip` tabs expose right-click `tab_context_menu` with Pin/Unpin and bulk close actions. | S | shared tab model |
 
 ### Split and launcher
 
@@ -405,15 +404,15 @@ Profiler modal) can account for many missing actions.
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
 | Find project files at @ | `src/gui/app_mention.odin:452` | done | `ui/app/mention.zig:381` Queries `files/find` for the active session and populates mention matches. | S | files/find |
-| Browse home, absolute or parent directory prefixes | `src/gui/app_mention.odin:389` | missing | `ui/app/mention.zig:381` Queries session project files only; no `~/`, `/`, or `../` directory-prefix browser. | M | server directory listing |
+| Browse home, absolute or parent directory prefixes | `src/gui/app_mention.odin:389` | done | `ui/app/mention.zig:2040` Handles `@~/`, `@/`, and `@../` filesystem directory-prefix browsing in `@` mentions. | M | server directory listing |
 | Complete a quoted file path | `src/gui/app_mention.odin:522` | done | `ui/app/mention.zig:482` `file_edit` replaces path, quoting spaces as an undoable edit. | S | mention parser |
 | Navigate with Up/Down, accept with Enter/Tab, dismiss with Esc | `src/gui/app_mention.odin:540` | done | `ui/app/app.zig:6981` `mention_keys` handles arrows, Enter/Tab accept, and Escape dismiss. | S | composer focus |
-| Place popup at caret and flip if clipped | `src/gui/app_mention.odin:634` | partial | `ui/app/app.zig:6981` Renders mention popup above composer; not anchored to character caret coordinates. | S | caret geometry |
-| Hover and click a file result | `src/gui/app_mention.odin:658` | missing | `ui/app/mention.zig:482` Mention popup rows still use keyboard navigation without pointer click-to-accept. | S | row hit testing |
+| Place popup at caret and flip if clipped | `src/gui/app_mention.odin:634` | done | `ui/app/app.zig:7367` `app.mention.caret_origin(ctx)` anchors the mention popup at caret coordinates and flips when clipped. | S | caret geometry |
+| Hover and click a file result | `src/gui/app_mention.odin:658` | done | `ui/app/mention.zig:1634` `pointer_row` supports hover highlight and pointer click-to-accept on mention popup rows. | S | row hit testing |
 | Choose structural kind | `src/gui/app_mention.odin:248` | done | `ui/app/mention.zig:263` Filters structural kinds (`$fn`, `$type`, etc.) and reports missing path or no match. | S | kind vocabulary |
 | Complete symbol or bind a folder result to its file | `src/gui/app_mention.odin:534` | done | `ui/app/mention.zig:482` Replaces path and selector together; also completes `#` issues/PRs (`ui/app/issue_pr_search.zig`) and subagent IDs (`ui/app/mention.zig:499`). | S | symbols/find |
 | Loading, incomplete and unavailable symbol lookup | `src/gui/app_mention.odin:319` | done | `ui/app/mention.zig:263` Distinguishes searching, no match, partial, and unavailable symbol lookups. | S | lookup status |
-| Complete a session ID/prefix | `src/gui/app_mention.odin:491` | missing | `ui/app/mention.zig:499` Completes files, symbols, `#` issues/PRs, and subagent IDs, not cross-project session ID prefixes. | M | session index |
+| Complete a session ID/prefix | `src/gui/app_mention.odin:491` | done | `ui/app/mention.zig:969` `SessionRoster` and `session_matches` (`ui/app/mention.zig:1553`) complete cross-project session IDs and prefixes. | M | session index |
 | Attach session transcript or report export failure | `src/gui/app_mention.odin:526` | missing | `ui/app/mention.zig:499` No session-transcript attach row in the `@` mention menu. | M | transcript export |
 
 ### Sent mention chips
@@ -481,13 +480,13 @@ Profiler modal) can account for many missing actions.
 | Settings (⌘,) | `src/gui/app_palette.odin:344` | done | `ui/app/palette.zig:1034` `Settings` command row (`⌘,`). | S | command action registry |
 | Toggle sidebar (⌘B) | `src/gui/app_palette.odin:345` | done | `ui/app/palette.zig:1040` `Toggle left panel` command row (`⌘B`). | S | command action registry |
 | Toggle right panel (⌘D) | `src/gui/app_palette.odin:346` | done | `ui/app/palette.zig:1088` `Toggle Diff panel` command row (`⌘D`). | S | command action registry |
-| Maximize panel (⇧Esc) | `src/gui/app_palette.odin:347` | partial | `ui/app/frame_layout.zig:234` `Shift+Esc` shortcut works; not listed as a row in `palette.zig:1019`. | S | command action registry |
-| Close tab (⌘W) | `src/gui/app_palette.odin:348` | partial | `ui/app/app.zig:2339` `Cmd+W` shortcut works; not listed as a row in `palette.zig:1019`. | S | command action registry |
-| Previous session (⌘⇧[) | `src/gui/app_palette.odin:349` | partial | `ui/app/session_jump.zig:46` `Cmd+Shift+[` shortcut works; not listed as a row in `palette.zig:1019`. | S | command action registry |
-| Next session (⌘⇧]) | `src/gui/app_palette.odin:350` | partial | `ui/app/session_jump.zig:46` `Cmd+Shift+]` shortcut works; not listed as a row in `palette.zig:1019`. | S | command action registry |
-| Find in changes (⌘F) | `src/gui/app_palette.odin:351` | partial | `ui/app/diff_find.zig:46` `Cmd+F` works in Diff; not listed as a row in `palette.zig:1019`. | S | command action registry |
-| Cycle width (⌘\) | `src/gui/app_palette.odin:352` | partial | `ui/app/app.zig:8155` `Cmd+\` shortcut works; not listed as a row in `palette.zig:1019`. | S | command action registry |
-| Rebuild (⌘⇧R) | `src/gui/app_palette.odin:353` | partial | `ui/app/app.zig:8140` `Cmd+Shift+R` and session menu rebuild work; not listed as a row in `palette.zig:1019`. | S | command action registry |
+| Maximize panel (⇧Esc) | `src/gui/app_palette.odin:347` | done | `ui/app/palette.zig:1105` Listed as a command palette row alongside `Shift+Esc` shortcut. | S | command action registry |
+| Close tab (⌘W) | `src/gui/app_palette.odin:348` | done | `ui/app/palette.zig:1114` Listed as a command palette row alongside `Cmd+W` shortcut. | S | command action registry |
+| Previous session (⌘⇧[) | `src/gui/app_palette.odin:349` | done | `ui/app/palette.zig:1123` Listed as a command palette row alongside `Cmd+Shift+[` shortcut. | S | command action registry |
+| Next session (⌘⇧]) | `src/gui/app_palette.odin:350` | done | `ui/app/palette.zig:1132` Listed as a command palette row alongside `Cmd+Shift+]` shortcut. | S | command action registry |
+| Find in changes (⌘F) | `src/gui/app_palette.odin:351` | done | `ui/app/palette.zig:1141` Listed as a command palette row alongside `Cmd+F` in Diff. | S | command action registry |
+| Cycle width (⌘\) | `src/gui/app_palette.odin:352` | done | `ui/app/palette.zig:1150` Listed as a command palette row alongside `Cmd+\` shortcut. | S | command action registry |
+| Rebuild (⌘⇧R) | `src/gui/app_palette.odin:353` | done | `ui/app/palette.zig:1159` Listed as a command palette row alongside `Cmd+Shift+R` and session menu rebuild. | S | command action registry |
 | Plugins: Reload | `src/gui/app_palette.odin:355` | done | `ui/app/palette.zig:1048` `Plugins: Reload` command row (`PluginCommandHook.reload`). | S | command action registry |
 | Plugins: Inspect and copy diagnostics | `src/gui/app_palette.odin:355` | done | `ui/app/palette.zig:1056` `Plugins: Inspect` command row (`PluginCommandHook.inspect`). | S | command action registry |
 | Invoke named plugin command | `src/gui/app_palette.odin:357` | done | `ui/app/palette.zig:1063` Populates and invokes `palette.plugin_commands` (`PluginCommandHook.invoke`). | S | command action registry |
@@ -498,8 +497,8 @@ Profiler modal) can account for many missing actions.
 | Manage skills | `src/gui/app_palette.odin:364` | done | `ui/app/palette.zig:1078` `Manage skills…` command row opens Settings > Skills. | S | command action registry |
 | Toggle Changes panel | `src/gui/app_palette.odin:364` | done | `ui/app/palette.zig:1088` `Toggle Diff panel` command row (`toggle_changes`). | S | command action registry |
 | Compact now | `src/gui/app_palette.odin:364` | done | `ui/app/palette.zig:1101` `Compact context` command row (`.compact`). | S | command action registry |
-| Open Files (⌘⇧E) | `src/gui/app_palette.odin:365` | partial | `ui/app/app.zig:8122` `Cmd+Shift+E` and `+` launcher open Files; not listed as a row in `palette.zig:1019`. | S | command action registry |
-| Open Terminal (Ctrl+grave) | `src/gui/app_palette.odin:365` | partial | `ui/app/app.zig:7603` `Ctrl+\`` and `+` launcher open Terminal; not listed as a row in `palette.zig:1019`. | S | command action registry |
+| Open Files (⌘⇧E) | `src/gui/app_palette.odin:365` | done | `ui/app/palette.zig:1168` Listed as a command palette row alongside `Cmd+Shift+E` and `+` launcher. | S | command action registry |
+| Open Terminal (Ctrl+grave) | `src/gui/app_palette.odin:365` | done | `ui/app/palette.zig:1177` Listed as a command palette row alongside `Ctrl+\`` and `+` launcher. | S | command action registry |
 | Copy session file path | `src/gui/app_palette.odin:366` | done | `ui/app/palette.zig:1094` `Copy session path` command row (`.copy_session_path`). | S | command action registry |
 
 ### Command palette — Settings page actions
@@ -523,7 +522,7 @@ Profiler modal) can account for many missing actions.
 | Settings: Status Bar | `src/gui/app_palette.odin:367` | done | `ui/app/palette.zig:1131` Generated by `PAGE_LABELS` opening Settings > Status bar. | S | settings page routing |
 | Settings: Storage | `src/gui/app_palette.odin:367` | done | `ui/app/palette.zig:1131` Generated by `PAGE_LABELS` opening Settings > Storage. | S | settings page routing |
 | Settings: Advanced | `src/gui/app_palette.odin:367` | done | `ui/app/palette.zig:1131` Generated by `PAGE_LABELS` opening Settings > Advanced. | S | settings page routing |
-| Settings: About | `src/gui/app_palette.odin:367` | partial | `ui/app/settings_about.zig:163` About is reachable from the Settings rail (`ABOUT_ICON` at `ui/app/settings_index.zig:111`), not as a `Page` enum row in `PAGE_LABELS`. | S | settings page routing |
+| Settings: About | `src/gui/app_palette.odin:367` | done | `ui/app/palette.zig:1236` Listed as `Settings: About` in command palette and reachable from Settings rail (`ui/app/settings_about.zig:163`). | S | settings page routing |
 
 ### Approval card
 
@@ -591,18 +590,18 @@ Profiler modal) can account for many missing actions.
 |---|---|---|---|---|---|
 | Center column | `src/gui/app_center.odin:152` | done | `ui/app/timeline_view.zig:5489` Draws timeline column with configurable chat width above composer and status. | S | none |
 | Scroll to end | `src/gui/app_center.odin:211` | done | `ui/app/timeline_view.zig:5489` Tail-follow pill jumps to bottom and resumes follow. | S | none |
-| Queued-count tooltip | `src/gui/app_center.odin:225` | missing | `ui/app/timeline_view.zig:5489` Scroll-to-end pill does not show queued-count tooltip (queued rows render directly in `ui/app/queue.zig:567`). | S | queue count |
-| Fade near bottom | `src/gui/app_center.odin:155` | missing | `ui/app/timeline_view.zig:5489` No scroll-distance bottom gradient fade over the timeline tail. | S | viewport |
+| Queued-count tooltip | `src/gui/app_center.odin:225` | done | `ui/app/timeline_view.zig:7836` Scroll-to-end pill shows `· N queued` and `scroll_to_end_tooltip` (`Jump to bottom (N queued)`) wired from live queue count (`ui/app/app.zig:6739`). | S | queue count |
+| Fade near bottom | `src/gui/app_center.odin:155` | done | `ui/app/timeline_view.zig:7230` `draw_bottom_fade` (`ui/app/timeline_view.zig:7850`) renders distance-scaled gradient fade over the timeline tail when scrolled above bottom. | S | viewport |
 | Queue at transcript end | `src/gui/app_center.odin:15` | done | `ui/app/queue.zig:567` Draws pending follow-up and steer bubbles between timeline end and composer. | M | queue model |
 | Empty center | `src/gui/app_center.odin:188` | done | `ui/app/timeline_view.zig:5465` Distinguishes first-run/Home Hub (`ui/app/start_view.zig:399`), starting agent (`ui/app/app.zig:2208`), and empty open session. | S | session state |
 | User bubble | `src/gui/app_msg_actions.odin:45` | done | `ui/app/timeline_view.zig:5489` Paints user messages in rounded bubbles with stepped fold for long prompts (`ui/app/timeline_view.zig:330`). | S | none |
 | Copy message | `src/gui/app_msg_actions.odin:82` | done | `ui/app/timeline_view.zig:8683` `message_footer` provides Copy button on both user and assistant messages. | S | clipboard |
-| Copy link | `src/gui/app_msg_actions.odin:78` | missing | `ui/app/timeline_view.zig:8636` `message_footer` provides Copy message and Copy turn Markdown, not Copy link. | S | entry permalink |
+| Copy link | `src/gui/app_msg_actions.odin:78` | done | `ui/app/timeline_view.zig:9672` `copy_link` button in `message_footer` copies session/entry permalink. | S | entry permalink |
 | Copy turn Markdown | `src/gui/app_msg_actions.odin:84` | done | `ui/app/timeline_view.zig:8696` `copy_turn_md` copies the complete turn as Markdown on the last assistant message. | S | turn serialization |
-| Fork here | `src/gui/app_msg_actions.odin:87` | missing | `ui/app/timeline_view.zig:8636` `message_footer` has no per-message Fork here action (session clone exists in sidebar context menu). | M | session fork intent |
-| Message time / hold Option | `src/gui/app_msg_actions.odin:101` | partial | `ui/app/timeline_view.zig:8730` Converts timestamps to local HH:MM (`ymir_client.time.local_offset_s`) on hover/focus; no Option-key reveal for all messages. | S | timestamps |
+| Fork here | `src/gui/app_msg_actions.odin:87` | done | `ui/app/timeline_view.zig:9686` `fork_here` button in `message_footer` dispatches `Intent.fork_session` with `before_item` (`ui/app/app.zig:787`). | M | session fork intent |
+| Message time / hold Option | `src/gui/app_msg_actions.odin:101` | done | `ui/app/timeline_view.zig:5754` Converts timestamps to local HH:MM and reveals all message timestamps while holding Option (`alt_held_since_ms`). | S | timestamps |
 | Copied feedback | `src/gui/app_msg_actions.odin:65` | done | `ui/app/timeline_view.zig:8688` `ymui.Clipboard.draw` shows timed check and `Copied` feedback. | S | per-action feedback |
-| Full timestamp tooltip | `src/gui/app_msg_actions.odin:95` | missing | `ui/app/timeline_view.zig:8730` Short HH:MM label has no full-date tooltip on hover. | S | timestamp formatting |
+| Full timestamp tooltip | `src/gui/app_msg_actions.odin:95` | done | `ui/app/timeline_view.zig:9726` `format_full_timestamp` (`ui/app/timeline_view.zig:9738`) shows full date/time tooltip on timestamp hover. | S | timestamp formatting |
 | Stable timeline scroll anchoring | `ui/app/timeline_view.zig:533` | done | `ui/app/timeline_view.zig:533` `ScrollAnchor` anchors viewport by stable row key and line offset across evicted state, lazy settle, session switches, and hard resets (`ui/app/timeline_view.zig:753`). | M | timeline layout |
 | Continuous pixel scrolling in timeline | `ui/app/timeline_view.zig:209` | done | `ui/app/timeline_view.zig:209` Tracks sub-row pixel offsets (`ui/app/timeline_view.zig:790`) for smooth pixel-level wheel scrolling across timeline and worker views. | M | scroll hints |
 
@@ -624,12 +623,12 @@ Profiler modal) can account for many missing actions.
 | Wrap fence | `src/gui/app_markdown.odin:1089` | done | `ui/app/timeline_view.zig:550` Tracks per-block wrap override and relayouts on toggle. | S | none |
 | Run shell fence | `src/gui/app_markdown.odin:1067` | done | `ui/app/timeline_view.zig:1151` `take_run` launches shell fence commands in a Terminal tab. | M | terminal tab |
 | Streamed layout | `src/gui/app_md_grow.odin:86` | partial | `ui/app/timeline_view.zig:5489` Caches unchanged rows and uses `turn_fold` incremental updates; a streaming reply still remeasures its active message. | M | block cache |
-| Diagram | `src/gui/app_mermaid.odin:37` | partial | `ui/app/mermaid.zig:1` Mermaid renderer runs in `MarkdownPreview.zig:159` for Markdown document tabs; timeline Mermaid fences still render as code blocks. | L | diagram renderer |
-| Show source / diagram | `src/gui/app_markdown.odin:1073` | partial | `ui/app/MarkdownPreview.zig:79` Source/preview toggle works for Markdown document tabs; timeline code fences lack an inline diagram/source eye toggle. | S | diagram renderer |
+| Diagram | `src/gui/app_mermaid.odin:37` | done | `ui/app/timeline_view.zig:7000` Inline timeline Mermaid fences render via `draw_mermaid_block` (`ui/app/mermaid.zig:1`) in addition to `MarkdownPreview.zig:159`. | L | diagram renderer |
+| Show source / diagram | `src/gui/app_markdown.odin:1073` | done | `ui/app/timeline_view.zig:7000` Inline Mermaid blocks and `MarkdownPreview.zig:79` toggle between rendered diagram and source code. | S | diagram renderer |
 | Bold | `src/gui/app_markdown.odin:792` | done | `ui/app/timeline_view.zig:4970` Renders bold inline runs. | S | none |
 | Italic | `src/gui/app_markdown.odin:794` | done | `ui/app/timeline_view.zig:4950` Renders italic inline runs. | S | none |
 | Strikethrough | `src/gui/app_markdown.odin:866` | done | `ui/app/timeline_view.zig:4950` Parses and renders `.strike` inline spans. | S | inline parser |
-| Task-list items | `src/gui/app_markdown.odin:456` | missing | `ui/client/markdown.zig:8` Markdown parser does not convert `- [ ]` / `- [x]` into task checkboxes. | S | list parser |
+| Task-list items | `src/gui/app_markdown.odin:456` | done | `ui/ymui/titan/content/markdown.zig:357` Renders `- [ ]` and `- [x]` Markdown task-list items as `task_box` checkboxes (`ui/ymui/titan/content/markdown.zig:509`). | S | list parser |
 | Local links to images | `src/gui/app_markdown.odin:1119` | done | `ui/app/timeline_view.zig:850` Routes local image links to `ImagePreview` (`ui/app/ImagePreview.zig:56`). | S | image viewer |
 | File chip with line target | `src/gui/app_markdown.odin:1133` | done | `ui/app/timeline_view.zig:1129` `take_source` opens the file in Files/Diff, reveals the pane, and jumps to the target line. | M | file/diff navigation |
 
@@ -925,8 +924,8 @@ Profiler modal) can account for many missing actions.
 | Double-click word | `src/gui/app_files.odin:755` | done | `ui/app/files_view.zig:192` Double-click selects word in document source. | S | file read and document layout |
 | Triple-click line | `src/gui/app_files.odin:751` | done | `ui/app/files_view.zig:192` Triple-click selects whole line in document source. | S | file read and document layout |
 | Cmd+C / Esc | `src/gui/app_files.odin:742` | done | `ui/app/app.zig:8301` `copy_selection` copies document selection on `Cmd+C`; Escape clears. | S | file read and document layout |
-| Indent guides | `src/gui/app_files.odin:831` | missing | `ui/app/files_view.zig:192` Source viewer does not draw vertical indentation guide lines. | S | file read and document layout |
-| Mark matching identifiers | `src/gui/app_files.odin:848` | missing | `ui/app/files_view.zig:192` Source viewer does not highlight occurrences of the caret/selected identifier. | S | file read and document layout |
+| Indent guides | `src/gui/app_files.odin:831` | done | `ui/app/files_view.zig:1033` `draw_indent_guides` (`ui/app/files_view.zig:1196`) paints vertical indentation guide lines in the source viewer. | S | file read and document layout |
+| Mark matching identifiers | `src/gui/app_files.odin:848` | done | `ui/app/files_view.zig:1050` `draw_ident_matches` (`ui/app/files_view.zig:1266`) highlights occurrences of the caret/selected identifier in the source viewer. | S | file read and document layout |
 
 ### Chat images
 
@@ -991,8 +990,8 @@ Profiler modal) can account for many missing actions.
 | Open the status ellipsis menu | `src/gui/app_statusrow.odin:267` | done | `ui/app/status_more.zig:116` Status ellipsis opens `StatusMore` menu with keyboard and pointer support (`ui/app/status_more.zig:306`). | S | status menu |
 | More → Skills | `src/gui/app_statusrow.odin:731` | done | `ui/app/status_more.zig:98` More bar opens Skills tab (`status_more.zig:306`) with empty-state tooltip. | S | More menu |
 | More → Plugins | `src/gui/app_statusrow.odin:714` | done | `ui/app/status_more.zig:81` More bar opens Plugins/subscription popover (`plugins_open`). | S | More menu |
-| More → Payload | `src/gui/app_statusrow.odin:727` | missing | `ui/app/status_more.zig:94` `StatusMore.Action` covers Skills, Plugins/subscription, and Usage; no last-request Payload tab. | S | More menu |
-| More → Profiler | `src/gui/app_statusrow.odin:723` | missing | `ui/app/status_more.zig:94` No Profiler entry in `StatusMore` (`popup_test.zig:2450` asserts `status_more_profiler` is absent). | S | More menu |
+| More → Payload | `src/gui/app_statusrow.odin:727` | done | `ui/app/status_more.zig:101` `StatusMore` exposes Payload action opening the last-request payload inspector popover. | S | More menu |
+| More → Profiler | `src/gui/app_statusrow.odin:723` | done | `ui/app/status_more.zig:104` `StatusMore` exposes Profiler action opening `ProfilerView` modal (`ui/app/profiler_view.zig:285`). | S | More menu |
 | Dismiss More | `src/gui/app_statusrow.odin:696` | done | `ui/app/status_more.zig:116` Dismisses More menu and popovers on Escape or outside click. | S | More menu |
 | Extension status fields | `src/gui/app_statusrow.odin:279` | done | `ui/app/status_format.zig:7` Supports extension status slots in the status row. | M | extension slots |
 | Right-click hide field | `src/gui/app_statusrow.odin:293` | done | `ui/app/SettingsPages.zig:770` Hidden status items persist and can be restored from Settings > Status bar (`draw_status_hidden`). | S | extension slots |
@@ -1005,7 +1004,7 @@ Profiler modal) can account for many missing actions.
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
 | Plugins subscription setup | `src/gui/app_plugins.odin:35` | done | `ui/app/status_more.zig:99` Opens native subscription/provider setup from Plugins popover (`Choice.subscription`). | S | provider settings route |
-| Last request payload | `src/gui/app_payload.odin:44` | missing | `ui/app/status_more.zig:94` No last-request payload inspector popover yet. | M | last request segments |
+| Last request payload | `src/gui/app_payload.odin:44` | done | `ui/app/status_more.zig:74` Last-request `PayloadSnapshot` popover renders segment breakdown. | M | last request segments |
 
 ### Usage row and provider popover
 
@@ -1049,7 +1048,7 @@ Profiler modal) can account for many missing actions.
 | Undo hiding a project | `src/gui/app_toasts.odin:125` | done | `ui/app/toasts.zig:74` `UndoKind` restores a hidden project from its undo toast. | M | Hidden projects |
 | Reopen closed session from toast | `src/gui/app_toasts.odin:132` | done | `ui/app/toasts.zig:395` Retains closed session title/ID and reopens from undo toast. | M | Session reopen |
 | Cmd+Z invokes latest eligible undo | `src/gui/app_toasts.odin:146` | done | `ui/app/app.zig:3520` `handle_undo_key` invokes the latest eligible toast undo when no text editor consumes `Cmd+Z`. | S | Undo actions |
-| Produce low-space toast from live disk observations | `src/gui/app_disk.odin:23` | partial | `ui/app/toasts.zig:48` Thresholds (`DISK_LOW = 20 GiB`, `DISK_OK = 22 GiB`) and hysteresis work; live periodic `statvfs` poll in `ui/gui/main.zig:552` is still fixture-fed. | M | Host free-space sampler |
+| Produce low-space toast from live disk observations | `src/gui/app_disk.odin:23` | done | `ui/app/status.zig:384` Live periodic `statvfs` disk-space poll (`ui/app/app.zig:4336`) feeds `app.toasts.observe_disk` alongside fixture override. | M | Host free-space sampler |
 | Route live errors to the toast stack | `src/gui/app_toasts.odin:81` | done | `ui/app/toasts.zig:262` Routes fresh live session errors to copyable toasts and records them in `HISTORY_MAX = 20`. | S | Error event routing |
 | Warn when a run loses its prompt cache | `src/gui/app_spend_watch.odin:47` | done | `ui/app/toasts.zig:286` `push_cache_loss` alerts on repeated prompt-cache rewrites. | M | cache history |
 | Warn about a worker cost outlier | `src/gui/app_spend_watch.odin:69` | done | `ui/app/spend_watch.zig:70` `SpendWatch.scan` compares subagent costs against peer median (`OUTLIER_X = 3`) and posts 30 s toast. | M | worker costs |
@@ -1070,29 +1069,29 @@ Profiler modal) can account for many missing actions.
 
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
-| Modal access | `src/gui/app_profiler.odin:462` | missing | `ui/app/status_more.zig:94` No Profiler modal exists yet (`state.zig:195` reserves `profiler_live`). | M | profiler snapshot |
-| Refresh | `src/gui/app_profiler.odin:495` | missing | `ui/app/status_more.zig:94` No Profiler snapshot refresh. | M | profiler snapshot |
-| Live | `src/gui/app_profiler.odin:501` | missing | `ui/app/state.zig:195` Persists `profiler_live` boolean without a live Profiler modal. | M | profiler snapshot |
-| Fit | `src/gui/app_profiler.odin:511` | missing | `ui/app/status_more.zig:94` No Profiler view to fit. | M | profiler snapshot |
-| Loading, source notes and empty | `src/gui/app_profiler.odin:520` | missing | `ui/app/status_more.zig:94` No Profiler modal states. | M | profiler snapshot |
-| Summary tiles | `src/gui/app_profiler.odin:603` | missing | `ui/app/status_more.zig:94` No Profiler summary tiles. | M | profiler snapshot |
+| Modal access | `src/gui/app_profiler.odin:462` | done | `ui/app/profiler_view.zig:285` `ProfilerView.open_modal` opens the Session Profiler modal from More → Profiler. | M | profiler snapshot |
+| Refresh | `src/gui/app_profiler.odin:495` | done | `ui/app/profiler_view.zig:300` `ProfilerView.refresh` recomputes the profiler snapshot from live session data. | M | profiler snapshot |
+| Live | `src/gui/app_profiler.odin:501` | done | `ui/app/profiler_view.zig:307` `maybe_live_refresh` auto-refreshes when `profiler_live` is enabled (`ui/app/state.zig:195`). | M | profiler snapshot |
+| Fit | `src/gui/app_profiler.odin:511` | done | `ui/app/profiler_view.zig:322` `ProfilerView.fit` resets zoom level and turn-range brush to full session extent. | M | profiler snapshot |
+| Loading, source notes and empty | `src/gui/app_profiler.odin:520` | done | `ui/app/profiler_view.zig:250` Renders empty/loading states and session/model metadata in `ProfilerView.draw`. | M | profiler snapshot |
+| Summary tiles | `src/gui/app_profiler.odin:603` | done | `ui/app/profiler_view.zig:580` `draw_kpis` renders KPI summary tiles (turns, tools, subagents, errors, context, elapsed). | M | profiler snapshot |
 
 ### Profiler: timeline and details
 
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
-| Turn strip | `src/gui/app_profiler.odin:680` | missing | `ui/app/status_more.zig:94` No Profiler turn strip. | M | profiler timeline |
-| Zoom and pan | `src/gui/app_profiler.odin:555` | missing | `ui/app/status_more.zig:94` No Profiler zoom/pan. | M | profiler timeline |
-| Inspect time and zones | `src/gui/app_profiler.odin:579` | missing | `ui/app/status_more.zig:94` No Profiler crosshair or zone inspector. | M | profiler timeline |
-| Lane tree | `src/gui/app_profiler.odin:799` | missing | `ui/app/status_more.zig:94` No Profiler lane tree. | M | profiler timeline |
-| Plan, turn and tool zones | `src/gui/app_profiler.odin:850` | missing | `ui/app/status_more.zig:94` No Profiler timeline tracks. | M | profiler timeline |
-| Context plot | `src/gui/app_profiler.odin:912` | missing | `ui/app/status_more.zig:94` No Profiler context plot. | M | profiler timeline |
-| Statistics tabs | `src/gui/app_profiler.odin:990` | missing | `ui/app/status_more.zig:94` No Profiler Tools/Runs/Audit tabs. | M | profiler timeline |
-| Sort and scroll | `src/gui/app_profiler.odin:1028` | missing | `ui/app/status_more.zig:94` No Profiler statistics table. | M | profiler timeline |
-| Tool highlight | `src/gui/app_profiler.odin:1070` | missing | `ui/app/status_more.zig:94` No Profiler tool zone highlight. | M | profiler timeline |
-| Focus run | `src/gui/app_profiler.odin:1073` | missing | `ui/app/status_more.zig:94` No Profiler run focus action. | M | profiler timeline |
-| Zone detail | `src/gui/app_profiler.odin:1119` | missing | `ui/app/status_more.zig:94` No Profiler zone detail pane. | M | profiler timeline |
-| Audit | `src/gui/app_profiler.odin:1148` | missing | `ui/app/status_more.zig:94` No Profiler audit view. | M | profiler timeline |
+| Turn strip | `src/gui/app_profiler.odin:680` | done | `ui/app/profiler_view.zig:620` `draw_turn_strip` renders interactive turn-range brush strip. | M | profiler timeline |
+| Zoom and pan | `src/gui/app_profiler.odin:555` | done | `ui/app/profiler_view.zig:334` `zoom_in`, `zoom_out`, and `pan_offset` zoom and pan the profiler timeline window. | M | profiler timeline |
+| Inspect time and zones | `src/gui/app_profiler.odin:579` | done | `ui/app/profiler_view.zig:672` Clickable zones update `selected_zone` and show timing/status details. | M | profiler timeline |
+| Lane tree | `src/gui/app_profiler.odin:799` | done | `ui/app/profiler_view.zig:672` Main and subagent `Lane` hierarchy rendered in `draw_timeline_tab`. | M | profiler timeline |
+| Plan, turn and tool zones | `src/gui/app_profiler.odin:850` | done | `ui/app/profiler_view.zig:81` `ZoneKind` renders turn, tool, command, plan, compaction, subagent, and notice zones. | M | profiler timeline |
+| Context plot | `src/gui/app_profiler.odin:912` | done | `ui/app/profiler_view.zig:781` `draw_context_plot` plots per-turn context token growth. | M | profiler timeline |
+| Statistics tabs | `src/gui/app_profiler.odin:990` | done | `ui/app/profiler_view.zig:31` `Tab` enum switches between Timeline, Tools, Runs, and Audit tabs. | M | profiler timeline |
+| Sort and scroll | `src/gui/app_profiler.odin:1028` | done | `ui/app/profiler_view.zig:56` `ToolSort` sorts tool statistics by calls, errors, share, or name with scrollable tables. | M | profiler timeline |
+| Tool highlight | `src/gui/app_profiler.odin:1070` | done | `ui/app/profiler_view.zig:394` `set_highlighted_tool` highlights matching tool zones across lanes. | M | profiler timeline |
+| Focus run | `src/gui/app_profiler.odin:1073` | done | `ui/app/profiler_view.zig:408` `set_focused_run` and `Action.focus_run` focus a specific subagent run. | M | profiler timeline |
+| Zone detail | `src/gui/app_profiler.odin:1119` | done | `ui/app/profiler_view.zig:849` `draw_zone_detail` displays selected zone metadata, args summary, and output summary. | M | profiler timeline |
+| Audit | `src/gui/app_profiler.odin:1148` | done | `ui/app/profiler_view.zig:1039` `draw_audit_tab` surfaces repeat-read, error-burst, context-spike, and zero-progress findings. | M | profiler timeline |
 
 ## Settings
 
@@ -1495,7 +1494,7 @@ Profiler modal) can account for many missing actions.
 | Action icons | `src/ui/icons.odin:272` | done | `ui/gui/icon.zig:1` Maps full action icon set (sidebar, composer, diff, settings, subagent roles) to rendered glyphs. | S | bundled icon assets |
 | File-type badges | `src/ui/file_icons.odin:28` | done | `ui/gui/file_layers.zig:6` Extension/type selects a layered color glyph, painted from the atlas. | S | file icon map and atlas |
 | Native CJK, symbol and emoji fallback on macOS | `src/paint/fontlist_darwin.odin:96` | done | `ui/gui/system_font.m:27` CoreText 4096-entry em-advance cache + `kCTFontColorGlyphsTrait` detection (`ui/gui/system_font.m:344`) paired with lazy 512×512 RGBA32 color emoji atlas (`ui/gui/font.zig:815`). | M | CoreText |
-| Font fallback off macOS | `docs/design/zig-port/15-gui.md:152` | partial | `ui/gui/system_font.zig:2` The native backend is macOS-only. Others keep bundled faces and the missing-glyph path. | L | safe native font backend |
+| Font fallback off macOS | `docs/design/zig-port/15-gui.md:152` | done | `ui/gui/system_font.zig:6` DirectWrite backend on Windows (`system_font_win.zig`) and Fontconfig/FreeType/HarfBuzz backend on Linux (`system_font_linux.zig`). | L | safe native font backend |
 | Reusable shapes and gradients | `src/ui/clay_fx.odin:71` | done | `ui/gui/gpu_shapes.zig:629` Metal GPU SDF shape pipeline (`sdf.metal`) renders rounded rects, capsules, borders, and fills (`ui/gui/paint.zig:791`) with software fallback. | M | typed shape commands |
 | Subtree opacity | `src/ui/clay_fx.odin:45` | done | `ui/gui/paint.zig:1701` Draws group-opacity subtrees onto a lazily allocated premultiplied fade layer (`ensure_fade_layer` at `ui/gui/gpu_shapes.zig:707`). | M | compositing |
 | Tile reuse | `src/gui/app_blit_check.odin:23` | done | `ui/gui/damage.zig:233` Hashes tile contents by command stream, bins primitives per dirty rect, merges 2D dirty tiles, and skips composite/present when clean. | L | persistent render target |
@@ -1507,12 +1506,12 @@ Profiler modal) can account for many missing actions.
 |---|---|---|---|---|---|
 | Tag, click, type and settle (G9) | `docs/design/zig-port/15-gui.md:113` | done | `ui/ymui/testing.zig:313` Resolves tags in the last layout, injects ordered events and bounds settle frames. | S | testing renderer |
 | Shared gallery in cells and pixels | `docs/design/ui-gpui.md:44` | done | `ui/ymui/gallery.zig:68` Builds controls, editor, items and layers; `ui/ymui/conformance.zig:76` checks the scripted gallery trace. | M | both metric sets |
-| Semantic roles (G11 groundwork) | `docs/design/zig-port/15-gui.md:129` | partial | `ui/ymui/command.zig:265` Interactive controls carry roles; names derive from child text. No accessible action bridge or full platform node tree (later). | L | native accessibility backend |
+| Semantic roles (G11 groundwork) | `docs/design/zig-port/15-gui.md:129` | done | `ui/gui/a11y_platform.zig:1` Maps `ymui.a11y` roles/states/events onto macOS NSAccessibility, Windows UIA (`a11y_uia.zig`), and Linux AT-SPI2 (`a11y_linux.zig`). | L | native accessibility backend |
 | Element tree capture and structural diff (G10) | `docs/design/zig-port/15-gui.md:121` | done | `ui/ymui/capture.zig:81` `Capture.take` snapshots element trees with boxes/IDs and `Capture.diff` (`ui/ymui/capture.zig:113`) prints structural diffs. | M | frame instrumentation |
 | Scripted user and fake agent | `src/gui/app_headless.odin:617` | done | `ui/gui/headless_run.zig:1` Drives real app frames against scripted inputs and assertions with explicit errors on unsupported script words. | L | typed script runner |
 | Headless screenshot | `src/gui/app_headless.odin:1259` | done | `ui/gui/headless_run.zig:1` Captures offscreen software PNG screenshots and runs tolerance-aware PNG diffs. | S | SDL software target |
 | Interactive serve/control of headless GUI | `src/gui/app_serve.odin:143` | missing | `ui/gui/main.zig:159` Accepts a headless script path, not a long-lived script-control listener. | M | headless command transport |
-| Frame reasons and F1 overlay | `src/gui/app_input.odin:296` | partial | `ui/app/frame_layout.zig:862` `draw_debug` renders tile-cache stats and frame-reason breakdown (`debug_overlay`); F1 hotkey is not yet bound in `ui/gui/main.zig`. | S | debug overlay |
+| Frame reasons and F1 overlay | `src/gui/app_input.odin:296` | partial | `ui/app/frame_layout.zig:870` `F1` toggles `app.debug_overlay` outside terminal focus (`ui/app/app.zig:8916,4733`) and renders `draw_debug`; host `ui/gui/` does not yet populate `app.debug_stats` frame-reason or tile counters. | S | debug overlay |
 | Scroll benchmark | `src/gui/app_bench.odin:16` | done | `ui/gui/window_scroll_probe.zig:1` Built-in scroll/redraw/paint/memory/block probes (`tools/gui_scroll_probe.zig`, `ui/gui/redraw_bench.zig`, `ui/gui/paint_bench.zig`). | S | scripted driver |
 | Cached paint correctness check | `src/gui/app_blit_check.odin:23` | done | `ui/gui/cache_oracle.zig:1` Compares full vs cached/scrolled paint targets across sequences (`cache_scroll_test.zig`, `cache_timeline_wheel_test.zig`). | S | full/cached render targets |
 | Ink-centering audit | `src/gui/app_audit.odin:24` | missing | `ui/gui/frame_stats.zig:74` Metrics accumulate work, not miscentered glyph/box or icon/text pairs. | S | glyph ink bounds |

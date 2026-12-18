@@ -789,6 +789,8 @@ pub const App = struct {
     quit_dialog: QuitDialog = .{},
     layout_dialog: LayoutDialog = .{},
     profiler: profiler_view.ProfilerView = .{},
+    debug_overlay: bool = false,
+    debug_stats: frame_layout.DebugStats = .{},
     pending_dock_command: palette_file.CommandHook = .none,
     quit_subagents_changed: bool = false,
     /// True when attached to a remote server: quit forces Keep (src/gui/app_quit.odin:34).
@@ -4728,6 +4730,7 @@ pub const App = struct {
         app.tick_notifications(ctx);
         if (app.rebuild.tick(&app.composer, ctx.now_ms)) |wake_ms| ctx.wake_at(wake_ms, @src());
         try sidebar.sidebar_post(app, ctx);
+        if (app.debug_overlay) try frame_layout.draw_debug(ctx, &app.debug_stats);
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
@@ -8826,6 +8829,10 @@ pub const App = struct {
         }
     }
 
+    fn terminal_focused(app: *const App) bool {
+        return app.focus == .diff_view and app.terminals.selected != null and
+            app.panels.shown(.right) and !app.composer.image_preview.shown;
+    }
     fn take_keys(app: *App, ctx: *Context) Error!void {
         if (app.focus == .diff_view and !app.panels.shown(.right)) app.focus = .composer;
         var show_sidebar = app.panels.shown(.left);
@@ -8902,6 +8909,30 @@ pub const App = struct {
                     app.rebuild.reload(&app.composer, app.reload_busy(), ctx.now_ms);
                     ctx.refresh(@src());
                     continue;
+                }
+            }
+            if (key.action == .press and key.mods.is_none() and !app.terminal_focused()) {
+                switch (key.code) {
+                    .f1 => {
+                        ctx.handle(event, @src());
+                        app.debug_overlay = !app.debug_overlay;
+                        ctx.refresh(@src());
+                        continue;
+                    },
+                    .f2 => {
+                        ctx.handle(event, @src());
+                        app.debug_stats.cache_enabled = !app.debug_stats.cache_enabled;
+                        ctx.set_cache_bypass(!app.debug_stats.cache_enabled);
+                        ctx.refresh(@src());
+                        continue;
+                    },
+                    .f5 => {
+                        ctx.handle(event, @src());
+                        app.rebuild.reload(&app.composer, app.reload_busy(), ctx.now_ms);
+                        ctx.refresh(@src());
+                        continue;
+                    },
+                    else => {},
                 }
             }
             // Cmd+\ cycles the chat width (src/gui/app_input.odin:273, app_state.odin:379).
