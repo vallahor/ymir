@@ -4,18 +4,19 @@ ymir is an agent server for coding. Any client talks to it over one wire.
 
 ## What it is
 
-`ymir-server` runs the agent: the host (one per user) and one runner per open session. A client, such as the
-terminal client `ymir-tui`, connects to the host over a local socket and speaks the wire: JSON lines with methods and
-events ([docs/wire.md](docs/wire.md)). The sessions, plans and settings stay on your machine.
+`ymir-server` runs the agent: the host (one per user) and one runner per open session. Clients such as the
+terminal UI `ymir` and the desktop GUI `ymir-gui` connect to the host over a local socket and speak the wire: JSON lines
+with methods and events ([docs/wire.md](docs/wire.md)). Sessions, plans and settings stay on your machine.
 
 - **Codemode.** The model writes Lua. One script runs many tools in one round trip.
 - **Policy and an OS sandbox, on by default.** Rules decide each tool call. The shells run in Seatbelt on macOS and
   in bwrap on Linux.
-- **Workers and plans.** A session can start workers in their own git worktrees and track a plan with steps.
+- **Declarative workflows and plans.** A session can run durable `.zon`/Lua workflows (`workflow.start`) with
+  isolated git worktrees, independent reviews, and live plans.
 - **Prompt cache.** The request layout keeps the provider's cached prefix, so a long session costs less.
 - **Plugins and MCP.** Native plugins use a C ABI; Lua plugins run on the same evaluator as codemode. MCP servers
   add tools.
-- **One-shot use.** `ymir -p PROMPT` runs one prompt with no screen, for scripts and CI. `ymir-tui -p` runs the same client.
+- **One-shot use.** `ymir -p PROMPT` runs one prompt with no screen, for scripts and CI.
 
 ## Install
 
@@ -27,19 +28,20 @@ macOS and Linux, from a release folder:
 ```
 cd ymir-VERSION-OS-ARCH
 shasum -a 256 -c SHA256SUMS      # Linux: sha256sum -c SHA256SUMS
-cp ymir-server ymir ymir-tui libfff_c.* ~/.local/bin/
+cp ymir-server ymir libfff_c.* ~/.local/bin/
 ```
 
-Windows: the host does not run on Windows yet, and the release has no `ymir-tui` for Windows. `ymir-server script`
+Windows: the host does not run on Windows yet, and the release has no `ymir` TUI binary for Windows. `ymir-server script`
 and the other command line tools work.
 
-From source, with Zig 0.17.1:
+From source, with Zig 0.18 (`minimum_zig_version` in `build.zig.zon`):
 
 ```
 zig build -Doptimize=ReleaseFast
 ```
 
-The binaries are in `zig-out/bin`.
+Select frontends with `-Dui=none|tui|gui|both` (default `tui`). The binaries are installed in `zig-out/bin` (see
+[docs/gate.md](docs/gate.md)).
 
 ## Quick start
 
@@ -50,7 +52,7 @@ export ANTHROPIC_API_KEY=...
 ymir -p "List the files of this project" --model anthropic/MODEL
 ```
 
-Without `-p`, `ymir-tui` opens the screen with the sessions of the current folder's project. The client starts the
+Without `-p`, `ymir` opens the terminal UI with the sessions of the current folder's project. The client starts the
 host (`ymir-server` beside the client's binary) when no host runs.
 
 The first run, step by step (the build, each route to a model, the keys, the log and how to stop the host):
@@ -77,7 +79,9 @@ A local model server that speaks the OpenAI chat API is one more descriptor. See
 
 ## Clients
 
-- `ymir-tui`: the terminal client. It shows the sessions and the timeline, and `-p` runs one prompt.
+- `ymir`: the terminal client (TUI and `-p` one-shot mode).
+- `ymir-gui`: the desktop GUI (`zig build -Dui=gui` or `zig build run_gui`; experimental Rust/Rune GUI under `gui/` via
+  `zig build run_gui_rs`).
 - Any program that speaks the wire is a client. [docs/wire.md](docs/wire.md) has the methods, the events and a
   minimal client in Lua.
 
@@ -139,8 +143,8 @@ stores its events in its own SQLite file. The chapters: [docs/how-ymir-works.md]
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). The project scripts are Lua files in `tools/`,
-run by `ymir-server script FILE` on every system ([docs/scripts.md](docs/scripts.md)).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Build, check, gate, and release steps are native
+Zig programs in `build.zig` and `tools/` ([docs/development.md](docs/development.md), [docs/gate.md](docs/gate.md)).
 
 ## Licence
 
