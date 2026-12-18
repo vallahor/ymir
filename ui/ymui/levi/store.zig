@@ -1665,9 +1665,9 @@ pub const LayoutStore = struct {
         return slot;
     }
 
-    inline fn is_definite_dim(dim: st.Dimension) bool {
+    inline fn is_absolute_dim(dim: st.Dimension) bool {
         return switch (dim) {
-            .px, .percent, .rem => true,
+            .px, .rem => true,
             else => false,
         };
     }
@@ -1677,10 +1677,17 @@ pub const LayoutStore = struct {
             style.position == .static and
             style.aspect_ratio == null and
             style.align_items != .baseline and
+            style.align_self != .baseline and
             style.overflow_x != .scroll and
             style.overflow_y != .scroll and
-            is_definite_dim(style.width) and
-            is_definite_dim(style.height);
+            style.flex_shrink == 0 and
+            (style.flex_basis == .auto or is_absolute_dim(style.flex_basis)) and
+            !style.min_width.is_intrinsic() and
+            !style.max_width.is_intrinsic() and
+            !style.min_height.is_intrinsic() and
+            !style.max_height.is_intrinsic() and
+            is_absolute_dim(style.width) and
+            is_absolute_dim(style.height);
     }
 
     inline fn can_pass_descendant_dirty(style: Style) bool {
@@ -2550,4 +2557,97 @@ test "levi: ScopeTable spill exhaustion preserves prior live scopes" {
             table.slot_at(found_a, @intCast(i)),
         );
     }
+}
+test "levi: percent and shrinkable nodes are not treated as fixed-size boundaries" {
+    const testing = std.testing;
+    const env: LayoutEnv = .{};
+
+    // Case 1: percent-sized child inside auto-sized parent resolves to content size.
+    var warm = try LayoutStore.init(testing.allocator, .{ .slot_capacity = 64 });
+    defer warm.deinit(testing.allocator);
+    var cold = try LayoutStore.init(testing.allocator, .{ .slot_capacity = 64 });
+    defer cold.deinit(testing.allocator);
+    cold.set_cache_enabled(false);
+
+    const build_pct = struct {
+        fn run(s: *LayoutStore, leaf_w: f32, leaf_h: f32) !SlotId {
+            s.begin_frame(env, 0);
+            const leaf_s = Style.flex_row().w_px(leaf_w).h_px(leaf_h);
+            const leaf = try s.acquire_leaf(1, leaf_s, .{});
+            var pct_style = Style.flex_col();
+            pct_style.width = .from_percent(1.0);
+            pct_style.height = .from_percent(1.0);
+            pct_style.flex_shrink = 0;
+            const mid = try s.acquire_node(2, pct_style, &.{leaf});
+            const root = try s.acquire_node(3, Style.flex_col(), &.{mid});
+            _ = try s.solve(root, 400, 400, env, null);
+            s.end_frame();
+            return root;
+        }
+    }.run;
+
+    _ = try build_pct(&warm, 40, 20);
+    const warm_root = try build_pct(&warm, 120, 60);
+    const cold_root = try build_pct(&cold, 120, 60);
+    try testing.expectEqual(cold.boxes[cold_root.idx()], warm.boxes[warm_root.idx()]);
+
+    // Case 2: shrinkable fixed item whose child grows above container width.
+    const build_shrink = struct {
+        fn run(s: *LayoutStore, leaf_w: f32) !SlotId {
+            s.begin_frame(env, 0);
+            const leaf_s = Style.flex_row().w_px(leaf_w).h_px(20);
+            const leaf = try s.acquire_leaf(10, leaf_s, .{});
+            var item_style = Style.flex_row().w_px(100).h_px(40);
+            item_style.flex_shrink = 1;
+            const item = try s.acquire_node(11, item_style, &.{leaf});
+            const peer_s = Style.flex_row().w_px(100).h_px(40);
+            const peer = try s.acquire_leaf(12, peer_s, .{});
+            const root_s = Style.flex_row().w_px(120).h_px(40);
+            const root = try s.acquire_node(13, root_s, &.{ item, peer });
+            _ = try s.solve(root, 120, 40, env, null);
+            s.end_frame();
+            return item;
+        }
+    }.run;
+
+    _ = try build_shrink(&warm, 20);
+    const warm_item = try build_shrink(&warm, 90);
+    const cold_item = try build_shrink(&cold, 90);
+    try testing.expectEqual(cold.boxes[cold_item.idx()], warm.boxes[warm_item.idx()]);
+}
+
+test "levi: deep dirty-descendant chain falls back cleanly past 64-slot stack" {
+    const testing = std.testing;
+    const env: LayoutEnv = .{};
+
+    var warm = try LayoutStore.init(testing.allocator, .{ .slot_capacity = 256 });
+    defer warm.deinit(testing.allocator);
+    var cold = try LayoutStore.init(testing.allocator, .{ .slot_capacity = 256 });
+    defer cold.deinit(testing.allocator);
+    cold.set_cache_enabled(false);
+
+    const build_deep = struct {
+        fn run(s: *LayoutStore, leaf_h: f32) !struct { root: SlotId, leaf: SlotId } {
+            s.begin_frame(env, 0);
+            const leaf_s = Style.flex_row().w_px(30).h_px(leaf_h);
+            const leaf = try s.acquire_leaf(1, leaf_s, .{});
+            var box_s = Style.flex_col().w_px(100).h_px(100);
+            box_s.flex_shrink = 0;
+            var cur = try s.acquire_node(2, box_s, &.{leaf});
+            var d: u32 = 3;
+            while (d < 74) : (d += 1) {
+                const sib = try s.acquire_leaf(d * 100 + 1, box_s, .{});
+                const parent_s = Style.flex_col().w_px(200).h_px(200);
+                cur = try s.acquire_node(d, parent_s, &.{ cur, sib });
+            }
+            _ = try s.solve(cur, 200, 200, env, null);
+            s.end_frame();
+            return .{ .root = cur, .leaf = leaf };
+        }
+    }.run;
+    _ = try build_deep(&warm, 10);
+    const w_res = try build_deep(&warm, 45);
+    const c_res = try build_deep(&cold, 45);
+    try testing.expectEqual(cold.boxes[c_res.root.idx()], warm.boxes[w_res.root.idx()]);
+    try testing.expectEqual(cold.boxes[c_res.leaf.idx()], warm.boxes[w_res.leaf.idx()]);
 }

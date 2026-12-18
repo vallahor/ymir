@@ -52,10 +52,11 @@ pub fn solve_unrounded(
     // ancestor spine cached and re-solve only the dirty boundary subtree(s).
     if (store.meta[root.idx()].has_descendant_dirty() and !store.meta[root.idx()].is_dirty()) {
         if (store.probe_root_descendant_cache(root, root_input)) |imm| {
-            if (!try_fast_solve_boundaries(store, root)) {
-                try resolve_dirty_descendants(store, root, env, measure_ctx);
+            if (try_fast_solve_boundaries(store, root) or
+                try resolve_dirty_descendants(store, root, env, measure_ctx))
+            {
+                return imm;
             }
-            return imm;
         }
     }
 
@@ -245,7 +246,7 @@ fn resolve_dirty_descendants(
     root: SlotId,
     env: LayoutEnv,
     measure_ctx: ?MeasureCtx,
-) SolveError!void {
+) SolveError!bool {
     var stack: [64]SlotId = undefined;
     var sp: usize = 1;
     stack[0] = root;
@@ -283,12 +284,16 @@ fn resolve_dirty_descendants(
                 );
                 store.unrounded_pos[c_idx] = prev_pos;
             } else {
-                if (sp >= stack.len) return error.CapacityExceeded;
+                if (sp >= stack.len) {
+                    store.invalidate_all_node_caches();
+                    return false;
+                }
                 stack[sp] = child;
                 sp += 1;
             }
         }
     }
+    return true;
 }
 fn try_fast_solve_boundaries(store: *LayoutStore, root: SlotId) bool {
     if (store.dirty_boundary_overflow or store.dirty_boundary_len == 0) return false;

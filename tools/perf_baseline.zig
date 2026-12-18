@@ -516,17 +516,28 @@ fn write_row(w: *std.Io.Writer, name: []const u8, s: Summary) !void {
 }
 
 fn write_report(w: *std.Io.Writer, report: *const Report) !void {
-    const cold_ratio_pct = if (report.unchanged_cold.layout_p50_us > 0)
+    const cold_ratio_p50_pct = if (report.unchanged_cold.layout_p50_us > 0)
         100.0 * report.unchanged.layout_p50_us / report.unchanged_cold.layout_p50_us
     else
         0.0;
-    const stream_ratio = if (report.unchanged.layout_p50_us > 0)
+    const cold_ratio_p95_pct = if (report.unchanged_cold.layout_p95_us > 0)
+        100.0 * report.unchanged.layout_p95_us / report.unchanged_cold.layout_p95_us
+    else
+        0.0;
+    const stream_ratio_p50 = if (report.unchanged.layout_p50_us > 0)
         report.streaming.layout_p50_us / report.unchanged.layout_p50_us
     else
         0.0;
+    const stream_ratio_p95 = if (report.unchanged.layout_p95_us > 0)
+        report.streaming.layout_p95_us / report.unchanged.layout_p95_us
+    else
+        0.0;
     const wp1_scroll_p50: f64 = 25.9;
-    const scroll_reduction_pct =
+    const wp1_scroll_p95: f64 = 32.2;
+    const scroll_reduction_p50_pct =
         100.0 * (wp1_scroll_p50 - report.scroll.layout_p50_us) / wp1_scroll_p50;
+    const scroll_reduction_p95_pct =
+        100.0 * (wp1_scroll_p95 - report.scroll.layout_p95_us) / wp1_scroll_p95;
 
     try w.print(
         \\# Titan perf report (WP7 — Four-Layer Caches & Virtualization)
@@ -579,12 +590,12 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\| Check | Target | Measured |
         \\|---|---|---|
         \\
-    ++ "| Unchanged frame layout vs cold recompute | <= 10% |" ++
-        " {d:.1}% ({d:.1} us vs {d:.1} us cold) |\n" ++
-        "| Streaming 2000 tokens layout vs idle | <= 1.2x |" ++
-        " {d:.2}x ({d:.1} us vs {d:.1} us idle; {d:.0} solved nodes/frame) |\n" ++
+    ++ "| Unchanged frame layout vs cold recompute (p50 / p95) | <= 10% |" ++
+        " {d:.1}% / {d:.1}% ({d:.1}/{d:.1} us vs {d:.1}/{d:.1} us cold) |\n" ++
+        "| Streaming 2000 tokens layout vs idle (p50 / p95) | <= 1.2x |" ++
+        " {d:.2}x / {d:.2}x ({d:.1}/{d:.1} us vs {d:.1}/{d:.1} us idle; {d:.0} solved/frame) |\n" ++
         "| Scrolling 1000-turn timeline vs WP1 Clay (25.9 / 32.2 us) | >= 30% lower |" ++
-        " {d:.1}% lower ({d:.1} / {d:.1} us) |\n" ++
+        " p50 {d:.1}% / p95 {d:.1}% lower ({d:.1} / {d:.1} us) |\n" ++
         "| Steady-state heap allocations/frame (unchanged / streaming / scroll / settings) |" ++
         " 0.00 | {d:.2} / {d:.2} / {d:.2} / {d:.2} |\n" ++
         "| Bounded cache memory (L1 Measure / L2 Levi / L3 Subtree) | Bounded |" ++
@@ -612,14 +623,21 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\(`tools/gui_idle.zig`) and `zig build gui_pacing_probe`; this in-process run does not.
         \\
     , .{
-        cold_ratio_pct,
+        cold_ratio_p50_pct,
+        cold_ratio_p95_pct,
         report.unchanged.layout_p50_us,
+        report.unchanged.layout_p95_us,
         report.unchanged_cold.layout_p50_us,
-        stream_ratio,
+        report.unchanged_cold.layout_p95_us,
+        stream_ratio_p50,
+        stream_ratio_p95,
         report.streaming.layout_p50_us,
+        report.streaming.layout_p95_us,
         report.unchanged.layout_p50_us,
+        report.unchanged.layout_p95_us,
         report.streaming.solved_nodes,
-        scroll_reduction_pct,
+        scroll_reduction_p50_pct,
+        scroll_reduction_p95_pct,
         report.scroll.layout_p50_us,
         report.scroll.layout_p95_us,
         report.unchanged.allocations,

@@ -167,7 +167,7 @@ levi.solver.LayoutOutput | alias | ui/ymui/levi/solver.zig:19 | const LayoutOutp
 levi.solver.MeasureCtx | alias | ui/ymui/levi/solver.zig:20 | const MeasureCtx = store_mod.MeasureCtx
 levi.solver.SolveError | alias | ui/ymui/levi/solver.zig:21 | const SolveError = store_mod.StoreError
 levi.solver.solve_unrounded | fn | ui/ymui/levi/solver.zig:25 | fn solve_unrounded(store: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) SolveError!LayoutOutput | Runs the iterative layout solver without snapping, leaving unrounded positions and sizes
-levi.solver.solve | fn | ui/ymui/levi/solver.zig:559 | fn solve(store: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) SolveError!LayoutOutput | Runs the iterative layout solver followed by cumulative device-pixel snapping (`round_tree`).
+levi.solver.solve | fn | ui/ymui/levi/solver.zig:564 | fn solve(store: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) SolveError!LayoutOutput | Runs the iterative layout solver followed by cumulative device-pixel snapping (`round_tree`).
 levi.store.LayoutEnv | alias | ui/ymui/levi/store.zig:9 | const LayoutEnv = st.LayoutEnv
 levi.store.Style | alias | ui/ymui/levi/store.zig:10 | const Style = st.Style
 levi.store.HotStyle | alias | ui/ymui/levi/store.zig:11 | const HotStyle = st.HotStyle
@@ -296,23 +296,23 @@ levi.store.LayoutStore.begin_frame | fn | ui/ymui/levi/store.zig:1481 | fn begin
 levi.store.LayoutStore.invalidate_all_node_caches | fn | ui/ymui/levi/store.zig:1511 | fn invalidate_all_node_caches(self: *LayoutStore) void
 levi.store.LayoutStore.acquire_node | fn | ui/ymui/levi/store.zig:1520 | fn acquire_node(self: *LayoutStore, id_path: u64, style: Style, children: []const SlotId) StoreError!SlotId | Acquires or reuses a container slot for `id_path` with `style` and `children`.
 levi.store.LayoutStore.acquire_leaf | fn | ui/ymui/levi/store.zig:1530 | fn acquire_leaf(self: *LayoutStore, id_path: u64, style: Style, measure_key: MeasureKey) StoreError!SlotId | Acquires or reuses a leaf slot for `id_path` with `style` and optional `measure_key`.
-levi.store.LayoutStore.clear_node_cache | fn | ui/ymui/levi/store.zig:2135 | fn clear_node_cache(self: *LayoutStore, s_idx: usize) void
-levi.store.LayoutStore.end_frame | fn | ui/ymui/levi/store.zig:2147 | fn end_frame(self: *LayoutStore) void | Reclaims slots not acquired during the current frame and removes empty scopes
-levi.store.LayoutStore.lookup_slot | fn | ui/ymui/levi/store.zig:2188 | inline fn lookup_slot(self: *const LayoutStore, id_path: u64) ?SlotId | Looks up the first slot currently registered for `id_path`, if any.
-levi.store.LayoutStore.leaf_measure_unchanged | fn | ui/ymui/levi/store.zig:2204 | inline fn leaf_measure_unchanged(self: *const LayoutStore, id_path: u64, key: MeasureKey) bool | True when `id_path` already has a clean slot whose `measure_key` matches `key`.
-levi.store.LayoutStore.children_of | fn | ui/ymui/levi/store.zig:2216 | inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId
-levi.store.LayoutStore.decode_style | fn | ui/ymui/levi/store.zig:2223 | inline fn decode_style(self: *const LayoutStore, slot: SlotId) DecodedStyle
-levi.store.LayoutStore.decode_grid | fn | ui/ymui/levi/store.zig:2236 | fn decode_grid(self: *const LayoutStore, slot: SlotId) DecodedGrid
-levi.store.LayoutStore.box | fn | ui/ymui/levi/store.zig:2271 | inline fn box(self: *const LayoutStore, slot: SlotId) BoxRect
-levi.store.LayoutStore.extra | fn | ui/ymui/levi/store.zig:2275 | inline fn extra(self: *const LayoutStore, slot: SlotId) BoxExtra
-levi.store.LayoutStore.unrounded_local_rect | fn | ui/ymui/levi/store.zig:2279 | inline fn unrounded_local_rect(self: *const LayoutStore, slot: SlotId) BoxRect
-levi.store.LayoutStore.probe_node_cache | fn | ui/ymui/levi/store.zig:2292 | inline fn probe_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput) ?LayoutOutput
-levi.store.LayoutStore.probe_root_descendant_cache | fn | ui/ymui/levi/store.zig:2362 | inline fn probe_root_descendant_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput) ?LayoutOutput | Probes `final_entry` for the root fast path even when `FLAG_DESCENDANT_DIRTY` is set.
-levi.store.LayoutStore.store_node_cache | fn | ui/ymui/levi/store.zig:2386 | fn store_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput, out: LayoutOutput) void
-levi.store.LayoutStore.stats | fn | ui/ymui/levi/store.zig:2447 | fn stats(self: *const LayoutStore) StoreStats
-levi.store.LayoutStore.solve | fn | ui/ymui/levi/store.zig:2483 | fn solve(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver + cumulative device-pixel snapping (0 allocations).
-levi.store.LayoutStore.solve_unrounded | fn | ui/ymui/levi/store.zig:2495 | fn solve_unrounded(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver without snapping (0 allocations).
-levi.store.LayoutStore.round_tree | fn | ui/ymui/levi/store.zig:2514 | fn round_tree(self: *LayoutStore, root: SlotId, env: LayoutEnv) StoreError!void | Runs the iterative cumulative device-pixel snapping pass (0 allocations).
+levi.store.LayoutStore.clear_node_cache | fn | ui/ymui/levi/store.zig:2142 | fn clear_node_cache(self: *LayoutStore, s_idx: usize) void
+levi.store.LayoutStore.end_frame | fn | ui/ymui/levi/store.zig:2154 | fn end_frame(self: *LayoutStore) void | Reclaims slots not acquired during the current frame and removes empty scopes
+levi.store.LayoutStore.lookup_slot | fn | ui/ymui/levi/store.zig:2195 | inline fn lookup_slot(self: *const LayoutStore, id_path: u64) ?SlotId | Looks up the first slot currently registered for `id_path`, if any.
+levi.store.LayoutStore.leaf_measure_unchanged | fn | ui/ymui/levi/store.zig:2211 | inline fn leaf_measure_unchanged(self: *const LayoutStore, id_path: u64, key: MeasureKey) bool | True when `id_path` already has a clean slot whose `measure_key` matches `key`.
+levi.store.LayoutStore.children_of | fn | ui/ymui/levi/store.zig:2223 | inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId
+levi.store.LayoutStore.decode_style | fn | ui/ymui/levi/store.zig:2230 | inline fn decode_style(self: *const LayoutStore, slot: SlotId) DecodedStyle
+levi.store.LayoutStore.decode_grid | fn | ui/ymui/levi/store.zig:2243 | fn decode_grid(self: *const LayoutStore, slot: SlotId) DecodedGrid
+levi.store.LayoutStore.box | fn | ui/ymui/levi/store.zig:2278 | inline fn box(self: *const LayoutStore, slot: SlotId) BoxRect
+levi.store.LayoutStore.extra | fn | ui/ymui/levi/store.zig:2282 | inline fn extra(self: *const LayoutStore, slot: SlotId) BoxExtra
+levi.store.LayoutStore.unrounded_local_rect | fn | ui/ymui/levi/store.zig:2286 | inline fn unrounded_local_rect(self: *const LayoutStore, slot: SlotId) BoxRect
+levi.store.LayoutStore.probe_node_cache | fn | ui/ymui/levi/store.zig:2299 | inline fn probe_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput) ?LayoutOutput
+levi.store.LayoutStore.probe_root_descendant_cache | fn | ui/ymui/levi/store.zig:2369 | inline fn probe_root_descendant_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput) ?LayoutOutput | Probes `final_entry` for the root fast path even when `FLAG_DESCENDANT_DIRTY` is set.
+levi.store.LayoutStore.store_node_cache | fn | ui/ymui/levi/store.zig:2393 | fn store_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput, out: LayoutOutput) void
+levi.store.LayoutStore.stats | fn | ui/ymui/levi/store.zig:2454 | fn stats(self: *const LayoutStore) StoreStats
+levi.store.LayoutStore.solve | fn | ui/ymui/levi/store.zig:2490 | fn solve(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver + cumulative device-pixel snapping (0 allocations).
+levi.store.LayoutStore.solve_unrounded | fn | ui/ymui/levi/store.zig:2502 | fn solve_unrounded(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver without snapping (0 allocations).
+levi.store.LayoutStore.round_tree | fn | ui/ymui/levi/store.zig:2521 | fn round_tree(self: *LayoutStore, root: SlotId, env: LayoutEnv) StoreError!void | Runs the iterative cumulative device-pixel snapping pass (0 allocations).
 levi.style.LayoutEnv | struct | ui/ymui/levi/style.zig:8 | const LayoutEnv = struct { scale_factor, rem_px } | The input of one layout pass, in layout units (GUI logical pixels or TUI cells).
 levi.style.LayoutEnv.rem | fn | ui/ymui/levi/style.zig:14 | fn rem(env: LayoutEnv, value: f32) f32
 levi.style.Display | enum | ui/ymui/levi/style.zig:20 | const Display = enum(u2) { flex, block, grid, none }
