@@ -18,6 +18,28 @@ pub const shell = @import("shell/root.zig");
 pub const content = @import("content/root.zig");
 pub const layout = @import("layout/root.zig");
 pub const testing = @import("testing/root.zig");
+pub const recipe = @import("recipe.zig");
+pub const state = @import("state.zig");
+pub const scope = @import("scope.zig");
+pub const parts = @import("parts.zig");
+pub const recipes = @import("recipes.zig");
+pub const core = @import("core.zig");
+pub const ds = @import("ds.zig");
+pub const inspector = @import("inspector.zig");
+
+pub const Recipe = recipe.Recipe;
+pub const StylePatch = recipe.StylePatch;
+pub const InteractionState = recipe.InteractionState;
+pub const ResolvedStyle = recipe.ResolvedStyle;
+pub const PartOverrides = parts.PartOverrides;
+pub const PartSlots = parts.PartSlots;
+pub const Runtime = core.Runtime;
+pub const CoreContext = core.CoreContext;
+pub const DefaultDesignSystem = ds.DefaultDesignSystem;
+pub const validate_design_system = ds.validate_design_system;
+pub const With = ds.With;
+/// The controls of the default design system, for screens that need no custom one.
+pub const ui = With(DefaultDesignSystem);
 
 pub const metrics = ymui.metrics;
 pub const event = ymui.event;
@@ -50,6 +72,21 @@ pub const Color = ymui.command.Rgba;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("tokens/tokens.zig");
+    _ = @import("tokens/loader.zig");
+    _ = @import("tokens/system_appearance.zig");
+    _ = @import("recipe.zig");
+    _ = @import("state.zig");
+    _ = @import("scope.zig");
+    _ = @import("parts.zig");
+    _ = @import("base/root.zig");
+    _ = @import("recipes.zig");
+    _ = @import("core.zig");
+    _ = @import("ds.zig");
+    _ = @import("inspector.zig");
+    _ = @import("controls/root.zig");
+    _ = @import("testing/story.zig");
+    _ = @import("external_ds_test.zig");
 }
 test "titan: levi re-export exposes Style, LayoutStore, LayoutEnv, and BoxRect" {
     const style = levi.Style.flex_row().w_px(100).h_px(20);

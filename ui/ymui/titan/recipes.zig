@@ -1,0 +1,200 @@
+//! The default recipes of the Titan base controls, generic over the design-system color roles
+//! and variant enums. A variant name that the enum lacks is skipped, so a design system may
+//! add, drop or rename variants and keep the defaults of the names it shares.
+
+const std = @import("std");
+const tokens = @import("tokens/tokens.zig");
+const recipe = @import("recipe.zig");
+const catalog = @import("controls/catalog.zig");
+
+const ControlSize = tokens.ControlSize;
+
+pub fn ButtonRecipe(comptime Extra: type, comptime Variant: type) type {
+    return recipe.Recipe(Extra, Variant, ControlSize, catalog.ButtonPart);
+}
+
+pub fn ToggleRecipe(comptime Extra: type) type {
+    return recipe.Recipe(Extra, catalog.ToggleVariant, ControlSize, catalog.TogglePart);
+}
+
+pub fn BadgeRecipe(comptime Extra: type, comptime Variant: type) type {
+    return recipe.Recipe(Extra, Variant, ControlSize, catalog.BadgePart);
+}
+
+fn has_variant(comptime Variant: type, comptime name: []const u8) bool {
+    return @hasField(Variant, name);
+}
+
+pub fn default_button_for(
+    comptime Extra: type,
+    comptime Variant: type,
+) ButtonRecipe(Extra, Variant) {
+    const R = ButtonRecipe(Extra, Variant);
+    var r: R = .{};
+    r.base.set(.root, .{
+        .radius = .control,
+        .height = .control,
+        .pad_x = .control_pad_x,
+        .pad_y = .control_pad_y,
+        .gap = .control_gap,
+        .border = .thin,
+        .border_color = .{ .core = .transparent },
+        .cursor = .pointer,
+        .motion = .press,
+        .layout = .{ .direction = .row, .align_items = .center, .justify_content = .center },
+    });
+    r.base.set(.label, .{ .type_role = .control, .text_color = .{ .core = .ink } });
+    r.base.set(.leading, .{ .icon_color = .{ .core = .ink_muted } });
+    r.base.set(.trailing, .{ .icon_color = .{ .core = .ink_muted } });
+    const Look = struct {
+        name: []const u8,
+        fill: tokens.ColorRole,
+        border: tokens.ColorRole,
+        ink: tokens.ColorRole,
+    };
+    const looks = [_]Look{
+        .{ .name = "primary", .fill = .accent_bg, .border = .accent_border, .ink = .ink_on_accent },
+        .{ .name = "secondary", .fill = .neutral_bg, .border = .border_default, .ink = .ink },
+        .{ .name = "subtle", .fill = .transparent, .border = .transparent, .ink = .ink },
+        .{ .name = "danger", .fill = .danger_bg, .border = .danger_bg, .ink = .ink_on_accent },
+        .{ .name = "link", .fill = .transparent, .border = .transparent, .ink = .accent_fg },
+    };
+    inline for (looks) |look| {
+        if (comptime has_variant(Variant, look.name)) {
+            const patches = r.variants.getPtr(@field(Variant, look.name));
+            patches.set(
+                .root,
+                .{ .fill = .{ .core = look.fill }, .border_color = .{ .core = look.border } },
+            );
+            patches.set(.label, .{ .text_color = .{ .core = look.ink } });
+        }
+    }
+    if (comptime has_variant(Variant, "link")) {
+        r.variants.getPtr(@field(Variant, "link")).getPtr(.label).decor = .{ .underline = true };
+    }
+    r.states.getPtr(.focus_visible).set(
+        .root,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    r.states.getPtr(.selected).set(.root, .{ .border_color = .{ .core = .accent_border } });
+    r.states.getPtr(.disabled).set(.root, .{ .opacity = 0.5, .cursor = .not_allowed });
+    r.states.getPtr(.loading).set(.root, .{ .opacity = 0.8, .cursor = .default });
+    r.compound = comptime button_compound(R, Variant);
+    return r;
+}
+
+fn button_compound(comptime R: type, comptime Variant: type) []const R.Compound {
+    const Hover = struct { name: []const u8, hover: tokens.ColorRole, active: tokens.ColorRole };
+    const hovers = [_]Hover{
+        .{ .name = "primary", .hover = .accent_bg_hover, .active = .accent_bg_active },
+        .{ .name = "secondary", .hover = .neutral_bg_hover, .active = .neutral_bg_active },
+        .{ .name = "subtle", .hover = .subtle_bg_hover, .active = .subtle_bg_active },
+        .{ .name = "danger", .hover = .danger_bg_hover, .active = .danger_bg },
+    };
+    var list: [hovers.len * 2]R.Compound = undefined;
+    var n: usize = 0;
+    for (hovers) |h| {
+        if (!has_variant(Variant, h.name)) continue;
+        const v = @field(Variant, h.name);
+        list[n] = .{
+            .variant = v,
+            .require_states = .{ .hovered = true },
+            .part = .root,
+            .patch = .{ .fill = .{ .core = h.hover } },
+        };
+        list[n + 1] = .{
+            .variant = v,
+            .require_states = .{ .active = true },
+            .part = .root,
+            .patch = .{ .fill = .{ .core = h.active } },
+        };
+        n += 2;
+    }
+    const final = list[0..n].*;
+    return &final;
+}
+
+pub fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra) {
+    var r: ToggleRecipe(Extra) = .{};
+    r.base.set(.root, .{
+        .gap = .control_gap,
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.track, .{
+        .fill = .{ .core = .neutral_bg },
+        .border = .thin,
+        .border_color = .{ .core = .border_strong },
+        .radius = .full,
+        .pad_x = .{ .px = 2 },
+        .height = .{ .px = 18 },
+        .motion = .fade,
+        .layout = .{ .direction = .row, .align_items = .center, .justify_content = .flex_start },
+    });
+    r.base.set(
+        .thumb,
+        .{
+            .fill = .{ .core = .ink_muted },
+            .radius = .full,
+            .height = .{ .px = 12 },
+            .pad_x = .{ .px = 6 },
+        },
+    );
+    r.base.set(.label, .{ .type_role = .control, .text_color = .{ .core = .ink } });
+    r.states.getPtr(.checked).set(.track, .{
+        .fill = .{ .core = .accent_bg },
+        .border_color = .{ .core = .accent_border },
+        .layout = .{ .justify_content = .flex_end },
+    });
+    r.states.getPtr(.checked).set(.thumb, .{ .fill = .{ .core = .ink_on_accent } });
+    r.states.getPtr(.indeterminate).set(.track, .{ .fill = .{ .core = .accent_bg_active } });
+    r.states.getPtr(.focus_visible).set(
+        .track,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    r.states.getPtr(.disabled).set(.root, .{ .opacity = 0.5, .cursor = .not_allowed });
+    r.compound = comptime &[_]ToggleRecipe(Extra).Compound{
+        .{
+            .require_states = .{ .hovered = true },
+            .forbid_states = .{ .checked = true },
+            .part = .track,
+            .patch = .{ .fill = .{ .core = .neutral_bg_hover } },
+        },
+        .{
+            .require_states = .{ .hovered = true, .checked = true },
+            .part = .track,
+            .patch = .{ .fill = .{ .core = .accent_bg_hover } },
+        },
+    };
+    return r;
+}
+
+pub fn default_badge_for(comptime Extra: type, comptime Variant: type) BadgeRecipe(Extra, Variant) {
+    var r: BadgeRecipe(Extra, Variant) = .{};
+    r.base.set(.root, .{
+        .radius = .full,
+        .pad_x = .{ .token = .sm },
+        .pad_y = .{ .token = .none },
+        .height = .auto,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.label, .{ .type_role = .caption, .text_color = .{ .core = .ink } });
+    const Look = struct { name: []const u8, fill: tokens.ColorRole, ink: tokens.ColorRole };
+    const looks = [_]Look{
+        .{ .name = "neutral", .fill = .neutral_bg, .ink = .ink_muted },
+        .{ .name = "accent", .fill = .accent_bg, .ink = .ink_on_accent },
+        .{ .name = "success", .fill = .success_bg, .ink = .ink_on_accent },
+        .{ .name = "warning", .fill = .warning_bg, .ink = .canvas },
+        .{ .name = "danger", .fill = .danger_bg, .ink = .ink_on_accent },
+    };
+    inline for (looks) |look| {
+        if (comptime has_variant(Variant, look.name)) {
+            const patches = r.variants.getPtr(@field(Variant, look.name));
+            patches.set(.root, .{ .fill = .{ .core = look.fill } });
+            patches.set(.label, .{ .text_color = .{ .core = look.ink } });
+        }
+    }
+    r.sizes.getPtr(.lg).set(.label, .{ .type_role = .label });
+    return r;
+}
