@@ -220,7 +220,8 @@ pub fn parse_proc_stat(text: []const u8) ?ProcStat {
             11 => utime = std.fmt.parseInt(u64, field, 10) catch return null,
             12 => {
                 const stime = std.fmt.parseInt(u64, field, 10) catch return null;
-                return .{ .ppid = ppid orelse return null, .cpu_ticks = (utime orelse return null) +| stime };
+                const utime_ticks = utime orelse return null;
+                return .{ .ppid = ppid orelse return null, .cpu_ticks = utime_ticks +| stime };
             },
             else => {},
         }
@@ -349,7 +350,11 @@ const Windows = if (builtin.os.tag == .windows) struct {
         exe_file: [260]u16,
     };
 
-    extern "kernel32" fn OpenProcess(access: u32, inherit: c_int, pid: u32) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn OpenProcess(
+        access: u32,
+        inherit: c_int,
+        pid: u32,
+    ) callconv(.winapi) ?HANDLE;
     extern "kernel32" fn CloseHandle(handle: HANDLE) callconv(.winapi) c_int;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
     extern "kernel32" fn GetProcessTimes(
@@ -364,10 +369,22 @@ const Windows = if (builtin.os.tag == .windows) struct {
         counters: *MemoryCounters,
         cb: u32,
     ) callconv(.winapi) c_int;
-    extern "kernel32" fn QueryProcessCycleTime(handle: HANDLE, cycles: *u64) callconv(.winapi) c_int;
-    extern "kernel32" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) callconv(.winapi) ?HANDLE;
-    extern "kernel32" fn Process32FirstW(snapshot: HANDLE, entry: *ProcessEntry) callconv(.winapi) c_int;
-    extern "kernel32" fn Process32NextW(snapshot: HANDLE, entry: *ProcessEntry) callconv(.winapi) c_int;
+    extern "kernel32" fn QueryProcessCycleTime(
+        handle: HANDLE,
+        cycles: *u64,
+    ) callconv(.winapi) c_int;
+    extern "kernel32" fn CreateToolhelp32Snapshot(
+        flags: u32,
+        pid: u32,
+    ) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn Process32FirstW(
+        snapshot: HANDLE,
+        entry: *ProcessEntry,
+    ) callconv(.winapi) c_int;
+    extern "kernel32" fn Process32NextW(
+        snapshot: HANDLE,
+        entry: *ProcessEntry,
+    ) callconv(.winapi) c_int;
 
     fn ticks_of(time: FileTime) u64 {
         return (@as(u64, time.high) << 32) | time.low;

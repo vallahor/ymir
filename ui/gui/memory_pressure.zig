@@ -360,8 +360,10 @@ test "memory pressure: parses /proc/meminfo and PSI and maps levels" {
         .available_bytes = 90,
         .stall_percent = 42.5,
     }));
-    try testing.expectEqual(Level.critical, level_of_system(.{ .total_bytes = 100, .available_bytes = 4 }));
-    try testing.expectEqual(Level.normal, level_of_system(.{ .total_bytes = 100, .available_bytes = 50 }));
+    const low: SystemMemory = .{ .total_bytes = 100, .available_bytes = 4 };
+    try testing.expectEqual(Level.critical, level_of_system(low));
+    const half: SystemMemory = .{ .total_bytes = 100, .available_bytes = 50 };
+    try testing.expectEqual(Level.normal, level_of_system(half));
 }
 
 test "memory pressure: trim_warm_pool halves warm sessions on warn and clears on critical" {

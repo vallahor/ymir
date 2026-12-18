@@ -62,6 +62,7 @@ test {
     _ = @import("golden_test.zig");
     _ = memory_pressure;
     _ = process_metrics;
+    _ = perf_hud;
     _ = apple_speech;
     _ = a11y_platform;
     _ = @import("a11y_platform_test.zig");

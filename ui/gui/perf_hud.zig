@@ -159,7 +159,8 @@ test "perf hud: a refresh computes FPS and CPU and formats every line" {
     try testing.expect(hud.due(1500));
     hud.refresh(1500, &timings, .{ .pid = 1, .rss_bytes = 128 << 20, .cpu_time_ns = 251_000_000 });
     try testing.expectEqualStrings("FPS 60.0  frame p50 16.00 p95 16.00 ms", hud.line(0));
-    try testing.expectEqualStrings("layout 812us paint 1500us gpu 2000us submit 500us", hud.line(1));
+    const pass_line = "layout 812us paint 1500us gpu 2000us submit 500us";
+    try testing.expectEqualStrings(pass_line, hud.line(1));
     try testing.expectEqualStrings("cpu 50.0%  rss 128.0 MiB  allocs/frame 3", hud.line(2));
     try testing.expectEqualStrings("nodes 1234  cmds 567  atlas resets 2", hud.line(3));
     hud.toggle();

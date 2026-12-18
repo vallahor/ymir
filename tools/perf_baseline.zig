@@ -43,7 +43,14 @@ const Samples = struct {
     allocations: u64 = 0,
     len: u32 = 0,
 
-    fn add(s: *Samples, layout_ns: u64, frame_ns: u64, nodes: u32, commands: u32, allocations: u64) void {
+    fn add(
+        s: *Samples,
+        layout_ns: u64,
+        frame_ns: u64,
+        nodes: u32,
+        commands: u32,
+        allocations: u64,
+    ) void {
         if (s.len >= FRAMES_MAX) return;
         s.layout_ns[s.len] = layout_ns;
         s.frame_ns[s.len] = frame_ns;
@@ -127,7 +134,8 @@ const Bench = struct {
         const frame_ns = start.untilNow(bench.io, .awake).toNanoseconds();
         const allocations = bench.counter.snapshot().allocations - allocations_before;
         r.event_list.clear();
-        _ = bench.frame_arena.reset(.{ .retain_with_limit = gui.memory_limits.FRAME_ARENA_KEPT_BYTES });
+        const kept = gui.memory_limits.FRAME_ARENA_KEPT_BYTES;
+        _ = bench.frame_arena.reset(.{ .retain_with_limit = kept });
         if (samples) |s| s.add(
             r.sample.ns.get(.clay),
             @intCast(@max(frame_ns, 0)),
@@ -151,18 +159,35 @@ const Bench = struct {
         } });
     }
 
-    fn scroll(bench: *Bench, app: *ymir_app.App, delta_y: f32, count: u32, samples: ?*Samples) !void {
+    fn scroll(
+        bench: *Bench,
+        app: *ymir_app.App,
+        delta_y: f32,
+        count: u32,
+        samples: ?*Samples,
+    ) !void {
         for (0..count) |_| {
             try bench.wheel(delta_y);
             try bench.frame(.{ .app = app }, samples);
         }
     }
 
-    fn apply(bench: *Bench, app: *ymir_app.App, session: []const u8, kind: wire.EventType, json: []const u8) !void {
+    fn apply(
+        bench: *Bench,
+        app: *ymir_app.App,
+        session: []const u8,
+        kind: wire.EventType,
+        json: []const u8,
+    ) !void {
         const arena = bench.frame_arena.allocator();
         bench.seq += 1;
         const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
-        const event: wire.Event = .{ .session = session, .seq = bench.seq, .type = kind, .data = data };
+        const event: wire.Event = .{
+            .session = session,
+            .seq = bench.seq,
+            .type = kind,
+            .data = data,
+        };
         switch (try app.timeline.apply(arena, event)) {
             .applied => {},
             else => return error.EventNotApplied,
@@ -199,8 +224,8 @@ fn write_snapshot(w: *std.Io.Writer, session: []const u8, turns: u32, text: Text
         try w.print("{{\"id\":\"u_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
             "\"data\":{{\"text\":\"", .{turn});
         try write_text(w, turn, text, .question);
-        try w.print("\"}}}},{{\"id\":\"a_{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
-            "\"data\":{{\"text\":\"", .{turn});
+        try w.print("\"}}}},{{\"id\":\"a_{d}\",\"kind\":\"agent_message\"," ++
+            "\"status\":\"completed\",\"data\":{{\"text\":\"", .{turn});
         try write_text(w, turn, text, .answer);
         try w.writeAll("\"}}");
     }
@@ -210,10 +235,14 @@ fn write_snapshot(w: *std.Io.Writer, session: []const u8, turns: u32, text: Text
 fn write_text(w: *std.Io.Writer, turn: usize, text: Text, role: enum { question, answer }) !void {
     switch (text) {
         .latin => switch (role) {
-            .question => try w.print("Question {d}: how does the layout cache keep row {d} warm?", .{ turn, turn }),
-            .answer => try w.print("Answer {d}. The row keeps its measured height and its text runs; " ++
-                "a changed width measures it again. Lines wrap at the column width, so a long " ++
-                "paragraph takes several lines in the timeline for turn {d}.", .{ turn, turn }),
+            .question => try w.print("Question {d}: how does the layout cache keep" ++
+                " row {d} warm?", .{ turn, turn }),
+            .answer => try w.print("Answer {d}. The row keeps its measured height and its" ++
+                " text runs; a changed width measures it again. Lines wrap at the column" ++
+                " width, so a long paragraph takes several lines in the timeline for turn {d}.", .{
+                turn,
+                turn,
+            }),
         },
         .cjk_emoji => {
             // Each turn uses other codepoints, so the glyph atlas fills over the session.
@@ -288,21 +317,58 @@ fn startup_ms(io: std.Io, gpa: std.mem.Allocator) !f64 {
     return elapsed_ms(io, start);
 }
 
-fn git_commit(gpa: std.mem.Allocator, io: std.Io, buffer: []u8) []const u8 {
-    const result = std.process.run(gpa, io, .{
-        .argv = &.{ "git", "rev-parse", "--short=12", "HEAD" },
-    }) catch return "unknown";
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    const ok = switch (result.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!ok) return "unknown";
-    const hash = std.mem.trim(u8, result.stdout, " \n\r");
-    if (hash.len > buffer.len) return "unknown";
-    @memcpy(buffer[0..hash.len], hash);
-    return buffer[0..hash.len];
+/// The bytes of one small git file (`.git`, `HEAD`, a loose ref, `packed-refs`).
+const GIT_FILE_BYTES_MAX = 1 << 20;
+
+/// Reads the HEAD commit from the git files (no subprocess): `.git` may be a worktree file
+/// (`gitdir: PATH`); a symbolic HEAD resolves through the loose ref in the git dir or the
+/// common dir, then through `packed-refs`. Returns "unknown" when a step fails.
+fn git_commit(arena: std.mem.Allocator, io: std.Io) []const u8 {
+    return git_head(arena, io) catch "unknown";
+}
+
+fn git_head(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const limit: std.Io.Limit = .limited(GIT_FILE_BYTES_MAX);
+    var git_dir: []const u8 = ".git";
+    if (cwd.readFileAlloc(io, ".git", arena, limit)) |dot_git| {
+        const prefix = "gitdir: ";
+        if (!std.mem.startsWith(u8, dot_git, prefix)) return error.UnknownGitFile;
+        git_dir = std.mem.trim(u8, dot_git[prefix.len..], " \r\n");
+    } else |err| switch (err) {
+        error.IsDir => {},
+        else => |rest| return rest,
+    }
+    const head_path = try std.fs.path.join(arena, &.{ git_dir, "HEAD" });
+    const head = std.mem.trim(u8, try cwd.readFileAlloc(io, head_path, arena, limit), " \r\n");
+    const ref_prefix = "ref: ";
+    if (!std.mem.startsWith(u8, head, ref_prefix)) return head;
+    const ref = head[ref_prefix.len..];
+    var common_dir = git_dir;
+    const common_path = try std.fs.path.join(arena, &.{ git_dir, "commondir" });
+    if (cwd.readFileAlloc(io, common_path, arena, limit)) |common| {
+        const relative = std.mem.trim(u8, common, " \r\n");
+        common_dir = try std.fs.path.resolve(arena, &.{ git_dir, relative });
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |rest| return rest,
+    }
+    for ([_][]const u8{ git_dir, common_dir }) |dir| {
+        const ref_path = try std.fs.path.join(arena, &.{ dir, ref });
+        const loose = cwd.readFileAlloc(io, ref_path, arena, limit) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |rest| return rest,
+        };
+        return std.mem.trim(u8, loose, " \r\n");
+    }
+    const packed_path = try std.fs.path.join(arena, &.{ common_dir, "packed-refs" });
+    const packed_refs = try cwd.readFileAlloc(io, packed_path, arena, limit);
+    var lines = std.mem.tokenizeScalar(u8, packed_refs, '\n');
+    while (lines.next()) |line| {
+        const hash, const name = std.mem.cutScalar(u8, line, ' ') orelse continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, name, " \r"), ref)) return hash;
+    }
+    return error.RefMissing;
 }
 
 const Report = struct {
@@ -359,7 +425,9 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\composite + flush. Nodes are Clay layout elements, commands are render commands,
         \\allocations are heap allocations per frame through the counting allocator.
         \\
-        \\| Scene | Frames | Layout p50 us | Layout p95 us | Frame p50 us | Frame p95 us | Nodes/frame | Commands/frame | Allocs/frame |
+        \\
+    ++ "| Scene | Frames | Layout p50 us | Layout p95 us | Frame p50 us | Frame p95 us |" ++
+        " Nodes/frame | Commands/frame | Allocs/frame |\n" ++
         \\|---|---|---|---|---|---|---|---|---|
         \\
     , .{
@@ -469,8 +537,8 @@ pub fn main(init: std.process.Init) !u8 {
     report.startup_first_ms = elapsed_ms(io, main_start);
     report.rss_start_mib = rss_mib();
     report.refresh_hz = renderer.primary_display_refresh_hz();
-    var commit_buffer: [64]u8 = undefined;
-    report.commit = git_commit(init.gpa, io, &commit_buffer);
+    const commit = git_commit(init.arena.allocator(), io);
+    report.commit = commit[0..@min(commit.len, 12)];
 
     const samples = try init.gpa.create(Samples);
     defer init.gpa.destroy(samples);

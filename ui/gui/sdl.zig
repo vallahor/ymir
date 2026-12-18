@@ -671,7 +671,12 @@ pub extern "c" fn SDL_SetRenderDrawColor(
 pub extern "c" fn SDL_RenderClear(renderer: ?*SDL_Renderer) bool;
 pub extern "c" fn SDL_RenderFillRect(renderer: ?*SDL_Renderer, rect: ?*const SDL_FRect) bool;
 /// The SDL built-in 8x8 debug font: the perf HUD draws with it (no atlas, no allocation).
-pub extern "c" fn SDL_RenderDebugText(renderer: ?*SDL_Renderer, x: f32, y: f32, str: [*:0]const u8) bool;
+pub extern "c" fn SDL_RenderDebugText(
+    renderer: ?*SDL_Renderer,
+    x: f32,
+    y: f32,
+    str: [*:0]const u8,
+) bool;
 pub extern "c" fn SDL_RenderTexture(
     renderer: ?*SDL_Renderer,
     texture: ?*SDL_Texture,
