@@ -8,9 +8,9 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-1522 entries.
+1524 entries.
 
-## levi (495)
+## levi (497)
 
 ```text
 levi.absolute.LayoutEnv | alias | ui/ymui/levi/absolute.zig:10 | const LayoutEnv = st.LayoutEnv
@@ -45,8 +45,8 @@ levi.flex.FlexItem | alias | ui/ymui/levi/flex.zig:19 | const FlexItem = store_m
 levi.flex.FlexLine | alias | ui/ymui/levi/flex.zig:20 | const FlexLine = store_mod.FlexLine
 levi.flex.StoreError | alias | ui/ymui/levi/flex.zig:21 | const StoreError = store_mod.StoreError
 levi.flex.FlexStep | union | ui/ymui/levi/flex.zig:23 | const FlexStep = union(enum) { done, push_child }
-levi.flex.begin_flex | fn | ui/ymui/levi/flex.zig:32 | fn begin_flex(store: *LayoutStore, slot: SlotId, input: LayoutInput, env: LayoutEnv) StoreError!FlexState
-levi.flex.step_flex | fn | ui/ymui/levi/flex.zig:416 | fn step_flex(store: *LayoutStore, slot: SlotId, input: LayoutInput, state: *FlexState, env: LayoutEnv, child_result: ?LayoutOutput) StoreError!FlexStep
+levi.flex.begin_flex | fn | ui/ymui/levi/flex.zig:50 | fn begin_flex(store: *LayoutStore, slot: SlotId, input: LayoutInput, env: LayoutEnv) StoreError!FlexState
+levi.flex.step_flex | fn | ui/ymui/levi/flex.zig:561 | fn step_flex(store: *LayoutStore, slot: SlotId, input: LayoutInput, state: *FlexState, env: LayoutEnv, child_result: ?LayoutOutput) StoreError!FlexStep
 levi.grid.LayoutEnv | alias | ui/ymui/levi/grid.zig:20 | const LayoutEnv = st.LayoutEnv
 levi.grid.LayoutStore | alias | ui/ymui/levi/grid.zig:21 | const LayoutStore = store_mod.LayoutStore
 levi.grid.SlotId | alias | ui/ymui/levi/grid.zig:22 | const SlotId = store_mod.SlotId
@@ -165,7 +165,7 @@ levi.solver.LayoutOutput | alias | ui/ymui/levi/solver.zig:19 | const LayoutOutp
 levi.solver.MeasureCtx | alias | ui/ymui/levi/solver.zig:20 | const MeasureCtx = store_mod.MeasureCtx
 levi.solver.SolveError | alias | ui/ymui/levi/solver.zig:21 | const SolveError = store_mod.StoreError
 levi.solver.solve_unrounded | fn | ui/ymui/levi/solver.zig:25 | fn solve_unrounded(store: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) SolveError!LayoutOutput | Runs the iterative layout solver without snapping, leaving unrounded positions and sizes
-levi.solver.solve | fn | ui/ymui/levi/solver.zig:230 | fn solve(store: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) SolveError!LayoutOutput | Runs the iterative layout solver followed by cumulative device-pixel snapping (`round_tree`).
+levi.solver.solve | fn | ui/ymui/levi/solver.zig:234 | fn solve(store: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) SolveError!LayoutOutput | Runs the iterative layout solver followed by cumulative device-pixel snapping (`round_tree`).
 levi.store.LayoutEnv | alias | ui/ymui/levi/store.zig:9 | const LayoutEnv = st.LayoutEnv
 levi.store.Style | alias | ui/ymui/levi/store.zig:10 | const Style = st.Style
 levi.store.HotStyle | alias | ui/ymui/levi/store.zig:11 | const HotStyle = st.HotStyle
@@ -231,77 +231,79 @@ levi.store.MeasureCacheKey.eql | fn | ui/ymui/levi/store.zig:328 | fn eql(a: Mea
 levi.store.f32_canon_bits | fn | ui/ymui/levi/store.zig:344 | inline fn f32_canon_bits(v: f32) u32
 levi.store.MeasureCache | struct | ui/ymui/levi/store.zig:349 | const MeasureCache = struct { keys, vals, index, mask, ring_head, count, hits, misses }
 levi.store.MeasureCache.init | fn | ui/ymui/levi/store.zig:361 | fn init(gpa: std.mem.Allocator, cap_pow2: u16) std.mem.Allocator.Error!MeasureCache
-levi.store.MeasureCache.deinit | fn | ui/ymui/levi/store.zig:381 | fn deinit(self: *MeasureCache, gpa: std.mem.Allocator) void
-levi.store.MeasureCache.clear | fn | ui/ymui/levi/store.zig:388 | fn clear(self: *MeasureCache) void
-levi.store.MeasureCache.lookup | fn | ui/ymui/levi/store.zig:394 | fn lookup(self: *MeasureCache, key: MeasureCacheKey) ?MeasureResult
-levi.store.MeasureCache.insert | fn | ui/ymui/levi/store.zig:415 | fn insert(self: *MeasureCache, key: MeasureCacheKey, val: MeasureResult) void
-levi.store.MeasureCache.memory_bytes | fn | ui/ymui/levi/store.zig:463 | fn memory_bytes(self: *const MeasureCache) usize
-levi.store.CacheBucketKey | struct | ui/ymui/levi/store.zig:472 | const CacheBucketKey = extern struct { known_w_bits, known_h_bits, avail_w_bits, avail_h_bits, parent_w_bits, parent_h_bits, flags }
-levi.store.CacheBucketKey.make | fn | ui/ymui/levi/store.zig:481 | fn make(input: LayoutInput) CacheBucketKey
-levi.store.CacheBucketKey.eql | fn | ui/ymui/levi/store.zig:510 | fn eql(a: CacheBucketKey, b: CacheBucketKey) bool
-levi.store.CacheBucketKey.hash64 | fn | ui/ymui/levi/store.zig:520 | fn hash64(self: CacheBucketKey) u64
-levi.store.CompactEntry | struct | ui/ymui/levi/store.zig:528 | const CompactEntry = extern struct { key_hash, width, height, first_baseline, flags }
-levi.store.NodeCache | struct | ui/ymui/levi/store.zig:542 | const NodeCache = extern struct { final_entry, m0, overflow_idx, _pad } | 56-byte inline per-node layout cache: 1 final_layout entry + 1 inline measure entry +
-levi.store.NodeCache.NONE | const | ui/ymui/levi/store.zig:548 | const NONE: u32 = std.math.maxInt(u32)
-levi.store.NodeCache.VALID | const | ui/ymui/levi/store.zig:549 | const VALID: u32 = 1
-levi.store.CacheOverflowEntry | struct | ui/ymui/levi/store.zig:556 | const CacheOverflowEntry = extern struct { key, width, height, first_baseline, valid }
-levi.store.CacheOverflowSlab | struct | ui/ymui/levi/store.zig:564 | const CacheOverflowSlab = extern struct { entries, next_evict, _pad }
-levi.store.ScopeEntry | struct | ui/ymui/levi/store.zig:572 | const ScopeEntry = struct { id_path, occupied, requested, count, inline_slots, spill_start, spill_cap, active_idx }
-levi.store.ScopeTable | struct | ui/ymui/levi/store.zig:583 | const ScopeTable = struct { entries, mask, active_scopes, active_len, spill_bufs, spill_active, spill_len }
-levi.store.ScopeTable.init | fn | ui/ymui/levi/store.zig:592 | fn init(gpa: std.mem.Allocator, slot_cap: u32) std.mem.Allocator.Error!ScopeTable
-levi.store.ScopeTable.deinit | fn | ui/ymui/levi/store.zig:614 | fn deinit(self: *ScopeTable, gpa: std.mem.Allocator) void
-levi.store.ScopeTable.reset_frame_cursors | fn | ui/ymui/levi/store.zig:622 | fn reset_frame_cursors(self: *ScopeTable) void
-levi.store.ScopeTable.get_or_create | fn | ui/ymui/levi/store.zig:628 | fn get_or_create(self: *ScopeTable, id_path: u64) StoreError!*ScopeEntry
-levi.store.ScopeTable.remove_at | fn | ui/ymui/levi/store.zig:650 | fn remove_at(self: *ScopeTable, del_pos: u32) void | Removes the occupied scope at `del_pos` via swap-remove from `active_scopes` and
-levi.store.ScopeTable.slot_at | fn | ui/ymui/levi/store.zig:677 | fn slot_at(self: *const ScopeTable, entry: *const ScopeEntry, ordinal: u16) SlotId
-levi.store.ScopeTable.push_slot | fn | ui/ymui/levi/store.zig:736 | fn push_slot(self: *ScopeTable, entry: *ScopeEntry, slot: SlotId) StoreError!void
-levi.store.ScopeTable.memory_bytes | fn | ui/ymui/levi/store.zig:771 | fn memory_bytes(self: *const ScopeTable) usize
-levi.store.FlexItem | struct | ui/ymui/levi/store.zig:787 | const FlexItem = struct { slot, order, align_self, overflow_main, overflow_cross, main_auto_start, main_auto_end, cross_auto_start, cross_auto_end, cross_is_...
-levi.store.FlexLine | struct | ui/ymui/levi/store.zig:828 | const FlexLine = struct { start, end, cross_size, cross_offset, max_ascent, max_descent }
-levi.store.OofPending | struct | ui/ymui/levi/store.zig:837 | const OofPending = struct { slot, parent_offset_x, parent_offset_y, static_local_x, static_local_y, has_cb_override, cb_x, cb_y, cb_w, cb_h }
-levi.store.FlexStage | enum | ui/ymui/levi/store.zig:850 | const FlexStage = enum(u8) { measure_base, measure_min_content, measure_cross, perform_children }
-levi.store.FlexState | struct | ui/ymui/levi/store.zig:857 | const FlexState = struct { stage, item_cursor, items_start, items_end, lines_start, lines_end, is_row, is_reverse, is_wrap, is_wrap_reverse, inset, border, g...
-levi.store.BlockStage | enum | ui/ymui/levi/store.zig:896 | const BlockStage = enum(u8) { measure_children, layout_children }
-levi.store.BlockState | struct | ui/ymui/levi/store.zig:901 | const BlockState = struct { stage, child_cursor, inset, border, definite_w, definite_h, min_w, max_w, min_h, max_h, avail_inner_w, avail_inner_h, resolved_in...
-levi.store.OofStage | enum | ui/ymui/levi/store.zig:936 | const OofStage = enum(u8) { next_item, measure_item, layout_item }
-levi.store.OofState | struct | ui/ymui/levi/store.zig:942 | const OofState = struct { stage, cursor, oof_end, cb_x, cb_y, cb_w, cb_h, resolved_x, resolved_y, resolved_w, resolved_h, own_output }
-levi.store.GridStage | enum | ui/ymui/levi/store.zig:957 | const GridStage = enum(u8) { measure_col_min, measure_col_max, measure_row_min, measure_row_max, layout_items }
-levi.store.GridSolvedTrack | struct | ui/ymui/levi/store.zig:965 | const GridSolvedTrack = struct { spec, base_size, growth_limit, planned_increase, item_incurred_increase, infinitely_growable, is_auto_fit, has_items, collap...
-levi.store.GridItem | struct | ui/ymui/levi/store.zig:980 | const GridItem = struct { slot, order, col_start, col_end, row_start, row_end, raw_col, raw_row, justify_self, align_self, margin_left, margin_right, margin_...
-levi.store.GridState | struct | ui/ymui/levi/store.zig:1023 | const GridState = struct { stage, item_cursor, items_start, items_end, cols_start, cols_end, rows_start, rows_end, explicit_col_offset, explicit_col_count, e...
-levi.store.DecodedGrid | struct | ui/ymui/levi/store.zig:1066 | const DecodedGrid = struct { template_col_tracks, template_row_tracks, template_col_repeats, template_row_repeats, auto_cols, auto_rows, auto_flow }
-levi.store.FramePhase | union | ui/ymui/levi/store.zig:1076 | const FramePhase = union(enum) { flex, block, grid, oof_resolve }
-levi.store.SolveFrame | struct | ui/ymui/levi/store.zig:1083 | const SolveFrame = struct { slot, input, is_containing_block, items_base, lines_base, grid_items_base, grid_tracks_base, oof_base, phase }
-levi.store.RoundFrame | struct | ui/ymui/levi/store.zig:1095 | const RoundFrame = struct { slot, parent_abs_x, parent_abs_y }
-levi.store.SolverScratch | struct | ui/ymui/levi/store.zig:1101 | const SolverScratch = struct { work_stack, work_len, flex_items, flex_items_len, flex_lines, flex_lines_len, grid_items, grid_items_len, grid_tracks, grid_tr...
-levi.store.SolverScratch.init | fn | ui/ymui/levi/store.zig:1118 | fn init(gpa: std.mem.Allocator, cfg: StoreConfig) std.mem.Allocator.Error!SolverScratch
-levi.store.SolverScratch.deinit | fn | ui/ymui/levi/store.zig:1146 | fn deinit(self: *SolverScratch, gpa: std.mem.Allocator) void
-levi.store.SolverScratch.reset | fn | ui/ymui/levi/store.zig:1158 | fn reset(self: *SolverScratch) void
-levi.store.SolverScratch.memory_bytes | fn | ui/ymui/levi/store.zig:1168 | fn memory_bytes(self: *const SolverScratch) usize
-levi.store.StoreConfig | struct | ui/ymui/levi/store.zig:1182 | const StoreConfig = struct { slot_capacity, children_capacity, box_cold_capacity, grid_cold_capacity, grid_track_pool_capacity, grid_repeat_pool_capacity, ov...
-levi.store.StoreStats | struct | ui/ymui/levi/store.zig:1202 | const StoreStats = struct { live_nodes, slot_capacity, box_cold_active, grid_cold_active, overflow_sizes_active, hot_bytes, cold_bytes, scratch_bytes, measur...
-levi.store.LayoutStore | struct | ui/ymui/levi/store.zig:1222 | const LayoutStore = struct { meta, styles, caches, boxes, box_extras, unrounded_pos, unrounded_size, unrounded_inset, slot_ids, last_frame, measure_keys, sub...
-levi.store.LayoutStore.init | fn | ui/ymui/levi/store.zig:1271 | fn init(gpa: std.mem.Allocator, cfg: StoreConfig) std.mem.Allocator.Error!LayoutStore
-levi.store.LayoutStore.deinit | fn | ui/ymui/levi/store.zig:1375 | fn deinit(self: *LayoutStore, gpa: std.mem.Allocator) void
-levi.store.LayoutStore.set_cache_enabled | fn | ui/ymui/levi/store.zig:1405 | fn set_cache_enabled(self: *LayoutStore, enabled: bool) void
-levi.store.LayoutStore.begin_frame | fn | ui/ymui/levi/store.zig:1410 | fn begin_frame(self: *LayoutStore, env: LayoutEnv, measure_gen: u32) void | Starts a new frame with ZERO allocations.
-levi.store.LayoutStore.invalidate_all_node_caches | fn | ui/ymui/levi/store.zig:1435 | fn invalidate_all_node_caches(self: *LayoutStore) void
-levi.store.LayoutStore.acquire_node | fn | ui/ymui/levi/store.zig:1444 | fn acquire_node(self: *LayoutStore, id_path: u64, style: Style, children: []const SlotId) StoreError!SlotId | Acquires or reuses a container slot for `id_path` with `style` and `children`.
-levi.store.LayoutStore.acquire_leaf | fn | ui/ymui/levi/store.zig:1454 | fn acquire_leaf(self: *LayoutStore, id_path: u64, style: Style, measure_key: MeasureKey) StoreError!SlotId | Acquires or reuses a leaf slot for `id_path` with `style` and optional `measure_key`.
-levi.store.LayoutStore.clear_node_cache | fn | ui/ymui/levi/store.zig:1992 | fn clear_node_cache(self: *LayoutStore, s_idx: usize) void
-levi.store.LayoutStore.end_frame | fn | ui/ymui/levi/store.zig:2004 | fn end_frame(self: *LayoutStore) void | Reclaims slots not acquired during the current frame and removes empty scopes
-levi.store.LayoutStore.children_of | fn | ui/ymui/levi/store.zig:2044 | inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId
-levi.store.LayoutStore.decode_style | fn | ui/ymui/levi/store.zig:2051 | fn decode_style(self: *const LayoutStore, slot: SlotId) DecodedStyle
-levi.store.LayoutStore.decode_grid | fn | ui/ymui/levi/store.zig:2064 | fn decode_grid(self: *const LayoutStore, slot: SlotId) DecodedGrid
-levi.store.LayoutStore.box | fn | ui/ymui/levi/store.zig:2099 | inline fn box(self: *const LayoutStore, slot: SlotId) BoxRect
-levi.store.LayoutStore.extra | fn | ui/ymui/levi/store.zig:2103 | inline fn extra(self: *const LayoutStore, slot: SlotId) BoxExtra
-levi.store.LayoutStore.unrounded_local_rect | fn | ui/ymui/levi/store.zig:2107 | inline fn unrounded_local_rect(self: *const LayoutStore, slot: SlotId) BoxRect
-levi.store.LayoutStore.probe_node_cache | fn | ui/ymui/levi/store.zig:2120 | fn probe_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput) ?LayoutOutput
-levi.store.LayoutStore.store_node_cache | fn | ui/ymui/levi/store.zig:2179 | fn store_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput, out: LayoutOutput) void
-levi.store.LayoutStore.stats | fn | ui/ymui/levi/store.zig:2240 | fn stats(self: *const LayoutStore) StoreStats
-levi.store.LayoutStore.solve | fn | ui/ymui/levi/store.zig:2276 | fn solve(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver + cumulative device-pixel snapping (0 allocations).
-levi.store.LayoutStore.solve_unrounded | fn | ui/ymui/levi/store.zig:2288 | fn solve_unrounded(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver without snapping (0 allocations).
-levi.store.LayoutStore.round_tree | fn | ui/ymui/levi/store.zig:2307 | fn round_tree(self: *LayoutStore, root: SlotId, env: LayoutEnv) StoreError!void | Runs the iterative cumulative device-pixel snapping pass (0 allocations).
+levi.store.MeasureCache.deinit | fn | ui/ymui/levi/store.zig:379 | fn deinit(self: *MeasureCache, gpa: std.mem.Allocator) void
+levi.store.MeasureCache.clear | fn | ui/ymui/levi/store.zig:386 | fn clear(self: *MeasureCache) void
+levi.store.MeasureCache.lookup | fn | ui/ymui/levi/store.zig:392 | fn lookup(self: *MeasureCache, key: MeasureCacheKey) ?MeasureResult
+levi.store.MeasureCache.insert | fn | ui/ymui/levi/store.zig:413 | fn insert(self: *MeasureCache, key: MeasureCacheKey, val: MeasureResult) void
+levi.store.MeasureCache.memory_bytes | fn | ui/ymui/levi/store.zig:461 | fn memory_bytes(self: *const MeasureCache) usize
+levi.store.CacheBucketKey | struct | ui/ymui/levi/store.zig:470 | const CacheBucketKey = extern struct { known_w_bits, known_h_bits, avail_w_bits, avail_h_bits, parent_w_bits, parent_h_bits, flags }
+levi.store.CacheBucketKey.make | fn | ui/ymui/levi/store.zig:479 | fn make(input: LayoutInput) CacheBucketKey
+levi.store.CacheBucketKey.eql | fn | ui/ymui/levi/store.zig:508 | fn eql(a: CacheBucketKey, b: CacheBucketKey) bool
+levi.store.CacheBucketKey.hash64 | fn | ui/ymui/levi/store.zig:518 | inline fn hash64(self: CacheBucketKey) u64
+levi.store.CompactEntry | struct | ui/ymui/levi/store.zig:533 | const CompactEntry = extern struct { key_hash, width, height, first_baseline, flags }
+levi.store.NodeCache | struct | ui/ymui/levi/store.zig:547 | const NodeCache = extern struct { final_entry, m0, overflow_idx, _pad } | 56-byte inline per-node layout cache: 1 final_layout entry + 1 inline measure entry +
+levi.store.NodeCache.NONE | const | ui/ymui/levi/store.zig:553 | const NONE: u32 = std.math.maxInt(u32)
+levi.store.NodeCache.VALID | const | ui/ymui/levi/store.zig:554 | const VALID: u32 = 1
+levi.store.CacheOverflowEntry | struct | ui/ymui/levi/store.zig:561 | const CacheOverflowEntry = extern struct { key, width, height, first_baseline, valid }
+levi.store.CacheOverflowSlab | struct | ui/ymui/levi/store.zig:569 | const CacheOverflowSlab = extern struct { entries, next_evict, _pad }
+levi.store.ScopeEntry | struct | ui/ymui/levi/store.zig:577 | const ScopeEntry = struct { id_path, requested, count, inline_slots, spill_start, spill_cap, active_idx }
+levi.store.ScopeTable | struct | ui/ymui/levi/store.zig:587 | const ScopeTable = struct { entries, occupied_bits, mask, active_scopes, active_len, spill_bufs, spill_active, spill_len }
+levi.store.ScopeTable.is_occupied | fn | ui/ymui/levi/store.zig:597 | inline fn is_occupied(self: *const ScopeTable, pos: usize) bool
+levi.store.ScopeTable.init | fn | ui/ymui/levi/store.zig:610 | fn init(gpa: std.mem.Allocator, slot_cap: u32) std.mem.Allocator.Error!ScopeTable
+levi.store.ScopeTable.deinit | fn | ui/ymui/levi/store.zig:634 | fn deinit(self: *ScopeTable, gpa: std.mem.Allocator) void
+levi.store.ScopeTable.reset_frame_cursors | fn | ui/ymui/levi/store.zig:643 | fn reset_frame_cursors(self: *ScopeTable) void
+levi.store.ScopeTable.get_or_create | fn | ui/ymui/levi/store.zig:649 | fn get_or_create(self: *ScopeTable, id_path: u64) StoreError!*ScopeEntry
+levi.store.ScopeTable.remove_at | fn | ui/ymui/levi/store.zig:673 | fn remove_at(self: *ScopeTable, del_pos: u32) void | Removes the occupied scope at `del_pos` via swap-remove from `active_scopes` and
+levi.store.ScopeTable.slot_at | fn | ui/ymui/levi/store.zig:700 | fn slot_at(self: *const ScopeTable, entry: *const ScopeEntry, ordinal: u16) SlotId
+levi.store.ScopeTable.push_slot | fn | ui/ymui/levi/store.zig:759 | fn push_slot(self: *ScopeTable, entry: *ScopeEntry, slot: SlotId) StoreError!void
+levi.store.ScopeTable.memory_bytes | fn | ui/ymui/levi/store.zig:794 | fn memory_bytes(self: *const ScopeTable) usize
+levi.store.FlexItem | struct | ui/ymui/levi/store.zig:811 | const FlexItem = struct { slot, order, align_self, overflow_main, overflow_cross, main_auto_start, main_auto_end, cross_auto_start, cross_auto_end, cross_is_...
+levi.store.FlexLine | struct | ui/ymui/levi/store.zig:854 | const FlexLine = struct { start, end, cross_size, cross_offset, max_ascent, max_descent }
+levi.store.OofPending | struct | ui/ymui/levi/store.zig:863 | const OofPending = struct { slot, parent_offset_x, parent_offset_y, static_local_x, static_local_y, has_cb_override, cb_x, cb_y, cb_w, cb_h }
+levi.store.FlexStage | enum | ui/ymui/levi/store.zig:876 | const FlexStage = enum(u8) { measure_base, measure_min_content, measure_cross, perform_children }
+levi.store.FlexState | struct | ui/ymui/levi/store.zig:883 | const FlexState = struct { stage, item_cursor, items_start, items_end, lines_start, lines_end, is_row, is_reverse, is_wrap, is_wrap_reverse, inset, border, g...
+levi.store.BlockStage | enum | ui/ymui/levi/store.zig:923 | const BlockStage = enum(u8) { measure_children, layout_children }
+levi.store.BlockState | struct | ui/ymui/levi/store.zig:928 | const BlockState = struct { stage, child_cursor, inset, border, definite_w, definite_h, min_w, max_w, min_h, max_h, avail_inner_w, avail_inner_h, resolved_in...
+levi.store.OofStage | enum | ui/ymui/levi/store.zig:963 | const OofStage = enum(u8) { next_item, measure_item, layout_item }
+levi.store.OofState | struct | ui/ymui/levi/store.zig:969 | const OofState = struct { stage, cursor, oof_end, cb_x, cb_y, cb_w, cb_h, resolved_x, resolved_y, resolved_w, resolved_h, own_output }
+levi.store.GridStage | enum | ui/ymui/levi/store.zig:984 | const GridStage = enum(u8) { measure_col_min, measure_col_max, measure_row_min, measure_row_max, layout_items }
+levi.store.GridSolvedTrack | struct | ui/ymui/levi/store.zig:992 | const GridSolvedTrack = struct { spec, base_size, growth_limit, planned_increase, item_incurred_increase, infinitely_growable, is_auto_fit, has_items, collap...
+levi.store.GridItem | struct | ui/ymui/levi/store.zig:1007 | const GridItem = struct { slot, order, col_start, col_end, row_start, row_end, raw_col, raw_row, justify_self, align_self, margin_left, margin_right, margin_...
+levi.store.GridState | struct | ui/ymui/levi/store.zig:1050 | const GridState = struct { stage, item_cursor, items_start, items_end, cols_start, cols_end, rows_start, rows_end, explicit_col_offset, explicit_col_count, e...
+levi.store.DecodedGrid | struct | ui/ymui/levi/store.zig:1093 | const DecodedGrid = struct { template_col_tracks, template_row_tracks, template_col_repeats, template_row_repeats, auto_cols, auto_rows, auto_flow }
+levi.store.FramePhase | union | ui/ymui/levi/store.zig:1103 | const FramePhase = union(enum) { flex, block, grid, oof_resolve }
+levi.store.SolveFrame | struct | ui/ymui/levi/store.zig:1110 | const SolveFrame = struct { slot, input, is_containing_block, items_base, lines_base, grid_items_base, grid_tracks_base, oof_base, phase }
+levi.store.RoundFrame | struct | ui/ymui/levi/store.zig:1122 | const RoundFrame = struct { slot, parent_abs_x, parent_abs_y }
+levi.store.SolverScratch | struct | ui/ymui/levi/store.zig:1128 | const SolverScratch = struct { work_stack, work_len, flex_items, flex_items_len, flex_lines, flex_lines_len, grid_items, grid_items_len, grid_tracks, grid_tr...
+levi.store.SolverScratch.init | fn | ui/ymui/levi/store.zig:1145 | fn init(gpa: std.mem.Allocator, cfg: StoreConfig) std.mem.Allocator.Error!SolverScratch
+levi.store.SolverScratch.deinit | fn | ui/ymui/levi/store.zig:1173 | fn deinit(self: *SolverScratch, gpa: std.mem.Allocator) void
+levi.store.SolverScratch.reset | fn | ui/ymui/levi/store.zig:1185 | fn reset(self: *SolverScratch) void
+levi.store.SolverScratch.memory_bytes | fn | ui/ymui/levi/store.zig:1195 | fn memory_bytes(self: *const SolverScratch) usize
+levi.store.StoreConfig | struct | ui/ymui/levi/store.zig:1209 | const StoreConfig = struct { slot_capacity, children_capacity, box_cold_capacity, grid_cold_capacity, grid_track_pool_capacity, grid_repeat_pool_capacity, ov...
+levi.store.StoreStats | struct | ui/ymui/levi/store.zig:1229 | const StoreStats = struct { live_nodes, slot_capacity, box_cold_active, grid_cold_active, overflow_sizes_active, hot_bytes, cold_bytes, scratch_bytes, measur...
+levi.store.LayoutStore | struct | ui/ymui/levi/store.zig:1249 | const LayoutStore = struct { meta, styles, caches, boxes, box_extras, unrounded_pos, unrounded_size, unrounded_inset, slot_ids, last_frame, measure_keys, sub...
+levi.store.LayoutStore.init | fn | ui/ymui/levi/store.zig:1298 | fn init(gpa: std.mem.Allocator, cfg: StoreConfig) std.mem.Allocator.Error!LayoutStore
+levi.store.LayoutStore.deinit | fn | ui/ymui/levi/store.zig:1391 | fn deinit(self: *LayoutStore, gpa: std.mem.Allocator) void
+levi.store.LayoutStore.set_cache_enabled | fn | ui/ymui/levi/store.zig:1421 | fn set_cache_enabled(self: *LayoutStore, enabled: bool) void
+levi.store.LayoutStore.begin_frame | fn | ui/ymui/levi/store.zig:1426 | fn begin_frame(self: *LayoutStore, env: LayoutEnv, measure_gen: u32) void | Starts a new frame with ZERO allocations.
+levi.store.LayoutStore.invalidate_all_node_caches | fn | ui/ymui/levi/store.zig:1451 | fn invalidate_all_node_caches(self: *LayoutStore) void
+levi.store.LayoutStore.acquire_node | fn | ui/ymui/levi/store.zig:1460 | fn acquire_node(self: *LayoutStore, id_path: u64, style: Style, children: []const SlotId) StoreError!SlotId | Acquires or reuses a container slot for `id_path` with `style` and `children`.
+levi.store.LayoutStore.acquire_leaf | fn | ui/ymui/levi/store.zig:1470 | fn acquire_leaf(self: *LayoutStore, id_path: u64, style: Style, measure_key: MeasureKey) StoreError!SlotId | Acquires or reuses a leaf slot for `id_path` with `style` and optional `measure_key`.
+levi.store.LayoutStore.clear_node_cache | fn | ui/ymui/levi/store.zig:2021 | fn clear_node_cache(self: *LayoutStore, s_idx: usize) void
+levi.store.LayoutStore.end_frame | fn | ui/ymui/levi/store.zig:2033 | fn end_frame(self: *LayoutStore) void | Reclaims slots not acquired during the current frame and removes empty scopes
+levi.store.LayoutStore.lookup_slot | fn | ui/ymui/levi/store.zig:2074 | inline fn lookup_slot(self: *const LayoutStore, id_path: u64) ?SlotId | Looks up the first slot currently registered for `id_path`, if any.
+levi.store.LayoutStore.children_of | fn | ui/ymui/levi/store.zig:2089 | inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId
+levi.store.LayoutStore.decode_style | fn | ui/ymui/levi/store.zig:2096 | inline fn decode_style(self: *const LayoutStore, slot: SlotId) DecodedStyle
+levi.store.LayoutStore.decode_grid | fn | ui/ymui/levi/store.zig:2109 | fn decode_grid(self: *const LayoutStore, slot: SlotId) DecodedGrid
+levi.store.LayoutStore.box | fn | ui/ymui/levi/store.zig:2144 | inline fn box(self: *const LayoutStore, slot: SlotId) BoxRect
+levi.store.LayoutStore.extra | fn | ui/ymui/levi/store.zig:2148 | inline fn extra(self: *const LayoutStore, slot: SlotId) BoxExtra
+levi.store.LayoutStore.unrounded_local_rect | fn | ui/ymui/levi/store.zig:2152 | inline fn unrounded_local_rect(self: *const LayoutStore, slot: SlotId) BoxRect
+levi.store.LayoutStore.probe_node_cache | fn | ui/ymui/levi/store.zig:2165 | inline fn probe_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput) ?LayoutOutput
+levi.store.LayoutStore.store_node_cache | fn | ui/ymui/levi/store.zig:2228 | fn store_node_cache(self: *LayoutStore, slot: SlotId, input: LayoutInput, out: LayoutOutput) void
+levi.store.LayoutStore.stats | fn | ui/ymui/levi/store.zig:2289 | fn stats(self: *const LayoutStore) StoreStats
+levi.store.LayoutStore.solve | fn | ui/ymui/levi/store.zig:2325 | fn solve(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver + cumulative device-pixel snapping (0 allocations).
+levi.store.LayoutStore.solve_unrounded | fn | ui/ymui/levi/store.zig:2337 | fn solve_unrounded(self: *LayoutStore, root: SlotId, viewport_w: f32, viewport_h: f32, env: LayoutEnv, measure_ctx: ?MeasureCtx) StoreError!LayoutOutput | Runs the iterative layout solver without snapping (0 allocations).
+levi.store.LayoutStore.round_tree | fn | ui/ymui/levi/store.zig:2356 | fn round_tree(self: *LayoutStore, root: SlotId, env: LayoutEnv) StoreError!void | Runs the iterative cumulative device-pixel snapping pass (0 allocations).
 levi.style.LayoutEnv | struct | ui/ymui/levi/style.zig:8 | const LayoutEnv = struct { scale_factor, rem_px } | The input of one layout pass, in layout units (GUI logical pixels or TUI cells).
 levi.style.LayoutEnv.rem | fn | ui/ymui/levi/style.zig:14 | fn rem(env: LayoutEnv, value: f32) f32
 levi.style.Display | enum | ui/ymui/levi/style.zig:20 | const Display = enum(u2) { flex, block, grid, none }
@@ -507,7 +509,7 @@ levi.style.decode_length | fn | ui/ymui/levi/style.zig:1256 | fn decode_length(t
 levi.style.decode_dim | fn | ui/ymui/levi/style.zig:1288 | fn decode_dim(tag: u8, val: f32) Dimension
 levi.style.pack | fn | ui/ymui/levi/style.zig:1398 | fn pack(s: Style) PackedStyle | Packs an authoring `Style` into a 48-byte `HotStyle` and optional cold records.
 levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedStyle = struct { display, direction, flex_wrap, position, box_sizing, overflow_x, overflow_y, contain_size, justify_content, align_items, align_... | Decoded read-only view of a node's style (unpacked on the stack during solve).
-levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
+levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
 ## titan (1027)
