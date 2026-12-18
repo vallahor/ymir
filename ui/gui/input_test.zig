@@ -91,6 +91,121 @@ test "gui input: a codepoint index past the text is its end" {
     try std.testing.expectEqual(6, input.byte_of_codepoint("aé日", 9));
 }
 
+test "gui input: a Japanese composition, then its commit, never splits a codepoint" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    // The romaji turns to kana as typed; the cursor follows each kana (3 bytes each).
+    _ = try feed(&list, editing("に", 1), .{});
+    _ = try feed(&list, editing("にほんご", 4), .{});
+    // The conversion selects the whole kanji clause with the cursor at its start.
+    var converted = editing("日本語", 0);
+    converted.edit.length = 3;
+    _ = try feed(&list, converted, .{});
+    // The commit: SDL ends the preedit, then sends the text.
+    _ = try feed(&list, editing("", 0), .{});
+    _ = try feed(&list, text("日本語"), .{});
+    const items = list.events.items;
+    try std.testing.expectEqual(5, items.len);
+    try std.testing.expectEqual(3, items[0].data.compose.cursor);
+    try std.testing.expectEqualStrings("にほんご", list.text(items[1].data.compose.text));
+    try std.testing.expectEqual(12, items[1].data.compose.cursor);
+    try std.testing.expectEqualStrings("日本語", list.text(items[2].data.compose.text));
+    try std.testing.expectEqual(0, items[2].data.compose.cursor);
+    try std.testing.expectEqual(0, items[3].data.compose.text.len);
+    const committed = items[4].data.key;
+    try std.testing.expectEqual('日', committed.codepoint);
+    try std.testing.expectEqualStrings("日本語", list.text(committed.text));
+}
+
+test "gui input: a Pinyin composition is ASCII until its commit as Chinese" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    _ = try feed(&list, editing("zhong", 5), .{});
+    _ = try feed(&list, editing("zhongwen", -1), .{});
+    _ = try feed(&list, editing("", 0), .{});
+    _ = try feed(&list, text("中文"), .{});
+    const items = list.events.items;
+    try std.testing.expectEqual(4, items.len);
+    try std.testing.expectEqual(5, items[0].data.compose.cursor);
+    try std.testing.expectEqualStrings("zhongwen", list.text(items[1].data.compose.text));
+    try std.testing.expectEqual(8, items[1].data.compose.cursor);
+    try std.testing.expectEqual(0, items[2].data.compose.text.len);
+    try std.testing.expectEqual('中', items[3].data.key.codepoint);
+    try std.testing.expectEqualStrings("中文", list.text(items[3].data.key.text));
+}
+
+test "gui input: a cancelled preedit ends with an empty compose and types nothing" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    _ = try feed(&list, editing("にほ", 2), .{});
+    _ = try feed(&list, editing("", 0), .{});
+    const items = list.events.items;
+    try std.testing.expectEqual(2, items.len);
+    try std.testing.expectEqual(0, items[1].data.compose.text.len);
+    try std.testing.expectEqual(0, items[1].data.compose.cursor);
+    for (items) |item| try std.testing.expect(item.data != .key);
+}
+
+test "gui input: the preedit's cursor and selection are bytes on codepoint edges" {
+    const text_jp = "にほんご";
+    try std.testing.expectEqual(input.PreeditRange{ .start = 3, .end = 9 }, input.preedit_range(
+        text_jp,
+        1,
+        2,
+    ));
+    try std.testing.expectEqual(input.PreeditRange{ .start = 12, .end = 12 }, input.preedit_range(
+        text_jp,
+        -1,
+        3,
+    ));
+    // Past the end: both ends stop at the end.
+    try std.testing.expectEqual(input.PreeditRange{ .start = 9, .end = 12 }, input.preedit_range(
+        text_jp,
+        3,
+        8,
+    ));
+    try std.testing.expectEqual(input.PreeditRange{ .start = 4, .end = 4 }, input.preedit_range(
+        "a中文",
+        2,
+        0,
+    ));
+    // Mixed widths: 1, 2, 3 and 4 bytes.
+    const mixed = "aé日😀";
+    const range = input.preedit_range(mixed, 1, 3);
+    try std.testing.expectEqual(1, range.start);
+    try std.testing.expectEqual(mixed.len, range.end);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(mixed[range.start..range.end]));
+}
+
+test "gui input: the IME area is the caret box, clamped into the window" {
+    const window: ymui.metrics.Size = .{ .width = 800, .height = 600 };
+    const inside = input.ime_area(.{ .x = 120.4, .y = 540.6, .width = 2, .height = 18 }, window);
+    try std.testing.expectEqual(input.ImeArea{ .x = 120, .y = 541, .w = 2, .h = 18 }, inside);
+    // A caret at the bottom right edge keeps a 1-pixel area in the window.
+    const edge = input.ime_area(.{ .x = 900, .y = 700, .width = 2, .height = 18 }, window);
+    try std.testing.expectEqual(input.ImeArea{ .x = 799, .y = 599, .w = 1, .h = 1 }, edge);
+    // Above and left of the window: at its origin; a zero box is at least 1x1.
+    const before = input.ime_area(.{ .x = -40, .y = -10, .width = 0, .height = 0 }, window);
+    try std.testing.expectEqual(input.ImeArea{ .x = 0, .y = 0, .w = 1, .h = 1 }, before);
+    // A tall caret near the bottom is cut at the window's edge.
+    const tall = input.ime_area(.{ .x = 10, .y = 590, .width = 2, .height = 40 }, window);
+    try std.testing.expectEqual(10, tall.h);
+}
+
+test "gui input: the IME area goes to the OS only when it changes" {
+    var tracker: input.ImeAreaTracker = .empty;
+    const first: input.ImeArea = .{ .x = 10, .y = 20, .w = 2, .h = 18 };
+    try std.testing.expect(tracker.update(first));
+    try std.testing.expect(!tracker.update(first));
+    try std.testing.expect(!tracker.update(first));
+    const moved: input.ImeArea = .{ .x = 22, .y = 20, .w = 2, .h = 18 };
+    try std.testing.expect(tracker.update(moved));
+    try std.testing.expect(!tracker.update(moved));
+    // A stop and a start send the same area again.
+    tracker.reset();
+    try std.testing.expect(tracker.update(moved));
+}
+
 test "gui input: a Ctrl key keeps no text, and a repeat is a repeat" {
     var list: EventList = .empty;
     defer list.deinit(gpa);

@@ -176,6 +176,8 @@ pub const Renderer = struct {
     picked_folder: [std.fs.max_path_bytes]u8 = undefined,
     picked_folder_len: u16 = 0,
     text_input_on: bool = false,
+    /// The IME area last sent with `SDL_SetTextInputArea`.
+    ime_area: input.ImeAreaTracker = .empty,
     pointer: PointerShape = .default,
     cursors: std.EnumArray(PointerShape, ?*c.SDL_Cursor) = .initFill(null),
     title: [TITLE_BYTES_MAX + 1]u8 = undefined,
@@ -1453,11 +1455,14 @@ pub const Renderer = struct {
     }
 
     /// Text input (and the IME) is on while a text field has the caret; the IME opens at it.
+    /// Every text field (composer, palette, diff find, settings) sets the frame's caret, so this
+    /// is the one place that moves the candidate window; it is sent again only on a change.
     fn text_input_at(r: *Renderer, caret: ?Caret) void {
         const item = caret orelse {
             if (r.text_input_on and !c.SDL_StopTextInput(r.window))
                 log.warn("SDL_StopTextInput: {s}", .{std.mem.span(c.SDL_GetError())});
             r.text_input_on = false;
+            r.ime_area.reset();
             return;
         };
         if (!r.text_input_on) {
@@ -1466,17 +1471,16 @@ pub const Renderer = struct {
                 return;
             }
             r.text_input_on = true;
+            r.ime_area.reset();
         }
         // SDL window coordinates: logical pixels.
-        const box = paint.pixel_rect(item.box, 1);
-        const area: c.SDL_Rect = .{
-            .x = box.x,
-            .y = box.y,
-            .w = @max(box.width, 1),
-            .h = @max(box.height, 1),
-        };
-        if (!c.SDL_SetTextInputArea(r.window, &area, 0))
+        const area = input.ime_area(item.box, r.scale.logical);
+        if (!r.ime_area.update(area)) return;
+        const rect: c.SDL_Rect = .{ .x = area.x, .y = area.y, .w = area.w, .h = area.h };
+        if (!c.SDL_SetTextInputArea(r.window, &rect, area.cursor)) {
             log.warn("SDL_SetTextInputArea: {s}", .{std.mem.span(c.SDL_GetError())});
+            r.ime_area.reset();
+        }
     }
 
     fn pointer_set(r: *Renderer, shape: PointerShape) void {

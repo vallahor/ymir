@@ -415,7 +415,7 @@ fn drop_file(
 }
 
 /// The IME's composition: its text, with the cursor at SDL's start (in codepoints) as a byte
-/// offset. An empty text ends the composition.
+/// offset. An empty text ends the composition (a cancel); the commit is a text input after it.
 fn compose(
     list: *EventList,
     gpa: std.mem.Allocator,
@@ -424,9 +424,79 @@ fn compose(
     const text: []const u8 = if (edit.text == null) "" else std.mem.span(edit.text);
     const kept = paint.utf8_prefix(text, TEXT_BYTES_MAX);
     const span = try list.append_text(gpa, kept);
-    const cursor = if (edit.start < 0) kept.len else byte_of_codepoint(kept, @intCast(edit.start));
-    try list.append(gpa, .{ .compose = .{ .text = span, .cursor = @intCast(cursor) } });
+    const range = preedit_range(kept, edit.start, edit.length);
+    try list.append(gpa, .{ .compose = .{ .text = span, .cursor = range.start } });
 }
+
+/// The cursor (`start`) and the selected part (`start..end`) of a preedit, in bytes on
+/// codepoint edges.
+pub const PreeditRange = struct { start: u32, end: u32 };
+
+/// SDL counts the preedit's cursor and selection in codepoints (macOS marked text, Windows
+/// TSF/IMM, Wayland text-input-v3 and X11 XIM alike). A negative start puts the cursor at the
+/// end; a length of zero or less selects nothing. Neither ever cuts a multi-byte codepoint.
+pub fn preedit_range(text: []const u8, start: i32, length: i32) PreeditRange {
+    assert(text.len <= TEXT_BYTES_MAX);
+    const len: u32 = @intCast(text.len);
+    if (start < 0) return .{ .start = len, .end = len };
+    const first: u32 = @intCast(byte_of_codepoint(text, @intCast(start)));
+    if (length <= 0) return .{ .start = first, .end = first };
+    const rest: u32 = @intCast(byte_of_codepoint(text[first..], @intCast(length)));
+    assert(first + rest <= len);
+    return .{ .start = first, .end = first + rest };
+}
+
+/// Where the OS input method opens its candidate window (`SDL_SetTextInputArea`): the caret
+/// box in SDL window coordinates (logical pixels), kept inside the window, and the cursor's
+/// offset from the box's left edge. The box is the caret itself, so the offset is 0.
+pub const ImeArea = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cursor: i32 = 0,
+};
+
+/// The IME area of a caret box in a window of `window` logical pixels: at least 1x1, and
+/// clamped so the candidate window never opens off the window.
+pub fn ime_area(caret: ymui.metrics.Rect, window: ymui.metrics.Size) ImeArea {
+    const box = paint.pixel_rect(caret, 1);
+    const width = @max(paint.to_pixel(window.width, 1), 1);
+    const height = @max(paint.to_pixel(window.height, 1), 1);
+    const x = std.math.clamp(box.x, 0, width - 1);
+    const y = std.math.clamp(box.y, 0, height - 1);
+    const area: ImeArea = .{
+        .x = x,
+        .y = y,
+        .w = std.math.clamp(box.width, 1, width - x),
+        .h = std.math.clamp(box.height, 1, height - y),
+    };
+    assert(area.x + area.w <= width);
+    assert(area.y + area.h <= height);
+    return area;
+}
+
+/// The last IME area sent to the OS. A new one goes out only when it differs: a still caret
+/// does not make the input method move its candidate window again each frame.
+pub const ImeAreaTracker = struct {
+    last: ?ImeArea = null,
+
+    pub const empty: ImeAreaTracker = .{};
+
+    /// True when `area` differs from the last one sent; it becomes the last one.
+    pub fn update(tracker: *ImeAreaTracker, area: ImeArea) bool {
+        if (tracker.last) |last| {
+            if (std.meta.eql(last, area)) return false;
+        }
+        tracker.last = area;
+        return true;
+    }
+
+    /// Text input stopped: the next start sends its area again.
+    pub fn reset(tracker: *ImeAreaTracker) void {
+        tracker.last = null;
+    }
+};
 
 /// The byte offset of codepoint `index` of `text`; the end when the text is shorter.
 pub fn byte_of_codepoint(text: []const u8, index: u32) usize {

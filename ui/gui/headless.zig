@@ -446,6 +446,10 @@ pub const CommandKind = enum(u8) {
     audit_frame,
     @"audit-hover-sweep",
     @"audit-matrix",
+    ime,
+    @"ime-commit",
+    @"ime-cancel",
+    @"expect-ime",
     // The reference runner's commands that this GUI does not serve.
     @"stats-reset",
     mem,
@@ -562,6 +566,14 @@ pub const Command = union(enum) {
     audit_hover_sweep: u32,
     /// `audit-matrix [MAX_HOVER]`: sweep canonical viewports and densities with frame/hover audit.
     audit_matrix: u32,
+    /// `ime "text" [CURSOR]`: the IME's preedit, its cursor in codepoints (default: the end).
+    ime: struct { text: Span, cursor: ?u32 },
+    /// `ime-commit "text"`: the preedit ends and the text is typed.
+    ime_commit: Span,
+    /// `ime-cancel`: the preedit ends with nothing typed.
+    ime_cancel,
+    /// `expect-ime "text"`: the IME's candidate area is at the caret, on the text's line.
+    expect_ime: Target,
     unsupported: Unsupported,
 };
 
@@ -1323,6 +1335,13 @@ fn decode(
         .@"audit-frame", .audit_frame => .audit_frame,
         .@"audit-hover-sweep" => .{ .audit_hover_sweep = try number_or(u32, args, 0, 96) },
         .@"audit-matrix" => .{ .audit_matrix = try number_or(u32, args, 0, 48) },
+        .ime => .{ .ime = .{
+            .text = try script.add_text(gpa, argument(args, 0)),
+            .cursor = if (args.len > 1) try number_of(u32, args[1].text) else null,
+        } },
+        .@"ime-commit" => .{ .ime_commit = try script.add_text(gpa, argument(args, 0)) },
+        .@"ime-cancel" => .ime_cancel,
+        .@"expect-ime" => .{ .expect_ime = try target_of(parser, argument(args, 0)) },
         .@"expect-notdef" => .{ .expect_notdef = try number_or(u32, args, 0, 0) },
         .@"host-build" => .{ .host_build = try script.add_text(gpa, argument(args, 0)) },
         .window => .{

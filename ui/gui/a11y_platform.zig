@@ -1,12 +1,14 @@
 //! Platform accessibility adapter mapping `ymui.a11y` trees and frame diffs onto native OS
 //! bridges: macOS `NSAccessibility` via the Objective-C runtime, Windows UI Automation (`UIA`)
-//! under `builtin.os.tag == .windows`, and a clean no-op backend in headless or other targets.
+//! under `builtin.os.tag == .windows`, Linux AT-SPI2 over D-Bus (`a11y_linux.zig`), and a clean
+//! no-op backend in headless or other targets.
 //! When no assistive technology is active, `Bridge.update_frame` short-circuits in O(1) with
 //! zero allocations and no tree construction so GUI frame latency stays unaffected.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const ymui = @import("ymui");
+const a11y_linux = @import("a11y_linux.zig");
 
 const Allocator = std.mem.Allocator;
 const a11y = ymui.a11y;
@@ -19,12 +21,14 @@ const Rect = ymui.metrics.Rect;
 pub const Backend = enum(u8) {
     macos_nsaccessibility,
     windows_uia,
+    linux_atspi,
     noop,
 
     pub fn native() Backend {
         return switch (builtin.os.tag) {
             .macos => .macos_nsaccessibility,
             .windows => .windows_uia,
+            .linux => .linux_atspi,
             else => .noop,
         };
     }
@@ -241,18 +245,22 @@ pub const UiaEvent = enum(i32) {
     automation_focus_changed = 20005,
     layout_invalidated = 20008,
     selection_item_selected = 20012,
+    live_region_changed = 20024,
 };
 
 /// Closed set of Windows UIA `UIA_*PropertyId` constants.
 pub const UiaProperty = enum(i32) {
     bounding_rectangle = 30001,
+    control_type = 30003,
     name = 30005,
     has_keyboard_focus = 30008,
+    is_keyboard_focusable = 30009,
     is_enabled = 30010,
     value_value = 30045,
     expand_collapse_state = 30070,
     selection_item_is_selected = 30079,
     toggle_state = 30086,
+    live_setting = 30135,
 };
 
 pub const UiaNotification = struct {
@@ -265,8 +273,15 @@ pub fn map_windows_event(ev: a11y.Event) UiaNotification {
     return switch (ev) {
         .added, .removed => .{ .event = .structure_changed },
         .moved => .{ .event = .layout_invalidated },
-        .name_changed => .{ .event = .automation_property_changed, .property = .name },
-        .value_changed => .{ .event = .automation_property_changed, .property = .value_value },
+        // A status is a live region: Narrator reads its new text without a focus move.
+        .name_changed => |e| switch (e.role) {
+            .status => .{ .event = .live_region_changed, .property = .name },
+            else => .{ .event = .automation_property_changed, .property = .name },
+        },
+        .value_changed => |e| switch (e.role) {
+            .status => .{ .event = .live_region_changed, .property = .value_value },
+            else => .{ .event = .automation_property_changed, .property = .value_value },
+        },
         .state_changed => |sc| blk: {
             if (sc.old.selected != sc.new.selected) {
                 break :blk if (sc.new.selected)
@@ -321,6 +336,10 @@ pub const PlatformEvent = union(Backend) {
         target: Id,
         notification: UiaNotification,
     },
+    linux_atspi: struct {
+        target: Id,
+        signal: a11y_linux.AtSpiSignal,
+    },
     noop: void,
 };
 
@@ -348,6 +367,10 @@ pub fn translate_event(backend: Backend, ev: a11y.Event) PlatformEvent {
         .windows_uia => .{ .windows_uia = .{
             .target = target,
             .notification = map_windows_event(ev),
+        } },
+        .linux_atspi => .{ .linux_atspi = .{
+            .target = target,
+            .signal = a11y_linux.map_event(ev),
         } },
         .noop => .noop,
     };
@@ -679,6 +702,7 @@ pub fn is_os_assistive_active(backend: Backend) bool {
     return switch (backend) {
         .macos_nsaccessibility => Darwin.is_assistive_active(),
         .windows_uia => Win32.is_assistive_active(),
+        .linux_atspi => a11y_linux.is_assistive_active(),
         .noop => false,
     };
 }
@@ -688,7 +712,8 @@ pub const Config = struct {
     backend: Backend = .native(),
     /// Headless mode disables OS accessibility queries and native notifications.
     headless: bool = false,
-    /// Optional native host handle (`NSView*` on macOS, `HWND` on Windows).
+    /// Optional native host handle (`NSView*` on macOS, `HWND` on Windows; any non-null
+    /// value turns the AT-SPI bus on for Linux, which needs no window handle).
     host_handle: ?*anyopaque = null,
     /// Optional override for assistive technology status (null polls OS periodically).
     force_active: ?bool = null,
@@ -718,6 +743,7 @@ pub const Bridge = struct {
     frames_updated: u64 = 0,
     events_dispatched: u64 = 0,
     darwin_proxies: Darwin.ProxyStore = .{},
+    linux_bus: a11y_linux.Bus = .{},
 
     pub fn init(gpa: Allocator, config: Config) Bridge {
         return .{
@@ -728,6 +754,7 @@ pub const Bridge = struct {
 
     pub fn deinit(bridge: *Bridge) void {
         bridge.darwin_proxies.deinit(bridge.gpa);
+        bridge.linux_bus.deinit();
         bridge.prev_tree.deinit(bridge.gpa);
         if (bridge.last_events.len > 0) bridge.gpa.free(bridge.last_events);
         bridge.last_events = &.{};
@@ -837,7 +864,231 @@ pub const Bridge = struct {
                     else => {},
                 };
             },
+            .linux_atspi => {
+                if (builtin.os.tag != .linux) return;
+                for (events) |ev| switch (ev) {
+                    .linux_atspi => |l| bridge.linux_bus.dispatch(tree, l.target, l.signal),
+                    else => {},
+                };
+                bridge.linux_bus.serve(tree);
+            },
             .noop => {},
         }
     }
 };
+
+/// Closed set of `IRawElementProviderFragment::Navigate` directions (`NavigateDirection`).
+pub const UiaNavigateDirection = enum(i32) {
+    parent = 0,
+    next_sibling = 1,
+    previous_sibling = 2,
+    first_child = 3,
+    last_child = 4,
+};
+
+/// Navigates the UIA fragment tree from `from`. `.none` is the host window's fragment root
+/// (the parent of every root node, and no element past the ends).
+pub fn uia_navigate(
+    tree: *const a11y.Tree,
+    from: a11y.NodeIndex,
+    direction: UiaNavigateDirection,
+) a11y.NodeIndex {
+    const children = if (from == .none) tree.roots else tree.children_of(tree.node_at(from).*);
+    switch (direction) {
+        .first_child => return if (children.len > 0) children[0] else .none,
+        .last_child => return if (children.len > 0) children[children.len - 1] else .none,
+        .parent => return if (from == .none) .none else tree.node_at(from).parent,
+        .next_sibling, .previous_sibling => {},
+    }
+    if (from == .none) return .none;
+    const parent = tree.node_at(from).parent;
+    const siblings = if (parent == .none) tree.roots else tree.children_of(tree.node_at(parent).*);
+    const at = std.mem.findScalar(a11y.NodeIndex, siblings, from) orelse return .none;
+    return switch (direction) {
+        .next_sibling => if (at + 1 < siblings.len) siblings[at + 1] else .none,
+        .previous_sibling => if (at > 0) siblings[at - 1] else .none,
+        .parent, .first_child, .last_child => unreachable,
+    };
+}
+
+/// Closed set of UIA `LiveSetting` values (`UIA_LiveSettingPropertyId`).
+pub const UiaLiveSetting = enum(i32) {
+    off = 0,
+    polite = 1,
+    assertive = 2,
+};
+
+/// The UIA properties a fragment provider reports for one node (`GetPropertyValue` and
+/// `get_BoundingRectangle`).
+pub const UiaElement = struct {
+    control_type: UiaControlType,
+    name: []const u8,
+    value: []const u8,
+    is_enabled: bool,
+    has_keyboard_focus: bool,
+    is_keyboard_focusable: bool,
+    is_selected: bool,
+    toggle_on: bool,
+    expanded: bool,
+    live_setting: UiaLiveSetting,
+    bounds: Rect,
+};
+
+/// The UIA properties of `node`.
+pub fn uia_element(tree: *const a11y.Tree, node: a11y.Node) UiaElement {
+    const focusable = switch (map_windows_role(node.role)) {
+        .button,
+        .check_box,
+        .combo_box,
+        .edit,
+        .hyperlink,
+        .list_item,
+        .menu_item,
+        .radio_button,
+        .slider,
+        .tab_item,
+        .tree_item,
+        => true,
+        .image,
+        .menu,
+        .progress_bar,
+        .status_bar,
+        .text,
+        .custom,
+        .group,
+        .data_item,
+        .window,
+        .table,
+        => false,
+    };
+    return .{
+        .control_type = map_windows_role(node.role),
+        .name = tree.name_of(node),
+        .value = tree.value_of(node),
+        .is_enabled = !node.state.disabled,
+        .has_keyboard_focus = node.state.focused,
+        .is_keyboard_focusable = focusable and !node.state.disabled,
+        .is_selected = node.state.selected,
+        .toggle_on = node.state.on,
+        .expanded = node.state.expanded,
+        .live_setting = if (node.role == .status) .polite else .off,
+        .bounds = node.rect,
+    };
+}
+
+/// Deepest tree `format_tree_dump` walks.
+pub const DUMP_DEPTH_MAX = 64;
+/// Most nodes `format_tree_dump` holds on its walk stack at once.
+pub const DUMP_STACK_MAX = 512;
+
+pub const DumpError = std.Io.Writer.Error || error{ TreeTooDeep, TreeTooWide };
+
+/// Writes the tree as `backend` projects it, one node per line in document order, indented
+/// two spaces per level: platform role (and subrole, control type or AT-SPI role), label,
+/// value, states and bounds. The text is deterministic, for snapshot tests on any host.
+pub fn format_tree_dump(
+    backend: Backend,
+    tree: *const a11y.Tree,
+    w: *std.Io.Writer,
+) DumpError!void {
+    const Entry = struct { index: a11y.NodeIndex, depth: u32 };
+    var stack_buffer: [DUMP_STACK_MAX]Entry = undefined;
+    var stack: std.ArrayList(Entry) = .initBuffer(&stack_buffer);
+    var roots = std.mem.reverseIterator(tree.roots);
+    while (roots.next()) |root| {
+        stack.appendBounded(.{ .index = root, .depth = 0 }) catch return error.TreeTooWide;
+    }
+    while (stack.pop()) |entry| {
+        if (entry.depth >= DUMP_DEPTH_MAX) return error.TreeTooDeep;
+        const node = tree.node_at(entry.index).*;
+        try w.splatByteAll(' ', entry.depth * 2);
+        try write_dump_line(backend, tree, node, w);
+        var children = std.mem.reverseIterator(tree.children_of(node));
+        while (children.next()) |child| {
+            const next: Entry = .{ .index = child, .depth = entry.depth + 1 };
+            stack.appendBounded(next) catch return error.TreeTooWide;
+        }
+    }
+}
+
+fn write_dump_line(
+    backend: Backend,
+    tree: *const a11y.Tree,
+    node: a11y.Node,
+    w: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    switch (backend) {
+        .macos_nsaccessibility => {
+            const mapping = map_macos_role(node.role);
+            try w.writeAll(mapping.role.raw_name());
+            if (mapping.subrole) |subrole| try w.print("/{s}", .{subrole.raw_name()});
+        },
+        .windows_uia => {
+            const control = map_windows_role(node.role);
+            try w.print("{t}({d})", .{ control, @backingInt(control) });
+        },
+        .linux_atspi => {
+            const role = a11y_linux.map_role(node.role);
+            try w.print("{s}({d})", .{ role.role_name(), @backingInt(role) });
+        },
+        .noop => try w.print("{t}", .{node.role}),
+    }
+    try w.print(" \"{s}\"", .{tree.name_of(node)});
+    const value = tree.value_of(node);
+    if (value.len > 0) try w.print(" value=\"{s}\"", .{value});
+    try w.writeAll(" [");
+    try write_dump_states(backend, tree, node, w);
+    const r = node.rect;
+    try w.print("] @{d},{d} {d}x{d}\n", .{ r.x, r.y, r.width, r.height });
+}
+
+fn write_dump_states(
+    backend: Backend,
+    tree: *const a11y.Tree,
+    node: a11y.Node,
+    w: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    var first = true;
+    switch (backend) {
+        .macos_nsaccessibility => {
+            const flags = [_]struct { on: bool, name: []const u8 }{
+                .{ .on = !node.state.disabled, .name = "AXEnabled" },
+                .{ .on = node.state.focused, .name = "AXFocused" },
+                .{ .on = node.state.selected, .name = "AXSelected" },
+                .{ .on = node.state.on, .name = "AXValue=1" },
+                .{ .on = node.state.expanded, .name = "AXExpanded" },
+                .{ .on = node.state.invalid, .name = "AXInvalid" },
+            };
+            for (flags) |flag| if (flag.on) {
+                try write_state(w, &first, flag.name);
+            };
+        },
+        .windows_uia => {
+            const element = uia_element(tree, node);
+            const flags = [_]struct { on: bool, name: []const u8 }{
+                .{ .on = element.is_enabled, .name = "IsEnabled" },
+                .{ .on = element.is_keyboard_focusable, .name = "IsKeyboardFocusable" },
+                .{ .on = element.has_keyboard_focus, .name = "HasKeyboardFocus" },
+                .{ .on = element.is_selected, .name = "IsSelected" },
+                .{ .on = element.toggle_on, .name = "ToggleState=On" },
+                .{ .on = element.expanded, .name = "ExpandCollapseState=Expanded" },
+                .{ .on = element.live_setting == .polite, .name = "LiveSetting=Polite" },
+            };
+            for (flags) |flag| if (flag.on) {
+                try write_state(w, &first, flag.name);
+            };
+        },
+        .linux_atspi => {
+            const set = a11y_linux.states_of(node);
+            var it = set.iterator();
+            while (it.next()) |state| try write_state(w, &first, @tagName(state));
+        },
+        .noop => {},
+    }
+}
+
+fn write_state(w: *std.Io.Writer, first: *bool, name: []const u8) std.Io.Writer.Error!void {
+    if (!first.*) try w.writeByte(' ');
+    first.* = false;
+    try w.writeAll(name);
+}

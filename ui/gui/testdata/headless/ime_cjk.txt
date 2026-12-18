@@ -1,0 +1,23 @@
+# An IME composes Japanese and Chinese in the composer: the preedit shows, a cancel drops it,
+# a commit types the converted text, and the IME area (the candidate window) is at the caret.
+size 1400 900
+wait "Send a prompt to start"
+ime "にほんご"
+wait "にほんご"
+expect-ime "にほんご"
+ime "日本語" 0
+wait "日本語"
+ime-commit "日本語"
+wait "=日本語"
+expect-ime "=日本語"
+ime "zhongwen" 5
+wait "zhongwen"
+expect-ime "zhongwen"
+ime-cancel
+expect-not "zhongwen"
+expect "=日本語"
+ime "zhongwen"
+ime-commit "中文"
+wait "=日本語中文"
+expect-ime "=日本語中文"
+quit

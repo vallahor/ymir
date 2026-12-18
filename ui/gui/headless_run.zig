@@ -256,6 +256,8 @@ const Screen = struct {
     clock: ymui.sim.VirtualClock = .at_ms(VIRTUAL_CLOCK_START_MS),
     /// `window hide`: the frames draw nothing until `window show`.
     hidden: bool = false,
+    /// The IME area of the last frame's caret, as the window sends it; null: no caret.
+    ime: ?gui.input.ImeArea = null,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -315,6 +317,10 @@ const Screen = struct {
         } else {
             try screen.inner.end_frame(frame);
             try screen.record(frame);
+            screen.ime = if (frame.extras.caret) |caret|
+                gui.input.ime_area(caret.box, screen.inner.scale.logical)
+            else
+                null;
         }
         screen.input.clear_frame();
     }
@@ -3558,6 +3564,33 @@ const Runner = struct {
         try runner.settle();
     }
 
+    /// The IME's preedit with its cursor at codepoint `cursor` (the end when null).
+    fn ime_preedit(runner: *Runner, preedit: []const u8, cursor: ?u32) !void {
+        if (!std.unicode.utf8ValidateSlice(preedit)) return runner.fail("ime: not UTF-8");
+        const at = if (cursor) |index| gui.input.byte_of_codepoint(preedit, index) else preedit.len;
+        try runner.emit(.{ .ime_preedit = .{ .text = preedit, .cursor_bytes = @intCast(at) } });
+        try runner.settle();
+    }
+
+    /// The last frame's IME area (what the window sends to `SDL_SetTextInputArea`) lies on the
+    /// target's line, from its start to just past its end: the candidate window opens at the
+    /// caret of the text.
+    fn expect_ime(runner: *Runner, target: Target) !void {
+        const area = runner.screen.ime orelse return runner.fail("no IME area: no caret");
+        const box = try runner.box_of(target, 1);
+        const slack: f32 = 4;
+        const x: f32 = @floatFromInt(area.x);
+        const top: f32 = @floatFromInt(area.y);
+        const bottom: f32 = @floatFromInt(area.y + area.h);
+        const on_line = top >= box.y - slack and bottom <= box.y + box.height + slack;
+        const in_text = x >= box.x - slack and x <= box.x + box.width + slack;
+        if (on_line and in_text) return;
+        return runner.fail(try runner.scratch().print(
+            "IME area {d} {d} {d}x{d} is not at the text {d} {d} {d}x{d}",
+            .{ area.x, area.y, area.w, area.h, box.x, box.y, box.width, box.height },
+        ));
+    }
+
     fn paste(runner: *Runner, pasted: []const u8) !void {
         try runner.screen.clipboard_set(pasted);
         try runner.emit(.{ .paste = .{ .text = pasted } });
@@ -3860,6 +3893,20 @@ const Runner = struct {
             },
             .hold => |mods| runner.held = mods,
             .type => |span| try runner.type_text(runner.text(span)),
+            .ime => |item| try runner.ime_preedit(runner.text(item.text), item.cursor),
+            .ime_commit => |span| {
+                const committed = runner.text(span);
+                if (!std.unicode.utf8ValidateSlice(committed)) {
+                    return runner.fail("ime-commit: not UTF-8");
+                }
+                try runner.emit(.{ .ime_commit = committed });
+                try runner.settle();
+            },
+            .ime_cancel => {
+                try runner.emit(.ime_cancel);
+                try runner.settle();
+            },
+            .expect_ime => |target| try runner.expect_ime(target),
             .paste => |item| {
                 if (!item.from_file) return runner.paste(runner.text(item.text));
                 const path = runner.text(item.text);
