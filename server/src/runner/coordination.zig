@@ -383,6 +383,7 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .test_record = record_test,
         .claims = claims_of_caller,
         .base = base_of_caller,
+        .tree_state = tree_state_of_caller,
     };
 }
 
@@ -423,6 +424,13 @@ fn base_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error![]const
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     const checkout = try coordination.evidence_checkout(arena);
     return checkout.base;
+}
+fn tree_state_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const caller = coordination.coordinator.caller;
+    if (caller.id.len == 0) return "";
+    const checkout = try coordination.evidence_checkout(arena);
+    return red_green.tree_state(arena, coordination.io, checkout.path);
 }
 
 fn claims_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error!?[]const []const u8 {
@@ -7002,8 +7010,8 @@ fn validate_and_build_report(
                     .{try link_module.quote_alloc(arena, accept_items[0])},
                 )
             else
-                "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
-                    "or report status=\"issues\" with not_checked";
+                "this run changed files; run a check/test (or pass checks={{cmd=\"...\", exit=0}} " ++
+                    "for a custom run{}), or report status=\"issues\" with not_checked";
             return .{ .refused = try pass_refusal(
                 arena,
                 verb,
@@ -7639,9 +7647,11 @@ fn record_test(
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     const caller = coordination.coordinator.caller;
     if (caller.id.len == 0) return;
-    const checkout = try coordination.evidence_checkout(arena);
     var record = report;
-    record.state = try red_green.tree_state(arena, coordination.io, checkout.path);
+    if (record.state.len == 0) {
+        const checkout = try coordination.evidence_checkout(arena);
+        record.state = try red_green.tree_state(arena, coordination.io, checkout.path);
+    }
     red_green.save(coordination.db, arena, caller.id, coordination.clock.wall_ms(), record) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => std.log.warn("subagents: test evidence was not saved: {t}", .{err}),
@@ -26666,8 +26676,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
             arena,
             .deliver,
             .no_checks,
-            "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
-                "or report status=\"issues\" with not_checked",
+            "this run changed files; run a check/test (or pass checks={{cmd=\"...\", exit=0}} " ++
+                "for a custom run{}), or report status=\"issues\" with not_checked",
             .code,
             .{ .status = "pass", .summary = "changed a.txt" },
         ),

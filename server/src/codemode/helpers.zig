@@ -524,6 +524,8 @@ pub const Coordination = struct {
     claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
     /// The subagent run's merge base (wt_base); empty when unknown.
     base: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
+    /// Current git tree state fingerprint for the caller's checkout; empty when unavailable.
+    tree_state: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
 };
 
 // ---- the native helpers

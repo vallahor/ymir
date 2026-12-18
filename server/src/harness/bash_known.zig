@@ -159,7 +159,14 @@ fn bare_words(arena: Allocator, seg: []const u8) Allocator.Error![]const []const
                 break;
             }
         }
-        try list.append(arena, seg[start..i]);
+        var tok = seg[start..i];
+        if (tok.len >= 2 and ((tok[0] == '\'' and tok[tok.len - 1] == '\'') or
+            (tok[0] == '"' and tok[tok.len - 1] == '"')))
+        {
+            const inner = tok[1 .. tok.len - 1];
+            if (std.mem.findScalar(u8, inner, tok[0]) == null) tok = inner;
+        }
+        try list.append(arena, tok);
     }
     var w = list.items;
     // Each pass drops at least one word.
@@ -1914,4 +1921,32 @@ test "bash known: deduplicates repeated diagnostics with repeat counts without s
     const streamed = try error_lines(arena, stream.kept.items);
     try testing.expectEqual(@as(usize, 2), streamed.len);
     try testing.expectEqualStrings("src/other.zig", streamed[1].file);
+}
+
+test "bash known: bare_words unquotes single outer quote pair on tokens" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const words = try bare_words(arena, "'zig' \"build\" 'check' '' \"a'b\" 'x'\"y\"");
+    try testing.expectEqual(@as(usize, 6), words.len);
+    try testing.expectEqualStrings("zig", words[0]);
+    try testing.expectEqualStrings("build", words[1]);
+    try testing.expectEqualStrings("check", words[2]);
+    try testing.expectEqualStrings("", words[3]);
+    try testing.expectEqualStrings("a'b", words[4]);
+    try testing.expectEqualStrings("'x'\"y\"", words[5]);
+
+    const runners = [_]checks_config.Runner{.{
+        .id = "tests",
+        .run = &.{ "zig", "build", "test_server", "-Dui=none", "{args}" },
+        .format = "zig",
+    }};
+    const known = try known_command(
+        arena,
+        "'zig' \"build\" 'test_server' '-Dui=none' '-Dfilter=foo'",
+        &.{},
+        .{ .runners = &runners },
+    );
+    try testing.expectEqual(@TypeOf(known.kind).tests, known.kind);
 }

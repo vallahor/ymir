@@ -80,6 +80,7 @@ const recent_text = @import("recent_text.zig");
 const bash_known = @import("../harness/bash_known.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const red_green = @import("../subagent/red_green.zig");
+const end_checks = @import("../subagent/end_checks.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
 const prefetch_module = @import("prefetch.zig");
@@ -954,6 +955,8 @@ const Runner = struct {
     last_call_text: []const u8 = "",
     /// True if a termination or mail coordination tool (`done{}`, `msg{}`) ran.
     silent_tool_ran: bool = false,
+    /// Fallback job-id -> launch command/tree-state map when `options.session_store` is null.
+    local_job_commands: std.array_hash_map.String(JobCommand) = .empty,
 
     fn deinit_local_handles(runner: *Runner) void {
         if (runner.local_handles) |*store| {
@@ -1052,6 +1055,10 @@ pub const SessionStore = struct {
     loaded_topics: topics.TopicSet = .empty,
     /// Session-scoped file lines already shown to the model and their exact file identity.
     read_history: unified_read.ReadHistory = .{},
+    /// Bounded FIFO map of active background/promoted bash verification job IDs (`b1`) to
+    /// their launch command and start-time tree state, so completed `run{job=...}` and
+    /// `wait_for{job=...}` calls auto-record checks for `done{}` against the tree they tested.
+    job_commands: std.array_hash_map.String(JobCommand) = .empty,
 
     /// A fold dropped the history: the brake's streak and the shown texts go with it.
     pub fn on_fold(store: *SessionStore, io: std.Io) void {
@@ -1078,6 +1085,13 @@ pub const SessionStore = struct {
             gpa.free(entry.key_ptr.*);
             gpa.free(entry.value_ptr.*);
         }
+        var jobs = store.job_commands.iterator();
+        while (jobs.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            gpa.free(entry.value_ptr.cmd);
+            gpa.free(entry.value_ptr.state);
+        }
+        store.job_commands.deinit(gpa);
         store.read_history.deinit(gpa);
         store.parsers.deinit(gpa);
         store.values.deinit(gpa);
@@ -14431,20 +14445,31 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     if (ev.protected == 0) try record_last_call_value(ev, runner, out_vals);
     return out_vals;
 }
-fn is_extra_verification_cmd(cmd: []const u8) bool {
-    const markers = [_][]const u8{
+const ExtraVerificationKind = enum { check, tests };
+
+fn extra_verification_kind(cmd: []const u8) ?ExtraVerificationKind {
+    const test_markers = [_][]const u8{
+        "zig build test",
+        "zig build ui_test",
+        "zig test",
+    };
+    for (test_markers) |m| {
+        if (std.mem.find(u8, cmd, m) != null) return .tests;
+    }
+    const check_markers = [_][]const u8{
         "zig build check",
         "zig build diff_lint",
         "zig build verify_table",
         "zig build doc_check",
         "zig build repo_lint",
+        "zig build gate",
         "zig fmt --check",
-        "zig test",
+        "zig ast-check",
     };
-    for (markers) |m| {
-        if (std.mem.find(u8, cmd, m) != null) return true;
+    for (check_markers) |m| {
+        if (std.mem.find(u8, cmd, m) != null) return .check;
     }
-    return false;
+    return null;
 }
 
 fn extract_filter_names(arena: Allocator, cmd: []const u8) Allocator.Error![]const []const u8 {
@@ -14479,6 +14504,109 @@ fn extract_filter_names(arena: Allocator, cmd: []const u8) Allocator.Error![]con
     return out.items;
 }
 
+const JOB_COMMANDS_MAX: usize = 256;
+
+const JobCommand = struct {
+    cmd: []const u8,
+    state: []const u8,
+};
+
+fn remember_job_command(
+    runner: *Runner,
+    job_id: []const u8,
+    cmd: []const u8,
+    state: []const u8,
+) Allocator.Error!void {
+    if (job_id.len == 0 or cmd.len == 0) return;
+    if (runner.options.session_store) |store| {
+        if (runner.options.store_allocator) |gpa| {
+            if (runner.options.io) |io| {
+                store.mutex.lockUncancelable(io);
+                defer store.mutex.unlock(io);
+                if (store.job_commands.getPtr(job_id)) |prev| {
+                    const kept_cmd = try gpa.dupe(u8, cmd);
+                    errdefer gpa.free(kept_cmd);
+                    const kept_state = try gpa.dupe(u8, state);
+                    gpa.free(prev.cmd);
+                    gpa.free(prev.state);
+                    prev.* = .{ .cmd = kept_cmd, .state = kept_state };
+                    return;
+                }
+                const kept_key = try gpa.dupe(u8, job_id);
+                errdefer gpa.free(kept_key);
+                const kept_cmd = try gpa.dupe(u8, cmd);
+                errdefer gpa.free(kept_cmd);
+                const kept_state = try gpa.dupe(u8, state);
+                errdefer gpa.free(kept_state);
+                if (store.job_commands.count() >= JOB_COMMANDS_MAX) {
+                    const oldest_key = store.job_commands.keys()[0];
+                    if (store.job_commands.fetchOrderedRemove(oldest_key)) |evicted| {
+                        gpa.free(evicted.key);
+                        gpa.free(evicted.value.cmd);
+                        gpa.free(evicted.value.state);
+                    }
+                    store.job_commands.putAssumeCapacityNoClobber(kept_key, .{
+                        .cmd = kept_cmd,
+                        .state = kept_state,
+                    });
+                    return;
+                }
+                try store.job_commands.putNoClobber(gpa, kept_key, .{
+                    .cmd = kept_cmd,
+                    .state = kept_state,
+                });
+                return;
+            }
+        }
+    }
+    if (runner.local_job_commands.count() >= JOB_COMMANDS_MAX and
+        !runner.local_job_commands.contains(job_id))
+    {
+        _ = runner.local_job_commands.orderedRemove(runner.local_job_commands.keys()[0]);
+    }
+    try runner.local_job_commands.put(
+        runner.arena,
+        try runner.arena.dupe(u8, job_id),
+        .{
+            .cmd = try runner.arena.dupe(u8, cmd),
+            .state = try runner.arena.dupe(u8, state),
+        },
+    );
+}
+
+fn take_job_command(
+    runner: *Runner,
+    arena: Allocator,
+    job_id: []const u8,
+) Allocator.Error!?JobCommand {
+    if (job_id.len == 0) return null;
+    if (runner.options.session_store) |store| {
+        if (runner.options.store_allocator) |gpa| {
+            if (runner.options.io) |io| {
+                store.mutex.lockUncancelable(io);
+                defer store.mutex.unlock(io);
+                if (store.job_commands.fetchOrderedRemove(job_id)) |kv| {
+                    defer gpa.free(kv.key);
+                    defer gpa.free(kv.value.cmd);
+                    defer gpa.free(kv.value.state);
+                    return .{
+                        .cmd = try arena.dupe(u8, kv.value.cmd),
+                        .state = try arena.dupe(u8, kv.value.state),
+                    };
+                }
+                return null;
+            }
+        }
+    }
+    if (runner.local_job_commands.fetchOrderedRemove(job_id)) |kv| {
+        return .{
+            .cmd = try arena.dupe(u8, kv.value.cmd),
+            .state = try arena.dupe(u8, kv.value.state),
+        };
+    }
+    return null;
+}
+
 /// Records completed verification/test shell runs into `run_test` so `done{}` can auto-fill
 /// `checks` and `red_green` without requiring the model to re-type them.
 fn record_bash_verification(
@@ -14503,11 +14631,9 @@ fn record_bash_verification(
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    if (parsed_args.background or parsed_args.status_only or parsed_args.job.len > 0) return;
-    const cmd = std.mem.trim(u8, parsed_args.command, " \t\r\n");
-    if (cmd.len == 0) return;
 
     const Details = struct {
+        job: []const u8 = "",
         exit: ?i64 = null,
         killed: ?[]const u8 = null,
         spill: ?[]const u8 = null,
@@ -14518,9 +14644,51 @@ fn record_bash_verification(
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    if (detail.killed != null) return;
-    const exit = detail.exit orelse return;
-    if (exit < 0) return;
+
+    const trimmed_cmd = std.mem.trim(u8, parsed_args.command, " \t\r\n");
+    if (trimmed_cmd.len > 0 and detail.job.len > 0 and
+        (parsed_args.background or detail.exit == null or detail.exit.? < 0))
+    {
+        const cfg = try runner.options.checks.reread(arena);
+        const known = try bash_known.known_command(
+            arena,
+            trimmed_cmd,
+            &cfg.languages,
+            .{ .runners = cfg.runners },
+        );
+        if (known.kind == .tests or known.kind == .check or
+            extra_verification_kind(trimmed_cmd) != null)
+        {
+            const start_state = if (coordination.tree_state) |get_state|
+                try get_state(coordination.context, arena)
+            else
+                "";
+            try remember_job_command(runner, detail.job, trimmed_cmd, start_state);
+        }
+        return;
+    }
+    if (parsed_args.background) return;
+
+    var cmd: []const u8 = trimmed_cmd;
+    var job_state: []const u8 = "";
+    var exit: i64 = undefined;
+    if (parsed_args.job.len > 0) {
+        if (detail.killed != null) {
+            _ = try take_job_command(runner, arena, parsed_args.job);
+            return;
+        }
+        exit = detail.exit orelse return;
+        if (exit < 0) return;
+        const remembered = (try take_job_command(runner, arena, parsed_args.job)) orelse return;
+        cmd = remembered.cmd;
+        job_state = remembered.state;
+    } else {
+        if (parsed_args.status_only) return;
+        if (detail.killed != null) return;
+        exit = detail.exit orelse return;
+        if (exit < 0) return;
+        if (cmd.len == 0) return;
+    }
 
     const cfg = try runner.options.checks.reread(arena);
     const known = try bash_known.known_command(
@@ -14529,7 +14697,8 @@ fn record_bash_verification(
         &cfg.languages,
         .{ .runners = cfg.runners },
     );
-    if (known.kind == .tests) {
+    const extra_kind = extra_verification_kind(cmd);
+    if (known.kind == .tests or extra_kind == .tests) {
         const output = if (detail.spill) |file| blk: {
             const io = runner.options.io orelse break :blk result.text;
             break :blk std.Io.Dir.cwd().readFileAlloc(
@@ -14539,7 +14708,12 @@ fn record_bash_verification(
                 .limited(4 << 20),
             ) catch result.text;
         } else result.text;
-        const fmt_name: []const u8 = if (known.format) |f| @tagName(f) else "lines";
+        const fmt_name: []const u8 = if (known.format) |f|
+            @tagName(f)
+        else if (extra_kind == .tests)
+            "zig"
+        else
+            "lines";
         const parsed_report = try lua_parsers.parse(arena, cfg.parsers, fmt_name, output, .{
             .io = runner.options.io,
         });
@@ -14551,10 +14725,14 @@ fn record_bash_verification(
                 break;
             }
         }
-        if (!no_match and exit != 0 and parsed_report.passed == 0 and
-            std.mem.find(u8, output, "error: no selected test matches") != null)
+        if (!no_match and parsed_report.passed == 0 and
+            parsed_report.failed == 0 and parsed_report.failures.len == 0)
         {
-            no_match = true;
+            if (exit != 0 and std.mem.find(u8, output, "no selected test matches ") != null) {
+                no_match = true;
+            } else if (exit == 0 and end_checks.is_zero_test_run(output)) {
+                no_match = true;
+            }
         }
         if (no_match) return;
         const failed = try arena.alloc([]const u8, parsed_report.failures.len);
@@ -14567,6 +14745,7 @@ fn record_bash_verification(
             .cmd = cmd,
             .items = known.items,
             .names = names,
+            .state = job_state,
             .ok = exit == 0 and parsed_report.failed == 0 and parsed_report.failures.len == 0,
             .exit = exit,
             .passed = parsed_report.passed,
@@ -14575,10 +14754,11 @@ fn record_bash_verification(
         });
         return;
     }
-    if (known.kind == .check or is_extra_verification_cmd(cmd)) {
+    if (known.kind == .check or extra_kind == .check) {
         try save(coordination.context, arena, .{
             .kind = .check,
             .cmd = cmd,
+            .state = job_state,
             .ok = exit == 0,
             .exit = exit,
             .ran = true,
@@ -16929,7 +17109,7 @@ test "reference contract: expired or cancelled calls admit no jobs" {
     }
 }
 
-test "codemode fine-tuning: quote_argv_for_shell and is_extra_verification_cmd" {
+test "codemode fine-tuning: quote_argv_for_shell and extra_verification_kind" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -16937,15 +17117,34 @@ test "codemode fine-tuning: quote_argv_for_shell and is_extra_verification_cmd" 
 
     const check_cmd = try quote_argv_for_shell(arena, &.{ "zig", "build", "check" });
     try testing.expectEqualStrings("zig build check", check_cmd);
-    try testing.expect(is_extra_verification_cmd(check_cmd));
+    try testing.expectEqual(@as(?ExtraVerificationKind, .check), extra_verification_kind(check_cmd));
+    try testing.expectEqual(
+        @as(?ExtraVerificationKind, .check),
+        extra_verification_kind("zig build check_clients"),
+    );
+    try testing.expectEqual(
+        @as(?ExtraVerificationKind, .check),
+        extra_verification_kind("zig ast-check server/src/root.zig"),
+    );
 
     const test_cmd = try quote_argv_for_shell(arena, &.{ "zig", "test", "server/src/clock.zig" });
     try testing.expectEqualStrings("zig test server/src/clock.zig", test_cmd);
-    try testing.expect(is_extra_verification_cmd(test_cmd));
+    try testing.expectEqual(@as(?ExtraVerificationKind, .tests), extra_verification_kind(test_cmd));
+    try testing.expectEqual(
+        @as(?ExtraVerificationKind, .tests),
+        extra_verification_kind("zig build test_server_unit -Dfixtures=false -Dfilter=foo"),
+    );
+    try testing.expectEqual(
+        @as(?ExtraVerificationKind, .tests),
+        extra_verification_kind("zig build ui_test"),
+    );
 
     const fmt_cmd = try quote_argv_for_shell(arena, &.{ "zig", "fmt", "--check", "a.zig" });
     try testing.expectEqualStrings("zig fmt --check a.zig", fmt_cmd);
-    const quoted_cmd = try quote_argv_for_shell(arena, &.{ "zig", "build", "-Dfilter=my test", "", "it's" });
+    const quoted_cmd = try quote_argv_for_shell(
+        arena,
+        &.{ "zig", "build", "-Dfilter=my test", "", "it's" },
+    );
     try testing.expectEqualStrings("zig build '-Dfilter=my test' '' 'it'\\''s'", quoted_cmd);
 
     const env_cmd = try quote_argv_for_shell(arena, &.{ "X=1", "cat", "f" });
@@ -16957,5 +17156,225 @@ test "codemode fine-tuning: quote_argv_for_shell and is_extra_verification_cmd" 
     const flag_cmd = try quote_argv_for_shell(arena, &.{ "zig", "build", "-Dfilter=foo" });
     try testing.expectEqualStrings("zig build -Dfilter=foo", flag_cmd);
 
-    try testing.expect(!is_extra_verification_cmd("echo hi"));
+    try testing.expectEqual(@as(?ExtraVerificationKind, null), extra_verification_kind("echo hi"));
+}
+
+test "codemode fine-tuning: background and promoted bash jobs auto-record checks for done{}" {
+    const testing = std.testing;
+    const Rec = struct {
+        count: usize = 0,
+        tree_state: []const u8 = "tree-a",
+        last_kind: red_green.Kind = .check,
+        last_cmd: [256]u8 = undefined,
+        last_cmd_len: usize = 0,
+        last_state: [64]u8 = undefined,
+        last_state_len: usize = 0,
+        last_name: [64]u8 = undefined,
+        last_name_len: usize = 0,
+        last_passed: u32 = 0,
+        last_exit: i64 = -1,
+        last_ok: bool = false,
+
+        fn record(ctx: *anyopaque, _: Allocator, r: red_green.Record) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            self.last_kind = r.kind;
+            const n = @min(r.cmd.len, self.last_cmd.len);
+            @memcpy(self.last_cmd[0..n], r.cmd[0..n]);
+            self.last_cmd_len = n;
+            const sn = @min(r.state.len, self.last_state.len);
+            @memcpy(self.last_state[0..sn], r.state[0..sn]);
+            self.last_state_len = sn;
+            self.last_name_len = 0;
+            if (r.names.len > 0) {
+                const nn = @min(r.names[0].len, self.last_name.len);
+                @memcpy(self.last_name[0..nn], r.names[0][0..nn]);
+                self.last_name_len = nn;
+            }
+            self.last_passed = r.passed;
+            self.last_exit = r.exit;
+            self.last_ok = r.ok;
+        }
+
+        fn get_tree_state(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return arena.dupe(u8, self.tree_state);
+        }
+
+        fn coord_call(
+            _: *anyopaque,
+            _: Allocator,
+            _: helpers.Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) Allocator.Error!catalog_module.Result {
+            return .{ .text = "" };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var store: SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    var rec: Rec = .{};
+    var stop: std.atomic.Value(bool) = .init(false);
+    const opts: Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .session_store = &store,
+        .store_allocator = testing.allocator,
+        .coordination = .{
+            .context = &rec,
+            .call = Rec.coord_call,
+            .test_record = Rec.record,
+            .tree_state = Rec.get_tree_state,
+        },
+    };
+    const empty_catalog: catalog_module.Catalog = undefined;
+
+    // Non-verification background jobs are not stored in job_commands.
+    var r1: Runner = .{ .arena = arena, .catalog = empty_catalog, .tools = &.{}, .options = opts };
+    try record_bash_verification(
+        arena,
+        &r1,
+        "{\"command\":\"sleep 10\",\"background\":true}",
+        .{ .text = "", .details_json = "{\"job\":\"b0\",\"state\":\"running\",\"exit\":-1}" },
+    );
+    try testing.expectEqual(@as(usize, 0), store.job_commands.count());
+
+    // Turn 1: background test job starts on tree-a; writes output to a real spill file.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "b1.txt",
+        .data = "1/1 acp.test.AcpAdapter...OK\nAll 1 tests passed.\n",
+    });
+    const spill_path = try tmp.dir.realPathFileAlloc(testing.io, "b1.txt", arena);
+    const spill_json = try std.json.Stringify.valueAlloc(arena, .{
+        .job = "b1",
+        .state = "ended",
+        .exit = @as(i64, 0),
+        .ms = @as(i64, 1200),
+        .spill = spill_path,
+    }, .{});
+
+    try record_bash_verification(
+        arena,
+        &r1,
+        "{\"command\":\"zig build test_server_unit -Dfixtures=false -Dfilter=AcpAdapter\"," ++
+            "\"background\":true}",
+        .{ .text = "", .details_json = "{\"job\":\"b1\",\"state\":\"running\",\"exit\":-1}" },
+    );
+    try testing.expectEqual(@as(usize, 0), rec.count);
+
+    // Tree changes to tree-b before polling: record keeps start-time tree-a and parses spill.
+    rec.tree_state = "tree-b";
+    var r2: Runner = .{ .arena = arena, .catalog = empty_catalog, .tools = &.{}, .options = opts };
+    try record_bash_verification(
+        arena,
+        &r2,
+        "{\"job\":\"b1\",\"wait\":120}",
+        .{ .text = "[job b1 · exit 0 · 1.2s]", .details_json = spill_json },
+    );
+    try testing.expectEqual(@as(usize, 1), rec.count);
+    try testing.expectEqual(red_green.Kind.tests, rec.last_kind);
+    try testing.expectEqualStrings(
+        "zig build test_server_unit -Dfixtures=false -Dfilter=AcpAdapter",
+        rec.last_cmd[0..rec.last_cmd_len],
+    );
+    try testing.expectEqualStrings("tree-a", rec.last_state[0..rec.last_state_len]);
+    try testing.expectEqualStrings("AcpAdapter", rec.last_name[0..rec.last_name_len]);
+    try testing.expectEqual(@as(u32, 1), rec.last_passed);
+    try testing.expectEqual(@as(i64, 0), rec.last_exit);
+    try testing.expect(rec.last_ok);
+
+    // Subsequent status_only poll of b1 does not double-record.
+    try record_bash_verification(
+        arena,
+        &r2,
+        "{\"job\":\"b1\",\"status_only\":true}",
+        .{ .text = "", .details_json = spill_json },
+    );
+    try testing.expectEqual(@as(usize, 1), rec.count);
+
+    // Foreground command auto-promoted (>45s) to b2 on tree-b, observed via wait_for (status_only).
+    try record_bash_verification(
+        arena,
+        &r1,
+        "{\"command\":\"zig build check\"}",
+        .{
+            .text = "",
+            .details_json = "{\"job\":\"b2\",\"state\":\"running\",\"exit\":-1,\"ms\":45000}",
+        },
+    );
+    rec.tree_state = "tree-c";
+    try record_bash_verification(
+        arena,
+        &r2,
+        "{\"job\":\"b2\",\"status_only\":true}",
+        .{
+            .text = "",
+            .details_json = "{\"job\":\"b2\",\"state\":\"ended\",\"exit\":0,\"ms\":61000}",
+        },
+    );
+    try testing.expectEqual(@as(usize, 2), rec.count);
+    try testing.expectEqual(red_green.Kind.check, rec.last_kind);
+    try testing.expectEqualStrings("zig build check", rec.last_cmd[0..rec.last_cmd_len]);
+    try testing.expectEqualStrings("tree-b", rec.last_state[0..rec.last_state_len]);
+    try testing.expect(rec.last_ok);
+
+    // No-match test_server_unit filter (exit 1) and zero-test zig test (exit 0) are NOT recorded.
+    try record_bash_verification(
+        arena,
+        &r2,
+        "{\"command\":\"zig build test_server_unit -Dfixtures=false -Dfilter=known_command\"}",
+        .{
+            .text = "error: no selected test matches \"known_command\"\n",
+            .details_json = "{\"exit\":1,\"ms\":500}",
+        },
+    );
+    try record_bash_verification(
+        arena,
+        &r2,
+        "{\"command\":\"zig test server/src/clock.zig --test-filter missing\"}",
+        .{
+            .text = "All 0 tests passed.\n",
+            .details_json = "{\"exit\":0,\"ms\":200}",
+        },
+    );
+    try testing.expectEqual(@as(usize, 2), rec.count);
+
+    // Killed job is removed and never recorded.
+    try record_bash_verification(
+        arena,
+        &r1,
+        "{\"command\":\"zig build check\",\"background\":true}",
+        .{ .text = "", .details_json = "{\"job\":\"b3\",\"state\":\"running\",\"exit\":-1}" },
+    );
+    try testing.expectEqual(@as(usize, 1), store.job_commands.count());
+    try record_bash_verification(
+        arena,
+        &r2,
+        "{\"job\":\"b3\",\"wait\":5}",
+        .{
+            .text = "",
+            .details_json = "{\"job\":\"b3\",\"state\":\"ended\",\"exit\":137,\"killed\":\"timeout\"}",
+        },
+    );
+    try testing.expectEqual(@as(usize, 0), store.job_commands.count());
+    try testing.expectEqual(@as(usize, 2), rec.count);
+
+    // FIFO eviction at JOB_COMMANDS_MAX keeps the newest job and evicts the oldest cleanly.
+    for (0..JOB_COMMANDS_MAX + 1) |idx| {
+        const jid = try std.fmt.allocPrint(arena, "cap{d}", .{idx});
+        try remember_job_command(&r1, jid, "zig build check", "tree-cap");
+    }
+    try testing.expectEqual(JOB_COMMANDS_MAX, store.job_commands.count());
+    try testing.expect((try take_job_command(&r2, arena, "cap0")) == null);
+    const newest = (try take_job_command(&r2, arena, "cap256")).?;
+    try testing.expectEqualStrings("zig build check", newest.cmd);
+    try testing.expectEqualStrings("tree-cap", newest.state);
 }
