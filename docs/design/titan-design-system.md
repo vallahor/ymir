@@ -264,7 +264,7 @@ pub const SemanticTokens = struct {
     typography: std.EnumArray(TypeRole, TypeRoleSpec),
     elevation: std.EnumArray(ElevationToken, Shadow),
     motion: std.EnumArray(MotionRole, MotionCurve),
-    /// Base 1.0 rem size passed into `levi.LayoutContext.rem_px` (`docs/design/levi.md` §1.4).
+    /// Base 1.0 rem size passed into `levi.LayoutEnv.rem_px` (`docs/design/levi.md` §1.4).
     rem_px: f32 = 16.0,
 };
 ```
@@ -368,7 +368,6 @@ Themes are plain data files loadable at runtime (`.json` for user/third-party th
     }
   }
 }
-```
 ```
 
 #### Validation, Limits & Deterministic Fallback
@@ -871,12 +870,20 @@ Rather than requiring verbose `EnumArray` construction at call sites, `titan.Par
 /// Generates a struct with one `?StylePatch(ExtraColorRole)` field per variant of `Part` (all default `null`),
 /// e.g. `.parts = .{ .root = .{ .radius = .full }, .label = .{ .text_color = .{ .core = .accent_fg } } }`.
 pub fn PartOverrides(comptime ExtraColorRole: type, comptime Part: type) type {
-    return std.enums.EnumFieldStruct(Part, ?StylePatch(ExtraColorRole), null);
+    return std.enums.EnumFieldStruct(
+        Part,
+        ?StylePatch(ExtraColorRole),
+        @as(?StylePatch(ExtraColorRole), null),
+    );
 }
 
 /// Companion helper generating one `?Slot(Cx, Part)` field per variant of `Part` (all default `null`).
 pub fn PartSlots(comptime Cx: type, comptime Part: type) type {
-    return std.enums.EnumFieldStruct(Part, ?Slot(Cx, Part), null);
+    return std.enums.EnumFieldStruct(
+        Part,
+        ?Slot(Cx, Part),
+        @as(?Slot(Cx, Part), null),
+    );
 }
 
 /// Metadata passed into a caller-supplied slot renderer so custom content matches
@@ -994,11 +1001,15 @@ pub fn Button(comptime Spec: type) type {
         pub const Part = ButtonPart;
         pub const Parts = titan.PartOverrides(Spec.ExtraColorRole, Part);
         pub const Slots = titan.PartSlots(Cx, Part);
-        pub const Response = struct {
-            id: Id,
-            pressed: bool,
-            secondary_pressed: bool,
-            state: InteractionState,
+        pub const Response = union(enum) {
+            none,
+            hovered: Id,
+            pressed: Id,
+            secondary_pressed: Id,
+
+            pub fn is_pressed(self: @This()) bool {
+                return self == .pressed;
+            }
         };
         pub const Options = struct {
             key: Key = .none,
@@ -1080,12 +1091,10 @@ pub fn Button(comptime Spec: type) type {
                 }
             }
 
-            return .{
-                .id = id,
-                .pressed = outcome.pressed,
-                .secondary_pressed = outcome.secondary_pressed,
-                .state = outcome.state,
-            };
+            if (outcome.pressed) return .{ .pressed = id };
+            if (outcome.secondary_pressed) return .{ .secondary_pressed = id };
+            if (outcome.state.hovered) return .{ .hovered = id };
+            return .none;
         }
     };
 }
@@ -1122,10 +1131,14 @@ pub const TypeId = usize;
 
 pub fn type_id(comptime T: type) TypeId {
     const Marker = struct {
+        // Capturing T prevents Zig >= 0.12 from interning Marker across distinct types.
+        pub const Target = T;
         var tag: u8 = 0;
     };
+    comptime _ = Marker.Target;
     return @intFromPtr(&Marker.tag);
 }
+// Required WP8 unit test: assert type_id(A) != type_id(B) for distinct same-size structs and anonymous types.
 
 /// Unique key for one piece of retained UI state.
 /// Two different types on the same element (e.g., `ScrollState` and `HoverAnim`)
@@ -1141,7 +1154,7 @@ pub const SlabTier = enum(u8) { small, medium };
 pub const StoreConfig = struct {
     small_slots_max: u32 = 2048,   // 64 B inline each  (128 KiB payload, align(16))
     medium_slots_max: u32 = 256,   // 256 B inline each (64 KiB payload, align(16))
-    keep_frames: u32 = 2,          // frames unseen before automatic eviction
+    keep_frames: u32 = 2,          // new default (supersedes legacy context.zig:75 default 0) before automatic eviction
 };
 ```
 
@@ -1246,7 +1259,7 @@ pub fn Overrides(comptime Spec: type) type {
 #### Runtime Representation, Multi-DS Safety & Performance
 - **Pre-merged top-of-stack frame with DS tagging:** Each frame on `core.override_stack[depth]` stores DS-neutral fields (`density`, `default_size`, `disabled`, `text_style`, `scope_hash: u64`) alongside a small fixed-size table of DS-tagged slots (`ds_entries: [4]DsOverrideSlot`, each carrying `ds_id: TypeId`, `theme_ptr: *const anyopaque`, and `default_button_variant_raw: ?u16`). Pushing an override copies the previous top frame (`~144 bytes`), updates DS-neutral fields, writes DS-typed fields under `ds_id = titan.type_id(Spec)`, and updates `scope_hash`. If two design systems share one `*titan.CoreContext` (e.g., `titan.ui` next to `YmirDS`), each `titan.Context(Spec)` matches strictly on `ds_id == titan.type_id(Spec)` so a stored variant or theme pointer is **never** misread across design systems.
 - **O(1) reads on every descendant:** Reading `cx.default_control_size()`, `cx.default_button_variant()`, `cx.inherited_text_style()`, or `cx.scope_disabled()` reads directly from `override_stack[depth - 1]` — never a full-depth stack walk.
-- **Theme-variant micro-cache & compilation timing:** `ThemeRegistry(Spec)` pre-allocates `BUILT = 4` fixed-size `CompiledTheme(Spec)` slots at initialization / theme load (0 heap allocations on compile). The primary `(theme_id, ThemeEnv)` and any registered preview environments (e.g., opposite appearance or toolbar density) are pre-warmed outside the frame loop on `set_theme` / `set_env`. If a scoped override requests an uncached `(theme_id, ThemeEnv)` for the first time inside a frame, `ThemeRegistry.get_or_compile` compiles into the LRU pre-allocated slot **in-place with 0 heap allocations** (recording a `theme_compiles` counter bump in `CoreContext.perf.recipe`) and serves all subsequent frames in O(1).
+- **Theme-variant micro-cache & frame-pinned compilation:** `ThemeRegistry(Spec)` pre-allocates `BUILT = 8` fixed-size `CompiledTheme(Spec)` slots at initialization / theme load (0 heap allocations on compile), each storing `pinned_frame: u64` and `active_refs: u16`. The primary `(theme_id, ThemeEnv)` and registered preview environments (e.g., opposite appearance or toolbar density) are pre-warmed outside the frame loop on `set_theme` / `set_env`. While an override scope holds a `theme_ptr` to slot `i`, `pinned_frame == frame_gen` (and `active_refs > 0`) pins slot `i` for the remainder of the frame so `get_or_compile` **never** evicts a slot still referenced by `cx.theme`, `override_stack`, or any active frame element. If a new `(theme_id, ThemeEnv)` misses mid-frame, `get_or_compile` compiles into an unpinned LRU slot (`pinned_frame != frame_gen`) in-place with 0 heap allocations (bumping `CoreContext.perf.recipe.theme_compiles`). If every slot is already pinned in the same frame, debug builds return `error.ThemeCacheFull` while release builds fall back deterministically to the enclosing pinned theme and record `theme_cache_overflow += 1`.
 - **Typed Domain Providers (eliminating L1 `SETTINGS_ROWS_MAX`):** `ctx.push_provider(T, ptr)` / `ctx.get_provider(T) -> ?*const T` stores up to `MAX_PROVIDERS = 16` `(type_id: TypeId, ptr: *const anyopaque)` entries in a stack frame on `CoreContext` using the same collision-free `TypeId` (§7.2). L4 `SettingsSection` pushes `*const SettingsSectionScope`, completely removing Ymir's `settings_row_depth` and `settings_row_titles` from L1 `ui/ymui/context.zig`.
 - **Layer 3 `titan.cached` Coherence:** `scope_hash` is folded into the Layer 3 cache key alongside `theme_version` and `inherited_text_style_hash` (`docs/design/levi.md` §5.3). Rendering the exact same component inside a `.compact` toolbar and a `.comfortable` dialog hits separate, valid cache entries automatically.
 - **GUI & TUI Parity:** Because `CompiledTheme` holds unit-resolved tokens for the active `ThemeEnv.unit` (`.pixel` or `.cell`), scoped overrides behave identically on `ymir-gui` and `ymir` TUI with no frontend-specific branching.
@@ -1561,11 +1574,9 @@ pub const ActionCard = struct {
         slots: Slots = .{},
     };
 
-    pub const Response = struct {
-        id: titan.Id,
-        armed: bool,
-        confirmed: bool,
-        confirm_count: u32,
+    pub const Response = union(enum) {
+        idle: struct { id: titan.Id, armed: bool, confirm_count: u32 },
+        confirmed: struct { id: titan.Id, confirm_count: u32 },
     };
 
     pub fn render(
@@ -1629,7 +1640,7 @@ pub const ActionCard = struct {
                         .root = .{ .pad_x = .{ .token = .lg } },
                     },
                 });
-                if (btn_res.pressed) {
+                if (btn_res.is_pressed()) {
                     confirmed = true;
                     state.confirm_count += 1;
                     state.armed = false;
@@ -1637,12 +1648,14 @@ pub const ActionCard = struct {
             }
         }
 
-        return .{
+        if (confirmed) {
+            return .{ .confirmed = .{ .id = id, .confirm_count = state.confirm_count } };
+        }
+        return .{ .idle = .{
             .id = id,
             .armed = state.armed,
-            .confirmed = confirmed,
             .confirm_count = state.confirm_count,
-        };
+        } };
     }
 };
 ```
