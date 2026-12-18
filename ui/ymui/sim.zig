@@ -219,6 +219,7 @@ pub const InputDriver = struct {
             },
             .ime_commit => |bytes| {
                 // The composition ends, then the committed text comes as typed keys.
+                if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
                 try driver.push(gpa, .{ .compose = .{ .text = .empty } });
                 try driver.type_utf8(gpa, bytes);
             },

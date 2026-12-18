@@ -120,6 +120,7 @@ pub fn TestHarness(comptime App: type) type {
         fired: std.ArrayList(clock.Task),
 
         pub fn init(gpa: Allocator, options: Options) Allocator.Error!Harness {
+            std.debug.assert(options.frame_ms > 0);
             const ctx = try Context.create(gpa, .{ .reduce_motion = options.reduce_motion });
             errdefer ctx.destroy(gpa);
             var scheduler: clock.TestScheduler = try .init(gpa, options.scheduler);
@@ -408,6 +409,8 @@ pub fn TestHarness(comptime App: type) type {
                 const due_ns = ms *| NS_PER_MS;
                 h.wake_task = try h.sim.scheduler.schedule_at(.frame_wake, due_ns, .high, 0);
             }
+            // A failed capture must not leave slices into the reset arena.
+            h.snapshot = .empty;
             _ = h.snapshot_arena.reset(.retain_capacity);
             h.snapshot = try .capture(h.snapshot_arena.allocator(), f, h.ctx);
         }

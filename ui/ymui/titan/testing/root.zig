@@ -282,6 +282,28 @@ test "oracle: a warm context and a cold one draw the same frame" {
     const result = oracle.expect_equivalent(warm_capture, changed, .{}, &d);
     try std.testing.expectError(error.OracleMismatch, result);
     try std.testing.expect(d.failures > 0);
+    // A stale payload (same kind, box and user data; other color) is a mismatch too.
+    const stale_commands = try gpa.dupe(ymui.command.Command, a.commands);
+    defer gpa.free(stale_commands);
+    var text_index: ?usize = null;
+    for (stale_commands, 0..) |*item, index| {
+        switch (item.kind) {
+            .text => |*payload| {
+                payload.color.r +%= 1;
+                text_index = index;
+                break;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(text_index != null);
+    var stale = a;
+    stale.commands = stale_commands;
+    var stale_diag: Diagnostics = .{};
+    const stale_result = oracle.expect_damage_equivalent(gpa, &a, &stale, everything, &stale_diag);
+    try std.testing.expectError(error.OracleMismatch, stale_result);
+    try std.testing.expectEqual(1, stale_diag.failures);
+    try std.testing.expect(std.mem.find(u8, stale_diag.message(), "command[") != null);
 
     const Case = struct { value: u32 };
     const Table = oracle.ConformanceTable(Case, error{CaseFailed});

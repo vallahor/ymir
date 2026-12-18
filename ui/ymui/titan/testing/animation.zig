@@ -72,7 +72,7 @@ pub fn expect_duration(
     const start = t.samples[0].t_ms;
     const took = t.settle_ms(epsilon) - start;
     const low = expected_ms -| tolerance_ms;
-    if (took >= low and took <= expected_ms + tolerance_ms) return;
+    if (took >= low and took <= expected_ms +| tolerance_ms) return;
     diag.mismatch(PATH, .duration, .{ .integer = expected_ms }, .{ .integer = took });
     return error.AnimationMismatch;
 }
@@ -109,8 +109,13 @@ pub const IdleReport = struct {
 
 /// A settled app draws no frame: no wakeups, no refresh, no frame wake.
 pub fn expect_idle(report: IdleReport, diag: *Diagnostics) Error!void {
-    if (report.wakeups == 0 and !report.refresh_pending and !report.wake_pending) return;
-    diag.mismatch("app", .wakeups, .{ .integer = 0 }, .{ .integer = report.wakeups });
+    if (report.wakeups != 0) {
+        diag.mismatch("app", .wakeups, .{ .integer = 0 }, .{ .integer = report.wakeups });
+    } else if (report.refresh_pending) {
+        diag.mismatch("app refresh", .settle, .{ .boolean = false }, .{ .boolean = true });
+    } else if (report.wake_pending) {
+        diag.mismatch("app frame wake", .settle, .{ .boolean = false }, .{ .boolean = true });
+    } else return;
     return error.NotIdle;
 }
 

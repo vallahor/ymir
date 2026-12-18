@@ -91,19 +91,121 @@ fn expect_commands(
         return error.OracleMismatch;
     }
     for (a, b, 0..) |*x, *y, index| {
-        const same_shape = std.meta.activeTag(x.kind) == std.meta.activeTag(y.kind) and
-            std.meta.eql(x.box, y.box) and x.z == y.z;
-        const same_data = same_user_data(frame_a, frame_b, x, y);
-        if (same_shape and same_data) continue;
+        if (same_command(frame_a, frame_b, x, y)) continue;
         var path_buffer: [48]u8 = undefined;
         const path = std.mem.print(&path_buffer, "command[{d}]", .{index}) catch "command";
-        const expected: diagnostics.Value = .{ .text = @tagName(x.kind) };
-        diag.mismatch(path, .commands, expected, .{ .text = @tagName(y.kind) });
-        if (same_shape) {
-            diag.mismatch(path, .commands, .{ .text = "user data" }, .{ .text = "other" });
-        }
+        report_command(diag, path, frame_a, frame_b, x, y);
         return error.OracleMismatch;
     }
+}
+
+fn same_command(fa: *const Frame, fb: *const Frame, x: *const Command, y: *const Command) bool {
+    return std.meta.eql(x.box, y.box) and x.z == y.z and
+        same_kind(fa, fb, x.kind, y.kind) and same_user_data(fa, fb, x, y);
+}
+
+/// Names the first difference: the kind, the box, the layer, the payload or the user data.
+fn report_command(
+    diag: *Diagnostics,
+    path: []const u8,
+    fa: *const Frame,
+    fb: *const Frame,
+    x: *const Command,
+    y: *const Command,
+) void {
+    const tag_x = std.meta.activeTag(x.kind);
+    const tag_y = std.meta.activeTag(y.kind);
+    if (tag_x != tag_y) {
+        diag.mismatch(path, .commands, .{ .text = @tagName(tag_x) }, .{ .text = @tagName(tag_y) });
+    } else if (!std.meta.eql(x.box, y.box)) {
+        diag.mismatch(path, .commands, .{ .rect = x.box }, .{ .rect = y.box });
+    } else if (x.z != y.z) {
+        diag.mismatch(path, .commands, .{ .integer = x.z }, .{ .integer = y.z });
+    } else if (!same_kind(fa, fb, x.kind, y.kind)) {
+        switch (x.kind) {
+            .text => |p| diag.mismatch(
+                path,
+                .commands,
+                .{ .text = fa.bytes(p.text) },
+                .{ .text = fb.bytes(y.kind.text.text) },
+            ),
+            else => diag.mismatch(
+                path,
+                .commands,
+                .{ .text = @tagName(tag_x) },
+                .{ .text = "other payload" },
+            ),
+        }
+    } else {
+        diag.mismatch(path, .commands, .{ .text = "same user data" }, .{ .text = "other" });
+    }
+}
+
+/// The payloads match: colors, radii, widths, flags, and the bytes and points that their
+/// spans and indices name (each frame resolves its own spans).
+fn same_kind(fa: *const Frame, fb: *const Frame, x: Command.Kind, y: Command.Kind) bool {
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+    switch (x) {
+        .text => |p| {
+            const q = y.text;
+            var p_rest = p;
+            p_rest.text = q.text;
+            if (!std.meta.eql(p_rest, q)) return false;
+            return std.mem.eql(u8, fa.bytes(p.text), fb.bytes(q.text));
+        },
+        .image => |p| return same_image(fa, fb, p, y.image),
+        .shape => |index| return same_shape(fa, fb, fa.shape(index), fb.shape(y.shape)),
+        .custom => |p| switch (p) {
+            .shimmer => |s| {
+                if (y.custom != .shimmer) return false;
+                const t = y.custom.shimmer;
+                var s_rest = s;
+                s_rest.text = t.text;
+                if (!std.meta.eql(s_rest, t)) return false;
+                return std.mem.eql(u8, fa.bytes(s.text), fb.bytes(t.text));
+            },
+            .color, .popup_shadow, .composer_hill => return std.meta.eql(x, y),
+        },
+        .rectangle,
+        .border,
+        .scissor_start,
+        .scissor_end,
+        .overlay_start,
+        .overlay_end,
+        => return std.meta.eql(x, y),
+    }
+}
+
+fn same_image(
+    fa: *const Frame,
+    fb: *const Frame,
+    p: ymui.command.Image,
+    q: ymui.command.Image,
+) bool {
+    var p_rest = p;
+    if (p.fallback) |pf| {
+        const qf = q.fallback orelse return false;
+        if (!std.mem.eql(u8, fa.bytes(pf.text), fb.bytes(qf.text))) return false;
+        p_rest.fallback.?.text = qf.text;
+    }
+    return std.meta.eql(p_rest, q);
+}
+
+fn same_shape(
+    fa: *const Frame,
+    fb: *const Frame,
+    p: ymui.command.Shape,
+    q: ymui.command.Shape,
+) bool {
+    const pp = fa.points(p.points);
+    const qp = fb.points(q.points);
+    if (pp.len != qp.len) return false;
+    for (pp, qp) |m, n| {
+        if (!std.meta.eql(m, n)) return false;
+    }
+    var p_rest = p;
+    p_rest.points = q.points;
+    return std.meta.eql(p_rest, q);
 }
 
 fn same_user_data(fa: *const Frame, fb: *const Frame, x: *const Command, y: *const Command) bool {
@@ -169,14 +271,25 @@ fn expect_tab_stops(
         return error.OracleMismatch;
     }
     for (sa, sb, 0..) |x, y, index| {
-        if (x.id == y.id) continue;
-        diag.mismatch("tabs", .tab_stops, .{ .integer = @intCast(index) }, .{ .text = "other id" });
+        if (same_tab_stop(x, y)) continue;
+        diag.mismatch("tabs", .tab_stops, .{ .integer = @intCast(index) }, .{ .text = "other stop" });
+        return error.OracleMismatch;
+    }
+    if (a.tabs.visible != b.tabs.visible) {
+        const want: diagnostics.Value = .{ .boolean = a.tabs.visible };
+        diag.mismatch("tabs.visible", .tab_stops, want, .{ .boolean = b.tabs.visible });
         return error.OracleMismatch;
     }
     if (a.focus != b.focus) {
         diag.mismatch("focus", .focused, .{ .text = "same focus" }, .{ .text = "other focus" });
         return error.OracleMismatch;
     }
+}
+
+/// The id, the group path up to its depth and the trap that holds the stop.
+fn same_tab_stop(x: ymui.focus.TabStop, y: ymui.focus.TabStop) bool {
+    if (x.id != y.id or x.depth != y.depth or x.trap != y.trap) return false;
+    return std.mem.eql(u16, x.path[0..x.depth], y.path[0..y.depth]);
 }
 
 fn expect_a11y(
@@ -213,11 +326,23 @@ fn expect_a11y(
             diag.mismatch(path, .a11y, .{ .text = "same state" }, .{ .text = "other state" });
             return error.OracleMismatch;
         }
+        const parent_x = a.nodes[index].parent;
+        const parent_y = b.nodes[index].parent;
+        if (parent_x != parent_y) {
+            const want: diagnostics.Value = .{ .integer = node_index_value(parent_x) };
+            diag.mismatch(path, .a11y, want, .{ .integer = node_index_value(parent_y) });
+            return error.OracleMismatch;
+        }
         if (!std.meta.eql(x.rect, y.rect)) {
             diag.mismatch(path, .a11y, .{ .rect = x.rect }, .{ .rect = y.rect });
             return error.OracleMismatch;
         }
     }
+}
+/// The parent index, or -1 for none.
+fn node_index_value(index: query.NodeIndex) i64 {
+    if (index == .none) return -1;
+    return @backingInt(index);
 }
 
 fn count_mismatch(
