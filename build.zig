@@ -1480,7 +1480,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = .Debug,
     });
     lint_module.addAnonymousImport("owners", .{
-        .root_source_file = b.path("ui/ymui/kit/owners.zig"),
+        .root_source_file = b.path("ui/ymui/titan/controls/owners.zig"),
     });
     const lint = b.addRunArtifact(b.addExecutable(.{
         .name = "ui_lint",
@@ -1634,6 +1634,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .link_libc = true,
         .imports = &.{
             .{ .name = "ymui", .module = ymui },
+            .{ .name = "titan", .module = titan },
             .{ .name = "sdl", .module = sdl },
             .{ .name = "stb_truetype", .module = stb_truetype },
             .{ .name = "stb_png", .module = stb_png.module },
@@ -1882,6 +1883,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = opt.optimize,
         .imports = &.{
             .{ .name = "ymui", .module = ymui },
+            .{ .name = "titan", .module = titan },
             .{ .name = "gui", .module = gui },
         },
     });

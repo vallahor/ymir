@@ -428,8 +428,8 @@ test "cache oracle: L1, L1+L2, and L1+L2+L3 caches match cold pass on app, setti
         }
 
         // 2. Full Titan component gallery: cold vs warm across repeated frames.
-        var cold_gallery: ymui.gallery.Gallery = .{};
-        var warm_gallery: ymui.gallery.Gallery = .{};
+        var cold_gallery: titan.gallery.Gallery = .{};
+        var warm_gallery: titan.gallery.Gallery = .{};
         for (0..4) |step_i| {
             var snap_arena: std.heap.ArenaAllocator = .init(gpa);
             defer snap_arena.deinit();

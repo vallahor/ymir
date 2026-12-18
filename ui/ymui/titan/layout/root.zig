@@ -14,4 +14,6 @@ test {
     _ = List;
     _ = MeasuredList;
     _ = ScrollArea;
+    _ = @import("list_test.zig");
+    _ = @import("scroll_area_test.zig");
 }

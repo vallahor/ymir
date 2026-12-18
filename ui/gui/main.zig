@@ -26,6 +26,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const gui = @import("gui");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
 const oneshot = @import("oneshot");
@@ -113,7 +114,7 @@ fn run_gui(init: std.process.Init, err_out: *std.Io.Writer) !u8 {
     switch (options.mode) {
         .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
-            const screen = try gpa.create(ymui.gallery.Gallery);
+            const screen = try gpa.create(titan.gallery.Gallery);
             defer gpa.destroy(screen);
             screen.* = .{
                 .inspection_clock = init.io,
@@ -160,7 +161,7 @@ const Mode = enum { app, gallery, fixture, conformance, diff, headless };
 const Arguments = struct {
     mode: Mode = .app,
     /// The kit page of `--gallery --page NAME`.
-    page: ymui.GalleryKit.Page = .none,
+    page: titan.GalleryKit.Page = .none,
     frames_max: ?u32 = null,
     folder: []const u8 = ".",
     fixture: []const u8 = "",
@@ -282,7 +283,7 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                 },
                 .session => try options.set_startup(.{ .named = value }),
                 .page => {
-                    const page = std.meta.stringToEnum(ymui.GalleryKit.Page, value) orelse
+                    const page = std.meta.stringToEnum(titan.GalleryKit.Page, value) orelse
                         return error.Usage;
                     if (page == .none) return error.Usage;
                     options.page = page;
@@ -407,7 +408,7 @@ fn show(
         try renderer.init(gpa, io, window_options(title, options));
         renderer.hud.enabled = options.perf_hud;
         defer renderer.deinit();
-        if (@TypeOf(screen) == *ymui.gallery.Gallery) {
+        if (@TypeOf(screen) == *titan.gallery.Gallery) {
             try prepare_gallery_image(renderer, &screen.kit);
         }
         const ctx = try ymui.Context.create(gpa, options.display.context_options());
@@ -430,7 +431,7 @@ fn show(
     };
     const driver = try offscreen(gpa, io, title, options);
     defer close_offscreen(gpa, driver);
-    if (@TypeOf(screen) == *ymui.gallery.Gallery) {
+    if (@TypeOf(screen) == *titan.gallery.Gallery) {
         try prepare_gallery_image(&driver.inner, &screen.kit);
     }
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
@@ -458,7 +459,7 @@ fn show(
     return 0;
 }
 
-fn prepare_gallery_image(renderer: *Renderer, kit: *ymui.GalleryKit) !void {
+fn prepare_gallery_image(renderer: *Renderer, kit: *titan.GalleryKit) !void {
     if (kit.page != .images) return;
     const gpa = renderer.gpa;
     const colors = [3][4]u8{
@@ -607,10 +608,10 @@ fn conformance(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options:
     defer ctx.destroy(gpa);
     var trace: std.Io.Writer.Allocating = .init(gpa);
     defer trace.deinit();
-    try ymui.conformance.run_gallery(ctx, driver, &driver.script, &trace.writer);
-    const expected = ymui.conformance.gallery_trace;
+    try titan.conformance.run_gallery(ctx, driver, &driver.script, &trace.writer);
+    const expected = titan.conformance.gallery_trace;
     const size = .{ options.width, options.height, options.scale };
-    if (ymui.conformance.first_difference(expected, trace.written())) |line| {
+    if (titan.conformance.first_difference(expected, trace.written())) |line| {
         try out.print("conformance at {d}x{d} scale {d}: line {d} differs\n", size ++ .{line});
         try out.print("  expected: {s}\n  actual:   {s}\n", .{
             line_of(expected, line),
@@ -618,13 +619,13 @@ fn conformance(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options:
         });
         return 1;
     }
-    if (!std.mem.eql(u8, ymui.conformance.gallery_clipboard, driver.clipboard_text())) {
+    if (!std.mem.eql(u8, titan.conformance.gallery_clipboard, driver.clipboard_text())) {
         try out.print("conformance at {d}x{d} scale {d}: the clipboard differs: {f}\n", size ++ .{
             std.json.fmt(driver.clipboard_text(), .{}),
         });
         return 1;
     }
-    const steps = ymui.conformance.gallery_script.len;
+    const steps = titan.conformance.gallery_script.len;
     const message = "conformance at {d}x{d} scale {d}: {d} steps, " ++
         "the trace equals the cell trace\n";
     try out.print(message, size ++ .{steps});

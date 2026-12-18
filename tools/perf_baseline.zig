@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const gui = @import("gui");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_app = @import("ymir_app");
 const wire = @import("ymir_client").wire;
 
@@ -38,7 +39,7 @@ const SNAPSHOT_BYTES_MAX = 16 << 20;
 
 const Scene = union(enum) {
     app: *ymir_app.App,
-    gallery: *ymui.gallery.Gallery,
+    gallery: *titan.gallery.Gallery,
     flex,
 };
 
@@ -803,7 +804,7 @@ pub fn main(init: std.process.Init) !u8 {
     samples.* = .{};
     try bench.frames(.flex, MEASURED_FRAMES, samples);
     report.flex = summarize(samples);
-    var gallery: ymui.gallery.Gallery = .{};
+    var gallery: titan.gallery.Gallery = .{};
     try bench.frames(.{ .gallery = &gallery }, WARMUP_FRAMES, null);
     samples.* = .{};
     try bench.frames(.{ .gallery = &gallery }, MEASURED_FRAMES, samples);

@@ -113,7 +113,7 @@ fn scan(path: []const u8, src: [:0]const u8) Result {
     const app = std.mem.startsWith(u8, path, "app/");
     const app_screen = app and !std.mem.endsWith(u8, path, "_test.zig");
     const definitions = std.mem.eql(u8, path, "ymui/style.zig") or
-        std.mem.eql(u8, path, "ymui/kit/owners.zig");
+        std.mem.eql(u8, path, "ymui/titan/controls/owners.zig");
     var prev: [4]Word = @splat(.other);
     var tokens = std.zig.Tokenizer.init(src);
     var result: Result = .{};

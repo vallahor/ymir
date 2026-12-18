@@ -9,15 +9,11 @@ const context = @import("context.zig");
 const renderer = @import("renderer.zig");
 const event = @import("event.zig");
 const command = @import("command.zig");
-const gallery_file = @import("gallery.zig");
 const testing_file = @import("testing.zig");
 
 const Context = context.Context;
-const Gallery = gallery_file.Gallery;
 const Script = testing_file.Script;
 
-/// The trace of the gallery script with the cell metrics.
-pub const gallery_trace = @embedFile("testdata/gallery_script.txt");
 /// What the script copies to the clipboard.
 pub const gallery_clipboard = "one\ntwo\nthree";
 
@@ -72,14 +68,19 @@ fn push_step(script: *Script, ctx: *const Context, step: Step) !void {
 }
 
 /// Runs the gallery script on `r`, whose events come from `script` (a `Testing` or a
-/// `Driver`), and writes the trace.
-pub fn run_gallery(ctx: *Context, r: anytype, script: *Script, writer: *std.Io.Writer) !void {
-    var gallery: Gallery = .{};
-    _ = try testing_file.settle_frames(ctx, r, &gallery);
+/// `Driver`), against `gallery`, and writes the trace.
+pub fn run_gallery_view(
+    gallery: anytype,
+    ctx: *Context,
+    r: anytype,
+    script: *Script,
+    writer: *std.Io.Writer,
+) !void {
+    _ = try testing_file.settle_frames(ctx, r, gallery);
     for (gallery_script, 0..) |step, index| {
         try push_step(script, ctx, step);
-        _ = try testing_file.settle_frames(ctx, r, &gallery);
-        const frame = try renderer.run_frame(ctx, r, &gallery);
+        _ = try testing_file.settle_frames(ctx, r, gallery);
+        const frame = try renderer.run_frame(ctx, r, gallery);
         const focus = ctx.tag_of(ctx.focus) orelse "";
         const ring = ctx.tabs.visible;
         try writer.print("step {d} {t} focus={s} ring={}\n", .{ index, step, focus, ring });

@@ -73,7 +73,7 @@ const CheckboxApp = struct {
 
     pub fn run(app: *CheckboxApp, ctx: *Context) Error!void {
         _ = try ymui.component.column_begin(ctx, @src(), .{ .tag = "column" });
-        const toggled = try ymui.Checkbox.new(.none)
+        const toggled = try @import("../controls/checkbox.zig").new(.none)
             .label("Label")
             .checked(&app.checked)
             .tag("check")

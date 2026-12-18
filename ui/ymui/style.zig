@@ -131,6 +131,46 @@ pub const StyleId = enum(u8) {
     card,
 };
 
+/// Button visual variants mapped to `StyleId`.
+pub const ButtonVariant = enum(u8) {
+    /// The main action: the accent fill.
+    primary,
+    /// A framed button: the default.
+    secondary,
+    /// No fill until hovered.
+    subtle,
+    /// A destructive action.
+    danger,
+    /// A quiet button with a muted glyph.
+    icon,
+    /// An action in the text: accent text, underlined while hovered.
+    link,
+
+    pub fn style(variant: ButtonVariant) StyleId {
+        return switch (variant) {
+            .primary => .tinted,
+            .secondary => .filled,
+            .subtle => .subtle,
+            .danger => .danger,
+            .icon => .icon,
+            .link => .link,
+        };
+    }
+
+    /// The variant whose style is `style_id`; a style of no variant reads as secondary.
+    pub fn of(style_id: StyleId) ButtonVariant {
+        return switch (style_id) {
+            .tinted => .primary,
+            .filled => .secondary,
+            .subtle => .subtle,
+            .danger => .danger,
+            .icon => .icon,
+            .link => .link,
+            else => .secondary,
+        };
+    }
+};
+
 /// The looks of a style; a state that it does not name has no own look.
 fn looks(values: std.enums.EnumFieldStruct(State, Look, @as(?Look, .{}))) std.EnumArray(State, Look) {
     return .initDefault(@as(?Look, .{}), values);

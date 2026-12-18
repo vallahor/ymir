@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const paint = @import("paint.zig");
 const font = @import("font.zig");
 const settings = @import("settings.zig");
@@ -679,7 +680,7 @@ fn expect_forms_ink(text_part: FormsPart) !void {
     for ([_]f32{ 1, 2 }) |density| {
         const ctx = try ymui.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var kit: ymui.GalleryKit = .{ .page = .forms };
+        var kit: titan.GalleryKit = .{ .page = .forms };
         if (text_part == .value) {
             @memcpy(kit.forms_email[0..4], "name");
             kit.forms_email_len = 4;
@@ -775,22 +776,22 @@ fn expect_title_ink(
 fn title_ink_rows(ctx: *ymui.Context) !void {
     _ = try ymui.element.box_begin(ctx, @src(), .{ .width = .grow, .direction = .column });
     defer ctx.close();
-    _ = try ymui.Alert.new(.info).description("Entry only").icon(.info).show(ctx, @src());
+    _ = try titan.Alert.new(.info).description("Entry only").icon(.info).show(ctx, @src());
     _ = try ymui.list_item(ctx, @src(), "Lane title", .{ .icon = .file });
-    const sidebar = try ymui.sidebar_begin(ctx, @src(), .{ .height = .fit });
-    _ = try ymui.sidebar.sidebar_item(ctx, @src(), sidebar, "Rail title", .{ .icon = .folder });
-    ymui.sidebar_end(ctx);
-    var tree: ymui.trees.State = .{};
-    _ = try ymui.tree(ctx, @src(), &.{.{ .label = "Node title", .icon = .settings }}, &tree, .{});
-    var table: ymui.DataTable = undefined;
-    var state: ymui.DataTable.State = .{};
-    try ymui.data_table_begin(ctx, @src(), &table, &.{.{ .heading = "Entry" }}, &.{}, &state, .{
+    const sidebar = try titan.sidebar_begin(ctx, @src(), .{ .height = .fit });
+    _ = try titan.sidebar.sidebar_item(ctx, @src(), sidebar, "Rail title", .{ .icon = .folder });
+    titan.sidebar_end(ctx);
+    var tree: titan.trees.State = .{};
+    _ = try titan.tree(ctx, @src(), &.{.{ .label = "Node title", .icon = .settings }}, &tree, .{});
+    var table: titan.DataTable = undefined;
+    var state: titan.DataTable.State = .{};
+    try titan.data_table_begin(ctx, @src(), &table, &.{.{ .heading = "Entry" }}, &.{}, &state, .{
         .sort = .{ .column = 0, .direction = .ascending },
     });
     _ = try table.data_table_end(ctx);
     var open = true;
-    _ = try ymui.AlertDialog.new("Confirm\nBefore you close the window.")
-        .dialog(ymui.Dialog.new().width(220))
+    _ = try titan.AlertDialog.new("Confirm\nBefore you close the window.")
+        .dialog(titan.Dialog.new().width(220))
         .show(ctx, @src(), &open);
 }
 
@@ -812,7 +813,7 @@ test "gui paint: kit title icons share the first line ink middle at both densiti
             .measure = .of(&measure),
         };
         try ymui.context.begin(ctx, params);
-        var kit: ymui.GalleryKit = .{ .page = .structure };
+        var kit: titan.GalleryKit = .{ .page = .structure };
         try kit.run(ctx);
         const structure = try ymui.context.end(ctx);
         try expect_title_ink(&fixture, structure, measure.scale, "Unsaved changes", .triangle_alert);

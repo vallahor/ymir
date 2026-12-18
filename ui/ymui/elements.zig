@@ -27,8 +27,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const style_file = @import("style.zig");
 const scroll = @import("scroll.zig");
-const button_kit = @import("kit/button.zig");
-const tooltip_file = @import("kit/tooltip.zig");
+const tooltip_file = @import("layer.zig").tooltip;
 const view_file = @import("view.zig");
 const layer_file = @import("layer.zig");
 
@@ -631,7 +630,7 @@ pub const Element = enum(u32) {
         }
         return e;
     }
-    pub fn variant(e: Element, value: button_kit.Variant) Element {
+    pub fn variant(e: Element, value: style_file.ButtonVariant) Element {
         return e.style(value.style());
     }
     pub fn primary(e: Element) Element {

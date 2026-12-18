@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const bench_options = @import("bench_options");
 const gui = if (bench_options.has_gui) @import("gui") else struct {};
 
@@ -74,7 +75,7 @@ const Chips = struct {
     count: u32,
     clicks: u32 = 0,
     tick: u32 = 0,
-    list_state: ymui.components.MeasuredList.State = .{},
+    list_state: titan.MeasuredList.State = .{},
 
     const Cx = elements.Cx(Chips);
 
@@ -82,7 +83,7 @@ const Chips = struct {
         _ = try ymui.column_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
         // Both APIs name each chip by its label.
         for (chips.labels[0..chips.count]) |label| {
-            const clicked = try ymui.Button.wide(ctx, @src(), label, .{
+            const clicked = try titan.Button.wide(ctx, @src(), label, .{
                 .key = .{ .text = label },
                 .role = .small,
                 .variant = .subtle,
@@ -143,7 +144,7 @@ const Chips = struct {
     fn render_list(chips: *Chips, window: *elements.Window, cx: *Cx) Element {
         _ = window;
         _ = cx;
-        return ymui.components.MeasuredList.new(
+        return titan.MeasuredList.new(
             Chips,
             "list_measured",
             &chips.list_state,
