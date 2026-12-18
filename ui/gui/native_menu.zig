@@ -862,7 +862,9 @@ pub const Bridge = struct {
             bridge.linux_last_layout = null;
         }
         if (comptime builtin.os.tag == .macos) {
-            if (!bridge.headless) {
+            const should_clean_macos = bridge.backend == .macos_nsmenu and
+                !bridge.headless and !env_is_headless() and bridge.revision > 0;
+            if (should_clean_macos) {
                 if (MacosObjc.shared_application()) |app| {
                     if (MacosObjc.send_obj(app, "mainMenu")) |existing| {
                         MacosObjc.remove_managed_items(existing);

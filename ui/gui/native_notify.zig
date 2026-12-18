@@ -461,7 +461,7 @@ pub const Bridge = struct {
     /// Dispatches a `SendRequest` through the active platform backend (or headless guard).
     pub fn send(bridge: *Bridge, req: SendRequest) DispatchResult {
         return bridge.dispatch_with_tag(.{
-            .id = @fromBackingInt(@intCast(0)),
+            .id = .none,
             .severity = req.severity,
             .urgency = req.urgency,
             .title = req.title,
