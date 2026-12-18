@@ -34,6 +34,8 @@ pub const a11y_platform = @import("a11y_platform.zig");
 pub const UpdateCheck = @import("UpdateCheck.zig");
 pub const ScratchWatch = @import("ScratchWatch.zig");
 pub const dictation_state = @import("dictation_state.zig");
+pub const native_menu = @import("native_menu.zig");
+pub const native_notify = @import("native_notify.zig");
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
     _ = font;
@@ -73,4 +75,6 @@ test {
     _ = UpdateCheck;
     _ = ScratchWatch;
     _ = dictation_state;
+    _ = native_menu;
+    _ = native_notify;
 }

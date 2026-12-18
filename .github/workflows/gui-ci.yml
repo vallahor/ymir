@@ -1,0 +1,187 @@
+name: GUI Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ui/**"
+      - "tools/package_gui.zig"
+      - "build.zig"
+      - "build.zig.zon"
+      - ".github/workflows/gui-ci.yml"
+  pull_request:
+    paths:
+      - "ui/**"
+      - "tools/package_gui.zig"
+      - "build.zig"
+      - "build.zig.zon"
+      - ".github/workflows/gui-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: gui-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.18.0-dev.1829+2d368e17e
+  PACKAGE_VERSION: 0.1.0
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 (build, test, headless, package)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Type check server, TUI, GUI, and tools
+        run: zig build check -Dui=both
+
+      - name: Layer and doc checks
+        run: |
+          zig build layer_check
+          zig build doc_check
+
+      - name: Run GUI and tool unit tests
+        run: |
+          zig build gui_test -Dui=gui
+          zig build test_tools
+
+      - name: Run headless GUI scripts
+        run: zig build headless -Dui=gui
+
+      - name: Build release GUI binary
+        run: zig build gui -Dui=gui -Doptimize=ReleaseFast
+
+      - name: Package macOS .app bundle
+        run: >
+          zig build package_gui --
+          --os macos
+          --bin zig-out/bin/ymir-gui
+          --out zig-out/packages/macos
+          --version ${{ env.PACKAGE_VERSION }}
+
+      - name: Upload macOS package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ymir-gui-macos-arm64
+          path: zig-out/packages/macos
+
+  windows-x64:
+    name: Windows x64 (build, test, headless, package)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Type check GUI client
+        run: zig build check_clients -Dui=gui
+
+      - name: Build release GUI binary
+        run: zig build gui -Dui=gui -Doptimize=ReleaseFast
+
+      - name: Run GUI unit tests
+        run: zig build gui_test -Dui=gui
+
+      - name: Run headless GUI scripts
+        run: zig build headless -Dui=gui
+
+      - name: Package Windows ZIP and WiX manifest
+        run: >
+          zig build package_gui --
+          --os windows
+          --bin zig-out/bin/ymir-gui.exe
+          --out zig-out/packages/windows
+          --version ${{ env.PACKAGE_VERSION }}
+
+      - name: Upload Windows package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ymir-gui-windows-x64
+          path: zig-out/packages/windows
+
+  linux-x64:
+    name: Ubuntu 24.04 x64 (build, test, headless, package)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI and D-Bus dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            pkg-config \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxfixes-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libpulse-dev
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Type check GUI client
+        run: zig build check_clients -Dui=gui
+
+      - name: Build release GUI binary
+        run: zig build gui -Dui=gui -Doptimize=ReleaseFast
+
+      - name: Run GUI unit tests
+        run: zig build gui_test -Dui=gui
+
+      - name: Run headless GUI scripts under Xvfb
+        run: xvfb-run -a zig build headless -Dui=gui
+
+      - name: Package Linux AppDir and ustar tarball
+        run: >
+          zig build package_gui --
+          --os linux
+          --bin zig-out/bin/ymir-gui
+          --out zig-out/packages/linux
+          --version ${{ env.PACKAGE_VERSION }}
+
+      - name: Upload Linux package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ymir-gui-linux-x64
+          path: zig-out/packages/linux
+
+  cross-compile-check:
+    name: Cross-compile GUI client checks (Windows & Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cross-check x86_64-windows GUI client
+        run: zig build check_clients -Dui=gui -Dtarget=x86_64-windows
+
+      - name: Cross-check x86_64-linux-gnu GUI client
+        run: zig build check_clients -Dui=gui -Dtarget=x86_64-linux-gnu

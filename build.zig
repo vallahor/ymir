@@ -653,6 +653,14 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&b.addTest(.{ .root_module = module }).step);
         check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
+    const package_gui_run = b.addRunArtifact(tool_exe(b, "package_gui"));
+    package_gui_run.addPassthruArgs();
+    package_gui_run.setCwd(b.path("."));
+    package_gui_run.has_side_effects = true;
+    b.step(
+        "package_gui",
+        "Package ymir-gui for macOS, Windows, or Linux (flags after --)",
+    ).dependOn(&package_gui_run.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = ast_lint_mod,
     })).step);
@@ -2582,6 +2590,7 @@ const TOOL_ROOTS = [_][]const u8{
     "titan_index",
     "compare_scenes",
     "ui_inspect_mcp",
+    "package_gui",
 };
 const SQLITE_TOOLS = std.StaticStringMap(void).initComptime(.{
     .{ "hostlink_probe", {} },
