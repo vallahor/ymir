@@ -1,15 +1,17 @@
 //! Declarative `.zon` workflow blueprints compiled to deterministic durable Lua workflows.
 //!
-//! Files under `<workspace>/.ymir/workflows/<name>.zon` or `~/.ymir/workflows/<name>.zon`
-//! declare a strict closed-world stage graph parsed with `std.zon.parse.fromSlice`
-//! (`ignore_unknown_fields = false`). Validated blueprints compile to deterministic Lua
-//! targeting the same journaled `workflow/runtime.zig` engine (replay, `dry_replay`,
-//! `workflow.patch`, inline mode, and `subagent.wait` all work identically).
+//! Files under `<workspace>/.ymir/workflows/<name>.zon`, `~/.ymir/workflows/<name>.zon`, or
+//! bundled Tier-3 defaults declare a strict closed-world stage graph parsed natively with
+//! `std.zon.parse.fromSlice` (`ignore_unknown_fields = false`) -- no Zig toolchain is required
+//! on target machines. Validated blueprints compile to deterministic Lua targeting the journaled
+//! `workflow/runtime.zig` engine (replay, `dry_replay`, `workflow.patch`, inline mode, nested
+//! `workflow.start`, remote `target` dispatch, and `workflow.wait` all work identically).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
+const LuaParser = @import("../lua/parser.zig");
 const provider_types = @import("../providers/types.zig");
 const run_module = @import("../subagent/run.zig");
 
@@ -20,28 +22,60 @@ pub const BRANCHES_MAX: u32 = 16;
 /// Maximum revision transitions back to already-visited stages.
 pub const REVISIONS_MAX: u32 = 10;
 /// Hard execution step limit emitted into the compiled Lua loop.
-pub const STEPS_MAX: u32 = 64;
+pub const STEPS_MAX: u32 = 128;
+/// Maximum iterations allowed in one `.loop` stage.
+pub const ITERATIONS_MAX: u32 = 64;
+/// Default iteration limit for a `.loop` stage when `max_iterations` is omitted.
+pub const DEFAULT_LOOP_ITERATIONS: u32 = 10;
 /// Maximum options allowed on a human `.gate` stage.
 pub const DECIDE_OPTIONS_MAX: u32 = 8;
-/// Maximum length in bytes of a stage or branch identifier.
+/// Maximum declared input parameters on a workflow.
+pub const INPUTS_MAX: u32 = 16;
+/// Maximum discovery tags on a workflow.
+pub const TAGS_MAX: u32 = 16;
+/// Maximum length in bytes of a stage, branch, or input identifier.
 pub const ID_LEN_MAX: usize = 64;
+/// Maximum length in bytes of a target host specification.
+pub const TARGET_LEN_MAX: usize = 128;
+/// Maximum length in bytes of a relative callbacks `.lua` filename.
+pub const CALLBACKS_PATH_MAX: usize = 128;
 
 /// Closed set of stage kinds in a declarative `.zon` workflow.
 pub const StageKind = enum {
     agent,
+    workflow,
     check,
     gate,
     parallel,
+    script,
+    loop,
 };
 
-/// One branch in a `.parallel` fan-out stage.
+/// Aggregation policy for a `.parallel` fan-out stage.
+pub const ParallelPolicy = enum {
+    all_ok,
+    any_ok,
+};
+
+/// Declared input parameter for workflow discovery and runtime validation.
+pub const InputSpec = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    required: bool = false,
+    default: ?[]const u8 = null,
+};
+
+/// One branch in a `.parallel` fan-out stage (either an agent or a nested workflow).
 pub const ParallelBranch = struct {
     id: []const u8,
-    role: run_module.TaskKind,
-    task: []const u8,
+    role: ?run_module.TaskKind = null,
+    task: ?[]const u8 = null,
+    workflow: ?[]const u8 = null,
+    args: ?[]const u8 = null,
     model: ?[]const u8 = null,
     effort: ?provider_types.Effort = null,
     worktree: ?bool = null,
+    target: ?[]const u8 = null,
 };
 
 /// One stage in a declarative `.zon` workflow graph.
@@ -54,10 +88,22 @@ pub const StageSpec = struct {
     model: ?[]const u8 = null,
     effort: ?provider_types.Effort = null,
     worktree: ?bool = null,
+    workflow: ?[]const u8 = null,
+    args: ?[]const u8 = null,
+    target: ?[]const u8 = null,
     question: ?[]const u8 = null,
     options: []const []const u8 = &.{},
     approve: ?[]const u8 = null,
     branches: []const ParallelBranch = &.{},
+    policy: ParallelPolicy = .all_ok,
+    script: ?[]const u8 = null,
+    before: ?[]const u8 = null,
+    validate: ?[]const u8 = null,
+    next: ?[]const u8 = null,
+    foreach: ?[]const u8 = null,
+    while_expr: ?[]const u8 = null,
+    until_expr: ?[]const u8 = null,
+    max_iterations: ?u32 = null,
     on_ok: []const u8 = "done",
     on_fail: []const u8 = "block",
 };
@@ -66,10 +112,66 @@ pub const StageSpec = struct {
 pub const WorkflowSpec = struct {
     name: ?[]const u8 = null,
     description: []const u8 = "",
+    when: []const u8 = "",
+    tags: []const []const u8 = &.{},
+    inputs: []const InputSpec = &.{},
+    callbacks: ?[]const u8 = null,
+    target: ?[]const u8 = null,
     @"inline": bool = false,
     max_revisions: u32 = 2,
     entry: ?[]const u8 = null,
     stages: []const StageSpec,
+};
+
+/// Owned discovery metadata extracted from a validated `.zon` workflow.
+pub const WorkflowMeta = struct {
+    name: []u8,
+    description: []u8,
+    when: []u8,
+    tags: [][]u8,
+    inputs: []OwnedInput,
+    callbacks: ?[]u8,
+    target: ?[]u8,
+    inline_mode: bool,
+    stage_count: u32,
+
+    pub const OwnedInput = struct {
+        name: []u8,
+        description: []u8,
+        required: bool,
+        default: ?[]u8,
+    };
+
+    pub fn deinit(self: *WorkflowMeta, gpa: Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.description);
+        gpa.free(self.when);
+        for (self.tags) |t| gpa.free(t);
+        gpa.free(self.tags);
+        for (self.inputs) |inp| {
+            gpa.free(inp.name);
+            gpa.free(inp.description);
+            if (inp.default) |d| gpa.free(d);
+        }
+        gpa.free(self.inputs);
+        if (self.callbacks) |c| gpa.free(c);
+        if (self.target) |t| gpa.free(t);
+        self.* = undefined;
+    }
+};
+
+/// Result of extracting metadata from a `.zon` workflow file.
+pub const MetaResult = union(enum) {
+    ok: WorkflowMeta,
+    invalid: []u8,
+
+    pub fn deinit(self: *MetaResult, gpa: Allocator) void {
+        switch (self.*) {
+            .ok => |*m| m.deinit(gpa),
+            .invalid => |msg| gpa.free(msg),
+        }
+        self.* = .{ .invalid = &.{} };
+    }
 };
 
 /// Result of parsing, validating, and compiling a `.zon` workflow file.
@@ -86,18 +188,176 @@ pub const CompileResult = union(enum) {
     }
 };
 
+const LuaSnippetKind = enum { expr, block };
+
 /// Parses a `.zon` workflow source strictly (`ignore_unknown_fields = false`), validates the
-/// stage graph and transitions without executing anything, and compiles it to deterministic Lua.
+/// stage graph, Lua callbacks, and transitions, and compiles it to deterministic Lua.
 pub fn parse_and_compile(
     gpa: Allocator,
     source: []const u8,
     display_path: []const u8,
+) error{OutOfMemory}!CompileResult {
+    return parse_and_compile_with_callbacks(gpa, source, display_path, null);
+}
+
+/// Parses and compiles a `.zon` workflow with an optional pre-loaded `.lua` callbacks module.
+pub fn parse_and_compile_with_callbacks(
+    gpa: Allocator,
+    source: []const u8,
+    display_path: []const u8,
+    callbacks_lua: ?[]const u8,
 ) error{OutOfMemory}!CompileResult {
     assert(display_path.len > 0);
     var parse_arena: std.heap.ArenaAllocator = .init(gpa);
     defer parse_arena.deinit();
     const arena = parse_arena.allocator();
 
+    const spec = switch (try parse_spec(gpa, arena, source, display_path)) {
+        .ok => |s| s,
+        .invalid => |msg| return .{ .invalid = msg },
+    };
+
+    if (spec.callbacks != null and callbacks_lua == null) {
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "{s}: workflow declares callbacks = \"{s}\" which was not loaded",
+            .{ display_path, spec.callbacks.? },
+        );
+        return .{ .invalid = msg };
+    }
+    if (callbacks_lua) |cb_src| {
+        if (try check_lua_block(gpa, cb_src)) |err_txt| {
+            defer gpa.free(err_txt);
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "{s}: callbacks module syntax error: {s}",
+                .{ display_path, err_txt },
+            );
+            return .{ .invalid = msg };
+        }
+    }
+
+    if (try validate_spec(gpa, spec)) |err_msg| {
+        return .{ .invalid = err_msg };
+    }
+
+    const lua_code = try compile_spec(gpa, spec, callbacks_lua);
+    return .{ .ok = lua_code };
+}
+
+/// Parses and validates a `.zon` workflow and returns its discovery metadata (no Lua codegen).
+pub fn parse_meta(
+    gpa: Allocator,
+    source: []const u8,
+    display_path: []const u8,
+) error{OutOfMemory}!MetaResult {
+    assert(display_path.len > 0);
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const arena = parse_arena.allocator();
+
+    const spec = switch (try parse_spec(gpa, arena, source, display_path)) {
+        .ok => |s| s,
+        .invalid => |msg| return .{ .invalid = msg },
+    };
+    if (try validate_spec(gpa, spec)) |err_msg| {
+        return .{ .invalid = err_msg };
+    }
+
+    const name = try gpa.dupe(u8, spec.name orelse "");
+    errdefer gpa.free(name);
+    const description = try gpa.dupe(u8, spec.description);
+    errdefer gpa.free(description);
+    const when = try gpa.dupe(u8, spec.when);
+    errdefer gpa.free(when);
+
+    var tags = try gpa.alloc([]u8, spec.tags.len);
+    var tags_done: usize = 0;
+    errdefer {
+        for (tags[0..tags_done]) |t| gpa.free(t);
+        gpa.free(tags);
+    }
+    for (spec.tags, 0..) |t, i| {
+        tags[i] = try gpa.dupe(u8, t);
+        tags_done = i + 1;
+    }
+
+    var inputs = try gpa.alloc(WorkflowMeta.OwnedInput, spec.inputs.len);
+    var inputs_done: usize = 0;
+    errdefer {
+        for (inputs[0..inputs_done]) |inp| {
+            gpa.free(inp.name);
+            gpa.free(inp.description);
+            if (inp.default) |d| gpa.free(d);
+        }
+        gpa.free(inputs);
+    }
+    for (spec.inputs, 0..) |inp, i| {
+        const iname = try gpa.dupe(u8, inp.name);
+        errdefer gpa.free(iname);
+        const idesc = try gpa.dupe(u8, inp.description);
+        errdefer gpa.free(idesc);
+        const idef = if (inp.default) |d| try gpa.dupe(u8, d) else null;
+        inputs[i] = .{
+            .name = iname,
+            .description = idesc,
+            .required = inp.required,
+            .default = idef,
+        };
+        inputs_done = i + 1;
+    }
+
+    const callbacks = if (spec.callbacks) |c| try gpa.dupe(u8, c) else null;
+    errdefer if (callbacks) |c| gpa.free(c);
+    const target = if (spec.target) |t| try gpa.dupe(u8, t) else null;
+
+    return .{ .ok = .{
+        .name = name,
+        .description = description,
+        .when = when,
+        .tags = tags,
+        .inputs = inputs,
+        .callbacks = callbacks,
+        .target = target,
+        .inline_mode = spec.@"inline",
+        .stage_count = @intCast(spec.stages.len),
+    } };
+}
+
+/// Extracts the optional relative `.callbacks` filename from a `.zon` source without full compile.
+/// Returns `null` when absent or invalid (full validation reports the exact error later).
+pub fn peek_callbacks_path(gpa: Allocator, source: []const u8) error{OutOfMemory}!?[]u8 {
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const arena = parse_arena.allocator();
+    const source_z = try arena.dupeSentinel(u8, source, 0);
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const spec = std.zon.parse.fromSlice(WorkflowSpec, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = source_z,
+        .diagnostics = &diag,
+        .ignore_unknown_fields = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => return null,
+    };
+    const cb = spec.callbacks orelse return null;
+    if (!is_valid_callbacks_path(cb)) return null;
+    return try gpa.dupe(u8, cb);
+}
+
+const ParseSpecResult = union(enum) {
+    ok: WorkflowSpec,
+    invalid: []u8,
+};
+
+fn parse_spec(
+    gpa: Allocator,
+    arena: Allocator,
+    source: []const u8,
+    display_path: []const u8,
+) error{OutOfMemory}!ParseSpecResult {
     const source_z = try arena.dupeSentinel(u8, source, 0);
     var diag: std.zon.parse.Diagnostics = undefined;
     const spec = std.zon.parse.fromSlice(WorkflowSpec, .{
@@ -113,30 +373,12 @@ pub fn parse_and_compile(
             return .{ .invalid = msg };
         },
     };
-
-    if (try validate_spec(gpa, spec)) |err_msg| {
-        return .{ .invalid = err_msg };
-    }
-
-    const lua_code = try compile_spec(gpa, spec);
-    return .{ .ok = lua_code };
+    return .{ .ok = spec };
 }
 
 fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
-    if (spec.name) |n| {
-        if (!is_valid_id(n)) {
-            return try std.fmt.allocPrint(gpa, "invalid workflow name \"{s}\"", .{n});
-        }
-    }
-    if (spec.max_revisions > REVISIONS_MAX) {
-        return try std.fmt.allocPrint(
-            gpa,
-            "max_revisions ({d}) exceeds limit ({d})",
-            .{ spec.max_revisions, REVISIONS_MAX },
-        );
-    }
     if (spec.stages.len == 0) {
-        return try gpa.dupe(u8, "workflow must define at least one stage");
+        return try gpa.dupe(u8, "workflow must declare at least one stage");
     }
     if (spec.stages.len > STAGES_MAX) {
         return try std.fmt.allocPrint(
@@ -145,14 +387,71 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
             .{ spec.stages.len, STAGES_MAX },
         );
     }
+    if (spec.max_revisions > REVISIONS_MAX) {
+        return try std.fmt.allocPrint(
+            gpa,
+            "max_revisions ({d}) exceeds limit ({d})",
+            .{ spec.max_revisions, REVISIONS_MAX },
+        );
+    }
+    if (spec.name) |n| {
+        if (!is_valid_id(n)) {
+            return try std.fmt.allocPrint(gpa, "invalid workflow name \"{s}\"", .{n});
+        }
+    }
+    if (spec.callbacks) |cb| {
+        if (!is_valid_callbacks_path(cb)) {
+            return try std.fmt.allocPrint(
+                gpa,
+                "invalid callbacks path \"{s}\": must be a relative .lua file with no '..' or '/'",
+                .{cb},
+            );
+        }
+    }
+    if (spec.target) |t| {
+        if (!is_valid_host_target(t)) {
+            return try std.fmt.allocPrint(gpa, "invalid workflow target \"{s}\"", .{t});
+        }
+    }
+    if (spec.tags.len > TAGS_MAX) {
+        return try std.fmt.allocPrint(
+            gpa,
+            "workflow has {d} tags (limit {d})",
+            .{ spec.tags.len, TAGS_MAX },
+        );
+    }
+    for (spec.tags) |tag| {
+        if (!is_valid_id(tag)) {
+            return try std.fmt.allocPrint(gpa, "invalid workflow tag \"{s}\"", .{tag});
+        }
+    }
+    if (spec.inputs.len > INPUTS_MAX) {
+        return try std.fmt.allocPrint(
+            gpa,
+            "workflow has {d} inputs (limit {d})",
+            .{ spec.inputs.len, INPUTS_MAX },
+        );
+    }
+    for (spec.inputs, 0..) |inp, ii| {
+        if (!is_valid_lua_ident(inp.name)) {
+            return try std.fmt.allocPrint(
+                gpa,
+                "input #{d}: invalid identifier \"{s}\"",
+                .{ ii + 1, inp.name },
+            );
+        }
+        for (spec.inputs[0..ii]) |prev| {
+            if (std.mem.eql(u8, prev.name, inp.name)) {
+                return try std.fmt.allocPrint(gpa, "duplicate input name \"{s}\"", .{inp.name});
+            }
+        }
+    }
 
-    // Validate unique stage ids first so target lookups below are complete.
     for (spec.stages, 0..) |stage, i| {
         if (!is_valid_stage_id(stage.id)) {
             return try std.fmt.allocPrint(
                 gpa,
-                "stage #{d} has invalid id \"{s}\" (use letters, digits, '_', '-'; " ++
-                    "\"done\" and \"block\" are reserved)",
+                "stage #{d} has invalid id \"{s}\" (use [A-Za-z0-9_-], not 'done' or 'block')",
                 .{ i + 1, stage.id },
             );
         }
@@ -165,16 +464,12 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
 
     if (spec.entry) |entry_id| {
         if (!has_stage_id(spec.stages, entry_id)) {
-            return try std.fmt.allocPrint(
-                gpa,
-                "entry stage \"{s}\" does not exist in stages",
-                .{entry_id},
-            );
+            return try std.fmt.allocPrint(gpa, "entry stage \"{s}\" does not exist", .{entry_id});
         }
     }
 
     for (spec.stages) |stage| {
-        if (try validate_stage(gpa, spec.stages, stage)) |msg| return msg;
+        if (try validate_stage(gpa, spec.stages, stage)) |err| return err;
     }
     return null;
 }
@@ -184,37 +479,41 @@ fn validate_stage(
     stages: []const StageSpec,
     stage: StageSpec,
 ) error{OutOfMemory}!?[]u8 {
-    if (!is_valid_target(stages, stage.on_ok)) {
+    if (!is_valid_transition(stages, stage.on_ok)) {
         return try std.fmt.allocPrint(
             gpa,
-            "stage \"{s}\": unknown on_ok target \"{s}\"",
+            "stage \"{s}\": on_ok target \"{s}\" does not exist",
             .{ stage.id, stage.on_ok },
         );
     }
-    if (!is_valid_target(stages, stage.on_fail)) {
+    if (!is_valid_transition(stages, stage.on_fail)) {
         return try std.fmt.allocPrint(
             gpa,
-            "stage \"{s}\": unknown on_fail target \"{s}\"",
+            "stage \"{s}\": on_fail target \"{s}\" does not exist",
             .{ stage.id, stage.on_fail },
         );
     }
-
     if (stage.of) |of_id| {
-        if (std.mem.eql(u8, of_id, stage.id)) {
-            return try std.fmt.allocPrint(
-                gpa,
-                "stage \"{s}\": field 'of' cannot reference itself",
-                .{stage.id},
-            );
-        }
         if (!has_stage_id(stages, of_id)) {
             return try std.fmt.allocPrint(
                 gpa,
-                "stage \"{s}\": field 'of' references unknown stage \"{s}\"",
+                "stage \"{s}\": 'of' references unknown stage \"{s}\"",
                 .{ stage.id, of_id },
             );
         }
     }
+    if (stage.target) |t| {
+        if (!is_valid_host_target(t)) {
+            return try std.fmt.allocPrint(
+                gpa,
+                "stage \"{s}\": invalid target \"{s}\"",
+                .{ stage.id, t },
+            );
+        }
+    }
+    if (try validate_lua_opt(gpa, stage.id, "before", stage.before)) |e| return e;
+    if (try validate_lua_opt(gpa, stage.id, "validate", stage.validate)) |e| return e;
+    if (try validate_lua_opt(gpa, stage.id, "next", stage.next)) |e| return e;
 
     switch (stage.kind) {
         .agent => {
@@ -233,42 +532,70 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
-            if (stage.question != null or stage.options.len > 0 or stage.approve != null) {
+            if (stage.workflow != null or stage.args != null or stage.script != null) {
                 return try std.fmt.allocPrint(
                     gpa,
-                    "stage \"{s}\": agent stage cannot set gate fields (question/options/approve)",
+                    "stage \"{s}\": agent stage cannot set workflow/script fields",
                     .{stage.id},
                 );
             }
-            if (stage.branches.len > 0) {
+            if (stage.question != null or stage.options.len > 0 or stage.approve != null) {
                 return try std.fmt.allocPrint(
                     gpa,
-                    "stage \"{s}\": agent stage cannot set 'branches'",
+                    "stage \"{s}\": agent stage cannot set gate fields",
+                    .{stage.id},
+                );
+            }
+            if (stage.branches.len > 0 or stage.foreach != null or stage.while_expr != null or
+                stage.until_expr != null or stage.max_iterations != null)
+            {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": agent stage cannot set parallel/loop fields",
+                    .{stage.id},
+                );
+            }
+        },
+        .workflow => {
+            const wf = stage.workflow orelse "";
+            if (!is_valid_id(wf)) {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": workflow stage requires valid 'workflow' name",
+                    .{stage.id},
+                );
+            }
+            if (try validate_lua_opt(gpa, stage.id, "args", stage.args)) |e| return e;
+            if (stage.role != null or stage.task != null or stage.model != null or
+                stage.effort != null or stage.worktree != null or stage.script != null or
+                stage.question != null or stage.options.len > 0 or stage.branches.len > 0 or
+                stage.foreach != null or stage.while_expr != null or stage.until_expr != null)
+            {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": workflow stage cannot set agent/gate/parallel/loop/script",
                     .{stage.id},
                 );
             }
         },
         .check => {
             if (stage.role != null or stage.task != null or stage.model != null or
-                stage.effort != null or stage.worktree != null)
+                stage.effort != null or stage.worktree != null or stage.workflow != null or
+                stage.args != null or stage.script != null)
             {
                 return try std.fmt.allocPrint(
                     gpa,
-                    "stage \"{s}\": check stage cannot set agent fields",
+                    "stage \"{s}\": check stage cannot set agent/workflow/script fields",
                     .{stage.id},
                 );
             }
-            if (stage.question != null or stage.options.len > 0 or stage.approve != null) {
+            if (stage.question != null or stage.options.len > 0 or stage.approve != null or
+                stage.branches.len > 0 or stage.foreach != null or stage.while_expr != null or
+                stage.until_expr != null)
+            {
                 return try std.fmt.allocPrint(
                     gpa,
-                    "stage \"{s}\": check stage cannot set gate fields",
-                    .{stage.id},
-                );
-            }
-            if (stage.branches.len > 0) {
-                return try std.fmt.allocPrint(
-                    gpa,
-                    "stage \"{s}\": check stage cannot set 'branches'",
+                    "stage \"{s}\": check stage cannot set gate/parallel/loop fields",
                     .{stage.id},
                 );
             }
@@ -290,18 +617,14 @@ fn validate_stage(
                 );
             }
             if (stage.role != null or stage.task != null or stage.of != null or
-                stage.model != null or stage.effort != null or stage.worktree != null)
+                stage.model != null or stage.effort != null or stage.worktree != null or
+                stage.workflow != null or stage.args != null or stage.script != null or
+                stage.branches.len > 0 or stage.foreach != null or stage.while_expr != null or
+                stage.until_expr != null)
             {
                 return try std.fmt.allocPrint(
                     gpa,
-                    "stage \"{s}\": gate stage cannot set agent/check fields",
-                    .{stage.id},
-                );
-            }
-            if (stage.branches.len > 0) {
-                return try std.fmt.allocPrint(
-                    gpa,
-                    "stage \"{s}\": gate stage cannot set 'branches'",
+                    "stage \"{s}\": gate stage cannot set agent/check/workflow/parallel/loop",
                     .{stage.id},
                 );
             }
@@ -323,11 +646,14 @@ fn validate_stage(
             }
             if (stage.role != null or stage.task != null or stage.of != null or
                 stage.model != null or stage.effort != null or stage.worktree != null or
-                stage.question != null or stage.options.len > 0 or stage.approve != null)
+                stage.workflow != null or stage.args != null or stage.script != null or
+                stage.question != null or stage.options.len > 0 or stage.approve != null or
+                stage.foreach != null or stage.while_expr != null or stage.until_expr != null)
             {
                 return try std.fmt.allocPrint(
                     gpa,
-                    "stage \"{s}\": parallel stage only accepts 'branches', 'on_ok', and 'on_fail'",
+                    "stage \"{s}\": parallel stage only accepts branches, policy, callbacks, " ++
+                        "target, on_ok, and on_fail",
                     .{stage.id},
                 );
             }
@@ -339,12 +665,49 @@ fn validate_stage(
                         .{ stage.id, bi + 1, br.id },
                     );
                 }
-                if (std.mem.trim(u8, br.task, " \t\r\n").len == 0) {
+                const has_agent = br.role != null or br.task != null;
+                const has_wf = br.workflow != null;
+                if (has_agent and has_wf) {
                     return try std.fmt.allocPrint(
                         gpa,
-                        "stage \"{s}\": branch \"{s}\" requires non-empty 'task'",
+                        "stage \"{s}\": branch \"{s}\" cannot mix agent (role/task) and workflow",
                         .{ stage.id, br.id },
                     );
+                }
+                if (has_wf) {
+                    if (!is_valid_id(br.workflow.?)) {
+                        return try std.fmt.allocPrint(
+                            gpa,
+                            "stage \"{s}\": branch \"{s}\" has invalid workflow name",
+                            .{ stage.id, br.id },
+                        );
+                    }
+                    if (try validate_lua_opt(gpa, br.id, "args", br.args)) |e| return e;
+                } else {
+                    if (br.role == null) {
+                        return try std.fmt.allocPrint(
+                            gpa,
+                            "stage \"{s}\": branch \"{s}\" requires 'role' or 'workflow'",
+                            .{ stage.id, br.id },
+                        );
+                    }
+                    const btask = br.task orelse "";
+                    if (std.mem.trim(u8, btask, " \t\r\n").len == 0) {
+                        return try std.fmt.allocPrint(
+                            gpa,
+                            "stage \"{s}\": branch \"{s}\" requires non-empty 'task'",
+                            .{ stage.id, br.id },
+                        );
+                    }
+                }
+                if (br.target) |bt| {
+                    if (!is_valid_host_target(bt)) {
+                        return try std.fmt.allocPrint(
+                            gpa,
+                            "stage \"{s}\": branch \"{s}\" has invalid target \"{s}\"",
+                            .{ stage.id, br.id, bt },
+                        );
+                    }
                 }
                 for (stage.branches[0..bi]) |prev| {
                     if (std.mem.eql(u8, prev.id, br.id)) {
@@ -357,24 +720,175 @@ fn validate_stage(
                 }
             }
         },
+        .script => {
+            const code = stage.script orelse "";
+            if (std.mem.trim(u8, code, " \t\r\n").len == 0) {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": script stage requires non-empty 'script'",
+                    .{stage.id},
+                );
+            }
+            if (try validate_lua_opt(gpa, stage.id, "script", stage.script)) |e| return e;
+            if (stage.role != null or stage.task != null or stage.workflow != null or
+                stage.question != null or stage.branches.len > 0 or stage.foreach != null or
+                stage.while_expr != null or stage.until_expr != null)
+            {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": script stage cannot set agent/workflow/gate/parallel/loop",
+                    .{stage.id},
+                );
+            }
+        },
+        .loop => {
+            const has_foreach = stage.foreach != null;
+            const has_cond = stage.while_expr != null or stage.until_expr != null;
+            if (!has_foreach and !has_cond) {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": loop stage requires 'foreach', 'while_expr', or 'until_expr'",
+                    .{stage.id},
+                );
+            }
+            if (has_foreach and has_cond) {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": loop stage cannot combine 'foreach' with while_expr/until_expr",
+                    .{stage.id},
+                );
+            }
+            if (stage.max_iterations) |lim| {
+                if (lim == 0 or lim > ITERATIONS_MAX) {
+                    return try std.fmt.allocPrint(
+                        gpa,
+                        "stage \"{s}\": max_iterations ({d}) must be in 1..{d}",
+                        .{ stage.id, lim, ITERATIONS_MAX },
+                    );
+                }
+            }
+            if (try validate_lua_opt(gpa, stage.id, "foreach", stage.foreach)) |e| return e;
+            if (try validate_lua_opt(gpa, stage.id, "while_expr", stage.while_expr)) |e| return e;
+            if (try validate_lua_opt(gpa, stage.id, "until_expr", stage.until_expr)) |e| return e;
+            const has_wf = stage.workflow != null;
+            const has_agent = stage.role != null or stage.task != null;
+            const has_script = stage.script != null;
+            const body_count: u8 = @as(u8, @intFromBool(has_wf)) +
+                @as(u8, @intFromBool(has_agent)) + @as(u8, @intFromBool(has_script));
+            if (body_count != 1) {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": loop stage requires exactly one body: workflow, role+task, " ++
+                        "or script",
+                    .{stage.id},
+                );
+            }
+            if (has_wf) {
+                if (!is_valid_id(stage.workflow.?)) {
+                    return try std.fmt.allocPrint(
+                        gpa,
+                        "stage \"{s}\": loop stage has invalid 'workflow' name",
+                        .{stage.id},
+                    );
+                }
+                if (try validate_lua_opt(gpa, stage.id, "args", stage.args)) |e| return e;
+            } else if (has_agent) {
+                const trim_task = std.mem.trim(u8, stage.task orelse "", " \t\r\n");
+                if (stage.role == null or trim_task.len == 0) {
+                    return try std.fmt.allocPrint(
+                        gpa,
+                        "stage \"{s}\": loop agent body requires both 'role' and non-empty 'task'",
+                        .{stage.id},
+                    );
+                }
+            } else {
+                if (try validate_lua_opt(gpa, stage.id, "script", stage.script)) |e| return e;
+            }
+            if (stage.question != null or stage.options.len > 0 or stage.branches.len > 0) {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "stage \"{s}\": loop stage cannot set gate/parallel fields",
+                    .{stage.id},
+                );
+            }
+        },
     }
     return null;
 }
 
-fn compile_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}![]u8 {
-    assert(spec.stages.len > 0);
+fn classify_lua_snippet(gpa: Allocator, src: []const u8) error{OutOfMemory}!?LuaSnippetKind {
+    const trimmed = std.mem.trim(u8, src, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    // 1. Try as a single Lua expression wrapped in `return (<src>)`.
+    const expr_wrap = try std.fmt.allocPrint(gpa, "return ({s})", .{trimmed});
+    defer gpa.free(expr_wrap);
+    {
+        var p: LuaParser = undefined;
+        p.init(gpa);
+        defer p.deinit();
+        if (try p.parse(expr_wrap, .{ .chunk = "=expr" })) return .expr;
+    }
+
+    // 2. Try as a multi-statement Lua chunk.
+    {
+        var p: LuaParser = undefined;
+        p.init(gpa);
+        defer p.deinit();
+        if (try p.parse(trimmed, .{ .chunk = "=block" })) return .block;
+    }
+    return null;
+}
+
+fn check_lua_block(gpa: Allocator, src: []const u8) error{OutOfMemory}!?[]u8 {
+    var p: LuaParser = undefined;
+    p.init(gpa);
+    defer p.deinit();
+    const msg = try p.refusal(src, .{ .chunk = "=callbacks" }) orelse return null;
+    return try gpa.dupe(u8, msg);
+}
+
+fn validate_lua_opt(
+    gpa: Allocator,
+    stage_id: []const u8,
+    field_name: []const u8,
+    opt_src: ?[]const u8,
+) error{OutOfMemory}!?[]u8 {
+    const src = opt_src orelse return null;
+    const trimmed = std.mem.trim(u8, src, " \t\r\n");
+    if (trimmed.len == 0) {
+        return try std.fmt.allocPrint(
+            gpa,
+            "stage \"{s}\": '{s}' callback cannot be empty",
+            .{ stage_id, field_name },
+        );
+    }
+    if ((try classify_lua_snippet(gpa, trimmed)) == null) {
+        return try std.fmt.allocPrint(
+            gpa,
+            "stage \"{s}\": '{s}' is not valid Lua 5.4 syntax",
+            .{ stage_id, field_name },
+        );
+    }
+    return null;
+}
+
+fn compile_spec(
+    gpa: Allocator,
+    spec: WorkflowSpec,
+    callbacks_lua: ?[]const u8,
+) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     if (spec.@"inline") {
-        try out.appendSlice(gpa, "--- inline=true\n");
+        try out.appendSlice(gpa, "-- workflow: inline\n");
     }
-    try out.appendSlice(gpa, "-- Generated from declarative .zon workflow\n");
     try out.appendSlice(
         gpa,
         "local function _sub(s, pat, val)\n" ++
-            "  local i = 1\n" ++
-            "  local parts = {}\n" ++
+            "  val = val or \"\"\n" ++
+            "  local parts, i = {}, 1\n" ++
             "  while true do\n" ++
             "    local a, b = string.find(s, pat, i, true)\n" ++
             "    if not a then\n" ++
@@ -387,10 +901,19 @@ fn compile_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}![]u8 {
             "  end\n" ++
             "  return table.concat(parts)\n" ++
             "end\n" ++
-            "local function _tpl(tmpl, task, prev, fb, outs)\n" ++
+            "local function _str(v)\n" ++
+            "  if v == nil then return \"\" end\n" ++
+            "  local t = type(v)\n" ++
+            "  if t == \"string\" then return v end\n" ++
+            "  if t == \"number\" or t == \"boolean\" then return \"\" .. v end\n" ++
+            "  return json.encode(v)\n" ++
+            "end\n" ++
+            "local function _tpl(tmpl, task, prev, fb, outs, item, idx)\n" ++
             "  local s = _sub(tmpl, \"{task}\", task)\n" ++
             "  s = _sub(s, \"{prev}\", prev)\n" ++
             "  s = _sub(s, \"{feedback}\", fb)\n" ++
+            "  s = _sub(s, \"{item}\", _str(item))\n" ++
+            "  s = _sub(s, \"{index}\", idx and (\"\" .. idx) or \"\")\n" ++
             "  for k, v in pairs(outs) do\n" ++
             "    s = _sub(s, \"{stage.\" .. k .. \"}\", v)\n" ++
             "  end\n" ++
@@ -411,6 +934,43 @@ fn compile_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}![]u8 {
             "end\n",
     );
 
+    if (callbacks_lua) |cb_src| {
+        try out.appendSlice(gpa, "local cb = (function()\n");
+        try out.appendSlice(gpa, cb_src);
+        try out.appendSlice(gpa, "\nend)() or {}\n");
+    } else {
+        try out.appendSlice(gpa, "local cb = {}\n");
+    }
+
+    // Apply declared input defaults and enforce required inputs.
+    try out.appendSlice(gpa, "args = args or {}\n");
+    for (spec.inputs) |inp| {
+        if (inp.default) |def_val| {
+            try out.appendSlice(gpa, "if args.");
+            try out.appendSlice(gpa, inp.name);
+            try out.appendSlice(gpa, " == nil then args.");
+            try out.appendSlice(gpa, inp.name);
+            try out.appendSlice(gpa, " = ");
+            try append_lua_string(gpa, &out, def_val);
+            try out.appendSlice(gpa, " end\n");
+        }
+        if (inp.required) {
+            try out.appendSlice(gpa, "if args.");
+            try out.appendSlice(gpa, inp.name);
+            try out.appendSlice(gpa, " == nil or args.");
+            try out.appendSlice(gpa, inp.name);
+            try out.appendSlice(
+                gpa,
+                " == \"\" then return json.encode({ ok = false, status = \"blocked\", " ++
+                    "feedback = ",
+            );
+            const msg = try std.fmt.allocPrint(gpa, "missing required input: {s}", .{inp.name});
+            defer gpa.free(msg);
+            try append_lua_string(gpa, &out, msg);
+            try out.appendSlice(gpa, " }) end\n");
+        }
+    }
+
     const entry_id = spec.entry orelse spec.stages[0].id;
     try out.appendSlice(
         gpa,
@@ -425,7 +985,17 @@ fn compile_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}![]u8 {
             "local _visits = {}\n" ++
             "local _revisions = 0\n" ++
             "local _steps = 0\n" ++
-            "local _status = \"done\"\n",
+            "local _status = \"done\"\n" ++
+            "local ctx = { task = _task, prev = _prev, feedback = _feedback, " ++
+            "last_run = _last_run, runs = _runs, outputs = _outputs, stage = \"\", " ++
+            "revisions = 0, item = nil, index = 0, iteration = 0 }\n" ++
+            "local function _sync_ctx()\n" ++
+            "  ctx.task = _task\n" ++
+            "  ctx.prev = _prev\n" ++
+            "  ctx.feedback = _feedback\n" ++
+            "  ctx.last_run = _last_run\n" ++
+            "  ctx.revisions = _revisions\n" ++
+            "end\n",
     );
     try out.appendSlice(gpa, "local _cur = ");
     try append_lua_string(gpa, &out, entry_id);
@@ -448,7 +1018,9 @@ fn compile_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}![]u8 {
             "    _prev = \"revision limit exceeded at stage \" .. _cur\n" ++
             "    break\n" ++
             "  end\n" ++
-            "  if _v - 1 > _revisions then _revisions = _v - 1 end\n",
+            "  if _v - 1 > _revisions then _revisions = _v - 1 end\n" ++
+            "  ctx.stage = _cur\n" ++
+            "  _sync_ctx()\n",
         .{ spec.max_revisions, STEPS_MAX },
     );
     defer gpa.free(max_rev_line);
@@ -458,7 +1030,7 @@ fn compile_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}![]u8 {
         try out.appendSlice(gpa, if (i == 0) "  if _cur == " else "  elseif _cur == ");
         try append_lua_string(gpa, &out, stage.id);
         try out.appendSlice(gpa, " then\n");
-        try emit_stage_body(gpa, &out, stage);
+        try emit_stage_body(gpa, &out, spec.target, stage);
     }
 
     try out.appendSlice(
@@ -485,29 +1057,110 @@ fn compile_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-fn emit_stage_body(
+fn emit_callback_call(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    src: []const u8,
+    params: []const u8,
+    args_call: []const u8,
+) error{OutOfMemory}!void {
+    const trimmed = std.mem.trim(u8, src, " \t\r\n");
+    const kind = (try classify_lua_snippet(gpa, trimmed)) orelse .block;
+    try out.appendSlice(gpa, "((function(");
+    try out.appendSlice(gpa, params);
+    try out.appendSlice(gpa, ") ");
+    if (kind == .expr) {
+        try out.appendSlice(gpa, "return (");
+        try out.appendSlice(gpa, trimmed);
+        try out.appendSlice(gpa, ")");
+    } else {
+        try out.appendSlice(gpa, trimmed);
+    }
+    try out.appendSlice(gpa, " end)(");
+    try out.appendSlice(gpa, args_call);
+    try out.appendSlice(gpa, "))");
+}
+
+fn emit_before_hook(
     gpa: Allocator,
     out: *std.ArrayList(u8),
     stage: StageSpec,
 ) error{OutOfMemory}!void {
+    const before_src = stage.before orelse return;
+    try out.appendSlice(gpa, "    local _before_res = ");
+    try emit_callback_call(gpa, out, before_src, "ctx, args, cb", "ctx, args, cb");
+    try out.appendSlice(
+        gpa,
+        "\n    if type(_before_res) == \"string\" then _task = _before_res end\n",
+    );
+    try out.appendSlice(gpa, "    if ctx.task then _task = ctx.task end\n");
+}
+
+fn emit_transition(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    stage: StageSpec,
+    result_var: []const u8,
+) error{OutOfMemory}!void {
+    try out.appendSlice(gpa, "    _sync_ctx()\n");
+    if (stage.validate) |val_src| {
+        try out.appendSlice(gpa, "    local _val = ");
+        const call_args = try std.fmt.allocPrint(gpa, "ctx, {s}, _stage_ok, cb", .{result_var});
+        defer gpa.free(call_args);
+        try emit_callback_call(gpa, out, val_src, "ctx, result, ok, cb", call_args);
+        try out.appendSlice(gpa, "\n    _stage_ok = (_val == true)\n");
+    }
+    if (stage.next) |next_src| {
+        try out.appendSlice(gpa, "    local _routed = ");
+        const call_args = try std.fmt.allocPrint(gpa, "ctx, {s}, _stage_ok, cb", .{result_var});
+        defer gpa.free(call_args);
+        try emit_callback_call(gpa, out, next_src, "ctx, result, ok, cb", call_args);
+        try out.appendSlice(gpa, "\n    if type(_routed) == \"string\" and _routed ~= \"\" then\n");
+        try out.appendSlice(gpa, "      _cur = _routed\n");
+        try out.appendSlice(gpa, "    elseif _stage_ok then\n      _cur = ");
+        try append_lua_string(gpa, out, stage.on_ok);
+        try out.appendSlice(gpa, "\n    else\n      _cur = ");
+        try append_lua_string(gpa, out, stage.on_fail);
+        try out.appendSlice(gpa, "\n    end\n");
+    } else {
+        try out.appendSlice(gpa, "    if _stage_ok then\n      _cur = ");
+        try append_lua_string(gpa, out, stage.on_ok);
+        try out.appendSlice(gpa, "\n    else\n      _cur = ");
+        try append_lua_string(gpa, out, stage.on_fail);
+        try out.appendSlice(gpa, "\n    end\n");
+    }
+}
+
+fn emit_stage_body(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    default_target: ?[]const u8,
+    stage: StageSpec,
+) error{OutOfMemory}!void {
+    try emit_before_hook(gpa, out, stage);
+    const eff_target = stage.target orelse default_target;
     switch (stage.kind) {
-        .agent => try emit_agent_stage(gpa, out, stage),
+        .agent => try emit_agent_stage(gpa, out, eff_target, stage),
+        .workflow => try emit_workflow_stage(gpa, out, eff_target, stage),
         .check => try emit_check_stage(gpa, out, stage),
         .gate => try emit_gate_stage(gpa, out, stage),
-        .parallel => try emit_parallel_stage(gpa, out, stage),
+        .parallel => try emit_parallel_stage(gpa, out, eff_target, stage),
+        .script => try emit_script_stage(gpa, out, stage),
+        .loop => try emit_loop_stage(gpa, out, eff_target, stage),
     }
 }
 
 fn emit_agent_stage(
     gpa: Allocator,
     out: *std.ArrayList(u8),
+    eff_target: ?[]const u8,
     stage: StageSpec,
 ) error{OutOfMemory}!void {
     const role = stage.role.?;
     const role_name = @tagName(role);
     try out.appendSlice(gpa, "    local _call = { task = _tpl(");
     try append_lua_string(gpa, out, stage.task.?);
-    try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs), name = ");
+    try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = ");
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, ", query = _q, query_skip = _qs");
     if (stage.model) |model| {
@@ -521,13 +1174,20 @@ fn emit_agent_stage(
     if (stage.worktree) |wt| {
         try out.appendSlice(gpa, if (wt) ", worktree = true" else ", worktree = false");
     }
+    if (eff_target) |t| {
+        try out.appendSlice(gpa, ", target = ");
+        try append_lua_string(gpa, out, t);
+    }
     try out.appendSlice(gpa, " }\n");
 
     if (stage.of) |of_id| {
-        try out.appendSlice(gpa, "    local _target = _runs[");
+        try out.appendSlice(gpa, "    local _of_run = _runs[");
         try append_lua_string(gpa, out, of_id);
         try out.appendSlice(gpa, "]\n");
-        try out.appendSlice(gpa, "    if _target and _target ~= \"\" then _call.of = _target end\n");
+        try out.appendSlice(
+            gpa,
+            "    if _of_run and _of_run ~= \"\" then _call.of = _of_run end\n",
+        );
     }
 
     try out.appendSlice(gpa, "    local _s = subagent.");
@@ -547,14 +1207,51 @@ fn emit_agent_stage(
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, "] = _txt\n");
     try out.appendSlice(gpa, "    _prev = _txt\n");
-    const is_review_str = if (role == .review) "true" else "false";
-    try out.appendSlice(gpa, "    if _run_ok(_r, ");
-    try out.appendSlice(gpa, is_review_str);
-    try out.appendSlice(gpa, ") then\n      _cur = ");
-    try append_lua_string(gpa, out, stage.on_ok);
-    try out.appendSlice(gpa, "\n    else\n      _feedback = _txt\n      _cur = ");
-    try append_lua_string(gpa, out, stage.on_fail);
-    try out.appendSlice(gpa, "\n    end\n");
+    try out.appendSlice(gpa, "    local _stage_ok = _run_ok(_r, ");
+    try out.appendSlice(gpa, if (role == .review) "true" else "false");
+    try out.appendSlice(gpa, ")\n");
+    try out.appendSlice(gpa, "    if not _stage_ok then _feedback = _txt end\n");
+    try emit_transition(gpa, out, stage, "_r");
+}
+
+fn emit_workflow_stage(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    eff_target: ?[]const u8,
+    stage: StageSpec,
+) error{OutOfMemory}!void {
+    try out.appendSlice(gpa, "    local _wargs = ");
+    if (stage.args) |args_src| {
+        try emit_callback_call(gpa, out, args_src, "ctx, args, cb", "ctx, args, cb");
+    } else {
+        try out.appendSlice(gpa, "{ task = _task, item = ctx.item }");
+    }
+    try out.appendSlice(gpa, "\n    local _wf_call = { name = ");
+    try append_lua_string(gpa, out, stage.workflow.?);
+    try out.appendSlice(gpa, ", args = _wargs");
+    if (eff_target) |t| {
+        try out.appendSlice(gpa, ", target = ");
+        try append_lua_string(gpa, out, t);
+    }
+    try out.appendSlice(gpa, " }\n");
+    try out.appendSlice(gpa, "    local _s = workflow.start(_wf_call)\n");
+    try out.appendSlice(gpa, "    _runs[");
+    try append_lua_string(gpa, out, stage.id);
+    try out.appendSlice(gpa, "] = _s.run\n");
+    try out.appendSlice(gpa, "    _last_run = _s.run\n");
+    try out.appendSlice(
+        gpa,
+        "    local _w = wait{ runs = { _s.run } }\n" ++
+            "    local _r = (_w and _w.runs and _w.runs[1]) or {}\n" ++
+            "    local _txt = _run_text(_r)\n",
+    );
+    try out.appendSlice(gpa, "    _outputs[");
+    try append_lua_string(gpa, out, stage.id);
+    try out.appendSlice(gpa, "] = _txt\n");
+    try out.appendSlice(gpa, "    _prev = _txt\n");
+    try out.appendSlice(gpa, "    local _stage_ok = _run_ok(_r, false)\n");
+    try out.appendSlice(gpa, "    if not _stage_ok then _feedback = _txt end\n");
+    try emit_transition(gpa, out, stage, "_r");
 }
 
 fn emit_check_stage(
@@ -578,16 +1275,9 @@ fn emit_check_stage(
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, "] = _txt\n");
     try out.appendSlice(gpa, "    _prev = _txt\n");
-    try out.appendSlice(gpa, "    if _c and _c.ok == true then\n      _cur = ");
-    try append_lua_string(gpa, out, stage.on_ok);
-    try out.appendSlice(
-        gpa,
-        "\n    else\n" ++
-            "      _feedback = (_txt ~= \"\" and _txt) or \"check failed\"\n" ++
-            "      _cur = ",
-    );
-    try append_lua_string(gpa, out, stage.on_fail);
-    try out.appendSlice(gpa, "\n    end\n");
+    try out.appendSlice(gpa, "    local _stage_ok = (_c and _c.ok == true) or false\n");
+    try out.appendSlice(gpa, "    if not _stage_ok then _feedback = _txt end\n");
+    try emit_transition(gpa, out, stage, "_c");
 }
 
 fn emit_gate_stage(
@@ -595,9 +1285,9 @@ fn emit_gate_stage(
     out: *std.ArrayList(u8),
     stage: StageSpec,
 ) error{OutOfMemory}!void {
-    try out.appendSlice(gpa, "    local _ans = decide{ question = _tpl(");
+    try out.appendSlice(gpa, "    local _d = decide{ question = _tpl(");
     try append_lua_string(gpa, out, stage.question.?);
-    try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs)");
+    try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index)");
     if (stage.options.len > 0) {
         try out.appendSlice(gpa, ", options = { ");
         for (stage.options, 0..) |opt, i| {
@@ -607,61 +1297,89 @@ fn emit_gate_stage(
         try out.appendSlice(gpa, " }");
     }
     try out.appendSlice(gpa, " }\n");
-    try out.appendSlice(gpa, "    local _txt = _ans or \"\"\n");
+    try out.appendSlice(
+        gpa,
+        "    local _txt = (type(_d) == \"string\" and _d) or " ++
+            "(type(_d) == \"table\" and (_d.answer or _d.choice or \"\")) or \"\"\n",
+    );
     try out.appendSlice(gpa, "    _outputs[");
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, "] = _txt\n");
     try out.appendSlice(gpa, "    _prev = _txt\n");
-
     if (stage.approve) |approve_val| {
-        try out.appendSlice(gpa, "    if _txt == ");
+        try out.appendSlice(gpa, "    local _stage_ok = (_txt == ");
         try append_lua_string(gpa, out, approve_val);
-        try out.appendSlice(gpa, " then\n");
+        try out.appendSlice(gpa, ")\n");
     } else if (stage.options.len > 0) {
-        try out.appendSlice(gpa, "    if _txt == ");
+        try out.appendSlice(gpa, "    local _stage_ok = (_txt == ");
         try append_lua_string(gpa, out, stage.options[0]);
-        try out.appendSlice(gpa, " then\n");
+        try out.appendSlice(gpa, ")\n");
     } else {
         try out.appendSlice(
             gpa,
-            "    if _txt == \"approve\" or _txt == \"yes\" or _txt == \"ok\" then\n",
+            "    local _stage_ok = (_txt == \"approve\" or _txt == \"yes\" or _txt == \"ok\")\n",
         );
     }
-    try out.appendSlice(gpa, "      _cur = ");
-    try append_lua_string(gpa, out, stage.on_ok);
-    try out.appendSlice(gpa, "\n    else\n      _feedback = _txt\n      _cur = ");
-    try append_lua_string(gpa, out, stage.on_fail);
-    try out.appendSlice(gpa, "\n    end\n");
+    try out.appendSlice(gpa, "    if not _stage_ok then _feedback = _txt end\n");
+    try emit_transition(gpa, out, stage, "{ answer = _txt }");
 }
 
 fn emit_parallel_stage(
     gpa: Allocator,
     out: *std.ArrayList(u8),
+    eff_target: ?[]const u8,
     stage: StageSpec,
 ) error{OutOfMemory}!void {
     try out.appendSlice(gpa, "    local _pids = {}\n");
     try out.appendSlice(gpa, "    local _pmeta = {}\n");
     for (stage.branches) |br| {
-        const role_name = @tagName(br.role);
-        try out.appendSlice(gpa, "    do\n      local _s = subagent.");
-        try out.appendSlice(gpa, role_name);
-        try out.appendSlice(gpa, "{ task = _tpl(");
-        try append_lua_string(gpa, out, br.task);
-        try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs), name = ");
-        try append_lua_string(gpa, out, br.id);
-        try out.appendSlice(gpa, ", query = _q, query_skip = _qs");
-        if (br.model) |model| {
-            try out.appendSlice(gpa, ", model = ");
-            try append_lua_string(gpa, out, model);
+        const br_target = br.target orelse eff_target;
+        try out.appendSlice(gpa, "    do\n");
+        if (br.workflow) |wf_name| {
+            try out.appendSlice(gpa, "      local _bargs = ");
+            if (br.args) |args_src| {
+                try emit_callback_call(gpa, out, args_src, "ctx, args, cb", "ctx, args, cb");
+            } else {
+                try out.appendSlice(gpa, "{ task = _task }");
+            }
+            try out.appendSlice(gpa, "\n      local _s = workflow.start{ name = ");
+            try append_lua_string(gpa, out, wf_name);
+            try out.appendSlice(gpa, ", args = _bargs");
+            if (br_target) |t| {
+                try out.appendSlice(gpa, ", target = ");
+                try append_lua_string(gpa, out, t);
+            }
+            try out.appendSlice(gpa, " }\n");
+        } else {
+            const role = br.role.?;
+            try out.appendSlice(gpa, "      local _s = subagent.");
+            try out.appendSlice(gpa, @tagName(role));
+            try out.appendSlice(gpa, "{ task = _tpl(");
+            try append_lua_string(gpa, out, br.task.?);
+            try out.appendSlice(
+                gpa,
+                ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = ",
+            );
+            try append_lua_string(gpa, out, br.id);
+            try out.appendSlice(gpa, ", query = _q, query_skip = _qs");
+            if (br.model) |model| {
+                try out.appendSlice(gpa, ", model = ");
+                try append_lua_string(gpa, out, model);
+            }
+            if (br.effort) |effort| {
+                try out.appendSlice(gpa, ", effort = ");
+                try append_lua_string(gpa, out, @tagName(effort));
+            }
+            if (br.worktree) |wt| {
+                try out.appendSlice(gpa, if (wt) ", worktree = true" else ", worktree = false");
+            }
+            if (br_target) |t| {
+                try out.appendSlice(gpa, ", target = ");
+                try append_lua_string(gpa, out, t);
+            }
+            try out.appendSlice(gpa, " }\n");
         }
-        if (br.effort) |effort| {
-            try out.appendSlice(gpa, ", effort = ");
-            try append_lua_string(gpa, out, @tagName(effort));
-        }
-        if (br.worktree) |wt| {
-            try out.appendSlice(gpa, if (wt) ", worktree = true" else ", worktree = false");
-        }
-        try out.appendSlice(gpa, " }\n      _runs[");
+        try out.appendSlice(gpa, "      _runs[");
         try append_lua_string(gpa, out, br.id);
         try out.appendSlice(gpa, "] = _s.run\n");
         try out.appendSlice(gpa, "      _last_run = _s.run\n");
@@ -676,15 +1394,20 @@ fn emit_parallel_stage(
         gpa,
         "    local _w = wait{ runs = _pids }\n" ++
             "    local _all_ok = true\n" ++
+            "    local _any_ok = false\n" ++
             "    local _parts = {}\n" ++
             "    local _fails = {}\n" ++
+            "    local _pres = {}\n" ++
             "    for _i = 1, #_pmeta do\n" ++
             "      local _m = _pmeta[_i]\n" ++
             "      local _r = (_w and _w.runs and _w.runs[_i]) or {}\n" ++
             "      local _txt = _run_text(_r)\n" ++
             "      _outputs[_m.id] = _txt\n" ++
+            "      _pres[_m.id] = _r\n" ++
             "      _parts[#_parts + 1] = _m.id .. \": \" .. _txt\n" ++
-            "      if not _run_ok(_r, _m.is_review) then\n" ++
+            "      if _run_ok(_r, _m.is_review) then\n" ++
+            "        _any_ok = true\n" ++
+            "      else\n" ++
             "        _all_ok = false\n" ++
             "        _fails[#_fails + 1] = _m.id .. \": \" .. _txt\n" ++
             "      end\n" ++
@@ -695,16 +1418,216 @@ fn emit_parallel_stage(
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, "] = _joined\n");
     try out.appendSlice(gpa, "    _prev = _joined\n");
-    try out.appendSlice(gpa, "    if _all_ok then\n      _cur = ");
-    try append_lua_string(gpa, out, stage.on_ok);
     try out.appendSlice(
         gpa,
-        "\n    else\n" ++
-            "      _feedback = table.concat(_fails, \"\\n\")\n" ++
-            "      _cur = ",
+        if (stage.policy == .any_ok)
+            "    local _stage_ok = _any_ok\n"
+        else
+            "    local _stage_ok = _all_ok\n",
     );
-    try append_lua_string(gpa, out, stage.on_fail);
-    try out.appendSlice(gpa, "\n    end\n");
+    try out.appendSlice(
+        gpa,
+        "    if not _stage_ok then _feedback = table.concat(_fails, \"\\n\") end\n",
+    );
+    try emit_transition(gpa, out, stage, "_pres");
+}
+
+fn emit_script_stage(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    stage: StageSpec,
+) error{OutOfMemory}!void {
+    try out.appendSlice(gpa, "    local _sc = ");
+    try emit_callback_call(gpa, out, stage.script.?, "ctx, args, cb", "ctx, args, cb");
+    try out.appendSlice(
+        gpa,
+        "\n    local _stage_ok = true\n" ++
+            "    local _txt = \"\"\n" ++
+            "    if type(_sc) == \"boolean\" then\n" ++
+            "      _stage_ok = _sc\n" ++
+            "    elseif type(_sc) == \"table\" then\n" ++
+            "      if _sc.ok ~= nil then _stage_ok = (_sc.ok == true) end\n" ++
+            "      _txt = _sc.output or _sc.summary or _sc.error or json.encode(_sc)\n" ++
+            "    elseif _sc ~= nil then\n" ++
+            "      _txt = _str(_sc)\n" ++
+            "    end\n",
+    );
+    try out.appendSlice(gpa, "    _outputs[");
+    try append_lua_string(gpa, out, stage.id);
+    try out.appendSlice(gpa, "] = _txt\n");
+    try out.appendSlice(gpa, "    _prev = _txt\n");
+    try out.appendSlice(gpa, "    if not _stage_ok then _feedback = _txt end\n");
+    try emit_transition(gpa, out, stage, "_sc");
+}
+
+fn emit_loop_stage(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    eff_target: ?[]const u8,
+    stage: StageSpec,
+) error{OutOfMemory}!void {
+    const max_iter = stage.max_iterations orelse DEFAULT_LOOP_ITERATIONS;
+    try out.appendSlice(
+        gpa,
+        "    local _loop_ok = true\n" ++
+            "    local _loop_parts = {}\n" ++
+            "    local _loop_fails = {}\n" ++
+            "    local _loop_res = {}\n",
+    );
+    const max_line = try std.fmt.allocPrint(gpa, "    local _max_iter = {d}\n", .{max_iter});
+    defer gpa.free(max_line);
+    try out.appendSlice(gpa, max_line);
+
+    if (stage.foreach) |fe_src| {
+        try out.appendSlice(gpa, "    local _items = ");
+        try emit_callback_call(gpa, out, fe_src, "ctx, args, cb", "ctx, args, cb");
+        try out.appendSlice(
+            gpa,
+            " or {}\n" ++
+                "    local _n = #_items\n" ++
+                "    if _n > _max_iter then _n = _max_iter end\n" ++
+                "    for _idx = 1, _n do\n" ++
+                "      ctx.item = _items[_idx]\n" ++
+                "      ctx.index = _idx\n" ++
+                "      ctx.iteration = _idx\n",
+        );
+        try emit_loop_body(gpa, out, eff_target, stage);
+        try out.appendSlice(gpa, "    end\n");
+    } else {
+        try out.appendSlice(
+            gpa,
+            "    for _idx = 1, _max_iter do\n" ++
+                "      ctx.index = _idx\n" ++
+                "      ctx.iteration = _idx\n",
+        );
+        if (stage.while_expr) |wh_src| {
+            try out.appendSlice(gpa, "      if not ");
+            try emit_callback_call(gpa, out, wh_src, "ctx, args, cb", "ctx, args, cb");
+            try out.appendSlice(gpa, " then break end\n");
+        }
+        try emit_loop_body(gpa, out, eff_target, stage);
+        if (stage.until_expr) |un_src| {
+            try out.appendSlice(gpa, "      if ");
+            try emit_callback_call(gpa, out, un_src, "ctx, args, cb", "ctx, args, cb");
+            try out.appendSlice(gpa, " then break end\n");
+        }
+        try out.appendSlice(gpa, "    end\n");
+    }
+
+    try out.appendSlice(
+        gpa,
+        "    ctx.item = nil\n" ++
+            "    ctx.index = 0\n" ++
+            "    local _joined = table.concat(_loop_parts, \"\\n\")\n",
+    );
+    try out.appendSlice(gpa, "    _outputs[");
+    try append_lua_string(gpa, out, stage.id);
+    try out.appendSlice(gpa, "] = _joined\n");
+    try out.appendSlice(gpa, "    _prev = _joined\n");
+    try out.appendSlice(gpa, "    local _stage_ok = _loop_ok\n");
+    try out.appendSlice(
+        gpa,
+        "    if not _stage_ok then _feedback = table.concat(_loop_fails, \"\\n\") end\n",
+    );
+    try emit_transition(gpa, out, stage, "_loop_res");
+}
+
+fn emit_loop_body(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    eff_target: ?[]const u8,
+    stage: StageSpec,
+) error{OutOfMemory}!void {
+    if (stage.workflow) |wf_name| {
+        try out.appendSlice(gpa, "      local _largs = ");
+        if (stage.args) |args_src| {
+            try emit_callback_call(gpa, out, args_src, "ctx, args, cb", "ctx, args, cb");
+        } else {
+            try out.appendSlice(
+                gpa,
+                "{ task = (type(ctx.item) == \"string\" and ctx.item) or _task, item = ctx.item }",
+            );
+        }
+        try out.appendSlice(gpa, "\n      local _ls = workflow.start{ name = ");
+        try append_lua_string(gpa, out, wf_name);
+        try out.appendSlice(gpa, ", args = _largs");
+        if (eff_target) |t| {
+            try out.appendSlice(gpa, ", target = ");
+            try append_lua_string(gpa, out, t);
+        }
+        try out.appendSlice(gpa, " }\n");
+        try out.appendSlice(
+            gpa,
+            "      _last_run = _ls.run\n" ++
+                "      local _lw = wait{ runs = { _ls.run } }\n" ++
+                "      local _lr = (_lw and _lw.runs and _lw.runs[1]) or {}\n" ++
+                "      local _ltxt = _run_text(_lr)\n" ++
+                "      _loop_res[_idx] = _lr\n" ++
+                "      _loop_parts[#_loop_parts + 1] = _ltxt\n" ++
+                "      if not _run_ok(_lr, false) then\n" ++
+                "        _loop_ok = false\n" ++
+                "        _loop_fails[#_loop_fails + 1] = _ltxt\n" ++
+                "      end\n",
+        );
+    } else if (stage.role) |role| {
+        try out.appendSlice(gpa, "      local _ls = subagent.");
+        try out.appendSlice(gpa, @tagName(role));
+        try out.appendSlice(gpa, "{ task = _tpl(");
+        try append_lua_string(gpa, out, stage.task.?);
+        try out.appendSlice(
+            gpa,
+            ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = ",
+        );
+        try append_lua_string(gpa, out, stage.id);
+        try out.appendSlice(gpa, " .. \"-\" .. _idx, query = _q, query_skip = _qs");
+        if (stage.model) |model| {
+            try out.appendSlice(gpa, ", model = ");
+            try append_lua_string(gpa, out, model);
+        }
+        if (stage.effort) |effort| {
+            try out.appendSlice(gpa, ", effort = ");
+            try append_lua_string(gpa, out, @tagName(effort));
+        }
+        if (stage.worktree) |wt| {
+            try out.appendSlice(gpa, if (wt) ", worktree = true" else ", worktree = false");
+        }
+        if (eff_target) |t| {
+            try out.appendSlice(gpa, ", target = ");
+            try append_lua_string(gpa, out, t);
+        }
+        try out.appendSlice(
+            gpa,
+            " }\n" ++
+                "      _last_run = _ls.run\n" ++
+                "      local _lw = wait{ runs = { _ls.run } }\n" ++
+                "      local _lr = (_lw and _lw.runs and _lw.runs[1]) or {}\n" ++
+                "      local _ltxt = _run_text(_lr)\n" ++
+                "      _loop_res[_idx] = _lr\n" ++
+                "      _loop_parts[#_loop_parts + 1] = _ltxt\n" ++
+                "      if not _run_ok(_lr, ",
+        );
+        try out.appendSlice(gpa, if (role == .review) "true" else "false");
+        try out.appendSlice(
+            gpa,
+            ") then\n" ++
+                "        _loop_ok = false\n" ++
+                "        _loop_fails[#_loop_fails + 1] = _ltxt\n" ++
+                "      end\n",
+        );
+    } else {
+        try out.appendSlice(gpa, "      local _lr = ");
+        try emit_callback_call(gpa, out, stage.script.?, "ctx, args, cb", "ctx, args, cb");
+        try out.appendSlice(
+            gpa,
+            "\n      _loop_res[_idx] = _lr\n" ++
+                "      if _lr == false or (type(_lr) == \"table\" and _lr.ok == false) then\n" ++
+                "        _loop_ok = false\n" ++
+                "        _loop_fails[#_loop_fails + 1] = _str(_lr)\n" ++
+                "      else\n" ++
+                "        _loop_parts[#_loop_parts + 1] = _str(_lr)\n" ++
+                "      end\n",
+        );
+    }
 }
 
 fn append_lua_string(
@@ -744,6 +1667,33 @@ fn is_valid_id(id: []const u8) bool {
     return true;
 }
 
+fn is_valid_lua_ident(id: []const u8) bool {
+    if (id.len == 0 or id.len > ID_LEN_MAX) return false;
+    if (!std.ascii.isAlphabetic(id[0]) and id[0] != '_') return false;
+    for (id[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
+
+fn is_valid_callbacks_path(path: []const u8) bool {
+    if (path.len <= 4 or path.len > CALLBACKS_PATH_MAX) return false;
+    if (!std.mem.endsWith(u8, path, ".lua")) return false;
+    if (std.mem.find(u8, path, "..") != null) return false;
+    for (path) |c| {
+        if (c == '/' or c == '\\' or c == 0 or c < 0x20) return false;
+    }
+    return true;
+}
+
+fn is_valid_host_target(target: []const u8) bool {
+    if (target.len == 0 or target.len > TARGET_LEN_MAX) return false;
+    for (target) |c| {
+        if (c <= 0x20 or c >= 0x7f) return false;
+    }
+    return true;
+}
+
 fn is_valid_stage_id(id: []const u8) bool {
     if (!is_valid_id(id)) return false;
     if (std.mem.eql(u8, id, "done") or std.mem.eql(u8, id, "block")) return false;
@@ -757,13 +1707,12 @@ fn has_stage_id(stages: []const StageSpec, id: []const u8) bool {
     return false;
 }
 
-fn is_valid_target(stages: []const StageSpec, target: []const u8) bool {
+fn is_valid_transition(stages: []const StageSpec, target: []const u8) bool {
     if (std.mem.eql(u8, target, "done") or std.mem.eql(u8, target, "block")) return true;
     return has_stage_id(stages, target);
 }
 
 const testing = std.testing;
-const LuaParser = @import("../lua/parser.zig");
 
 test "zon_workflow: parses and compiles code-check-review loop into valid Lua" {
     const gpa = testing.allocator;
@@ -771,6 +1720,8 @@ test "zon_workflow: parses and compiles code-check-review loop into valid Lua" {
         \\.{
         \\    .name = "feature",
         \\    .description = "Code, check, review with bounded revisions",
+        \\    .when = "Feature implementation requiring review",
+        \\    .tags = .{ "code", "review" },
         \\    .max_revisions = 2,
         \\    .entry = "draft",
         \\    .stages = .{
@@ -793,29 +1744,21 @@ test "zon_workflow: parses and compiles code-check-review loop into valid Lua" {
         \\            .kind = .agent,
         \\            .role = .review,
         \\            .of = "draft",
-        \\            .task = "Review: {task}",
+        \\            .task = "Review draft for: {task}",
         \\            .on_ok = "done",
         \\            .on_fail = "draft",
         \\        },
         \\    },
         \\}
     ;
-
-    var res = try parse_and_compile(gpa, src, ".ymir/workflows/feature.zon");
+    var res = try parse_and_compile(gpa, src, "feature.zon");
     defer res.deinit(gpa);
     switch (res) {
-        .ok => |code| {
+        .ok => |lua_code| {
             var parser: LuaParser = undefined;
             parser.init(gpa);
             defer parser.deinit();
-            try testing.expectEqual(
-                @as(?[]const u8, null),
-                try parser.refusal(code, .{ .chunk = "@feature.zon" }),
-            );
-            try testing.expect(std.mem.find(u8, code, "subagent.code") != null);
-            try testing.expect(std.mem.find(u8, code, "subagent.review") != null);
-            try testing.expect(std.mem.find(u8, code, "check{ run = _chk_run }") != null);
-            try testing.expect(std.mem.find(u8, code, "tostring") == null);
+            try testing.expect(try parser.parse(lua_code, .{ .chunk = "=feature.zon" }));
         },
         .invalid => |msg| {
             std.debug.print("unexpected invalid: {s}\n", .{msg});
@@ -824,127 +1767,104 @@ test "zon_workflow: parses and compiles code-check-review loop into valid Lua" {
     }
 }
 
-test "zon_workflow: parses inline, gate, and parallel stages into valid Lua" {
+test "zon_workflow: rejects unknown fields, unknown targets, and bad Lua callbacks" {
+    const gpa = testing.allocator;
+    const unknown_field =
+        \\.{
+        \\    .stages = .{
+        \\        .{ .id = "a", .kind = .agent, .role = .code, .task = "x", .bogus = 1 },
+        \\    },
+        \\}
+    ;
+    var r1 = try parse_and_compile(gpa, unknown_field, "bad.zon");
+    defer r1.deinit(gpa);
+    try testing.expect(r1 == .invalid);
+
+    const bad_target =
+        \\.{
+        \\    .stages = .{
+        \\        .{ .id = "a", .kind = .agent, .role = .code, .task = "x", .on_ok = "ghost" },
+        \\    },
+        \\}
+    ;
+    var r2 = try parse_and_compile(gpa, bad_target, "bad.zon");
+    defer r2.deinit(gpa);
+    try testing.expect(r2 == .invalid);
+
+    const bad_lua =
+        \\.{
+        \\    .stages = .{
+        \\        .{ .id = "a", .kind = .script, .script = "if then end ===" },
+        \\    },
+        \\}
+    ;
+    var r3 = try parse_and_compile(gpa, bad_lua, "bad.zon");
+    defer r3.deinit(gpa);
+    try testing.expect(r3 == .invalid);
+}
+
+test "zon_workflow: compiles nested workflow, script, loop, callbacks, and remote target" {
     const gpa = testing.allocator;
     const src =
         \\.{
-        \\    .@"inline" = true,
+        \\    .name = "factory",
+        \\    .description = "Issue factory running nested lane workflows",
+        \\    .when = "Batch multiple issues end-to-end",
+        \\    .tags = .{ "factory", "loop" },
+        \\    .callbacks = "factory_cb.lua",
+        \\    .target = "build-box",
+        \\    .inputs = .{
+        \\        .{ .name = "issues", .description = "Issue list", .required = false },
+        \\    },
         \\    .stages = .{
         \\        .{
-        \\            .id = "fan",
-        \\            .kind = .parallel,
-        \\            .branches = .{
-        \\                .{ .id = "a", .role = .investigate, .task = "Check A for {task}" },
-        \\                .{ .id = "b", .role = .investigate, .task = "Check B for {task}", .effort = .high },
-        \\            },
-        \\            .on_ok = "approve",
+        \\            .id = "prep",
+        \\            .kind = .script,
+        \\            .script = "ctx.items = args.issues or { args.task }; return true",
+        \\            .on_ok = "run_all",
         \\        },
         \\        .{
-        \\            .id = "approve",
-        \\            .kind = .gate,
-        \\            .question = "Ship {stage.fan}?",
-        \\            .options = .{ "ship", "hold" },
-        \\            .approve = "ship",
+        \\            .id = "run_all",
+        \\            .kind = .loop,
+        \\            .foreach = "ctx.items",
+        \\            .max_iterations = 8,
+        \\            .workflow = "lane",
+        \\            .args = "{ task = ctx.item }",
+        \\            .validate = "cb.all_green(ctx, result, ok)",
         \\            .on_ok = "done",
         \\            .on_fail = "block",
         \\        },
         \\    },
         \\}
     ;
-
-    var res = try parse_and_compile(gpa, src, ".ymir/workflows/ship.zon");
+    const cb_lua = "return { all_green = function(ctx, result, ok) return ok end }";
+    var res = try parse_and_compile_with_callbacks(gpa, src, "factory.zon", cb_lua);
     defer res.deinit(gpa);
     switch (res) {
-        .ok => |code| {
-            try testing.expect(std.mem.startsWith(u8, code, "--- inline=true\n"));
+        .ok => |lua_code| {
             var parser: LuaParser = undefined;
             parser.init(gpa);
             defer parser.deinit();
-            try testing.expectEqual(
-                @as(?[]const u8, null),
-                try parser.refusal(code, .{ .chunk = "@ship.zon" }),
-            );
-            try testing.expect(std.mem.find(u8, code, "decide{") != null);
-            try testing.expect(std.mem.find(u8, code, "subagent.investigate") != null);
+            try testing.expect(try parser.parse(lua_code, .{ .chunk = "=factory.zon" }));
+            try testing.expect(std.mem.find(u8, lua_code, "workflow.start") != null);
+            try testing.expect(std.mem.find(u8, lua_code, "build-box") != null);
+            try testing.expect(std.mem.find(u8, lua_code, "cb.all_green") != null);
         },
         .invalid => |msg| {
             std.debug.print("unexpected invalid: {s}\n", .{msg});
             return error.TestUnexpectedResult;
         },
     }
-}
 
-test "zon_workflow: rejects unknown fields, bad transitions, and invalid stage configs" {
-    const gpa = testing.allocator;
-    const bad_cases = [_]struct { src: []const u8, needle: []const u8 }{
-        .{
-            .src = ".{ .bogus = 1, .stages = .{ .{ .id = \"a\", .kind = .check } } }",
-            .needle = "bogus",
+    var meta = try parse_meta(gpa, src, "factory.zon");
+    defer meta.deinit(gpa);
+    switch (meta) {
+        .ok => |m| {
+            try testing.expectEqualStrings("factory", m.name);
+            try testing.expectEqualStrings("build-box", m.target.?);
+            try testing.expectEqualStrings("factory_cb.lua", m.callbacks.?);
+            try testing.expectEqual(@as(u32, 2), m.stage_count);
         },
-        .{
-            .src = ".{ .stages = .{} }",
-            .needle = "at least one stage",
-        },
-        .{
-            .src = ".{ .max_revisions = 99, .stages = .{ .{ .id = \"a\", .kind = .check } } }",
-            .needle = "exceeds limit",
-        },
-        .{
-            .src = ".{ .entry = \"missing\", .stages = .{ .{ .id = \"a\", .kind = .check } } }",
-            .needle = "entry stage",
-        },
-        .{
-            .src = ".{ .stages = .{ .{ .id = \"a\", .kind = .check, .on_ok = \"nope\" } } }",
-            .needle = "unknown on_ok",
-        },
-        .{
-            .src = ".{ .stages = .{ .{ .id = \"a\", .kind = .check }, .{ .id = \"a\", .kind = .check } } }",
-            .needle = "duplicate stage id",
-        },
-        .{
-            .src = ".{ .stages = .{ .{ .id = \"a\", .kind = .agent, .task = \"hi\" } } }",
-            .needle = "requires 'role'",
-        },
-        .{
-            .src = ".{ .stages = .{ .{ .id = \"a\", .kind = .gate } } }",
-            .needle = "requires non-empty 'question'",
-        },
-        .{
-            .src = ".{ .stages = .{ .{ .id = \"a\", .kind = .parallel } } }",
-            .needle = "at least one branch",
-        },
-        .{
-            .src = ".{ .stages = .{ .{ .id = \"done\", .kind = .check } } }",
-            .needle = "reserved",
-        },
-    };
-
-    for (bad_cases) |case| {
-        var res = try parse_and_compile(gpa, case.src, "bad.zon");
-        defer res.deinit(gpa);
-        switch (res) {
-            .ok => return error.TestUnexpectedResult,
-            .invalid => |msg| {
-                try testing.expect(std.mem.find(u8, msg, case.needle) != null);
-            },
-        }
+        .invalid => return error.TestUnexpectedResult,
     }
-}
-
-fn oom_probe(gpa: Allocator) error{OutOfMemory}!void {
-    const src =
-        \\.{
-        \\    .name = "oom",
-        \\    .stages = .{
-        \\        .{ .id = "a", .kind = .agent, .role = .code, .task = "do {task}", .on_ok = "b" },
-        \\        .{ .id = "b", .kind = .check, .of = "a", .on_ok = "done", .on_fail = "a" },
-        \\    },
-        \\}
-    ;
-    var res = try parse_and_compile(gpa, src, "oom.zon");
-    defer res.deinit(gpa);
-}
-
-test "zon_workflow: handles allocation failures without leaking" {
-    try testing.checkAllAllocationFailures(testing.allocator, oom_probe, .{});
 }

@@ -6339,7 +6339,7 @@ test "prerun: start_subagent{} refuses with removed and names subagent.code, no 
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
 }
 
-test "prerun: subagent.subagent{} refuses with removed and names subagent.<kind>, no effect" {
+test "prerun: subagent.subagent{} refuses with removed and names workflow.start, no effect" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
@@ -6348,18 +6348,22 @@ test "prerun: subagent.subagent{} refuses with removed and names subagent.<kind>
     );
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.subagent{} is removed") != null);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.<kind>{}") != null);
+    try testing.expect(
+        std.mem.find(u8, r.result.text, "subagent.* was removed from codemode") != null,
+    );
+    try testing.expect(std.mem.find(u8, r.result.text, "workflow.start") != null);
 }
 
-test "prerun: subagent.reviewer{} refuses with removed and names subagent.review, no effect" {
+test "prerun: subagent.reviewer{} refuses with removed and names workflow.start, no effect" {
     var r: Run = .init();
     defer r.deinit();
     try r.go("write{path='a', content='b'}\nsubagent.reviewer{of='run-1'}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.reviewer{} is removed") != null);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.review{of=...}") != null);
+    try testing.expect(
+        std.mem.find(u8, r.result.text, "subagent.* was removed from codemode") != null,
+    );
+    try testing.expect(std.mem.find(u8, r.result.text, "workflow.start") != null);
 }
 
 fn gate_prerun_check(
@@ -6372,7 +6376,7 @@ fn gate_prerun_check(
     return gate.prerun(arena, calls, parent_id);
 }
 
-test "prerun: denied subagent.code refuses before earlier write executes" {
+test "prerun: denied workflow.start refuses before earlier write executes" {
     const Policy = @import("../policy/check.zig").Policy;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -6380,19 +6384,19 @@ test "prerun: denied subagent.code refuses before earlier write executes" {
     defer r.deinit();
     var clock = SystemClock.init(io);
     var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{
-        null, null, null, "{\"rules\":[{\"deny\":\"spawn subagent *\"}]}",
+        null, null, null, "{\"rules\":[{\"deny\":\"spawn workflow *\"}]}",
     }, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
     defer gate.deinit();
     gate.guide_on = false;
     var opts = r.opts();
     opts.prerun = .{ .context = &gate, .check = gate_prerun_check };
     try r.go(
-        "write{path='a', content='b'}\nsubagent.code{task='x', query_skip='none'}",
+        "write{path='a', content='b'}\nworkflow.start{name='solo', args={task='x'}}",
         opts,
     );
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "deny spawn subagent *") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "deny spawn workflow *") != null);
 }
 
 test "codemode trim: context_window scales inline budgets and separates raw bash from code" {
@@ -13049,10 +13053,6 @@ test "codemode: disabled capability projection blocks globals and hides help top
         \\    want = "write" .. pfx .. "write)",
         \\  },
         \\  { fn_ = function() return git{} end, want = "git" .. pfx .. "git)" },
-        \\  {
-        \\    fn_ = function() return subagent.code{task="x"} end,
-        \\    want = "subagent" .. pfx .. "subagent)",
-        \\  },
         \\  {
         \\    fn_ = function() return workflow.start{name="x"} end,
         \\    want = "workflow" .. pfx .. "subagent)",

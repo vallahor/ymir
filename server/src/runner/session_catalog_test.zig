@@ -3512,7 +3512,7 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     const main = try described_codemode(arena, .{ .form = .main, .tree_sitter = true });
     const orch = try described_codemode(arena, .{ .form = .orchestrator, .tree_sitter = true });
     try testing.expect(!std.mem.eql(u8, main, orch));
-    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
+    try testing.expect(std.mem.find(u8, main, "workflow.start") != null);
     try testing.expect(std.mem.find(u8, main, "done{") == null);
     try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
     try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);

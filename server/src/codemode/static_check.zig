@@ -992,20 +992,6 @@ const SubagentManageVerb = enum {
 
 const NamespaceGlobal = enum { subagent, git, workflow };
 
-/// A `workflow.<name>` that is no verb: a workflow run is a subagent run, and the subagent
-/// verb manages it.
-const WorkflowMovedVerb = enum {
-    status,
-    cancel,
-
-    fn fix(self: WorkflowMovedVerb) []const u8 {
-        return switch (self) {
-            .status => "subagent.status{id=w.run}",
-            .cancel => "subagent.cancel{id=w.run}",
-        };
-    }
-};
-
 fn check_namespace_verb_call(
     arena: Allocator,
     tree: *const Ast,
@@ -1062,13 +1048,12 @@ fn check_namespace_verb_call(
             return;
         },
         .workflow => {
-            const moved = std.meta.stringToEnum(WorkflowMovedVerb, verb_name) orelse return;
-            const prefix = try positions.prefix(arena, line, display);
-            try problems.append(arena, try arena.print(
-                "{s}{s}: workflow has start, run, resume and patch only; use {s} " ++
-                    "(w is the result of workflow.start{{}})",
-                .{ prefix, display, moved.fix() },
-            ));
+            const verb = std.meta.stringToEnum(SubagentManageVerb, verb_name) orelse return;
+            const fields = try literal_fields(arena, tree, call) orelse return;
+            if (try helper_problem(arena, verb.helper(), display, fields)) |problem| {
+                const prefix = try positions.prefix(arena, line, display);
+                try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
+            }
             return;
         },
     }
@@ -1630,10 +1615,17 @@ test "codemode static check: git cmd and query sql guide to the right calls" {
         @as(?[]const u8, null),
         try check_bare_source(arena, &parser, "git{'status', '-s', dir='.', expect='any'}"),
     );
-    const status = (try check_bare_source(arena, &parser, "workflow.status{id='w1'}")).?;
-    try testing.expect(std.mem.find(u8, status, "use subagent.status{id=w.run}") != null);
-    const cancel = (try check_bare_source(arena, &parser, "workflow.cancel{id='w1'}")).?;
-    try testing.expect(std.mem.find(u8, cancel, "use subagent.cancel{id=w.run}") != null);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "workflow.status{id='w1'}"),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "workflow.cancel{id='w1'}"),
+    );
+    const bad_wf_status =
+        (try check_bare_source(arena, &parser, "workflow.status{id='w1', zz=1}")).?;
+    try testing.expect(std.mem.find(u8, bad_wf_status, "unknown field zz") != null);
     try testing.expectEqual(
         @as(?[]const u8, null),
         try check_bare_source(arena, &parser, "workflow.start{name='lane', task='t'}"),

@@ -1,0 +1,39 @@
+.{
+    .name = "zig_lane",
+    .description = "Zig feature lane: implement in worktree, run check, independent diff review, bounded rework",
+    .when = "Implement a Zig change in this repo with isolated worktree, check verification, and independent review",
+    .tags = .{ "zig", "lane", "code", "review" },
+    .inputs = .{
+        .{ .name = "task", .description = "Scoped Zig implementation brief and acceptance checks", .required = true },
+    },
+    .max_revisions = 2,
+    .entry = "implement",
+    .stages = .{
+        .{
+            .id = "implement",
+            .kind = .agent,
+            .role = .code,
+            .worktree = true,
+            .task = "Load zig-lang skill first. Implement surgically: {task}\n{feedback}",
+            .on_ok = "verify",
+            .on_fail = "block",
+        },
+        .{
+            .id = "verify",
+            .kind = .check,
+            .of = "implement",
+            .on_ok = "review",
+            .on_fail = "implement",
+        },
+        .{
+            .id = "review",
+            .kind = .agent,
+            .role = .review,
+            .of = "implement",
+            .effort = .high,
+            .task = "Independent diff review (correctness, zig-lang safety, tests, scope) for: {task}",
+            .on_ok = "done",
+            .on_fail = "implement",
+        },
+    },
+}

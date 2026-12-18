@@ -1,0 +1,31 @@
+.{
+    .name = "ralph_loop",
+    .description = "Bounded iterative fix loop (Ralph pattern): iterate agent + check until passing or budget hit",
+    .when = "Iteratively drive a failing build, test suite, or lint list to green with deterministic check gating",
+    .tags = .{ "loop", "ralph", "fix", "autonomous" },
+    .inputs = .{
+        .{ .name = "task", .description = "Goal and target checks to drive green", .required = true },
+    },
+    .max_revisions = 0,
+    .entry = "iterate",
+    .stages = .{
+        .{
+            .id = "iterate",
+            .kind = .loop,
+            .until_expr = "ctx.last_ok == true",
+            .max_iterations = 6,
+            .role = .fix,
+            .worktree = true,
+            .task = "Iteration {index}: drive to green: {task}\nPrevious output:\n{prev}",
+            .validate = "ctx.last_ok = ok; return ok",
+            .on_ok = "final_check",
+            .on_fail = "block",
+        },
+        .{
+            .id = "final_check",
+            .kind = .check,
+            .on_ok = "done",
+            .on_fail = "block",
+        },
+    },
+}

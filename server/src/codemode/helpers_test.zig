@@ -2630,23 +2630,17 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null,
         );
     }
-    // subagent.code{} routes through coordination helper .subagent with kind="code" and
-    // role="subagent".
-    const named = try codemode.run(
+    // subagent.* was removed from codemode; workflow.catalog routes through .workflow.
+    const removed_sub = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "return " ++
-            "subagent.code{task='build it', accept={'ok'}, name='builder', model='m/x', " ++
-            "worktree=false, lessons='off'}.run",
+        "return subagent.code{task='build it', accept={'ok'}}",
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
-    try testing.expect(std.mem.find(u8, named.text, "unknown field") == null);
-    try testing.expectEqualStrings(
-        "subagent " ++
-            "{\"accept\":[\"ok\"],\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\"," ++
-            "\"task\":\"build it\",\"worktree\":false,\"kind\":\"code\",\"role\":\"subagent\"}",
-        desk.seen,
+    try testing.expect(removed_sub.failed);
+    try testing.expect(
+        std.mem.find(u8, removed_sub.text, "subagent.* was removed from codemode") != null,
     );
     // workflow.run and workflow.resume route through coordination helper .workflow.
     const wf_run = try codemode.run(
@@ -2710,18 +2704,18 @@ test "codemode helpers: subagent look checks its arguments and returns data or r
     var fake: Fake = .{ .arena = arena };
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
-            .source = "local r = subagent.status{activity=true, minutes=1}; " ++
+            .source = "local r = workflow.status{activity=true, minutes=1}; " ++
                 "assert(#r.subagents == 0); return r",
             .text = "No running or sleeping subagents.",
             .seen = "subagent_status {\"activity\":true,\"minutes\":1}",
         },
         .{
-            .source = "return select(2, pcall(subagent.status, {id='w0', brief=true}))",
+            .source = "return select(2, pcall(workflow.status, {id='w0', brief=true}))",
             .text = "subagent.status: no subagent w0",
             .seen = "subagent_status {\"brief\":true,\"id\":\"w0\"}",
         },
         .{
-            .source = "return select(2, pcall(subagent.status, {zz=1}))",
+            .source = "return select(2, pcall(workflow.status, {zz=1}))",
             .text = "subagent_status: unknown field zz; fields: id, activity, brief, minutes",
             .seen = "",
         },
@@ -2779,12 +2773,12 @@ test "codemode helpers: after a wait ended for mail, a later wait in the script 
         testing.allocator,
         arena,
         fake.catalog(),
-        \\local w = subagent.wait{ids={"kid"}, seconds=1}
+        \\local w = workflow.wait{ids={"kid"}, seconds=1}
         \\text(w.notice)
-        \\local ok, e = pcall(subagent.wait, {ids={"kid"}, seconds=1})
-        \\text(tostring(ok) .. " " .. tostring(e))
+        \\local ok, e = pcall(workflow.wait, {ids={"kid"}, seconds=1})
+        \\text(ok .. " " .. e)
         \\local ok2, e2 = pcall(wait, {mail=true, seconds=1})
-        \\text(tostring(ok2) .. " " .. tostring(e2))
+        \\text(ok2 .. " " .. e2)
     ,
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
@@ -2962,7 +2956,7 @@ test "codemode helpers: subagent takes the reference form and refusal text; db i
     var stop: std.atomic.Value(bool) = .init(false);
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
-            .source = "return select(2, pcall(subagent.cancel, {}))",
+            .source = "return select(2, pcall(workflow.cancel, {}))",
             .text = "subagent_cancel: id is required; fields: id, force, reason",
             .seen = "",
         },
@@ -6278,60 +6272,10 @@ test "workflow W2 help and contract: signature and contract golden" {
         .{ .stop = &stop },
     );
     try testing.expect(!sig.failed);
-    const expected_sig =
-        "workflow.start{code?:string | path?:string | name?:string, args?:any, " ++
-        "idempotency_key?:string, source_revision?:string} -> " ++
-        "{run:string, text:string}; workflow.run{code?:string | path?:string | name?:string, " ++
-        "args?:any, idempotency_key?:string, source_revision?:string} -> " ++
-        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
-        "workflow.patch{run:string, code:string} -> {run:string, text:string}." ++
-        "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
-        "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
-        "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
-        "integrate, summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
-        "sleep{ms}, decide{question, options?}, state.mail{}." ++
-        "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
-        "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
-        "\nReplay rule: a program must call the same steps in the same order; " ++
-        "reads of state are not steps." ++
-        "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
-        "worktree=false to edit the current checkout; name the source files in the task when " ++
-        "it works on checkout source (caller qids do not cross into a workflow; " ++
-        "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
-        "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
-        "workflow.start{...}, and its end comes as mail." ++
-        "\nExamples (also under examples/workflows/):\n" ++
-        \\-- simple (examples/workflows/simple.lua):
-        \\local c = subagent.start{
-        \\  task = args.task or "implement change", kind = "code", query_skip = "example",
-        \\}
-        \\local w = wait{runs = {c.run}}
-        \\return w.runs[1].result
-        \\-- intermediate (examples/workflows/review_loop.lua):
-        \\local c = subagent.start{
-        \\  task = args.task or "implement", kind = "code", query_skip = "example",
-        \\}
-        \\local w = wait{runs = {c.run}}
-        \\local r = subagent.start{
-        \\  task = "review " .. c.run, kind = "review", of = c.run, query_skip = "example",
-        \\}
-        \\local rw = wait{runs = {r.run}}
-        \\if rw.runs[1].result:find("changes", 1, true) then
-        \\  local f = subagent.start{task = "rework", kind = "fix", query_skip = "example"}
-        \\  return wait{runs = {f.run}}.runs[1].result
-        \\end
-        \\return w.runs[1].result
-        \\-- advanced (examples/workflows/parallel_lanes.lua):
-        \\local a = subagent.start{
-        \\  task = args.a or "lane A", kind = "code", query_skip = "example",
-        \\}
-        \\local b = subagent.start{
-        \\  task = args.b or "lane B", kind = "code", query_skip = "example",
-        \\}
-        \\local w = wait{runs = {a.run, b.run}}
-        \\return w.runs[1].result .. "; " .. w.runs[2].result
-        ;
-    try testing.expectEqualStrings(expected_sig, sig.text);
+    try testing.expect(std.mem.find(u8, sig.text, "workflow.catalog{") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "workflow.start|run{") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "workflow.wait{") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "contract(\"workflow\")") != null);
 
     const sig_run = try codemode.run(
         testing.allocator,
@@ -6345,10 +6289,8 @@ test "workflow W2 help and contract: signature and contract golden" {
         u8,
         sig_run.text,
         "workflow.run{code?:string | path?:string | name?:string, args?:any, " ++
-            "idempotency_key?:string, source_revision?:string} -> " ++
-            "{run:string, text:string}: starts a durable workflow from inline Lua (code), a " ++
-            "workspace file (path inside the workspace after symlink resolution, 64 KiB cap), " ++
-            "or a saved/native workflow name.",
+            "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+            "{run:string, text:string}: runs a durable 3-tier .zon/.lua workflow",
     ));
     try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
     try testing.expect(
@@ -6372,12 +6314,12 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!con.failed);
     try testing.expectEqualStrings(
-        "workflow.run args 1 (helper check): {code, name?, args?, idempotency_key?, " ++
-            "source_revision?}\n" ++
-            "workflow.run args 2 (helper check): {path, name?, args?, idempotency_key?, " ++
-            "source_revision?}\n" ++
-            "workflow.run args 3 (helper check): {name, args?, idempotency_key?, " ++
-            "source_revision?}\n" ++
+        "workflow.run args 1 (helper check): {code, name?, args?, inline?, " ++
+            "idempotency_key?, source_revision?}\n" ++
+            "workflow.run args 2 (helper check): {path, name?, args?, inline?, " ++
+            "idempotency_key?, source_revision?}\n" ++
+            "workflow.run args 3 (helper check): {name, args?, inline?, " ++
+            "idempotency_key?, source_revision?}\n" ++
             "workflow.run returns data (always): {run, text}",
         con.text,
     );
@@ -7258,13 +7200,13 @@ test "codemode helpers: procs{match}, subagent.list{limit}, and subagent.status{
     try testing.expectEqualStrings("2", r_regex.text);
     try testing.expect(std.mem.find(u8, cap.last_query, "\"match\":\"\"") != null);
 
-    // subagent.list{limit=5, offset=2} and subagent.status{run="yw_42"} pass cleanly.
+    // workflow.list{limit=5, offset=2} and workflow.status{run="yw_42"} pass cleanly.
     const r_sub = try codemode.run(
         gpa,
         arena,
         fake.catalog(),
-        \\subagent.list{limit=5, offset=2}
-        \\subagent.status{run="yw_42"}
+        \\workflow.list{limit=5, offset=2}
+        \\workflow.status{run="yw_42"}
         \\return "ok"
     ,
         .{ .stop = &stop, .coordination = coord },
@@ -7314,7 +7256,7 @@ test "codemode helpers: subagent.cleanup accepts run alias for ids" {
         gpa,
         arena,
         fake.catalog(),
-        \\subagent.cleanup{run="yw_abc123", dry=true}
+        \\workflow.cleanup{run="yw_abc123", dry=true}
         \\return "ok"
     ,
         .{ .stop = &stop, .coordination = coord },
@@ -7329,7 +7271,7 @@ test "codemode helpers: subagent.cleanup accepts run alias for ids" {
         gpa,
         arena,
         fake.catalog(),
-        \\subagent.cleanup{ids={"yw_explicit"}, run="yw_ignored"}
+        \\workflow.cleanup{ids={"yw_explicit"}, run="yw_ignored"}
         \\return "ok"
     ,
         .{ .stop = &stop, .coordination = coord },

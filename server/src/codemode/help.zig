@@ -480,30 +480,51 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "from its session.db agent_message (text: the message text and tool calls, thinking " ++
         "left out)." },
 
-    .{ "workflow", "workflow.start{code?:string | path?:string | name?:string, args?:any, " ++
-        "idempotency_key?:string, source_revision?:string} -> " ++
-        "{run:string, text:string}; workflow.run{code?:string | path?:string | name?:string, " ++
-        "args?:any, idempotency_key?:string, source_revision?:string} -> " ++
-        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
-        "workflow.patch{run:string, code:string} -> {run:string, text:string}." },
+    .{ "workflow", "workflow.catalog{match?, tag?, tier?} | " ++
+        "workflow.start|run{name|path|code, args?, inline?} | " ++
+        "workflow.wait{ids, mail?, seconds?} | workflow.status{id?} | workflow.cancel{id} | " ++
+        "workflow.handoff{id} | workflow.list{} | workflow.cleanup{} | " ++
+        "workflow.resume{ref} | workflow.patch{run, code}." },
+    .{ "workflow.catalog", "workflow.catalog{match?:string, tag?:string, " ++
+        "tier?:\"project\"|\"user\"|\"bundled\"} -> {workflows, count, text}: lists available " ++
+        ".zon/.lua workflows across 3 tiers (.ymir/workflows/ > ~/.ymir/workflows/ > bundled) " ++
+        "with routing triggers (when), descriptions, tags, and targets." },
     .{ "workflow.start", "workflow.start{code?:string | path?:string | name?:string, " ++
-        "args?:any, idempotency_key?:string, source_revision?:string} -> " ++
-        "{run:string, text:string}: main only; starts a durable workflow (code, path, or " ++
-        "named workflow) that runs on its own; its end comes as mail. " ++
-        "Hierarchy: orchestrator > workflow > subagents (the workflow starts its subagents, " ++
-        "host checks and reviews). Native names (name=), what each runs, then its args keys:" ++
-        prompts.NATIVE_WORKFLOW_ARGS ++ "\n  args of every native workflow: " ++
+        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}: main only; starts a durable 3-tier .zon/.lua workflow; " ++
+        "its end comes as mail. Bundled Tier-3 .zon defaults (overridable in .ymir/workflows/):" ++
+        prompts.NATIVE_WORKFLOW_ARGS ++ "\n  Common args: " ++
         prompts.NATIVE_ARGS_COMMON ++ "." },
     .{ "workflow.run", "workflow.run{code?:string | path?:string | name?:string, args?:any, " ++
-        "idempotency_key?:string, source_revision?:string} -> " ++
-        "{run:string, text:string}: starts a durable workflow from inline Lua (code), a " ++
-        "workspace file (path inside the workspace after symlink resolution, 64 KiB cap), or " ++
-        "a saved/native workflow name." },
+        "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}: runs a durable 3-tier .zon/.lua workflow (inline=true runs " ++
+        "stages inline)." },
     .{ "workflow.resume", "workflow.resume{ref:string} -> {run:string, text:string}: resumes " ++
         "a workflow run by id or name from its journal." },
     .{ "workflow.patch", "workflow.patch{run:string, code:string} -> " ++
         "{run:string, text:string}: patches a failed or paused workflow's Lua code and " ++
         "resumes it from its journal." },
+    .{ "workflow.list", "workflow.list{ids?:string[], " ++
+        "state?:\"queued\"|\"running\"|\"sleeping\"|\"done\"|\"failed\"|\"cancelled\"|\"died\"|" ++
+        "\"live\"|\"ended\", match?:string, plan?:integer, step?:integer, merged?:boolean, " ++
+        "has_worktree?:boolean, has_branch?:boolean, older_than?:string, tree?:boolean, " ++
+        "orphans?:boolean, leftovers?:boolean, offset?:integer, limit?:integer} -> 2 values: " ++
+        "rows, text: lists workflow and child runs." },
+    .{ "workflow.status", "workflow.status{id?:string, activity?:boolean, brief?:boolean, " ++
+        "minutes?:number (20)} -> {..., text}: returns status of `id`, or live progress when " ++
+        "`id` is omitted or `activity=true`." },
+    .{ "workflow.cancel", "workflow.cancel{id:string, force?:boolean, reason?:string} -> " ++
+        "{text}: cancels a running workflow or child run." },
+    .{ "workflow.wait", "workflow.wait{ids:string[], mail?:boolean, seconds?:number} -> " ++
+        "{[id]={id, state, phase, reason, next?, since, report?, verdict?, verdict_by?, " ++
+        "result?, text}, notice?, woke_by?, mail?}: waits until any listed run finishes " ++
+        "(untimed, default 30, max 120); mail=true also wakes on mail." },
+    .{ "workflow.handoff", "workflow.handoff{id?:string, name?:string, model?:string, " ++
+        "effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", limit?:integer, give?:string, " ++
+        "restart?:boolean|string, text?:string} -> {run, text} | {text}: read form (only `id`) " ++
+        "returns the deterministic handoff packet; write forms apply model/effort/restart." },
+    .{ "workflow.cleanup", "workflow.cleanup{ids?:string[] | filters?:table, dry?:boolean, " ++
+        "expect?:integer, discard?:boolean} -> {runs, text}: cleans up finished worktrees." },
     .{ "text", "text(a, b, ...) -> nothing: adds the values to the script's output, joined " ++
         "by a space (a string as it is; a number or boolean as text; a table as JSON, an " ++
         "array of like objects as a TOON table, or its text when it has one)." },
@@ -1297,60 +1318,64 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "workflow", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "action", "code", "name", "args", "idempotency_key", "source_revision",
+                "action", "code", "name", "args", "inline", "idempotency_key", "source_revision",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "action", "path", "name", "args", "idempotency_key", "source_revision",
+                "action", "path", "name", "args", "inline", "idempotency_key", "source_revision",
             },
             .required = &.{"path"},
         },
         .{
             .fields = &.{
-                "action", "name", "args", "idempotency_key", "source_revision",
+                "action", "name", "args", "inline", "idempotency_key", "source_revision",
             },
             .required = &.{"name"},
         },
         .{
-            .fields = &.{ "action", "ref", "run" },
+            .fields = &.{ "action", "ref", "run", "id" },
             .required = &.{"ref"},
+        },
+        .{
+            .fields = &.{ "action", "match", "tag", "tier" },
+            .required = &.{},
         },
     } } },
     .{ "workflow.start", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "code", "name", "args", "idempotency_key", "source_revision",
+                "code", "name", "args", "inline", "idempotency_key", "source_revision",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "path", "name", "args", "idempotency_key", "source_revision",
+                "path", "name", "args", "inline", "idempotency_key", "source_revision",
             },
             .required = &.{"path"},
         },
         .{
-            .fields = &.{ "name", "args", "idempotency_key", "source_revision" },
+            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
             .required = &.{"name"},
         },
     } } },
     .{ "workflow.run", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "code", "name", "args", "idempotency_key", "source_revision",
+                "code", "name", "args", "inline", "idempotency_key", "source_revision",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "path", "name", "args", "idempotency_key", "source_revision",
+                "path", "name", "args", "inline", "idempotency_key", "source_revision",
             },
             .required = &.{"path"},
         },
         .{
-            .fields = &.{ "name", "args", "idempotency_key", "source_revision" },
+            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
             .required = &.{"name"},
         },
     } } },
@@ -1364,6 +1389,59 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "run", "ref", "id", "code" },
             .required = &.{"code"},
+        },
+    } } },
+    .{ "workflow.catalog", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "match", "tag", "tier" },
+            .required = &.{},
+        },
+    } } },
+    .{ "workflow.list", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "ids",     "state",        "match",      "plan",       "step",
+                "merged",  "has_worktree", "has_branch", "older_than", "tree",
+                "orphans", "leftovers",    "offset",     "limit",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "workflow.status", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "id", "run", "activity", "brief", "minutes" },
+            .required = &.{},
+        },
+    } } },
+    .{ "workflow.cancel", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "id", "run", "force", "reason" },
+            .required = &.{},
+        },
+    } } },
+    .{ "workflow.wait", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "ids", "id", "run", "mail", "seconds", "timeout" },
+            .required = &.{},
+        },
+    } } },
+    .{ "workflow.handoff", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "id", "run", "name", "model", "effort", "limit", "give", "restart", "text",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "workflow.cleanup", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "ids",        "run",     "filters", "state",        "match",
+                "plan",       "step",    "merged",  "has_worktree", "has_branch",
+                "older_than", "tree",    "orphans", "leftovers",    "dry",
+                "expect",     "discard",
+            },
+            .required = &.{},
         },
     } } },
     .{ "stat", Arguments{ .variants = &.{
@@ -1515,6 +1593,42 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "workflow.patch",
         "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.catalog",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"workflows\",\"count\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.wait",
+        "[{\"mode\":\"map\",\"optional\":[\"phase\",\"reason\",\"next\",\"since\",\"verdict\"," ++
+            "\"verdict_by\",\"report\",\"result\"],\"required\":[\"id\",\"state\",\"status\"," ++
+            "\"text\"],\"shape\":\"map\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.status",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.cancel",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.handoff",
+        "[{\"mode\":\"data\",\"optional\":[\"run\"],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.list",
+        "[{\"mode\":\"data\",\"optional\":[\"rows\"],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.cleanup",
+        "[{\"mode\":\"data\",\"optional\":[\"runs\"],\"required\":[\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{

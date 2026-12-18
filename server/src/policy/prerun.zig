@@ -265,12 +265,26 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                         .status => return null,
                     };
                 },
-                // C18: every workflow verb spawns a workflow run, an inline one too.
-                .workflow => .{
-                    .name = "workflow",
-                    .native = false,
-                    .injected_action = std.meta.stringToEnum(WorkflowVerb, field) orelse
-                        return null,
+                .workflow => blk: {
+                    const ManageVerb = enum { cancel, handoff, cleanup };
+                    if (std.meta.stringToEnum(ManageVerb, field)) |mv| {
+                        break :blk switch (mv) {
+                            .cancel => .{ .name = "subagent_cancel", .native = false },
+                            .handoff => .{ .name = "subagent_handoff", .native = false },
+                            .cleanup => .{
+                                .name = "subagent_cleanup",
+                                .native = false,
+                                .fail_closed_args = true,
+                            },
+                        };
+                    }
+                    const wf_verb = std.meta.stringToEnum(WorkflowVerb, field) orelse return null;
+                    if (wf_verb == .catalog) return null;
+                    break :blk .{
+                        .name = "workflow",
+                        .native = false,
+                        .injected_action = wf_verb,
+                    };
                 },
                 // The global `git` takes the command line; it has no verbs.
                 .git => return null,

@@ -452,7 +452,7 @@ fn helper_call(
 pub const WorkflowTier = enum {
     project_lua,
     user_lua,
-    native,
+    bundled,
 };
 
 pub const CoordRefusalKind = enum {
@@ -617,18 +617,19 @@ fn workflow_tool_name(arena: Allocator, args_json: []const u8) []const u8 {
         .run => "workflow.run",
         .@"resume" => "workflow.resume",
         .patch => "workflow.patch",
+        .catalog => "workflow.catalog",
     };
 }
 
 fn subagent_manage_tool_name(helper: helpers_module.Helper) []const u8 {
     return switch (helper) {
-        .subagent_list => "subagent.list",
-        .subagent_status => "subagent.status",
-        .subagent_cancel => "subagent.cancel",
-        .subagent_wait => "subagent.wait",
-        .subagent_handoff => "subagent.handoff",
-        .subagent_cleanup => "subagent.cleanup",
-        else => "subagent",
+        .subagent_list => "workflow.list",
+        .subagent_status => "workflow.status",
+        .subagent_cancel => "workflow.cancel",
+        .subagent_wait => "workflow.wait",
+        .subagent_handoff => "workflow.handoff",
+        .subagent_cleanup => "workflow.cleanup",
+        else => "workflow",
     };
 }
 
@@ -2110,7 +2111,13 @@ fn subagent(
                                     .string => |s| s,
                                     else => "",
                                 } else "";
-                                try wf_payload.put(arena, "workflow_name", .{ .string = wf_alias });
+                                if (wf_alias.len > 0) {
+                                    try wf_payload.put(
+                                        arena,
+                                        "workflow_name",
+                                        .{ .string = wf_alias },
+                                    );
+                                }
                                 try wf_payload.put(arena, "args", .{ .object = obj });
                                 const wf_json = try std.json.Stringify.valueAlloc(
                                     arena,
@@ -9797,7 +9804,7 @@ test "runner coordination: done takes precedence over a missing plan" {
 
 test "runner coordination: consultant cannot change subagent effort via handoff" {
     try expect_coordination_refusal(.consultant,
-        \\return select(2, pcall(subagent.handoff, {id='absent', effort='low'}))
+        \\return select(2, pcall(workflow.handoff, {id='absent', effort='low'}))
     , "subagent.handoff: a consultant or oracle commands no subagents");
 }
 
@@ -13589,7 +13596,6 @@ const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const project_workflows = @import("../workflow/project_workflows.zig");
-const workflow_native = @import("../workflow/native.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 
@@ -13790,228 +13796,6 @@ fn read_workflow_file(
 /// The receipt of a resume or a patch whose resume waits for the cleanup check of the run.
 const HELD_RECEIPT = "{s} {s}; the run waits for its cleanup check and goes on when it ends.";
 
-fn validate_native_workflow_args(
-    arena: Allocator,
-    fn_name: []const u8,
-    obj: std.json.ObjectMap,
-) Allocator.Error!?[]const u8 {
-    for ([_][]const u8{
-        "task",
-        "name",
-        "model",
-        "group",
-        "review_tip",
-        "verifier_command",
-        "enqueued_commit",
-        "current_commit",
-    }) |field| {
-        if (obj.get(field)) |v| {
-            if (v != .string) {
-                return try arena.print("{s}: args.{s} must be a string", .{ fn_name, field });
-            }
-        }
-    }
-    if (obj.get("kind")) |v| {
-        if (v != .string or (run_module.TaskKind.parse(v.string) catch null) == null) {
-            return try arena.print(
-                "{s}: args.kind must be one of: {s}",
-                .{ fn_name, run_module.TaskKind.NAMES },
-            );
-        }
-    }
-    if (obj.get("effort")) |v| {
-        if (v != .null) {
-            if (v != .string or (v.string.len > 0 and
-                std.meta.stringToEnum(strategy_module.Effort, v.string) == null))
-            {
-                return try arena.print(
-                    "{s}: args.effort must be a valid effort level",
-                    .{fn_name},
-                );
-            }
-        }
-    }
-    if (obj.get("route_role")) |v| {
-        if (v != .null) {
-            if (v != .string or (v.string.len > 0 and
-                (strategy_module.RouteRole.parse(v.string) catch null) == null))
-            {
-                return try arena.print(
-                    "{s}: args.route_role must be one of: {s}",
-                    .{ fn_name, strategy_module.RouteRole.NAMES },
-                );
-            }
-        }
-    }
-    for ([_][]const u8{ "worktree", "publish_delegated" }) |field| {
-        if (obj.get(field)) |v| {
-            if (v != .bool) {
-                return try arena.print("{s}: args.{s} must be a boolean", .{ fn_name, field });
-            }
-        }
-    }
-    for ([_][]const u8{ "rework_max", "turn_budget" }) |field| {
-        if (obj.get(field)) |v| {
-            if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) {
-                return try arena.print(
-                    "{s}: args.{s} must be a non-negative integer",
-                    .{ fn_name, field },
-                );
-            }
-        }
-    }
-    if (obj.get("now_ms")) |v| {
-        if (v != .integer) {
-            return try arena.print("{s}: args.now_ms must be an integer", .{fn_name});
-        }
-    }
-    if (obj.get("source_revision")) |v| {
-        if (v != .string or (workflow_journal.SourceRevision.parse(v.string) catch null) == null) {
-            return try arena.print(
-                "{s}: args.source_revision must be \"latest\" or \"pinned\"",
-                .{fn_name},
-            );
-        }
-    }
-    if (obj.get("review_scopes")) |v| {
-        if (v != .array) {
-            return try arena.print("{s}: args.review_scopes must be an array", .{fn_name});
-        }
-        for (v.array.items) |item| {
-            if (item != .string or workflow_native.ReviewScope.parse(item.string) == null) {
-                return try arena.print(
-                    "{s}: args.review_scopes items must be policy, tests, or behavior",
-                    .{fn_name},
-                );
-            }
-        }
-    }
-    for ([_][]const u8{ "sub_questions", "open_decisions" }) |field| {
-        if (obj.get(field)) |v| {
-            if (v != .array) {
-                return try arena.print("{s}: args.{s} must be an array", .{ fn_name, field });
-            }
-            for (v.array.items) |item| {
-                if (item != .string) {
-                    return try arena.print(
-                        "{s}: args.{s} items must be strings",
-                        .{ fn_name, field },
-                    );
-                }
-            }
-        }
-    }
-    if (obj.get("merge_tips")) |v| {
-        if (v != .array) {
-            return try arena.print("{s}: args.merge_tips must be an array", .{fn_name});
-        }
-        for (v.array.items) |item| {
-            switch (item) {
-                .string => |s| if (s.len == 0) {
-                    return try arena.print(
-                        "{s}: args.merge_tips entries must be non-empty",
-                        .{fn_name},
-                    );
-                },
-                .object => |tip_obj| {
-                    const hv = tip_obj.get("head") orelse return try arena.print(
-                        "{s}: args.merge_tips objects require a non-empty head string",
-                        .{fn_name},
-                    );
-                    if (hv != .string or hv.string.len == 0) {
-                        return try arena.print(
-                            "{s}: args.merge_tips objects require a non-empty head string",
-                            .{fn_name},
-                        );
-                    }
-                    if (tip_obj.get("branch")) |bv| {
-                        if (bv != .string) {
-                            return try arena.print(
-                                "{s}: args.merge_tips branch must be a string",
-                                .{fn_name},
-                            );
-                        }
-                    }
-                },
-                else => return try arena.print(
-                    "{s}: args.merge_tips entries must be strings or objects",
-                    .{fn_name},
-                ),
-            }
-        }
-    }
-    if (obj.get("subagent_routes")) |v| {
-        switch (v) {
-            .null => {},
-            .array => |arr| {
-                for (arr.items) |item| {
-                    switch (item) {
-                        .string => |raw| {
-                            _ = strategy_module.RouteEntry.parse(raw) catch
-                                return try arena.print(
-                                    "{s}: args.subagent_routes contains an invalid route entry",
-                                    .{fn_name},
-                                );
-                        },
-                        .object => |ro| {
-                            const mv = ro.get("model") orelse return try arena.print(
-                                "{s}: args.subagent_routes objects require model and effort",
-                                .{fn_name},
-                            );
-                            const ev = ro.get("effort") orelse return try arena.print(
-                                "{s}: args.subagent_routes objects require model and effort",
-                                .{fn_name},
-                            );
-                            if (mv != .string or mv.string.len == 0 or ev != .string or
-                                std.meta.stringToEnum(strategy_module.Effort, ev.string) == null)
-                            {
-                                return try arena.print(
-                                    "{s}: args.subagent_routes contains an invalid route entry",
-                                    .{fn_name},
-                                );
-                            }
-                        },
-                        else => return try arena.print(
-                            "{s}: args.subagent_routes entries must be strings or objects",
-                            .{fn_name},
-                        ),
-                    }
-                }
-            },
-            .object => {
-                const raw = try std.json.Stringify.valueAlloc(arena, v, .{});
-                _ = strategy_module.parse_subagent_routes(arena, raw) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return try arena.print(
-                        "{s}: args.subagent_routes must be a valid route table",
-                        .{fn_name},
-                    ),
-                };
-            },
-            else => return try arena.print(
-                "{s}: args.subagent_routes must be an array or object",
-                .{fn_name},
-            ),
-        }
-    }
-    if (obj.get("route_table")) |v| {
-        if (v != .null) {
-            if (v != .object) {
-                return try arena.print("{s}: args.route_table must be an object", .{fn_name});
-            }
-            const raw = try std.json.Stringify.valueAlloc(arena, v, .{});
-            _ = strategy_module.parse_subagent_routes(arena, raw) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return try arena.print(
-                    "{s}: args.route_table must be a valid route table",
-                    .{fn_name},
-                ),
-            };
-        }
-    }
-    return null;
-}
-
 /// Coordination route for `workflow.run{code=|path=, name=?, args=?}`, `workflow.resume{ref=}`,
 /// `workflow.patch{run=, code=}`, and native `workflow{action="run"|"resume"|"patch", ...}`.
 pub fn workflow_call(
@@ -14064,6 +13848,119 @@ fn workflow_call_inner(
     };
 
     switch (action) {
+        .catalog => {
+            const workspace = if (coordination.coordinator.caller.cwd.len > 0)
+                coordination.coordinator.caller.cwd
+            else
+                coordination.root;
+            const match_filter: []const u8 = if (obj.get("match")) |v| switch (v) {
+                .string => |s| s,
+                else => return .{
+                    .text = "workflow.catalog: match must be a string",
+                    .failed = true,
+                },
+            } else "";
+            const tag_filter: []const u8 = if (obj.get("tag")) |v| switch (v) {
+                .string => |s| s,
+                else => return .{
+                    .text = "workflow.catalog: tag must be a string",
+                    .failed = true,
+                },
+            } else "";
+            const tier_filter: ?project_workflows.CatalogTier = if (obj.get("tier")) |v|
+                switch (v) {
+                    .string => |s| std.meta.stringToEnum(project_workflows.CatalogTier, s) orelse
+                        return .{
+                            .text = "workflow.catalog: tier must be project, user, or bundled",
+                            .failed = true,
+                        },
+                    else => return .{
+                        .text = "workflow.catalog: tier must be project, user, or bundled",
+                        .failed = true,
+                    },
+                }
+            else
+                null;
+
+            const entries = try project_workflows.list_catalog(
+                arena,
+                coordination.io,
+                workspace,
+                coordination.home,
+            );
+            const Row = struct {
+                name: []const u8,
+                tier: []const u8,
+                format: []const u8,
+                description: []const u8,
+                when: []const u8,
+                tags: []const []const u8,
+                target: ?[]const u8 = null,
+            };
+            var rows: std.ArrayList(Row) = .empty;
+            var out: std.ArrayList(u8) = .empty;
+            for (entries) |entry| {
+                if (tier_filter) |tf| {
+                    if (entry.tier != tf) continue;
+                }
+                if (tag_filter.len > 0) {
+                    var has_tag = false;
+                    for (entry.tags) |t| {
+                        if (std.ascii.eqlIgnoreCase(t, tag_filter)) {
+                            has_tag = true;
+                            break;
+                        }
+                    }
+                    if (!has_tag) continue;
+                }
+                if (match_filter.len > 0) {
+                    const hit = std.ascii.findIgnoreCase(entry.name, match_filter) != null or
+                        std.ascii.findIgnoreCase(entry.description, match_filter) != null or
+                        std.ascii.findIgnoreCase(entry.when, match_filter) != null;
+                    if (!hit) continue;
+                }
+                try rows.append(arena, .{
+                    .name = entry.name,
+                    .tier = @tagName(entry.tier),
+                    .format = @tagName(entry.format),
+                    .description = entry.description,
+                    .when = entry.when,
+                    .tags = entry.tags,
+                    .target = entry.target,
+                });
+                const line = try arena.print(
+                    "- {s} [{s}/{s}]: {s}{s}{s}\n",
+                    .{
+                        entry.name,
+                        @tagName(entry.tier),
+                        @tagName(entry.format),
+                        if (entry.when.len > 0) entry.when else entry.description,
+                        if (entry.when.len > 0 and entry.description.len > 0) " — " else "",
+                        if (entry.when.len > 0) entry.description else "",
+                    },
+                );
+                try out.appendSlice(arena, line);
+            }
+            if (rows.items.len == 0) {
+                try out.appendSlice(arena, "No workflows matched.\n");
+            }
+            try out.appendSlice(
+                arena,
+                "Run with workflow.start{name=\"<name>\", args={task=\"...\"}}. " ++
+                    "Load help{load=\"workflow\"} or skill{load=\"workflow-authoring\"} " ++
+                    "to write or port custom .zon workflows.",
+            );
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{
+                    .workflows = rows.items,
+                    .count = rows.items.len,
+                    .text = out.items,
+                },
+                .{ .emit_null_optional_fields = false },
+            );
+            return .{ .text = out.items, .details_json = details };
+        },
         .run, .start => {
             const fn_name = if (action == .start) "workflow.start" else "workflow.run";
             const inline_flag: ?bool = if (obj.get("inline")) |v| switch (v) {
@@ -14130,7 +14027,6 @@ fn workflow_call_inner(
                 coordination.root;
             var wf_code: []const u8 = "";
             var wf_path: []const u8 = "";
-            var native_wf: ?run_module.NativeWorkflow = null;
             if (code_opt) |code_val| {
                 if (code_val != .string or code_val.string.len == 0) return .{
                     .text = try arena.print("{s}: code must be a non-empty string", .{fn_name}),
@@ -14276,16 +14172,34 @@ fn workflow_call_inner(
                     }
                 }
 
-                // Tier 3: built-in `native.NativeWorkflow`, else `.not_found` listing all tiers.
+                // Tier 3: bundled `.zon` defaults, else `.not_found` listing all tiers.
                 if (!resolved_lua) {
-                    if (workflow_native.NativeWorkflow.parse(name_val.string)) |parsed_native| {
-                        native_wf = parsed_native;
-                        coordination.record_workflow_resolved(
-                            arena,
-                            .native,
-                            name_val.string,
-                        );
-                    } else {
+                    if (try project_workflows.load_bundled_workflow(
+                        arena,
+                        name_val.string,
+                    )) |bundled_res| {
+                        switch (bundled_res) {
+                            .ok => |loaded| {
+                                wf_code = loaded.code;
+                                wf_path = loaded.path;
+                                resolved_lua = true;
+                                coordination.record_workflow_resolved(
+                                    arena,
+                                    .bundled,
+                                    name_val.string,
+                                );
+                            },
+                            .refused => |ref| return .{
+                                .text = try arena.print(
+                                    "{s}: bundled workflow \"{s}\" failed validation: {s}",
+                                    .{ fn_name, name_val.string, ref.detail },
+                                ),
+                                .failed = true,
+                            },
+                            .not_found => {},
+                        }
+                    }
+                    if (!resolved_lua) {
                         const available = try project_workflows.list_workflows(
                             arena,
                             coordination.io,
@@ -14300,8 +14214,7 @@ fn workflow_call_inner(
                         return .{
                             .text = try arena.print(
                                 "{s}: workflow \"{s}\" not found in .ymir/workflows/, " ++
-                                    "~/.ymir/workflows/, or built-in native workflows " ++
-                                    "(available: {s})",
+                                    "~/.ymir/workflows/, or bundled .zon defaults (available: {s})",
                                 .{ fn_name, name_val.string, list_buf.items },
                             ),
                             .failed = true,
@@ -14321,7 +14234,7 @@ fn workflow_call_inner(
                     .{ .workflow_inline, .inline_local }
                 else
                     .{ .workflow_run, .subagents },
-                .@"resume", .patch => unreachable,
+                .@"resume", .patch, .catalog => unreachable,
             };
             coordination.coordinator.may_call(arena, form) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -14342,33 +14255,20 @@ fn workflow_call_inner(
                     .text = try arena.print("{s}: workflow_name must be a string", .{fn_name}),
                     .failed = true,
                 };
-                break :blk av.string;
+                break :blk if (av.string.len > 0) av.string else name;
             } else name;
             var wf_task: []const u8 = "workflow";
-            if (native_wf != null) {
-                if (obj.get("args")) |av| {
-                    if (av != .null) {
-                        if (av != .object) return .{
-                            .text = try arena.print("{s}: args must be a JSON object", .{fn_name}),
-                            .failed = true,
-                        };
-                        if (try validate_native_workflow_args(arena, fn_name, av.object)) |why| {
-                            return .{ .text = why, .failed = true };
-                        }
-                        if (av.object.get("task")) |tv| {
-                            if (tv == .string and tv.string.len > 0) wf_task = tv.string;
-                        }
+            var arg_name: []const u8 = "";
+            if (obj.get("args")) |av| {
+                if (av == .object) {
+                    if (av.object.get("task")) |tv| {
+                        if (tv == .string and tv.string.len > 0) wf_task = tv.string;
+                    }
+                    if (av.object.get("name")) |nv| {
+                        if (nv == .string and nv.string.len > 0) arg_name = nv.string;
                     }
                 }
             }
-            const native_arg_name: []const u8 = if (native_wf != null) blk: {
-                if (obj.get("args")) |av| if (av == .object) {
-                    if (av.object.get("name")) |nv| {
-                        if (nv == .string and nv.string.len > 0) break :blk nv.string;
-                    }
-                };
-                break :blk "";
-            } else "";
             const wf_args_json: []const u8 = if (obj.get("args")) |av|
                 try std.json.Stringify.valueAlloc(arena, av, .{})
             else
@@ -14400,8 +14300,8 @@ fn workflow_call_inner(
 
             var id_buf: [19]u8 = undefined;
             const id = try arena.dupe(u8, coordination.coordinator.new_id(&id_buf));
-            const display_name = if (native_arg_name.len > 0)
-                native_arg_name
+            const display_name = if (arg_name.len > 0)
+                arg_name
             else if (name.len > 0)
                 name
             else if (wf_path.len > 0)
@@ -14423,7 +14323,6 @@ fn workflow_call_inner(
                 .workflow_path = wf_path,
                 .workflow_name = wf_alias,
                 .workflow_args = wf_args_json,
-                .native_workflow = native_wf,
                 .exec_mode = exec_mode,
             };
             const enqueued_commit: []const u8 = if (workspace.len > 0)
@@ -29480,14 +29379,14 @@ test "runner coordination: main runs one raw code lane; a workflow and an orches
                     SECOND_LANE_TEST_TEXT,
                     refusal orelse return error.TestNoRefusal,
                 );
-                // The start call itself gives the same text and starts nothing.
-                try testing.expectEqualStrings(SECOND_LANE_TEST_TEXT, try coordination_text_of(
+                // Codemode rejects removed subagent.* and points to workflow.start.
+                const cm_refusal = try coordination_text_of(
                     &coordination,
                     gpa,
                     arena,
-                    "return select(2, pcall(subagent.code, " ++
-                        "{task='t', accept={'ok'}, query_skip='known'}))",
-                ));
+                    "subagent.code{task='t', accept={'ok'}, query_skip='known'}",
+                );
+                try testing.expect(std.mem.find(u8, cm_refusal, "workflow.start") != null);
             },
             .workflow, .orchestrator => try testing.expect(refusal == null),
             .oracle, .subagent, .reviewer, .specialist, .consultant => unreachable,

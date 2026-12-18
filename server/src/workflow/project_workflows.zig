@@ -1,5 +1,6 @@
 //! 3-tier workflow discovery and loading:
-//! `<workspace>/.ymir/workflows/<name>.{zon,lua}` > `<home>/.ymir/workflows/<name>.{zon,lua}` > native.
+//! `<workspace>/.ymir/workflows/<name>.{zon,lua}` > `<home>/.ymir/workflows/<name>.{zon,lua}`
+//! > bundled Tier-3 `.zon` defaults.
 //!
 //! Workflows are declarative `.zon` blueprints (compiled to deterministic Lua) or executable Lua
 //! programs validated without executing them. Skills remain `.md` files and are refused.
@@ -11,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const Parser = @import("../lua/parser.zig");
 const paths = @import("../platform/paths.zig");
 const run_module = @import("../subagent/run.zig");
-const native = @import("native.zig");
+const bundled = @import("bundled.zig");
 const zon_workflow = @import("zon_workflow.zig");
 
 /// Workspace- or home-relative folder that stores saved Lua workflows.
@@ -120,18 +121,46 @@ pub const LoadResult = union(enum) {
     }
 };
 
-/// Outcome of resolving a workflow name across project, user, and built-in native tiers.
+/// Origin tier of a resolved or cataloged workflow.
+pub const CatalogTier = enum {
+    project,
+    user,
+    bundled,
+};
+
+/// One entry in the 3-tier workflow discovery catalog (skill-like routing metadata).
+pub const CatalogEntry = struct {
+    name: []u8,
+    tier: CatalogTier,
+    format: WorkflowFormat,
+    description: []u8,
+    when: []u8,
+    tags: [][]u8,
+    target: ?[]u8,
+
+    pub fn deinit(self: *CatalogEntry, gpa: Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.description);
+        gpa.free(self.when);
+        for (self.tags) |t| gpa.free(t);
+        gpa.free(self.tags);
+        if (self.target) |t| gpa.free(t);
+        self.* = undefined;
+    }
+};
+
+/// Outcome of resolving a workflow name across project, user, and bundled `.zon` tiers.
 pub const ResolvedWorkflow = union(enum) {
     project_lua: LoadedWorkflow,
     user_lua: LoadedWorkflow,
-    native: native.NativeWorkflow,
+    bundled: LoadedWorkflow,
     not_found,
     refused: Refusal,
 
     pub fn deinit(self: *ResolvedWorkflow, gpa: Allocator) void {
         switch (self.*) {
-            .project_lua, .user_lua => |*loaded| loaded.deinit(gpa),
-            .native, .not_found => {},
+            .project_lua, .user_lua, .bundled => |*loaded| loaded.deinit(gpa),
+            .not_found => {},
             .refused => |*refusal| refusal.deinit(gpa),
         }
         self.* = .not_found;
@@ -586,7 +615,116 @@ pub fn read_and_validate_workflow(
             }
         },
         .zon => {
-            const compiled = try zon_workflow.parse_and_compile(gpa, code, rel_path);
+            var cb_lua: ?[]u8 = null;
+            defer if (cb_lua) |buf| gpa.free(buf);
+            if (try zon_workflow.peek_callbacks_path(gpa, code)) |cb_rel| {
+                defer gpa.free(cb_rel);
+                const dir_name = std.fs.path.dirname(target_path) orelse ".";
+                const cb_joined = try std.fs.path.join(gpa, &.{ dir_name, cb_rel });
+                defer gpa.free(cb_joined);
+                if (is_symlink_or_loop(cwd, io, cb_joined)) {
+                    gpa.free(code);
+                    owned_code = null;
+                    return make_refused(
+                        gpa,
+                        .symlink_escape,
+                        try gpa.print("callbacks file \"{s}\" must not be a symlink", .{cb_rel}),
+                    );
+                }
+                const real_dir = cwd.realPathFileAlloc(io, dir_name, gpa) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        gpa.free(code);
+                        owned_code = null;
+                        return make_refused(
+                            gpa,
+                            .io_error,
+                            try gpa.print("cannot resolve callbacks dir for \"{s}\"", .{cb_rel}),
+                        );
+                    },
+                };
+                defer gpa.free(real_dir);
+                const real_cb = cwd.realPathFileAlloc(io, cb_joined, gpa) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.FileNotFound => {
+                        gpa.free(code);
+                        owned_code = null;
+                        return make_refused(
+                            gpa,
+                            .io_error,
+                            try gpa.print("callbacks file \"{s}\" not found", .{cb_rel}),
+                        );
+                    },
+                    else => {
+                        gpa.free(code);
+                        owned_code = null;
+                        return make_refused(
+                            gpa,
+                            .io_error,
+                            try gpa.print(
+                                "cannot resolve callbacks \"{s}\": {s}",
+                                .{ cb_rel, @errorName(err) },
+                            ),
+                        );
+                    },
+                };
+                defer gpa.free(real_cb);
+                if (!is_strictly_inside(real_cb, real_dir)) {
+                    gpa.free(code);
+                    owned_code = null;
+                    return make_refused(
+                        gpa,
+                        .symlink_escape,
+                        try gpa.print("callbacks \"{s}\" escapes workflows dir", .{cb_rel}),
+                    );
+                }
+                const cb_bytes = cwd.readFileAlloc(
+                    io,
+                    real_cb,
+                    gpa,
+                    .limited(run_module.WORKFLOW_CODE_MAX + 1),
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.StreamTooLong => {
+                        gpa.free(code);
+                        owned_code = null;
+                        return make_refused(
+                            gpa,
+                            .too_large,
+                            try gpa.print("callbacks file \"{s}\" exceeds byte limit", .{cb_rel}),
+                        );
+                    },
+                    else => {
+                        gpa.free(code);
+                        owned_code = null;
+                        return make_refused(
+                            gpa,
+                            .io_error,
+                            try gpa.print(
+                                "cannot read callbacks \"{s}\": {s}",
+                                .{ cb_rel, @errorName(err) },
+                            ),
+                        );
+                    },
+                };
+                if (cb_bytes.len > run_module.WORKFLOW_CODE_MAX) {
+                    gpa.free(cb_bytes);
+                    gpa.free(code);
+                    owned_code = null;
+                    return make_refused(
+                        gpa,
+                        .too_large,
+                        try gpa.print("callbacks file \"{s}\" exceeds byte limit", .{cb_rel}),
+                    );
+                }
+                cb_lua = cb_bytes;
+            }
+            const compiled = try zon_workflow.parse_and_compile_with_callbacks(
+                gpa,
+                code,
+                rel_path,
+                cb_lua,
+            );
             gpa.free(code);
             owned_code = null;
             switch (compiled) {
@@ -672,7 +810,8 @@ pub fn load_user_workflow(
 }
 
 /// Resolves a workflow name across 3 tiers:
-/// `<workspace>/.ymir/workflows/<name>.lua` > `<home>/.ymir/workflows/<name>.lua` > native.
+/// `<workspace>/.ymir/workflows/<name>.{zon,lua}` > `<home>/.ymir/workflows/<name>.{zon,lua}`
+/// > bundled Tier-3 `.zon` defaults.
 /// Invalid names and malformed/refused tier files return `.refused` without silent fallback.
 pub fn resolve_workflow(
     gpa: Allocator,
@@ -688,10 +827,12 @@ pub fn resolve_workflow(
         } };
     }
 
-    switch (try load_project_workflow(gpa, io, workspace, name)) {
-        .ok => |wf| return .{ .project_lua = wf },
-        .refused => |ref| return .{ .refused = ref },
-        .not_found => {},
+    if (workspace.len > 0) {
+        switch (try load_project_workflow(gpa, io, workspace, name)) {
+            .ok => |wf| return .{ .project_lua = wf },
+            .refused => |ref| return .{ .refused = ref },
+            .not_found => {},
+        }
     }
 
     switch (try load_user_workflow(gpa, io, home, name)) {
@@ -700,8 +841,12 @@ pub fn resolve_workflow(
         .not_found => {},
     }
 
-    if (native.NativeWorkflow.parse(name)) |nw| {
-        return .{ .native = nw };
+    if (try load_bundled_workflow(gpa, name)) |res| {
+        return switch (res) {
+            .ok => |wf| .{ .bundled = wf },
+            .refused => |ref| .{ .refused = ref },
+            .not_found => .not_found,
+        };
     }
     return .not_found;
 }
@@ -806,8 +951,39 @@ pub fn list_project_workflows(
     return names.toOwnedSlice(gpa);
 }
 
+/// Loads and compiles a Tier-3 bundled `.zon` workflow by name, or returns `null` if absent.
+pub fn load_bundled_workflow(
+    gpa: Allocator,
+    name: []const u8,
+) error{OutOfMemory}!?LoadResult {
+    const entry = bundled.lookup(name) orelse return null;
+    const display = try std.fmt.allocPrint(gpa, "bundled:{s}.zon", .{entry.name});
+    errdefer gpa.free(display);
+    const compiled = try zon_workflow.parse_and_compile(gpa, entry.source, display);
+    switch (compiled) {
+        .invalid => |diag| {
+            gpa.free(display);
+            return make_refused(gpa, .syntax_error, diag);
+        },
+        .ok => |lua_code| {
+            errdefer gpa.free(lua_code);
+            const owned_name = try gpa.dupe(u8, entry.name);
+            return .{ .ok = .{
+                .name = owned_name,
+                .path = display,
+                .code = lua_code,
+                .format = .zon,
+            } };
+        },
+    }
+}
+
+/// Returns true when `name` matches one of the Tier-3 bundled `.zon` workflow defaults.
+pub fn is_bundled_name(name: []const u8) bool {
+    return bundled.lookup(name) != null;
+}
 /// Lists sorted deduplicated available workflow names across all 3 tiers:
-/// project `.lua`, user `~/.ymir/workflows/*.lua`, and built-in `native.NativeWorkflow` tags.
+/// project `.ymir/workflows/`, user `~/.ymir/workflows/`, and bundled Tier-3 `.zon` defaults.
 pub fn list_workflows(
     gpa: Allocator,
     io: std.Io,
@@ -822,14 +998,154 @@ pub fn list_workflows(
 
     try append_workflows_in_root(gpa, io, workspace, &names);
     try append_workflows_in_root(gpa, io, home, &names);
-    for (std.meta.fieldNames(native.NativeWorkflow)) |native_name| {
+    for (bundled.ENTRIES) |entry| {
         try names.ensureUnusedCapacity(gpa, 1);
-        names.appendAssumeCapacity(try gpa.dupe(u8, native_name));
+        names.appendAssumeCapacity(try gpa.dupe(u8, entry.name));
     }
 
     std.mem.sort([]u8, names.items, {}, less_than_bytes);
     dedup_sorted_names(gpa, &names);
     return names.toOwnedSlice(gpa);
+}
+
+/// Lists sorted, deduplicated workflow catalog metadata across all 3 tiers.
+pub fn list_catalog(
+    gpa: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    home: []const u8,
+) error{OutOfMemory}![]CatalogEntry {
+    const names = try list_workflows(gpa, io, workspace, home);
+    defer free_workflow_list(gpa, names);
+
+    var out: std.ArrayList(CatalogEntry) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(gpa);
+        out.deinit(gpa);
+    }
+
+    for (names) |name| {
+        if (try read_catalog_entry(gpa, io, workspace, home, name)) |entry| {
+            try out.append(gpa, entry);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn free_catalog(gpa: Allocator, list: []CatalogEntry) void {
+    for (list) |*entry| entry.deinit(gpa);
+    gpa.free(list);
+}
+
+fn read_catalog_entry(
+    gpa: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    home: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!?CatalogEntry {
+    if (try read_file_catalog_entry(gpa, io, workspace, name, .project)) |e| return e;
+    if (try read_file_catalog_entry(gpa, io, home, name, .user)) |e| return e;
+    if (bundled.lookup(name)) |entry| {
+        var meta = try zon_workflow.parse_meta(gpa, entry.source, entry.name);
+        defer meta.deinit(gpa);
+        switch (meta) {
+            .ok => |m| return try catalog_from_meta(gpa, entry.name, .bundled, m),
+            .invalid => return null,
+        }
+    }
+    return null;
+}
+
+fn read_file_catalog_entry(
+    gpa: Allocator,
+    io: std.Io,
+    root: []const u8,
+    name: []const u8,
+    tier: CatalogTier,
+) error{OutOfMemory}!?CatalogEntry {
+    if (root.len == 0) return null;
+    const scope: WorkflowTier = if (tier == .project) .project else .user;
+    var path_res = try resolve_confined_workflow_path(gpa, io, root, name, scope);
+    defer path_res.deinit(gpa);
+    const resolved = switch (path_res) {
+        .ok => |p| p,
+        .not_found, .refused => return null,
+    };
+    const cwd = std.Io.Dir.cwd();
+    const bytes = cwd.readFileAlloc(
+        io,
+        resolved.real_target,
+        gpa,
+        .limited(run_module.WORKFLOW_CODE_MAX + 1),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer gpa.free(bytes);
+    if (resolved.format == .zon) {
+        var meta = try zon_workflow.parse_meta(gpa, bytes, resolved.rel_path);
+        defer meta.deinit(gpa);
+        switch (meta) {
+            .ok => |m| return try catalog_from_meta(gpa, name, tier, m),
+            .invalid => return null,
+        }
+    }
+    const first_nl = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
+    const line0 = std.mem.trim(u8, bytes[0..first_nl], " \t\r");
+    const desc_slice = if (std.mem.startsWith(u8, line0, "--"))
+        std.mem.trim(u8, line0[2..], " \t-")
+    else
+        "Custom Lua workflow";
+    const owned_name = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned_name);
+    const owned_desc = try gpa.dupe(u8, desc_slice);
+    errdefer gpa.free(owned_desc);
+    const owned_when = try gpa.dupe(u8, "");
+    errdefer gpa.free(owned_when);
+    return .{
+        .name = owned_name,
+        .tier = tier,
+        .format = .lua,
+        .description = owned_desc,
+        .when = owned_when,
+        .tags = &.{},
+        .target = null,
+    };
+}
+
+fn catalog_from_meta(
+    gpa: Allocator,
+    name: []const u8,
+    tier: CatalogTier,
+    m: zon_workflow.WorkflowMeta,
+) error{OutOfMemory}!CatalogEntry {
+    const owned_name = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned_name);
+    const owned_desc = try gpa.dupe(u8, m.description);
+    errdefer gpa.free(owned_desc);
+    const owned_when = try gpa.dupe(u8, m.when);
+    errdefer gpa.free(owned_when);
+    var tags = try gpa.alloc([]u8, m.tags.len);
+    var done: usize = 0;
+    errdefer {
+        for (tags[0..done]) |t| gpa.free(t);
+        gpa.free(tags);
+    }
+    for (m.tags, 0..) |t, i| {
+        tags[i] = try gpa.dupe(u8, t);
+        done = i + 1;
+    }
+    const owned_target = if (m.target) |t| try gpa.dupe(u8, t) else null;
+    return .{
+        .name = owned_name,
+        .tier = tier,
+        .format = .zon,
+        .description = owned_desc,
+        .when = owned_when,
+        .tags = tags,
+        .target = owned_target,
+    };
 }
 
 /// Frees a slice of workflow names returned by `list_project_workflows` or `list_workflows`.
@@ -1124,7 +1440,7 @@ test "project_workflows: resolve_workflow overrides native and refuses malformed
     var native_res = try resolve_workflow(gpa, io, ws, "", "solo");
     defer native_res.deinit(gpa);
     switch (native_res) {
-        .native => |nw| try testing.expectEqual(native.NativeWorkflow.solo, nw),
+        .bundled => |wf| try testing.expectEqualStrings("solo", wf.name),
         else => return error.TestUnexpectedResult,
     }
 
@@ -1336,7 +1652,7 @@ test "project_workflows: 3-tier precedence project > user > native" {
     var t3 = try resolve_workflow(gpa, io, ws, home, "lane");
     defer t3.deinit(gpa);
     switch (t3) {
-        .native => |nw| try testing.expectEqual(native.NativeWorkflow.lane, nw),
+        .bundled => |wf| try testing.expectEqualStrings("lane", wf.name),
         else => return error.TestUnexpectedResult,
     }
 
@@ -1499,12 +1815,11 @@ test "project_workflows: list_workflows merges deduplicated sorted names across 
     try testing.expect(found_shared);
     try testing.expect(!found_skill);
 
-    const native_names = std.meta.fieldNames(native.NativeWorkflow);
-    try testing.expectEqual(native_names.len + 3, list.len);
-    for (native_names) |native_name| {
+    try testing.expectEqual(bundled.ENTRIES.len + 3, list.len);
+    for (bundled.ENTRIES) |entry| {
         var found = false;
         for (list) |item| {
-            if (std.mem.eql(u8, item, native_name)) {
+            if (std.mem.eql(u8, item, entry.name)) {
                 found = true;
                 break;
             }

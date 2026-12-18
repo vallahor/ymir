@@ -12116,7 +12116,7 @@ test "reference: typed subagent wait respects inbox priority" {
             .call = case.kind == .call,
         }, 2);
         const output = try rig.run(
-            \\local w=subagent.wait{ids={'kid','kid2'},seconds=1}
+            \\local w=workflow.wait{ids={'kid','kid2'},seconds=1}
             \\return json.encode({notice=w.notice,state=w.kid.state})
         );
         errdefer std.debug.print("Subagent wait case {s}: {s}\n", .{ case.text, output.text });
@@ -12129,7 +12129,7 @@ test "reference: typed subagent wait respects inbox priority" {
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "sup1", .role = .subagent });
     defer rig.deinit();
-    const unknown = try rig.run("subagent.wait{ids={'missing'},seconds=1}");
+    const unknown = try rig.run("workflow.wait{ids={'missing'},seconds=1}");
     try testing.expect(unknown.failed);
     try testing.expect(std.mem.find(u8, unknown.text, "no subagent missing") != null);
     try testing.expect(std.mem.find(u8, unknown.text, "came for you") == null);
@@ -12196,7 +12196,7 @@ test "runner process: query, me, parent, subagent.list and siblings read the run
 
     const SCRIPT =
         \\local m, p, s = me(), parent(), siblings()
-        \\local c = subagent.list{}
+        \\local c = workflow.list{}
         \\local q = db{from='runs', limit=1}
         \\local all = db{from='runs'}
         \\local done = db{from='runs', where={state='done'}, select='id'}
@@ -12225,9 +12225,9 @@ test "runner process: coordination refuses invalid subagent and wait fields" {
         \\  local ok, line = pcall(helper, args)
         \\  assert(not ok and string.find(tostring(line), want, 1, true), tostring(line))
         \\end
-        \\refused(subagent.status, {id='w0', zz=1}, 'subagent_status: unknown field zz')
-        \\refused(subagent.cancel, {id='w0', zz=1}, 'subagent_cancel: unknown field zz')
-        \\refused(subagent.handoff, {id='w0', zz=1}, 'subagent_handoff: unknown field zz')
+        \\refused(workflow.status, {id='w0', zz=1}, 'subagent_status: unknown field zz')
+        \\refused(workflow.cancel, {id='w0', zz=1}, 'subagent_cancel: unknown field zz')
+        \\refused(workflow.handoff, {id='w0', zz=1}, 'subagent_handoff: unknown field zz')
         \\refused(wait, {ids={'w0'}, zz=1}, 'unknown field zz')
         \\refused(wait, {ids='x'}, 'fields ids, mail, seconds')
         \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
@@ -12249,13 +12249,13 @@ test "runner process: subagent.list filters give the reason for an invalid tree 
         \\end
         \\local tree = 'tree is me (runs you command) or all (your whole session tree)'
         \\local state = 'state "todo" is one of queued, running, sleeping, done, failed, cancelled, died, live, ended'
-        \\refused(subagent.list, {tree='other', state='todo'}, 'subagent find: ' .. tree)
-        \\refused(subagent.list, {state='todo'}, 'subagent find: ' .. state)
-        \\refused(subagent.cleanup, {filters={tree='other'}, dry=true},
+        \\refused(workflow.list, {tree='other', state='todo'}, 'subagent find: ' .. tree)
+        \\refused(workflow.list, {state='todo'}, 'subagent find: ' .. state)
+        \\refused(workflow.cleanup, {filters={tree='other'}, dry=true},
         \\  'subagent.cleanup: ' .. tree)
-        \\local rows, text = subagent.list{tree='', state=''}
-        \\local default_rows, default_text = subagent.list{}
-        \\assert(#rows == #default_rows and text == default_text)
+        \\local rows = workflow.list{tree='', state=''}
+        \\local default_rows = workflow.list{}
+        \\assert(#rows == #default_rows and rows.text == default_rows.text)
     );
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try std.testing.expect(!output.failed);
@@ -12302,15 +12302,15 @@ test "runner process: subagent.status and cancel read status/brief and cancel" {
     );
 
     const SCRIPT =
-        \\local s = subagent.status{id='fixer'}
-        \\local b = subagent.status{id='yw_c1', brief=true}
-        \\local _, e = pcall(subagent.cancel, {id='yw_o'})
-        \\local _, f = pcall(subagent.cancel, {id='yw_c2'})
-        \\local _, g = pcall(subagent.status, {id='yw_zz'})
-        \\local _, h = pcall(subagent.cancel, {})
-        \\local _, i = pcall(subagent.cancel, {id='yw_c1'})
-        \\return s.text .. '|' .. b.text .. '|' .. tostring(e) .. '|' .. tostring(f) .. '|' ..
-        \\  tostring(g) .. '|' .. tostring(h) .. '|' .. tostring(i)
+        \\local s = workflow.status{id='fixer'}
+        \\local b = workflow.status{id='yw_c1', brief=true}
+        \\local _, e = pcall(workflow.cancel, {id='yw_o'})
+        \\local _, f = pcall(workflow.cancel, {id='yw_c2'})
+        \\local _, g = pcall(workflow.status, {id='yw_zz'})
+        \\local _, h = pcall(workflow.cancel, {})
+        \\local _, i = pcall(workflow.cancel, {id='yw_c1'})
+        \\return s.text .. '|' .. b.text .. '|' .. e .. '|' .. f .. '|' ..
+        \\  g .. '|' .. h .. '|' .. i
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});

@@ -314,3 +314,10 @@ and `wait_for{job=J}` instead of `sh -c`, `rg`, `find`, `cat`, `git`, `curl`, `s
 Never guess column names, tool args, or enum variants. Check `db{..., schema=true}` / `files{schema=true}`,
 `help{db="session"|"project"|"planner"|"ymir"}`, `help{load="..."}`, `signature("name")`, or
 `contract("name")` in the same call as initial reads (repeat topic loads auto-dedup per session).
+### CM13. Delegate and manage runs via unified `workflow.*`
+
+Top-level `subagent.*` is not exposed in model codemode; all delegation and run management live under `workflow.*`:
+- Discover available 3-tier `.zon`/`.lua` workflows: `workflow.catalog{match?, tag?, tier?}`
+- Start / run: `workflow.start{name|path|code, args?}` (main, async) or `workflow.run{name|path|code, args?, inline?}`
+- Manage runs: `workflow.wait{ids}`, `workflow.status{id?}`, `workflow.cancel{id}`, `workflow.handoff{id}`, `workflow.list{}`, `workflow.cleanup{}`, `workflow.resume{ref}`, `workflow.patch{run, code}`
+- Agents inside workflows still finish with `done{}`. Author or port project `.zon` workflows with `help{load="workflow"}` or `skill{load="workflow-authoring"}`.

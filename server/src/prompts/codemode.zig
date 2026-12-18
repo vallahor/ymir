@@ -1,10 +1,9 @@
 //! Static codemode tool description prose, examples, and help/workflow guides.
-//! Pure data. The native workflow names and `args` lines come from `NativeWorkflow`, so a new
-//! workflow cannot be absent from a prompt or a help text.
+//! Pure data. Bundled Tier-3 `.zon` workflow names come from `workflow/bundled.zig`.
 
 const std = @import("std");
 const run_module = @import("../subagent/run.zig");
-const NativeWorkflow = run_module.NativeWorkflow;
+const bundled_workflows = @import("../workflow/bundled.zig");
 pub const TaskKind = run_module.TaskKind;
 
 /// Closed profile selecting tailored `done{}` examples for agents that finish with `done{}`.
@@ -337,67 +336,43 @@ pub const PROJECT_HEAD = "\nShell to codemode in this project:";
 
 pub const DATA_POINTER = "\nAs data (fields, required ones, return modes): contract(\"{s}\").";
 
-/// The names of the native workflows, comma-separated, in the order of `NativeWorkflow`.
-pub const NATIVE_WORKFLOW_NAMES = names: {
+/// The names of the bundled Tier-3 `.zon` workflows, comma-separated.
+pub const BUNDLED_WORKFLOW_NAMES = names: {
     var text: []const u8 = "";
-    for (std.meta.fieldNames(NativeWorkflow), 0..) |name, index| {
-        text = text ++ (if (index > 0) ", " else "") ++ name;
+    for (bundled_workflows.ENTRIES, 0..) |entry, index| {
+        text = text ++ (if (index > 0) ", " else "") ++ entry.name;
     }
     break :names text;
 };
+pub const NATIVE_WORKFLOW_NAMES = BUNDLED_WORKFLOW_NAMES;
 
-/// The `args` keys that every native workflow reads.
+/// Common `args` keys accepted by bundled `.zon` workflows.
 pub const NATIVE_ARGS_COMMON =
-    "task:string, kind?:string (a subagent verb; default \"code\"), name?:string, " ++
-    "model?:string, effort?:string, worktree?:boolean, group?:string";
+    "task:string, query?:table, query_skip?:string, slices?:string[], issues?:string[]";
 
-/// What one native workflow runs, then the `args` keys it reads after `NATIVE_ARGS_COMMON`.
-/// The switch has no `else`: a new `NativeWorkflow` tag does not compile without its line.
-pub fn native_workflow_args(workflow: NativeWorkflow) []const u8 {
-    return switch (workflow) {
-        .plain => "1 work subagent; no host check, no review. No more keys.",
-        .solo => "1 work subagent, then the host check; no review. No more keys.",
-        .lane => "work subagent, host check, independent reviewer, rework on issues. " ++
-            "rework_max?:integer (1), turn_budget?:integer (25).",
-        .lane_merge => "lane, then the merge of the lane tip. rework_max?:integer (1), " ++
-            "turn_budget?:integer (25), publish_delegated?:boolean (false: stops at ready, " ++
-            "main is not updated).",
-        .review => "1 read-only reviewer. review_tip?:string (the commit to review).",
-        .review_panel => "up to 3 read-only reviewers at 1 tip. review_tip?:string, " ++
-            "review_scopes?:(\"policy\"|\"tests\"|\"behavior\")[] (all 3).",
-        .finding => "1 read-only investigation. verifier_command?:string (its exit code " ++
-            "and tail attach to the finding).",
-        .finding_fan => "1 to 4 read-only sub-question subagents, then 1 synthesis. " ++
-            "sub_questions:string[] (required, 1 to 4 items).",
-        .design => "lane rules for a design: no red/green, always 1 review. " ++
-            "rework_max?:integer (1), turn_budget?:integer (25), open_decisions?:string[].",
-        .docs => "lane rules for docs: no red/green, review only for a risky diff. " ++
-            "rework_max?:integer (1), turn_budget?:integer (25).",
-        .integrate => "merges frozen tips. merge_tips:(string|{head:string, " ++
-            "branch?:string})[] (required), publish_delegated?:boolean (false: stops at " ++
-            "ready, main is not updated).",
-    };
-}
-
-/// One line for each native workflow, in the order of `NativeWorkflow`: "\n  NAME: text".
-pub const NATIVE_WORKFLOW_ARGS = lines: {
-    var text: []const u8 = "";
-    for (std.enums.values(NativeWorkflow)) |workflow| {
-        text = text ++ "\n  " ++ @tagName(workflow) ++ ": " ++ native_workflow_args(workflow);
-    }
-    break :lines text;
-};
+/// One summary line for each bundled `.zon` workflow: "\n  NAME: summary".
+pub const NATIVE_WORKFLOW_ARGS =
+    "\n  design: architecture design exploration + human approval gate." ++
+    "\n  docs: documentation author stage in an isolated worktree." ++
+    "\n  fanout: loop slices through nested lane workflows + final review." ++
+    "\n  investigate: read-only root-cause investigation." ++
+    "\n  issue_factory: bounded loop processing args.issues via nested lane workflows." ++
+    "\n  lane: isolated code -> check -> independent review + bounded rework." ++
+    "\n  review: single read-only independent code review." ++
+    "\n  review_panel: parallel 3-lens review (policy, tests, behavior)." ++
+    "\n  solo: single code agent -> check + bounded rework." ++
+    "\n  tdd: red-green-refactor loop (failing test -> fix -> check -> review).";
 
 /// The multi-agent hierarchy, for the workflow and subagent help topics.
 pub const HIERARCHY =
-    "Hierarchy (orchestrator > workflow > subagents):\n" ++
-    "  - orchestrator (subagent.orchestrator{}): owns a goal with many steps or lanes; it " ++
-    "starts workflows and integrates their results.\n" ++
-    "  - workflow (workflow.start{} from main, workflow.run{} from an orchestrator): durable " ++
-    "steps from a journal; it starts the subagents, the host checks and the independent " ++
-    "reviews.\n" ++
-    "  - subagents (subagent.<verb>{}): 1 slice each; a workflow starts them, or main starts " ++
-    "1 for a single slice.\n";
+    "Workflow model (3-tier declarative .zon + deterministic Lua runtime):\n" ++
+    "  - Discovery: workflow.catalog{} lists available .zon/.lua workflows across " ++
+    ".ymir/workflows/ > ~/.ymir/workflows/ > bundled defaults.\n" ++
+    "  - Execution: workflow.start{name|path|code, args?} (main, async; end comes as mail) " ++
+    "or workflow.run{name|path|code, args?, inline?} (durable journaled replay).\n" ++
+    "  - Management: workflow.wait{ids}, .status{id?}, .cancel{id}, .handoff{id}, .list{}, " ++
+    ".cleanup{}, .resume{ref}, .patch{run, code}.\n" ++
+    "  - Agents inside workflows report completion via done{}.\n";
 
 /// The form of one `steps` item of plan{}. The plan refusal gives the same text
 /// (`STEP_FORM` in runner/coordination.zig): keep the 2 texts equal.
@@ -458,14 +433,9 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "msg", "msg{text=\"ready for review\"}" },
     .{ "skill", "skill{load=\"zig-lang\"}" },
     .{
-        "subagent",
-        "local s = subagent.orchestrator{task=\"fix foo, then review the diff\", " ++
-            "accept={\"zig build check\"}, query_skip=\"scoped\"}; text(s.text)",
-    },
-    .{
         "workflow",
-        "local w = workflow.start{name=\"lane\", args={task=\"fix src/foo.zig\"}}; " ++
-            "text(w.text)",
+        "local c = workflow.catalog{}; local w = workflow.start{name=\"lane\", " ++
+            "args={task=\"fix src/foo.zig\"}}; return {catalog=c, run=w}",
     },
 });
 pub const PLAN_ACTIONS =
@@ -603,12 +573,14 @@ const CORE_QUERY =
 fn wait_forms(comptime starter: []const u8) []const u8 {
     return "Waits (3 distinct calls; full fields/progress: help{load=\"waits\"}): " ++
         "mail: local m = wait{mail=true, seconds?=30} -> {woke,text,why?} (<=120s; " ++
-        "child end = mail). children: subagent.wait{ids={...}, mail?, seconds?=30} (" ++
-        starter ++ " or subagent .run IDs) -> {[id]={state,report?,verdict?,text}, woke_by?}. " ++
+        "child end = mail). children: workflow.wait{ids={...}, mail?, seconds?=30} (" ++
+        starter ++ " .run IDs) -> {[id]={state,report?,verdict?,text}, woke_by?}. " ++
         "job/log: wait_for{job=J, seconds?=120} | wait_for{path, match, seconds?}. Never poll " ++
         "children (wait only when idle).\n" ++
-        "Manage: subagent.status{id?} -> {...,text} | subagent.cancel{id, force?, reason?} -> " ++
-        "{text}. workflow.patch/code: help{load=\"workflow\"}.";
+        "Manage: workflow.status{id?} -> {...,text} | workflow.cancel{id, force?, reason?} -> " ++
+        "{text} | workflow.handoff{id} -> {text} | workflow.list{} | workflow.cleanup{} | " ++
+        "workflow.resume{ref} | workflow.patch{run, code} (author/port .zon: " ++
+        "help{load=\"workflow\"} or skill{load=\"workflow-authoring\"}).";
 }
 
 /// Crisp mental-model header: VM extensions, Parallelism, Output, Errors, and Closed-World rules.
@@ -785,19 +757,15 @@ pub const DIRECT_JIT =
     "git, lessons, http.";
 pub const DIRECT_DELEGATE_MAIN =
     "\n" ++
-    "Delegation: starts return .run (str) immediately; child end = mail; task = full brief.\n" ++
-    "Multi-step/lanes -> subagent.orchestrator{task, accept={...}, query|query_skip} | " ++
-    "workflow.start{name|code, args?} -> {run,text} (native names: " ++
-    NATIVE_WORKFLOW_NAMES ++
-    "; lane = code + independent review; native args lack accept/query -- put checks/paths in " ++
-    "task; help{load=\"workflow\"}).\n" ++
-    "1 slice -> subagent.code|fix|docs{task, accept={...}, query|query_skip} (edits) | " ++
-    "subagent.investigate|design{task, query|query_skip} (no accept) | " ++
-    "subagent.review{of?=..., task} | eval{of=...} -> {run,role,text}; 2nd concurrent raw " ++
-    "subagent.code from main is refused (use workflow.start or orchestrator). " ++
-    "Scout first: query={{clone=r.qid}} | query_skip=\"why\". Opts: name?, model?, " ++
-    "effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\". Handoff: subagent.handoff{id=\"<run>\"} -> " ++
-    "{text} (details: help{load=\"subagent\"}).\n" ++
+    "Delegation: all delegation runs via declarative .zon/.lua workflows; starts return .run " ++
+    "(str) immediately; child end = mail; task = full brief.\n" ++
+    "Discover -> workflow.catalog{match?, tag?, tier?} -> {workflows,count,text} (3 tiers: " ++
+    ".ymir/workflows/*.zon > ~/.ymir/workflows/*.zon > bundled defaults: " ++
+    BUNDLED_WORKFLOW_NAMES ++ ").\n" ++
+    "Run -> workflow.start{name|path|code, args?} -> {run,text} (lane = code + check + " ++
+    "independent review; solo = code + check; tdd = red-green-review; issue_factory = loop " ++
+    "issues -> nested lane; author/port custom .zon: help{load=\"workflow\"} or " ++
+    "skill{load=\"workflow-authoring\"}).\n" ++
     "Plan (survives folds, <=8 steps; full schema/actions: help{load=\"plan\"}): " ++
     "create: local pl = plan{title=\"...\", summary?=\"...\", steps={...}} -> {plan,id,text} " ++
     "(step 1 starts active; " ++ PLAN_STEP_FORM ++ " Never description/acceptance/check/verify). " ++
@@ -815,16 +783,12 @@ pub const DIRECT_MAIN_RESTRICTED =
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\n" ++
-    "Delegation: starts return .run (str) immediately; child end = mail; task = full brief. " ++
-    "Run children via workflow.run{name|code, args?} -> {run,text} using " ++
-    "subagent.code|fix|docs{task, accept={...}, query|query_skip} | " ++
-    "investigate|design{task, query|query_skip} | review{of?=..., task} | eval{of=...} -> " ++
-    "{run,role,text} (help{load=\"workflow\"|\"subagent\"}). Scout: query={{clone=r.qid}} | " ++
-    "query_skip=\"why\". Handoff: subagent.handoff{id=\"<run>\"} -> {text}. " ++
+    "Delegation: discover workflows via workflow.catalog{} and run via " ++
+    "workflow.run{name|path|code, args?} -> {run,text} (bundled .zon: " ++
+    BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"} | skill{load=\"workflow-authoring\"}). " ++
     "Msg: msg{to?=parent, text} -> {resumed?,text}.\n" ++
     wait_forms("workflow.run") ++ "\n" ++
     done_guidance(.orchestrator);
-
 /// The tail of a subagent or an oracle: only the calls that report back to its caller.
 pub const DIRECT_SUBAGENT =
     "\n" ++

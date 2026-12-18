@@ -1,0 +1,37 @@
+.{
+    .name = "pr_review",
+    .description = "Parallel 3-lens PR review (security/policy, tests/regressions, architecture/behavior)",
+    .when = "Deep parallel review of a PR, branch, or multi-file diff before merge",
+    .tags = .{ "review", "pr", "parallel", "security" },
+    .inputs = .{
+        .{ .name = "task", .description = "PR/branch/diff scope to review", .required = true },
+    },
+    .max_revisions = 0,
+    .entry = "lenses",
+    .stages = .{
+        .{
+            .id = "lenses",
+            .kind = .parallel,
+            .policy = .all_ok,
+            .branches = .{
+                .{
+                    .id = "security",
+                    .role = .review,
+                    .task = "Audit security, policy boundaries, fail-closed checks, and error handling for: {task}",
+                },
+                .{
+                    .id = "tests",
+                    .role = .review,
+                    .task = "Audit test coverage, regression proofs, and leak/edge-case safety for: {task}",
+                },
+                .{
+                    .id = "behavior",
+                    .role = .review,
+                    .task = "Audit correctness, invariants, API contracts, and scope creep for: {task}",
+                },
+            },
+            .on_ok = "done",
+            .on_fail = "block",
+        },
+    },
+}

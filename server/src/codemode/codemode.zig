@@ -3128,7 +3128,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         }
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait", wait);
-    try setup_subagent(ev, wait_any, subagent_list);
+    try setup_workflow_management(ev, wait_any, subagent_list);
     try setup_agent(ev);
     try setup_http(ev);
     try entry_helpers(ev);
@@ -6238,41 +6238,48 @@ fn coordination_builtin(ev: *Eval, helper: helpers.Helper) LuaFailure!Value {
     return f;
 }
 
-fn setup_subagent(ev: *Eval, wait_fn: Value, list_fn: Value) LuaFailure!void {
-    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    const msg_fn = value.raw_get_str(&ev.o, ev.globals, "msg");
-    for (std.enums.values(subagent_module.Verb)) |verb| {
-        const verb_name = @tagName(verb);
-        const fn_val: Value = switch (verb) {
-            .code,
-            .fix,
-            .investigate,
-            .design,
-            .docs,
-            .review,
-            .eval,
-            .summarize,
-            .specialist,
-            .orchestrator,
-            => blk: {
-                const f = try lib.builtin(ev, verb_name, lua_subagent_start);
-                const vals = try ev.arena.dupe(Value, &.{
-                    value.int_value(@backingInt(verb)),
-                });
-                ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-                break :blk f;
-            },
-            .list => list_fn,
-            .status => try coordination_builtin(ev, .subagent_status),
-            .msg => msg_fn,
-            .cancel => try coordination_builtin(ev, .subagent_cancel),
-            .wait => wait_fn,
-            .handoff => try coordination_builtin(ev, .subagent_handoff),
-            .cleanup => try coordination_builtin(ev, .subagent_cleanup),
-        };
-        try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
-    }
-    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "subagent", value.table_value(tbl));
+/// Attaches management verbs (`list`, `status`, `cancel`, `wait`, `handoff`, `cleanup`)
+/// onto the global `workflow` table. The global `subagent` table is not exposed in model codemode;
+/// `subagent.*` remains internal to deterministic workflow scripts in `workflow/runtime.zig`.
+fn setup_workflow_management(ev: *Eval, wait_fn: Value, list_fn: Value) LuaFailure!void {
+    const wf_val = value.raw_get_str(&ev.o, ev.globals, "workflow");
+    const tbl = if (wf_val.kind == .table)
+        wf_val.u.t
+    else blk: {
+        const fresh = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try value.raw_set_str(&ev.o, ev.arena, ev.globals, "workflow", value.table_value(fresh));
+        break :blk fresh;
+    };
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "list", list_fn);
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "status",
+        try coordination_builtin(ev, .subagent_status),
+    );
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "cancel",
+        try coordination_builtin(ev, .subagent_cancel),
+    );
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "wait", wait_fn);
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "handoff",
+        try coordination_builtin(ev, .subagent_handoff),
+    );
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "cleanup",
+        try coordination_builtin(ev, .subagent_cleanup),
+    );
 }
 
 /// The `agent.*` calls route through the native `agent` tool (or `.agent` coordination helper).
@@ -15365,7 +15372,6 @@ fn install_disabled_capability_stubs(ev: *Eval, disabled_caps: CapabilitySet) Lu
         try set_disabled_namespace(ev, "git", .git);
     }
     if (disabled_caps.contains(.subagent)) {
-        try set_disabled_namespace(ev, "subagent", .subagent);
         try set_disabled_namespace(ev, "workflow", .subagent);
     }
     if (disabled_caps.contains(.mcp)) {

@@ -384,99 +384,70 @@ pub fn card(topic: Topic) Card {
         },
         .workflow => .{
             .topic = .workflow,
-            .title = "Durable workflows (workflow.start|run|resume|patch)",
-            .summary = "Multi-step or fan-out durable Lua orchestration backed by a journal.",
-            .body = "Signature:\n" ++
-                "  workflow.start{code|path|name, args?, idempotency_key?} -> {run, text} " ++
-                "(main)\n" ++
-                "  workflow.run{code|path|name, args?, idempotency_key?} -> {run, text}\n" ++
-                "  workflow.resume{ref} -> {run, text}\n" ++
-                "  workflow.patch{run, code} -> {run, text}\n" ++
+            .title = "Declarative .zon workflows & workflow.* runtime",
+            .summary = "3-tier .zon/.lua workflows, Lua callbacks, nested workflows, loops, " ++
+                "remote targets, and authoring guide.",
+            .body = "API (unified workflow.* namespace; no global subagent in codemode):\n" ++
+                "  workflow.catalog{match?, tag?, tier?} -> {workflows, count, text}\n" ++
+                "  workflow.start{name|path|code, args?, idempotency_key?} -> " ++
+                "{run, text} (main)\n" ++
+                "  workflow.run{name|path|code, args?, inline?, idempotency_key?} -> " ++
+                "{run, text}\n" ++
+                "  workflow.wait{ids, mail?, seconds?} -> {[id]={state,report?,verdict?,text}}\n" ++
+                "  workflow.status{id?, activity?, brief?, minutes?} -> {..., text}\n" ++
+                "  workflow.cancel{id, force?, reason?} -> {text}\n" ++
+                "  workflow.handoff{id, model?, effort?, restart?, text?} -> {text}\n" ++
+                "  workflow.list{ids?, state?, match?, limit?} -> rows, text\n" ++
+                "  workflow.cleanup{ids?|filters?, dry?, expect?, discard?} -> {runs, text}\n" ++
+                "  workflow.resume{ref} -> {run, text} | " ++
+                "workflow.patch{run, code} -> {run, text}\n" ++
                 prompts.HIERARCHY ++
-                "Native workflows (name=): what each runs, then its args keys:" ++
+                "3-tier discovery (first match wins; fail-closed on syntax error):\n" ++
+                "  1. Project: <workspace>/.ymir/workflows/<name>.{zon,lua}\n" ++
+                "  2. User:    ~/.ymir/workflows/<name>.{zon,lua}\n" ++
+                "  3. Bundled Tier-3 .zon defaults (no Zig compiler needed on target host):" ++
                 prompts.NATIVE_WORKFLOW_ARGS ++ "\n" ++
-                "  args of every native workflow: " ++ prompts.NATIVE_ARGS_COMMON ++ "\n" ++
-                "Limits & rules:\n" ++
-                "  - Main: use workflow.start or subagent.orchestrator for work with many " ++
-                "steps or lanes;\n" ++
-                "    use subagent.<verb>{} for 1 slice. A 2nd concurrent raw subagent.code " ++
-                "from main is refused.\n" ++
-                "  - lane and lane_merge always run an independent reviewer by default.\n" ++
-                "  - A wrong args type or value is refused; args has no accept key: name the " ++
-                "checks in task.\n" ++
-                "  - File path must stay inside the workspace (64 KiB cap).\n" ++
-                "  - Project/user workflows under .ymir/workflows/ or ~/.ymir/workflows/ " ++
-                "support declarative .zon stage graphs (agent/check/gate/parallel) or .lua.\n" ++
-                "  - Completion arrives as pushed mail (no polling; in-script:\n" ++
-                "    local m = wait{mail=true} -> {woke, text, why?}).\n" ++
-                "  - wait{runs={...}} is a call of workflow code only; a codemode script uses\n" ++
-                "    subagent.wait{ids={...}} or wait{mail=true}.\n" ++
-                "  - workflow.patch keeps the finished steps as they are: change only later " ++
-                "steps.\n" ++
-                "  - workflow.start is the call of main; workflow.run is the call of an " ++
-                "orchestrator. Both return {run, text} at once, and the end of the run " ++
-                "comes as mail.\n" ++
-                "  - code= is inline workflow Lua. It has subagent.start{}, " ++
-                "wait{runs={...}} and the pure data helpers (filter, map, count, sort_by, " ++
-                "...).\n" ++
-                "  - Replay: after workflow.resume or workflow.patch, the journal gives " ++
-                "the result of each finished step, and such a step does not run again. " ++
-                "Keep the finished steps identical in the new code.\n" ++
-                "Recipes:\n" ++
-                "  local w = workflow.start{name=\"lane\", args={task=\"fix src/foo.zig\"}}\n" ++
-                "  return { run = w.run, started = w.text }\n" ++
-                "\n" ++
-                "  local w = workflow.start{code=[=wf[\n" ++
-                "    local a = subagent.start{task=args.a, kind=\"code\", " ++
-                "query_skip=\"example\"}\n" ++
-                "    local b = subagent.start{task=args.b, kind=\"code\", " ++
-                "query_skip=\"example\"}\n" ++
-                "    local r = wait{runs={a.run, b.run}}\n" ++
-                "    return r.runs[1].result .. \"; \" .. r.runs[2].result\n" ++
-                "  ]=wf], args={a=\"lane A\", b=\"lane B\"}}\n" ++
-                "  return { run = w.run }",
+                "  Common args: " ++ prompts.NATIVE_ARGS_COMMON ++ "\n" ++
+                "Declarative .zon schema (strict closed-world, parsed natively by server):\n" ++
+                "  Root: name?, description?, when? (routing hint), tags?:string[], " ++
+                "inputs?:{name,description?,required?,default?}[], callbacks?:\"<file>.lua\" " ++
+                "(relative to .ymir/workflows/), target?:\"local\"|\"<host>\", " ++
+                "inline?:bool, max_revisions?:u32, entry?:string, stages:StageSpec[].\n" ++
+                "  StageKind:\n" ++
+                "    .agent    -- role (.code|.fix|.review|.investigate|.design|.docs|.eval), " ++
+                "task, of?, model?, effort?, worktree?, target?\n" ++
+                "    .workflow -- nested workflow: workflow=\"<name>\", " ++
+                "args=\"Lua table expr\", target? (depth cap 8)\n" ++
+                "    .check    -- deterministic host check{run=...}, of?\n" ++
+                "    .gate     -- human decide{question, options?, approve?}\n" ++
+                "    .parallel -- fan-out branches (agent or nested workflow), " ++
+                "policy=.all_ok|.any_ok\n" ++
+                "    .script   -- pure deterministic Lua (zero LLM; ctx, args, cb, " ++
+                "data helpers)\n" ++
+                "    .loop     -- bounded loop (max_iterations<=64): foreach | while_expr | " ++
+                "until_expr + body (workflow | role+task | script)\n" ++
+                "  Templates: {task}, {prev}, {feedback}, {item}, {index}, {stage.<id>}.\n" ++
+                "  Callbacks (syntax-checked at load; expr or block): before, validate, next " ++
+                "(returns next stage id / 'done' / 'block'), plus cb.<fn> from callbacks .lua.\n" ++
+                "  Authoring & porting from Warp/GitHub Actions/LangGraph/Ralph loops:\n" ++
+                "    Load skill{load=\"workflow-authoring\"} for templates and recipes.\n",
         },
         .subagent => .{
             .topic = .subagent,
-            .title = "Subagent lanes (subagent.<verb>{})",
-            .summary = "Isolated worktree lanes with query cloning, review/eval, and mail.",
-            .body = "Signatures:\n" ++
-                "  subagent.code|fix|docs{task, accept={...}, " ++
-                "query={{clone=qid}}|query_skip=\"why\"}\n" ++
-                "  subagent.investigate|design{task, " ++
-                "query={{clone=qid}}|query_skip=\"why\"}\n" ++
-                "  subagent.review{of?=run_id, task} | subagent.eval{of=run_id, task}\n" ++
-                "  subagent.orchestrator{task|goal, accept?, query|query_skip, name?, model?,\n" ++
-                "    effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\"}\n" ++
-                "  subagent.fix{issue=\"#42\"|pr=\"#88\", task?, accept?}\n" ++
-                "  subagent.review{of=\"<run_id>\", task?}\n" ++
-                "  subagent.eval{of=\"<run_id>\", task?, accept?}\n" ++
-                "  subagent.handoff{id} (restart=true, text=\"...\" for continuation/rework)\n" ++
-                "  subagent.cleanup{ids?|filters?, dry?, expect?, discard?}\n" ++
-                "  Manage: subagent.list{state?=\"queued\"|\"running\"|\"sleeping\"|\"done\"|" ++
-                "\"failed\"|\"cancelled\"|\"died\"|\"live\"|\"ended\"},\n" ++
-                "    .status{id?}, .wait{ids}, .msg{to, text}, .cancel{id}\n" ++
-                "Returns: {run, role, text}\n" ++
-                prompts.HIERARCHY ++
-                "Rules:\n" ++
-                "  - Use verb subcalls only (never bare subagent{}).\n" ++
-                "  - Main: 1 slice is 1 subagent.<verb>{}; work with many steps or lanes goes " ++
-                "to\n" ++
-                "    subagent.orchestrator{} or workflow.start{name=\"lane\", args={task=...}}. " ++
-                "A 2nd\n" ++
-                "    concurrent raw subagent.code from main is refused.\n" ++
-                "  - Scout first: run files{}/symbols{}/grep{} first and pass query={{clone=r.qid}} so " ++
-                "children\n" ++
-                "    start grounded (or name target paths in task).\n" ++
-                "  - Never poll children; completions arrive as pushed mail\n" ++
-                "    (in-script: local m = wait{mail=true} -> {woke, text, why?}).\n" ++
-                "  - Waits: subagent.wait{ids={...}} for named runs, wait{mail=true} or bare\n" ++
-                "    wait{seconds=N} for mail, wait_for{job=...} for a background run{}.\n" ++
-                "Recipe (1 slice):\n" ++
-                "  local g = grep{pattern=\"target\", path=\"src\", regex=false}\n" ++
-                "  local s = subagent.code{task=\"fix src/foo.zig\", query={{clone=g.qid}},\n" ++
-                "    accept={\"zig build check\"}}\n" ++
-                "  return { run = s.run, started = s.text }",
+            .title = "Delegation moved to workflow.* (internal subagent in workflow scripts)",
+            .summary = "Top-level subagent.<verb> was removed from codemode; use workflow.*.",
+            .body = prompts.HIERARCHY ++
+                "Top-level global `subagent` was removed from model codemode.\n" ++
+                "Use workflow.catalog{} to find a workflow and " ++
+                "workflow.start{name=..., args=...}\n" ++
+                "to run it, and workflow.wait/status/cancel/handoff/list/cleanup " ++
+                "to manage runs.\n" ++
+                "Inside deterministic workflow Lua scripts (workflow/runtime.zig), " ++
+                "subagent.start{}\n" ++
+                "and subagent.<kind>{} remain available to spawn child agents " ++
+                "that finish with done{}.\n" ++
+                "Load help{load=\"workflow\"} or skill{load=\"workflow-authoring\"} " ++
+                "for .zon authoring.\n",
         },
         .git => .{
             .topic = .git,
@@ -851,27 +822,21 @@ test "topics: every enum variant parses canonically and has non-empty card" {
     try testing.expectEqual(@as(?Topic, null), parse("nonexistent"));
 }
 
-test "topics: every native workflow is in the prompts and in the workflow help" {
+test "topics: every bundled workflow is in the prompts and in the workflow help" {
     const testing = std.testing;
-    const NativeWorkflow = @import("../subagent/run.zig").NativeWorkflow;
+    const bundled = @import("../workflow/bundled.zig");
     const help = @import("../codemode/help.zig");
     const signature = help.SIGNATURES.get("workflow.start") orelse return error.SignatureMissing;
     const workflow_body = card(.workflow).body;
-    var names = std.mem.splitSequence(u8, prompts.NATIVE_WORKFLOW_NAMES, ", ");
-    inline for (comptime std.enums.values(NativeWorkflow)) |workflow| {
-        const name = @tagName(workflow);
-        // The name list holds each tag one time, in the order of the enum.
-        try testing.expectEqualStrings(name, names.next() orelse return error.NameMissing);
-        const line = "\n  " ++ name ++ ": " ++ comptime prompts.native_workflow_args(workflow);
-        try testing.expect(std.mem.find(u8, workflow_body, line) != null);
-        try testing.expect(std.mem.find(u8, signature, line) != null);
+    var names = std.mem.splitSequence(u8, prompts.BUNDLED_WORKFLOW_NAMES, ", ");
+    for (bundled.ENTRIES) |entry| {
+        try testing.expectEqualStrings(entry.name, names.next() orelse return error.NameMissing);
+        const marker = try std.fmt.allocPrint(testing.allocator, "\n  {s}: ", .{entry.name});
+        defer testing.allocator.free(marker);
+        try testing.expect(std.mem.find(u8, workflow_body, marker) != null);
+        try testing.expect(std.mem.find(u8, signature, marker) != null);
     }
     try testing.expect(names.next() == null);
-    const list = "native names: " ++ prompts.NATIVE_WORKFLOW_NAMES;
-    try testing.expect(std.mem.find(u8, prompts.DIRECT_DELEGATE_MAIN, list) != null);
-    for ([_]Topic{ .workflow, .subagent }) |topic| {
-        try testing.expect(std.mem.find(u8, card(topic).body, prompts.HIERARCHY) != null);
-    }
     try testing.expect(std.mem.find(u8, signature, prompts.NATIVE_ARGS_COMMON) != null);
     const plan = help.SIGNATURES.get("plan") orelse return error.SignatureMissing;
     try testing.expect(std.mem.find(u8, plan, "{title=\"...\" (required)") != null);

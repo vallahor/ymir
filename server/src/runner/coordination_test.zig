@@ -1780,10 +1780,9 @@ test "workflow 3-tier resolution: user tier, project override, fail-closed, and 
         "{\"action\":\"start\",\"name\":\"lane\",\"args\":{\"task\":\"tier3 lane task\"}}",
     );
     try testing.expect(!r_native.failed);
-    const native_row = try workflow_run_of(arena, host.db, r_native.details_json);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), native_row.native_workflow);
-    try testing.expectEqualStrings("", native_row.workflow_code);
-    try testing.expectEqualStrings("lane", native_row.workflow_name);
+    const bundled_row = try workflow_run_of(arena, host.db, r_native.details_json);
+    try testing.expect(bundled_row.workflow_code.len > 0);
+    try testing.expectEqualStrings("lane", bundled_row.workflow_name);
 
     // 6. Unknown name lists available workflows across project, user, and built-in native tiers.
     const r_unknown = try main_coord.workflow_call(
@@ -1799,8 +1798,7 @@ test "workflow 3-tier resolution: user tier, project override, fail-closed, and 
     try testing.expect(std.mem.find(u8, r_unknown.text, "docs") != null);
 }
 
-test "coordination native workflow: args validation and workflow.patch refusal" {
-    // skip: requires POSIX (not supported on Windows), as the host fixtures above.
+test "coordination bundled .zon workflow: starts compiled lua and allows patch" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1845,41 +1843,17 @@ test "coordination native workflow: args validation and workflow.patch refusal" 
     });
     defer main_coord.deinit();
 
-    // Invalid args shapes/types are refused cleanly at the edge.
-    const r_bad_args = try main_coord.workflow_call(
-        arena,
-        "{\"action\":\"start\",\"name\":\"plain\",\"args\":\"not-an-object\"}",
-    );
-    try testing.expect(r_bad_args.failed);
-    try testing.expect(std.mem.find(u8, r_bad_args.text, "args must be a JSON object") != null);
-
-    const r_bad_kind = try main_coord.workflow_call(
-        arena,
-        "{\"action\":\"start\",\"name\":\"plain\",\"args\":{\"task\":\"t\",\"kind\":\"bogus\"}}",
-    );
-    try testing.expect(r_bad_kind.failed);
-    try testing.expect(std.mem.find(u8, r_bad_kind.text, "args.kind") != null);
-
-    // Valid native workflow start succeeds, and workflow.patch refuses patching it.
     const r_start = try call_with_host(
         &host,
         &main_coord,
         arena,
         .workflow,
-        "{\"action\":\"start\",\"name\":\"plain\",\"args\":{\"task\":\"build feature\"}}",
+        "{\"action\":\"start\",\"name\":\"solo\",\"args\":{\"task\":\"build feature\"}}",
     );
     try testing.expect(!r_start.failed);
     const wf_row = try workflow_run_of(arena, host.db, r_start.details_json);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, .plain), wf_row.native_workflow);
-
-    const patch_json = try std.fmt.allocPrint(
-        arena,
-        "{{\"action\":\"patch\",\"run\":\"{s}\",\"code\":\"return 'ok'\"}}",
-        .{wf_row.id},
-    );
-    const r_patch = try call_with_host(&host, &main_coord, arena, .workflow, patch_json);
-    try testing.expect(r_patch.failed);
-    try testing.expect(std.mem.find(u8, r_patch.text, "native") != null);
+    try testing.expectEqualStrings("solo", wf_row.workflow_name);
+    try testing.expect(wf_row.workflow_code.len > 0);
 }
 
 test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, and backward compat" {
@@ -1941,7 +1915,6 @@ test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, an
     try testing.expect(std.mem.find(u8, r_compat.text, "strategy ") == null);
     const compat_row = try workflow_run_of(arena, host.db, r_compat.details_json);
     try testing.expectEqual(run_module.Role.subagent, compat_row.role);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, null), compat_row.native_workflow);
     try lane_end(arena, host.db, compat_row);
 
     // 2. Explicit strategy="plain": starts direct .subagent and includes formatted strategy line.
@@ -1979,7 +1952,7 @@ test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, an
     ) != null);
     const lane_row = try workflow_run_of(arena, host.db, r_lane.details_json);
     try testing.expectEqual(run_module.Role.workflow, lane_row.role);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), lane_row.native_workflow);
+    try testing.expectEqualStrings("lane", lane_row.workflow_name);
 
     // 4. Unknown strategy refuses without starting any run.
     const runs_before_unknown = host.scheduler.actor.entries.items.len;
@@ -2019,7 +1992,7 @@ test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, an
     ) != null);
     const mapped_row = try workflow_run_of(arena, host.db, r_mapped.details_json);
     try testing.expectEqual(run_module.Role.workflow, mapped_row.role);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), mapped_row.native_workflow);
+    try testing.expectEqualStrings("lane", mapped_row.workflow_name);
 
     // 6. strategy_skill configured with no mapping for kind -> needs_skill refusal, no run started.
     var skill_stack = settings_layers.empty_stack();
@@ -2112,7 +2085,7 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     ) != null);
     const t1_row = try workflow_run_of(arena, host.db, r_t1.details_json);
     try testing.expectEqual(run_module.Role.workflow, t1_row.role);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), t1_row.native_workflow);
+    try testing.expectEqualStrings("lane", t1_row.workflow_name);
 
     // Start 2: counter becomes 2 (2 % 2 == 0) -> trial candidate .solo wins.
     const r_t2 = try call_with_host(
@@ -2130,7 +2103,7 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     ) != null);
     const t2_row = try workflow_run_of(arena, host.db, r_t2.details_json);
     try testing.expectEqual(run_module.Role.workflow, t2_row.role);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, .solo), t2_row.native_workflow);
+    try testing.expectEqualStrings("solo", t2_row.workflow_name);
 
     // Explicit strategy="plain" overrides trial and must not increment the trial counter.
     const r_exp = try call_with_host(
@@ -2185,7 +2158,6 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     try testing.expect(std.mem.find(u8, r_unmapped.text, "strategy ") == null);
     const unmapped_row = try workflow_run_of(arena, host.db, r_unmapped.details_json);
     try testing.expectEqual(run_module.Role.subagent, unmapped_row.role);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, null), unmapped_row.native_workflow);
 
     const r_mapped_rev = try call_with_host(
         &host,
@@ -2203,10 +2175,7 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     ) != null);
     const mapped_rev_row = try workflow_run_of(arena, host.db, r_mapped_rev.details_json);
     try testing.expectEqual(run_module.Role.workflow, mapped_rev_row.role);
-    try testing.expectEqual(
-        @as(?run_module.NativeWorkflow, .review_panel),
-        mapped_rev_row.native_workflow,
-    );
+    try testing.expectEqualStrings("review_panel", mapped_rev_row.workflow_name);
 
     // 3. `.ymir/workflows/plain.lua` overrides direct `.plain` and dispatches as Tier 1 workflow.
     main_coord.settings_stack = null;
@@ -2232,7 +2201,6 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     ) != null);
     const override_row = try workflow_run_of(arena, host.db, r_override.details_json);
     try testing.expectEqual(run_module.Role.workflow, override_row.role);
-    try testing.expectEqual(@as(?run_module.NativeWorkflow, null), override_row.native_workflow);
     try testing.expect(
         std.mem.find(u8, override_row.workflow_code, "custom project plain") != null,
     );

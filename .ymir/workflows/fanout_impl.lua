@@ -1,6 +1,6 @@
 -- Parallel fan-out implementation + fan-in review workflow.
 local slices = args.slices or {}
-if #slices == 0 then return { ok = false, error = "args.slices is required" } end
+if #slices == 0 then return json.encode({ ok = false, error = "args.slices is required" }) end
 local ids = {}
 for i, slice in ipairs(slices) do
   local tbl = type(slice) == "table"
@@ -20,7 +20,7 @@ for _, r in ipairs(done) do
   end
 end
 if #failed > 0 then
-  return { ok = false, stage = "fanout", slices = ids, failed = failed }
+  return json.encode({ ok = false, stage = "fanout", slices = ids, failed = failed })
 end
 local summary = "Review parallel slices: " .. table.concat(ids, ", ")
 local rev_task = args.review_task and (args.review_task .. "\n" .. summary) or summary
@@ -31,4 +31,4 @@ local rev = subagent.review{
 }
 local rv = wait{ runs = { rev.run } }.runs[1]
 local ok = rv.verdict == "approve" or (rv.verdict == "" and rv.status == "pass")
-return { ok = ok, slices = ids, review_run = rev.run, verdict = rv.verdict }
+return json.encode({ ok = ok, slices = ids, review_run = rev.run, verdict = rv.verdict })

@@ -1981,7 +1981,7 @@ test "session catalog: preference and tooling changes rebuild the descriptions" 
     try agent_tools.describe(.{ .form = .main, .tree_sitter = true, .project_lines = &lines });
     const main = try arena.dupe(u8, agent_tools.tools().schemas()[1].description);
     try testing.expect(std.mem.startsWith(u8, main, description.INTRO));
-    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
+    try testing.expect(std.mem.find(u8, main, "workflow.start") != null);
     try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
     try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
     // The caller can release the project notes before the settings rebuild.

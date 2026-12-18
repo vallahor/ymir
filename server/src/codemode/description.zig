@@ -359,7 +359,7 @@ test "codemode description: role forms gate delegation and report helper" {
     });
     try testing.expect(!std.mem.eql(u8, main, orch));
     try testing.expect(std.mem.find(u8, main, prompts.DIRECT_DELEGATE_MAIN) != null);
-    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
+    try testing.expect(std.mem.find(u8, main, "workflow.start") != null);
     try testing.expect(std.mem.find(u8, main, "done{") == null);
     try testing.expect(std.mem.find(u8, main, PROJECT_HEAD) != null);
     for (PROJECT_LINES) |line| try testing.expect(std.mem.find(u8, main, line) != null);
@@ -443,7 +443,7 @@ test "codemode description: catalog gating of delegation and done{}" {
 
     const main = try build(arena, .{ .form = .main });
     try testing.expect(std.mem.find(u8, main, prompts.DIRECT_DELEGATE_MAIN) != null);
-    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
+    try testing.expect(std.mem.find(u8, main, "workflow.catalog") != null);
 
     // Subagents, oracles, and main runs without subagent in catalog omit delegation docs.
     for ([_]Options{
@@ -478,11 +478,8 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, main_text, "msg{to?=parent}") == null);
     try testing.expect(std.mem.find(u8, main_text, "workflow.run") == null);
     try testing.expect(std.mem.find(u8, main_text, "workflow.start") != null);
-    try testing.expect(std.mem.find(
-        u8,
-        main_text,
-        "2nd concurrent raw subagent.code from main is refused",
-    ) != null);
+    try testing.expect(std.mem.find(u8, main_text, "workflow.catalog{") != null);
+    try testing.expect(std.mem.find(u8, main_text, "subagent.code") == null);
     try testing.expect(std.mem.find(u8, main_text, "deliver{") == null);
     try testing.expect(std.mem.find(u8, main_text, "full?") != null);
 
@@ -638,26 +635,21 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "git{\"mv\",a,b}; git{\"rm\",p}") != null);
         try testing.expect(std.mem.find(u8, desc, "replace=[=e[...]=e]") != null);
     }
-    try testing.expect(std.mem.find(
-        u8,
-        direct_main,
-        "{task, accept={...}, query|query_skip}",
-    ) != null);
+    try testing.expect(std.mem.find(u8, direct_main, "workflow.catalog{") != null);
     try testing.expect(std.mem.find(u8, direct_main, "Never poll children") != null);
     try testing.expect(std.mem.find(u8, direct_main, "help{load=\"plan\"}") != null);
     try testing.expect(std.mem.find(u8, direct_main, "ask_user{questions=") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "subagent.orchestrator{task, accept={...}, query|query_skip} | " ++
-            "workflow.start{name|code, args?}",
+        "workflow.start{name|path|code, args?} -> {run,text}",
     ) != null);
-    try testing.expect(std.mem.find(u8, direct_main, "query={{clone=r.qid}}") != null);
-    try testing.expect(std.mem.find(u8, direct_main, "subagent.handoff{id=\"<run>\"}") != null);
+    try testing.expect(std.mem.find(u8, direct_main, "skill{load=\"workflow-authoring\"}") != null);
+    try testing.expect(std.mem.find(u8, direct_main, "workflow.handoff{id}") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_orch,
-        "{task, accept={...}, query|query_skip}",
+        "workflow.run{name|path|code, args?} -> {run,text}",
     ) != null);
 }
 test "codemode description: capability projection preserves empty cache-hit" {
@@ -823,12 +815,8 @@ test "codemode description: structural integrity guards against prompt truncatio
     // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
     const main_desc = try build(arena, .{ .form = .main });
     // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
-    try testing.expect(main_desc.len >= 9_500 and main_desc.len <= 16_000);
-    try testing.expect(std.mem.find(
-        u8,
-        main_desc,
-        "2nd concurrent raw subagent.code from main is refused",
-    ) != null);
+    try testing.expect(main_desc.len >= 9_000 and main_desc.len <= 16_000);
+    try testing.expect(std.mem.find(u8, main_desc, "workflow.catalog{") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);
     // Guard against regressions found in the codemode audits.
     try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);
@@ -838,9 +826,9 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "workflow.start{name|code, args?} -> {run,text}",
+        "workflow.start{name|path|code, args?} -> {run,text}",
     ) != null);
-    try testing.expect(std.mem.find(u8, main_desc, "-> {run,role,text}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "workflow.wait{ids={...}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "order=\"col\"|\"-col\"") != null);
     try testing.expect(std.mem.find(u8, main_desc, "rows: {path,line,col?,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "cmd=\"str\"|{...}") != null);
@@ -851,7 +839,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "bulk (<=1 MiB/file") != null);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "workflow.start or subagent .run IDs") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "workflow.start .run IDs") != null);
 
     const orch_desc = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_desc, "Never poll children") != null);
@@ -865,7 +853,7 @@ test "codemode description: structural integrity guards against prompt truncatio
         orch_desc,
         "Waits (3 distinct calls; full fields/progress: help{load=\"waits\"})",
     ) != null);
-    try testing.expect(std.mem.find(u8, orch_desc, "workflow.run or subagent .run IDs") != null);
+    try testing.expect(std.mem.find(u8, orch_desc, "workflow.run .run IDs") != null);
 
     // The output model: return { ... } is the primary form, text() and print() are side channels,
     // and no recipe wraps a tool call in text().

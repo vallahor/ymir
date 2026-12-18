@@ -35,6 +35,8 @@ pub const BUDGET_TEXT = "workflow: instruction budget exceeded";
 pub const MAX_ATTEMPTS: u32 = 3;
 pub const STEP_BUDGET: u64 = 100_000;
 pub const MEM_LIMIT: usize = 16 << 20;
+/// Maximum nesting depth for child workflows started via `workflow.start{}`.
+pub const NESTED_DEPTH_MAX: u32 = 8;
 
 const RUNS_ARG_MAX: usize = 256;
 
@@ -54,6 +56,25 @@ pub const ChildSpec = struct {
     from: []const u8 = "",
     worktree: bool = false,
     group: []const u8 = "",
+    /// Execution target: empty or `"local"` runs locally; any other value names a remote host.
+    target: []const u8 = "",
+};
+/// Child workflow spec for `Callbacks.start_workflow` or `Callbacks.dispatch_remote`.
+pub const WorkflowChildSpec = struct {
+    id: []const u8,
+    request_id: []const u8 = "",
+    name: []const u8 = "",
+    path: []const u8 = "",
+    code: []const u8 = "",
+    args_json: []const u8 = "{}",
+    target: []const u8 = "",
+    depth: u32 = 1,
+};
+
+/// Work unit passed to `Callbacks.dispatch_remote` for non-local execution targets.
+pub const RemoteSpec = union(enum) {
+    child: ChildSpec,
+    workflow: WorkflowChildSpec,
 };
 
 pub const StartResult = union(enum) {
@@ -152,6 +173,17 @@ pub const Callbacks = struct {
         ctx: *anyopaque,
         arena: Allocator,
     ) CallbackError![]const u8 = null,
+    start_workflow: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        spec: WorkflowChildSpec,
+    ) CallbackError!StartResult = null,
+    dispatch_remote: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        target: []const u8,
+        spec: RemoteSpec,
+    ) CallbackError!StartResult = null,
 };
 
 pub const ExecMode = enum {
@@ -254,6 +286,8 @@ pub const Options = struct {
     source_revision: journal.SourceRevision = .latest,
     enqueued_commit: []const u8 = "",
     current_commit: []const u8 = "",
+    /// Nesting depth of this workflow run (0 = top-level).
+    depth: u32 = 0,
 };
 
 /// Evaluates whether a workflow run may execute under its configured `source_revision` policy.
@@ -359,6 +393,7 @@ pub fn resolve_git_head(gpa: Allocator, io: std.Io, cwd: []const u8) GitHeadErro
 }
 
 const Runtime = struct {
+    remote_children: std.ArrayList([]u8) = .empty,
     gpa: Allocator,
     opts: Options,
     steps: []const journal.Step,
@@ -376,11 +411,23 @@ const Runtime = struct {
 
     fn deinit(rt: *Runtime) void {
         rt.result_text.deinit(rt.gpa);
+        for (rt.remote_children.items) |id| rt.gpa.free(id);
+        rt.remote_children.deinit(rt.gpa);
         rt.text_out.deinit(rt.gpa);
         rt.err_text.deinit(rt.gpa);
         if (rt.divergence) |d| rt.gpa.free(d);
         if (rt.suspend_wait) |w| rt.gpa.free(w.arg);
         if (rt.suspend_stage) |*st| st.deinit(rt.gpa);
+    }
+    fn has_remote_child(rt: *const Runtime, id: []const u8) bool {
+        for (rt.remote_children.items) |cid| {
+            if (std.mem.eql(u8, cid, id)) return true;
+        }
+        return false;
+    }
+    fn is_remote_target(target: []const u8) bool {
+        const Local = enum { local };
+        return target.len > 0 and std.meta.stringToEnum(Local, target) == null;
     }
 
     fn is_inline_mode(rt: *const Runtime) bool {
@@ -858,6 +905,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
     const base_branch = try opt_field_str(ev, tbl, "base_branch", fn_name);
     const handoff = try opt_field_str(ev, tbl, "handoff", fn_name);
     const from = try opt_field_str(ev, tbl, "from", fn_name);
+    const target = try opt_field_str(ev, tbl, "target", fn_name);
 
     rt.stage_index += 1;
     const stage_index = rt.stage_index;
@@ -876,6 +924,11 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         switch (step_choice) {
             .existing => |step| switch (step.state) {
                 .done, .failed => {
+                    if (Runtime.is_remote_target(target) and
+                        step.child.len > 0)
+                    {
+                        try rt.remote_children.append(rt.gpa, try rt.gpa.dupe(u8, step.child));
+                    }
                     const res = try decode_json_value(ev, step.result orelse "{}");
                     return lua_lib.ret1(ev, res);
                 },
@@ -959,7 +1012,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
     else
         run_module.request_run_id(&id_buf, rt.opts.owner, req_id);
 
-    const start_res = rt.opts.callbacks.start_child(rt.opts.callbacks.ctx, ev.arena, .{
+    const child_spec: ChildSpec = .{
         .id = child_id,
         .request_id = req_id,
         .args_json = input_json,
@@ -974,7 +1027,20 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         .from = from,
         .worktree = start_worktree(ev, tbl, kind),
         .group = field_str(ev, tbl, "group"),
-    }) catch |err| {
+        .target = target,
+    };
+    const is_remote = Runtime.is_remote_target(target);
+    const start_call = if (is_remote) blk: {
+        const dispatch = rt.opts.callbacks.dispatch_remote orelse {
+            const why = try ev.arena.print(
+                "{s}: remote target \"{s}\" requested but no remote dispatch transport is wired",
+                .{ fn_name, target },
+            );
+            break :blk @as(CallbackError!StartResult, .{ .refused = why });
+        };
+        break :blk dispatch(rt.opts.callbacks.ctx, ev.arena, target, .{ .child = child_spec });
+    } else rt.opts.callbacks.start_child(rt.opts.callbacks.ctx, ev.arena, child_spec);
+    const start_res = start_call catch |err| {
         const err_json = try std.fmt.allocPrint(
             ev.arena,
             "{{\"ok\":false,\"error\":\"start_child failed: {t}\"}}",
@@ -1003,6 +1069,9 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
             return lua_eval.throw(ev, why);
         },
     };
+    if (is_remote) {
+        try rt.remote_children.append(rt.gpa, try rt.gpa.dupe(u8, started_id));
+    }
 
     journal.journal_record_side_effect(
         rt.opts.db,
@@ -1013,6 +1082,183 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
     ) catch |err| {
         const msg = try ev.arena.print("workflow side_effect error: {t}", .{err});
         return lua_eval.throw(ev, msg);
+    };
+    journal.journal_child(rt.opts.db, ref, started_id) catch |err| {
+        return lua_eval.throw(ev, try ev.arena.print("workflow journal_child error: {t}", .{err}));
+    };
+    const result_json = try std.fmt.allocPrint(ev.arena, "{{\"run\":\"{s}\"}}", .{started_id});
+    journal.journal_end(rt.opts.db, ref, .{ .done = result_json }, rt.opts.now_ms) catch |err| {
+        return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
+    };
+    return lua_lib.ret1(ev, try decode_json_value(ev, result_json));
+}
+fn binding_workflow_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Value {
+    const rt = get_rt(ev);
+    const fn_name = "workflow.start";
+    const tbl = try lua_lib.check_table(ev, args, 0, fn_name);
+    const wf_name = try opt_field_str(ev, tbl, "name", fn_name);
+    const wf_path = try opt_field_str(ev, tbl, "path", fn_name);
+    const wf_code = try opt_field_str(ev, tbl, "code", fn_name);
+    if (wf_name.len == 0 and wf_path.len == 0 and wf_code.len == 0) {
+        return lua_eval.throw(ev, "workflow.start: name, path, or code is required");
+    }
+    if (rt.opts.depth >= NESTED_DEPTH_MAX) {
+        const msg = try ev.arena.print(
+            "workflow.start: nesting depth limit ({d}) reached",
+            .{NESTED_DEPTH_MAX},
+        );
+        return lua_eval.throw(ev, msg);
+    }
+    const target = try opt_field_str(ev, tbl, "target", fn_name);
+    const wf_args_val = lua_value.raw_get_str(&ev.o, tbl, "args");
+    const wf_args_json: []const u8 = if (wf_args_val.kind == .nil)
+        "{}"
+    else if (wf_args_val.kind == .table)
+        try encode_input(ev, &.{wf_args_val})
+    else
+        return lua_eval.throw(ev, "workflow.start: args must be a table");
+
+    const step_safe = field_bool(ev, tbl, "safe_to_repeat");
+    const input_json = try encode_input(ev, args);
+    const step_choice = try rt.next_step_with_policy(ev, .workflow, input_json, step_safe);
+
+    const WfStep = struct { journal.StepRef, u32, []const u8 };
+    const ref, const attempt, const existing_child = @as(
+        WfStep,
+        switch (step_choice) {
+            .existing => |step| switch (step.state) {
+                .done, .failed => {
+                    if (Runtime.is_remote_target(target) and
+                        step.child.len > 0)
+                    {
+                        try rt.remote_children.append(rt.gpa, try rt.gpa.dupe(u8, step.child));
+                    }
+                    const res = try decode_json_value(ev, step.result orelse "{}");
+                    return lua_lib.ret1(ev, res);
+                },
+                .pending, .running => blk: {
+                    if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                    const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
+                    if (step.has_side_effect() and !step.safe_to_repeat) {
+                        const retry_res = journal.journal_retry_guarded(
+                            rt.opts.db,
+                            r,
+                            MAX_ATTEMPTS,
+                            rt.opts.now_ms,
+                        ) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow journal_retry_guarded error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        switch (retry_res) {
+                            .failed_after_side_effect => |se_kind| {
+                                const fail_json = try format_side_effect_fail_json(
+                                    ev.arena,
+                                    se_kind,
+                                );
+                                journal.journal_end(rt.opts.db, r, .{
+                                    .failed = .{
+                                        .cause = .failed_after_side_effect,
+                                        .result = fail_json,
+                                    },
+                                }, rt.opts.now_ms) catch |err| {
+                                    const msg = try ev.arena.print(
+                                        "workflow journal_end error: {t}",
+                                        .{err},
+                                    );
+                                    return lua_eval.throw(ev, msg);
+                                };
+                                return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
+                            },
+                            .exhausted, .retried => {},
+                        }
+                    }
+                    break :blk .{ r, step.attempt, step.child };
+                },
+            },
+            .created => |r| .{ r, 1, "" },
+        },
+    );
+
+    var req_buf: [48]u8 = undefined;
+    const req_id = std.fmt.bufPrint(&req_buf, "wf.{d}.{d}", .{ ref.n, attempt }) catch unreachable;
+    var id_buf: [19]u8 = undefined;
+    const child_id = if (existing_child.len > 0)
+        existing_child
+    else
+        run_module.request_run_id(&id_buf, rt.opts.owner, req_id);
+
+    const wf_spec: WorkflowChildSpec = .{
+        .id = child_id,
+        .request_id = req_id,
+        .name = wf_name,
+        .path = wf_path,
+        .code = wf_code,
+        .args_json = wf_args_json,
+        .target = target,
+        .depth = rt.opts.depth + 1,
+    };
+    const is_remote = Runtime.is_remote_target(target);
+    const start_call = if (is_remote) blk: {
+        const dispatch = rt.opts.callbacks.dispatch_remote orelse {
+            const why = try ev.arena.print(
+                "workflow.start: remote target \"{s}\" requested with no remote transport",
+                .{target},
+            );
+            break :blk @as(CallbackError!StartResult, .{ .refused = why });
+        };
+        break :blk dispatch(rt.opts.callbacks.ctx, ev.arena, target, .{ .workflow = wf_spec });
+    } else blk: {
+        const starter = rt.opts.callbacks.start_workflow orelse {
+            break :blk @as(
+                CallbackError!StartResult,
+                .{ .refused = "workflow.start: nested workflow start is not wired" },
+            );
+        };
+        break :blk starter(rt.opts.callbacks.ctx, ev.arena, wf_spec);
+    };
+    const start_res = start_call catch |err| {
+        const err_json = try std.fmt.allocPrint(
+            ev.arena,
+            "{{\"ok\":false,\"error\":\"start_workflow failed: {t}\"}}",
+            .{err},
+        );
+        journal.journal_end(rt.opts.db, ref, .{
+            .failed = .{ .cause = .@"error", .result = err_json },
+        }, rt.opts.now_ms) catch |end_err| {
+            std.log.warn("workflow: journal_end on nested start failure failed: {t}", .{end_err});
+        };
+        return lua_eval.throw(ev, try ev.arena.print("{s} failed: {t}", .{ fn_name, err }));
+    };
+    const started_id = switch (start_res) {
+        .ok => |id| id,
+        .refused => |why| {
+            const err_json = try std.json.Stringify.valueAlloc(
+                ev.arena,
+                .{ .ok = false, .@"error" = why },
+                .{},
+            );
+            journal.journal_end(rt.opts.db, ref, .{
+                .failed = .{ .cause = .@"error", .result = err_json },
+            }, rt.opts.now_ms) catch |end_err| {
+                std.log.warn("workflow: journal_end on nested refusal failed: {t}", .{end_err});
+            };
+            return lua_eval.throw(ev, why);
+        },
+    };
+    if (is_remote) {
+        try rt.remote_children.append(rt.gpa, try rt.gpa.dupe(u8, started_id));
+    }
+    journal.journal_record_side_effect(
+        rt.opts.db,
+        ref,
+        .child_started,
+        started_id,
+        rt.opts.now_ms,
+    ) catch |err| {
+        return lua_eval.throw(ev, try ev.arena.print("workflow side_effect error: {t}", .{err}));
     };
     journal.journal_child(rt.opts.db, ref, started_id) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_child error: {t}", .{err}));
@@ -1082,6 +1328,8 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
                     return rt.trigger_suspend(ev, .subagent, id, 0);
                 }
                 try statuses.append(ev.arena, status);
+            } else if (rt.has_remote_child(id)) {
+                return rt.trigger_suspend(ev, .subagent, id, 0);
             } else {
                 const msg = try ev.arena.print("wait: {s} is not a child of this workflow", .{id});
                 const err_json = try std.json.Stringify.valueAlloc(
@@ -1592,6 +1840,10 @@ fn setup_env(ev: *Eval) LuaError!void {
         try lua_value.raw_set_str(&ev.o, ev.arena, subagent, verb_name, func);
     }
     try lua_value.raw_set_str(&ev.o, ev.arena, g, "subagent", lua_value.table_value(subagent));
+    // Nested workflow table: `workflow.start{name=|path=|code=, args?, target?}`
+    const wf_tbl = try lua_value.new_table(&ev.o, ev.arena, 0, .none);
+    try lua_lib.set_fn(ev, wf_tbl, "start", binding_workflow_start);
+    try lua_value.raw_set_str(&ev.o, ev.arena, g, "workflow", lua_value.table_value(wf_tbl));
 
     // wait, sleep, and decide globals
     try lua_lib.set_fn(ev, g, "wait", binding_wait);

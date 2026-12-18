@@ -6,7 +6,7 @@ local rev_task = args.review_task or ("Review diff and checks for: " .. task)
 local latest = subagent.code{ task = task, name = "implement", query = q, query_skip = qs }.run
 local r = wait{ runs = { latest } }.runs[1]
 if r.state ~= "done" or r.status == "blocked" then
-  return { ok = false, stage = "code", run = latest, result = r.result }
+  return json.encode({ ok = false, stage = "code", run = latest, result = r.result })
 end
 for round = 1, max_rounds do
   local rev = subagent.review{
@@ -14,15 +14,15 @@ for round = 1, max_rounds do
   }
   local rv = wait{ runs = { rev.run } }.runs[1]
   if rv.verdict == "approve" or (rv.verdict == "" and rv.status == "pass") then
-    return { ok = true, rounds = round, code_run = latest, review_run = rev.run }
+    return json.encode({ ok = true, rounds = round, code_run = latest, review_run = rev.run })
   end
   if round == max_rounds then
-    return { ok = false, stage = "review", rounds = round, review_run = rev.run }
+    return json.encode({ ok = false, stage = "review", rounds = round, review_run = rev.run })
   end
   local fix = "Rework " .. latest .. " for: " .. task .. "\n" .. rv.result
   latest = subagent.code{ task = fix, name = "rework-" .. round, query = q, query_skip = qs }.run
   local rr = wait{ runs = { latest } }.runs[1]
   if rr.state ~= "done" or rr.status == "blocked" then
-    return { ok = false, stage = "rework", rounds = round, run = latest }
+    return json.encode({ ok = false, stage = "rework", rounds = round, run = latest })
   end
 end

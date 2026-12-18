@@ -33,6 +33,7 @@ pub const Verb = enum {
     integrate,
     handoff,
     decide,
+    workflow,
 };
 
 pub const State = enum {

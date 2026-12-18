@@ -280,35 +280,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         },
     },
     .{
-        .name = "subagent.fix",
-        .kind = .builtin,
-        .summary = "Spawn subagent.fix or subagent.code lanes with " ++
-            "automatic GitHub issue/PR hydration.",
-        .signature = "subagent.fix{issue|pr, task?, accept?} | " ++
-            "subagent.code{fix, task?, accept?}",
-        .example = "subagent.fix{issue=\"#42\"}; subagent.fix{pr=\"#88\"}; " ++
-            "subagent.code{fix=\"#123\"}",
-        .tags = &.{
-            "subagent",  "fix",     "code",     "github", "issue", "pr",
-            "hydration", "hydrate", "delegate", "lane",
-        },
-        .args = &.{ "issue", "pr", "fix", "task", "accept", "brief" },
-    },
-    .{
-        .name = "subagent",
-        .kind = .builtin,
-        .summary = "Start and manage isolated subagent lanes via subagent.<verb>{} " ++
-            "(code, fix, investigate, design, docs, review, eval, summarize, specialist; " ++
-            "status, list, msg, cancel, wait, handoff, cleanup). Use verb subcalls only.",
-        .signature = "subagent.code{} | subagent.fix{} | " ++
-            "subagent.review{of=\"<child_id>\", task=...} | subagent.status{} | " ++
-            "subagent.list{} | subagent.wait{ids}",
-        .example = "local s = subagent.code{task=\"fix foo\", accept={\"zig build check\"}}; " ++
-            "text(s.text)",
-        .tags = &.{ "subagent", "delegate", "lane", "worktree", "review", "parallel" },
-        .args = &.{ "task", "accept", "of", "query", "query_skip", "id", "ids", "name" },
-    },
-    .{
         .name = "agent",
         .kind = .builtin,
         .summary = "Inspect active agent status.",
@@ -320,13 +291,22 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "workflow",
         .kind = .builtin,
-        .summary = "Start, run, resume, or patch durable Lua workflows.",
-        .signature = "workflow.start|run{code|path|name, args?} | " ++
-            "workflow.resume{ref} | workflow.patch{run, code}",
-        .example = "local w = workflow.start{name=\"lane\", args={task=\"...\"}}; " ++
-            "text(w.text)",
-        .tags = &.{ "workflow", "orchestration", "fanout", "durable", "resume", "patch" },
-        .args = &.{ "code", "path", "name", "args", "ref", "run" },
+        .summary = "Discover, run, manage, or author 3-tier .zon/.lua workflows " ++
+            "(help{load=\"workflow\"} | skill{load=\"workflow-authoring\"}).",
+        .signature = "workflow.catalog{} | workflow.start|run{name|path|code, args?} | " ++
+            "workflow.wait{ids} | workflow.status{} | workflow.cancel{id} | " ++
+            "workflow.handoff{id} | workflow.list{} | workflow.cleanup{}",
+        .example = "local c = workflow.catalog{}; local w = workflow.start{name=\"lane\", " ++
+            "args={task=\"fix foo\"}}; return {catalog=c, run=w}",
+        .tags = &.{
+            "workflow", "zon",  "delegate", "subagent", "lane",   "review",
+            "fanout",   "loop", "factory",  "durable",  "resume", "patch",
+            "author",   "port", "catalog",  "parallel", "remote", "callbacks",
+        },
+        .args = &.{
+            "name", "path", "code", "args", "inline", "match", "tag", "tier",
+            "ids",  "id",   "ref",  "run",
+        },
     },
     .{
         .name = "done",
@@ -355,7 +335,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "wait",
         .kind = .builtin,
         .summary = "Wait for incoming mail or listed subagent runs.",
-        .signature = "wait{mail=true, seconds?, call?} | subagent.wait{ids, seconds?}",
+        .signature = "wait{mail=true, seconds?, call?} | workflow.wait{ids, seconds?}",
         .example = "text(wait{mail=true, seconds=30})",
         .tags = &.{ "wait", "mail", "sleep", "block", "coordination" },
         .args = &.{ "ids", "mail", "seconds", "call" },
@@ -1429,13 +1409,12 @@ test "capability_search: built-in subagent.fix, glossary, rules" {
         try testing.expect(std.mem.indexOf(u8, idx, "tools.") == null);
     }
 
-    // subagent.fix / subagent.code GitHub hydration entry matches both names.
-    for ([_][]const u8{ "subagent.fix", "subagent.code" }) |q| {
+    // workflow entry matches both "workflow" and "zon" queries.
+    for ([_][]const u8{ "workflow", "zon" }) |q| {
         const out = try format_help(gpa, &BUILTIN_CAPABILITIES, q, .{ .limit = 1 });
         defer gpa.free(out);
-        try testing.expect(std.mem.indexOf(u8, out, "subagent.fix{issue=\"#42\"}") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "subagent.fix{pr=\"#88\"}") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "subagent.code{fix=\"#123\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "workflow.catalog{") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "workflow.start") != null);
         try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
     }
 
@@ -1471,18 +1450,17 @@ test "capability_search: built-in subagent.fix, glossary, rules" {
     }
 }
 
-test "capability_search: help(subagent) points to verb subcalls and never ex: subagent{}" {
+test "capability_search: help(workflow) and help(subagent) point to workflow.* surface" {
     const gpa = testing.allocator;
     const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "subagent", .{ .limit = 3 });
     defer gpa.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "subagent.code{}") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "subagent.fix{}") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "subagent.review{") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "subagent.status{}") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "subagent.list{}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "workflow.catalog{") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "workflow.start|run{") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "workflow.wait{") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "workflow.status{") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "workflow.cancel{") != null);
     try testing.expect(std.mem.indexOf(u8, out, "ex: subagent{}") == null);
     try testing.expect(std.mem.indexOf(u8, out, "ex:  subagent{}") == null);
-    try testing.expect(has_builtin("subagent"));
     try testing.expect(has_builtin("workflow"));
     try testing.expect(!has_builtin("nonexistent_custom_plugin"));
 }

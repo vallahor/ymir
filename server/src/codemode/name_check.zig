@@ -446,12 +446,12 @@ fn call_problem(
                 );
             }
             if (std.mem.eql(u8, gname, "subagent") and !defined.has("subagent")) {
-                if (route.RemovedCall.parse_subagent_field(field)) |removed| {
-                    return try arena.print(
-                        "[string \"codemode\"]:{d}: {s}",
-                        .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
-                    );
-                }
+                return try arena.print(
+                    "[string \"codemode\"]:{d}: subagent.* was removed from codemode; " ++
+                        "use workflow.start{{name=..., args=...}} (workflow.catalog{{}} lists " ++
+                        "available .zon workflows; use workflow.wait/status/cancel/handoff/list)",
+                    .{node.line},
+                );
             }
             if (!defined.runtime_names and !defined.has(gname)) {
                 const gval = value.raw_get_str(reach.objects, reach.globals, gname);

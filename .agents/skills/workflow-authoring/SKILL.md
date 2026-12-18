@@ -1,0 +1,134 @@
+---
+name: workflow-authoring
+description: Author, validate, discover, and port declarative .zon workflows with deterministic Lua callbacks, nested workflows, bounded loops, and remote target dispatch.
+---
+
+# Declarative `.zon` Workflow Authoring & Porting Guide
+
+Ymir executes workflows from declarative `.zon` blueprints compiled into deterministic,
+journal-replayed Lua 5.4 inside `ymir-server`. **No Zig compiler is needed on target
+machines** — `ymir-server` parses `.zon` natively with `std.zon.parse.fromSlice`
+(`ignore_unknown_fields = false`).
+
+## 1. Discover before writing (3-tier precedence)
+
+Always inspect existing workflows first:
+
+```lua
+return { catalog = workflow.catalog{} }
+-- Filter by tag, substring, or tier ("project" | "user" | "bundled"):
+return { review_wfs = workflow.catalog{tag = "review"} }
+```
+
+Resolution precedence (first match wins; syntax errors fail closed without silent fallback):
+1. **Project:** `<workspace>/.ymir/workflows/<name>.{zon,lua}`
+2. **User:** `~/.ymir/workflows/<name>.{zon,lua}`
+3. **Bundled Tier-3 `.zon` defaults:** `design`, `docs`, `fanout`, `investigate`,
+   `issue_factory`, `lane`, `review`, `review_panel`, `solo`, `tdd`.
+
+Run any workflow from codemode:
+```lua
+local w = workflow.start{name = "lane", args = {task = "Implement feature X"}}
+-- Manage runs under workflow.* (no global subagent in codemode):
+-- workflow.wait{ids = {w.run}}, workflow.status{id = w.run}, workflow.cancel{id = w.run},
+-- workflow.handoff{id = w.run}, workflow.list{}, workflow.cleanup{}, workflow.resume{ref = w.run},
+-- workflow.patch{run = w.run, code = "..."}
+```
+
+## 2. Closed-world `.zon` schema
+
+Unknown fields are rejected at load time.
+
+### Root fields (`WorkflowSpec`)
+- `name`: optional identifier (`[A-Za-z0-9_-]`)
+- `description`: human/model summary shown by `workflow.catalog{}`
+- `when`: **skill-like trigger hint** telling models when to route a task to this workflow
+- `tags`: list of short discovery tags (`.{ "code", "review" }`, max 16)
+- `inputs`: declared args `.{ .{ .name = "task", .description = "...", .required = true, .default = "..." } }` (max 16)
+- `callbacks`: optional relative `.lua` filename in the same `.ymir/workflows/` folder (no `/` or `..`, no symlinks). Its returned table is bound as `cb` in all stage callbacks.
+- `target`: default execution target (`"local"` or remote host/endpoint string)
+- `@"inline"`: `true` to run stages inline in the caller session (default `false`)
+- `max_revisions`: max re-visits to any stage (`0..10`, default `2`)
+- `entry`: starting stage id (defaults to `stages[0].id`)
+- `stages`: non-empty list of stages (max `32`)
+
+### Stage kinds (`StageKind`)
+1. **`.agent`** — spawn an isolated agent (agent ends with `done{}`):
+   - Required: `id`, `kind = .agent`, `role` (`.code`|`.fix`|`.review`|`.investigate`|`.design`|`.docs`|`.eval`|`.summarize`), `task`
+   - Optional: `of` (stage id to review/continue), `model`, `effort` (`.low`|`.medium`|`.high`|`.xhigh`), `worktree`, `target`, `before`, `validate`, `next`, `on_ok` (`"done"`), `on_fail` (`"block"`)
+2. **`.workflow`** — invoke a **nested workflow** (depth cap 8):
+   - Required: `id`, `kind = .workflow`, `workflow = "<name>"`
+   - Optional: `args` (Lua expression returning args table, e.g. `"{ task = ctx.item }"`), `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
+3. **`.check`** — deterministic host `check{}`:
+   - Optional: `of` (stage id), `before`, `validate`, `next`, `on_ok`, `on_fail`
+4. **`.gate`** — human decision via `decide{}`:
+   - Required: `question`
+   - Optional: `options` (up to 8 strings), `approve` (default: `options[0]` or `"approve"|"yes"|"ok"`), `before`, `validate`, `next`, `on_ok`, `on_fail`
+5. **`.parallel`** — fan-out branches awaited together:
+   - Required: `branches` (up to 16; each branch has `id` + either `role`+`task` OR nested `workflow`+`args`, plus optional `model`, `effort`, `worktree`, `target`)
+   - Optional: `policy` (`.all_ok` default | `.any_ok`), `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
+6. **`.script`** — pure deterministic Lua step (zero LLM cost):
+   - Required: `script` (Lua expression or block; has `ctx`, `args`, `cb`, `json`, `check`, `inspect_tree`, and all codemode data helpers `:filter`, `:map`, `:sort_by`, etc.)
+   - Return boolean, `{ ok = bool, output = "..." }`, or any value (`nil` counts as ok)
+7. **`.loop`** — bounded loop (`max_iterations` default 10, max 64):
+   - Mode A: `foreach = "<Lua expr returning list>"` (sets `ctx.item`, `ctx.index`, `ctx.iteration`)
+   - Mode B: `while_expr` (pre-check) and/or `until_expr` (post-check)
+   - Body (pick 1): `workflow` (+ optional `args`), OR `role` + `task`, OR `script`
+   - Optional: `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
+
+### Templates & Deterministic Lua Callbacks
+- Template placeholders in `task` and `question`: `{task}`, `{prev}`, `{feedback}`, `{item}`, `{index}`, `{stage.<id>}`.
+- Inline callbacks (`before`, `validate`, `next`, `script`, `foreach`, `while_expr`, `until_expr`, `args`) are syntax-checked by the native Lua 5.4 parser at load time. Convert numbers/booleans with `"" .. n` and tables with `json.encode(t)`.
+- Signature of callbacks:
+  - `before(ctx, args, cb)` — mutate `ctx` or return a string to override `_task`
+  - `validate(ctx, result, ok, cb)` — return boolean overriding default `_stage_ok`
+  - `next(ctx, result, ok, cb)` — return next stage id (`"done"`, `"block"`, or `<stage_id>`)
+- External `.lua` module example (`.ymir/workflows/checks.lua`):
+  ```lua
+  return {
+    approve_or_rework = function(ctx, result, ok)
+      if ok then return "done" end
+      if ctx.revisions >= 2 then return "block" end
+      return "implement"
+    end,
+  }
+  ```
+  Reference in `.zon`: `.callbacks = "checks.lua"`, `.next = "cb.approve_or_rework(ctx, result, ok)"`.
+
+## 3. Porting external workflows to `.zon`
+
+| External concept | Ymir `.zon` equivalent |
+|---|---|
+| **Warp Workflows / Oz** (parametrized commands, triggers, prompts) | `when`, `tags`, `inputs`, `.agent` + `.check` + `.gate` |
+| **GitHub Actions** (`jobs`, `needs`, `if:`, `matrix`) | `.parallel` branches, `on_ok` edges, `validate`/`next` Lua exprs, `.loop` with `foreach` |
+| **LangGraph / CrewAI** (nodes, state dict, conditional edges, subgraphs) | `stages`, `ctx` table, `next` callback, `.workflow` nested stages |
+| **Ralph / autonomous coding loops** (iterate until tests pass or queue empty) | `.loop` with `until_expr` or `foreach` + `max_iterations` + nested `lane` or `.agent` + `.check` |
+| **Remote build/GPU runners** | `target = "build-box"` on root, stage, or parallel branch |
+
+### Example: Issue Factory with callbacks & remote target
+
+```zig
+.{
+    .name = "nightly_factory",
+    .description = "Process queued issues via nested lane workflows on a build host",
+    .when = "Run a batch of issues autonomously with per-issue review",
+    .tags = .{ "factory", "issues", "remote" },
+    .target = "local",
+    .inputs = .{
+        .{ .name = "issues", .description = "List of issue descriptions", .required = true },
+    },
+    .max_revisions = 0,
+    .stages = .{
+        .{
+            .id = "run_issues",
+            .kind = .loop,
+            .foreach = "args.issues",
+            .max_iterations = 16,
+            .workflow = "lane",
+            .args = "{ task = ctx.item }",
+            .on_ok = "done",
+            .on_fail = "block",
+        },
+    },
+}
+```

@@ -155,7 +155,7 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
     "item tables or one record";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
-const SUBAGENT_WAIT_USAGE = "subagent.wait{ids={\"w1\"}, seconds=30}: fields ids, mail, seconds";
+const SUBAGENT_WAIT_USAGE = "workflow.wait{ids={\"w1\"}, seconds=30}: fields ids, mail, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .pick = .{
@@ -329,20 +329,20 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .subagent_list = .{
         .fields = &SUBAGENT_LIST_FIELDS,
-        .usage = "subagent.list{ids?, state?, match?, plan?, step?, merged?, has_worktree?, " ++
+        .usage = "workflow.list{ids?, state?, match?, plan?, step?, merged?, has_worktree?, " ++
             "has_branch?, older_than?, tree?, orphans?, leftovers?, offset?, limit?}",
         .returns = "rows, text",
     },
     .subagent_status = .{
         .fields = &.{ "id", "activity", "brief", "minutes" },
         .aliases = &.{"run"},
-        .usage = "subagent.status{id?, activity?, brief?, minutes?}",
+        .usage = "workflow.status{id?, activity?, brief?, minutes?}",
         .returns = "status, activity or brief data and text",
     },
     .subagent_cancel = .{
         .fields = &.{ "id", "force", "reason" },
         .aliases = &.{"run"},
-        .usage = "subagent.cancel{id, force?, reason?}",
+        .usage = "workflow.cancel{id, force?, reason?}",
         .returns = "{text}",
     },
     .subagent_wait = .{
@@ -354,13 +354,13 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .subagent_handoff = .{
         .fields = &.{ "id", "model", "effort", "limit", "give", "restart", "text", "name" },
         .aliases = &.{"run"},
-        .usage = "subagent.handoff{id, model?, effort?, limit?, give?, restart?, text?}",
+        .usage = "workflow.handoff{id, model?, effort?, limit?, give?, restart?, text?}",
         .returns = "{run, text} or {text}",
     },
     .subagent_cleanup = .{
         .fields = &SUBAGENT_CLEANUP_FIELDS,
         .aliases = &.{"run"},
-        .usage = "subagent.cleanup{ids?|filters?, dry?, expect?, discard?}",
+        .usage = "workflow.cleanup{ids?|filters?, dry?, expect?, discard?}",
         .returns = "{runs, text} or text",
     },
     .msg = .{
@@ -453,13 +453,15 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .workflow = .{
         .fields = &.{
-            "action", "code", "path",            "name",            "args",
-            "ref",    "run",  "idempotency_key", "source_revision",
+            "action",          "code",  "path", "name",   "args",
+            "ref",             "run",   "id",   "inline", "idempotency_key",
+            "source_revision", "match", "tag",  "tier",
         },
-        .usage = "workflow.start{code=LUA | path=PATH | name=NAME, args?}, " ++
-            "workflow.run{code=LUA | path=PATH | name=NAME, args?}, " ++
-            "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
-        .returns = "{run, text}",
+        .usage = "workflow.start{name=|path=|code=, args?}, " ++
+            "workflow.run{name=|path=|code=, args?, inline?}, " ++
+            "workflow.catalog{match?, tag?, tier?}, " ++
+            "workflow.wait/status/cancel/handoff/list/cleanup/resume/patch",
+        .returns = "{run, text} or {workflows, count, text}",
     },
     .commitment = .{
         .fields = &.{
@@ -845,7 +847,9 @@ pub fn setup(
         ));
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, "git", value.table_value(git_tbl));
     }
-    // Bind the workflow namespace table: `workflow.run`, `.start`, `.resume`, `.patch`.
+    // Bind the workflow namespace table: `workflow.start`, `.run`, `.resume`, `.patch`, `.catalog`.
+    // Management methods (`wait`, `status`, `cancel`, `handoff`, `list`, `cleanup`) are attached
+    // onto the same table in `codemode.setup_workflow_management`.
     {
         const wf_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
         const wf_start = try lib.builtin(ev, "workflow.start", lua_workflow_start);
@@ -860,6 +864,9 @@ pub fn setup(
         const wf_patch = try lib.builtin(ev, "workflow.patch", lua_workflow_patch);
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_patch.u.func))] = context;
         try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "patch", wf_patch);
+        const wf_cat = try lib.builtin(ev, "workflow.catalog", lua_workflow_catalog);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_cat.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "catalog", wf_cat);
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, "workflow", value.table_value(wf_tbl));
     }
     // The file facts helpers: globals with the helpers' context, outside the Helper set.
@@ -929,6 +936,7 @@ pub fn bind_discovery(ev: *Eval, link: ?discovery.Link) void {
 fn is_helper_native(builtin: value.Builtin) bool {
     if (builtin == lua_workflow_run or builtin == lua_workflow_start or
         builtin == lua_workflow_resume or builtin == lua_workflow_patch or
+        builtin == lua_workflow_catalog or
         builtin == lua_git_call or builtin == lua_git_index) return true;
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
@@ -954,6 +962,9 @@ fn lua_workflow_resume(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]c
 fn lua_workflow_patch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     return lua_workflow_action(ev, args, f, .patch);
 }
+fn lua_workflow_catalog(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .catalog);
+}
 
 fn lua_workflow_action(
     ev: *Eval,
@@ -974,14 +985,19 @@ fn lua_workflow_action(
         .start => "workflow.start",
         .@"resume" => "workflow.resume",
         .patch => "workflow.patch",
+        .catalog => "workflow.catalog",
     };
-    const tbl = try lib.check_table(ev, args, 0, fn_name);
+    const tbl = if (action == .catalog and (args.len == 0 or args[0].kind == .nil))
+        try value.new_table(&ev.o, ev.arena, 0, .none)
+    else
+        try lib.check_table(ev, args, 0, fn_name);
     const allowed: []const []const u8 = switch (action) {
         .run, .start => &.{
-            "code", "path", "name", "args", "idempotency_key", "source_revision",
+            "code", "path", "name", "args", "inline", "idempotency_key", "source_revision",
         },
         .@"resume" => &.{ "ref", "run", "id" },
         .patch => &.{ "run", "ref", "id", "code" },
+        .catalog => &.{ "match", "tag", "tier" },
     };
     var problems: std.ArrayList([]const u8) = .empty;
     try tool_fields.unknown_fields(ev, tbl, allowed, &problems);

@@ -171,7 +171,7 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  count_by=true, uniq=true, group_by=true, sort_by=true, take=true, sum=true, stats=true,
         \\  first=true, index_by=true, keys=true, values=true, split=true, join=true,
         \\}
-        \\local namespaces = { "git", "subagent", "agent", "workflow" }
+        \\local namespaces = { "git", "agent", "workflow" }
         \\local checked = 0
         \\local fails = {}
         \\local function verify(name, allow_unknown_args)
@@ -549,14 +549,12 @@ test "contract parity 6: callable globals and namespace verbs accept expect=any 
         \\  assert(s:find("unknown field \"always\"", 1, true) == nil, name .. " rejected always: " .. s)
         \\  checked = checked + 1
         \\end
-        \\local namespaces = { "git", "subagent", "agent", "workflow" }
+        \\local namespaces = { "git", "agent", "workflow" }
         \\for _, ns in ipairs(namespaces) do
         \\  local tbl = _G[ns]
         \\  for k, v in pairs(tbl) do
         \\    if type(k) == "string" and type(v) == "function" then
-        \\      -- Skip wait/list/status/cleanup/etc. only if they could touch disk?
-        \\      -- No root/coordination is wired so all fail fast without side effects.
-        \\      if ns ~= "subagent" or k ~= "wait" then
+        \\      if ns ~= "workflow" or k ~= "wait" then
         \\        probe(ns .. "." .. k, v)
         \\      end
         \\    end
@@ -678,18 +676,18 @@ test "contract parity 8: done help matches validator and help(subagent) omits su
     }
     try testing.expect(found_blockers and found_notes);
 
-    // End-to-end help("subagent") with full catalog must never emit dead `ex: subagent{}`.
+    // End-to-end help("workflow") points to workflow.* and never emits dead ex: subagent{}.
     var stop: std.atomic.Value(bool) = .init(false);
     const res = try codemode.run(
         gpa,
         arena,
         full.catalog(),
-        "text(help(\"subagent\"))",
+        "text(help(\"workflow\"))",
         .{ .stop = &stop },
     );
-    try testing.expect(std.mem.indexOf(u8, res.text, "subagent.code{}") != null);
-    try testing.expect(std.mem.indexOf(u8, res.text, "subagent.fix{}") != null);
-    try testing.expect(std.mem.indexOf(u8, res.text, "subagent.review{") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "workflow.catalog{") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "workflow.start|run{") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "workflow.wait{") != null);
     try testing.expect(std.mem.indexOf(u8, res.text, "ex: subagent{}") == null);
     try testing.expect(std.mem.indexOf(u8, res.text, "ex:  subagent{}") == null);
 }

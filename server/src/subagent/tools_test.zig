@@ -4671,7 +4671,7 @@ test "orchestrator subagent.code refused orchestrator_needs_workflow" {
     const scripted = try rig.go(
         "return subagent.code({task='x', accept={'ok'}, query_skip='no files'}, {expect='fail'})",
     );
-    try testing.expect(std.mem.find(u8, scripted.text, want) != null);
+    try testing.expect(std.mem.find(u8, scripted.text, "workflow.start") != null);
     const native = try rig.coordinator.call(
         rig.arena.allocator(),
         .subagent,
