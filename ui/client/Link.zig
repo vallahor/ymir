@@ -425,7 +425,7 @@ fn fill_stdio(link: *Link, file: Io.File, vectors: *[1][]u8) !usize {
             try link.io.checkCancel();
             var avail: u32 = 0;
             if (win_stdio.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == 0) {
-                return switch (windows.kernel32.GetLastError()) {
+                return switch (windows.GetLastError()) {
                     .BROKEN_PIPE, .PIPE_NOT_CONNECTED => 0,
                     else => error.BrokenPipe,
                 };

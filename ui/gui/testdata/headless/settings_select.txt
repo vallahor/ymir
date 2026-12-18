@@ -14,7 +14,7 @@ click "=60K"
 wait-gone "=15K (default)"
 wait "=60K"
 click "=Subagents"
-wait "=Subagent review"
-wheel "=Subagent review" -25
+wait "=Subagent limits"
+wheel "=Subagent limits" -25
 wait "The profile every project uses"
 quit

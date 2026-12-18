@@ -706,7 +706,7 @@ fn windows_probe(gpa: Allocator, name: []const u8) error{OutOfMemory}!LockProbe 
         null,
     );
     if (handle == windows.INVALID_HANDLE_VALUE) {
-        return switch (windows.kernel32.GetLastError()) {
+        return switch (windows.GetLastError()) {
             .FILE_NOT_FOUND, .PATH_NOT_FOUND => .{ .status = .free, .holder_pid = null },
             else => .{ .status = .unknown, .holder_pid = null },
         };
@@ -736,7 +736,7 @@ fn windows_probe(gpa: Allocator, name: []const u8) error{OutOfMemory}!LockProbe 
         return .{ .status = .free, .holder_pid = null };
     }
 
-    if (windows.kernel32.GetLastError() == .LOCK_VIOLATION) {
+    if (windows.GetLastError() == .LOCK_VIOLATION) {
         var buf: [HOLDER_BYTES - 1]u8 = undefined;
         var read_ov: win_lock.OVERLAPPED = .{ .Offset = 1 };
         var count: win_lock.DWORD = 0;

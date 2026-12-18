@@ -3,10 +3,11 @@ size 1280 800
 density 1
 mic "Fixture dictation"
 click "<Mic>"
-wait "Recording…"
+# While it records, the footer shows the timer and the × that cancels the dictation.
+wait "=×"
 shot build/headless-shots/voice-recording-s1.png
 density 2
-wait "Recording…"
+wait "=×"
 shot build/headless-shots/voice-recording-s2.png
 click "<Mic>"
 wait "Fixture dictation"

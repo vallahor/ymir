@@ -221,9 +221,7 @@ pub fn active_runner_pid(connection: *const HostConnection) ?u32 {
     switch (connection.mode) {
         .ephemeral_stdio => {
             if (connection.ephemeral) |*eph| {
-                if (eph.child.id) |pid| {
-                    if (pid > 0) return @intCast(pid);
-                }
+                if (eph.child_pid()) |pid| return pid;
             }
             return null;
         },
@@ -485,7 +483,7 @@ pub fn open_local_session(
         },
         .ready => |session| {
             connection.ephemeral = session;
-            connection.server_pid = if (session.child.id) |pid| @intCast(pid) else 0;
+            connection.server_pid = if (session.child_pid()) |pid| pid else 0;
             app.host_status.state = .online;
             app.host_status.detail_len = 0;
             app.host_status.confirm = false;
@@ -596,7 +594,7 @@ pub fn fork_observed_session(
         .busy => return error.StopFailed,
         .ready => |session| {
             connection.ephemeral = session;
-            connection.server_pid = if (session.child.id) |pid| @intCast(pid) else 0;
+            connection.server_pid = if (session.child_pid()) |pid| pid else 0;
             app.host_status.state = .online;
             app.host_status.detail_len = 0;
             app.host_status.confirm = false;

@@ -1,4 +1,4 @@
-# A shell that exits leaves its tab with "[process exited N]"; closing a terminal's tab ends its shell and the tab goes.
+# A shell that exits leaves its tab with "Shell exited (N)"; closing a terminal's tab ends its shell and the tab goes.
 size 1400 900
 wait "Main"
 key ctrl+`
@@ -6,7 +6,7 @@ wait "=Terminal 1"
 wait "ymir$" 10000
 type "exit 3"
 key enter
-wait "=[process exited 3]" 10000
+wait "=Shell exited (3)" 10000
 expect "=Terminal 1"
 click "<X>" #2
 wait-gone "=Terminal 1"

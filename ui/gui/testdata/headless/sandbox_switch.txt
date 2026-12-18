@@ -1,6 +1,6 @@
-# The mode chip shows the mode and the OS sandbox, two switches (docs/design/security-policy.md 2.4): on by default.
+# The mode chip shows the mode and the OS sandbox, two switches (docs/design/security-policy.md 2.4).
 # /ymir-sandbox off goes to the agent (it writes the session layer) and shows its status; a bad value shows the usage.
-# Settings → Security: the sandbox switch beside the mode picker.
+# Settings → Security: the OS sandbox switch under the Policy rows.
 size 1400 900
 wait "=Auto ▾" 3000
 type "/ymir-sandbox off"
@@ -15,6 +15,8 @@ key enter
 wait "Usage: /ymir-sandbox on|off" 3000
 click "<Oct_Gear>"
 click "=Security"
-wait "=OS sandbox for bash" 3000
-expect "=Approval mode"
+wait "=Approval mode" 3000
+wheel "=Approval mode" -60
+wait "=OS sandbox" 3000
+expect "=OS Sandbox (Shell isolation)"
 quit

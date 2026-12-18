@@ -8,9 +8,10 @@ click "<Oct_Gear>"
 wait "Search with"
 expect-not "<Rotate_Ccw>"
 click "Search settings"
-# the 17 visible pages after the field (General first), then the General page's first stop: Search with
+# the 17 visible pages after the field (General first), then the General page's Reasoning lists (Thinking,
+# Increase effort, Thinking display) and its fourth stop: Search with
 key tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab
-key tab
+key tab tab tab tab
 key right
 wait "<Rotate_Ccw>"
 # the row's ↺ comes before its control

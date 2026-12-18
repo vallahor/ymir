@@ -4,12 +4,9 @@
 size 1400 1000
 wait "Send a prompt to start"
 click "<Oct_Gear>"
+# General opens on its Reasoning section: the Thinking row shows without a scroll.
 wait "=Start at"
-wheel "=Start at" -5
-settle
 wait "=Thinking"
-wheel "=Thinking" -5
-settle
 wait "=adaptive (default)"
 click "=adaptive (default)"
 wait "=xhigh"
@@ -24,8 +21,8 @@ click "=low"
 settle
 expect-not "=Inherit (high from General)"
 click "=Subagents"
-wait "=Subagent review"
-wheel "=Subagent review" -12
+wait "=Subagent limits"
+wheel "=Subagent limits" -12
 settle
 wait "=Subagents' thinking"
 expect "=Inherit (low from Project)"

@@ -2446,6 +2446,22 @@ const Runner = struct {
         q.remove(i, .remote);
     }
 
+    /// Takes the Files host's `x-ymir/fs/exists` reply when it came: the link asks it async, and
+    /// the app's drain keeps only replies tagged with the current session, which this host's
+    /// session is not.
+    fn take_paths_answer(app: *App, client: *Client, arena: Allocator) !void {
+        try client.poll_async_ready();
+        const view = client.peek_async_kind(.fs_exists) orelse return;
+        const found = client.take_async(
+            arena,
+            view.id,
+            .@"x-ymir/fs/exists",
+        ) catch |err| switch (err) {
+            error.Remote, error.Timeout => return app.paths.refuse_asked(),
+            else => |other| return other,
+        };
+        try app.paths.receive(app.gpa, found.paths);
+    }
     /// Logs what the frame asks as the agent command it stands for, then does it: on the real
     /// host through the app's link, else here.
     fn perform(runner: *Runner) !void {
@@ -2510,7 +2526,10 @@ const Runner = struct {
         const intent = app.take_intent();
         _ = app.grammars.take_census_wanted();
         // A chat path chip is a file chip when the Files host has the file.
-        if (runner.files_host) |host| try link.paths_exist(app, host.client, arena, host.session);
+        if (runner.files_host) |host| {
+            try take_paths_answer(app, host.client, arena);
+            try link.paths_exist(app, host.client, arena, host.session);
+        }
         switch (intent) {
             .none,
             .fork_session,

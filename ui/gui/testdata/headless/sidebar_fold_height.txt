@@ -1,9 +1,10 @@
-# The Sessions header is as tall open as folded: what is under it does not move when it is clicked.
+# The launch folder's header is as tall open as folded: what is under it does not move when it is clicked.
+# The breadcrumb draws the folder name first, so the sidebar header is match #2.
 size 1400 900
 wait "Send a prompt to start"
 wait "loose one"
 # Open: the header sits right under the search row.
-expect-gap "Search" "Sessions" 17
-click "Sessions"
+expect-gap "Search" "=launch" 17 1 2
+click "=launch" #2
 wait-gone "loose one"
-expect-gap "Search" "Sessions" 17
+expect-gap "Search" "=launch" 17 1 2

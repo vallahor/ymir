@@ -123,8 +123,11 @@ const AsyncSlot = struct {
         slot.line.clearRetainingCapacity();
     }
 };
-/// The size of `sun_path` on this system: 104 bytes on macOS and the BSDs, 108 on Linux.
-pub const SOCKET_PATH_BYTES_MAX: u32 =
+/// The size of `sun_path` on this system: 104 bytes on macOS and the BSDs, 108 on Linux and on
+/// Windows (`afunix.h`), where `std.posix` is not available.
+pub const SOCKET_PATH_BYTES_MAX: u32 = if (builtin.os.tag == .windows)
+    108
+else
     @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
 pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
 /// The `server_info.build` of the host built with this client.

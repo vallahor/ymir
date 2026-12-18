@@ -7,7 +7,8 @@ shot build/headless-shots/toasts-toast.png
 click "=Copy"
 expect "=Copied"
 shot build/headless-shots/toasts-toast2.png 1000 650 400 250
-click "<X>" #2
+# The Diff tab's ✕ and the error strip's ✕ draw before the toast's ✕: the toast's is match #3.
+click "<X>" #3
 wait-gone "model not found: foo"
 agent {"type":"response","command":"set_model","success":false,"error":"second failure"}
 wait "second failure"

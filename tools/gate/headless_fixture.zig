@@ -1074,6 +1074,7 @@ const builders = struct {
     /// (scratch one); the launch folder has no session.
     fn sidebar_dots(fx: *Fixture, _: []const u8) Error!void {
         for ([_][]const u8{ "projA", "projB", "scratch" }) |dir| try fx.mkdir(dir);
+        try fx.session("aaa", "2026-01-01T10:00:00.000Z", &.{ "user", "alpha one" });
         try fx.session("aab", "2026-01-02T10:00:00.000Z", &.{ "user", "alpha two" });
         try fx.session("aac", "2025-12-31T10:00:00.000Z", &.{ "user", "alpha three" });
         try fx.session("bbb", "2026-01-03T10:00:00.000Z", &.{ "user", "beta one" });
@@ -2077,6 +2078,7 @@ const builders = struct {
             .usage = .{ .input = 12345, .output = 1100, .cache_read = 63655, .cost = 0.42 },
             .context_tokens = 76_000,
             .plan = 1,
+            .step = 2,
             .diff_add = if (is_repo_counts) 2 else 0,
             .diff_del = 0,
             .diff_files = if (is_repo_counts) 1 else 0,
@@ -2096,6 +2098,7 @@ const builders = struct {
             .usage = .{ .input = 50000, .output = 3000, .cost = 1.23 },
             .context_tokens = 20_000,
             .parent_id = "sup:ppp",
+            .task = "Tally the rest",
         });
         if (is_repo_counts) {
             const repo_patch =

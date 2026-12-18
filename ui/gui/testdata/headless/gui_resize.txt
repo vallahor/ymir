@@ -2,15 +2,17 @@
 size 1400 900
 wait "Send a prompt to start"
 agent-start
-expect "=Sessions"
+# The sidebar header reads the launch folder's name; the breadcrumb draws it first, so it is match #2.
+expect "=work" #2
 expect "=$0.00"
 size 600 500
-wait-gone "=Sessions"
+wait-gone "Search"
+expect-not "=work" #2
 expect "Send a prompt to start"
 expect "=$0.00"
 expect-not "no model"
 size 1400 900
-wait "=Sessions"
+wait "=work" #2
 # An untitled session reads "New session" in the title and in its sidebar row (reference:
 # src/gui/app_sidebar.odin:238); the title draws first, so the row is match #2.
 expect "=New session" #2

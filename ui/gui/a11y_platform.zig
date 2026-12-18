@@ -615,7 +615,13 @@ const Darwin = if (builtin.os.tag == .macos) struct {
 const Win32 = if (builtin.os.tag == .windows) struct {
     const windows = std.os.windows;
     const HMODULE = windows.HMODULE;
-    const HRESULT = windows.HRESULT;
+    const HRESULT = i32;
+
+    extern "kernel32" fn LoadLibraryW(lpLibFileName: windows.LPCWSTR) callconv(.winapi) ?HMODULE;
+    extern "kernel32" fn GetProcAddress(
+        hModule: HMODULE,
+        lpProcName: [*:0]const u8,
+    ) callconv(.winapi) ?windows.FARPROC;
 
     const ClientsListeningFn = *const fn () callconv(.winapi) i32;
     const HostProviderFn = *const fn (*anyopaque, *?*anyopaque) callconv(.winapi) HRESULT;
@@ -628,17 +634,17 @@ const Win32 = if (builtin.os.tag == .windows) struct {
 
     fn ensure_loaded() void {
         if (loaded.load(.acquire)) return;
-        const dll = windows.kernel32.LoadLibraryW(
+        const dll = LoadLibraryW(
             std.unicode.utf8ToUtf16LeStringLiteral("uiautomationcore.dll"),
         );
         if (dll) |mod| {
-            if (windows.kernel32.GetProcAddress(mod, "UiaClientsAreListening")) |p| {
+            if (GetProcAddress(mod, "UiaClientsAreListening")) |p| {
                 clients_listening = @ptrCast(@alignCast(p));
             }
-            if (windows.kernel32.GetProcAddress(mod, "UiaHostProviderFromHwnd")) |p| {
+            if (GetProcAddress(mod, "UiaHostProviderFromHwnd")) |p| {
                 host_provider = @ptrCast(@alignCast(p));
             }
-            if (windows.kernel32.GetProcAddress(mod, "UiaRaiseAutomationEvent")) |p| {
+            if (GetProcAddress(mod, "UiaRaiseAutomationEvent")) |p| {
                 raise_event = @ptrCast(@alignCast(p));
             }
         }

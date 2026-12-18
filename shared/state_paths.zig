@@ -294,7 +294,7 @@ pub fn has_harness_env() bool {
         const name = std.unicode.utf8ToUtf16LeStringLiteral(HARNESS_ENV);
         const len = win_env.GetEnvironmentVariableW(name, &buf, buf.len);
         if (len > 0) return true;
-        return std.os.windows.kernel32.GetLastError() != .ENVVAR_NOT_FOUND;
+        return std.os.windows.GetLastError() != .ENVVAR_NOT_FOUND;
     }
     return std.c.getenv(HARNESS_ENV) != null;
 }
