@@ -604,7 +604,13 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             std.mem.find(u8, desc, "never ++/+, never tostring()") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
-        try testing.expect(std.mem.find(u8, desc, "Shared QueryOpts (grep, files, symbols, db") != null);
+        try testing.expect(std.mem.find(u8, desc, "Shared QueryOpts (files, symbols, db") != null);
+        try testing.expect(
+            std.mem.find(u8, desc, "no offset/full; where uses :filter ops") != null,
+        );
+        try testing.expect(std.mem.find(u8, desc, "no .stdout -- use .text/.tail") != null);
+        try testing.expect(std.mem.find(u8, desc, "cannot combine with lines=") != null);
+        try testing.expect(std.mem.find(u8, desc, "string ops on .stdout, not g:split") != null);
         try testing.expect(std.mem.find(u8, desc, "- files{path?=\".\", glob?, depth?") != null);
         try testing.expect(std.mem.find(u8, desc, "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"") != null);
         try testing.expect(std.mem.find(u8, desc, "- db{target?=\"session\"|\"project\"") != null);
@@ -658,7 +664,22 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "workflow.status/cancel/handoff/list/cleanup/resume/patch",
+        "workflow.status/cancel/handoff/list/cleanup{ids?|filters?, dry?}/resume/patch",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "plan{action=\"list\"|\"get\"|\"check\", id=N}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_sub,
+        "checks only from check/tests/steps, NOT run",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_sub,
+        "when verified via run, pass explicit checks={{cmd=\"...\", exit=0}}",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
@@ -965,7 +986,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         ":group_by(key_or_fn?) -> {[k]=list}, :index_by(key_or_fn) -> {[k]=item}",
         ":stats(key_or_fn?) -> {count,sum,min?,max?,avg?}",
         "ok iff exit == 0 (no throw)",
-        "(>45s bg jobs & run{job=J}: help{load=\"waits\"})",
+        "(>45s bg jobs & run{job=J, wait?=seconds|true, kill?}: help{load=\"waits\"})",
         "- Run argv from list: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}}",
         "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?}",
         "[\"in\"]|one_of|any_of={...}; unknown op throws",

@@ -189,24 +189,21 @@ return {
 }
 ```
 
-### CM6. Push shared QueryOpts (`where`, `select`, `order`, `limit`) into `grep{}`, `files{}`, `symbols{}`, and `db{}`
+### CM6. Push QueryOpts (`where`, `select`, `order`, `limit`) into `grep{}`, `files{}`, `symbols{}`, and `db{}`
 
 Push `where`, `select`, `order`, and `limit` directly into `grep{}`, `files{}`, `symbols{}`, and `db{}` instead of fetching unfiltered tables; all four return the unified `{rows, count, more, qid, text}` shape.
+Note the split: `files{}`, `symbols{}`, and `db{}` accept full `QueryOpts` (`offset`, `schema`, `continue`, `full`, and `where` with `between`/`contains`/`like`, no `match`); `grep{}` accepts only `where`, `select`, `order`, `limit` (no `offset`/`full`, and its `where` uses `:filter` ops including `match`, no `between`).
 For Ymir internal DBs (`session`, `project`, `planner`, `ymir`) or SQLite queries (`db{target=...}`),
 call `help{db="session"|"project"|"planner"|"ymir"}` (or `help{load="db"}`) first to load exact
 tables, `of=` scoping, the 4000B cell-cap rule, and optimized SQL recipes (auto-deduped per session).
 Always call `schema=true` before querying unknown columns or tables, and guard empty results
 (`if r.rows[1] then ...` or `r:first()`) before indexing `r.rows[1].col`.
-In `filter()`, operators align with `where` (`contains`, `prefix`/`starts_with`,
-`suffix`/`ends_with`, `match`, `ne`, `lt`, `le`/`lte`, `gt`, `ge`/`gte`, `["in"]`/`one_of`/`any_of`,
-`not_in`); unknown operators throw instead of silently returning `{}`.
+In `filter()`, operators are `contains`, `prefix`/`starts_with`, `suffix`/`ends_with`, `match`, `ne`, `lt`, `le`/`lte`, `gt`, `ge`/`gte`, `["in"]`/`one_of`/`any_of`, `not_in` (no `between`); unknown operators throw instead of silently returning `{}`.
 Use `:partition(pred?) -> {ok, err}` to split `try()` failures (`ok == false` into `err`) or predicate
 matches in one pass, `:or_else(val|fn)` to recover `nil`/`ok == false` lazily, and
 `retry{attempts=N, fn=..., delay_ms?=0}` for flaky calls; `:pick({...})` supports both `p[1]` and
 `p.items[1]` and chains with any helper.
-`git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}`; `run{}` sets
-`ok = true` only when `exit == 0` (`state="running"` has `ok=false`); `wait{mail=true}` returns
-a table `{woke, text, why?}`.
+`git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}` (run string ops on `.stdout`, e.g. `g.stdout:split("\n")`, not `g:split`); `run{}` returns `{ok, exit, state, text, tail, ms, job?}` (no `.stdout`; prefer `timeout=N` over `background=true`; `ok = true` only when `exit == 0`); `read{path=p, lines={{a,b},{c,d}}}` returns `{mode, entries, text, total}` (no `.lines`) and `paths`/`qid` cannot combine with `lines=`; `wait{mail=true}` returns a table `{woke, text, why?}`.
 ```lua
 return {
   big = files{
@@ -226,8 +223,7 @@ return {
 Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges). Prefer a
 named tag absent from the body (`[=edit[...]=edit]`, `[=e[...]=e]`) over stacked `=` (`[==[`,
 `[=====[`), and close with both `]` brackets. Use `line=N, before|after=[=edit[...]=edit]` for pure
-insertions, and `lines={a,b}, replace=...` for replacements. Pass `seen=true` only when lines came
-from `check{}`/compiler/diff output.
+insertions, and `lines={a,b}, replace=...` for replacements. `write{}`, formatters (`zig fmt`), and `run{}` commands that touch a file invalidate prior `read{}` snapshots: re-read or pass `seen=true` (positional only, never with `steps`) when lines come from fresh `check{}`/compiler/lint/diff output.
 
 ```lua
 edit{

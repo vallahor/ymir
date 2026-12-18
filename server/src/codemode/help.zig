@@ -200,11 +200,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "ahead:integer, dirty:boolean, no_changes:boolean, at:integer, line:string, " ++
         "red_green:{test, verdict, how, detail}[], kind:string, result:table}: your own work " ++
         "ends; the host closes its workflow step when the result validates as pass.\n" ++
-        "Rules: flat top-level fields, never result={...}; host auto-fills checks, red_green, " ++
-        "git, not_checked. A pass of a run that changed files needs at least 1 check with " ++
-        "exit 0, and status=\"pass\" fails if any recorded check/tests/run exited non-zero: " ++
-        "pass explicit checks={{cmd=\"...\", exit=0}} if an earlier or unrelated command " ++
-        "failed, else use status=\"issues\". issues={\"...\"} and not_checked={\"...\"} take " ++
+        "Rules: flat top-level fields, never result={...}; host auto-fills red_green, git, " ++
+        "not_checked, and checks from check/tests/steps (NOT run). A pass of a run that changed " ++
+        "files needs at least 1 check with exit 0, and status=\"pass\" fails if any recorded " ++
+        "check/tests/steps exited non-zero: pass explicit checks={{cmd=\"...\", exit=0}} when " ++
+        "verified via run or if an earlier or unrelated command failed, else use " ++
+        "status=\"issues\". issues={\"...\"} and not_checked={\"...\"} take " ++
         "plain string lists (never tables).\n" ++
         "Examples:\n" ++
         "  -- code pass: done{status=\"pass\", summary=\"added X\", " ++
