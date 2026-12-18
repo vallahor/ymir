@@ -140,35 +140,39 @@ pub fn step_oof(
                     return .{ .done = state.own_output };
                 }
                 const pending = store.scratch.oof_queue[state.cursor];
+                const cb_x = if (pending.has_cb_override) pending.cb_x else state.cb_x;
+                const cb_y = if (pending.has_cb_override) pending.cb_y else state.cb_y;
+                const cb_w = if (pending.has_cb_override) pending.cb_w else state.cb_w;
+                const cb_h = if (pending.has_cb_override) pending.cb_h else state.cb_h;
                 const d = store.decode_style(pending.slot);
-                const inset = intr.resolve_inset(d, state.cb_w, env);
+                const inset = intr.resolve_inset(d, cb_w, env);
                 const h_inset = inset[0] + inset[2];
                 const v_inset = inset[1] + inset[3];
 
                 const min_w = intr.resolve_min_border_box(
                     d.min_width,
-                    state.cb_w,
+                    cb_w,
                     h_inset,
                     d.box_sizing,
                     env,
                 );
                 const max_w = intr.resolve_max_border_box(
                     d.max_width,
-                    state.cb_w,
+                    cb_w,
                     h_inset,
                     d.box_sizing,
                     env,
                 );
                 const min_h = intr.resolve_min_border_box(
                     d.min_height,
-                    state.cb_h,
+                    cb_h,
                     v_inset,
                     d.box_sizing,
                     env,
                 );
                 const max_h = intr.resolve_max_border_box(
                     d.max_height,
-                    state.cb_h,
+                    cb_h,
                     v_inset,
                     d.box_sizing,
                     env,
@@ -176,28 +180,28 @@ pub fn step_oof(
 
                 const style_w = intr.resolve_dim_border_box(
                     d.width,
-                    state.cb_w,
+                    cb_w,
                     h_inset,
                     d.box_sizing,
                     env,
                 );
                 const style_h = intr.resolve_dim_border_box(
                     d.height,
-                    state.cb_h,
+                    cb_h,
                     v_inset,
                     d.box_sizing,
                     env,
                 );
 
-                const left_opt = d.insets.left.resolve(state.cb_w, env);
-                const right_opt = d.insets.right.resolve(state.cb_w, env);
-                const top_opt = d.insets.top.resolve(state.cb_h, env);
-                const bottom_opt = d.insets.bottom.resolve(state.cb_h, env);
+                const left_opt = d.insets.left.resolve(cb_w, env);
+                const right_opt = d.insets.right.resolve(cb_w, env);
+                const top_opt = d.insets.top.resolve(cb_h, env);
+                const bottom_opt = d.insets.bottom.resolve(cb_h, env);
 
-                const ml = d.margin.left.resolve_or_zero(state.cb_w, env);
-                const mr = d.margin.right.resolve_or_zero(state.cb_w, env);
-                const mt = d.margin.top.resolve_or_zero(state.cb_w, env);
-                const mb = d.margin.bottom.resolve_or_zero(state.cb_w, env);
+                const ml = d.margin.left.resolve_or_zero(cb_w, env);
+                const mr = d.margin.right.resolve_or_zero(cb_w, env);
+                const mt = d.margin.top.resolve_or_zero(cb_h, env);
+                const mb = d.margin.bottom.resolve_or_zero(cb_h, env);
 
                 const static_x_in_cb = pending.parent_offset_x + pending.static_local_x;
                 const static_y_in_cb = pending.parent_offset_y + pending.static_local_y;
@@ -212,8 +216,8 @@ pub fn step_oof(
                     mr,
                     min_w,
                     max_w,
-                    state.cb_x,
-                    state.cb_w,
+                    cb_x,
+                    cb_w,
                     static_x_in_cb,
                 );
                 const ry = resolve_abs_axis(
@@ -226,11 +230,10 @@ pub fn step_oof(
                     mb,
                     min_h,
                     max_h,
-                    state.cb_y,
-                    state.cb_h,
+                    cb_y,
+                    cb_h,
                     static_y_in_cb,
                 );
-
                 const ar_pair = intr.apply_aspect_ratio(
                     rx.size,
                     ry.size,
@@ -251,13 +254,13 @@ pub fn step_oof(
                 const avail_w: store_mod.AvailableSpace = if (kw) |w|
                     .{ .definite = w }
                 else blk: {
-                    const rem_w = state.cb_w - (left_opt orelse 0) - (right_opt orelse 0);
+                    const rem_w = cb_w - (left_opt orelse 0) - (right_opt orelse 0);
                     break :blk .{ .definite = @max(0, rem_w) };
                 };
                 const avail_h: store_mod.AvailableSpace = if (kh) |h|
                     .{ .definite = h }
                 else blk: {
-                    const rem_h = state.cb_h - (top_opt orelse 0) - (bottom_opt orelse 0);
+                    const rem_h = cb_h - (top_opt orelse 0) - (bottom_opt orelse 0);
                     break :blk .{ .definite = @max(0, rem_h) };
                 };
 
@@ -267,8 +270,8 @@ pub fn step_oof(
                         .input = .{
                             .known_width = kw,
                             .known_height = kh,
-                            .parent_width = state.cb_w,
-                            .parent_height = state.cb_h,
+                            .parent_width = cb_w,
+                            .parent_height = cb_h,
                             .avail_width = avail_w,
                             .avail_height = avail_h,
                             .run_mode = .perform_layout,
@@ -281,17 +284,21 @@ pub fn step_oof(
             .layout_item => {
                 const out = child_result orelse LayoutOutput{};
                 const pending = store.scratch.oof_queue[state.cursor];
+                const cb_x = if (pending.has_cb_override) pending.cb_x else state.cb_x;
+                const cb_y = if (pending.has_cb_override) pending.cb_y else state.cb_y;
+                const cb_w = if (pending.has_cb_override) pending.cb_w else state.cb_w;
+                const cb_h = if (pending.has_cb_override) pending.cb_h else state.cb_h;
                 const d = store.decode_style(pending.slot);
 
-                const left_opt = d.insets.left.resolve(state.cb_w, env);
-                const right_opt = d.insets.right.resolve(state.cb_w, env);
-                const top_opt = d.insets.top.resolve(state.cb_h, env);
-                const bottom_opt = d.insets.bottom.resolve(state.cb_h, env);
+                const left_opt = d.insets.left.resolve(cb_w, env);
+                const right_opt = d.insets.right.resolve(cb_w, env);
+                const top_opt = d.insets.top.resolve(cb_h, env);
+                const bottom_opt = d.insets.bottom.resolve(cb_h, env);
 
-                const ml = d.margin.left.resolve_or_zero(state.cb_w, env);
-                const mr = d.margin.right.resolve_or_zero(state.cb_w, env);
-                const mt = d.margin.top.resolve_or_zero(state.cb_w, env);
-                const mb = d.margin.bottom.resolve_or_zero(state.cb_w, env);
+                const ml = d.margin.left.resolve_or_zero(cb_w, env);
+                const mr = d.margin.right.resolve_or_zero(cb_w, env);
+                const mt = d.margin.top.resolve_or_zero(cb_h, env);
+                const mb = d.margin.bottom.resolve_or_zero(cb_h, env);
 
                 const static_x_in_cb = pending.parent_offset_x + pending.static_local_x;
                 const static_y_in_cb = pending.parent_offset_y + pending.static_local_y;
@@ -304,8 +311,8 @@ pub fn step_oof(
                     d.margin.right.is_auto(),
                     ml,
                     mr,
-                    state.cb_x,
-                    state.cb_w,
+                    cb_x,
+                    cb_w,
                     static_x_in_cb,
                 );
                 const cb_pos_y = finalize_abs_pos(
@@ -316,12 +323,10 @@ pub fn step_oof(
                     d.margin.bottom.is_auto(),
                     mt,
                     mb,
-                    state.cb_y,
-                    state.cb_h,
+                    cb_y,
+                    cb_h,
                     static_y_in_cb,
                 );
-
-                // Normalize into immediate-parent-relative coordinates for uniform `round_tree`.
                 store.unrounded_pos[pending.slot.idx()] = .{
                     cb_pos_x - pending.parent_offset_x,
                     cb_pos_y - pending.parent_offset_y,

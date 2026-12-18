@@ -840,6 +840,11 @@ pub const OofPending = struct {
     parent_offset_y: f32 = 0,
     static_local_x: f32 = 0,
     static_local_y: f32 = 0,
+    has_cb_override: bool = false,
+    cb_x: f32 = 0,
+    cb_y: f32 = 0,
+    cb_w: f32 = 0,
+    cb_h: f32 = 0,
 };
 
 pub const FlexStage = enum(u8) {
@@ -949,9 +954,129 @@ pub const OofState = struct {
     own_output: LayoutOutput = .{},
 };
 
+pub const GridStage = enum(u8) {
+    measure_col_min,
+    measure_col_max,
+    measure_row_min,
+    measure_row_max,
+    layout_items,
+};
+
+pub const GridSolvedTrack = struct {
+    spec: st.GridTrack = .{},
+    base_size: f32 = 0,
+    growth_limit: f32 = std.math.inf(f32),
+    planned_increase: f32 = 0,
+    item_incurred_increase: f32 = 0,
+    infinitely_growable: bool = false,
+    is_auto_fit: bool = false,
+    has_items: bool = false,
+    collapsed: bool = false,
+    inflexible: bool = false,
+    offset: f32 = 0,
+    size: f32 = 0,
+};
+
+pub const GridItem = struct {
+    slot: SlotId = .none,
+    order: i16 = 0,
+    col_start: u16 = 0,
+    col_end: u16 = 1,
+    row_start: u16 = 0,
+    row_end: u16 = 1,
+    raw_col: st.GridLine = .{},
+    raw_row: st.GridLine = .{},
+    justify_self: st.AlignItems = .stretch,
+    align_self: st.AlignItems = .stretch,
+    margin_left: f32 = 0,
+    margin_right: f32 = 0,
+    margin_top: f32 = 0,
+    margin_bottom: f32 = 0,
+    margin_auto_l: bool = false,
+    margin_auto_r: bool = false,
+    margin_auto_t: bool = false,
+    margin_auto_b: bool = false,
+    overflow_x: st.Overflow = .visible,
+    overflow_y: st.Overflow = .visible,
+    width_is_auto: bool = true,
+    height_is_auto: bool = true,
+    has_aspect_ratio: bool = false,
+    needs_col_min: bool = false,
+    needs_col_max: bool = false,
+    needs_row_min: bool = false,
+    needs_row_max: bool = false,
+    min_content_w: f32 = 0,
+    max_content_w: f32 = 0,
+    min_w_contrib: f32 = 0,
+    min_content_h: f32 = 0,
+    max_content_h: f32 = 0,
+    min_h_contrib: f32 = 0,
+    final_w: f32 = 0,
+    final_h: f32 = 0,
+    first_baseline: f32 = std.math.nan(f32),
+    pos_x: f32 = 0,
+    pos_y: f32 = 0,
+    oof_start: u32 = 0,
+    oof_end: u32 = 0,
+};
+
+pub const GridState = struct {
+    stage: GridStage = .measure_col_min,
+    item_cursor: u32 = 0,
+    items_start: u32 = 0,
+    items_end: u32 = 0,
+    cols_start: u32 = 0,
+    cols_end: u32 = 0,
+    rows_start: u32 = 0,
+    rows_end: u32 = 0,
+    explicit_col_offset: u16 = 0,
+    explicit_col_count: u16 = 0,
+    explicit_row_offset: u16 = 0,
+    explicit_row_count: u16 = 0,
+    inset: [4]f32 = .{ 0, 0, 0, 0 },
+    border: [4]f32 = .{ 0, 0, 0, 0 },
+    col_gap: f32 = 0,
+    row_gap: f32 = 0,
+    definite_w: ?f32 = null,
+    definite_h: ?f32 = null,
+    inner_w: ?f32 = null,
+    inner_h: ?f32 = null,
+    min_w: f32 = 0,
+    max_w: f32 = std.math.inf(f32),
+    min_h: f32 = 0,
+    max_h: f32 = std.math.inf(f32),
+    avail_w: AvailableSpace = .max_content,
+    avail_h: AvailableSpace = .max_content,
+    resolved_inner_w: f32 = 0,
+    resolved_inner_h: f32 = 0,
+    total_cols_w: f32 = 0,
+    total_rows_h: f32 = 0,
+    col_extra_gap: f32 = 0,
+    row_extra_gap: f32 = 0,
+    justify_content: st.JustifyContent = .flex_start,
+    align_content: st.AlignContent = .stretch,
+    justify_items: st.AlignItems = .stretch,
+    align_items: st.AlignItems = .stretch,
+    box_sizing: st.BoxSizing = .border_box,
+    aspect_ratio: ?f32 = null,
+    contain_size: bool = false,
+    is_containing_block: bool = false,
+};
+
+pub const DecodedGrid = struct {
+    template_col_tracks: []const st.GridTrack = &.{},
+    template_row_tracks: []const st.GridTrack = &.{},
+    template_col_repeats: []const st.RepeatSpan = &.{},
+    template_row_repeats: []const st.RepeatSpan = &.{},
+    auto_cols: []const st.GridTrack = &.{},
+    auto_rows: []const st.GridTrack = &.{},
+    auto_flow: st.GridAutoFlow = .row,
+};
+
 pub const FramePhase = union(enum) {
     flex: FlexState,
     block: BlockState,
+    grid: GridState,
     oof_resolve: OofState,
 };
 
@@ -961,6 +1086,8 @@ pub const SolveFrame = struct {
     is_containing_block: bool,
     items_base: u32,
     lines_base: u32,
+    grid_items_base: u32,
+    grid_tracks_base: u32,
     oof_base: u32,
     phase: FramePhase,
 };
@@ -978,6 +1105,11 @@ pub const SolverScratch = struct {
     flex_items_len: u32 = 0,
     flex_lines: []FlexLine,
     flex_lines_len: u32 = 0,
+    grid_items: []GridItem,
+    grid_items_len: u32 = 0,
+    grid_tracks: []GridSolvedTrack,
+    grid_tracks_len: u32 = 0,
+    grid_occ_bits: []u64,
     oof_queue: []OofPending,
     oof_len: u32 = 0,
     round_stack: []RoundFrame,
@@ -990,6 +1122,12 @@ pub const SolverScratch = struct {
         errdefer gpa.free(flex_items);
         const flex_lines = try gpa.alloc(FlexLine, cfg.flex_lines_cap);
         errdefer gpa.free(flex_lines);
+        const grid_items = try gpa.alloc(GridItem, cfg.grid_items_cap);
+        errdefer gpa.free(grid_items);
+        const grid_tracks = try gpa.alloc(GridSolvedTrack, cfg.grid_tracks_scratch_cap);
+        errdefer gpa.free(grid_tracks);
+        const grid_occ_bits = try gpa.alloc(u64, cfg.grid_occ_words_cap);
+        errdefer gpa.free(grid_occ_bits);
         const oof_queue = try gpa.alloc(OofPending, cfg.oof_queue_cap);
         errdefer gpa.free(oof_queue);
         const round_stack = try gpa.alloc(RoundFrame, cfg.round_stack_cap);
@@ -997,6 +1135,9 @@ pub const SolverScratch = struct {
             .work_stack = work_stack,
             .flex_items = flex_items,
             .flex_lines = flex_lines,
+            .grid_items = grid_items,
+            .grid_tracks = grid_tracks,
+            .grid_occ_bits = grid_occ_bits,
             .oof_queue = oof_queue,
             .round_stack = round_stack,
         };
@@ -1006,6 +1147,9 @@ pub const SolverScratch = struct {
         gpa.free(self.work_stack);
         gpa.free(self.flex_items);
         gpa.free(self.flex_lines);
+        gpa.free(self.grid_items);
+        gpa.free(self.grid_tracks);
+        gpa.free(self.grid_occ_bits);
         gpa.free(self.oof_queue);
         gpa.free(self.round_stack);
         self.* = undefined;
@@ -1015,6 +1159,8 @@ pub const SolverScratch = struct {
         self.work_len = 0;
         self.flex_items_len = 0;
         self.flex_lines_len = 0;
+        self.grid_items_len = 0;
+        self.grid_tracks_len = 0;
         self.oof_len = 0;
         self.round_len = 0;
     }
@@ -1023,6 +1169,9 @@ pub const SolverScratch = struct {
         return self.work_stack.len * @sizeOf(SolveFrame) +
             self.flex_items.len * @sizeOf(FlexItem) +
             self.flex_lines.len * @sizeOf(FlexLine) +
+            self.grid_items.len * @sizeOf(GridItem) +
+            self.grid_tracks.len * @sizeOf(GridSolvedTrack) +
+            self.grid_occ_bits.len * @sizeOf(u64) +
             self.oof_queue.len * @sizeOf(OofPending) +
             self.round_stack.len * @sizeOf(RoundFrame);
     }
@@ -1035,6 +1184,8 @@ pub const StoreConfig = struct {
     children_capacity: u32 = 8192,
     box_cold_capacity: u32 = 1024,
     grid_cold_capacity: u32 = 256,
+    grid_track_pool_capacity: u32 = 2048,
+    grid_repeat_pool_capacity: u32 = 1024,
     overflow_sizes_capacity: u32 = 512,
     cache_overflow_capacity: u32 = 512,
     measure_cache_capacity: u16 = 4096,
@@ -1042,6 +1193,9 @@ pub const StoreConfig = struct {
     round_stack_cap: usize = 512,
     flex_items_cap: u32 = 4096,
     flex_lines_cap: u32 = 512,
+    grid_items_cap: u32 = 2048,
+    grid_tracks_scratch_cap: u32 = 2048,
+    grid_occ_words_cap: u32 = 256,
     oof_queue_cap: u32 = 256,
 };
 
@@ -1049,6 +1203,7 @@ pub const StoreStats = struct {
     live_nodes: u32,
     slot_capacity: u32,
     box_cold_active: u32,
+    grid_cold_active: u32,
     overflow_sizes_active: u32,
     hot_bytes: usize,
     cold_bytes: usize,
@@ -1091,6 +1246,12 @@ pub const LayoutStore = struct {
 
     box_cold_pool: FixedPool(BoxCold),
     grid_cold_pool: FixedPool(GridCold),
+    grid_tracks_bufs: [2][]st.GridTrack,
+    grid_tracks_active: u1 = 0,
+    grid_tracks_len: u32 = 0,
+    grid_repeats_bufs: [2][]st.RepeatSpan,
+    grid_repeats_active: u1 = 0,
+    grid_repeats_len: u32 = 0,
     overflow_sizes_pool: FixedPool(OverflowSizes),
     cache_overflow_pool: FixedPool(CacheOverflowSlab),
 
@@ -1147,6 +1308,14 @@ pub const LayoutStore = struct {
         errdefer box_cold_pool.deinit(gpa);
         var grid_cold_pool = try FixedPool(GridCold).init(gpa, cfg.grid_cold_capacity);
         errdefer grid_cold_pool.deinit(gpa);
+        const grid_tracks_a = try gpa.alloc(st.GridTrack, cfg.grid_track_pool_capacity);
+        errdefer gpa.free(grid_tracks_a);
+        const grid_tracks_b = try gpa.alloc(st.GridTrack, cfg.grid_track_pool_capacity);
+        errdefer gpa.free(grid_tracks_b);
+        const grid_repeats_a = try gpa.alloc(st.RepeatSpan, cfg.grid_repeat_pool_capacity);
+        errdefer gpa.free(grid_repeats_a);
+        const grid_repeats_b = try gpa.alloc(st.RepeatSpan, cfg.grid_repeat_pool_capacity);
+        errdefer gpa.free(grid_repeats_b);
         var overflow_sizes_pool = try FixedPool(OverflowSizes).init(
             gpa,
             cfg.overflow_sizes_capacity,
@@ -1194,6 +1363,8 @@ pub const LayoutStore = struct {
             .free_slots = free_slots,
             .box_cold_pool = box_cold_pool,
             .grid_cold_pool = grid_cold_pool,
+            .grid_tracks_bufs = .{ grid_tracks_a, grid_tracks_b },
+            .grid_repeats_bufs = .{ grid_repeats_a, grid_repeats_b },
             .overflow_sizes_pool = overflow_sizes_pool,
             .cache_overflow_pool = cache_overflow_pool,
             .measure_cache = measure_cache,
@@ -1220,6 +1391,10 @@ pub const LayoutStore = struct {
         self.scopes.deinit(gpa);
         self.box_cold_pool.deinit(gpa);
         self.grid_cold_pool.deinit(gpa);
+        gpa.free(self.grid_tracks_bufs[0]);
+        gpa.free(self.grid_tracks_bufs[1]);
+        gpa.free(self.grid_repeats_bufs[0]);
+        gpa.free(self.grid_repeats_bufs[1]);
         self.overflow_sizes_pool.deinit(gpa);
         self.cache_overflow_pool.deinit(gpa);
         self.measure_cache.deinit(gpa);
@@ -1346,7 +1521,7 @@ pub const LayoutStore = struct {
             if (!mutated and !self.measure_keys[s_idx].eql(measure_key)) {
                 mutated = true;
             }
-            if (!mutated and !self.style_matches(s_idx, packed_s)) {
+            if (!mutated and !self.style_matches(s_idx, packed_s, style)) {
                 mutated = true;
             }
         }
@@ -1367,7 +1542,7 @@ pub const LayoutStore = struct {
         }
 
         if (mutated) {
-            try self.write_style(s_idx, packed_s);
+            try self.write_style(s_idx, packed_s, style);
             self.measure_keys[s_idx] = measure_key;
             self.clear_node_cache(s_idx);
         }
@@ -1407,7 +1582,71 @@ pub const LayoutStore = struct {
         return SlotId.from_u32(id);
     }
 
-    fn style_matches(self: *const LayoutStore, s_idx: usize, p: st.PackedStyle) bool {
+    fn needs_grid_cold(style: Style) bool {
+        if (style.display != .grid) return false;
+        return style.grid_template_cols.len > 0 or
+            style.grid_template_rows.len > 0 or
+            style.grid_auto_cols.len > 0 or
+            style.grid_auto_rows.len > 0 or
+            style.grid_auto_flow != .row;
+    }
+
+    fn template_tracks_equal(
+        self: *const LayoutStore,
+        track_start: u32,
+        track_len: u16,
+        rep_start: u32,
+        rep_len: u16,
+        comps: []const st.TrackComponent,
+    ) bool {
+        if (rep_len != comps.len) return false;
+        const tracks_buf = self.grid_tracks_bufs[self.grid_tracks_active];
+        const reps_buf = self.grid_repeats_bufs[self.grid_repeats_active];
+        const stored_tracks = tracks_buf[track_start .. track_start + track_len];
+        const stored_reps = reps_buf[rep_start .. rep_start + rep_len];
+        var expected_track_count: usize = 0;
+        for (comps, 0..) |comp, i| {
+            const rep = stored_reps[i];
+            switch (comp) {
+                .single => |t| {
+                    if (rep.kind != .count or rep.count != 1 or rep.track_len != 1) return false;
+                    if (rep.track_start >= stored_tracks.len) return false;
+                    if (!stored_tracks[rep.track_start].eql(t)) return false;
+                    expected_track_count += 1;
+                },
+                .repeat => |r| {
+                    if (rep.kind != r.kind or rep.count != r.count or
+                        rep.track_len != r.tracks.len)
+                    {
+                        return false;
+                    }
+                    if (rep.track_start + rep.track_len > stored_tracks.len) return false;
+                    for (r.tracks, 0..) |t, j| {
+                        if (!stored_tracks[rep.track_start + j].eql(t)) return false;
+                    }
+                    expected_track_count += r.tracks.len;
+                },
+            }
+        }
+        return expected_track_count == track_len;
+    }
+
+    fn auto_tracks_equal(
+        self: *const LayoutStore,
+        track_start: u32,
+        track_len: u16,
+        expected: []const st.GridTrack,
+    ) bool {
+        if (track_len != expected.len) return false;
+        const tracks_buf = self.grid_tracks_bufs[self.grid_tracks_active];
+        const stored = tracks_buf[track_start .. track_start + track_len];
+        for (expected, 0..) |t, i| {
+            if (!stored[i].eql(t)) return false;
+        }
+        return true;
+    }
+
+    fn style_matches(self: *const LayoutStore, s_idx: usize, p: st.PackedStyle, style: Style) bool {
         const cur_hot = self.styles[s_idx];
         if (!cur_hot.hot_eql(p.hot)) return false;
 
@@ -1423,6 +1662,42 @@ pub const LayoutStore = struct {
                 return false;
             }
         } else if (cur_hot.cold_index != .none) {
+            return false;
+        }
+
+        if (needs_grid_cold(style)) {
+            if (cur_hot.grid_index == .none) return false;
+            const gc = self.grid_cold_pool.items[@backingInt(cur_hot.grid_index)];
+            if (gc.auto_flow.auto_flow != style.grid_auto_flow) return false;
+            if (!self.template_tracks_equal(
+                gc.template_cols_start,
+                gc.template_cols_len,
+                gc.repeat_cols_start,
+                gc.repeat_cols_len,
+                style.grid_template_cols,
+            )) return false;
+            if (!self.template_tracks_equal(
+                gc.template_rows_start,
+                gc.template_rows_len,
+                gc.repeat_rows_start,
+                gc.repeat_rows_len,
+                style.grid_template_rows,
+            )) return false;
+            if (!self.auto_tracks_equal(
+                gc.auto_cols_start,
+                gc.auto_cols_len,
+                style.grid_auto_cols,
+            )) {
+                return false;
+            }
+            if (!self.auto_tracks_equal(
+                gc.auto_rows_start,
+                gc.auto_rows_len,
+                style.grid_auto_rows,
+            )) {
+                return false;
+            }
+        } else if (cur_hot.grid_index != .none) {
             return false;
         }
         return true;
@@ -1445,7 +1720,193 @@ pub const LayoutStore = struct {
         }
     }
 
-    fn write_style(self: *LayoutStore, s_idx: usize, p: st.PackedStyle) StoreError!void {
+    fn count_template_tracks(comps: []const st.TrackComponent) u32 {
+        var total: u32 = 0;
+        for (comps) |comp| {
+            total += switch (comp) {
+                .single => 1,
+                .repeat => |r| @intCast(r.tracks.len),
+            };
+        }
+        return total;
+    }
+
+    fn compact_grid_pools(self: *LayoutStore) void {
+        const src_tracks = self.grid_tracks_bufs[self.grid_tracks_active];
+        const dst_tracks_idx: u1 = self.grid_tracks_active ^ 1;
+        const dst_tracks = self.grid_tracks_bufs[dst_tracks_idx];
+        var new_t_len: u32 = 0;
+
+        const src_reps = self.grid_repeats_bufs[self.grid_repeats_active];
+        const dst_reps_idx: u1 = self.grid_repeats_active ^ 1;
+        const dst_reps = self.grid_repeats_bufs[dst_reps_idx];
+        var new_r_len: u32 = 0;
+
+        for (self.styles[0..self.slot_count]) |hot| {
+            if (hot.grid_index == .none) continue;
+            const gc = &self.grid_cold_pool.items[@backingInt(hot.grid_index)];
+            if (gc.template_cols_len > 0) {
+                const len: u32 = gc.template_cols_len;
+                @memcpy(
+                    dst_tracks[new_t_len .. new_t_len + len],
+                    src_tracks[gc.template_cols_start .. gc.template_cols_start + len],
+                );
+                gc.template_cols_start = new_t_len;
+                new_t_len += len;
+            }
+            if (gc.template_rows_len > 0) {
+                const len: u32 = gc.template_rows_len;
+                @memcpy(
+                    dst_tracks[new_t_len .. new_t_len + len],
+                    src_tracks[gc.template_rows_start .. gc.template_rows_start + len],
+                );
+                gc.template_rows_start = new_t_len;
+                new_t_len += len;
+            }
+            if (gc.auto_cols_len > 0) {
+                const len: u32 = gc.auto_cols_len;
+                @memcpy(
+                    dst_tracks[new_t_len .. new_t_len + len],
+                    src_tracks[gc.auto_cols_start .. gc.auto_cols_start + len],
+                );
+                gc.auto_cols_start = new_t_len;
+                new_t_len += len;
+            }
+            if (gc.auto_rows_len > 0) {
+                const len: u32 = gc.auto_rows_len;
+                @memcpy(
+                    dst_tracks[new_t_len .. new_t_len + len],
+                    src_tracks[gc.auto_rows_start .. gc.auto_rows_start + len],
+                );
+                gc.auto_rows_start = new_t_len;
+                new_t_len += len;
+            }
+            if (gc.repeat_cols_len > 0) {
+                const len: u32 = gc.repeat_cols_len;
+                @memcpy(
+                    dst_reps[new_r_len .. new_r_len + len],
+                    src_reps[gc.repeat_cols_start .. gc.repeat_cols_start + len],
+                );
+                gc.repeat_cols_start = new_r_len;
+                new_r_len += len;
+            }
+            if (gc.repeat_rows_len > 0) {
+                const len: u32 = gc.repeat_rows_len;
+                @memcpy(
+                    dst_reps[new_r_len .. new_r_len + len],
+                    src_reps[gc.repeat_rows_start .. gc.repeat_rows_start + len],
+                );
+                gc.repeat_rows_start = new_r_len;
+                new_r_len += len;
+            }
+        }
+
+        self.grid_tracks_active = dst_tracks_idx;
+        self.grid_tracks_len = new_t_len;
+        self.grid_repeats_active = dst_reps_idx;
+        self.grid_repeats_len = new_r_len;
+    }
+
+    fn append_template_list(
+        self: *LayoutStore,
+        comps: []const st.TrackComponent,
+        out_track_start: *u32,
+        out_track_len: *u16,
+        out_rep_start: *u32,
+        out_rep_len: *u16,
+    ) void {
+        const t_base = self.grid_tracks_len;
+        const r_base = self.grid_repeats_len;
+        const t_buf = self.grid_tracks_bufs[self.grid_tracks_active];
+        const r_buf = self.grid_repeats_bufs[self.grid_repeats_active];
+        var rel_t: u32 = 0;
+
+        for (comps, 0..) |comp, i| {
+            switch (comp) {
+                .single => |t| {
+                    t_buf[t_base + rel_t] = t.canonical();
+                    r_buf[r_base + i] = .{
+                        .track_start = rel_t,
+                        .track_len = 1,
+                        .count = 1,
+                        .kind = .count,
+                    };
+                    rel_t += 1;
+                },
+                .repeat => |r| {
+                    for (r.tracks, 0..) |t, j| {
+                        t_buf[t_base + rel_t + j] = t.canonical();
+                    }
+                    r_buf[r_base + i] = .{
+                        .track_start = rel_t,
+                        .track_len = @intCast(r.tracks.len),
+                        .count = r.count,
+                        .kind = r.kind,
+                    };
+                    rel_t += @intCast(r.tracks.len);
+                },
+            }
+        }
+
+        self.grid_tracks_len = t_base + rel_t;
+        self.grid_repeats_len = r_base + @as(u32, @intCast(comps.len));
+        out_track_start.* = t_base;
+        out_track_len.* = @intCast(rel_t);
+        out_rep_start.* = r_base;
+        out_rep_len.* = @intCast(comps.len);
+    }
+
+    fn write_style(
+        self: *LayoutStore,
+        s_idx: usize,
+        p: st.PackedStyle,
+        style: Style,
+    ) StoreError!void {
+        const want_grid = needs_grid_cold(style);
+        var need_tracks: u32 = 0;
+        var need_reps: u32 = 0;
+        if (want_grid) {
+            const col_t = count_template_tracks(style.grid_template_cols);
+            const row_t = count_template_tracks(style.grid_template_rows);
+            const auto_c: u32 = @intCast(style.grid_auto_cols.len);
+            const auto_r: u32 = @intCast(style.grid_auto_rows.len);
+            if (col_t > std.math.maxInt(u16) or row_t > std.math.maxInt(u16) or
+                auto_c > std.math.maxInt(u16) or auto_r > std.math.maxInt(u16) or
+                style.grid_template_cols.len > std.math.maxInt(u16) or
+                style.grid_template_rows.len > std.math.maxInt(u16))
+            {
+                return error.CapacityExceeded;
+            }
+            need_tracks = col_t + row_t + auto_c + auto_r;
+            need_reps = @intCast(style.grid_template_cols.len + style.grid_template_rows.len);
+
+            // Pre-check grid cold & track/repeat pool capacity before releasing existing data.
+            const has_existing_grid = self.styles[s_idx].grid_index != .none;
+            if (!has_existing_grid and
+                self.grid_cold_pool.active_count() >= self.grid_cold_pool.items.len)
+            {
+                return error.CapacityExceeded;
+            }
+            if (self.grid_tracks_len + need_tracks > self.grid_tracks_bufs[0].len or
+                self.grid_repeats_len + need_reps > self.grid_repeats_bufs[0].len)
+            {
+                var live_t: u32 = 0;
+                var live_r: u32 = 0;
+                for (self.styles[0..self.slot_count], 0..) |hot, i| {
+                    if (i == s_idx or hot.grid_index == .none) continue;
+                    const gc = self.grid_cold_pool.items[@backingInt(hot.grid_index)];
+                    live_t += @as(u32, gc.template_cols_len) + gc.template_rows_len +
+                        gc.auto_cols_len + gc.auto_rows_len;
+                    live_r += @as(u32, gc.repeat_cols_len) + gc.repeat_rows_len;
+                }
+                if (live_t + need_tracks > self.grid_tracks_bufs[0].len or
+                    live_r + need_reps > self.grid_repeats_bufs[0].len)
+                {
+                    return error.CapacityExceeded;
+                }
+            }
+        }
+
         self.release_style_cold(s_idx);
         var hot = p.hot;
         if (p.cold) |cold_val| {
@@ -1464,6 +1925,67 @@ pub const LayoutStore = struct {
             self.box_cold_pool.items[cold_id] = cold;
             hot.cold_index = @fromBackingInt(@intCast(cold_id));
         }
+
+        if (want_grid) {
+            if (self.grid_tracks_len + need_tracks > self.grid_tracks_bufs[0].len or
+                self.grid_repeats_len + need_reps > self.grid_repeats_bufs[0].len)
+            {
+                self.compact_grid_pools();
+            }
+            const g_id = self.grid_cold_pool.acquire() catch |err| {
+                if (hot.cold_index != .none) {
+                    const c_idx = @backingInt(hot.cold_index);
+                    const ov_idx = self.box_cold_pool.items[c_idx].overflow_index;
+                    if (ov_idx != .none) self.overflow_sizes_pool.release(@backingInt(ov_idx));
+                    self.box_cold_pool.release(c_idx);
+                }
+                return err;
+            };
+            var gc: GridCold = .{
+                .auto_flow = .{ .auto_flow = style.grid_auto_flow },
+            };
+            if (style.grid_template_cols.len > 0) {
+                self.append_template_list(
+                    style.grid_template_cols,
+                    &gc.template_cols_start,
+                    &gc.template_cols_len,
+                    &gc.repeat_cols_start,
+                    &gc.repeat_cols_len,
+                );
+            }
+            if (style.grid_template_rows.len > 0) {
+                self.append_template_list(
+                    style.grid_template_rows,
+                    &gc.template_rows_start,
+                    &gc.template_rows_len,
+                    &gc.repeat_rows_start,
+                    &gc.repeat_rows_len,
+                );
+            }
+            if (style.grid_auto_cols.len > 0) {
+                const start = self.grid_tracks_len;
+                const t_buf = self.grid_tracks_bufs[self.grid_tracks_active];
+                for (style.grid_auto_cols, 0..) |t, j| {
+                    t_buf[start + j] = t.canonical();
+                }
+                self.grid_tracks_len = start + @as(u32, @intCast(style.grid_auto_cols.len));
+                gc.auto_cols_start = start;
+                gc.auto_cols_len = @intCast(style.grid_auto_cols.len);
+            }
+            if (style.grid_auto_rows.len > 0) {
+                const start = self.grid_tracks_len;
+                const t_buf = self.grid_tracks_bufs[self.grid_tracks_active];
+                for (style.grid_auto_rows, 0..) |t, j| {
+                    t_buf[start + j] = t.canonical();
+                }
+                self.grid_tracks_len = start + @as(u32, @intCast(style.grid_auto_rows.len));
+                gc.auto_rows_start = start;
+                gc.auto_rows_len = @intCast(style.grid_auto_rows.len);
+            }
+            self.grid_cold_pool.items[g_id] = gc;
+            hot.grid_index = @fromBackingInt(@intCast(g_id));
+        }
+
         self.styles[s_idx] = hot;
     }
 
@@ -1513,6 +2035,10 @@ pub const LayoutStore = struct {
         if (!any_spill) {
             self.scopes.spill_len = 0;
         }
+        if (self.grid_cold_pool.active_count() == 0) {
+            self.grid_tracks_len = 0;
+            self.grid_repeats_len = 0;
+        }
     }
 
     pub inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId {
@@ -1533,6 +2059,41 @@ pub const LayoutStore = struct {
         else
             null;
         return st.unpack(hot, cold, ov);
+    }
+
+    pub fn decode_grid(self: *const LayoutStore, slot: SlotId) DecodedGrid {
+        const hot = self.styles[slot.idx()];
+        if (hot.grid_index == .none) return .{};
+        const gc = self.grid_cold_pool.items[@backingInt(hot.grid_index)];
+        const tracks = self.grid_tracks_bufs[self.grid_tracks_active];
+        const reps = self.grid_repeats_bufs[self.grid_repeats_active];
+        return .{
+            .template_col_tracks = if (gc.template_cols_len > 0)
+                tracks[gc.template_cols_start .. gc.template_cols_start + gc.template_cols_len]
+            else
+                &.{},
+            .template_row_tracks = if (gc.template_rows_len > 0)
+                tracks[gc.template_rows_start .. gc.template_rows_start + gc.template_rows_len]
+            else
+                &.{},
+            .template_col_repeats = if (gc.repeat_cols_len > 0)
+                reps[gc.repeat_cols_start .. gc.repeat_cols_start + gc.repeat_cols_len]
+            else
+                &.{},
+            .template_row_repeats = if (gc.repeat_rows_len > 0)
+                reps[gc.repeat_rows_start .. gc.repeat_rows_start + gc.repeat_rows_len]
+            else
+                &.{},
+            .auto_cols = if (gc.auto_cols_len > 0)
+                tracks[gc.auto_cols_start .. gc.auto_cols_start + gc.auto_cols_len]
+            else
+                &.{},
+            .auto_rows = if (gc.auto_rows_len > 0)
+                tracks[gc.auto_rows_start .. gc.auto_rows_start + gc.auto_rows_len]
+            else
+                &.{},
+            .auto_flow = gc.auto_flow.auto_flow,
+        };
     }
 
     pub inline fn box(self: *const LayoutStore, slot: SlotId) BoxRect {
@@ -1687,6 +2248,8 @@ pub const LayoutStore = struct {
             self.scopes.memory_bytes();
         const cold_bytes = self.box_cold_pool.memory_bytes() +
             self.grid_cold_pool.memory_bytes() +
+            (self.grid_tracks_bufs[0].len * 2) * @sizeOf(st.GridTrack) +
+            (self.grid_repeats_bufs[0].len * 2) * @sizeOf(st.RepeatSpan) +
             self.overflow_sizes_pool.memory_bytes() +
             self.cache_overflow_pool.memory_bytes();
         const scratch_bytes = self.scratch.memory_bytes();
@@ -1695,6 +2258,7 @@ pub const LayoutStore = struct {
             .live_nodes = self.slot_count - self.free_len,
             .slot_capacity = self.slot_capacity,
             .box_cold_active = self.box_cold_pool.active_count(),
+            .grid_cold_active = self.grid_cold_pool.active_count(),
             .overflow_sizes_active = self.overflow_sizes_pool.active_count(),
             .hot_bytes = hot_bytes,
             .cold_bytes = cold_bytes,

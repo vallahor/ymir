@@ -1073,3 +1073,700 @@ test "levi conformance: pure-layout cold throughput loop (200 nodes x 200 frames
     try std.testing.expectEqual(@as(u32, 201), s.stats().live_nodes);
     try std.testing.expect(s.stats().solved_nodes_last_frame >= 201);
 }
+
+// --- Hand-Authored CSS Grid Level 1 Conformance Suite (WP6) ---
+
+const GridTrack = levi.GridTrack;
+const TrackComponent = levi.TrackComponent;
+
+fn grid_test_config() levi.StoreConfig {
+    var cfg = compact_config();
+    cfg.grid_cold_capacity = 128;
+    cfg.grid_track_pool_capacity = 1024;
+    cfg.grid_repeat_pool_capacity = 512;
+    cfg.grid_items_cap = 1024;
+    cfg.grid_tracks_scratch_cap = 1024;
+    return cfg;
+}
+
+test "levi conformance: grid_tracks_px_pct_fr (CSS Grid §11)" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{ .scale_factor = 1.0, .rem_px = 16.0 };
+    const cols = [_]TrackComponent{
+        TrackComponent.px(60),
+        TrackComponent.percent(0.25),
+        TrackComponent.fr(1),
+        TrackComponent.fr(2),
+    };
+    const rows = [_]TrackComponent{
+        TrackComponent.px(40),
+        TrackComponent.fr(1),
+    };
+
+    s.begin_frame(env, 1);
+    const c0 = try s.acquire_leaf(10, Style.block(), .{});
+    const c1 = try s.acquire_leaf(11, Style.block(), .{});
+    const c2 = try s.acquire_leaf(12, Style.block(), .{});
+    const c3 = try s.acquire_leaf(13, Style.block(), .{});
+    const c4 = try s.acquire_leaf(14, Style.block(), .{});
+    const root = try s.acquire_node(
+        1,
+        Style.grid()
+            .size_px(420, 100)
+            .col_gap(.{ .px = 10 })
+            .row_gap(.{ .px = 10 })
+            .grid_cols(&cols)
+            .grid_rows(&rows),
+        &.{ c0, c1, c2, c3, c4 },
+    );
+    _ = try s.solve(root, 420, 100, env, null);
+    s.end_frame();
+
+    // 420 - 60 - 105 (25%) - 30 (3 gaps) = 225 -> 1fr = 75, 2fr = 150.
+    // Rows: 40, gap 10, 1fr = 50.
+    try expect_box(s.box(c0), 0, 0, 60, 40);
+    try expect_box(s.box(c1), 70, 0, 105, 40);
+    try expect_box(s.box(c2), 185, 0, 75, 40);
+    try expect_box(s.box(c3), 270, 0, 150, 40);
+    try expect_box(s.box(c4), 0, 50, 60, 50);
+
+    // Fractional fr sum < 1 (CSS Grid §11.7.1): 0.25fr of 400px = 100px.
+    const sub_cols = [_]TrackComponent{TrackComponent.fr(0.25)};
+    s.begin_frame(env, 1);
+    const f0 = try s.acquire_leaf(20, Style.block(), .{});
+    const r2 = try s.acquire_node(2, Style.grid().size_px(400, 40).grid_cols(&sub_cols), &.{f0});
+    _ = try s.solve(r2, 400, 40, env, null);
+    s.end_frame();
+    try expect_box(s.box(f0), 0, 0, 100, 40);
+}
+
+test "levi conformance: grid_minmax_repeat (CSS Grid §7.2, §11.6-11.7)" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{};
+
+    // Case A: repeat(3, minmax(60px, 100px)) in 240px -> maximize grows each to 80px.
+    const mm_pat = [_]GridTrack{GridTrack.minmax(.fixed, 60, .fixed, 100)};
+    const cols_a = [_]TrackComponent{TrackComponent.repeat_count(3, &mm_pat)};
+    s.begin_frame(env, 1);
+    const a0 = try s.acquire_leaf(10, Style.block(), .{});
+    const a1 = try s.acquire_leaf(11, Style.block(), .{});
+    const a2 = try s.acquire_leaf(12, Style.block(), .{});
+    const ra = try s.acquire_node(
+        1,
+        Style.grid().size_px(240, 30).grid_cols(&cols_a),
+        &.{ a0, a1, a2 },
+    );
+    _ = try s.solve(ra, 240, 30, env, null);
+    s.end_frame();
+    try expect_box(s.box(a0), 0, 0, 80, 30);
+    try expect_box(s.box(a1), 80, 0, 80, 30);
+    try expect_box(s.box(a2), 160, 0, 80, 30);
+
+    // Case B: same tracks in 400px -> capped at 100px each.
+    s.begin_frame(env, 1);
+    const b0 = try s.acquire_leaf(10, Style.block(), .{});
+    const b1 = try s.acquire_leaf(11, Style.block(), .{});
+    const b2 = try s.acquire_leaf(12, Style.block(), .{});
+    const rb = try s.acquire_node(
+        1,
+        Style.grid().size_px(400, 30).grid_cols(&cols_a),
+        &.{ b0, b1, b2 },
+    );
+    _ = try s.solve(rb, 400, 30, env, null);
+    s.end_frame();
+    try expect_box(s.box(b0), 0, 0, 100, 30);
+    try expect_box(s.box(b1), 100, 0, 100, 30);
+    try expect_box(s.box(b2), 200, 0, 100, 30);
+
+    // Case C: repeat(2, [40px, minmax(50px, 1fr)]) in 300px with 10px gap -> 40, 95, 40, 95.
+    const pair_pat = [_]GridTrack{ GridTrack.px(40), GridTrack.minmax(.fixed, 50, .fr, 1) };
+    const cols_c = [_]TrackComponent{TrackComponent.repeat_count(2, &pair_pat)};
+    s.begin_frame(env, 1);
+    const c0 = try s.acquire_leaf(20, Style.block(), .{});
+    const c1 = try s.acquire_leaf(21, Style.block(), .{});
+    const c2 = try s.acquire_leaf(22, Style.block(), .{});
+    const c3 = try s.acquire_leaf(23, Style.block(), .{});
+    const rc = try s.acquire_node(
+        2,
+        Style.grid().size_px(300, 25).col_gap(.{ .px = 10 }).grid_cols(&cols_c),
+        &.{ c0, c1, c2, c3 },
+    );
+    _ = try s.solve(rc, 300, 25, env, null);
+    s.end_frame();
+    try expect_box(s.box(c0), 0, 0, 40, 25);
+    try expect_box(s.box(c1), 50, 0, 95, 25);
+    try expect_box(s.box(c2), 155, 0, 40, 25);
+    try expect_box(s.box(c3), 205, 0, 95, 25);
+
+    // Case D: minmax(120px, 1fr) + 1fr in 200px -> col 0 freezes at 120, col 1 gets 80.
+    const cols_d = [_]TrackComponent{
+        TrackComponent.minmax(.fixed, 120, .fr, 1),
+        TrackComponent.fr(1),
+    };
+    s.begin_frame(env, 1);
+    const d0 = try s.acquire_leaf(30, Style.block(), .{});
+    const d1 = try s.acquire_leaf(31, Style.block(), .{});
+    const rd = try s.acquire_node(
+        3,
+        Style.grid().size_px(200, 25).grid_cols(&cols_d),
+        &.{ d0, d1 },
+    );
+    _ = try s.solve(rd, 200, 25, env, null);
+    s.end_frame();
+    try expect_box(s.box(d0), 0, 0, 120, 25);
+    try expect_box(s.box(d1), 120, 0, 80, 25);
+}
+
+test "levi conformance: grid_auto_fill_vs_auto_fit (CSS Grid §7.2.3.2)" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{};
+    const pat = [_]GridTrack{GridTrack.minmax(.fixed, 80, .fr, 1)};
+    const fill_cols = [_]TrackComponent{TrackComponent.repeat_auto_fill(&pat)};
+    const fit_cols = [_]TrackComponent{TrackComponent.repeat_auto_fit(&pat)};
+
+    // 300px wide, 10px gap -> floor((300 + 10) / (80 + 10)) = 3 repetitions.
+    // With 1 child:
+    // - auto_fill keeps empty tracks 1 & 2 -> (300 - 20) / 3 = 93.333... (snapped to 93).
+    // - auto_fit collapses empty tracks 1 & 2 AND their gutters -> 1 track = 300px!
+    s.begin_frame(env, 1);
+    const fill_c0 = try s.acquire_leaf(10, Style.block(), .{});
+    const fill_root = try s.acquire_node(
+        1,
+        Style.grid().size_px(300, 40).col_gap(.{ .px = 10 }).grid_cols(&fill_cols),
+        &.{fill_c0},
+    );
+    _ = try s.solve(fill_root, 300, 40, env, null);
+    s.end_frame();
+    try expect_box(s.box(fill_c0), 0, 0, 93, 40);
+
+    s.begin_frame(env, 1);
+    const fit_c0 = try s.acquire_leaf(20, Style.block(), .{});
+    const fit_root = try s.acquire_node(
+        2,
+        Style.grid().size_px(300, 40).col_gap(.{ .px = 10 }).grid_cols(&fit_cols),
+        &.{fit_c0},
+    );
+    _ = try s.solve(fit_root, 300, 40, env, null);
+    s.end_frame();
+    try expect_box(s.box(fit_c0), 0, 0, 300, 40);
+
+    // auto_fit with 2 children: track 2 collapses -> 2 active tracks + 1 gap (10) -> 145px each.
+    s.begin_frame(env, 1);
+    const f2_0 = try s.acquire_leaf(30, Style.block(), .{});
+    const f2_1 = try s.acquire_leaf(31, Style.block(), .{});
+    const f2_root = try s.acquire_node(
+        3,
+        Style.grid().size_px(300, 40).col_gap(.{ .px = 10 }).grid_cols(&fit_cols),
+        &.{ f2_0, f2_1 },
+    );
+    _ = try s.solve(f2_root, 300, 40, env, null);
+    s.end_frame();
+    try expect_box(s.box(f2_0), 0, 0, 145, 40);
+    try expect_box(s.box(f2_1), 155, 0, 145, 40);
+}
+
+test "levi conformance: grid_span_dense_auto (CSS Grid §8.5 row_dense & column flow)" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{};
+    const c_pat = [_]GridTrack{GridTrack.px(100)};
+    const r_pat = [_]GridTrack{GridTrack.px(40)};
+    const cols = [_]TrackComponent{TrackComponent.repeat_count(3, &c_pat)};
+    const rows = [_]TrackComponent{TrackComponent.repeat_count(3, &r_pat)};
+
+    // Sparse row flow: A (span 2) at (0,0), B (span 2) wraps to (0,1), C (1x1) at (2,1).
+    s.begin_frame(env, 1);
+    const sa = try s.acquire_leaf(10, Style.block().col_span(2), .{});
+    const sb = try s.acquire_leaf(11, Style.block().col_span(2), .{});
+    const sc = try s.acquire_leaf(12, Style.block(), .{});
+    const r_sparse = try s.acquire_node(
+        1,
+        Style.grid().size_px(300, 120).grid_cols(&cols).grid_rows(&rows).auto_flow(.row),
+        &.{ sa, sb, sc },
+    );
+    _ = try s.solve(r_sparse, 300, 120, env, null);
+    s.end_frame();
+    try expect_box(s.box(sa), 0, 0, 200, 40);
+    try expect_box(s.box(sb), 0, 40, 200, 40);
+    try expect_box(s.box(sc), 200, 40, 100, 40);
+
+    // Dense row flow: C backfills the empty cell at (col 2, row 0)!
+    s.begin_frame(env, 1);
+    const da = try s.acquire_leaf(20, Style.block().col_span(2), .{});
+    const db = try s.acquire_leaf(21, Style.block().col_span(2), .{});
+    const dc = try s.acquire_leaf(22, Style.block(), .{});
+    const r_dense = try s.acquire_node(
+        2,
+        Style.grid().size_px(300, 120).grid_cols(&cols).grid_rows(&rows).auto_flow(.row_dense),
+        &.{ da, db, dc },
+    );
+    _ = try s.solve(r_dense, 300, 120, env, null);
+    s.end_frame();
+    try expect_box(s.box(da), 0, 0, 200, 40);
+    try expect_box(s.box(db), 0, 40, 200, 40);
+    try expect_box(s.box(dc), 200, 0, 100, 40);
+
+    // Column auto-flow with 2 explicit rows & auto_cols = [80px]: fills down col 0, then col 1.
+    const two_rows = [_]TrackComponent{TrackComponent.repeat_count(2, &r_pat)};
+    const auto_c = [_]GridTrack{GridTrack.px(80)};
+    s.begin_frame(env, 1);
+    const k0 = try s.acquire_leaf(30, Style.block(), .{});
+    const k1 = try s.acquire_leaf(31, Style.block(), .{});
+    const k2 = try s.acquire_leaf(32, Style.block(), .{});
+    const k3 = try s.acquire_leaf(33, Style.block(), .{});
+    const r_col = try s.acquire_node(
+        3,
+        Style.grid().grid_rows(&two_rows).auto_cols(&auto_c).auto_flow(.column),
+        &.{ k0, k1, k2, k3 },
+    );
+    _ = try s.solve(r_col, 300, 200, env, null);
+    s.end_frame();
+    try expect_box(s.box(k0), 0, 0, 80, 40);
+    try expect_box(s.box(k1), 0, 40, 80, 40);
+    try expect_box(s.box(k2), 80, 0, 80, 40);
+    try expect_box(s.box(k3), 80, 40, 80, 40);
+    try expect_box(s.box(r_col), 0, 0, 160, 80);
+}
+
+test "levi conformance: grid explicit positive/negative lines and overlap (CSS Grid §8.3)" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{};
+    const c_pat = [_]GridTrack{GridTrack.px(100)};
+    const r_pat = [_]GridTrack{GridTrack.px(50)};
+    const cols = [_]TrackComponent{TrackComponent.repeat_count(3, &c_pat)};
+    const rows = [_]TrackComponent{TrackComponent.repeat_count(2, &r_pat)};
+
+    s.begin_frame(env, 1);
+    // Line 2..4 -> cols 1..3, row 1 -> (100, 0, 200, 50)
+    const a = try s.acquire_leaf(10, Style.block().col_range(2, 4).row_start(1), .{});
+    // Negative lines: col -2..-1 -> col 2..3; row -3..-1 -> rows 0..2 (overlaps `a`).
+    const b = try s.acquire_leaf(11, Style.block().col_range(-2, -1).row_range(-3, -1), .{});
+    // col_start(1).col_span(2), row_start(2) -> (0, 50, 200, 50)
+    const c = try s.acquire_leaf(12, Style.block().col_start(1).col_span(2).row_start(2), .{});
+    const root = try s.acquire_node(
+        1,
+        Style.grid().size_px(300, 100).grid_cols(&cols).grid_rows(&rows),
+        &.{ a, b, c },
+    );
+    _ = try s.solve(root, 300, 100, env, null);
+    s.end_frame();
+
+    try expect_box(s.box(a), 100, 0, 200, 50);
+    try expect_box(s.box(b), 200, 0, 100, 100);
+    try expect_box(s.box(c), 0, 50, 200, 50);
+}
+
+test "levi conformance: grid implicit auto_rows and auto_cols (CSS Grid §7.5)" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{};
+    const cols = [_]TrackComponent{ TrackComponent.px(100), TrackComponent.px(100) };
+    const rows = [_]TrackComponent{TrackComponent.px(40)};
+    const auto_r = [_]GridTrack{ GridTrack.px(30), GridTrack.px(50) };
+    const auto_c = [_]GridTrack{GridTrack.px(60)};
+
+    s.begin_frame(env, 1);
+    const item0 = try s.acquire_leaf(10, Style.block(), .{});
+    const item1 = try s.acquire_leaf(11, Style.block(), .{});
+    const item2 = try s.acquire_leaf(12, Style.block(), .{});
+    const item3 = try s.acquire_leaf(13, Style.block(), .{});
+    const item4 = try s.acquire_leaf(14, Style.block(), .{});
+    const item5 = try s.acquire_leaf(15, Style.block(), .{});
+    // Placed explicitly in col 3 (implicit col 2 -> auto_cols[0] = 60px), row 1.
+    const item6 = try s.acquire_leaf(16, Style.block().col_start(3).row_start(1), .{});
+    const root = try s.acquire_node(
+        1,
+        Style.grid()
+            .grid_cols(&cols)
+            .grid_rows(&rows)
+            .auto_rows(&auto_r)
+            .auto_cols(&auto_c),
+        &.{ item0, item1, item2, item3, item4, item5, item6 },
+    );
+    _ = try s.solve(root, 400, 300, env, null);
+    s.end_frame();
+
+    // CSS Grid §8.5 step 3: `item6` at col 3 widens the implicit grid to 3 columns before
+    // auto-placement, so Row 0 holds (item0, item1, item6), Row 1 holds (item2, item3, item4),
+    // and Row 2 holds (item5).
+    // Row 0 = 40px (explicit), Row 1 = 30px (auto[0]), Row 2 = 50px (auto[1]) -> total h = 120.
+    // Col 0 = 100, Col 1 = 100, Col 2 = 60 (auto_c[0]) -> total w = 260.
+    try expect_box(s.box(root), 0, 0, 260, 120);
+    try expect_box(s.box(item0), 0, 0, 100, 40);
+    try expect_box(s.box(item2), 0, 40, 100, 30);
+    try expect_box(s.box(item4), 200, 40, 60, 30);
+    try expect_box(s.box(item5), 0, 70, 100, 50);
+    try expect_box(s.box(item6), 200, 0, 60, 40);
+}
+
+test "levi conformance: grid justify_content, align_content, and empty grid sizing" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{};
+    const cols = [_]TrackComponent{ TrackComponent.px(50), TrackComponent.px(50) };
+    const rows = [_]TrackComponent{ TrackComponent.px(30), TrackComponent.px(30) };
+
+    // 200x120 container: 2x50px cols (space_between -> gap 100), 2x30px rows (center -> y=30).
+    s.begin_frame(env, 1);
+    const a = try s.acquire_leaf(10, Style.block(), .{});
+    const b = try s.acquire_leaf(11, Style.block(), .{});
+    const c = try s.acquire_leaf(12, Style.block(), .{});
+    const d = try s.acquire_leaf(13, Style.block(), .{});
+    const root = try s.acquire_node(
+        1,
+        Style.grid()
+            .size_px(200, 120)
+            .grid_cols(&cols)
+            .grid_rows(&rows)
+            .place_content(.center, .space_between),
+        &.{ a, b, c, d },
+    );
+    _ = try s.solve(root, 200, 120, env, null);
+    s.end_frame();
+
+    try expect_box(s.box(a), 0, 30, 50, 30);
+    try expect_box(s.box(b), 150, 30, 50, 30);
+    try expect_box(s.box(c), 0, 60, 50, 30);
+    try expect_box(s.box(d), 150, 60, 50, 30);
+
+    // Empty grid container with explicit tracks resolves intrinsic size from tracks + gaps.
+    s.begin_frame(env, 1);
+    const empty_g = try s.acquire_node(
+        2,
+        Style.grid()
+            .col_gap(.{ .px = 10 })
+            .row_gap(.{ .px = 8 })
+            .grid_cols(&cols)
+            .grid_rows(&rows),
+        &.{},
+    );
+    _ = try s.solve(empty_g, 400, 400, env, null);
+    s.end_frame();
+    try expect_box(s.box(empty_g), 0, 0, 110, 68);
+}
+
+test "levi conformance: grid intrinsic min/max/auto/fit_content with text measure" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    var dummy: u8 = 0;
+    const mctx: MeasureCtx = .{ .ptr = &dummy, .measure_fn = HelloWorldProbe.measure };
+    const env: LayoutEnv = .{};
+
+    // HelloWorldProbe: min_content=42 (2 lines -> h=40), max_content=88 (1 line -> h=20).
+    const cols = [_]TrackComponent{
+        TrackComponent.min_content,
+        TrackComponent.max_content,
+        TrackComponent.auto,
+        TrackComponent.fit_content_px(60),
+    };
+    const rows = [_]TrackComponent{TrackComponent.auto};
+
+    s.begin_frame(env, 1);
+    const t0 = try s.acquire_leaf(10, Style.block(), .{ .id = 101 });
+    const t1 = try s.acquire_leaf(11, Style.block(), .{ .id = 102 });
+    const t2 = try s.acquire_leaf(12, Style.block(), .{ .id = 103 });
+    const t3 = try s.acquire_leaf(13, Style.block(), .{ .id = 104 });
+    const root = try s.acquire_node(
+        1,
+        Style.grid().grid_cols(&cols).grid_rows(&rows).items(.flex_start),
+        &.{ t0, t1, t2, t3 },
+    );
+    _ = try s.solve(root, 500, 200, env, mctx);
+    s.end_frame();
+
+    // Col widths: 42, 88, 88, 60 (fit_content clamped at 60) -> total w = 278.
+    // Row 0 height: max(40, 20, 20, 40) = 40.
+    try expect_box(s.box(root), 0, 0, 278, 40);
+    try expect_box(s.box(t0), 0, 0, 42, 40);
+    try expect_box(s.box(t1), 42, 0, 88, 20);
+    try expect_box(s.box(t2), 130, 0, 88, 20);
+    try expect_box(s.box(t3), 218, 0, 60, 40);
+
+    // Spanning item across [auto, auto] with 10px gap and w=110 -> 50px + 10px + 50px.
+    const auto2 = [_]TrackComponent{ TrackComponent.auto, TrackComponent.auto };
+    s.begin_frame(env, 1);
+    const sp = try s.acquire_leaf(20, Style.block().size_px(110, 20).col_span(2), .{});
+    const g2 = try s.acquire_node(
+        2,
+        Style.grid().col_gap(.{ .px = 10 }).grid_cols(&auto2),
+        &.{sp},
+    );
+    _ = try s.solve(g2, 300, 100, env, null);
+    s.end_frame();
+    try expect_box(s.box(g2), 0, 0, 110, 20);
+    try expect_box(s.box(sp), 0, 0, 110, 20);
+}
+
+test "levi conformance: grid alignment, margin auto, baseline, and absolute children" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    var dummy: u8 = 0;
+    const mctx: MeasureCtx = .{ .ptr = &dummy, .measure_fn = HelloWorldProbe.measure };
+    const env: LayoutEnv = .{};
+
+    // Part 1: justify_self / align_self / margin: auto inside 2x1 grid.
+    const cols2 = [_]TrackComponent{ TrackComponent.px(100), TrackComponent.px(100) };
+    const rows1 = [_]TrackComponent{TrackComponent.px(100)};
+    s.begin_frame(env, 1);
+    const a0 = try s.acquire_leaf(
+        10,
+        Style.block().size_px(40, 20).set_justify_self(.flex_end).self(.center),
+        .{},
+    );
+    const a1 = try s.acquire_leaf(
+        11,
+        Style.block().size_px(40, 20).margin_all(.auto),
+        .{},
+    );
+    const g1 = try s.acquire_node(
+        1,
+        Style.grid().size_px(200, 100).grid_cols(&cols2).grid_rows(&rows1),
+        &.{ a0, a1 },
+    );
+    _ = try s.solve(g1, 200, 100, env, null);
+    s.end_frame();
+    try expect_box(s.box(a0), 60, 40, 40, 20);
+    try expect_box(s.box(a1), 130, 40, 40, 20);
+    // Part 2: baseline alignment in a grid row.
+    s.begin_frame(env, 1);
+    const bl_text = try s.acquire_leaf(20, Style.block().self(.baseline), .{ .id = 200 });
+    const bl_box = try s.acquire_leaf(21, Style.block().size_px(40, 30).self(.baseline), .{});
+    const g_bl = try s.acquire_node(
+        2,
+        Style.grid()
+            .size_px(200, 60)
+            .grid_cols(&cols2)
+            .grid_rows(&[_]TrackComponent{TrackComponent.px(60)}),
+        &.{ bl_text, bl_box },
+    );
+    _ = try s.solve(g_bl, 200, 60, env, mctx);
+    s.end_frame();
+    // bl_text baseline=15, bl_box fallback=30 -> max_ascent=30 -> bl_text.y=15, bl_box.y=0.
+    try expect_box(s.box(bl_text), 0, 15, 100, 20);
+    try expect_box(s.box(bl_box), 100, 0, 40, 30);
+
+    // Part 3: absolute children anchored to grid container AND to explicit grid lines.
+    const cols3 = [_]TrackComponent{
+        TrackComponent.px(100),
+        TrackComponent.px(100),
+        TrackComponent.px(100),
+    };
+    const rows2 = [_]TrackComponent{ TrackComponent.px(60), TrackComponent.px(60) };
+    s.begin_frame(env, 1);
+    const flow_child = try s.acquire_leaf(30, Style.block(), .{});
+    const abs_container = try s.acquire_leaf(
+        31,
+        Style.block()
+            .abs()
+            .size_px(20, 20)
+            .inset_trbl(.{ .px = 10 }, .{ .px = 10 }, .auto, .auto),
+        .{},
+    );
+    const abs_lined = try s.acquire_leaf(
+        32,
+        Style.block()
+            .abs()
+            .col_range(2, 4)
+            .row_range(2, 3)
+            .inset_all(.{ .px = 5 }),
+        .{},
+    );
+    const g_abs = try s.acquire_node(
+        3,
+        Style.grid().rel().size_px(300, 120).grid_cols(&cols3).grid_rows(&rows2),
+        &.{ flow_child, abs_container, abs_lined },
+    );
+    _ = try s.solve(g_abs, 300, 120, env, null);
+    s.end_frame();
+    try expect_box(s.box(flow_child), 0, 0, 100, 60);
+    try expect_box(s.box(abs_container), 270, 10, 20, 20);
+    // Grid area cols 2..4 (x=100..300), rows 2..3 (y=60..120), inset 5 -> (105, 65, 190, 50).
+    try expect_box(s.box(abs_lined), 105, 65, 190, 50);
+}
+
+test "levi conformance: nested grid/flex and 50-level nested grid iterative proof" {
+    const gpa = std.testing.allocator;
+    var s = try LayoutStore.init(gpa, grid_test_config());
+    defer s.deinit(gpa);
+
+    const env: LayoutEnv = .{};
+
+    // Part 1: Grid (auto-sized) inside Row Flex, plus Row Flex inside Grid cell.
+    const gcols = [_]TrackComponent{ TrackComponent.px(60), TrackComponent.px(80) };
+    const grows = [_]TrackComponent{TrackComponent.px(40)};
+    s.begin_frame(env, 1);
+    const fl_a = try s.acquire_leaf(100, Style.block().size_px(20, 20), .{});
+    const fl_b = try s.acquire_leaf(101, Style.block().size_px(20, 20), .{});
+    const inner_flex = try s.acquire_node(
+        10,
+        Style.flex_row().justify(.space_between).items(.center),
+        &.{ fl_a, fl_b },
+    );
+    const cell_plain = try s.acquire_leaf(11, Style.block(), .{});
+    const inner_grid = try s.acquire_node(
+        2,
+        Style.grid().col_gap(.{ .px = 10 }).grid_cols(&gcols).grid_rows(&grows),
+        &.{ cell_plain, inner_flex },
+    );
+    const sibling = try s.acquire_leaf(3, Style.flex_row().flex_1().h_px(40), .{});
+    const outer_flex = try s.acquire_node(
+        1,
+        Style.flex_row().size_px(300, 40).items(.flex_start),
+        &.{ inner_grid, sibling },
+    );
+    _ = try s.solve(outer_flex, 300, 40, env, null);
+    s.end_frame();
+
+    // inner_grid intrinsic width = 60 + 10 + 80 = 150, height = 40; sibling gets remaining 150.
+    try expect_box(s.box(inner_grid), 0, 0, 150, 40);
+    try expect_box(s.box(sibling), 150, 0, 150, 40);
+    try expect_box(s.box(inner_flex), 70, 0, 80, 40);
+    try expect_box(s.box(fl_a), 70, 10, 20, 20);
+    try expect_box(s.box(fl_b), 130, 10, 20, 20);
+
+    // Part 2: 50-level nested Grid (ZERO recursion; explicit work stack).
+    const one_fr = [_]TrackComponent{TrackComponent.fr(1)};
+    s.begin_frame(env, 1);
+    var cur = try s.acquire_leaf(9000, Style.block(), .{});
+    const leaf = cur;
+    var lvl: u64 = 0;
+    while (lvl < 50) : (lvl += 1) {
+        const base_style = Style.grid().grid_cols(&one_fr).grid_rows(&one_fr).p(.{ .px = 2 });
+        const styled = if (lvl == 49) base_style.size_px(300, 300) else base_style;
+        cur = try s.acquire_node(9001 + lvl, styled, &.{cur});
+    }
+    _ = try s.solve(cur, 300, 300, env, null);
+    s.end_frame();
+
+    // 50 levels * 2px padding per edge = 100px inset -> innermost leaf at (100, 100, 100, 100).
+    try expect_box(s.box(cur), 0, 0, 300, 300);
+    try expect_box(s.box(leaf), 100, 100, 100, 100);
+}
+
+test "levi conformance: grid FailingAllocator 0-alloc steady state and L2 NodeCache bit-equality" {
+    const gpa = std.testing.allocator;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = failing.allocator();
+
+    var cfg = grid_test_config();
+    cfg.grid_track_pool_capacity = 64;
+    cfg.grid_repeat_pool_capacity = 32;
+    var s = try LayoutStore.init(counted, cfg);
+    defer s.deinit(counted);
+
+    const allocs_after_init = failing.allocations;
+    failing.fail_index = failing.alloc_index;
+
+    const env: LayoutEnv = .{ .scale_factor = 1.5, .rem_px = 16.0 };
+    const cols_a = [_]TrackComponent{
+        TrackComponent.px(80),
+        TrackComponent.fr(1),
+        TrackComponent.fr(2),
+    };
+    const cols_b = [_]TrackComponent{
+        TrackComponent.px(60),
+        TrackComponent.fr(1),
+        TrackComponent.fr(1),
+    };
+
+    // 40 frames including steady state AND template mutation churn exceeding track pool cap (64)
+    // to prove zero allocations AND lossless double-buffer compaction!
+    var frame: u32 = 0;
+    while (frame < 40) : (frame += 1) {
+        const cols = if (frame >= 20 and frame % 2 == 1) &cols_b else &cols_a;
+        s.begin_frame(env, 1);
+        const c0 = try s.acquire_leaf(10, Style.block(), .{});
+        const c1 = try s.acquire_leaf(11, Style.block(), .{});
+        const c2 = try s.acquire_leaf(12, Style.block(), .{});
+        const root = try s.acquire_node(
+            1,
+            Style.grid().size_px(320, 60).col_gap(.{ .px = 10 }).grid_cols(cols),
+            &.{ c0, c1, c2 },
+        );
+        _ = try s.solve(root, 320, 60, env, null);
+        s.end_frame();
+        try std.testing.expectEqual(allocs_after_init, failing.allocations);
+    }
+
+    // L2 NodeCache cached vs cold bit-for-bit equality on Grid with round_tree at 1.5x DPI.
+    var cached = try LayoutStore.init(gpa, grid_test_config());
+    defer cached.deinit(gpa);
+    var cold = try LayoutStore.init(gpa, grid_test_config());
+    defer cold.deinit(gpa);
+    cold.set_cache_enabled(false);
+
+    var dummy: u8 = 0;
+    const mctx: MeasureCtx = .{ .ptr = &dummy, .measure_fn = HelloWorldProbe.measure };
+
+    var step: u32 = 0;
+    while (step < 5) : (step += 1) {
+        const w_val: f32 = if (step == 3) 380 else 320;
+        const active_cols = if (step == 2) &cols_b else &cols_a;
+        inline for (.{ &cached, &cold }) |st_ptr| {
+            st_ptr.begin_frame(env, 1);
+            const g0 = try st_ptr.acquire_leaf(10, Style.block(), .{ .id = 300 });
+            const g1 = try st_ptr.acquire_leaf(11, Style.block().col_span(2), .{});
+            const g2 = try st_ptr.acquire_leaf(
+                12,
+                Style.block().set_justify_self(.center).size_px(50, 20),
+                .{},
+            );
+            const g3 = try st_ptr.acquire_leaf(
+                13,
+                Style.block().abs().col_range(2, 4).inset_all(.{ .px = 4 }),
+                .{},
+            );
+            const root = try st_ptr.acquire_node(
+                1,
+                Style.grid()
+                    .rel()
+                    .size_px(w_val, 100)
+                    .col_gap(.{ .px = 10 })
+                    .row_gap(.{ .px = 8 })
+                    .grid_cols(active_cols),
+                &.{ g0, g1, g2, g3 },
+            );
+            _ = try st_ptr.solve(root, w_val, 100, env, mctx);
+            st_ptr.end_frame();
+        }
+
+        // Idle frame (step == 1) must solve 0 nodes on cached store.
+        if (step == 1) {
+            try std.testing.expectEqual(@as(u32, 0), cached.stats().solved_nodes_last_frame);
+            try std.testing.expect(cached.stats().l2_hits > 0);
+        }
+
+        var idx: u32 = 0;
+        while (idx < cached.slot_count) : (idx += 1) {
+            const slot = SlotId.from_u32(idx);
+            const a = cached.box(slot);
+            const b = cold.box(slot);
+            try std.testing.expectEqual(b.x, a.x);
+            try std.testing.expectEqual(b.y, a.y);
+            try std.testing.expectEqual(b.width, a.width);
+            try std.testing.expectEqual(b.height, a.height);
+        }
+    }
+}

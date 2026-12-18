@@ -8,6 +8,7 @@ const store_mod = @import("store.zig");
 const intr = @import("intrinsic.zig");
 const flex = @import("flex.zig");
 const block = @import("block.zig");
+const grid = @import("grid.zig");
 const absolute = @import("absolute.zig");
 const snap = @import("snap.zig");
 
@@ -32,6 +33,8 @@ pub fn solve_unrounded(
     store.scratch.work_len = 0;
     store.scratch.flex_items_len = 0;
     store.scratch.flex_lines_len = 0;
+    store.scratch.grid_items_len = 0;
+    store.scratch.grid_tracks_len = 0;
     store.scratch.oof_len = 0;
     store.unrounded_pos[root.idx()] = .{ 0, 0 };
 
@@ -148,6 +151,52 @@ pub fn solve_unrounded(
                     },
                 }
             },
+            .grid => |*gs| {
+                const step = try grid.step_grid(
+                    store,
+                    frame.slot,
+                    frame.input,
+                    gs,
+                    env,
+                    res,
+                );
+                switch (step) {
+                    .push_child => |req| {
+                        pending_result = try push_or_resolve(
+                            store,
+                            req.slot,
+                            req.input,
+                            req.is_containing_block,
+                            env,
+                            measure_ctx,
+                        );
+                    },
+                    .done => |out| {
+                        const border = gs.border;
+                        store.scratch.grid_items_len = frame.grid_items_base;
+                        store.scratch.grid_tracks_len = frame.grid_tracks_base;
+
+                        if (frame.is_containing_block and
+                            frame.input.run_mode == .perform_layout and
+                            store.scratch.oof_len > frame.oof_base)
+                        {
+                            frame.phase = .{
+                                .oof_resolve = absolute.begin_oof(
+                                    frame.oof_base,
+                                    store.scratch.oof_len,
+                                    border,
+                                    out,
+                                ),
+                            };
+                        } else {
+                            store.store_node_cache(frame.slot, frame.input, out);
+                            store.scratch.work_len -= 1;
+                            if (store.scratch.work_len == 0) return out;
+                            pending_result = out;
+                        }
+                    },
+                }
+            },
 
             .oof_resolve => |*os| {
                 const step = absolute.step_oof(store, os, env, res);
@@ -215,7 +264,8 @@ fn push_or_resolve(
 
     store.solved_nodes_last_frame += 1;
 
-    if (meta.child_len() == 0) {
+    const display = store.styles[idx].box_flags.display;
+    if (meta.child_len() == 0 and (display != .grid or meta.has_measure())) {
         const out = intr.compute_leaf(store, slot, input, env, measure_ctx);
         store.store_node_cache(slot, input, out);
         return out;
@@ -227,12 +277,14 @@ fn push_or_resolve(
 
     const items_base = store.scratch.flex_items_len;
     const lines_base = store.scratch.flex_lines_len;
+    const grid_items_base = store.scratch.grid_items_len;
+    const grid_tracks_base = store.scratch.grid_tracks_len;
     const oof_base = store.scratch.oof_len;
 
-    const display = store.styles[idx].box_flags.display;
     const phase: store_mod.FramePhase = switch (display) {
-        .flex, .grid => .{ .flex = try flex.begin_flex(store, slot, input, env) },
+        .flex => .{ .flex = try flex.begin_flex(store, slot, input, env) },
         .block => .{ .block = block.begin_block(store, slot, input, env) },
+        .grid => .{ .grid = try grid.begin_grid(store, slot, input, is_containing_block, env) },
         .none => unreachable,
     };
 
@@ -242,6 +294,8 @@ fn push_or_resolve(
         .is_containing_block = is_containing_block,
         .items_base = items_base,
         .lines_base = lines_base,
+        .grid_items_base = grid_items_base,
+        .grid_tracks_base = grid_tracks_base,
         .oof_base = oof_base,
         .phase = phase,
     };

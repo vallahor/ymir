@@ -10,6 +10,7 @@ pub const intrinsic = @import("intrinsic.zig");
 pub const snap = @import("snap.zig");
 pub const flex = @import("flex.zig");
 pub const block = @import("block.zig");
+pub const grid = @import("grid.zig");
 pub const absolute = @import("absolute.zig");
 pub const solver = @import("solver.zig");
 

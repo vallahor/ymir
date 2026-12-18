@@ -295,6 +295,8 @@ pub const GridTrack = extern struct {
     _pad: u16 = 0,
 
     pub const auto: GridTrack = .{};
+    pub const min_content: GridTrack = .{ .min_tag = .min_content, .max_tag = .min_content };
+    pub const max_content: GridTrack = .{ .min_tag = .max_content, .max_tag = .max_content };
 
     pub fn px(v: f32) GridTrack {
         return .{ .min_val = v, .max_val = v, .min_tag = .fixed, .max_tag = .fixed };
@@ -311,6 +313,33 @@ pub const GridTrack = extern struct {
     pub fn minmax(min_tag: TrackTag, min_v: f32, max_tag: TrackTag, max_v: f32) GridTrack {
         return .{ .min_val = min_v, .max_val = max_v, .min_tag = min_tag, .max_tag = max_tag };
     }
+
+    pub fn fit_content_px(v: f32) GridTrack {
+        return .{ .min_val = 0, .max_val = v, .min_tag = .auto, .max_tag = .fit_content_px };
+    }
+
+    pub fn fit_content_percent(p: f32) GridTrack {
+        return .{ .min_val = 0, .max_val = p, .min_tag = .auto, .max_tag = .fit_content_percent };
+    }
+
+    pub fn canonical(self: GridTrack) GridTrack {
+        return .{
+            .min_val = canon_f32(self.min_val),
+            .max_val = canon_f32(self.max_val),
+            .min_tag = self.min_tag,
+            .max_tag = self.max_tag,
+            ._pad = 0,
+        };
+    }
+
+    pub fn eql(a: GridTrack, b: GridTrack) bool {
+        const ca = a.canonical();
+        const cb = b.canonical();
+        return ca.min_tag == cb.min_tag and
+            ca.max_tag == cb.max_tag and
+            @as(u32, @bitCast(ca.min_val)) == @as(u32, @bitCast(cb.min_val)) and
+            @as(u32, @bitCast(ca.max_val)) == @as(u32, @bitCast(cb.max_val));
+    }
 };
 
 comptime {
@@ -326,6 +355,50 @@ pub const TrackComponent = union(enum) {
         count: u16 = 1,
         tracks: []const GridTrack,
     },
+
+    pub const auto: TrackComponent = .{ .single = GridTrack.auto };
+    pub const min_content: TrackComponent = .{ .single = GridTrack.min_content };
+    pub const max_content: TrackComponent = .{ .single = GridTrack.max_content };
+
+    pub fn track(t: GridTrack) TrackComponent {
+        return .{ .single = t };
+    }
+
+    pub fn px(v: f32) TrackComponent {
+        return .{ .single = GridTrack.px(v) };
+    }
+
+    pub fn percent(p: f32) TrackComponent {
+        return .{ .single = GridTrack.percent(p) };
+    }
+
+    pub fn fr(share: f32) TrackComponent {
+        return .{ .single = GridTrack.fr(share) };
+    }
+
+    pub fn minmax(min_tag: TrackTag, min_v: f32, max_tag: TrackTag, max_v: f32) TrackComponent {
+        return .{ .single = GridTrack.minmax(min_tag, min_v, max_tag, max_v) };
+    }
+
+    pub fn fit_content_px(v: f32) TrackComponent {
+        return .{ .single = GridTrack.fit_content_px(v) };
+    }
+
+    pub fn fit_content_percent(p: f32) TrackComponent {
+        return .{ .single = GridTrack.fit_content_percent(p) };
+    }
+
+    pub fn repeat_count(n: u16, tracks: []const GridTrack) TrackComponent {
+        return .{ .repeat = .{ .kind = .count, .count = n, .tracks = tracks } };
+    }
+
+    pub fn repeat_auto_fill(tracks: []const GridTrack) TrackComponent {
+        return .{ .repeat = .{ .kind = .auto_fill, .count = 1, .tracks = tracks } };
+    }
+
+    pub fn repeat_auto_fit(tracks: []const GridTrack) TrackComponent {
+        return .{ .repeat = .{ .kind = .auto_fit, .count = 1, .tracks = tracks } };
+    }
 };
 
 pub const GridPlacementKind = enum(u2) { auto, line, span };
@@ -344,6 +417,10 @@ pub const GridPlacement = bitpack struct(u32) {
     pub fn span(n: i30) GridPlacement {
         return .{ .kind = .span, .value = n };
     }
+
+    pub fn eql(a: GridPlacement, b: GridPlacement) bool {
+        return @as(u32, @bitCast(a)) == @as(u32, @bitCast(b));
+    }
 };
 
 comptime {
@@ -353,6 +430,28 @@ comptime {
 pub const GridLine = extern struct {
     start: GridPlacement = .{},
     end: GridPlacement = .{},
+
+    pub const auto: GridLine = .{};
+
+    pub fn start_line(n: i30) GridLine {
+        return .{ .start = GridPlacement.line(n), .end = .auto };
+    }
+
+    pub fn end_line(n: i30) GridLine {
+        return .{ .start = .auto, .end = GridPlacement.line(n) };
+    }
+
+    pub fn span(n: i30) GridLine {
+        return .{ .start = GridPlacement.span(n), .end = .auto };
+    }
+
+    pub fn range(s: i30, e: i30) GridLine {
+        return .{ .start = GridPlacement.line(s), .end = GridPlacement.line(e) };
+    }
+
+    pub fn eql(a: GridLine, b: GridLine) bool {
+        return a.start.eql(b.start) and a.end.eql(b.end);
+    }
 };
 
 pub const RepeatSpan = extern struct {
@@ -745,6 +844,157 @@ pub const Style = struct {
     pub inline fn sizing(s: Style, bs: BoxSizing) Style {
         var r = s;
         r.box_sizing = bs;
+        return r;
+    }
+
+    // --- CSS Grid container & item builders ---
+
+    pub inline fn grid_cols(s: Style, cols: []const TrackComponent) Style {
+        var r = s;
+        r.grid_template_cols = cols;
+        return r;
+    }
+
+    pub inline fn grid_rows(s: Style, rows: []const TrackComponent) Style {
+        var r = s;
+        r.grid_template_rows = rows;
+        return r;
+    }
+
+    pub inline fn auto_cols(s: Style, cols: []const GridTrack) Style {
+        var r = s;
+        r.grid_auto_cols = cols;
+        return r;
+    }
+
+    pub inline fn auto_rows(s: Style, rows: []const GridTrack) Style {
+        var r = s;
+        r.grid_auto_rows = rows;
+        return r;
+    }
+
+    pub inline fn auto_flow(s: Style, flow: GridAutoFlow) Style {
+        var r = s;
+        r.grid_auto_flow = flow;
+        return r;
+    }
+
+    pub inline fn grid_flow(s: Style, flow: GridAutoFlow) Style {
+        return s.auto_flow(flow);
+    }
+
+    pub inline fn row_gap(s: Style, l: Length) Style {
+        var r = s;
+        r.gap_y = l;
+        return r;
+    }
+
+    pub inline fn col_gap(s: Style, l: Length) Style {
+        var r = s;
+        r.gap_x = l;
+        return r;
+    }
+
+    pub inline fn col_start(s: Style, line_idx: i16) Style {
+        var r = s;
+        if (r.grid_col.start.kind == .span and r.grid_col.end.kind == .auto) {
+            r.grid_col.end = r.grid_col.start;
+        }
+        r.grid_col.start = GridPlacement.line(line_idx);
+        return r;
+    }
+
+    pub inline fn col_end(s: Style, line_idx: i16) Style {
+        var r = s;
+        r.grid_col.end = GridPlacement.line(line_idx);
+        return r;
+    }
+
+    pub inline fn col_span(s: Style, count: u16) Style {
+        var r = s;
+        if (r.grid_col.start.kind == .line) {
+            r.grid_col.end = GridPlacement.span(count);
+        } else {
+            r.grid_col.start = GridPlacement.span(count);
+        }
+        return r;
+    }
+
+    pub inline fn col_range(s: Style, start_line: i16, end_line: i16) Style {
+        var r = s;
+        r.grid_col = GridLine.range(start_line, end_line);
+        return r;
+    }
+
+    pub inline fn row_start(s: Style, line_idx: i16) Style {
+        var r = s;
+        if (r.grid_row.start.kind == .span and r.grid_row.end.kind == .auto) {
+            r.grid_row.end = r.grid_row.start;
+        }
+        r.grid_row.start = GridPlacement.line(line_idx);
+        return r;
+    }
+
+    pub inline fn row_end(s: Style, line_idx: i16) Style {
+        var r = s;
+        r.grid_row.end = GridPlacement.line(line_idx);
+        return r;
+    }
+
+    pub inline fn row_span(s: Style, count: u16) Style {
+        var r = s;
+        if (r.grid_row.start.kind == .line) {
+            r.grid_row.end = GridPlacement.span(count);
+        } else {
+            r.grid_row.start = GridPlacement.span(count);
+        }
+        return r;
+    }
+
+    pub inline fn row_range(s: Style, start_line: i16, end_line: i16) Style {
+        var r = s;
+        r.grid_row = GridLine.range(start_line, end_line);
+        return r;
+    }
+
+    pub inline fn set_justify_items(s: Style, a: AlignItems) Style {
+        var r = s;
+        r.justify_items = a;
+        return r;
+    }
+
+    pub inline fn set_justify_self(s: Style, a: AlignSelf) Style {
+        var r = s;
+        r.justify_self = a;
+        return r;
+    }
+
+    pub inline fn j_items(s: Style, a: AlignItems) Style {
+        return s.set_justify_items(a);
+    }
+
+    pub inline fn j_self(s: Style, a: AlignSelf) Style {
+        return s.set_justify_self(a);
+    }
+
+    pub inline fn place_items(s: Style, align_v: AlignItems, justify_v: AlignItems) Style {
+        var r = s;
+        r.align_items = align_v;
+        r.justify_items = justify_v;
+        return r;
+    }
+
+    pub inline fn place_self(s: Style, align_v: AlignSelf, justify_v: AlignSelf) Style {
+        var r = s;
+        r.align_self = align_v;
+        r.justify_self = justify_v;
+        return r;
+    }
+
+    pub inline fn place_content(s: Style, align_v: AlignContent, justify_v: JustifyContent) Style {
+        var r = s;
+        r.align_content = align_v;
+        r.justify_content = justify_v;
         return r;
     }
 };
@@ -1374,6 +1624,8 @@ pub const DecodedStyle = struct {
     align_items: AlignItems,
     align_self: AlignSelf,
     align_content: AlignContent,
+    justify_items: AlignItems = .stretch,
+    justify_self: AlignSelf = .auto,
 
     width: Dimension,
     height: Dimension,
@@ -1395,6 +1647,8 @@ pub const DecodedStyle = struct {
     flex_basis: Dimension,
     aspect_ratio: ?f32,
     order: i16,
+    grid_col: GridLine = .{},
+    grid_row: GridLine = .{},
 };
 
 fn unpack_dim_f32(
@@ -1463,6 +1717,10 @@ pub fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) D
     var flex_basis: Dimension = if (hot.align_flags.basis_is_zero) .{ .px = 0 } else .auto;
     var aspect_ratio: ?f32 = null;
     var order: i16 = 0;
+    var grid_col: GridLine = .{};
+    var grid_row: GridLine = .{};
+    var justify_items: AlignItems = .stretch;
+    var justify_self: AlignSelf = .auto;
 
     if (cold) |c| {
         if (hot.cold_flags.has_border) {
@@ -1502,6 +1760,14 @@ pub fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) D
         if (hot.cold_flags.has_order) {
             order = c.order;
         }
+        if (hot.cold_flags.has_grid_placement) {
+            grid_col = c.grid_col;
+            grid_row = c.grid_row;
+        }
+        if (hot.cold_flags.has_grid_align) {
+            justify_items = c.grid_align.justify_items;
+            justify_self = c.grid_align.justify_self;
+        }
     }
 
     return .{
@@ -1517,6 +1783,8 @@ pub fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) D
         .align_items = hot.align_flags.align_items,
         .align_self = hot.align_flags.align_self,
         .align_content = hot.align_flags.align_content,
+        .justify_items = justify_items,
+        .justify_self = justify_self,
         .width = unpack_dim_f32(hot.len_tags.width, hot.width_val, ov, "width"),
         .height = unpack_dim_f32(hot.len_tags.height, hot.height_val, ov, "height"),
         .min_width = unpack_dim_f16(hot.len_tags.min_w, hot.min_w_f16, ov, "min_width"),
@@ -1534,6 +1802,8 @@ pub fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) D
         .flex_basis = flex_basis,
         .aspect_ratio = aspect_ratio,
         .order = order,
+        .grid_col = grid_col,
+        .grid_row = grid_row,
     };
 }
 
