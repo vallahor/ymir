@@ -571,6 +571,7 @@ pub fn paint(
         .scale = scale,
     };
     try ymui.dispatch(frame, &painter);
+    try painter.flush_gpu();
     if (@hasDecl(@TypeOf(backend.*), "fade_reset")) try backend.fade_reset();
     if (painter.depth != 0) try backend.clip(null);
     if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
@@ -598,6 +599,7 @@ pub fn paint_binned(
         const command = &frame.commands[cmd_index];
         try dispatch_pixel_command(frame, command, &painter, &image_clips);
     }
+    try painter.flush_gpu();
     if (@hasDecl(@TypeOf(backend.*), "fade_reset")) try backend.fade_reset();
     if (painter.depth != 0) try backend.clip(region);
     if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
@@ -627,6 +629,7 @@ pub fn paint_region_filtered(
         visits += 1;
         try dispatch_pixel_command(frame, command, &painter, &image_clips);
     }
+    try painter.flush_gpu();
     if (@hasDecl(@TypeOf(backend.*), "fade_reset")) try backend.fade_reset();
     if (painter.depth != 0) try backend.clip(region);
     if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
@@ -748,6 +751,8 @@ pub fn Painter(comptime Backend: type) type {
         depth: u8 = 0,
         shape_tiles: u16 = 0,
         shape_work: u32 = 0,
+        /// GPU shapes not yet drawn: each other backend call draws them first (`sink`).
+        gpu_run: GpuRun = if (has_gpu_batch) .{} else {},
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
@@ -779,18 +784,49 @@ pub fn Painter(comptime Backend: type) type {
             if (p.base_clip) |base| {
                 if (rect.intersect(base).is_empty()) return;
             }
-            if (!rect.is_empty()) try p.backend.fill(rect, color);
+            if (!rect.is_empty()) try (try p.sink()).fill(rect, color);
         }
         const has_gpu_shapes = @hasDecl(Backend, "gpu_active") and @hasDecl(Backend, "gpu_shape");
+        /// A backend with `gpu_shape_batch` takes consecutive GPU shapes as one batch.
+        const has_gpu_batch = has_gpu_shapes and @hasDecl(Backend, "gpu_shape_batch");
+        const GpuRun = if (has_gpu_batch) gpu_shapes.BatchStream else void;
 
         fn gpu_active(p: *const P) bool {
             if (comptime !has_gpu_shapes) return false;
-            return p.backend.gpu_active();
+            const backend = p.backend;
+            return backend.gpu_active();
         }
 
         fn emit_gpu_shape(p: *P, cmd: gpu_shapes.Cmd, bounds: PixelRect) Error!void {
-            if (comptime has_gpu_shapes) return p.backend.gpu_shape(cmd, bounds);
-            unreachable;
+            if (comptime !has_gpu_shapes) unreachable;
+            const backend = p.backend;
+            if (comptime !has_gpu_batch) return backend.gpu_shape(cmd, bounds);
+            if (bounds.is_empty()) return;
+            if (p.gpu_run.is_full()) try p.flush_gpu();
+            const clip = if (p.depth > 0) p.clips[p.depth - 1] else p.base_clip;
+            p.gpu_run.push(cmd, .{ .clip = clip, .bounds = bounds }) catch unreachable;
+        }
+
+        /// Draws the pending GPU shapes, one backend call per batch.
+        fn flush_gpu(p: *P) Error!void {
+            if (comptime !has_gpu_batch) return;
+            const run = &p.gpu_run;
+            if (run.len == 0) return;
+            defer run.reset();
+            const backend = p.backend;
+            var cmds: [gpu_shapes.BATCH_INSTANCES_MAX]gpu_shapes.Cmd = undefined;
+            var quads: [gpu_shapes.BATCH_INSTANCES_MAX]PixelRect = undefined;
+            for (run.build_batches()) |batch| {
+                const count = run.gather(batch, &cmds, &quads);
+                try backend.gpu_shape_batch(cmds[0..count], quads[0..count]);
+            }
+        }
+
+        /// The backend for a draw or state call, after the pending GPU shapes: the visible
+        /// order stays the call order.
+        fn sink(p: *P) Error!*Backend {
+            try p.flush_gpu();
+            return p.backend;
         }
         pub fn fill_linear(
             p: *P,
@@ -925,7 +961,7 @@ pub fn Painter(comptime Backend: type) type {
             if (rect.is_empty() or payload.color.a == 0) return;
             const fit = @min(box.width, box.height) / 2;
             const radius = corner_pixels(@min(payload.radius, fit), rect, p.scale.density);
-            if (radius == 0) return p.backend.fill(rect, payload.color);
+            if (radius == 0) return (try p.sink()).fill(rect, payload.color);
             if (p.gpu_active()) {
                 const r_px = @min(payload.radius, fit) * p.scale.density;
                 const radii: [4]f32 = if (payload.square_bottom)
@@ -961,7 +997,7 @@ pub fn Painter(comptime Backend: type) type {
                 },
             };
             for (parts) |part| {
-                if (!part.is_empty()) try p.backend.fill(part, payload.color);
+                if (!part.is_empty()) try (try p.sink()).fill(part, payload.color);
             }
         }
         /// Paint only the outside of each circle. A joined corner must not erase its neighbour.
@@ -982,17 +1018,17 @@ pub fn Painter(comptime Backend: type) type {
                 .width = r,
                 .height = r,
             };
-            try p.backend.image(area, dest, color);
+            try (try p.sink()).image(area, dest, color);
             if (flush_left > 0) {
                 const width = corner_pixels(flush_left, box, p.scale.density);
-                try p.backend.fill(
+                try (try p.sink()).fill(
                     .{ .x = box.x, .y = bottom, .width = width, .height = width },
                     color,
                 );
             } else {
                 area.x += r;
                 dest.x = box.x - r;
-                try p.backend.image(area, dest, color);
+                try (try p.sink()).image(area, dest, color);
             }
         }
 
@@ -1054,7 +1090,7 @@ pub fn Painter(comptime Backend: type) type {
                     },
                 };
                 for (sides) |side| {
-                    if (!side.is_empty()) try p.backend.fill(side, payload.color);
+                    if (!side.is_empty()) try (try p.sink()).fill(side, payload.color);
                 }
                 return;
             }
@@ -1076,7 +1112,7 @@ pub fn Painter(comptime Backend: type) type {
                 },
             };
             for (strips) |strip| {
-                if (!strip.is_empty()) try p.backend.fill(strip, payload.color);
+                if (!strip.is_empty()) try (try p.sink()).fill(strip, payload.color);
             }
         }
 
@@ -1189,9 +1225,9 @@ pub fn Painter(comptime Backend: type) type {
             for (quarters, 0..) |quarter, index| {
                 const source, const target = quarter;
                 if (square_bottom and index >= 2) {
-                    try p.backend.fill(target, color);
+                    try (try p.sink()).fill(target, color);
                 } else {
-                    try p.backend.image(source, target, color);
+                    try (try p.sink()).image(source, target, color);
                 }
             }
         }
@@ -1202,15 +1238,15 @@ pub fn Painter(comptime Backend: type) type {
             const atlas = p.resources.atlas;
             const color_area = atlas.color_dirty;
             if (atlas.next_dirty() == null and color_area == null) return;
-            if (atlas.coverage_generation != atlas.uploaded_generation) try p.backend.flush();
+            if (atlas.coverage_generation != atlas.uploaded_generation) try (try p.sink()).flush();
             // Each coverage page sends only the box written since its last upload.
             for (0..font.ATLAS_PAGES_MAX) |_| {
                 const area = atlas.next_dirty() orelse break;
-                try p.backend.upload(atlas, area);
+                try (try p.sink()).upload(atlas, area);
                 atlas.clear_dirty(area);
             }
             if (color_area) |area| {
-                try p.backend.upload(atlas, area);
+                try (try p.sink()).upload(atlas, area);
                 atlas.color_dirty = null;
             }
             atlas.uploaded_generation = atlas.coverage_generation;
@@ -1310,7 +1346,7 @@ pub fn Painter(comptime Backend: type) type {
             }
             if (data) |item| {
                 const box = pixel_rect(command.box, p.scale.density);
-                if (item.mods.strike and !box.is_empty()) try p.backend.fill(.{
+                if (item.mods.strike and !box.is_empty()) try (try p.sink()).fill(.{
                     .x = box.x,
                     .y = box.y + @divFloor(box.height, 2),
                     .width = box.width,
@@ -1321,8 +1357,8 @@ pub fn Painter(comptime Backend: type) type {
 
         fn draw_glyphs(p: *P, glyphs: []const Glyph, color: Rgba) Error!void {
             assert(glyphs.len <= GLYPH_BATCH_MAX);
-            if (@hasDecl(Backend, "glyphs")) return p.backend.glyphs(glyphs, color);
-            for (glyphs) |item| try p.backend.image(item.area, item.target, color);
+            if (@hasDecl(Backend, "glyphs")) return (try p.sink()).glyphs(glyphs, color);
+            for (glyphs) |item| try (try p.sink()).image(item.area, item.target, color);
         }
 
         fn paint_placed_slice(
@@ -1462,7 +1498,7 @@ pub fn Painter(comptime Backend: type) type {
                 const entry = glyph_image.entry;
                 if (entry.area.is_empty()) continue;
                 try p.upload();
-                try p.backend.image(entry.area, .{
+                try (try p.sink()).image(entry.area, .{
                     .x = glyph_image.x + entry.offset_x,
                     .y = baseline + entry.offset_y,
                     .width = entry.area.width,
@@ -1508,7 +1544,7 @@ pub fn Painter(comptime Backend: type) type {
             };
             const origin: i32 = @intFromFloat(std.math.clamp(y, -COORDINATE_MAX, COORDINATE_MAX));
             try p.upload();
-            try p.backend.image(entry.area, .{
+            try (try p.sink()).image(entry.area, .{
                 .x = pen_x + entry.offset_x,
                 .y = origin + entry.offset_y,
                 .width = entry.area.width,
@@ -1572,7 +1608,7 @@ pub fn Painter(comptime Backend: type) type {
                 };
                 if (p.shape_tile(points, path.paint, pass, tile)) |area| {
                     try p.upload();
-                    try p.backend.image(area, .{
+                    try (try p.sink()).image(area, .{
                         .x = x,
                         .y = y,
                         .width = tile.width,
@@ -1620,7 +1656,7 @@ pub fn Painter(comptime Backend: type) type {
                         if (p.gpu_active() and payload.mask == .circle and
                             @hasDecl(Backend, "draw_source_rounded"))
                         {
-                            if (try p.backend.draw_source_rounded(
+                            if (try (try p.sink()).draw_source_rounded(
                                 images,
                                 source,
                                 payload.uv,
@@ -1628,7 +1664,8 @@ pub fn Painter(comptime Backend: type) type {
                                 gpu_shapes.PILL_RADIUS,
                             )) return;
                         }
-                        if (try p.backend.draw_source(images, source, payload.uv, rect)) return;
+                        const backend = try p.sink();
+                        if (try backend.draw_source(images, source, payload.uv, rect)) return;
                     }
                 };
             }
@@ -1638,7 +1675,7 @@ pub fn Painter(comptime Backend: type) type {
                 try p.text(frame, &fallback.caption, fallback.caption.kind.text);
                 try p.scissor_end(frame, &fallback.clip, {});
             } else if (!visible.is_empty() and payload.color.a != 0) {
-                try p.backend.fill(rect, payload.color);
+                try (try p.sink()).fill(rect, payload.color);
             }
         }
 
@@ -1681,7 +1718,7 @@ pub fn Painter(comptime Backend: type) type {
                     if (ink != 0) {
                         var color = hill.color;
                         color.a = ink;
-                        try p.backend.fill(.{
+                        try (try p.sink()).fill(.{
                             .x = first,
                             .y = y,
                             .width = x - first,
@@ -1695,6 +1732,8 @@ pub fn Painter(comptime Backend: type) type {
         }
 
         pub fn frame_scissor(p: *P) void {
+            // Called between dispatches only: no GPU shape waits to be drawn.
+            if (comptime has_gpu_batch) assert(p.gpu_run.len == 0);
             if (@hasDecl(Backend, "frame_scissor")) p.backend.frame_scissor();
         }
 
@@ -1714,14 +1753,14 @@ pub fn Painter(comptime Backend: type) type {
             }
             p.clips[p.depth] = rect;
             p.depth += 1;
-            try p.backend.clip(rect);
+            try (try p.sink()).clip(rect);
         }
 
         pub fn scissor_end(p: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {
             if (p.depth == 0) return error.ClipUnbalanced;
             p.depth -= 1;
             const next = if (p.depth > 0) p.clips[p.depth - 1] else p.base_clip;
-            try p.backend.clip(next);
+            try (try p.sink()).clip(next);
         }
 
         /// Group opacity layer: draws commands inside onto a lazily allocated premultiplied
@@ -1744,12 +1783,12 @@ pub fn Painter(comptime Backend: type) type {
             } else if (p.base_clip) |base| {
                 region = region.intersect(base);
             }
-            try p.backend.fade_start(region, payload.color.a);
+            try (try p.sink()).fade_start(region, payload.color.a);
         }
 
         pub fn overlay_end(p: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {
             if (!@hasDecl(Backend, "fade_end")) return;
-            try p.backend.fade_end();
+            try (try p.sink()).fade_end();
         }
         pub fn custom(
             p: *P,
@@ -1788,8 +1827,10 @@ pub fn Painter(comptime Backend: type) type {
                         if (@hasDecl(Backend, "shadow")) {
                             const density = p.scale.density;
                             const box = pixel_rect(item.box, density);
-                            if (toast_shadow.Shape.from(box, shadow, density)) |geometry|
-                                try p.backend.shadow(geometry, geometry.bounds(), shadow.color);
+                            if (toast_shadow.Shape.from(box, shadow, density)) |geometry| {
+                                const backend = try p.sink();
+                                try backend.shadow(geometry, geometry.bounds(), shadow.color);
+                            }
                         }
                         return;
                     }

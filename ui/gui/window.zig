@@ -2134,6 +2134,19 @@ const Backend = struct {
         if (b.calls) |calls| calls.geometry += 1;
         b.note_fill(rect);
     }
+
+    /// Draws consecutive GPU shapes in one geometry call; `rects` holds one quad per command.
+    pub fn gpu_shape_batch(
+        b: *Backend,
+        cmds: []const gpu_shapes.Cmd,
+        rects: []const PixelRect,
+    ) Backend.Error!void {
+        const shapes = b.gpu_shapes orelse return sdl_error("gpu shape without pipeline");
+        if (!shapes.draw_direct_batch(b.renderer, cmds, rects, null, 1.0))
+            return sdl_error("gpu shape batch draw");
+        if (b.calls) |calls| calls.geometry += 1;
+        for (rects) |rect| b.note_fill(rect);
+    }
     pub fn fade_start(b: *Backend, region: PixelRect, alpha: u8) Backend.Error!void {
         const shapes = b.gpu_shapes orelse return;
         switch (b.fade.begin(region, alpha, b.current_clip)) {

@@ -1,22 +1,26 @@
 //! GPU signed-distance shape pipeline and premultiplied fade-layer resources on SDL3.
 //!
-//! When the SDL renderer uses the `"gpu"` driver with Metal shading language support, shapes
-//! upload to a storage buffer (skipping byte-equal frames) and draw as single quads with a
-//! custom fragment shader (`sdf.metal`). On software or non-MSL renderers, initialization
-//! reports `.unavailable` so callers fall back to the 2D paint path without error.
+//! When the SDL renderer uses the `"gpu"` driver with a shader format that this build has code
+//! for (MSL on macOS, DXIL on Windows, SPIR-V on Vulkan; see `gpu_shaders.zig`), shapes upload
+//! to a storage buffer (skipping byte-equal frames) and draw as quads with one SDF fragment
+//! shader (`sdf.metal`, `sdf.frag.glsl`, `sdf.frag.hlsl`). A `BatchStream` coalesces instances
+//! with one clip, texture and pipeline into one geometry call without a change of the visible
+//! order. On software renderers or without shader code, initialization reports `.unavailable`
+//! so callers fall back to the 2D paint path without error.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("sdl");
 const ymui = @import("ymui");
 const paint = @import("paint.zig");
+const gpu_shaders = @import("gpu_shaders.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gpu_shapes);
 const Rgba = ymui.command.Rgba;
 const PixelRect = paint.PixelRect;
 
-pub const SDF_MSL = @embedFile("sdf.metal");
+pub const SDF_MSL = gpu_shaders.MSL_SOURCE;
 pub const INITIAL_CAPACITY: usize = 256;
 pub const PILL_RADIUS: u8 = 255;
 pub const AA_MARGIN: f32 = 1.0;
@@ -30,7 +34,10 @@ pub const Op = enum(u8) {
     shape = 0,
     shadow = 1,
     image = 2,
-    child = 3,
+    /// An atlas glyph: a coverage mask in the tint or an RGBA color glyph.
+    glyph = 3,
+    /// A member of a group: read through the group's `first`/`count`, never drawn alone.
+    child = 4,
 };
 
 pub const ShapeKind = enum(u8) {
@@ -285,6 +292,7 @@ pub const Cmd = extern struct {
                 break :blk moved.expand(cmd.aux[2] + 3.0 * cmd.blur + AA_MARGIN);
             },
             .image => base.expand(AA_MARGIN),
+            .glyph => base,
             .child => base,
         };
         return expanded.to_pixel_bounds();
@@ -425,6 +433,248 @@ pub fn group_cmd(rect: RectF, first: u16, count: u16) Cmd {
         .first = first,
         .count = count,
     };
+}
+
+/// How a glyph samples the atlas: coverage in the tint, or its own RGBA (color emoji).
+pub const GlyphMode = enum(u8) {
+    mask,
+    color,
+};
+
+/// One atlas glyph over `rect`: `uv0`/`uv1` are the normalized atlas corners; `param` holds
+/// the mode (0 mask, 1 color), as the shaders read it.
+pub fn glyph_cmd(rect: RectF, uv0: [2]f32, uv1: [2]f32, tint: Rgba, mode: GlyphMode) Cmd {
+    return .{
+        .op = .glyph,
+        .shape = .rect,
+        .geo = .{ rect.x, rect.y, rect.width, rect.height },
+        .ext = .{ uv0[0], uv0[1], uv1[0], uv1[1] },
+        .c0 = pack_rgba(tint),
+        .param = switch (mode) {
+            .mask => 0,
+            .color => 1,
+        },
+    };
+}
+
+/// The instances that one batch stream and one geometry call hold.
+pub const BATCH_INSTANCES_MAX = 64;
+
+/// What an instance draws.
+pub const InstanceKind = enum(u8) {
+    shape,
+    shadow,
+    image,
+    glyph,
+
+    /// A child draws only through its group, so it counts as the group's shape.
+    pub fn from_op(op: Op) InstanceKind {
+        return switch (op) {
+            .shape, .child => .shape,
+            .shadow => .shadow,
+            .image => .image,
+            .glyph => .glyph,
+        };
+    }
+
+    pub fn batch_kind(kind: InstanceKind) BatchKind {
+        return switch (kind) {
+            .shape, .shadow => .solid,
+            .image, .glyph => .sampled,
+        };
+    }
+};
+
+/// The pipelines of one draw call: solid instances sample the white texture, sampled ones
+/// read their texture.
+pub const BatchKind = enum(u8) {
+    solid,
+    sampled,
+};
+
+/// The texture of an instance: `white` for shapes and shadows, else an image or atlas page.
+pub const TextureKey = enum(u32) {
+    white = 0,
+    _,
+};
+
+/// Where an instance draws and what it samples: the sort key of the batch stream.
+pub const Placement = struct {
+    clip: ?PixelRect = null,
+    texture: TextureKey = .white,
+    bounds: PixelRect,
+};
+
+pub const Instance = struct {
+    /// The submission position: the visible order when instances overlap.
+    z_order: u32,
+    clip: ?PixelRect,
+    texture: TextureKey,
+    kind: InstanceKind,
+    bounds: PixelRect,
+    /// The index of the command in `BatchStream.cmds`.
+    cmd_index: u32,
+};
+
+/// Instances with one key that draw in one call; `first`/`count` select `BatchStream.order`.
+pub const Batch = struct {
+    clip: ?PixelRect,
+    texture: TextureKey,
+    kind: BatchKind,
+    /// The union of the member bounds: a conservative overlap test for later instances.
+    bounds: PixelRect,
+    first: u32,
+    count: u32,
+
+    fn accepts(batch: *const Batch, instance: *const Instance) bool {
+        return batch.texture == instance.texture and
+            batch.kind == instance.kind.batch_kind() and
+            same_clip(batch.clip, instance.clip);
+    }
+};
+
+pub const BatchStats = struct {
+    instances_submitted: u64 = 0,
+    batches_emitted: u64 = 0,
+    draw_calls: u64 = 0,
+    /// Instances that share a draw call with an earlier instance.
+    coalesced_count: u64 = 0,
+};
+
+/// A fixed-capacity stream of draw instances in submission order. `build_batches` groups the
+/// instances with one key into contiguous batches; an instance moves ahead of a later batch
+/// only when it overlaps none of that batch's instances, so the visible order stays the same.
+/// No allocation: the storage is inline.
+pub const BatchStream = struct {
+    cmds: [BATCH_INSTANCES_MAX]Cmd = undefined,
+    instances: [BATCH_INSTANCES_MAX]Instance = undefined,
+    /// Instance indices in draw order, valid after `build_batches`.
+    order: [BATCH_INSTANCES_MAX]u32 = undefined,
+    batch_of: [BATCH_INSTANCES_MAX]u32 = undefined,
+    batches: [BATCH_INSTANCES_MAX]Batch = undefined,
+    len: u32 = 0,
+    batch_count: u32 = 0,
+    stats: BatchStats = .{},
+
+    pub fn is_full(stream: *const BatchStream) bool {
+        return stream.len == BATCH_INSTANCES_MAX;
+    }
+
+    /// Empties the stream; the stats stay.
+    pub fn reset(stream: *BatchStream) void {
+        stream.len = 0;
+        stream.batch_count = 0;
+    }
+
+    pub fn push(
+        stream: *BatchStream,
+        cmd: Cmd,
+        placement: Placement,
+    ) error{StreamFull}!void {
+        assert(cmd.op != .child);
+        if (stream.is_full()) return error.StreamFull;
+        const index = stream.len;
+        stream.cmds[index] = cmd;
+        stream.instances[index] = .{
+            .z_order = index,
+            .clip = placement.clip,
+            .texture = placement.texture,
+            .kind = .from_op(cmd.op),
+            .bounds = placement.bounds,
+            .cmd_index = index,
+        };
+        stream.len = index + 1;
+    }
+
+    /// Groups the instances into batches and fills `order`; each batch is one draw call.
+    pub fn build_batches(stream: *BatchStream) []const Batch {
+        stream.batch_count = 0;
+        for (stream.instances[0..stream.len], 0..) |*instance, index| {
+            if (stream.find_batch(instance)) |target| {
+                const batch = &stream.batches[target];
+                batch.count += 1;
+                batch.bounds = rect_union(batch.bounds, instance.bounds);
+                stream.batch_of[index] = target;
+            } else {
+                assert(stream.batch_count < BATCH_INSTANCES_MAX);
+                stream.batches[stream.batch_count] = .{
+                    .clip = instance.clip,
+                    .texture = instance.texture,
+                    .kind = instance.kind.batch_kind(),
+                    .bounds = instance.bounds,
+                    .first = 0,
+                    .count = 1,
+                };
+                stream.batch_of[index] = stream.batch_count;
+                stream.batch_count += 1;
+            }
+        }
+        const batches = stream.batches[0..stream.batch_count];
+        var first: u32 = 0;
+        for (batches) |*batch| {
+            batch.first = first;
+            first += batch.count;
+            batch.count = 0;
+        }
+        assert(first == stream.len);
+        for (stream.batch_of[0..stream.len], 0..) |target, index| {
+            const batch = &batches[target];
+            stream.order[batch.first + batch.count] = @intCast(index);
+            batch.count += 1;
+        }
+        stream.stats.instances_submitted += stream.len;
+        stream.stats.batches_emitted += stream.batch_count;
+        stream.stats.draw_calls += stream.batch_count;
+        stream.stats.coalesced_count += stream.len - stream.batch_count;
+        return batches;
+    }
+
+    /// The latest batch with the instance's key that no later batch blocks by overlap.
+    fn find_batch(stream: *const BatchStream, instance: *const Instance) ?u32 {
+        var index = stream.batch_count;
+        while (index > 0) {
+            index -= 1;
+            const batch = &stream.batches[index];
+            if (batch.accepts(instance)) return index;
+            if (overlaps(batch.bounds, instance.bounds)) return null;
+        }
+        return null;
+    }
+
+    /// Copies the commands and quads of `batch` in draw order; returns their count.
+    pub fn gather(
+        stream: *const BatchStream,
+        batch: Batch,
+        cmds: *[BATCH_INSTANCES_MAX]Cmd,
+        quads: *[BATCH_INSTANCES_MAX]PixelRect,
+    ) u32 {
+        for (stream.order[batch.first..][0..batch.count], 0..) |index, slot| {
+            cmds[slot] = stream.cmds[stream.instances[index].cmd_index];
+            quads[slot] = stream.instances[index].bounds;
+        }
+        return batch.count;
+    }
+};
+
+fn overlaps(a: PixelRect, b: PixelRect) bool {
+    return !a.intersect(b).is_empty();
+}
+
+fn rect_union(a: PixelRect, b: PixelRect) PixelRect {
+    if (a.is_empty()) return b;
+    if (b.is_empty()) return a;
+    const x0 = @min(a.x, b.x);
+    const y0 = @min(a.y, b.y);
+    const x1 = @max(a.x + a.width, b.x + b.width);
+    const y1 = @max(a.y + a.height, b.y + b.height);
+    return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
+}
+
+fn same_clip(a: ?PixelRect, b: ?PixelRect) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return left.x == right.x and left.y == right.y and
+        left.width == right.width and left.height == right.height;
 }
 
 /// Tracks the last uploaded frame commands for byte-equal upload skipping in both cached
@@ -604,33 +854,47 @@ pub const GpuShapes = struct {
     fade_width: i32 = 0,
     fade_height: i32 = 0,
     upload: UploadState = .{},
+    /// The shader format of the loaded pipeline.
+    format: ?gpu_shaders.ShaderFormat = null,
+    batch_stats: BatchStats = .{},
 
-    /// Requests SDL3's `"gpu"` renderer with Metal shader support on macOS.
-    /// Returns null on non-macOS targets or when the GPU driver is unavailable.
+    /// Requests SDL3's `"gpu"` renderer with the shader format of this OS: MSL on macOS,
+    /// DXIL (or SPIR-V) on Windows and SPIR-V on Linux, when this build has code for it.
+    /// Returns null (use the 2D renderer) without shader code or a GPU driver.
     pub fn create_renderer(window: *c.SDL_Window) ?*c.SDL_Renderer {
-        if (builtin.os.tag != .macos) return null;
+        const os = builtin.os.tag;
+        const format: gpu_shaders.ShaderFormat = switch (os) {
+            .macos => .msl,
+            .windows, .linux => gpu_shaders.requested_format(
+                os,
+                gpu_shaders.available_formats(),
+            ) orelse return null,
+            else => return null,
+        };
         const props = c.SDL_CreateProperties();
         if (props == 0) return null;
         defer c.SDL_DestroyProperties(props);
         if (!c.SDL_SetStringProperty(props, c.SDL_PROP_RENDERER_CREATE_NAME_STRING, "gpu"))
             return null;
-        if (!c.SDL_SetBooleanProperty(
-            props,
-            c.SDL_PROP_RENDERER_CREATE_GPU_SHADERS_MSL_BOOLEAN,
-            true,
-        )) return null;
+        if (!c.SDL_SetBooleanProperty(props, format.renderer_property(), true)) return null;
         if (!c.SDL_SetPointerProperty(props, c.SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, window))
             return null;
         return c.SDL_CreateRendererWithProperties(props);
     }
 
-    /// Initializes the GPU SDF pipeline for `renderer`, or returns `.unavailable` when
-    /// running on a software/non-GPU renderer or without MSL shader support.
+    /// Initializes the GPU SDF pipeline for `renderer`, or returns `.unavailable` on a
+    /// software/non-GPU renderer or when the device accepts no format with shader code.
     pub fn init(gpa: std.mem.Allocator, renderer: *c.SDL_Renderer) GpuShapes {
         var g: GpuShapes = .{ .gpa = gpa };
         const device = c.SDL_GetGPURendererDevice(renderer) orelse return g;
-        if ((c.SDL_GetGPUShaderFormats(device) & c.SDL_GPU_SHADERFORMAT_MSL) == 0) return g;
+        const format = gpu_shaders.select_shader_format(
+            builtin.os.tag,
+            c.SDL_GetGPUShaderFormats(device),
+            gpu_shaders.available_formats(),
+        ) orelse return g;
+        const code = gpu_shaders.bytecode(format) orelse return g;
         g.device = device;
+        g.format = format;
 
         const white = c.SDL_CreateTexture(
             renderer,
@@ -654,15 +918,7 @@ pub const GpuShapes = struct {
         }
         g.white = white;
 
-        const shader_info: c.SDL_GPUShaderCreateInfo = .{
-            .code_size = SDF_MSL.len,
-            .code = SDF_MSL.ptr,
-            .entrypoint = "main0",
-            .format = c.SDL_GPU_SHADERFORMAT_MSL,
-            .stage = c.SDL_GPU_SHADERSTAGE_FRAGMENT,
-            .num_samplers = 1,
-            .num_storage_buffers = 1,
-        };
+        const shader_info = gpu_shaders.fragment_create_info(format, code);
         g.shader = c.SDL_CreateGPUShader(device, &shader_info) orelse {
             log.info("gpu shapes shader failed: {s}", .{std.mem.span(c.SDL_GetError())});
             g.deinit();
@@ -911,10 +1167,106 @@ pub const GpuShapes = struct {
         _ = c.SDL_SetGPURenderState(renderer, null);
         return ok;
     }
+
+    /// Stages and uploads `cmds` as `draw_direct` does (skipping unchanged slots), then draws
+    /// them in one geometry call, one quad per command in order.
+    pub fn draw_direct_batch(
+        g: *GpuShapes,
+        renderer: *c.SDL_Renderer,
+        cmds: []const Cmd,
+        quads: []const PixelRect,
+        texture: ?*c.SDL_Texture,
+        opacity: f32,
+    ) bool {
+        assert(cmds.len == quads.len);
+        assert(cmds.len <= BATCH_INSTANCES_MAX);
+        if (!g.is_ready()) return false;
+        if (cmds.len == 0) return true;
+        const gpa = g.gpa orelse return false;
+        const needed = g.upload.staging.items.len + cmds.len;
+        const grew = needed > g.capacity;
+        if (grew) {
+            if (!g.reserve(renderer, needed)) return false;
+        }
+        const first: u32 = @intCast(g.upload.staging.items.len);
+        for (cmds) |cmd| {
+            const step = g.upload.stage_direct(gpa, cmd) catch return false;
+            switch (step.action) {
+                .skip => {},
+                .cycle_prefix => {
+                    _ = c.SDL_FlushRenderer(renderer);
+                    if (!g.copy_slice(g.upload.staging.items, 0, true)) return false;
+                },
+                .upload_slot => {
+                    if (grew) {
+                        if (!g.copy_slice(g.upload.staging.items, 0, true)) return false;
+                    } else {
+                        if (!g.copy_slice(&.{cmd}, step.slot, false)) return false;
+                    }
+                },
+            }
+        }
+        if (!g.draw_slots(renderer, first, quads, texture, opacity)) return false;
+        g.batch_stats.instances_submitted += cmds.len;
+        g.batch_stats.batches_emitted += 1;
+        g.batch_stats.draw_calls += 1;
+        g.batch_stats.coalesced_count += cmds.len - 1;
+        return true;
+    }
+
+    /// Draws the commands at slots `first_slot..` over `quads` in one geometry call.
+    fn draw_slots(
+        g: *const GpuShapes,
+        renderer: *c.SDL_Renderer,
+        first_slot: u32,
+        quads: []const PixelRect,
+        texture: ?*c.SDL_Texture,
+        opacity: f32,
+    ) bool {
+        assert(quads.len <= BATCH_INSTANCES_MAX);
+        if (!g.is_ready()) return false;
+        const tex = texture orelse g.white.?;
+        const tint: c.SDL_FColor = .{ .r = 1, .g = 1, .b = 1, .a = opacity };
+        var vertices: [BATCH_INSTANCES_MAX * 4]c.SDL_Vertex = undefined;
+        var indices: [BATCH_INSTANCES_MAX * 6]c_int = undefined;
+        var quad_count: u32 = 0;
+        for (quads, 0..) |quad, index| {
+            if (quad.is_empty()) continue;
+            const slot: u32 = first_slot + @as(u32, @intCast(index));
+            const u: f32 = @floatFromInt(slot);
+            const x0: f32 = @floatFromInt(quad.x);
+            const y0: f32 = @floatFromInt(quad.y);
+            const x1: f32 = @floatFromInt(quad.x + quad.width);
+            const y1: f32 = @floatFromInt(quad.y + quad.height);
+            const corners = [4][2]f32{ .{ x0, y0 }, .{ x1, y0 }, .{ x1, y1 }, .{ x0, y1 } };
+            const base = quad_count * 4;
+            for (corners, 0..) |corner, k| {
+                vertices[base + k] = .{
+                    .position = .{ .x = corner[0], .y = corner[1] },
+                    .color = tint,
+                    .tex_coord = .{ .x = u, .y = 0 },
+                };
+            }
+            const v: c_int = @intCast(base);
+            indices[quad_count * 6 ..][0..6].* = .{ v, v + 1, v + 2, v, v + 2, v + 3 };
+            quad_count += 1;
+        }
+        if (quad_count == 0) return true;
+        if (!c.SDL_SetGPURenderState(renderer, g.state)) return false;
+        const ok = c.SDL_RenderGeometry(
+            renderer,
+            tex,
+            &vertices,
+            @intCast(quad_count * 4),
+            &indices,
+            @intCast(quad_count * 6),
+        );
+        _ = c.SDL_SetGPURenderState(renderer, null);
+        return ok;
+    }
 };
 
 test "gpu shapes: Cmd layout matches Metal struct alignment and bit flags" {
-    const testing = std.testing;
     try testing.expectEqual(@as(usize, 80), @sizeOf(Cmd));
     try testing.expectEqual(@as(usize, 16), @alignOf(Cmd));
     try testing.expectEqual(@as(u8, 1), @as(u8, @bitCast(Flags{ .inset = true })));
@@ -934,7 +1286,6 @@ test "gpu shapes: Cmd layout matches Metal struct alignment and bit flags" {
 }
 
 test "gpu shapes: command builders encode rect, stroke, gradient, shadow, and SDF bounds" {
-    const testing = std.testing;
     const fill_rgba: Rgba = .{ .r = 10, .g = 20, .b = 30, .a = 200 };
     const stroke_rgba: Rgba = .{ .r = 250, .g = 251, .b = 252, .a = 255 };
 
@@ -997,7 +1348,6 @@ test "gpu shapes: command builders encode rect, stroke, gradient, shadow, and SD
 }
 
 test "gpu shapes: byte-equal upload skip in cached and direct modes" {
-    const testing = std.testing;
     const gpa = testing.allocator;
     var tracker: UploadState = .{};
     defer tracker.deinit(gpa);
@@ -1044,7 +1394,6 @@ test "gpu shapes: byte-equal upload skip in cached and direct modes" {
 }
 
 test "gpu shapes: default unavailable state and fade layer state machine" {
-    const testing = std.testing;
     const shapes: GpuShapes = .{};
     try testing.expectEqual(Status.unavailable, shapes.status);
     try testing.expect(!shapes.is_ready());
@@ -1087,4 +1436,181 @@ test "gpu shapes: default unavailable state and fade layer state machine" {
     }
     try testing.expect(!fade.active);
     try testing.expectEqual(@as(u32, 0), fade.depth);
+}
+
+const testing = std.testing;
+
+test {
+    _ = gpu_shaders;
+}
+
+test "gpu shapes: Cmd op byte and payload offsets for shape, shadow, image and glyph" {
+    const rect: RectF = .{ .x = 4, .y = 6, .width = 20, .height = 10 };
+    const red: Rgba = .{ .r = 255, .a = 255 };
+    const shape = rect_cmd(rect, .{ 2, 2, 2, 2 }).with_fill(red, 0, red, .inside, 0, 0);
+    const shadow = rect_cmd(rect, .{ 0, 0, 0, 0 }).with_shadow(red, 3, .{ 1, 2 }, 4, false);
+    const image = image_cmd(rect, .{ 0, 0, 0, 0 }, .{ 0.25, 0.5 }, .{ 0.75, 1 }, red);
+    const glyph = glyph_cmd(rect, .{ 0.125, 0.25 }, .{ 0.5, 0.75 }, red, .mask);
+    const cases = [_]struct { cmd: Cmd, op: u8 }{
+        .{ .cmd = shape, .op = 0 },
+        .{ .cmd = shadow, .op = 1 },
+        .{ .cmd = image, .op = 2 },
+        .{ .cmd = glyph, .op = 3 },
+    };
+    for (cases) |case| {
+        const bytes = std.mem.asBytes(&case.cmd);
+        try testing.expectEqual(80, bytes.len);
+        try testing.expectEqual(case.op, bytes[72]);
+        try testing.expectEqual(@backingInt(ShapeKind.rect), bytes[73]);
+        try testing.expectEqual(rect.x, std.mem.bytesToValue(f32, bytes[0..4]));
+        try testing.expectEqual(rect.height, std.mem.bytesToValue(f32, bytes[12..16]));
+        try testing.expectEqual(pack_rgba(red), std.mem.readInt(u32, bytes[48..52], .little));
+    }
+    const shadow_bytes = std.mem.asBytes(&shadow);
+    try testing.expectEqual(@as(f32, 3), std.mem.bytesToValue(f32, shadow_bytes[60..64]));
+    try testing.expectEqual(@as(f32, 4), std.mem.bytesToValue(f32, shadow_bytes[40..44]));
+    const image_bytes = std.mem.asBytes(&image);
+    try testing.expectEqual(@as(f32, 0.75), std.mem.bytesToValue(f32, image_bytes[24..28]));
+    const glyph_bytes = std.mem.asBytes(&glyph);
+    try testing.expectEqual(@as(f32, 0.125), std.mem.bytesToValue(f32, glyph_bytes[16..20]));
+    try testing.expectEqual(@as(f32, 0), std.mem.bytesToValue(f32, glyph_bytes[64..68]));
+    try testing.expectEqual(4, @backingInt(Op.child));
+}
+
+test "gpu shapes: glyph_cmd encodes the atlas area, tint, mode and exact bounds" {
+    const rect: RectF = .{ .x = 10, .y = 20, .width = 8, .height = 12 };
+    const tint: Rgba = .{ .r = 10, .g = 20, .b = 30, .a = 200 };
+    const mask = glyph_cmd(rect, .{ 0.5, 0 }, .{ 0.75, 0.5 }, tint, .mask);
+    try testing.expectEqual(Op.glyph, mask.op);
+    try testing.expectEqual(@as(f32, 0), mask.param);
+    try testing.expectEqual(pack_rgba(tint), mask.c0);
+    try testing.expectEqual([4]f32{ 0.5, 0, 0.75, 0.5 }, mask.ext);
+    const color = glyph_cmd(rect, .{ 0, 0 }, .{ 1, 1 }, tint, .color);
+    try testing.expectEqual(@as(f32, 1), color.param);
+    const bounds = mask.bounds();
+    try testing.expectEqual(PixelRect{ .x = 10, .y = 20, .width = 8, .height = 12 }, bounds);
+    try testing.expectEqual(InstanceKind.glyph, InstanceKind.from_op(mask.op));
+    try testing.expectEqual(BatchKind.sampled, InstanceKind.glyph.batch_kind());
+}
+
+fn test_box(x: i32, y: i32, size: i32) PixelRect {
+    return .{ .x = x, .y = y, .width = size, .height = size };
+}
+
+test "gpu shapes: batch stream coalesces disjoint instances with one key" {
+    var stream: BatchStream = .{};
+    const shape = rect_cmd(.{ .x = 0, .y = 0, .width = 4, .height = 4 }, .{ 0, 0, 0, 0 });
+    const glyph = glyph_cmd(.{ .x = 0, .y = 0, .width = 4, .height = 4 }, .{ 0, 0 }, .{ 1, 1 }, .{
+        .a = 255,
+    }, .mask);
+    const page: TextureKey = @fromBackingInt(@intCast(7));
+    // shape, glyph, shape, glyph side by side: two batches.
+    for (0..4) |index| {
+        const x: i32 = @intCast(index * 10);
+        if (index % 2 == 0) {
+            try stream.push(shape, .{ .bounds = test_box(x, 0, 4) });
+        } else {
+            try stream.push(glyph, .{ .texture = page, .bounds = test_box(x, 0, 4) });
+        }
+    }
+    const batches = stream.build_batches();
+    try testing.expectEqual(2, batches.len);
+    try testing.expectEqual(BatchKind.solid, batches[0].kind);
+    try testing.expectEqual(page, batches[1].texture);
+    try testing.expectEqualSlices(u32, &.{ 0, 2, 1, 3 }, stream.order[0..4]);
+    try testing.expectEqual(4, stream.stats.instances_submitted);
+    try testing.expectEqual(2, stream.stats.draw_calls);
+    try testing.expectEqual(2, stream.stats.coalesced_count);
+    try testing.expect(stream.stats.draw_calls <= batches.len);
+
+    var cmds: [BATCH_INSTANCES_MAX]Cmd = undefined;
+    var quads: [BATCH_INSTANCES_MAX]PixelRect = undefined;
+    try testing.expectEqual(2, stream.gather(batches[1], &cmds, &quads));
+    try testing.expectEqual(Op.glyph, cmds[0].op);
+    try testing.expectEqual(test_box(30, 0, 4), quads[1]);
+
+    // An overlap blocks the move: shape, glyph over it, shape over the glyph stay in order.
+    stream.reset();
+    try stream.push(shape, .{ .bounds = test_box(0, 0, 4) });
+    try stream.push(glyph, .{ .texture = page, .bounds = test_box(2, 2, 4) });
+    try stream.push(shape, .{ .bounds = test_box(3, 3, 4) });
+    try testing.expectEqual(3, stream.build_batches().len);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, stream.order[0..3]);
+
+    // A different clip is a different batch.
+    stream.reset();
+    try stream.push(shape, .{ .bounds = test_box(0, 0, 4) });
+    try stream.push(shape, .{ .clip = test_box(0, 0, 100), .bounds = test_box(10, 0, 4) });
+    try testing.expectEqual(2, stream.build_batches().len);
+
+    while (!stream.is_full()) try stream.push(shape, .{ .bounds = test_box(0, 0, 1) });
+    try testing.expectError(error.StreamFull, stream.push(shape, .{ .bounds = test_box(0, 0, 1) }));
+}
+
+test "gpu shapes: batch stream never reorders overlapping instances" {
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const random = prng.random();
+    const shape = rect_cmd(.{ .x = 0, .y = 0, .width = 4, .height = 4 }, .{ 0, 0, 0, 0 });
+    const image = image_cmd(
+        .{ .x = 0, .y = 0, .width = 4, .height = 4 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0 },
+        .{ 1, 1 },
+        .{ .a = 255 },
+    );
+    var stream: BatchStream = .{};
+    for (0..200) |_| {
+        stream.reset();
+        const count = random.intRangeAtMost(u32, 1, BATCH_INSTANCES_MAX);
+        for (0..count) |_| {
+            const texture: TextureKey = @fromBackingInt(@intCast(random.uintLessThan(u32, 3)));
+            const cmd = if (texture == .white) shape else image;
+            const box: PixelRect = .{
+                .x = random.intRangeAtMost(i32, 0, 200),
+                .y = random.intRangeAtMost(i32, 0, 200),
+                .width = random.intRangeAtMost(i32, 0, 40),
+                .height = random.intRangeAtMost(i32, 0, 40),
+            };
+            try stream.push(cmd, .{ .texture = texture, .bounds = box });
+        }
+        const batches = stream.build_batches();
+        try testing.expect(batches.len <= count);
+        var position: [BATCH_INSTANCES_MAX]u32 = undefined;
+        for (stream.order[0..count], 0..) |index, at| position[index] = @intCast(at);
+        for (0..count) |i| {
+            for (i + 1..count) |j| {
+                if (!overlaps(stream.instances[i].bounds, stream.instances[j].bounds)) continue;
+                try testing.expect(position[i] < position[j]);
+            }
+        }
+        for (batches) |batch| {
+            for (stream.order[batch.first..][0..batch.count]) |index| {
+                try testing.expect(batch.accepts(&stream.instances[index]));
+            }
+        }
+    }
+    try testing.expect(stream.stats.draw_calls <= stream.stats.instances_submitted);
+}
+
+test "gpu shapes: steady-state direct frames stage and batch without heap allocation" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    const gpa = failing.allocator();
+    var upload: UploadState = .{};
+    defer upload.deinit(testing.allocator);
+    var stream: BatchStream = .{};
+    const shape = rect_cmd(.{ .x = 0, .y = 0, .width = 4, .height = 4 }, .{ 0, 0, 0, 0 });
+    for (0..4) |frame| {
+        // The first frame grows the staging buffers; later frames reuse their capacity.
+        if (frame == 1) failing.fail_index = failing.alloc_index;
+        upload.begin_direct();
+        stream.reset();
+        for (0..BATCH_INSTANCES_MAX) |index| {
+            const x: i32 = @intCast(index * 8);
+            try stream.push(shape, .{ .bounds = test_box(x, 0, 4) });
+            _ = try upload.stage_direct(gpa, shape);
+        }
+        try testing.expectEqual(1, stream.build_batches().len);
+        upload.finish_direct(gpa);
+        try testing.expectEqual(BATCH_INSTANCES_MAX, upload.sent.items.len);
+    }
 }

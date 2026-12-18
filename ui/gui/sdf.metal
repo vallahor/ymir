@@ -22,6 +22,7 @@ struct Cmd {
 constant uint OP_SHAPE = 0;
 constant uint OP_SHADOW = 1;
 constant uint OP_IMAGE = 2;
+constant uint OP_GLYPH = 3;   // atlas glyph: mask in the tint (param 0) or RGBA color (param 1)
 
 // Shape
 constant uint SH_RECT = 0;
@@ -243,6 +244,11 @@ fragment Out main0(
         } else {
             res = premul(c0, soft(d - c.aux.z, c.blur));
         }
+    } else if (op == OP_GLYPH) {
+        float2 size = max(c.geo.zw, float2(1e-6));
+        float2 t = saturate((p - c.geo.xy) / size);
+        float4 s = tex.sample(smp, mix(c.ext.xy, c.ext.zw, t));
+        res = c.param > 0.5 ? premul(s, c0.a) : premul(c0, s.a);
     } else if (op == OP_IMAGE) {
         float2 size = max(c.geo.zw, float2(1e-6));
         float2 t = (p - c.geo.xy) / size;
