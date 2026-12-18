@@ -39,7 +39,7 @@ a source file.
 - A control call: `try Ui.Button.show(cx, @src(), .{ .label = "Save" })`. In a loop add
   `.key`. Switch on the tagged-union `Response`; no bool pairs, no stored callbacks.
 - Change one part: `.overrides = .{ .label = .{ ... } }`. Replace part content: `.slots`.
-  Scope a change over a subtree: `const g = cx.push_overrides(.{ ... }); defer
+  Scope a change over a subtree: `const g = try cx.push_overrides(.{ ... }); defer
   cx.pop_overrides(g);`.
 
 ## 3. Write a component

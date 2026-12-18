@@ -37,7 +37,7 @@ A page is written once. The same element tree, styles and recipes run in both cl
 the units and the output differ:
 
 - The layout env (`levi.LayoutEnv`) carries the scale factor and the size of one rem. In the
-  GUI a rem is logical pixels times the display scale; in the TUI it is one cell, so every
+  GUI a rem is logical pixels times user UI scale (`env.ui_scale`), with display DPI snapped later; in the TUI it is one cell, so every
   length resolves to whole cells.
 - Tokens resolve per client: the same semantic role (for example a control height or an inset)
   has a pixel value and a cell value in the compiled theme.
