@@ -340,27 +340,30 @@ edit{
 return {check = check{paths = {p}}}
 ```
 
-### CM15. Large files (>32 KB) without `io.open`
+### CM15. Large files (>48 KiB) without `io.open`
 
-Whole-file `read{path=p}` caps at `<=800` lines / `~32 KB`. Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
+Whole-file `read{path=p}` caps at `<=800` lines / `48 KiB`. Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
 
 ```lua
 local r = read{path = p}
-local rest = (r.last < r.total) and read{path = p, lines = {{401, 800}, {801, 1200}}} or nil
+local rest = (r.last < r.total) and read{path = p, lines = {{r.last + 1, r.last + 400}, {r.last + 401, r.last + 800}}} or nil
 local full_committed = git{"show", "HEAD:" .. p}.stdout:split("\n")
 return {total = r.total, last = r.last, rest = rest, head_lines = #full_committed}
 ```
 
 ### CM16. Extract/parse code blocks without char loops
 
-Prefer `symbols{}` + `ls:take(...)` + `re.gsub` + `re.find_all` + `json.decode` over `while` char parsers or `(?m)` multiline regexes:
+Prefer `symbols{}` + `ls:take(...)` + `re.gsub` + `re.find_all` + `or_else(try(json.decode(s)), s)` over `while` char parsers or `(?m)` multiline regexes:
 
 ```lua
-local ls = read{path = p}.lines -- or git{"show", "HEAD:" .. p}.stdout:split("\n") for >32 KB
+local r = read{path = p}
+local ls = r.last < r.total and git{"show", "HEAD:" .. p}.stdout:split("\n") or r.lines
 return symbols{path = p, kind = "defs"}:map(function(d)
   local body = ls:take(d.end_line - d.line + 1, d.line):join("\n")
   local clean = re.gsub(body, [=[(?m)^\s*//[^\n]*]=], "")
-  local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(json.decode)
+  local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(function(s)
+    return or_else(try(json.decode(s)), s)
+  end)
   return {name = d.name, vals = vals}
 end)
 ```
@@ -375,7 +378,9 @@ return {
   imports = symbols{kind = "imports", path = "server/src/foo.zig"},
   example = read{path = "server/src/foo.zig", symbols = {"init", "run"}},
 }
+```
 
+```lua
 -- Creation call: scaffold + wire + check in 1 call
 write{path = "server/src/bar.zig", content = [=mod[const std = @import("std");
 pub fn run() void {}
@@ -399,7 +404,9 @@ return callers:map(function(c)
     ctx = read{path = c.path, lines = {math.max(1, c.line - 3), c.line + 3}}.text,
   }
 end)
+```
 
+```lua
 -- Dead-code audit (parallel AST refs + text grep)
 return {
   refs = symbols{kind = "refs", name = "old_helper", path = "server/src"},
@@ -430,7 +437,7 @@ Save a full round trip on compile failures by reading `±6` lines around diagnos
 ```lua
 -- Check + inspect on fail
 local c = check{paths = {p}, expect = "any"}
-if not c.ok then
+if c.ok == false then
   return {
     check = c,
     ctx = c.items:take(5):map(function(it)
@@ -439,7 +446,9 @@ if not c.ok then
   }
 end
 return {check = c}
+```
 
+```lua
 -- Batch JSON/JSONL audit
 local res = files{path = "config", glob = "*.json"}:map(function(f)
   return try(read{path = f.path, json = true})

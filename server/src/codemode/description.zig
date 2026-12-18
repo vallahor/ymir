@@ -824,7 +824,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "workflow.catalog{match?, tag?, tier?=\"project\"|\"user\"|\"bundled\"}",
+        "workflow.catalog{match?, tag?, tier?:\"project\"|\"user\"|\"bundled\"}",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
@@ -833,7 +833,9 @@ test "codemode description: structural integrity guards against prompt truncatio
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "cwd?, timeout?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "pick a tag absent from body") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "Extract/parse (no char loops):") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "48 KiB") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "Extract/parse (no char loops;") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "or_else(try(json.decode(s)), s)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Verify+inspect on fail:") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Query (files{}/db{} + QueryOpts):") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Never poll children") != null);

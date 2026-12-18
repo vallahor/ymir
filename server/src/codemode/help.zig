@@ -958,6 +958,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{
                 "cmd",     "command",    "argv", "cwd",  "dir",  "env",
                 "timeout", "background", "job",  "wait", "kill", "status_only",
+                "expect",
             },
             .required = &.{},
         },
@@ -1552,10 +1553,9 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{
         "run",
-        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"default\"}," ++
-            "{\"mode\":\"run\",\"optional\":[\"tail\",\"killed\",\"spill\",\"job\"," ++
+        "[{\"mode\":\"run\",\"optional\":[\"tail\",\"killed\",\"spill\",\"job\"," ++
             "\"state\"],\"required\":[\"text\",\"ok\",\"exit\",\"ms\",\"timed_out\"," ++
-            "\"lines\",\"bytes\",\"metadata\"],\"shape\":\"table\",\"when\":\"structured=true\"}]",
+            "\"lines\",\"bytes\",\"metadata\"],\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{
         "tests",

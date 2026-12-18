@@ -276,7 +276,8 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .example = "text(run{cmd=\"zig build check\"})",
         .tags = &.{ "shell", "command", "build", "exec", "run", "script", "process", "job" },
         .args = &.{
-            "cmd", "argv", "cwd", "dir", "env", "timeout", "background", "job", "wait", "kill",
+            "cmd",    "argv", "cwd", "dir", "env", "timeout", "background", "job", "wait", "kill",
+            "expect",
         },
     },
     .{

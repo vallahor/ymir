@@ -505,7 +505,7 @@ const READ_SHAPES =
     "  path -> {path,content,text,lines,total,first,last}: content = raw file string; .lines = " ++
     "list of raw lines (lines={a,b} is 1-based inclusive; lines={{a,b},{c,d}} reads multiple " ++
     "ranges in 1 call); text = N#tag refs for edits. Whole-file read caps at <=800 lines / " ++
-    "~32 KB (check r.last < r.total; for larger files use lines={{a,b},{c,d}}, tail=N (max " ++
+    "48 KiB (check r.last < r.total; for larger files use lines={{a,b},{c,d}}, tail=N (max " ++
     "2000), or git{\"show\",\"HEAD:\"..p}).\n" ++
     "  paths={\"a\",\"b\"} | qid=g.qid -> {items={{path,content,text,total,first,last}},paths," ++
     "text} (up to 400 lines each).\n" ++
@@ -656,9 +656,11 @@ const RECIPE_QUERY =
     "where={lines={gt=300}}, select={\"path\",\"lines\"}, order=\"-lines\", limit=10}, " ++
     "cols = db{from=\"backlog\", schema=true} }\n";
 const RECIPE_EXTRACT =
-    "- Extract/parse (no char loops): local ls = read{path=p}.lines; return symbols{path=p}" ++
-    ":map(function(d) return { name=d.name, vals=re.find_all(ls:take(d.end_line-d.line+1, " ++
-    "d.line):join(\"\\n\"), [=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(json.decode) } end)\n";
+    "- Extract/parse (no char loops; check r.last < r.total and slice >800L/48 KiB): " ++
+    "local r = read{path=p}; local ls = r.lines; return symbols{path=p}:map(function(d) " ++
+    "return { name=d.name, vals=re.find_all(ls:take(d.end_line-d.line+1, d.line):join(\"\\n\"), " ++
+    "[=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(function(s) return or_else(try(json.decode(s)), s) " ++
+    "end) } end)\n";
 const RECIPE_VERIFY_INSPECT =
     "- Verify+inspect on fail: local c = check{paths={p}, expect=\"any\"}; if c.ok then " ++
     "return { check = c } end; return { check = c, ctx = c.items:take(5):map(function(it) " ++
@@ -784,7 +786,7 @@ pub const DIRECT_DELEGATE_MAIN =
     "\n" ++
     "Delegation: all delegation runs via declarative .zon/.lua workflows; starts return .run " ++
     "(str) immediately; child end = mail; task = full brief.\n" ++
-    "Discover -> workflow.catalog{match?, tag?, tier?=\"project\"|\"user\"|\"bundled\"} -> " ++
+    "Discover -> workflow.catalog{match?, tag?, tier?:\"project\"|\"user\"|\"bundled\"} -> " ++
     "{workflows,count,text} (3 tiers: .ymir/workflows/*.zon > ~/.ymir/workflows/*.zon > " ++
     "bundled defaults: " ++ BUNDLED_WORKFLOW_NAMES ++ ").\n" ++
     "Run -> workflow.start{name|path|code, args?} -> {run,text} (e.g. " ++
@@ -810,7 +812,7 @@ pub const DIRECT_MAIN_RESTRICTED =
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\n" ++
     "Delegation: discover workflows via workflow.catalog{match?, tag?, " ++
-    "tier?=\"project\"|\"user\"|\"bundled\"} and run via workflow.run{name|path|code, args?} " ++
+    "tier?:\"project\"|\"user\"|\"bundled\"} and run via workflow.run{name|path|code, args?} " ++
     "-> {run,text} (e.g. workflow.run{name=\"lane\", args={task=\"...\"}}; bundled .zon: " ++
     BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"} | " ++
     "skill{load=\"workflow-authoring\"}). " ++
