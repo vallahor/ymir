@@ -763,6 +763,15 @@ pub fn Dock(comptime Spec: type) type {
                     }
                 }
             }
+            // A divider drag ends when its split is not drawn: zoomed, disabled or gone.
+            if (memory.resize.phase != .idle) {
+                const area = memory.resize_area;
+                const live = area != .none and state.nodes[area.index()] == .split;
+                if (disabled or state.zoomed != null or !live) {
+                    memory.resize = .{};
+                    memory.resize_area = .none;
+                }
+            }
 
             var rects: [AREAS_MAX]Rect = @splat(.{});
             const bounds: Rect = .{ .width = options.width, .height = options.height };
@@ -880,7 +889,10 @@ pub fn Dock(comptime Spec: type) type {
             const status = try cx.core.interact(@src(), divider_id, frame.disabled);
             const owns_drag = memory.resize.phase != .idle and memory.resize_area == area;
             if (frame.disabled) {
-                if (owns_drag) memory.resize = .{};
+                if (owns_drag) {
+                    memory.resize = .{};
+                    memory.resize_area = .none;
+                }
             } else if (owns_drag or (status.active and memory.resize.phase == .idle)) {
                 if (memory.resize.phase == .idle) {
                     memory.resize_area = area;
@@ -905,6 +917,7 @@ pub fn Dock(comptime Spec: type) type {
                         } };
                     },
                 }
+                if (memory.resize.phase == .idle) memory.resize_area = .none;
             }
             const dragging = memory.resize.phase == .dragging and memory.resize_area == area;
             const state: recipe.InteractionState = .{
@@ -970,7 +983,7 @@ pub fn Dock(comptime Spec: type) type {
                 // The drop place: the count of tabs whose middle is left of the pointer.
                 var drop_index: u32 = 0;
                 for (tabs.items(), 0..) |panel, i| {
-                    const tab_id = try cx.core.make_id(@src(), .{ .number = panel.value() });
+                    const tab_id = try id_of_tab(cx, panel);
                     if (over_bar) {
                         if (ui.box_of(tab_id)) |box| {
                             if (box.x + box.width / 2 < ui.pointer_position.x) drop_index += 1;
@@ -1049,9 +1062,13 @@ pub fn Dock(comptime Spec: type) type {
                     if (take_tab_key(ui)) |tab_key| switch (tab_key) {
                         .previous => if (index > 0) {
                             plan.* = .{ .activate = .{ .area = area, .index = index - 1 } };
+                            const target = known_tab_id(ui, tabs.panels[index - 1]);
+                            ui.focus_from_keyboard(target, @src());
                         },
                         .next => if (index + 1 < tabs.count) {
                             plan.* = .{ .activate = .{ .area = area, .index = index + 1 } };
+                            const target = known_tab_id(ui, tabs.panels[index + 1]);
+                            ui.focus_from_keyboard(target, @src());
                         },
                         .close => plan.* = .{ .close = panel },
                     };
@@ -1175,6 +1192,25 @@ pub fn Dock(comptime Spec: type) type {
 
         fn title_of(options: *const Options, panel: PanelId) []const u8 {
             return options.panels.title(options.panels.context, panel);
+        }
+
+        /// The one source of every tab id, so `known_tab_id` finds the id again.
+        fn tab_source() std.builtin.SourceLocation {
+            return @src();
+        }
+
+        /// Adds the id of the tab of `panel` in the element scope of its area.
+        fn id_of_tab(cx: *Cx, panel: PanelId) Error!ymui.Id {
+            return cx.core.make_id(tab_source(), .{ .number = panel.value() });
+        }
+
+        /// The id of the tab of `panel` in the current scope, not added: a tab drawn earlier
+        /// in this frame keeps its id (a second `make_id` gives a new one).
+        fn known_tab_id(ui: *const ymui.Context, panel: PanelId) ymui.Id {
+            const scope = ui.scope.items;
+            assert(scope.len > 0);
+            const key: ymui.id.Key = .{ .number = panel.value() };
+            return ymui.id.make(scope[scope.len - 1], tab_source(), key);
         }
 
         fn box_has_pointer(ui: *ymui.Context, id: ymui.Id) bool {
