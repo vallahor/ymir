@@ -256,10 +256,11 @@ edits do not reintroduce solved failure modes:
 4. **Targeted inline negation guards:** Keep concise `never ...` guards exclusively for empirically
    observed model hallucinations (`never tostring()`, `never try()` on `run`/`git`,
    `test r.ok == false` never `not r.ok`, `({"a","b"}):map(f)` parens on table literals,
-   `use :, not .map`, `never ipairs(r)`, and `from=` entities take no `target=`).
-5. **One-line copy-and-adapt recipes & on-demand cold cards:** Keep compact 1-line recipes inline
-   for hot-path patterns (Batch reads, AST jump & callers, Query, Extract/parse, Insert,
-   Multi-edit, Hits->files, Bulk replace-all & AST rename, Run argv from list, Parallel try,
+   `use :, not .map`, `NEVER write for/ipairs/pairs/gmatch loops`, and `from=` entities take no
+   `target=`).
+5. **One-line copy-and-adapt recipes & on-demand cold cards (Lesson 428):** Keep compact 1-line
+   recipes inline for hot-path patterns (Batch reads, AST jump & callers, Query, Extract/parse,
+   Insert, Multi-edit, Hits->files, Bulk replace-all & AST rename, Run argv from list, Parallel try,
    Fan-out skip/keep fail). Keep low-frequency or repo-configured details (`plan`, `workflow`
    management, `waits` & `run{}` bg jobs, `ask_user` kinds, full `done` rules, `Batch runs`, `git`
    report mode, optional `check{}`/`tests{}`, and edge-case helper details) in deduplicated
