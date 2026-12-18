@@ -912,7 +912,7 @@ fn family_name(family: *Object, out: []u8) ?[]u8 {
     const Length = *const fn (*Object, u32, *u32) callconv(WINAPI) HRESULT;
     var length: u32 = 0;
     const get_length = method(Length, names, Slot.strings_get_string_length);
-    if (get_length(names, index, &length) < 0 or length + 1 > WIDE_MAX) return null;
+    if (get_length(names, index, &length) < 0 or length >= WIDE_MAX) return null;
     const GetString = *const fn (*Object, u32, [*]u16, u32) callconv(WINAPI) HRESULT;
     var wide: [WIDE_MAX]u16 = undefined;
     const get_string = method(GetString, names, Slot.strings_get_string);

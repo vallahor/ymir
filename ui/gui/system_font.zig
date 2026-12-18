@@ -588,6 +588,7 @@ pub fn Native(comptime Source: type) type {
         /// Misses are cached too: measuring and then painting the same missing character does
         /// not search the fallback cascade again.
         pub fn lookup(state: *State, slot: u32, scalar: u32) u32 {
+            if (slot == 0 or slot > FACE_LIMIT or scalar > 0x10ffff) return 0;
             const code = (slot << 21) | (scalar & 0x1fffff);
             const index = (code *% 2654435761) >> 20;
             if (state.code[index] != code) {
@@ -1158,6 +1159,19 @@ test "gui system font: a family change reports found and changed and clears the 
     try std.testing.expectEqual(slot, state.face(1, 14));
     try std.testing.expectEqual(3, state.set_family(false, ""));
     try std.testing.expectEqual(3, state.set_family(true, "Latin"));
+}
+test "gui system font: lookup rejects invalid slot or scalar without poisoning cache" {
+    const Engine = Native(FakeSource);
+    const state = Engine.open(std.testing.allocator).?;
+    defer state.close(std.testing.allocator);
+    const slot = state.face(1, 14);
+    const valid = state.lookup(slot, 'A');
+    try std.testing.expect(valid != 0);
+    // Out-of-range scalar whose low 21 bits match 'A' must not alias or overwrite the cache entry.
+    try std.testing.expectEqual(@as(u32, 0), state.lookup(slot, 0x200000 | 'A'));
+    try std.testing.expectEqual(@as(u32, 0), state.lookup(0, 0));
+    try std.testing.expectEqual(@as(u32, 0), state.lookup(FACE_LIMIT + 1, 'A'));
+    try std.testing.expectEqual(valid, state.lookup(slot, 'A'));
 }
 
 test "gui system font: the backend sources compile on every host" {

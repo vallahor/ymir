@@ -127,7 +127,7 @@ pub const State = struct {
         const before = state.previous orelse {
             // LB2: no break at the start of the text. LB10: a leading mark is alphabetic.
             next = .{ .previous = mark_base(raw), .previous_zwj = raw == .zwj };
-            if (raw == .sp) next = .{ .previous = .sp, .spaces = false };
+            if (raw == .sp) next = .{ .previous = .sp, .spaces = true };
             if (raw == .ri) next.ri_odd = true;
             return .{ .action = .prohibited, .state = next };
         };
@@ -622,4 +622,10 @@ test "ymui uax14: a peek does not change the state" {
     try std.testing.expectEqual(Break.prohibited, peek.action);
     try std.testing.expectEqual(Class.op, after.previous.?);
     try std.testing.expectEqual(Class.al, peek.state.previous.?);
+}
+test "ymui uax14: leading space sets spaces flag for LB18 and following classes" {
+    try expect_breaks(" |\"x\"", " \"x\"");
+    try expect_breaks(" |-5", " -5");
+    try expect_breaks(" |\u{00a0}km", " \u{00a0}km");
+    try expect_breaks(" |\u{0301}a", " \u{0301}a");
 }

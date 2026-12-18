@@ -51,7 +51,7 @@ const FcObjectSet = opaque {};
 const FcFontSet = extern struct {
     nfont: c_int,
     sfont: c_int,
-    fonts: [*]*FcPattern,
+    fonts: ?[*]*FcPattern,
 };
 
 const FtLibrary = opaque {};
@@ -301,6 +301,7 @@ pub const Library = struct {
         const buffer = library.harfbuzz.hb_buffer_create();
         if (library.freetype.FT_Init_FreeType(&ft) != 0 or ft == null or buffer == null) {
             if (buffer) |made| library.harfbuzz.hb_buffer_destroy(made);
+            if (ft) |made| _ = library.freetype.FT_Done_FreeType(made);
             library.harfbuzz_library.close();
             library.freetype_library.close();
             library.fontconfig.close();
@@ -333,6 +334,7 @@ pub const Library = struct {
     /// The open face of a file, shared when it is open already.
     fn open_file(library: *Library, path: []const u8, index: c_int) ?Face {
         if (path.len + 1 > PATH_MAX) return null;
+        if (index < 0) return null;
         var free: ?*Record = null;
         for (library.records[0..library.record_count]) |*record| {
             if (record.references == 0) {
@@ -634,6 +636,7 @@ fn nearest_strike(ft: *const FtFace, px: u32) ?Strike {
     if (ft.num_fixed_sizes <= 0) return null;
     var best: ?Strike = null;
     for (0..@intCast(ft.num_fixed_sizes)) |index| {
+        if (sizes[index].y_ppem <= 0) continue;
         const ppem = @as(f64, @floatFromInt(sizes[index].y_ppem)) / 64;
         const candidate: Strike = .{ .index = @intCast(index), .ppem = ppem };
         const known = best orelse {
@@ -790,7 +793,8 @@ pub fn catalog(builder: *CatalogBuilder) bool {
     const set = fc.FcFontList(loaded.config, pattern, objects) orelse return false;
     defer fc.FcFontSetDestroy(set);
     const count: usize = @intCast(@max(set.nfont, 0));
-    for (set.fonts[0..count]) |font| {
+    const fonts = set.fonts orelse return true;
+    for (fonts[0..count]) |font| {
         var family: ?[*:0]const u8 = null;
         if (fc.FcPatternGetString(font, "family", 0, &family) != FC_RESULT_MATCH) continue;
         var spacing: c_int = 0;
@@ -819,6 +823,23 @@ test "gui system font linux: the strike nearest from above serves the size" {
     try std.testing.expectEqual(1, nearest_strike(&face, 400).?.index);
     face.num_fixed_sizes = 0;
     try std.testing.expectEqual(null, nearest_strike(&face, 20));
+}
+test "gui system font linux: nearest_strike ignores non-positive y_ppem entries" {
+    const zero_sizes = [_]FtBitmapSize{
+        .{ .height = 0, .width = 0, .size = 0, .x_ppem = 0, .y_ppem = 0 },
+        .{ .height = 0, .width = 0, .size = 0, .x_ppem = 0, .y_ppem = -64 },
+    };
+    var face = std.mem.zeroes(FtFace);
+    face.num_fixed_sizes = zero_sizes.len;
+    face.available_sizes = &zero_sizes;
+    try std.testing.expectEqual(null, nearest_strike(&face, 20));
+    const mixed = [_]FtBitmapSize{
+        .{ .height = 0, .width = 0, .size = 0, .x_ppem = 0, .y_ppem = 0 },
+        .{ .height = 0, .width = 0, .size = 0, .x_ppem = 0, .y_ppem = 32 * 64 },
+    };
+    face.num_fixed_sizes = mixed.len;
+    face.available_sizes = &mixed;
+    try std.testing.expectEqual(@as(c_int, 1), nearest_strike(&face, 20).?.index);
 }
 
 test "gui system font linux: weights, tags and channel order" {

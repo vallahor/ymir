@@ -403,6 +403,21 @@ pub const Paragraph = struct {
                 paragraph.run_ends[last_run],
             );
         }
+        // I1, I2: run after all isolating run sequences finish W1-W7/N0-N2 so X10 sos/eos
+        // read the original explicit levels.
+        for (order) |index| {
+            const even = paragraph.levels[index] % 2 == 0;
+            switch (paragraph.types[index]) {
+                .r => if (even) {
+                    paragraph.levels[index] += 1;
+                },
+                .an, .en => paragraph.levels[index] += if (even) 2 else 1,
+                .l => if (!even) {
+                    paragraph.levels[index] += 1;
+                },
+                else => {},
+            }
+        }
         var previous = paragraph.base_level();
         for (0..count) |index| {
             if (paragraph.types[index] == .bn) {
@@ -413,8 +428,8 @@ pub const Paragraph = struct {
         }
     }
 
-    /// The weak (W1 to W7), neutral (N0 to N2) and implicit (I1, I2) rules on the sequence in
-    /// `sequence[0..length]`, which starts at `order[first]` and ends before `order[end]`.
+    /// The weak (W1 to W7) and neutral (N0 to N2) rules on the sequence in `sequence[0..length]`,
+    /// which starts at `order[first]` and ends before `order[end]`.
     fn resolve_sequence(paragraph: *Paragraph, length: u32, first: u32, end: u32) void {
         assert(length > 0);
         const sequence = paragraph.sequence[0..length];
@@ -518,20 +533,6 @@ pub const Paragraph = struct {
             const resolved = if (before == after) before else embedding;
             for (sequence[position..stop]) |index| types[index] = resolved;
             position = stop;
-        }
-        // I1, I2.
-        for (sequence) |index| {
-            const even = paragraph.levels[index] % 2 == 0;
-            switch (types[index]) {
-                .r => if (even) {
-                    paragraph.levels[index] += 1;
-                },
-                .an, .en => paragraph.levels[index] += if (even) 2 else 1,
-                .l => if (!even) {
-                    paragraph.levels[index] += 1;
-                },
-                else => {},
-            }
         }
     }
 
@@ -989,4 +990,14 @@ test "ymui bidi: a paragraph past the limit is an error" {
     defer gpa.free(text);
     for (0..CODEPOINTS_MAX + 1) |index| @memcpy(text[index * 2 ..][0..2], "א");
     try std.testing.expectError(error.TooLong, paragraph.resolve(text, .auto));
+}
+test "ymui bidi: X10 sos uses explicit levels before I1/I2 resolution" {
+    const gpa = std.testing.allocator;
+    const paragraph = try gpa.create(Paragraph);
+    defer gpa.destroy(paragraph);
+    paragraph.* = .empty;
+    const text = "a א1\u{202b}!a\u{202c}";
+    try paragraph.resolve(text, .auto);
+    const bang = std.mem.findScalar(u8, text, '!').?;
+    try std.testing.expectEqual(@as(u8, 1), paragraph.level_at(@intCast(bang)));
 }
