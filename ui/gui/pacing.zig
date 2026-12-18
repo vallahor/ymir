@@ -3,8 +3,45 @@ const std = @import("std");
 const ymui = @import("ymui");
 const Schedule = ymui.renderer.Schedule;
 const frame_stats = @import("frame_stats.zig");
+const power = @import("power.zig");
+pub const PowerSource = power.PowerSource;
 
 pub const Visibility = enum { focused, background, hidden };
+
+/// What the OS shows of the window. Only a `.visible` window builds and presents frames.
+pub const WindowState = enum(u8) { visible, occluded, minimized, hidden };
+
+/// The OS window events that change `WindowState`, decoded once from SDL in the window.
+pub const WindowEvent = enum(u8) { shown, hidden, exposed, occluded, minimized, restored };
+
+pub fn next_window_state(state: WindowState, event: WindowEvent) WindowState {
+    return switch (event) {
+        .hidden => .hidden,
+        .minimized => .minimized,
+        // A minimized or hidden window that is also covered stays minimized or hidden.
+        .occluded => if (state == .visible) .occluded else state,
+        .shown, .exposed, .restored => .visible,
+    };
+}
+
+/// An occluded, minimized or hidden window draws nothing: no frame, no present.
+pub fn visibility_of(state: WindowState, focused: bool) Visibility {
+    return switch (state) {
+        .visible => if (focused) .focused else .background,
+        .occluded, .minimized, .hidden => .hidden,
+    };
+}
+
+/// The least time between two frames that only decorative timers cause (spinners, blinks).
+/// On AC the display refresh paces them; on battery 30 Hz, in low-power mode 15 Hz. Input,
+/// host messages and forced frames never wait for it.
+pub fn decorative_interval_ms(source: PowerSource) u64 {
+    return switch (source) {
+        .ac, .unknown => 0,
+        .battery => 1000 / 30,
+        .low_power => 1000 / 15,
+    };
+}
 pub const Activity = enum { active, idle };
 const BACKGROUND_INTERVAL_MS = 33;
 /// Unfocused idle window redraw floor (4 Hz) to keep background CPU near zero.
@@ -115,6 +152,30 @@ pub fn delay_for_refresh(
     pending: Pending,
     refresh_ms: u64,
 ) ?u32 {
+    return delay_for_power(
+        visibility,
+        activity,
+        last_present_ms,
+        now_ms,
+        schedule,
+        pending,
+        refresh_ms,
+        .ac,
+    );
+}
+
+/// `delay_for_refresh` on the power source: frames that only decorative timers cause wait
+/// `decorative_interval_ms(source)` after the last present.
+pub fn delay_for_power(
+    visibility: Visibility,
+    activity: Activity,
+    last_present_ms: ?u64,
+    now_ms: u64,
+    schedule: Schedule,
+    pending: Pending,
+    refresh_ms: u64,
+    source: PowerSource,
+) ?u32 {
     if (visibility == .hidden) return null;
     const host_interval = std.math.clamp(refresh_ms, REFRESH_MIN_MS, REFRESH_MAX_MS);
     const timer = schedule.timeout_ms(now_ms);
@@ -125,7 +186,10 @@ pub fn delay_for_refresh(
             timer orelse @as(u32, @intCast(host_interval)),
             since_present(last_present_ms, now_ms, host_interval),
         ),
-        .none => timer orelse return null,
+        .none => @max(
+            timer orelse return null,
+            since_present(last_present_ms, now_ms, decorative_interval_ms(source)),
+        ),
     };
     if (visibility == .focused) return work;
     const interval: u64 = switch (activity) {
@@ -134,6 +198,26 @@ pub fn delay_for_refresh(
     };
     return @max(work, since_present(last_present_ms, now_ms, interval));
 }
+fn focused_delay(
+    last_present_ms: ?u64,
+    now_ms: u64,
+    schedule: Schedule,
+    pending: Pending,
+    refresh_ms: u64,
+    source: PowerSource,
+) ?u32 {
+    return delay_for_power(
+        .focused,
+        .active,
+        last_present_ms,
+        now_ms,
+        schedule,
+        pending,
+        refresh_ms,
+        source,
+    );
+}
+
 fn since_present(last_present_ms: ?u64, now_ms: u64, interval_ms: u64) u32 {
     const last = last_present_ms orelse return 0;
     const remaining = (last +| interval_ms) -| now_ms;
@@ -240,4 +324,55 @@ test "window pacing: dynamic display refresh clamps to 4..16 ms and keeps 33 ms 
     try expect(@as(?u64, 108), fast.wake_at_ms);
     const slow = Schedule.after_frame_interval(&frame_refresh, 100, refresh_ms_for_hz(60.0));
     try expect(@as(?u64, 116), slow.wake_at_ms);
+}
+
+test "window pacing: an occluded, minimized or hidden window draws no frame until shown" {
+    const expect = std.testing.expectEqual;
+    const timer: Schedule = .{ .wake_at_ms = 120 };
+    const events = [_]WindowEvent{ .occluded, .minimized, .hidden };
+    for (events) |event| {
+        const state = next_window_state(.visible, event);
+        try std.testing.expect(state != .visible);
+        const visibility = visibility_of(state, true);
+        try expect(Visibility.hidden, visibility);
+        // Input, host deltas, forced frames and timers: 0 frames while not visible.
+        try expect(@as(?u32, null), delay(visibility, 0, 200, .{ .input = true }, .now));
+        try expect(@as(?u32, null), delay(visibility, 0, 200, timer, .host));
+        try expect(@as(?u32, null), delay(visibility, 0, 200, timer, .none));
+    }
+    // Covered while minimized stays minimized; an expose or a restore draws at once.
+    try expect(WindowState.minimized, next_window_state(.minimized, .occluded));
+    try expect(WindowState.visible, next_window_state(.occluded, .exposed));
+    try expect(WindowState.visible, next_window_state(.minimized, .restored));
+    try expect(WindowState.visible, next_window_state(.hidden, .shown));
+    const shown = visibility_of(next_window_state(.occluded, .exposed), true);
+    try expect(@as(?u32, 0), delay(shown, 0, 200, .{}, .now));
+    try expect(Visibility.background, visibility_of(.visible, false));
+}
+
+test "window pacing: an idle focused window waits for an event, with no timeout" {
+    const expect = std.testing.expectEqual;
+    // No input, no host work and no timer: no wakeup at all, on every power source.
+    for ([_]PowerSource{ .ac, .battery, .low_power, .unknown }) |source| {
+        try expect(@as(?u32, null), focused_delay(0, 5_000, .{}, .none, 16, source));
+    }
+    // A slow decorative timer keeps its own deadline: one wakeup per second, not more.
+    const slow: Schedule = .{ .wake_at_ms = 6_000 };
+    try expect(@as(?u32, 1_000), focused_delay(4_990, 5_000, slow, .none, 16, .ac));
+}
+
+test "window pacing: battery and low power slow decorative timers, not input" {
+    const expect = std.testing.expectEqual;
+    try expect(@as(u64, 0), decorative_interval_ms(.ac));
+    try expect(@as(u64, 33), decorative_interval_ms(.battery));
+    try expect(@as(u64, 66), decorative_interval_ms(.low_power));
+    // A 60 Hz spinner tick, due now, 1 ms after the last present.
+    const tick: Schedule = .{ .wake_at_ms = 101 };
+    try expect(@as(?u32, 0), focused_delay(100, 101, tick, .none, 16, .ac));
+    try expect(@as(?u32, 32), focused_delay(100, 101, tick, .none, 16, .battery));
+    try expect(@as(?u32, 65), focused_delay(100, 101, tick, .none, 16, .low_power));
+    // Input and forced frames draw at once on every source.
+    const input: Schedule = .{ .input = true };
+    try expect(@as(?u32, 0), focused_delay(100, 101, input, .none, 16, .low_power));
+    try expect(@as(?u32, 0), focused_delay(100, 101, .{}, .now, 16, .low_power));
 }

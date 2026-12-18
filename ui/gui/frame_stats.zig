@@ -281,7 +281,7 @@ test "gui frame stats: idle wakes are not builds or presents" {
 pub fn atlas_use(atlas: *const font.Atlas) AtlasUse {
     return .{
         .entries = atlas.entries.count(),
-        .rows = @as(u32, atlas.shelf_y) + atlas.shelf_height,
+        .rows = atlas.rows_used(),
         .resets = atlas.resets,
         .misses = atlas.misses,
     };

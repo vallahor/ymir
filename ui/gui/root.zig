@@ -25,6 +25,7 @@ pub const headless_fixture = @import("headless_fixture.zig");
 pub const system_font = @import("system_font.zig");
 pub const memory_pressure = @import("memory_pressure.zig");
 pub const pacing = @import("pacing.zig");
+pub const power = @import("power.zig");
 pub const process_metrics = @import("process_metrics.zig");
 pub const perf_hud = @import("perf_hud.zig");
 pub const apple_speech = @import("apple_speech.zig");
@@ -50,6 +51,7 @@ test {
     _ = headless_agent;
     _ = headless_fixture;
     _ = @import("pacing.zig");
+    _ = @import("power.zig");
     _ = @import("scroll.zig");
     _ = @import("scroll_hint.zig");
     _ = @import("damage.zig");

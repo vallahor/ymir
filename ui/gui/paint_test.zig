@@ -1236,10 +1236,13 @@ const LateBackend = struct {
     pub const Error = error{ OutOfMemory, InjectedFailure };
 
     fn init() !LateBackend {
-        const texture = try gpa.alloc(u8, font.ATLAS_SIDE * font.ATLAS_SIDE);
+        // One texture per coverage page, one after another.
+        const texture = try gpa.alloc(u8, PAGE_BYTES * font.ATLAS_PAGES_MAX);
         @memset(texture, 0);
         return .{ .texture = texture };
     }
+
+    const PAGE_BYTES = font.ATLAS_SIDE * font.ATLAS_SIDE;
 
     fn deinit(b: *LateBackend) void {
         b.queued.deinit(gpa);
@@ -1249,7 +1252,8 @@ const LateBackend = struct {
     fn sum_of(b: *const LateBackend, area: font.Area) u64 {
         var sum: u64 = 0;
         for (0..area.height) |row| {
-            const start = (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
+            const start = @as(usize, area.page) * PAGE_BYTES +
+                (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
             for (b.texture[start..][0..area.width]) |pixel| sum += pixel;
         }
         return sum;
@@ -1262,9 +1266,14 @@ const LateBackend = struct {
         if (b.fail == .upload) return error.InjectedFailure;
         b.uploads += 1;
         b.last_upload = area;
+        const pixels = atlas.page_pixels(area.page);
+        const page_start = @as(usize, area.page) * PAGE_BYTES;
         for (0..area.height) |row| {
             const start = (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
-            @memcpy(b.texture[start..][0..area.width], atlas.pixels[start..][0..area.width]);
+            @memcpy(
+                b.texture[page_start + start ..][0..area.width],
+                pixels[start..][0..area.width],
+            );
         }
     }
 
@@ -1288,9 +1297,15 @@ fn expect_upload_retry(failure: LateBackend.Failure) !void {
     defer backend.deinit();
     const radius = font.RADIUS_PIXELS_MAX;
     if (failure == .flush) {
-        // Fill the shelves with rings: the disc below will reset the atlas during paint.
+        // Fill the shelves of every page with rings: the disc below takes the least recently
+        // used page during paint, and that page changes at issued coordinates.
         const slots = font.ATLAS_SIDE / (2 * radius + 1);
-        for (0..slots * slots) |i| _ = fixture.atlas.ring(radius, @intCast(i + 1));
+        for (0..slots * slots * font.ATLAS_PAGES_MAX) |i| {
+            _ = fixture.atlas.ring(radius, @intCast(i + 1));
+        }
+        try std.testing.expectEqual(0, fixture.atlas.page_evictions);
+        // The pages are on the texture already.
+        while (fixture.atlas.take_dirty()) |_| {}
         @memset(backend.texture, 99); // Even unused texture pixels must be cleared on retry.
     }
     const commands = [_]Command{.{
@@ -1314,8 +1329,14 @@ fn expect_upload_retry(failure: LateBackend.Failure) !void {
     const side = if (failure == .flush) @as(u16, font.ATLAS_SIDE) else 2 * radius;
     const expected: font.Area = .{ .width = side, .height = side };
     try std.testing.expectEqual(@as(?font.Area, expected), backend.last_upload);
-    try std.testing.expectEqualSlices(u8, fixture.atlas.pixels, backend.texture);
-    try std.testing.expectEqual(null, fixture.atlas.dirty);
+    try std.testing.expectEqualSlices(
+        u8,
+        fixture.atlas.pixels,
+        backend.texture[0..LateBackend.PAGE_BYTES],
+    );
+    try std.testing.expectEqual(null, fixture.atlas.next_dirty());
+    if (failure == .flush) try std.testing.expectEqual(1, fixture.atlas.page_evictions);
+    try std.testing.expectEqual(0, fixture.atlas.resets);
     if (failure == .flush) try std.testing.expectEqual(2, backend.flushes);
 }
 
@@ -1374,9 +1395,12 @@ test "gui paint: a frame with more glyphs than the atlas holds draws each one fr
     // The end of the frame draws what is left.
     try backend.flush();
     try std.testing.expect(backend.images > font.ENTRIES_MAX);
-    try std.testing.expect(fixture.atlas.resets >= 1);
-    // A flush before each upload of an empty atlas, and the end's.
-    try std.testing.expectEqual(fixture.atlas.resets + 1, backend.flushes);
+    // Full pages give up their entries one page at a time: the atlas never starts empty.
+    try std.testing.expectEqual(0, fixture.atlas.resets);
+    try std.testing.expect(fixture.atlas.page_evictions >= 1);
+    // A flush before each upload after evictions (several can share one), and the end's.
+    try std.testing.expect(backend.flushes >= 2);
+    try std.testing.expect(backend.flushes <= fixture.atlas.page_evictions + 1);
     try std.testing.expectEqual(0, backend.wrong);
 }
 
@@ -1457,14 +1481,18 @@ test "gui paint: text run batches atlas upload and flushes cleanly on mid-run re
         }
     }
     try std.testing.expectEqual(@as(u32, 0), fixture_reset.atlas.resets);
+    // The pages are on the texture already.
+    while (fixture_reset.atlas.take_dirty()) |_| {}
 
-    // Paint the 20-glyph run: it hits ENTRIES_MAX mid-run, resets, flushes prior images, and
-    // re-resolves all 20 glyphs into generation 1 with a single reset upload.
+    // Paint the 20-glyph run: it hits ENTRIES_MAX mid-run, the least recently used page gives
+    // up its entries, prior images flush, and all 20 glyphs re-resolve before one upload of
+    // the emptied page (and of the page the run lands on, when that is another).
     try paint.paint(&single_frame, &backend_reset, fixture_reset.resources(), scale_of(1), RED);
     try backend_reset.flush();
-    try std.testing.expectEqual(@as(u32, 1), fixture_reset.atlas.resets);
+    try std.testing.expectEqual(@as(u32, 0), fixture_reset.atlas.resets);
+    try std.testing.expectEqual(@as(u32, 1), fixture_reset.atlas.page_evictions);
     try std.testing.expectEqual(@as(u32, 2), backend_reset.flushes);
-    try std.testing.expectEqual(@as(u32, 2), backend_reset.uploads);
+    try std.testing.expect(backend_reset.uploads >= 2 and backend_reset.uploads <= 3);
     try std.testing.expectEqual(@as(u32, prior_text.len + sample.len), backend_reset.images);
     try std.testing.expectEqual(@as(u32, 0), backend_reset.wrong);
 }

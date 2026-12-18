@@ -123,13 +123,16 @@ fn sequence(cached: bool, captures: *Captures) !Frames {
         if (i == SCALE_FRAME) renderer.scale.ui = 1.25;
         if (i == FONT_RESET_FRAME) renderer.fonts.roles.set(.ui, .{ .face = .mono, .size = 18 });
         const resets = renderer.atlas.resets;
+        const evictions = renderer.atlas.page_evictions;
         if (i == ATLAS_RESET_FRAME) {
-            // Distinct large masks exhaust the real atlas shelves. No font setting changes.
+            // Distinct large masks fill every real atlas page: the least recently used page
+            // gives up its entries, and the atlas does not start empty. No font setting changes.
             for (1..128) |width| {
                 _ = renderer.atlas.ring(128, @intCast(width));
-                if (renderer.atlas.resets != resets) break;
+                if (renderer.atlas.page_evictions != evictions) break;
             }
-            try testing.expectEqual(resets + 1, renderer.atlas.resets);
+            try testing.expectEqual(evictions + 1, renderer.atlas.page_evictions);
+            try testing.expectEqual(resets, renderer.atlas.resets);
         }
         renderer.sample = .{};
         probe.counts = .{};

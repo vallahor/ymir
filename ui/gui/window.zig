@@ -33,6 +33,7 @@ const ToastShape = @import("toast_shadow.zig").Shape;
 const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
+const power = @import("power.zig");
 const memory_pressure = @import("memory_pressure.zig");
 const perf_hud = @import("perf_hud.zig");
 const process_metrics = @import("process_metrics.zig");
@@ -125,10 +126,11 @@ pub const Renderer = struct {
     window: *c.SDL_Window,
     sdl_renderer: *c.SDL_Renderer,
     fonts: font.Fonts,
-    /// The glyphs and the corner masks; `atlas_texture` has its pixels as white with the
+    /// The glyphs and the corner masks; each page texture has its pixels as white with the
     /// coverage as alpha.
     atlas: font.Atlas,
-    atlas_texture: *c.SDL_Texture,
+    /// One texture per coverage page: page 0 at init, the others on their first upload.
+    atlas_textures: [font.ATLAS_PAGES_MAX]?*c.SDL_Texture,
     /// Dedicated RGBA32 texture for color emoji, created lazily on first color glyph upload.
     color_atlas_texture: ?*c.SDL_Texture = null,
     gpu_shapes: GpuShapes = .{},
@@ -205,6 +207,12 @@ pub const Renderer = struct {
     motion_all: bool = true,
     motion_mods: ymui.event.Modifiers = .none,
     expose_pending: bool = false,
+    /// What the OS shows of the window, from its show, hide, expose, occlude, minimize and
+    /// restore events. Only a `.visible` window builds and presents frames.
+    window_state: pacing.WindowState = .visible,
+    /// The power source from the last probe (`power.PROBE_INTERVAL_MS`), and when it ran.
+    power_source: power.PowerSource = .unknown,
+    power_probe_ms: ?u64 = null,
     dictation_key_released: bool = false,
     wait_events: u32 = 0,
     /// The content is under a transparent title bar (`titlebar.zig`). SDL's hit test then
@@ -286,8 +294,9 @@ pub const Renderer = struct {
         errdefer shapes.deinit();
         const wake_type = c.SDL_RegisterEvents(3);
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
-        const atlas_texture = try create_atlas_texture(sdl_renderer);
-        errdefer c.SDL_DestroyTexture(atlas_texture);
+        var atlas_textures: [font.ATLAS_PAGES_MAX]?*c.SDL_Texture = @splat(null);
+        atlas_textures[0] = try create_atlas_texture(sdl_renderer);
+        errdefer c.SDL_DestroyTexture(atlas_textures[0].?);
         atlas.request_full_upload();
         var placed_runs: paint.PlacedRunCache = try .init(gpa);
         errdefer placed_runs.deinit(gpa);
@@ -318,7 +327,7 @@ pub const Renderer = struct {
             .sdl_renderer = sdl_renderer,
             .fonts = fonts,
             .atlas = atlas,
-            .atlas_texture = atlas_texture,
+            .atlas_textures = atlas_textures,
             .gpu_shapes = shapes,
             .upload_buffer = upload_buffer,
             .scale = options.display.scaled(.{
@@ -410,7 +419,9 @@ pub const Renderer = struct {
         r.para_cache.deinit(r.gpa);
         r.images.deinit(r.gpa);
         if (r.color_atlas_texture) |tex| c.SDL_DestroyTexture(tex);
-        c.SDL_DestroyTexture(r.atlas_texture);
+        for (r.atlas_textures) |texture| {
+            if (texture) |tex| c.SDL_DestroyTexture(tex);
+        }
         r.atlas.deinit(r.gpa);
         r.fonts.deinit();
         r.gpa.free(r.upload_buffer);
@@ -424,8 +435,11 @@ pub const Renderer = struct {
     /// The GPU lost its textures: a new atlas texture gets the whole atlas at the next draw.
     fn renew_atlas_texture(r: *Renderer) Error!void {
         const texture = try create_atlas_texture(r.sdl_renderer);
-        c.SDL_DestroyTexture(r.atlas_texture);
-        r.atlas_texture = texture;
+        for (&r.atlas_textures) |*slot| {
+            if (slot.*) |tex| c.SDL_DestroyTexture(tex);
+            slot.* = null;
+        }
+        r.atlas_textures[0] = texture;
         if (r.color_atlas_texture) |tex| {
             c.SDL_DestroyTexture(tex);
             r.color_atlas_texture = null;
@@ -849,7 +863,7 @@ pub const Renderer = struct {
         var backend: Backend = .{
             .calls = if (r.observing) &r.sample.calls else null,
             .renderer = r.sdl_renderer,
-            .atlas = r.atlas_texture,
+            .atlas = &r.atlas_textures,
             .color_atlas = &r.color_atlas_texture,
             .gpu_shapes = &r.gpu_shapes,
             .shadow_painter = &r.shadow_painter,
@@ -1394,8 +1408,11 @@ pub const Renderer = struct {
         defer c.SDL_DestroyRenderer(software);
         if (!c.SDL_SetRenderDrawBlendMode(software, c.SDL_BLENDMODE_BLEND))
             return sdl_error("SDL_SetRenderDrawBlendMode");
-        const texture = try create_atlas_texture(software);
-        defer c.SDL_DestroyTexture(texture);
+        var textures: [font.ATLAS_PAGES_MAX]?*c.SDL_Texture = @splat(null);
+        textures[0] = try create_atlas_texture(software);
+        defer for (textures) |texture| {
+            if (texture) |tex| c.SDL_DestroyTexture(tex);
+        };
         var color_texture: ?*c.SDL_Texture = null;
         defer if (color_texture) |tex| c.SDL_DestroyTexture(tex);
         var atlas: font.Atlas = try .init(r.gpa);
@@ -1403,7 +1420,7 @@ pub const Renderer = struct {
         atlas.request_full_upload();
         var backend: Backend = .{
             .renderer = software,
-            .atlas = texture,
+            .atlas = &textures,
             .color_atlas = &color_texture,
             .upload_buffer = r.upload_buffer,
             .calls = null,
@@ -1493,8 +1510,29 @@ pub const Renderer = struct {
     pub fn window_visibility(r: *const Renderer) pacing.Visibility {
         if (r.surface != null) return .focused;
         const flags = c.SDL_GetWindowFlags(r.window);
-        if (flags & (c.SDL_WINDOW_HIDDEN | c.SDL_WINDOW_MINIMIZED) != 0) return .hidden;
-        return if (flags & c.SDL_WINDOW_INPUT_FOCUS == 0) .background else .focused;
+        // The flags agree with the events; they also hold the state before the first event.
+        const state: pacing.WindowState = if (flags & c.SDL_WINDOW_HIDDEN != 0)
+            .hidden
+        else if (flags & c.SDL_WINDOW_MINIMIZED != 0)
+            .minimized
+        else if (flags & c.SDL_WINDOW_OCCLUDED != 0)
+            .occluded
+        else
+            r.window_state;
+        return pacing.visibility_of(state, flags & c.SDL_WINDOW_INPUT_FOCUS != 0);
+    }
+
+    /// The power source, probed again at most once per `power.PROBE_INTERVAL_MS`. A headless
+    /// window keeps `.unknown`: its frames do not depend on the machine.
+    fn power_now(r: *Renderer) power.PowerSource {
+        if (r.surface != null) return .unknown;
+        const now = r.now_ms();
+        if (r.power_probe_ms) |last| {
+            if (now -| last < power.PROBE_INTERVAL_MS) return r.power_source;
+        }
+        r.power_source = power.probe(r.io);
+        r.power_probe_ms = now;
+        return r.power_source;
     }
 
     pub fn frame_delay(
@@ -1502,15 +1540,7 @@ pub const Renderer = struct {
         schedule: ymui.renderer.Schedule,
         pending: pacing.Pending,
     ) ?u32 {
-        return pacing.delay_for_refresh(
-            r.window_visibility(),
-            .active,
-            r.last_present_ms,
-            r.now_ms(),
-            schedule,
-            pending,
-            r.refresh_ms,
-        );
+        return r.frame_delay_with_activity(schedule, pending, .active);
     }
 
     pub fn frame_delay_with_activity(
@@ -1519,7 +1549,7 @@ pub const Renderer = struct {
         pending: pacing.Pending,
         activity: pacing.Activity,
     ) ?u32 {
-        return pacing.delay_for_refresh(
+        return pacing.delay_for_power(
             r.window_visibility(),
             activity,
             r.last_present_ms,
@@ -1527,6 +1557,7 @@ pub const Renderer = struct {
             schedule,
             pending,
             r.refresh_ms,
+            r.power_now(),
         );
     }
     /// Waits for SDL events, one of `handles` (at most one: the host socket) or the timeout
@@ -1656,6 +1687,15 @@ pub const Renderer = struct {
                 .source = .file_picker,
             } });
             return false;
+        }
+        if (window_event_of(sdl_event.type)) |event| {
+            const before = r.window_state;
+            r.window_state = pacing.next_window_state(before, event);
+            // Back from occluded: a full frame at once. Shown and restored add one below.
+            if (before != .visible and r.window_state == .visible and event == .exposed) {
+                r.expose_pending = true;
+                try r.append_size();
+            }
         }
         switch (sdl_event.type) {
             c.SDL_EVENT_WINDOW_SHOWN, c.SDL_EVENT_WINDOW_RESTORED => {
@@ -1918,6 +1958,19 @@ pub const Renderer = struct {
     }
 };
 
+/// The window state event of an SDL event type, or null for any other event.
+fn window_event_of(event_type: u32) ?pacing.WindowEvent {
+    return switch (event_type) {
+        c.SDL_EVENT_WINDOW_SHOWN => .shown,
+        c.SDL_EVENT_WINDOW_HIDDEN => .hidden,
+        c.SDL_EVENT_WINDOW_EXPOSED => .exposed,
+        c.SDL_EVENT_WINDOW_OCCLUDED => .occluded,
+        c.SDL_EVENT_WINDOW_MINIMIZED => .minimized,
+        c.SDL_EVENT_WINDOW_RESTORED => .restored,
+        else => null,
+    };
+}
+
 /// The atlas texture: RGBA with straight alpha, drawn one to one, so the nearest sample is
 /// exact.
 fn create_atlas_texture(renderer: *c.SDL_Renderer) Error!*c.SDL_Texture {
@@ -1981,11 +2034,12 @@ fn system_cursor(shape: PointerShape) c.SDL_SystemCursor {
 /// The painter's backend on the SDL renderer, in physical pixels (render scale 1).
 const Backend = struct {
     renderer: *c.SDL_Renderer,
-    atlas: *c.SDL_Texture,
+    /// The coverage page textures; a null page gets its texture on its first upload.
+    atlas: *[font.ATLAS_PAGES_MAX]?*c.SDL_Texture,
     color_atlas: *?*c.SDL_Texture,
     upload_buffer: []u8,
-    /// The color and alpha mod of the atlas texture now.
-    tint: ?Rgba = null,
+    /// The color and alpha mod of each coverage page texture now.
+    tints: [font.ATLAS_PAGES_MAX]?Rgba = @splat(null),
     /// The alpha mod of the color-emoji atlas texture now (RGB mod stays 255).
     color_tint_alpha: ?u8 = null,
     gpu_shapes: ?*GpuShapes = null,
@@ -2189,26 +2243,36 @@ const Backend = struct {
             .alpha => {
                 assert(area.x + area.width <= font.ATLAS_SIDE and
                     area.y + area.height <= font.ATLAS_SIDE);
-                const pitch = @as(usize, area.width) * 4;
+                const created = b.atlas[area.page] == null;
+                const texture = b.atlas[area.page] orelse blk: {
+                    const tex = try create_atlas_texture(b.renderer);
+                    b.atlas[area.page] = tex;
+                    b.tints[area.page] = null;
+                    break :blk tex;
+                };
+                // A new texture has undefined pixels: it takes the whole page.
+                const upload_area = if (created) font.Atlas.full_page(area.page) else area;
+                const pixels = atlas.page_pixels(area.page);
+                const pitch = @as(usize, upload_area.width) * 4;
                 var row: u16 = 0;
                 for (0..font.ATLAS_SIDE) |_| {
-                    if (row >= area.height) break;
-                    const rows: u16 = @min(UPLOAD_ROWS, area.height - row);
+                    if (row >= upload_area.height) break;
+                    const rows: u16 = @min(UPLOAD_ROWS, upload_area.height - row);
                     for (0..rows) |index| {
-                        const start =
-                            (@as(usize, area.y) + row + index) * font.ATLAS_SIDE + area.x;
+                        const start = (@as(usize, upload_area.y) + row + index) * font.ATLAS_SIDE +
+                            upload_area.x;
                         const out = b.upload_buffer[index * pitch ..][0..pitch];
-                        for (atlas.pixels[start..][0..area.width], 0..) |coverage, column| {
+                        for (pixels[start..][0..upload_area.width], 0..) |coverage, column| {
                             out[column * 4 ..][0..4].* = .{ 0xff, 0xff, 0xff, coverage };
                         }
                     }
                     const rect: c.SDL_Rect = .{
-                        .x = area.x,
-                        .y = area.y + row,
-                        .w = area.width,
+                        .x = upload_area.x,
+                        .y = upload_area.y + row,
+                        .w = upload_area.width,
                         .h = rows,
                     };
-                    if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch)))
+                    if (!c.SDL_UpdateTexture(texture, &rect, b.upload_buffer.ptr, @intCast(pitch)))
                         return sdl_error("SDL_UpdateTexture");
                     if (b.calls) |calls| {
                         calls.upload += 1;
@@ -2357,14 +2421,15 @@ const Backend = struct {
         c.SDL_DestroyTexture(@ptrCast(@alignCast(handle)));
     }
 
-    fn atlas_tint(b: *Backend, rgba: Rgba) Backend.Error!void {
-        if (std.meta.eql(b.tint, rgba)) return;
-        if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b))
+    fn atlas_tint(b: *Backend, page: u8, rgba: Rgba) Backend.Error!void {
+        if (std.meta.eql(b.tints[page], rgba)) return;
+        const texture = b.atlas[page].?;
+        if (!c.SDL_SetTextureColorMod(texture, rgba.r, rgba.g, rgba.b))
             return sdl_error("SDL_SetTextureColorMod");
-        if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
+        if (!c.SDL_SetTextureAlphaMod(texture, rgba.a))
             return sdl_error("SDL_SetTextureAlphaMod");
         if (b.calls) |calls| calls.tint += 2;
-        b.tint = rgba;
+        b.tints[page] = rgba;
     }
 
     fn color_atlas_tint(b: *Backend, texture: *c.SDL_Texture, alpha: u8) Backend.Error!void {
@@ -2386,9 +2451,12 @@ const Backend = struct {
         var start: usize = 0;
         while (start < items.len) {
             const kind = items[start].area.kind;
+            const page = items[start].area.page;
             var end = start + 1;
-            while (end < items.len and items[end].area.kind == kind) : (end += 1) {}
-            try b.draw_glyph_run(items[start..end], kind, rgba);
+            while (end < items.len and items[end].area.kind == kind and
+                items[end].area.page == page) : (end += 1)
+            {}
+            try b.draw_glyph_run(items[start..end], kind, page, rgba);
             start = end;
         }
     }
@@ -2397,10 +2465,11 @@ const Backend = struct {
         b: *Backend,
         items: []const paint.Glyph,
         kind: font.AtlasKind,
+        page: u8,
         rgba: Rgba,
     ) Backend.Error!void {
         const texture: *c.SDL_Texture = switch (kind) {
-            .alpha => b.atlas,
+            .alpha => b.atlas[page] orelse return,
             .color => b.color_atlas.* orelse return,
         };
         const side: f32 = switch (kind) {
@@ -2412,7 +2481,7 @@ const Backend = struct {
         // so that the cached tint stays in sync on every renderer.
         const tint: c.SDL_FColor = switch (kind) {
             .alpha => blk: {
-                try b.atlas_tint(rgba);
+                try b.atlas_tint(page, rgba);
                 break :blk .{
                     .r = @as(f32, @floatFromInt(rgba.r)) / 255.0,
                     .g = @as(f32, @floatFromInt(rgba.g)) / 255.0,
@@ -2474,8 +2543,9 @@ const Backend = struct {
     pub fn image(b: *Backend, source: font.Area, target: PixelRect, rgba: Rgba) Backend.Error!void {
         const texture: *c.SDL_Texture = switch (source.kind) {
             .alpha => blk: {
-                try b.atlas_tint(rgba);
-                break :blk b.atlas;
+                const tex = b.atlas[source.page] orelse return;
+                try b.atlas_tint(source.page, rgba);
+                break :blk tex;
             },
             .color => blk: {
                 const tex = b.color_atlas.* orelse return;

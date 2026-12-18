@@ -316,6 +316,7 @@ fn crop(source: Area, target: Rect, ink: Rect) Area {
         .width = @intCast(ink.width),
         .height = @intCast(ink.height),
         .kind = source.kind,
+        .page = source.page,
     };
 }
 

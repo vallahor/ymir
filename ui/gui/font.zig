@@ -59,11 +59,14 @@ pub const PIXELS_MIN = 6;
 pub const PIXELS_MAX = 160;
 /// The codepoints one run walks: a longer text is cut, in the measure and the paint alike.
 pub const RUN_CODEPOINTS_MAX = 4096;
-/// The side of the atlas bitmap, in pixels: one coverage byte each, 4 MiB.
-pub const ATLAS_SIDE = 2048;
+/// The side of one coverage page of the atlas, in pixels: one coverage byte each, 1 MiB.
+pub const ATLAS_SIDE = 1024;
+/// The coverage pages the atlas grows to. When all are full, the least recently used page
+/// gives up its entries; the other pages keep theirs.
+pub const ATLAS_PAGES_MAX = 8;
 /// The side of the RGBA32 color-emoji atlas bitmap, in pixels: 4 bytes each, 1 MiB.
 pub const COLOR_ATLAS_SIDE = 512;
-/// The entries the atlas holds. Past it, or when the bitmap is full, the atlas starts empty.
+/// The entries the atlas holds. Past it, the least recently used page gives up its entries.
 pub const ENTRIES_MAX = 16384;
 /// The largest corner radius of a mask, in physical pixels.
 pub const RADIUS_PIXELS_MAX = 128;
@@ -88,6 +91,8 @@ comptime {
     assert(GLYPH_SIDE_MAX + PADDING <= ATLAS_SIDE);
     assert(COLOR_GLYPH_SIDE_MAX + PADDING <= COLOR_ATLAS_SIDE);
     assert(2 * RADIUS_PIXELS_MAX + PADDING <= ATLAS_SIDE);
+    // `Area.page` is a u8.
+    assert(ATLAS_PAGES_MAX > 0 and ATLAS_PAGES_MAX <= 256);
     // The widest shape, a tofu of two cells at the largest size, fits a glyph box.
     assert(2 * PIXELS_MAX < GLYPH_SIDE_MAX);
 }
@@ -632,6 +637,8 @@ pub const Area = struct {
     width: u16 = 0,
     height: u16 = 0,
     kind: AtlasKind = .alpha,
+    /// The coverage page of an alpha area (`Atlas.pages`); a color area is on page 0.
+    page: u8 = 0,
 
     pub fn is_empty(area: Area) bool {
         return area.width == 0 or area.height == 0;
@@ -640,11 +647,19 @@ pub const Area = struct {
     /// The smallest area that holds both.
     pub fn join(a: Area, b: Area) Area {
         assert(a.kind == b.kind);
+        assert(a.page == b.page);
         const x0 = @min(a.x, b.x);
         const y0 = @min(a.y, b.y);
         const x1 = @max(a.x + a.width, b.x + b.width);
         const y1 = @max(a.y + a.height, b.y + b.height);
-        return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0, .kind = a.kind };
+        return .{
+            .x = x0,
+            .y = y0,
+            .width = x1 - x0,
+            .height = y1 - y0,
+            .kind = a.kind,
+            .page = a.page,
+        };
     }
 };
 
@@ -808,27 +823,70 @@ fn shape_of(item: Glyph, pixels: u16, cell: f32) Shape {
     return shape;
 }
 
+/// The free space of one bitmap: entries go left to right on a shelf as high as its highest
+/// entry, and the next shelf starts below it.
+const Shelf = struct {
+    x: u16 = 0,
+    y: u16 = 0,
+    height: u16 = 0,
+
+    fn is_empty(shelf: Shelf) bool {
+        return shelf.x == 0 and shelf.y == 0 and shelf.height == 0;
+    }
+
+    /// The rows the shelves take.
+    fn rows(shelf: Shelf) u16 {
+        return shelf.y + shelf.height;
+    }
+
+    /// Takes a box of the size in a bitmap of `side`; null (and no change) when it is full.
+    fn take(shelf: *Shelf, side: u16, width: u16, height: u16) ?[2]u16 {
+        assert(width > 0 and height > 0);
+        assert(width + PADDING <= side and height + PADDING <= side);
+        var next = shelf.*;
+        if (next.x + width + PADDING > side) {
+            next.y += next.height;
+            next.x = 0;
+            next.height = 0;
+        }
+        if (next.y + height + PADDING > side) return null;
+        const spot: [2]u16 = .{ next.x, next.y };
+        next.x += width + PADDING;
+        next.height = @max(next.height, height + PADDING);
+        shelf.* = next;
+        return spot;
+    }
+};
+
 pub const Atlas = struct {
     gpa: std.mem.Allocator,
-    /// One coverage byte per pixel, row after row, ATLAS_SIDE × ATLAS_SIDE.
+    /// Page 0: one coverage byte per pixel, row after row, ATLAS_SIDE × ATLAS_SIDE. It is
+    /// `pages[0]` and lives as long as the atlas.
     pixels: []u8,
+    /// The coverage pages, each ATLAS_SIDE × ATLAS_SIDE; pages from `page_count` on have no
+    /// bytes yet. A page comes when the pages before it are full.
+    pages: [ATLAS_PAGES_MAX][]u8,
+    page_count: u8 = 1,
+    /// The shelf packer of each page.
+    shelves: [ATLAS_PAGES_MAX]Shelf = @splat(.{}),
+    /// The area of each page written since its last upload: an upload sends only this box.
+    page_dirty: [ATLAS_PAGES_MAX]?Area = @splat(null),
+    /// The last use of each page (`use_clock`): the lowest gives way when all pages are full.
+    page_used: [ATLAS_PAGES_MAX]u64 = @splat(0),
+    use_clock: u64 = 0,
     /// Dedicated RGBA32 color-emoji atlas, allocated lazily on first color glyph.
     color_pixels: ?[]u8 = null,
     entries: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
-    /// The shelf packer: entries go left to right on a shelf as high as its highest entry.
-    shelf_x: u16 = 0,
-    shelf_y: u16 = 0,
-    shelf_height: u16 = 0,
     /// The shelf packer for the RGBA32 color-emoji atlas.
     color_shelf_x: u16 = 0,
     color_shelf_y: u16 = 0,
     color_shelf_height: u16 = 0,
-    /// The area written since the last `take_dirty`.
-    dirty: ?Area = null,
     /// The color-atlas area written since the last upload.
     color_dirty: ?Area = null,
-    /// How many times the atlas started empty again.
+    /// How many times the whole atlas started empty again (a font change, or no page to give).
     resets: u32 = 0,
+    /// How many times one full page (or the full color atlas) gave up its entries.
+    page_evictions: u32 = 0,
     /// Changes to coverage at previously issued coordinates (including resets).
     coverage_generation: u64 = 0,
     /// Generation on the backend texture after the last successful upload.
@@ -839,7 +897,10 @@ pub const Atlas = struct {
         const pixels = try gpa.alloc(u8, ATLAS_SIDE * ATLAS_SIDE);
         errdefer gpa.free(pixels);
         @memset(pixels, 0);
-        var atlas: Atlas = .{ .gpa = gpa, .pixels = pixels };
+        var pages: [ATLAS_PAGES_MAX][]u8 = undefined;
+        for (&pages) |*page| page.* = pixels[0..0];
+        pages[0] = pixels;
+        var atlas: Atlas = .{ .gpa = gpa, .pixels = pixels, .pages = pages };
         try atlas.entries.ensureTotalCapacity(gpa, ENTRIES_MAX);
         return atlas;
     }
@@ -847,6 +908,7 @@ pub const Atlas = struct {
     pub fn deinit(atlas: *Atlas, gpa: std.mem.Allocator) void {
         if (atlas.color_pixels) |color| gpa.free(color);
         atlas.entries.deinit(gpa);
+        for (atlas.pages[1..atlas.page_count]) |page| gpa.free(page);
         gpa.free(atlas.pixels);
         atlas.* = undefined;
     }
@@ -859,7 +921,7 @@ pub const Atlas = struct {
 
     /// A new texture needs all bytes, even when their coverage has not changed.
     pub fn request_full_upload(atlas: *Atlas) void {
-        atlas.dirty = .{ .width = ATLAS_SIDE, .height = ATLAS_SIDE, .kind = .alpha };
+        for (0..atlas.page_count) |page| atlas.page_dirty[page] = full_page(@intCast(page));
         if (atlas.color_pixels != null) {
             atlas.color_dirty = .{
                 .width = COLOR_ATLAS_SIDE,
@@ -869,10 +931,54 @@ pub const Atlas = struct {
         }
     }
 
+    /// The whole of coverage page `page`.
+    pub fn full_page(page: u8) Area {
+        assert(page < ATLAS_PAGES_MAX);
+        return .{ .width = ATLAS_SIDE, .height = ATLAS_SIDE, .kind = .alpha, .page = page };
+    }
+
+    /// The first coverage page area to upload before the next draw, if one changed. It stays
+    /// until `clear_dirty`: an upload that fails sends it again.
+    pub fn next_dirty(atlas: *const Atlas) ?Area {
+        for (atlas.page_dirty[0..atlas.page_count]) |dirty| {
+            if (dirty) |area| return area;
+        }
+        return null;
+    }
+
+    /// The page of `area` (from `next_dirty`) is on the texture now.
+    pub fn clear_dirty(atlas: *Atlas, area: Area) void {
+        assert(area.kind == .alpha);
+        assert(area.page < atlas.page_count);
+        atlas.page_dirty[area.page] = null;
+    }
+
     /// The area to upload before the next draw from the atlas, if one changed.
     pub fn take_dirty(atlas: *Atlas) ?Area {
-        defer atlas.dirty = null;
-        return atlas.dirty;
+        const area = atlas.next_dirty() orelse return null;
+        atlas.clear_dirty(area);
+        return area;
+    }
+
+    /// The coverage bytes of page `page`, ATLAS_SIDE × ATLAS_SIDE.
+    pub fn page_pixels(atlas: *const Atlas, page: u8) []u8 {
+        assert(page < atlas.page_count);
+        return atlas.pages[page];
+    }
+
+    /// Row `row` of the coverage of `area`.
+    pub fn row_of(atlas: *const Atlas, area: Area, row: usize) []u8 {
+        assert(area.kind == .alpha);
+        assert(row < area.height);
+        const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
+        return atlas.page_pixels(area.page)[start..][0..area.width];
+    }
+
+    /// The shelf rows in use, over all pages.
+    pub fn rows_used(atlas: *const Atlas) u32 {
+        var rows: u32 = 0;
+        for (atlas.shelves[0..atlas.page_count]) |shelf| rows += shelf.rows();
+        return rows;
     }
 
     /// The color-atlas area to upload before the next draw, if one changed.
@@ -916,10 +1022,10 @@ pub const Atlas = struct {
     ) GlyphImage {
         // Phase 4 shares a single integer-positioned mask across all fallback requests.
         var key: Key = .{ .glyph = .{ .glyph = item, .pixels = pixels, .phase = 4 } };
-        if (atlas.entries.get(key)) |entry| return .{ .entry = entry, .x = pen.nearest };
+        if (atlas.lookup(key)) |entry| return .{ .entry = entry, .x = pen.nearest };
         if (system.available and item == .font and item.font.index > 0xffff) {
             key.glyph.phase = pen.phase;
-            if (atlas.entries.get(key)) |entry| return .{ .entry = entry, .x = pen.x };
+            if (atlas.lookup(key)) |entry| return .{ .entry = entry, .x = pen.x };
         }
         var outlined = false;
         atlas.room_for_one();
@@ -977,8 +1083,7 @@ pub const Atlas = struct {
                     outlined.* = format == .outline;
                     const area = atlas.reserve(width, height);
                     for (0..area.height) |row| {
-                        const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
-                        const dst = atlas.pixels[start..][0..area.width];
+                        const dst = atlas.row_of(area, row);
                         const src = bitmap[row * area.width ..][0..area.width];
                         @memcpy(dst, src);
                     }
@@ -1031,7 +1136,7 @@ pub const Atlas = struct {
             .pixels = pixels,
             .phase = phase,
         } };
-        if (atlas.entries.get(key)) |entry| return entry;
+        if (atlas.lookup(key)) |entry| return entry;
         atlas.room_for_one();
         const face_info = fonts.icon_faces.getPtrConst(face);
         const index = stb.stbtt_FindGlyphIndex(face_info, codepoint);
@@ -1046,8 +1151,7 @@ pub const Atlas = struct {
                     entry.ink_center = @as(f32, @floatFromInt(low + high)) * scale / 2;
                 }
                 for (0..entry.area.height) |row| {
-                    const start = (entry.area.y + row) * ATLAS_SIDE + entry.area.x;
-                    for (atlas.pixels[start..][0..entry.area.width]) |*a| a.* = COVERAGE[a.*];
+                    for (atlas.row_of(entry.area, row)) |*a| a.* = COVERAGE[a.*];
                 }
             },
             .files => {
@@ -1079,7 +1183,7 @@ pub const Atlas = struct {
             .pixels = pixels,
             .turn = turn,
         } };
-        if (atlas.entries.get(key)) |entry| return entry;
+        if (atlas.lookup(key)) |entry| return entry;
         const source = atlas.icon_at(fonts, .lucide, codepoint, pixels, 0);
         const width = source.area.width;
         const height = source.area.height;
@@ -1089,8 +1193,7 @@ pub const Atlas = struct {
         var buffer: [TURN_SIDE_MAX * TURN_SIDE_MAX]u8 = undefined;
         const coverage = buffer[0 .. @as(usize, width) * height];
         for (0..height) |row| {
-            const start = (@as(usize, source.area.y) + row) * ATLAS_SIDE + source.area.x;
-            @memcpy(coverage[row * width ..][0..width], atlas.pixels[start..][0..width]);
+            @memcpy(coverage[row * width ..][0..width], atlas.row_of(source.area, row));
         }
         // From the pen on the baseline, y down.
         const center_x = @as(f32, @floatFromInt(pixels)) / 2;
@@ -1121,9 +1224,8 @@ pub const Atlas = struct {
         const cos = @cos(angle);
         const sin = @sin(angle);
         for (0..side) |row| {
-            const start = (@as(usize, entry.area.y) + row) * ATLAS_SIDE + entry.area.x;
             const dy = origin_y + @as(f32, @floatFromInt(row)) + 0.5 - center_y;
-            for (atlas.pixels[start..][0..side], 0..) |*pixel, column| {
+            for (atlas.row_of(entry.area, row), 0..) |*pixel, column| {
                 const dx = origin_x + @as(f32, @floatFromInt(column)) + 0.5 - center_x;
                 // A clockwise turn on a y-down grid: sample the point that turns to here.
                 const x = center_x + cos * dx + sin * dy - left - 0.5;
@@ -1200,7 +1302,7 @@ pub const Atlas = struct {
             const start = @as(usize, entry.area.y) * ATLAS_SIDE + entry.area.x;
             stb.stbtt_MakeGlyphBitmapSubpixel(
                 face_info,
-                atlas.pixels[start..].ptr,
+                atlas.page_pixels(entry.area.page)[start..].ptr,
                 width,
                 height,
                 ATLAS_SIDE,
@@ -1241,9 +1343,8 @@ pub const Atlas = struct {
             .offset_y = @intCast(y0),
         };
         for (0..height) |row| {
-            const start = (@as(usize, entry.area.y) + row) * ATLAS_SIDE + entry.area.x;
             const y = @as(f32, @floatFromInt(y0 + @as(i32, @intCast(row)))) + 0.5;
-            for (atlas.pixels[start..][0..width], 0..) |*pixel, column| {
+            for (atlas.row_of(entry.area, row), 0..) |*pixel, column| {
                 const x = @as(f32, @floatFromInt(x0 + @as(i32, @intCast(column)))) + 0.5;
                 var covered: f32 = 0;
                 for (shape.items()) |part| covered = @max(covered, part.coverage(x, y));
@@ -1273,16 +1374,15 @@ pub const Atlas = struct {
     fn mask(atlas: *Atlas, key: Key, radius: u16, width: ?u16) Entry {
         assert(radius > 0);
         assert(radius <= RADIUS_PIXELS_MAX);
-        if (atlas.entries.get(key)) |entry| return entry;
+        if (atlas.lookup(key)) |entry| return entry;
         atlas.room_for_one();
         const side = 2 * radius;
         const entry: Entry = .{ .area = atlas.reserve(side, side) };
         const center: f32 = @floatFromInt(radius);
         const line: ?f32 = if (width) |value| @floatFromInt(value) else null;
         for (0..side) |row| {
-            const start = (@as(usize, entry.area.y) + row) * ATLAS_SIDE + entry.area.x;
             const dy = @as(f32, @floatFromInt(row)) + 0.5 - center;
-            for (atlas.pixels[start..][0..side], 0..) |*pixel, column| {
+            for (atlas.row_of(entry.area, row), 0..) |*pixel, column| {
                 const dx = @as(f32, @floatFromInt(column)) + 0.5 - center;
                 const alpha = ring_coverage(center, line, @sqrt(dx * dx + dy * dy));
                 pixel.* = if (key == .outside_disc) 255 - alpha else alpha;
@@ -1309,41 +1409,83 @@ pub const Atlas = struct {
         atlas.room_for_one();
         const area = atlas.reserve(width, height);
         for (0..height) |row| {
-            const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
-            @memcpy(atlas.pixels[start..][0..width], coverage[row * width ..][0..width]);
+            @memcpy(atlas.row_of(area, row), coverage[row * width ..][0..width]);
         }
         atlas.mark_dirty(area);
         atlas.entries.putAssumeCapacity(key, .{ .area = area });
         return area;
     }
 
-    /// Room in the entry table for one more entry: a full table starts the atlas empty.
+    /// The entry of `key`, and its page counts as used now.
+    fn lookup(atlas: *Atlas, key: Key) ?Entry {
+        const entry = atlas.entries.get(key) orelse return null;
+        atlas.touch(entry.area);
+        return entry;
+    }
+
+    fn touch(atlas: *Atlas, area: Area) void {
+        if (area.kind != .alpha or area.is_empty()) return;
+        atlas.use_clock += 1;
+        atlas.page_used[area.page] = atlas.use_clock;
+    }
+
+    /// Room in the entry table for one more entry: a full table takes the entries of the least
+    /// recently used pages. Only a table full of entries with no page starts the atlas empty.
     fn room_for_one(atlas: *Atlas) void {
         atlas.misses += 1;
+        for (0..ATLAS_PAGES_MAX) |_| {
+            if (atlas.entries.count() < ENTRIES_MAX) return;
+            if (atlas.evict_page() == null) break;
+        }
         if (atlas.entries.count() >= ENTRIES_MAX) atlas.reset();
     }
 
-    /// A free box of the size on the shelves: a full bitmap starts the atlas empty. The entries
-    /// that an earlier call gave are not valid after a reset.
+    /// A free box of the size: on a page with room, else on a new page, else on the least
+    /// recently used page, emptied. The entries of an emptied page are not valid after it.
     fn reserve(atlas: *Atlas, width: u16, height: u16) Area {
         assert(width > 0 and height > 0);
         assert(width + PADDING <= ATLAS_SIDE and height + PADDING <= ATLAS_SIDE);
-        if (atlas.shelf_x + width + PADDING > ATLAS_SIDE) {
-            atlas.shelf_y += atlas.shelf_height;
-            atlas.shelf_x = 0;
-            atlas.shelf_height = 0;
+        // The newest page first: it holds the open shelf.
+        var index: usize = atlas.page_count;
+        while (index > 0) {
+            index -= 1;
+            const page: u8 = @intCast(index);
+            if (atlas.shelves[page].take(ATLAS_SIDE, width, height)) |spot|
+                return atlas.place(page, spot, width, height);
         }
-        if (atlas.shelf_y + height + PADDING > ATLAS_SIDE) atlas.reset();
+        // Every page is full: the least recently used one gives up its entries.
+        const page = atlas.add_page() orelse atlas.evict_page() orelse empty: {
+            atlas.reset();
+            break :empty 0;
+        };
+        const spot = atlas.shelves[page].take(ATLAS_SIDE, width, height) orelse unreachable;
+        return atlas.place(page, spot, width, height);
+    }
+
+    fn place(atlas: *Atlas, page: u8, spot: [2]u16, width: u16, height: u16) Area {
         const area: Area = .{
-            .x = atlas.shelf_x,
-            .y = atlas.shelf_y,
+            .x = spot[0],
+            .y = spot[1],
             .width = width,
             .height = height,
+            .page = page,
         };
-        atlas.shelf_x += width + PADDING;
-        atlas.shelf_height = @max(atlas.shelf_height, height + PADDING);
         assert(area.x + area.width <= ATLAS_SIDE and area.y + area.height <= ATLAS_SIDE);
+        atlas.touch(area);
         return area;
+    }
+
+    /// A new empty page, or null at ATLAS_PAGES_MAX (or with no memory for it).
+    fn add_page(atlas: *Atlas) ?u8 {
+        if (atlas.page_count >= ATLAS_PAGES_MAX) return null;
+        const bytes = atlas.gpa.alloc(u8, ATLAS_SIDE * ATLAS_SIDE) catch return null;
+        @memset(bytes, 0);
+        const page = atlas.page_count;
+        atlas.pages[page] = bytes;
+        atlas.shelves[page] = .{};
+        atlas.page_dirty[page] = null;
+        atlas.page_count += 1;
+        return page;
     }
     fn ensure_color_pixels(atlas: *Atlas) ?[]u8 {
         if (atlas.color_pixels) |buf| return buf;
@@ -1366,7 +1508,7 @@ pub const Atlas = struct {
             atlas.color_shelf_x = 0;
             atlas.color_shelf_height = 0;
         }
-        if (atlas.color_shelf_y + height + PADDING > COLOR_ATLAS_SIDE) atlas.reset();
+        if (atlas.color_shelf_y + height + PADDING > COLOR_ATLAS_SIDE) atlas.evict_color();
         const area: Area = .{
             .x = atlas.color_shelf_x,
             .y = atlas.color_shelf_y,
@@ -1381,14 +1523,67 @@ pub const Atlas = struct {
         return area;
     }
 
-    /// Drops every entry and clears the bitmap. A draw already sent keeps its pixels: the
-    /// window uploads the cleared bitmap before the next draw from it.
+    /// The page with entries that was used least recently, or null when no page has entries.
+    fn lru_page_with_entries(atlas: *const Atlas) ?u8 {
+        var victim: ?u8 = null;
+        for (0..atlas.page_count) |index| {
+            const page: u8 = @intCast(index);
+            if (atlas.shelves[page].is_empty()) continue;
+            if (victim) |best| {
+                if (atlas.page_used[page] >= atlas.page_used[best]) continue;
+            }
+            victim = page;
+        }
+        return victim;
+    }
+
+    /// Empties the least recently used page with entries: its entries go, the entries of the
+    /// other pages stay. The emptied page, or null when no page has entries.
+    fn evict_page(atlas: *Atlas) ?u8 {
+        const page = atlas.lru_page_with_entries() orelse return null;
+        var it = atlas.entries.iterator();
+        while (it.next()) |item| {
+            const area = item.value_ptr.area;
+            if (area.kind == .alpha and !area.is_empty() and area.page == page)
+                atlas.entries.removeByPtr(item.key_ptr);
+        }
+        @memset(atlas.pages[page], 0);
+        atlas.shelves[page] = .{};
+        atlas.page_used[page] = 0;
+        // Pixels at issued coordinates change: the whole page goes up again.
+        atlas.page_dirty[page] = full_page(page);
+        atlas.coverage_generation += 1;
+        atlas.page_evictions += 1;
+        return page;
+    }
+
+    /// Empties the color atlas: color entries go, coverage entries stay.
+    fn evict_color(atlas: *Atlas) void {
+        const color = atlas.color_pixels.?;
+        var it = atlas.entries.iterator();
+        while (it.next()) |item| {
+            if (item.value_ptr.area.kind == .color) atlas.entries.removeByPtr(item.key_ptr);
+        }
+        @memset(color, 0);
+        atlas.color_shelf_x = 0;
+        atlas.color_shelf_y = 0;
+        atlas.color_shelf_height = 0;
+        atlas.color_dirty = .{
+            .width = COLOR_ATLAS_SIDE,
+            .height = COLOR_ATLAS_SIDE,
+            .kind = .color,
+        };
+        atlas.coverage_generation += 1;
+        atlas.page_evictions += 1;
+    }
+
+    /// Drops every entry and clears every page; the pages stay. A draw already sent keeps its
+    /// pixels: the window uploads the cleared pages before the next draw from them.
     pub fn reset(atlas: *Atlas) void {
         atlas.entries.clearRetainingCapacity();
-        atlas.shelf_x = 0;
-        atlas.shelf_y = 0;
-        atlas.shelf_height = 0;
-        @memset(atlas.pixels, 0);
+        for (atlas.pages[0..atlas.page_count]) |page| @memset(page, 0);
+        atlas.shelves = @splat(.{});
+        atlas.page_used = @splat(0);
         atlas.color_shelf_x = 0;
         atlas.color_shelf_y = 0;
         atlas.color_shelf_height = 0;
@@ -1399,7 +1594,9 @@ pub const Atlas = struct {
 
     fn mark_dirty(atlas: *Atlas, area: Area) void {
         assert(area.kind == .alpha);
-        atlas.dirty = if (atlas.dirty) |dirty| dirty.join(area) else area;
+        assert(area.page < atlas.page_count);
+        const slot = &atlas.page_dirty[area.page];
+        slot.* = if (slot.*) |dirty| dirty.join(area) else area;
     }
 
     fn mark_color_dirty(atlas: *Atlas, area: Area) void {
@@ -1431,8 +1628,7 @@ test "gui font: OS fallback resolves hexagon, Hangul, and Georgian without missi
         try std.testing.expect(!area.is_empty());
         var covered: u32 = 0;
         for (0..area.height) |row| {
-            const start = (area.y + row) * ATLAS_SIDE + area.x;
-            for (atlas.pixels[start..][0..area.width]) |pixel| covered += pixel;
+            for (atlas.row_of(area, row)) |pixel| covered += pixel;
         }
         try std.testing.expect(covered > 0);
     }

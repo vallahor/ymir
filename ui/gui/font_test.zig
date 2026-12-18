@@ -225,33 +225,48 @@ test "gui font: the atlas fills when a glyph is first asked for" {
     try std.testing.expect(covered > 10);
 }
 
-test "gui font: a full bitmap starts the atlas empty, and every entry stays inside" {
+test "gui font: full pages grow the atlas, then the least recently used page gives way" {
     const fonts: Fonts = try .init();
     var atlas: Atlas = try .init(gpa);
     defer atlas.deinit(gpa);
-    // Large glyphs fill the bitmap after a few hundred.
+    // Large glyphs fill a page after a few dozen.
     var index: u32 = 1;
-    for (0..2000) |_| {
+    for (0..4000) |_| {
         const item: font.Glyph = .{ .font = .{ .face = .sans, .index = index } };
         const entry = atlas.glyph(&fonts, item, font.PIXELS_MAX);
         try std.testing.expect(inside(entry.area));
+        try std.testing.expect(entry.area.page < atlas.page_count);
         index += 1;
-        if (atlas.resets > 0) break;
+        if (atlas.page_evictions > 0) break;
     }
-    try std.testing.expectEqual(1, atlas.resets);
-    // After the reset the whole bitmap goes up again, and the table holds the new glyph only.
-    try std.testing.expectEqual(
-        font.Area{ .width = font.ATLAS_SIDE, .height = font.ATLAS_SIDE },
-        atlas.take_dirty().?,
-    );
-    try std.testing.expectEqual(1, atlas.entries.count());
+    try std.testing.expectEqual(0, atlas.resets);
+    try std.testing.expectEqual(1, atlas.page_evictions);
+    try std.testing.expectEqual(font.ATLAS_PAGES_MAX, atlas.page_count);
+    // The page used least recently goes up whole again; the other pages keep their entries.
+    var evicted: ?u8 = null;
+    for (0..atlas.page_count) |page_index| {
+        const page: u8 = @intCast(page_index);
+        if (std.meta.eql(atlas.page_dirty[page], font.Atlas.full_page(page))) {
+            try std.testing.expectEqual(null, evicted);
+            evicted = page;
+        }
+    }
+    const page = evicted orelse return error.NoPageEvicted;
+    try std.testing.expect(atlas.entries.count() > 1);
+    var on_page: u32 = 0;
+    var it = atlas.entries.valueIterator();
+    while (it.next()) |entry| {
+        if (!entry.area.is_empty()) on_page += @intFromBool(entry.area.page == page);
+    }
+    // Only the glyph that needed the room.
+    try std.testing.expectEqual(1, on_page);
 }
 
-test "gui font: a full entry table starts the atlas empty" {
+test "gui font: a full entry table empties the least recently used page, not the atlas" {
     const fonts: Fonts = try .init();
     var atlas: Atlas = try .init(gpa);
     defer atlas.deinit(gpa);
-    // Small glyphs: the table is full long before the bitmap.
+    // Small glyphs: the table is full long before the pages.
     var added: u32 = 0;
     for (6..18) |pixels_usize| {
         const pixels: u16 = @intCast(pixels_usize);
@@ -264,8 +279,42 @@ test "gui font: a full entry table starts the atlas empty" {
         }
     }
     try std.testing.expectEqual(font.ENTRIES_MAX + 1, added);
-    try std.testing.expectEqual(1, atlas.resets);
-    try std.testing.expectEqual(1, atlas.entries.count());
+    try std.testing.expectEqual(0, atlas.resets);
+    try std.testing.expect(atlas.page_evictions > 0);
+    try std.testing.expect(atlas.entries.count() > 1);
+}
+
+test "gui font: 1000 turns of mixed text keep the atlas and upload only dirty boxes" {
+    const fonts: Fonts = try .init();
+    var atlas: Atlas = try .init(gpa);
+    defer atlas.deinit(gpa);
+    const sizes = [_]u16{ 13, 14, 16, 20, 28 };
+    for (0..1000) |turn| {
+        // Each turn: ASCII prose, a run of CJK ideographs, and emoji, at a turn-dependent size.
+        const pixels = sizes[turn % sizes.len];
+        for (0..24) |i| {
+            const ascii: u21 = @intCast(0x21 + (turn * 7 + i) % 94);
+            const cjk: u21 = @intCast(0x4e00 + (turn * 13 + i) % 3000);
+            const emoji: u21 = @intCast(0x1f600 + (turn + i) % 80);
+            for ([_]u21{ ascii, cjk, emoji }) |codepoint| {
+                const entry = atlas.glyph(&fonts, fonts.glyph(.sans, codepoint), pixels);
+                try std.testing.expect(inside(entry.area));
+            }
+        }
+        // The window uploads each frame.
+        while (atlas.take_dirty()) |_| {}
+        _ = atlas.take_color_dirty();
+    }
+    try std.testing.expectEqual(0, atlas.resets);
+    try std.testing.expect(atlas.page_count <= font.ATLAS_PAGES_MAX);
+    // One new glyph sends a box much smaller than its page.
+    const entry = atlas.glyph(&fonts, fonts.glyph(.sans, 'Q'), 33);
+    try std.testing.expect(!entry.area.is_empty());
+    const dirty = atlas.take_dirty().?;
+    try std.testing.expectEqual(entry.area.page, dirty.page);
+    try std.testing.expect(@as(u32, dirty.width) * dirty.height <
+        @as(u32, font.ATLAS_SIDE) * font.ATLAS_SIDE);
+    try std.testing.expectEqual(null, atlas.next_dirty());
 }
 
 test "gui font: the ring and disc coverage" {
