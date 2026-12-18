@@ -8,7 +8,7 @@ Date: 2026-12-18 · Scope: WP4 design specification for `ui/ymui/titan/` (L3 des
 - **Project prompt & decisions:** `.ymir/local/prompts/titan-prompt.md` (§1, §2, §2b, §2c, §4.1–4.4, §7.1) and `docs/design/levi.md` (§1.2–1.4, §2.2, §3.1–3.4, §5.3–5.4).
 - **Legacy `ui/ymui/` core:** `ui/ymui/style.zig:1-165`, `ui/ymui/themes.zig:1-280`, `ui/ymui/themes/aurora.zig:1-45` (`licenses/aurora-LICENSE`), `ui/ymui/metrics.zig:1-130,250-410`, `ui/ymui/command.zig:25-65,148-195`, `ui/ymui/context.zig:74-78,430-436,513,886,1013-1017,1472-1479,1700-1704,1923`, `ui/ymui/state.zig:1-192`, `ui/ymui/id.zig:1-57`, `ui/ymui/elements.zig:825-860,1590,2611-2655`, `ui/ymui/animation.zig:108-190`.
 - **Legacy `ui/ymui/kit/` widgets:** `ui/ymui/kit/button.zig:1-130,180-281`, `ui/ymui/kit/side_row.zig:1-89`, `ui/ymui/kit/settings_row.zig:1-110,150`, `ui/ymui/kit/fold_entry.zig:1-17`, `ui/ymui/kit/text_field.zig:1-65,925,1015,1181`, `ui/ymui/kit/select.zig:1-70,459`, `ui/ymui/kit/dialog.zig:40-75,229,317,459,611`, `ui/ymui/kit/clipboard.zig:1-25,156`.
-- **Screen coupling in `ui/app/`:** `ui/app/app.zig:13-55`, `ui/app/sidebar.zig:14-44,196-220,2077,2367-2379,2537-2558,2701,2799-2823,2905-3097`, `ui/app/composer.zig:10-25`, `ui/app/SettingsPages.zig:13-14,1138`, `ui/app/UsagePage.zig` (52 direct `ymui.`/`metrics.` references; 150 files in `ui/app/` import `"ymui"` directly).
+- **Screen coupling in `ui/app/`:** `ui/app/app.zig:13-55`, `ui/app/sidebar.zig:14-44,196-220,2077,2367-2379,2537-2558,2701,2799-2823,2905-3097`, `ui/app/composer.zig:10-25`, `ui/app/SettingsPages.zig:13-14,1138`, `ui/app/UsagePage.zig` (52 direct `ymui.`/`metrics.` references; 146 files in `ui/app/` import `"ymui"` directly).
 
 ### Primary External Architectural References (Behavior Only)
 - **Rune** (`f993510d`):
@@ -16,7 +16,7 @@ Date: 2026-12-18 · Scope: WP4 design specification for `ui/ymui/titan/` (L3 des
   - Semantic token schema (`Palette`, `StateColors`, hashable tokens for memoization): `crates/rune-kit-core/src/tokens/kit.rs:1-54`.
   - Typed extension tokens without forking core (`KitExt`, `KitExtensions`): `crates/rune-kit-core/src/tokens/ext.rs:1-80`.
   - Scoped subtree themes and environment-keyed snapshot cache (`KitEnv`, `KitTheme`, `BUILT = 4`, `KitCx::with_kit`): `crates/rune-kit-core/src/tokens/theme.rs:14-60,240-307`.
-  - Shared spring/curve motion tokens and reduced-motion fade: `crates/rune-motion/src/tokens.rs:1-65`.
+  - Layered motion-token architecture (architecture only; Ymir defines its own native timing table grounded in `ui/ymui/animation.zig` and `ui/ymui/kit/collapsible.zig:22`): `crates/rune-motion/src/tokens.rs:1-65`.
   - Zero-look headless behaviors, WAI-ARIA role/state wiring, disabled-safe activation, list navigation, type-ahead pause, outside-press/Escape dismissal, and floating collision math: `crates/rune-headless/src/lib.rs:1-60`, `controls.rs:1-80`, `list_nav.rs:1-65`, `dismiss.rs:1-45`, `floating.rs:1-45`, `select.rs:1-55`.
   - External theme pack declaration, font/icon bundling, and bounded streaming JSON validation: `themes/opencode/src/lib.rs:1-70`, `themes/opencode/src/pack.rs:1-80`, `themes/opencode/assets/theme.json:1-65`.
 - **GPUI** (`272c7ad7bb4a`):
@@ -98,7 +98,7 @@ An audit of `ui/ymui/`, `ui/ymui/kit/`, and `ui/app/` confirms all six hypothese
     - Legacy `kit/` duplicates entry points: imperative `draw(ctx, ...)` (`kit/button.zig:180-263`) alongside builder-tree `Button.new(name)` (`kit/button.zig:108-115`).
     - Builder methods that do not take `*Context` reach for hidden thread-local state (`elements.active_window().context().metrics.unit == .pixel` at `ui/ymui/kit/side_row.zig:56`), breaking pure construction and complicating subtree caching and testing.
 
-11. **Unenforced layer boundary: 150 files in `ui/app/` import L1 `ymui` directly.**
+11. **Unenforced layer boundary: 146 files in `ui/app/` import L1 `ymui` directly.**
     - Screens (`ui/app/app.zig:14-17,23`, `ui/app/sidebar.zig:14,37-44`, `ui/app/composer.zig:10-22`, `ui/app/SettingsPages.zig:13-14`, `ui/app/UsagePage.zig` with 52 `ymui.`/`metrics.` calls) bypass any design-system boundary and directly couple to `ymui.elements`, `ymui.element.interact`, `ymui.metrics`, `ymui.command.ColorToken`, `ymui.view`, and `ymui.Context`.
 
 ---
@@ -126,29 +126,34 @@ pub const ScaleStep = enum(u4) { s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s
 
 pub const ColorRamp = std.EnumArray(ScaleStep, Rgba);
 
+pub const Easing = enum(u8) { linear, out_cubic, in_out_cubic }; // ui/ymui/animation.zig:45
+pub const Pacing = enum(u8) { display, decorative };            // ui/ymui/animation.zig:47
+
 pub const MotionCurve = union(enum) {
     instant,
-    spring: struct { duration_s: f32, bounce: f32 = 0.0 },
-    tween: struct { duration_s: f32, p1x: f32, p1y: f32, p2x: f32, p2y: f32 },
+    tween: struct {
+        duration_ms: u32,
+        easing: Easing = .out_cubic,
+        pacing: Pacing = .display,
+    },
+    spring: struct {
+        duration_ms: u32,
+        damping_ratio: f32 = 1.0, // 1.0 = critically damped, < 1.0 = underdamped
+        pacing: Pacing = .display,
+    },
 };
 
+/// Ymir-native motion primitives grounded in `ui/ymui/animation.zig` (33 ms decorative clock,
+/// `out_cubic` / `in_out_cubic` easing, zero-duration `reduce_motion`) and
+/// `ui/ymui/kit/collapsible.zig:22` (`MOTION_MS = 120`).
 pub const MotionPrimitives = struct {
-    instant: MotionCurve = .{ .spring = .{ .duration_s = 0.10, .bounce = 0.0 } },
-    snap: MotionCurve = .{ .spring = .{ .duration_s = 0.25, .bounce = 0.0 } },
-    snap_exit: MotionCurve = .{ .spring = .{ .duration_s = 0.20, .bounce = 0.0 } },
-    settle: MotionCurve = .{ .spring = .{ .duration_s = 0.30, .bounce = 0.0 } },
-    settle_exit: MotionCurve = .{ .spring = .{ .duration_s = 0.24, .bounce = 0.0 } },
-    reflow: MotionCurve = .{ .spring = .{ .duration_s = 0.40, .bounce = 0.0 } },
-    glide: MotionCurve = .{ .spring = .{ .duration_s = 0.32, .bounce = 0.0 } },
-    morph: MotionCurve = .{ .spring = .{ .duration_s = 0.30, .bounce = 0.16 } },
-    pop: MotionCurve = .{ .spring = .{ .duration_s = 0.25, .bounce = 0.15 } },
-    reduced_fade: MotionCurve = .{ .tween = .{
-        .duration_s = 0.12,
-        .p1x = 0.2,
-        .p1y = 0.8,
-        .p2x = 0.2,
-        .p2y = 1.0,
-    } },
+    none: MotionCurve = .instant,
+    micro: MotionCurve = .{ .tween = .{ .duration_ms = 80, .easing = .out_cubic } },
+    disclosure: MotionCurve = .{ .tween = .{ .duration_ms = 120, .easing = .out_cubic } },
+    overlay_in: MotionCurve = .{ .tween = .{ .duration_ms = 150, .easing = .out_cubic } },
+    overlay_out: MotionCurve = .{ .tween = .{ .duration_ms = 110, .easing = .out_cubic } },
+    panel: MotionCurve = .{ .tween = .{ .duration_ms = 180, .easing = .in_out_cubic } },
+    decorative_step_ms: u32 = 33, // ui/ymui/animation.zig:15
 };
 
 pub const PrimitiveTokens = struct {
@@ -268,7 +273,7 @@ pub const SemanticTokens = struct {
 
 ### 2.3 Level 3 — Component Tokens (`ui/ymui/titan/tokens/component.zig`)
 
-Component tokens express per-control dimensions and structural defaults derived from Level 2 and overridable per theme:
+Component tokens express per-control dimensions and structural defaults derived from Level 2 and overridable per theme. `titan.tokens.ControlSize` (`xs`, `sm`, `md`, `lg`) is shared across core `ComponentTokens` and built-in Titan controls so `CoreTokens` remains non-generic; design systems customize metrics for each size via theme files or defaults, and custom DS-owned components may declare their own closed `Size` enum in `DS.CustomRecipes` (§3.1, §4.3):
 
 ```zig
 pub const ControlSize = enum(u8) { xs, sm, md, lg };
@@ -352,10 +357,18 @@ Themes are plain data files loadable at runtime (`.json` for user/third-party th
       "dark": {
         "diff_add_gutter": "#2a5a3c",
         "session_current_ink": "$modes.dark.colors.accent_fg"
+      },
+      "recipes": {
+        "side_row": {
+          "variants": {
+            "active": { "root": { "fill": "$modes.dark.colors.selection_fill" } }
+          }
+        }
       }
     }
   }
 }
+```
 ```
 
 #### Validation, Limits & Deterministic Fallback
@@ -388,22 +401,24 @@ Themes are plain data files loadable at runtime (`.json` for user/third-party th
   - When `AppearancePreference == .system`, L0 feeds OS dark/light state and OS accent color into `ThemeEnv`.
   - When `follow_system_accent == true` and `system_accent` is non-null, theme compilation replaces `accent_bg`, derives `accent_bg_hover` / `accent_bg_active` / `focus_ring`, and selects high-contrast `ink_on_accent` (enforcing >= 4.5:1 contrast ratio).
   - When `increased_contrast == true`, border tokens step up (`border_subtle -> border_default`, hairline -> 1.5 px) and muted inks tighten contrast against their surface.
-  - When `reduce_motion == true`, all non-`.none` motion curves compile to `MotionPrimitives.reduced_fade` (or `.instant` for positional travel).
+  - When `reduce_motion == true`, all motion curves compile to `.instant` (0 ms duration), preserving `ui/ymui/animation.zig:3,109,157`'s rule that animations complete in the starting frame.
   - Every recompilation bumps `theme_version: u64`, automatically invalidating Layer 3 `titan.cached` entries (`docs/design/levi.md:907`).
 
 ---
 
 ## 3. Comptime Design-System Types & Zero-Edit Extensibility (§4.3 #2)
 
-A design system is a **comptime Zig type (`DS`)** declared outside `ui/ymui/titan/`. Titan components are generic over `DS` via `titan.With(DS)` while keeping all heavy runtime subsystems (Levi layout store, event routing, focus manager, keyed state store, render command stream, Layer 3 subtree cache) **non-generic** inside `*titan.Context` so monomorphization generates zero binary bloat and zero heap allocations.
+A design system is a **comptime Zig type (`DS`)** declared outside `ui/ymui/titan/`. Titan components are generic over `DS` via `titan.With(DS)` while keeping all heavy runtime subsystems (Levi layout store, event routing, focus manager, keyed state store, override stack, render command stream, Layer 3 subtree cache) **non-generic** inside `*titan.CoreContext` so monomorphization generates zero binary bloat and zero heap allocations.
 
 ### 3.1 The `DesignSystem` Comptime Contract
 
-`titan.validate_design_system(comptime DS: type)` verifies the contract at compile time with clear `@compileError` messages:
+`titan.validate_design_system(comptime DS: type)` verifies the contract at compile time with clear `@compileError` messages. All built-in component `Part` enums (`titan.controls.ButtonPart`, `BadgePart`, `TogglePart`, ...) are hoisted to top-level non-generic types so external design systems and generic Titan controls reference the exact same enum types. Every recipe declaration (both built-in overrides and custom DS recipes) is a `comptime`-callable function returning `titan.Recipe(...)`:
 
 ```zig
-/// Required and optional declarations on a user-defined DesignSystem type `DS`.
+/// Normalized comptime specification derived from a user-defined DesignSystem type `DS`.
 /// Any omitted optional declaration falls back to `titan.DefaultDesignSystem`.
+/// Dependency DAG (strictly acyclic):
+///   DS -> DesignSystemSpec(DS) -> CompiledTheme(Spec) -> Overrides(Spec) -> titan.Context(Spec) -> Controls(Spec) -> With(DS)
 pub fn DesignSystemSpec(comptime DS: type) type {
     return struct {
         // --- Closed Token & Variant Enums (all checked via exhaustive `switch`) ---
@@ -412,8 +427,8 @@ pub fn DesignSystemSpec(comptime DS: type) type {
         pub const ExtraColorRole = if (@hasDecl(DS, "ExtraColorRole")) DS.ExtraColorRole else enum(u8) {};
 
         /// Optional typed extension struct derived from `CoreTokens` (e.g., diff/chat/brand tokens).
-        /// Must provide `pub fn derive(core: *const CoreTokens) ExtraTokens`.
-        /// Default: `struct { pub fn derive(_: *const CoreTokens) @This() { return .{}; } }`.
+        /// Must provide `pub fn derive(core: *const CoreTokens) ExtraTokens` and
+        /// `pub fn derive_colors(core: *const CoreTokens) std.EnumArray(ExtraColorRole, Rgba)` when `ExtraColorRole` is non-empty.
         pub const ExtraTokens = if (@hasDecl(DS, "ExtraTokens")) DS.ExtraTokens else EmptyExtraTokens;
 
         /// Closed enum of button variants. May add arbitrary variants without editing Titan.
@@ -421,63 +436,108 @@ pub fn DesignSystemSpec(comptime DS: type) type {
 
         /// Closed enum of badge variants, card variants, etc.
         pub const BadgeVariant = if (@hasDecl(DS, "BadgeVariant")) DS.BadgeVariant else DefaultBadgeVariant;
-        pub const ControlSize = if (@hasDecl(DS, "ControlSize")) DS.ControlSize else titan.tokens.ControlSize;
+
+        /// Shared 4-step size enum for built-in Titan controls (`xs`, `sm`, `md`, `lg`).
+        /// Custom DS-owned components may declare any closed `Size` enum in `CustomRecipes`.
+        pub const ControlSize = titan.tokens.ControlSize;
 
         /// Default variant & size used when caller leaves `opts.variant == null` / `opts.size == null`.
         pub const default_button_variant: ButtonVariant = DS.default_button_variant;
         pub const default_control_size: ControlSize = DS.default_control_size;
 
-        // --- Comptime Default Recipes & Theme ---
+        // --- Theme File Namespace ---
         /// Extension namespace key in JSON/ZON theme files (e.g., `"ymir"` or `"acme"`).
         pub const theme_extension_namespace: []const u8 = if (@hasDecl(DS, "theme_extension_namespace"))
             DS.theme_extension_namespace
         else
             "";
 
-        /// Returns default `ButtonRecipe` for `DS` (may delegate to `titan.recipes.default_button`
-        /// and patch or extend variants).
-        pub const button_recipe = if (@hasDecl(DS, "button_recipe")) DS.button_recipe else titan.recipes.default_button;
-        // Same fallback pattern for input_recipe, toggle_recipe, badge_recipe, select_recipe, dialog_recipe...
+        // --- Built-in Component Recipes (all uniform `fn() Recipe(...)` signatures) ---
+        pub fn button_recipe() titan.Recipe(ExtraColorRole, ButtonVariant, ControlSize, titan.controls.ButtonPart) {
+            if (@hasDecl(DS, "button_recipe")) return DS.button_recipe();
+            return titan.recipes.default_button_for(ExtraColorRole, ButtonVariant);
+        }
+        // Same function-delegation pattern for badge_recipe, toggle_recipe, input_recipe, select_recipe, dialog_recipe...
+
+        // --- Custom DS-Owned Component Recipe Registry (§4.3) ---
+        /// Optional namespace struct of `pub fn <component>() titan.Recipe(ExtraColorRole, Variant, Size, Part)`.
+        /// Every decl is baked into `CompiledTheme(Spec)`, overridable in theme JSON/ZON under
+        /// `"extensions.<theme_extension_namespace>.recipes.<component>"`, and exposed via `theme.resolve(.<component>, ...)`.
+        pub const CustomRecipes = if (@hasDecl(DS, "CustomRecipes")) DS.CustomRecipes else struct {};
     };
 }
 ```
 
-### 3.2 Binding Titan to a Design System (`titan.With(DS)`)
+### 3.2 Canonical `titan.Context(Spec)` and `titan.With(DS)`
+
+`titan.Context(Spec)` has **one canonical owner** at top level in `titan` (so `titan.controls.Button(Spec)` and `titan.With(DS).Context` are the exact same Zig type):
 
 ```zig
+/// Thin stack-passed wrapper pairing non-generic `*titan.CoreContext` with the active
+/// typed `*const CompiledTheme(Spec)`. Size = 2 pointers; zero virtual dispatch; zero heap allocs.
+pub fn Context(comptime Spec: type) type {
+    const Theme = CompiledTheme(Spec);
+    const ScopeOverrides = Overrides(Spec);
+    return struct {
+        const Self = @This();
+
+        core: *titan.CoreContext,
+        theme: *const Theme,
+
+        pub inline fn push_overrides(cx: *Self, overrides: ScopeOverrides) ScopeGuard {
+            return cx.core.push_ds_overrides(Spec, &cx.theme, overrides);
+        }
+        pub inline fn pop_overrides(cx: *Self, guard: ScopeGuard) void {
+            cx.core.pop_ds_overrides(Spec, &cx.theme, guard);
+        }
+        pub inline fn default_button_variant(cx: *const Self) Spec.ButtonVariant {
+            return cx.core.default_button_variant_for(Spec) orelse Spec.default_button_variant;
+        }
+        pub inline fn default_control_size(cx: *const Self) titan.tokens.ControlSize {
+            return cx.core.default_control_size() orelse Spec.default_control_size;
+        }
+        pub inline fn scope_disabled(cx: *const Self) bool {
+            return cx.core.scope_disabled();
+        }
+        pub inline fn inherited_text_style(cx: *const Self) TextStyleOverride {
+            return cx.core.inherited_text_style();
+        }
+        pub inline fn use_state(cx: *Self, comptime T: type, initial: T) Error!*T {
+            return cx.core.use_state(T, initial);
+        }
+        pub inline fn use_keyed_state(cx: *Self, comptime T: type, key: Key, initial: T) Error!*T {
+            return cx.core.use_keyed_state(T, key, initial);
+        }
+        pub inline fn extra_color(cx: *const Self, role: Spec.ExtraColorRole) Rgba {
+            return cx.theme.extra_colors.get(role);
+        }
+        pub inline fn extra(cx: *const Self) *const Spec.ExtraTokens {
+            return &cx.theme.extra;
+        }
+    };
+}
+
 /// Returns a zero-overhead, comptime-bound component and theming namespace for `DS`.
 pub fn With(comptime DS: type) type {
     comptime validate_design_system(DS);
     const Spec = DesignSystemSpec(DS);
     return struct {
         pub const DesignSystem = DS;
+        pub const DesignSpec = Spec;
         pub const Theme = CompiledTheme(Spec);
         pub const ThemeSource = ThemeBundle(Spec);
         pub const ScopeOverrides = Overrides(Spec);
+        pub const Context = titan.Context(Spec);
+        pub const StylePatch = titan.StylePatch(Spec.ExtraColorRole);
 
-        /// Thin stack-passed wrapper pairing non-generic `*titan.Context` with the active
-        /// typed `*const Theme`. Size = 2 pointers; zero virtual dispatch; zero heap allocs.
-        pub const Context = struct {
-            core: *titan.Context,
-            theme: *const Theme,
+        pub fn PartOverrides(comptime Part: type) type {
+            return titan.PartOverrides(Spec.ExtraColorRole, Part);
+        }
+        pub fn PartSlots(comptime Part: type) type {
+            return titan.PartSlots(Context, Part);
+        }
 
-            pub inline fn push_overrides(cx: *Context, overrides: ScopeOverrides) ScopeGuard { ... }
-            pub inline fn pop_overrides(cx: *Context, guard: ScopeGuard) void { ... }
-            pub inline fn use_state(cx: *Context, comptime T: type, initial: T) Error!*T {
-                return cx.core.use_state(T, initial);
-            }
-            pub inline fn use_keyed_state(cx: *Context, comptime T: type, key: Key, initial: T) Error!*T {
-                return cx.core.use_keyed_state(T, key, initial);
-            }
-            pub inline fn extra_color(cx: *const Context, role: Spec.ExtraColorRole) Rgba {
-                return cx.theme.extra_colors.get(role);
-            }
-            pub inline fn extra(cx: *const Context) *const Spec.ExtraTokens {
-                return &cx.theme.extra;
-            }
-        };
-
-        // Generic Titan components instantiated cleanly for `DS`
+        // Generic Titan components instantiated cleanly for `Spec`
         pub const Button = titan.controls.Button(Spec);
         pub const IconButton = titan.controls.IconButton(Spec);
         pub const Toggle = titan.controls.Toggle(Spec);
@@ -495,11 +555,10 @@ pub fn With(comptime DS: type) type {
 ```
 
 ### 3.3 Why This Achieves Zero-Edit Extensibility + Zero Runtime Overhead
-- **Closed sets stay Zig enums:** `Spec.ButtonVariant`, `Spec.ExtraColorRole`, and `Component.Part` are all real Zig enums. Passing an unknown variant or forgetting a variant in a recipe fails **at compile time**, never silently falling back to `.secondary` as `kit/button.zig:65` did.
+- **Closed sets stay Zig enums:** `Spec.ButtonVariant`, `Spec.ExtraColorRole`, `ComponentId(Spec)`, and every `Part` enum are real Zig enums. Passing an unknown variant, unknown extra color, unknown custom recipe name, or omitting a required variant fails **at compile time**, never silently falling back to `.secondary` as `kit/button.zig:65` did.
 - **Zero string lookups on the hot path:** Theme JSON/ZON files are parsed into `std.EnumArray` tables once during theme compilation. Every per-frame lookup indexes a fixed array by `@backingInt(enum_val)`.
-- **Zero binary bloat for shared logic:** Layout submission to Levi, hit-testing, focus traversal, scroll physics, text shaping, and render command emission all operate on non-generic `*titan.Context` and `ResolvedStyle`. Only the tiny inline recipe lookup wrapper is parameterized on `DS`.
+- **Zero binary bloat for shared logic:** Layout submission to Levi, hit-testing, focus traversal, scroll physics, text shaping, and render command emission all operate on non-generic `*titan.CoreContext` and `ResolvedStyle`. Only the tiny inline recipe lookup wrapper is parameterized on `Spec`.
 - **Fast prototyping preserved:** Titan exports `pub const ui = With(DefaultDesignSystem);` so screens or tests that do not need a custom design system can use `titan.ui.Button` immediately.
-
 ---
 
 ## 4. Data-Driven Recipes (§4.3 #3)
@@ -606,66 +665,168 @@ pub const InteractionState = bitpack struct(u16) {
 
 ### 4.3 Recipe Data Representation, Theme Overrides & Extension
 
-A recipe is declared as pure data using optional token references (`StylePatch`), never imperative draw code:
+A recipe is declared as pure data using optional token references (`StylePatch(ExtraColorRole)`), never imperative draw code. Parameterizing `ColorRef` and `StylePatch` on `ExtraColorRole` preserves compile-time closed-enum checking for design-system-specific colors (e.g., `.{ .extra = .brand_glow }`). Optional layout adjustments use `LayoutPatch` (optional fields over `levi.Style`) so applying a patch never confuses "unset" with a `levi.Style` default:
 
 ```zig
-/// Sparse patch referencing Level 2 semantic tokens (or explicit overrides).
-/// `null` means "inherit from the lower precedence layer".
-pub const StylePatch = struct {
-    fill: ?ColorRef = null,
-    text_color: ?ColorRef = null,
-    icon_color: ?ColorRef = null,
-    border_color: ?ColorRef = null,
-    border: ?BorderToken = null,
-    radius: ?RadiusToken = null,
-    pad_x: ?SpaceRef = null,
-    pad_y: ?SpaceRef = null,
-    gap: ?SpaceRef = null,
-    height: ?HeightRef = null,
-    type_role: ?TypeRole = null,
-    decor: ?TextDecor = null,
-    opacity: ?f32 = null,
-    shadow: ?ElevationToken = null,
-    motion: ?MotionRole = null,
-    cursor: ?CursorKind = null,
-    /// Optional raw `levi.Style` layout adjustments (e.g., `align_items`, `justify_content`).
-    layout_patch: LayoutPatch = .{},
-};
-
-pub fn PartPatches(comptime Part: type) type {
-    return std.EnumArray(Part, StylePatch);
+pub fn ColorRef(comptime ExtraColorRole: type) type {
+    return union(enum) {
+        core: ColorRole,
+        extra: ExtraColorRole,
+        literal: Rgba,
+    };
 }
 
-pub fn CompoundRule(comptime Variant: type, comptime Size: type, comptime Part: type) type {
+/// Sparse layout patch with optional fields so merging onto a recipe's `levi.Style`
+/// overrides only explicitly specified properties.
+pub const LayoutPatch = struct {
+    direction: ?levi.FlexDirection = null,
+    wrap: ?levi.FlexWrap = null,
+    justify_content: ?levi.JustifyContent = null,
+    align_items: ?levi.AlignItems = null,
+    align_self: ?levi.AlignSelf = null,
+    width: ?levi.Dimension = null,
+    height: ?levi.Dimension = null,
+    min_width: ?levi.Dimension = null,
+    max_width: ?levi.Dimension = null,
+    min_height: ?levi.Dimension = null,
+    max_height: ?levi.Dimension = null,
+    flex_grow: ?f32 = null,
+    flex_shrink: ?f32 = null,
+    padding: ?levi.Edges(levi.Length) = null,
+    margin: ?levi.Edges(levi.LengthAuto) = null,
+    gap_x: ?levi.Length = null,
+    gap_y: ?levi.Length = null,
+
+    pub inline fn w_full(self: LayoutPatch) LayoutPatch {
+        var r = self;
+        r.width = .{ .percent = 1.0 };
+        return r;
+    }
+
+    pub inline fn apply(self: LayoutPatch, base: levi.Style) levi.Style {
+        var out = base;
+        if (self.direction) |v| out.direction = v;
+        if (self.wrap) |v| out.wrap = v;
+        if (self.justify_content) |v| out.justify_content = v;
+        if (self.align_items) |v| out.align_items = v;
+        if (self.align_self) |v| out.align_self = v;
+        if (self.width) |v| out.width = v;
+        if (self.height) |v| out.height = v;
+        if (self.min_width) |v| out.min_width = v;
+        if (self.max_width) |v| out.max_width = v;
+        if (self.min_height) |v| out.min_height = v;
+        if (self.max_height) |v| out.max_height = v;
+        if (self.flex_grow) |v| out.flex_grow = v;
+        if (self.flex_shrink) |v| out.flex_shrink = v;
+        if (self.padding) |v| out.padding = v;
+        if (self.margin) |v| out.margin = v;
+        if (self.gap_x) |v| out.gap_x = v;
+        if (self.gap_y) |v| out.gap_y = v;
+        return out;
+    }
+};
+
+/// Sparse visual + layout patch referencing Level 2 semantic tokens (and DS `ExtraColorRole`).
+/// `null` means "inherit from the lower precedence layer".
+pub fn StylePatch(comptime ExtraColorRole: type) type {
+    return struct {
+        fill: ?ColorRef(ExtraColorRole) = null,
+        text_color: ?ColorRef(ExtraColorRole) = null,
+        icon_color: ?ColorRef(ExtraColorRole) = null,
+        border_color: ?ColorRef(ExtraColorRole) = null,
+        border: ?BorderToken = null,
+        radius: ?RadiusToken = null,
+        pad_x: ?SpaceRef = null,
+        pad_y: ?SpaceRef = null,
+        gap: ?SpaceRef = null,
+        height: ?HeightRef = null,
+        type_role: ?TypeRole = null,
+        decor: ?TextDecor = null,
+        opacity: ?f32 = null,
+        shadow: ?ElevationToken = null,
+        motion: ?MotionRole = null,
+        cursor: ?CursorKind = null,
+        layout: LayoutPatch = .{},
+    };
+}
+
+pub fn PartPatches(comptime ExtraColorRole: type, comptime Part: type) type {
+    return std.EnumArray(Part, StylePatch(ExtraColorRole));
+}
+
+pub fn CompoundRule(
+    comptime ExtraColorRole: type,
+    comptime Variant: type,
+    comptime Size: type,
+    comptime Part: type,
+) type {
     return struct {
         variant: ?Variant = null,
         size: ?Size = null,
         require_states: InteractionState = .{},
         forbid_states: InteractionState = .{},
-        patch: PartPatches(Part),
+        patch: PartPatches(ExtraColorRole, Part),
     };
 }
 
-pub fn Recipe(comptime Variant: type, comptime Size: type, comptime Part: type) type {
+pub fn Recipe(
+    comptime ExtraColorRole: type,
+    comptime Variant: type,
+    comptime Size: type,
+    comptime Part: type,
+) type {
+    const Patches = PartPatches(ExtraColorRole, Part);
     return struct {
-        base: PartPatches(Part),
-        variants: std.EnumArray(Variant, PartPatches(Part)),
-        sizes: std.EnumArray(Size, PartPatches(Part)),
-        states: std.EnumArray(StateAxis, PartPatches(Part)),
-        compound: []const CompoundRule(Variant, Size, Part) = &.{},
+        pub const ExtraColor = ExtraColorRole;
+        pub const VariantEnum = Variant;
+        pub const SizeEnum = Size;
+        pub const PartEnum = Part;
+        pub const Compound = CompoundRule(ExtraColorRole, Variant, Size, Part);
+
+        base: Patches,
+        variants: std.EnumArray(Variant, Patches),
+        sizes: std.EnumArray(Size, Patches),
+        states: std.EnumArray(StateAxis, Patches),
+        compound: []const Compound = &.{},
     };
 }
 ```
 
-- **How themes override recipes as data:** A JSON/ZON theme file supplies sparse patches under `"recipes.<component>.{base,variants,sizes,states,compound}"`. During theme compilation, those patches merge field-by-field onto the design system's default `Recipe` before baking.
-- **How design systems extend recipes:** `DS.button_recipe` declares `variants` over `DS.ButtonVariant` — e.g., copying Titan's defaults for standard variants and defining new `PartPatches(Button.Part)` entries for custom variants, plus any `compound` rules (such as `variant == .link and hovered => label.decor.underline = true`, eliminating `kit/button.zig:242`'s hardcoded `if`).
+#### Generic Recipe Registry & Unified `CompiledTheme.resolve`
+Both built-in Titan components (`.button`, `.badge`, `.toggle`, ...) and design-system-owned custom components registered in `DS.CustomRecipes` (`.action_card`, `.side_row`, `.timeline_turn`, `.composer`, `.settings_row`, ...) compile into `CompiledTheme(Spec)` via comptime reflection over `@typeInfo(Spec.CustomRecipes).@"struct".decls` and share one closed `ComponentId(Spec)` enum and one generic `resolve` call:
+
+```zig
+/// Closed comptime-generated enum containing all built-in Titan component IDs plus one variant
+/// for every `pub fn <name>() Recipe(...)` declared in `Spec.CustomRecipes`.
+pub fn ComponentId(comptime Spec: type) type { ... }
+
+/// Returns the `Recipe(...)` type owned by `component` in `Spec`.
+pub fn RecipeOf(comptime Spec: type, comptime component: ComponentId(Spec)) type { ... }
+
+// Inside `CompiledTheme(Spec)`:
+pub fn resolve(
+    self: *const CompiledTheme(Spec),
+    comptime component: ComponentId(Spec),
+    variant: RecipeOf(Spec, component).VariantEnum,
+    size: RecipeOf(Spec, component).SizeEnum,
+    state: InteractionState,
+    part: RecipeOf(Spec, component).PartEnum,
+    caller_patch: ?StylePatch(Spec.ExtraColorRole),
+) ResolvedStyle { ... }
+```
+
+- **How themes override recipes as data:**
+  - Built-in Titan recipes live under `"recipes.<component>.{base,variants,sizes,states,compound}"`.
+  - Custom DS-owned recipes live under `"extensions.<theme_extension_namespace>.recipes.<component>.{base,variants,sizes,states,compound}"` (e.g., `"extensions.ymir.recipes.side_row"` or `"extensions.acme.recipes.action_card"`).
+  - During theme compilation, Titan reflects over both built-in and `Spec.CustomRecipes` decls, validates keys via `std.meta.stringToEnum` on each recipe's `VariantEnum`, `SizeEnum`, `StateAxis`, and `PartEnum` (strictly at theme compile time), merges sparse overrides field-by-field, and bakes every recipe table once.
+- **How design systems extend recipes:** `DS.button_recipe()` delegates to `titan.recipes.default_button_for(ExtraColorRole, ButtonVariant)` and adds custom variant entries (using `.initDefault(.{}, .{ ... })`) plus `compound` rules (such as `variant == .link and hovered => label.decor.underline = true`, eliminating `kit/button.zig:242`'s hardcoded `if`). Custom L4/DS components declare their own `Recipe(ExtraColorRole, Variant, Size, Part)` in `DS.CustomRecipes` and call `cx.theme.resolve(.<component>, ...)` — automatically gaining theme-file override support and `(component, variant, size, part, token)` inspector provenance.
 - **Dual-unit resolution inside recipes:** `HeightRef`, `SpaceRef`, and `BorderToken` resolve against `SemanticTokens` and `ComponentTokens` which are already compiled for `ThemeEnv.unit` (`.pixel` vs. `.cell`). In `.cell` mode, `overlay_border` automatically resolves to `false` and `layout.border` reserves 1 cell whenever `border_width > 0` (`docs/design/levi.md` §1.4).
 
 ### 4.4 Bounded Resolution Cost, Pre-Baking & Per-Frame Telemetry
 
 To guarantee **0 allocations/frame** and predictable sub-microsecond styling on 10,000-node scenes:
 
-1. **Compile-time / Theme-compile Pre-Baking:** When `CompiledTheme(DS)` is built, Titan pre-folds `base + variants[v] + sizes[s] + static_compound(v, s)` into a flat `BakedRecipeTable`:
+1. **Compile-time / Theme-compile Pre-Baking:** When `CompiledTheme(Spec)` is built, Titan pre-folds `base + variants[v] + sizes[s] + static_compound(v, s)` into a flat `BakedRecipeTable` for every built-in and `CustomRecipes` entry:
    - Indexed in O(1) by `baked[variant_idx][size_idx][part_idx]`.
    - Typical size for `Button` (8 variants × 4 sizes × 5 parts): `160` entries × ~160 B = `25.6 KiB` once per theme (shared across all frames).
    - State patches (`states[axis]`) are also pre-resolved from semantic tokens into compact concrete `ConcretePatch` entries at theme compile time (no token indirection during frame render!).
@@ -674,13 +835,13 @@ To guarantee **0 allocations/frame** and predictable sub-microsecond styling on 
    - **Interactive component (`@backingInt(state) != 0`):** iterate only set bits via `@ctz` loop (typically 1–2 bits: `hovered` or `focus_visible`), applying pre-resolved `ConcretePatch`es + matching bounded `compound` rules (`MAX_COMPOUND_RULES = 16`).
    - **0 heap allocations** in all paths; resolved styles live strictly on the stack for the duration of the component call.
 3. **Measurement & Reporting (§4.3 #10):**
-   - `Context.perf.recipe` tracks:
-     - `resolutions: u32` (total component recipe resolves this frame)
+   - `CoreContext.perf.recipe` tracks:
+     - `resolutions: u32` (total built-in + custom component recipe resolves this frame)
      - `part_patches_applied: u32`
      - `resolve_ns: u64` (measured in bench/profiler builds; zero-cost no-op when disabled)
      - `baked_table_bytes: usize` (static memory footprint of the active `CompiledTheme`)
+     - `theme_compiles: u32` (increments whenever a `CompiledTheme` is compiled into a `ThemeRegistry` slot)
    - Exposed in `--metrics`, the perf HUD, the live inspector, and the WP7/WP8 Zig benchmark harness (`tools/`).
-
 ---
 
 ## 5. Named Parts and Replaceable Slots (§4.3 #4)
@@ -704,13 +865,13 @@ Every styled Titan component exposes a **closed `Part` enum**, a **sparse `PartS
 
 ### 5.2 Ergonomic Zig 0.18 `PartOverrides` and `Slot` API
 
-Rather than requiring verbose `EnumArray` construction at call sites, `titan.PartOverrides(Part)` generates a struct with one optional field per `Part` variant (defaulting to `null`), enabling clean designated initializers:
+Rather than requiring verbose `EnumArray` construction at call sites, `titan.PartOverrides(ExtraColorRole, Part)` (re-exported conveniently as `ui.PartOverrides(Part)` on `titan.With(DS)`) generates a struct with one optional `?StylePatch(ExtraColorRole)` field per `Part` variant (defaulting to `null`), enabling clean designated initializers:
 
 ```zig
-/// Generates a struct with one `?StylePatch` field per variant of `Part` (all default `null`),
+/// Generates a struct with one `?StylePatch(ExtraColorRole)` field per variant of `Part` (all default `null`),
 /// e.g. `.parts = .{ .root = .{ .radius = .full }, .label = .{ .text_color = .{ .core = .accent_fg } } }`.
-pub fn PartOverrides(comptime Part: type) type {
-    return std.enums.EnumFieldStruct(Part, ?StylePatch, null);
+pub fn PartOverrides(comptime ExtraColorRole: type, comptime Part: type) type {
+    return std.enums.EnumFieldStruct(Part, ?StylePatch(ExtraColorRole), null);
 }
 
 /// Companion helper generating one `?Slot(Cx, Part)` field per variant of `Part` (all default `null`).
@@ -728,7 +889,7 @@ pub fn SlotContext(comptime Part: type) type {
     };
 }
 
-/// Zero-allocation slot callback (16 bytes on stack; no heap closure).
+/// Zero-allocation read-only slot callback (16 bytes on stack; no heap closure).
 pub fn Slot(comptime Cx: type, comptime Part: type) type {
     return struct {
         ctx_ptr: *const anyopaque,
@@ -740,7 +901,9 @@ pub fn Slot(comptime Cx: type, comptime Part: type) type {
     };
 }
 
-/// Type-safe helper binding any stack pointer `*const T` and a typed callback `render_fn` into a `Slot`.
+/// Type-safe helper binding a `*const T` stack pointer and a typed callback `render_fn` into a `Slot`.
+/// Enforces `*const T` at comptime so `@ptrCast` never discards `const`; interactive mutations inside
+/// a slot use `cx.use_state` or `make_slot_mut` (which uses a separate `*anyopaque` `SlotMut` type).
 pub fn make_slot(
     comptime Cx: type,
     comptime Part: type,
@@ -748,6 +911,12 @@ pub fn make_slot(
     comptime render_fn: fn (data: @TypeOf(data), cx: *Cx, slot_cx: SlotContext(Part)) Error!void,
 ) Slot(Cx, Part) {
     const Ptr = @TypeOf(data);
+    comptime {
+        const info = @typeInfo(Ptr);
+        if (info != .pointer or info.pointer.size != .one or !info.pointer.is_const) {
+            @compileError("make_slot requires a `*const T` single-item pointer");
+        }
+    }
     const Thunk = struct {
         fn call(raw: *const anyopaque, cx: *Cx, slot_cx: SlotContext(Part)) Error!void {
             const typed: Ptr = @ptrCast(@alignCast(raw));
@@ -761,8 +930,7 @@ pub fn make_slot(
 **Slot replacement semantics:**
 - If `opts.slots.trailing == null`, `Button` renders its standard trailing icon (when `opts.trailing_icon != .none`).
 - If `opts.slots.trailing` is provided, `Button` still resolves `Part.trailing`'s `ResolvedStyle` (applying recipe + `opts.parts.trailing`), preserves button press/hover/a11y ownership on `Part.root`, and invokes `slot.invoke(cx, .{ .part = .trailing, .style = &trailing_style, .state = state })`.
-- Callers can also pass `.style: levi.Style = .{}` (or fluent `levi.Style` helpers from `docs/design/levi.md` §3.4) as a shorthand layout refinement on `Part.root` (e.g., `.style = levi.Style.row().w_full()`).
-
+- Callers can also pass `.style: titan.LayoutPatch = .{}` (optional layout fields applied onto the resolved `levi.Style` via `opts.style.apply(root_style.layout)`) as a shorthand layout refinement on `Part.root` (e.g., `.style = .{ .flex_grow = 1 }`).
 ---
 
 ## 6. Headless Behaviors in `titan/base/` (§4.3 #5)
@@ -813,16 +981,19 @@ pub const PressOutcome = struct {
 
 /// Evaluates pointer/keyboard input, registers focus stop & WAI-ARIA role/state,
 /// enforces disabled/loading/aria_disabled semantics, and returns normalized state + events.
-pub fn run(ctx: *titan.Context, id: Id, opts: PressOptions) Error!PressOutcome { ... }
+pub fn run(ctx: *titan.CoreContext, id: Id, opts: PressOptions) Error!PressOutcome { ... }
 ```
 
 ```zig
-// --- In ui/ymui/titan/controls/button.zig (generic over DS Spec) ---
+// --- In ui/ymui/titan/controls/button.zig (Part hoisted out of the generic) ---
+pub const ButtonPart = enum(u8) { root, leading, label, spinner, trailing };
+
 pub fn Button(comptime Spec: type) type {
+    const Cx = titan.Context(Spec);
     return struct {
-        pub const Part = enum(u8) { root, leading, label, spinner, trailing };
-        pub const Parts = titan.PartOverrides(Part);
-        pub const Slots = titan.PartSlots(Spec.Context, Part);
+        pub const Part = ButtonPart;
+        pub const Parts = titan.PartOverrides(Spec.ExtraColorRole, Part);
+        pub const Slots = titan.PartSlots(Cx, Part);
         pub const Response = struct {
             id: Id,
             pressed: bool,
@@ -833,7 +1004,7 @@ pub fn Button(comptime Spec: type) type {
             key: Key = .none,
             label: []const u8,
             variant: ?Spec.ButtonVariant = null,
-            size: ?Spec.ControlSize = null,
+            size: ?titan.tokens.ControlSize = null,
             leading_icon: Icon = .none,
             trailing_icon: Icon = .none,
             selected: bool = false,
@@ -842,13 +1013,13 @@ pub fn Button(comptime Spec: type) type {
             disabled: bool = false,
             aria_disabled: bool = false,
             full_width: bool = false,
-            style: levi.Style = .{},
+            style: titan.LayoutPatch = .{},
             parts: Parts = .{},
             slots: Slots = .{},
         };
 
         pub fn render(
-            cx: *Spec.Context,
+            cx: *Cx,
             src: std.lang.SourceLocation,
             opts: Options,
         ) Error!Response {
@@ -857,7 +1028,7 @@ pub fn Button(comptime Spec: type) type {
 
             // 1. Headless Behavior (zero look)
             const outcome = try titan.base.press.run(cx.core, id, .{
-                .disabled = opts.disabled or cx.core.scope_disabled(),
+                .disabled = opts.disabled or cx.scope_disabled(),
                 .aria_disabled = opts.aria_disabled,
                 .loading = opts.loading,
                 .selected = opts.selected,
@@ -869,8 +1040,8 @@ pub fn Button(comptime Spec: type) type {
             // 2. Scoped defaults + Recipe Resolution (0 allocs/frame)
             const variant = opts.variant orelse cx.default_button_variant();
             const size = opts.size orelse cx.default_control_size();
-            var root_style = cx.theme.resolve_button(variant, size, outcome.state, .root, opts.parts.root);
-            root_style.layout = root_style.layout.merge(opts.style);
+            var root_style = cx.theme.resolve(.button, variant, size, outcome.state, .root, opts.parts.root);
+            root_style.layout = opts.style.apply(root_style.layout);
             if (opts.full_width) root_style.layout = root_style.layout.w_full();
 
             // 3. Emit Named Parts & Optional Slots
@@ -878,14 +1049,14 @@ pub fn Button(comptime Spec: type) type {
             defer cx.core.close_box();
 
             if (opts.loading) {
-                const spin_style = cx.theme.resolve_button(variant, size, outcome.state, .spinner, opts.parts.spinner);
+                const spin_style = cx.theme.resolve(.button, variant, size, outcome.state, .spinner, opts.parts.spinner);
                 if (opts.slots.spinner) |slot| {
                     try slot.invoke(cx, .{ .part = .spinner, .style = &spin_style, .state = outcome.state });
                 } else {
                     try titan.primitives.spinner(cx.core, @src(), spin_style);
                 }
             } else if (opts.slots.leading != null or opts.leading_icon != .none) {
-                const lead_style = cx.theme.resolve_button(variant, size, outcome.state, .leading, opts.parts.leading);
+                const lead_style = cx.theme.resolve(.button, variant, size, outcome.state, .leading, opts.parts.leading);
                 if (opts.slots.leading) |slot| {
                     try slot.invoke(cx, .{ .part = .leading, .style = &lead_style, .state = outcome.state });
                 } else {
@@ -893,7 +1064,7 @@ pub fn Button(comptime Spec: type) type {
                 }
             }
 
-            const label_style = cx.theme.resolve_button(variant, size, outcome.state, .label, opts.parts.label);
+            const label_style = cx.theme.resolve(.button, variant, size, outcome.state, .label, opts.parts.label);
             if (opts.slots.label) |slot| {
                 try slot.invoke(cx, .{ .part = .label, .style = &label_style, .state = outcome.state });
             } else {
@@ -901,7 +1072,7 @@ pub fn Button(comptime Spec: type) type {
             }
 
             if (opts.slots.trailing != null or opts.trailing_icon != .none) {
-                const trail_style = cx.theme.resolve_button(variant, size, outcome.state, .trailing, opts.parts.trailing);
+                const trail_style = cx.theme.resolve(.button, variant, size, outcome.state, .trailing, opts.parts.trailing);
                 if (opts.slots.trailing) |slot| {
                     try slot.invoke(cx, .{ .part = .trailing, .style = &trail_style, .state = outcome.state });
                 } else {
@@ -930,7 +1101,7 @@ Composing higher-level components out of Titan components follows one uniform, i
 
 1. Declare `pub const Options = struct { ... }` (including `key: Key = .none`, optional `state: ?*State = null` for caller-owned persistence, optional `parts: Parts = .{}`, `slots: Slots = .{}`).
 2. Declare `pub const State = struct { ... }` (retained UI state; optionally defines `pub fn deinit(*State) void` for cleanup on eviction).
-3. Declare `pub const Part = enum(u8) { ... }` and `pub const Parts = titan.PartOverrides(Part)`.
+3. Declare `pub const Part = enum(u8) { ... }` (hoisted at module scope if used in `DS.CustomRecipes`), `pub const Parts = ui.PartOverrides(Part)`, and `pub const Slots = ui.PartSlots(Part)`.
 4. Declare `pub const Response = ...` (closed enum or tagged union).
 5. Implement `pub fn render(cx: *ui.Context, src: std.lang.SourceLocation, opts: Options) Error!Response`.
 
@@ -944,43 +1115,57 @@ Inside `render`:
 Replacing `ui/ymui/state.zig`'s `(Id, slot: u32)` table, `KeyedStateStore` models GPUI's `(GlobalElementId, TypeId)` keyed state (`gpui/src/window.rs:4864-4982`) inside a **bounded, pre-allocated, zero-alloc-per-frame Zig slab store**.
 
 ```zig
+/// Collision-free per-type runtime identity: address of a mutable static byte instantiated
+/// uniquely per Zig type `T`. Using `var` (not `const`) prevents linker ICF from merging
+/// distinct types, and works even for anonymous/generated types whose `@typeName` coincides.
+pub const TypeId = usize;
+
+pub fn type_id(comptime T: type) TypeId {
+    const Marker = struct {
+        var tag: u8 = 0;
+    };
+    return @intFromPtr(&Marker.tag);
+}
+
 /// Unique key for one piece of retained UI state.
 /// Two different types on the same element (e.g., `ScrollState` and `HoverAnim`)
-/// have distinct `type_id`s and can never collide — eliminating manual numeric `slot` args.
+/// have distinct `TypeId` addresses — eliminating manual numeric `slot` args.
 pub const StateKey = struct {
     id: Id,        // full hierarchical element id path (parent_id mixed with @src() + key)
-    type_id: u64,  // comptime Wyhash of @typeName(T) (plus type layout hash)
+    type_id: TypeId,
     tag: u32 = 0,  // optional disambiguator only when one element holds two values of the same T
 };
 
 pub const SlabTier = enum(u8) { small, medium };
 
 pub const StoreConfig = struct {
-    small_slots_max: u32 = 2048,   // 64 B inline each  (128 KiB payload)
-    medium_slots_max: u32 = 256,   // 256 B inline each (64 KiB payload)
+    small_slots_max: u32 = 2048,   // 64 B inline each  (128 KiB payload, align(16))
+    medium_slots_max: u32 = 256,   // 256 B inline each (64 KiB payload, align(16))
     keep_frames: u32 = 2,          // frames unseen before automatic eviction
 };
 ```
 
 #### Core Operations & Guarantees
-- **Comptime size/align verification:**
+- **Comptime size and alignment verification:**
+  - `comptime if (@alignOf(T) > 16) @compileError("Retained state alignment > 16 bytes exceeds slab align(16)");`
   - `@sizeOf(T) <= 64` -> routed at comptime to the `small` slab (`[64]u8 align(16)`).
   - `64 < @sizeOf(T) <= 256` -> routed at comptime to the `medium` slab (`[256]u8 align(16)`).
   - `@sizeOf(T) > 256` -> `@compileError("Retained state > 256 bytes belongs in caller-owned State or Page state")`.
-- **Reentrancy & Type Safety:**
-  - Because `type_id` is part of `StateKey`, querying the same `Id` with two different types accesses two disjoint entries rather than throwing `TypeMismatch` or corrupting a shared slot.
-  - Debug builds record `type_name: []const u8`, `owner_src: std.lang.SourceLocation`, and a `borrowed: bool` reentrancy guard (cf. `gpui/src/window.rs:4948-4950`).
+- **Runtime Type Safety & Reentrancy (All Build Modes):**
+  - Because `type_id(T)` is a unique per-type static address inside `StateKey`, querying the same `Id` with two distinct types addresses disjoint keys rather than colliding on a numeric slot.
+  - Defense-in-depth in **all build modes (debug and release)**: every slot stores `type_id: TypeId`, `size_bytes: u16`, and `align_bytes: u8`, and `get` / `peek` verify `slot.type_id == tid and slot.size_bytes == @sizeOf(T) and slot.align_bytes == @alignOf(T)` before casting `&slot.bytes`, returning `error.TypeMismatch` on any violation (preserving `ui/ymui/state.zig:90-93`'s safety invariant so slab bytes can never be reinterpreted as UB).
+  - Debug builds additionally record `type_name: []const u8`, `owner_src: std.lang.SourceLocation`, and a `borrowed: bool` reentrancy guard (cf. `gpui/src/window.rs:4948-4950`).
 - **Optional Destructor Hook:**
   - If `@hasDecl(T, "deinit")`, the slot stores a comptime-generated `deinit_fn: ?*const fn (*anyopaque) void` called automatically when `sweep()` evicts the entry or on `Store.deinit()`.
-- **Bounded Capacity & O(`live_count`) Sweep:**
-  - Both slabs are allocated once at `Context.create`; steady-state frames perform **0 heap allocations**.
+- **Bounded Capacity, `error.StateFull` & O(`live_count`) Sweep:**
+  - Both slabs are allocated once at `CoreContext.create`; steady-state frames perform **0 heap allocations**.
+  - When a slab tier (`small` or `medium`) has no free slot, `use_state` / `use_keyed_state` return `error.StateFull` (matching `ui/ymui/state.zig:97`) without allocating or mutating existing slots.
   - Live slot indices are tracked in a compact dense `live_list: []SlotHandle` (swap-remove on eviction). `sweep()` visits only `live_list.len` entries rather than scanning all `slots_max` slots (`ui/ymui/state.zig:127-137`).
   - Any entry with `store.frame - entry.last_frame > store.keep_frames` is evicted, its `deinit_fn` (if any) runs, and its slot returns to the slab free list.
 - **Coexistence with Caller-Owned State:**
   - Application-persisted state (composer drafts, undo stacks, page filters, wire-synced models) lives in caller structs or retained `Page` structs (§9.2). Components accept `state: ?*State = null`:
     - `opts.state != null` -> use caller-owned `*State` directly (never touches `KeyedStateStore`).
     - `opts.state == null` -> `try cx.use_state(State, .{})` uses automatic ephemeral keyed state.
-
 ### 7.3 Integration with Layer 3 `titan.cached` (`docs/design/levi.md` §5.3)
 
 As specified in `docs/design/levi.md:922` (cf. GPUI `accessed_element_states` at `window.rs:4538-4543`), a cached subtree does not execute its `body` on a cache hit. Without coordination, `KeyedStateStore.sweep()` would falsely evict retained state belonging to children inside that cached subtree after `keep_frames` frames!
@@ -1024,7 +1209,7 @@ Headless tests can assert exact state retention and eviction (e.g., `expect_live
 
 ## 8. Scoped Overrides / Providers (§4.3 #7)
 
-Titan provides a **zero-allocation, fixed-depth scoped override stack** (`MAX_OVERRIDE_DEPTH = 32`) directly on `titan.Context`. Any subtree can override theme, appearance, density, default control size, default variant, inherited text style, disabled state, or typed L4 domain context — working **identically on GUI and TUI**.
+Titan provides a **zero-allocation, fixed-depth scoped override stack** (`MAX_OVERRIDE_DEPTH = 32`) directly on `*titan.CoreContext`. Any subtree can override theme, appearance, density, default control size, default variant, inherited text style, disabled state, or typed L4 domain context — working **identically on GUI and TUI**.
 
 This replaces both Rune's `KitCx::with_kit` (`rune-kit-core/src/tokens/theme.rs:286-307`), GPUI's inherited `TextStyle` (`titan-prompt.md` §2c), `gpui-component`'s `prepare_for_toolbar` (`sizing.rs:197-203`), and Ymir's legacy L1 Core hack `Context.settings_row_depth` / `settings_row_titles` (`ui/ymui/context.zig:434-436`).
 
@@ -1046,7 +1231,7 @@ pub fn Overrides(comptime Spec: type) type {
         /// Override density (`.compact`, `.comfortable`, `.spacious`) without rebuilding the full theme.
         density: ?Density = null,
         /// Default size inherited by child controls whose `opts.size == null`.
-        default_size: ?Spec.ControlSize = null,
+        default_size: ?titan.tokens.ControlSize = null,
         /// Default button variant inherited by child buttons whose `opts.variant == null`
         /// (e.g., a toolbar scopes `.default_variant = .subtle, .default_size = .sm`).
         default_variant: ?Spec.ButtonVariant = null,
@@ -1058,14 +1243,13 @@ pub fn Overrides(comptime Spec: type) type {
 }
 ```
 
-#### Runtime Representation & Performance
-- **Pre-merged top-of-stack frame:** Pushing an override copies the previous top frame (`~96 bytes`) onto `override_stack[depth]`, merges only the non-null fields, and updates `scope_hash: u64` (incremental Wyhash of active theme version, density, default size/variant, disabled, and inherited text style).
-- **O(1) reads on every descendant:** Reading `cx.default_control_size()`, `cx.inherited_text_style()`, or `cx.scope_disabled()` is a single direct read of `override_stack[depth - 1]` — never a stack walk!
-- **Theme-variant micro-cache:** When a subtree overrides only `appearance` (e.g., `.light`) or `density` (`.compact`), `ThemeRegistry` maintains a bounded 4-slot LRU cache of derived `CompiledTheme` snapshots keyed by `(theme_id, ThemeEnv)` (cf. `rune-kit-core/src/tokens/theme.rs:15`, `BUILT = 4`), ensuring zero allocation and O(1) lookup after the first frame.
-- **Typed Domain Providers (eliminating L1 `SETTINGS_ROWS_MAX`):** `ctx.push_provider(T, ptr)` / `ctx.get_provider(T) -> ?*const T` stores up to `MAX_PROVIDERS = 16` `(type_id: u64, ptr: *const anyopaque)` entries in a stack frame on `Context`. L4 `SettingsSection` pushes `*const SettingsSectionScope`, completely removing Ymir's `settings_row_depth` and `settings_row_titles` from L1 `ui/ymui/context.zig`.
-- **Layer 3 `titan.cached` Coherence:** `scope_hash` is folded into the Layer 3 cache key alongside `theme_version` and `inherited_text_style_hash` (`docs/design/levi.md:907`). Rendering the exact same component inside a `.compact` toolbar and a `.comfortable` dialog hits separate, valid cache entries automatically.
+#### Runtime Representation, Multi-DS Safety & Performance
+- **Pre-merged top-of-stack frame with DS tagging:** Each frame on `core.override_stack[depth]` stores DS-neutral fields (`density`, `default_size`, `disabled`, `text_style`, `scope_hash: u64`) alongside a small fixed-size table of DS-tagged slots (`ds_entries: [4]DsOverrideSlot`, each carrying `ds_id: TypeId`, `theme_ptr: *const anyopaque`, and `default_button_variant_raw: ?u16`). Pushing an override copies the previous top frame (`~144 bytes`), updates DS-neutral fields, writes DS-typed fields under `ds_id = titan.type_id(Spec)`, and updates `scope_hash`. If two design systems share one `*titan.CoreContext` (e.g., `titan.ui` next to `YmirDS`), each `titan.Context(Spec)` matches strictly on `ds_id == titan.type_id(Spec)` so a stored variant or theme pointer is **never** misread across design systems.
+- **O(1) reads on every descendant:** Reading `cx.default_control_size()`, `cx.default_button_variant()`, `cx.inherited_text_style()`, or `cx.scope_disabled()` reads directly from `override_stack[depth - 1]` — never a full-depth stack walk.
+- **Theme-variant micro-cache & compilation timing:** `ThemeRegistry(Spec)` pre-allocates `BUILT = 4` fixed-size `CompiledTheme(Spec)` slots at initialization / theme load (0 heap allocations on compile). The primary `(theme_id, ThemeEnv)` and any registered preview environments (e.g., opposite appearance or toolbar density) are pre-warmed outside the frame loop on `set_theme` / `set_env`. If a scoped override requests an uncached `(theme_id, ThemeEnv)` for the first time inside a frame, `ThemeRegistry.get_or_compile` compiles into the LRU pre-allocated slot **in-place with 0 heap allocations** (recording a `theme_compiles` counter bump in `CoreContext.perf.recipe`) and serves all subsequent frames in O(1).
+- **Typed Domain Providers (eliminating L1 `SETTINGS_ROWS_MAX`):** `ctx.push_provider(T, ptr)` / `ctx.get_provider(T) -> ?*const T` stores up to `MAX_PROVIDERS = 16` `(type_id: TypeId, ptr: *const anyopaque)` entries in a stack frame on `CoreContext` using the same collision-free `TypeId` (§7.2). L4 `SettingsSection` pushes `*const SettingsSectionScope`, completely removing Ymir's `settings_row_depth` and `settings_row_titles` from L1 `ui/ymui/context.zig`.
+- **Layer 3 `titan.cached` Coherence:** `scope_hash` is folded into the Layer 3 cache key alongside `theme_version` and `inherited_text_style_hash` (`docs/design/levi.md` §5.3). Rendering the exact same component inside a `.compact` toolbar and a `.comfortable` dialog hits separate, valid cache entries automatically.
 - **GUI & TUI Parity:** Because `CompiledTheme` holds unit-resolved tokens for the active `ThemeEnv.unit` (`.pixel` or `.cell`), scoped overrides behave identically on `ymir-gui` and `ymir` TUI with no frontend-specific branching.
-
 ---
 
 ## 9. L4 App Components & Page/Layout Organization (§2b, §4.3 #8)
@@ -1103,7 +1287,7 @@ ui/app/components/
   fold_entry.zig       Expandable Git/jj entry + diff stat badges
 ```
 
-- `YmirDS` adds Ymir-specific tokens (`diff_add_gutter`, `diff_remove_gutter`, `diff_line_number`, `session_current_ink`, `bubble_user`, `bubble_assistant`, `title_bar_fill`, `pane_border`) via `ExtraColorRole` / `ExtraTokens` — moving all Ymir app fields **out** of L1 `command.Theme` and `command.ColorToken`.
+- `YmirDS` adds Ymir-specific tokens (`diff_add_gutter`, `diff_remove_gutter`, `diff_line_number`, `session_current_ink`, `bubble_user`, `bubble_assistant`, `title_bar_fill`, `pane_border`) via `ExtraColorRole` / `ExtraTokens` — moving all Ymir app fields **out** of L1 `command.Theme` and `command.ColorToken` — and registers L4 component recipes (`side_row`, `timeline_turn`, `composer`, `cards`, `settings_row`, `fold_entry`) inside `YmirDS.CustomRecipes` so runtime theme files can style every app component under `"extensions.ymir.recipes.<component>"` with full pixel-inspector provenance.
 - `YmirDS` binds `pub const ui = titan.With(YmirDS);` once; every L4 component and L5 page imports `ui` from `ui/app/components/ymir_ds.zig`.
 
 ### 9.3 App Organization: Layouts, Pages, Routes & State (§2b)
@@ -1163,7 +1347,7 @@ pub const NavStack = struct {
 ### 10.1 Component Gallery Matrix (`variant × size × state`)
 
 Every Titan component defines a `Story` declaration in `ui/ymui/titan/testing/story.zig`:
-- Uses comptime enum reflection (`std.enums.values(Spec.ButtonVariant)`, `std.enums.values(Spec.ControlSize)`) to render the full `variant × size × state` matrix (`normal`, `hovered`, `active`, `focus_visible`, `selected`, `open`, `disabled`, `loading`, `invalid`).
+- Uses comptime enum reflection (`std.enums.values(Spec.ButtonVariant)`, `std.enums.values(titan.tokens.ControlSize)`) to render the full `variant × size × state` matrix (`normal`, `hovered`, `active`, `focus_visible`, `selected`, `open`, `disabled`, `loading`, `invalid`).
 - Renders in both **interactive mode** (`ymir-gui --gallery`) and **headless golden/oracle mode** across both GUI (`.pixel`) and TUI (`.cell`) units and multiple theme files (`targino`, `aurora_light`, high-contrast, dark/light).
 - Every component must ship with: (1) a WAI-ARIA role, (2) a gallery matrix story, (3) a headless unit/interaction test, and (4) a `cache_oracle` verification pass.
 
@@ -1202,15 +1386,22 @@ Hovering or clicking any pixel in Inspector mode inspects the top hit-tested ren
 
 ### 10.4 Concrete Acceptance Proof — External Design System with Zero Titan Edits (AC §4.4 #1)
 
-The self-contained Zig 0.18 example below demonstrates an external test design system (`AcmeDS`, living in `ui/ymui/titan/testing/external_ds_test.zig`) that **without editing any Titan file**:
+The self-contained Zig 0.18 example below demonstrates an external test design system (`AcmeDS`, living in a separate test root **`ui/tests/external_ds_test.zig`** outside `ui/ymui/titan/` and importing **only** the public `titan` Zig module from `build.zig`) that **without editing any file under `ui/ymui/titan/`**:
 1. Adds a new semantic color token (`brand_glow`) and typed extension struct (`ExtraTokens`),
-2. Adds a new button variant (`.elevated_glow`) with a complete data-driven recipe (fill, text, border, radius, shadow, motion, compound hover/disabled rules), and
-3. Declares a new composed component (`ActionCard`) built from **three Titan components inside** (`ui.Badge`, `ui.Toggle`, `ui.Button`) with **keyed retained state** (zero numeric slot args), named part overrides, replaceable slot support, and caller-owned state coexistence.
+2. Adds a new button variant (`.elevated_glow`) with a complete data-driven recipe, and
+3. Declares a new composed component (`ActionCard`) with its own registered data-driven recipe (`AcmeDS.CustomRecipes.action_card`, overridable under `"extensions.acme.recipes.action_card"`), built from **three Titan components inside** (`ui.Badge`, `ui.Toggle`, `ui.Button`) with **keyed retained state** (zero numeric slot args), named part overrides, replaceable slots, and caller-owned state coexistence.
 
 ```zig
+// File: ui/tests/external_ds_test.zig (separate test root outside ui/ymui/titan/; imports only `titan` module)
 const std = @import("std");
 const titan = @import("titan");
 const levi = titan.levi;
+
+const ControlSize = titan.tokens.ControlSize;
+
+// Hoisted closed enums for the external composed component (shared by recipe + component).
+pub const ActionCardVariant = enum(u8) { standard, prominent };
+pub const ActionCardPart = enum(u8) { root, header, footer };
 
 // ============================================================================
 // 1. External Design System (zero edits to any file under ui/ymui/titan/)
@@ -1251,15 +1442,19 @@ pub const AcmeDS = struct {
         elevated_glow,
     };
 
-    pub const ControlSize = titan.tokens.ControlSize;
     pub const default_button_variant: ButtonVariant = .secondary;
     pub const default_control_size: ControlSize = .md;
     pub const theme_extension_namespace = "acme";
 
     /// Pure-data recipe extending Titan's button defaults with `.elevated_glow`.
-    pub fn button_recipe() titan.Recipe(ButtonVariant, ControlSize, titan.controls.ButtonPart) {
-        var r = titan.recipes.default_button_for(ButtonVariant, ControlSize);
-        r.variants.set(.elevated_glow, .{
+    pub fn button_recipe() titan.Recipe(
+        ExtraColorRole,
+        ButtonVariant,
+        ControlSize,
+        titan.controls.ButtonPart,
+    ) {
+        var r = titan.recipes.default_button_for(ExtraColorRole, ButtonVariant);
+        r.variants.set(.elevated_glow, .initDefault(.{}, .{
             .root = .{
                 .fill = .{ .extra = .brand_glow },
                 .text_color = .{ .core = .ink_on_accent },
@@ -1272,21 +1467,79 @@ pub const AcmeDS = struct {
             .label = .{
                 .type_role = .label_strong,
             },
-        });
+        }));
         return r;
     }
+
+    /// Custom DS-owned component recipes — baked into `CompiledTheme`, overridable in theme files
+    /// under `"extensions.acme.recipes.action_card"`, and reported by the pixel inspector.
+    pub const CustomRecipes = struct {
+        pub fn action_card() titan.Recipe(
+            ExtraColorRole,
+            ActionCardVariant,
+            ControlSize,
+            ActionCardPart,
+        ) {
+            return .{
+                .base = .initDefault(.{}, .{
+                    .root = .{
+                        .fill = .{ .extra = .card_surface_alt },
+                        .border_color = .{ .core = .border_default },
+                        .border = .thin,
+                        .radius = .lg,
+                        .pad_x = .{ .token = .md },
+                        .pad_y = .{ .token = .md },
+                        .gap = .{ .token = .sm },
+                        .layout = .{ .direction = .column },
+                    },
+                    .header = .{
+                        .type_role = .heading_sm,
+                        .gap = .{ .token = .sm },
+                        .layout = .{
+                            .direction = .row,
+                            .justify_content = .space_between,
+                            .align_items = .center,
+                        },
+                    },
+                    .footer = .{
+                        .gap = .{ .token = .sm },
+                        .layout = .{
+                            .direction = .row,
+                            .justify_content = .flex_end,
+                            .align_items = .center,
+                        },
+                    },
+                }),
+                .variants = .initDefault(.initFill(.{}), .{
+                    .prominent = .initDefault(.{}, .{
+                        .root = .{
+                            .border_color = .{ .extra = .brand_glow },
+                            .shadow = .raised,
+                        },
+                    }),
+                }),
+                .sizes = .initFill(.initFill(.{})),
+                .states = .initDefault(.initFill(.{}), .{
+                    .selected = .initDefault(.{}, .{
+                        .root = .{ .border_color = .{ .core = .accent_border } },
+                    }),
+                }),
+            };
+        }
+    };
 };
 
 /// Bind Titan to `AcmeDS` at comptime (0 runtime overhead, 0 per-frame allocs).
 pub const ui = titan.With(AcmeDS);
 
 // ============================================================================
-// 2. Composed Component with 3 Titan Children + Keyed Retained State
+// 2. Composed Component with 3 Titan Children + DS Recipe + Keyed Retained State
 // ============================================================================
 pub const ActionCard = struct {
-    pub const Part = enum(u8) { root, header, footer };
-    pub const Parts = titan.PartOverrides(Part);
-    pub const Slots = titan.PartSlots(ui.Context, Part);
+    pub const Variant = ActionCardVariant;
+    pub const Part = ActionCardPart;
+    pub const Parts = ui.PartOverrides(Part);
+    pub const Slots = ui.PartSlots(Part);
 
     pub const State = struct {
         armed: bool = false,
@@ -1298,9 +1551,12 @@ pub const ActionCard = struct {
         title: []const u8,
         badge_text: []const u8,
         action_label: []const u8,
+        variant: Variant = .standard,
+        size: ?ControlSize = null,
         /// Null => automatic keyed retained state scoped under this component's ID path.
         /// Non-null => caller-owned persisted state.
         state: ?*State = null,
+        style: titan.LayoutPatch = .{},
         parts: Parts = .{},
         slots: Slots = .{},
     };
@@ -1324,29 +1580,25 @@ pub const ActionCard = struct {
         // Zero numeric slot args: keyed by (element_id_path, type_id(State)).
         const state = opts.state orelse try cx.use_state(State, .{});
 
-        var root_style: titan.ResolvedStyle = .{
-            .layout = levi.Style.col()
-                .min_w(.{ .px = cx.extra().card_min_width })
-                .p_px(cx.theme.space(.md))
-                .gap_px(cx.theme.space(.sm)),
-            .fill = cx.extra_color(.card_surface_alt),
-            .border_color = cx.theme.color(.border_default),
-            .border_width = cx.extra().glow_border_width,
-            .radius = .all(cx.theme.radius(.lg)),
-        };
-        if (opts.parts.root) |patch| root_style = cx.theme.apply_patch(root_style, patch);
+        // Resolve ActionCard's own data-driven recipe from `AcmeDS.CustomRecipes.action_card`.
+        const size = opts.size orelse cx.default_control_size();
+        const card_state: titan.InteractionState = .{ .selected = state.armed };
+        var root_style = cx.theme.resolve(.action_card, opts.variant, size, card_state, .root, opts.parts.root);
+        root_style.layout = root_style.layout.min_w(.{ .px = cx.extra().card_min_width });
+        root_style.layout = opts.style.apply(root_style.layout);
 
         try cx.core.open_box(id, root_style, .{ .semantic = .region, .label = opts.title });
         defer cx.core.close_box();
 
-        // Header row: caller-replaceable slot or default title + Titan Child #1 (`ui.Badge`).
-        try cx.core.open_layout(@src(), levi.Style.row().justify(.space_between).items(.center));
+        // Header row: recipe-styled part, caller-replaceable slot, and Titan Child #1 (`ui.Badge`).
+        const header_style = cx.theme.resolve(.action_card, opts.variant, size, card_state, .header, opts.parts.header);
+        try cx.core.open_part(@src(), header_style);
         {
             defer cx.core.close_box();
             if (opts.slots.header) |slot| {
-                try slot.invoke(cx, .{ .part = .header, .style = &root_style, .state = .{} });
+                try slot.invoke(cx, .{ .part = .header, .style = &header_style, .state = card_state });
             } else {
-                try titan.primitives.text(cx.core, @src(), opts.title, cx.theme.text_style(.heading_sm));
+                try titan.primitives.text(cx.core, @src(), opts.title, header_style);
             }
             _ = try ui.Badge.render(cx, @src(), .{
                 .label = opts.badge_text,
@@ -1354,30 +1606,41 @@ pub const ActionCard = struct {
             });
         }
 
-        // Titan Child #2 (`ui.Toggle`) + Titan Child #3 (`ui.Button` using AcmeDS's new `.elevated_glow` variant).
-        const toggle_res = try ui.Toggle.render(cx, @src(), .{
+        // Titan Child #2 (`ui.Toggle`).
+        _ = try ui.Toggle.render(cx, @src(), .{
             .label = "Arm action",
             .checked = &state.armed,
         });
-        _ = toggle_res;
 
-        const btn_res = try ui.Button.render(cx, @src(), .{
-            .label = opts.action_label,
-            .variant = .elevated_glow,
-            .disabled = !state.armed,
-            .parts = .{
-                .root = .{ .pad_x = .{ .token = .lg } },
-            },
-        });
-        if (btn_res.pressed) {
-            state.confirm_count += 1;
-            state.armed = false;
+        // Footer row: recipe-styled part, caller-replaceable slot, and Titan Child #3 (`ui.Button` with `.elevated_glow`).
+        var confirmed = false;
+        const footer_style = cx.theme.resolve(.action_card, opts.variant, size, card_state, .footer, opts.parts.footer);
+        try cx.core.open_part(@src(), footer_style);
+        {
+            defer cx.core.close_box();
+            if (opts.slots.footer) |slot| {
+                try slot.invoke(cx, .{ .part = .footer, .style = &footer_style, .state = card_state });
+            } else {
+                const btn_res = try ui.Button.render(cx, @src(), .{
+                    .label = opts.action_label,
+                    .variant = .elevated_glow,
+                    .disabled = !state.armed,
+                    .parts = .{
+                        .root = .{ .pad_x = .{ .token = .lg } },
+                    },
+                });
+                if (btn_res.pressed) {
+                    confirmed = true;
+                    state.confirm_count += 1;
+                    state.armed = false;
+                }
+            }
         }
 
         return .{
             .id = id,
             .armed = state.armed,
-            .confirmed = btn_res.pressed,
+            .confirmed = confirmed,
             .confirm_count = state.confirm_count,
         };
     }
@@ -1388,7 +1651,7 @@ pub const ActionCard = struct {
 
 | Acceptance Criterion (`titan-prompt.md` §4.4) | Satisfied By Design Section | Verification Gate |
 |---|---|---|
-| External test design system adds new token, new variant, and composed component (3 Titan children + retained state) with zero edits to Titan; goldens and oracle pass | §3 (`titan.With(DS)`), §4 (`Recipe`), §5 (`Parts`/`Slots`), §7 (`KeyedStateStore`), §10.4 (`AcmeDS` + `ActionCard`) | WP8 unit + headless golden + `cache_oracle` test (`external_ds_test.zig`), 0 allocs/frame |
+| External test design system adds new token, new variant, and composed component (3 Titan children + retained state) with zero edits to Titan; goldens and oracle pass | §3 (`titan.With(DS)`), §4 (`Recipe` + `CustomRecipes`), §5 (`Parts`/`Slots`), §7 (`KeyedStateStore`), §10.4 (`AcmeDS` + `ActionCard`) | WP8 unit + headless golden + `cache_oracle` test (`ui/tests/external_ds_test.zig`), 0 allocs/frame |
 | App components reproduce today's Zig GUI look within current golden tolerance | §2.4 (Targino theme), §9.2 (Ymir L4 `ui/app/components/`), §4.3 (dual-unit recipes) | WP9 headless GUI & TUI golden comparison against current baseline |
-| A theme file changes the whole app look with no code change (a golden per theme) | §2.4 (JSON/ZON schema, recipe overrides, validation, fallback, `CompiledTheme`) | WP8/WP9 multi-theme golden suite (`targino.zon`, `aurora_light.zon`, custom JSON test theme) |
+| A theme file changes the whole app look with no code change (a golden per theme) | §2.4 (JSON/ZON schema, built-in + `extensions.<ns>.recipes` overrides, validation, fallback, `CompiledTheme`) | WP8/WP9 multi-theme golden suite (`targino.zon`, `aurora_light.zon`, custom JSON test theme) |
 | Zero allocations per frame; recipe resolution cost measured and reported | §4.4 (`BakedRecipeTable`, `RecipeMetrics`), §7.2 (fixed-capacity slab `KeyedStateStore`), §8.1 (fixed-depth override stack) | WP8 bench + `std.testing.failing_allocator` frame-loop check + `--metrics` output |
