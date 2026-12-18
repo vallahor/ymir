@@ -638,7 +638,8 @@ fn decode_update(
                 },
             });
         },
-        .available_commands_update, .config_option_update, .session_info_update => {},
+        .config_option_update => try self.apply_config_options(upd),
+        .available_commands_update, .session_info_update => {},
     }
 }
 
@@ -2437,4 +2438,121 @@ test "wire_acp: inline media budget exceeded opens a fresh session and surfaces 
     );
     try testing.expectEqual(@as(usize, 1), ready_out.events.len);
     try testing.expectEqualStrings("s-media-new", ready_out.events[0].ready.session_id);
+}
+test "wire_acp: live config_option_update learns per-model thinking levels and keeps desired level" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo", .level = "high" } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.31\"}}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}",
+    );
+
+    // Live config_option_update arrives for a model not yet probed at session start.
+    const upd_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[" ++
+            "{\"id\":\"model\",\"currentValue\":\"gemini-4-hydrogen\",\"options\":[" ++
+            "{\"value\":\"gemini-4-hydrogen\",\"name\":\"Gemini 4 Hydrogen\"}]}," ++
+            "{\"id\":\"thought_level\",\"currentValue\":\"high\",\"options\":[" ++
+            "{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"medium\",\"name\":\"Medium\"}," ++
+            "{\"value\":\"high\",\"name\":\"High\"},{\"value\":\"xhigh\",\"name\":\"Extra\"}]}]}}}",
+    );
+    try testing.expectEqual(@as(usize, 0), upd_out.events.len);
+    try testing.expectEqualStrings("gemini-4-hydrogen", adapter.current_model);
+    try testing.expectEqualStrings("thought_level", adapter.level_config);
+    try testing.expectEqualStrings("high", adapter.current_level);
+    try testing.expectEqualStrings("high", adapter.desired_level);
+    try testing.expectEqual(@as(usize, 4), adapter.saved_levels.items.len);
+    try testing.expectEqualStrings("xhigh", adapter.saved_levels.items[3]);
+}
+
+test "wire_acp: steer left open after reply while command runs settles once steer completes" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo" } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"agentCapabilities\":{\"_meta\":{\"antigravity\":" ++
+            "{\"systemPrompt\":{\"append\":true}}}}," ++
+            "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.31\"}}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}",
+    );
+
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "run build" }} } });
+    const prompt_id = adapter.next_id;
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"cmd1\"," ++
+            "\"name\":\"mcp_ymir_codemode\",\"status\":\"in_progress\"}}}",
+    );
+    _ = try adapter.encode(arena, .{ .steer = .{ .blocks = &.{.{ .text = "status?" }} } });
+    const steer_id = adapter.next_id;
+
+    // Main prompt settles while the command tool is still running and steer remains open.
+    const main_out = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+            .{prompt_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), main_out.events.len);
+    try testing.expect(adapter.open_tools.contains("cmd1"));
+
+    // Agent answers the steer in one reply while the command continues running.
+    const reply_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"Still building.\"}}}}",
+    );
+    try testing.expectEqual(@as(usize, 1), reply_out.events.len);
+    try testing.expectEqualStrings("Still building.", reply_out.events[0].text_delta);
+    try testing.expect(adapter.has_pending_prompt());
+
+    // Tool finishes, then the open steer settles and emits turn_end.
+    const tool_done = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"cmd1\"," ++
+            "\"status\":\"completed\",\"content\":[{\"type\":\"content\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"ok\"}}]}}}",
+    );
+    try testing.expectEqual(@as(usize, 1), tool_done.events.len);
+    try testing.expectEqualStrings("ok", tool_done.events[0].tool_end.text);
+
+    const steer_done = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+            .{steer_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), steer_done.events.len);
+    try testing.expectEqual(wire.TurnStop.end_turn, steer_done.events[0].turn_end.stop);
+    try testing.expectEqual(@as(usize, 0), adapter.open_tools.count());
 }
