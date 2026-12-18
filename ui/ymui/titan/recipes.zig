@@ -20,6 +20,17 @@ pub fn ToggleRecipe(comptime Extra: type) type {
 pub fn BadgeRecipe(comptime Extra: type, comptime Variant: type) type {
     return recipe.Recipe(Extra, Variant, ControlSize, catalog.BadgePart);
 }
+pub fn HoverCardRecipe(comptime Extra: type) type {
+    return recipe.Recipe(Extra, catalog.HoverCardVariant, ControlSize, catalog.HoverCardPart);
+}
+
+pub fn ComboboxRecipe(comptime Extra: type) type {
+    return recipe.Recipe(Extra, catalog.ComboboxVariant, ControlSize, catalog.ComboboxPart);
+}
+
+pub fn DataGridRecipe(comptime Extra: type) type {
+    return recipe.Recipe(Extra, catalog.DataGridVariant, ControlSize, catalog.DataGridPart);
+}
 
 fn has_variant(comptime Variant: type, comptime name: []const u8) bool {
     return @hasField(Variant, name);
@@ -196,5 +207,148 @@ pub fn default_badge_for(comptime Extra: type, comptime Variant: type) BadgeReci
         }
     }
     r.sizes.getPtr(.lg).set(.label, .{ .type_role = .label });
+    return r;
+}
+pub fn default_hover_card_for(comptime Extra: type) HoverCardRecipe(Extra) {
+    var r: HoverCardRecipe(Extra) = .{};
+    r.base.set(.trigger, .{
+        .type_role = .control,
+        .text_color = .{ .core = .accent_fg },
+        .height = .auto,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.surface, .{
+        .fill = .{ .core = .surface_raised },
+        .text_color = .{ .core = .ink },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .radius = .md,
+        .pad_x = .{ .token = .md },
+        .pad_y = .{ .token = .sm },
+        .gap = .{ .token = .xs },
+        .height = .auto,
+        .shadow = .overlay,
+        .motion = .fade,
+        .type_role = .control,
+        .layout = .{ .direction = .column },
+    });
+    r.base.set(.arrow, .{
+        .fill = .{ .core = .surface_raised },
+        .height = .{ .px = 6 },
+        .pad_x = .{ .px = 6 },
+    });
+    r.states.getPtr(.focus_visible).set(
+        .trigger,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    r.states.getPtr(.disabled).set(.trigger, .{ .opacity = 0.5, .cursor = .not_allowed });
+    return r;
+}
+
+pub fn default_combobox_for(comptime Extra: type) ComboboxRecipe(Extra) {
+    var r: ComboboxRecipe(Extra) = .{};
+    r.base.set(.root, .{ .gap = .{ .token = .xs }, .layout = .{ .direction = .column } });
+    r.base.set(.input, .{
+        .fill = .{ .core = .surface },
+        .text_color = .{ .core = .ink },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .radius = .control,
+        .height = .control,
+        .pad_x = .control_pad_x,
+        .pad_y = .control_pad_y,
+        .type_role = .control,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.popup, .{
+        .fill = .{ .core = .surface_raised },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .radius = .md,
+        .pad_y = .{ .token = .xs },
+        .height = .auto,
+        .shadow = .overlay,
+        .layout = .{ .direction = .column },
+    });
+    r.base.set(.item, .{
+        .text_color = .{ .core = .ink },
+        .pad_x = .control_pad_x,
+        .height = .control,
+        .type_role = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.empty, .{
+        .text_color = .{ .core = .ink_muted },
+        .pad_x = .control_pad_x,
+        .height = .control,
+        .type_role = .control,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.states.getPtr(.focus_visible).set(
+        .input,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    r.states.getPtr(.hovered).set(.item, .{ .fill = .{ .core = .subtle_bg_hover } });
+    r.states.getPtr(.selected).set(.item, .{
+        .fill = .{ .core = .accent_bg },
+        .text_color = .{ .core = .ink_on_accent },
+    });
+    r.states.getPtr(.disabled).set(.item, .{ .opacity = 0.5, .cursor = .not_allowed });
+    r.states.getPtr(.disabled).set(.input, .{ .opacity = 0.5, .cursor = .not_allowed });
+    r.states.getPtr(.loading).set(.empty, .{ .opacity = 0.7 });
+    return r;
+}
+
+pub fn default_data_grid_for(comptime Extra: type) DataGridRecipe(Extra) {
+    var r: DataGridRecipe(Extra) = .{};
+    r.base.set(.root, .{
+        .fill = .{ .core = .surface },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .height = .auto,
+        .layout = .{ .direction = .column },
+    });
+    r.base.set(.header, .{
+        .fill = .{ .core = .surface_sunken },
+        .height = .control,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.header_cell, .{
+        .text_color = .{ .core = .ink },
+        .type_role = .label_strong,
+        .pad_x = .{ .token = .sm },
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.resize_handle, .{
+        .fill = .{ .core = .border_default },
+        .height = .control,
+        .cursor = .pointer,
+    });
+    r.base.set(.body, .{ .height = .auto, .layout = .{ .direction = .column } });
+    r.base.set(.row, .{ .layout = .{ .direction = .row, .align_items = .center } });
+    r.base.set(.cell, .{
+        .text_color = .{ .core = .ink },
+        .type_role = .control,
+        .pad_x = .{ .token = .sm },
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.states.getPtr(.hovered).set(.header_cell, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.hovered).set(.row, .{ .fill = .{ .core = .subtle_bg_hover } });
+    r.states.getPtr(.hovered).set(.resize_handle, .{ .fill = .{ .core = .accent_border } });
+    r.states.getPtr(.active).set(.resize_handle, .{ .fill = .{ .core = .accent_bg } });
+    r.states.getPtr(.selected).set(.row, .{ .fill = .{ .core = .accent_bg } });
+    r.states.getPtr(.selected).set(.cell, .{ .text_color = .{ .core = .ink_on_accent } });
+    r.states.getPtr(.focus_visible).set(
+        .cell,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    r.states.getPtr(.focus_visible).set(
+        .header_cell,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
     return r;
 }

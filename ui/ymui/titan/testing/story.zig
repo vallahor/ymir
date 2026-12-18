@@ -10,6 +10,7 @@ const ds = @import("../ds.zig");
 const core = @import("../core.zig");
 const parts = @import("../parts.zig");
 const harness = @import("harness.zig");
+const data_grid = @import("../containers/data_grid.zig");
 
 pub fn StoryCase(comptime Variant: type) type {
     return struct {
@@ -84,6 +85,38 @@ pub fn ButtonStory(comptime Ds: type) type {
 }
 
 const Ui = ds.With(ds.DefaultDesignSystem);
+/// A frame with one hover card, one combobox and one data grid of the design system of `Ds`.
+pub fn OverlayStory(comptime Ds: type) type {
+    return struct {
+        runtime: *core.Runtime,
+        theme: *const Ds.Theme,
+        metrics: recipe.RecipeMetrics = .{},
+
+        const Story = @This();
+        const fruits = [_][]const u8{ "Apple", "Banana", "Cherry" };
+        const columns = [_]data_grid.Column{ .{ .title = "Name" }, .{ .title = "Size" } };
+
+        fn cell_text(context: *const anyopaque, row: u32, column: u32) []const u8 {
+            _ = context;
+            _ = row;
+            return columns[column].title;
+        }
+
+        pub fn run(story: *Story, ctx: *ymui.Context) data_grid.Error!void {
+            var frame = story.runtime.begin_frame(ctx, null);
+            var cx = Ds.context(&frame, story.theme);
+            _ = try Ds.HoverCard.show(&cx, @src(), .{ .label = "Author", .content = "Card" });
+            _ = try Ds.Combobox.show(&cx, @src(), .{ .label = "Fruit", .options = &fruits });
+            _ = try Ds.DataGrid.show(&cx, @src(), .{
+                .label = "Files",
+                .columns = &columns,
+                .row_count = 1000,
+                .cells = .{ .context = story, .text = cell_text },
+            });
+            story.metrics = story.runtime.end_frame();
+        }
+    };
+}
 
 test "titan: story matrix covers every button variant, size and state" {
     const cases = comptime matrix(Ui.DesignSpec.ButtonVariant, &story_states);
@@ -202,4 +235,18 @@ test "titan: story runtime theme file changes the drawn accent" {
     try std.testing.expectEqualStrings("accent_bg", record.fill_token);
     try std.testing.expect(tokens.rgba_eql(tokens.rgb(0xff8800), record.fill));
     try std.testing.expectEqual(2, metrics.theme_compiles);
+}
+test "titan: overlay story draws the hover card, combobox and data grid with roles" {
+    var runtime: core.Runtime = try .init(std.testing.allocator, .{});
+    defer runtime.deinit(std.testing.allocator);
+    const theme = try Ui.Theme.compile(&.{}, .{});
+    var story: OverlayStory(Ui) = .{ .runtime = &runtime, .theme = &theme };
+    var h: harness.TestHarness(OverlayStory(Ui)) = try .init(std.testing.allocator, .{});
+    defer h.deinit();
+    _ = try h.settle(&story);
+    try std.testing.expectEqual(1, h.snapshot.count(.by_role(.link, "Author")));
+    try std.testing.expectEqual(1, h.snapshot.count(.by_role(.text_field, "Fruit")));
+    try std.testing.expectEqual(1, h.snapshot.count(.by_role(.table, "Files")));
+    try std.testing.expectEqual(2, h.snapshot.count(.{ .role = .heading }));
+    try std.testing.expect(story.metrics.lookups > 0);
 }

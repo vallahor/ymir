@@ -84,6 +84,9 @@ test {
     _ = @import("core.zig");
     _ = @import("ds.zig");
     _ = @import("inspector.zig");
+    _ = @import("overlays/root.zig");
+    _ = @import("containers/root.zig");
+    _ = @import("testing/wp10b_test.zig");
     _ = @import("controls/root.zig");
     _ = @import("testing/story.zig");
     _ = @import("external_ds_test.zig");

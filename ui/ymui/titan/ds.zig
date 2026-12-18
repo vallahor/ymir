@@ -20,6 +20,9 @@ const inspector = @import("inspector.zig");
 const button_file = @import("controls/button.zig");
 const toggle_file = @import("controls/toggle.zig");
 const badge_file = @import("controls/badge.zig");
+const hover_card_file = @import("overlays/hover_card.zig");
+const combobox_file = @import("controls/combobox.zig");
+const data_grid_file = @import("containers/data_grid.zig");
 
 pub const Error = parts.Error;
 /// The extra color roles of a design system that adds none.
@@ -110,6 +113,9 @@ pub fn DesignSystemSpec(comptime DS: type) type {
         pub const ButtonRecipe = recipes.ButtonRecipe(ExtraColorRole, ButtonVariant);
         pub const ToggleRecipe = recipes.ToggleRecipe(ExtraColorRole);
         pub const BadgeRecipe = recipes.BadgeRecipe(ExtraColorRole, BadgeVariant);
+        pub const HoverCardRecipe = recipes.HoverCardRecipe(ExtraColorRole);
+        pub const ComboboxRecipe = recipes.ComboboxRecipe(ExtraColorRole);
+        pub const DataGridRecipe = recipes.DataGridRecipe(ExtraColorRole);
 
         pub fn button_recipe() ButtonRecipe {
             if (@hasDecl(DS, "button_recipe")) return DS.button_recipe();
@@ -124,6 +130,20 @@ pub fn DesignSystemSpec(comptime DS: type) type {
         pub fn badge_recipe() BadgeRecipe {
             if (@hasDecl(DS, "badge_recipe")) return DS.badge_recipe();
             return recipes.default_badge_for(ExtraColorRole, BadgeVariant);
+        }
+        pub fn hover_card_recipe() HoverCardRecipe {
+            if (@hasDecl(DS, "hover_card_recipe")) return DS.hover_card_recipe();
+            return recipes.default_hover_card_for(ExtraColorRole);
+        }
+
+        pub fn combobox_recipe() ComboboxRecipe {
+            if (@hasDecl(DS, "combobox_recipe")) return DS.combobox_recipe();
+            return recipes.default_combobox_for(ExtraColorRole);
+        }
+
+        pub fn data_grid_recipe() DataGridRecipe {
+            if (@hasDecl(DS, "data_grid_recipe")) return DS.data_grid_recipe();
+            return recipes.default_data_grid_for(ExtraColorRole);
         }
 
         pub fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(
@@ -174,6 +194,9 @@ pub fn ThemeBundle(comptime Spec: type) type {
         button: Spec.ButtonRecipe = Spec.button_recipe(),
         toggle: Spec.ToggleRecipe = Spec.toggle_recipe(),
         badge: Spec.BadgeRecipe = Spec.badge_recipe(),
+        hover_card: Spec.HoverCardRecipe = Spec.hover_card_recipe(),
+        combobox: Spec.ComboboxRecipe = Spec.combobox_recipe(),
+        data_grid: Spec.DataGridRecipe = Spec.data_grid_recipe(),
         custom: CustomStruct(Spec, false) = default_custom(Spec),
         const Bundle = @This();
         pub const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError;
@@ -211,7 +234,7 @@ pub fn ThemeBundle(comptime Spec: type) type {
             switch (section) {
                 .recipes => {
                     if (path.len < 2) return error.PathTooShort;
-                    const Builtin = enum { button, toggle, badge };
+                    const Builtin = enum { button, toggle, badge, hover_card, combobox, data_grid };
                     const rest = path[2..];
                     switch (try loader.name_of(Builtin, path[1])) {
                         .button => try loader.apply_recipe(
@@ -229,6 +252,24 @@ pub fn ThemeBundle(comptime Spec: type) type {
                         .badge => try loader.apply_recipe(
                             Spec.BadgeRecipe,
                             &bundle.badge,
+                            rest,
+                            value,
+                        ),
+                        .hover_card => try loader.apply_recipe(
+                            Spec.HoverCardRecipe,
+                            &bundle.hover_card,
+                            rest,
+                            value,
+                        ),
+                        .combobox => try loader.apply_recipe(
+                            Spec.ComboboxRecipe,
+                            &bundle.combobox,
+                            rest,
+                            value,
+                        ),
+                        .data_grid => try loader.apply_recipe(
+                            Spec.DataGridRecipe,
+                            &bundle.data_grid,
                             rest,
                             value,
                         ),
@@ -315,6 +356,9 @@ pub fn CompiledTheme(comptime Spec: type) type {
         button: recipe.BakedRecipeTable(Spec.ButtonRecipe),
         toggle: recipe.BakedRecipeTable(Spec.ToggleRecipe),
         badge: recipe.BakedRecipeTable(Spec.BadgeRecipe),
+        hover_card: recipe.BakedRecipeTable(Spec.HoverCardRecipe),
+        combobox: recipe.BakedRecipeTable(Spec.ComboboxRecipe),
+        data_grid: recipe.BakedRecipeTable(Spec.DataGridRecipe),
         custom: CustomStruct(Spec, true),
 
         const Theme = @This();
@@ -341,6 +385,9 @@ pub fn CompiledTheme(comptime Spec: type) type {
             theme.button.bake(&theme.recipes.button, &theme.core, &theme.extra_colors);
             theme.toggle.bake(&theme.recipes.toggle, &theme.core, &theme.extra_colors);
             theme.badge.bake(&theme.recipes.badge, &theme.core, &theme.extra_colors);
+            theme.hover_card.bake(&theme.recipes.hover_card, &theme.core, &theme.extra_colors);
+            theme.combobox.bake(&theme.recipes.combobox, &theme.core, &theme.extra_colors);
+            theme.data_grid.bake(&theme.recipes.data_grid, &theme.core, &theme.extra_colors);
             inline for (@typeInfo(Spec.CustomRecipes).@"struct".decl_names) |name| {
                 @field(theme.custom, name).bake(
                     &@field(theme.recipes.custom, name),
@@ -548,6 +595,9 @@ pub fn With(comptime DS: type) type {
         pub const Button = button_file.Button(Spec);
         pub const Toggle = toggle_file.Toggle(Spec);
         pub const Badge = badge_file.Badge(Spec);
+        pub const HoverCard = hover_card_file.HoverCard(Spec);
+        pub const Combobox = combobox_file.Combobox(Spec);
+        pub const DataGrid = data_grid_file.DataGrid(Spec);
 
         pub fn context(core: *core_file.CoreContext, theme: *const Theme) Context {
             return .{ .core = core, .theme = theme };

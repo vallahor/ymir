@@ -9,10 +9,16 @@ pub const TogglePart = catalog.TogglePart;
 pub const BadgePart = catalog.BadgePart;
 pub const ButtonVariant = catalog.ButtonVariant;
 pub const BadgeVariant = catalog.BadgeVariant;
+pub const HoverCardPart = catalog.HoverCardPart;
+pub const ComboboxPart = catalog.ComboboxPart;
+pub const DataGridPart = catalog.DataGridPart;
 pub const Button = @import("button.zig").Button;
 pub const Toggle = @import("toggle.zig").Toggle;
 pub const Badge = @import("badge.zig").Badge;
+pub const combobox = @import("combobox.zig");
+pub const Combobox = combobox.Combobox;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = combobox;
 }

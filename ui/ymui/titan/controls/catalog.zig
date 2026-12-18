@@ -4,7 +4,21 @@
 pub const ButtonPart = enum(u8) { root, label, leading, trailing };
 pub const TogglePart = enum(u8) { root, track, thumb, label };
 pub const BadgePart = enum(u8) { root, label };
+pub const HoverCardPart = enum(u8) { trigger, surface, arrow };
+pub const ComboboxPart = enum(u8) { root, input, popup, item, empty };
+pub const DataGridPart = enum(u8) {
+    root,
+    header,
+    header_cell,
+    resize_handle,
+    body,
+    row,
+    cell,
+};
 
 pub const ButtonVariant = enum(u8) { primary, secondary, subtle, danger, link };
 pub const ToggleVariant = enum(u8) { standard };
 pub const BadgeVariant = enum(u8) { neutral, accent, success, warning, danger };
+pub const HoverCardVariant = enum(u8) { standard };
+pub const ComboboxVariant = enum(u8) { standard };
+pub const DataGridVariant = enum(u8) { standard };

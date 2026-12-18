@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-1261 entries.
+1382 entries.
 
 ## levi (495)
 
@@ -510,7 +510,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (766)
+## titan (887)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -655,6 +655,53 @@ titan.base.toggle.ToggleEvent | enum | ui/ymui/titan/base/toggle.zig:23 | const 
 titan.base.toggle.Toggle | struct | ui/ymui/titan/base/toggle.zig:25 | const Toggle = struct { value }
 titan.base.toggle.Toggle.activate | fn | ui/ymui/titan/base/toggle.zig:28 | fn activate(toggle: *Toggle, pressed: bool, disabled: bool) ToggleEvent
 titan.base.toggle.Toggle.checked | fn | ui/ymui/titan/base/toggle.zig:34 | fn checked(toggle: Toggle) bool
+titan.containers.data_grid.Error | error_set | ui/ymui/titan/containers/data_grid.zig:21 | const Error = parts.Error || error{CapacityExceeded} | The control errors and a limit of this component.
+titan.containers.data_grid.COLUMNS_MAX | const | ui/ymui/titan/containers/data_grid.zig:27 | const COLUMNS_MAX = 32
+titan.containers.data_grid.SELECTION_ROWS_MAX | const | ui/ymui/titan/containers/data_grid.zig:29 | const SELECTION_ROWS_MAX: u32 = 1 << 17 | The most rows a row selection holds.
+titan.containers.data_grid.DRAWN_ROWS_MAX | const | ui/ymui/titan/containers/data_grid.zig:31 | const DRAWN_ROWS_MAX: u32 = 256 | The most rows one frame draws; a taller viewport is `error.CapacityExceeded`.
+titan.containers.data_grid.RowSelection | const | ui/ymui/titan/containers/data_grid.zig:33 | const RowSelection = selection.Selection(SELECTION_ROWS_MAX)
+titan.containers.data_grid.SortDirection | enum | ui/ymui/titan/containers/data_grid.zig:35 | const SortDirection = enum(u8) { none, asc, desc }
+titan.containers.data_grid.SortDirection.next | fn | ui/ymui/titan/containers/data_grid.zig:40 | fn next(direction: SortDirection) SortDirection
+titan.containers.data_grid.SortState | struct | ui/ymui/titan/containers/data_grid.zig:49 | const SortState = struct { column, direction }
+titan.containers.data_grid.SortState.toggled | fn | ui/ymui/titan/containers/data_grid.zig:54 | fn toggled(state: SortState, column: u32) SortState | A press on `column`: the next direction of that column, or ascending on a new one.
+titan.containers.data_grid.sort_order | fn | ui/ymui/titan/containers/data_grid.zig:65 | fn sort_order(comptime Context: type, context: Context, order: []u32, direction: SortDirection) void | Fills `order` with the row indices sorted by `Context.less(context, a, b)` in `direction`
+titan.containers.data_grid.Window | struct | ui/ymui/titan/containers/data_grid.zig:88 | const Window = struct { first, end } | The rows to draw: `first` (inclusive) to `end` (exclusive).
+titan.containers.data_grid.Window.len | fn | ui/ymui/titan/containers/data_grid.zig:92 | fn len(window: Window) u32
+titan.containers.data_grid.visible_window | fn | ui/ymui/titan/containers/data_grid.zig:99 | fn visible_window(scroll_y: f32, row_height: f32, viewport_height: f32, row_count: u32, overscan: u32) Window | The rows a viewport shows, in O(1): the first row under `scroll_y`, then enough rows to fill
+titan.containers.data_grid.Column | struct | ui/ymui/titan/containers/data_grid.zig:119 | const Column = struct { title, width, min_width, max_width, sortable }
+titan.containers.data_grid.ColumnLayout | struct | ui/ymui/titan/containers/data_grid.zig:128 | const ColumnLayout = struct { count, widths, order } | Column widths and the visual order of the columns. The row data never moves.
+titan.containers.data_grid.ColumnLayout.init | fn | ui/ymui/titan/containers/data_grid.zig:134 | fn init(columns: []const Column) ColumnLayout
+titan.containers.data_grid.ColumnLayout.resize | fn | ui/ymui/titan/containers/data_grid.zig:146 | fn resize(layout: *ColumnLayout, columns: []const Column, column: u32, width: f32) f32 | Sets the width of data column `column`, clamped to its limits. Returns the new width.
+titan.containers.data_grid.ColumnLayout.move | fn | ui/ymui/titan/containers/data_grid.zig:155 | fn move(layout: *ColumnLayout, from: u32, to: u32) void | Moves the column at visual place `from` to visual place `to`; the others shift.
+titan.containers.data_grid.ColumnLayout.total_width | fn | ui/ymui/titan/containers/data_grid.zig:168 | fn total_width(layout: *const ColumnLayout) f32 | The total width of all columns.
+titan.containers.data_grid.CellSource | struct | ui/ymui/titan/containers/data_grid.zig:177 | const CellSource = struct { context, text } | The text of one cell; the caller keeps the bytes alive for the frame. Only read during the
+titan.containers.data_grid.DataGrid | fn | ui/ymui/titan/containers/data_grid.zig:219 | fn DataGrid(comptime Spec: type) type
+titan.containers.data_grid.DataGrid.Part | alias | ui/ymui/titan/containers/data_grid.zig:221 | const Part = catalog.DataGridPart
+titan.containers.data_grid.DataGrid.Variant | alias | ui/ymui/titan/containers/data_grid.zig:222 | const Variant = catalog.DataGridVariant
+titan.containers.data_grid.DataGrid.Cx | const | ui/ymui/titan/containers/data_grid.zig:223 | const Cx = ds.DsContext(Spec)
+titan.containers.data_grid.DataGrid.Overrides | const | ui/ymui/titan/containers/data_grid.zig:224 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.containers.data_grid.DataGrid.Slots | const | ui/ymui/titan/containers/data_grid.zig:225 | const Slots = parts.PartSlots(Cx, Part)
+titan.containers.data_grid.DataGrid.a11y_role | const | ui/ymui/titan/containers/data_grid.zig:226 | const a11y_role: ymui.command.Semantic = .table
+titan.containers.data_grid.DataGrid.row_role | const | ui/ymui/titan/containers/data_grid.zig:227 | const row_role: ymui.command.Semantic = .row
+titan.containers.data_grid.DataGrid.column_header_role | const | ui/ymui/titan/containers/data_grid.zig:228 | const column_header_role: ymui.command.Semantic = .heading
+titan.containers.data_grid.DataGrid.cell_role | const | ui/ymui/titan/containers/data_grid.zig:229 | const cell_role: ymui.command.Semantic = .cell
+titan.containers.data_grid.DataGrid.component_name | const | ui/ymui/titan/containers/data_grid.zig:230 | const component_name = "data_grid"
+titan.containers.data_grid.DataGrid.Resized | struct | ui/ymui/titan/containers/data_grid.zig:232 | const Resized = struct { column, width }
+titan.containers.data_grid.DataGrid.Reordered | struct | ui/ymui/titan/containers/data_grid.zig:233 | const Reordered = struct { from, to }
+titan.containers.data_grid.DataGrid.Activated | struct | ui/ymui/titan/containers/data_grid.zig:234 | const Activated = struct { row, column }
+titan.containers.data_grid.DataGrid.Response | union | ui/ymui/titan/containers/data_grid.zig:238 | const Response = union(enum) { none, sorted, resized, reordered, selected, activated } | What happened this frame. Rows are data rows (after `row_order`), columns are data
+titan.containers.data_grid.DataGrid.Memory | struct | ui/ymui/titan/containers/data_grid.zig:248 | const Memory = struct { layout, sort, scroll_y, active, selected, resize, resize_column, resize_width } | The kept state of one grid.
+titan.containers.data_grid.DataGrid.Options | struct | ui/ymui/titan/containers/data_grid.zig:260 | const Options = struct { label, columns, row_count, cells, row_order, row_height, viewport_height, overscan, selection, key, tag, variant, size, disabled, ov...
+titan.containers.data_grid.DataGrid.show | fn | ui/ymui/titan/containers/data_grid.zig:282 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response
+titan.containers.data_grid | module | ui/ymui/titan/containers/root.zig:6 | const data_grid = @import("data_grid.zig")
+titan.containers.DataGrid | alias | ui/ymui/titan/containers/root.zig:7 | const DataGrid = data_grid.DataGrid
+titan.containers.DataGridColumn | alias | ui/ymui/titan/containers/root.zig:8 | const DataGridColumn = data_grid.Column
+titan.containers.ColumnLayout | alias | ui/ymui/titan/containers/root.zig:9 | const ColumnLayout = data_grid.ColumnLayout
+titan.containers.SortDirection | alias | ui/ymui/titan/containers/root.zig:10 | const SortDirection = data_grid.SortDirection
+titan.containers.SortState | alias | ui/ymui/titan/containers/root.zig:11 | const SortState = data_grid.SortState
+titan.containers.RowSelection | alias | ui/ymui/titan/containers/root.zig:12 | const RowSelection = data_grid.RowSelection
+titan.containers.visible_window | alias | ui/ymui/titan/containers/root.zig:13 | const visible_window = data_grid.visible_window
+titan.containers.sort_order | alias | ui/ymui/titan/containers/root.zig:14 | const sort_order = data_grid.sort_order
 titan.controls.badge.Badge | fn | ui/ymui/titan/controls/badge.zig:11 | fn Badge(comptime Spec: type) type
 titan.controls.badge.Badge.Part | alias | ui/ymui/titan/controls/badge.zig:13 | const Part = catalog.BadgePart
 titan.controls.badge.Badge.Variant | alias | ui/ymui/titan/controls/badge.zig:14 | const Variant = Spec.BadgeVariant
@@ -683,18 +730,53 @@ titan.controls.button.Button.resolve | fn | ui/ymui/titan/controls/button.zig:10
 titan.controls.catalog.ButtonPart | enum | ui/ymui/titan/controls/catalog.zig:4 | const ButtonPart = enum(u8) { root, label, leading, trailing }
 titan.controls.catalog.TogglePart | enum | ui/ymui/titan/controls/catalog.zig:5 | const TogglePart = enum(u8) { root, track, thumb, label }
 titan.controls.catalog.BadgePart | enum | ui/ymui/titan/controls/catalog.zig:6 | const BadgePart = enum(u8) { root, label }
-titan.controls.catalog.ButtonVariant | enum | ui/ymui/titan/controls/catalog.zig:8 | const ButtonVariant = enum(u8) { primary, secondary, subtle, danger, link }
-titan.controls.catalog.ToggleVariant | enum | ui/ymui/titan/controls/catalog.zig:9 | const ToggleVariant = enum(u8) { standard }
-titan.controls.catalog.BadgeVariant | enum | ui/ymui/titan/controls/catalog.zig:10 | const BadgeVariant = enum(u8) { neutral, accent, success, warning, danger }
+titan.controls.catalog.HoverCardPart | enum | ui/ymui/titan/controls/catalog.zig:7 | const HoverCardPart = enum(u8) { trigger, surface, arrow }
+titan.controls.catalog.ComboboxPart | enum | ui/ymui/titan/controls/catalog.zig:8 | const ComboboxPart = enum(u8) { root, input, popup, item, empty }
+titan.controls.catalog.DataGridPart | enum | ui/ymui/titan/controls/catalog.zig:9 | const DataGridPart = enum(u8) { root, header, header_cell, resize_handle, body, row, cell }
+titan.controls.catalog.ButtonVariant | enum | ui/ymui/titan/controls/catalog.zig:19 | const ButtonVariant = enum(u8) { primary, secondary, subtle, danger, link }
+titan.controls.catalog.ToggleVariant | enum | ui/ymui/titan/controls/catalog.zig:20 | const ToggleVariant = enum(u8) { standard }
+titan.controls.catalog.BadgeVariant | enum | ui/ymui/titan/controls/catalog.zig:21 | const BadgeVariant = enum(u8) { neutral, accent, success, warning, danger }
+titan.controls.catalog.HoverCardVariant | enum | ui/ymui/titan/controls/catalog.zig:22 | const HoverCardVariant = enum(u8) { standard }
+titan.controls.catalog.ComboboxVariant | enum | ui/ymui/titan/controls/catalog.zig:23 | const ComboboxVariant = enum(u8) { standard }
+titan.controls.catalog.DataGridVariant | enum | ui/ymui/titan/controls/catalog.zig:24 | const DataGridVariant = enum(u8) { standard }
+titan.controls.combobox.Error | error_set | ui/ymui/titan/controls/combobox.zig:17 | const Error = parts.Error || error{CapacityExceeded} | The control errors and a limit of this component.
+titan.controls.combobox.OPTIONS_MAX | const | ui/ymui/titan/controls/combobox.zig:24 | const OPTIONS_MAX = 512 | The most options one combobox shows; more is `error.CapacityExceeded`.
+titan.controls.combobox.QUERY_BYTES_MAX | const | ui/ymui/titan/controls/combobox.zig:26 | const QUERY_BYTES_MAX = 128 | The longest query in bytes; typed bytes over it are dropped.
+titan.controls.combobox.Filter | enum | ui/ymui/titan/controls/combobox.zig:29 | const Filter = enum(u8) { prefix, caller } | How the options are matched against the query.
+titan.controls.combobox.prefix_filter | fn | ui/ymui/titan/controls/combobox.zig:38 | fn prefix_filter(labels: []const []const u8, query: []const u8, out: []u32) u32 | Writes the indices of the `labels` that start with `query` (ASCII case-insensitive) to
+titan.controls.combobox.Memory | struct | ui/ymui/titan/controls/combobox.zig:52 | const Memory = struct { query_bytes, query_len, open, active, selected, popup } | The kept state of one combobox.
+titan.controls.combobox.Memory.query | fn | ui/ymui/titan/controls/combobox.zig:61 | fn query(memory: *const Memory) []const u8
+titan.controls.combobox.Memory.append | fn | ui/ymui/titan/controls/combobox.zig:66 | fn append(memory: *Memory, text: []const u8) void | Appends typed text; bytes over `QUERY_BYTES_MAX` are dropped at a codepoint boundary.
+titan.controls.combobox.Memory.delete_back | fn | ui/ymui/titan/controls/combobox.zig:75 | fn delete_back(memory: *Memory) bool | Removes the last codepoint. Returns false when the query is empty.
+titan.controls.combobox.Memory.set_query | fn | ui/ymui/titan/controls/combobox.zig:83 | fn set_query(memory: *Memory, text: []const u8) void
+titan.controls.combobox.Combobox | fn | ui/ymui/titan/controls/combobox.zig:126 | fn Combobox(comptime Spec: type) type
+titan.controls.combobox.Combobox.Part | alias | ui/ymui/titan/controls/combobox.zig:128 | const Part = catalog.ComboboxPart
+titan.controls.combobox.Combobox.Variant | alias | ui/ymui/titan/controls/combobox.zig:129 | const Variant = catalog.ComboboxVariant
+titan.controls.combobox.Combobox.Cx | const | ui/ymui/titan/controls/combobox.zig:130 | const Cx = ds.DsContext(Spec)
+titan.controls.combobox.Combobox.Overrides | const | ui/ymui/titan/controls/combobox.zig:131 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.controls.combobox.Combobox.Slots | const | ui/ymui/titan/controls/combobox.zig:132 | const Slots = parts.PartSlots(Cx, Part)
+titan.controls.combobox.Combobox.a11y_role | const | ui/ymui/titan/controls/combobox.zig:134 | const a11y_role: ymui.command.Semantic = .choice | The input is a text field with a choice list; the popup is a menu of items.
+titan.controls.combobox.Combobox.input_role | const | ui/ymui/titan/controls/combobox.zig:135 | const input_role: ymui.command.Semantic = .text_field
+titan.controls.combobox.Combobox.listbox_role | const | ui/ymui/titan/controls/combobox.zig:136 | const listbox_role: ymui.command.Semantic = .menu
+titan.controls.combobox.Combobox.option_role | const | ui/ymui/titan/controls/combobox.zig:137 | const option_role: ymui.command.Semantic = .list_item
+titan.controls.combobox.Combobox.component_name | const | ui/ymui/titan/controls/combobox.zig:138 | const component_name = "combobox"
+titan.controls.combobox.Combobox.Response | union | ui/ymui/titan/controls/combobox.zig:140 | const Response = union(enum) { none, query_changed, selected, opened, closed }
+titan.controls.combobox.Combobox.Options | struct | ui/ymui/titan/controls/combobox.zig:150 | const Options = struct { label, options, disabled_options, filter, loading, placeholder, empty_text, loading_text, key, tag, variant, size, disabled, page_si...
+titan.controls.combobox.Combobox.show | fn | ui/ymui/titan/controls/combobox.zig:173 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response
 titan.controls.catalog | module | ui/ymui/titan/controls/root.zig:6 | const catalog = @import("catalog.zig")
 titan.controls.ButtonPart | alias | ui/ymui/titan/controls/root.zig:7 | const ButtonPart = catalog.ButtonPart
 titan.controls.TogglePart | alias | ui/ymui/titan/controls/root.zig:8 | const TogglePart = catalog.TogglePart
 titan.controls.BadgePart | alias | ui/ymui/titan/controls/root.zig:9 | const BadgePart = catalog.BadgePart
 titan.controls.ButtonVariant | alias | ui/ymui/titan/controls/root.zig:10 | const ButtonVariant = catalog.ButtonVariant
 titan.controls.BadgeVariant | alias | ui/ymui/titan/controls/root.zig:11 | const BadgeVariant = catalog.BadgeVariant
-titan.controls.Button | alias | ui/ymui/titan/controls/root.zig:12 | const Button = @import("button.zig").Button
-titan.controls.Toggle | alias | ui/ymui/titan/controls/root.zig:13 | const Toggle = @import("toggle.zig").Toggle
-titan.controls.Badge | alias | ui/ymui/titan/controls/root.zig:14 | const Badge = @import("badge.zig").Badge
+titan.controls.HoverCardPart | alias | ui/ymui/titan/controls/root.zig:12 | const HoverCardPart = catalog.HoverCardPart
+titan.controls.ComboboxPart | alias | ui/ymui/titan/controls/root.zig:13 | const ComboboxPart = catalog.ComboboxPart
+titan.controls.DataGridPart | alias | ui/ymui/titan/controls/root.zig:14 | const DataGridPart = catalog.DataGridPart
+titan.controls.Button | alias | ui/ymui/titan/controls/root.zig:15 | const Button = @import("button.zig").Button
+titan.controls.Toggle | alias | ui/ymui/titan/controls/root.zig:16 | const Toggle = @import("toggle.zig").Toggle
+titan.controls.Badge | alias | ui/ymui/titan/controls/root.zig:17 | const Badge = @import("badge.zig").Badge
+titan.controls.combobox | module | ui/ymui/titan/controls/root.zig:18 | const combobox = @import("combobox.zig")
+titan.controls.Combobox | alias | ui/ymui/titan/controls/root.zig:19 | const Combobox = combobox.Combobox
 titan.controls.toggle.Toggle | fn | ui/ymui/titan/controls/toggle.zig:14 | fn Toggle(comptime Spec: type) type
 titan.controls.toggle.Toggle.Part | alias | ui/ymui/titan/controls/toggle.zig:16 | const Part = catalog.TogglePart
 titan.controls.toggle.Toggle.Cx | const | ui/ymui/titan/controls/toggle.zig:17 | const Cx = ds.DsContext(Spec)
@@ -733,68 +815,77 @@ titan.core.CoreContext.metrics | fn | ui/ymui/titan/core.zig:199 | fn metrics(co
 titan.core.CoreContext.timer_start | fn | ui/ymui/titan/core.zig:203 | fn timer_start(core: *const CoreContext) i96
 titan.core.CoreContext.timer_stop | fn | ui/ymui/titan/core.zig:208 | fn timer_stop(core: *CoreContext, start: i96, caller_patch: bool) void
 titan.core.box_options | fn | ui/ymui/titan/core.zig:264 | fn box_options(ui: *const ymui.Context, style: *const recipe.ResolvedStyle, meta: BoxMeta) element.BoxOptions | Maps a resolved style onto the ymui box options.
-titan.ds.Error | alias | ui/ymui/titan/ds.zig:24 | const Error = parts.Error
-titan.ds.NoExtraColor | enum | ui/ymui/titan/ds.zig:26 | const NoExtraColor = enum(u8) { none } | The extra color roles of a design system that adds none.
-titan.ds.DefaultDesignSystem | struct | ui/ymui/titan/ds.zig:31 | const DefaultDesignSystem = struct { } | The design system of `titan.ui`: the default variants and the default recipes.
-titan.ds.DefaultDesignSystem.default_button_variant | const | ui/ymui/titan/ds.zig:32 | const default_button_variant: catalog.ButtonVariant = .secondary
-titan.ds.DefaultDesignSystem.default_control_size | const | ui/ymui/titan/ds.zig:33 | const default_control_size: ControlSize = .md
-titan.ds.validate_design_system | fn | ui/ymui/titan/ds.zig:37 | fn validate_design_system(comptime DS: type) void | Checks the declarations of `DS` with a clear message per fault.
-titan.ds.DesignSystemSpec | fn | ui/ymui/titan/ds.zig:74 | fn DesignSystemSpec(comptime DS: type) type
-titan.ds.DesignSystemSpec.DesignSystem | alias | ui/ymui/titan/ds.zig:76 | const DesignSystem = DS
-titan.ds.DesignSystemSpec.ExtraColorRole | const | ui/ymui/titan/ds.zig:77 | const ExtraColorRole = if (@hasDecl(DS, "ExtraColorRole")) DS.ExtraColorRole else NoExtraColor
-titan.ds.DesignSystemSpec.ButtonVariant | const | ui/ymui/titan/ds.zig:81 | const ButtonVariant = if (@hasDecl(DS, "ButtonVariant")) DS.ButtonVariant else catalog.ButtonVariant
-titan.ds.DesignSystemSpec.BadgeVariant | const | ui/ymui/titan/ds.zig:85 | const BadgeVariant = if (@hasDecl(DS, "BadgeVariant")) DS.BadgeVariant else catalog.BadgeVariant
-titan.ds.DesignSystemSpec.default_button_variant | const | ui/ymui/titan/ds.zig:90 | const default_button_variant: ButtonVariant = if (has_default_variant) DS.default_button_variant else DefaultDesignSystem.default_button_variant
-titan.ds.DesignSystemSpec.default_control_size | const | ui/ymui/titan/ds.zig:94 | const default_control_size: ControlSize = if (@hasDecl(DS, "default_control_size")) DS.default_control_size else DefaultDesignSystem.default_control_size
-titan.ds.DesignSystemSpec.theme_extension_namespace | const | ui/ymui/titan/ds.zig:98 | const theme_extension_namespace: []const u8 = if (@hasDecl(DS, "theme_extension_namespace")) DS.theme_extension_namespace else ""
-titan.ds.DesignSystemSpec.CustomRecipes | const | ui/ymui/titan/ds.zig:105 | const CustomRecipes = if (@hasDecl(DS, "CustomRecipes")) DS.CustomRecipes else struct {}
-titan.ds.DesignSystemSpec.ButtonRecipe | const | ui/ymui/titan/ds.zig:110 | const ButtonRecipe = recipes.ButtonRecipe(ExtraColorRole, ButtonVariant)
-titan.ds.DesignSystemSpec.ToggleRecipe | const | ui/ymui/titan/ds.zig:111 | const ToggleRecipe = recipes.ToggleRecipe(ExtraColorRole)
-titan.ds.DesignSystemSpec.BadgeRecipe | const | ui/ymui/titan/ds.zig:112 | const BadgeRecipe = recipes.BadgeRecipe(ExtraColorRole, BadgeVariant)
-titan.ds.DesignSystemSpec.button_recipe | fn | ui/ymui/titan/ds.zig:114 | fn button_recipe() ButtonRecipe
-titan.ds.DesignSystemSpec.toggle_recipe | fn | ui/ymui/titan/ds.zig:119 | fn toggle_recipe() ToggleRecipe
-titan.ds.DesignSystemSpec.badge_recipe | fn | ui/ymui/titan/ds.zig:124 | fn badge_recipe() BadgeRecipe
-titan.ds.DesignSystemSpec.derive_extra_colors | fn | ui/ymui/titan/ds.zig:129 | fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(ExtraColorRole, Rgba)
-titan.ds.ComponentId | fn | ui/ymui/titan/ds.zig:144 | fn ComponentId(comptime Spec: type) type | The ids of the custom recipes of `Spec`, one per declaration of `Spec.CustomRecipes`.
-titan.ds.ThemeBundle | fn | ui/ymui/titan/ds.zig:168 | fn ThemeBundle(comptime Spec: type) type | The editable data of a design-system theme: the core source, the extension colors and every
-titan.ds.ThemeBundle.LoadError | error_set | ui/ymui/titan/ds.zig:179 | const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError
-titan.ds.ThemeBundle.load | fn | ui/ymui/titan/ds.zig:184 | fn load(bundle: *Bundle, arena: std.mem.Allocator, format: loader.Format, bytes: []const u8, diag: *loader.Diagnostics) LoadError!void | Applies every entry of a theme file: core tokens, `recipes.<button|toggle|badge>...`,
-titan.ds.CompiledTheme | fn | ui/ymui/titan/ds.zig:308 | fn CompiledTheme(comptime Spec: type) type | A design-system theme compiled for one environment: every recipe baked into flat tables.
-titan.ds.CompiledTheme.CompileError | alias | ui/ymui/titan/ds.zig:321 | const CompileError = tokens.ResolveError
-titan.ds.CompiledTheme.compile_into | fn | ui/ymui/titan/ds.zig:323 | fn compile_into(theme: *Theme, source: *const Bundle, env: tokens.ThemeEnv) CompileError!void
-titan.ds.CompiledTheme.compile | fn | ui/ymui/titan/ds.zig:353 | fn compile(source: *const Bundle, env: tokens.ThemeEnv) CompileError!Theme
-titan.ds.Overrides | fn | ui/ymui/titan/ds.zig:362 | fn Overrides(comptime Spec: type) type | Scoped overrides of one design system.
-titan.ds.DsContext | fn | ui/ymui/titan/ds.zig:375 | fn DsContext(comptime Spec: type) type | The context of the controls of `Spec`: the non-generic core context and the active theme.
-titan.ds.DsContext.DesignSpec | alias | ui/ymui/titan/ds.zig:383 | const DesignSpec = Spec
-titan.ds.DsContext.ds_id | fn | ui/ymui/titan/ds.zig:384 | fn ds_id() state.TypeId
-titan.ds.DsContext.use_state | fn | ui/ymui/titan/ds.zig:388 | fn use_state(cx: *Cx, comptime T: type, initial: T) Error!*T
-titan.ds.DsContext.use_keyed_state | fn | ui/ymui/titan/ds.zig:392 | fn use_keyed_state(cx: *Cx, comptime T: type, tag: u32, initial: T) Error!*T
-titan.ds.DsContext.OverrideGuard | struct | ui/ymui/titan/ds.zig:396 | const OverrideGuard = struct { scope_guard, prev_theme }
-titan.ds.DsContext.push_overrides | fn | ui/ymui/titan/ds.zig:401 | fn push_overrides(cx: *Cx, overrides: Overrides(Spec)) Error!OverrideGuard
-titan.ds.DsContext.pop_overrides | fn | ui/ymui/titan/ds.zig:422 | fn pop_overrides(cx: *Cx, guard: OverrideGuard) void
-titan.ds.DsContext.default_button_variant | fn | ui/ymui/titan/ds.zig:427 | fn default_button_variant(cx: *const Cx) Spec.ButtonVariant
-titan.ds.DsContext.control_size | fn | ui/ymui/titan/ds.zig:433 | fn control_size(cx: *const Cx, wanted: ?ControlSize) ControlSize
-titan.ds.DsContext.scope_disabled | fn | ui/ymui/titan/ds.zig:438 | fn scope_disabled(cx: *const Cx) bool
-titan.ds.DsContext.extra_color | fn | ui/ymui/titan/ds.zig:442 | fn extra_color(cx: *const Cx, role: Extra) Rgba
-titan.ds.DsContext.resolve | fn | ui/ymui/titan/ds.zig:447 | fn resolve(cx: *Cx, comptime R: type, table: *const recipe.BakedRecipeTable(R), source: *const R, variant: R.VariantEnum, size: ControlSize, interaction: rec... | Resolves one part of a built-in or custom recipe and counts the lookup.
-titan.ds.DsContext.resolve_custom | fn | ui/ymui/titan/ds.zig:474 | fn resolve_custom(cx: *Cx, comptime id: ComponentId(Spec), variant: CustomRecipeOf(Spec, @tagName(id)).VariantEnum, size: ControlSize, interaction: recipe.In... | Resolves a part of the custom recipe `id`.
-titan.ds.DsContext.record | fn | ui/ymui/titan/ds.zig:497 | fn record(cx: *Cx, element_id: ymui.Id, component: []const u8, variant: []const u8, size: ControlSize, interaction: recipe.InteractionState, part: []const u8... | Records where one part of a control got its look.
-titan.ds.With | fn | ui/ymui/titan/ds.zig:526 | fn With(comptime DS: type) type | The controls and types of the design system `DS`.
-titan.ds.With.DesignSystem | alias | ui/ymui/titan/ds.zig:530 | const DesignSystem = DS
-titan.ds.With.DesignSpec | alias | ui/ymui/titan/ds.zig:531 | const DesignSpec = Spec
-titan.ds.With.Theme | const | ui/ymui/titan/ds.zig:532 | const Theme = CompiledTheme(Spec)
-titan.ds.With.ThemeSource | const | ui/ymui/titan/ds.zig:533 | const ThemeSource = ThemeBundle(Spec)
-titan.ds.With.ThemeRegistry | const | ui/ymui/titan/ds.zig:534 | const ThemeRegistry = scope.ThemeRegistry(Theme, ThemeSource)
-titan.ds.With.ScopeOverrides | const | ui/ymui/titan/ds.zig:535 | const ScopeOverrides = Overrides(Spec)
-titan.ds.With.Context | const | ui/ymui/titan/ds.zig:536 | const Context = DsContext(Spec)
-titan.ds.With.StylePatch | const | ui/ymui/titan/ds.zig:537 | const StylePatch = recipe.StylePatch(Spec.ExtraColorRole)
-titan.ds.With.CustomId | const | ui/ymui/titan/ds.zig:538 | const CustomId = ComponentId(Spec)
-titan.ds.With.PartOverrides | fn | ui/ymui/titan/ds.zig:540 | fn PartOverrides(comptime Part: type) type
-titan.ds.With.PartSlots | fn | ui/ymui/titan/ds.zig:544 | fn PartSlots(comptime Part: type) type
-titan.ds.With.Button | const | ui/ymui/titan/ds.zig:548 | const Button = button_file.Button(Spec)
-titan.ds.With.Toggle | const | ui/ymui/titan/ds.zig:549 | const Toggle = toggle_file.Toggle(Spec)
-titan.ds.With.Badge | const | ui/ymui/titan/ds.zig:550 | const Badge = badge_file.Badge(Spec)
-titan.ds.With.context | fn | ui/ymui/titan/ds.zig:552 | fn context(core: *core_file.CoreContext, theme: *const Theme) Context
+titan.ds.Error | alias | ui/ymui/titan/ds.zig:27 | const Error = parts.Error
+titan.ds.NoExtraColor | enum | ui/ymui/titan/ds.zig:29 | const NoExtraColor = enum(u8) { none } | The extra color roles of a design system that adds none.
+titan.ds.DefaultDesignSystem | struct | ui/ymui/titan/ds.zig:34 | const DefaultDesignSystem = struct { } | The design system of `titan.ui`: the default variants and the default recipes.
+titan.ds.DefaultDesignSystem.default_button_variant | const | ui/ymui/titan/ds.zig:35 | const default_button_variant: catalog.ButtonVariant = .secondary
+titan.ds.DefaultDesignSystem.default_control_size | const | ui/ymui/titan/ds.zig:36 | const default_control_size: ControlSize = .md
+titan.ds.validate_design_system | fn | ui/ymui/titan/ds.zig:40 | fn validate_design_system(comptime DS: type) void | Checks the declarations of `DS` with a clear message per fault.
+titan.ds.DesignSystemSpec | fn | ui/ymui/titan/ds.zig:77 | fn DesignSystemSpec(comptime DS: type) type
+titan.ds.DesignSystemSpec.DesignSystem | alias | ui/ymui/titan/ds.zig:79 | const DesignSystem = DS
+titan.ds.DesignSystemSpec.ExtraColorRole | const | ui/ymui/titan/ds.zig:80 | const ExtraColorRole = if (@hasDecl(DS, "ExtraColorRole")) DS.ExtraColorRole else NoExtraColor
+titan.ds.DesignSystemSpec.ButtonVariant | const | ui/ymui/titan/ds.zig:84 | const ButtonVariant = if (@hasDecl(DS, "ButtonVariant")) DS.ButtonVariant else catalog.ButtonVariant
+titan.ds.DesignSystemSpec.BadgeVariant | const | ui/ymui/titan/ds.zig:88 | const BadgeVariant = if (@hasDecl(DS, "BadgeVariant")) DS.BadgeVariant else catalog.BadgeVariant
+titan.ds.DesignSystemSpec.default_button_variant | const | ui/ymui/titan/ds.zig:93 | const default_button_variant: ButtonVariant = if (has_default_variant) DS.default_button_variant else DefaultDesignSystem.default_button_variant
+titan.ds.DesignSystemSpec.default_control_size | const | ui/ymui/titan/ds.zig:97 | const default_control_size: ControlSize = if (@hasDecl(DS, "default_control_size")) DS.default_control_size else DefaultDesignSystem.default_control_size
+titan.ds.DesignSystemSpec.theme_extension_namespace | const | ui/ymui/titan/ds.zig:101 | const theme_extension_namespace: []const u8 = if (@hasDecl(DS, "theme_extension_namespace")) DS.theme_extension_namespace else ""
+titan.ds.DesignSystemSpec.CustomRecipes | const | ui/ymui/titan/ds.zig:108 | const CustomRecipes = if (@hasDecl(DS, "CustomRecipes")) DS.CustomRecipes else struct {}
+titan.ds.DesignSystemSpec.ButtonRecipe | const | ui/ymui/titan/ds.zig:113 | const ButtonRecipe = recipes.ButtonRecipe(ExtraColorRole, ButtonVariant)
+titan.ds.DesignSystemSpec.ToggleRecipe | const | ui/ymui/titan/ds.zig:114 | const ToggleRecipe = recipes.ToggleRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.BadgeRecipe | const | ui/ymui/titan/ds.zig:115 | const BadgeRecipe = recipes.BadgeRecipe(ExtraColorRole, BadgeVariant)
+titan.ds.DesignSystemSpec.HoverCardRecipe | const | ui/ymui/titan/ds.zig:116 | const HoverCardRecipe = recipes.HoverCardRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.ComboboxRecipe | const | ui/ymui/titan/ds.zig:117 | const ComboboxRecipe = recipes.ComboboxRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.DataGridRecipe | const | ui/ymui/titan/ds.zig:118 | const DataGridRecipe = recipes.DataGridRecipe(ExtraColorRole)
+titan.ds.DesignSystemSpec.button_recipe | fn | ui/ymui/titan/ds.zig:120 | fn button_recipe() ButtonRecipe
+titan.ds.DesignSystemSpec.toggle_recipe | fn | ui/ymui/titan/ds.zig:125 | fn toggle_recipe() ToggleRecipe
+titan.ds.DesignSystemSpec.badge_recipe | fn | ui/ymui/titan/ds.zig:130 | fn badge_recipe() BadgeRecipe
+titan.ds.DesignSystemSpec.hover_card_recipe | fn | ui/ymui/titan/ds.zig:134 | fn hover_card_recipe() HoverCardRecipe
+titan.ds.DesignSystemSpec.combobox_recipe | fn | ui/ymui/titan/ds.zig:139 | fn combobox_recipe() ComboboxRecipe
+titan.ds.DesignSystemSpec.data_grid_recipe | fn | ui/ymui/titan/ds.zig:144 | fn data_grid_recipe() DataGridRecipe
+titan.ds.DesignSystemSpec.derive_extra_colors | fn | ui/ymui/titan/ds.zig:149 | fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(ExtraColorRole, Rgba)
+titan.ds.ComponentId | fn | ui/ymui/titan/ds.zig:164 | fn ComponentId(comptime Spec: type) type | The ids of the custom recipes of `Spec`, one per declaration of `Spec.CustomRecipes`.
+titan.ds.ThemeBundle | fn | ui/ymui/titan/ds.zig:188 | fn ThemeBundle(comptime Spec: type) type | The editable data of a design-system theme: the core source, the extension colors and every
+titan.ds.ThemeBundle.LoadError | error_set | ui/ymui/titan/ds.zig:202 | const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError
+titan.ds.ThemeBundle.load | fn | ui/ymui/titan/ds.zig:207 | fn load(bundle: *Bundle, arena: std.mem.Allocator, format: loader.Format, bytes: []const u8, diag: *loader.Diagnostics) LoadError!void | Applies every entry of a theme file: core tokens, `recipes.<button|toggle|badge>...`,
+titan.ds.CompiledTheme | fn | ui/ymui/titan/ds.zig:349 | fn CompiledTheme(comptime Spec: type) type | A design-system theme compiled for one environment: every recipe baked into flat tables.
+titan.ds.CompiledTheme.CompileError | alias | ui/ymui/titan/ds.zig:365 | const CompileError = tokens.ResolveError
+titan.ds.CompiledTheme.compile_into | fn | ui/ymui/titan/ds.zig:367 | fn compile_into(theme: *Theme, source: *const Bundle, env: tokens.ThemeEnv) CompileError!void
+titan.ds.CompiledTheme.compile | fn | ui/ymui/titan/ds.zig:400 | fn compile(source: *const Bundle, env: tokens.ThemeEnv) CompileError!Theme
+titan.ds.Overrides | fn | ui/ymui/titan/ds.zig:409 | fn Overrides(comptime Spec: type) type | Scoped overrides of one design system.
+titan.ds.DsContext | fn | ui/ymui/titan/ds.zig:422 | fn DsContext(comptime Spec: type) type | The context of the controls of `Spec`: the non-generic core context and the active theme.
+titan.ds.DsContext.DesignSpec | alias | ui/ymui/titan/ds.zig:430 | const DesignSpec = Spec
+titan.ds.DsContext.ds_id | fn | ui/ymui/titan/ds.zig:431 | fn ds_id() state.TypeId
+titan.ds.DsContext.use_state | fn | ui/ymui/titan/ds.zig:435 | fn use_state(cx: *Cx, comptime T: type, initial: T) Error!*T
+titan.ds.DsContext.use_keyed_state | fn | ui/ymui/titan/ds.zig:439 | fn use_keyed_state(cx: *Cx, comptime T: type, tag: u32, initial: T) Error!*T
+titan.ds.DsContext.OverrideGuard | struct | ui/ymui/titan/ds.zig:443 | const OverrideGuard = struct { scope_guard, prev_theme }
+titan.ds.DsContext.push_overrides | fn | ui/ymui/titan/ds.zig:448 | fn push_overrides(cx: *Cx, overrides: Overrides(Spec)) Error!OverrideGuard
+titan.ds.DsContext.pop_overrides | fn | ui/ymui/titan/ds.zig:469 | fn pop_overrides(cx: *Cx, guard: OverrideGuard) void
+titan.ds.DsContext.default_button_variant | fn | ui/ymui/titan/ds.zig:474 | fn default_button_variant(cx: *const Cx) Spec.ButtonVariant
+titan.ds.DsContext.control_size | fn | ui/ymui/titan/ds.zig:480 | fn control_size(cx: *const Cx, wanted: ?ControlSize) ControlSize
+titan.ds.DsContext.scope_disabled | fn | ui/ymui/titan/ds.zig:485 | fn scope_disabled(cx: *const Cx) bool
+titan.ds.DsContext.extra_color | fn | ui/ymui/titan/ds.zig:489 | fn extra_color(cx: *const Cx, role: Extra) Rgba
+titan.ds.DsContext.resolve | fn | ui/ymui/titan/ds.zig:494 | fn resolve(cx: *Cx, comptime R: type, table: *const recipe.BakedRecipeTable(R), source: *const R, variant: R.VariantEnum, size: ControlSize, interaction: rec... | Resolves one part of a built-in or custom recipe and counts the lookup.
+titan.ds.DsContext.resolve_custom | fn | ui/ymui/titan/ds.zig:521 | fn resolve_custom(cx: *Cx, comptime id: ComponentId(Spec), variant: CustomRecipeOf(Spec, @tagName(id)).VariantEnum, size: ControlSize, interaction: recipe.In... | Resolves a part of the custom recipe `id`.
+titan.ds.DsContext.record | fn | ui/ymui/titan/ds.zig:544 | fn record(cx: *Cx, element_id: ymui.Id, component: []const u8, variant: []const u8, size: ControlSize, interaction: recipe.InteractionState, part: []const u8... | Records where one part of a control got its look.
+titan.ds.With | fn | ui/ymui/titan/ds.zig:573 | fn With(comptime DS: type) type | The controls and types of the design system `DS`.
+titan.ds.With.DesignSystem | alias | ui/ymui/titan/ds.zig:577 | const DesignSystem = DS
+titan.ds.With.DesignSpec | alias | ui/ymui/titan/ds.zig:578 | const DesignSpec = Spec
+titan.ds.With.Theme | const | ui/ymui/titan/ds.zig:579 | const Theme = CompiledTheme(Spec)
+titan.ds.With.ThemeSource | const | ui/ymui/titan/ds.zig:580 | const ThemeSource = ThemeBundle(Spec)
+titan.ds.With.ThemeRegistry | const | ui/ymui/titan/ds.zig:581 | const ThemeRegistry = scope.ThemeRegistry(Theme, ThemeSource)
+titan.ds.With.ScopeOverrides | const | ui/ymui/titan/ds.zig:582 | const ScopeOverrides = Overrides(Spec)
+titan.ds.With.Context | const | ui/ymui/titan/ds.zig:583 | const Context = DsContext(Spec)
+titan.ds.With.StylePatch | const | ui/ymui/titan/ds.zig:584 | const StylePatch = recipe.StylePatch(Spec.ExtraColorRole)
+titan.ds.With.CustomId | const | ui/ymui/titan/ds.zig:585 | const CustomId = ComponentId(Spec)
+titan.ds.With.PartOverrides | fn | ui/ymui/titan/ds.zig:587 | fn PartOverrides(comptime Part: type) type
+titan.ds.With.PartSlots | fn | ui/ymui/titan/ds.zig:591 | fn PartSlots(comptime Part: type) type
+titan.ds.With.Button | const | ui/ymui/titan/ds.zig:595 | const Button = button_file.Button(Spec)
+titan.ds.With.Toggle | const | ui/ymui/titan/ds.zig:596 | const Toggle = toggle_file.Toggle(Spec)
+titan.ds.With.Badge | const | ui/ymui/titan/ds.zig:597 | const Badge = badge_file.Badge(Spec)
+titan.ds.With.HoverCard | const | ui/ymui/titan/ds.zig:598 | const HoverCard = hover_card_file.HoverCard(Spec)
+titan.ds.With.Combobox | const | ui/ymui/titan/ds.zig:599 | const Combobox = combobox_file.Combobox(Spec)
+titan.ds.With.DataGrid | const | ui/ymui/titan/ds.zig:600 | const DataGrid = data_grid_file.DataGrid(Spec)
+titan.ds.With.context | fn | ui/ymui/titan/ds.zig:602 | fn context(core: *core_file.CoreContext, theme: *const Theme) Context
 titan.inspector.INSPECTOR_RECORDS_MAX | const | ui/ymui/titan/inspector.zig:12 | const INSPECTOR_RECORDS_MAX: u32 = 512
 titan.inspector.ProvenanceRecord | struct | ui/ymui/titan/inspector.zig:14 | const ProvenanceRecord = struct { element_id, component, variant, size, state, part, fill_token, text_token, border_token, radius_token, fill }
 titan.inspector.Inspector | struct | ui/ymui/titan/inspector.zig:28 | const Inspector = struct { records, len, dropped }
@@ -806,6 +897,28 @@ titan.inspector.Inspector.at | fn | ui/ymui/titan/inspector.zig:61 | fn at(inspe
 titan.inspector.Inspector.dump | fn | ui/ymui/titan/inspector.zig:76 | fn dump(inspector: *const Inspector, writer: *std.Io.Writer) std.Io.Writer.Error!void
 titan.inspector.token_name | fn | ui/ymui/titan/inspector.zig:95 | fn token_name(comptime Extra: type, ref: recipe.TokenRef) []const u8 | The display name of a token reference; `Extra` names the design-system roles.
 titan.inspector.dump_state | fn | ui/ymui/titan/inspector.zig:114 | fn dump_state(store: *const state.KeyedStateStore, writer: *std.Io.Writer) std.Io.Writer.Error!void | Every keyed value that lives in `store`, one line each.
+titan.overlays.hover_card.Phase | enum | ui/ymui/titan/overlays/hover_card.zig:22 | const Phase = enum(u8) { closed, opening, open, closing }
+titan.overlays.hover_card.Timing | struct | ui/ymui/titan/overlays/hover_card.zig:25 | const Timing = struct { phase, due_ms, suppressed } | The open and close timers of a hover card on a clock in milliseconds.
+titan.overlays.hover_card.Timing.Input | struct | ui/ymui/titan/overlays/hover_card.zig:32 | const Input = struct { now_ms, hovered, dismissed, open_delay_ms, close_delay_ms }
+titan.overlays.hover_card.Timing.update | fn | ui/ymui/titan/overlays/hover_card.zig:42 | fn update(timing: *Timing, input: Input) Phase | Applies one frame of input and fires a due timer. Returns the phase after it.
+titan.overlays.hover_card.Timing.is_shown | fn | ui/ymui/titan/overlays/hover_card.zig:84 | fn is_shown(timing: Timing) bool | The card is shown: open, or open and waiting to close.
+titan.overlays.hover_card.HoverCard | fn | ui/ymui/titan/overlays/hover_card.zig:89 | fn HoverCard(comptime Spec: type) type
+titan.overlays.hover_card.HoverCard.Part | alias | ui/ymui/titan/overlays/hover_card.zig:91 | const Part = catalog.HoverCardPart
+titan.overlays.hover_card.HoverCard.Variant | alias | ui/ymui/titan/overlays/hover_card.zig:92 | const Variant = catalog.HoverCardVariant
+titan.overlays.hover_card.HoverCard.Cx | const | ui/ymui/titan/overlays/hover_card.zig:93 | const Cx = ds.DsContext(Spec)
+titan.overlays.hover_card.HoverCard.Overrides | const | ui/ymui/titan/overlays/hover_card.zig:94 | const Overrides = parts.PartOverrides(Spec.ExtraColorRole, Part)
+titan.overlays.hover_card.HoverCard.Slots | const | ui/ymui/titan/overlays/hover_card.zig:95 | const Slots = parts.PartSlots(Cx, Part)
+titan.overlays.hover_card.HoverCard.a11y_role | const | ui/ymui/titan/overlays/hover_card.zig:96 | const a11y_role: ymui.command.Semantic = .dialog
+titan.overlays.hover_card.HoverCard.trigger_role | const | ui/ymui/titan/overlays/hover_card.zig:98 | const trigger_role: ymui.command.Semantic = .link | The role of the trigger: a link that names the card.
+titan.overlays.hover_card.HoverCard.component_name | const | ui/ymui/titan/overlays/hover_card.zig:99 | const component_name = "hover_card"
+titan.overlays.hover_card.HoverCard.Response | union | ui/ymui/titan/overlays/hover_card.zig:102 | const Response = union(enum) { closed, opening, open, closing } | What the card does this frame. `open` carries where the card is.
+titan.overlays.hover_card.HoverCard.Memory | struct | ui/ymui/titan/overlays/hover_card.zig:110 | const Memory = struct { timing, presence, stepped_ms, surface } | The kept timers and the enter and exit motion of one hover card.
+titan.overlays.hover_card.HoverCard.Options | struct | ui/ymui/titan/overlays/hover_card.zig:118 | const Options = struct { label, content, key, tag, variant, size, disabled, open_delay_ms, close_delay_ms, side, @"align", surface_size, motion, overrides, s...
+titan.overlays.hover_card.HoverCard.show | fn | ui/ymui/titan/overlays/hover_card.zig:139 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) parts.Error!Response
+titan.overlays.hover_card | module | ui/ymui/titan/overlays/root.zig:6 | const hover_card = @import("hover_card.zig")
+titan.overlays.HoverCard | alias | ui/ymui/titan/overlays/root.zig:7 | const HoverCard = hover_card.HoverCard
+titan.overlays.HoverCardPhase | alias | ui/ymui/titan/overlays/root.zig:8 | const HoverCardPhase = hover_card.Phase
+titan.overlays.HoverCardTiming | alias | ui/ymui/titan/overlays/root.zig:9 | const HoverCardTiming = hover_card.Timing
 titan.parts.Error | error_set | ui/ymui/titan/parts.zig:9 | const Error = ymui.context.Error || error{ StateFull, TypeMismatch, OverrideStackFull, ProviderStackFull, DesignSystemSlotsFull, ElementScopeFull }
 titan.parts.PartOverrides | fn | ui/ymui/titan/parts.zig:18 | fn PartOverrides(comptime Extra: type, comptime Part: type) type
 titan.parts.patch_of | fn | ui/ymui/titan/parts.zig:27 | fn patch_of(comptime Extra: type, comptime Part: type, overrides: *const PartOverrides(Extra, Part), part: Part) ?*const recipe.StylePatch(Extra) | The caller patch of `part`, or null.
@@ -863,9 +976,15 @@ titan.recipe.RecipeMetrics.ns_per_lookup | fn | ui/ymui/titan/recipe.zig:585 | f
 titan.recipes.ButtonRecipe | fn | ui/ymui/titan/recipes.zig:12 | fn ButtonRecipe(comptime Extra: type, comptime Variant: type) type
 titan.recipes.ToggleRecipe | fn | ui/ymui/titan/recipes.zig:16 | fn ToggleRecipe(comptime Extra: type) type
 titan.recipes.BadgeRecipe | fn | ui/ymui/titan/recipes.zig:20 | fn BadgeRecipe(comptime Extra: type, comptime Variant: type) type
-titan.recipes.default_button_for | fn | ui/ymui/titan/recipes.zig:28 | fn default_button_for(comptime Extra: type, comptime Variant: type) ButtonRecipe(Extra, Variant)
-titan.recipes.default_toggle_for | fn | ui/ymui/titan/recipes.zig:117 | fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra)
-titan.recipes.default_badge_for | fn | ui/ymui/titan/recipes.zig:173 | fn default_badge_for(comptime Extra: type, comptime Variant: type) BadgeRecipe(Extra, Variant)
+titan.recipes.HoverCardRecipe | fn | ui/ymui/titan/recipes.zig:23 | fn HoverCardRecipe(comptime Extra: type) type
+titan.recipes.ComboboxRecipe | fn | ui/ymui/titan/recipes.zig:27 | fn ComboboxRecipe(comptime Extra: type) type
+titan.recipes.DataGridRecipe | fn | ui/ymui/titan/recipes.zig:31 | fn DataGridRecipe(comptime Extra: type) type
+titan.recipes.default_button_for | fn | ui/ymui/titan/recipes.zig:39 | fn default_button_for(comptime Extra: type, comptime Variant: type) ButtonRecipe(Extra, Variant)
+titan.recipes.default_toggle_for | fn | ui/ymui/titan/recipes.zig:128 | fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra)
+titan.recipes.default_badge_for | fn | ui/ymui/titan/recipes.zig:184 | fn default_badge_for(comptime Extra: type, comptime Variant: type) BadgeRecipe(Extra, Variant)
+titan.recipes.default_hover_card_for | fn | ui/ymui/titan/recipes.zig:212 | fn default_hover_card_for(comptime Extra: type) HoverCardRecipe(Extra)
+titan.recipes.default_combobox_for | fn | ui/ymui/titan/recipes.zig:249 | fn default_combobox_for(comptime Extra: type) ComboboxRecipe(Extra)
+titan.recipes.default_data_grid_for | fn | ui/ymui/titan/recipes.zig:304 | fn default_data_grid_for(comptime Extra: type) DataGridRecipe(Extra)
 titan.levi | module | ui/ymui/titan/root.zig:10 | const levi = @import("levi")
 titan.base | module | ui/ymui/titan/root.zig:12 | const base = @import("base/root.zig")
 titan.tokens | module | ui/ymui/titan/root.zig:13 | const tokens = @import("tokens/root.zig")
@@ -1143,11 +1262,13 @@ titan.testing.SimRenderer | alias | ui/ymui/titan/testing/root.zig:34 | const Si
 titan.testing.animation | module | ui/ymui/titan/testing/root.zig:36 | const animation = @import("animation.zig")
 titan.testing.oracle | module | ui/ymui/titan/testing/root.zig:37 | const oracle = @import("oracle.zig")
 titan.testing.story | module | ui/ymui/titan/testing/root.zig:38 | const story = @import("story.zig")
-titan.testing.story.StoryCase | fn | ui/ymui/titan/testing/story.zig:14 | fn StoryCase(comptime Variant: type) type
-titan.testing.story.story_states | const | ui/ymui/titan/testing/story.zig:23 | const story_states = [_]recipe.InteractionState{ .{}, .{ .hovered = true }, .{ .active = true }, .{ .focus_visible = true }, .{ .selected = true }, .{ .disab... | The states each story shows: rest, then one interaction axis each.
-titan.testing.story.matrix | fn | ui/ymui/titan/testing/story.zig:38 | fn matrix(comptime Variant: type, comptime states: []const recipe.InteractionState) [case_count(Variant, states)]StoryCase(Variant) | Every variant x size x state case, made at compile time.
-titan.testing.story.ButtonStory | fn | ui/ymui/titan/testing/story.zig:58 | fn ButtonStory(comptime Ds: type) type | A frame with one button per variant and size of the design system of `Ds`.
-titan.testing.story.ButtonStory.run | fn | ui/ymui/titan/testing/story.zig:66 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
+titan.testing.story.StoryCase | fn | ui/ymui/titan/testing/story.zig:15 | fn StoryCase(comptime Variant: type) type
+titan.testing.story.story_states | const | ui/ymui/titan/testing/story.zig:24 | const story_states = [_]recipe.InteractionState{ .{}, .{ .hovered = true }, .{ .active = true }, .{ .focus_visible = true }, .{ .selected = true }, .{ .disab... | The states each story shows: rest, then one interaction axis each.
+titan.testing.story.matrix | fn | ui/ymui/titan/testing/story.zig:39 | fn matrix(comptime Variant: type, comptime states: []const recipe.InteractionState) [case_count(Variant, states)]StoryCase(Variant) | Every variant x size x state case, made at compile time.
+titan.testing.story.ButtonStory | fn | ui/ymui/titan/testing/story.zig:59 | fn ButtonStory(comptime Ds: type) type | A frame with one button per variant and size of the design system of `Ds`.
+titan.testing.story.ButtonStory.run | fn | ui/ymui/titan/testing/story.zig:67 | fn run(story: *Story, ctx: *ymui.Context) parts.Error!void
+titan.testing.story.OverlayStory | fn | ui/ymui/titan/testing/story.zig:89 | fn OverlayStory(comptime Ds: type) type | A frame with one hover card, one combobox and one data grid of the design system of `Ds`.
+titan.testing.story.OverlayStory.run | fn | ui/ymui/titan/testing/story.zig:105 | fn run(story: *Story, ctx: *ymui.Context) data_grid.Error!void
 titan.tokens.loader.MAX_THEME_BYTES | const | ui/ymui/titan/tokens/loader.zig:20 | const MAX_THEME_BYTES: u32 = 512 * 1024
 titan.tokens.loader.MAX_THEME_ENTRIES | const | ui/ymui/titan/tokens/loader.zig:21 | const MAX_THEME_ENTRIES: u32 = 1024
 titan.tokens.loader.MAX_PATH_SEGMENTS | const | ui/ymui/titan/tokens/loader.zig:22 | const MAX_PATH_SEGMENTS: u32 = 8
