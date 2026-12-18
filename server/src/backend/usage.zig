@@ -189,6 +189,15 @@ const CLI_ENV_ALLOWLIST = [_][]const u8{
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
+    "MISE_CONFIG_DIR",
+    "MISE_DATA_DIR",
+    "MISE_CACHE_DIR",
+    "MISE_STATE_DIR",
+    "MISE_SHIMS_DIR",
+    "VOLTA_HOME",
+    "AQUA_ROOT_DIR",
+    "ASDF_DATA_DIR",
+    "ASDF_DIR",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
     "SSL_CERT_FILE",
@@ -723,6 +732,10 @@ test "backend_usage: build_cli_env forwards auth, TLS, proxy and locale vars wit
     try env.put("GOOGLE_API_KEY", "secret-google");
     try env.put("ANTHROPIC_API_KEY", "secret-anthropic");
     try env.put("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
+    try env.put("MISE_DATA_DIR", "/tmp/custom-mise/data");
+    try env.put("MISE_CONFIG_DIR", "/tmp/custom-mise/config");
+    try env.put("VOLTA_HOME", "/tmp/custom-volta");
+    try env.put("AQUA_ROOT_DIR", "/tmp/custom-aqua");
 
     const child_env = try build_cli_env(arena, &env);
     try testing.expectEqualStrings("/tmp/fake-home", child_env.get("HOME").?);
@@ -741,6 +754,10 @@ test "backend_usage: build_cli_env forwards auth, TLS, proxy and locale vars wit
         child_env.get("LOCALAPPDATA").?,
     );
     try testing.expectEqualStrings("true", child_env.get("AGY_CLI_DISABLE_AUTO_UPDATE").?);
+    try testing.expectEqualStrings("/tmp/custom-mise/data", child_env.get("MISE_DATA_DIR").?);
+    try testing.expectEqualStrings("/tmp/custom-mise/config", child_env.get("MISE_CONFIG_DIR").?);
+    try testing.expectEqualStrings("/tmp/custom-volta", child_env.get("VOLTA_HOME").?);
+    try testing.expectEqualStrings("/tmp/custom-aqua", child_env.get("AQUA_ROOT_DIR").?);
     try testing.expectEqual(@as(?[]const u8, null), child_env.get("GEMINI_API_KEY"));
     try testing.expectEqual(@as(?[]const u8, null), child_env.get("GOOGLE_API_KEY"));
     try testing.expectEqual(@as(?[]const u8, null), child_env.get("ANTHROPIC_API_KEY"));

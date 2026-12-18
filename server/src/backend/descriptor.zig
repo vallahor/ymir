@@ -644,13 +644,24 @@ pub fn probe_version(
     @memcpy(argv[1..], desc.version_args);
 
     var env_list: std.ArrayList([]const u8) = .empty;
-    if (environ.get("PATH")) |path_val| {
-        try env_list.append(arena, try std.fmt.allocPrint(arena, "PATH={s}", .{path_val}));
+    const probe_env_keys = [_][]const u8{
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "MISE_CONFIG_DIR",
+        "MISE_DATA_DIR",
+        "MISE_SHIMS_DIR",
+        "VOLTA_HOME",
+        "AQUA_ROOT_DIR",
+        "ASDF_DATA_DIR",
+        "ASDF_DIR",
+    };
+    for (probe_env_keys) |key| {
+        if (environ.get(key)) |val| {
+            try env_list.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ key, val }));
+        }
     }
-    if (environ.get("HOME")) |home_val| {
-        try env_list.append(arena, try std.fmt.allocPrint(arena, "HOME={s}", .{home_val}));
-    }
-
     // Read-only, offline sandbox profile for the version probe.
     const profile: Profile = .{
         .write_roots = &.{},
