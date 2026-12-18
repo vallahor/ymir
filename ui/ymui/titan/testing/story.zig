@@ -11,6 +11,7 @@ const core = @import("../core.zig");
 const parts = @import("../parts.zig");
 const harness = @import("harness.zig");
 const data_grid = @import("../containers/data_grid.zig");
+const dock = @import("../shell/dock.zig");
 
 pub fn StoryCase(comptime Variant: type) type {
     return struct {
@@ -112,6 +113,41 @@ pub fn OverlayStory(comptime Ds: type) type {
                 .columns = &columns,
                 .row_count = 1000,
                 .cells = .{ .context = story, .text = cell_text },
+            });
+            story.metrics = story.runtime.end_frame();
+        }
+    };
+}
+/// A frame with one dock of the design system of `Ds`: two areas side by side.
+pub fn ShellStory(comptime Ds: type) type {
+    return struct {
+        runtime: *core.Runtime,
+        theme: *const Ds.Theme,
+        state: dock.DockState,
+        metrics: recipe.RecipeMetrics = .{},
+
+        const Story = @This();
+        const titles = [_][]const u8{ "Files", "Editor", "Terminal" };
+
+        fn title(context: *const anyopaque, panel: dock.PanelId) []const u8 {
+            _ = context;
+            return titles[panel.value()];
+        }
+
+        pub fn init(runtime: *core.Runtime, theme: *const Ds.Theme) dock.EditError!Story {
+            var state: dock.DockState = .init();
+            for (0..titles.len) |index| try state.add_panel(state.root, .of(@intCast(index)));
+            _ = try state.split_with(.of(2), state.root, .right);
+            return .{ .runtime = runtime, .theme = theme, .state = state };
+        }
+
+        pub fn run(story: *Story, ctx: *ymui.Context) dock.Error!void {
+            var frame = story.runtime.begin_frame(ctx, null);
+            var cx = Ds.context(&frame, story.theme);
+            _ = try Ds.Dock.show(&cx, @src(), .{
+                .label = "Workspace",
+                .state = &story.state,
+                .panels = .{ .context = story, .title = title },
             });
             story.metrics = story.runtime.end_frame();
         }
@@ -248,5 +284,19 @@ test "titan: overlay story draws the hover card, combobox and data grid with rol
     try std.testing.expectEqual(1, h.snapshot.count(.by_role(.text_field, "Fruit")));
     try std.testing.expectEqual(1, h.snapshot.count(.by_role(.table, "Files")));
     try std.testing.expectEqual(2, h.snapshot.count(.{ .role = .heading }));
+    try std.testing.expect(story.metrics.lookups > 0);
+}
+test "titan: shell story draws the dock with tabs, zoom buttons and areas" {
+    var runtime: core.Runtime = try .init(std.testing.allocator, .{});
+    defer runtime.deinit(std.testing.allocator);
+    const theme = try Ui.Theme.compile(&.{}, .{});
+    var story: ShellStory(Ui) = try .init(&runtime, &theme);
+    var h: harness.TestHarness(ShellStory(Ui)) = try .init(std.testing.allocator, .{});
+    defer h.deinit();
+    _ = try h.settle(&story);
+    try std.testing.expectEqual(1, h.snapshot.count(.by_role(.group, "Workspace")));
+    try std.testing.expectEqual(3, h.snapshot.count(.{ .role = .tab }));
+    try std.testing.expectEqual(2, h.snapshot.count(.by_role(.button, "Zoom")));
+    try std.testing.expectEqual(1, h.snapshot.count(.by_role(.group, "Terminal")));
     try std.testing.expect(story.metrics.lookups > 0);
 }

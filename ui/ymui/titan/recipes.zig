@@ -31,6 +31,9 @@ pub fn ComboboxRecipe(comptime Extra: type) type {
 pub fn DataGridRecipe(comptime Extra: type) type {
     return recipe.Recipe(Extra, catalog.DataGridVariant, ControlSize, catalog.DataGridPart);
 }
+pub fn DockRecipe(comptime Extra: type) type {
+    return recipe.Recipe(Extra, catalog.DockVariant, ControlSize, catalog.DockPart);
+}
 
 fn has_variant(comptime Variant: type, comptime name: []const u8) bool {
     return @hasField(Variant, name);
@@ -348,6 +351,56 @@ pub fn default_data_grid_for(comptime Extra: type) DataGridRecipe(Extra) {
     );
     r.states.getPtr(.focus_visible).set(
         .header_cell,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    return r;
+}
+pub fn default_dock_for(comptime Extra: type) DockRecipe(Extra) {
+    var r: DockRecipe(Extra) = .{};
+    r.base.set(.root, .{
+        .fill = .{ .core = .surface },
+        .border = .thin,
+        .border_color = .{ .core = .border_default },
+        .layout = .{ .direction = .row },
+    });
+    r.base.set(.split, .{ .layout = .{ .direction = .row } });
+    r.base.set(.divider, .{ .fill = .{ .core = .border_default }, .cursor = .pointer });
+    r.base.set(.area, .{ .fill = .{ .core = .surface }, .layout = .{ .direction = .column } });
+    r.base.set(.tab_bar, .{
+        .fill = .{ .core = .surface_sunken },
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.tab, .{
+        .text_color = .{ .core = .ink },
+        .type_role = .control,
+        .pad_x = .{ .token = .sm },
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.zoom, .{
+        .text_color = .{ .core = .ink },
+        .type_role = .control,
+        .pad_x = .{ .token = .sm },
+        .height = .control,
+        .cursor = .pointer,
+        .layout = .{ .direction = .row, .align_items = .center },
+    });
+    r.base.set(.body, .{ .layout = .{ .direction = .column } });
+    r.states.getPtr(.hovered).set(.tab, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.hovered).set(.zoom, .{ .fill = .{ .core = .neutral_bg_hover } });
+    r.states.getPtr(.hovered).set(.divider, .{ .fill = .{ .core = .accent_border } });
+    r.states.getPtr(.active).set(.divider, .{ .fill = .{ .core = .accent_bg } });
+    r.states.getPtr(.selected).set(.tab, .{
+        .fill = .{ .core = .surface },
+        .type_role = .label_strong,
+    });
+    r.states.getPtr(.focus_visible).set(
+        .tab,
+        .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
+    );
+    r.states.getPtr(.focus_visible).set(
+        .zoom,
         .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
     );
     return r;

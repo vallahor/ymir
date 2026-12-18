@@ -12,6 +12,7 @@ pub const BadgeVariant = catalog.BadgeVariant;
 pub const HoverCardPart = catalog.HoverCardPart;
 pub const ComboboxPart = catalog.ComboboxPart;
 pub const DataGridPart = catalog.DataGridPart;
+pub const DockPart = catalog.DockPart;
 pub const Button = @import("button.zig").Button;
 pub const Toggle = @import("toggle.zig").Toggle;
 pub const Badge = @import("badge.zig").Badge;

@@ -23,6 +23,7 @@ const badge_file = @import("controls/badge.zig");
 const hover_card_file = @import("overlays/hover_card.zig");
 const combobox_file = @import("controls/combobox.zig");
 const data_grid_file = @import("containers/data_grid.zig");
+const dock_file = @import("shell/dock.zig");
 
 pub const Error = parts.Error;
 /// The extra color roles of a design system that adds none.
@@ -116,6 +117,7 @@ pub fn DesignSystemSpec(comptime DS: type) type {
         pub const HoverCardRecipe = recipes.HoverCardRecipe(ExtraColorRole);
         pub const ComboboxRecipe = recipes.ComboboxRecipe(ExtraColorRole);
         pub const DataGridRecipe = recipes.DataGridRecipe(ExtraColorRole);
+        pub const DockRecipe = recipes.DockRecipe(ExtraColorRole);
 
         pub fn button_recipe() ButtonRecipe {
             if (@hasDecl(DS, "button_recipe")) return DS.button_recipe();
@@ -144,6 +146,10 @@ pub fn DesignSystemSpec(comptime DS: type) type {
         pub fn data_grid_recipe() DataGridRecipe {
             if (@hasDecl(DS, "data_grid_recipe")) return DS.data_grid_recipe();
             return recipes.default_data_grid_for(ExtraColorRole);
+        }
+        pub fn dock_recipe() DockRecipe {
+            if (@hasDecl(DS, "dock_recipe")) return DS.dock_recipe();
+            return recipes.default_dock_for(ExtraColorRole);
         }
 
         pub fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(
@@ -197,6 +203,7 @@ pub fn ThemeBundle(comptime Spec: type) type {
         hover_card: Spec.HoverCardRecipe = Spec.hover_card_recipe(),
         combobox: Spec.ComboboxRecipe = Spec.combobox_recipe(),
         data_grid: Spec.DataGridRecipe = Spec.data_grid_recipe(),
+        dock: Spec.DockRecipe = Spec.dock_recipe(),
         custom: CustomStruct(Spec, false) = default_custom(Spec),
         const Bundle = @This();
         pub const LoadError = loader.ParseError || loader.DecodeError || tokens.ResolveError;
@@ -234,7 +241,15 @@ pub fn ThemeBundle(comptime Spec: type) type {
             switch (section) {
                 .recipes => {
                     if (path.len < 2) return error.PathTooShort;
-                    const Builtin = enum { button, toggle, badge, hover_card, combobox, data_grid };
+                    const Builtin = enum {
+                        button,
+                        toggle,
+                        badge,
+                        hover_card,
+                        combobox,
+                        data_grid,
+                        dock,
+                    };
                     const rest = path[2..];
                     switch (try loader.name_of(Builtin, path[1])) {
                         .button => try loader.apply_recipe(
@@ -270,6 +285,12 @@ pub fn ThemeBundle(comptime Spec: type) type {
                         .data_grid => try loader.apply_recipe(
                             Spec.DataGridRecipe,
                             &bundle.data_grid,
+                            rest,
+                            value,
+                        ),
+                        .dock => try loader.apply_recipe(
+                            Spec.DockRecipe,
+                            &bundle.dock,
                             rest,
                             value,
                         ),
@@ -359,6 +380,7 @@ pub fn CompiledTheme(comptime Spec: type) type {
         hover_card: recipe.BakedRecipeTable(Spec.HoverCardRecipe),
         combobox: recipe.BakedRecipeTable(Spec.ComboboxRecipe),
         data_grid: recipe.BakedRecipeTable(Spec.DataGridRecipe),
+        dock: recipe.BakedRecipeTable(Spec.DockRecipe),
         custom: CustomStruct(Spec, true),
 
         const Theme = @This();
@@ -388,6 +410,7 @@ pub fn CompiledTheme(comptime Spec: type) type {
             theme.hover_card.bake(&theme.recipes.hover_card, &theme.core, &theme.extra_colors);
             theme.combobox.bake(&theme.recipes.combobox, &theme.core, &theme.extra_colors);
             theme.data_grid.bake(&theme.recipes.data_grid, &theme.core, &theme.extra_colors);
+            theme.dock.bake(&theme.recipes.dock, &theme.core, &theme.extra_colors);
             inline for (@typeInfo(Spec.CustomRecipes).@"struct".decl_names) |name| {
                 @field(theme.custom, name).bake(
                     &@field(theme.recipes.custom, name),
@@ -598,6 +621,7 @@ pub fn With(comptime DS: type) type {
         pub const HoverCard = hover_card_file.HoverCard(Spec);
         pub const Combobox = combobox_file.Combobox(Spec);
         pub const DataGrid = data_grid_file.DataGrid(Spec);
+        pub const Dock = dock_file.Dock(Spec);
 
         pub fn context(core: *core_file.CoreContext, theme: *const Theme) Context {
             return .{ .core = core, .theme = theme };
