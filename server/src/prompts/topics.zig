@@ -528,7 +528,7 @@ pub fn card(topic: Topic) Card {
             \\     and :or_else(fallback|fn).
             \\3. edit{path|glob|qid, steps={...}, expect=N}: the bulk edit writes ONLY when the
             \\   total number of changes equals N. With another total, it throws and writes no
-            \\file. dry=true shows the changes and writes nothing (also on workflow.cleanup).
+            \\   file. dry=true shows the changes and writes nothing (also on workflow.cleanup).
             \\Recipes:
             \\  local a = run{cmd={"zig", "build", "check"}, timeout=300, expect="any"}
             \\  local b = check{expect="any"}
