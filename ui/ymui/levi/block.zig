@@ -1,5 +1,7 @@
 //! Iterative CSS Block flow solver (`display: .block`): vertical stacking, auto-width fill,
-//! horizontal `auto` margin centering, adjacent vertical margin collapsing, and OOF queueing.
+//! horizontal `auto` margin centering, adjacent-sibling vertical margin collapsing (parent/child
+//! margin collapse is intentionally omitted so every block acts as a local margin boundary), and
+//! OOF queueing.
 //! Pure L2: imports only `std`, `style.zig`, `store.zig`, and `intrinsic.zig`.
 
 const std = @import("std");

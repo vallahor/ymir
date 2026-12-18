@@ -326,7 +326,14 @@ pub const MeasureCacheKey = extern struct {
     }
 
     pub fn eql(a: MeasureCacheKey, b: MeasureCacheKey) bool {
-        return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+        return a.id == b.id and
+            a.content_version == b.content_version and
+            a.known_width_bits == b.known_width_bits and
+            a.known_height_bits == b.known_height_bits and
+            a.avail_width_bits == b.avail_width_bits and
+            a.font_key == b.font_key and
+            a.scale_bits == b.scale_bits and
+            a.avail_kind_flags == b.avail_kind_flags;
     }
 };
 
@@ -501,7 +508,13 @@ pub const CacheBucketKey = extern struct {
     }
 
     pub fn eql(a: CacheBucketKey, b: CacheBucketKey) bool {
-        return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+        return a.known_w_bits == b.known_w_bits and
+            a.known_h_bits == b.known_h_bits and
+            a.avail_w_bits == b.avail_w_bits and
+            a.avail_h_bits == b.avail_h_bits and
+            a.parent_w_bits == b.parent_w_bits and
+            a.parent_h_bits == b.parent_h_bits and
+            a.flags == b.flags;
     }
 
     pub fn hash64(self: CacheBucketKey) u64 {
@@ -509,6 +522,9 @@ pub const CacheBucketKey = extern struct {
     }
 };
 
+comptime {
+    std.debug.assert(@sizeOf(CacheBucketKey) == 28);
+}
 pub const CompactEntry = extern struct {
     key_hash: u64 = 0,
     width: f32 = 0,
@@ -561,6 +577,7 @@ pub const ScopeEntry = struct {
     inline_slots: [4]SlotId = .{ .none, .none, .none, .none },
     spill_start: u32 = 0,
     spill_cap: u16 = 0,
+    active_idx: u32 = 0,
 };
 
 pub const ScopeTable = struct {
@@ -568,7 +585,8 @@ pub const ScopeTable = struct {
     mask: usize,
     active_scopes: []u32,
     active_len: u32 = 0,
-    spill_slots: []SlotId,
+    spill_bufs: [2][]SlotId,
+    spill_active: u1 = 0,
     spill_len: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator, slot_cap: u32) std.mem.Allocator.Error!ScopeTable {
@@ -579,21 +597,25 @@ pub const ScopeTable = struct {
         errdefer gpa.free(entries);
         const active_scopes = try gpa.alloc(u32, slot_cap);
         errdefer gpa.free(active_scopes);
-        const spill_slots = try gpa.alloc(SlotId, slot_cap);
+        const spill_a = try gpa.alloc(SlotId, slot_cap);
+        errdefer gpa.free(spill_a);
+        const spill_b = try gpa.alloc(SlotId, slot_cap);
         @memset(entries, .{});
-        @memset(spill_slots, .none);
+        @memset(spill_a, .none);
+        @memset(spill_b, .none);
         return .{
             .entries = entries,
             .mask = cap_pow2 - 1,
             .active_scopes = active_scopes,
-            .spill_slots = spill_slots,
+            .spill_bufs = .{ spill_a, spill_b },
         };
     }
 
     pub fn deinit(self: *ScopeTable, gpa: std.mem.Allocator) void {
         gpa.free(self.entries);
         gpa.free(self.active_scopes);
-        gpa.free(self.spill_slots);
+        gpa.free(self.spill_bufs[0]);
+        gpa.free(self.spill_bufs[1]);
         self.* = undefined;
     }
 
@@ -611,8 +633,9 @@ pub const ScopeTable = struct {
             const e = &self.entries[pos];
             if (!e.occupied) {
                 if (self.active_len >= self.active_scopes.len) return error.CapacityExceeded;
-                e.* = .{ .id_path = id_path, .occupied = true };
-                self.active_scopes[self.active_len] = @intCast(pos);
+                const a_idx = self.active_len;
+                e.* = .{ .id_path = id_path, .occupied = true, .active_idx = a_idx };
+                self.active_scopes[a_idx] = @intCast(pos);
                 self.active_len += 1;
                 return e;
             }
@@ -622,12 +645,87 @@ pub const ScopeTable = struct {
         return error.CapacityExceeded;
     }
 
+    /// Removes the occupied scope at `del_pos` via swap-remove from `active_scopes` and
+    /// backward-shift deletion in `entries`, keeping all open-addressing probe chains intact.
+    pub fn remove_at(self: *ScopeTable, del_pos: u32) void {
+        const del_usize: usize = del_pos;
+        std.debug.assert(self.entries[del_usize].occupied);
+        const a_idx = self.entries[del_usize].active_idx;
+        self.active_len -= 1;
+        if (a_idx < self.active_len) {
+            const moved_pos = self.active_scopes[self.active_len];
+            self.active_scopes[a_idx] = moved_pos;
+            self.entries[moved_pos].active_idx = a_idx;
+        }
+
+        var hole: usize = del_usize;
+        var cur: usize = (hole + 1) & self.mask;
+        while (self.entries[cur].occupied) {
+            const home: usize = @intCast(mix_u64(self.entries[cur].id_path) & self.mask);
+            const dist_cur = (cur -% home) & self.mask;
+            const dist_hole = (cur -% hole) & self.mask;
+            if (dist_cur >= dist_hole) {
+                self.entries[hole] = self.entries[cur];
+                self.active_scopes[self.entries[hole].active_idx] = @intCast(hole);
+                hole = cur;
+            }
+            cur = (cur + 1) & self.mask;
+        }
+        self.entries[hole] = .{};
+    }
+
     pub fn slot_at(self: *const ScopeTable, entry: *const ScopeEntry, ordinal: u16) SlotId {
         if (ordinal < 4) return entry.inline_slots[ordinal];
-        return self.spill_slots[entry.spill_start + (ordinal - 4)];
+        return self.spill_bufs[self.spill_active][entry.spill_start + (ordinal - 4)];
+    }
+
+    fn compact_spills_for_grow(
+        self: *ScopeTable,
+        target: *ScopeEntry,
+        desired_cap: u16,
+    ) StoreError!void {
+        const cur_buf = self.spill_bufs[self.spill_active];
+        const next_active: u1 = self.spill_active ^ 1;
+        const dst_buf = self.spill_bufs[next_active];
+
+        var dst: u32 = 0;
+        for (self.active_scopes[0..self.active_len]) |entry_idx| {
+            const e = &self.entries[entry_idx];
+            if (e == target) continue;
+            if (e.count <= 4) {
+                e.spill_start = 0;
+                e.spill_cap = 0;
+                continue;
+            }
+            const live_spill: u16 = e.count - 4;
+            if (dst + live_spill > dst_buf.len) return error.CapacityExceeded;
+            @memcpy(
+                dst_buf[dst .. dst + live_spill],
+                cur_buf[e.spill_start .. e.spill_start + live_spill],
+            );
+            e.spill_start = dst;
+            e.spill_cap = live_spill;
+            dst += live_spill;
+        }
+
+        const target_live: u16 = if (target.count > 4) target.count - 4 else 0;
+        const remaining: u32 = @intCast(dst_buf.len - dst);
+        if (remaining <= target_live) return error.CapacityExceeded;
+        const new_cap: u16 = @intCast(@min(@as(u32, desired_cap), remaining));
+        if (target_live > 0) {
+            @memcpy(
+                dst_buf[dst .. dst + target_live],
+                cur_buf[target.spill_start .. target.spill_start + target_live],
+            );
+        }
+        target.spill_start = dst;
+        target.spill_cap = new_cap;
+        self.spill_active = next_active;
+        self.spill_len = dst + new_cap;
     }
 
     pub fn push_slot(self: *ScopeTable, entry: *ScopeEntry, slot: SlotId) StoreError!void {
+        if (entry.count == std.math.maxInt(u16)) return error.CapacityExceeded;
         const ord = entry.count;
         if (ord < 4) {
             entry.inline_slots[ord] = slot;
@@ -636,27 +734,35 @@ pub const ScopeTable = struct {
         }
         const spill_idx = ord - 4;
         if (spill_idx >= entry.spill_cap) {
-            const new_cap: u16 = if (entry.spill_cap == 0) 8 else entry.spill_cap * 2;
-            if (self.spill_len + new_cap > self.spill_slots.len) return error.CapacityExceeded;
-            const new_start = self.spill_len;
-            self.spill_len += new_cap;
-            if (entry.spill_cap > 0) {
-                @memcpy(
-                    self.spill_slots[new_start .. new_start + entry.spill_cap],
-                    self.spill_slots[entry.spill_start .. entry.spill_start + entry.spill_cap],
-                );
+            const desired_cap: u16 = if (entry.spill_cap == 0)
+                8
+            else
+                @intCast(@min(@as(u32, entry.spill_cap) * 2, std.math.maxInt(u16)));
+            const cur_buf = self.spill_bufs[self.spill_active];
+            if (self.spill_len + desired_cap <= cur_buf.len) {
+                const new_start = self.spill_len;
+                self.spill_len += desired_cap;
+                const live_spill: u16 = entry.count - 4;
+                if (live_spill > 0) {
+                    @memcpy(
+                        cur_buf[new_start .. new_start + live_spill],
+                        cur_buf[entry.spill_start .. entry.spill_start + live_spill],
+                    );
+                }
+                entry.spill_start = new_start;
+                entry.spill_cap = desired_cap;
+            } else {
+                try self.compact_spills_for_grow(entry, desired_cap);
             }
-            entry.spill_start = new_start;
-            entry.spill_cap = new_cap;
         }
-        self.spill_slots[entry.spill_start + spill_idx] = slot;
+        self.spill_bufs[self.spill_active][entry.spill_start + spill_idx] = slot;
         entry.count += 1;
     }
 
     pub fn memory_bytes(self: *const ScopeTable) usize {
         return self.entries.len * @sizeOf(ScopeEntry) +
             self.active_scopes.len * @sizeOf(u32) +
-            self.spill_slots.len * @sizeOf(SlotId);
+            (self.spill_bufs[0].len + self.spill_bufs[1].len) * @sizeOf(SlotId);
     }
 };
 
@@ -1177,9 +1283,13 @@ pub const LayoutStore = struct {
         children: []const SlotId,
         measure_key: MeasureKey,
     ) StoreError!SlotId {
+        const child_len_u32: u32 = @intCast(children.len);
+        if (self.curr_children_len + child_len_u32 > self.curr_children.len) {
+            return error.CapacityExceeded;
+        }
+
         const scope = try self.scopes.get_or_create(id_path);
         const ordinal = scope.requested;
-        scope.requested += 1;
 
         var is_new = false;
         var slot: SlotId = undefined;
@@ -1187,18 +1297,19 @@ pub const LayoutStore = struct {
             slot = self.scopes.slot_at(scope, ordinal);
         } else {
             slot = try self.alloc_slot();
-            try self.scopes.push_slot(scope, slot);
+            self.scopes.push_slot(scope, slot) catch |err| {
+                self.free_slots[self.free_len] = slot;
+                self.free_len += 1;
+                return err;
+            };
             is_new = true;
         }
+        scope.requested += 1;
 
         const s_idx = slot.idx();
         self.slot_ids[s_idx] = id_path;
         self.last_frame[s_idx] = self.frame_gen;
 
-        const child_len_u32: u32 = @intCast(children.len);
-        if (self.curr_children_len + child_len_u32 > self.curr_children.len) {
-            return error.CapacityExceeded;
-        }
         const new_child_start = self.curr_children_len;
         if (children.len > 0) {
             @memcpy(
@@ -1357,11 +1468,14 @@ pub const LayoutStore = struct {
         c.m0 = .{};
     }
 
-    /// Reclaims slots not acquired during the current frame (zero allocations).
+    /// Reclaims slots not acquired during the current frame and removes empty scopes
+    /// from `ScopeTable` (zero allocations; docs/design/levi.md §5.2).
     pub fn end_frame(self: *LayoutStore) void {
-        for (self.scopes.active_scopes[0..self.scopes.active_len]) |entry_idx| {
+        var i: u32 = 0;
+        var any_spill = false;
+        while (i < self.scopes.active_len) {
+            const entry_idx = self.scopes.active_scopes[i];
             const entry = &self.scopes.entries[entry_idx];
-            if (!entry.occupied) continue;
             if (entry.requested < entry.count) {
                 var ord: u16 = entry.requested;
                 while (ord < entry.count) : (ord += 1) {
@@ -1375,7 +1489,20 @@ pub const LayoutStore = struct {
                     }
                 }
                 entry.count = entry.requested;
+                if (entry.count <= 4) {
+                    entry.spill_start = 0;
+                    entry.spill_cap = 0;
+                }
             }
+            if (entry.count == 0) {
+                self.scopes.remove_at(entry_idx);
+                continue;
+            }
+            if (entry.spill_cap > 0) any_spill = true;
+            i += 1;
+        }
+        if (!any_spill) {
+            self.scopes.spill_len = 0;
         }
     }
 

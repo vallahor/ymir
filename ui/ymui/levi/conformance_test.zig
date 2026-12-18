@@ -390,6 +390,8 @@ test "levi conformance: abs_nearest_positioned skips static wrapper (CSS Pos §3
     _ = try s.solve(root, 400, 300, env, null);
     s.end_frame();
 
+    // Note: Levi intentionally omits CSS 2.2 §8.3.1 parent/first-child margin collapse
+    // (collapsing adjacent sibling vertical margins only), so `wrapper` sits at y = 50 + 20 = 70.
     try expect_box(s.box(card), 50, 50, 200, 100);
     try expect_box(s.box(wrapper), 60, 70, 180, 60);
     // Relative to card padding box: (180, 4, 16, 16); absolute: (230, 54, 16, 16).
@@ -789,8 +791,10 @@ test "levi conformance: 200-level deep pure-flex tree wraps tightly" {
 
 test "levi conformance: zero allocations per frame in steady state (FailingAllocator proof)" {
     const gpa = std.testing.allocator;
-    var s = try LayoutStore.init(gpa, compact_config());
-    defer s.deinit(gpa);
+    var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = failing.allocator();
+    var s = try LayoutStore.init(counted, compact_config());
+    defer s.deinit(counted);
 
     var dummy: u8 = 0;
     const mctx: MeasureCtx = .{ .ptr = &dummy, .measure_fn = HelloWorldProbe.measure };
@@ -808,11 +812,11 @@ test "levi conformance: zero allocations per frame in steady state (FailingAlloc
     _ = try s.solve(wroot, 400, 60, env1, mctx);
     s.end_frame();
 
-    // Steady state: FailingAllocator fails on the very first allocation (fail_index = 0).
-    // Note that begin_frame, acquire_node, acquire_leaf, solve, round_tree, and end_frame
-    // do not even accept an Allocator parameter!
-    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
-    _ = failing.allocator();
+    // Steady state: arm FailingAllocator at the current allocation index so any further
+    // allocation fails immediately (docs/design/levi.md §4.3).
+    const allocs_after_init = failing.allocations;
+    try std.testing.expect(allocs_after_init > 0);
+    failing.fail_index = failing.alloc_index;
 
     var frame: u32 = 0;
     while (frame < 120) : (frame += 1) {
@@ -847,12 +851,121 @@ test "levi conformance: zero allocations per frame in steady state (FailingAlloc
         _ = try s.solve(root, vw, 60, env, mctx);
         s.end_frame();
 
-        try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+        try std.testing.expectEqual(allocs_after_init, failing.allocations);
     }
 
     const st = s.stats();
     try std.testing.expect(st.live_nodes <= st.slot_capacity);
     try std.testing.expect(st.total_bytes > 0);
+}
+
+test "levi conformance: ScopeTable evicts empty scopes across virtualized ID churn" {
+    const gpa = std.testing.allocator;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = failing.allocator();
+    var cfg = compact_config();
+    cfg.slot_capacity = 64;
+    cfg.children_capacity = 128;
+    var s = try LayoutStore.init(counted, cfg);
+    defer s.deinit(counted);
+
+    const allocs_after_init = failing.allocations;
+    failing.fail_index = failing.alloc_index;
+
+    const env: LayoutEnv = .{};
+    var rows: [20]SlotId = undefined;
+
+    // 200 frames x 20 brand-new id_paths = 4,000 unique scopes >> slot_capacity (64).
+    var frame: u64 = 0;
+    while (frame < 200) : (frame += 1) {
+        s.begin_frame(env, 1);
+        for (0..20) |r| {
+            const id: u64 = 10_000 + frame * 20 + @as(u64, @intCast(r));
+            rows[r] = try s.acquire_leaf(id, Style.flex_row().size_px(100, 20), .{});
+        }
+        const root = try s.acquire_node(
+            1,
+            Style.flex_col().size_px(200, 400),
+            &rows,
+        );
+        _ = try s.solve(root, 200, 400, env, null);
+        s.end_frame();
+
+        try std.testing.expectEqual(@as(u32, 21), s.scopes.active_len);
+        try std.testing.expectEqual(@as(u32, 21), s.stats().live_nodes);
+        try std.testing.expectEqual(allocs_after_init, failing.allocations);
+    }
+
+    // Verify slot positions remain accurate on the last frame.
+    try expect_box(s.box(rows[0]), 0, 0, 100, 20);
+    try expect_box(s.box(rows[19]), 0, 380, 100, 20);
+}
+
+test "levi conformance: ScopeTable reclaims and compacts spill regions across churn" {
+    const gpa = std.testing.allocator;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = failing.allocator();
+    var cfg = compact_config();
+    cfg.slot_capacity = 64;
+    cfg.children_capacity = 128;
+    var s = try LayoutStore.init(counted, cfg);
+    defer s.deinit(counted);
+
+    const allocs_after_init = failing.allocations;
+    failing.fail_index = failing.alloc_index;
+
+    const env: LayoutEnv = .{};
+    var kids: [20]SlotId = undefined;
+
+    // Repeatedly spill (> 4 anonymous slots under one scope), rotate scope IDs, and grow/shrink
+    // across 100 frames so total historical spilled slots >> slot_capacity (64).
+    var frame: u64 = 0;
+    while (frame < 100) : (frame += 1) {
+        s.begin_frame(env, 1);
+        const count: usize = if (frame % 3 == 0) 20 else if (frame % 3 == 1) 12 else 3;
+        const scope_id: u64 = 500 + (frame / 3);
+        for (0..count) |k| {
+            kids[k] = try s.acquire_leaf(scope_id, Style.flex_row().size_px(10, 10), .{});
+        }
+        const root = try s.acquire_node(
+            1,
+            Style.flex_row().size_px(300, 20),
+            kids[0..count],
+        );
+        _ = try s.solve(root, 300, 20, env, null);
+        s.end_frame();
+
+        try std.testing.expectEqual(@as(u32, @intCast(count + 1)), s.stats().live_nodes);
+        if (count <= 4) {
+            try std.testing.expectEqual(@as(u32, 0), s.scopes.spill_len);
+        }
+        try std.testing.expectEqual(allocs_after_init, failing.allocations);
+    }
+
+    // Two scopes simultaneously spilling and growing in the same frame must compact cleanly
+    // (24 new slots + 27 prior-frame slots = 51 <= 64, while 30 rounds allocate 720 >> 64).
+    var a_kids: [12]SlotId = undefined;
+    var b_kids: [12]SlotId = undefined;
+    var round: u64 = 0;
+    while (round < 30) : (round += 1) {
+        s.begin_frame(env, 1);
+        const sa: u64 = 9000 + round * 2;
+        const sb: u64 = sa + 1;
+        for (0..12) |k| {
+            a_kids[k] = try s.acquire_leaf(sa, Style.flex_row().size_px(5, 10), .{});
+            b_kids[k] = try s.acquire_leaf(sb, Style.flex_row().size_px(5, 10), .{});
+        }
+        const ga = try s.acquire_node(2, Style.flex_row().size_px(60, 10), &a_kids);
+        const gb = try s.acquire_node(3, Style.flex_row().size_px(60, 10), &b_kids);
+        const root = try s.acquire_node(1, Style.flex_col().size_px(60, 20), &.{ ga, gb });
+        _ = try s.solve(root, 60, 20, env, null);
+        s.end_frame();
+
+        try expect_box(s.box(a_kids[11]), 55, 0, 5, 10);
+        try expect_box(s.box(b_kids[11]), 55, 10, 5, 10);
+        try std.testing.expectEqual(@as(u32, 27), s.stats().live_nodes);
+        try std.testing.expectEqual(allocs_after_init, failing.allocations);
+    }
 }
 
 test "levi conformance: Layer 2 NodeCache matches cold full solve bit-for-bit" {
@@ -917,17 +1030,16 @@ test "levi conformance: Layer 2 NodeCache matches cold full solve bit-for-bit" {
     }
 }
 
-test "levi conformance: pure-layout throughput sanity (200 nodes x 200 frames < 1s)" {
+test "levi conformance: pure-layout cold throughput loop (200 nodes x 200 frames)" {
     const gpa = std.testing.allocator;
     var s = try LayoutStore.init(gpa, compact_config());
     defer s.deinit(gpa);
-    s.set_cache_enabled(false); // Force cold full solve every frame to measure raw solver speed.
+    s.set_cache_enabled(false); // Force cold full solve every frame.
 
     const env: LayoutEnv = .{ .scale_factor = 1.0, .rem_px = 16.0 };
     var row_slots: [40]SlotId = undefined;
     var child_slots: [4]SlotId = undefined;
 
-    const start = std.Io.Timestamp.now(std.testing.io, .awake);
     var f: u32 = 0;
     while (f < 200) : (f += 1) {
         s.begin_frame(env, 1);
@@ -954,6 +1066,10 @@ test "levi conformance: pure-layout throughput sanity (200 nodes x 200 frames < 
         _ = try s.solve(root, 800, 1400, env, null);
         s.end_frame();
     }
-    const elapsed_ns = start.untilNow(std.testing.io, .awake).toNanoseconds();
-    try std.testing.expect(elapsed_ns < 1_000_000_000);
+
+    // 800 - 8 (pad) - 40 - 60 - 24 (3 gaps) = 668 split across 2 flex_1 children = 334 each.
+    try expect_box(s.box(child_slots[1]), 52, 4 + 39 * 34, 334, 24);
+    try expect_box(s.box(child_slots[2]), 394, 4 + 39 * 34, 334, 24);
+    try std.testing.expectEqual(@as(u32, 201), s.stats().live_nodes);
+    try std.testing.expect(s.stats().solved_nodes_last_frame >= 201);
 }

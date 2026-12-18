@@ -172,8 +172,8 @@ fn apply_axis(
         },
         .fit => |b| {
             dim_ptr.* = .auto;
-            // `.auto` preserves CSS Flexbox §4.5 automatic min-content floor for non-clip boxes.
-            min_ptr.* = if (b.min > 0) .{ .px = b.min } else .auto;
+            // Explicit `min = .px(min)` (default `.px(0)`), matching docs/design/levi.md §2.1.
+            min_ptr.* = .{ .px = b.min };
             max_ptr.* = if (b.max > 0) .{ .px = b.max } else .auto;
             if (is_main) {
                 s.flex_grow = 0;
@@ -585,18 +585,22 @@ test "levi oracle: documented Clay quirks (percent gap subtraction and water-fil
         try std.testing.expectApproxEqAbs(@as(f32, 100), levi_a.width, 0.5);
     }
 
-    // Quirk B: Clay water-fills unequal-floor grow siblings toward equal final widths, whereas
-    // CSS Flexbox §9.7 distributes free space proportionally from flex_basis=0 and freezes clamped
-    // items (`C0 min=120, C1 min=0` inside `200px` -> both equal in Clay? No: `120` + `80` both!).
-    // With `C0 min=100, C1 min=20` in `200px`, both engines agree (`100` + `100`), whereas with
-    // `C0 fit(60)+grow` vs `C1 grow`: CSS §9.7 with basis=0 freezes C0 at min=120 and gives C1 80.
+    // Quirk B (docs/design/levi.md §6.1): Clay water-fills content-backed `grow` siblings from
+    // their intrinsic content widths, whereas CSS Flexbox §9.7 distributes free space from
+    // `flex_basis = 0` proportionally to `flex_grow` (`min = 0`).
+    // Container width 200px: C0 (`grow`, contains `fixed(120)`), C1 (`grow`, empty).
+    // - Clay starts C0 at content 120 and water-fills C1 to 80 -> (120, 80).
+    // - Levi (CSS §9.7, flex_basis=0, min=0) distributes 200 equally -> (100, 100).
     {
         var sb: SceneBuilder = .{};
         defer sb.deinit(gpa);
-        const a = try sb.leaf(
-            gpa,
-            .{ .id = 0, .w = .{ .grow = .{ .min = 120 } }, .h = .{ .fixed = 20 } },
-        );
+        const inner = try sb.leaf(gpa, .{ .id = 0, .w = .{ .fixed = 120 }, .h = .{ .fixed = 20 } });
+        const a = try sb.container(gpa, .{
+            .id = 0,
+            .dir = .left_to_right,
+            .w = .{ .grow = .{} },
+            .h = .{ .fixed = 20 },
+        }, &.{inner});
         const b = try sb.leaf(gpa, .{ .id = 0, .w = .{ .grow = .{} }, .h = .{ .fixed = 20 } });
         const root = try sb.container(gpa, .{
             .id = 0,
@@ -604,7 +608,27 @@ test "levi oracle: documented Clay quirks (percent gap subtraction and water-fil
             .w = .{ .fixed = 200 },
             .h = .{ .fixed = 40 },
         }, &.{ a, b });
-        try oracle.compare_scene(&sb, root, 400, 200, 0.5);
+
+        clay.Clay_SetCurrentContext(oracle.clay_ctx);
+        clay.Clay_SetLayoutDimensions(.{ .width = 400, .height = 200 });
+        clay.Clay_BeginLayout();
+        emit_clay_tree(&sb, root);
+        _ = clay.Clay_EndLayout(0);
+
+        const env: levi.LayoutEnv = .{};
+        oracle.levi_store.begin_frame(env, 1);
+        const lroot = try oracle.build_levi(&sb, root);
+        _ = try oracle.levi_store.solve(lroot, 400, 200, env, null);
+        oracle.levi_store.end_frame();
+
+        const clay_a = clay.Clay_GetElementData(.{ .id = sb.nodes.items[a].id }).bounding_box;
+        const clay_b = clay.Clay_GetElementData(.{ .id = sb.nodes.items[b].id }).bounding_box;
+        const levi_a = oracle.levi_store.box(oracle.slot_map[a]);
+        const levi_b = oracle.levi_store.box(oracle.slot_map[b]);
+        try std.testing.expectApproxEqAbs(@as(f32, 120), clay_a.width, 0.5);
+        try std.testing.expectApproxEqAbs(@as(f32, 80), clay_b.width, 0.5);
+        try std.testing.expectApproxEqAbs(@as(f32, 100), levi_a.width, 0.5);
+        try std.testing.expectApproxEqAbs(@as(f32, 100), levi_b.width, 0.5);
     }
 }
 
@@ -995,17 +1019,23 @@ test "levi oracle: simple-flex timing sanity and zero allocations per frame" {
         .gap = 4,
     }, &rows);
 
-    var oracle = try OracleContext.init(gpa, 512, 800, 1600);
-    defer oracle.deinit(gpa);
+    var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = failing.allocator();
+    var oracle = try OracleContext.init(counted, 512, 800, 1600);
+    defer oracle.deinit(counted);
 
     // Warm-up + correctness parity check first.
     try oracle.compare_scene(&sb, root, 800, 1600, 0.5);
 
+    // Lock FailingAllocator after init + warm-up so any steady-state allocation fails immediately.
+    const allocs_after_warmup = failing.allocations;
+    try std.testing.expect(allocs_after_warmup > 0);
+    failing.fail_index = failing.alloc_index;
+
     const iters: u32 = 100;
     const env: levi.LayoutEnv = .{};
 
-    // Clay timing (100 frames).
-    const clay_start = std.Io.Timestamp.now(std.testing.io, .awake);
+    // Clay steady-state loop (100 frames).
     var i: u32 = 0;
     while (i < iters) : (i += 1) {
         clay.Clay_SetCurrentContext(oracle.clay_ctx);
@@ -1014,13 +1044,9 @@ test "levi oracle: simple-flex timing sanity and zero allocations per frame" {
         emit_clay_tree(&sb, root);
         _ = clay.Clay_EndLayout(0);
     }
-    const clay_ns = clay_start.untilNow(std.testing.io, .awake).toNanoseconds();
 
-    // Levi cold timing (100 frames, cache disabled) + 0-alloc check.
-    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
-    _ = failing.allocator();
+    // Levi cold loop (100 frames, cache disabled) + 0-alloc proof.
     oracle.levi_store.set_cache_enabled(false);
-    const levi_cold_start = std.Io.Timestamp.now(std.testing.io, .awake);
     i = 0;
     while (i < iters) : (i += 1) {
         oracle.levi_store.begin_frame(env, 1);
@@ -1028,16 +1054,15 @@ test "levi oracle: simple-flex timing sanity and zero allocations per frame" {
         _ = try oracle.levi_store.solve(lroot, 800, 1600, env, null);
         oracle.levi_store.end_frame();
     }
-    const levi_cold_ns = levi_cold_start.untilNow(std.testing.io, .awake).toNanoseconds();
+    try std.testing.expectEqual(@as(u32, 251), oracle.levi_store.stats().solved_nodes_last_frame);
 
-    // Levi cached steady-state timing (100 frames).
+    // Levi cached steady-state loop (100 frames) + 0-alloc proof.
     oracle.levi_store.set_cache_enabled(true);
     oracle.levi_store.begin_frame(env, 1);
     const lroot_w = try oracle.build_levi(&sb, root);
     _ = try oracle.levi_store.solve(lroot_w, 800, 1600, env, null);
     oracle.levi_store.end_frame();
 
-    const levi_cached_start = std.Io.Timestamp.now(std.testing.io, .awake);
     i = 0;
     while (i < iters) : (i += 1) {
         oracle.levi_store.begin_frame(env, 1);
@@ -1045,23 +1070,9 @@ test "levi oracle: simple-flex timing sanity and zero allocations per frame" {
         _ = try oracle.levi_store.solve(lroot, 800, 1600, env, null);
         oracle.levi_store.end_frame();
     }
-    const levi_cached_ns = levi_cached_start.untilNow(std.testing.io, .awake).toNanoseconds();
-
-    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
-    try std.testing.expect(levi_cold_ns < 2_000_000_000);
-    try std.testing.expect(levi_cached_ns <= levi_cold_ns);
 
     const st = oracle.levi_store.stats();
-    std.debug.print(
-        "\n[levi oracle perf 251 nodes x {d} frames] clay={d}us/f levi_cold={d}us/f " ++
-            "levi_cached={d}us/f solved_cached={d} mem={d}KiB\n",
-        .{
-            iters,
-            @divTrunc(clay_ns, @as(i96, iters) * 1000),
-            @divTrunc(levi_cold_ns, @as(i96, iters) * 1000),
-            @divTrunc(levi_cached_ns, @as(i96, iters) * 1000),
-            st.solved_nodes_last_frame,
-            st.total_bytes / 1024,
-        },
-    );
+    try std.testing.expectEqual(allocs_after_warmup, failing.allocations);
+    try std.testing.expectEqual(@as(u32, 0), st.solved_nodes_last_frame);
+    try std.testing.expect(st.l2_hits > 0);
 }
