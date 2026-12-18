@@ -25,6 +25,15 @@ pub const Capture = struct {
     snapshot: *const query.FrameSnapshot,
 };
 
+pub const CacheLayers = ymui.context.CacheLayers;
+
+/// Incremental cache layer presets checked against the cold pass (docs/design/levi.md §5.5).
+pub const CACHE_LAYER_PROFILES = [_]CacheLayers{
+    .{ .measure = true, .layout = false, .subtree = false },
+    .{ .measure = true, .layout = true, .subtree = false },
+    .{ .measure = true, .layout = true, .subtree = true },
+};
+
 pub const Aspects = struct {
     commands: bool = true,
     hit_zones: bool = true,
@@ -400,4 +409,193 @@ pub fn ConformanceTable(comptime Case: type, comptime CheckError: type) type {
             return report;
         }
     };
+}
+
+/// Runs a multi-frame scene once with all caches bypassed (`cache_bypass = true`, cold reference)
+/// and once for each candidate `CacheLayers` profile (`L1`, `L1+L2`, `L1+L2+L3`), asserting on
+/// every frame that render commands, hit zones, focus tab stops, and a11y nodes are bit-equal.
+pub fn expect_cache_layers_equivalent(
+    gpa: Allocator,
+    comptime Scene: type,
+    comptime init_scene: fn (gpa: Allocator) anyerror!Scene,
+    comptime deinit_scene: fn (*Scene, Allocator) void,
+    comptime step_frame: fn (*Scene, *Context, u32) anyerror!void,
+    frame_count: u32,
+    metrics_init: ymui.metrics.Metrics,
+    options: ymui.context.Options,
+) !void {
+    for (CACHE_LAYER_PROFILES) |layers| {
+        var cold_scene = try init_scene(gpa);
+        defer deinit_scene(&cold_scene, gpa);
+        var warm_scene = try init_scene(gpa);
+        defer deinit_scene(&warm_scene, gpa);
+
+        var cold_r: ymui.testing.Testing = .init(gpa, metrics_init);
+        defer cold_r.deinit();
+        var warm_r: ymui.testing.Testing = .init(gpa, metrics_init);
+        defer warm_r.deinit();
+
+        const cold_ctx = try Context.create(gpa, options);
+        defer cold_ctx.destroy(gpa);
+        cold_ctx.set_cache_bypass(true);
+
+        const warm_ctx = try Context.create(gpa, options);
+        defer warm_ctx.destroy(gpa);
+        warm_ctx.set_cache_layers(layers);
+
+        var events_empty: ymui.EventList = .empty;
+        var diag: Diagnostics = .{};
+
+        for (0..frame_count) |frame_idx_usize| {
+            const frame_idx: u32 = @intCast(frame_idx_usize);
+            const now_ms: u64 = 1000 + @as(u64, frame_idx) * 16;
+
+            try ymui.begin(cold_ctx, .{
+                .metrics = cold_r.frame_metrics,
+                .measure = .of(&cold_r),
+                .events = &events_empty,
+                .now_ms = now_ms,
+                .support_hover = true,
+            });
+            try step_frame(&cold_scene, cold_ctx, frame_idx);
+            const cold_frame = try ymui.end(cold_ctx);
+            var snap_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer snap_arena.deinit();
+            const cold_snap = try query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &cold_frame,
+                cold_ctx,
+            );
+
+            try ymui.begin(warm_ctx, .{
+                .metrics = warm_r.frame_metrics,
+                .measure = .of(&warm_r),
+                .events = &events_empty,
+                .now_ms = now_ms,
+                .support_hover = true,
+            });
+            try step_frame(&warm_scene, warm_ctx, frame_idx);
+            const warm_frame = try ymui.end(warm_ctx);
+            const warm_snap = try query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &warm_frame,
+                warm_ctx,
+            );
+
+            errdefer std.debug.print(
+                "oracle mismatch: layers=({},{},{}) frame={} field={?t} diag={s}\n",
+                .{
+                    layers.measure,
+                    layers.layout,
+                    layers.subtree,
+                    frame_idx,
+                    diag.field,
+                    diag.message(),
+                },
+            );
+            try expect_equivalent(
+                .{ .frame = &cold_frame, .ctx = cold_ctx, .snapshot = &cold_snap },
+                .{ .frame = &warm_frame, .ctx = warm_ctx, .snapshot = &warm_snap },
+                .{},
+                &diag,
+            );
+        }
+    }
+}
+
+test "oracle: Layer 1/2/3 caches match cold pass across idle, hover, version, and state" {
+    const testing = std.testing;
+    const cached_mod = @import("../layout/cached.zig");
+    const Scene = struct {
+        row_versions: [4]u64 = .{ 1, 1, 1, 1 },
+        fn init(_: Allocator) !@This() {
+            return .{};
+        }
+        fn deinit(_: *@This(), _: Allocator) void {}
+        fn draw_row(ctx: *Context, idx: usize, ver: u64) ymui.context.Error!void {
+            const st = try ctx.state(u32, try ctx.make_id(@src(), .{ .number = idx }), 0, 7);
+            const open = ymui.elements.open(ctx);
+            const row_id = try ctx.make_id(@src(), .{ .number = idx });
+            const t = try open.begin_and_close(
+                ctx,
+                ymui.elements.div().with_id(row_id).w(.{ .fixed = 300 }).h(.{ .fixed = 28 })
+                    .bg(.surface).semantic(.button).label("Cached row"),
+            );
+            defer t.end(ctx);
+            _ = try ctx.tab_stop(row_id, .stop, @intCast(idx));
+            if (ctx.target_of(row_id)) |target| {
+                _ = ctx.hovered(target);
+            }
+            var buf: [48]u8 = undefined;
+            const txt = std.mem.print(&buf, "Row {d} v{d} state={d}", .{
+                idx, ver, st.*,
+            }) catch "Row";
+            var text_tree = ymui.elements.open(ctx);
+            defer text_tree.close();
+            try text_tree.lower(ctx, ymui.elements.text(txt).key(idx));
+        }
+        fn step(self: *@This(), ctx: *Context, frame_idx: u32) !void {
+            // Mutate row 2 on frame 3; hover row 1 on frame 4 and leave on frame 5.
+            if (frame_idx == 3) self.row_versions[2] += 1;
+            if (frame_idx == 4) ctx.pointer_position = .{ .x = 40, .y = 40 };
+            if (frame_idx == 5) ctx.pointer_position = .{ .x = -1, .y = -1 };
+            const root = try ymui.elements.open(ctx).begin_and_close(
+                ctx,
+                ymui.elements.div().at(@src()).flex_col().w(.{ .fixed = 320 }).h(.{ .fixed = 200 }),
+            );
+            defer root.end(ctx);
+            for (0..self.row_versions.len) |i| {
+                const key_id = try ctx.make_id(@src(), .{ .number = i });
+                try cached_mod.cached(ctx, .{
+                    .id = key_id,
+                    .version = self.row_versions[i],
+                    .constraints = .{
+                        .avail_width = .{ .definite = 300 },
+                        .avail_height = .max_content,
+                    },
+                }, draw_row, .{ i, self.row_versions[i] });
+            }
+        }
+    };
+
+    try expect_cache_layers_equivalent(
+        testing.allocator,
+        Scene,
+        Scene.init,
+        Scene.deinit,
+        Scene.step,
+        7,
+        .pixels(.{ .width = 320, .height = 200 }, 1.0),
+        .{ .elements_max = 256, .commands_max = 512, .text_bytes_max = 16 * 1024 },
+    );
+
+    // Also confirm warm L3 hits actually occur on steady frames and retain state across sweep.
+    var r: ymui.testing.Testing = .init(
+        testing.allocator,
+        .pixels(.{ .width = 320, .height = 200 }, 1.0),
+    );
+    defer r.deinit();
+    const ctx = try Context.create(testing.allocator, .{
+        .elements_max = 256,
+        .commands_max = 512,
+        .text_bytes_max = 16 * 1024,
+        .state_keep_frames = 0,
+    });
+    defer ctx.destroy(testing.allocator);
+    var s: Scene = .{};
+    var events_empty: ymui.EventList = .empty;
+    for (0..6) |f| {
+        try ymui.begin(ctx, .{
+            .metrics = r.frame_metrics,
+            .measure = .of(&r),
+            .events = &events_empty,
+            .now_ms = 1000 + @as(u64, @intCast(f)) * 16,
+            .support_hover = true,
+        });
+        try s.step(ctx, 0);
+        _ = try ymui.end(ctx);
+    }
+    const st = ctx.subtree_cache_stats();
+    try testing.expect(st.hits >= 16);
+    try testing.expectEqual(@as(u32, 4), ctx.store.count());
 }

@@ -265,7 +265,7 @@ pub fn compute_leaf(
         };
 
         const mkey = MeasureCacheKey.make(req, env.scale_factor);
-        const res = if (store.cache_enabled)
+        const res = if (store.l1_cache_enabled)
             store.measure_cache.lookup(mkey) orelse blk: {
                 const measured = measure_ctx.?.call(req);
                 store.measure_cache.insert(mkey, measured);

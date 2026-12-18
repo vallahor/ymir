@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
@@ -584,9 +585,13 @@ pub const Side = struct {
     items_list: std.ArrayList(Item) = .empty,
     items: []Item = &.{},
     item_count: u32 = 0,
+    plan_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator) Side {
-        return .{ .background = .init(gpa) };
+        return .{
+            .background = .init(gpa),
+            .plan_arena = .init(gpa),
+        };
     }
 
     pub fn deinit(side: *Side, gpa: std.mem.Allocator) void {
@@ -594,6 +599,7 @@ pub const Side = struct {
         side.forest_cache.deinit(gpa);
         side.items_list.deinit(gpa);
         side.path_index.deinit(gpa);
+        side.plan_arena.deinit();
         side.path_index_valid = false;
         side.items = &.{};
         side.item_count = 0;
@@ -1685,9 +1691,8 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     const current_id: []const u8 = if (current) |idx| app.session_id(idx) else "";
     const count = app.session_count();
 
-    var arena_state: std.heap.ArenaAllocator = .init(app.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    _ = side.plan_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+    const arena = side.plan_arena.allocator();
 
     // Build `sidebar_plan.Project` inputs and a temporary overlay `state_file.State` that merges
     // persistent `app.ui_state` with live fixture pins so both fixture rows and persisted UI state
@@ -3710,6 +3715,98 @@ fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!voi
 fn draw_session(
     app: *App,
     ctx: *Context,
+    sizes: Sizes,
+    session: SessionLine,
+    card: bool,
+    frame: Frame,
+    clip_bottom: f32,
+    row_gap: f32,
+) Error!void {
+    const index = session.index;
+    const session_id = app.session_id(index);
+    const renaming = app.side.rename.active_for(session_id);
+    const status = row_status(app, index);
+    const cacheable = !renaming and
+        status != .running and
+        !app.side.drag.dragging and
+        !app.side.target_menu.open and
+        !app.side.ctx_menu.open and
+        !app.side.assoc_popover.open;
+    if (cacheable) {
+        var resolved_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        const title_or_id = row_title(app, index, &resolved_buf);
+        var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        const reason = row_reason(app, index, status, &reason_buf);
+        const assoc = collect_session_associations(app, index, title_or_id);
+        var assoc_chip_buf: [sidebar_card.CHIP_BYTES_MAX]u8 = undefined;
+        const assoc_chip = assoc.format_chip(&assoc_chip_buf);
+        const current = app.is_current(index) and app.active_subagent_tab() == null and
+            !app.btw_active();
+        const selected = app.selected == index and !app.btw_active();
+        const pinned = state_file.is_pinned(app.ui_state.pinned_sessions.items, session_id);
+        const collapsed = is_subagents_collapsed(app, index);
+        const count = app.listed_subagent_count(index);
+        const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
+        const active_s = app.sessions.items[index].active_s;
+        var age_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const age_str = if (!ungrouped and app.side.now_s > 0 and active_s > 0)
+            age_short(app.side.now_s - active_s, &age_buf)
+        else
+            "";
+        const proj_name = if (session.show_project)
+            project_name(app, app.sessions.items[index].project)
+        else
+            "";
+        const alt_peek = app.side.alt_held or ctx.mods.alt;
+        var branch_hash_buf: [NAME_BYTES_MAX + 8]u8 = undefined;
+        const branch_hash_str = if (alt_peek)
+            session_branch_label(app, index, &branch_hash_buf)
+        else
+            "";
+
+        var hasher = std.hash.Wyhash.init(0x5349_4445_524f_5731);
+        hasher.update(session_id);
+        hasher.update(title_or_id);
+        hasher.update(reason);
+        hasher.update(assoc_chip);
+        hasher.update(age_str);
+        hasher.update(proj_name);
+        hasher.update(std.mem.asBytes(&status));
+        hasher.update(std.mem.asBytes(&current));
+        hasher.update(std.mem.asBytes(&selected));
+        hasher.update(std.mem.asBytes(&pinned));
+        hasher.update(std.mem.asBytes(&collapsed));
+        hasher.update(std.mem.asBytes(&count));
+        hasher.update(std.mem.asBytes(&session.jump_n));
+        hasher.update(std.mem.asBytes(&session.show_project));
+        hasher.update(std.mem.asBytes(&session.tree_children));
+        hasher.update(std.mem.asBytes(&app.side.cmd_held));
+        hasher.update(std.mem.asBytes(&alt_peek));
+        hasher.update(branch_hash_str);
+        hasher.update(std.mem.asBytes(&card));
+        hasher.update(std.mem.asBytes(&ungrouped));
+        hasher.update(std.mem.asBytes(&frame.width));
+        hasher.update(std.mem.asBytes(&clip_bottom));
+        hasher.update(std.mem.asBytes(&row_gap));
+        hasher.update(std.mem.asBytes(&sizes));
+
+        const cache_id = try ctx.make_id(@src(), .{ .text = session_id });
+        try titan.cached(ctx, .{
+            .id = cache_id,
+            .version = hasher.final(),
+            .constraints = .{
+                .avail_width = .{ .definite = frame.width },
+                .avail_height = .max_content,
+            },
+        }, draw_session_body, .{ app, sizes, session, card, frame, clip_bottom, row_gap });
+        return;
+    }
+    try draw_session_body(ctx, app, sizes, session, card, frame, clip_bottom, row_gap);
+}
+
+fn draw_session_body(
+    ctx: *Context,
+    app: *App,
     sizes: Sizes,
     session: SessionLine,
     card: bool,

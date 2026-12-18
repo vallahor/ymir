@@ -30,6 +30,7 @@ pub const Field = @import("field.zig");
 pub const text_edit = @import("text_edit.zig");
 pub const WordEditMode = text_edit.WordEditMode;
 pub const view = @import("view.zig");
+pub const subtree_cache = @import("subtree_cache.zig");
 pub const measured_list = @import("measured_list.zig");
 pub const scroll = @import("scroll.zig");
 pub const selection = @import("selection.zig");

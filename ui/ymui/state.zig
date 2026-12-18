@@ -30,6 +30,7 @@ const Slot = struct {
     last_frame: u64,
     in_use: bool,
     next_free: SlotIndex,
+    value_len: u8 = 0,
 };
 
 pub const Error = error{ StateFull, TypeMismatch };
@@ -105,6 +106,7 @@ pub const Store = struct {
             .last_frame = store.frame,
             .in_use = true,
             .next_free = .none,
+            .value_len = @intCast(@sizeOf(T)),
         };
         store.map.putAssumeCapacityNoClobber(key, index);
         store.used += 1;
@@ -121,6 +123,25 @@ pub const Store = struct {
         if (slot.type_hash != type_hash) return error.TypeMismatch;
         slot.last_frame = store.frame;
         return @ptrCast(&slot.bytes);
+    }
+
+    /// Marks `key` as accessed in the current frame so `sweep()` retains it across cached replays.
+    pub fn touch(store: *Store, key: Key) bool {
+        const index = store.map.get(key) orelse return false;
+        const slot = &store.slots[index];
+        if (!slot.in_use) return false;
+        slot.last_frame = store.frame;
+        return true;
+    }
+
+    /// Computes a deterministic hash of the stored bytes and type at `key`, or null if absent.
+    pub fn value_hash(store: *const Store, key: Key) ?u64 {
+        const index = store.map.get(key) orelse return null;
+        const slot = &store.slots[index];
+        if (!slot.in_use) return null;
+        var hasher = std.hash.Wyhash.init(slot.type_hash);
+        hasher.update(slot.bytes[0..slot.value_len]);
+        return hasher.final();
     }
 
     /// Ends a frame: drops the values that no frame read in the last `keep_frames + 1` frames.

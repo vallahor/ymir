@@ -6,6 +6,8 @@ const sdl = @import("sdl");
 const gui = @import("gui");
 const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
+const titan = @import("titan");
+const wire = @import("ymir_client").wire;
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -302,4 +304,367 @@ fn expect_metal_pixels(renderer: *Renderer, expected: gui.png.Image) !void {
     // SDL software blending and Metal UNORM blending can round differently by one step.
     std.debug.print("Metal toast: largest Metal/software channel difference {d}\n", .{largest});
     try testing.expect(largest <= 1);
+}
+
+test "cache oracle: L1, L1+L2, and L1+L2+L3 caches match cold pass on app, settings, and gallery" {
+    const profiles = titan.testing.oracle.CACHE_LAYER_PROFILES;
+
+    for (profiles) |layers| {
+        // 1. App frame sequence: idle, edit, settings open, theme switch, scale change.
+        var cold_r: Renderer = undefined;
+        try cold_r.init(gpa, testing.io, .{
+            .target = .offscreen,
+            .paint_mode = .full,
+            .width = 1024,
+            .height = 640,
+            .display = .{ .font_scale_percent = 100, .reduce_motion = true },
+        });
+        defer cold_r.deinit();
+
+        var warm_r: Renderer = undefined;
+        try warm_r.init(gpa, testing.io, .{
+            .target = .offscreen,
+            .paint_mode = .full,
+            .width = 1024,
+            .height = 640,
+            .display = .{ .font_scale_percent = 100, .reduce_motion = true },
+        });
+        defer warm_r.deinit();
+
+        var cold_app: ymir_app.App = .init(gpa);
+        defer cold_app.deinit();
+        var warm_app: ymir_app.App = .init(gpa);
+        defer warm_app.deinit();
+
+        try cold_app.set_sessions(&.{
+            .{ .id = "s_one", .title = "Oracle session one", .status = .idle },
+            .{ .id = "s_two", .title = "Oracle session two", .status = .idle },
+        });
+        try cold_app.set_current("s_one");
+        try warm_app.set_sessions(&.{
+            .{ .id = "s_one", .title = "Oracle session one", .status = .idle },
+            .{ .id = "s_two", .title = "Oracle session two", .status = .idle },
+        });
+        try warm_app.set_current("s_one");
+
+        const cold_ctx = try ymui.Context.create(gpa, cold_r.display.context_options());
+        defer cold_ctx.destroy(gpa);
+        cold_ctx.set_cache_bypass(true);
+
+        const warm_ctx = try ymui.Context.create(gpa, warm_r.display.context_options());
+        defer warm_ctx.destroy(gpa);
+        warm_ctx.set_cache_layers(layers);
+
+        var diag: titan.testing.Diagnostics = .{};
+        for (0..8) |step_i| {
+            if (step_i == 2) {
+                cold_app.focus = .composer;
+                warm_app.focus = .composer;
+                const key_x: ymui.event.Data = .{
+                    .key = .{ .code = .codepoint, .codepoint = 'x' },
+                };
+                try cold_r.event_list.append(gpa, key_x);
+                try warm_r.event_list.append(gpa, key_x);
+            } else if (step_i == 4) {
+                cold_app.settings_window.shown = true;
+                warm_app.settings_window.shown = true;
+            } else if (step_i == 6) {
+                cold_app.settings_window.shown = false;
+                warm_app.settings_window.shown = false;
+                cold_ctx.options.theme = ymui.themes.theme(.github_light);
+                warm_ctx.options.theme = ymui.themes.theme(.github_light);
+            }
+
+            var snap_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer snap_arena.deinit();
+
+            try cold_r.begin_frame();
+            try ymui.begin(cold_ctx, .{
+                .metrics = cold_r.metrics(),
+                .measure = .of(&cold_r),
+                .events = cold_r.events(),
+                .now_ms = 1000 + @as(u64, @intCast(step_i)) * 16,
+                .support_hover = true,
+            });
+            try cold_app.run(cold_ctx);
+            const cold_frame = try ymui.end(cold_ctx);
+            const cold_snap = try titan.testing.query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &cold_frame,
+                cold_ctx,
+            );
+            cold_r.event_list.clear();
+
+            try warm_r.begin_frame();
+            try ymui.begin(warm_ctx, .{
+                .metrics = warm_r.metrics(),
+                .measure = .of(&warm_r),
+                .events = warm_r.events(),
+                .now_ms = 1000 + @as(u64, @intCast(step_i)) * 16,
+                .support_hover = true,
+            });
+            try warm_app.run(warm_ctx);
+            const warm_frame = try ymui.end(warm_ctx);
+            const warm_snap = try titan.testing.query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &warm_frame,
+                warm_ctx,
+            );
+            warm_r.event_list.clear();
+
+            errdefer std.debug.print(
+                "gui cache oracle mismatch: layers=({},{},{}) step={} diag={s}\n",
+                .{
+                    layers.measure, layers.layout, layers.subtree, step_i,
+                    diag.message(),
+                },
+            );
+            try titan.testing.oracle.expect_equivalent(
+                .{ .frame = &cold_frame, .ctx = cold_ctx, .snapshot = &cold_snap },
+                .{ .frame = &warm_frame, .ctx = warm_ctx, .snapshot = &warm_snap },
+                .{},
+                &diag,
+            );
+        }
+
+        // 2. Full Titan component gallery: cold vs warm across repeated frames.
+        var cold_gallery: ymui.gallery.Gallery = .{};
+        var warm_gallery: ymui.gallery.Gallery = .{};
+        for (0..4) |step_i| {
+            var snap_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer snap_arena.deinit();
+
+            try ymui.begin(cold_ctx, .{
+                .metrics = cold_r.metrics(),
+                .measure = .of(&cold_r),
+                .events = cold_r.events(),
+                .now_ms = 2000 + @as(u64, @intCast(step_i)) * 16,
+                .support_hover = true,
+            });
+            try cold_gallery.run(cold_ctx);
+            const cold_frame = try ymui.end(cold_ctx);
+            const cold_snap = try titan.testing.query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &cold_frame,
+                cold_ctx,
+            );
+
+            try ymui.begin(warm_ctx, .{
+                .metrics = warm_r.metrics(),
+                .measure = .of(&warm_r),
+                .events = warm_r.events(),
+                .now_ms = 2000 + @as(u64, @intCast(step_i)) * 16,
+                .support_hover = true,
+            });
+            try warm_gallery.run(warm_ctx);
+            const warm_frame = try ymui.end(warm_ctx);
+            const warm_snap = try titan.testing.query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &warm_frame,
+                warm_ctx,
+            );
+
+            try titan.testing.oracle.expect_equivalent(
+                .{ .frame = &cold_frame, .ctx = cold_ctx, .snapshot = &cold_snap },
+                .{ .frame = &warm_frame, .ctx = warm_ctx, .snapshot = &warm_snap },
+                .{},
+                &diag,
+            );
+        }
+    }
+}
+fn apply_wire_event(
+    app: *ymir_app.App,
+    arena: std.mem.Allocator,
+    seq: i64,
+    session: []const u8,
+    kind: wire.EventType,
+    json: []const u8,
+) !void {
+    const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    const event: wire.Event = .{
+        .session = session,
+        .seq = seq,
+        .type = kind,
+        .data = data,
+    };
+    switch (try app.timeline.apply(arena, event)) {
+        .applied => {},
+        else => return error.EventNotApplied,
+    }
+}
+
+test "cache oracle: timeline L3 cache, streaming, hover, and scroll match cold pass" {
+    const profiles = titan.testing.oracle.CACHE_LAYER_PROFILES;
+
+    var snap_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer snap_buf.deinit();
+    const turns: u32 = 24;
+    try snap_buf.writer.print(
+        "{{\"snapshot_seq\":{d},\"session\":{{\"id\":\"s_one\",\"status\":\"idle\"," ++
+            "\"last_seq\":{d}}},\"items\":[",
+        .{ turns * 2, turns * 2 },
+    );
+    for (0..turns) |turn| {
+        if (turn > 0) try snap_buf.writer.writeByte(',');
+        try snap_buf.writer.print(
+            "{{\"id\":\"u_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Question {d}: verify L3 turn cache equivalence.\"}}}}," ++
+                "{{\"id\":\"a_{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Answer {d} with markdown:" ++
+                "\\n```zig\\nconst x = {d};\\n```\\nEnd.\"}}}}",
+            .{ turn, turn, turn, turn, turn },
+        );
+    }
+    try snap_buf.writer.writeAll("]}");
+    const snapshot_json = snap_buf.written();
+
+    for (profiles) |layers| {
+        var cold_r: Renderer = undefined;
+        try cold_r.init(gpa, testing.io, .{
+            .target = .offscreen,
+            .paint_mode = .full,
+            .width = 1024,
+            .height = 640,
+            .display = .{ .font_scale_percent = 100, .reduce_motion = true },
+        });
+        defer cold_r.deinit();
+
+        var warm_r: Renderer = undefined;
+        try warm_r.init(gpa, testing.io, .{
+            .target = .offscreen,
+            .paint_mode = .full,
+            .width = 1024,
+            .height = 640,
+            .display = .{ .font_scale_percent = 100, .reduce_motion = true },
+        });
+        defer warm_r.deinit();
+
+        var cold_app: ymir_app.App = .init(gpa);
+        defer cold_app.deinit();
+        var warm_app: ymir_app.App = .init(gpa);
+        defer warm_app.deinit();
+
+        const sessions = [_]wire.SessionSummary{
+            .{ .id = "s_one", .title = "Timeline oracle", .status = .idle },
+            .{ .id = "s_two", .title = "Second session", .status = .idle },
+        };
+        try cold_app.set_sessions(&sessions);
+        try cold_app.set_current("s_one");
+        try warm_app.set_sessions(&sessions);
+        try warm_app.set_current("s_one");
+
+        var ev_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer ev_arena.deinit();
+        var seq: i64 = turns * 2;
+        const snap = try std.json.parseFromSliceLeaky(
+            wire.Snapshot,
+            ev_arena.allocator(),
+            snapshot_json,
+            .{ .ignore_unknown_fields = true },
+        );
+        try cold_app.load_current(ev_arena.allocator(), "s_one", &snap, .existing);
+        try warm_app.load_current(ev_arena.allocator(), "s_one", &snap, .existing);
+
+        const cold_ctx = try ymui.Context.create(gpa, cold_r.display.context_options());
+        defer cold_ctx.destroy(gpa);
+        cold_ctx.set_cache_bypass(true);
+
+        const warm_ctx = try ymui.Context.create(gpa, warm_r.display.context_options());
+        defer warm_ctx.destroy(gpa);
+        warm_ctx.set_cache_layers(layers);
+
+        var diag: titan.testing.Diagnostics = .{};
+        var stream_off: usize = 0;
+
+        for (0..14) |step_i| {
+            if (step_i == 3) {
+                seq += 1;
+                const started =
+                    \\{"id":"a_live","kind":"agent_message","status":"running","data":{"text":""}}
+                ;
+                const ev_alloc = ev_arena.allocator();
+                try apply_wire_event(&cold_app, ev_alloc, seq, "s_one", .@"item.started", started);
+                try apply_wire_event(&warm_app, ev_alloc, seq, "s_one", .@"item.started", started);
+            } else if (step_i >= 4 and step_i <= 9) {
+                seq += 1;
+                var tok_buf: [32]u8 = undefined;
+                const tok = try std.mem.print(&tok_buf, "tok{d} ", .{step_i});
+                var delta_buf: [128]u8 = undefined;
+                const delta = try std.mem.print(
+                    &delta_buf,
+                    "{{\"item\":\"a_live\",\"field\":\"text\",\"offset\":{d},\"text\":\"{s}\"}}",
+                    .{ stream_off, tok },
+                );
+                stream_off += tok.len;
+                const ev_alloc = ev_arena.allocator();
+                try apply_wire_event(&cold_app, ev_alloc, seq, "s_one", .@"item.delta", delta);
+                try apply_wire_event(&warm_app, ev_alloc, seq, "s_one", .@"item.delta", delta);
+            } else if (step_i == 10) {
+                const mv: ymui.event.Data = .{ .motion = .{ .position = .{ .x = 80, .y = 92 } } };
+                try cold_r.event_list.append(gpa, mv);
+                try warm_r.event_list.append(gpa, mv);
+            } else if (step_i == 11 or step_i == 12) {
+                const delta_y: f32 = if (step_i == 11) -6 else 3;
+                if (cold_ctx.find_tag("timeline")) |tl_id| {
+                    if (cold_ctx.box_of(tl_id)) |box| {
+                        const ev: ymui.event.Data = .{ .wheel = .{
+                            .position = .{ .x = box.x + 20, .y = box.y + 20 },
+                            .delta = .{ .x = 0, .y = delta_y },
+                        } };
+                        try cold_r.event_list.append(gpa, ev);
+                        try warm_r.event_list.append(gpa, ev);
+                    }
+                }
+            }
+
+            var snap_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer snap_arena.deinit();
+
+            try cold_r.begin_frame();
+            try ymui.begin(cold_ctx, .{
+                .metrics = cold_r.metrics(),
+                .measure = .of(&cold_r),
+                .events = cold_r.events(),
+                .now_ms = 3000 + @as(u64, @intCast(step_i)) * 16,
+                .support_hover = true,
+            });
+            try cold_app.run(cold_ctx);
+            const cold_frame = try ymui.end(cold_ctx);
+            const cold_snap = try titan.testing.query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &cold_frame,
+                cold_ctx,
+            );
+            cold_r.event_list.clear();
+
+            try warm_r.begin_frame();
+            try ymui.begin(warm_ctx, .{
+                .metrics = warm_r.metrics(),
+                .measure = .of(&warm_r),
+                .events = warm_r.events(),
+                .now_ms = 3000 + @as(u64, @intCast(step_i)) * 16,
+                .support_hover = true,
+            });
+            try warm_app.run(warm_ctx);
+            const warm_frame = try ymui.end(warm_ctx);
+            const warm_snap = try titan.testing.query.FrameSnapshot.capture(
+                snap_arena.allocator(),
+                &warm_frame,
+                warm_ctx,
+            );
+            warm_r.event_list.clear();
+
+            try titan.testing.oracle.expect_equivalent(
+                .{ .frame = &cold_frame, .ctx = cold_ctx, .snapshot = &cold_snap },
+                .{ .frame = &warm_frame, .ctx = warm_ctx, .snapshot = &warm_snap },
+                .{},
+                &diag,
+            );
+        }
+
+        if (layers.subtree) {
+            try testing.expect(warm_ctx.subtree_cache_stats().hits > 0);
+        }
+    }
 }

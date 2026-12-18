@@ -1719,6 +1719,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .{ .name = "state_store", .module = state_store },
             .{ .name = "pty", .module = opt.pty },
             .{ .name = "ymui", .module = ymui },
+            .{ .name = "titan", .module = titan },
             .{ .name = "ymir_app", .module = app },
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "oneshot", .module = shared_ui.oneshot },

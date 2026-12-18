@@ -1284,103 +1284,168 @@ pub fn draw(
                 );
                 continue;
             },
-            .heading => {
-                const h = markdown.heading_of(bytes).?;
-                const h_height = heading_height(ctx, h.level);
-                const row_id = try ctx.make_id(@src(), .{ .number = block_idx });
-                const row = try elements.open(ctx).begin_and_close(
-                    ctx,
-                    div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = h_height }),
-                );
-                var events: InlineEvents = .{};
-                try draw_heading(
-                    ctx,
-                    h.content,
-                    h.level,
-                    options.heading_color,
-                    marks,
-                    link_opts,
-                    &events,
-                );
-                row.end(ctx);
-                collect_result(&result, &events);
-            },
-            .rule => {
-                const row_id = try ctx.make_id(@src(), .{ .number = block_idx });
-                const row_h = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line;
-                const row = try elements.open(ctx).begin_and_close(
-                    ctx,
-                    div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = row_h })
-                        .items_center(),
-                );
-                try draw_rule(ctx);
-                row.end(ctx);
-            },
-            .quote => {
-                const row_id = try ctx.make_id(@src(), .{ .number = block_idx });
-                const row_h = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line;
-                const row = try elements.open(ctx).begin_and_close(
-                    ctx,
-                    div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = row_h }),
-                );
-                const quote_body = if (bytes.len >= 2) bytes[2..] else "";
-                var events: InlineEvents = .{};
-                try draw_quote(
-                    ctx,
-                    quote_body,
-                    0,
-                    @intCast(quote_body.len),
-                    options.color,
-                    marks,
-                    link_opts,
-                    &events,
-                );
-                row.end(ctx);
-                collect_result(&result, &events);
-            },
-            .list => {
-                const item = markdown.list_item_of(bytes).?;
-                const row_id = try ctx.make_id(@src(), .{ .number = block_idx });
-                const row_h = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line;
-                const row = try elements.open(ctx).begin_and_close(
-                    ctx,
-                    div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = row_h }),
-                );
-                var events: InlineEvents = .{};
-                try draw_list_item(
-                    ctx,
-                    item,
-                    false,
-                    0,
-                    @intCast(item.content.len),
-                    options.color,
-                    marks,
-                    link_opts,
-                    &events,
-                );
-                row.end(ctx);
-                collect_result(&result, &events);
-            },
-            .text, .code => {
-                const row_id = try ctx.make_id(@src(), .{ .number = block_idx });
-                const row_h = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line;
-                const row = try elements.open(ctx).begin_and_close(
-                    ctx,
-                    div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = row_h }),
-                );
-                var events: InlineEvents = .{};
-                try draw_inline(
-                    ctx,
-                    bytes,
-                    0,
-                    @intCast(bytes.len),
-                    options.color,
-                    marks,
-                    link_opts,
-                    &events,
-                );
-                row.end(ctx);
-                collect_result(&result, &events);
+            .heading, .rule, .quote, .list, .text, .code => {
+                var hasher = std.hash.Wyhash.init(0x4d44_424c_4f43_4b31);
+                hasher.update(std.mem.asBytes(&line.kind));
+                hasher.update(std.mem.asBytes(&block_idx));
+                hasher.update(std.mem.asBytes(&options.width));
+                hasher.update(std.mem.asBytes(&options.color));
+                hasher.update(std.mem.asBytes(&options.heading_color));
+                hasher.update(std.mem.asBytes(&options.mode));
+                hasher.update(bytes);
+                const block_cache_id = try ctx.make_id(@src(), .{ .number = block_idx });
+                const BlockArgs = struct {
+                    kind: markdown.Kind,
+                    bytes: []const u8,
+                    block_idx: u32,
+                    pixels: bool,
+                    options: Options,
+                    marks: TextMarks,
+                    link_opts: LinkOptions,
+                    result: *DrawResult,
+                };
+                const BlockBody = struct {
+                    fn run(c: *Context, a: BlockArgs) Error!void {
+                        switch (a.kind) {
+                            .heading => {
+                                const h = markdown.heading_of(a.bytes).?;
+                                const h_height = heading_height(c, h.level);
+                                const row_id = try c.make_id(@src(), .{ .number = a.block_idx });
+                                const row = try elements.open(c).begin_and_close(
+                                    c,
+                                    div().with_id(row_id).w(.{ .percent = 1 })
+                                        .h(.{ .fixed = h_height }),
+                                );
+                                var events: InlineEvents = .{};
+                                try draw_heading(
+                                    c,
+                                    h.content,
+                                    h.level,
+                                    a.options.heading_color,
+                                    a.marks,
+                                    a.link_opts,
+                                    &events,
+                                );
+                                row.end(c);
+                                collect_result(a.result, &events);
+                            },
+                            .rule => {
+                                const row_id = try c.make_id(@src(), .{ .number = a.block_idx });
+                                const row_h = if (a.pixels)
+                                    c.metrics.chat.body_line
+                                else
+                                    c.metrics.line;
+                                const row = try elements.open(c).begin_and_close(
+                                    c,
+                                    div().with_id(row_id).w(.{ .percent = 1 })
+                                        .h(.{ .fixed = row_h })
+                                        .items_center(),
+                                );
+                                try draw_rule(c);
+                                row.end(c);
+                            },
+                            .quote => {
+                                const row_id = try c.make_id(@src(), .{ .number = a.block_idx });
+                                const row_h = if (a.pixels)
+                                    c.metrics.chat.body_line
+                                else
+                                    c.metrics.line;
+                                const row = try elements.open(c).begin_and_close(
+                                    c,
+                                    div().with_id(row_id).w(.{ .percent = 1 })
+                                        .h(.{ .fixed = row_h }),
+                                );
+                                const quote_body = if (a.bytes.len >= 2) a.bytes[2..] else "";
+                                var events: InlineEvents = .{};
+                                try draw_quote(
+                                    c,
+                                    quote_body,
+                                    0,
+                                    @intCast(quote_body.len),
+                                    a.options.color,
+                                    a.marks,
+                                    a.link_opts,
+                                    &events,
+                                );
+                                row.end(c);
+                                collect_result(a.result, &events);
+                            },
+                            .list => {
+                                const item = markdown.list_item_of(a.bytes).?;
+                                const row_id = try c.make_id(@src(), .{ .number = a.block_idx });
+                                const row_h = if (a.pixels)
+                                    c.metrics.chat.body_line
+                                else
+                                    c.metrics.line;
+                                const row = try elements.open(c).begin_and_close(
+                                    c,
+                                    div().with_id(row_id).w(.{ .percent = 1 })
+                                        .h(.{ .fixed = row_h }),
+                                );
+                                var events: InlineEvents = .{};
+                                try draw_list_item(
+                                    c,
+                                    item,
+                                    false,
+                                    0,
+                                    @intCast(item.content.len),
+                                    a.options.color,
+                                    a.marks,
+                                    a.link_opts,
+                                    &events,
+                                );
+                                row.end(c);
+                                collect_result(a.result, &events);
+                            },
+                            .text, .code => {
+                                const row_id = try c.make_id(@src(), .{ .number = a.block_idx });
+                                const row_h = if (a.pixels)
+                                    c.metrics.chat.body_line
+                                else
+                                    c.metrics.line;
+                                const row = try elements.open(c).begin_and_close(
+                                    c,
+                                    div().with_id(row_id).w(.{ .percent = 1 })
+                                        .h(.{ .fixed = row_h }),
+                                );
+                                var events: InlineEvents = .{};
+                                try draw_inline(
+                                    c,
+                                    a.bytes,
+                                    0,
+                                    @intCast(a.bytes.len),
+                                    a.options.color,
+                                    a.marks,
+                                    a.link_opts,
+                                    &events,
+                                );
+                                row.end(c);
+                                collect_result(a.result, &events);
+                            },
+                            else => {},
+                        }
+                    }
+                };
+                try ctx.cached(.{
+                    .id = block_cache_id,
+                    .version = hasher.final(),
+                    .constraints = .{
+                        .avail_width = if (options.width > 0)
+                            .{ .definite = options.width }
+                        else
+                            .max_content,
+                        .avail_height = .max_content,
+                    },
+                }, BlockBody.run, .{BlockArgs{
+                    .kind = line.kind,
+                    .bytes = bytes,
+                    .block_idx = block_idx,
+                    .pixels = pixels,
+                    .options = options,
+                    .marks = marks,
+                    .link_opts = link_opts,
+                    .result = &result,
+                }});
             },
         }
         pending = lines.next();

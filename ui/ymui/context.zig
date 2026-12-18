@@ -20,6 +20,8 @@ const zones_file = @import("zones.zig");
 const tips = @import("kit/tooltip.zig");
 const Layer = @import("layer.zig").Layer;
 const view = @import("view.zig");
+const subtree_cache = @import("subtree_cache.zig");
+const levi = @import("levi");
 const Canvas = @import("canvas.zig");
 const elements = @import("elements.zig");
 const levi_frame_mod = @import("levi_frame.zig");
@@ -406,9 +408,21 @@ pub const layer_depth_max = 4;
 /// The bytes of an IME composition that the context keeps; a longer one shows its start.
 pub const composition_bytes_max = 512;
 
+/// Independent toggles for the layout and subtree caches (docs/design/levi.md §5.5).
+pub const CacheLayers = struct {
+    measure: bool = true,
+    layout: bool = true,
+    subtree: bool = true,
+};
 pub const Context = struct {
     options: Options,
     views: view.Store,
+    subtrees: subtree_cache.Store,
+    /// When true, forces a cold pass (L1 Measure, L2 Layout, and L3 Subtree caches bypassed).
+    cache_bypass: bool = false,
+    cache_layers: CacheLayers = .{},
+    /// Optional inherited style/theme scope hash folded into Layer 3 subtree keys.
+    style_scope_hash: u64 = 0,
     clipboard: Clipboard = .unavailable,
     levi_frame: LeviFrame,
     layout_elements_max: u32,
@@ -469,6 +483,12 @@ pub const Context = struct {
     pointer_position: Point = .{ .x = -1, .y = -1 },
     /// The pointer reads of this frame (`Probe`); `options.elements_max` of them.
     probes: std.ArrayList(Probe),
+    /// Interactive IDs whose `target_of` missed on first mount before `previous_ids` existed.
+    unprobed_ids: [128]Id = undefined,
+    unprobed_ids_len: u16 = 0,
+    /// Monotonic per-frame count of `refresh` / `wake_at` calls so Layer 3 cache detects animations
+    /// inside a subtree even when an earlier widget already scheduled an earlier wake or refresh.
+    anim_signal_count: u32 = 0,
     /// Clipped interactive hover bounds exported at `end` for OS mouse-motion filtering.
     hover_rects_buf: std.ArrayList(Rect),
     /// Continuous-tracking bounds exported at `end` (sliders, charts, hover cursors).
@@ -609,12 +629,15 @@ pub const Context = struct {
 
         var views = try view.Store.init(gpa);
         errdefer views.deinit(gpa);
+        var subtrees = try subtree_cache.Store.init(gpa, options.elements_max);
+        errdefer subtrees.deinit(gpa);
         var window: elements.Window = try .init(gpa, options.elements_max, elements.TEXT_BYTES_MAX);
         errdefer window.deinit(gpa);
 
         ctx.* = .{
             .options = options,
             .views = views,
+            .subtrees = subtrees,
             .levi_frame = levi_frame,
             .layout_elements_max = options.layout_elements_max,
             .events = events,
@@ -648,6 +671,7 @@ pub const Context = struct {
         ctx.levi_frame.deinit(gpa);
         ctx.window.deinit(gpa);
         ctx.views.deinit(gpa);
+        ctx.subtrees.deinit(gpa);
         ctx.track_rects_buf.deinit(gpa);
         ctx.hover_rects_buf.deinit(gpa);
         ctx.probes.deinit(gpa);
@@ -840,6 +864,47 @@ pub const Context = struct {
         return ctx.levi_frame.element_count();
     }
 
+    /// Toggles full cold-pass bypass across L1 Measure, L2 Layout, and L3 Subtree caches.
+    pub fn set_cache_bypass(ctx: *Context, bypass: bool) void {
+        ctx.cache_bypass = bypass;
+        const eff = ctx.effective_cache_layers();
+        ctx.levi_frame.store.set_cache_layers(eff.measure, eff.layout);
+        ctx.views.bypass = !eff.subtree;
+        ctx.subtrees.bypass = !eff.subtree;
+    }
+
+    /// Configures individual cache layers (L1 Measure, L2 Layout, L3 Subtree) for oracle testing.
+    pub fn set_cache_layers(ctx: *Context, layers: CacheLayers) void {
+        ctx.cache_layers = layers;
+        const eff = ctx.effective_cache_layers();
+        ctx.levi_frame.store.set_cache_layers(eff.measure, eff.layout);
+        ctx.views.bypass = !eff.subtree;
+        ctx.subtrees.bypass = !eff.subtree;
+    }
+
+    pub fn effective_cache_layers(ctx: *const Context) CacheLayers {
+        if (ctx.cache_bypass) return .{ .measure = false, .layout = false, .subtree = false };
+        return ctx.cache_layers;
+    }
+
+    /// Layer 3 subtree cache entry point (re-exported by `titan.cached` for screens).
+    pub fn cached(
+        ctx: *Context,
+        key: subtree_cache.CachedKey,
+        comptime body: anytype,
+        args: anytype,
+    ) subtree_cache.CachedReturnError(@TypeOf(body))!void {
+        return subtree_cache.cached(ctx, key, body, args);
+    }
+
+    pub fn levi_stats(ctx: *const Context) levi.StoreStats {
+        return ctx.levi_frame.store.stats();
+    }
+
+    pub fn subtree_cache_stats(ctx: *const Context) subtree_cache.Stats {
+        return ctx.subtrees.snapshot_stats();
+    }
+
     pub fn record_layout_error(ctx: *Context, kind: LayoutError, detail: []const u8) void {
         if (ctx.layout_error == null) {
             ctx.layout_error = kind;
@@ -980,7 +1045,7 @@ pub const Context = struct {
 
     /// The box of an element in the last layout, or null when it was not in it.
     pub fn box_of(ctx: *const Context, id: Id) ?Rect {
-        return ctx.views.boxes.get(id) orelse ctx.layout_box(id);
+        return ctx.subtrees.boxes.get(id) orelse ctx.views.boxes.get(id) orelse ctx.layout_box(id);
     }
 
     /// The box of an element in the last Levi layout, without the view cache.
@@ -1274,15 +1339,14 @@ pub const Context = struct {
             const box = ctx.box_of(id) orelse return null;
             return .{ .id = id, .box = box, .layer = ctx.layer };
         };
-        const box = ctx.views.boxes.get(id) orelse ctx.levi_frame.box_of(id) orelse return null;
+        const box = ctx.box_of(id) orelse return null;
         var target: Target = .{ .id = id, .box = box, .layer = ctx.layer };
         var parent = decl.clip_parent;
         for (0..ctx.options.depth_max) |_| {
             if (parent == .none) break;
             const ancestor = ids.getPtr(parent) orelse break;
             if (ancestor.clip_x or ancestor.clip_y) {
-                const clip = ctx.views.boxes.get(parent) orelse
-                    ctx.levi_frame.box_of(parent) orelse {
+                const clip = ctx.box_of(parent) orelse {
                     target.clip = .{};
                     return target;
                 };
@@ -1303,6 +1367,15 @@ pub const Context = struct {
         }
         assert(parent == .none or !ids.contains(parent));
         return target;
+    }
+    /// Records an interactive element ID whose `target_of` missed on first mount so cached views
+    /// can synthesize its post-layout hover probe in `finish_frame`.
+    pub fn note_unprobed_mount(ctx: *Context, id: Id) void {
+        if (id == .none) return;
+        if (ctx.unprobed_ids_len < ctx.unprobed_ids.len) {
+            ctx.unprobed_ids[ctx.unprobed_ids_len] = id;
+            ctx.unprobed_ids_len += 1;
+        }
     }
 
     /// Adds `id` as a tab stop and answers its focus. A stop takes an unused Enter or Space
@@ -1432,6 +1505,7 @@ pub const Context = struct {
 
     /// Asks for one more frame after this one (G5).
     pub fn refresh(ctx: *Context, src: SourceLocation) void {
+        ctx.anim_signal_count += 1;
         ctx.views.mark_live();
         if (ctx.options.log_refresh) refresh_log.info("frame {d} refresh from {s}:{d}:{d}", .{
             ctx.frame_index,
@@ -1458,6 +1532,7 @@ pub const Context = struct {
 
     /// Asks for a frame at `time_ms` on the renderer's clock (G5).
     pub fn wake_at(ctx: *Context, time_ms: u64, src: SourceLocation) void {
+        ctx.anim_signal_count += 1;
         ctx.views.wake_at(time_ms, src);
         if (ctx.options.log_refresh) {
             refresh_log.info("wake at {d} ms from {s}:{d}", .{ time_ms, src.file, src.line });
@@ -1480,6 +1555,7 @@ pub const Context = struct {
     /// The retained value of `T` for an element (G8).
     pub fn state(ctx: *Context, comptime T: type, id: Id, slot: u32, initial: T) Error!*T {
         ctx.views.mark_live();
+        ctx.subtrees.note_state_access(&ctx.store, .{ .id = id, .slot = slot });
         return ctx.store.get(T, .{ .id = id, .slot = slot }, initial);
     }
 
@@ -1615,6 +1691,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer_ids.clearRetainingCapacity();
     ctx.probes.clearRetainingCapacity();
+    ctx.unprobed_ids_len = 0;
+    ctx.anim_signal_count = 0;
     ctx.motion_scope = .probes;
     ctx.menu_open_prev = ctx.menu_open_now;
     ctx.menu_open_now = false;
@@ -1663,7 +1741,12 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     // Keep the layout ancestry available even before this frame opens the target.
     std.mem.swap(@TypeOf(ctx.ids), &ctx.ids, &ctx.previous_ids);
     ctx.ids.clearRetainingCapacity();
+    const eff_layers = ctx.effective_cache_layers();
+    ctx.levi_frame.store.set_cache_layers(eff_layers.measure, eff_layers.layout);
+    ctx.views.bypass = !eff_layers.subtree;
+    ctx.subtrees.bypass = !eff_layers.subtree;
     ctx.views.begin_frame(ctx, &input);
+    ctx.subtrees.begin_frame(ctx, &input);
     ctx.metrics = input.metrics;
     ctx.support_hover = input.support_hover;
     ctx.tooltip_request = null;
@@ -1686,6 +1769,7 @@ fn settle_probes(ctx: *Context) void {
     var declared = ctx.ids.keyIterator();
     while (declared.next()) |id| {
         if (ctx.previous_ids.contains(id.*)) continue;
+        if (ctx.box_of(id.*) == null) continue;
         ctx.motion_scope = .all;
         return;
     }
@@ -1802,6 +1886,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     if (ctx.layout_error_count > 0) return error.LayoutFailed;
 
     ctx.views.boxes.clearRetainingCapacity();
+    ctx.subtrees.boxes.clearRetainingCapacity();
     ctx.occluders.clearRetainingCapacity();
     for (ctx.layer_ids.items) |entry| {
         const box = ctx.box_of(entry.id) orelse continue;
@@ -1817,6 +1902,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     var hints: command.ScrollHints = .{};
     try ctx.levi_frame.emit_commands(ctx, &hints);
     try view.finish_frame(ctx);
+    ctx.subtrees.finish_frame(ctx);
     settle_probes(ctx);
     export_motion_filter(ctx);
     ctx.scroll_claim_count = 0;
@@ -1923,6 +2009,7 @@ fn end_focus(ctx: *Context) void {
 pub fn cancel(ctx: *Context) void {
     assert(ctx.in_frame);
     ctx.views.cancel();
+    ctx.subtrees.cancel();
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer = .page;
     while (ctx.scope.items.len > 0) ctx.close();
@@ -1937,6 +2024,7 @@ pub fn cancel(ctx: *Context) void {
 pub fn close_overflowed(ctx: *Context) void {
     assert(ctx.in_frame);
     ctx.views.abandon();
+    ctx.subtrees.cancel();
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer = .page;
     ctx.tooltip_request = null;

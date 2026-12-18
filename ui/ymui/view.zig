@@ -26,11 +26,15 @@ const Indexes = struct {
     data: u32,
     stops: u32,
     text: u32,
+    probes: u32 = 0,
+    unprobed: u16 = 0,
     fn at(ctx: *const Context) Indexes {
         return .{
             .data = @intCast(ctx.data.items.len),
             .stops = @intCast(ctx.tabs.stops.items.len),
             .text = @intCast(ctx.text.items.len),
+            .probes = @intCast(ctx.probes.items.len),
+            .unprobed = ctx.unprobed_ids_len,
         };
     }
 };
@@ -40,9 +44,10 @@ const Snapshot = struct {
     declarations: [ELEMENTS_MAX]context.Declaration = undefined,
     hits: [ELEMENTS_MAX]Hit = undefined,
     stops: [ELEMENTS_MAX]focus.TabStop = undefined,
+    probes: [ELEMENTS_MAX]context.Probe = undefined,
     commands: [COMMANDS_MAX]cmd.Command = undefined,
     text: [TEXT_BYTES_MAX]u8 = undefined,
-    count: Indexes = .{ .data = 0, .stops = 0, .text = 0 },
+    count: Indexes = .{ .data = 0, .stops = 0, .text = 0, .probes = 0 },
     hits_len: u16 = 0,
     commands_len: u16 = 0,
 };
@@ -81,6 +86,7 @@ pub const Store = struct {
     closing_depth: u8 = 0,
     last_theme: cmd.Theme = .default,
     total: Counts = .{},
+    bypass: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Store {
         var store: Store = .{ .rows = try gpa.alloc(Row, VIEWS_MAX) };
@@ -96,7 +102,8 @@ pub const Store = struct {
     pub fn begin_frame(store: *Store, ctx: *const Context, input: *const context.Input) void {
         const changed = ctx.measure_generation != input.measure.generation or
             !std.meta.eql(input.metrics, ctx.metrics) or
-            !std.meta.eql(store.last_theme, ctx.options.theme);
+            !std.meta.eql(store.last_theme, ctx.options.theme) or
+            store.bypass;
         if (changed) store.last_theme = ctx.options.theme;
         for (store.rows) |*row| {
             if (row.mode == .absent) row.id = .none;
@@ -173,9 +180,10 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) conte
     assert(row.mode == .absent);
     const slot: Slot = @fromBackingInt(@as(u8, @intCast(index)));
     // Build the subtree when the pointer, relevant events, focus, or capture touch it.
-    const interactive = ctx.pointer_in(row.box) or events_touch(ctx, row.box) or
+    const interactive = row.box.contains(ctx.pointer_position) or events_touch(ctx, row.box) or
         owns_input(row, ctx.focus, ctx.capture);
-    const clean = row.valid and row.id == id and row.key == input_hash and !row.live and
+    const clean = !store.bypass and row.valid and row.id == id and row.key == input_hash and
+        !row.live and
         !interactive and
         (row.wake == null or ctx.now_ms < row.wake.?.time) and
         row.layer == ctx.layer and row.depth == ctx.tabs.depth and
@@ -300,7 +308,8 @@ fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error
     const s = &row.snapshot;
     if (row.first.data + s.count.data > ctx.options.elements_max or
         ctx.ids.count() + s.count.data > ctx.options.elements_max or
-        row.first.stops + s.count.stops > ctx.tabs.stops.capacity)
+        row.first.stops + s.count.stops > ctx.tabs.stops.capacity or
+        ctx.probes.items.len + s.count.probes > ctx.probes.capacity)
     {
         ctx.note_overflow(row.source);
         return error.ElementsFull;
@@ -316,6 +325,7 @@ fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error
         }
     }
     ctx.tabs.stops.appendSliceAssumeCapacity(s.stops[0..s.count.stops]);
+    ctx.probes.appendSliceAssumeCapacity(s.probes[0..s.count.probes]);
     const marker = @import("id.zig").make(row.id, @src(), .none);
     ctx.open_view_marker(marker, @backingInt(slot), row.intrinsic[0]);
 }
@@ -344,7 +354,7 @@ pub fn draw_marker_slot(ctx: *Context, slot_index: u8) context.Error!bool {
         ctx.redo_frame(@src());
         return true;
     }
-    if (!std.meta.eql(box, row.box) or ctx.pointer_in(box)) {
+    if (!std.meta.eql(box, row.box) or box.contains(ctx.pointer_position)) {
         row.live = true;
         ctx.refresh(@src());
     }
@@ -360,10 +370,25 @@ fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool
         .data = n.data - first.data,
         .stops = n.stops - first.stops,
         .text = n.text - first.text,
+        .probes = n.probes - first.probes,
     };
     if (out.count.data > ELEMENTS_MAX or out.count.stops > ELEMENTS_MAX or
-        out.count.text > TEXT_BYTES_MAX) return false;
+        out.count.probes > ELEMENTS_MAX or out.count.text > TEXT_BYTES_MAX) return false;
     @memcpy(out.stops[0..out.count.stops], ctx.tabs.stops.items[first.stops..n.stops]);
+    @memcpy(out.probes[0..out.count.probes], ctx.probes.items[first.probes..n.probes]);
+    // Synthesize hover probes for first-mount interactive children whose `target_of` returned
+    // null before layout (`ctx.in_frame == false` here so `target_of` resolves laid-out boxes).
+    if (n.unprobed > first.unprobed) {
+        const end_u = @min(@as(usize, n.unprobed), ctx.unprobed_ids.len);
+        const start_u = @min(@as(usize, first.unprobed), end_u);
+        for (ctx.unprobed_ids[start_u..end_u]) |uid| {
+            if (ctx.target_of(uid)) |target| {
+                if (out.count.probes >= ELEMENTS_MAX) return false;
+                out.probes[out.count.probes] = .{ .target = target };
+                out.count.probes += 1;
+            }
+        }
+    }
     @memcpy(out.text[0..out.count.text], ctx.text.items[first.text..n.text]);
     out.hits_len = 0;
     for (ctx.data.items[first.data..n.data], 0..) |data, i| {
@@ -438,6 +463,7 @@ fn difference(a: *const Snapshot, b: *const Snapshot) ?Difference {
 }
 
 pub fn finish_frame(ctx: *Context) context.Error!void {
+    if (ctx.views.bypass) return;
     for (ctx.views.rows) |*row| {
         if (row.mode != .build and row.mode != .compare) continue;
         row.valid = false;
@@ -467,7 +493,7 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
             if (!recorded) continue;
             row.snapshot = actual;
         } else if (!capture(&row.snapshot, ctx, row, box)) continue;
-        row.live = row.live or ctx.pointer_in(box);
+        row.live = row.live or box.contains(ctx.pointer_position);
         row.valid = true;
         row.box = box;
         const raw = ctx.unrounded_size_of(row.id) orelse metrics.Size{

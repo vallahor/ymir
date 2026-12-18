@@ -198,7 +198,10 @@ pub const Tooltip = struct {
     /// Call while building the control.
     pub fn show(tip: Tooltip, ctx: *Context) Error!void {
         if (!ctx.support_hover or tip.bytes.len == 0) return;
-        const target = ctx.target_of(tip.owner) orelse return;
+        const target = ctx.target_of(tip.owner) orelse {
+            ctx.note_unprobed_mount(tip.owner);
+            return;
+        };
         if (!ctx.hovered(target)) return;
         ctx.tooltip_request = .{
             .appearance = tip.options.appearance,

@@ -2,6 +2,7 @@
 //! only. A large patch must not allocate one layout element for each source line.
 const std = @import("std");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const patch = @import("diff_patch.zig");
 const sel = @import("diff_selection.zig");
 const timeline_view = @import("timeline_view.zig");
@@ -1045,95 +1046,190 @@ pub const Body = struct {
         // clips only scrolled text (src/gui/app_diff.odin:1093).
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
-        var tree = elements.open(ctx);
-        defer tree.close();
-        var line_box = div().id(tag).tag(tag).flex_row().w(width_sizing).h(height)
-            .bg(row_fill);
-        if (row_tint) |tint| line_box = line_box.fill_override(tint);
-        var line_row = try tree.begin(ctx, line_box);
-        const bar: Color = if (marked) .accent else switch (row.kind) {
-            .added, .removed => ink,
-            else => .none,
+        const skip: u32 = if (wrap_cols == 0 and !(row.kind == .gap and row.gap > 0))
+            ymui.text_wrap.cut_start(ctx.measure.?, .mono, line, opts.shift)
+        else
+            0;
+        const cache_id = try ctx.make_id(@src(), .{
+            .number = (@as(u64, file) << 36) | (@as(u64, @backingInt(opts.side)) << 32) | i,
+        });
+        var hasher = std.hash.Wyhash.init(0x4449_4646_4c49_4e45);
+        hasher.update(line);
+        hasher.update(std.mem.sliceAsBytes(spans));
+        hasher.update(std.mem.asBytes(&row.kind));
+        hasher.update(std.mem.asBytes(&row.number));
+        hasher.update(std.mem.asBytes(&row.gap));
+        hasher.update(std.mem.asBytes(&wrap_cols));
+        hasher.update(std.mem.asBytes(&opts.first_visual));
+        hasher.update(std.mem.asBytes(&opts.max_visual));
+        hasher.update(std.mem.asBytes(&opts.pad_to_visual));
+        hasher.update(std.mem.asBytes(&opts.shift));
+        hasher.update(std.mem.asBytes(&opts.clip_cols));
+        hasher.update(std.mem.asBytes(&opts.split_side_id));
+        hasher.update(std.mem.asBytes(&opts.side));
+        hasher.update(std.mem.asBytes(&marked));
+        hasher.update(std.mem.asBytes(&line_selected));
+        hasher.update(std.mem.asBytes(&gutter));
+        hasher.update(std.mem.asBytes(&total_height));
+        hasher.update(std.mem.asBytes(&g));
+        if (opts.width) |w| hasher.update(std.mem.asBytes(&w));
+        hasher.update(std.mem.asBytes(&opts.marks.hits.len));
+        if (opts.marks.hits.len > 0) {
+            hasher.update(std.mem.sliceAsBytes(opts.marks.hits));
+        }
+        if (opts.marks.current) |cur| hasher.update(std.mem.asBytes(&cur));
+        const DrawArgs = struct {
+            tag: []const u8,
+            width_sizing: ymui.element.Sizing,
+            height: ymui.element.Sizing,
+            row_fill: Color,
+            row_tint: ?Rgba,
+            marked: bool,
+            row: patch.Row,
+            ink: Color,
+            g: Geometry,
+            gutter: f32,
+            total_height: f32,
+            opts: LineOptions,
+            line: []const u8,
+            spans: []const patch.Span,
+            source: []const u8,
+            selected: ?[2]u32,
+            wrap_cols: u32,
+            content_visual: u32,
+            skip: u32,
         };
-        // A 2 px sign bar as in the chat (lesson 127), then the rest of the gutter's lead:
-        // the number and the code keep their x.
-        const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
-        const solid = if (ctx.metrics.unit == .pixel) pixel_bar else g.bar;
-        const theme_ink = if (marked) null else diff_ink(theme, row.kind);
-        try line_row.lower(ctx, stripe(solid, total_height, bar, theme_ink));
-        try line_row.lower(ctx, stripe(g.bar - solid, total_height, .none, null));
-        const number = try line_row.begin(ctx, div().at(@src()).flex_row()
-            .w(.{ .fixed = gutter - g.bar - g.number_pad }).justify_end().h(height));
-        if (row.number > 0 and opts.first_visual == 0) {
-            var buf: [10]u8 = undefined;
-            const n = std.mem.print(&buf, "{d}", .{row.number}) catch unreachable;
-            const context_number = row.kind == .context and ctx.metrics.unit == .pixel;
-            _ = try ymui.label(ctx, @src(), n, .{
-                .role = .mono,
-                .color = ink,
-                .ink_override = if (context_number)
-                    theme.diff_line_number
-                else
-                    diff_ink(theme, row.kind),
-                .wrap = .none,
-            });
-        }
-        number.end(ctx);
-        try line_row.lower(ctx, stripe(g.number_pad, total_height, .none, null));
-        // The border covers the row fill. Adjacent strips meet at the snapped row edge.
-        try line_row.lower(ctx, stripe(g.separator, total_height, .border, null));
-        try line_row.lower(ctx, stripe(g.text_pad, total_height, .none, null));
+        const DrawHelper = struct {
+            fn run(c: *Context, a: DrawArgs) Error!void {
+                const th = &c.options.theme;
+                var tree = elements.open(c);
+                defer tree.close();
+                var line_box = div().id(a.tag).tag(a.tag).flex_row().w(a.width_sizing).h(a.height)
+                    .bg(a.row_fill);
+                if (a.row_tint) |tint| line_box = line_box.fill_override(tint);
+                var line_row = try tree.begin(c, line_box);
+                const bar: Color = if (a.marked) .accent else switch (a.row.kind) {
+                    .added, .removed => a.ink,
+                    else => .none,
+                };
+                const pixel_bar = @min(a.g.bar, 2 * c.metrics.line / 20);
+                const solid = if (c.metrics.unit == .pixel) pixel_bar else a.g.bar;
+                const theme_ink = if (a.marked) null else diff_ink(th, a.row.kind);
+                try line_row.lower(c, stripe(solid, a.total_height, bar, theme_ink));
+                try line_row.lower(c, stripe(a.g.bar - solid, a.total_height, .none, null));
+                const number = try line_row.begin(c, div().at(@src()).flex_row()
+                    .w(.{ .fixed = a.gutter - a.g.bar - a.g.number_pad })
+                    .justify_end().h(a.height));
+                if (a.row.number > 0 and a.opts.first_visual == 0) {
+                    var buf: [10]u8 = undefined;
+                    const n = std.mem.print(&buf, "{d}", .{a.row.number}) catch unreachable;
+                    const context_number = a.row.kind == .context and c.metrics.unit == .pixel;
+                    _ = try ymui.label(c, @src(), n, .{
+                        .role = .mono,
+                        .color = a.ink,
+                        .ink_override = if (context_number)
+                            th.diff_line_number
+                        else
+                            diff_ink(th, a.row.kind),
+                        .wrap = .none,
+                    });
+                }
+                number.end(c);
+                try line_row.lower(c, stripe(a.g.number_pad, a.total_height, .none, null));
+                try line_row.lower(c, stripe(a.g.separator, a.total_height, .border, null));
+                try line_row.lower(c, stripe(a.g.text_pad, a.total_height, .none, null));
 
-        const sel_disp: ?[2]u32 = if (selected) |range| .{
-            sel.display_byte(source, range[0]),
-            sel.display_byte(source, range[1]),
-        } else null;
-        var skip: u32 = 0;
-        if (row.kind == .gap and row.gap > 0) {
-            var buffer: [32]u8 = undefined;
-            const label = std.mem.print(&buffer, "{d} unmodified lines", .{row.gap}) catch
-                unreachable;
-            _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
-        } else if (wrap_cols == 0) {
-            // The sideways scroll cuts the code at the left; the gutter stays.
-            skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, line, opts.shift);
-            const seg_end: u32 = if (opts.clip_cols > 0)
-                advance_columns(line, skip, opts.clip_cols)
-            else
-                @intCast(line.len);
-            try draw_code_segment(ctx, line, skip, seg_end, 0, spans, sel_disp, marked, opts.marks);
-        } else if (content_visual > 0) {
-            var code_col = try line_row.begin(ctx, div().at(@src()).flex_col().w(.grow).h(height));
-            var seg_start: u32 = 0;
-            for (0..opts.first_visual) |_| {
-                if (seg_start >= line.len) break;
-                seg_start = next_wrap_end(line, seg_start, wrap_cols);
+                const sel_disp: ?[2]u32 = if (a.selected) |range| .{
+                    sel.display_byte(a.source, range[0]),
+                    sel.display_byte(a.source, range[1]),
+                } else null;
+                if (a.row.kind == .gap and a.row.gap > 0) {
+                    var buffer: [32]u8 = undefined;
+                    const label = std.mem.print(&buffer, "{d} unmodified lines", .{a.row.gap}) catch
+                        unreachable;
+                    _ = try ymui.label(c, @src(), label, .{ .role = .small, .color = .faint });
+                } else if (a.wrap_cols == 0) {
+                    const seg_end: u32 = if (a.opts.clip_cols > 0)
+                        advance_columns(a.line, a.skip, a.opts.clip_cols)
+                    else
+                        @intCast(a.line.len);
+                    try draw_code_segment(
+                        c,
+                        a.line,
+                        a.skip,
+                        seg_end,
+                        0,
+                        a.spans,
+                        sel_disp,
+                        a.marked,
+                        a.opts.marks,
+                    );
+                } else if (a.content_visual > 0) {
+                    var code_col = try line_row.begin(
+                        c,
+                        div().at(@src()).flex_col().w(.grow).h(a.height),
+                    );
+                    var seg_start: u32 = 0;
+                    for (0..a.opts.first_visual) |_| {
+                        if (seg_start >= a.line.len) break;
+                        seg_start = next_wrap_end(a.line, seg_start, a.wrap_cols);
+                    }
+                    for (0..a.content_visual) |sub_idx| {
+                        const sub: u32 = @intCast(sub_idx);
+                        const seg_end = if (seg_start < a.line.len)
+                            next_wrap_end(a.line, seg_start, a.wrap_cols)
+                        else
+                            seg_start;
+                        const vrow = try code_col.begin(c, div().key(a.opts.first_visual + sub)
+                            .flex_row().w(.{ .percent = 1 }).h(.{ .fixed = a.g.pitch }));
+                        try draw_code_segment(
+                            c,
+                            a.line,
+                            seg_start,
+                            seg_end,
+                            0,
+                            a.spans,
+                            sel_disp,
+                            a.marked,
+                            a.opts.marks,
+                        );
+                        vrow.end(c);
+                        seg_start = seg_end;
+                    }
+                    code_col.end(c);
+                }
+                line_row.end(c);
             }
-            for (0..content_visual) |sub_idx| {
-                const sub: u32 = @intCast(sub_idx);
-                const seg_end = if (seg_start < line.len)
-                    next_wrap_end(line, seg_start, wrap_cols)
-                else
-                    seg_start;
-                const vrow = try code_col.begin(ctx, div().key(opts.first_visual + sub)
-                    .flex_row().w(.{ .percent = 1 }).h(.{ .fixed = g.pitch }));
-                try draw_code_segment(
-                    ctx,
-                    line,
-                    seg_start,
-                    seg_end,
-                    0,
-                    spans,
-                    sel_disp,
-                    marked,
-                    opts.marks,
-                );
-                vrow.end(ctx);
-                seg_start = seg_end;
-            }
-            code_col.end(ctx);
-        }
-        line_row.end(ctx);
+        };
+
+        try titan.cached(ctx, .{
+            .id = cache_id,
+            .version = hasher.final(),
+            .constraints = .{
+                .avail_width = if (opts.width) |w| .{ .definite = w } else .max_content,
+                .avail_height = .{ .definite = total_height },
+            },
+        }, DrawHelper.run, .{DrawArgs{
+            .tag = tag,
+            .width_sizing = width_sizing,
+            .height = height,
+            .row_fill = row_fill,
+            .row_tint = row_tint,
+            .marked = marked,
+            .row = row,
+            .ink = ink,
+            .g = g,
+            .gutter = gutter,
+            .total_height = total_height,
+            .opts = opts,
+            .line = line,
+            .spans = spans,
+            .source = source,
+            .selected = selected,
+            .wrap_cols = wrap_cols,
+            .content_visual = content_visual,
+            .skip = skip,
+        }});
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {
             body.hits[body.count] = .{
                 .row = i,

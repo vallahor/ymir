@@ -4,6 +4,7 @@
 //! Action; the app's write intent sends it. The window never copies a value into the schema.
 const std = @import("std");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
 const SettingsPage = ymui.components.SettingsPage;
@@ -261,6 +262,32 @@ pub const Window = struct {
         const len = @min(value.len, window.general_thinking_buf.len);
         @memcpy(window.general_thinking_buf[0..len], value[0..len]);
         window.general_thinking_len = @intCast(len);
+    }
+
+    fn cached_client_section(
+        ctx: *Context,
+        comptime tag: []const u8,
+        client_settings: *SettingsPages.ClientSettings,
+        contrast_ptr: ?*i32,
+        narrow: bool,
+        comptime body_fn: fn (*Context, *SettingsPages.ClientSettings, ?*i32, bool) Error!void,
+    ) Error!void {
+        const contrast_val: i32 = if (contrast_ptr) |p| p.* else 0;
+        var hasher = std.hash.Wyhash.init(0x5345_5454_5345_4331);
+        hasher.update(tag);
+        hasher.update(std.mem.asBytes(client_settings));
+        hasher.update(std.mem.asBytes(&contrast_val));
+        hasher.update(std.mem.asBytes(&narrow));
+        hasher.update(std.mem.asBytes(&ctx.metrics.size.width));
+        const sec_id = try ctx.make_id(@src(), .{ .text = tag });
+        try titan.cached(ctx, .{
+            .id = sec_id,
+            .version = hasher.final(),
+            .constraints = .{
+                .avail_width = .{ .definite = ctx.metrics.size.width },
+                .avail_height = .max_content,
+            },
+        }, body_fn, .{ client_settings, contrast_ptr, narrow });
     }
 
     fn draw_general_thinking(window: *Window, ctx: *Context, narrow: bool) Error!void {
@@ -1128,8 +1155,24 @@ pub const Window = struct {
         defer ctx.tab_group_end();
         const pixel = ctx.metrics.unit == .pixel;
         if (page == .appearance and pixel) {
-            try SectionHeader.new("Display").show(ctx, @src());
-            try SettingsPages.draw_appearance_scale(ctx, client_settings, contrast);
+            try cached_client_section(
+                ctx,
+                "appearance_scale",
+                client_settings,
+                contrast,
+                sizes.narrow,
+                struct {
+                    fn run(
+                        c: *Context,
+                        cs: *SettingsPages.ClientSettings,
+                        cr: ?*i32,
+                        _: bool,
+                    ) Error!void {
+                        try SectionHeader.new("Display").show(c, @src());
+                        try SettingsPages.draw_appearance_scale(c, cs, cr.?);
+                    }
+                }.run,
+            );
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
             try reduce_motion_row(ctx, motion);
@@ -1143,16 +1186,50 @@ pub const Window = struct {
                 status.theme(),
             );
             try @import("spacing_settings.zig").draw(ctx, spacing, fonts, ui_font, code_font);
-            try SectionHeader.new("Layout").show(ctx, @src());
-            try SettingsPages.draw_appearance_layout(ctx, client_settings);
+            try cached_client_section(
+                ctx,
+                "appearance_layout",
+                client_settings,
+                null,
+                sizes.narrow,
+                struct {
+                    fn run(
+                        c: *Context,
+                        cs: *SettingsPages.ClientSettings,
+                        _: ?*i32,
+                        _: bool,
+                    ) Error!void {
+                        try SectionHeader.new("Layout").show(c, @src());
+                        try SettingsPages.draw_appearance_layout(c, cs);
+                    }
+                }.run,
+            );
             return action;
         }
         if (page == .voice and pixel) {
-            try SettingsPages.draw_voice(ctx, client_settings);
+            try cached_client_section(ctx, "voice", client_settings, null, sizes.narrow, struct {
+                fn run(
+                    c: *Context,
+                    cs: *SettingsPages.ClientSettings,
+                    _: ?*i32,
+                    _: bool,
+                ) Error!void {
+                    try SettingsPages.draw_voice(c, cs);
+                }
+            }.run);
             return null;
         }
         if (page == .chat and pixel) {
-            try SettingsPages.draw_chat(ctx, client_settings);
+            try cached_client_section(ctx, "chat", client_settings, null, sizes.narrow, struct {
+                fn run(
+                    c: *Context,
+                    cs: *SettingsPages.ClientSettings,
+                    _: ?*i32,
+                    _: bool,
+                ) Error!void {
+                    try SettingsPages.draw_chat(c, cs);
+                }
+            }.run);
             if (main_session and page_has_schema_rows(palette, page)) {
                 return window.schema_rows(ctx, palette, status, page);
             }
@@ -1262,10 +1339,42 @@ pub const Window = struct {
         }
         if (!main_session) {
             if (page == .general and pixel) {
-                try SettingsPages.draw_general(ctx, client_settings);
+                try cached_client_section(
+                    ctx,
+                    "general_offline",
+                    client_settings,
+                    null,
+                    sizes.narrow,
+                    struct {
+                        fn run(
+                            c: *Context,
+                            cs: *SettingsPages.ClientSettings,
+                            _: ?*i32,
+                            _: bool,
+                        ) Error!void {
+                            try SettingsPages.draw_general(c, cs);
+                        }
+                    }.run,
+                );
                 try window.draw_general_thinking(ctx, sizes.narrow);
             } else if (page == .security and pixel) {
-                try SettingsPages.draw_security_local(ctx, client_settings);
+                try cached_client_section(
+                    ctx,
+                    "security_offline",
+                    client_settings,
+                    null,
+                    sizes.narrow,
+                    struct {
+                        fn run(
+                            c: *Context,
+                            cs: *SettingsPages.ClientSettings,
+                            _: ?*i32,
+                            _: bool,
+                        ) Error!void {
+                            try SettingsPages.draw_security_local(c, cs);
+                        }
+                    }.run,
+                );
             }
             const note = switch (page) {
                 // src/i18n/i18n.odin:2050
@@ -1286,7 +1395,23 @@ pub const Window = struct {
             .general => blk: {
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
                 if (pixel) {
-                    try SettingsPages.draw_general(ctx, client_settings);
+                    try cached_client_section(
+                        ctx,
+                        "general_online",
+                        client_settings,
+                        null,
+                        sizes.narrow,
+                        struct {
+                            fn run(
+                                c: *Context,
+                                cs: *SettingsPages.ClientSettings,
+                                _: ?*i32,
+                                _: bool,
+                            ) Error!void {
+                                try SettingsPages.draw_general(c, cs);
+                            }
+                        }.run,
+                    );
                     // The host's thinking row above is the General row when the schema has it.
                     if (palette.schema.find("thinking") == null) {
                         try window.draw_general_thinking(ctx, sizes.narrow);
@@ -1303,7 +1428,23 @@ pub const Window = struct {
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
                 const has_project = subagent_opts.project_root.len > 0 or main_session;
                 const sb_edit = try sandbox_view.draw(ctx, has_project, main_session);
-                if (pixel) try SettingsPages.draw_security_local(ctx, client_settings);
+                if (pixel) try cached_client_section(
+                    ctx,
+                    "security_online",
+                    client_settings,
+                    null,
+                    sizes.narrow,
+                    struct {
+                        fn run(
+                            c: *Context,
+                            cs: *SettingsPages.ClientSettings,
+                            _: ?*i32,
+                            _: bool,
+                        ) Error!void {
+                            try SettingsPages.draw_security_local(c, cs);
+                        }
+                    }.run,
+                );
                 if (sb_edit) |edit| break :blk @as(?Action, .{ .chosen = .{ .sandbox = edit } });
                 break :blk schema_action;
             },

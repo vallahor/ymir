@@ -34,11 +34,12 @@ const NONE_U16: u16 = std.math.maxInt(u16);
 const ROOT_NODE: u32 = 0;
 const ROOT_ID_PATH: u64 = 0x594d_5549_524f_4f54; // "YMUIROOT"
 
-pub const NodeKind = enum(u2) {
+pub const NodeKind = enum(u3) {
     root,
     container,
     text,
     view_marker,
+    subtree_marker,
 };
 
 const NodeFlags = bitpack struct(u16) {
@@ -52,7 +53,8 @@ const NodeFlags = bitpack struct(u16) {
     has_fast_text: bool = false,
     text_wrap: u2 = 0,
     text_align: u2 = 0,
-    _pad: u3 = 0,
+    has_rec_hook: bool = false,
+    _pad: u1 = 0,
 };
 
 const Node = struct {
@@ -115,6 +117,7 @@ const FloatRecord = struct {
 
 const OpenFrame = struct {
     node_idx: u32,
+    id_path: u64 = 0,
     child_slots_start: u32,
     layout: layout_types.LayoutConfig,
     aspect_ratio: f32,
@@ -355,6 +358,7 @@ pub const LeviFrame = struct {
         };
         self.open_stack[0] = .{
             .node_idx = ROOT_NODE,
+            .id_path = ROOT_ID_PATH,
             .child_slots_start = 0,
             .layout = root_layout,
             .aspect_ratio = 0,
@@ -553,11 +557,13 @@ pub const LeviFrame = struct {
         const parent_def_h = if (is_floating) true else parent_frame.definite_h;
         const definite_w = w_type == .fixed or
             (parent_def_w and (w_type == .grow or w_type == .percent));
+        const id_path = node_id_path(id, parent_frame.id_path, self.nodes[parent_idx].child_count);
         const definite_h = h_type == .fixed or
             (parent_def_h and (h_type == .grow or h_type == .percent));
 
         self.open_stack[self.open_depth] = .{
             .node_idx = node_idx,
+            .id_path = id_path,
             .child_slots_start = self.slot_stack_len,
             .layout = decl.layout,
             .aspect_ratio = decl.aspect_ratio.aspect_ratio,
@@ -629,7 +635,7 @@ pub const LeviFrame = struct {
             parent_info,
             null,
         );
-        const slot = self.store.acquire_node(@backingInt(node.id), style, child_slots) catch {
+        const slot = self.store.acquire_node(frame.id_path, style, child_slots) catch {
             self.fail(ctx, .hash_map_capacity_exceeded, "Levi LayoutStore capacity exceeded");
             self.slot_stack_len = frame.child_slots_start;
             return;
@@ -683,6 +689,7 @@ pub const LeviFrame = struct {
         const data = ctx.data.items[@backingInt(data_index)];
         const bytes = ctx.text.items[span.start .. span.start + span.len];
         const is_icon = data.icon != .none and ctx.metrics.unit == .pixel;
+        const id_path = node_id_path(id, parent_frame.id_path, self.nodes[parent_idx].child_count);
 
         var style: levi.Style = .{
             .display = .flex,
@@ -695,6 +702,8 @@ pub const LeviFrame = struct {
             .flex_basis = .auto,
         };
         var measure_key: levi.MeasureKey = .{};
+        const scale = self.env.scale_factor;
+        const l1_on = self.store.l1_cache_enabled;
 
         if (is_icon) {
             const side = data.icon_size.pixels(data.icon) * ctx.metrics.line / 20;
@@ -708,36 +717,68 @@ pub const LeviFrame = struct {
             style.width = .{ .px = 0 };
             style.height = .{ .px = lh };
         } else if (config.wrap_mode == .none) {
-            var sz: Size = if (ctx.measure) |m|
-                m.label(.{ .role = data.role, .style = data.type_style }, bytes)
-            else
-                .{ .width = 0, .height = 0 };
-            if (ctx.metrics.density > 0 and data.text_width == .label) {
-                sz.width = ctx.metrics.text_width(sz.width);
-            }
+            const content_hash = std.hash.Wyhash.hash(@as(u64, bytes.len), bytes);
+            const font_key = pack_font_key(data, config.wrap_mode, config.text_alignment) |
+                PRE_MEASURE_FLAG;
+            const mkey = make_pre_measure_key(id_path, content_hash, font_key, scale);
+            const sz: Size = if (l1_on)
+                if (self.store.measure_cache.lookup(mkey)) |hit|
+                    .{ .width = hit.width, .height = hit.height }
+                else blk: {
+                    var measured: Size = if (ctx.measure) |m|
+                        m.label(.{ .role = data.role, .style = data.type_style }, bytes)
+                    else
+                        .{ .width = 0, .height = 0 };
+                    if (ctx.metrics.density > 0 and data.text_width == .label) {
+                        measured.width = ctx.metrics.text_width(measured.width);
+                    }
+                    self.store.measure_cache.insert(mkey, .{
+                        .width = measured.width,
+                        .height = measured.height,
+                        .min_content_width = measured.width,
+                        .max_content_width = measured.width,
+                    });
+                    break :blk measured;
+                }
+            else blk: {
+                var measured: Size = if (ctx.measure) |m|
+                    m.label(.{ .role = data.role, .style = data.type_style }, bytes)
+                else
+                    .{ .width = 0, .height = 0 };
+                if (ctx.metrics.density > 0 and data.text_width == .label) {
+                    measured.width = ctx.metrics.text_width(measured.width);
+                }
+                break :blk measured;
+            };
             style.width = .{ .px = sz.width };
             style.height = .{ .px = sz.height };
         } else if (config.wrap_mode == .newlines) {
-            if (ctx.measure) |m| {
-                const kind: metrics.LabelType = .{
-                    .role = data.role,
-                    .style = data.type_style,
-                };
-                const line_h = measure_line_height(m, kind, ctx.metrics);
-                var max_w: f32 = 0;
-                var lines: u32 = 0;
-                var pos: usize = 0;
-                while (pos <= bytes.len) {
-                    const nl = std.mem.findScalarPos(u8, bytes, pos, '\n') orelse bytes.len;
-                    const seg = bytes[pos..nl];
-                    const w = measure_segment_width(ctx, m, kind, data, seg, false);
-                    if (w > max_w) max_w = w;
-                    lines += 1;
-                    if (nl == bytes.len) break;
-                    pos = nl + 1;
+            const content_hash = std.hash.Wyhash.hash(@as(u64, bytes.len), bytes);
+            const font_key = pack_font_key(data, config.wrap_mode, config.text_alignment) |
+                PRE_MEASURE_FLAG;
+            const mkey = make_pre_measure_key(id_path, content_hash, font_key, scale);
+            if (l1_on) {
+                if (self.store.measure_cache.lookup(mkey)) |hit| {
+                    style.width = .{ .px = hit.width };
+                    style.height = .{ .px = hit.height };
+                } else if (ctx.measure) |m| {
+                    const sz = measure_newlines_size(ctx, m, data, bytes);
+                    self.store.measure_cache.insert(mkey, .{
+                        .width = sz.width,
+                        .height = sz.height,
+                        .min_content_width = sz.width,
+                        .max_content_width = sz.width,
+                    });
+                    style.width = .{ .px = sz.width };
+                    style.height = .{ .px = sz.height };
+                } else {
+                    style.width = .{ .px = 0 };
+                    style.height = .{ .px = 0 };
                 }
-                style.width = .{ .px = max_w };
-                style.height = .{ .px = line_h * @as(f32, @floatFromInt(lines)) };
+            } else if (ctx.measure) |m| {
+                const sz = measure_newlines_size(ctx, m, data, bytes);
+                style.width = .{ .px = sz.width };
+                style.height = .{ .px = sz.height };
             } else {
                 style.width = .{ .px = 0 };
                 style.height = .{ .px = 0 };
@@ -749,21 +790,54 @@ pub const LeviFrame = struct {
 
             const has_nl = std.mem.findScalar(u8, bytes, '\n') != null;
             const has_sp = std.mem.findScalar(u8, bytes, ' ') != null;
+            const content_hash = std.hash.Wyhash.hash(@as(u64, bytes.len), bytes);
+            const base_font_key = pack_font_key(data, config.wrap_mode, config.text_alignment);
 
             if (!has_nl and !has_sp) {
-                // Single unbreakable word: never wraps; avoid measure_callback and Wyhash.
-                const kind: metrics.LabelType = .{
-                    .role = data.role,
-                    .style = data.type_style,
+                const mkey = make_pre_measure_key(
+                    id_path,
+                    content_hash,
+                    base_font_key | PRE_MEASURE_FLAG,
+                    scale,
+                );
+                const sz: Size = if (l1_on)
+                    if (self.store.measure_cache.lookup(mkey)) |hit|
+                        .{ .width = hit.width, .height = hit.height }
+                    else blk: {
+                        const kind: metrics.LabelType = .{
+                            .role = data.role,
+                            .style = data.type_style,
+                        };
+                        const measured: Size = if (ctx.measure) |m| m_blk: {
+                            const line_h = measure_line_height(m, kind, ctx.metrics);
+                            const w = if (m.para_advances(kind, bytes)) |xs|
+                                xs_width(xs, 0, bytes.len)
+                            else
+                                m.label(kind, bytes).width;
+                            break :m_blk .{ .width = w, .height = line_h };
+                        } else .{ .width = 0, .height = 0 };
+                        self.store.measure_cache.insert(mkey, .{
+                            .width = measured.width,
+                            .height = measured.height,
+                            .min_content_width = measured.width,
+                            .max_content_width = measured.width,
+                        });
+                        break :blk measured;
+                    }
+                else blk: {
+                    const kind: metrics.LabelType = .{
+                        .role = data.role,
+                        .style = data.type_style,
+                    };
+                    break :blk if (ctx.measure) |m| m_blk: {
+                        const line_h = measure_line_height(m, kind, ctx.metrics);
+                        const w = if (m.para_advances(kind, bytes)) |xs|
+                            xs_width(xs, 0, bytes.len)
+                        else
+                            m.label(kind, bytes).width;
+                        break :m_blk .{ .width = w, .height = line_h };
+                    } else .{ .width = 0, .height = 0 };
                 };
-                const sz: Size = if (ctx.measure) |m| blk: {
-                    const line_h = measure_line_height(m, kind, ctx.metrics);
-                    const w = if (m.para_advances(kind, bytes)) |xs|
-                        xs_width(xs, 0, bytes.len)
-                    else
-                        m.label(kind, bytes).width;
-                    break :blk .{ .width = w, .height = line_h };
-                } else .{ .width = 0, .height = 0 };
                 style.width = .{ .px = sz.width };
                 style.height = .{ .px = sz.height };
                 self.nodes[node_idx].text_w = sz.width;
@@ -772,58 +846,80 @@ pub const LeviFrame = struct {
                 const wrap_none: u2 = @intCast(@backingInt(layout_types.TextWrapMode.none));
                 self.nodes[node_idx].flags.text_wrap = wrap_none;
             } else {
-                // Pre-warm ParaCache outside solve() and cache fast single-paragraph metrics.
-                if (ctx.measure) |m| {
+                if (!has_nl) {
+                    const pre_key = make_pre_measure_key(
+                        id_path,
+                        content_hash,
+                        base_font_key | PRE_MEASURE_FLAG,
+                        scale,
+                    );
+                    if (l1_on) {
+                        if (self.store.measure_cache.lookup(pre_key)) |hit| {
+                            self.nodes[node_idx].text_w = hit.max_content_width;
+                            self.nodes[node_idx].text_min_w = hit.min_content_width;
+                            self.nodes[node_idx].text_line_h = hit.height;
+                            self.nodes[node_idx].text_min_lines = @intFromFloat(hit.first_baseline);
+                            self.nodes[node_idx].flags.has_fast_text = true;
+                        } else if (ctx.measure) |m| {
+                            const kind: metrics.LabelType = .{
+                                .role = data.role,
+                                .style = data.type_style,
+                            };
+                            if (m.para_advances(kind, bytes)) |xs| {
+                                const fast = compute_fast_para_metrics(ctx, m, kind, bytes, xs);
+                                self.nodes[node_idx].text_w = fast.total_w;
+                                self.nodes[node_idx].text_min_w = fast.min_w;
+                                self.nodes[node_idx].text_line_h = fast.line_h;
+                                self.nodes[node_idx].text_min_lines = fast.word_lines;
+                                self.nodes[node_idx].flags.has_fast_text = true;
+                                self.store.measure_cache.insert(pre_key, .{
+                                    .width = fast.total_w,
+                                    .height = fast.line_h,
+                                    .min_content_width = fast.min_w,
+                                    .max_content_width = fast.total_w,
+                                    .first_baseline = @floatFromInt(fast.word_lines),
+                                });
+                            }
+                        }
+                    } else if (ctx.measure) |m| {
+                        const kind: metrics.LabelType = .{
+                            .role = data.role,
+                            .style = data.type_style,
+                        };
+                        if (m.para_advances(kind, bytes)) |xs| {
+                            const fast = compute_fast_para_metrics(ctx, m, kind, bytes, xs);
+                            self.nodes[node_idx].text_w = fast.total_w;
+                            self.nodes[node_idx].text_min_w = fast.min_w;
+                            self.nodes[node_idx].text_line_h = fast.line_h;
+                            self.nodes[node_idx].text_min_lines = fast.word_lines;
+                            self.nodes[node_idx].flags.has_fast_text = true;
+                        }
+                    }
+                } else if (ctx.measure) |m| {
                     const kind: metrics.LabelType = .{
                         .role = data.role,
                         .style = data.type_style,
                     };
-                    if (!has_nl) {
-                        if (m.para_advances(kind, bytes)) |xs| {
-                            const line_h = measure_line_height(m, kind, ctx.metrics);
-                            const total_w = xs_width(xs, 0, bytes.len);
-                            var min_w: f32 = 0;
-                            var word_lines: u32 = 0;
-                            var pos: usize = 0;
-                            while (pos < bytes.len) {
-                                const w_start = pos;
-                                while (pos < bytes.len and bytes[pos] == ' ') pos += 1;
-                                while (pos < bytes.len and bytes[pos] != ' ') pos += 1;
-                                const ww = xs_width(xs, w_start, pos);
-                                if (ww > min_w) min_w = ww;
-                                word_lines += 1;
-                                if (pos < bytes.len and bytes[pos] == ' ') pos += 1;
-                            }
-                            self.nodes[node_idx].text_w = total_w;
-                            self.nodes[node_idx].text_min_w = min_w;
-                            self.nodes[node_idx].text_line_h = line_h;
-                            self.nodes[node_idx].text_min_lines = word_lines;
-                            self.nodes[node_idx].flags.has_fast_text = true;
+                    var p_start: usize = 0;
+                    while (p_start <= bytes.len) {
+                        const p_end = std.mem.findScalarPos(u8, bytes, p_start, '\n') orelse
+                            bytes.len;
+                        if (p_end > p_start) {
+                            _ = m.para_advances(kind, bytes[p_start..p_end]);
                         }
-                    } else {
-                        var p_start: usize = 0;
-                        while (p_start <= bytes.len) {
-                            const p_end = std.mem.findScalarPos(u8, bytes, p_start, '\n') orelse
-                                bytes.len;
-                            if (p_end > p_start) {
-                                _ = m.para_advances(kind, bytes[p_start..p_end]);
-                            }
-                            if (p_end == bytes.len) break;
-                            p_start = p_end + 1;
-                        }
+                        if (p_end == bytes.len) break;
+                        p_start = p_end + 1;
                     }
                 }
-                const content_hash = std.hash.Wyhash.hash(@as(u64, bytes.len), bytes);
-                const font_key = pack_font_key(data, config.wrap_mode, config.text_alignment);
                 measure_key = .{
                     .id = @backingInt(id),
                     .content_version = content_hash,
-                    .font_key = font_key,
+                    .font_key = base_font_key,
                 };
             }
         }
 
-        const slot = self.store.acquire_leaf(@backingInt(id), style, measure_key) catch {
+        const slot = self.store.acquire_leaf(id_path, style, measure_key) catch {
             self.fail(ctx, .hash_map_capacity_exceeded, "Levi LayoutStore leaf capacity exceeded");
             return;
         };
@@ -886,6 +982,91 @@ pub const LeviFrame = struct {
         self.nodes[node_idx].slot = slot;
         self.slot_stack[self.slot_stack_len] = slot;
         self.slot_stack_len += 1;
+    }
+
+    /// Inserts a pinned Layer 3 subtree replay proxy leaf with exact cached geometry.
+    pub fn open_subtree_marker(
+        self: *LeviFrame,
+        ctx: *Context,
+        marker_id: Id,
+        replay_idx: u16,
+        width: f32,
+        height: f32,
+        margin: ?[4]f32,
+    ) u32 {
+        if (self.nodes_len >= self.nodes.len or self.slot_stack_len >= self.slot_stack.len) {
+            self.fail(ctx, .elements_capacity_exceeded, "Levi subtree marker capacity exceeded");
+            return NONE;
+        }
+        const parent_frame = &self.open_stack[self.open_depth - 1];
+        const parent_idx = parent_frame.node_idx;
+        const node_idx = self.nodes_len;
+        self.nodes_len += 1;
+
+        self.nodes[node_idx] = .{
+            .id = marker_id,
+            .parent_node = parent_idx,
+            .extra_idx = replay_idx,
+            .flags = .{ .kind = .subtree_marker },
+        };
+        self.append_child(parent_idx, node_idx);
+        self.node_short_ids[node_idx] = 0;
+
+        var style: levi.Style = .{
+            .display = .flex,
+            .width = .{ .px = width },
+            .height = .{ .px = height },
+            .min_width = .{ .px = width },
+            .max_width = .{ .px = width },
+            .min_height = .{ .px = height },
+            .max_height = .{ .px = height },
+            .flex_grow = 0,
+            .flex_shrink = 0,
+            .flex_basis = if (parent_frame.is_row) .{ .px = width } else .{ .px = height },
+            .align_self = .flex_start,
+            .justify_self = .flex_start,
+        };
+        if (margin) |m| {
+            style.margin = .{
+                .left = .{ .px = m[0] },
+                .top = .{ .px = m[1] },
+                .right = .{ .px = m[2] },
+                .bottom = .{ .px = m[3] },
+            };
+        }
+        const id_path = node_id_path(
+            marker_id,
+            parent_frame.id_path,
+            self.nodes[parent_idx].child_count,
+        );
+        const slot = self.store.acquire_leaf(id_path, style, .{}) catch {
+            self.fail(
+                ctx,
+                .elements_capacity_exceeded,
+                "Levi subtree marker store capacity exceeded",
+            );
+            return NONE;
+        };
+        self.nodes[node_idx].slot = slot;
+        self.slot_stack[self.slot_stack_len] = slot;
+        self.slot_stack_len += 1;
+        return node_idx;
+    }
+
+    pub inline fn current_open_node(self: *const LeviFrame) u32 {
+        return self.open_stack[self.open_depth - 1].node_idx;
+    }
+
+    pub inline fn node_parent(self: *const LeviFrame, node_idx: u32) u32 {
+        return self.nodes[node_idx].parent_node;
+    }
+
+    pub inline fn node_rect(self: *const LeviFrame, node_idx: u32) Rect {
+        return self.node_rects[node_idx];
+    }
+
+    pub inline fn mark_record_hook(self: *LeviFrame, node_idx: u32) void {
+        self.nodes[node_idx].flags.has_rec_hook = true;
     }
 
     /// Runs Levi's iterative solver on the main tree and all floating roots, populates final
@@ -1171,15 +1352,47 @@ pub const LeviFrame = struct {
 
             if (!frame.entered) {
                 frame.entered = true;
+                if (node.flags.has_rec_hook) {
+                    ctx.subtrees.on_emit_enter(
+                        frame.node_idx,
+                        @intCast(ctx.commands.items.len),
+                        frame.clip_rect,
+                    );
+                }
                 switch (node.kind()) {
                     .root => {},
                     .view_marker => {
                         _ = try view.draw_marker_slot(ctx, node.view_slot);
+                        if (node.flags.has_rec_hook) {
+                            ctx.subtrees.on_emit_exit(
+                                frame.node_idx,
+                                @intCast(ctx.commands.items.len),
+                            );
+                        }
+                        sp -= 1;
+                        continue;
+                    },
+                    .subtree_marker => {
+                        if (node.extra_idx != NONE_U16) {
+                            try ctx.subtrees.emit_replay(ctx, node.extra_idx, frame.clip_rect);
+                        }
+                        if (node.flags.has_rec_hook) {
+                            ctx.subtrees.on_emit_exit(
+                                frame.node_idx,
+                                @intCast(ctx.commands.items.len),
+                            );
+                        }
                         sp -= 1;
                         continue;
                     },
                     .text => {
                         try self.emit_text(ctx, frame.node_idx, z, frame.clip_rect);
+                        if (node.flags.has_rec_hook) {
+                            ctx.subtrees.on_emit_exit(
+                                frame.node_idx,
+                                @intCast(ctx.commands.items.len),
+                            );
+                        }
                         sp -= 1;
                         continue;
                     },
@@ -1424,6 +1637,9 @@ pub const LeviFrame = struct {
                 }
             }
 
+            if (node.flags.has_rec_hook) {
+                ctx.subtrees.on_emit_exit(frame.node_idx, @intCast(ctx.commands.items.len));
+            }
             sp -= 1;
         }
     }
@@ -1598,7 +1814,9 @@ pub const LeviFrame = struct {
                 };
             };
             self.node_rects[root_idx] = rect;
-            if (rnode.id != .none and rnode.kind() != .view_marker) {
+            if (rnode.id != .none and rnode.kind() != .view_marker and
+                rnode.kind() != .subtree_marker)
+            {
                 self.slot_box_put(rnode.slot, rnode.id, rect);
             }
             if (!snapped) {
@@ -1641,7 +1859,9 @@ pub const LeviFrame = struct {
                 };
             };
             self.node_rects[child_idx] = rect;
-            if (cnode.id != .none and cnode.kind() != .view_marker) {
+            if (cnode.id != .none and cnode.kind() != .view_marker and
+                cnode.kind() != .subtree_marker)
+            {
                 self.slot_box_put(cnode.slot, cnode.id, rect);
             }
 
@@ -2013,6 +2233,98 @@ fn pack_font_key(
         (@as(u32, @backingInt(data.text_width)) << 20) |
         (@as(u32, @backingInt(wrap)) << 22) |
         (@as(u32, @backingInt(alignment)) << 24);
+}
+
+const PRE_MEASURE_FLAG: u32 = 0x8000_0000;
+
+inline fn node_id_path(id: Id, parent_path: u64, sibling_ordinal: u32) u64 {
+    if (id != .none) return @backingInt(id);
+    var h = parent_path ^ (@as(u64, sibling_ordinal) *% 0x9e3779b97f4a7c15);
+    h ^= h >> 30;
+    h *%= 0xbf58476d1ce4e5b9;
+    h ^= h >> 27;
+    h *%= 0x94d049bb133111eb;
+    h ^= h >> 31;
+    return if (h == 0) 1 else h;
+}
+
+inline fn make_pre_measure_key(
+    id_path: u64,
+    content_hash: u64,
+    font_key: u32,
+    scale_factor: f32,
+) levi.MeasureCacheKey {
+    return levi.MeasureCacheKey.make(.{
+        .key = .{
+            .id = id_path,
+            .content_version = content_hash,
+            .font_key = font_key,
+        },
+        .known_width = null,
+        .known_height = null,
+        .avail_width = .max_content,
+        .avail_height = .max_content,
+        .run_mode = .compute_size,
+    }, scale_factor);
+}
+
+fn measure_newlines_size(
+    ctx: *const Context,
+    m: context.MeasureText,
+    data: UserData,
+    bytes: []const u8,
+) Size {
+    const kind: metrics.LabelType = .{ .role = data.role, .style = data.type_style };
+    const line_h = measure_line_height(m, kind, ctx.metrics);
+    var max_w: f32 = 0;
+    var lines: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= bytes.len) {
+        const nl = std.mem.findScalarPos(u8, bytes, pos, '\n') orelse bytes.len;
+        const seg = bytes[pos..nl];
+        const w = measure_segment_width(ctx, m, kind, data, seg, false);
+        if (w > max_w) max_w = w;
+        lines += 1;
+        if (nl == bytes.len) break;
+        pos = nl + 1;
+    }
+    return .{ .width = max_w, .height = line_h * @as(f32, @floatFromInt(lines)) };
+}
+
+const FastParaMetrics = struct {
+    total_w: f32,
+    min_w: f32,
+    line_h: f32,
+    word_lines: u32,
+};
+
+fn compute_fast_para_metrics(
+    ctx: *const Context,
+    m: context.MeasureText,
+    kind: metrics.LabelType,
+    bytes: []const u8,
+    xs: []const f32,
+) FastParaMetrics {
+    const line_h = measure_line_height(m, kind, ctx.metrics);
+    const total_w = xs_width(xs, 0, bytes.len);
+    var min_w: f32 = 0;
+    var word_lines: u32 = 0;
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const w_start = pos;
+        while (pos < bytes.len and bytes[pos] == ' ') pos += 1;
+        while (pos < bytes.len and bytes[pos] != ' ') pos += 1;
+        const ww = xs_width(xs, w_start, pos);
+        if (ww > min_w) min_w = ww;
+        word_lines += 1;
+        if (pos < bytes.len and bytes[pos] == ' ') pos += 1;
+    }
+    return .{
+        .total_w = total_w,
+        .min_w = min_w,
+        .line_h = line_h,
+        .word_lines = word_lines,
+    };
 }
 
 fn measure_line_height(

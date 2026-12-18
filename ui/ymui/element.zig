@@ -475,7 +475,10 @@ pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOpt
         result.ring = hit.ring;
         result.activated = hit.activated;
     }
-    const target = ctx.target_of(id) orelse return result;
+    const target = ctx.target_of(id) orelse {
+        ctx.note_unprobed_mount(id);
+        return result;
+    };
     result.target = target;
     if (ctx.take_focus(target)) {
         result.focused = true;

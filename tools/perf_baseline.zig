@@ -47,8 +47,15 @@ const Sample = struct {
     layout_ns: u64,
     frame_ns: u64,
     nodes: u32,
+    solved_nodes: u32,
     commands: u32,
     allocations: u64,
+    l1_hits: u64,
+    l1_misses: u64,
+    l2_hits: u64,
+    l2_misses: u64,
+    l3_hits: u64,
+    l3_misses: u64,
 };
 
 /// The per-frame samples of one scene (fixed arrays: the bench allocates nothing per frame).
@@ -56,8 +63,15 @@ const Samples = struct {
     layout_ns: [FRAMES_MAX]u64 = undefined,
     frame_ns: [FRAMES_MAX]u64 = undefined,
     nodes: u64 = 0,
+    solved_nodes: u64 = 0,
     commands: u64 = 0,
     allocations: u64 = 0,
+    l1_hits: u64 = 0,
+    l1_misses: u64 = 0,
+    l2_hits: u64 = 0,
+    l2_misses: u64 = 0,
+    l3_hits: u64 = 0,
+    l3_misses: u64 = 0,
     len: u32 = 0,
 
     fn add(s: *Samples, sample: Sample) void {
@@ -65,8 +79,15 @@ const Samples = struct {
         s.layout_ns[s.len] = sample.layout_ns;
         s.frame_ns[s.len] = sample.frame_ns;
         s.nodes += sample.nodes;
+        s.solved_nodes += sample.solved_nodes;
         s.commands += sample.commands;
         s.allocations += sample.allocations;
+        s.l1_hits += sample.l1_hits;
+        s.l1_misses += sample.l1_misses;
+        s.l2_hits += sample.l2_hits;
+        s.l2_misses += sample.l2_misses;
+        s.l3_hits += sample.l3_hits;
+        s.l3_misses += sample.l3_misses;
         s.len += 1;
     }
 };
@@ -78,9 +99,19 @@ const Summary = struct {
     frame_p50_us: f64,
     frame_p95_us: f64,
     nodes: f64,
+    solved_nodes: f64,
     commands: f64,
     allocations: f64,
+    l1_hit_pct: f64,
+    l2_hit_pct: f64,
+    l3_hit_pct: f64,
 };
+
+fn hit_rate_pct(hits: u64, misses: u64) f64 {
+    const total = hits + misses;
+    if (total == 0) return 0.0;
+    return 100.0 * @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(total));
+}
 
 fn percentile_us(values: []u64, value_percentile: u32) f64 {
     std.debug.assert(values.len > 0);
@@ -99,8 +130,12 @@ fn summarize(s: *Samples) Summary {
         .frame_p50_us = percentile_us(s.frame_ns[0..s.len], 50),
         .frame_p95_us = percentile_us(s.frame_ns[0..s.len], 95),
         .nodes = @as(f64, @floatFromInt(s.nodes)) / n,
+        .solved_nodes = @as(f64, @floatFromInt(s.solved_nodes)) / n,
         .commands = @as(f64, @floatFromInt(s.commands)) / n,
         .allocations = @as(f64, @floatFromInt(s.allocations)) / n,
+        .l1_hit_pct = hit_rate_pct(s.l1_hits, s.l1_misses),
+        .l2_hit_pct = hit_rate_pct(s.l2_hits, s.l2_misses),
+        .l3_hit_pct = hit_rate_pct(s.l3_hits, s.l3_misses),
     };
 }
 
@@ -118,6 +153,8 @@ const Bench = struct {
     fn frame(bench: *Bench, scene: Scene) !Sample {
         const r = bench.renderer;
         const allocations_before = bench.counter.snapshot().allocations;
+        const levi_before = bench.ctx.levi_stats();
+        const sub_before = bench.ctx.subtree_cache_stats();
         const start = std.Io.Timestamp.now(bench.io, .awake);
         r.observing = true;
         r.sample = .{};
@@ -142,6 +179,8 @@ const Bench = struct {
         try r.end_frame(&built_frame);
         const frame_ns = start.untilNow(bench.io, .awake).toNanoseconds();
         const allocations = bench.counter.snapshot().allocations - allocations_before;
+        const levi_after = bench.ctx.levi_stats();
+        const sub_after = bench.ctx.subtree_cache_stats();
         r.event_list.clear();
         const kept = gui.memory_limits.FRAME_ARENA_KEPT_BYTES;
         _ = bench.frame_arena.reset(.{ .retain_with_limit = kept });
@@ -149,11 +188,17 @@ const Bench = struct {
             .layout_ns = r.sample.ns.get(.layout),
             .frame_ns = @intCast(@max(frame_ns, 0)),
             .nodes = built_frame.layout_nodes,
+            .solved_nodes = levi_after.solved_nodes_last_frame,
             .commands = @intCast(built_frame.commands.len),
             .allocations = allocations,
+            .l1_hits = levi_after.l1_hits -| levi_before.l1_hits,
+            .l1_misses = levi_after.l1_misses -| levi_before.l1_misses,
+            .l2_hits = levi_after.l2_hits -| levi_before.l2_hits,
+            .l2_misses = levi_after.l2_misses -| levi_before.l2_misses,
+            .l3_hits = sub_after.hits -| sub_before.hits,
+            .l3_misses = sub_after.misses -| sub_before.misses,
         };
     }
-
     fn frames(bench: *Bench, scene: Scene, count: u32, samples: ?*Samples) !void {
         for (0..count) |_| {
             const sample = try bench.frame(scene);
@@ -426,8 +471,12 @@ fn git_head(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
 const Report = struct {
     commit: []const u8,
     refresh_hz: f32,
+    unchanged_cold: Summary,
     unchanged: Summary,
     cache_bytes: u64,
+    l1_cache_bytes: usize,
+    l2_cache_bytes: usize,
+    l3_cache_bytes: usize,
     streaming: Summary,
     scroll: Summary,
     flex: Summary,
@@ -445,25 +494,46 @@ const Report = struct {
 };
 
 fn write_row(w: *std.Io.Writer, name: []const u8, s: Summary) !void {
-    try w.print("| {s} | {d} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.0} | {d:.0} | {d:.2} |\n", .{
-        name,
-        s.frames,
-        s.layout_p50_us,
-        s.layout_p95_us,
-        s.frame_p50_us,
-        s.frame_p95_us,
-        s.nodes,
-        s.commands,
-        s.allocations,
-    });
+    try w.print(
+        "| {s} | {d} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.0} | {d:.0} |" ++
+            " {d:.0} | {d:.2} | {d:.0}% / {d:.0}% / {d:.0}% |\n",
+        .{
+            name,
+            s.frames,
+            s.layout_p50_us,
+            s.layout_p95_us,
+            s.frame_p50_us,
+            s.frame_p95_us,
+            s.nodes,
+            s.solved_nodes,
+            s.commands,
+            s.allocations,
+            s.l1_hit_pct,
+            s.l2_hit_pct,
+            s.l3_hit_pct,
+        },
+    );
 }
 
 fn write_report(w: *std.Io.Writer, report: *const Report) !void {
+    const cold_ratio_pct = if (report.unchanged_cold.layout_p50_us > 0)
+        100.0 * report.unchanged.layout_p50_us / report.unchanged_cold.layout_p50_us
+    else
+        0.0;
+    const stream_ratio = if (report.unchanged.layout_p50_us > 0)
+        report.streaming.layout_p50_us / report.unchanged.layout_p50_us
+    else
+        0.0;
+    const wp1_scroll_p50: f64 = 25.9;
+    const scroll_reduction_pct =
+        100.0 * (wp1_scroll_p50 - report.scroll.layout_p50_us) / wp1_scroll_p50;
+
     try w.print(
-        \\# Titan perf baseline (WP1)
+        \\# Titan perf report (WP7 — Four-Layer Caches & Virtualization)
         \\
         \\Generated by `zig build perf_baseline -Dui=gui -Doptimize=ReleaseFast`
-        \\(`tools/perf_baseline.zig`). Compare every later work package with these numbers.
+        \\(`tools/perf_baseline.zig`). Compare against WP1 Clay baseline
+        \\(`docs/metrics/titan-perf-baseline.md`).
         \\
         \\- Commit: `{s}`
         \\- OS / arch: {t} / {t}
@@ -475,13 +545,14 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\## Frame scenes (section 3.5)
         \\
         \\Layout is the Levi layout zone (`LeviFrame.solve`); frame is build + layout + paint +
-        \\composite + flush. Nodes are Levi layout nodes, commands are render commands,
-        \\allocations are heap allocations per frame through the counting allocator.
+        \\composite + flush. Nodes are Levi layout nodes, solved are nodes solved by Levi (excluding
+        \\L2/L3 cache hits), commands are render commands, allocations are heap allocs/frame
+        \\through the counting allocator, and L1/L2/L3 are Measure/Layout/Subtree cache hit rates.
         \\
         \\
     ++ "| Scene | Frames | Layout p50 us | Layout p95 us | Frame p50 us | Frame p95 us |" ++
-        " Nodes/frame | Commands/frame | Allocs/frame |\n" ++
-        \\|---|---|---|---|---|---|---|---|---|
+        " Nodes/frame | Solved/frame | Commands/frame | Allocs/frame | Hit L1 / L2 / L3 |\n" ++
+        \\|---|---|---|---|---|---|---|---|---|---|---|
         \\
     , .{
         report.commit,
@@ -494,7 +565,8 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         TURNS,
         TURNS * 2,
     });
-    try write_row(w, "1000-turn timeline, unchanged frame", report.unchanged);
+    try write_row(w, "1000-turn timeline, unchanged (cold bypass)", report.unchanged_cold);
+    try write_row(w, "1000-turn timeline, unchanged (cached)", report.unchanged);
     try write_row(w, "1000-turn timeline, streaming 2000 tokens", report.streaming);
     try write_row(w, "1000-turn timeline, scroll", report.scroll);
     try write_row(w, "Simple flex containers (100x8)", report.flex);
@@ -502,8 +574,24 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
     try write_row(w, "Gallery", report.gallery);
     try w.print(
         \\
-        \\Cache bytes (live heap after the unchanged scene: timeline store, view and layout
-        \\caches, glyph atlas bookkeeping): {d:.1} MiB.
+        \\## WP7 acceptance checks (section 3.5)
+        \\
+        \\| Check | Target | Measured |
+        \\|---|---|---|
+        \\
+    ++ "| Unchanged frame layout vs cold recompute | <= 10% |" ++
+        " {d:.1}% ({d:.1} us vs {d:.1} us cold) |\n" ++
+        "| Streaming 2000 tokens layout vs idle | <= 1.2x |" ++
+        " {d:.2}x ({d:.1} us vs {d:.1} us idle; {d:.0} solved nodes/frame) |\n" ++
+        "| Scrolling 1000-turn timeline vs WP1 Clay (25.9 / 32.2 us) | >= 30% lower |" ++
+        " {d:.1}% lower ({d:.1} / {d:.1} us) |\n" ++
+        "| Steady-state heap allocations/frame (unchanged / streaming / scroll / settings) |" ++
+        " 0.00 | {d:.2} / {d:.2} / {d:.2} / {d:.2} |\n" ++
+        "| Bounded cache memory (L1 Measure / L2 Levi / L3 Subtree) | Bounded |" ++
+        " {d:.1} KiB / {d:.1} KiB / {d:.1} KiB (total {d:.2} MiB) |\n" ++
+        \\
+        \\Live heap after the unchanged scene (timeline store, view and layout caches, glyph atlas
+        \\bookkeeping): {d:.1} MiB.
         \\
         \\## Process and latency (section 7)
         \\
@@ -524,6 +612,27 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\(`tools/gui_idle.zig`) and `zig build gui_pacing_probe`; this in-process run does not.
         \\
     , .{
+        cold_ratio_pct,
+        report.unchanged.layout_p50_us,
+        report.unchanged_cold.layout_p50_us,
+        stream_ratio,
+        report.streaming.layout_p50_us,
+        report.unchanged.layout_p50_us,
+        report.streaming.solved_nodes,
+        scroll_reduction_pct,
+        report.scroll.layout_p50_us,
+        report.scroll.layout_p95_us,
+        report.unchanged.allocations,
+        report.streaming.allocations,
+        report.scroll.allocations,
+        report.settings.allocations,
+        @as(f64, @floatFromInt(report.l1_cache_bytes)) / 1024.0,
+        @as(f64, @floatFromInt(report.l2_cache_bytes)) / 1024.0,
+        @as(f64, @floatFromInt(report.l3_cache_bytes)) / 1024.0,
+        @as(
+            f64,
+            @floatFromInt(report.l1_cache_bytes + report.l2_cache_bytes + report.l3_cache_bytes),
+        ) / (1024.0 * 1024.0),
         @as(f64, @floatFromInt(report.cache_bytes)) / (1024.0 * 1024.0),
         report.rss_start_mib,
         report.rss_scroll_mib,
@@ -602,15 +711,26 @@ pub fn main(init: std.process.Init) !u8 {
     const samples = try init.gpa.create(Samples);
     defer init.gpa.destroy(samples);
 
-    // 1000-turn timeline, unchanged frames.
+    // 1000-turn timeline, unchanged frames: cold bypass reference vs warm cached.
     try open_session(&bench, &app, "s_large", TURNS, .latin);
     bench.seq = TURNS * 2;
+    ctx.set_cache_bypass(true);
+    try bench.frames(.{ .app = &app }, WARMUP_FRAMES, null);
+    samples.* = .{};
+    try bench.frames(.{ .app = &app }, MEASURED_FRAMES, samples);
+    report.unchanged_cold = summarize(samples);
+
+    ctx.set_cache_bypass(false);
     try bench.frames(.{ .app = &app }, WARMUP_FRAMES, null);
     samples.* = .{};
     try bench.frames(.{ .app = &app }, MEASURED_FRAMES, samples);
     report.unchanged = summarize(samples);
     report.cache_bytes = counter.snapshot().live_bytes;
-
+    const ls = ctx.levi_stats();
+    const ss = ctx.subtree_cache_stats();
+    report.l1_cache_bytes = ls.measure_cache_bytes;
+    report.l2_cache_bytes = ls.total_bytes -| ls.measure_cache_bytes;
+    report.l3_cache_bytes = ss.memory_bytes;
     // Streaming: one token per frame into a running agent message.
     try bench.apply(&app, "s_large", .@"item.started",
         \\{"id":"a_live","kind":"agent_message","status":"running","data":{"text":""}}

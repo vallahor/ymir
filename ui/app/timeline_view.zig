@@ -38,6 +38,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const titan = @import("titan");
 const kit = ymui.components;
 const elements = ymui.elements;
 const Element = elements.Element;
@@ -635,9 +636,127 @@ pub const Choices = struct {
     }
 };
 
+/// Bounded zero-allocation replay cache of `Selection.Run` and skip IDs emitted by Layer 3
+/// cached turns so `selection.input_with_skips` sees exact text runs and chip skips on every frame.
+const TurnSelCache = struct {
+    const SLOTS = 64;
+    const RUNS_CAP = 512;
+    const SKIPS_CAP = 128;
+
+    const Slot = struct {
+        id: ymui.Id = .none,
+        version: u64 = 0,
+        run_start: u16 = 0,
+        run_len: u16 = 0,
+        skip_start: u16 = 0,
+        skip_len: u16 = 0,
+    };
+
+    slots: [SLOTS]Slot = @splat(.{}),
+    runs: [RUNS_CAP]Selection.Run = undefined,
+    skips: [SKIPS_CAP]ymui.Id = undefined,
+    next_slot: u16 = 0,
+    run_cursor: u16 = 0,
+    skip_cursor: u16 = 0,
+
+    fn reset(c: *TurnSelCache) void {
+        c.slots = @splat(.{});
+        c.next_slot = 0;
+        c.run_cursor = 0;
+        c.skip_cursor = 0;
+    }
+
+    fn find(c: *const TurnSelCache, id: ymui.Id, version: u64) ?*const Slot {
+        for (&c.slots) |*s| {
+            if (s.id == id and s.version == version) return s;
+        }
+        return null;
+    }
+
+    fn record(
+        c: *TurnSelCache,
+        id: ymui.Id,
+        version: u64,
+        runs: []const Selection.Run,
+        skips: []const ymui.Id,
+    ) void {
+        if (runs.len > RUNS_CAP / 2 or skips.len > SKIPS_CAP / 2) return;
+        const r_len: u16 = @intCast(runs.len);
+        const s_len: u16 = @intCast(skips.len);
+        if (c.run_cursor + r_len > RUNS_CAP) {
+            c.invalidate_run_range(0, r_len);
+            c.run_cursor = 0;
+        } else {
+            c.invalidate_run_range(c.run_cursor, c.run_cursor + r_len);
+        }
+        if (c.skip_cursor + s_len > SKIPS_CAP) {
+            c.invalidate_skip_range(0, s_len);
+            c.skip_cursor = 0;
+        } else {
+            c.invalidate_skip_range(c.skip_cursor, c.skip_cursor + s_len);
+        }
+        const r_start = c.run_cursor;
+        const s_start = c.skip_cursor;
+        if (r_len > 0) @memcpy(c.runs[r_start..][0..r_len], runs);
+        if (s_len > 0) @memcpy(c.skips[s_start..][0..s_len], skips);
+        c.run_cursor = r_start + r_len;
+        c.skip_cursor = s_start + s_len;
+
+        // Replace existing slot for this id if present, else overwrite oldest FIFO slot.
+        for (&c.slots) |*s| {
+            if (s.id == id) {
+                s.* = .{
+                    .id = id,
+                    .version = version,
+                    .run_start = r_start,
+                    .run_len = r_len,
+                    .skip_start = s_start,
+                    .skip_len = s_len,
+                };
+                return;
+            }
+        }
+        c.slots[c.next_slot] = .{
+            .id = id,
+            .version = version,
+            .run_start = r_start,
+            .run_len = r_len,
+            .skip_start = s_start,
+            .skip_len = s_len,
+        };
+        c.next_slot = (c.next_slot + 1) % SLOTS;
+    }
+
+    fn invalidate_run_range(c: *TurnSelCache, start: u16, end: u16) void {
+        if (start == end) return;
+        for (&c.slots) |*s| {
+            if (s.id == .none or s.run_len == 0) continue;
+            if (s.run_start < end and s.run_start + s.run_len > start) {
+                s.id = .none;
+            }
+        }
+    }
+
+    fn invalidate_skip_range(c: *TurnSelCache, start: u16, end: u16) void {
+        if (start == end) return;
+        for (&c.slots) |*s| {
+            if (s.id == .none or s.skip_len == 0) continue;
+            if (s.skip_start < end and s.skip_start + s.skip_len > start) {
+                s.id = .none;
+            }
+        }
+    }
+
+    fn replay(c: *const TurnSelCache, sel: *Selection, id: ymui.Id, version: u64) void {
+        const s = c.find(id, version) orelse return;
+        for (c.runs[s.run_start..][0..s.run_len]) |r| sel.add_run(r);
+        for (c.skips[s.skip_start..][0..s.skip_len]) |sk| sel.add_skip(sk);
+    }
+};
 pub const View = struct {
     find: Find = .{},
     selection: Selection = .{},
+    turn_sel_cache: TurnSelCache = .{},
     /// This frame's ordered selection ends, read once before the lines draw.
     selected: ?struct { SelectionPosition, SelectionPosition } = null,
     /// The row under the cursor; null: the view follows the end.
@@ -1434,6 +1553,7 @@ pub const View = struct {
         view.has_vbar = false;
         view.vbar_redo_pending = false;
         view.selection.reset();
+        view.turn_sel_cache.reset();
         view.cursor = null;
         view.cursor_id = 0;
         view.cursor_pointed = false;
@@ -1555,6 +1675,7 @@ pub const View = struct {
         view.fold_target_count = 0;
         view.fold_targets_overflow = false;
         view.selection.reset();
+        view.turn_sel_cache.reset();
         view.tool_outs_reset = true;
         view.rich_reset = true;
         // The list stays: the next frame moves its offset by the lines of the new rows.
@@ -6451,6 +6572,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .pixel => ymui.scroll.snap_pixel(view.shift_px, ctx.metrics.density),
     };
     view.fold_target_count = 0;
+    const selecting_or_mouse = view.selection.anchor != null or ctx.pointer_down or blk: {
+        for (ctx.events.items) |ev| {
+            if (ev.data == .mouse) break :blk true;
+        }
+        break :blk false;
+    };
     view.fold_targets_overflow = false;
     var index = window.first;
     while (index < end) : (index += 1) {
@@ -6460,6 +6587,176 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (last_row != line.row) {
             view.stats.rows_drawn += 1;
             view.touch_row_caches(line.row);
+            // Layer 3 subtree cache for finished agent turns (docs/design/levi.md §5.3).
+            if (!cells and row.kind == .agent_message and !entry.empty_message and
+                row.state != .running and reply == null)
+            {
+                const row_next_start = view.line_starts.items[line.row + 1];
+                const turn_end = @min(end, row_next_start);
+                var cacheable_turn = turn_end > index;
+                var check_i = index;
+                while (check_i < turn_end) : (check_i += 1) {
+                    switch (view.line_at(check_i).kind) {
+                        .text, .heading, .list, .quote, .rule, .blank => {},
+                        else => {
+                            cacheable_turn = false;
+                            break;
+                        },
+                    }
+                }
+                if (cacheable_turn) {
+                    const row_rev = timeline.row_revision(row.index);
+                    const row_start_line = view.line_starts.items[line.row];
+                    const rel_first = index - row_start_line;
+                    const vis_count = turn_end - index;
+                    const is_row_end = turn_end == row_next_start;
+                    const has_unseen = timeline_layout.should_draw_unseen(line.row, view.unseen_at);
+                    var hasher = std.hash.Wyhash.init(0x5455_524e_4147_454e);
+                    hasher.update(std.mem.asBytes(&row.index));
+                    hasher.update(std.mem.asBytes(&row_rev));
+                    hasher.update(std.mem.asBytes(&rel_first));
+                    hasher.update(std.mem.asBytes(&vis_count));
+                    hasher.update(std.mem.asBytes(&is_row_end));
+                    hasher.update(std.mem.asBytes(&width));
+                    hasher.update(std.mem.asBytes(&view.width_gen));
+                    hasher.update(std.mem.asBytes(&view.link_epoch));
+                    hasher.update(std.mem.asBytes(&has_unseen));
+                    if (has_unseen) hasher.update(unseen_label);
+                    hasher.update(std.mem.asBytes(&options.tz_offset_s));
+                    if (options.session) |sid| hasher.update(sid);
+                    const option_held = alt_times_shown(view, ctx.now_ms);
+                    hasher.update(std.mem.asBytes(&option_held));
+                    const paths_gen: u32 = if (options.paths) |p| p.generation else 0;
+                    hasher.update(std.mem.asBytes(&paths_gen));
+                    const turn_ver = hasher.final();
+
+                    const turn_cache_id = try ctx.make_id(@src(), .{ .number = row.index });
+                    const TurnArgs = struct {
+                        view: *View,
+                        gpa: Allocator,
+                        timeline: *const Timeline,
+                        row: ymir_client.timeline.RowView,
+                        options: @TypeOf(options),
+                        unseen_label: []const u8,
+                        turn_start: u32,
+                        turn_end: u32,
+                        row_next_start: u32,
+                        shift_width: f32,
+                    };
+                    const TurnBody = struct {
+                        fn run(c: *Context, a: TurnArgs) Error!void {
+                            const group = try c.make_id(@src(), .{ .number = a.row.index });
+                            var body_scope = try kit.Markdown.begin_body(
+                                c,
+                                group,
+                                kit.Markdown.DEFAULT_TAG,
+                            );
+                            var li = a.turn_start;
+                            while (li < a.turn_end) : (li += 1) {
+                                const ln = a.view.line_at(li);
+                                const b = band(a.view, c, li);
+                                const drew_unseen = ln.first and ln.kind != .blank and
+                                    timeline_layout.should_draw_unseen(ln.row, a.view.unseen_at);
+                                if (drew_unseen) {
+                                    _ = try timeline_layout.draw_unseen_divider(c, a.unseen_label);
+                                }
+                                try vertical_gap(
+                                    c,
+                                    @src(),
+                                    li,
+                                    if (drew_unseen)
+                                        @max(0, b.before - c.metrics.line)
+                                    else
+                                        b.before,
+                                );
+                                if (b.body > 0) {
+                                    const fill = fill_of(ln.kind, c);
+                                    const row_id = try c.make_id(@src(), .{ .number = li });
+                                    const row_open = elements.open(c);
+                                    const row_box = div().with_id(row_id).w(.{ .percent = 1 })
+                                        .h(.{ .fixed = b.body })
+                                        .gap(switch (ln.kind) {
+                                            .text, .heading, .list, .quote => .none,
+                                            else => .sm,
+                                        }).bg(fill);
+                                    if (ln.kind == .rule) _ = row_box.items_center();
+                                    const row_tree = try row_open.begin_and_close(c, row_box);
+                                    try draw_line(
+                                        a.view,
+                                        a.gpa,
+                                        c,
+                                        ln,
+                                        a.row,
+                                        a.options,
+                                        false,
+                                        row_id,
+                                        if (a.view.shifted(ln)) a.shift_width else 0,
+                                        thought_time(a.timeline, ln.row),
+                                    );
+                                    row_tree.end(c);
+                                }
+                                const row_end_here = li + 1 == a.row_next_start;
+                                if (row_end_here and b.action > 0) {
+                                    try message_footer(
+                                        a.view,
+                                        a.timeline,
+                                        c,
+                                        a.row,
+                                        group,
+                                        b.action,
+                                        a.options.tz_offset_s,
+                                        a.options.session,
+                                    );
+                                }
+                                if (row_end_here or li + 1 == a.turn_end) {
+                                    body_scope.end(c);
+                                }
+                                try vertical_gap(c, @src(), li, b.after);
+                            }
+                        }
+                    };
+                    const turn_args: TurnArgs = .{
+                        .view = view,
+                        .gpa = gpa,
+                        .timeline = timeline,
+                        .row = row,
+                        .options = options,
+                        .unseen_label = unseen_label,
+                        .turn_start = index,
+                        .turn_end = turn_end,
+                        .row_next_start = row_next_start,
+                        .shift_width = shift_width,
+                    };
+                    if (!selecting_or_mouse and !finding and vis_count <= 24) {
+                        const hits_before = ctx.subtree_cache_stats().frame_hits;
+                        const runs_before = view.selection.count;
+                        const skips_before = view.selection.skip_count;
+                        try titan.cached(ctx, .{
+                            .id = turn_cache_id,
+                            .version = turn_ver,
+                            .constraints = .{
+                                .avail_width = .{ .definite = width },
+                                .avail_height = .max_content,
+                            },
+                        }, TurnBody.run, .{turn_args});
+                        if (ctx.subtree_cache_stats().frame_hits > hits_before) {
+                            view.turn_sel_cache.replay(&view.selection, turn_cache_id, turn_ver);
+                        } else {
+                            view.turn_sel_cache.record(
+                                turn_cache_id,
+                                turn_ver,
+                                view.selection.runs[runs_before..view.selection.count],
+                                view.selection.skips[skips_before..view.selection.skip_count],
+                            );
+                        }
+                    } else {
+                        try TurnBody.run(ctx, turn_args);
+                    }
+                    last_row = line.row;
+                    index = turn_end - 1;
+                    continue;
+                }
+            }
             if (!cells and row.kind == .agent_message and !entry.empty_message) {
                 const group = try ctx.make_id(@src(), .{ .number = row.index });
                 reply = group;
@@ -6496,33 +6793,138 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         rich_scale(ctx)
                 else
                     0;
-                try bubble(
-                    view,
-                    gpa,
-                    options.root,
-                    timeline.row_revision(row.index),
-                    view.marks_of(ctx, row),
-                    ctx,
-                    row,
-                    lines,
-                    @min(width, @max(
-                        bubble_fold_width(ctx, entry),
-                        @min(
-                            width * BUBBLE_FRACTION,
-                            ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
-                                bubble_padding(ctx),
-                        ),
-                    )),
-                    bubble_edge(ctx, line.first),
-                    bottom,
-                    .{
-                        .height = trailing.after - if (last) bottom else 0,
-                        .actions = trailing.user_actions,
-                        .images = if (last and !fold_next) UserImages.of(options) else null,
+                const bubble_w = @min(width, @max(
+                    bubble_fold_width(ctx, entry),
+                    @min(
+                        width * BUBBLE_FRACTION,
+                        ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
+                            bubble_padding(ctx),
+                    ),
+                ));
+                const top_edge = bubble_edge(ctx, line.first);
+                const trail_height = trailing.after - if (last) bottom else 0;
+                const trail_actions = trailing.user_actions;
+                const trail_images = if (last and !fold_next) UserImages.of(options) else null;
+                const row_rev = timeline.row_revision(row.index);
+                if (!selecting_or_mouse and !finding and trail_images == null) {
+                    var hasher = std.hash.Wyhash.init(0x5455_524e_5553_4552);
+                    hasher.update(std.mem.asBytes(&row.index));
+                    hasher.update(std.mem.asBytes(&row_rev));
+                    hasher.update(std.mem.asBytes(&start));
+                    hasher.update(std.mem.asBytes(&offset));
+                    hasher.update(std.mem.asBytes(&last));
+                    hasher.update(std.mem.asBytes(&width));
+                    hasher.update(std.mem.asBytes(&bubble_w));
+                    hasher.update(std.mem.asBytes(&top_edge));
+                    hasher.update(std.mem.asBytes(&bottom));
+                    hasher.update(std.mem.asBytes(&trail_height));
+                    hasher.update(std.mem.asBytes(&trail_actions));
+                    hasher.update(std.mem.asBytes(&options.tz_offset_s));
+                    if (options.session) |sid| hasher.update(sid);
+                    const option_held = alt_times_shown(view, ctx.now_ms);
+                    hasher.update(std.mem.asBytes(&option_held));
+                    const paths_gen: u32 = if (options.paths) |p| p.generation else 0;
+                    hasher.update(std.mem.asBytes(&paths_gen));
+                    const user_ver = hasher.final();
+                    const user_cache_id = try ctx.make_id(@src(), .{ .number = row.index });
+                    const UserBubbleArgs = struct {
+                        view: *View,
+                        gpa: Allocator,
+                        root: []const u8,
+                        rev: u32,
+                        marks: Marks,
+                        row: RowView,
+                        lines: []const Line,
+                        bubble_w: f32,
+                        top_edge: f32,
+                        bottom: f32,
+                        trail_height: f32,
+                        trail_actions: bool,
+                        tz_offset_s: ?i64,
+                        session: ?[]const u8,
+                    };
+                    const UserBubbleBody = struct {
+                        fn run(c: *Context, a: UserBubbleArgs) Error!void {
+                            try bubble(
+                                a.view,
+                                a.gpa,
+                                a.root,
+                                a.rev,
+                                a.marks,
+                                c,
+                                a.row,
+                                a.lines,
+                                a.bubble_w,
+                                a.top_edge,
+                                a.bottom,
+                                .{
+                                    .height = a.trail_height,
+                                    .actions = a.trail_actions,
+                                    .images = null,
+                                    .tz_offset_s = a.tz_offset_s,
+                                    .session = a.session,
+                                },
+                            );
+                        }
+                    };
+                    const hits_before = ctx.subtree_cache_stats().frame_hits;
+                    const runs_before = view.selection.count;
+                    const skips_before = view.selection.skip_count;
+                    try titan.cached(ctx, .{
+                        .id = user_cache_id,
+                        .version = user_ver,
+                        .constraints = .{
+                            .avail_width = .{ .definite = width },
+                            .avail_height = .max_content,
+                        },
+                    }, UserBubbleBody.run, .{UserBubbleArgs{
+                        .view = view,
+                        .gpa = gpa,
+                        .root = options.root,
+                        .rev = row_rev,
+                        .marks = view.marks_of(ctx, row),
+                        .row = row,
+                        .lines = lines,
+                        .bubble_w = bubble_w,
+                        .top_edge = top_edge,
+                        .bottom = bottom,
+                        .trail_height = trail_height,
+                        .trail_actions = trail_actions,
                         .tz_offset_s = options.tz_offset_s,
                         .session = options.session,
-                    },
-                );
+                    }});
+                    if (ctx.subtree_cache_stats().frame_hits > hits_before) {
+                        view.turn_sel_cache.replay(&view.selection, user_cache_id, user_ver);
+                    } else {
+                        view.turn_sel_cache.record(
+                            user_cache_id,
+                            user_ver,
+                            view.selection.runs[runs_before..view.selection.count],
+                            view.selection.skips[skips_before..view.selection.skip_count],
+                        );
+                    }
+                } else {
+                    try bubble(
+                        view,
+                        gpa,
+                        options.root,
+                        row_rev,
+                        view.marks_of(ctx, row),
+                        ctx,
+                        row,
+                        lines,
+                        bubble_w,
+                        top_edge,
+                        bottom,
+                        .{
+                            .height = trail_height,
+                            .actions = trail_actions,
+                            .images = trail_images,
+                            .tz_offset_s = options.tz_offset_s,
+                            .session = options.session,
+                        },
+                    );
+                }
             }
             index += offset - start - 1;
             continue;

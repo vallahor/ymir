@@ -44,13 +44,13 @@ pub const SlotMeta = extern struct {
     /// Bit 29: DIRTY; Bit 30: MUTATED_THIS_FRAME; Bit 31: DISPLAY_NONE.
     len_and_flags: u32 = 0,
 
-    pub const LEN_MASK: u32 = 0x07FF_FFFF;
+    pub const LEN_MASK: u32 = 0x03FF_FFFF;
+    pub const FLAG_DESCENDANT_DIRTY: u32 = 1 << 26;
     pub const FLAG_ESCAPING_OOF: u32 = 1 << 27;
     pub const FLAG_HAS_MEASURE: u32 = 1 << 28;
     pub const FLAG_DIRTY: u32 = 1 << 29;
     pub const FLAG_MUTATED: u32 = 1 << 30;
     pub const FLAG_DISPLAY_NONE: u32 = 1 << 31;
-
     pub inline fn child_len(self: SlotMeta) u32 {
         return self.len_and_flags & LEN_MASK;
     }
@@ -74,6 +74,10 @@ pub const SlotMeta = extern struct {
 
     pub inline fn is_dirty(self: SlotMeta) bool {
         return self.has_flag(FLAG_DIRTY);
+    }
+
+    pub inline fn has_descendant_dirty(self: SlotMeta) bool {
+        return self.has_flag(FLAG_DESCENDANT_DIRTY);
     }
 
     pub inline fn is_mutated(self: SlotMeta) bool {
@@ -152,6 +156,43 @@ pub const AvailableSpace = union(enum(u2)) {
             .min_content => .min_content,
             .max_content => .max_content,
         };
+    }
+};
+
+/// Definite sizing constraints passed to Layer 3 subtree cache keys (docs/design/levi.md §5.3).
+pub const Constraints = struct {
+    avail_width: AvailableSpace = .max_content,
+    avail_height: AvailableSpace = .max_content,
+    known_width: ?f32 = null,
+    known_height: ?f32 = null,
+
+    pub fn eql(a: Constraints, b: Constraints) bool {
+        return avail_eql(a.avail_width, b.avail_width) and
+            avail_eql(a.avail_height, b.avail_height) and
+            opt_f32_eql(a.known_width, b.known_width) and
+            opt_f32_eql(a.known_height, b.known_height);
+    }
+
+    fn avail_eql(a: AvailableSpace, b: AvailableSpace) bool {
+        return switch (a) {
+            .min_content => b == .min_content,
+            .max_content => b == .max_content,
+            .definite => |va| switch (b) {
+                .definite => |vb| canonical_f32_bits(va) == canonical_f32_bits(vb),
+                else => false,
+            },
+        };
+    }
+
+    fn opt_f32_eql(a: ?f32, b: ?f32) bool {
+        if (a) |va| {
+            const vb = b orelse return false;
+            return canonical_f32_bits(va) == canonical_f32_bits(vb);
+        }
+        return b == null;
+    }
+    inline fn canonical_f32_bits(v: f32) u32 {
+        return if (v == 0.0) 0 else @bitCast(v);
     }
 };
 
@@ -1291,9 +1332,14 @@ pub const LayoutStore = struct {
     last_measure_gen: u32 = 0,
 
     cache_enabled: bool = true,
+    l1_cache_enabled: bool = true,
+    l2_cache_enabled: bool = true,
     solved_nodes_last_frame: u32 = 0,
     l2_hits: u64 = 0,
     l2_misses: u64 = 0,
+    dirty_boundaries: [16]SlotId = @splat(.none),
+    dirty_boundary_len: u8 = 0,
+    dirty_boundary_overflow: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, cfg: StoreConfig) std.mem.Allocator.Error!LayoutStore {
         const cap = cfg.slot_capacity;
@@ -1420,6 +1466,15 @@ pub const LayoutStore = struct {
 
     pub fn set_cache_enabled(self: *LayoutStore, enabled: bool) void {
         self.cache_enabled = enabled;
+        self.l1_cache_enabled = enabled;
+        self.l2_cache_enabled = enabled;
+    }
+
+    /// Independently toggles Layer 1 (MeasureCache) and Layer 2 (NodeCache) for oracle testing.
+    pub fn set_cache_layers(self: *LayoutStore, l1: bool, l2: bool) void {
+        self.l1_cache_enabled = l1;
+        self.l2_cache_enabled = l2;
+        self.cache_enabled = l1 and l2;
     }
 
     /// Starts a new frame with ZERO allocations.
@@ -1430,14 +1485,17 @@ pub const LayoutStore = struct {
         const env_changed = self.last_scale_factor != env.scale_factor or
             self.last_rem_px != env.rem_px or
             self.last_measure_gen != measure_gen;
-        if (env_changed or !self.cache_enabled) {
+        if (env_changed or !self.l1_cache_enabled) {
             self.measure_cache.clear();
+        }
+        if (env_changed or !self.l2_cache_enabled) {
             self.invalidate_all_node_caches();
+        }
+        if (env_changed) {
             self.last_scale_factor = env.scale_factor;
             self.last_rem_px = env.rem_px;
             self.last_measure_gen = measure_gen;
         }
-
         const tmp = self.prev_children;
         self.prev_children = self.curr_children;
         self.curr_children = tmp;
@@ -1446,6 +1504,8 @@ pub const LayoutStore = struct {
         self.scopes.reset_frame_cursors();
         self.scratch.reset();
         self.solved_nodes_last_frame = 0;
+        self.dirty_boundary_len = 0;
+        self.dirty_boundary_overflow = false;
     }
 
     pub fn invalidate_all_node_caches(self: *LayoutStore) void {
@@ -1520,35 +1580,38 @@ pub const LayoutStore = struct {
         }
 
         const packed_s = st.pack(style);
-        var mutated = is_new;
+        var own_mutated = is_new;
 
         if (!is_new) {
             const old_meta = self.meta[s_idx];
             const old_len = old_meta.child_len();
             if (old_len != child_len_u32) {
-                mutated = true;
+                own_mutated = true;
             } else if (child_len_u32 > 0) {
                 const os = old_meta.child_start;
                 const old_slice = self.prev_children[os .. os + old_len];
                 if (!std.mem.eql(SlotId, old_slice, children)) {
-                    mutated = true;
+                    own_mutated = true;
                 }
             }
-            if (!mutated and !self.measure_keys[s_idx].eql(measure_key)) {
-                mutated = true;
+            if (!own_mutated and !self.measure_keys[s_idx].eql(measure_key)) {
+                own_mutated = true;
             }
-            if (!mutated and !self.style_matches(s_idx, packed_s, style)) {
-                mutated = true;
+            if (!own_mutated and !self.style_matches(s_idx, packed_s, style)) {
+                own_mutated = true;
             }
         }
 
-        // Propagate child mutations and escaping OOF flags upward.
+        // Propagate child mutations, contained descendant-dirty marks, and escaping OOF flags.
+        var child_mutated = false;
+        var child_desc_dirty = false;
         var escaping_oof = false;
         const is_static = style.position == .static;
         for (children) |child| {
             const c_idx = child.idx();
             const c_meta = self.meta[c_idx];
-            if (c_meta.is_mutated()) mutated = true;
+            if (c_meta.is_mutated()) child_mutated = true;
+            if (c_meta.has_descendant_dirty()) child_desc_dirty = true;
             if (is_static and !c_meta.is_display_none()) {
                 const c_pos = self.styles[c_idx].box_flags.position;
                 if (c_pos == .absolute or (c_pos == .static and c_meta.has_escaping_oof())) {
@@ -1557,10 +1620,35 @@ pub const LayoutStore = struct {
             }
         }
 
+        const has_valid_final = !is_new and self.l2_cache_enabled and
+            self.caches[s_idx].final_entry.flags == NodeCache.VALID;
+        const contained_boundary = !own_mutated and child_mutated and !escaping_oof and
+            has_valid_final and is_fixed_size_boundary(style);
+        const clean_ancestor = !own_mutated and !child_mutated and child_desc_dirty and
+            !escaping_oof and has_valid_final and can_pass_descendant_dirty(style);
+
+        const mutated = own_mutated or
+            (child_mutated and !contained_boundary) or
+            (child_desc_dirty and !clean_ancestor and !contained_boundary);
+        const desc_dirty = contained_boundary or clean_ancestor;
+
         if (mutated) {
             try self.write_style(s_idx, packed_s, style);
             self.measure_keys[s_idx] = measure_key;
             self.clear_node_cache(s_idx);
+        } else if (contained_boundary) {
+            const c = &self.caches[s_idx];
+            if (c.overflow_idx != NodeCache.NONE) {
+                self.cache_overflow_pool.release(c.overflow_idx);
+                c.overflow_idx = NodeCache.NONE;
+            }
+            c.m0 = .{};
+            if (self.dirty_boundary_len < self.dirty_boundaries.len) {
+                self.dirty_boundaries[self.dirty_boundary_len] = slot;
+                self.dirty_boundary_len += 1;
+            } else {
+                self.dirty_boundary_overflow = true;
+            }
         }
 
         var m = self.meta[s_idx];
@@ -1570,10 +1658,36 @@ pub const LayoutStore = struct {
         m.set_flag(SlotMeta.FLAG_HAS_MEASURE, measure_key.is_active());
         m.set_flag(SlotMeta.FLAG_ESCAPING_OOF, escaping_oof);
         m.set_flag(SlotMeta.FLAG_MUTATED, mutated);
-        if (mutated) m.set_flag(SlotMeta.FLAG_DIRTY, true);
+        m.set_flag(SlotMeta.FLAG_DESCENDANT_DIRTY, desc_dirty);
+        if (mutated or contained_boundary) m.set_flag(SlotMeta.FLAG_DIRTY, true);
         self.meta[s_idx] = m;
 
         return slot;
+    }
+
+    inline fn is_definite_dim(dim: st.Dimension) bool {
+        return switch (dim) {
+            .px, .percent, .rem => true,
+            else => false,
+        };
+    }
+
+    inline fn is_fixed_size_boundary(style: Style) bool {
+        return (style.display == .flex or style.display == .block) and
+            style.position == .static and
+            style.aspect_ratio == null and
+            style.align_items != .baseline and
+            style.overflow_x != .scroll and
+            style.overflow_y != .scroll and
+            is_definite_dim(style.width) and
+            is_definite_dim(style.height);
+    }
+
+    inline fn can_pass_descendant_dirty(style: Style) bool {
+        return (style.display == .flex or style.display == .block) and
+            style.align_items != .baseline and
+            style.overflow_x != .scroll and
+            style.overflow_y != .scroll;
     }
 
     fn alloc_slot(self: *LayoutStore) StoreError!SlotId {
@@ -2086,6 +2200,19 @@ pub const LayoutStore = struct {
         return null;
     }
 
+    /// True when `id_path` already has a clean slot whose `measure_key` matches `key`.
+    pub inline fn leaf_measure_unchanged(
+        self: *const LayoutStore,
+        id_path: u64,
+        key: MeasureKey,
+    ) bool {
+        if (!self.l2_cache_enabled) return false;
+        const slot = self.lookup_slot(id_path) orelse return false;
+        const s_idx = slot.idx();
+        if (self.meta[s_idx].is_dirty()) return false;
+        return self.measure_keys[s_idx].eql(key);
+    }
+
     pub inline fn children_of(self: *const LayoutStore, slot: SlotId) []const SlotId {
         const m = self.meta[slot.idx()];
         const len = m.child_len();
@@ -2167,10 +2294,16 @@ pub const LayoutStore = struct {
         slot: SlotId,
         input: LayoutInput,
     ) ?LayoutOutput {
+        if (!self.l2_cache_enabled) {
+            self.l2_misses += 1;
+            return null;
+        }
         const s_idx = slot.idx();
         const c = &self.caches[s_idx];
         if (input.run_mode == .perform_layout) {
-            if (c.final_entry.flags != NodeCache.VALID or self.meta[s_idx].has_escaping_oof()) {
+            if (c.final_entry.flags != NodeCache.VALID or self.meta[s_idx].has_escaping_oof() or
+                self.meta[s_idx].is_dirty() or self.meta[s_idx].has_descendant_dirty())
+            {
                 self.l2_misses += 1;
                 return null;
             }
@@ -2225,13 +2358,38 @@ pub const LayoutStore = struct {
         return null;
     }
 
+    /// Probes `final_entry` for the root fast path even when `FLAG_DESCENDANT_DIRTY` is set.
+    pub inline fn probe_root_descendant_cache(
+        self: *LayoutStore,
+        slot: SlotId,
+        input: LayoutInput,
+    ) ?LayoutOutput {
+        if (!self.l2_cache_enabled) return null;
+        const s_idx = slot.idx();
+        const c = &self.caches[s_idx];
+        if (c.final_entry.flags != NodeCache.VALID or self.meta[s_idx].has_escaping_oof()) {
+            return null;
+        }
+        const kh = CacheBucketKey.make(input).hash64();
+        if (c.final_entry.key_hash != kh) return null;
+        self.l2_hits += 1;
+        const ex = self.box_extras[s_idx];
+        return .{
+            .width = c.final_entry.width,
+            .height = c.final_entry.height,
+            .content_width = ex.content_width,
+            .content_height = ex.content_height,
+            .first_baseline = c.final_entry.first_baseline,
+        };
+    }
+
     pub fn store_node_cache(
         self: *LayoutStore,
         slot: SlotId,
         input: LayoutInput,
         out: LayoutOutput,
     ) void {
-        // Store intra-frame & cross-frame entries (when !cache_enabled, begin_frame clears them).
+        if (!self.l2_cache_enabled) return;
         const s_idx = slot.idx();
         const key = CacheBucketKey.make(input);
         const kh = key.hash64();

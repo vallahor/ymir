@@ -1472,8 +1472,13 @@ pub const App = struct {
             app.subagents.index_at(t)
         else
             null;
-        const waits = try app.gpa.alloc(subagent_activity.DependentWait, app.subagent_count());
-        defer app.gpa.free(waits);
+        const sub_n = app.subagent_count();
+        var waits_stack: [64]subagent_activity.DependentWait = undefined;
+        const waits = if (sub_n <= waits_stack.len)
+            waits_stack[0..sub_n]
+        else
+            try app.gpa.alloc(subagent_activity.DependentWait, sub_n);
+        defer if (sub_n > waits_stack.len) app.gpa.free(waits);
         app.subagents.dependent_waits(list, waits);
         for (0..app.subagent_count()) |w_usize| {
             const subagent: u32 = @intCast(w_usize);
@@ -6554,8 +6559,12 @@ pub const App = struct {
             (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
         if (timeline_lines > 0) {
             const subagent_n = app.subagent_count();
-            const subagent_refs = try app.gpa.alloc(timeline_view.SubagentRef, subagent_n);
-            defer app.gpa.free(subagent_refs);
+            var subagent_stack: [64]timeline_view.SubagentRef = undefined;
+            const subagent_refs = if (subagent_n <= subagent_stack.len)
+                subagent_stack[0..subagent_n]
+            else
+                try app.gpa.alloc(timeline_view.SubagentRef, subagent_n);
+            defer if (subagent_n > subagent_stack.len) app.gpa.free(subagent_refs);
             for (0..subagent_n) |wi| {
                 const idx: u32 = @intCast(wi);
                 subagent_refs[wi] = .{

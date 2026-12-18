@@ -2303,7 +2303,11 @@ fn open_div(
     }
     // A disabled element has no hit state; its pointer hover comes from the last layout.
     if (node.flags.disabled and node.flags.hover_disabled) {
-        if (ctx.target_of(id)) |target| states.hover = ctx.hovered(target);
+        if (ctx.target_of(id)) |target| {
+            states.hover = ctx.hovered(target);
+        } else {
+            ctx.note_unprobed_mount(id);
+        }
     }
 
     var look: Look = .{

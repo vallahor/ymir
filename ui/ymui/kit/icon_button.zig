@@ -283,8 +283,11 @@ pub fn draw(
         },
     }
     if (options.radius) |radius| resolved.radius = radius;
-    const revealed = !options.hover_reveal or hit.hovered or
-        (if (ctx.target_of(id)) |target| ctx.hovered(target) else false);
+    const revealed = !options.hover_reveal or hit.hovered or blk: {
+        if (ctx.target_of(id)) |target| break :blk ctx.hovered(target);
+        ctx.note_unprobed_mount(id);
+        break :blk false;
+    };
     if (!revealed) {
         resolved.look.fill = .none;
         resolved.fill_override = null;
