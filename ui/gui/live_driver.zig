@@ -289,7 +289,9 @@ pub const Live = if (enabled) struct {
         var server = try address.listen(io, .{});
         errdefer {
             server.deinit(io);
-            cwd.deleteFile(io, path) catch {};
+            cwd.deleteFile(io, path) catch |err| {
+                std.log.warn("live_driver: failed to remove socket {s}: {}", .{ path, err });
+            };
         }
         if (native_os != .windows) {
             try cwd.setFilePermissions(io, path, .fromMode(0o600), .{});
@@ -459,7 +461,9 @@ fn listen_checks() !void {
         &std.fmt.bytesToHex(random, .lower),
     });
     try cwd.createDir(io, root, .fromMode(0o700));
-    defer cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch |err| {
+        std.log.warn("live_driver: failed to clean test dir {s}: {}", .{ root, err });
+    };
 
     var fresh_buffer: [128]u8 = undefined;
     const fresh = try std.fmt.bufPrint(&fresh_buffer, "{s}/fresh/driver.sock", .{root});
