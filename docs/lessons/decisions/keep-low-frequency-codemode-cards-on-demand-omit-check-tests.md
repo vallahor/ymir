@@ -15,7 +15,7 @@ Stuffing low-frequency cards, repo-configured wrappers, and host internals into 
 ## Fix
 
 - Keep low-frequency cards (plan, workflow management, waits/run bg jobs, ask_user kinds, full done rules, Batch runs, git report mode, edge-case helper notes) in deduplicated on-demand help{load="..."} / signature("...") cards with short inline stubs.
-- Omit repo-configured check{} and tests{} from fixed payloads (keep live in VM/help); use portable run{} in fixed prompts.
+- Omit repo-configured check{} and tests{} schemas from the fixed codemode tool description (keep live in VM/help); mention check{} and narrow tests{} concisely in the system prompt's end-of-edit verification guardrail so models skip reading test scripts and preserve speculative tests.
 - Never leak internal host/VM algorithms (bottom-up edit sorting, TOON rendering, scheduler/fallback internals) into fixed prompts.
 
 ## Where

@@ -11,17 +11,13 @@ const INTRO =
     "rg, sed, curl, jq, sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\n" ++
     "Load cold topic/DB cards via help{load=\"...\"} or help{db=\"...\"} in the 1st call.\n\n" ++
     "Guardrails:\n" ++
-    "- Never guess paths, symbols, table/column names, flags, match counts, or workflow " ++
-    "names -- even from memory. Treat a name or count as known only if it appeared in the " ++
-    "prompt or tool output; otherwise discover it first with files{}, symbols{}, grep{}, " ++
-    "read{}, db{from=..., schema=true}, help{}, signature(), contract(), or " ++
-    "workflow.catalog{}.\n";
+    "- Discover unknown repo paths, DB schemas, tool flags, or workflow names before using " ++
+    "them (files{}, db{schema=true}, signature(), workflow.catalog{}).\n";
 const GUARD_EDIT =
     "- Edit directly with seen=true when lines are already in context or fresh from " ++
-    "lint/compiler output; keep diffs surgical.\n" ++
-    "- Iterate with compile/type checks via run{} on code only (skip checks and tests " ++
-    "for docs/copy); run narrow tests once after the last edit; add a test only for bug " ++
-    "regressions or silent breaks.\n";
+    "check{}/lint/compiler output; keep diffs surgical.\n" ++
+    "- On code changes only (skip for docs/copy), verify at the end after the last edit " ++
+    "with check{} and narrow tests{}.\n";
 const GUARD_READ =
     "- Batch reads and cite exact paths and line numbers.\n";
 const GUARD_COMMON =
