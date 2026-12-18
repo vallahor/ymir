@@ -11,7 +11,7 @@ All citations below were read directly in source. No external code, lookup table
 - **Build & licensing files:** `build.zig` (`:1374-1392`, `:1793`, `:1914`, `:2028`, `:2038`, `:2274-2285`), `build.zig.zon` (`:161-165`), `tools/release/plan.zig` (`:314`, `:534`), `THIRD_PARTY.md`, `README.md`.
 - **Read-only external design references:**
   - **Rune `crates/rune-layout`** (`https://github.com/anomalyco/rune`, rev `f993510d`): `src/lib.rs:1-82`, `src/store/mod.rs:1-130`, `src/store/slot.rs:1-95`, `src/store/commit.rs:1-55`, `src/style/mod.rs:1-120`, `src/style/cold.rs:1-95`, `src/cache/mod.rs:1-105`, `src/length/grid.rs:1-80`, `src/solver/mod.rs:1-130`, `src/scratch/mod.rs:1-100`.
-  - **GPUI** (`https://github.com/zed-industries/zed`, rev `272c7ad7bb4a`): `crates/gpui/src/taffy.rs:142-385`, `style.rs:136-166`, `util.rs:130-161`, `view.rs:36-55,245-270`, `window.rs:4519-4560,4594-4630,5865-5916`, `window/replay.rs:9-85`, `elements/container_query.rs:1-35`.
+  - **GPUI** (`https://github.com/zed-industries/gpui`, rev `272c7ad7bb4a`): `crates/gpui/src/taffy.rs:142-385`, `style.rs:136-166`, `util.rs:130-161`, `view.rs:36-55,245-270`, `window.rs:4519-4560,4594-4630,5865-5916`, `window/replay.rs:9-85`, `elements/container_query.rs:1-35`.
 
 ---
 
@@ -1095,7 +1095,7 @@ public specifications and by studying the architecture and behavior of these ope
 
 | Project | URL | Licence | Pinned revision read | Model & behavior studied |
 |---|---|---|---|---|
-| GPUI (Zed Industries) | https://github.com/zed-industries/zed | Apache-2.0 | `272c7ad7bb4a` | Per-id-path layout cache and slot reuse, keyed leaf measurement, device-pixel rounding, cached view prepaint/paint replay, container queries, fluent style helpers |
+| GPUI (Zed Industries) | https://github.com/zed-industries/gpui | Apache-2.0 | `272c7ad7bb4a` | Per-id-path layout cache and slot reuse, keyed leaf measurement, device-pixel rounding, cached view prepaint/paint replay, container queries, fluent style helpers |
 | gpui-component (Longbridge) | https://github.com/longbridge/gpui-component | Apache-2.0 | `3cd7ee629fb3` | Secondary component behaviors where Rune had no equivalent (chat scroll anchoring, settings layout, live regions) |
 | Rune (Anomaly; `rune-layout`) | https://github.com/anomalyco/rune | MIT | `f993510d` | Phase-aligned SoA `LayoutStore`, compact 48-byte hot style with two-tier cold pools, 9-bucket inline node cache, explicit-stack iterative solver |
 | Taffy (DioxusLabs) | https://github.com/DioxusLabs/taffy | MIT | Via GPUI `272c7ad7bb4a` | CSS Block, Flexbox, and Grid behavioral specification model, intrinsic sizing, baseline alignment |
