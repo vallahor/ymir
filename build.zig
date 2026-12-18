@@ -577,6 +577,27 @@ pub fn build(b: *std.Build) void {
     if (ui_mode.has_any()) {
         add_repo_lint_check(b, repo_lint_exe, check_clients, client_lint_paths(ui_mode));
     }
+    // The UI layer import directions (docs/design/levi.md section 1.2): a static scan of ui/
+    // with no SDL, so `check` runs it in each -Dui mode (tools/layer_lint.zig).
+    const layer_check = b.addRunArtifact(tool_exe(b, "layer_lint"));
+    layer_check.addArg("ui");
+    layer_check.setCwd(b.path("."));
+    layer_check.has_side_effects = true;
+    b.step("layer_check", "Check the UI layer import directions and list tracked imports")
+        .dependOn(&layer_check.step);
+    const layer_check_quiet = b.addRunArtifact(tool_exe(b, "layer_lint"));
+    layer_check_quiet.addArgs(&.{ "--quiet", "ui" });
+    layer_check_quiet.setCwd(b.path("."));
+    layer_check_quiet.has_side_effects = true;
+    check.dependOn(&layer_check_quiet.step);
+    // Levi is pure Zig: its tests build with no renderer in each -Dui mode.
+    const levi_alone = b.createModule(.{
+        .root_source_file = b.path("ui/ymui/levi/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = levi_alone })).step);
+    check.dependOn(&b.addTest(.{ .root_module = levi_alone }).step);
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
     const version_tests = b.addTest(.{ .root_module = version_module });
@@ -1390,6 +1411,36 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     });
     ymui.linkLibrary(clay_lib);
     ymui_test.linkLibrary(clay_lib);
+    // The layers above the core (docs/design/levi.md section 1.2): Levi (L2) under the core,
+    // Titan (L3) over it. One Levi serves both core variants.
+    const levi = b.createModule(.{
+        .root_source_file = b.path("ui/ymui/levi/root.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+    });
+    ymui.addImport("levi", levi);
+    ymui_test.addImport("levi", levi);
+    const titan = b.addModule("titan", .{
+        .root_source_file = b.path("ui/ymui/titan/root.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "levi", .module = levi },
+        },
+    });
+    const titan_test = b.createModule(.{
+        .root_source_file = b.path("ui/ymui/titan/root.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui_test },
+            .{ .name = "levi", .module = levi },
+        },
+    });
+    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = levi })).step);
+    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = titan_test })).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = titan }).step);
 
     opt.test_step.dependOn(gui_test);
     // UI lint tool (kit ownership and old UI call count)
@@ -1432,6 +1483,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = opt.optimize,
         .imports = &.{
             .{ .name = "ymui", .module = ymui },
+            .{ .name = "titan", .module = titan },
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
@@ -1444,6 +1496,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = opt.optimize,
         .imports = &.{
             .{ .name = "ymui", .module = ymui_test },
+            .{ .name = "titan", .module = titan_test },
             .{ .name = "ymir_client", .module = shared_ui.client_test },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
@@ -2461,6 +2514,7 @@ const TOOL_ROOTS = [_][]const u8{
     "merge_plan",
     "branch_ledger",
     "orchestration_bench",
+    "layer_lint",
 };
 const SQLITE_TOOLS = std.StaticStringMap(void).initComptime(.{
     .{ "hostlink_probe", {} },

@@ -38,6 +38,7 @@ pub const sidebar_card = @import("sidebar_card.zig");
 pub const sidebar_detail = @import("sidebar_detail.zig");
 pub const sidebar_actions = @import("sidebar_actions.zig");
 pub const subagent_activity = @import("subagent_activity.zig");
+pub const components = @import("components/root.zig");
 pub const subagent_tabs = @import("subagent_tabs.zig");
 pub const subagents = @import("subagents.zig");
 pub const workflow_opening = @import("workflow_opening.zig");

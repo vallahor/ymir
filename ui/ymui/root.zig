@@ -49,6 +49,7 @@ pub const chart = @import("chart.zig");
 pub const alert = @import("alert.zig");
 pub const Alert = alert.Alert;
 pub const split = @import("split.zig");
+pub const zones = @import("zones.zig");
 
 pub const Event = event.Event;
 pub const EventList = event.EventList;
