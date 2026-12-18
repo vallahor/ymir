@@ -1915,3 +1915,58 @@ test "levi conformance: grid fr tracks under indefinite and intrinsic sizing (CS
     try expect_box(s.box(ig0), 0, 0, 30, 20);
     try expect_box(s.box(ig_span), 0, 20, 110, 20);
 }
+test "levi conformance: grid definite width with overflow hidden preserves min contribution" {
+    const testing = std.testing;
+    var s = try LayoutStore.init(testing.allocator, .{});
+    defer s.deinit(testing.allocator);
+    const env: LayoutEnv = .{};
+
+    const auto2 = [_]TrackComponent{ TrackComponent.auto, TrackComponent.auto };
+    s.begin_frame(env, 1);
+    const a = try s.acquire_leaf(
+        1,
+        Style.block().size_px(80, 20).overflow(.hidden),
+        .{},
+    );
+    const b = try s.acquire_leaf(
+        2,
+        Style.block().size_px(80, 20).min_w(.{ .px = 20 }),
+        .{},
+    );
+    const g = try s.acquire_node(
+        3,
+        Style.grid().w(.min_content).grid_cols(&auto2),
+        &.{ a, b },
+    );
+    _ = try s.solve(g, 400, 100, env, null);
+    s.end_frame();
+    try expect_box(s.box(a), 0, 0, 80, 20);
+    try expect_box(s.box(b), 80, 0, 80, 20);
+    try expect_box(s.box(g), 0, 0, 160, 20);
+}
+
+test "levi conformance: grid spanning item does not grow minmax(0, 1fr) fixed-min base sizes" {
+    const testing = std.testing;
+    var s = try LayoutStore.init(testing.allocator, .{});
+    defer s.deinit(testing.allocator);
+    const env: LayoutEnv = .{};
+
+    const cols = [_]TrackComponent{
+        TrackComponent.minmax(.fixed, 0, .fr, 1),
+        TrackComponent.minmax(.fixed, 0, .fr, 1),
+    };
+    s.begin_frame(env, 1);
+    const span_item = try s.acquire_leaf(1, Style.block().size_px(300, 20).col_span(2), .{});
+    const c0 = try s.acquire_leaf(2, Style.block().h_px(20), .{});
+    const c1 = try s.acquire_leaf(3, Style.block().h_px(20), .{});
+    const g = try s.acquire_node(
+        4,
+        Style.grid().w_px(200).grid_cols(&cols),
+        &.{ span_item, c0, c1 },
+    );
+    _ = try s.solve(g, 400, 100, env, null);
+    s.end_frame();
+    // Both minmax(0, 1fr) tracks stay within the 200px container (100px each), not inflated to 150px.
+    try expect_box(s.box(c0), 0, 20, 100, 20);
+    try expect_box(s.box(c1), 100, 20, 100, 20);
+}

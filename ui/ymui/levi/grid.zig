@@ -1773,14 +1773,8 @@ fn compute_min_contrib(
     const min_b = intr.resolve_min_border_box(min_dim, parent_dim, axis_inset, box_sizing, env);
     const max_b = intr.resolve_max_border_box(max_dim, parent_dim, axis_inset, box_sizing, env);
 
-    // Explicit definite min-size overrides automatic minimum size.
-    if (min_dim.resolve_definite(parent_dim, env) != null) {
-        return intr.clamp_min_max(min_b, axis_inset, max_b) + item_margins;
-    }
-    // Non-visible overflow makes automatic minimum size 0 (per CSS Grid §6.6).
-    if (overflow != .visible) {
-        return intr.clamp_min_max(axis_inset, min_b, max_b) + item_margins;
-    }
+    // Per CSS Grid §6.6 / §11.5: a definite preferred size sets the min-content contribution
+    // (floored by min-size and clamped by max-size) even when overflow != .visible.
     if (intr.resolve_dim_border_box(
         size_dim,
         parent_dim,
@@ -1789,6 +1783,14 @@ fn compute_min_contrib(
         env,
     )) |explicit_sz| {
         return intr.clamp_min_max(explicit_sz, min_b, max_b) + item_margins;
+    }
+    // Explicit definite min-size overrides automatic minimum size.
+    if (min_dim.resolve_definite(parent_dim, env) != null) {
+        return intr.clamp_min_max(min_b, axis_inset, max_b) + item_margins;
+    }
+    // Non-visible overflow makes automatic minimum size 0 (per CSS Grid §6.6).
+    if (overflow != .visible) {
+        return intr.clamp_min_max(axis_inset, min_b, max_b) + item_margins;
     }
     return intr.clamp_min_max(measured_min_content, min_b, max_b) + item_margins;
 }
@@ -2146,17 +2148,26 @@ fn resolve_axis_tracks(
         for (sub) |t| {
             if (t.collapsed) continue;
             base_sum += t.base_size;
-            if (t.spec.max_tag == .fr) {
+            const intrinsic_min = switch (t.spec.min_tag) {
+                .auto, .min_content, .max_content => true,
+                else => false,
+            };
+            if (t.spec.max_tag == .fr and intrinsic_min) {
                 flex_sum += @max(0, t.spec.max_val);
                 flex_cnt += 1;
             }
         }
         const extra = contrib - total_gaps_in_slice(sub, gap) - base_sum;
         if (extra > EPS and flex_cnt > 0) {
+            const denom = @max(flex_sum, 1.0);
             for (sub) |*t| {
-                if (t.collapsed or t.spec.max_tag != .fr) continue;
+                const intrinsic_min = switch (t.spec.min_tag) {
+                    .auto, .min_content, .max_content => true,
+                    else => false,
+                };
+                if (t.collapsed or t.spec.max_tag != .fr or !intrinsic_min) continue;
                 const share = if (flex_sum > 0)
-                    extra * (@max(0, t.spec.max_val) / flex_sum)
+                    extra * (@max(0, t.spec.max_val) / denom)
                 else
                     extra / @as(f32, @floatFromInt(flex_cnt));
                 if (share > t.planned_increase) t.planned_increase = share;

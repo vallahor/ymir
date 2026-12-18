@@ -200,8 +200,8 @@ pub fn step_oof(
 
                 const ml = d.margin.left.resolve_or_zero(cb_w, env);
                 const mr = d.margin.right.resolve_or_zero(cb_w, env);
-                const mt = d.margin.top.resolve_or_zero(cb_h, env);
-                const mb = d.margin.bottom.resolve_or_zero(cb_h, env);
+                const mt = d.margin.top.resolve_or_zero(cb_w, env);
+                const mb = d.margin.bottom.resolve_or_zero(cb_w, env);
 
                 const static_x_in_cb = pending.parent_offset_x + pending.static_local_x;
                 const static_y_in_cb = pending.parent_offset_y + pending.static_local_y;
@@ -297,8 +297,8 @@ pub fn step_oof(
 
                 const ml = d.margin.left.resolve_or_zero(cb_w, env);
                 const mr = d.margin.right.resolve_or_zero(cb_w, env);
-                const mt = d.margin.top.resolve_or_zero(cb_h, env);
-                const mb = d.margin.bottom.resolve_or_zero(cb_h, env);
+                const mt = d.margin.top.resolve_or_zero(cb_w, env);
+                const mb = d.margin.bottom.resolve_or_zero(cb_w, env);
 
                 const static_x_in_cb = pending.parent_offset_x + pending.static_local_x;
                 const static_y_in_cb = pending.parent_offset_y + pending.static_local_y;
