@@ -32,9 +32,13 @@ pub fn new(look: Look) Element {
     const fill: ColorToken = if (look.picked or look.keyed)
         .selection
     else if (look.hot) .hover else .none;
-    const hint = if (look.hint.len > 0) KeyHint.new(look.hint) else .none;
-    return div().flex_row().w(.grow).px(.md).py(.sm).gap(.sm).items_center().bg(fill)
-        .rounded(.round).child(hint).child(texts(look));
+    const hint = if (look.hint.len > 0)
+        (if (look.picked) KeyHint.new_picked(look.hint) else KeyHint.new(look.hint))
+    else
+        .none;
+    const row = div().flex_row().w(.grow).px(.md).py(.sm).gap(.sm).bg(fill).rounded(.round);
+    const aligned = if (look.one_line) row.items_center() else row.items_start();
+    return aligned.child(hint).child(texts(look));
 }
 
 /// The label and the description, in a row on one line or in a column.

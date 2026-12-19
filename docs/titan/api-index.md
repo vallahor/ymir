@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3430 entries.
+3431 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (2924)
+## titan (2925)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -1690,9 +1690,10 @@ titan.controls.input_group.search | fn | ui/ymui/titan/controls/input_group.zig:
 titan.controls.input_group.clear_tag | fn | ui/ymui/titan/controls/input_group.zig:162 | fn clear_tag(group: InputGroup, name: []const u8) InputGroup
 titan.controls.input_group.clear_label | fn | ui/ymui/titan/controls/input_group.zig:169 | fn clear_label(group: InputGroup, text: []const u8) InputGroup | The accessible label of the clear button.
 titan.controls.input_group.show | fn | ui/ymui/titan/controls/input_group.zig:175 | fn show(group: InputGroup, ctx: *Context, src: SourceLocation) Error!Result
-titan.controls.key_hint.Look | struct | ui/ymui/titan/controls/key_hint.zig:18 | const Look = struct { tag, disabled } | The look of `put`.
+titan.controls.key_hint.Look | struct | ui/ymui/titan/controls/key_hint.zig:17 | const Look = struct { tag, disabled, picked } | The look of `put`.
 titan.controls.key_hint.new | fn | ui/ymui/titan/controls/key_hint.zig:24 | fn new(name: []const u8) Element | The cap of the key `name`.
-titan.controls.key_hint.put | fn | ui/ymui/titan/controls/key_hint.zig:30 | fn put(ctx: *Context, comptime src: SourceLocation, name: []const u8, look: Look) Error!void | `new` in begin/end code, with the id that `src` gives a box there.
+titan.controls.key_hint.new_picked | fn | ui/ymui/titan/controls/key_hint.zig:30 | fn new_picked(name: []const u8) Element | An inverted key cap for a picked choice.
+titan.controls.key_hint.put | fn | ui/ymui/titan/controls/key_hint.zig:36 | fn put(ctx: *Context, comptime src: SourceLocation, name: []const u8, look: Look) Error!void | `new` in begin/end code, with the id that `src` gives a box there.
 titan.controls.kit_button.Variant | alias | ui/ymui/titan/controls/kit_button.zig:31 | const Variant = style_file.ButtonVariant
 titan.controls.kit_button.Inset | enum | ui/ymui/titan/controls/kit_button.zig:34 | const Inset = enum(u8) { control, wide, pill } | The inner space of the box.
 titan.controls.kit_button.Options | struct | ui/ymui/titan/controls/kit_button.zig:43 | const Options = struct { key, tag, variant, size, inset, role, icon, trailing_icon, loading, on, disabled, full_width, tab, tab_index, interaction }

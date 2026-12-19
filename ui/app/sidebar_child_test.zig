@@ -3241,3 +3241,41 @@ test "sidebar cache: focus toggle updates selected row cursor title color withou
         row_title_color(s.ctx, "Beta Session"),
     );
 }
+test "sidebar: fold stays keyed by session ID across reorder and forest cache hashes inputs" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "s_1", .title = "Session 1", .status = .idle },
+        .{ .id = "s_2", .title = "Session 2", .status = .idle },
+    });
+    try s.app.set_current("s_2");
+    sidebar.toggle_collapsed(&s.app, "s_1");
+    try T.expect(s.app.side.is_collapsed_id("s_1"));
+    try T.expect(!s.app.side.is_collapsed_id("s_2"));
+
+    // Adding a new session shifts indices (s_1 moves from 0 -> 1, s_2 from 1 -> 2).
+    try s.app.add_session("s_new");
+    try T.expect(s.app.side.is_collapsed_id("s_1"));
+    try T.expect(!s.app.side.is_collapsed_id("s_2"));
+    try T.expect(!s.app.side.is_collapsed_id("s_new"));
+
+    // Forest cache must not return stale nesting for another session with the same count.
+    var cache: sidebar.SubagentForestCache = .{};
+    defer cache.deinit(gpa);
+    const nested = [_]sidebar.NestInput{
+        .{ .id = "yw_parent", .running = true },
+        .{ .id = "yw_child", .spawn_parent = "yw_parent", .running = true },
+    };
+    const flat = [_]sidebar.NestInput{
+        .{ .id = "yw_other_a", .running = true },
+        .{ .id = "yw_other_b", .running = true },
+    };
+    const tops = [_]u32{ 0, 1 };
+    const r1 = try sidebar.nest_reviews(&cache, gpa, gpa, &nested, &tops, &.{}, null);
+    try T.expectEqual(@as(usize, 2), r1.len);
+    try T.expectEqual(@as(u8, 1), r1[1].depth);
+    const r2 = try sidebar.nest_reviews(&cache, gpa, gpa, &flat, &tops, &.{}, null);
+    try T.expectEqual(@as(usize, 2), r2.len);
+    try T.expectEqual(@as(u8, 0), r2[1].depth);
+}

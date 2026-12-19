@@ -3149,6 +3149,7 @@ pub const App = struct {
         app.crumb_title_len = 0;
         if (!keep_subagents) {
             app.subagents.clear();
+            app.side.forest_cache.invalidate();
             app.stopping_ms = null;
         }
         app.subagents_refresh_due = false;
@@ -7372,6 +7373,9 @@ pub const App = struct {
             }
         }
         if (popup == .card and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            options.spec.card.fill = .input;
+            options.spec.card.padding = .md;
+            options.spec.card.border_color = .focus;
             if (ctx.find_tag("composer_area")) |area_id| {
                 if (ctx.box_of(area_id)) |box| {
                     if (box.width > 0) options.spec.card.width = .{ .fixed = box.width };

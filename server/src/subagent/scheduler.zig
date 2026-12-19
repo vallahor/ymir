@@ -4074,7 +4074,37 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (wf_code.len == 0) {
                 return .{ .refused = "workflow.start: nested workflow resolved empty code" };
             }
-            const display_name = if (spec.name.len > 0) spec.name else "nested-workflow";
+            const subagent_name = @import("subagent_name.zig");
+            var nested_label: []const u8 = "";
+            var nested_task: []const u8 = "";
+            if (spec.args_json.len > 0) {
+                if (std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    arena,
+                    spec.args_json,
+                    .{},
+                )) |parsed| {
+                    if (parsed == .object) {
+                        if (parsed.object.get("name")) |nv| {
+                            if (nv == .string and nv.string.len > 0) nested_label = nv.string;
+                        } else if (parsed.object.get("title")) |tv| {
+                            if (tv == .string and tv.string.len > 0) nested_label = tv.string;
+                        } else if (parsed.object.get("label")) |lv| {
+                            if (lv == .string and lv.string.len > 0) nested_label = lv.string;
+                        }
+                        if (parsed.object.get("task")) |tv| {
+                            if (tv == .string and tv.string.len > 0) nested_task = tv.string;
+                        }
+                    }
+                } else |_| {}
+            }
+            const kind_name = if (spec.name.len > 0) spec.name else "nested-workflow";
+            const display_name = try subagent_name.resolve_workflow(
+                arena,
+                nested_label,
+                kind_name,
+                nested_task,
+            );
             const wf_run: run_module.Run = .{
                 .role = .workflow,
                 .worktree = false,
@@ -4082,7 +4112,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 .name = display_name,
                 .parent = self.owner,
                 .cwd = self.cwd,
-                .task = display_name,
+                .task = if (nested_task.len > 0) nested_task else display_name,
                 .model = self.model,
                 .skills = self.skills,
                 .policy = self.policy,

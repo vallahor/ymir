@@ -1015,6 +1015,17 @@ pub const Background = struct {
         const index = self.owner_index(owner) orelse return .{};
         return self.ranges[index];
     }
+    /// Returns the background owner session ID that currently holds `run_id`, if any.
+    pub fn owner_of_run(self: *const Background, run_id: []const u8) ?[]const u8 {
+        if (run_id.len == 0) return null;
+        for (0..self.owner_count) |o| {
+            const rows = self.ranges[o];
+            for (rows.start..rows.start + rows.count) |idx| {
+                if (std.mem.eql(u8, self.ids[idx].get(), run_id)) return self.owners[o].get();
+            }
+        }
+        return null;
+    }
 
     pub fn has_live(self: *const Background, owner: []const u8) bool {
         const rows = self.range(owner);
@@ -1207,6 +1218,7 @@ pub const Background = struct {
         list: []const wire.SubagentInfo,
         dismissed: *const Dismissals,
     ) Error!void {
+        self.remove(owner);
         if (list.len == 0) return;
         if (self.owner_count == OWNERS_MAX) return error.TooManySubagents;
         const start = self.count;

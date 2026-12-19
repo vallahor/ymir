@@ -433,6 +433,7 @@ pub const SubagentForestCache = struct {
     inputs: std.ArrayList(u32) = .empty,
     split: u32 = 0,
     view: ?u32 = null,
+    hash: u64 = 0,
     valid: bool = false,
 
     pub fn deinit(self: *SubagentForestCache, gpa: std.mem.Allocator) void {
@@ -556,7 +557,6 @@ pub const Side = struct {
     next_len: u16 = 0,
     next_group: u8 = 0,
     background: subagents.Background,
-    folded_subagents: [app_file.SESSIONS_MAX]bool = @splat(false),
     /// Stable session-ID subagent collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
     collapsed_ids: [COLLAPSED_MAX]subagents.RunId = undefined,
     collapsed_count: u32 = 0,
@@ -1128,7 +1128,6 @@ pub fn toggle_collapsed(app: *App, session_id: []const u8) void {
         if (std.mem.eql(u8, side.collapsed_ids[i].get(), session_id)) {
             side.collapsed_count -= 1;
             side.collapsed_ids[i] = side.collapsed_ids[side.collapsed_count];
-            if (app.find_session(session_id)) |idx| side.folded_subagents[idx] = false;
             return;
         }
     }
@@ -1138,11 +1137,10 @@ pub fn toggle_collapsed(app: *App, session_id: []const u8) void {
             side.collapsed_count += 1;
         } else |_| {}
     }
-    if (app.find_session(session_id)) |idx| side.folded_subagents[idx] = true;
 }
 
 fn is_subagents_collapsed(app: *const App, owner: u32) bool {
-    return app.side.folded_subagents[owner] or app.side.is_collapsed_id(app.session_id(owner));
+    return app.side.is_collapsed_id(app.session_id(owner));
 }
 
 /// Save a project fold choice into persistent state and request a redraw
@@ -1286,8 +1284,9 @@ pub fn nest_reviews(
     subs: []const u32,
     viewing_index: ?u32,
 ) std.mem.Allocator.Error![]const SideSubagent {
+    const input_hash = hash_nest_inputs(all);
     const total_inputs = tops.len + subs.len;
-    var same = cache.valid and cache.view == viewing_index and
+    var same = cache.valid and cache.view == viewing_index and cache.hash == input_hash and
         cache.split == tops.len and cache.inputs.items.len == total_inputs;
     if (same) {
         for (tops, 0..) |v, i| {
@@ -1306,7 +1305,6 @@ pub fn nest_reviews(
         }
     }
     if (same) return cache.slice();
-
     const n = all.len;
     const parent = try scratch.alloc(?u32, n);
     defer scratch.free(parent);
@@ -1455,8 +1453,26 @@ pub fn nest_reviews(
     cache.inputs.appendSliceAssumeCapacity(subs);
     cache.split = @intCast(tops.len);
     cache.view = viewing_index;
+    cache.hash = input_hash;
     cache.valid = true;
     return cache.slice();
+}
+
+fn hash_nest_inputs(all: []const NestInput) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    for (all) |item| {
+        hasher.update(item.id);
+        hasher.update("\x00");
+        hasher.update(item.of);
+        hasher.update("\x00");
+        hasher.update(item.spawn_parent);
+        hasher.update(&.{
+            @intFromBool(item.running),
+            @intFromBool(item.cleaning),
+            @backingInt(item.kind),
+        });
+    }
+    return hasher.final();
 }
 
 /// Choose and order subagents below an open session (side_subagents, app_sidebar.odin:380-406).

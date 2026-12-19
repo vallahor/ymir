@@ -184,9 +184,21 @@ fn read_question(arena: Allocator, x: Value, earlier: usize) Allocator.Error!Que
     var options: std.ArrayList(Option) = try .initCapacity(arena, @max(count, 2));
     for (values[0..count]) |o| {
         const preview = field(o, "preview");
+        const raw_label = switch (o) {
+            .string => |raw| raw,
+            else => string_of(field(o, "label")),
+        };
+        const clean_label = try sanitize_status(arena, raw_label, false);
+        const clean_desc = try sanitize_status(arena, string_of(field(o, "description")), false);
+        const label = if (clean_label.len > 0)
+            clean_label
+        else if (clean_desc.len > 0)
+            clean_desc
+        else
+            "—";
         options.appendAssumeCapacity(.{
-            .label = try sanitize_status(arena, string_of(field(o, "label")), false),
-            .description = try sanitize_status(arena, string_of(field(o, "description")), false),
+            .label = label,
+            .description = if (clean_label.len > 0) clean_desc else "",
             .refs = try read_refs(arena, field(o, "refs")),
             .recommended = bool_of(field(o, "recommended")),
             .section = try sanitize_status(arena, string_of(field(o, "section")), false),

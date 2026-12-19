@@ -302,3 +302,27 @@ test "ask: preview_opt priority and preview_markdown formats all preview kinds" 
     try testing.expectEqualStrings("", try ask.preview_markdown(arena, q, 5));
     try testing.expectEqualStrings("", try ask.preview_markdown(arena, q, null));
 }
+test "ask: plain string options and blank option labels stay non-empty" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const qs = (try ask.parse(
+        arena,
+        "ymir.ask_user " ++
+            \\{"questions":[
+            \\  {"question":"Pick one?","options":["A","B"]},
+            \\  {"question":"Fallback?","options":[
+            \\    {"label":"","description":"Only desc"},
+            \\    {"label":"   "}
+            \\  ]}
+            \\]}
+        ,
+    )) orelse return error.NotAsk;
+    try testing.expectEqual(@as(usize, 2), qs.len);
+    try testing.expectEqual(@as(usize, 2), qs[0].options.len);
+    try testing.expectEqualStrings("A", qs[0].options[0].label);
+    try testing.expectEqualStrings("B", qs[0].options[1].label);
+    try testing.expectEqualStrings("Only desc", qs[1].options[0].label);
+    try testing.expectEqualStrings("", qs[1].options[0].description);
+    try testing.expectEqualStrings("—", qs[1].options[1].label);
+}

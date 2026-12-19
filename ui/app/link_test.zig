@@ -5781,3 +5781,43 @@ test "link: mention find_files and find_symbols run async without blocking and c
     try testing.expectEqual(@as(?i64, null), app.mention.inflight_symbols_id);
     try testing.expectEqual(@as(?u32, 42), app.mention.symbol_line("src/ab.zig", "foo_fn"));
 }
+test "link: subagent.updated routes by authoritative sup:<session> parent_id" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "Session 1", .status = .idle },
+        .{ .id = "s_2", .title = "Session 2", .status = .idle },
+    });
+    try app.set_current("s_2");
+
+    // Top-level run rooted at sup:s_1 must never appear under active s_2, even if tagged s_2.
+    const ev_top = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_2\",\"seq\":1,\"type\":\"subagent.updated\"," ++
+            "\"data\":{\"session\":\"yw_1\",\"parent_id\":\"sup:s_1\",\"state\":\"running\"," ++
+            "\"name\":\"lane: Fix A\"}}",
+        .{},
+    );
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = ev_top }));
+    try testing.expectEqual(@as(u32, 0), app.subagent_count());
+    const bg_s1 = app.side.background.range("s_1");
+    try testing.expectEqual(@as(u32, 1), bg_s1.count);
+    try testing.expectEqualStrings("yw_1", app.side.background.ids[bg_s1.start].get());
+
+    // Nested child of yw_1 (parent_id=yw_1) resolves via background owner to s_1, not s_2.
+    const ev_child = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_2\",\"seq\":2,\"type\":\"subagent.updated\"," ++
+            "\"data\":{\"session\":\"yw_1_child\",\"parent_id\":\"yw_1\",\"state\":\"running\"," ++
+            "\"name\":\"implement · Fix A\"}}",
+        .{},
+    );
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = ev_child }));
+    try testing.expectEqual(@as(u32, 0), app.subagent_count());
+    try testing.expectEqual(@as(u32, 2), app.side.background.range("s_1").count);
+}

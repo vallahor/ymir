@@ -725,7 +725,22 @@ pub const AskCard = struct {
         const cells = ctx.metrics.unit == .cell;
         const scale: f32 = if (cells) 1 else ctx.metrics.line / 20;
         const char_width = ctx.text_size(.ui, "x").width;
-        const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
+        const default_width = @min(
+            char_width * WIDTH_CHARS,
+            ctx.metrics.size.width - 2 * char_width,
+        );
+        const width = blk: {
+            if (!cells) {
+                if (ctx.find_tag("composer_area")) |area_id| {
+                    if (ctx.box_of(area_id)) |box| {
+                        const pad: f32 = @floatFromInt(ctx.metrics.space(.md) * 2 +
+                            ctx.metrics.border(.thin) * 2);
+                        if (box.width > pad + 1) break :blk box.width - pad;
+                    }
+                }
+            }
+            break :blk default_width;
+        };
         const card_id = try ctx.make_id(@src(), .{ .text = request_id });
         var card_tree = elements.open(ctx);
         const card_box = try card_tree.begin_free(ctx, div().with_id(card_id).tag("ask_card")
@@ -735,6 +750,8 @@ pub const AskCard = struct {
             card_box.end(ctx);
             return null;
         }
+        const head_rule = titan.components.Rule.hairline(ctx);
+        if (head_rule > 0) try titan.components.Rule.put_h(ctx, @src(), head_rule);
         const body_cap = body_height_cap(ctx, scale, cells);
         const q_cap = question_height_cap(ctx, body_cap, scale, cells);
         const q_full = estimate_text_height(ctx, .ui, q.question, width);
@@ -988,11 +1005,13 @@ pub const AskCard = struct {
         const text_w = layouts_text_w(width, scale, cells);
         const opt_inset = if (cells) 0 else ctx.metrics.gap(.menu_hover_inset);
         const opt_gap = if (cells) 0 else ctx.metrics.gap(.menu_row_gap);
+        const sep_h = titan.components.Rule.hairline(ctx);
+        const row_sep = if (sep_h > 0) opt_gap * 2 + sep_h else opt_gap;
         const has_options = shown.len > 0 or q.allow_other;
         if (has_options) h += opt_inset;
         var prev_sec: []const u8 = "";
         for (shown, 0..) |opt_idx, pos| {
-            if (pos > 0) h += opt_gap;
+            if (pos > 0) h += row_sep;
             const opt = q.options[opt_idx];
             const new_section = q.kind != .rank and opt.section.len > 0 and
                 !std.mem.eql(u8, opt.section, prev_sec);
@@ -1008,7 +1027,7 @@ pub const AskCard = struct {
             h += total_row_h;
         }
         if (q.allow_other) {
-            if (shown.len > 0) h += opt_gap;
+            if (shown.len > 0) h += row_sep;
             const other_lines = field_lines(ctx, card.drafts[card.cur].text(), text_w);
             const extra_line: u32 = if (other_lines > 1) 1 else 0;
             const other_h = @as(f32, @floatFromInt(other_lines + extra_line)) * line_h + 3 * gap;
@@ -1476,14 +1495,21 @@ pub const AskCard = struct {
         const text_w = layouts_text_w(width, scale, cells);
         var options_tree = elements.open(ctx);
         const options_box = try options_tree.begin_free(ctx, div().at(@src()).tag("ask_options")
-            .flex_col().w(.grow).p(.menu_hover_inset).gap(.menu_row_gap)
+            .flex_col().w(.grow).p(.menu_hover_inset).gap(.menu_row_gap).bg(.input)
             .border(.thin).rounded(.inner).overlay_border());
+        const sep_h = titan.components.Rule.hairline(ctx);
         var prev_sec: []const u8 = "";
         for (shown, 0..) |index, position| {
             const opt = q.options[index];
             const new_section = q.kind != .rank and opt.section.len > 0 and
                 !std.mem.eql(u8, opt.section, prev_sec);
             prev_sec = opt.section;
+            if (position > 0 and sep_h > 0) {
+                const sep_id = try ctx.make_id(@src(), .{ .number = index });
+                var sep_tree = elements.open(ctx);
+                try sep_tree.lower(ctx, titan.components.Rule.h(sep_h).with_id(sep_id));
+                sep_tree.close();
+            }
             if (position < layout.row_count) {
                 const top = layout.row_tops[position];
                 const rh = layout.row_heights[position];
@@ -1505,6 +1531,9 @@ pub const AskCard = struct {
         }
         var outcome: ?Outcome = null;
         if (q.allow_other) {
+            if (shown.len > 0 and sep_h > 0) {
+                try titan.components.Rule.put_h(ctx, @src(), sep_h);
+            }
             outcome = try card.draw_other(ctx, q, shown_count, text_w, sources);
         }
         options_box.end(ctx);
@@ -1535,9 +1564,10 @@ pub const AskCard = struct {
         const opt_layout = measure_option_row(ctx, option, text_w, scale, cells);
         var tree = titan.elements.open(ctx);
         defer tree.close();
+        const label = if (option.label.len > 0) option.label else "—";
         var row = try tree.begin(ctx, titan.components.OptionRow.new(.{
             .hint = hint,
-            .label = option.label,
+            .label = label,
             .description = option.description,
             .one_line = opt_layout.inline_desc,
             .picked = on,
@@ -1652,7 +1682,9 @@ pub const AskCard = struct {
         const row_box = try row_tree.begin_free(ctx, div().with_id(row).tag("ask_other")
             .w(.grow).px(.md).py(.sm).gap(.sm).items_start());
         if (count < DIGITS.len) {
-            try titan.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
+            try titan.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{
+                .picked = draft.text_len > 0,
+            });
         }
         const measured_lines = field_lines(ctx, draft.text(), text_w);
         const lines: u16 = if (measured_lines > 1)
@@ -1743,7 +1775,7 @@ pub const AskCard = struct {
         const can = ask.answered(q, &card.drafts[card.cur]);
         const primary_options: titan.Button.Options = .{
             .tag = "ask_next",
-            .variant = .secondary,
+            .variant = .primary,
             .disabled = !can,
         };
         if (try titan.Button.wide(ctx, @src(), label, primary_options)) outcome = card.primary();

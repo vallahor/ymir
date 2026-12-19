@@ -2974,6 +2974,7 @@ const VirtualArgKey = enum {
     to,
     pipe,
     callee,
+    callees,
     rev,
     range,
     base,
@@ -14269,6 +14270,14 @@ fn workflow_call_inner(
             } else name;
             var wf_task: []const u8 = "workflow";
             var arg_name: []const u8 = "";
+            if (obj.get("title")) |tv| {
+                if (tv == .string and tv.string.len > 0) arg_name = tv.string;
+            }
+            if (arg_name.len == 0) {
+                if (obj.get("label")) |lv| {
+                    if (lv == .string and lv.string.len > 0) arg_name = lv.string;
+                }
+            }
             if (obj.get("args")) |av| {
                 if (av == .object) {
                     if (av.object.get("task")) |tv| {
@@ -14276,6 +14285,12 @@ fn workflow_call_inner(
                     }
                     if (av.object.get("name")) |nv| {
                         if (nv == .string and nv.string.len > 0) arg_name = nv.string;
+                    } else if (arg_name.len == 0) {
+                        if (av.object.get("title")) |tv| {
+                            if (tv == .string and tv.string.len > 0) arg_name = tv.string;
+                        } else if (av.object.get("label")) |lv| {
+                            if (lv == .string and lv.string.len > 0) arg_name = lv.string;
+                        }
                     }
                 }
             }
@@ -14310,14 +14325,19 @@ fn workflow_call_inner(
 
             var id_buf: [19]u8 = undefined;
             const id = try arena.dupe(u8, coordination.coordinator.new_id(&id_buf));
-            const display_name = if (arg_name.len > 0)
-                arg_name
-            else if (name.len > 0)
+            const subagent_name = @import("../subagent/subagent_name.zig");
+            const kind_name = if (name.len > 0)
                 name
             else if (wf_path.len > 0)
                 std.fs.path.basename(wf_path)
             else
-                "workflow";
+                "";
+            const display_name = try subagent_name.resolve_workflow(
+                arena,
+                arg_name,
+                kind_name,
+                wf_task,
+            );
             const wf_run: run_module.Run = .{
                 .role = .workflow,
                 .worktree = false,

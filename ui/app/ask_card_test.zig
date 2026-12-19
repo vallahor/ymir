@@ -827,3 +827,26 @@ test "chip icon size: ask card ref chips draw Tag.ICON_SIZE icons" {
     try testing.expect(saw_file);
     try testing.expect(saw_image);
 }
+test "ask card: plain string options render and submit without panicking" {
+    const PLAIN = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_plain\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Where?\\\"," ++
+        "\\\"options\\\":[\\\"Sidebar\\\",\\\"Timeline\\\"]}]}\"," ++
+        "\"options\":[\"Sidebar\",\"Timeline\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(PLAIN);
+    try testing.expect(screen.ctx.find_tag("ask_card") != null);
+    try testing.expect(screen.shows("Where?"));
+    try testing.expect(screen.shows("Sidebar"));
+    try testing.expect(screen.shows("Timeline"));
+    try screen.t.type_char('1');
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings(
+        "{\"answers\":[{\"picked\":[0],\"text\":\"\"}]}",
+        try screen.value(),
+    );
+}

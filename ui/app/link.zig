@@ -220,11 +220,12 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
     app.side.set_next_cursor(page.next);
     app.side.next_group = group;
     drop_group_rosters(app, page);
-    app.side.folded_subagents = @splat(false);
     var partial = page.partial;
     for (page.sessions[0..@min(page.sessions.len, PAGE_ROSTERS_MAX)], 0..) |summary, index| {
         if (!page.received[index]) continue;
-        const rows = page.rosters[index];
+        const owned = filter_owner_rows(app.gpa, summary.id, page.rosters[index]);
+        defer if (owned.allocated) app.gpa.free(owned.rows);
+        const rows = owned.rows;
         const view = app.view_index(summary.id);
         // A dismissed ended subagent takes no slot from a running one.
         const dismissed: *const subagent_tabs.Dismissals =
@@ -283,7 +284,10 @@ fn left_roster(
 }
 
 /// `owner` gets `rows` in place of its old sidebar rows.
-fn replace_roster(app: *App, owner: []const u8, rows: []const wire.SubagentInfo) void {
+fn replace_roster(app: *App, owner: []const u8, raw_rows: []const wire.SubagentInfo) void {
+    const owned = filter_owner_rows(app.gpa, owner, raw_rows);
+    defer if (owned.allocated) app.gpa.free(owned.rows);
+    const rows = owned.rows;
     app.side.background.remove(owner);
     const view = app.view_index(owner);
     const dismissed: *const subagent_tabs.Dismissals =
@@ -1364,7 +1368,9 @@ fn show_opened(
         }
         app.subagents_refresh_due = true;
     } else if (same_owner or subagents.len > 0) {
-        if (app.load_subagents(subagents)) {
+        const owned = filter_owner_rows(app.gpa, subagent_owner, subagents);
+        defer if (owned.allocated) app.gpa.free(owned.rows);
+        if (app.load_subagents(owned.rows)) {
             app.composer.set_notice(.info, "Subagent list is partial", .{});
         }
     }
@@ -5224,14 +5230,24 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (event.type == .@"turn.started") app.btw.mark_used(event.session);
     const id = app.current() orelse return apply_parked(app, scratch, event);
     if (!std.mem.eql(u8, event.session, id)) {
-        if (event.type == .@"subagent.updated" and
-            std.mem.eql(u8, app.btw.parent_of(event.session), app.btw.parent_of(id)))
-        {
+        if (event.type == .@"subagent.updated") {
             const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
                 return .ignored;
-            app.update_subagent(data) catch
-                app.composer.set_notice(.info, "Subagent list is partial", .{});
-            return .applied;
+            const cur_owner = app.btw.parent_of(id);
+            const owner = subagent_owner_of(app, data.parent_id, app.btw.parent_of(event.session));
+            if (std.mem.eql(u8, owner, cur_owner)) {
+                app.update_subagent(data) catch
+                    app.composer.set_notice(.info, "Subagent list is partial", .{});
+                return .applied;
+            }
+            if (app.queues.slot_for(event.session) != null or app.find_session(owner) != null or
+                app.view_index(owner) != null or app.side.background.range(owner).count > 0)
+            {
+                app.update_background_subagent(owner, data) catch
+                    app.composer.set_notice(.info, "Subagent list is partial", .{});
+                return .applied;
+            }
+            return .ignored;
         }
         const subagent = app.subagents.find(event.session) orelse {
             if (app.subagents.find_need_you(event.session) != null) {
@@ -5332,9 +5348,16 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     if (event.type == .@"subagent.updated") {
         const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse return .ignored;
-        app.update_subagent(data) catch
-            app.composer.set_notice(.info, "Subagent list is partial", .{});
-        _ = try app.timeline.apply(scratch, event);
+        const cur_owner = app.btw.parent_of(id);
+        const owner = subagent_owner_of(app, data.parent_id, cur_owner);
+        if (std.mem.eql(u8, owner, cur_owner)) {
+            app.update_subagent(data) catch
+                app.composer.set_notice(.info, "Subagent list is partial", .{});
+            _ = try app.timeline.apply(scratch, event);
+        } else {
+            app.update_background_subagent(owner, data) catch
+                app.composer.set_notice(.info, "Subagent list is partial", .{});
+        }
         return .applied;
     }
     const before = app.timeline.revision;
@@ -5487,7 +5510,8 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
         .@"subagent.updated" => {
             const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
                 return .ignored;
-            app.update_background_subagent(app.btw.parent_of(event.session), data) catch
+            const owner = subagent_owner_of(app, data.parent_id, app.btw.parent_of(event.session));
+            app.update_background_subagent(owner, data) catch
                 app.composer.set_notice(.info, "Subagent list is partial", .{});
         },
         .@"turn.started" => {
@@ -5602,14 +5626,14 @@ fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Chan
             if (app.btw.is_side(event.session)) app.btw.set_attention(event.session, false, true);
         },
         .@"subagent.updated" => {
-            const owner = app.btw.parent_of(event.session);
+            const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
+                return .ignored;
+            const owner = subagent_owner_of(app, data.parent_id, app.btw.parent_of(event.session));
             if (app.find_session(owner) == null and app.view_index(owner) == null and
                 app.side.background.range(owner).count == 0)
             {
                 return .ignored;
             }
-            const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
-                return .ignored;
             app.update_background_subagent(owner, data) catch
                 app.composer.set_notice(.info, "Subagent list is partial", .{});
         },
@@ -7117,13 +7141,80 @@ pub fn mark_disconnected(app: *App, client: *Client) void {
     freeze_deliveries(app);
 }
 
+const FilteredRows = struct {
+    rows: []const wire.SubagentInfo,
+    allocated: bool = false,
+};
+
+/// Resolves the authoritative root session ID for a subagent event from `parent_id` (`sup:<id>`),
+/// falling back to the background owner of a nested parent run and finally `fallback_owner`.
+fn subagent_owner_of(
+    app: *const App,
+    parent_id: []const u8,
+    fallback_owner: []const u8,
+) []const u8 {
+    if (std.mem.cutPrefix(u8, parent_id, "sup:")) |root| {
+        if (root.len > 0) return root;
+    }
+    if (parent_id.len > 0 and app.subagents.find(parent_id) == null) {
+        if (app.side.background.owner_of_run(parent_id)) |bg_owner| return bg_owner;
+    }
+    return fallback_owner;
+}
+
+/// True unless `row` (or an ancestor in `rows`) explicitly declares a different `sup:<other>` root.
+fn row_belongs_to_owner(
+    owner: []const u8,
+    row: wire.SubagentInfo,
+    rows: []const wire.SubagentInfo,
+) bool {
+    if (owner.len == 0) return true;
+    var parent = row.parent_id;
+    for (0..16) |_| {
+        if (parent.len == 0) return true;
+        if (std.mem.cutPrefix(u8, parent, "sup:")) |root| {
+            return root.len == 0 or std.mem.eql(u8, root, owner);
+        }
+        parent = for (rows) |candidate| {
+            if (std.mem.eql(u8, candidate.session, parent)) break candidate.parent_id;
+        } else return true;
+    }
+    return true;
+}
+
+/// Filters out rows explicitly rooted under another session (`sup:<other>`). Zero allocations on
+/// the normal path where all rows belong to `owner`.
+fn filter_owner_rows(
+    gpa: Allocator,
+    owner: []const u8,
+    rows: []const wire.SubagentInfo,
+) FilteredRows {
+    var keep_count: usize = 0;
+    for (rows) |row| {
+        if (row_belongs_to_owner(owner, row, rows)) keep_count += 1;
+    }
+    if (keep_count == rows.len) return .{ .rows = rows };
+    if (keep_count == 0) return .{ .rows = &.{} };
+    const out = gpa.alloc(wire.SubagentInfo, keep_count) catch return .{ .rows = &.{} };
+    var at: usize = 0;
+    for (rows) |row| {
+        if (!row_belongs_to_owner(owner, row, rows)) continue;
+        out[at] = row;
+        at += 1;
+    }
+    return .{ .rows = out, .allocated = true };
+}
+
 fn apply_subagents_list(
     app: *App,
     owner: []const u8,
-    rows: []const wire.SubagentInfo,
+    raw_rows: []const wire.SubagentInfo,
     is_current_owner: bool,
     stale: bool,
 ) void {
+    const owned = filter_owner_rows(app.gpa, owner, raw_rows);
+    defer if (owned.allocated) app.gpa.free(owned.rows);
+    const rows = owned.rows;
     if (!stale) {
         if (is_current_owner) {
             if (app.load_subagents(rows)) {

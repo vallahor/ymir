@@ -985,6 +985,11 @@ fn format_review_title(
         {
             continue;
         }
+        if (topic_len == 0 and (std.mem.eql(u8, tok, "·") or
+            std.mem.eql(u8, tok, "-") or std.mem.eql(u8, tok, ":")))
+        {
+            continue;
+        }
         if (token_index == 0 and matches_target_token(tok, target_ref, &is_rereview)) {
             continue;
         }
@@ -998,15 +1003,19 @@ fn format_review_title(
         topic_len += take;
     }
 
+    const topic = topic_buf[0..topic_len];
+    const dup_topic = topic.len > 0 and (std.ascii.eqlIgnoreCase(topic, target_ref) or
+        (target_ref.len > topic.len and
+            std.ascii.endsWithIgnoreCase(target_ref, topic)));
     const prefix = if (is_rereview) "re-review of " else "review of ";
     var assembled: [DISPLAY_TITLE_BUF_MAX * 2]u8 = undefined;
-    const text = if (topic_len == 0)
+    const text = if (topic.len == 0 or dup_topic)
         std.mem.print(&assembled, "{s}{s}", .{ prefix, target_ref }) catch prefix
     else
         std.mem.print(&assembled, "{s}{s} · {s}", .{
             prefix,
             target_ref,
-            topic_buf[0..topic_len],
+            topic,
         }) catch prefix;
     return clip_display_title(text, buffer);
 }

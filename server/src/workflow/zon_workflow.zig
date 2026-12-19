@@ -978,6 +978,23 @@ fn compile_spec(
         "local _task = (args and args.task) or \"\"\n" ++
             "local _q = args and args.query or nil\n" ++
             "local _qs = (not _q) and ((args and args.query_skip) or \"zon workflow\") or nil\n" ++
+            "local _wf_label = (args and (args.name or args.title or args.label)) or \"\"\n" ++
+            "if _wf_label == \"\" and _task ~= \"\" then\n" ++
+            "  local _l = _task:match(\"[^\\r\\n]+\") or \"\"\n" ++
+            "  _l = _l:gsub(\"^[#%-%*>%s`]+\", \"\"):gsub(\"%s+\", \" \"):gsub(\"%s+$\", \"\")\n" ++
+            "  if #_l > 36 then\n" ++
+            "    local _cut = 36\n" ++
+            "    while _cut > 1 and _l:byte(_cut + 1) >= 128 and _l:byte(_cut + 1) < 192 do\n" ++
+            "      _cut = _cut - 1\n" ++
+            "    end\n" ++
+            "    _l = _l:sub(1, _cut):gsub(\"%s+%S*$\", \"\")\n" ++
+            "  end\n" ++
+            "  _wf_label = _l\n" ++
+            "end\n" ++
+            "local function _stage_name(id)\n" ++
+            "  if _wf_label ~= \"\" then return id .. \" · \" .. _wf_label end\n" ++
+            "  return id\n" ++
+            "end\n" ++
             "local _prev = \"\"\n" ++
             "local _feedback = \"\"\n" ++
             "local _last_run = \"\"\n" ++
@@ -1161,9 +1178,12 @@ fn emit_agent_stage(
     const role_name = @tagName(role);
     try out.appendSlice(gpa, "    local _call = { task = _tpl(");
     try append_lua_string(gpa, out, stage.task.?);
-    try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = ");
+    try out.appendSlice(
+        gpa,
+        ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = _stage_name(",
+    );
     try append_lua_string(gpa, out, stage.id);
-    try out.appendSlice(gpa, ", query = _q, query_skip = _qs");
+    try out.appendSlice(gpa, "), query = _q, query_skip = _qs");
     if (stage.model) |model| {
         try out.appendSlice(gpa, ", model = ");
         try append_lua_string(gpa, out, model);
@@ -1359,10 +1379,10 @@ fn emit_parallel_stage(
             try append_lua_string(gpa, out, br.task.?);
             try out.appendSlice(
                 gpa,
-                ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = ",
+                ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = _stage_name(",
             );
             try append_lua_string(gpa, out, br.id);
-            try out.appendSlice(gpa, ", query = _q, query_skip = _qs");
+            try out.appendSlice(gpa, "), query = _q, query_skip = _qs");
             if (br.model) |model| {
                 try out.appendSlice(gpa, ", model = ");
                 try append_lua_string(gpa, out, model);
@@ -1577,10 +1597,10 @@ fn emit_loop_body(
         try append_lua_string(gpa, out, stage.task.?);
         try out.appendSlice(
             gpa,
-            ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = ",
+            ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index), name = _stage_name(",
         );
         try append_lua_string(gpa, out, stage.id);
-        try out.appendSlice(gpa, " .. \"-\" .. _idx, query = _q, query_skip = _qs");
+        try out.appendSlice(gpa, " .. \"-\" .. _idx), query = _q, query_skip = _qs");
         if (stage.model) |model| {
             try out.appendSlice(gpa, ", model = ");
             try append_lua_string(gpa, out, model);

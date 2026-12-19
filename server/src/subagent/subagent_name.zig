@@ -30,6 +30,52 @@ pub fn resolve(arena: Allocator, given: []const u8, task: []const u8) Allocator.
     if (try infer(arena, task)) |text| return .{ .text = text, .source = .inferred };
     return .{ .text = FALLBACK, .source = .fallback };
 }
+/// The display name of a workflow run: an explicit label (`args.name`/`title`/`label`) passes
+/// through in standard form; else a concise topic inferred from `task` distinguishes parallel
+/// runs of the same blueprint (e.g. `"lane: Fix sidebar workers"` instead of `"lane"` or
+/// `"workflow"`).
+pub fn resolve_workflow(
+    arena: Allocator,
+    explicit: []const u8,
+    kind: []const u8,
+    task: []const u8,
+) Allocator.Error![]const u8 {
+    if (try standard(arena, explicit)) |text| return text;
+    const stripped_kind = strip_workflow_ext(kind);
+    const clean_kind = try standard(arena, stripped_kind);
+    const has_task = task.len > 0 and !std.mem.eql(u8, task, "workflow");
+    if (has_task) {
+        if (try infer(arena, task)) |topic| {
+            if (clean_kind) |k| {
+                const generic_kind = std.ascii.eqlIgnoreCase(k, "workflow") or
+                    std.ascii.eqlIgnoreCase(k, "nested-workflow");
+                if (!generic_kind) {
+                    if (starts_with_kind(topic, k)) return topic;
+                    const combined = try std.fmt.allocPrint(arena, "{s}: {s}", .{ k, topic });
+                    const clipped = combined[0..utf8_cut(combined, NAME_BYTES_MAX)];
+                    if (try standard(arena, clipped)) |text| return text;
+                }
+            }
+            return topic;
+        }
+    }
+    if (clean_kind) |k| return k;
+    return if (kind.len > 0) kind else "workflow";
+}
+
+fn strip_workflow_ext(kind: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, kind, ".zon")) return kind[0 .. kind.len - 4];
+    if (std.mem.endsWith(u8, kind, ".lua")) return kind[0 .. kind.len - 4];
+    return kind;
+}
+
+fn starts_with_kind(topic: []const u8, kind: []const u8) bool {
+    if (topic.len < kind.len) return false;
+    if (!std.ascii.eqlIgnoreCase(topic[0..kind.len], kind)) return false;
+    if (topic.len == kind.len) return true;
+    const next = topic[kind.len];
+    return !std.ascii.isAlphanumeric(next) and next != '_';
+}
 
 /// `raw` in the standard form: blank and control runs become one space, the ends are trimmed,
 /// and a leading lane code with `:` or `-` (`NM3: topic`, `WC2-topic`) becomes `CODE topic`,
@@ -150,4 +196,35 @@ fn utf8_cut(text: []const u8, max: usize) usize {
     var cut = max;
     while (cut > 0 and text[cut] & 0xc0 == 0x80) cut -= 1;
     return cut;
+}
+test "subagent_name: resolve_workflow distinguishes runs by task while preserving explicit names" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings(
+        "custom-lane",
+        try resolve_workflow(arena, "custom-lane", "lane", "Fix sidebar workers"),
+    );
+    try testing.expectEqualStrings(
+        "lane: Fix sidebar workers",
+        try resolve_workflow(arena, "", "lane", "Fix sidebar workers"),
+    );
+    try testing.expectEqualStrings(
+        "Review Phase 3A diff",
+        try resolve_workflow(arena, "", "review", "Review Phase 3A diff"),
+    );
+    try testing.expectEqualStrings(
+        "Phase 2C GUI gaps",
+        try resolve_workflow(arena, "", "", "Phase 2C: GUI gaps"),
+    );
+    try testing.expectEqualStrings(
+        "deploy",
+        try resolve_workflow(arena, "", "deploy.zon", "workflow"),
+    );
+    try testing.expectEqualStrings(
+        "workflow",
+        try resolve_workflow(arena, "", "", ""),
+    );
 }
