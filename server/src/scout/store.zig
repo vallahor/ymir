@@ -7,6 +7,7 @@ const Store = @This();
 
 const std = @import("std");
 const LibraryRoot = @import("../harness/library_roots.zig").Root;
+const universal = @import("../syntax/universal.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -16,7 +17,7 @@ tag: [TAG_BYTES]u8,
 root: []const u8 = "",
 serial: u32 = 0,
 slots: [RESULTS_MAX]Slot,
-
+ast_cache: AstCache,
 /// The results a store keeps; a new one takes a free slot, else the oldest.
 pub const RESULTS_MAX: u32 = 64;
 /// Minimum slots kept available for plain recallable evidence so retained target records cannot
@@ -114,15 +115,248 @@ pub const Got = struct {
 /// `tag`: lower-case letters the caller drew at random.
 pub fn init(gpa: Allocator, tag: [TAG_BYTES]u8) Store {
     for (tag) |c| assert(c >= 'a' and c <= 'z');
-    var store: Store = .{ .gpa = gpa, .tag = tag, .slots = undefined };
+    var store: Store = .{
+        .gpa = gpa,
+        .tag = tag,
+        .slots = undefined,
+        .ast_cache = .init(gpa),
+    };
     for (&store.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
     return store;
 }
 
 pub fn deinit(store: *Store) void {
     for (&store.slots) |*slot| slot.memory.deinit();
+    store.ast_cache.deinit();
     store.* = undefined;
 }
+/// Bounded, content-addressed, thread-safe cache of extracted AST entity rows per file.
+/// Owned by `Store` and freed on `Store.deinit()`; resets cleanly at its entry or byte cap.
+pub const AstCache = struct {
+    pub const ENTRIES_MAX: u32 = 4096;
+    pub const BYTES_MAX: usize = 24 * 1024 * 1024;
+
+    pub const Key = struct {
+        entity: u8,
+        path_hash: u64,
+        data_len: u32,
+        data_hash: u64,
+    };
+
+    pub const Entry = union(enum) {
+        symbols: []const universal.SymbolRow,
+        calls: []const universal.CallRow,
+        imports: []const universal.ImportRow,
+        refs: []const universal.RefRow,
+        strings: []const universal.StringRow,
+        comments: []const universal.CommentRow,
+    };
+
+    gpa: Allocator,
+    mutex: std.Io.Mutex = .init,
+    arena: std.heap.ArenaAllocator,
+    map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    bytes_used: usize = 0,
+
+    pub fn init(gpa: Allocator) AstCache {
+        return .{ .gpa = gpa, .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *AstCache) void {
+        self.map.deinit(self.gpa);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn make_key(entity: universal.RepoEntity, path: []const u8, data: []const u8) Key {
+        return .{
+            .entity = @backingInt(entity),
+            .path_hash = std.hash.Wyhash.hash(0, path),
+            .data_len = @intCast(@min(data.len, std.math.maxInt(u32))),
+            .data_hash = std.hash.Wyhash.hash(0x9e37_79b9_7f4a_7c15, data),
+        };
+    }
+
+    pub fn get_copy(
+        self: *AstCache,
+        io: std.Io,
+        dst_arena: Allocator,
+        key: Key,
+    ) Allocator.Error!?Entry {
+        // Skipping cache lookup on cancellation is intentional; caller handles stop.
+        self.mutex.lock(io) catch return null;
+        defer self.mutex.unlock(io);
+        const hit = self.map.get(key) orelse return null;
+        return try clone_entry(dst_arena, hit, null);
+    }
+
+    pub fn put(
+        self: *AstCache,
+        io: std.Io,
+        key: Key,
+        entry: Entry,
+    ) Allocator.Error!void {
+        const needed = entry_bytes(entry);
+        if (needed > BYTES_MAX / 4) return;
+        // Skipping cache insert on cancellation is intentional; caller handles stop.
+        self.mutex.lock(io) catch return;
+        defer self.mutex.unlock(io);
+        if (self.map.contains(key)) return;
+        if (self.map.count() >= ENTRIES_MAX or self.bytes_used + needed > BYTES_MAX) {
+            self.map.clearRetainingCapacity();
+            _ = self.arena.reset(.retain_capacity);
+            self.bytes_used = 0;
+        }
+        var added_bytes: usize = 0;
+        const stored = try clone_entry(self.arena.allocator(), entry, &added_bytes);
+        try self.map.put(self.gpa, key, stored);
+        self.bytes_used += added_bytes;
+    }
+
+    fn entry_bytes(entry: Entry) usize {
+        var n: usize = 0;
+        switch (entry) {
+            .symbols => |items| {
+                for (items) |s| n += s.path.len + s.name.len + s.enclosing.len + s.signature.len + s.text.len;
+                return n + items.len * @sizeOf(universal.SymbolRow);
+            },
+            .calls => |items| {
+                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len;
+                return n + items.len * @sizeOf(universal.CallRow);
+            },
+            .imports => |items| {
+                for (items) |imp| n += imp.path.len + imp.target.len + imp.alias.len + imp.text.len;
+                return n + items.len * @sizeOf(universal.ImportRow);
+            },
+            .refs => |items| {
+                for (items) |r| n += r.path.len + r.name.len + r.enclosing.len + r.text.len;
+                return n + items.len * @sizeOf(universal.RefRow);
+            },
+            .strings => |items| {
+                for (items) |s| n += s.path.len + s.value.len + s.enclosing.len + s.text.len;
+                return n + items.len * @sizeOf(universal.StringRow);
+            },
+            .comments => |items| {
+                for (items) |c| n += c.path.len + c.text.len + c.enclosing.len;
+                return n + items.len * @sizeOf(universal.CommentRow);
+            },
+        }
+    }
+
+    fn copy_slab(dst: Allocator, total: usize) Allocator.Error![]u8 {
+        if (total == 0) return &.{};
+        return dst.alloc(u8, total);
+    }
+
+    fn take_str(slab: []u8, at: *usize, src: []const u8) []const u8 {
+        if (src.len == 0) return "";
+        const slice = slab[at.* .. at.* + src.len];
+        @memcpy(slice, src);
+        at.* += src.len;
+        return slice;
+    }
+
+    fn clone_entry(dst: Allocator, entry: Entry, bytes_out: ?*usize) Allocator.Error!Entry {
+        switch (entry) {
+            .symbols => |items| {
+                const out = try dst.alloc(universal.SymbolRow, items.len);
+                var n: usize = 0;
+                for (items) |s| n += s.path.len + s.name.len + s.enclosing.len + s.signature.len + s.text.len;
+                const slab = try copy_slab(dst, n);
+                var at: usize = 0;
+                for (items, out) |s, *d| {
+                    d.* = s;
+                    d.path = take_str(slab, &at, s.path);
+                    d.name = take_str(slab, &at, s.name);
+                    d.enclosing = take_str(slab, &at, s.enclosing);
+                    d.signature = take_str(slab, &at, s.signature);
+                    d.text = take_str(slab, &at, s.text);
+                }
+                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.SymbolRow);
+                return .{ .symbols = out };
+            },
+            .calls => |items| {
+                const out = try dst.alloc(universal.CallRow, items.len);
+                var n: usize = 0;
+                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len;
+                const slab = try copy_slab(dst, n);
+                var at: usize = 0;
+                for (items, out) |c, *d| {
+                    d.* = c;
+                    d.path = take_str(slab, &at, c.path);
+                    d.callee = take_str(slab, &at, c.callee);
+                    d.enclosing = take_str(slab, &at, c.enclosing);
+                    d.text = take_str(slab, &at, c.text);
+                }
+                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.CallRow);
+                return .{ .calls = out };
+            },
+            .imports => |items| {
+                const out = try dst.alloc(universal.ImportRow, items.len);
+                var n: usize = 0;
+                for (items) |imp| n += imp.path.len + imp.target.len + imp.alias.len + imp.text.len;
+                const slab = try copy_slab(dst, n);
+                var at: usize = 0;
+                for (items, out) |imp, *d| {
+                    d.* = imp;
+                    d.path = take_str(slab, &at, imp.path);
+                    d.target = take_str(slab, &at, imp.target);
+                    d.alias = take_str(slab, &at, imp.alias);
+                    d.text = take_str(slab, &at, imp.text);
+                }
+                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.ImportRow);
+                return .{ .imports = out };
+            },
+            .refs => |items| {
+                const out = try dst.alloc(universal.RefRow, items.len);
+                var n: usize = 0;
+                for (items) |r| n += r.path.len + r.name.len + r.enclosing.len + r.text.len;
+                const slab = try copy_slab(dst, n);
+                var at: usize = 0;
+                for (items, out) |r, *d| {
+                    d.* = r;
+                    d.path = take_str(slab, &at, r.path);
+                    d.name = take_str(slab, &at, r.name);
+                    d.enclosing = take_str(slab, &at, r.enclosing);
+                    d.text = take_str(slab, &at, r.text);
+                }
+                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.RefRow);
+                return .{ .refs = out };
+            },
+            .strings => |items| {
+                const out = try dst.alloc(universal.StringRow, items.len);
+                var n: usize = 0;
+                for (items) |s| n += s.path.len + s.value.len + s.enclosing.len + s.text.len;
+                const slab = try copy_slab(dst, n);
+                var at: usize = 0;
+                for (items, out) |s, *d| {
+                    d.* = s;
+                    d.path = take_str(slab, &at, s.path);
+                    d.value = take_str(slab, &at, s.value);
+                    d.enclosing = take_str(slab, &at, s.enclosing);
+                    d.text = take_str(slab, &at, s.text);
+                }
+                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.StringRow);
+                return .{ .strings = out };
+            },
+            .comments => |items| {
+                const out = try dst.alloc(universal.CommentRow, items.len);
+                var n: usize = 0;
+                for (items) |c| n += c.path.len + c.text.len + c.enclosing.len;
+                const slab = try copy_slab(dst, n);
+                var at: usize = 0;
+                for (items, out) |c, *d| {
+                    d.* = c;
+                    d.path = take_str(slab, &at, c.path);
+                    d.text = take_str(slab, &at, c.text);
+                    d.enclosing = take_str(slab, &at, c.enclosing);
+                }
+                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.CommentRow);
+                return .{ .comments = out };
+            },
+        }
+    }
+};
 
 /// Stores a copy of `record` (its short id is set here) and gives the short id, in `arena`.
 /// Null: the record is over a bound (nothing stored).

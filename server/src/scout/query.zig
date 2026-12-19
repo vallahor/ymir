@@ -651,6 +651,7 @@ const Scan = struct {
     blocked: bool = false,
     generated: @import("inventory_rules.zig").Generated = .{},
     path_prefix: []const u8 = "",
+    path_filter: ?PathFilter = null,
 
     fn expired(scan: *const Scan) bool {
         const started = scan.started orelse return false;
@@ -919,6 +920,13 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
             if (folder and unentered(entry.name)) continue;
             const path = try join(scan.arena, pending.path, entry.name);
             if (!path_can_match_prefix(path, folder, scan.path_prefix)) continue;
+            if (scan.path_filter) |pf| {
+                if (folder) {
+                    if (!pf.allow_dir(pf.ctx, path)) continue;
+                } else {
+                    if (!pf.allow_file(pf.ctx, path)) continue;
+                }
+            }
             if (!try scan.admit(path)) continue;
             if (rules.ignored(here.levels, path, folder)) continue;
             try stack.append(scan.arena, .{ .path = path, .kind = entry.kind, .levels = here });
@@ -1214,6 +1222,12 @@ pub const Collected = struct {
 
 /// Reuses scout's walk, ignore rules, admission checks, parallel file loading, and bounds
 /// for repository queries (`repo_query.zig`) without duplicating discovery logic.
+pub const PathFilter = struct {
+    ctx: *const anyopaque,
+    allow_dir: *const fn (*const anyopaque, []const u8) bool,
+    allow_file: *const fn (*const anyopaque, []const u8) bool,
+};
+
 pub fn collect_sources(
     io: std.Io,
     arena: Allocator,
@@ -1223,6 +1237,30 @@ pub fn collect_sources(
     roots: []const []const u8,
     load_content: bool,
     path_prefix: []const u8,
+) Allocator.Error!Collected {
+    return collect_sources_filtered(
+        io,
+        arena,
+        tree,
+        finder,
+        bounds,
+        roots,
+        load_content,
+        path_prefix,
+        null,
+    );
+}
+
+pub fn collect_sources_filtered(
+    io: std.Io,
+    arena: Allocator,
+    tree: Tree,
+    finder: Finder,
+    bounds: Bounds,
+    roots: []const []const u8,
+    load_content: bool,
+    path_prefix: []const u8,
+    path_filter: ?PathFilter,
 ) Allocator.Error!Collected {
     var scan: Scan = .{
         .io = io,
@@ -1235,6 +1273,7 @@ pub fn collect_sources(
         .source_left = bounds.source_bytes_max,
         .scan_left = bounds.scan_bytes_max,
         .path_prefix = path_prefix,
+        .path_filter = path_filter,
     };
     const dummy = [_]Query{.{
         .id = "q",
@@ -1267,6 +1306,9 @@ fn collect(
         };
         if (kind == .file) {
             if (!path_can_match_prefix(root, false, scan.path_prefix)) continue;
+            if (scan.path_filter) |pf| {
+                if (!pf.allow_file(pf.ctx, root)) continue;
+            }
             if (seen.contains(root)) continue;
             var rules: Rules = .{};
             const scope = try rules.above(scan, root);
@@ -1286,6 +1328,9 @@ fn collect(
             continue;
         }
         if (!path_can_match_prefix(root, true, scan.path_prefix)) continue;
+        if (scan.path_filter) |pf| {
+            if (!pf.allow_dir(pf.ctx, root)) continue;
+        }
         const nodes = try walk(scan, root);
         const disk = scan.tree.disk_copy();
         for (0..TIERS) |t| {

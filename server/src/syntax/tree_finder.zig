@@ -445,17 +445,53 @@ pub fn defs_from_tree(
     tree: *ts.Tree,
     language: *const ts.Language,
 ) Allocator.Error!?[]const Def {
-    if (source.vtable != &VTABLE) return source.defs(arena, path, data);
+    return defs_from_tree_impl(source, arena, path, data, tree, language, false);
+}
+
+pub fn defs_from_tree_with_metadata(
+    source: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+    tree: *ts.Tree,
+    language: *const ts.Language,
+) Allocator.Error!?[]const Def {
+    return defs_from_tree_impl(source, arena, path, data, tree, language, true);
+}
+
+fn defs_from_tree_impl(
+    source: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+    tree: *ts.Tree,
+    language: *const ts.Language,
+    with_metadata: bool,
+) Allocator.Error!?[]const Def {
+    if (source.vtable != &VTABLE) {
+        return if (with_metadata)
+            source.defs_with_metadata(arena, path, data)
+        else
+            source.defs(arena, path, data);
+    }
     const owner: *TreeFinder = @ptrCast(@alignCast(source.context));
     const grammar = owner.grammar_of(path) orelse
         return owner.line.finder().defs(arena, path, data);
     if (grammar.language != language or data.len > SOURCE_BYTES_MAX) {
-        return defs_entry(owner, arena, path, data);
+        return if (with_metadata)
+            source.defs_with_metadata(arena, path, data)
+        else
+            defs_entry(owner, arena, path, data);
     }
     const compiled = owner.outline_query(grammar) orelse
         return owner.line.finder().defs(arena, path, data);
     // The slot lends its query cursor; its parser stays idle.
-    const slot = owner.take(grammar.language) orelse return defs_entry(owner, arena, path, data);
+    const slot = owner.take(grammar.language) orelse {
+        return if (with_metadata)
+            source.defs_with_metadata(arena, path, data)
+        else
+            defs_entry(owner, arena, path, data);
+    };
     defer owner.give(slot);
     const parsed: Parsed = .{
         .slot = slot,
@@ -464,7 +500,7 @@ pub fn defs_from_tree(
         .roles = compiled.roles[0..compiled.role_count],
         .values = value_kinds(grammar.name),
     };
-    const items = try outline(arena, parsed, data, null, false) orelse
+    const items = try outline(arena, parsed, data, null, with_metadata) orelse
         return owner.line.finder().defs(arena, path, data);
     return try nest(arena, items, data);
 }

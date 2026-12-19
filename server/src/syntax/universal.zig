@@ -398,12 +398,15 @@ pub fn extract_symbols(
     source: []const u8,
     defs: []const Finder.Def,
 ) Allocator.Error![]const SymbolRow {
+    if (defs.len == 0) return &.{};
+    const line_index = try LineIndex.build(arena, source);
     var rows: std.ArrayList(SymbolRow) = .empty;
+    try rows.ensureTotalCapacity(arena, defs.len);
     for (defs) |def| {
-        const sig = if (def.signature.len > 0) def.signature else line_text_at(source, def.first);
-        try rows.append(arena, .{
+        const sig = if (def.signature.len > 0) def.signature else line_index.line_text(def.first);
+        rows.appendAssumeCapacity(.{
             .path = path,
-            .line = decl_line(source, def),
+            .line = decl_line_indexed(&line_index, def),
             .end_line = def.last,
             .name = def.name,
             .kind = def.kind,
@@ -438,6 +441,7 @@ pub fn extract_calls_filtered(
     var rows: std.ArrayList(CallRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
+    var enc: EnclosingCursor = .init(defs);
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
@@ -452,7 +456,7 @@ pub fn extract_calls_filtered(
                         .path = path,
                         .line = start_line,
                         .callee = callee,
-                        .enclosing = enclosing_name(defs, start_line),
+                        .enclosing = enc.lookup(start_line),
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                     });
                 }
@@ -477,6 +481,7 @@ pub fn extract_strings(
     var rows: std.ArrayList(StringRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
+    var enc: EnclosingCursor = .init(defs);
 
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
@@ -492,7 +497,7 @@ pub fn extract_strings(
                     .path = path,
                     .line = start_line,
                     .value = try unquote_string(arena, raw),
-                    .enclosing = enclosing_name(defs, start_line),
+                    .enclosing = enc.lookup(start_line),
                     .text = raw,
                 });
             }
@@ -516,6 +521,7 @@ pub fn extract_comments(
     var rows: std.ArrayList(CommentRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
+    var enc: EnclosingCursor = .init(defs);
 
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
@@ -531,7 +537,7 @@ pub fn extract_comments(
                     .path = path,
                     .line = start_line,
                     .text = raw,
-                    .enclosing = enclosing_name(defs, start_line),
+                    .enclosing = enc.lookup(start_line),
                     .kind = classify_comment(k, raw),
                 });
             }
@@ -641,6 +647,7 @@ pub fn extract_refs_filtered(
     var rows: std.ArrayList(RefRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
+    var enc: EnclosingCursor = .init(defs);
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
@@ -663,7 +670,7 @@ pub fn extract_refs_filtered(
                         .path = path,
                         .line = start_line,
                         .name = name,
-                        .enclosing = enclosing_name(defs, start_line),
+                        .enclosing = enc.lookup(start_line),
                         .kind = kind,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                     });
@@ -1681,8 +1688,6 @@ fn extract_import_node(
     kind: []const u8,
     builtin: grammars.Builtin,
 ) Allocator.Error!?ImportRow {
-    const start_line = ts.ts_node_start_point(node).row + 1;
-    const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
     const ImportNodeKind = enum {
         builtin_function,
         import_spec,
@@ -1699,6 +1704,8 @@ fn extract_import_node(
         call,
     };
     const import_kind = std.meta.stringToEnum(ImportNodeKind, kind) orelse return null;
+    const start_line = ts.ts_node_start_point(node).row + 1;
+    const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
     const RequireCallee = enum { require, require_relative };
     switch (builtin) {
         .zig => {
@@ -2074,6 +2081,86 @@ fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []cons
     return .use;
 }
 
+/// Fast byte-level prefilter: returns false only when `extract_import_node` for `builtin`
+/// is guaranteed to return 0 rows on `source`.
+pub fn has_possible_imports(builtin: grammars.Builtin, source: []const u8) bool {
+    return switch (builtin) {
+        .zig => std.mem.find(u8, source, "@import") != null,
+        .go, .python, .java => std.mem.find(u8, source, "import") != null,
+        .rust, .php => std.mem.find(u8, source, "use") != null,
+        .javascript, .typescript, .tsx => std.mem.find(u8, source, "import") != null or
+            std.mem.find(u8, source, "export") != null or
+            std.mem.find(u8, source, "require") != null,
+        .c, .cpp => std.mem.find(u8, source, "include") != null,
+        .lua, .ruby => std.mem.find(u8, source, "require") != null,
+        .csharp => std.mem.find(u8, source, "using") != null,
+        else => false,
+    };
+}
+
+/// Amortized O(1) enclosing-definition lookup for monotonically increasing line numbers.
+/// Falls back to exact linear scan if `defs` is unsorted, lines go backwards, or nesting > 64.
+const EnclosingCursor = struct {
+    defs: []const Finder.Def,
+    sorted: bool,
+    overflowed: bool = false,
+    next_idx: usize = 0,
+    last_line: u32 = 0,
+    active: [ACTIVE_MAX]u32 = undefined,
+    active_len: usize = 0,
+
+    const ACTIVE_MAX: usize = 64;
+
+    fn init(defs: []const Finder.Def) EnclosingCursor {
+        var sorted = true;
+        if (defs.len > 1) {
+            for (defs[0 .. defs.len - 1], defs[1..]) |a, b| {
+                if (a.first > b.first) {
+                    sorted = false;
+                    break;
+                }
+            }
+        }
+        return .{ .defs = defs, .sorted = sorted };
+    }
+
+    fn lookup(self: *EnclosingCursor, line: u32) []const u8 {
+        if (self.defs.len == 0) return "";
+        if (!self.sorted or self.overflowed or line < self.last_line) {
+            return enclosing_name(self.defs, line);
+        }
+        self.last_line = line;
+        while (self.next_idx < self.defs.len and self.defs[self.next_idx].first <= line) {
+            const idx: u32 = @intCast(self.next_idx);
+            self.next_idx += 1;
+            if (self.defs[idx].last >= line) {
+                if (self.active_len >= ACTIVE_MAX) {
+                    self.overflowed = true;
+                    return enclosing_name(self.defs, line);
+                }
+                self.active[self.active_len] = idx;
+                self.active_len += 1;
+            }
+        }
+        var write: usize = 0;
+        var best: []const u8 = "";
+        var best_span: u32 = std.math.maxInt(u32);
+        for (self.active[0..self.active_len]) |idx| {
+            const def = self.defs[idx];
+            if (def.last < line) continue;
+            self.active[write] = idx;
+            write += 1;
+            const span = def.last - def.first;
+            if (span <= best_span) {
+                best_span = span;
+                best = def.name;
+            }
+        }
+        self.active_len = write;
+        return best;
+    }
+};
+
 fn enclosing_name(defs: []const Finder.Def, line: u32) []const u8 {
     var best: []const u8 = "";
     var best_span: u32 = std.math.maxInt(u32);
@@ -2088,6 +2175,38 @@ fn enclosing_name(defs: []const Finder.Def, line: u32) []const u8 {
     }
     return best;
 }
+
+/// One-pass newline offset index for O(1) `line_text(line_1based)` lookups.
+const LineIndex = struct {
+    source: []const u8,
+    starts: []const u32,
+
+    fn build(arena: Allocator, source: []const u8) Allocator.Error!LineIndex {
+        var starts: std.ArrayList(u32) = .empty;
+        try starts.append(arena, 0);
+        var pos: usize = 0;
+        while (std.mem.findScalarPos(u8, source, pos, '\n')) |nl| {
+            const next = nl + 1;
+            if (next <= std.math.maxInt(u32)) {
+                try starts.append(arena, @intCast(next));
+            }
+            pos = next;
+        }
+        return .{ .source = source, .starts = starts.items };
+    }
+
+    fn line_text(self: *const LineIndex, target_line: u32) []const u8 {
+        if (target_line == 0 or target_line > self.starts.len) return "";
+        const start: usize = self.starts[target_line - 1];
+        if (start > self.source.len) return "";
+        const end: usize = if (target_line < self.starts.len)
+            self.starts[target_line] - 1
+        else
+            self.source.len;
+        if (end < start) return "";
+        return std.mem.trim(u8, self.source[start..end], " \t\r");
+    }
+};
 
 fn line_text_at_byte(source: []const u8, byte: u32) []const u8 {
     if (byte >= source.len) return "";
@@ -2104,12 +2223,12 @@ const DECL_SCAN_LINES_MAX: u32 = 16;
 /// The line of a definition that holds its name: the first line from `def.first` (which may
 /// be an attribute or decorator line) that holds the name as a word; `def.first` if none
 /// does within `DECL_SCAN_LINES_MAX` lines.
-fn decl_line(source: []const u8, def: Finder.Def) u32 {
+fn decl_line_indexed(line_index: *const LineIndex, def: Finder.Def) u32 {
     if (def.name.len == 0) return def.first;
     const last = @min(def.last, def.first +| DECL_SCAN_LINES_MAX);
     var line = def.first;
     while (line <= last) : (line += 1) {
-        if (has_word(line_text_at(source, line), def.name)) return line;
+        if (has_word(line_index.line_text(line), def.name)) return line;
     }
     return def.first;
 }
@@ -2128,22 +2247,6 @@ fn has_word(text: []const u8, word: []const u8) bool {
 
 fn is_word_byte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
-}
-
-fn line_text_at(source: []const u8, target_line: u32) []const u8 {
-    if (target_line == 0) return "";
-    var line_num: u32 = 1;
-    var pos: usize = 0;
-    while (pos <= source.len) {
-        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
-        if (line_num == target_line) {
-            return std.mem.trim(u8, source[pos..nl], " \t\r");
-        }
-        if (nl >= source.len) break;
-        pos = nl + 1;
-        line_num += 1;
-    }
-    return "";
 }
 
 // ---------------------------------------------------------------------------

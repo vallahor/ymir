@@ -941,6 +941,7 @@ fn open_file(io: std.Io, arena: Allocator, path: []const u8) Error!sqlite.Db {
         },
         else => return err,
     };
+    tune_readonly_cache(connection);
     return connection;
 }
 
@@ -948,6 +949,12 @@ fn configure_readonly(connection: sqlite.Db) Error!void {
     try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
     try connection.busy_timeout(2000);
     connection.limit_value_bytes(VALUE_BYTES_MAX);
+}
+
+fn tune_readonly_cache(connection: sqlite.Db) void {
+    connection.exec("PRAGMA cache_size=-32768; PRAGMA mmap_size=268435456") catch |err| {
+        std.log.debug("db_read: readonly cache tuning skipped: {t}", .{err});
+    };
 }
 
 fn probe_readable(connection: sqlite.Db) sqlite.Error!void {

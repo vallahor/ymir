@@ -14301,3 +14301,83 @@ test "codemode filter: flat negative string ops work on tables and string lists"
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("src/a.zig,src/top.zig|a.zig", r.result.text);
 }
+
+test "codemode symbols: context=N renders strict TOON hit/line header and preserves indentation" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/guide.zig",
+        .data =
+        \\pub fn check_all(x: u32) bool {
+        \\    if (x == 0) return false;
+        \\    if (has_hit(x)) return true;
+        \\    return false;
+        \\}
+        ,
+    });
+    const cm_helpers = @import("helpers.zig");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const CtxCoord = struct {
+        fn call(
+            _: *anyopaque,
+            arena: std.mem.Allocator,
+            _: cm_helpers.Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const text =
+                \\summary: 2 callers rows in 1 files
+                \\shown: all
+                \\"src/guide.zig"[2]{line,enclosing,snippet:raw}:
+                \\  3,"check_all(a, b)",if (has_hit(x)) return true;
+                \\  3,check_all,if (has_hit(x)) return true;
+            ;
+            const details =
+                \\{"rows":[{"path":"src/guide.zig","line":3,"enclosing":"check_all(a, b)","snippet":"if (has_hit(x)) return true;"},{"path":"src/guide.zig","line":3,"enclosing":"check_all","snippet":"if (has_hit(x)) return true;"}],"count":2,"more":false}
+            ;
+            return .{
+                .text = try arena.dupe(u8, text),
+                .details_json = try arena.dupe(u8, details),
+            };
+        }
+    };
+
+    var coord: CtxCoord = .{};
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.io = io;
+    o.root = root;
+    o.session_store = &store;
+    o.store_allocator = testing.allocator;
+    o.coordination = .{ .context = &coord, .call = CtxCoord.call };
+
+    try r.go("return symbols{kind='callers', name='has_hit', path='src', context=1}.text", o);
+    errdefer std.debug.print("context TOON err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    const out = r.result.text;
+    // Header row count equals total printed rows (2 hits on line 3 + 2 context lines = 4).
+    try testing.expect(
+        std.mem.find(u8, out, "\"src/guide.zig\"[4]{hit,line,enclosing,snippet:raw}:") != null,
+    );
+    // Context lines use `-` and empty enclosing `""`, never fake `ctx`.
+    try testing.expect(std.mem.find(u8, out, ",ctx,") == null);
+    try testing.expect(std.mem.find(u8, out, "  -,2#") != null);
+    try testing.expect(std.mem.find(u8, out, "  -,4#") != null);
+    // Quoted middle cell with comma is preserved intact and match lines keep 4-space indentation.
+    try testing.expect(
+        std.mem.find(u8, out, ",\"check_all(a, b)\",    if (has_hit(x)) return true;") != null,
+    );
+    try testing.expect(std.mem.find(u8, out, ",check_all,    if (has_hit(x)) return true;") != null);
+    // Both line-3 hits appear before line-4 context.
+    const pos_second = std.mem.find(u8, out, ",check_all,    if (has_hit(x))") orelse unreachable;
+    const pos_after = std.mem.find(u8, out, "  -,4#") orelse unreachable;
+    try testing.expect(pos_second < pos_after);
+}

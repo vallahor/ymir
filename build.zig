@@ -565,6 +565,32 @@ pub fn build(b: *std.Build) void {
         "bench_data_helpers",
         "Run the codemode data_helpers bench (REPS and ROWS after --)",
     ).dependOn(&data_helpers_bench_run.step);
+    const query_db_bench_mod = b.createModule(.{
+        .root_source_file = b.path("server/src/query_db_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (target.result.os.tag == .macos) {
+        query_db_bench_mod.linkFramework("IOKit", .{});
+        query_db_bench_mod.linkFramework("CoreFoundation", .{});
+    }
+    query_db_bench_mod.addOptions("build_options", options);
+    query_db_bench_mod.addImport("ymir_plugin_h", plugin_header);
+    query_db_bench_mod.addImport("sqlite", sqlite);
+    link_tree_sitter(b, &.{query_db_bench_mod}, target);
+    const query_db_bench = b.addExecutable(.{
+        .name = "query-db-bench",
+        .root_module = query_db_bench_mod,
+    });
+    const query_db_bench_run = b.addRunArtifact(query_db_bench);
+    query_db_bench_run.addPassthruArgs();
+    query_db_bench_run.setCwd(b.path("."));
+    query_db_bench_run.has_side_effects = true;
+    b.step(
+        "bench_query_db",
+        "Profile repo_query (symbols/files) and sqlite session reads (REPS [SESSION_DB] after --)",
+    ).dependOn(&query_db_bench_run.step);
     // The subagent list bench: the read behind subagents/list on a project.db of many runs.
     const subagent_list_bench = b.addExecutable(.{
         .name = "subagent-list-bench",

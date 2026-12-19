@@ -344,8 +344,7 @@ The code differs from the rule here. This is a list only; nothing here is fixed.
   `(ignored unknown field regex; fields: ...)` before the result, in plain text.
 - **No match.** `harness/files.zig:grep` gives `No matches` (`harness/files.zig:NO_MATCHES`) with a hint in plain
   text, not `summary:` and `shown: none`.
-- **query symbols.** `scout/repo_query.zig:render_toon_table` writes the signature twice: in the `signature`
-  column and in the `text:raw` column.
+- **query symbols & files (updated 2026-12, P1109, 5-model A/B rounds 1-2):** `scout/repo_query.zig:render_toon_table` now omits duplicate `signature` when identical to `text:raw`, omits all-empty `enclosing`, omits default `files` `ext` and all-zero `frecency`, formats default `files` `mtime` as UTC `YYYY-MM-DD HH:MM`, and prints `continue="<qid>"` for pagination; `codemode/codemode.zig:attach_symbol_line_tags` renders `symbols{context=N}` as strict TOON `[total_lines]{hit,line,...}` (`>` hit / `-` context) with preserved indentation.
 - **check.** `checks/report.zig:unit`, `checks/report.zig:write_line` and `lsp/client.zig:render_diagnostics` write
   plain lines `path:line:col: [in ...] error: message`, not fx2 rows grouped per path.
 - **Trailers.** Read and grep texts in codemode can end with `[in NAME A-B]` lines and a `hint:` line. These are

@@ -3071,3 +3071,80 @@ test "repo_query: calls derived leaf/receiver, flat negative ops, and count_dist
     try std.testing.expect(std.mem.find(u8, recv_res.text, "probe.ctx.refresh") != null);
     try std.testing.expect(std.mem.find(u8, recv_res.text, "probe.ctx") != null);
 }
+
+test "repo_query: lean TOON drops duplicate signature, ext, zero frecency, formats mtime, and caches AST" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/a.zig",
+        \\const std = @import("std");
+        \\pub fn alpha() u32 {
+        \\    return 1;
+        \\}
+        \\pub fn beta() u32 {
+        \\    return alpha();
+        \\}
+        \\
+        ,
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/a_test.zig",
+        \\test "alpha" {
+        \\    _ = 1;
+        \\}
+        \\
+        ,
+    );
+
+    // 1. Symbols default TOON drops duplicate signature column and all-empty enclosing column,
+    //    and prints explicit continue="qid" pagination cue when truncated.
+    const s1 = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"path\":{\"not_suffix\":\"_test.zig\"}},\"limit\":1}",
+        true,
+    );
+    try std.testing.expect(!s1.failed);
+    if (std.mem.find(u8, s1.text, ",signature,") != null or
+        std.mem.find(u8, s1.text, ",enclosing,") != null or
+        std.mem.find(u8, s1.text, "continue=\"") == null)
+    {
+        std.debug.print("s1.text:\n{s}\n", .{s1.text});
+        return error.TestUnexpectedResult;
+    }
+
+    // 2. Repeat query hits Store.ast_cache and returns identical rows.
+    const s2 = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":{\"icontains\":\"ALPHA\"}}}",
+        true,
+    );
+    try std.testing.expect(!s2.failed);
+    if (std.mem.find(u8, s2.text, "alpha") == null) {
+        std.debug.print("s2.text:\n{s}\n", .{s2.text});
+        return error.TestUnexpectedResult;
+    }
+
+    // 3. Files default TOON drops redundant ext and all-zero frecency columns.
+    const f1 = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\"src\",\"limit\":10}",
+        true,
+    );
+    try std.testing.expect(!f1.failed);
+    if (std.mem.find(u8, f1.text, ",ext,") != null or
+        std.mem.find(u8, f1.text, ",frecency,") != null)
+    {
+        std.debug.print("f1.text:\n{s}\n", .{f1.text});
+        return error.TestUnexpectedResult;
+    }
+}

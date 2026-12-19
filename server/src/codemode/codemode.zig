@@ -7367,6 +7367,38 @@ fn attach_symbol_bodies(
 /// with `N#tag` line references computed from the workspace files, updates `details.text`, and
 /// records those shown lines with `.edit_only` scope so immediate follow-up `edit{}` calls on
 /// caller/ref lines work without an extra `read{}` or `grep{}`.
+/// Advances past `mid_cols` comma-separated TOON cells starting at `first_comma`, ignoring
+/// commas inside double-quoted strings with backslash escapes.
+fn skip_toon_mid_columns(line: []const u8, first_comma: usize, mid_cols: usize) usize {
+    var pos = first_comma;
+    var seen: usize = 0;
+    while (seen < mid_cols) : (seen += 1) {
+        var i = pos + 1;
+        var in_quotes = false;
+        var escaped = false;
+        var found: ?usize = null;
+        while (i < line.len) : (i += 1) {
+            const ch = line[i];
+            if (in_quotes) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    in_quotes = false;
+                }
+            } else if (ch == '"') {
+                in_quotes = true;
+            } else if (ch == ',') {
+                found = i;
+                break;
+            }
+        }
+        pos = found orelse break;
+    }
+    return pos;
+}
+
 fn attach_symbol_line_tags(
     ev: *Eval,
     runner: *Runner,
@@ -7403,6 +7435,7 @@ fn attach_symbol_line_tags(
     var tagged_any = false;
     var group_matched: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var group_emitted: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var mid_cols: usize = 1;
 
     for (orig_lines.items, 0..) |raw_line, idx| {
         if (idx > 0) w.writeByte('\n') catch return error.OutOfMemory;
@@ -7433,12 +7466,55 @@ fn attach_symbol_line_tags(
                     path,
                 );
                 if (context_lines > 0 and cur_lines != null) {
+                    const flines = cur_lines.?;
+                    if (std.mem.find(u8, line, "{line,")) |hdr_open| {
+                        if (std.mem.findScalarPos(u8, line, hdr_open, '}')) |hdr_close| {
+                            var commas: usize = 0;
+                            for (line[hdr_open..hdr_close]) |ch| {
+                                if (ch == ',') commas += 1;
+                            }
+                            mid_cols = if (commas >= 2) commas - 1 else 0;
+                        }
+                    }
+                    var planned_ctx: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                    var match_rows: usize = 0;
                     var look = idx + 1;
                     while (look < orig_lines.items.len) : (look += 1) {
                         const peek = std.mem.trimEnd(u8, orig_lines.items[look], "\r");
                         if (peek.len == 0 or (try parse_fx2_group_path(scratch, peek)) != null) break;
                         if (parse_fx2_row_line(peek)) |mln| {
-                            try group_matched.put(scratch, mln, {});
+                            if (mln >= 1 and mln <= flines.len) {
+                                match_rows += 1;
+                                try group_matched.put(scratch, mln, {});
+                                const lo: u32 = if (mln > context_lines) mln - context_lines else 1;
+                                const hi: u32 = @min(@as(u32, @intCast(flines.len)), mln +| context_lines);
+                                var p_ln: u32 = lo;
+                                while (p_ln <= hi) : (p_ln += 1) {
+                                    try planned_ctx.put(scratch, p_ln, {});
+                                }
+                            }
+                        }
+                    }
+                    var ctx_only_count: usize = 0;
+                    var pit = planned_ctx.keyIterator();
+                    while (pit.next()) |p_ln| {
+                        if (!group_matched.contains(p_ln.*)) ctx_only_count += 1;
+                    }
+                    const total_emitted = match_rows + ctx_only_count;
+                    if (total_emitted > 0) {
+                        if (std.mem.find(u8, line, "\"[")) |br_pos| {
+                            if (std.mem.findScalarPos(u8, line, br_pos + 2, ']')) |br_end| {
+                                w.writeAll(line[0 .. br_pos + 2]) catch return error.OutOfMemory;
+                                w.print("{d}", .{total_emitted}) catch return error.OutOfMemory;
+                                const rest = line[br_end..];
+                                if (std.mem.startsWith(u8, rest, "]{line,")) {
+                                    w.writeAll("]{hit,line,") catch return error.OutOfMemory;
+                                    w.writeAll(rest["]{line,".len..]) catch return error.OutOfMemory;
+                                } else {
+                                    w.writeAll(rest) catch return error.OutOfMemory;
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
@@ -7463,28 +7539,54 @@ fn attach_symbol_line_tags(
                                             if (!group_matched.contains(c_ln) and !group_emitted.contains(c_ln)) {
                                                 const cl = std.mem.trimEnd(u8, flines[c_ln - 1], "\r");
                                                 const ctag = model_text.line_tag(cl);
-                                                w.print("  {d}#{s},ctx,{s}\n", .{ c_ln, &ctag, cl }) catch
+                                                w.print("  -,{d}#{s}", .{ c_ln, &ctag }) catch
                                                     return error.OutOfMemory;
+                                                for (0..mid_cols) |_| {
+                                                    w.writeAll(",\"\"") catch return error.OutOfMemory;
+                                                }
+                                                w.print(",{s}\n", .{cl}) catch return error.OutOfMemory;
                                                 try group_emitted.put(scratch, c_ln, {});
                                             }
                                         }
                                     }
                                     const file_line = std.mem.trimEnd(u8, flines[ln - 1], "\r");
                                     const tag = model_text.line_tag(file_line);
-                                    w.print("  {d}#{s}{s}", .{ ln, &tag, raw_line[comma..] }) catch
-                                        return error.OutOfMemory;
-                                    if (context_lines > 0) try group_emitted.put(scratch, ln, {});
                                     if (context_lines > 0) {
-                                        const after_end: u32 = @min(@as(u32, @intCast(flines.len)), ln +| context_lines);
-                                        var c_ln: u32 = ln + 1;
-                                        while (c_ln <= after_end) : (c_ln += 1) {
-                                            if (group_matched.contains(c_ln)) break;
-                                            if (!group_emitted.contains(c_ln)) {
-                                                const cl = std.mem.trimEnd(u8, flines[c_ln - 1], "\r");
-                                                const ctag = model_text.line_tag(cl);
-                                                w.print("\n  {d}#{s},ctx,{s}", .{ c_ln, &ctag, cl }) catch
-                                                    return error.OutOfMemory;
-                                                try group_emitted.put(scratch, c_ln, {});
+                                        // Preserve original file indentation on match lines so they align with context.
+                                        // Skip commas inside double-quoted TOON cells when locating the raw tail column.
+                                        const tail_comma = skip_toon_mid_columns(line, comma, mid_cols);
+                                        w.print("  >,{d}#{s}{s},{s}", .{
+                                            ln,
+                                            &tag,
+                                            line[comma..tail_comma],
+                                            file_line,
+                                        }) catch return error.OutOfMemory;
+                                        try group_emitted.put(scratch, ln, {});
+                                    } else {
+                                        w.print("  {d}#{s}{s}", .{ ln, &tag, raw_line[comma..] }) catch
+                                            return error.OutOfMemory;
+                                    }
+                                    if (context_lines > 0) {
+                                        const next_same_line = if (idx + 1 < orig_lines.items.len) blk_nl: {
+                                            const nxt = std.mem.trimEnd(u8, orig_lines.items[idx + 1], "\r");
+                                            break :blk_nl (parse_fx2_row_line(nxt) orelse 0) == ln;
+                                        } else false;
+                                        if (!next_same_line) {
+                                            const after_end: u32 = @min(@as(u32, @intCast(flines.len)), ln +| context_lines);
+                                            var c_ln: u32 = ln + 1;
+                                            while (c_ln <= after_end) : (c_ln += 1) {
+                                                if (group_matched.contains(c_ln)) break;
+                                                if (!group_emitted.contains(c_ln)) {
+                                                    const cl = std.mem.trimEnd(u8, flines[c_ln - 1], "\r");
+                                                    const ctag = model_text.line_tag(cl);
+                                                    w.print("\n  -,{d}#{s}", .{ c_ln, &ctag }) catch
+                                                        return error.OutOfMemory;
+                                                    for (0..mid_cols) |_| {
+                                                        w.writeAll(",\"\"") catch return error.OutOfMemory;
+                                                    }
+                                                    w.print(",{s}", .{cl}) catch return error.OutOfMemory;
+                                                    try group_emitted.put(scratch, c_ln, {});
+                                                }
                                             }
                                         }
                                     }

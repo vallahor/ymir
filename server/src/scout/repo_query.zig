@@ -499,15 +499,16 @@ const ScanCache = struct {
         roots: []const []const u8,
         need_content: bool,
         path_prefix: []const u8,
+        path_filter: ?scout_query.PathFilter,
     ) Allocator.Error!scout_query.Collected {
-        if (self.loaded and (!need_content or self.loaded_content) and
+        if (path_filter == null and self.loaded and (!need_content or self.loaded_content) and
             same_roots(self.roots, roots) and std.mem.eql(u8, self.path_prefix, path_prefix))
         {
             return self.collected;
         }
         const tree = scout.access_tree();
         const bounds = scout.effective_bounds();
-        self.collected = try scout_query.collect_sources(
+        const collected = try scout_query.collect_sources_filtered(
             scout.io,
             arena,
             tree,
@@ -516,12 +517,74 @@ const ScanCache = struct {
             roots,
             need_content,
             path_prefix,
+            path_filter,
         );
-        self.roots = roots;
-        self.path_prefix = path_prefix;
-        self.loaded = true;
-        self.loaded_content = need_content;
-        return self.collected;
+        if (path_filter == null) {
+            self.collected = collected;
+            self.roots = roots;
+            self.path_prefix = path_prefix;
+            self.loaded = true;
+            self.loaded_content = need_content;
+        }
+        return collected;
+    }
+};
+
+const WalkPathFilterCtx = struct {
+    entity: RepoEntity,
+    glob_pat: []const u8,
+    lang_filter: []const u8,
+    where_val: ?JsonValue,
+
+    fn active(self: WalkPathFilterCtx) bool {
+        if (self.entity == .files) return false;
+        if (self.glob_pat.len > 0 or self.lang_filter.len > 0) return true;
+        if (self.where_val) |wv| {
+            if (wv == .object and wv.object.get("path") != null) return true;
+        }
+        return false;
+    }
+
+    fn as_filter(self: *const WalkPathFilterCtx) scout_query.PathFilter {
+        return .{
+            .ctx = self,
+            .allow_dir = allow_dir_cb,
+            .allow_file = allow_file_cb,
+        };
+    }
+
+    fn allow_dir_cb(raw: *const anyopaque, path: []const u8) bool {
+        const self: *const WalkPathFilterCtx = @ptrCast(@alignCast(raw));
+        const wv = self.where_val orelse return true;
+        if (wv != .object) return true;
+        const pv = wv.object.get("path") orelse return true;
+        if (pv != .object) return true;
+        const np_keys = [_][]const u8{ "not_prefix", "not_starts_with" };
+        for (np_keys) |k| {
+            if (pv.object.get(k)) |v| {
+                if (v == .string and v.string.len > 0) {
+                    const np = v.string;
+                    if (std.mem.startsWith(u8, path, np)) return false;
+                    if (np.len == path.len + 1 and np[path.len] == '/' and
+                        std.mem.eql(u8, path, np[0..path.len]))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    fn allow_file_cb(raw: *const anyopaque, path: []const u8) bool {
+        const self: *const WalkPathFilterCtx = @ptrCast(@alignCast(raw));
+        if (self.glob_pat.len > 0 and !glob_match(self.glob_pat, path)) return false;
+        if (!path_passes_where(self.where_val, path)) return false;
+        if (self.lang_filter.len > 0) {
+            const lang_info = universal.language_for_path(path);
+            if (!lang_matches(lang_info, self.lang_filter)) return false;
+        }
+        return true;
     }
 };
 
@@ -1105,7 +1168,9 @@ fn execute_single(
 
         // Collect literal pre-filters from `where` + `contains` + `literal` + `match`
         var literals: std.ArrayList([]const u8) = .empty;
+        var icase_literals: std.ArrayList([]const u8) = .empty;
         var any_groups: std.ArrayList([]const []const u8) = .empty;
+        var icase_any_groups: std.ArrayList([]const []const u8) = .empty;
         if (obj.get("contains")) |v| {
             if (v == .string and v.string.len > 0) try literals.append(arena, v.string);
         }
@@ -1114,12 +1179,21 @@ fn execute_single(
         }
         if (entity != .files) {
             if (obj.get("where")) |wv| {
-                try extract_where_literals(arena, wv, &literals, &any_groups);
+                try extract_where_literals(
+                    arena,
+                    wv,
+                    &literals,
+                    &icase_literals,
+                    &any_groups,
+                    &icase_any_groups,
+                );
             }
         }
         const literal_prefilter: LiteralPrefilter = .{
             .all = literals.items,
+            .icase_all = icase_literals.items,
             .any_groups = any_groups.items,
+            .icase_any_groups = icase_any_groups.items,
         };
         const path_prefix: []const u8 = if (obj.get("where")) |wv|
             extract_where_path_prefix(wv)
@@ -1147,7 +1221,9 @@ fn execute_single(
             }
 
             // Fast fff `multi_grep` / `live_grep_ex` prefilter when literals are present.
-            if (entity != .files and start_file_index == 0 and literal_prefilter.active()) {
+            if (entity != .files and start_file_index == 0 and
+                (literals.items.len > 0 or any_groups.items.len > 0))
+            {
                 if (searcher) |s| {
                     const fff_lits: []const []const u8 = if (literals.items.len > 0)
                         literals.items
@@ -1210,6 +1286,16 @@ fn execute_single(
             const prune_glob = entity == .files and has_prunable_glob(glob_pat);
             const use_pruned = entity == .files and !need_content and
                 (max_depth != null or prune_glob);
+            const walk_filter_ctx: WalkPathFilterCtx = .{
+                .entity = entity,
+                .glob_pat = glob_pat,
+                .lang_filter = lang_filter,
+                .where_val = obj.get("where"),
+            };
+            const walk_filter: ?scout_query.PathFilter = if (walk_filter_ctx.active())
+                walk_filter_ctx.as_filter()
+            else
+                null;
             const collected = if (use_pruned)
                 try collect_pruned_files_sources(
                     scout,
@@ -1220,7 +1306,7 @@ fn execute_single(
                     if (prune_glob) glob_pat else "",
                 )
             else
-                try cache.ensure(scout, arena, roots, need_content, path_prefix);
+                try cache.ensure(scout, arena, roots, need_content, path_prefix, walk_filter);
             // A `files` row measures a file the load bound left out, so only a walk
             // fault leaves its rows incomplete.
             if (collected.non_source_partial) {
@@ -1248,7 +1334,7 @@ fn execute_single(
         if (entity == .files and start_file_index == 0 and scan_res.fatal_error.len == 0 and
             query_names_column(obj, "target"))
         {
-            const collected = try cache.ensure(scout, arena, roots, false, path_prefix);
+            const collected = try cache.ensure(scout, arena, roots, false, path_prefix, null);
             raw_rows = try with_link_rows(
                 scout,
                 arena,
@@ -1407,6 +1493,7 @@ fn execute_single(
                             roots,
                             entity != .files,
                             "",
+                            null,
                         );
                         var dummy_issues: std.ArrayList(Issue) = .empty;
                         const rescan = try scan_entity(
@@ -1671,6 +1758,7 @@ const ScanTask = struct {
 /// The items one parsed file gives; `failed`: the parse failed or a stop ended it.
 const FileScan = union(enum) {
     failed,
+    symbols: []const universal.SymbolRow,
     calls: []const universal.CallRow,
     strings: []const universal.StringRow,
     comments: []const universal.CommentRow,
@@ -1682,6 +1770,55 @@ const FileScan = union(enum) {
 
 /// Parses `src` once and reads the entity's items and the enclosing definitions from that
 /// one tree. Pure for a given file: a worker and the scan loop give the same items.
+fn ast_cache_lookup(
+    scout: *Scout,
+    arena: Allocator,
+    entity: RepoEntity,
+    src: scout_query.Source,
+    name_filter: universal.NameFilter,
+) Allocator.Error!?FileScan {
+    switch (entity) {
+        .symbols, .calls, .imports, .refs, .strings, .comments => {},
+        else => return null,
+    }
+    // Filtered calls/refs scans use a larger node budget and cap only matching rows,
+    // so never answer a filtered calls/refs query from an unfiltered cached extraction.
+    if (name_filter.active() and (entity == .calls or entity == .refs)) return null;
+    const key = Store.AstCache.make_key(entity, src.path, src.data);
+    const store = scout.store orelse return null;
+    const hit = (try store.ast_cache.get_copy(scout.io, arena, key)) orelse return null;
+    return switch (hit) {
+        .symbols => |items| .{ .symbols = items },
+        .imports => |items| .{ .imports = items },
+        .strings => |items| .{ .strings = items },
+        .comments => |items| .{ .comments = items },
+        .calls => |items| .{ .calls = items },
+        .refs => |items| .{ .refs = items },
+    };
+}
+
+fn ast_cache_store(
+    scout: *Scout,
+    entity: RepoEntity,
+    src: scout_query.Source,
+    name_filter: universal.NameFilter,
+    result: FileScan,
+) Allocator.Error!void {
+    if (name_filter.active()) return;
+    const entry: Store.AstCache.Entry = switch (result) {
+        .symbols => |items| .{ .symbols = items },
+        .calls => |items| .{ .calls = items },
+        .imports => |items| .{ .imports = items },
+        .refs => |items| .{ .refs = items },
+        .strings => |items| .{ .strings = items },
+        .comments => |items| .{ .comments = items },
+        else => return,
+    };
+    const key = Store.AstCache.make_key(entity, src.path, src.data);
+    const store = scout.store orelse return;
+    try store.ast_cache.put(scout.io, key, entry);
+}
+
 fn scan_file(
     context: *const FileScanContext,
     arena: Allocator,
@@ -1689,9 +1826,20 @@ fn scan_file(
     src: scout_query.Source,
     task: ScanTask,
 ) Allocator.Error!FileScan {
+    if (try ast_cache_lookup(context.scout, arena, context.entity, src, context.name_filter)) |cached| {
+        return cached;
+    }
     const tree = parser.parse(task.builtin, src.data, context.stop) orelse return .failed;
     defer ts.ts_tree_delete(tree);
     const defs: []const Finder.Def = switch (context.entity) {
+        .symbols => (try TreeFinder.defs_from_tree_with_metadata(
+            context.scout.finder,
+            arena,
+            src.path,
+            src.data,
+            tree,
+            grammars.builtin_grammar(task.builtin).language,
+        )) orelse &.{},
         .calls, .strings, .comments, .refs, .ast => (try TreeFinder.defs_from_tree(
             context.scout.finder,
             arena,
@@ -1704,7 +1852,10 @@ fn scan_file(
     };
     const path = src.path;
     const data = src.data;
-    return switch (context.entity) {
+    const result: FileScan = switch (context.entity) {
+        .symbols => .{
+            .symbols = try universal.extract_symbols(arena, path, data, defs),
+        },
         .calls => .{
             .calls = try universal.extract_calls_filtered(
                 arena,
@@ -1747,6 +1898,8 @@ fn scan_file(
         },
         else => unreachable,
     };
+    try ast_cache_store(context.scout, context.entity, src, context.name_filter, result);
+    return result;
 }
 
 /// Decides which built rows the scan keeps before the caller filters them with `where`.
@@ -1804,6 +1957,18 @@ fn append_scan_rows(
 ) Allocator.Error!void {
     switch (scanned) {
         .failed => unreachable,
+        .symbols => |items| for (items) |s| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = s.path });
+            try scratch.put(arena, "line", .{ .int = s.line });
+            try scratch.put(arena, "end_line", .{ .int = s.end_line });
+            try scratch.put(arena, "name", .{ .string = s.name });
+            try scratch.put(arena, "kind", .{ .string = @tagName(s.kind) });
+            try scratch.put(arena, "enclosing", .{ .string = s.enclosing });
+            try scratch.put(arena, "signature", .{ .string = s.signature });
+            try scratch.put(arena, "text", .{ .string = s.text });
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
         .calls => |items| for (items) |c| {
             scratch.clearRetainingCapacity();
             try scratch.put(arena, "path", .{ .string = c.path });
@@ -1888,18 +2053,34 @@ fn append_scan_rows(
 /// groups (`any_groups`, e.g. `where={name={one_of={"a","b"}}}` where each group is OR).
 const LiteralPrefilter = struct {
     all: []const []const u8 = &.{},
+    icase_all: []const []const u8 = &.{},
     any_groups: []const []const []const u8 = &.{},
+    icase_any_groups: []const []const []const u8 = &.{},
 
     fn active(self: LiteralPrefilter) bool {
-        return self.all.len > 0 or self.any_groups.len > 0;
+        return self.all.len > 0 or self.icase_all.len > 0 or
+            self.any_groups.len > 0 or self.icase_any_groups.len > 0;
     }
 
     fn matches(self: LiteralPrefilter, data: []const u8) bool {
         if (self.all.len > 0 and !ast_query.file_passes_prefilter(data, self.all)) return false;
+        for (self.icase_all) |lit| {
+            if (lit.len > 0 and !contains_ci(data, lit)) return false;
+        }
         for (self.any_groups) |group| {
             var hit = false;
             for (group) |lit| {
                 if (lit.len == 0 or std.mem.find(u8, data, lit) != null) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) return false;
+        }
+        for (self.icase_any_groups) |group| {
+            var hit = false;
+            for (group) |lit| {
+                if (lit.len == 0 or contains_ci(data, lit)) {
                     hit = true;
                     break;
                 }
@@ -1915,6 +2096,7 @@ const ScanPlanFilter = struct {
     entity: RepoEntity,
     glob_pat: []const u8,
     lang_filter: []const u8,
+    where_path: ?JsonValue = null,
     prefilter: LiteralPrefilter,
     compiled_ast: *const std.AutoHashMapUnmanaged(grammars.Builtin, ast_query.CompiledQuery),
     compile_failed: *const std.AutoHashMapUnmanaged(grammars.Builtin, void),
@@ -1925,6 +2107,7 @@ const ScanPlanFilter = struct {
 fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?ScanTask {
     if (src.kind != .file) return null;
     if (filter.glob_pat.len > 0 and !glob_match(filter.glob_pat, src.path)) return null;
+    if (!path_passes_where(filter.where_path, src.path)) return null;
     const lang_info = universal.language_for_path(src.path);
     if (filter.lang_filter.len > 0 and !lang_matches(lang_info, filter.lang_filter)) return null;
     if (src.data.len == 0) return null;
@@ -1932,6 +2115,9 @@ fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?Sca
         return null;
     }
     const builtin = lang_info.builtin orelse return null;
+    if (filter.entity == .imports and !universal.has_possible_imports(builtin, src.data)) {
+        return null;
+    }
     if (filter.entity == .pairs and !lang_info.is_zon and
         builtin != .json and builtin != .yaml and builtin != .toml)
     {
@@ -2159,7 +2345,9 @@ fn scan_entity(
     }
     const scan_prefilter: LiteralPrefilter = .{
         .all = all_literals.items,
+        .icase_all = prefilter.icase_all,
         .any_groups = prefilter.any_groups,
+        .icase_any_groups = prefilter.icase_any_groups,
     };
 
     // Cache compiled AST queries per built-in grammar during this scan.
@@ -2267,10 +2455,13 @@ fn scan_entity(
         }
 
         if (glob_pat.len > 0 and !glob_match(glob_pat, src.path)) continue;
+        if (entity != .files and !path_passes_where(where_prefilter, src.path)) {
+            files_skipped_prefilter += 1;
+            continue;
+        }
 
         const lang_info = universal.language_for_path(src.path);
         if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
-
         if (entity == .files) {
             if (src.kind == .directory) {
                 // The root is the scope, not a row; a folder holds no text to match.
@@ -2437,8 +2628,9 @@ fn scan_entity(
             continue;
         }
 
-        // `symbols` reuses scout's Finder (tree-sitter + installed grammars + line/grep fallback)
-        if (entity == .symbols) {
+        // `symbols` uses parallel ScanPrefetch for built-in TreeFinder grammars; non-builtin or
+        // custom finders stay on the finder + line/grep fallback path.
+        if (entity == .symbols and (!TreeFinder.is_tree_finder(scout.finder) or lang_info.builtin == null)) {
             files_parsed += 1;
             var used_syntax = false;
             var finder_defs: []const Finder.Def = &.{};
@@ -2516,13 +2708,19 @@ fn scan_entity(
             continue;
         };
 
+        // Skip Tree-sitter parse for `imports` when source has no import token for this language.
+        if (entity == .imports and !universal.has_possible_imports(builtin, src.data)) {
+            syntax_files += 1;
+            files_skipped_prefilter += 1;
+            continue;
+        }
+
         // `pairs` only applies to JSON, YAML, TOML, ZON
         if (entity == .pairs and !lang_info.is_zon and
             builtin != .json and builtin != .yaml and builtin != .toml)
         {
             continue;
         }
-
         // For `ast`, compile the query for this language before parsing
         if (entity == .ast) {
             if (compile_failed_langs.contains(builtin)) continue;
@@ -2560,6 +2758,9 @@ fn scan_entity(
             .compiled = if (entity == .ast) compiled_ast.get(builtin) else null,
         };
         const scanned: FileScan, const copy: bool = scanned: {
+            if (try ast_cache_lookup(scout, arena, entity, src, scan_name_filter)) |cached| {
+                break :scanned .{ cached, false };
+            }
             var found = prefetch.take(idx);
             if (found == null and prefetch.drained()) {
                 const parses_left: usize = parses_max - (files_parsed - 1);
@@ -2567,6 +2768,7 @@ fn scan_entity(
                     .entity = entity,
                     .glob_pat = glob_pat,
                     .lang_filter = lang_filter,
+                    .where_path = where_prefilter,
                     .prefilter = scan_prefilter,
                     .compiled_ast = &compiled_ast,
                     .compile_failed = &compile_failed_langs,
@@ -2596,7 +2798,24 @@ fn scan_entity(
             };
         };
         if (scanned == .failed) {
-            if (entity == .calls or entity == .strings or entity == .comments or
+            if (entity == .symbols) {
+                fallback_files += 1;
+                const fb_syms = try universal.fallback_extract_symbols(arena, src.path, src.data);
+                if (scan_name_filter.active() and
+                    lang_info.id.len > 0 and
+                    grep_candidates.items.len < FALLBACK_GREP_CANDIDATES_MAX)
+                {
+                    try grep_candidates.append(arena, .{ .path = src.path, .data = src.data });
+                }
+                try record_fallback_note(
+                    arena,
+                    scout.finder,
+                    &fallback_notes,
+                    src.path,
+                    "line/text fallback (tree-sitter parse failed)",
+                );
+                try append_symbol_rows(arena, &rows, fb_syms);
+            } else if (entity == .calls or entity == .strings or entity == .comments or
                 entity == .imports or entity == .refs)
             {
                 fallback_files += 1;
@@ -2730,6 +2949,8 @@ fn compute_coverage(syntax_files: usize, fallback_files: usize) Coverage {
     return .fallback;
 }
 
+const FALLBACK_NOTES_MAX: usize = 8;
+
 fn record_fallback_note(
     arena: Allocator,
     finder: Finder,
@@ -2737,6 +2958,7 @@ fn record_fallback_note(
     path: []const u8,
     reason: []const u8,
 ) Allocator.Error!void {
+    if (notes.items.len >= FALLBACK_NOTES_MAX) return;
     const note = if (finder.missing_install(path)) |hint|
         try std.fmt.allocPrint(arena, "{s}: {s}; {s}", .{ path, reason, hint })
     else
@@ -3277,11 +3499,103 @@ fn sql_like(pattern: []const u8, text: []const u8) bool {
 fn contains_ci(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    const first_lo = std.ascii.toLower(needle[0]);
+    const first_hi = std.ascii.toUpper(needle[0]);
+    const limit = haystack.len - needle.len + 1;
+    var pos: usize = 0;
+    if (first_lo == first_hi) {
+        while (pos < limit) {
+            const hit = std.mem.findScalarPos(u8, haystack[0..limit], pos, first_lo) orelse return false;
+            if (std.ascii.eqlIgnoreCase(haystack[hit .. hit + needle.len], needle)) return true;
+            pos = hit + 1;
+        }
+        return false;
+    }
+    const pair = [_]u8{ first_lo, first_hi };
+    while (pos < limit) {
+        const hit = std.mem.findAnyPos(u8, haystack[0..limit], pos, &pair) orelse return false;
+        if (std.ascii.eqlIgnoreCase(haystack[hit .. hit + needle.len], needle)) return true;
+        pos = hit + 1;
     }
     return false;
+}
+
+/// Zero-allocation pre-scan path filter from `where.path`.
+/// Returns false only when `path` is guaranteed to fail `where.path`; unknown ops return true so
+/// full `eval_where` reports the proper diagnostic.
+fn path_passes_where(where_val: ?JsonValue, path: []const u8) bool {
+    const wv = where_val orelse return true;
+    if (wv != .object) return true;
+    const pv = wv.object.get("path") orelse return true;
+    switch (pv) {
+        .string => |s| return std.mem.eql(u8, path, s),
+        .object => |ops| {
+            var it = ops.iterator();
+            while (it.next()) |entry| {
+                const op = std.meta.stringToEnum(WhereOp, entry.key_ptr.*) orelse continue;
+                const arg = entry.value_ptr.*;
+                const ok: bool = switch (op) {
+                    .eq => if (arg == .string) std.mem.eql(u8, path, arg.string) else true,
+                    .ne => if (arg == .string) !std.mem.eql(u8, path, arg.string) else true,
+                    .prefix, .starts_with => if (arg == .string)
+                        std.mem.startsWith(u8, path, arg.string)
+                    else
+                        true,
+                    .not_prefix, .not_starts_with => if (arg == .string)
+                        !std.mem.startsWith(u8, path, arg.string)
+                    else
+                        true,
+                    .suffix, .ends_with => if (arg == .string)
+                        std.mem.endsWith(u8, path, arg.string)
+                    else
+                        true,
+                    .not_suffix, .not_ends_with => if (arg == .string)
+                        !std.mem.endsWith(u8, path, arg.string)
+                    else
+                        true,
+                    .contains => if (arg == .string)
+                        std.mem.find(u8, path, arg.string) != null
+                    else
+                        true,
+                    .not_contains => if (arg == .string)
+                        std.mem.find(u8, path, arg.string) == null
+                    else
+                        true,
+                    .icontains => switch (arg) {
+                        .string => |s| contains_ci(path, s),
+                        .array => |arr| blk: {
+                            for (arr.items) |item| {
+                                if (item == .string and item.string.len > 0 and contains_ci(path, item.string)) {
+                                    break :blk true;
+                                }
+                            }
+                            break :blk false;
+                        },
+                        else => true,
+                    },
+                    .not_icontains => if (arg == .string) !contains_ci(path, arg.string) else true,
+                    .like => if (arg == .string) sql_like(arg.string, path) else true,
+                    .not_like => if (arg == .string) !sql_like(arg.string, path) else true,
+                    .in, .one_of, .any_of => if (arg == .array) blk: {
+                        for (arg.array.items) |item| {
+                            if (item == .string and std.mem.eql(u8, path, item.string)) break :blk true;
+                        }
+                        break :blk false;
+                    } else true,
+                    .not_in => if (arg == .array) blk: {
+                        for (arg.array.items) |item| {
+                            if (item == .string and std.mem.eql(u8, path, item.string)) break :blk false;
+                        }
+                        break :blk true;
+                    } else true,
+                    else => true,
+                };
+                if (!ok) return false;
+            }
+            return true;
+        },
+        else => return true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3292,7 +3606,9 @@ fn extract_where_literals(
     arena: Allocator,
     where_val: JsonValue,
     all_out: *std.ArrayList([]const u8),
+    icase_all_out: *std.ArrayList([]const u8),
     any_groups_out: *std.ArrayList([]const []const u8),
+    icase_any_groups_out: *std.ArrayList([]const []const u8),
 ) Allocator.Error!void {
     if (where_val != .object) return;
     var it = where_val.object.iterator();
@@ -3310,6 +3626,28 @@ fn extract_where_literals(
                 for (keys) |k| {
                     if (ops.get(k)) |v| {
                         if (v == .string and v.string.len >= 2) try all_out.append(arena, v.string);
+                    }
+                }
+                if (ops.get("icontains")) |iv| {
+                    switch (iv) {
+                        .string => |s| if (s.len >= 2) try icase_all_out.append(arena, s),
+                        .array => |arr| if (arr.items.len > 0) {
+                            var group: std.ArrayList([]const u8) = .empty;
+                            var valid = true;
+                            for (arr.items) |item| {
+                                if (item != .string or item.string.len < 2) {
+                                    valid = false;
+                                    break;
+                                }
+                                try group.append(arena, item.string);
+                            }
+                            if (valid and group.items.len == 1) {
+                                try icase_all_out.append(arena, group.items[0]);
+                            } else if (valid and group.items.len > 1) {
+                                try icase_any_groups_out.append(arena, group.items);
+                            }
+                        },
+                        else => {},
                     }
                 }
                 if (ops.get("like")) |lv| {
@@ -4322,6 +4660,11 @@ fn render_outcome_footer(
         for (outcome.fallback_notes) |note| {
             bw.print("  - {s}\n", .{note}) catch return error.OutOfMemory;
         }
+        if (outcome.fallback_files > outcome.fallback_notes.len) {
+            bw.print("  - ... and {d} more fallback files\n", .{
+                outcome.fallback_files - outcome.fallback_notes.len,
+            }) catch return error.OutOfMemory;
+        }
     }
     if (outcome.fallback_rows.len > 0) {
         var fb_outcome = outcome;
@@ -4372,8 +4715,25 @@ fn format_rendered_text(
     } else if (!outcome.more and outcome.offset == 0 and outcome.page_rows.len == outcome.total) {
         fw.writeAll("shown: all\n") catch return error.OutOfMemory;
     } else if (outcome.next_offset) |no| {
-        if (inline_cap) |cap| {
-            fw.print("shown: {d} of {d} (limit={d}, next={d}, inline_cap={d}B)\n", .{
+        if (qid.len > 0) {
+            if (inline_cap) |cap| {
+                fw.print("shown: {d} of {d} (limit={d}, continue=\"{s}\", inline_cap={d}B)\n", .{
+                    outcome.page_rows.len,
+                    outcome.total,
+                    outcome.limit,
+                    qid,
+                    cap,
+                }) catch return error.OutOfMemory;
+            } else {
+                fw.print("shown: {d} of {d} (limit={d}, continue=\"{s}\")\n", .{
+                    outcome.page_rows.len,
+                    outcome.total,
+                    outcome.limit,
+                    qid,
+                }) catch return error.OutOfMemory;
+            }
+        } else if (inline_cap) |cap| {
+            fw.print("shown: {d} of {d} (limit={d}, offset={d}, inline_cap={d}B)\n", .{
                 outcome.page_rows.len,
                 outcome.total,
                 outcome.limit,
@@ -4381,7 +4741,7 @@ fn format_rendered_text(
                 cap,
             }) catch return error.OutOfMemory;
         } else {
-            fw.print("shown: {d} of {d} (limit={d}, next={d})\n", .{
+            fw.print("shown: {d} of {d} (limit={d}, offset={d})\n", .{
                 outcome.page_rows.len,
                 outcome.total,
                 outcome.limit,
@@ -5147,6 +5507,25 @@ fn is_path_col(col: []const u8) bool {
     return std.meta.stringToEnum(PathCol, col) != null;
 }
 
+fn write_utc_ymd_hm(w: *std.Io.Writer, secs_i64: i64) Allocator.Error!void {
+    if (secs_i64 <= 0) {
+        w.print("{d}", .{secs_i64}) catch return error.OutOfMemory;
+        return;
+    }
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(secs_i64) };
+    const day = es.getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+    }) catch return error.OutOfMemory;
+}
+
 fn write_toon_cell(w: *std.Io.Writer, cell: CellValue, as_raw: bool) Allocator.Error!void {
     switch (cell) {
         .null => w.writeAll(if (as_raw) "-" else "null") catch return error.OutOfMemory,
@@ -5161,6 +5540,47 @@ fn write_toon_cell(w: *std.Io.Writer, cell: CellValue, as_raw: bool) Allocator.E
             }
         },
     }
+}
+
+fn all_rows_empty_col(rows: []const Row, col: []const u8) bool {
+    for (rows) |row| {
+        const cell = row.get(col) orelse continue;
+        switch (cell) {
+            .null => {},
+            .string => |s| if (s.len > 0) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn all_rows_zero_int_col(rows: []const Row, col: []const u8) bool {
+    for (rows) |row| {
+        const cell = row.get(col) orelse continue;
+        switch (cell) {
+            .null => {},
+            .int => |n| if (n != 0) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn all_rows_same_text_cols(rows: []const Row, col_a: []const u8, col_b: []const u8) bool {
+    for (rows) |row| {
+        const a = row.get(col_a) orelse CellValue.null;
+        const b = row.get(col_b) orelse CellValue.null;
+        if (a != .string or b != .string) return false;
+        if (!std.mem.eql(u8, a.string, b.string)) return false;
+    }
+    return true;
+}
+
+fn has_column_named(cols: []const []const u8, target: []const u8) bool {
+    for (cols) |c| {
+        if (std.mem.eql(u8, c, target)) return true;
+    }
+    return false;
 }
 
 fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator.Error!void {
@@ -5178,9 +5598,18 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
     const is_files_entity = std.meta.stringToEnum(RepoEntity, o.entity_name) == .files;
     const group_by_path = has_path and !is_files_entity and o.group_by.len == 0;
     if (group_by_path) {
+        const drop_dup_sig = !o.explicit_select and
+            has_column_named(o.columns, "signature") and
+            has_column_named(o.columns, "text") and
+            all_rows_same_text_cols(o.page_rows, "signature", "text");
+        const drop_empty_enclosing = !o.explicit_select and
+            has_column_named(o.columns, "enclosing") and
+            all_rows_empty_col(o.page_rows, "enclosing");
         var display_cols: std.ArrayList([]const u8) = .empty;
         for (o.columns) |c| {
             if (is_path_col(c) or (!o.explicit_select and is_noisy_text_column(c))) continue;
+            if (drop_dup_sig and std.mem.eql(u8, c, "signature")) continue;
+            if (drop_empty_enclosing and std.mem.eql(u8, c, "enclosing")) continue;
             try display_cols.append(arena, c);
         }
         if (display_cols.items.len > 0) {
@@ -5226,9 +5655,16 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
     }
 
     // Flat tabular TOON: `[N]{col1,col2}:`
+    const drop_files_ext = is_files_entity and !o.explicit_select;
+    const drop_zero_frecency = is_files_entity and !o.explicit_select and
+        has_column_named(o.columns, "frecency") and
+        all_rows_zero_int_col(o.page_rows, "frecency");
     var cols: std.ArrayList([]const u8) = .empty;
     for (o.columns) |c| {
-        if (o.explicit_select or !is_noisy_text_column(c)) try cols.append(arena, c);
+        if (!o.explicit_select and is_noisy_text_column(c)) continue;
+        if (drop_files_ext and std.mem.eql(u8, c, "ext")) continue;
+        if (drop_zero_frecency and std.mem.eql(u8, c, "frecency")) continue;
+        try cols.append(arena, c);
     }
     if (cols.items.len == 0) try cols.appendSlice(arena, o.columns);
     const last_is_raw = is_raw_tail_column(cols.items[cols.items.len - 1]);
@@ -5246,6 +5682,10 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
         for (cols.items, 0..) |col, i| {
             if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
             const cell = row.get(col) orelse CellValue.null;
+            if (is_files_entity and !o.explicit_select and std.mem.eql(u8, col, "mtime") and cell == .int) {
+                try write_utc_ymd_hm(w, cell.int);
+                continue;
+            }
             const as_raw = last_is_raw and i + 1 == cols.items.len;
             try write_toon_cell(w, cell, as_raw);
         }
