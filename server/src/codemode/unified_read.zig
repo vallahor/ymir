@@ -2880,7 +2880,7 @@ fn tail_line_matches(
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooLong,
         error.UnknownFlag,
-        error.PosixClass,
+        error.Backreference,
         error.NestTooDeep,
         error.ProgramTooBig,
         error.BadRegex,

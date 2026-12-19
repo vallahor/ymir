@@ -83,15 +83,15 @@ const REPLACEMENT_INDEX_TEXTS = [_][]const u8{
 const BAD_PERCENT = "invalid use of '%' in replacement string (%% is a %)";
 
 const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d " ++
-    "\\w \\s \\b, (?:...), (?=...) (?!...) (?<=...) (?<!...), (?i) at the start, *? +?; no " ++
-    "backreferences or \\x escapes; at most 9 groups";
+    "\\w \\s \\b \\A \\z \\xHH \\u{H+}, [[:alpha:]], (?:...), (?<name>...), (?i:...), " ++
+    "(?=...) (?!...) (?<=...) (?<!...), (?i)(?m)(?s), *? +?; no backreferences; at most 9 groups";
 /// The maximum raw bytes of a failing pattern included in a formatted error message.
 pub const PATTERN_SNIPPET_MAX: usize = 80;
 
 fn includes_pattern(err: Error) bool {
     return switch (err) {
         error.BadRegex,
-        error.PosixClass,
+        error.Backreference,
         error.NestTooDeep,
         error.ProgramTooBig,
         error.PatternTooLong,
@@ -155,10 +155,10 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
         error.UnfinishedCapture => "unfinished capture",
         error.PatternTooLong => "pattern limit (4096 bytes)",
         error.InitPastEnd => "init is past the end of the string",
-        error.UnknownFlag => "unknown flag: flags are i (ignore case), m (^ and $ at each line) " ++
-            "and x (ignore spaces)",
-        error.PosixClass => "POSIX classes such as [[:alpha:]] are not supported: use [A-Za-z], " ++
-            "\\d, \\w or \\s",
+        error.UnknownFlag => "unknown flag: flags are i (ignore case), m (^ and $ at each " ++
+            "line), s (dotall: . matches \\n), x (ignore spaces) and b (bytes)",
+        error.Backreference => "backreferences (\\1..\\9) are not supported by the linear-time " ++
+            "regex engine",
         error.NestTooDeep => "pattern nests groups too deep (64)",
         error.ProgramTooBig => "pattern too large once compiled (repeat counts multiply it)",
         error.BadRegex => BAD_REGEX_TEXT,

@@ -27,7 +27,7 @@ pub const ExecError = error{
     PatternTooLong,
     InitPastEnd,
     UnknownFlag,
-    PosixClass,
+    Backreference,
     NestTooDeep,
     ProgramTooBig,
     BadRegex,
@@ -37,6 +37,8 @@ pub const ExecError = error{
     RegexMatchLimit,
     IntsLimit,
 };
+
+pub const GroupNames = [pike.CAPTURE_GROUPS_MAX]?[]const u8;
 
 /// A request owns one compiled program per subject mode.
 pub const Cache = struct {
@@ -105,15 +107,12 @@ pub const Matcher = struct {
         if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
         const split = split_inline_flags(pattern_in);
         const pattern = split.pattern;
-        var flags: pike.Flags = .{ .hash_comments = options.hash_comments };
-        var multiline = false;
-        for (split.flags) |c| switch (c) {
-            'i' => flags.case_insensitive = true,
-            'x' => flags.ignore_whitespace = true,
-            'b' => flags.unicode = false,
-            'm' => multiline = true,
-            else => return error.UnknownFlag,
+        var flags: pike.Flags = .{
+            .hash_comments = options.hash_comments,
+            .dotall = options.dotall,
         };
+        var multiline = false;
+        split.apply(&flags, &multiline);
         try check_syntax(pattern);
         if (!std.unicode.utf8ValidateSlice(pattern)) flags.unicode = false;
 
@@ -149,6 +148,17 @@ pub const Matcher = struct {
         matcher.* = undefined;
     }
 
+    pub fn group_names(matcher: *const Matcher) GroupNames {
+        if (matcher.unicode_prog) |prog| return prog.group_names;
+        if (matcher.byte_prog) |prog| return prog.group_names;
+        return @splat(null);
+    }
+
+    pub fn has_named_groups(matcher: *const Matcher) bool {
+        if (matcher.unicode_prog) |prog| return prog.has_named_groups;
+        if (matcher.byte_prog) |prog| return prog.has_named_groups;
+        return false;
+    }
     fn ensure_byte(matcher: *Matcher) (ExecError || Allocator.Error)!void {
         if (matcher.byte_prog != null) return;
         var byte_flags = matcher.base_flags;
@@ -233,6 +243,8 @@ pub const ExecOptions = struct {
     /// When false, `#` is matched literally rather than starting a regex comment. `exec_cached`
     /// sets it from the pattern and the flags: comments only in x mode.
     hash_comments: bool = true,
+    /// Base dotall behavior for `.` (overridden by inline `(?s)` / `(?-s)` or `flags="s"`).
+    dotall: bool = true,
 };
 
 /// Closed set of common LLM regex syntax mistakes for actionable error/fallback hints.
@@ -340,19 +352,65 @@ pub fn exec_cached(
 }
 
 const InlineFlags = struct {
-    flags: []const u8,
     pattern: []const u8,
+    case_insensitive: ?bool = null,
+    ignore_whitespace: ?bool = null,
+    dotall: ?bool = null,
+    multiline: ?bool = null,
+    byte_mode: bool = false,
+
+    fn apply(self: InlineFlags, flags: *pike.Flags, multiline: *bool) void {
+        if (self.case_insensitive) |v| flags.case_insensitive = v;
+        if (self.ignore_whitespace) |v| flags.ignore_whitespace = v;
+        if (self.dotall) |v| flags.dotall = v;
+        if (self.multiline) |v| multiline.* = v;
+        if (self.byte_mode) flags.unicode = false;
+    }
 };
 
-fn split_inline_flags(pattern: []const u8) InlineFlags {
-    if (std.mem.startsWith(u8, pattern, "(?")) {
-        if (std.mem.findScalar(u8, pattern, ')')) |close| {
-            if (close > 2 and std.mem.trimStart(u8, pattern[2..close], "imx").len == 0) {
-                return .{ .flags = pattern[2..close], .pattern = pattern[close + 1 ..] };
-            }
-        }
+fn split_inline_flags(pattern_in: []const u8) InlineFlags {
+    var out: InlineFlags = .{ .pattern = pattern_in };
+    var rest = pattern_in;
+    // Consume one or more leading inline flag groups like `(?i)`, `(?im)`, `(?i)(?m)`, `(?-s)`.
+    // Stop before scoped groups `(?i:...)`, lookarounds, named groups, or non-flag groups.
+    while (std.mem.startsWith(u8, rest, "(?")) {
+        const close = std.mem.findScalar(u8, rest, ')') orelse break;
+        if (close <= 2) break;
+        const body = rest[2..close];
+        var valid = true;
+        var saw_flag = false;
+        var saw_dash = false;
+        for (body) |c| switch (c) {
+            'i', 'm', 's', 'x', 'b' => saw_flag = true,
+            '-' => {
+                if (saw_dash) {
+                    valid = false;
+                    break;
+                }
+                saw_dash = true;
+            },
+            else => {
+                valid = false;
+                break;
+            },
+        };
+        if (!valid or !saw_flag) break;
+        var neg = false;
+        for (body) |c| switch (c) {
+            '-' => neg = true,
+            'i' => out.case_insensitive = !neg,
+            'm' => out.multiline = !neg,
+            's' => out.dotall = !neg,
+            'x' => out.ignore_whitespace = !neg,
+            'b' => if (!neg) {
+                out.byte_mode = true;
+            },
+            else => unreachable,
+        };
+        rest = rest[close + 1 ..];
     }
-    return .{ .flags = "", .pattern = pattern };
+    out.pattern = rest;
+    return out;
 }
 
 /// True when `x` (verbose / ignore-whitespace) mode is active in `flags` or a leading inline
@@ -360,7 +418,71 @@ fn split_inline_flags(pattern: []const u8) InlineFlags {
 pub fn hash_comments_enabled(pattern: []const u8, flags: []const u8) bool {
     if (std.mem.findScalar(u8, flags, 'x') != null) return true;
     const split = split_inline_flags(pattern);
-    return std.mem.findScalar(u8, split.flags, 'x') != null;
+    return split.ignore_whitespace orelse false;
+}
+
+/// True when `(?s)` is explicitly enabled at the start of `pattern`.
+pub fn requests_dotall(pattern: []const u8) bool {
+    const split = split_inline_flags(pattern);
+    return split.dotall == true;
+}
+
+/// Extracts named capture group names (`(?<name>...)` / `(?P<name>...)`) from a pattern.
+/// Returned slices point into `pattern_in` (so caller retains lifetime).
+pub fn extract_group_names(
+    gpa: Allocator,
+    pattern_in: []const u8,
+    flag_text_in: []const u8,
+    options: ExecOptions,
+) (ExecError || Allocator.Error)!struct { names: GroupNames, has_named: bool, groups: usize } {
+    if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
+    const split = split_inline_flags(pattern_in);
+    var flags: pike.Flags = .{
+        .hash_comments = options.hash_comments,
+        .dotall = options.dotall,
+    };
+    var multiline = false;
+    try apply_flag_text(flag_text_in, &flags, &multiline);
+    split.apply(&flags, &multiline);
+    try check_syntax(split.pattern);
+    if (!std.unicode.utf8ValidateSlice(split.pattern)) flags.unicode = false;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const prog = try compile_program(arena_state.allocator(), split.pattern, flags);
+    var out: GroupNames = @splat(null);
+    if (prog.has_named_groups and flags.unicode) {
+        const base_off = @intFromPtr(split.pattern.ptr) - @intFromPtr(pattern_in.ptr);
+        for (prog.group_names, 0..) |nm_opt, idx| {
+            if (nm_opt) |nm| {
+                const rel = @intFromPtr(nm.ptr) - @intFromPtr(split.pattern.ptr);
+                out[idx] = pattern_in[base_off + rel ..][0..nm.len];
+            }
+        }
+    }
+    return .{
+        .names = out,
+        .has_named = prog.has_named_groups and flags.unicode,
+        .groups = prog.save_top / 2 + 1,
+    };
+}
+
+fn apply_flag_text(
+    flag_text: []const u8,
+    flags: *pike.Flags,
+    multiline: *bool,
+) error{UnknownFlag}!void {
+    var neg = false;
+    for (flag_text) |c| switch (c) {
+        '-' => neg = true,
+        'i' => flags.case_insensitive = !neg,
+        'x' => flags.ignore_whitespace = !neg,
+        's' => flags.dotall = !neg,
+        'b' => if (!neg) {
+            flags.unicode = false;
+        },
+        'm' => multiline.* = !neg,
+        else => return error.UnknownFlag,
+    };
 }
 
 /// `exec_cached` with explicit engine options (e.g. `.hash_comments = false` for grep/filter).
@@ -380,21 +502,16 @@ pub fn exec_cached_options(
 ) (ExecError || Allocator.Error)!usize {
     if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
     if (init < 0 or init > s.len) return error.InitPastEnd;
-    // (?i), (?m), (?x) or a mix at the start, as RE2 writes them: the same as the flags argument
+    // (?i), (?m), (?s), (?x) or a mix at the start, as RE2 writes them.
     const split = split_inline_flags(pattern_in);
-    const inline_flags = split.flags;
     const pattern = split.pattern;
-    var flags: pike.Flags = .{ .hash_comments = options.hash_comments };
+    var flags: pike.Flags = .{
+        .hash_comments = options.hash_comments,
+        .dotall = options.dotall,
+    };
     var multiline = false;
-    for ([_][]const u8{ flag_text_in, inline_flags }) |text| {
-        for (text) |c| switch (c) {
-            'i' => flags.case_insensitive = true,
-            'x' => flags.ignore_whitespace = true,
-            'b' => flags.unicode = false,
-            'm' => multiline = true,
-            else => return error.UnknownFlag,
-        };
-    }
+    try apply_flag_text(flag_text_in, &flags, &multiline);
+    split.apply(&flags, &multiline);
     try check_syntax(pattern);
     // Unicode mode must not see invalid UTF-8; byte mode reads one byte per step
     if (!std.unicode.utf8ValidateSlice(s) or
@@ -464,20 +581,26 @@ fn compile_program(
         }
         compiled = bytes.items;
     }
-    return pike.create(arena, compiled, flags);
+    var diag: pike.Diagnostic = .{};
+    return pike.create_diagnosed(arena, compiled, flags, &diag) catch |err| switch (err) {
+        error.BadRegex => if (diag.reason == .backreference)
+            error.Backreference
+        else
+            error.BadRegex,
+        error.ProgramTooBig => error.ProgramTooBig,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
-/// POSIX classes and the group depth, checked before the parse.
-fn check_syntax(pattern: []const u8) error{ PosixClass, NestTooDeep }!void {
+/// Group nesting depth checked before the parse.
+fn check_syntax(pattern: []const u8) error{NestTooDeep}!void {
     var depth: usize = 0;
     var escaped = false;
-    for (pattern, 0..) |c, i| {
+    for (pattern) |c| {
         if (escaped) {
             escaped = false;
         } else if (c == '\\') {
             escaped = true;
-        } else if (c == '[' and posix_class(pattern[i + 1 ..])) {
-            return error.PosixClass;
         } else if (c == '(') {
             depth += 1;
             if (depth > DEPTH_MAX) return error.NestTooDeep;
@@ -555,17 +678,6 @@ fn segment(
     }
 }
 
-/// s starts with ":name:]" (after a "["): a POSIX class.
-fn posix_class(s: []const u8) bool {
-    if (s.len < 3 or s[0] != ':') return false;
-    for (1..s.len) |i| {
-        const c = s[i];
-        if (c >= 'a' and c <= 'z') continue;
-        return i > 1 and c == ':' and i + 1 < s.len and s[i + 1] == ']';
-    }
-    return false;
-}
-
 const testing = std.testing;
 
 test "exec reports matches, groups and errors" {
@@ -590,12 +702,50 @@ test "exec reports matches, groups and errors" {
     out.clearRetainingCapacity();
     _ = try exec(gpa, "a\nb", "^\\w$", "m", 0, 10, &out, false, INTS_MAX, -1);
     try testing.expectEqualSlices(i64, &.{ 0, 1, 2, 3 }, out.items);
+    // POSIX classes now work natively.
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "123abc", "[[:alpha:]]+", "", 0, 1, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 3, 6 }, out.items);
+
+    // Backreferences fail explicitly instead of matching literal digits.
     try testing.expectError(
-        error.PosixClass,
-        exec(gpa, "x", "[[:alpha:]]", "", 0, 1, &out, false, INTS_MAX, -1),
+        error.Backreference,
+        exec(gpa, "a1", "(a)\\1", "", 0, 1, &out, false, INTS_MAX, -1),
     );
     try testing.expectError(
         error.BadRegex,
         exec(gpa, "x", "(", "", 0, 1, &out, false, INTS_MAX, -1),
     );
+
+    // Combined leading inline flags `(?i)(?m)`, `(?s)`, `(?-s)`, scoped `(?i:...)`, hex/unicode,
+    // and named capture groups `(?<name>...)` / `(?P<name>...)`.
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "Foo\nBAR", "(?i)(?m)^bar$", "", 0, 4, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 4, 7 }, out.items);
+
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "a\nb", "(?-s)a.b", "", 0, 4, &out, false, INTS_MAX, -1);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "a\nb", "(?s)a.b", "", 0, 4, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 0, 3 }, out.items);
+
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "abC", "a(?i:b)C", "", 0, 4, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 0, 3 }, out.items);
+
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "x\x1by\u{00e9}", "\\x1b.\\u{e9}", "", 0, 4, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 1, 5 }, out.items);
+
+    const meta = try extract_group_names(
+        gpa,
+        "(?<tag>TODO|FIXME)(?:\\((?P<owner>[^)]+)\\))?",
+        "",
+        .{},
+    );
+    try testing.expect(meta.has_named);
+    try testing.expectEqualStrings("tag", meta.names[1].?);
+    try testing.expectEqualStrings("owner", meta.names[2].?);
 }

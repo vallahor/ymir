@@ -31,6 +31,8 @@ pub const Flags = struct {
     /// Treat a hash outside parentheses as a comment. Grep uses literal hashes.
     hash_comments: bool = true,
     unicode: bool = true,
+    /// When true (default), `.` matches every code point including `\n`; false makes `.` `[^\n]`.
+    dotall: bool = true,
 };
 
 pub const Error = error{ BadRegex, ProgramTooBig } || Allocator.Error;
@@ -48,6 +50,8 @@ pub const Reason = enum(u8) {
     /// A NUL, a bad UTF-8 sequence or a BOM past the start.
     invalid_unicode,
     too_many_capture_groups,
+    /// Backreference (\1..\9) is not supported by the linear-time Pike VM.
+    backreference,
     /// The pattern ends inside a construct (an unclosed [ or {, or a trailing \).
     unexpected_eof,
     /// Optimize or compile: the program or its class table passes a limit.
@@ -114,6 +118,7 @@ const TokenKind = enum(u8) {
     invalid,
     eof,
     code_point,
+    code_point_escaped,
     wildcard,
     alternate,
     concatenate,
@@ -127,6 +132,8 @@ const TokenKind = enum(u8) {
     code_point_class,
     open_paren,
     open_paren_non_capture,
+    open_paren_named,
+    open_paren_flags,
     open_paren_lookahead,
     open_paren_neg_lookahead,
     open_paren_lookbehind,
@@ -136,9 +143,10 @@ const TokenKind = enum(u8) {
     anchor_end,
     word_boundary,
     non_word_boundary,
+    backref,
 };
 
-const Token = struct { kind: TokenKind, text: []const u8 = "", pos: usize = 0 };
+const Token = struct { kind: TokenKind, text: []const u8 = "", cp: i32 = 0, pos: usize = 0 };
 
 const Tokenizer = struct {
     ignore_whitespace: bool,
@@ -199,6 +207,20 @@ fn scan_class(t: *Tokenizer) ScanError!?[]const u8 {
             try advance_code_point(t);
             continue;
         }
+        if (t.ch == '[' and peek_byte(t, 0) == ':') {
+            // Skip POSIX class `[:name:]` so its inner `]` does not close the outer `[...]`.
+            try advance_code_point(t);
+            while (true) {
+                try advance_code_point(t);
+                if (t.ch == -1) return null;
+                if (t.ch == ':' and peek_byte(t, 0) == ']') {
+                    try advance_code_point(t);
+                    break;
+                }
+                if (t.ch == ']') return t.src[start..t.offset];
+            }
+            continue;
+        }
         if (t.ch == ']') return t.src[start..t.offset];
     }
 }
@@ -242,7 +264,58 @@ fn scan_comment(t: *Tokenizer) ScanError!void {
     }
 }
 
-fn scan_open_paren_kind(t: *Tokenizer) ScanError!TokenKind {
+fn is_ident_start(c: u8) bool {
+    return (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_';
+}
+
+fn is_ident_continue(c: u8) bool {
+    return is_ident_start(c) or (c >= '0' and c <= '9');
+}
+
+fn parse_hex_escape_at(src: []const u8, start: usize, kind: u8) ?struct { cp: i32, next: usize } {
+    assert(kind == 'x' or kind == 'u');
+    if (start >= src.len) return null;
+    var s = start;
+    var end: usize = 0;
+    var next: usize = 0;
+    if (src[s] == '{') {
+        s += 1;
+        const close = std.mem.findScalarPos(u8, src, s, '}') orelse return null;
+        if (close == s or close - s > 6) return null;
+        end = close;
+        next = close + 1;
+    } else {
+        const width: usize = if (kind == 'x') 2 else 4;
+        if (s + width > src.len) return null;
+        end = s + width;
+        next = end;
+    }
+    var val: u32 = 0;
+    for (src[s..end]) |ch| {
+        const d = std.fmt.charToDigit(ch, 16) catch return null;
+        val = val * 16 + d;
+        if (val > 0x10FFFF) return null;
+    }
+    if (val >= 0xD800 and val <= 0xDFFF) return null;
+    return .{ .cp = @intCast(val), .next = next };
+}
+
+fn scan_named_group(t: *Tokenizer, prefix_len: usize, lit: *[]const u8) ScanError!TokenKind {
+    var k: usize = 0;
+    while (k < prefix_len) : (k += 1) try advance_code_point(t);
+    const name_start = t.read_offset;
+    if (name_start >= t.src.len or !is_ident_start(t.src[name_start])) return .invalid;
+    var end = name_start + 1;
+    while (end < t.src.len and is_ident_continue(t.src[end])) end += 1;
+    if (end >= t.src.len or t.src[end] != '>') return .invalid;
+    lit.* = t.src[name_start..end];
+    t.offset = end;
+    t.read_offset = end + 1;
+    t.ch = '>';
+    return .open_paren_named;
+}
+
+fn scan_open_paren(t: *Tokenizer, lit: *[]const u8) ScanError!TokenKind {
     if (peek_byte(t, 0) != '?') return .open_paren;
     switch (peek_byte(t, 1)) {
         ':' => {
@@ -273,7 +346,34 @@ fn scan_open_paren_kind(t: *Tokenizer) ScanError!TokenKind {
                 try advance_code_point(t);
                 return .open_paren_neg_lookbehind;
             },
-            else => return .open_paren,
+            else => return scan_named_group(t, 2, lit),
+        },
+        'P' => if (peek_byte(t, 2) == '<') return scan_named_group(t, 3, lit) else return .open_paren,
+        'i', 's', 'x', '-' => {
+            // Scoped inline flag group `(?i:...)`, `(?-i:...)`, `(?is:...)`, `(?-s:...)`.
+            const flags_start = t.read_offset + 1;
+            var p = flags_start;
+            var saw_flag = false;
+            var saw_dash = false;
+            while (p < t.src.len) : (p += 1) {
+                switch (t.src[p]) {
+                    'i', 's', 'x' => saw_flag = true,
+                    '-' => {
+                        if (saw_dash) return .open_paren;
+                        saw_dash = true;
+                    },
+                    ':' => {
+                        if (!saw_flag) return .open_paren;
+                        lit.* = t.src[flags_start..p];
+                        t.offset = p;
+                        t.read_offset = p + 1;
+                        t.ch = ':';
+                        return .open_paren_flags;
+                    },
+                    else => return .open_paren,
+                }
+            }
+            return .open_paren;
         },
         else => return .open_paren,
     }
@@ -299,6 +399,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
     }
     var kind: TokenKind = .invalid;
     var lit: []const u8 = "";
+    var cp_val: i32 = 0;
     // bounded: each pass skips a space or a comment
     while (true) {
         switch (t.ch) {
@@ -308,8 +409,14 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                 if (t.ch == -1) return .{ .kind = .eof, .pos = pos };
                 pos = t.offset;
                 switch (t.ch) {
+                    'A' => kind = .anchor_start,
+                    'z', 'Z' => kind = .anchor_end,
                     'b' => kind = .word_boundary,
                     'B' => kind = .non_word_boundary,
+                    'a' => {
+                        kind = .code_point;
+                        lit = "\x07";
+                    },
                     'f' => {
                         kind = .code_point;
                         lit = "\x0c";
@@ -326,6 +433,22 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                         kind = .code_point;
                         lit = "\t";
                     },
+                    'v' => {
+                        kind = .code_point;
+                        lit = "\x0b";
+                    },
+                    'x', 'u' => {
+                        const hex = parse_hex_escape_at(
+                            t.src,
+                            t.read_offset,
+                            @intCast(t.ch),
+                        ) orelse return .{ .kind = .invalid, .pos = pos };
+                        kind = .code_point_escaped;
+                        cp_val = hex.cp;
+                        t.offset = hex.next - 1;
+                        t.read_offset = hex.next;
+                    },
+                    '1'...'9' => kind = .backref,
                     'd' => {
                         kind = .code_point_class;
                         lit = "0-9";
@@ -374,7 +497,8 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                 kind = .eof;
             },
             '(' => {
-                kind = try scan_open_paren_kind(t);
+                kind = try scan_open_paren(t, &lit);
+                if (kind == .invalid) return .{ .kind = .invalid, .pos = pos };
                 t.paren_depth += 1;
             },
             ')' => {
@@ -420,6 +544,8 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
             .invalid,
             .open_paren,
             .open_paren_non_capture,
+            .open_paren_named,
+            .open_paren_flags,
             .open_paren_lookahead,
             .open_paren_neg_lookahead,
             .open_paren_lookbehind,
@@ -427,12 +553,12 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
             .alternate,
             => {},
             else => {
-                t.held = .{ .kind = kind, .text = lit, .pos = pos };
+                t.held = .{ .kind = kind, .text = lit, .cp = cp_val, .pos = pos };
                 return .{ .kind = .concatenate, .pos = pos };
             },
         },
     }
-    return .{ .kind = kind, .text = lit, .pos = pos };
+    return .{ .kind = kind, .text = lit, .cp = cp_val, .pos = pos };
 }
 
 // ---------------------------------------------------------------- AST
@@ -493,6 +619,7 @@ const Builder = struct {
     t: Tokenizer,
     cur: Token = .{ .kind = .invalid },
     groups: u32 = 0,
+    group_names: [CAPTURE_GROUPS_MAX]?[]const u8 = @splat(null),
     /// The reason of the last parse error.
     diagnostic: Diagnostic = .{},
     /// The class being built or optimized (class_node, optimize_class, optimize_alternation).
@@ -606,6 +733,8 @@ fn binding_power(kind: TokenKind) u8 {
         .optional, .optional_lazy => 4,
         .open_paren,
         .open_paren_non_capture,
+        .open_paren_named,
+        .open_paren_flags,
         .open_paren_lookahead,
         .open_paren_neg_lookahead,
         .open_paren_lookbehind,
@@ -639,6 +768,95 @@ fn alternate_side(b: *Builder) ParseError!u32 {
     };
 }
 
+fn append_posix_class(e: *ClassEdit, a: Allocator, name: []const u8) Allocator.Error!bool {
+    const PosixKind = enum {
+        alnum,
+        alpha,
+        ascii,
+        blank,
+        cntrl,
+        digit,
+        graph,
+        lower,
+        print,
+        punct,
+        space,
+        upper,
+        word,
+        xdigit,
+    };
+    const kind = std.meta.stringToEnum(PosixKind, name) orelse return false;
+    switch (kind) {
+        .digit => try e.ranges.append(a, .{ .lower = '0', .upper = '9' }),
+        .lower => try e.ranges.append(a, .{ .lower = 'a', .upper = 'z' }),
+        .upper => try e.ranges.append(a, .{ .lower = 'A', .upper = 'Z' }),
+        .alpha => try e.ranges.appendSlice(
+            a,
+            &.{ .{ .lower = 'A', .upper = 'Z' }, .{ .lower = 'a', .upper = 'z' } },
+        ),
+        .alnum => try e.ranges.appendSlice(a, &.{
+            .{ .lower = '0', .upper = '9' },
+            .{ .lower = 'A', .upper = 'Z' },
+            .{ .lower = 'a', .upper = 'z' },
+        }),
+        .xdigit => try e.ranges.appendSlice(a, &.{
+            .{ .lower = '0', .upper = '9' },
+            .{ .lower = 'A', .upper = 'F' },
+            .{ .lower = 'a', .upper = 'f' },
+        }),
+        .word => {
+            try e.ranges.appendSlice(a, &.{
+                .{ .lower = '0', .upper = '9' },
+                .{ .lower = 'A', .upper = 'Z' },
+                .{ .lower = 'a', .upper = 'z' },
+            });
+            try e.code_points.append(a, '_');
+        },
+        .space => try e.code_points.appendSlice(a, &.{ '\t', '\n', 0x0b, 0x0c, '\r', ' ' }),
+        .blank => try e.code_points.appendSlice(a, &.{ '\t', ' ' }),
+        .ascii => try e.ranges.append(a, .{ .lower = 0, .upper = 0x7f }),
+        .cntrl => {
+            try e.ranges.append(a, .{ .lower = 0, .upper = 0x1f });
+            try e.code_points.append(a, 0x7f);
+        },
+        .graph => try e.ranges.append(a, .{ .lower = 0x21, .upper = 0x7e }),
+        .print => try e.ranges.append(a, .{ .lower = 0x20, .upper = 0x7e }),
+        .punct => try e.ranges.appendSlice(a, &.{
+            .{ .lower = '!', .upper = '/' },
+            .{ .lower = ':', .upper = '@' },
+            .{ .lower = '[', .upper = '`' },
+            .{ .lower = '{', .upper = '~' },
+        }),
+    }
+    return true;
+}
+
+fn read_class_atom(text: []const u8, i: *usize) error{BadEscape}!?i32 {
+    if (i.* >= text.len) return null;
+    const d = decode(text[i.*..]);
+    assert(d.size > 0);
+    i.* += d.size;
+    if (d.r != '\\') return d.r;
+    const next = decode(text[i.*..]);
+    assert(next.size > 0);
+    i.* += next.size;
+    return switch (next.r) {
+        'a' => 0x07,
+        'f' => 0x0c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => 0x0b,
+        'x', 'u' => blk: {
+            const hex = parse_hex_escape_at(text, i.*, @intCast(next.r)) orelse
+                return error.BadEscape;
+            i.* = hex.next;
+            break :blk hex.cp;
+        },
+        else => next.r,
+    };
+}
+
 fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
     const e = &b.edit;
     e.clear();
@@ -653,16 +871,34 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
             i += d.size;
             continue;
         }
+        if (d.r == '[' and i + 2 < text.len and text[i + 1] == ':') {
+            if (std.mem.find(u8, text[i + 2 ..], ":]")) |rel| {
+                const name = text[i + 2 .. i + 2 + rel];
+                if (!try append_posix_class(e, a, name)) {
+                    return refuse(b, .invalid_token, i);
+                }
+                i += 2 + rel + 2;
+                continue;
+            }
+        }
         i += d.size;
         if (d.r == '\\') {
             const next = decode(text[i..]);
             assert(next.size > 0); // the tokenizer passes whole escapes
             i += next.size;
             switch (next.r) {
+                'a' => try e.code_points.append(a, 0x07),
                 'f' => try e.code_points.append(a, 0x0c),
                 'n' => try e.code_points.append(a, '\n'),
                 'r' => try e.code_points.append(a, '\r'),
                 't' => try e.code_points.append(a, '\t'),
+                'v' => try e.code_points.append(a, 0x0b),
+                'x', 'u' => {
+                    const hex = parse_hex_escape_at(text, i, @intCast(next.r)) orelse
+                        return refuse(b, .invalid_token, i);
+                    i = hex.next;
+                    try e.code_points.append(a, hex.cp);
+                },
                 'd' => try e.ranges.append(a, .{ .lower = '0', .upper = '9' }),
                 's' => try e.code_points.appendSlice(a, &.{ '\t', '\n', 0x0c, '\r', ' ' }),
                 'w' => {
@@ -702,12 +938,11 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
             }
             continue;
         }
-        if (d.r == '-' and e.code_points.items.len > 0) {
-            const next = decode(text[i..]);
-            if (next.size > 0) {
+        if (d.r == '-' and e.code_points.items.len > 0 and i < text.len) {
+            const upper = read_class_atom(text, &i) catch return refuse(b, .invalid_token, i);
+            if (upper) |hi| {
                 const last = e.code_points.pop().?;
-                i += next.size;
-                try e.ranges.append(a, .{ .lower = last, .upper = next.r });
+                try e.ranges.append(a, .{ .lower = last, .upper = hi });
                 continue;
             }
         }
@@ -739,9 +974,9 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
 
 fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
     switch (token.kind) {
-        .code_point => {
-            const r = decode(token.text).r;
-            assert(r != 0);
+        .code_point, .code_point_escaped => {
+            const r = if (token.kind == .code_point_escaped) token.cp else decode(token.text).r;
+            if (token.kind == .code_point) assert(r != 0);
             if (b.flags.case_insensitive) {
                 const lower = to_lower(r);
                 const upper = to_upper(r);
@@ -757,14 +992,31 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             if (token.text.len == 0) return NONE;
             return class_node(b, token.text);
         },
-        .wildcard => return add(b, .{ .tag = .wildcard }),
-        .open_paren => {
+        .wildcard => {
+            if (!b.flags.dotall) {
+                b.edit.clear();
+                try b.edit.code_points.append(b.arena, '\n');
+                return new_class(b, true);
+            }
+            return add(b, .{ .tag = .wildcard });
+        },
+        .open_paren, .open_paren_named => {
             // the group number first: groups count from the outside in
             b.groups += 1;
             if (b.groups == CAPTURE_GROUPS_MAX) {
                 return refuse(b, .too_many_capture_groups, token.pos);
             }
             const id = b.groups;
+            if (token.kind == .open_paren_named) {
+                for (1..id) |prev| {
+                    if (b.group_names[prev]) |existing| {
+                        if (std.mem.eql(u8, existing, token.text)) {
+                            return refuse(b, .invalid_token, token.pos);
+                        }
+                    }
+                }
+                b.group_names[id] = token.text;
+            }
             const inner = try parse_expression(b, 0);
             try expect(b, .close_paren);
             return add(b, .{ .tag = .group, .a = inner, .b = id, .flag = true });
@@ -774,6 +1026,24 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             try expect(b, .close_paren);
             return add(b, .{ .tag = .group, .a = inner, .b = 0 });
         },
+        .open_paren_flags => {
+            const prev_flags = b.flags;
+            var neg = false;
+            for (token.text) |c| switch (c) {
+                '-' => neg = true,
+                'i' => b.flags.case_insensitive = !neg,
+                's' => b.flags.dotall = !neg,
+                'x' => b.flags.ignore_whitespace = !neg,
+                else => unreachable,
+            };
+            b.t.ignore_whitespace = b.flags.ignore_whitespace;
+            const inner = try parse_expression(b, 0);
+            b.flags = prev_flags;
+            b.t.ignore_whitespace = prev_flags.ignore_whitespace;
+            try expect(b, .close_paren);
+            return add(b, .{ .tag = .group, .a = inner, .b = 0 });
+        },
+        .backref => return refuse(b, .backreference, token.pos),
         .open_paren_lookahead,
         .open_paren_neg_lookahead,
         .open_paren_lookbehind,
@@ -1359,6 +1629,9 @@ pub const Program = struct {
     lookaround_max_depth: u8 = 0,
     lookaround_max_code: usize = 0,
     lookaround_max_ops: usize = 0,
+    /// Optional names for capture groups 1..CAPTURE_GROUPS_MAX-1 (`(?<name>...)` / `(?P<name>...)`).
+    group_names: [CAPTURE_GROUPS_MAX]?[]const u8 = @splat(null),
+    has_named_groups: bool = false,
     /// What run may skip, decided once from the code (facts_of).
     facts: Facts = .{},
 };
@@ -1825,6 +2098,13 @@ fn compile(b: *Builder, tree: u32) Error!Program {
         lookaround_max_ops = @max(lookaround_max_ops, la.ops);
     }
     save_top = @max(save_top, b.lookaround_save_top);
+    var has_named = false;
+    for (b.group_names) |nm| {
+        if (nm != null) {
+            has_named = true;
+            break;
+        }
+    }
     var program: Program = .{
         .code = code.items,
         .class_code_points = code_points.items,
@@ -1836,6 +2116,8 @@ fn compile(b: *Builder, tree: u32) Error!Program {
         .lookaround_max_depth = b.lookaround_max_depth,
         .lookaround_max_code = lookaround_max_code,
         .lookaround_max_ops = lookaround_max_ops,
+        .group_names = b.group_names,
+        .has_named_groups = has_named,
     };
     program.facts = try facts_of(a, &program, b.flags.unicode);
     return program;

@@ -4704,6 +4704,7 @@ fn compile_failure_text(
         .invalid_token => "a token in the wrong place (a repetition with nothing before it?)",
         .invalid_unicode => "invalid UTF-8",
         .too_many_capture_groups => "too many groups",
+        .backreference => "backreferences (\\1..\\9) are not supported",
         .unexpected_eof => "unexpected end (an unclosed [, ( or {, or a trailing \\?)",
     };
     return arena.print(

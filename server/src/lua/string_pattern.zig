@@ -9,6 +9,7 @@ const meta = @import("meta.zig");
 const origin = @import("origin.zig");
 const call = @import("../regex/call.zig");
 const cm_regex = @import("support/regex.zig");
+const regex = @import("../regex/regex.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -377,6 +378,19 @@ fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]
     var out_n: i64 = 0;
     var init = NIL;
     var last = NIL;
+    var group_names: regex.GroupNames = @splat(null);
+    var has_named = false;
+    if (kind == .regex and p.kind == .string) {
+        const pat_str = value.as_str(&ev.o, p);
+        const flag_str = if (flags.kind == .string) value.as_str(&ev.o, flags) else "";
+        const opts: regex.ExecOptions = .{
+            .hash_comments = regex.hash_comments_enabled(pat_str, flag_str),
+        };
+        if (regex.extract_group_names(ev.arena, pat_str, flag_str, opts)) |gm| {
+            group_names = gm.names;
+            has_named = gm.has_named;
+        } else |_| {}
+    }
     // Bounded by FIND_ALL_MAX; each batch moves past its matches of a finite subject.
     while (true) {
         try eval.tick(ev, 0);
@@ -391,13 +405,18 @@ fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]
                 );
             }
             const caps = try captures(ev, rc.s, r, k);
-            const item: Value = if (caps.len <= 1)
+            const item: Value = if (!has_named and caps.len <= 1)
                 (if (caps.len == 1) caps[0] else NIL)
             else blk: {
-                const sub = try value.new_table(&ev.o, ev.arena, @intCast(caps.len), .array);
+                const sub = try value.new_table(&ev.o, ev.arena, @intCast(caps.len), .object);
                 for (caps, 0..) |cap, idx| {
                     const k_val = value.int_value(@intCast(idx + 1));
                     try value.raw_set(&ev.o, ev.arena, sub, k_val, cap);
+                    if (has_named and idx + 1 < group_names.len) {
+                        if (group_names[idx + 1]) |nm| {
+                            try value.raw_set_str(&ev.o, ev.arena, sub, nm, cap);
+                        }
+                    }
                 }
                 break :blk value.table_value(sub);
             };
