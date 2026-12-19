@@ -12,6 +12,10 @@ const case_tables = @import("case_tables.zig");
 pub const CAPTURE_GROUPS_MAX = 10;
 pub const PROGRAM_SIZE_MAX = std.math.maxInt(i16);
 pub const CLASSES_MAX = std.math.maxInt(u8);
+pub const LOOKAROUNDS_MAX = 64;
+pub const LOOKAROUND_DEPTH_MAX = 8;
+/// Default cell budget for lookaround sub-evaluations within one `run` call.
+pub const LOOKAROUND_CELLS_MAX = 32 << 20;
 /// The optimizer runs until a pass changes nothing; this bound only stops a pass loop that would
 /// never end.
 const OPTIMIZE_PASSES_MAX = 1 << 16;
@@ -123,6 +127,10 @@ const TokenKind = enum(u8) {
     code_point_class,
     open_paren,
     open_paren_non_capture,
+    open_paren_lookahead,
+    open_paren_neg_lookahead,
+    open_paren_lookbehind,
+    open_paren_neg_lookbehind,
     close_paren,
     anchor_start,
     anchor_end,
@@ -234,13 +242,41 @@ fn scan_comment(t: *Tokenizer) ScanError!void {
     }
 }
 
-fn scan_non_capture_group(t: *Tokenizer) ScanError!bool {
-    if (peek_byte(t, 0) == '?' and peek_byte(t, 1) == ':') {
-        try advance_code_point(t);
-        try advance_code_point(t);
-        return true;
+fn scan_open_paren_kind(t: *Tokenizer) ScanError!TokenKind {
+    if (peek_byte(t, 0) != '?') return .open_paren;
+    switch (peek_byte(t, 1)) {
+        ':' => {
+            try advance_code_point(t);
+            try advance_code_point(t);
+            return .open_paren_non_capture;
+        },
+        '=' => {
+            try advance_code_point(t);
+            try advance_code_point(t);
+            return .open_paren_lookahead;
+        },
+        '!' => {
+            try advance_code_point(t);
+            try advance_code_point(t);
+            return .open_paren_neg_lookahead;
+        },
+        '<' => switch (peek_byte(t, 2)) {
+            '=' => {
+                try advance_code_point(t);
+                try advance_code_point(t);
+                try advance_code_point(t);
+                return .open_paren_lookbehind;
+            },
+            '!' => {
+                try advance_code_point(t);
+                try advance_code_point(t);
+                try advance_code_point(t);
+                return .open_paren_neg_lookbehind;
+            },
+            else => return .open_paren,
+        },
+        else => return .open_paren,
     }
-    return false;
 }
 
 fn scan(t: *Tokenizer) Token {
@@ -338,7 +374,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                 kind = .eof;
             },
             '(' => {
-                kind = if (try scan_non_capture_group(t)) .open_paren_non_capture else .open_paren;
+                kind = try scan_open_paren_kind(t);
                 t.paren_depth += 1;
             },
             ')' => {
@@ -381,7 +417,15 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
         .repeat_n,
         => {},
         else => switch (t.last_kind) {
-            .invalid, .open_paren, .open_paren_non_capture, .alternate => {},
+            .invalid,
+            .open_paren,
+            .open_paren_non_capture,
+            .open_paren_lookahead,
+            .open_paren_neg_lookahead,
+            .open_paren_lookbehind,
+            .open_paren_neg_lookbehind,
+            .alternate,
+            => {},
             else => {
                 t.held = .{ .kind = kind, .text = lit, .pos = pos };
                 return .{ .kind = .concatenate, .pos = pos };
@@ -410,8 +454,15 @@ const Tag = enum(u8) {
     anchor,
     word_boundary,
     match_all,
+    lookaround,
 };
 
+pub const LookaroundKind = enum(u8) {
+    pos_ahead,
+    neg_ahead,
+    pos_behind,
+    neg_behind,
+};
 /// One AST node. code_point: a = the code point. class: flag = negating, (a, b) = code points
 /// span, (c, d) = ranges span. concat: (a, b) = its nodes in extra. alternation: a, b = left,
 /// right. repeats, optionals: a = inner. repeat_n: a = inner, lower, upper. group: a = inner, b =
@@ -451,8 +502,11 @@ const Builder = struct {
     class_index: []u8 = &.{},
     code: Code = .empty,
     repeat_inside: Code = .empty,
+    lookarounds: std.ArrayList(Lookaround) = .empty,
+    lookaround_depth: u8 = 0,
+    lookaround_max_depth: u8 = 0,
+    lookaround_save_top: usize = 1,
 };
-
 fn add(b: *Builder, n: Node) Allocator.Error!u32 {
     const i: u32 = @intCast(b.nodes.len);
     try b.nodes.append(b.arena, n);
@@ -550,7 +604,13 @@ fn binding_power(kind: TokenKind) u8 {
         .concatenate => 2,
         .repeat_zero, .repeat_one, .repeat_zero_lazy, .repeat_one_lazy, .repeat_n => 3,
         .optional, .optional_lazy => 4,
-        .open_paren, .open_paren_non_capture => 9,
+        .open_paren,
+        .open_paren_non_capture,
+        .open_paren_lookahead,
+        .open_paren_neg_lookahead,
+        .open_paren_lookbehind,
+        .open_paren_neg_lookbehind,
+        => 9,
         else => 0,
     };
 }
@@ -713,6 +773,22 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             const inner = try parse_expression(b, 0);
             try expect(b, .close_paren);
             return add(b, .{ .tag = .group, .a = inner, .b = 0 });
+        },
+        .open_paren_lookahead,
+        .open_paren_neg_lookahead,
+        .open_paren_lookbehind,
+        .open_paren_neg_lookbehind,
+        => {
+            const kind: LookaroundKind = switch (token.kind) {
+                .open_paren_lookahead => .pos_ahead,
+                .open_paren_neg_lookahead => .neg_ahead,
+                .open_paren_lookbehind => .pos_behind,
+                .open_paren_neg_lookbehind => .neg_behind,
+                else => unreachable,
+            };
+            const inner = if (b.cur.kind == .close_paren) NONE else try parse_expression(b, 0);
+            try expect(b, .close_paren);
+            return add(b, .{ .tag = .lookaround, .a = inner, .b = @backingInt(kind) });
         },
         .close_paren => return add(b, .{ .tag = .code_point, .a = ')' }),
         .anchor_start => return add(b, .{ .tag = .anchor, .flag = true }),
@@ -1186,6 +1262,11 @@ fn optimize_node(b: *Builder, tree: u32) Allocator.Error!Opt {
             if (!b.nodes.items(.flag)[tree]) return .{ .node = o.node, .changes = o.changes + 1 };
             return .{ .node = tree, .changes = o.changes };
         },
+        .lookaround => {
+            const o = try optimize_subtree(b, b.nodes.items(.a)[tree]);
+            b.nodes.items(.a)[tree] = o.node;
+            return .{ .node = tree, .changes = o.changes };
+        },
         .class => return optimize_class(b, tree),
         .alternation => return optimize_alternation(b, tree),
     }
@@ -1222,6 +1303,7 @@ pub const Opcode = enum(u8) {
     wait_for_code_point_class,
     wait_for_code_point_class_negated,
     match_all_and_escape,
+    assert_lookaround,
 };
 
 /// An opcode's size with its operands.
@@ -1242,6 +1324,7 @@ fn op_size(op: Opcode) usize {
         .wait_for_byte,
         .wait_for_code_point_class,
         .wait_for_code_point_class_negated,
+        .assert_lookaround,
         => 2,
         .jump => 3,
         .code_point, .wait_for_code_point, .split => 5,
@@ -1254,6 +1337,13 @@ const JUMP_SIZE = 3;
 pub const ClassSpan =
     struct { code_points_start: u32, code_points_len: u32, ranges_start: u32, ranges_len: u32 };
 
+/// One compiled zero-width lookaround assertion owned by `Program`.
+pub const Lookaround = struct {
+    kind: LookaroundKind,
+    code: []const u8,
+    ops: usize,
+    has_captures: bool = false,
+};
 /// A compiled pattern. Its slices are of the arena given to compile.
 pub const Program = struct {
     code: []const u8,
@@ -1264,10 +1354,14 @@ pub const Program = struct {
     ops: usize,
     /// The highest Save operand (at least 1).
     save_top: usize,
+    /// Compiled lookaround sub-programs; empty when the pattern has no lookaround.
+    lookarounds: []const Lookaround = &.{},
+    lookaround_max_depth: u8 = 0,
+    lookaround_max_code: usize = 0,
+    lookaround_max_ops: usize = 0,
     /// What run may skip, decided once from the code (facts_of).
     facts: Facts = .{},
 };
-
 /// The byte ranges the skip scan tests with vectors; a set with more runs uses its bit set.
 const SKIP_RANGES_MAX = 4;
 /// A first-byte set larger than this passes almost every position: no skip.
@@ -1345,6 +1439,7 @@ fn map_all_classes(
         .optional,
         .optional_lazy,
         .group,
+        .lookaround,
         => try map_all_classes(b, x.a, out, depth + 1),
         .alternation => {
             try map_all_classes(b, x.a, out, depth + 1);
@@ -1396,6 +1491,16 @@ fn too_big(code: *const Code) Error!void {
 /// the AST depth. A subtree that takes the program to the size limit fails at once (the same
 /// error as a build of the whole subtree).
 fn emit(b: *Builder, node: u32, depth: u32) Error!void {
+    return emit_mode(b, node, depth, false, true);
+}
+
+fn emit_mode(
+    b: *Builder,
+    node: u32,
+    depth: u32,
+    reverse: bool,
+    emit_saves: bool,
+) Error!void {
     if (node == NONE) return;
     if (depth > TREE_DEPTH_MAX) return error.ProgramTooBig;
     const a = b.arena;
@@ -1432,17 +1537,20 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
             ),
         ),
         .group => {
-            if (x.flag) try code.appendSlice(a, &.{ @backingInt(Opcode.save), @truncate(2 * x.b) });
-            try emit(b, x.a, depth + 1);
-            if (x.flag) try code.appendSlice(
-                a,
-                &.{ @backingInt(Opcode.save), @truncate(2 * x.b + 1) },
-            );
+            const open_slot: u8 = @truncate(if (reverse) 2 * x.b + 1 else 2 * x.b);
+            const close_slot: u8 = @truncate(if (reverse) 2 * x.b else 2 * x.b + 1);
+            if (x.flag and emit_saves) {
+                try code.appendSlice(a, &.{ @backingInt(Opcode.save), open_slot });
+            }
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
+            if (x.flag and emit_saves) {
+                try code.appendSlice(a, &.{ @backingInt(Opcode.save), close_slot });
+            }
         },
         .alternation => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit(b, x.a, depth + 1);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
             const left_len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = split_bytes(
                 SPLIT_SIZE,
@@ -1450,7 +1558,7 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
             );
             try code.appendSlice(a, &.{ @backingInt(Opcode.jump), 0, 0 });
             const right_at = code.items.len;
-            try emit(b, x.b, depth + 1);
+            try emit_mode(b, x.b, depth + 1, reverse, emit_saves);
             const right_len: i64 = @intCast(code.items.len - right_at);
             std.mem.writeInt(
                 i16,
@@ -1459,14 +1567,26 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
                 ENDIAN,
             );
         },
-        .concat => for (list(b, node)) |n| {
-            try emit(b, n, depth + 1);
-            try too_big(code);
+        .concat => {
+            const items = list(b, node);
+            if (!reverse) {
+                for (items) |n| {
+                    try emit_mode(b, n, depth + 1, false, emit_saves);
+                    try too_big(code);
+                }
+            } else {
+                var i = items.len;
+                while (i > 0) {
+                    i -= 1;
+                    try emit_mode(b, items[i], depth + 1, true, emit_saves);
+                    try too_big(code);
+                }
+            }
         },
         .repeat_zero, .repeat_zero_lazy => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit(b, x.a, depth + 1);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
             const len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .repeat_zero)
                 split_bytes(SPLIT_SIZE, SPLIT_SIZE + len + JUMP_SIZE)
@@ -1477,7 +1597,7 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
         },
         .repeat_one, .repeat_one_lazy => {
             const at = code.items.len;
-            try emit(b, x.a, depth + 1);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
             const len: i64 = @intCast(code.items.len - at);
             const split = if (x.tag == .repeat_one) split_bytes(-len, SPLIT_SIZE) else split_bytes(
                 SPLIT_SIZE,
@@ -1485,34 +1605,113 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
             );
             try code.appendSlice(a, &split);
         },
-        .repeat_n => try emit_repeat(b, x, depth + 1),
+        .repeat_n => try emit_repeat(b, x, depth + 1, reverse, emit_saves),
         .optional, .optional_lazy => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit(b, x.a, depth + 1);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
             const len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .optional) split_bytes(
                 SPLIT_SIZE,
                 SPLIT_SIZE + len,
             ) else split_bytes(SPLIT_SIZE + len, SPLIT_SIZE);
         },
-        .match_all => try code.append(a, @backingInt(Opcode.match_all_and_escape)),
+        .match_all => {
+            if (b.lookaround_depth == 0 and !reverse) {
+                try code.append(a, @backingInt(Opcode.match_all_and_escape));
+            } else {
+                // `.*$` expanded explicitly inside lookarounds (reversed: `$` then `.*`).
+                if (reverse) try code.append(a, @backingInt(Opcode.assert_end));
+                var pack: [SPLIT_SIZE + 1 + JUMP_SIZE]u8 = undefined;
+                pack[0..SPLIT_SIZE].* = split_bytes(SPLIT_SIZE, SPLIT_SIZE + 1 + JUMP_SIZE);
+                pack[SPLIT_SIZE] = @backingInt(Opcode.wildcard);
+                pack[SPLIT_SIZE + 1] = @backingInt(Opcode.jump);
+                std.mem.writeInt(i16, pack[SPLIT_SIZE + 2 ..][0..2], -1 - SPLIT_SIZE, ENDIAN);
+                try code.appendSlice(a, &pack);
+                if (!reverse) try code.append(a, @backingInt(Opcode.assert_end));
+            }
+        },
+        .lookaround => try emit_lookaround(b, x, depth + 1, emit_saves),
     }
     try too_big(code);
 }
 
-/// The inside is emitted once, moved to b.repeat_inside and
+fn emit_lookaround(
+    b: *Builder,
+    x: Node,
+    depth: u32,
+    parent_emit_saves: bool,
+) Error!void {
+    if (b.lookarounds.items.len >= LOOKAROUNDS_MAX) return error.ProgramTooBig;
+    if (b.lookaround_depth >= LOOKAROUND_DEPTH_MAX) return error.ProgramTooBig;
+    const kind: LookaroundKind = @fromBackingInt(@as(u8, @truncate(x.b)));
+    const la_reverse = (kind == .pos_behind or kind == .neg_behind);
+    const la_saves = parent_emit_saves and (kind == .pos_ahead or kind == .pos_behind);
+    const saved_code = b.code;
+    b.code = .empty;
+    b.lookaround_depth += 1;
+    b.lookaround_max_depth = @max(b.lookaround_max_depth, b.lookaround_depth);
+    var sub_code: Code = undefined;
+    {
+        defer {
+            b.lookaround_depth -= 1;
+            b.code = saved_code;
+        }
+        try emit_mode(b, x.a, depth, la_reverse, la_saves);
+        try b.code.append(b.arena, @backingInt(Opcode.match));
+        if (b.code.items.len >= PROGRAM_SIZE_MAX) return error.ProgramTooBig;
+        try extend_jumps(b.code.items);
+        sub_code = b.code;
+    }
+    var pc: usize = 0;
+    var ops: usize = 0;
+    var has_captures = false;
+    while (pc < sub_code.items.len) {
+        const op: Opcode = @fromBackingInt(sub_code.items[pc]);
+        switch (op) {
+            .jump => absolute(sub_code.items, pc + 1, pc),
+            .split => {
+                absolute(sub_code.items, pc + 1, pc);
+                absolute(sub_code.items, pc + 3, pc);
+            },
+            .save => {
+                has_captures = true;
+                b.lookaround_save_top = @max(b.lookaround_save_top, sub_code.items[pc + 1]);
+            },
+            .assert_lookaround => {
+                if (b.lookarounds.items[sub_code.items[pc + 1]].has_captures) has_captures = true;
+            },
+            else => {},
+        }
+        ops += 1;
+        pc += op_size(op);
+    }
+    const la_index: u8 = @intCast(b.lookarounds.items.len);
+    try b.lookarounds.append(b.arena, .{
+        .kind = kind,
+        .code = sub_code.items,
+        .ops = ops,
+        .has_captures = has_captures,
+    });
+    try b.code.appendSlice(b.arena, &.{ @backingInt(Opcode.assert_lookaround), la_index });
+}
+
+/// The inside is emitted once, moved to a local slice and
 /// copied back the times the counts ask; each loop stops at the size limit (an empty inside
 /// adds nothing, so the loop stops).
-fn emit_repeat(b: *Builder, x: Node, depth: u32) Error!void {
+fn emit_repeat(
+    b: *Builder,
+    x: Node,
+    depth: u32,
+    reverse: bool,
+    emit_saves: bool,
+) Error!void {
     const a = b.arena;
     const code = &b.code;
     const start = code.items.len;
-    try emit(b, x.a, depth);
-    b.repeat_inside.clearRetainingCapacity();
-    try b.repeat_inside.appendSlice(a, code.items[start..]);
+    try emit_mode(b, x.a, depth, reverse, emit_saves);
+    const inside = try a.dupe(u8, code.items[start..]);
     code.items.len = start;
-    const inside = b.repeat_inside.items;
     const len: i64 = @intCast(inside.len);
     const lower = x.lower;
     const upper = x.upper;
@@ -1619,6 +1818,13 @@ fn compile(b: *Builder, tree: u32) Error!Program {
         );
         try ranges.appendSlice(a, b.ranges.items[c.ranges_start..][0..c.ranges_len]);
     }
+    var lookaround_max_code: usize = 0;
+    var lookaround_max_ops: usize = 0;
+    for (b.lookarounds.items) |la| {
+        lookaround_max_code = @max(lookaround_max_code, la.code.len);
+        lookaround_max_ops = @max(lookaround_max_ops, la.ops);
+    }
+    save_top = @max(save_top, b.lookaround_save_top);
     var program: Program = .{
         .code = code.items,
         .class_code_points = code_points.items,
@@ -1626,6 +1832,10 @@ fn compile(b: *Builder, tree: u32) Error!Program {
         .classes = spans,
         .ops = ops,
         .save_top = save_top,
+        .lookarounds = b.lookarounds.items,
+        .lookaround_max_depth = b.lookaround_max_depth,
+        .lookaround_max_code = lookaround_max_code,
+        .lookaround_max_ops = lookaround_max_ops,
     };
     program.facts = try facts_of(a, &program, b.flags.unicode);
     return program;
@@ -1899,6 +2109,42 @@ pub const Saved = [2 * CAPTURE_GROUPS_MAX]i64;
 
 const Thread = struct { pc: u32, saved: u32 };
 
+/// Reusable VM buffers for one lookaround nesting level.
+const SubMachine = struct {
+    busy: []u64,
+    threads: []Thread,
+    next_threads: []Thread,
+    top: usize = 0,
+    saves: std.ArrayList(Saved) = .empty,
+    stack: std.ArrayList(Thread) = .empty,
+
+    fn init(gpa: Allocator, max_code: usize, max_ops: usize) Allocator.Error!SubMachine {
+        const words = @max(1, (max_code + 63) / 64);
+        const busy = try gpa.alloc(u64, words);
+        errdefer gpa.free(busy);
+        const threads = try gpa.alloc(Thread, max_ops + 1);
+        errdefer gpa.free(threads);
+        const next_threads = try gpa.alloc(Thread, max_ops + 1);
+        errdefer gpa.free(next_threads);
+        var sub: SubMachine = .{
+            .busy = busy,
+            .threads = threads,
+            .next_threads = next_threads,
+        };
+        try sub.stack.ensureTotalCapacity(gpa, max_ops + 1);
+        return sub;
+    }
+
+    fn deinit(sub: *SubMachine, gpa: Allocator) void {
+        gpa.free(sub.busy);
+        gpa.free(sub.threads);
+        gpa.free(sub.next_threads);
+        sub.saves.deinit(gpa);
+        sub.stack.deinit(gpa);
+        sub.* = undefined;
+    }
+};
+
 /// The VM's buffers, reused across runs of one program. Threads refer to capture arrays by
 /// index in saves.
 pub const Machine = struct {
@@ -1908,6 +2154,12 @@ pub const Machine = struct {
     top: usize = 0,
     saves: std.ArrayList(Saved) = .empty,
     stack: std.ArrayList(Thread) = .empty,
+    /// Preallocated sub-machines, one per lookaround nesting depth (empty when no lookaround).
+    sub_machines: []SubMachine = &.{},
+    /// Cells spent inside lookaround evaluations during the current run.
+    lookaround_cells: usize = 0,
+    /// Maximum cells lookaround sub-evaluations may spend in one run.
+    lookaround_cell_budget: usize = LOOKAROUND_CELLS_MAX,
     /// The bytes of capture copies one run may take.
     save_budget: usize,
     /// The capture copies of the starts the prefix skip left out: they count in the budget.
@@ -1930,10 +2182,28 @@ pub const Machine = struct {
         errdefer gpa.free(threads);
         const next_threads = try gpa.alloc(Thread, p.ops + 1);
         errdefer gpa.free(next_threads);
+        var sub_machines: []SubMachine = &.{};
+        if (p.lookaround_max_depth > 0) {
+            sub_machines = try gpa.alloc(SubMachine, p.lookaround_max_depth);
+            var inited: usize = 0;
+            errdefer {
+                for (sub_machines[0..inited]) |*sm| sm.deinit(gpa);
+                gpa.free(sub_machines);
+            }
+            for (sub_machines) |*sm| {
+                sm.* = try SubMachine.init(gpa, p.lookaround_max_code, p.lookaround_max_ops);
+                inited += 1;
+            }
+        }
+        errdefer {
+            for (sub_machines) |*sm| sm.deinit(gpa);
+            if (sub_machines.len > 0) gpa.free(sub_machines);
+        }
         var m: Machine = .{
             .busy = busy,
             .threads = threads,
             .next_threads = next_threads,
+            .sub_machines = sub_machines,
             .save_budget = 0,
         };
         try m.stack.ensureTotalCapacity(gpa, p.ops + 1);
@@ -1946,6 +2216,8 @@ pub const Machine = struct {
         gpa.free(m.busy);
         gpa.free(m.threads);
         gpa.free(m.next_threads);
+        for (m.sub_machines) |*sm| sm.deinit(gpa);
+        if (m.sub_machines.len > 0) gpa.free(m.sub_machines);
         m.saves.deinit(gpa);
         m.stack.deinit(gpa);
         m.* = undefined;
@@ -1957,8 +2229,9 @@ pub const RunResult = struct {
     saved: Saved = @splat(-1),
     /// The string pointer where the run stopped.
     stop: usize,
+    /// Extra cells consumed by lookaround sub-evaluations during the run.
+    extra_cells: usize = 0,
 };
-
 fn is_word_class(r: i32) bool {
     return switch (r) {
         '0'...'9', 'A'...'Z', '_', 'a'...'z' => true,
@@ -1993,6 +2266,313 @@ fn new_save(gpa: Allocator, m: *Machine, from: u32) error{ OutOfMemory, Over }!u
     return @intCast(m.saves.items.len - 1);
 }
 
+/// Decodes the code point immediately preceding byte offset `sp` (`sp > 0`).
+fn decode_prev(memory: []const u8, sp: usize, unicode: bool) Decoded {
+    assert(sp > 0 and sp <= memory.len);
+    if (!unicode) return .{ .r = memory[sp - 1], .size = 1 };
+    var start = sp - 1;
+    var stepped: usize = 0;
+    while (start > 0 and stepped < 3 and (memory[start] & 0xC0) == 0x80) {
+        start -= 1;
+        stepped += 1;
+    }
+    const d = decode(memory[start..sp]);
+    const span: u32 = @intCast(sp - start);
+    if (d.size == span) return d;
+    return .{ .r = CODE_POINT_ERROR, .size = 1 };
+}
+
+const LookaroundResult = struct {
+    matched: bool = false,
+    saved: Saved = @splat(-1),
+};
+
+fn sub_push_next(sub: *SubMachine, pc: usize, saved: u32) void {
+    assert(sub.top < sub.next_threads.len);
+    sub.next_threads[sub.top] = .{ .pc = @intCast(pc), .saved = saved };
+    sub.top += 1;
+}
+
+fn sub_new_save(
+    gpa: Allocator,
+    m: *Machine,
+    sub: *SubMachine,
+    from: u32,
+) error{ OutOfMemory, Over }!u32 {
+    if (m.saves.items.len + m.saves_skipped + sub.saves.items.len >= m.save_budget) {
+        m.over = true;
+        return error.Over;
+    }
+    const copy = sub.saves.items[from];
+    try sub.saves.append(gpa, copy);
+    return @intCast(sub.saves.items.len - 1);
+}
+
+fn sub_add_thread(
+    gpa: Allocator,
+    m: *Machine,
+    p: *const Program,
+    la: Lookaround,
+    sub: *SubMachine,
+    memory: []const u8,
+    sp: usize,
+    left_cp: i32,
+    right_cp: i32,
+    unicode: bool,
+    depth: u8,
+    saved_in: u32,
+    pc_in: usize,
+) error{ OutOfMemory, Over }!void {
+    const code = la.code;
+    const base = sub.stack.items.len;
+    assert(sub.stack.items.len < sub.stack.capacity);
+    sub.stack.appendAssumeCapacity(.{ .pc = @intCast(pc_in), .saved = saved_in });
+    while (sub.stack.items.len > base) {
+        const top = sub.stack.pop().?;
+        var pc: usize = top.pc;
+        var saved = top.saved;
+        resolve: while (true) {
+            const slot = pc >> 6;
+            const bit = @as(u64, 1) << @intCast(pc & 63);
+            if (sub.busy[slot] & bit != 0) break :resolve;
+            sub.busy[slot] |= bit;
+            const op: Opcode = @fromBackingInt(code[pc]);
+            switch (op) {
+                .jump => {
+                    pc = std.mem.readInt(u16, code[pc + 1 ..][0..2], ENDIAN);
+                    continue :resolve;
+                },
+                .split => {
+                    const x = std.mem.readInt(u16, code[pc + 1 ..][0..2], ENDIAN);
+                    const y = std.mem.readInt(u16, code[pc + 3 ..][0..2], ENDIAN);
+                    assert(sub.stack.items.len < sub.stack.capacity);
+                    sub.stack.appendAssumeCapacity(.{ .pc = y, .saved = saved });
+                    pc = x;
+                    continue :resolve;
+                },
+                .save => {
+                    saved = try sub_new_save(gpa, m, sub, saved);
+                    sub.saves.items[saved][code[pc + 1]] = @intCast(sp);
+                    pc += 2;
+                    continue :resolve;
+                },
+                .assert_start => if (sp == 0) {
+                    pc += 1;
+                    continue :resolve;
+                },
+                .assert_end => if (sp == memory.len) {
+                    pc += 1;
+                    continue :resolve;
+                },
+                .assert_word_boundary, .assert_non_word_boundary => {
+                    const left = sp > 0 and is_word_class(left_cp);
+                    const right = sp < memory.len and is_word_class(right_cp);
+                    if ((left != right) == (op == .assert_word_boundary)) {
+                        pc += 1;
+                        continue :resolve;
+                    }
+                },
+                .assert_lookaround => {
+                    const nested_idx = code[pc + 1];
+                    const nested = p.lookarounds[nested_idx];
+                    const res = try eval_lookaround(
+                        gpa,
+                        m,
+                        p,
+                        memory,
+                        sp,
+                        unicode,
+                        nested_idx,
+                        depth + 1,
+                    );
+                    const want = (nested.kind == .pos_ahead or nested.kind == .pos_behind);
+                    if (res.matched == want) {
+                        if (want) {
+                            var has_cap = false;
+                            for (2..p.save_top + 1) |k| {
+                                if (res.saved[k] >= 0) {
+                                    has_cap = true;
+                                    break;
+                                }
+                            }
+                            if (has_cap) {
+                                saved = try sub_new_save(gpa, m, sub, saved);
+                                for (2..p.save_top + 1) |k| {
+                                    if (res.saved[k] >= 0) sub.saves.items[saved][k] = res.saved[k];
+                                }
+                            }
+                        }
+                        pc += 2;
+                        continue :resolve;
+                    }
+                },
+                else => sub_push_next(sub, pc, saved),
+            }
+            break :resolve;
+        }
+    }
+}
+
+fn eval_lookaround(
+    gpa: Allocator,
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    sp: usize,
+    unicode: bool,
+    la_index: u8,
+    depth: u8,
+) error{ OutOfMemory, Over }!LookaroundResult {
+    assert(depth < m.sub_machines.len);
+    assert(sp <= memory.len);
+    const la = p.lookarounds[la_index];
+    const sub = &m.sub_machines[depth];
+    const code = la.code;
+    const backward = (la.kind == .pos_behind or la.kind == .neg_behind);
+    sub.saves.clearRetainingCapacity();
+    sub.stack.clearRetainingCapacity();
+    sub.top = 0;
+    @memset(sub.busy, 0);
+    if (m.saves.items.len + m.saves_skipped >= m.save_budget) {
+        m.over = true;
+        return error.Over;
+    }
+    try sub.saves.append(gpa, @splat(-1));
+    const init_left = if (sp > 0) decode_prev(memory, sp, unicode).r else 0;
+    const init_right = if (sp < memory.len) decode_at(memory, sp, unicode).r else 0;
+    try sub_add_thread(
+        gpa,
+        m,
+        p,
+        la,
+        sub,
+        memory,
+        sp,
+        init_left,
+        init_right,
+        unicode,
+        depth,
+        0,
+        0,
+    );
+    std.mem.swap([]Thread, &sub.threads, &sub.next_threads);
+    var res: LookaroundResult = .{};
+    var cur_sp = sp;
+    // bounded: cur_sp moves monotonically toward memory.len (ahead) or 0 (behind)
+    while (sub.top > 0) {
+        m.lookaround_cells += la.ops;
+        if (m.lookaround_cells > m.lookaround_cell_budget) {
+            m.over = true;
+            return error.Over;
+        }
+        @memset(sub.busy, 0);
+        const count = sub.top;
+        sub.top = 0;
+        if (!backward) {
+            const at_end = (cur_sp >= memory.len);
+            const cur = if (!at_end) decode_at(memory, cur_sp, unicode) else Decoded{
+                .r = 0,
+                .size = 0,
+            };
+            const next_sp = cur_sp + cur.size;
+            const next_right = if (!at_end and next_sp < memory.len)
+                decode_at(memory, next_sp, unicode).r
+            else
+                0;
+            for (sub.threads[0..count]) |t| {
+                const pc: usize = t.pc;
+                const op: Opcode = @fromBackingInt(code[pc]);
+                if (op == .match) {
+                    res = .{ .matched = true, .saved = sub.saves.items[t.saved] };
+                    if (!la.has_captures) return res;
+                    break;
+                }
+                if (at_end) continue;
+                const matched_cp = switch (op) {
+                    .byte => cur.r == code[pc + 1],
+                    .code_point => cur.r == std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
+                    .code_point_class => class_has(p, code[pc + 1], cur.r),
+                    .code_point_class_negated => !class_has(p, code[pc + 1], cur.r),
+                    .wildcard => true,
+                    else => unreachable,
+                };
+                if (matched_cp) {
+                    try sub_add_thread(
+                        gpa,
+                        m,
+                        p,
+                        la,
+                        sub,
+                        memory,
+                        next_sp,
+                        cur.r,
+                        next_right,
+                        unicode,
+                        depth,
+                        t.saved,
+                        pc + op_size(op),
+                    );
+                }
+            }
+            std.mem.swap([]Thread, &sub.threads, &sub.next_threads);
+            if (at_end) break;
+            assert(cur.size > 0);
+            cur_sp = next_sp;
+        } else {
+            const at_start = (cur_sp == 0);
+            const prev = if (!at_start) decode_prev(memory, cur_sp, unicode) else Decoded{
+                .r = 0,
+                .size = 0,
+            };
+            const next_sp = cur_sp - prev.size;
+            const next_left = if (!at_start and next_sp > 0)
+                decode_prev(memory, next_sp, unicode).r
+            else
+                0;
+            for (sub.threads[0..count]) |t| {
+                const pc: usize = t.pc;
+                const op: Opcode = @fromBackingInt(code[pc]);
+                if (op == .match) {
+                    res = .{ .matched = true, .saved = sub.saves.items[t.saved] };
+                    if (!la.has_captures) return res;
+                    break;
+                }
+                if (at_start) continue;
+                const matched_cp = switch (op) {
+                    .byte => prev.r == code[pc + 1],
+                    .code_point => prev.r == std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
+                    .code_point_class => class_has(p, code[pc + 1], prev.r),
+                    .code_point_class_negated => !class_has(p, code[pc + 1], prev.r),
+                    .wildcard => true,
+                    else => unreachable,
+                };
+                if (matched_cp) {
+                    try sub_add_thread(
+                        gpa,
+                        m,
+                        p,
+                        la,
+                        sub,
+                        memory,
+                        next_sp,
+                        next_left,
+                        prev.r,
+                        unicode,
+                        depth,
+                        t.saved,
+                        pc + op_size(op),
+                    );
+                }
+            }
+            std.mem.swap([]Thread, &sub.threads, &sub.next_threads);
+            if (at_start) break;
+            assert(prev.size > 0);
+            cur_sp = next_sp;
+        }
+    }
+    return res;
+}
+
 /// add_thread: follows jumps, splits, saves and assertions from pc; the threads that wait on
 /// a code point go to next_threads. The first branch of a split goes first (an explicit
 /// stack, no recursion).
@@ -2000,11 +2580,13 @@ fn add_thread(
     gpa: Allocator,
     m: *Machine,
     p: *const Program,
-    len: usize,
+    memory: []const u8,
+    unicode: bool,
     saved_in: u32,
     pc_in: usize,
 ) error{ OutOfMemory, Over }!void {
     const code = p.code;
+    const len = memory.len;
     const base = m.stack.items.len;
     m.stack.appendAssumeCapacity(.{ .pc = @intCast(pc_in), .saved = saved_in });
     // bounded: each pc is taken once per step (the busy map)
@@ -2055,6 +2637,31 @@ fn add_thread(
                         continue :resolve;
                     }
                 },
+                .assert_lookaround => {
+                    const la_idx = code[pc + 1];
+                    const la = p.lookarounds[la_idx];
+                    const res = try eval_lookaround(gpa, m, p, memory, sp, unicode, la_idx, 0);
+                    const want = (la.kind == .pos_ahead or la.kind == .pos_behind);
+                    if (res.matched == want) {
+                        if (want) {
+                            var has_cap = false;
+                            for (2..p.save_top + 1) |k| {
+                                if (res.saved[k] >= 0) {
+                                    has_cap = true;
+                                    break;
+                                }
+                            }
+                            if (has_cap) {
+                                saved = try new_save(gpa, m, saved);
+                                for (2..p.save_top + 1) |k| {
+                                    if (res.saved[k] >= 0) m.saves.items[saved][k] = res.saved[k];
+                                }
+                            }
+                        }
+                        pc += 2;
+                        continue :resolve;
+                    }
+                },
                 .wait_for_byte,
                 .wait_for_code_point,
                 .wait_for_code_point_class,
@@ -2063,7 +2670,7 @@ fn add_thread(
                     if (wait_passes(p, op, pc, m.next_code_point)) {
                         assert(m.stack.items.len < m.stack.capacity);
                         // add_thread runs before the wait thread is queued
-                        try add_thread_nested(gpa, m, p, len, saved, pc + op_size(op));
+                        try add_thread_nested(gpa, m, p, memory, unicode, saved, pc + op_size(op));
                     }
                     push_next(m, pc, saved);
                 },
@@ -2079,11 +2686,12 @@ fn add_thread_nested(
     gpa: Allocator,
     m: *Machine,
     p: *const Program,
-    len: usize,
+    memory: []const u8,
+    unicode: bool,
     saved: u32,
     pc: usize,
 ) error{ OutOfMemory, Over }!void {
-    return add_thread(gpa, m, p, len, saved, pc);
+    return add_thread(gpa, m, p, memory, unicode, saved, pc);
 }
 
 fn wait_passes(p: *const Program, op: Opcode, pc: usize, r: i32) bool {
@@ -2102,7 +2710,6 @@ fn decode_at(memory: []const u8, at: usize, unicode: bool) Decoded {
     if (at < memory.len) return .{ .r = memory[at], .size = 1 };
     return .{ .r = 0, .size = 0 };
 }
-
 /// run: the leftmost-first match from pos in memory; the run stops at the first frame with
 /// no thread or at the end. error.Over: past the memory budget.
 /// A pure literal program takes a substring search; the others run the Pike VM, which skips
@@ -2136,6 +2743,7 @@ fn run_pike(
     m.saves.clearRetainingCapacity();
     m.stack.clearRetainingCapacity();
     m.saves_skipped = 0;
+    m.lookaround_cells = 0;
     m.over = false;
     m.top = 0;
     m.string_pointer = pos;
@@ -2159,7 +2767,7 @@ fn run_pike(
         return error.Over;
     }
     try m.saves.append(gpa, @splat(-1));
-    try add_thread(gpa, m, p, memory.len, 0, 0);
+    try add_thread(gpa, m, p, memory, unicode, 0, 0);
     std.mem.swap([]Thread, &m.threads, &m.next_threads);
     const code = p.code;
     // bounded: one frame per code point of the subject
@@ -2196,7 +2804,8 @@ fn run_pike(
                     gpa,
                     m,
                     p,
-                    memory.len,
+                    memory,
+                    unicode,
                     t.saved,
                     pc + 2,
                 ),
@@ -2204,12 +2813,13 @@ fn run_pike(
                     i32,
                     code[pc + 1 ..][0..4],
                     ENDIAN,
-                )) try add_thread(gpa, m, p, memory.len, t.saved, pc + 5),
+                )) try add_thread(gpa, m, p, memory, unicode, t.saved, pc + 5),
                 .code_point_class => if (class_has(p, code[pc + 1], current)) try add_thread(
                     gpa,
                     m,
                     p,
-                    memory.len,
+                    memory,
+                    unicode,
                     t.saved,
                     pc + 2,
                 ),
@@ -2217,8 +2827,8 @@ fn run_pike(
                     p,
                     code[pc + 1],
                     current,
-                )) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
-                .wildcard => try add_thread(gpa, m, p, memory.len, t.saved, pc + 1),
+                )) try add_thread(gpa, m, p, memory, unicode, t.saved, pc + 2),
+                .wildcard => try add_thread(gpa, m, p, memory, unicode, t.saved, pc + 1),
                 .wait_for_byte,
                 .wait_for_code_point,
                 .wait_for_code_point_class,
@@ -2228,7 +2838,8 @@ fn run_pike(
                         gpa,
                         m,
                         p,
-                        memory.len,
+                        memory,
+                        unicode,
                         t.saved,
                         pc + op_size(op),
                     );
@@ -2239,6 +2850,7 @@ fn run_pike(
                         result.matched = true;
                         result.saved = saved;
                         result.stop = m.string_pointer;
+                        result.extra_cells = m.lookaround_cells;
                         return result;
                     }
                 },
@@ -2250,6 +2862,7 @@ fn run_pike(
         m.string_pointer += m.current_code_point_size;
     }
     result.stop = m.string_pointer;
+    result.extra_cells = m.lookaround_cells;
     return result;
 }
 
@@ -2904,4 +3517,195 @@ test "the literal search and the skip scan find every position" {
             }
         }
     }
+}
+
+fn run_lookaround_once(gpa: Allocator, pattern: []const u8, subject: []const u8) !RunResult {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const prog = try create(arena.allocator(), pattern, .{});
+    var m = try Machine.init(gpa, &prog, 1 << 20);
+    defer m.deinit(gpa);
+    const fast = try run(gpa, &m, &prog, subject, 0, true);
+    const plain = try run_pike(gpa, &m, &prog, subject, 0, true, false);
+    try testing.expectEqual(plain.matched, fast.matched);
+    if (plain.matched) {
+        try testing.expectEqual(plain.saved[0], fast.saved[0]);
+        try testing.expectEqual(plain.saved[1], fast.saved[1]);
+    }
+    return fast;
+}
+
+test "lookaround supports ahead/behind, variable behind, utf8, captures, and nesting" {
+    const Case = struct {
+        pattern: []const u8,
+        subject: []const u8,
+        matched: bool,
+        start: i64 = -1,
+        end: i64 = -1,
+        g1_start: i64 = -1,
+        g1_end: i64 = -1,
+    };
+    const cases = [_]Case{
+        .{
+            .pattern = "foo(?=bar)",
+            .subject = "foobaz foobar",
+            .matched = true,
+            .start = 7,
+            .end = 10,
+        },
+        .{
+            .pattern = "foo(?!bar)",
+            .subject = "foobar foobaz",
+            .matched = true,
+            .start = 7,
+            .end = 10,
+        },
+        .{
+            .pattern = "(?<=foo)bar",
+            .subject = "bazbar foobar",
+            .matched = true,
+            .start = 10,
+            .end = 13,
+        },
+        .{
+            .pattern = "(?<!foo)bar",
+            .subject = "foobar bazbar",
+            .matched = true,
+            .start = 10,
+            .end = 13,
+        },
+        // Variable-length lookbehind and lookahead with quantifiers + alternation.
+        .{
+            .pattern = "(?<=foo\\s+)bar",
+            .subject = "foobar foo   bar",
+            .matched = true,
+            .start = 13,
+            .end = 16,
+        },
+        .{
+            .pattern = "(?<!(?:local|var)\\s+)vim\\.\\w+",
+            .subject = "local vim.a; vim.b()",
+            .matched = true,
+            .start = 13,
+            .end = 18,
+        },
+        // Empty lookarounds.
+        .{ .pattern = "a(?=)", .subject = "a", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "a(?!)", .subject = "a", .matched = false },
+        .{ .pattern = "(?<=)a", .subject = "a", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "(?<!)a", .subject = "a", .matched = false },
+        // Anchors and word boundaries inside lookarounds.
+        .{ .pattern = "(?<=^foo )bar", .subject = "x foo bar", .matched = false },
+        .{
+            .pattern = "(?<=^foo )bar",
+            .subject = "foo bar",
+            .matched = true,
+            .start = 4,
+            .end = 7,
+        },
+        .{ .pattern = "bar(?=$)", .subject = "bar baz", .matched = false },
+        .{ .pattern = "bar(?=$)", .subject = "baz bar", .matched = true, .start = 4, .end = 7 },
+        .{
+            .pattern = "foo(?=\\b_?)",
+            .subject = "foobar foo!",
+            .matched = true,
+            .start = 7,
+            .end = 10,
+        },
+        .{
+            .pattern = "(?<=\\bfoo )bar",
+            .subject = "xfoo bar foo bar",
+            .matched = true,
+            .start = 13,
+            .end = 16,
+        },
+        // Lookbehind after literal prefix (exercises wait_for + skip_quiet_frames).
+        .{ .pattern = "a(?<=ba)", .subject = "xa ba", .matched = true, .start = 4, .end = 5 },
+        // Nested lookarounds (ahead inside ahead, behind inside behind, mixed).
+        .{ .pattern = "(?=a(?=c))a", .subject = "ab", .matched = false },
+        .{ .pattern = "(?=a(?=b))a", .subject = "ab", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "a(?=b(?=c))", .subject = "ab abc", .matched = true, .start = 3, .end = 4 },
+        .{
+            .pattern = "(?<=foo\\s+(?!bar))\\w+",
+            .subject = "foo bar foo baz",
+            .matched = true,
+            .start = 12,
+            .end = 15,
+        },
+        // Multi-byte UTF-8 lookahead and lookbehind.
+        .{
+            .pattern = "(?<=café )\\w+",
+            .subject = "cafe one café two",
+            .matched = true,
+            .start = 15,
+            .end = 18,
+        },
+        .{
+            .pattern = "\\w+(?= €)",
+            .subject = "usd 10 eur €",
+            .matched = true,
+            .start = 7,
+            .end = 10,
+        },
+        // Captures inside positive lookahead and positive lookbehind.
+        .{
+            .pattern = "(?=(\\w\\w))",
+            .subject = "abc",
+            .matched = true,
+            .start = 0,
+            .end = 0,
+            .g1_start = 0,
+            .g1_end = 2,
+        },
+        .{
+            .pattern = "(?<=(\\w+):)\\d+",
+            .subject = "id:42",
+            .matched = true,
+            .start = 3,
+            .end = 5,
+            .g1_start = 0,
+            .g1_end = 2,
+        },
+        // End-anchored lookbehind with `.*$` (tests `.match_all` expansion inside lookaround).
+        .{ .pattern = "a(?=.*$)", .subject = "xa", .matched = true, .start = 1, .end = 2 },
+    };
+    for (cases) |c| {
+        const res = try run_lookaround_once(testing.allocator, c.pattern, c.subject);
+        try testing.expectEqual(c.matched, res.matched);
+        if (c.matched) {
+            try testing.expectEqual(c.start, res.saved[0]);
+            try testing.expectEqual(c.end, res.saved[1]);
+            if (c.g1_start >= 0) {
+                try testing.expectEqual(c.g1_start, res.saved[2]);
+                try testing.expectEqual(c.g1_end, res.saved[3]);
+            }
+        }
+    }
+    // Depth limit enforced at compile time.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(
+        error.ProgramTooBig,
+        create(arena.allocator(), "(?=(?=(?=(?=(?=(?=(?=(?=(?=a)))))))))", .{}),
+    );
+    // Cell budget enforced at runtime.
+    const prog = try create(arena.allocator(), "(?=.*z)a", .{});
+    var m = try Machine.init(testing.allocator, &prog, 1 << 20);
+    defer m.deinit(testing.allocator);
+    m.lookaround_cell_budget = 5;
+    try testing.expectError(error.Over, run(testing.allocator, &m, &prog, "aaaaaaaaaa", 0, true));
+    // Allocation failure safety: no leaks on any OOM during init/run.
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        struct {
+            fn call(gpa: Allocator) !void {
+                _ = try run_lookaround_once(
+                    gpa,
+                    "(?<=foo\\s+(?!bar))\\w+(?=\\s*[({\"'])",
+                    "foo baz()",
+                );
+            }
+        }.call,
+        .{},
+    );
 }

@@ -260,7 +260,10 @@ fn re_gsub(
         .string, .int, .float => {
             const rs = try meta.tostring_value(ev, repl);
             const r = try re_call(ev, 's', kind, s, p, rs, flags, NIL, n, NIL);
-            return lib.ret2(ev, r.r[0], r.r[1]);
+            var out_s = r.r[0];
+            const taint = if (s.taint_err != 0) s.taint_err else rs.taint_err;
+            if (out_s.kind == .string and taint != 0) out_s.taint_err = taint;
+            return lib.ret2(ev, out_s, r.r[1]);
         },
         .table, .function => {},
         else => return eval.throw(ev, "replacement must be a string, table or function"),
@@ -325,7 +328,9 @@ fn re_gsub(
     }
     if (count == 0) return lib.ret2(ev, str, value.int_value(0));
     try b.appendSlice(ev.arena, value.as_str(&ev.o, try sub_bytes(ev, str, pos + 1, -1)));
-    return lib.ret2(ev, try value.str_copy(&ev.o, ev.arena, b.items), value.int_value(count));
+    var out_s = try value.str_copy(&ev.o, ev.arena, b.items);
+    if (str.taint_err != 0) out_s.taint_err = str.taint_err;
+    return lib.ret2(ev, out_s, value.int_value(count));
 }
 
 /// The regex-escape guard of a Lua pattern, then the call; an error gets
@@ -507,10 +512,9 @@ pub fn lib_trim(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         );
     }
     const t = value.as_str(&ev.o, try meta.tostring_value(ev, s));
-    return lib.ret1(
-        ev,
-        try value.str_copy(&ev.o, ev.arena, std.mem.trim(u8, t, " \t\n\x0b\x0c\r")),
-    );
+    var out = try value.str_copy(&ev.o, ev.arena, std.mem.trim(u8, t, " \t\n\x0b\x0c\r"));
+    if (s.taint_err != 0) out.taint_err = s.taint_err;
+    return lib.ret1(ev, out);
 }
 
 /// S with every old as new, plain text; the text and the count.
@@ -565,5 +569,52 @@ pub fn lib_replace(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
         n += 1;
     }
     try b.appendSlice(ev.arena, str_s[i..]);
-    return lib.ret2(ev, try value.str_copy(&ev.o, ev.arena, b.items), value.int_value(n));
+    var out = try value.str_copy(&ev.o, ev.arena, b.items);
+    const taint = if (sv.taint_err != 0) sv.taint_err else wv.taint_err;
+    if (taint != 0) out.taint_err = taint;
+    return lib.ret2(ev, out, value.int_value(n));
+}
+fn lib_string_pred(
+    ev: *Eval,
+    args: []const Value,
+    name: []const u8,
+    comptime op: enum { starts_with, ends_with, contains },
+) Error![]const Value {
+    const from_lua = ev.builtin_lua;
+    const s = try as_text(ev, lib.arg(args, 0));
+    const needle = lib.arg(args, 1);
+    if (!text_like(s) or needle.kind != .string) {
+        return registry_fail(
+            ev,
+            from_lua,
+            try ev.arena.print(
+                "string.{s}(s, sub): s and sub are strings, got {s} and {s}",
+                .{ name, value.type_name(s), value.type_name(needle) },
+            ),
+        );
+    }
+    const sv = try meta.tostring_value(ev, s);
+    const hay = value.as_str(&ev.o, sv);
+    const sub = value.as_str(&ev.o, needle);
+    const hit = switch (op) {
+        .starts_with => std.mem.startsWith(u8, hay, sub),
+        .ends_with => std.mem.endsWith(u8, hay, sub),
+        .contains => std.mem.find(u8, hay, sub) != null,
+    };
+    return lib.ret1(ev, value.bool_value(hit));
+}
+
+pub fn lib_starts_with(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return lib_string_pred(ev, args, "starts_with", .starts_with);
+}
+
+pub fn lib_ends_with(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return lib_string_pred(ev, args, "ends_with", .ends_with);
+}
+
+pub fn lib_contains(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return lib_string_pred(ev, args, "contains", .contains);
 }

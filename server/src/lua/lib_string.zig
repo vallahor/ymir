@@ -207,9 +207,15 @@ fn lib_sub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     }
     const l = str_start(i, text.len);
     const e = str_end(j, text.len);
-    if (l > e) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ""));
+    if (l > e) {
+        var empty = try value.str_copy(&ev.o, ev.arena, "");
+        if (s.taint_err != 0) empty.taint_err = s.taint_err;
+        return lib.ret1(ev, empty);
+    }
     const part = resolve(ev, s, text)[@intCast(l - 1)..@intCast(e)];
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, part));
+    var out = try value.str_copy(&ev.o, ev.arena, part);
+    if (s.taint_err != 0) out.taint_err = s.taint_err;
+    return lib.ret1(ev, out);
 }
 
 fn lib_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
@@ -313,7 +319,7 @@ fn case_map(ev: *Eval, args: []const Value, comptime op: CaseOp) Error![]const V
         try bounded_check(ev, &a);
         text = try lib.check_str(ev, &a, 0, "f", &buf);
     }
-    const r = try new_str(ev, text.len);
+    var r = try new_str(ev, text.len);
     text = resolve(ev, s, text);
     const out = str_bytes(ev, r);
     switch (op) {
@@ -327,6 +333,7 @@ fn case_map(ev: *Eval, args: []const Value, comptime op: CaseOp) Error![]const V
             out[text.len - 1 - i] = c;
         },
     }
+    if (s.taint_err != 0) r.taint_err = s.taint_err;
     return lib.ret1(ev, r);
 }
 

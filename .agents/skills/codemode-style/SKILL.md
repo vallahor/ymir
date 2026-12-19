@@ -145,8 +145,8 @@ return {
 ```
 
 Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
-- Use `not_suffix` / `not_prefix` / `not_contains` / `not_like` in `where` (and `:filter`)
-  instead of RE2 lookaround `^(?!...)`.
+- Prefer `not_suffix` / `not_prefix` / `not_contains` / `not_like` in `where` (and `:filter`)
+  over negative lookaround `^(?!...)` when filtering prefixes/suffixes.
 - Exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
 - `defs.kind` values are `function`, `method`, `variable`, `test` (not `"fn"`).
 - `full=true` disables column truncation, not row pagination: check `.more` and raise `limit`
@@ -238,9 +238,9 @@ Always call `schema=true` before querying unknown columns or tables, and guard e
 (`if r.rows[1] then ...` or `r:first()`) before indexing `r.rows[1].col`.
 In `filter()`, operators are `contains`, `prefix`/`starts_with`, `suffix`/`ends_with`, `match`, `ne`, `lt`, `le`/`lte`, `gt`, `ge`/`gte`, `["in"]`/`one_of`/`any_of`, `not_in` (no `between`); unknown operators throw instead of silently returning `{}`.
 Use `:partition(pred?) -> {ok, err}` to split `try()` failures (`ok == false` into `err`) or predicate
-matches in one pass, `:or_else(val|fn)` to recover `nil`/`ok == false` lazily, and
-`retry{attempts=N, fn=..., delay_ms?=0}` for flaky calls; `:pick({...})` supports both `p[1]` and
-`p.items[1]` and chains with any helper.
+matches in one pass, `:or_else(val|fn)` on any value (table, nil, primitive) to recover `nil`/`ok == false` lazily, and
+`retry{attempts=N, fn=..., delay_ms?=0}` for flaky calls; `:` data helpers and pure string methods on nil locals/fields/calls return safe empties (with a footer note and write-taint guard; undefined globals still throw); `:pick({...})` supports both `p[1]` and
+`p.items[1]` and chains with any helper. Prefer terse 1-statement-per-line Lua (short locals `r`/`g`/`s`, no comments).
 `git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}` (run string ops on `.stdout`, e.g. `g.stdout:split("\n")`, not `g:split`); `run{}` returns `{ok, exit, state, text, tail, ms, job?}` (no `.stdout`; prefer `timeout=N` over `background=true`; `ok = true` only when `exit == 0`); `read{path=p, lines={{a,b},{c,d}}}` returns `{mode, entries={{first,last,content,lines,text}}, text, total}` (no top-level `.lines`), `read{path=p, tail=N}` (without `match=`) refreshes read state, `read{qid=g.qid}` on a 0-hit handle returns empty `items={}`, and `paths`/`qid` cannot combine with `lines=`; `wait{mail=true}` returns a table `{woke, text, why?}`.
 ```lua
 return {
@@ -261,7 +261,7 @@ return {
 Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Prefer a
 named tag absent from the body (`[=edit[...]=edit]`, `[=e[...]=e]`) over stacked `=` (`[==[`,
 `[=====[`), and close with both `]` brackets. Use `line=N, before|after=[=edit[...]=edit]` for pure
-insertions, and `lines={a,b}, replace=...` for replacements. Formatters (`zig fmt`) and `run{}` commands that touch a file invalidate prior `read{}` snapshots (`write{content=...}` and `write{append=...}` keep read-state authorized for written/appended lines, and `check{}`/`tests{}` failure snippets authorize their rendered line windows): re-read or pass `seen=true` (positional only, never with `steps`) when lines come from other compiler/lint/diff output.
+insertions, and `lines={a,b}, replace=...` for replacements. Formatters (`zig fmt`) and `run{}` commands that touch a file invalidate prior `read{}` snapshots (`write{content=...}` and `write{append=...}` keep read-state authorized for written/appended lines, and `check{}`/`tests{}` failure snippets authorize their rendered line windows): re-read or pass `seen=true` (positional only, plain int `lines={a,b}` without fake `#00` tags, never with `steps`) when lines come from other compiler/lint/diff output.
 
 ```lua
 edit{
@@ -390,7 +390,7 @@ return {total = r.total, last = r.last, rest = rest, head_lines = #full_committe
 
 ### CM16. Extract/parse code blocks without char loops
 
-Prefer `symbols{}` + `ls:take(...)` + `re.gsub` + `re.find_all` + `or_else(try(json.decode(s)), s)` over `while` char parsers or fragile whole-file multiline regexes:
+Prefer `symbols{}` + `ls:take(...)` + `re.gsub` + `re.find_all` + `try(json.decode(s)):or_else(s)` over `while` char parsers or fragile whole-file multiline regexes:
 
 ```lua
 local r = read{path = p}
@@ -399,7 +399,7 @@ return symbols{path = p, kind = "defs"}:map(function(d)
   local body = ls:take(d.end_line - d.line + 1, d.line):join("\n")
   local clean = re.gsub(body, [=[(?m)^\s*//[^\n]*]=], "")
   local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(function(s)
-    return or_else(try(json.decode(s)), s)
+    return try(json.decode(s)):or_else(s)
   end)
   return {name = d.name, vals = vals}
 end)
@@ -513,7 +513,7 @@ return {saved = #saved, open_items = open_items, write_failed = failed}
 - **Build `argv` from a list (`table.unpack`):** `table.unpack(paths)` avoids manual `for` loops when passing a list of paths to `run{cmd=...}`. In Lua 5.4, `table.unpack` expands all elements **only** in the last table slot.
 - **Concat & dedupe lists:** `({list_a, list_b}):flat_map():uniq()` joins and deduplicates lists without `for`.
 - **2-line `run{}` -> `git{"commit"}` short-circuit:** `run{}` defaults to `expect="ok"`, so a failed check/test run stops the script before `git{"commit", ...}` with no `if r.ok` branch needed. When `check{}` or `tests{}` appear in Core tools (configured or auto-detected zero-config from project markers + `PATH`), prefer them over `run{}` for diagnostics and parsed test failures.
-- **String slicing vs line slicing:** `s:take(n)` splits a string into a line list; use `s:sub(1, n)` to slice characters before chaining `:replace(...)` or `:trim()`.
+- **String slicing & literal checks:** `s:take(n)` splits a string into a line list; use `s:sub(1, n)` to slice characters before chaining `:replace(...)` or `:trim()`, and use `s:starts_with(p)`, `s:ends_with(p)`, or `s:contains(p)` for literal checks (and `group={"col1","col2"}` or `group="col1,col2"` for multi-column grouping).
 - **Homonym-safe multi-file rename:** query `symbols{kind="defs", ...}` first to exclude unrelated homonyms in other modules, then preview with `edit{paths=..., regex=true, kinds={"code"}, dry=true}`.
 - **File-only size queries:** include `kind="file"` in `files{where=...}` so directories (which lack `lines`/`bytes`) are excluded cleanly.
 

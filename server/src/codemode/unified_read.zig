@@ -2884,7 +2884,6 @@ fn tail_line_matches(
         error.NestTooDeep,
         error.ProgramTooBig,
         error.BadRegex,
-        error.Lookaround,
         => return error.InvalidRegex,
         else => return false,
     };

@@ -348,12 +348,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "captures | nil; re.find_all(s, re, flags?) -> list (string per match/1st group, or " ++
         "table of groups when >=2); re.gmatch(s, re, flags?) -> iterator; re.gsub(s, re, repl, " ++
         "n?, flags?) -> string, count (repl: string with %0-%9, table or function). Regex: \\d " ++
-        "\\w \\s \\b . [a-z] (...) (?:...) * + ? {n,m} *? | ^ $; no backreferences or " ++
-        "lookaround; match the neighbour too and put it back from a group: (?<=_)x -> (_)x " ++
-        "with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> ([^A-Za-z])x with %1y (or \\bx " ++
-        "when a word edge is enough); at most 9 groups. flags: i (ignore case), m (^ and $ at " ++
-        "line bounds), x (ignore spaces). Linear time. string.find/match/gmatch/gsub: Lua " ++
-        "patterns." },
+        "\\w \\s \\b . [a-z] (...) (?:...) (?=...) (?!...) (?<=...) (?<!...) * + ? {n,m} *? | " ++
+        "^ $; no backreferences or \\x escapes; at most 9 groups. flags: i (ignore case), m (^ " ++
+        "and $ at line bounds), x (ignore spaces). string.find/match/gmatch/gsub: Lua patterns." },
     .{ "fmt", "fmt(format, ...) -> string; string.format is the same: %s %d %i %f %g %e %x %X %o " ++
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
     .{ "filter", "filter(list|str, pred:table|string|function) -> list: the items (or lines " ++
@@ -405,9 +402,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "without pred, splits try(...) failure tables (item.ok == false) into err and everything " ++
         "else into ok; with pred (same forms as filter), splits matches into ok and rest into " ++
         "err. Pure; nil gives {ok={}, err={}}." },
-    .{ "or_else", "or_else(val, fallback_or_fn) -> val|fallback: returns val unless val is nil " ++
-        "or a failure table (val.ok == false); otherwise returns fallback (or calls fallback(val) " ++
-        "when fallback is a function). Chains as r:or_else(fallback)." },
+    .{ "or_else", "or_else(val, fallback_or_fn) -> val|fallback: returns val unless val is nil, " ++
+        "json.null, or a failure table (val.ok == false); otherwise returns fallback (or calls " ++
+        "fallback(val) when fallback is a function). Chains as v:or_else(fallback) on any value." },
     .{ "retry", "retry{attempts:integer (1..10), fn:function(attempt), delay_ms?:integer (0..5000)} " ++
         "-> result: calls fn(attempt) up to attempts times, retrying when fn throws or returns a " ++
         "table with ok == false. Returns first non-failure result, final ok == false table, or " ++

@@ -762,9 +762,9 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
             .text = "hint: t is a table: .. joins text, json.encode(t) gives its text\n",
         },
         .{
-            .source = "local m = (\"abc\"):match(\"x\")\ntext(m:upper())",
-            .text = "hint: m is nil, not a string: guard it, if m then ... m:upper(...) ... " ++
-                "end, or write (m or \"\"):upper(...)\n",
+            .source = "local m = (\"abc\"):match(\"x\")\ntext(m:rep(2))",
+            .text = "hint: m is nil, not a string: guard it, if m then ... m:rep(...) ... " ++
+                "end, or write (m or \"\"):rep(...)\n",
         },
         .{
             .source = "local s = \"abc\"\ntext(s):sub(1, 2)",
@@ -10134,6 +10134,76 @@ test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, 
     , run_fake.opts());
     try testing.expect(std.mem.find(u8, run_fake.result.text, "f:true:1:12:exited:[]") != null);
     try testing.expect(std.mem.find(u8, run_fake.result.text, "[err#") == null);
+}
+test "codemode soft-nil methods: nil helpers, footer note, universal or_else, and taint guard" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello\nworld\n" });
+
+    // 1. Nil field helpers do not abort the turn; near-field suggestion appears in footer.
+    const r_ok = try tree.run(
+        \\local t = { text = "hi", lines = nil }
+        \\local rows = t.lines:filter({k = 1}):take(5)
+        \\local s = t.txet:trim()
+        \\local p = t.lines:pick({"name"})
+        \\local d_bad = try(json.decode("{bad")):or_else("fb")
+        \\local d_num = try(json.decode("42")):or_else(0)
+        \\local d_null = json.decode('{"err":null}')
+        \\local n_oe = d_null.err:or_else("anon")
+        \\local n_sw = d_null.err:trim():starts_with("timeout")
+        \\local n_spl = #d_null.err:split(",")
+        \\local n_cnt = d_null.err:count("a", true)
+        \\local ok_bad_pick, _ = pcall(function() return t.lines:pick() end)
+        \\return {
+        \\  rows_n = #rows, s_empty = s == "", pick_n = #p.items, d_bad = d_bad, d_num = d_num,
+        \\  n_oe = n_oe, n_sw = n_sw, n_spl = n_spl, n_cnt = n_cnt, ok_bad_pick = ok_bad_pick,
+        \\}
+    );
+    try testing.expect(!r_ok.is_error);
+    try testing.expect(std.mem.find(u8, r_ok.text, "rows_n: 0") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "s_empty: true") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "pick_n: 0") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "d_bad: fb") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "d_num: 42") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "n_oe: anon") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "n_sw: false") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "n_spl: 0") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "n_cnt: 0") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "ok_bad_pick: false") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "soft-nil-method at line 2:") != null);
+    try testing.expect(std.mem.find(u8, r_ok.text, "did you mean 'text'?") != null);
+
+    // 2. Tainted nil-method string results (direct, chained, and :join) are refused before writing.
+    const r_taint = try tree.run(
+        \\local t = { text = "hi" }
+        \\write{path = "a.txt", content = t.txet:trim():replace("a", "b"):upper()}
+    );
+    try testing.expect(r_taint.is_error);
+    try testing.expect(std.mem.find(
+        u8,
+        r_taint.text,
+        "refused: argument contains tainted nil-method result ([nil#1])",
+    ) != null);
+    const r_join_taint = try tree.run(
+        \\local t = { lines = nil }
+        \\write{path = "a.txt", content = t.lines:join("\n")}
+    );
+    try testing.expect(r_join_taint.is_error);
+    try testing.expect(std.mem.find(
+        u8,
+        r_join_taint.text,
+        "refused: argument contains tainted nil-method result ([nil#1])",
+    ) != null);
+    var file_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        "hello\nworld\n",
+        try tree.tmp.dir.readFile(io, "a.txt", &file_buf),
+    );
+    const r_text = try tree.run("text(\"abc\"):sub(1, 2)");
+    try testing.expect(r_text.is_error);
+    try testing.expect(std.mem.find(u8, r_text.text, "text returns nothing") != null);
 }
 test "codemode dispatch: unit normalized key equality and unambiguous resolution" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

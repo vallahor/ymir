@@ -153,6 +153,19 @@ pub const SoftConcatNote = struct {
     line: i32,
     message: []const u8,
 };
+/// Maximum distinct `(line, method)` soft-nil method notes retained per run.
+pub const SOFT_NIL_NOTES_MAX: usize = 8;
+
+/// High-bit tag in `Value.taint_err` distinguishing soft-nil string results from soft-concat.
+pub const TAINT_NIL_MASK: u16 = 0x8000;
+
+/// One soft-nil method (`nil:helper()` outside pcall) diagnostic recorded on `Eval`.
+pub const SoftNilNote = struct {
+    line: i32,
+    method: []const u8,
+    message: []const u8,
+    count: u32 = 1,
+};
 /// The parts the runtime has so far (no host, futures or tool state).
 pub const Eval = struct {
     /// The run allocator (engine.zig: the arena behind the memory guard).
@@ -225,6 +238,14 @@ pub const Eval = struct {
     soft_concat_notes: std.ArrayList(SoftConcatNote) = .empty,
     /// Optional embedder hook called for each soft-concat substitution.
     on_soft_concat: ?*const fn (ev: *Eval, note: SoftConcatNote) Error!void = null,
+    /// Number of soft-nil method (`nil:helper()`) coercions in this run (1-based).
+    soft_nil_count: u32 = 0,
+    /// Most recent soft-nil taint id (`TAINT_NIL_MASK | n`) for zero-alloc nil-string stubs.
+    last_soft_nil_taint: u16 = 0,
+    /// Bounded deduped diagnostic notes for soft-nil method coercions.
+    soft_nil_notes: std.ArrayList(SoftNilNote) = .empty,
+    /// Optional embedder hook called for each soft-nil method coercion.
+    on_soft_nil: ?*const fn (ev: *Eval, note: SoftNilNote) Error!void = null,
     watch: TableId = .none,
     on_watch: ?*const fn (ev: *Eval, key: Value) void = null,
     /// s[k] for a string while the string library is its __index: called when the library has
@@ -239,6 +260,15 @@ pub const Eval = struct {
     /// t:k(...) when t[k] is nil or non-callable (no function or `__call`): the embedder's method
     /// of a table (codemode: the list helpers, so {"a"}:map(f) and q:count() work). t.k stays raw.
     on_table_method: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
+    /// `nil:k(...)` on a non-global receiver: embedder nil-safe helper method, or nil to throw.
+    on_nil_method: ?*const fn (ev: *Eval, k: Value, site: Site) Error!Value = null,
+    /// `v:k(...)` on a non-table, non-nil value (e.g. `:or_else()` on strings/numbers/booleans).
+    on_value_method: ?*const fn (ev: *Eval, obj: Value, k: Value) Error!Value = null,
+    /// Cached built-in stubs for zero-alloc `nil:string_method()` coercions.
+    nil_str_false: Value = NIL,
+    nil_str_nil: Value = NIL,
+    nil_str_empty: Value = NIL,
+    nil_str_gsub: Value = NIL,
     /// Cached table of data-helper methods registered by `data_helpers.register`.
     list_methods: TableId = .none,
     /// Embedder hook for compiled data-helper chains (`ir.Tag.pipe`). Returning null falls back
@@ -1166,7 +1196,7 @@ fn soft_concat_part(ev: *Eval, id: NodeId, is_rhs: bool, buf: *[24]u8) Error!Par
     }
     if (ev.on_soft_concat) |cb| try cb(ev, note);
     const marker = std.fmt.bufPrint(buf, "[err#{d}]", .{num}) catch "[err#?]";
-    const taint: u16 = @intCast(@min(num, std.math.maxInt(u16)));
+    const taint: u16 = @intCast(@min(num, ~TAINT_NIL_MASK));
     return .{ .text = marker, .taint_err = taint };
 }
 
@@ -1240,10 +1270,18 @@ pub fn find_taint(o: *const value.Objects, v: Value, depth: u8) u16 {
 /// Refuses an effectful call if any Lua argument (including nested table keys/values)
 /// contains a string tainted by a soft-concat (`[err#N]`).
 pub fn check_tainted_args(ev: *Eval, args: []const Value) Error!void {
-    if (ev.soft_concat_count == 0) return;
+    if (ev.soft_concat_count == 0 and ev.soft_nil_count == 0) return;
     for (args) |a| {
         const err_n = find_taint(&ev.o, a, 0);
         if (err_n != 0) {
+            if ((err_n & TAINT_NIL_MASK) != 0) {
+                const n = err_n & ~TAINT_NIL_MASK;
+                return throw(ev, try ev.arena.print(
+                    "refused: argument contains tainted nil-method result ([nil#{d}]); " ++
+                        "fix the nil receiver before running side effects",
+                    .{n},
+                ));
+            }
             return throw(ev, try ev.arena.print(
                 "refused: argument contains tainted soft-concat value ([err#{d}]); " ++
                     "fix the nil concatenation before running side effects",
@@ -1251,6 +1289,78 @@ pub fn check_tainted_args(ev: *Eval, args: []const Value) Error!void {
             ));
         }
     }
+}
+
+/// Returns true when the receiver expression at `site` may use nil-safe helper dispatch.
+/// Undefined globals (e.g. `refs:map(...)`) and `text(...)`/`print(...)` calls are excluded so
+/// cross-call local assumptions, typos, and `text(x):sub(...)` still fail loudly.
+pub fn is_soft_nil_receiver(ev: *Eval, site: Site) bool {
+    if (site.a == 0) return true;
+    const c = ev.cur();
+    var id = site.a;
+    var depth: u8 = 0;
+    while (depth < 8) : (depth += 1) {
+        const n = eval_ast.full(c, id);
+        switch (n.kind) {
+            .paren => {
+                if (n.a == 0) return true;
+                id = n.a;
+            },
+            .global => return false,
+            .call => {
+                if (n.a != 0) {
+                    const callee = eval_ast.full(c, n.a);
+                    if (callee.kind == .global or callee.kind == .local) {
+                        const cname = eval_ast.name_text(c, callee.name);
+                        if (std.mem.eql(u8, cname, "text") or std.mem.eql(u8, cname, "print")) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            },
+            else => return true,
+        }
+    }
+    return true;
+}
+
+/// Records one deduped soft-nil method coercion diagnostic and returns its taint id.
+pub fn record_soft_nil(
+    ev: *Eval,
+    site: Site,
+    method: []const u8,
+    fallback_desc: []const u8,
+) Error!u16 {
+    ev.soft_nil_count += 1;
+    const num = ev.soft_nil_count;
+    const taint: u16 = TAINT_NIL_MASK | @as(u16, @intCast(@min(num, 0x7fff)));
+    ev.last_soft_nil_taint = taint;
+    const line = if (site.line > 0) site.line else current_line(ev);
+    for (ev.soft_nil_notes.items) |*existing| {
+        if (existing.line == line and std.mem.eql(u8, existing.method, method)) {
+            existing.count += 1;
+            if (ev.on_soft_nil) |cb| try cb(ev, existing.*);
+            return taint;
+        }
+    }
+    const info = try var_info(ev, site.a);
+    const near = if (site.a != 0) try origin.nil_field_hint(ev, site.a) else "";
+    const msg = try ev.arena.print(
+        "soft-nil-method at line {d}: nil{s}{s} -- :{s}() returned {s}",
+        .{ line, info, near, method, fallback_desc },
+    );
+    const note: SoftNilNote = .{
+        .line = line,
+        .method = try ev.arena.dupe(u8, method),
+        .message = msg,
+        .count = 1,
+    };
+    if (ev.soft_nil_notes.items.len < SOFT_NIL_NOTES_MAX) {
+        try ev.soft_nil_notes.append(ev.arena, note);
+    }
+    if (ev.on_soft_nil) |cb| try cb(ev, note);
+    return taint;
 }
 
 /// A unary operator's value; id is the unary node.
@@ -1853,6 +1963,21 @@ fn lookup_method(ev: *Eval, obj: Value, name_idx: u32, site: Site) Error!Value {
     const prev_method = ev.in_method_lookup;
     ev.in_method_lookup = true;
     defer ev.in_method_lookup = prev_method;
+    const is_nil_recv = obj.kind == .nil or
+        (obj.kind == .table and ev.json_null != .none and obj.u.t == ev.json_null);
+    if (is_nil_recv) {
+        if (is_soft_nil_receiver(ev, site)) {
+            if (ev.on_nil_method) |on_nil| {
+                const m = try on_nil(ev, value.str_value(k.s), site);
+                if (m.kind != .nil) return m;
+            }
+        }
+    } else if (obj.kind != .table) {
+        if (ev.on_value_method) |on_val| {
+            const m = try on_val(ev, obj, value.str_value(k.s));
+            if (m.kind != .nil) return m;
+        }
+    }
     var v = try index_key(ev, obj, k, site);
     if (obj.kind == .table) {
         const callable = v.kind == .function or meta.metamethod(ev, v, .call).kind != .nil;

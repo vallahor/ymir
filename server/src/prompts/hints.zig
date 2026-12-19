@@ -172,9 +172,9 @@ pub const codemode = struct {
     pub const STRING_HINT = std.enums.EnumArray(StringHint, []const u8).init(.{
         .trim = "Lua strings have string.trim(s) (both ends); one end: s:match('^%s*(.-)$') or " ++
             "s:match('^(.-)%s*$').",
-        .startswith = "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.",
-        .endswith = "Lua has no endswith: p == '' or s:sub(-#p) == p.",
-        .contains = "Lua has no contains: s:find(x, 1, true) ~= nil (plain, no pattern).",
+        .startswith = "Use s:starts_with(p) (literal prefix check).",
+        .endswith = "Use s:ends_with(p) (literal suffix check).",
+        .contains = "Use s:contains(p) (literal substring check).",
         .split = SPLIT_HINT,
     });
     /// Namespace table hint families when called directly as a function (`subagent{}` etc.).

@@ -591,8 +591,8 @@ pub fn card(topic: Topic) Card {
             \\  partition(xs, pred?) -> {ok=list, err=list}: without pred, splits try(...) failure tables
             \\    (item.ok == false) into err and rest into ok; with pred, splits matches into ok and
             \\    non-matches into err
-            \\  or_else(val, fallback|fn) -> val|fallback: returns val unless val is nil or a failure
-            \\    table (val.ok == false); otherwise returns fallback (or calls fallback(val) lazily)
+            \\  or_else(val, fallback|fn) -> val|fallback: returns val unless nil, json.null, or
+            \\    val.ok == false; works as v:or_else(fb) on any value including nil/primitives
             \\  pick(xs, {"name","line"}, max?) -> list+receipt ({[1..n], items, total, text}):
             \\    p[1].name and p.items[1].name both work; chains with any helper.
             \\    STRICT: a field that no row has throws and names the valid fields (the known
@@ -780,13 +780,14 @@ pub fn card(topic: Topic) Card {
         .regex => .{
             .topic = .regex,
             .title = "Regex (re.*) vs Lua % patterns",
-            .summary = "Linear-time RE2-like regex syntax, inline flags, re.* signatures, and Lua % patterns.",
+            .summary = "RE2-like regex (+ lookaround), inline flags, re.*, and Lua % patterns.",
             .body =
-            \\Regex (linear-time RE2-like, write in [=[...]=] or [=tag[...]=tag]):
+            \\Regex (RE2-like + lookaround, write in [=[...]=] or [=tag[...]=tag]):
             \\  Used by: grep{}, filter({match=...}), and re.*.
-            \\  Syntax: \d \w \s \b (?:...) *? +? {n,m}; # is literal (comment only with x flag in re.*).
+            \\  Syntax: \d \w \s \b (?:...) (?=...) (?!...) (?<=...) (?<!...) *? +? {n,m};
+            \\    # is literal (comment only with x flag in re.*).
             \\  Flags: combined inline (?i)(?m)(?x)(?im) or flags="im" (b=bytes).
-            \\  Unsupported (throws): (?s) dotall (use [\s\S]), lookaround (?=...), backrefs (\1), \x;
+            \\  Unsupported (throws): (?s) dotall (use [\s\S]), backrefs (\1), \x;
             \\  max 9 capture groups.
             \\re.* functions:
             \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive)
@@ -811,7 +812,7 @@ pub fn card(topic: Topic) Card {
             \\    -- Strip comments (use (?m)^\s*//[^\n]* when strings hold URLs):
             \\    local clean = re.gsub(body, [=[//[^\n]*]=], "")
             \\    local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(function(s)
-            \\      return or_else(try(json.decode(s)), s)
+            \\      return try(json.decode(s)):or_else(s)
             \\    end)
             \\    return { name = d.name, vals = vals }
             \\  end)

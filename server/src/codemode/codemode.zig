@@ -920,6 +920,9 @@ const Runner = struct {
     /// Soft-concat (`.. nil` outside pcall) footer notes collected during this run.
     soft_concat_notes: std.ArrayList([]const u8) = .empty,
     soft_concat_count: u32 = 0,
+    /// Soft-nil method (`nil:helper()` outside pcall) footer notes collected during this run.
+    soft_nil_notes: std.ArrayList(eval.SoftNilNote) = .empty,
+    soft_nil_count: u32 = 0,
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
@@ -3271,6 +3274,9 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_text_table_miss = text_table_miss;
     ev.on_table_method = table_method;
     ev.on_soft_concat = record_soft_concat;
+    ev.on_nil_method = data_helpers.nil_method;
+    ev.on_value_method = data_helpers.value_method;
+    ev.on_soft_nil = record_soft_nil;
     ev.on_try_error = try_error;
     ev.on_try_value = try_value;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -4648,6 +4654,25 @@ fn record_soft_concat(ev: *Eval, note: eval.SoftConcatNote) LuaFailure!void {
     if (runner.soft_concat_notes.items.len < eval.SOFT_CONCAT_NOTES_MAX) {
         const copy = try runner.arena.dupe(u8, note.message);
         try runner.soft_concat_notes.append(runner.arena, copy);
+    }
+}
+
+fn record_soft_nil(ev: *Eval, note: eval.SoftNilNote) LuaFailure!void {
+    const runner = runner_of(ev);
+    runner.soft_nil_count += 1;
+    for (runner.soft_nil_notes.items) |*existing| {
+        if (existing.line == note.line and std.mem.eql(u8, existing.method, note.method)) {
+            existing.count += 1;
+            return;
+        }
+    }
+    if (runner.soft_nil_notes.items.len < eval.SOFT_NIL_NOTES_MAX) {
+        try runner.soft_nil_notes.append(runner.arena, .{
+            .line = note.line,
+            .method = try runner.arena.dupe(u8, note.method),
+            .message = try runner.arena.dupe(u8, note.message),
+            .count = 1,
+        });
     }
 }
 
@@ -6335,6 +6360,51 @@ fn call_coordination(
 ) LuaFailure!Result {
     switch (helper) {
         .subagent => {},
+        .files, .symbols, .db, .transcript, .changes => {
+            if (runner.gpa) |backing| {
+                var scratch: std.heap.ArenaAllocator = .init(backing);
+                defer scratch.deinit();
+                const raw = try link.call(
+                    link.context,
+                    scratch.allocator(),
+                    helper,
+                    args_json,
+                    runner.options.stop,
+                    if (runner.clock.io != null) runner.clock.deadline else null,
+                );
+                assert(raw.ops.len == 0 and raw.nested.len == 0);
+                return .{
+                    .text = try ev.arena.dupe(u8, raw.text),
+                    .details_json = if (raw.details_json.len > 0)
+                        try ev.arena.dupe(u8, raw.details_json)
+                    else
+                        "",
+                    .wire_details = if (raw.wire_details.len > 0)
+                        try ev.arena.dupe(u8, raw.wire_details)
+                    else
+                        "",
+                    .failed = raw.failed,
+                    .unflagged = raw.unflagged,
+                    .state_changed = raw.state_changed,
+                    .unrecorded_effect = raw.unrecorded_effect,
+                    .reuse_skipped = raw.reuse_skipped,
+                    .tool_calls = raw.tool_calls,
+                    .refused = raw.refused,
+                    .mail_taken = raw.mail_taken,
+                    .outline_read = raw.outline_read,
+                    .nav = if (raw.nav.len > 0) try ev.arena.dupe(u8, raw.nav) else "",
+                    .created_plan = raw.created_plan,
+                };
+            }
+            return link.call(
+                link.context,
+                ev.arena,
+                helper,
+                args_json,
+                runner.options.stop,
+                if (runner.clock.io != null) runner.clock.deadline else null,
+            );
+        },
         else => return link.call(
             link.context,
             ev.arena,
@@ -9994,6 +10064,21 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         }
         try part(&w, arena, "", footer.items);
     }
+    if (runner.soft_nil_notes.items.len > 0) {
+        var footer: std.ArrayList(u8) = .empty;
+        var shown_total: u32 = 0;
+        for (runner.soft_nil_notes.items, 0..) |note, i| {
+            if (i > 0) try footer.append(arena, '\n');
+            try footer.appendSlice(arena, note.message);
+            if (note.count > 1) try footer.print(arena, " ({d}x)", .{note.count});
+            shown_total += note.count;
+        }
+        if (runner.soft_nil_count > shown_total) {
+            const extra = runner.soft_nil_count - shown_total;
+            try footer.print(arena, "\n... and {d} more soft-nil method calls", .{extra});
+        }
+        try part(&w, arena, "", footer.items);
+    }
     var line: u32 = 0;
     var open: u32 = 0;
     var ending: Trace.Ending = .{ .why = why_not_run(engine_end) };
@@ -13353,12 +13438,18 @@ fn prepare_single_file_edit(
             const actual = model_text.line_tag(id.lines[eff_first - 1]);
             if (!std.mem.eql(u8, &actual, &want)) {
                 const nearby = find_nearby_tag_line(id.lines, eff_first, want);
+                const seen_note: []const u8 = if (item_seen != .none or
+                    std.mem.eql(u8, &want, "00"))
+                    "; with seen=true pass plain line ints (e.g. lines={a, b}), " ++
+                        "never fake #00 tags"
+                else
+                    "";
                 const reason = if (nearby) |n_ln|
                     try std.fmt.allocPrint(
                         ev.arena,
                         "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s}; " ++
                             "line {d} matches #{s}); re-read with read{{path=\"{s}\", " ++
-                            "lines={{{d}, {d}}}}} before editing",
+                            "lines={{{d}, {d}}}}} before editing{s}",
                         .{
                             eff_first,
                             id.display_path,
@@ -13369,13 +13460,15 @@ fn prepare_single_file_edit(
                             raw_path,
                             eff_first,
                             eff_last,
+                            seen_note,
                         },
                     )
                 else
                     try std.fmt.allocPrint(
                         ev.arena,
                         "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s}); " ++
-                            "re-read with read{{path=\"{s}\", lines={{{d}, {d}}}}} before editing",
+                            "re-read with read{{path=\"{s}\", lines={{{d}, {d}}}}} before " ++
+                            "editing{s}",
                         .{
                             eff_first,
                             id.display_path,
@@ -13384,6 +13477,7 @@ fn prepare_single_file_edit(
                             raw_path,
                             eff_first,
                             eff_last,
+                            seen_note,
                         },
                     );
                 return eval.throw_at_caller(
@@ -13407,12 +13501,18 @@ fn prepare_single_file_edit(
                 const actual = model_text.line_tag(id.lines[eff_last - 1]);
                 if (!std.mem.eql(u8, &actual, &want)) {
                     const nearby = find_nearby_tag_line(id.lines, eff_last, want);
+                    const seen_note: []const u8 = if (item_seen != .none or
+                        std.mem.eql(u8, &want, "00"))
+                        "; with seen=true pass plain line ints (e.g. lines={a, b}), " ++
+                            "never fake #00 tags"
+                    else
+                        "";
                     const reason = if (nearby) |n_ln|
                         try std.fmt.allocPrint(
                             ev.arena,
                             "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has " ++
                                 "#{s}; line {d} matches #{s}); re-read with read{{path=\"{s}\", " ++
-                                "lines={{{d}, {d}}}}} before editing",
+                                "lines={{{d}, {d}}}}} before editing{s}",
                             .{
                                 eff_last,
                                 id.display_path,
@@ -13423,6 +13523,7 @@ fn prepare_single_file_edit(
                                 raw_path,
                                 eff_first,
                                 eff_last,
+                                seen_note,
                             },
                         )
                     else
@@ -13430,7 +13531,7 @@ fn prepare_single_file_edit(
                             ev.arena,
                             "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has " ++
                                 "#{s}); re-read with read{{path=\"{s}\", lines={{{d}, {d}}}}} " ++
-                                "before editing",
+                                "before editing{s}",
                             .{
                                 eff_last,
                                 id.display_path,
@@ -13439,6 +13540,7 @@ fn prepare_single_file_edit(
                                 raw_path,
                                 eff_first,
                                 eff_last,
+                                seen_note,
                             },
                         );
                     const win_first = if (nearby) |n_ln|

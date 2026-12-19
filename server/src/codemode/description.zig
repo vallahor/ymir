@@ -902,7 +902,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "named tags absent from body") != null);
     try testing.expect(std.mem.find(u8, main_desc, "48 KiB") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Extract (no char loops):") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "or_else(try(json.decode(x)), x)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(x)):or_else(x)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "- Query: return files{") != null);
@@ -912,9 +912,9 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "re.find_all(s,pat,flags?)->list (str; caps[] if >=2 groups)",
+        "re.find_all(s,pat,flags?)->list (str/cap1; caps[] if >=2 groups, c[1]=cap1)",
     ) != null);
-    try testing.expect(std.mem.find(u8, main_desc, "or_else(val, fb)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":or_else(val|fn)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "json=true -> {path,data,json,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "table.unpack(paths)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "ok=r.ok, path=x") != null);
@@ -1012,7 +1012,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         "parenthesize literals: ({\"a\",\"b\"}):map(f)",
         "return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", path=p}) end)" ++
             ":count_by(\"path\", 15)",
-        "on any list, string, or tool result",
+        "on any list, string, tool result, or nil",
         "read{paths|qid|outline|symbol(s)} -> .items",
         "keeps named fields + path & line if present",
         "strict (missing field throws); chains.",

@@ -75,6 +75,10 @@ pub fn register(ev: *Eval) Error!void {
     const methods = try value.new_table(&ev.o, ev.arena, 0, .none);
     ev.list_methods = methods;
     ev.on_pipe = pipe.exec_pipe;
+    ev.nil_str_false = try lib.builtin(ev, "nil_str_false", lib_nil_str_false);
+    ev.nil_str_nil = try lib.builtin(ev, "nil_str_nil", lib_nil_str_nil);
+    ev.nil_str_empty = try lib.builtin(ev, "nil_str_empty", lib_nil_str_empty);
+    ev.nil_str_gsub = try lib.builtin(ev, "nil_str_gsub", lib_nil_str_gsub);
     const vals = try ev.arena.dupe(Value, &.{value.table_value(methods)});
     for (HELPER_NAMES, BUILTINS) |name, builtin| {
         const f = try lib.builtin(ev, name, builtin);
@@ -107,6 +111,143 @@ pub fn table_method(ev: *Eval, t: TableId, k: Value) Error!Value {
     const methods = list_methods(ev) orelse return NIL;
     const m = value.raw_get(&ev.o, methods, k);
     return if (m.kind == .function) m else NIL;
+}
+
+const NilDataMethod = enum {
+    filter,
+    map,
+    flat_map,
+    partition,
+    count,
+    count_by,
+    uniq,
+    group_by,
+    sort_by,
+    take,
+    sum,
+    stats,
+    first,
+    index_by,
+    join,
+    split,
+    pick,
+
+    fn fallback_desc(self: NilDataMethod) []const u8 {
+        return switch (self) {
+            .count, .sum => "0",
+            .first => "nil",
+            .join => "\"\"",
+            .partition => "{ok={},err={}}",
+            .stats => "{count=0,sum=0}",
+            else => "{}",
+        };
+    }
+};
+
+const NilStringMethod = enum {
+    starts_with,
+    ends_with,
+    contains,
+    find,
+    match,
+    trim,
+    replace,
+    sub,
+    lower,
+    upper,
+    reverse,
+    gsub,
+
+    fn fallback_desc(self: NilStringMethod) []const u8 {
+        return switch (self) {
+            .starts_with, .ends_with, .contains => "false",
+            .find, .match => "nil",
+            .gsub => "\"\", 0",
+            else => "\"\"",
+        };
+    }
+};
+
+fn lib_nil_str_false(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = args;
+    _ = f;
+    return lib.ret1(ev, value.bool_value(false));
+}
+
+fn lib_nil_str_nil(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = args;
+    _ = f;
+    return lib.ret1(ev, NIL);
+}
+
+fn lib_nil_str_empty(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = args;
+    _ = f;
+    return lib.ret1(ev, value.tainted_str_value(.empty, ev.last_soft_nil_taint));
+}
+
+fn lib_nil_str_gsub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = args;
+    _ = f;
+    const out = try eval.vals_result(ev, 2);
+    out[0] = value.tainted_str_value(.empty, ev.last_soft_nil_taint);
+    out[1] = value.int_value(0);
+    return out;
+}
+
+/// `v:KEY(...)` on a non-table, non-nil value (Eval.on_value_method): exposes `:or_else(fb)` on
+/// strings, numbers, and booleans so `try(json.decode(s)):or_else(fb)` works uniformly.
+pub fn value_method(ev: *Eval, obj: Value, k: Value) Error!Value {
+    _ = obj;
+    if (k.kind != .string) return NIL;
+    if (!std.mem.eql(u8, value.as_str(&ev.o, k), "or_else")) return NIL;
+    const methods = list_methods(ev) orelse return NIL;
+    const m = value.raw_get_str(&ev.o, methods, "or_else");
+    return if (m.kind == .function) m else NIL;
+}
+
+/// `nil:KEY(...)` on a non-global receiver (Eval.on_nil_method):
+/// - `:or_else(fb)` always resolves silently (intentional nil recovery).
+/// - Data helpers (`:filter`, `:map`, `:take`, `:count`, `:split`, `:pick`, ...) return their
+///   built-in (which already treats nil as empty) and record a deduped `soft-nil-method` note
+///   when outside pcall.
+/// - Pure string methods (`:trim`, `:starts_with`, `:sub`, `:gsub`, ...) outside pcall return a
+///   safe empty/false/nil stub (with write-tainting on empty strings) + deduped note.
+pub fn nil_method(ev: *Eval, k: Value, site: eval.Site) Error!Value {
+    if (k.kind != .string) return NIL;
+    const name = value.as_str(&ev.o, k);
+    if (std.mem.eql(u8, name, "or_else")) {
+        const methods = list_methods(ev) orelse return NIL;
+        const m = value.raw_get_str(&ev.o, methods, "or_else");
+        return if (m.kind == .function) m else NIL;
+    }
+    if (std.meta.stringToEnum(NilDataMethod, name)) |dm| {
+        const m = blk: {
+            if (dm == .split) {
+                break :blk value.raw_get_str(&ev.o, ev.globals, "split");
+            }
+            const methods = list_methods(ev) orelse return NIL;
+            break :blk value.raw_get(&ev.o, methods, k);
+        };
+        if (m.kind != .function) return NIL;
+        if (ev.protected == 0) {
+            _ = try eval.record_soft_nil(ev, site, name, dm.fallback_desc());
+            if (dm == .join) return ev.nil_str_empty;
+        }
+        return m;
+    }
+    if (ev.protected == 0) {
+        if (std.meta.stringToEnum(NilStringMethod, name)) |sm| {
+            _ = try eval.record_soft_nil(ev, site, name, sm.fallback_desc());
+            return switch (sm) {
+                .starts_with, .ends_with, .contains => ev.nil_str_false,
+                .find, .match => ev.nil_str_nil,
+                .gsub => ev.nil_str_gsub,
+                .trim, .replace, .sub, .lower, .upper, .reverse => ev.nil_str_empty,
+            };
+        }
+    }
+    return NIL;
 }
 
 // ---- arguments
@@ -1087,6 +1228,7 @@ fn lib_or_else(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const is_failed = switch (v.kind) {
         .nil => true,
         .table => blk: {
+            if (ev.json_null != .none and v.u.t == ev.json_null) break :blk true;
             const ok_v = value.raw_get_str(&ev.o, v.u.t, "ok");
             break :blk ok_v.kind == .bool and !ok_v.u.b;
         },
@@ -1303,6 +1445,9 @@ fn lib_count(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     try eval.check_stop(ev, 0);
     const plain = try plain_arg(ev, args);
     var target = arg(args, 0);
+    if (target.kind == .table and ev.json_null != .none and target.u.t == ev.json_null) {
+        target = NIL;
+    }
     if (target.kind == .table) target = try count_target(ev, args, target, plain != null);
     const n: i64 = switch (target.kind) {
         .nil => 0,
@@ -1584,7 +1729,13 @@ fn lib_split(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const name = "split";
     try eval.check_stop(ev, 0);
-    const text = try string_pattern.as_text(ev, arg(args, 0));
+    const raw_text = arg(args, 0);
+    const is_jnull = raw_text.kind == .table and ev.json_null != .none and
+        raw_text.u.t == ev.json_null;
+    const text = if (is_jnull)
+        NIL
+    else
+        try string_pattern.as_text(ev, raw_text);
     const sep = arg(args, 1);
     var out = try new_out(ev);
     switch (text.kind) {
@@ -1999,6 +2150,8 @@ fn test_result(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn register_for_test(ev: *Eval) Error!void {
     try register(ev);
     ev.on_table_method = table_method;
+    ev.on_nil_method = nil_method;
+    ev.on_value_method = value_method;
     try lib.set_fn(ev, ev.globals, "result", test_result);
 }
 
@@ -2451,6 +2604,28 @@ test "data helpers: re.find_all collects full matches, single captures, and capt
     );
 }
 
+test "data helpers: re.find_all and re.gsub with lookaround patterns" {
+    try expect_output(
+        \\local src = [[
+        \\  vim.keymap.set("n", "x", fn)
+        \\  vim.cmd "write"
+        \\  vim.api.nvim_create_autocmd({ "BufEnter" })
+        \\  local opt = vim.opt.number
+        \\]]
+        \\local pat = [=[vim\.[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*(?=\s*[\(\{"'])]=]
+        \\local calls = re.find_all(src, pat)
+        \\print(join(calls, ","))
+        \\print(join(re.find_all("abcd", "(?=(\\w\\w))"), ","))
+        \\local out, n = re.gsub("a_foo b_bar foo", "(?<=_)\\w+", "X")
+        \\print(out, n)
+    ,
+        \\vim.keymap.set,vim.cmd,vim.api.nvim_create_autocmd
+        \\ab,bc,cd
+        \\a_X b_X foo 2
+        \\
+    );
+}
+
 test "data helpers: count_by, take, sum, stats, first, index_by, values, and 1-arg flat_map" {
     try expect_output(
         \\local rows = {
@@ -2635,6 +2810,85 @@ test "data helpers: or_else recovers nil and ok=false with value or lazy fn" {
         \\false true
         \\
     );
+}
+test "data helpers: string starts_with, ends_with, contains and filter lookaround" {
+    try expect_output(
+        \\local p = "server/src/foo_test.zig"
+        \\print(
+        \\  p:starts_with("server/"), p:starts_with("ui/"), p:ends_with("_test.zig"),
+        \\  p:ends_with(".lua"), p:contains("/src/"), p:contains("nope")
+        \\)
+        \\local kept = ({"a_test.zig", "b.zig"}):filter({match = "^(?!.*_test\\.zig$)"})
+        \\print(#kept, kept[1])
+    ,
+        \\true false true false true false
+        \\1 b.zig
+        \\
+    );
+}
+test "data helpers: nil-safe method helpers, universal or_else, global guard, and taint" {
+    try expect_output(
+        \\local x = nil
+        \\local t = { text = "hello", items = nil }
+        \\print(x:or_else("fb"), ("ok"):or_else("fb"), (42):or_else(0), (false):or_else(true))
+        \\print(#x:filter({k = 1}), #x:map("a"), #x:filter({k = 1}):map("a"):take(3))
+        \\print(x:count(), x:sum("n"), x:first(), x:join(","), #x:split(","))
+        \\print(
+        \\  t.items:take(5):count(), t.txet:trim() == "",
+        \\  t.txet:starts_with(""), t.txet:contains("")
+        \\)
+        \\print(t.txet:ends_with("x"), t.txet:find("a"), t.txet:match("a"))
+        \\local g, n = t.txet:gsub("a", "b")
+        \\print(g == "", n)
+        \\local ok_glob, err_glob = pcall(function() return missing_global:filter({}) end)
+        \\local ok_glob_oe, _ = pcall(function() return missing_global:or_else("fb") end)
+        \\local ok_field, _ = pcall(function() return x.missing end)
+        \\local ok_badm, _ = pcall(function() return x:not_a_helper() end)
+        \\print(
+        \\  ok_glob, err_glob:contains("global 'missing_global'"),
+        \\  ok_glob_oe, ok_field, ok_badm
+        \\)
+    ,
+        \\fb ok 42 false
+        \\0 0 0
+        \\0 0 nil  0
+        \\0 true false false
+        \\false nil nil
+        \\true 0
+        \\false true false false false
+        \\
+    );
+
+    // Verify soft-nil diagnostics record near-field suggestion and taint blocks side effects.
+    const gpa = testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer_host: host.WriterHost = .{
+        .text = &out.writer,
+        .console = &out.writer,
+        .err = &out.writer,
+    };
+    const S = struct {
+        fn check_write(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+            try eval.check_tainted_args(ev, args);
+            return lib.ret1(ev, value.bool_value(true));
+        }
+        fn setup(ev: *Eval) Error!void {
+            try register_for_test(ev);
+            try lib.set_fn(ev, ev.globals, "write_mock", check_write);
+        }
+    };
+    _ = try engine.run(
+        gpa,
+        writer_host.host(),
+        \\local t = { text = "hi" }
+        \\local s = t.txet:replace("a", "b")
+        \\local ok, err = pcall(write_mock, s)
+        \\print(ok, err:contains("tainted nil-method result"))
+    ,
+        .{ .setup = S.setup },
+    );
+    try testing.expectEqualStrings("false true\n", out.written());
 }
 test {
     _ = pipe;

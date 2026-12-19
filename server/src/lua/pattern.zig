@@ -25,6 +25,9 @@ pub fn setup(ev: *Eval) Error!void {
     try lib.set_fn(ev, s, "lines", string_pattern.lib_lines);
     try lib.set_fn(ev, s, "trim", string_pattern.lib_trim);
     try lib.set_fn(ev, s, "replace", string_pattern.lib_replace);
+    try lib.set_fn(ev, s, "starts_with", string_pattern.lib_starts_with);
+    try lib.set_fn(ev, s, "ends_with", string_pattern.lib_ends_with);
+    try lib.set_fn(ev, s, "contains", string_pattern.lib_contains);
     try lib.set_fn(ev, s, "find", lib_string_find);
     try lib.set_fn(ev, s, "match", lib_string_match);
     const re = try value.new_table(&ev.o, ev.arena, 0, .none);

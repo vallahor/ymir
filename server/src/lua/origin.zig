@@ -787,6 +787,28 @@ fn nearest_key(ev: *const Eval, t: value.TableId, key: []const u8) []const u8 {
     return best;
 }
 
+/// If `id` is `t.key` where `t` is a table with a near key, returns `" (did you mean '<k>?')"`,
+/// otherwise `""`. Used by soft-nil method diagnostics so typos stay visible without aborting.
+pub fn nil_field_hint(ev: *Eval, id: NodeId) Allocator.Error![]const u8 {
+    if (id == 0) return "";
+    const c = ev.cur();
+    var cur = id;
+    var depth: u8 = 0;
+    while (depth < 8) : (depth += 1) {
+        const pn = eval_ast.full(c, cur);
+        if (pn.kind != .paren or pn.a == 0) break;
+        cur = pn.a;
+    }
+    const n = eval_ast.full(c, cur);
+    if (n.kind != .index) return "";
+    const t = peek(ev, n.a, 0) orelse return "";
+    const k = peek(ev, n.b, 0) orelse return "";
+    if (t.kind != .table or k.kind != .string) return "";
+    const near = nearest_key(ev, t.u.t, value.as_str(&ev.o, k));
+    if (near.len == 0) return "";
+    return ev.arena.print(" (did you mean '{s}'?)", .{near});
+}
+
 fn nearest_global(ev: *const Eval, c: *const Code, name: []const u8) []const u8 {
     var best: []const u8 = "";
     var best_d: usize = NEAR_EDITS + 1;

@@ -52,6 +52,23 @@ pub fn hint_for(
     if (has(msg, "git: unknown field ")) {
         return prompts.STATIC.get(.git_unknown_field);
     }
+    if (has(msg, "not enough memory")) {
+        return "script hit the Lua VM memory limit -- avoid per-file loops/fan-out returning " ++
+            "huge tables; use symbols{path=..., group=...}, read{paths=...}, or filter/summarize" ++
+            " inside each step";
+    }
+    if (has(msg, "subject and pattern must be strings, got table") and has(code, "re.find_all")) {
+        return "re.find_all with >=2 capture groups returns a list of caps[] tables (not " ++
+            "strings); index m[1], m[2] directly instead of calling re.find(m, ...)";
+    }
+    if (has(msg, "table index is nil")) {
+        return "table index is nil -- guard computed keys (e.g. from :match() / re.find()) " ++
+            "before indexing";
+    }
+    if (has(msg, "grep: unknown field continue")) {
+        return "grep{} has no continue pagination (limit<=2000); narrow path/glob or use " ++
+            "symbols{} for paginated/grouped scans";
+    }
     // range="HEAD" (one ref) or show= with log=: what the call meant takes another field
     if (has(
         msg,
@@ -420,6 +437,13 @@ pub fn hint_for(
         msg,
         "attempt to call a nil value (global '",
     )) |name| return unknown_global_hint(arena, name, known);
+    if (quoted_after(msg, "attempt to index a nil value (global '")) |name| {
+        const needle = try std.fmt.allocPrint(arena, "{s}.qid", .{name});
+        if (has(code, needle)) {
+            return "locals do not persist across codemode calls -- pass the literal qid string " ++
+                "(e.g. qid=\"s1-xx\") or recompute in the same script";
+        }
+    }
     return "";
 }
 
@@ -1764,7 +1788,7 @@ test "codemode hint: string functions of other languages" {
         "s:startswith('a')",
         "[string \"codemode\"]:1: attempt to call a nil value (method 'startswith')",
         &KNOWN,
-        "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.",
+        "Use s:starts_with(p) (literal prefix check).",
     );
     try expect_hint(
         "string.split(s)",
@@ -3252,4 +3276,33 @@ test "codemode hint: lua_skip and long_hint handle tagged raw strings" {
             "line 3: ]=ed] does not close the [=edit[ string of line 1: close it with ]=edit]",
         ) != null,
     );
+}
+test "codemode hint: OOM, re.find table-arg, and cross-call qid hints" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const h_oom = try hint(arena, "return 1", "not enough memory");
+    try testing.expect(std.mem.find(u8, h_oom, "Lua VM memory limit") != null);
+
+    const h_tbl = try hint(
+        arena,
+        "local m = re.find_all(s, '(a)(b)')[1]; re.find(m, 'x')",
+        "re.find: subject and pattern must be strings, got table and string",
+    );
+    try testing.expect(std.mem.find(u8, h_tbl, "caps[]") != null);
+
+    const h_no_fa = try hint(
+        arena,
+        "re.find(row, 'x')",
+        "re.find: subject and pattern must be strings, got table and string",
+    );
+    try testing.expect(std.mem.find(u8, h_no_fa, "caps[]") == null);
+
+    const h_qid = try hint(
+        arena,
+        "edit{qid=refs.qid, find='a', with='b'}",
+        "attempt to index a nil value (global 'refs')",
+    );
+    try testing.expect(std.mem.find(u8, h_qid, "literal qid string") != null);
 }

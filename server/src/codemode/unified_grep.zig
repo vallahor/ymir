@@ -1309,14 +1309,6 @@ fn validate_regex(
         .{ .hash_comments = false },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Lookaround => {
-            last_error_detail.set(
-                error.InvalidRegex,
-                "",
-                "lookaround (?=...) / (?<=...) is not supported",
-            );
-            return error.InvalidRegex;
-        },
         else => {
             if (regex.pattern_mistake_hint(pattern)) |hint| {
                 last_error_detail.set(error.InvalidRegex, "", hint);
@@ -3130,7 +3122,6 @@ fn match_line(
         error.NestTooDeep,
         error.ProgramTooBig,
         error.BadRegex,
-        error.Lookaround,
         => return error.InvalidRegex,
         else => return null,
     };

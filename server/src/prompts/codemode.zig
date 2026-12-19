@@ -260,8 +260,8 @@ const LUA_BLOCK =
     "Outside pcall a nil in .. gives [err#N] and a note.\n" ++
     "  Strings: raw [=[a\\.b]=] or tagged [=tag[...]=tag] (pick a distinct tag like [=edit[ " ++
     "to nest); fmt(\"%s %d %v\", ...); " ++
-    "s:trim(); string.replace(s, old, new) -> text, count; re.* takes regex (RE2-like, " ++
-    "no lookaround/backrefs); string.* takes Lua patterns; text_result works with ..\n" ++
+    "s:trim(); string.replace(s, old, new) -> text, count; re.* takes regex (RE2-like + " ++
+    "lookaround, no backrefs); string.* takes Lua patterns; text_result works with ..\n" ++
     "  Lines: lines(path) iterates a file: for l, n in lines(\"run.log\") do; s:lines() or " ++
     "string.lines(s) iterates a string, 1 value per line.\n" ++
     "  Data: json.encode/decode, pick(r, fields, max?), store(key, v)/load(key) keep " ++
@@ -476,9 +476,9 @@ const GREP_LINE =
     "constants, types, refs, callers, imports, or calls, use symbols{} instead). " ++
     "pattern is RE2 regex by default (\"a|b\" matches either); regex=false is literal (| is " ++
     "plain); patterns={\"a\",\"b\"} matches any. path = dir or 1 file; glob=\"*.zig\"; " ++
-    "context=N; body=true includes whole definition; no offset/full; where uses :filter ops " ++
-    "(match, no between); qid = hit files for read{qid=g.qid}. Zero hits: rows={}, count=0, " ++
-    "total=0 (not an error).\n";
+    "context=N; body=true includes whole definition; no continue (limit<=2000), no offset/full; " ++
+    "where uses :filter ops (match, no between); qid = hit files for read{qid=g.qid}. Zero " ++
+    "hits: rows={}, count=0, total=0 (not an error).\n";
 /// The run{} line of both cores. Kept as 1 line so SHELL_CUTS drops it whole.
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
@@ -507,14 +507,15 @@ const LUA_LINE =
     "Lua: fields marked ? or absent row cols (dir has no lines) can be nil -> (r.exit or \"-\"). " ++
     "Result text/rows/items/lines are never nil (no `or \"\"`/`or {}`). " ++
     "skill{load=\"name\"} -> string. Built-ins: s:trim(), s:replace(old, new) (literal), " ++
-    "json.encode(v)->str, json.decode(s)->val (returns table or primitive; throws on bad JSON " ++
-    "-- wrap with or_else(try(json.decode(s)), fb)), json.array{}.\n" ++
+    "s:starts_with(p), s:ends_with(p), s:contains(p), json.encode(v)->str, json.decode(s)->val " ++
+    "(returns table or primitive; throws on bad JSON -- wrap with " ++
+    "try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
     "Patterns: grep{}, filter({match=...}), and re.* " ++
     "(re.find(s,pat,init?,flags?)->s,e,caps...|nil, " ++
-    "re.find_all(s,pat,flags?)->list (str; caps[] if >=2 groups), " ++
-    "re.gsub(s,pat,repl,n?,flags?)->str,count) use RE2 regex in [=tag[...]=tag] or " ++
-    "[=[...]=]; string.* and count(str, pat) use Lua % patterns (literal: s:find(\"x\", 1, " ++
-    "true), count(s, \"\\n\", true)). Full regex flags: help{load=\"regex\"}.";
+    "re.find_all(s,pat,flags?)->list (str/cap1; caps[] if >=2 groups, c[1]=cap1), " ++
+    "re.gsub(s,pat,repl,n?,flags?)->str,count) use regex (RE2 + lookaround) in " ++
+    "[=tag[...]=tag] or [=[...]=]; string.* and count(str, pat) use Lua % patterns (literal: " ++
+    "s:find(\"x\", 1, true), count(s, \"\\n\", true)). Full regex flags: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
 const CORE_QUERY =
     "Shared QueryOpts (files, symbols, db; where?, select?, group?, agg?, order?, limit?, " ++
@@ -522,10 +523,10 @@ const CORE_QUERY =
     "  where: {col=v} | {col={op=v}} (ne|gt|lt|ge|le|like|not_like|contains|not_contains|" ++
     "icontains|prefix|not_prefix|suffix|not_suffix|not_in|null|between, [\"in\"]|one_of={...}; " ++
     "no match -- use contains/not_suffix/like; ANDed); " ++
-    "select={\"col\",...} REPLACES defaults; group=\"col\"; " ++
-    "agg={calls=\"count\",files=\"count_distinct(path)\"}; order=\"col\"|\"-col\"; " ++
-    "limit=N; offset=N; schema=true (call before unknown cols); continue=r.qid (next page); " ++
-    "full=true (untruncated cols; still paginates -- check .more / raise limit); " ++
+    "select={\"col\",...} REPLACES defaults; group=\"col\"|{\"c1\",\"c2\"}; " ++
+    "agg={calls=\"count\",files=\"count_distinct(path)\"}; order=\"col\"|\"-col\"|{...}; " ++
+    "limit=N (<=1024); offset=N; schema=true (call before unknown cols); continue=r.qid (next " ++
+    "page); full=true (untruncated cols; still paginates -- check .more / raise limit); " ++
     "guard empty with if r.rows[1] then ... or r:first(); read hits: read{qid=r.qid}.\n" ++
     "- files{path?=\".\", glob?, depth?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
     "recursive file/dir listing; depth=1 lists direct children; " ++
@@ -539,7 +540,7 @@ const CORE_QUERY =
     "refs (all code identifiers), imports, calls. Return symbols{} directly (not .rows) for N#tag edits. " ++
     "refs:{path,line,name,enclosing,kind,text}, callers:{path,line,enclosing,callee,snippet}, " ++
     "imports:{path,line,target,alias,kind,resolved_path}, calls:{path,line,callee,enclosing,text} " ++
-    "(+ leaf,receiver).\n" ++
+    "(+ leaf,receiver). Aggregate repo counts with group+agg instead of paginating all rows.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
     "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite (path = checkout .db) " ++
     "& Ymir entities (of= scope). from= entities (sessions, runs, reports, handoffs " ++
@@ -559,25 +560,30 @@ fn wait_forms(comptime starter: []const u8) []const u8 {
 /// Crisp mental-model header: VM extensions, Parallelism, Output, Errors, and Closed-World rules.
 pub const DIRECT_INTRO =
     "Lua 5.4 over bare Ymir globals (no require, no os.execute/io.popen). VM " ++
-    "extensions: (a) `:` calls data helpers as methods on any list, string, or tool result " ++
-    "(use :, not .map; parenthesize literals: ({\"a\",\"b\"}):map(f)). " ++
+    "extensions: (a) `:` calls data helpers as methods on any list, string, tool result, or nil " ++
+    "local/field/call (use :, not .map; parenthesize literals: ({\"a\",\"b\"}):map(f); nil " ++
+    "data & pure string methods return safe empties with a footer note & write-taint guard, " ++
+    "while undefined globals still throw; :or_else(fb) works on any value including " ++
+    "nil/primitives). " ++
     "(b) try(expr). (c) `..` joins strings, numbers, and booleans (\"ok=\" .. r.ok; never " ++
     "++/+, never tostring(); nil fails). (d) Raw strings: [=tag[...]=tag] (prefer named tags " ++
     "absent from body like [=e[...]=e] over [==[; close with BOTH ] brackets; no \\ escapes, " ++
     "1st \\n dropped; never [[...]] around ]]).\n" ++
-    "Order & Output: consecutive read{}, grep{}, files{}, and symbols{} calls run in " ++
-    "parallel -- put reads/searches first; effects run in order. End with " ++
-    "`return { k = v, ... }` (nil omitted). text()/print() emit side-channel and return nil " ++
-    "(join .. r.text, never .. text(r)). Minimize turns: 1 call " ++
+    "Style & Order: terse 1-stmt/line Lua (short locals r/g/s, no comments); fresh Lua VM per " ++
+    "call (locals do not persist; pass literal qid strings across calls). Consecutive read{}, " ++
+    "grep{}, files{}, and symbols{} calls run in parallel -- put reads/searches first; effects " ++
+    "run in order. End with `return { k = v, ... }` (nil omitted). text()/print() emit " ++
+    "side-channel and return nil (join .. r.text, never .. text(r)). Minimize turns: 1 call " ++
     "per known edit, <=2 for multi-file.\n" ++
     "Errors & Stop rule: throws (missing file, refused edit, bad arg) stop at once (writes " ++
     "stay; resume{run=\"rN\", ...}). Wrap throwing calls with try(expr) (1 expr, never " ++
     "try(f, x)): ok -> value (adds ok=true if table); err -> {ok=false, text, error, " ++
     "rows={}, items={}, lines={}}; test r.ok == false (never `not r.ok`; only plain lists " ++
     "have ok == nil; .ok on str/num throws -- for expr returning a primitive like json.decode, " ++
-    "use or_else(try(expr), fb) or type(r)==\"table\" and r.ok==false). Failed run defaults to expect=\"ok\" " ++
-    "(returns ok=false and stops before next effect unless you read r.ok/r.exit/r.tail). " ++
-    "Pass expect=\"any\" on run/git to continue with fields intact (never try() run/git; " ++
+    "use try(expr):or_else(fb) or type(r)==\"table\" and r.ok==false). Failed run defaults to " ++
+    "expect=\"ok\" (returns ok=false and stops before next effect unless you read " ++
+    "r.ok/r.exit/r.tail). Pass expect=\"any\" on run/git to continue with fields intact " ++
+    "(never try() run/git; " ++
     "expect=\"fail\"/dry: help{load=\"expect\"}). retry{attempts=N, fn=fn, delay_ms?=0} " ++
     "retries throws/ok==false (1..10). pcall(f, x) -> ok, val catches refusals.\n" ++
     "Closed world: only listed args, finite a|b|c enums, and discovered paths/cols/tables " ++
@@ -595,8 +601,8 @@ const DIRECT_SHAPE =
     "[\"in\"]|one_of|any_of={...}; unknown op throws) | bare {op=v} on strings | fn(x, i).\n" ++
     "  :map(key_or_fn) -> list. :flat_map(key_or_fn?) -> spliced list (skips nil/{}/try-fail). " ++
     ":partition(pred?) -> {ok,err} (no pred: splits try() ok==false into err; with pred: matches " ++
-    "into ok, rest into err). :or_else(val|fn) recovers nil/ok==false lazily (on " ++
-    "primitives/strings use free-fn or_else(val, fb)).\n" ++
+    "into ok, rest into err). :or_else(val|fn) works on any value (table, nil, primitive) to " ++
+    "recover nil/ok==false lazily.\n" ++
     "  :pick({\"name\",\"line\"}) -> list+receipt: keeps named fields + path & line if " ++
     "present; empty -> {}; strict (missing field throws); chains.\n" ++
     "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?). :first() -> 1st item|nil. " ++
@@ -607,7 +613,7 @@ const DIRECT_SHAPE =
     "  Keyed (end chain): :group_by(key_or_fn?) -> {[k]=list}, :index_by(key_or_fn) -> " ++
     "{[k]=item}, :stats(key_or_fn?) -> {count,sum,min?,max?,avg?}.\n" ++
     "  Strings: :filter/:take/:split return a line list (use s:sub(1,n) for chars); " ++
-    ":count, :trim, :replace.\n";
+    ":count, :trim, :replace, :starts_with, :ends_with, :contains.\n";
 const RECIPE_READS =
     "- Batch reads: return { a = read{path=\"a\"}, out = read{path=\"big.zig\", " ++
     "outline=true}, bc = read{paths={\"b\",\"c\"}}, " ++
@@ -624,7 +630,7 @@ const RECIPE_EXTRACT =
     "- Extract (no char loops): local r = read{path=p}; local s = symbols{path=p}; " ++
     "return s:map(function(d) return { name=d.name, vals=re.find_all(r.lines:take(" ++
     "d.end_line-d.line+1, d.line):join(\"\\n\"), [=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(" ++
-    "function(x) return or_else(try(json.decode(x)), x) end) } end)\n";
+    "function(x) return try(json.decode(x)):or_else(x) end) } end)\n";
 /// The shell argv recipe of both recipe lists. Prefix `\n- Run argv & expect:` matches SHELL_CUTS.
 const RECIPE_RUNS =
     "- Run argv & expect: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}} | local r = " ++
@@ -685,8 +691,9 @@ pub const DIRECT_CORE_EDIT =
     "line+before|after inserts; line+replace swaps 1 line. Whole lines (trailing \\n optional), " ++
     "no old text; replace=\"\" deletes; replace=\"\\n\" leaves 1 empty line. edits={{...}} " ++
     "batches disjoint pre-call ops in any order (before on a / after on b are disjoint from " ++
-    "replace {a,b}; lines renumber after the call). seen=true (positional only, never with " ++
-    "steps) skips read check after write/fmt/run or for compiler/lint/diff lines.\n" ++
+    "replace {a,b}; lines renumber after the call). seen=true (positional only, plain int " ++
+    "lines={a,b} without fake #00 tags, never with steps) skips read check after write/fmt/run " ++
+    "or for compiler/lint/diff lines.\n" ++
     "  bulk:\n" ++
     "    replace-all: edit{path|paths|glob|qid, find=\"old\", with=\"new\", regex?=false, " ++
     "kinds?={\"code\"|\"comment\"|\"string\"}, expect?, dry?}: replaces every match of find with " ++

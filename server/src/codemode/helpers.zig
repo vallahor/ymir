@@ -2376,7 +2376,7 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     _ = f;
     const keep_usage = PICK_USAGE ++ "; give the fields to keep";
     const r = lib.arg(args, 0);
-    if (r.kind != .table) return eval.throw(ev, PICK_USAGE);
+    if (r.kind != .table and r.kind != .nil) return eval.throw(ev, PICK_USAGE);
     var fields: std.ArrayList([]const u8) = .empty;
     const given = lib.arg(args, 1);
     var max_at: usize = 2;
@@ -2408,6 +2408,16 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
             "pick: max is an integer from 1",
         );
         max = max_value.u.i;
+    }
+    if (r.kind == .nil) {
+        const items = try new_list(ev);
+        const out = try new_table(ev);
+        try put(ev, out, "items", value.table_value(items));
+        try put(ev, out, "shown", value.int_value(0));
+        try put_text(ev, out, "text", "");
+        try put(ev, out, "truncated", bool_value(false));
+        try put(ev, out, "total", value.int_value(0));
+        return lib.ret1(ev, text_result(ev, out));
     }
     // A structured result holds its items in `items`; a grep{} or query{} result in `rows`.
     var items_value = get(ev, r.u.t, "items");

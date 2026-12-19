@@ -1895,6 +1895,8 @@ fn setup_env(ev: *Eval) LuaError!void {
     // journal step, so a replay gives the same values.
     try data_helpers.register(ev);
     ev.on_table_method = data_helpers.table_method;
+    ev.on_nil_method = data_helpers.nil_method;
+    ev.on_value_method = data_helpers.value_method;
 
     // state table (read-only readers, not journaled)
     const state_tbl = try lua_value.new_table(&ev.o, ev.arena, 0, .none);

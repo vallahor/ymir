@@ -82,25 +82,15 @@ const REPLACEMENT_INDEX_TEXTS = [_][]const u8{
 
 const BAD_PERCENT = "invalid use of '%' in replacement string (%% is a %)";
 
-const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d \\w \\s " ++
-    "\\b, (?:...), (?i) at the start, *? +?; no backreferences, lookaround or \\x escapes; at " ++
-    "most 9 groups";
-
-/// The rewrite a script needs (a model that knows "no lookaround" otherwise reaches for perl):
-/// match the neighbour too and put it back from a group.
-const LOOKAROUND_TEXT = "bad regex: no lookaround; " ++ LOOKAROUND_HELP;
-/// The rewrite alone: signature("re.find") gives it too.
-pub const LOOKAROUND_HELP = "match the neighbour too and put it back from a group: " ++
-    "(?<=_)x -> (_)x with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> " ++
-    "([^A-Za-z])x with %1y (or \\bx when a word edge is enough)";
-
+const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d " ++
+    "\\w \\s \\b, (?:...), (?=...) (?!...) (?<=...) (?<!...), (?i) at the start, *? +?; no " ++
+    "backreferences or \\x escapes; at most 9 groups";
 /// The maximum raw bytes of a failing pattern included in a formatted error message.
 pub const PATTERN_SNIPPET_MAX: usize = 80;
 
 fn includes_pattern(err: Error) bool {
     return switch (err) {
         error.BadRegex,
-        error.Lookaround,
         error.PosixClass,
         error.NestTooDeep,
         error.ProgramTooBig,
@@ -172,7 +162,6 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
         error.NestTooDeep => "pattern nests groups too deep (64)",
         error.ProgramTooBig => "pattern too large once compiled (repeat counts multiply it)",
         error.BadRegex => BAD_REGEX_TEXT,
-        error.Lookaround => LOOKAROUND_TEXT,
         error.SubjectTooLarge => "regex subject too large for this pattern: match per line (for " ++
             "l in string.lines(s)), or simplify the pattern",
         error.MemoryLimit => "regex memory limit: match per line (for l in string.lines(s)), or " ++
@@ -695,44 +684,77 @@ test "gsub requests replace with captures, counts and limits" {
     );
 }
 
-test "a pattern with lookaround gets the rewrite; another bad pattern the syntax text" {
-    // Goal: the rewrite, not only "no lookaround"; method: each lookaround form and one plain
-    // error.
-    const Case = struct {
-        op: u8,
-        s: []const u8,
-        p: []const u8,
-        r: []const u8 = "",
-        want: []const u8,
-    };
-    const cases = [_]Case{
-        .{ .op = 'f', .s = "a", .p = "(a", .want = "bad regex: check" },
-        .{
-            .op = 's',
-            .s = "a_rune",
-            .p = "(?<=_)rune\\b",
-            .r = "x",
-            .want = "(?<=_)x -> (_)x with %1y",
-        },
-        .{ .op = 'f', .s = "rune_a", .p = "rune(?=_)", .want = "x(?=_) -> x(_) with y%1" },
-        .{ .op = 'f', .s = "a", .p = "(?<![A-Za-z])rune", .want = "([^A-Za-z])x with %1y" },
-        .{ .op = 'f', .s = "a", .p = "(?!x)a", .want = "no lookaround" },
-    };
-    for (cases) |c| {
+test "lookaround patterns match and substitute; invalid syntax still gets syntax text" {
+    // Goal: all four lookaround forms work in find and gsub; malformed syntax gets BAD_REGEX_TEXT.
+    {
         var res: Result = .{};
         defer res.deinit(testing.allocator);
         var diagnostics: Diagnostics = .{};
-        const request: Request = .{ .op = c.op, .pattern = c.p, .repl = c.r, .s = c.s };
-        const failed = run(testing.allocator, request, &res, &diagnostics);
+        try run(
+            testing.allocator,
+            .{ .op = 's', .pattern = "(?<=_)rune\\b", .repl = "x", .s = "a_rune rune" },
+            &res,
+            &diagnostics,
+        );
+        try testing.expectEqualStrings("a_x rune", res.out);
+    }
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        var diagnostics: Diagnostics = .{};
+        try run(
+            testing.allocator,
+            .{ .op = 'f', .pattern = "rune(?=_)", .s = "rune rune_a" },
+            &res,
+            &diagnostics,
+        );
+        try testing.expectEqual(@as(usize, 2), res.ints.items.len);
+        try testing.expectEqual(@as(i64, 5), res.ints.items[0]);
+        try testing.expectEqual(@as(i64, 9), res.ints.items[1]);
+    }
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        var diagnostics: Diagnostics = .{};
+        try run(
+            testing.allocator,
+            .{ .op = 'f', .pattern = "(?<![A-Za-z])rune", .s = "arune _rune" },
+            &res,
+            &diagnostics,
+        );
+        try testing.expectEqual(@as(usize, 2), res.ints.items.len);
+        try testing.expectEqual(@as(i64, 7), res.ints.items[0]);
+        try testing.expectEqual(@as(i64, 11), res.ints.items[1]);
+    }
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        var diagnostics: Diagnostics = .{};
+        try run(
+            testing.allocator,
+            .{ .op = 'f', .pattern = "(?!x)a", .s = "xa ba" },
+            &res,
+            &diagnostics,
+        );
+        try testing.expectEqual(@as(usize, 2), res.ints.items.len);
+        try testing.expectEqual(@as(i64, 1), res.ints.items[0]);
+        try testing.expectEqual(@as(i64, 2), res.ints.items[1]);
+    }
+    {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        var diagnostics: Diagnostics = .{};
+        const failed = run(
+            testing.allocator,
+            .{ .op = 'f', .pattern = "(a", .s = "a" },
+            &res,
+            &diagnostics,
+        );
         if (failed) |_| return error.TestExpectedError else |err| {
             const text = describe(@errorCast(err), diagnostics);
-            if (std.mem.find(u8, text, c.want) == null) {
-                std.debug.print("{s}: {s}\n", .{ c.p, text });
-                return error.TestUnexpectedResult;
-            }
+            try testing.expect(std.mem.find(u8, text, "bad regex: check") != null);
         }
     }
-    try testing.expectEqualStrings(LOOKAROUND_TEXT, describe(error.Lookaround, .{}));
 }
 
 test "a gsub past one batch runs in two passes" {

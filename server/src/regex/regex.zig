@@ -31,8 +31,6 @@ pub const ExecError = error{
     NestTooDeep,
     ProgramTooBig,
     BadRegex,
-    /// A pattern that does not compile and holds lookaround: its text gives the rewrite.
-    Lookaround,
     SubjectTooLarge,
     MemoryLimit,
     WorkLimit,
@@ -188,7 +186,7 @@ pub const Matcher = struct {
                 error.OutOfMemory => return error.OutOfMemory,
             };
             if (r.matched) return true;
-            cells += (r.stop + 1) * ops;
+            cells += (r.stop + 1) * ops + r.extra_cells;
             if (cells > CALL_CELLS) return error.WorkLimit;
             if (!matcher.multiline) break;
             line_start = line_end + 1;
@@ -466,21 +464,10 @@ fn compile_program(
         }
         compiled = bytes.items;
     }
-    return pike.create(arena, compiled, flags) catch |err| switch (err) {
-        error.BadRegex => if (has_lookaround(pattern)) error.Lookaround else error.BadRegex,
-        else => |rest| rest,
-    };
+    return pike.create(arena, compiled, flags);
 }
 
 /// POSIX classes and the group depth, checked before the parse.
-/// Whether pattern holds a lookaround opener: (?= (?! (?<= (?<!.
-fn has_lookaround(pattern: []const u8) bool {
-    for ([_][]const u8{ "(?=", "(?!", "(?<=", "(?<!" }) |opener| {
-        if (std.mem.find(u8, pattern, opener) != null) return true;
-    }
-    return false;
-}
-
 fn check_syntax(pattern: []const u8) error{ PosixClass, NestTooDeep }!void {
     var depth: usize = 0;
     var escaped = false;
@@ -533,7 +520,7 @@ fn segment(
             error.Over => return error.MemoryLimit,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        scan.cells += (r.stop - pos + 1) * ops;
+        scan.cells += (r.stop - pos + 1) * ops + r.extra_cells;
         if (scan.cells > CALL_CELLS) return error.WorkLimit;
         var a: i64 = -1;
         var b: i64 = -1;
