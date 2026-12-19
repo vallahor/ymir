@@ -900,7 +900,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "- Query & pivot: return { big = files{") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "- Query & aggregate: return { big = files{") != null);
     try testing.expect(std.mem.find(u8, main_desc, "never poll; wait only when idle") != null);
     try testing.expect(std.mem.find(u8, main_desc, "over [==[") != null);
     try testing.expect(std.mem.find(u8, main_desc, "db{from=...,schema=true}") != null);

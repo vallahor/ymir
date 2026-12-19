@@ -454,9 +454,9 @@ pub const WORKFLOW_GUIDE =
 /// The read{} line of both cores: 1 line per mode with exact result fields.
 const READ_SHAPES =
     "- read{path, lines?={a,b}|{{a,b},{c,d}}, tail?, json?|jsonl?} -> table (each mode has .text):\n" ++
-    "  path=\"a\" -> {path,content,text,lines,total,first,last}: content=raw string, lines=line list " ++
-    "(<=800L/48KiB; lines={a,b} 1-based inclusive; lines={{a,b},{c,d}} -> {entries={{first,last," ++
-    "content,lines,text}},text,total} with NO top-level .lines; tail=N max 2000; text=N#tag refs).\n" ++
+    "  path=\"a\" -> {path,content,text,lines,total,first,last}: content=raw string, lines=line list; " ++
+    "text=N#tag refs. Whole-file read <=800L/48KiB (never split <=800L; for larger files use " ++
+    "lines={a,b} 1-based inclusive, lines={{a,b},{c,d}} -> {entries={{first,last,content,lines,text}},text,total} with NO top-level .lines, or tail=N max 2000).\n" ++
     "  path={\"a\",\"b\"} (or r:read(opts?)) -> {items={{path,content,text,total,first,last}},paths,text} " ++
     "(<=400L/file; accepts lines={a,b}/tail=N).\n" ++
     "  json=true -> {path,data,json,text}; jsonl=true -> {rows,items,text} (1 obj/line, no 800L cap).\n";
@@ -484,15 +484,15 @@ pub const TESTS_TOOL_LINE =
     "packages means every test in those packages ran -- do not re-run with names= after a " ++
     "passing package run; names fails closed on 0 match).\n";
 pub const VERIFY_RECIPE_BOTH =
-    "- Verify (prefer over run{}): batch source edits + check{paths={p}} (or e:check()) in 1 call " ++
-    "(no need to return edit{}); 1 tests{packages=...} call after final edit " ++
-    "(if ok=true, all tests in those packages ran -- stop and answer; do not re-read or re-run with names=)\n";
+    "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing; " ++
+    "1 tests{packages=...} call after final edit (if ok=true, all tests in those packages ran -- " ++
+    "stop and answer; do not re-run with names=)\n";
 pub const VERIFY_RECIPE_CHECK =
-    "- Verify (prefer over run{}): batch source edits + check{paths={p}} (or e:check()) in 1 call " ++
+    "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing " ++
     "(omit paths for all uncommitted changes)\n";
 pub const VERIFY_RECIPE_TESTS =
     "- Verify (prefer over run{}): 1 tests{packages=...} call after final edit " ++
-    "(if ok=true, all tests in those packages ran -- stop and answer; do not re-read or re-run with names=)\n";
+    "(if ok=true, all tests in those packages ran -- stop and answer; do not re-run with names=)\n";
 /// Lua & pattern notes of both cores (full regex syntax lives in help{load="regex"}).
 const LUA_LINE =
     "Lua: fields marked ? or absent row cols (dir has no lines) can be nil -> (r.exit or \"-\"). " ++
@@ -597,18 +597,18 @@ const DIRECT_SHAPE =
     "  union(a, b, ...) -> flat spliced list (auto-unwraps results, skips nil/{}/try-fail)\n" ++
     "  Strings: :filter/:map/:flat_map/:take/:slice/:split/:count/:trim/:replace/:starts_with/:ends_with/:contains.\n";
 const RECIPE_READS =
-    "- Batch reads & explore+totals: return { a = read{path=\"a\"}, bc = read{path={\"b\",\"c\"}}, " ++
-    "top = symbols{kind=\"calls\", path=\"ui\", glob=\"*.zig,!*_test.zig\", where={callee={prefix=\"titan.\"}}, " ++
-    "group=\"callee\", agg={calls=\"count\", files=\"count_distinct(path)\"}, order=\"-calls\", limit=20} } -- never split <=800L; grouped r.totals has {rows,files}.\n";
+    "- Batch reads: return { a = read{path=\"a\"}, bc = read{path={\"b\",\"c\"}}, " ++
+    "hits = grep{pattern=\"TODO|FIXME\", path=\"src\"} } -- never split <=800L.\n";
 const RECIPE_SYMBOLS =
     "- AST jump & callers: (ALWAYS start with symbols{}, not grep{}; return directly for N#tag edits) " ++
     "return { defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
     "callers = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2} } | " ++
     "fuzzy: symbols{path=\"src\", match=\"retry|backoff\", body=true}\n";
 const RECIPE_QUERY =
-    "- Query & pivot: return { big = files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
+    "- Query & aggregate: return { big = files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
     "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}, " ++
-    "by_tool = rows:agg(\"tool\", {calls=\"count\", errs=\"count_if(isError)\", avg_ms=\"avg(ms)\"}):sort_by(\"-calls\") }\n";
+    "top = symbols{kind=\"calls\", path=\"ui\", glob=\"*.zig,!*_test.zig\", group=\"callee\", " ++
+    "agg={calls=\"count\", files=\"count_distinct(path)\"}, order=\"-calls\", limit=20} } -- grouped r.totals has {rows,files}.\n";
 const RECIPE_EXTRACT =
     "- Extract per-def (no char loops): return symbols{path=p, where={kind=\"const\", enclosing=\"\"}, body=true}" ++
     ":map(function(d) local v = re.find_all(d.body, [=[\"(?:\\\\.|[^\"\\\\])*\"]=]); " ++
@@ -634,7 +634,7 @@ pub const DIRECT_PATTERNS_EDIT =
     RECIPE_QUERY ++
     RECIPE_EXTRACT ++
     "- Edit/insert (fresh lines/\"N#tag\" from read{} or symbols{body=true|callers|refs} -- edit " ++
-    "directly without re-reading; batch all source edits in 1 call without returning edit{}; insert via line+before|after, never replace): " ++
+    "directly without re-reading; insert via line+before|after, never replace): " ++
     "edit{path=p1, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", " ++
     "after=[=e[...]=e]}}}; edit{path=p2, line=d, before=[=e[...]=e]}\n" ++
     "- Safe AST rename + check: local e = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", " ++
