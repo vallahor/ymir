@@ -926,7 +926,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);
     try testing.expect(std.mem.find(u8, main_desc, "jsonl=true -> {rows,items,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "no r.jsonl") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "select?, order?, limit?") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "select?, group?, agg?, order?, limit?") != null);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
@@ -934,7 +934,9 @@ test "codemode description: structural integrity guards against prompt truncatio
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "workflow.wait{ids={...}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "order=\"col\"|\"-col\"") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "rows: {path,line,col?,text}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "rows: {path,line,col?,text,match") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "extract?, multiline?, kinds?") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":entries() -> {{key,value}}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "cmd=\"str\"|{...}") != null);
     try testing.expect(std.mem.find(
         u8,

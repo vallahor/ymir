@@ -190,7 +190,7 @@ fn closer_of_bracket(kind: Lexer.Tk) Lexer.Tk {
 }
 
 /// Scans tokens before `at_start` and returns the last long string of level >= 1 (`[=[`, `[==[`,
-/// ...), or null if none exists before `at_start` (or before an unmatched closing bracket).
+/// ...), or a level-0 long string (`[[...]]`) followed immediately by `]` (`[[...]]]`), or null.
 fn last_long_string_before(
     gpa: Allocator,
     scratch: Allocator,
@@ -220,11 +220,12 @@ fn last_long_string_before(
                 return null;
             }
             _ = open.pop();
-        } else if (t.kind == .string and t.start + 3 < src.len and
-            src[t.start] == '[' and src[t.start + 1] == '=')
+        } else if (t.kind == .string and t.start + 3 < src.len and src[t.start] == '[' and
+            (src[t.start + 1] == '=' or
+                (src[t.start + 1] == '[' and t.end < src.len and src[t.end] == ']')))
         {
             if (long_level(src, t.start)) |lvl| {
-                if (nested_long == null) {
+                if (nested_long == null and lvl > 0) {
                     const dlen = lvl + 2;
                     if (t.end >= t.start + 2 * dlen and t.end <= src.len) {
                         const op = src[t.start .. t.start + dlen];
@@ -265,9 +266,9 @@ fn count_non_overlapping(haystack: []const u8, needle: []const u8) usize {
 }
 
 /// Repairs early-closed long strings (`[=[ ... ]=] ... ]=]`, `[==[ ... ]==] ... ]==]`) whose own
-/// text contains their closer, upgrading the outer delimiters to the next safe level if and only
-/// if there is a unique unambiguous closer that makes the whole source parse cleanly.
-/// Level 0 (`[[...]]`) is left to `slip.zig` hints because `]]` collides with index brackets.
+/// text contains their closer, plus level-0 strings whose body ends in `]` (`[[...]]]`), upgrading
+/// the outer delimiters to the next safe level iff a unique closer makes the whole source parse.
+/// Other level-0 (`[[...]]`) cases stay in `slip.zig` hints because `]]` collides with brackets.
 pub fn long_early_close(
     gpa: Allocator,
     arena: Allocator,
@@ -313,22 +314,28 @@ pub fn long_early_close(
         const s = at.source;
         const l = try last_long_string_before(gpa, scratch, s, err_start) orelse continue;
         const level = long_level(s, l.start) orelse continue;
-        if (level == 0) continue;
         const delim_len = level + 2;
         if (l.end < l.start + 2 * delim_len or l.end > s.len) continue;
+        const level0_adjacent = level == 0 and l.end < s.len and s[l.end] == ']';
+        if (level == 0 and !level0_adjacent) continue;
 
         const opener = s[l.start .. l.start + delim_len];
         const close = s[l.end - delim_len .. l.end];
         const l_body = s[l.start + delim_len .. l.end - delim_len];
-        const nested_openers = count_non_overlapping(l_body, opener);
+        const nested_openers = if (level > 0) count_non_overlapping(l_body, opener) else 0;
         const has_nested = nested_openers > 0;
         var open_count: usize = nested_openers;
 
-        var from: usize = l.end;
+        var from: usize = if (level0_adjacent) l.end - 1 else l.end;
+        const scan_end: usize = if (level0_adjacent) blk: {
+            var run_end = l.end;
+            while (run_end < s.len and s[run_end] == ']') run_end += 1;
+            break :blk run_end;
+        } else s.len;
         var tried: u32 = 0;
-        while (from < s.len and tried < EARLY_CLOSERS_MAX) {
-            const next_close_rel = std.mem.find(u8, s[from..], close) orelse break;
-            const next_open_rel = std.mem.find(u8, s[from..], opener);
+        while (from < scan_end and tried < EARLY_CLOSERS_MAX) {
+            const next_close_rel = std.mem.find(u8, s[from..scan_end], close) orelse break;
+            const next_open_rel = std.mem.find(u8, s[from..scan_end], opener);
             if (next_open_rel != null and next_open_rel.? < next_close_rel) {
                 if (!has_nested) break;
                 open_count += 1;
@@ -337,7 +344,7 @@ pub fn long_early_close(
             }
             const pos = from + next_close_rel;
             const end = pos + close.len;
-            from = end;
+            from = if (level0_adjacent) pos + 1 else end;
 
             if (has_nested and open_count > 1) {
                 open_count -= 1;
@@ -347,8 +354,7 @@ pub fn long_early_close(
                 open_count = 0;
             }
             tried += 1;
-            if (err_start > pos) continue;
-
+            if (err_start > pos and !(level0_adjacent and err_start <= end)) continue;
             const body = s[l.start + delim_len .. pos];
             const up = try safe_long_eq(scratch, body, level + 1);
             const upgraded = try scratch.print("[{s}[{s}]{s}]", .{ up, body, up });
@@ -701,6 +707,29 @@ test "codemode repair: early-closed long string refuses when ambiguous, separate
     );
 }
 
+test "codemode repair: level-0 trailing-bracket [[...]]] auto-repairs cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Real regression: regex ending in character class `]` wrapped in `[[...]]` -> `]]]`.
+    const src =
+        "return re.find_all(r.text, [[\\b(vim\\.[a-zA-Z0-9_.]+)\\s*[\\(\\{\"']]]):map(f)";
+    const fixed = (try long_early_close(testing.allocator, arena, src)).?;
+    try testing.expectEqualStrings(
+        "return re.find_all(r.text, [=[\\b(vim\\.[a-zA-Z0-9_.]+)\\s*[\\(\\{\"']]=]):map(f)",
+        fixed.source,
+    );
+
+    // Double trailing bracket `[[a[b]]]]` -> `[=[a[b]]]=]`.
+    const dbl = "local s = [[a[b]]]]\nreturn s";
+    const fixed_dbl = (try long_early_close(testing.allocator, arena, dbl)).?;
+    try testing.expectEqualStrings("local s = [=[a[b]]]=]\nreturn s", fixed_dbl.source);
+    // Valid Lua indexing with a long string (`t[ [[foo]] ]`) parses cleanly and is untouched.
+    try testing.expect(
+        try long_early_close(testing.allocator, arena, "return t[ [[foo]] ]") == null,
+    );
+}
 test "codemode repair: long_strings repairs leaked unbalanced closer and unfinished opener" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

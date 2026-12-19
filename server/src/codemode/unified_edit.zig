@@ -301,6 +301,25 @@ fn parse_tree(path: []const u8, source: []const u8) ?*ts.Tree {
     if (!ts.ts_parser_set_language(parser, grammar.language)) return null;
     return ts.ts_parser_parse_string(parser, null, source.ptr, @intCast(source.len));
 }
+
+/// Reusable Tree-sitter syntax-kind classifier for a single source file (`code`/`comment`/`string`).
+pub const TreeClassifier = struct {
+    tree: ?*ts.Tree = null,
+
+    pub fn init(path: []const u8, source: []const u8) TreeClassifier {
+        return .{ .tree = parse_tree(path, source) };
+    }
+
+    pub fn deinit(self: *TreeClassifier) void {
+        if (self.tree) |t| ts.ts_tree_delete(t);
+        self.tree = null;
+    }
+
+    pub fn classify(self: *const TreeClassifier, offset: usize) ?Kind {
+        const t = self.tree orelse return null;
+        return classify_in_tree(t, offset);
+    }
+};
 fn classify_in_tree(tree: *const ts.Tree, offset: usize) ?Kind {
     var node = ts.ts_tree_root_node(tree);
     if (ts.ts_node_is_null(node)) return null;

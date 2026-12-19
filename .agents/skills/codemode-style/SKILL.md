@@ -147,6 +147,10 @@ return {
 Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
 - Prefer `not_suffix` / `not_prefix` / `not_contains` / `not_like` in `where` (and `:filter`)
   over negative lookaround `^(?!...)` when filtering prefixes/suffixes.
+- For structured text/API extraction & aggregation over code/comments, push down into `grep{}`
+  using named captures `(?<k>...)`, `kinds={"code"}`, `exclude="*_test.zig"`, `multiline=true`,
+  and `group`/`agg` (auto-extracts all matches/line up to 50k hits) instead of `flat_map` + `re.find_all`.
+- When grouping in-memory Lua lists, chain `xs:group_by("k"):entries():map(...)` instead of `pairs()` loops.
 - Exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
 - `defs.kind` values are `function`, `method`, `variable`, `test` (not `"fn"`).
 - `full=true` disables column truncation, not row pagination: check `.more` and raise `limit`

@@ -183,7 +183,8 @@ fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     const has_nested = nested_openers > 0;
     var open_count: usize = nested_openers;
 
-    var from: usize = l.end;
+    const level0_adjacent = is_level0 and l.end < src.len and src[l.end] == ']';
+    var from: usize = if (level0_adjacent) l.end - 1 else l.end;
     var tried: u32 = 0;
     while (from < src.len and tried < CLOSERS_MAX) {
         const next_close_rel = std.mem.find(u8, src[from..], close) orelse return null;
@@ -196,7 +197,7 @@ fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         }
         const pos = from + next_close_rel;
         const end = pos + close.len;
-        from = end;
+        from = if (level0_adjacent and pos < l.end) pos + 1 else end;
 
         if (has_nested and open_count > 1) {
             open_count -= 1;
@@ -207,9 +208,9 @@ fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         }
         tried += 1;
         // the error is past the text the string could mean
-        if (slip.at.start > pos) continue;
+        if (slip.at.start > pos and !(level0_adjacent and slip.at.start <= end)) continue;
         // for [[...]], that closer belongs to index brackets
-        const after = src[l.end..pos];
+        const after = if (pos >= l.end) src[l.end..pos] else "";
         if (is_level0 and std.mem.countScalar(u8, after, '[') > std.mem.countScalar(
             u8,
             after,
@@ -988,4 +989,14 @@ test "codemode slip: long_slip handles leaked unbalanced closer and nested long 
             "holds: wrap it in a tagged raw string, [=edit[ ... ]=edit]",
         h_tagged,
     );
+}
+
+test "codemode slip: long_slip detects trailing-bracket [[...]]]" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src = "return re.find_all(r.text, [[\\b(vim\\.[a-z]+)[\\(\\{]]]):map(f)";
+    const h = try hint(arena, src);
+    try testing.expect(std.mem.find(u8, h, "wrap it in a tagged raw string") != null);
 }

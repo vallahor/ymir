@@ -7916,7 +7916,8 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
             .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
                 "field zz; fields: pattern, patterns, path, paths, glob, ext, regex, case, " ++
-                "count, depth, max, limit, context, lines, expand, body, where, select, order",
+                "count, depth, max, limit, context, lines, extract, multiline, kinds, exclude, " ++
+                "expand, body, where, select, order, group, agg",
         },
         .{
             .code = "text(stat{pth='a.txt'})",
@@ -14450,4 +14451,131 @@ test "codemode symbols: context=N renders strict TOON hit/line header and preser
     const pos_second = std.mem.find(u8, out, ",check_all,    if (has_hit(x))") orelse unreachable;
     const pos_after = std.mem.find(u8, out, "  -,4#") orelse unreachable;
     try testing.expect(pos_second < pos_after);
+}
+
+test "codemode grep: named captures, group/agg pushdown, kinds, multiline, and [[...]]] repair" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "a.lua",
+        .data = "vim.api.nvim_set(1); vim.fn.expand('x'); vim.api.nvim_set(2)\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.lua",
+        .data = "vim.api.nvim_set(3); vim.opt.number = true\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.io = io;
+    o.root = root;
+    o.session_store = &store;
+    o.store_allocator = testing.allocator;
+
+    // 1-liner replacing 14-line grep + flat_map + re.find_all + group_by + uniq boilerplate!
+    try r.go(
+        \\local g = grep{
+        \\  pattern = [=[\b(?<fn>vim\.[a-zA-Z0-9_.]+)\s*[\(\{"']]=],
+        \\  glob = "*.lua",
+        \\  group = "fn",
+        \\  agg = { calls = "count", files = "count_distinct(path)" },
+        \\  order = "-calls",
+        \\}
+        \\return g.rows:map(function(x) return x.fn .. ":" .. x.calls .. "/" .. x.files end):join(",")
+    ,
+        o,
+    );
+    errdefer std.debug.print("grep agg err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("vim.api.nvim_set:3/2,vim.fn.expand:1/1", r.result.text);
+
+    // Real regression script: `[[...]]]` around a regex ending in `]` auto-repairs and executes!
+    try r.go(
+        \\local ms = re.find_all("vim.fn.expand('x')", [[\b(vim\.[a-zA-Z0-9_.]+)\s*[\(\{"']]])
+        \\return ms:join(",")
+    ,
+        o,
+    );
+    errdefer std.debug.print("triple-bracket err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "vim.fn.expand") != null);
+}
+
+test "codemode grep: upper(col) grouping, uniq(col)/first(col) agg, multi-key order, and multiline=false" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "a.zig",
+        .data =
+        \\// todo(alice): first note
+        \\// TODO(alice): second note
+        \\// FIXME: no owner
+        \\const x = 0x1a + 0x2b + 0x1a;
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.zig",
+        .data = "const y = 0x2b + 0x05;\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.io = io;
+    o.root = root;
+    o.session_store = &store;
+    o.store_allocator = testing.allocator;
+
+    // 1. upper(tag) folds case, optional owner becomes "", first(msg) keeps sample, multi-key order works.
+    try r.go(
+        \\local g = grep{
+        \\  pattern = [=[(?i)\b(?<tag>todo|fixme)\b(?:\((?<owner>[^)]+)\))?:\s*(?<msg>.*)]=],
+        \\  kinds = {"comment"},
+        \\  group = {"upper(tag)", "owner"},
+        \\  agg = { n = "count", sample = "first(msg)" },
+        \\  order = {"-n", "tag"},
+        \\}
+        \\return g.rows:map(function(x) return x.tag .. "/" .. x.owner .. "=" .. x.n .. "(" .. (x.sample or "-") .. ")" end):join("|")
+    ,
+        o,
+    );
+    errdefer std.debug.print("fold/first err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("TODO/alice=2(first note)|FIXME/=1(no owner)", r.result.text);
+
+    // 2. uniq(v) collects sorted distinct hex values per file in 1 single grep call!
+    try r.go(
+        \\local g = grep{
+        \\  pattern = [=[\b(?<v>0x[0-9a-fA-F]+)\b]=],
+        \\  group = "path",
+        \\  agg = { vals = "uniq(v)", hits = "count" },
+        \\  order = "path",
+        \\}
+        \\return g.rows:map(function(x) return x.path .. ":" .. x.hits .. "=" .. x.vals:join(",") end):join("|")
+    ,
+        o,
+    );
+    errdefer std.debug.print("uniq agg err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("a.zig:3=0x1a,0x2b|b.zig:2=0x05,0x2b", r.result.text);
 }

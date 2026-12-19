@@ -346,11 +346,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
 
     .{ "re", "re.find(s, re, init?, flags?) -> start, end, captures... | nil; re.match -> " ++
         "captures | nil; re.find_all(s, re, flags?) -> list (string per match/1st group, or " ++
-        "table of groups when >=2); re.gmatch(s, re, flags?) -> iterator; re.gsub(s, re, repl, " ++
-        "n?, flags?) -> string, count (repl: string with %0-%9, table or function). Regex: \\d " ++
-        "\\w \\s \\b . [a-z] (...) (?:...) (?=...) (?!...) (?<=...) (?<!...) * + ? {n,m} *? | " ++
-        "^ $; no backreferences or \\x escapes; at most 9 groups. flags: i (ignore case), m (^ " ++
-        "and $ at line bounds), x (ignore spaces). string.find/match/gmatch/gsub: Lua patterns." },
+        "table of groups when >=2 or named (?<k>...)); re.gmatch(s, re, flags?) -> iterator; " ++
+        "re.gsub(s, re, repl, n?, flags?) -> string, count (repl: string with %0-%9, table or " ++
+        "function). Regex: \\d \\w \\s \\b \\B \\A \\z \\xHH \\u{H+} [[:alpha:]] . [a-z] (...) " ++
+        "(?:...) (?<k>...) (?P<k>...) (?i:...) (?=...) (?!...) (?<=...) (?<!...) * + ? {n,m} " ++
+        "*? | ^ $; no backreferences; at most 9 groups. flags: i, m, s (dotall), x, b. " ++
+        "string.find/match/gmatch/gsub: Lua patterns." },
     .{ "fmt", "fmt(format, ...) -> string; string.format is the same: %s %d %i %f %g %e %x %X %o " ++
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
     .{ "filter", "filter(list|str, pred:table|string|function) -> list: the items (or lines " ++
@@ -413,6 +414,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "byte order, then any other key. keys(nil) is {}." },
     .{ "values", "values(t:table) -> list: the values of t in deterministic keys(t) order. " ++
         "values(nil) is {}." },
+    .{ "entries", "entries(t:table) / t:entries() -> list: {{key, value}, ...} in deterministic " ++
+        "keys(t) order (bridges group_by maps into :map/:sort_by chains). entries(nil) is {}." },
     .{ "split", "split(text:string, sep?:string (\"\\n\")) -> list: the parts of text between " ++
         "each literal sep; 2 separators in a row, or 1 at an end, give an empty part. An " ++
         "empty sep is an error." },
@@ -617,13 +620,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "(single find/with needs no steps; expect? is optional & top-level only -- omit or preview " ++
         "with dry=true; skips files >1 MiB); force=true accepts syntax-guard refusals." },
     .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
-        "ext?:string, regex?:boolean, literal?:boolean, case?:\"sensitive\"|\"insensitive\"|" ++
-        "\"smart\", count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
+        "exclude?:string|string[], ext?:string, regex?:boolean, literal?:boolean, " ++
+        "case?:\"sensitive\"|\"insensitive\"|\"smart\", extract?:boolean, multiline?:boolean, " ++
+        "kinds?:string|string[], count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
         "context?:integer, lines?:[integer,integer], expand?:\"none\"|\"definition\", " ++
-        "body?:boolean, where?:table, select?:field|field[], order?:string} -> " ++
-        "{rows, count, more, qid, paths, total, text}: text/regex search with shared " ++
-        "QueryOpts (where, select, order, limit). Pipes via r.qid into read{qid=r.qid} and " ++
-        "edit{qid=r.qid, find=..., with=...}." },
+        "body?:boolean, where?:table, select?:field|field[], group?:string|string[], " ++
+        "agg?:table, order?:string|string[]} -> {rows, count, more, qid, paths, total, text}: " ++
+        "text/regex search with match/captures/named fields, multiline, kinds={\"code\"|" ++
+        "\"comment\"|\"string\"}, exclude, and server-side group/agg pushdown (up to 50k hits; " ++
+        "lower/upper(col), count, count_distinct(col), uniq(col), first(col)). Pipes via r.qid " ++
+        "into read{qid=r.qid} and edit{qid=r.qid, find=..., with=...}." },
     .{ "http", "http{url:string, " ++
         "method?:\"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|\"HEAD\", " ++
         "headers?:table, query?:table, body?:string, json?:any, " ++

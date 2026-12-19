@@ -470,16 +470,17 @@ const READ_SHAPES =
     "= whole definitions.\n";
 /// The grep{} line of both cores.
 const GREP_LINE =
-    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?, where?, select?, " ++
-    "order?, limit?} -> {rows,count,more,qid,paths,total,text} (rows: {path,line,col?,text}): " ++
-    "text/regex search for string literals, comments, TODOs, logs, or non-code (for code defs, " ++
-    "constants, types, refs, callers, imports, or calls, use symbols{} instead). " ++
-    "pattern is RE2 regex by default (\"a|b\" matches either); regex=false is literal (| is " ++
-    "plain); patterns={\"a\",\"b\"} matches any. path = dir or 1 file; glob=\"*.zig\"; " ++
-    "context=N; body=true includes whole definition; no continue (limit<=2000), no offset/full; " ++
-    "where uses :filter ops (match, no between); qid = hit files for read{qid=g.qid}. Zero " ++
-    "hits: rows={}, count=0, total=0 (not an error).\n";
-/// The run{} line of both cores. Kept as 1 line so SHELL_CUTS drops it whole.
+    "- grep{pattern|patterns, path?, glob?, exclude?, regex?=true, extract?, multiline?, kinds?, " ++
+    "context?, body?, where?, select?, group?, agg?, order?, limit?} -> " ++
+    "{rows,count,more,qid,paths,total,text} (rows: {path,line,col?,text,match,cap1?,captures?," ++
+    "end_line?,<named>?}): text/regex search for string literals, comments, TODOs, logs, or " ++
+    "non-code (for code defs, constants, types, refs, callers, imports, or calls, use symbols{} " ++
+    "instead). pattern is RE2+lookaround+(?<k>...) regex by default; regex=false is literal; " ++
+    "patterns={\"a\",\"b\"} matches any. glob=\"*.zig,!*_test.zig\" or exclude=\"*_test.zig\"; " ++
+    "kinds={\"code\"|\"comment\"|\"string\"}; extract=true (all matches/line); multiline=true " ++
+    "(auto on (?s)/\\n); group/agg scans 50k hits (lower/upper(col), count, count_distinct, " ++
+    "uniq, first). context=N; body=true adds whole defs; no continue (limit<=2000), no " ++
+    "offset/full; where uses :filter ops; qid -> read/edit. Zero hits: rows={}, count=0, total=0.\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,state,text,tail,ms,job?} (no .stdout -- use .text/.tail; tail = last 30 lines): " ++
@@ -512,10 +513,10 @@ const LUA_LINE =
     "try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
     "Patterns: grep{}, filter({match=...}), and re.* " ++
     "(re.find(s,pat,init?,flags?)->s,e,caps...|nil, " ++
-    "re.find_all(s,pat,flags?)->list (str/cap1; caps[] if >=2 groups, c[1]=cap1), " ++
-    "re.gsub(s,pat,repl,n?,flags?)->str,count) use regex (RE2 + lookaround) in " ++
-    "[=tag[...]=tag] or [=[...]=]; string.* and count(str, pat) use Lua % patterns (literal: " ++
-    "s:find(\"x\", 1, true), count(s, \"\\n\", true)). Full regex flags: help{load=\"regex\"}.";
+    "re.find_all(s,pat,flags?)->list (str/cap1; caps[] if >=2 groups, c[1]=cap1), named " ++
+    "(?<k>...) -> tbl.k, re.gsub(s,pat,repl,n?,flags?)->str,count) use regex (RE2 + lookaround " ++
+    "+ (?s)/(?<k>...)) in [=tag[...]=tag] or [=[...]=]; string.* and count(str, pat) use Lua % " ++
+    "patterns (literal: s:find(\"x\", 1, true), count(s, \"\\n\", true)). Full regex: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
 const CORE_QUERY =
     "Shared QueryOpts (files, symbols, db; where?, select?, group?, agg?, order?, limit?, " ++
@@ -610,8 +611,8 @@ const DIRECT_SHAPE =
     "Lua %, count(s, lit, true) literal). :count_by(key_or_fn?, top?) -> {{key,count}} desc. " ++
     ":uniq(key_or_fn?), :sum(key_or_fn?), keys(tbl), values(tbl), " ++
     "s:split(sep?=\"\\n\"), :join(sep?=\"\\n\").\n" ++
-    "  Keyed (end chain): :group_by(key_or_fn?) -> {[k]=list}, :index_by(key_or_fn) -> " ++
-    "{[k]=item}, :stats(key_or_fn?) -> {count,sum,min?,max?,avg?}.\n" ++
+    "  Keyed (chain with :entries() -> {{key,value}}): :group_by(key_or_fn?) -> {[k]=list}, " ++
+    ":index_by(key_or_fn) -> {[k]=item}, :stats(key_or_fn?) -> {count,sum,min?,max?,avg?}.\n" ++
     "  Strings: :filter/:take/:split return a line list (use s:sub(1,n) for chars); " ++
     ":count, :trim, :replace, :starts_with, :ends_with, :contains.\n";
 const RECIPE_READS =

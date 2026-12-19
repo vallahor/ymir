@@ -27,10 +27,20 @@ const model_text = @import("../harness/model_text.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
 const surface = @import("surface.zig");
+const file_helpers = @import("file_helpers.zig");
+const unified_edit = @import("unified_edit.zig");
+const SyntaxKind = file_helpers.Kind;
+const TreeClassifier = unified_edit.TreeClassifier;
 const query_session = @import("../runner/query_session.zig");
 
 /// Maximum results returned in a single unified `grep{}` call.
 pub const MAX_RESULTS_CAP: u32 = 2000;
+/// Maximum results scanned internally when aggregating (`group`/`agg`).
+pub const AGG_SCAN_CAP: u32 = 50_000;
+/// Maximum `exclude` glob patterns in one request.
+pub const EXCLUDE_MAX: usize = 32;
+/// Maximum matches extracted from a single line when `extract=true`.
+const LINE_MATCHES_MAX: usize = 1024;
 /// Default max rows in `.content` / `.count` modes when `max` is omitted.
 pub const DEFAULT_MAX_CONTENT: u32 = 100;
 /// Default max rows in `.files` mode when `max` is omitted.
@@ -119,8 +129,31 @@ const RequestField = enum {
     limit,
     context,
     lines,
+    extract,
+    multiline,
+    kinds,
+    exclude,
     expect,
     always,
+};
+
+/// Bitmask of syntax kinds accepted when `kinds={...}` is specified on `grep{}`.
+pub const KindMask = struct {
+    code: bool = true,
+    comment: bool = true,
+    string: bool = true,
+
+    pub fn is_all(self: KindMask) bool {
+        return self.code and self.comment and self.string;
+    }
+
+    pub fn allows(self: KindMask, k: SyntaxKind) bool {
+        return switch (k) {
+            .code => self.code,
+            .comment => self.comment,
+            .string => self.string,
+        };
+    }
 };
 
 /// Inclusive 1-based line range filter (`lines={first, last}`).
@@ -161,6 +194,12 @@ pub const GrepRequest = struct {
     max: ?u32 = null,
     context: u32 = 0,
     lines: ?LineRange = null,
+    extract: bool = false,
+    multiline: ?bool = null,
+    kinds: KindMask = .{},
+    exclude: []const []const u8 = &.{},
+    /// Optional internal cap override (used by `group`/`agg` to scan past `MAX_RESULTS_CAP`).
+    scan_max: ?u32 = null,
     /// Resolves the closed `GrepMode` from the request fields.
     pub fn resolve_mode(self: GrepRequest) GrepMode {
         if (self.patterns.len > 0) return if (self.count) .count else .content;
@@ -229,15 +268,17 @@ pub const ContextLine = struct {
 pub const ContentRow = struct {
     path: []const u8,
     line: u32,
+    end_line: u32 = 0,
     col: u32,
     text: []const u8,
+    match: []const u8 = "",
+    captures: []const ?[]const u8 = &.{},
     symbol: ?[]const u8 = null,
     kind: ?[]const u8 = null,
     /// How the match uses the pattern's word: a definition, a call, a use, and so on.
     role: hit_role.Role,
     before: []const ContextLine = &.{},
     after: []const ContextLine = &.{},
-
     /// The text fields of a row under the names a script reads. `role` and `enclosing` are the
     /// columns of the printed row `{line,role,enclosing,text}` (docs/architecture/model-text.md),
     /// so a script reads a row by the names it sees; `symbol` and `kind` keep their meaning.
@@ -303,7 +344,8 @@ pub const GrepResult = struct {
     truncated: bool,
     text: []const u8,
     groups: []const PatternGroup = &.{},
-
+    group_names: regex.GroupNames = @splat(null),
+    has_named_groups: bool = false,
     /// Registers `unique_paths` and summary text into `VirtualHandleStore` as `qid`.
     pub fn register_handle(
         self: *const GrepResult,
@@ -563,6 +605,72 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                     .last = @intCast(raw_last),
                 };
             },
+            .extract => {
+                if (v != .bool) return fail_type(.extract, .boolean);
+                req.extract = v.bool;
+            },
+            .multiline => {
+                if (v != .bool) return fail_type(.multiline, .boolean);
+                req.multiline = v.bool;
+            },
+            .kinds => {
+                var mask: KindMask = .{ .code = false, .comment = false, .string = false };
+                if (v == .string) {
+                    const k = std.meta.stringToEnum(SyntaxKind, v.string) orelse
+                        return error.InvalidEnum;
+                    switch (k) {
+                        .code => mask.code = true,
+                        .comment => mask.comment = true,
+                        .string => mask.string = true,
+                    }
+                } else if (v == .array) {
+                    const items = v.array.items;
+                    if (items.len == 0) return fail_invalid(.{ .empty_array = .kinds });
+                    for (items, 0..) |item, idx| {
+                        if (item != .string or item.string.len == 0) {
+                            return fail_invalid(.{ .invalid_array_item = .{
+                                .field = .kinds,
+                                .index = idx,
+                            } });
+                        }
+                        const k = std.meta.stringToEnum(SyntaxKind, item.string) orelse
+                            return error.InvalidEnum;
+                        switch (k) {
+                            .code => mask.code = true,
+                            .comment => mask.comment = true,
+                            .string => mask.string = true,
+                        }
+                    }
+                } else return fail_type(.kinds, .array);
+                req.kinds = mask;
+            },
+            .exclude => {
+                if (v == .string) {
+                    if (v.string.len > 0) {
+                        const one = try arena.alloc([]const u8, 1);
+                        one[0] = v.string;
+                        req.exclude = one;
+                    }
+                } else if (v == .array) {
+                    const items = v.array.items;
+                    if (items.len > EXCLUDE_MAX) return fail_invalid(.{ .too_many_items = .{
+                        .field = .exclude,
+                        .max = EXCLUDE_MAX,
+                        .got = items.len,
+                    } });
+                    const list = try arena.alloc([]const u8, items.len);
+                    for (items, 0..) |item, idx| {
+                        if (item != .string or item.string.len == 0) {
+                            return fail_invalid(.{ .invalid_array_item = .{
+                                .field = .exclude,
+                                .index = idx,
+                            } });
+                        }
+                        list[idx] = item.string;
+                    }
+                    req.exclude = list;
+                } else return fail_type(.exclude, .array);
+            },
             .expect, .always => {},
         }
     }
@@ -818,7 +926,10 @@ pub fn execute(
     };
     defer root_dir.close(ctx.io);
 
-    const max_rows = resolve_max_rows(mode, req.max);
+    const max_rows = if (req.scan_max) |cap|
+        @min(cap, AGG_SCAN_CAP)
+    else
+        resolve_max_rows(mode, req.max);
     const out_budget = resolve_output_budget(ctx);
 
     // Pre-validate regex before walking so an invalid explicit regex fails fast on empty trees.
@@ -889,12 +1000,17 @@ pub fn execute(
             .content => content: {
                 const pattern = effective_req.pattern.?;
                 const matcher = try matcher_of(arena, pattern, effective_req.regex);
-                break :content try run_content_mode(
+                const use_fff = !resolve_multiline(effective_req, pattern);
+                const filtered_cands = if (use_fff)
+                    try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ignore_case)
+                else
+                    candidates;
+                var res = try run_content_mode(
                     arena,
                     scratch_gpa,
                     ctx,
                     root_dir,
-                    try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ignore_case),
+                    filtered_cands,
                     effective_req,
                     matcher,
                     ignore_case,
@@ -902,6 +1018,19 @@ pub fn execute(
                     max_rows,
                     out_budget,
                 );
+                if (effective_req.regex) {
+                    const ic_flag: []const u8 = if (ignore_case) "i" else "";
+                    if (regex.extract_group_names(
+                        scratch_gpa,
+                        pattern,
+                        ic_flag,
+                        .{ .hash_comments = false },
+                    )) |gm| {
+                        res.group_names = gm.names;
+                        res.has_named_groups = gm.has_named;
+                    } else |_| {}
+                }
+                break :content res;
             },
             .count => count: {
                 const pattern = effective_req.pattern.?;
@@ -1021,7 +1150,7 @@ fn collect_candidates_single(
                 return error.IoError;
             };
             f.close(ctx.io);
-            if (!matches_filters(norm_base, req.glob, req.ext)) {
+            if (!matches_filters(norm_base, req.glob, req.ext, req.exclude)) {
                 break :blk &[_]CandidateFile{};
             }
             const one = try arena.alloc(CandidateFile, 1);
@@ -1355,14 +1484,61 @@ fn relative_depth(base: []const u8, rel_path: []const u8) u32 {
     return depth;
 }
 
-fn matches_filters(rel_path: []const u8, glob_opt: ?[]const u8, ext_opt: ?[]const u8) bool {
+/// Matches `rel_path` against `ext`, `glob` (supporting comma-separated includes and `!excludes`
+/// outside `{a,b}` brace groups), and explicit `exclude` patterns.
+fn matches_filters(
+    rel_path: []const u8,
+    glob_opt: ?[]const u8,
+    ext_opt: ?[]const u8,
+    exclude_list: []const []const u8,
+) bool {
     if (ext_opt) |ext_pat| {
         if (ext_pat.len > 0 and !glob_util.extension_matches(rel_path, ext_pat)) return false;
     }
+    for (exclude_list) |ex| {
+        if (ex.len > 0 and repo_query.glob_match(ex, rel_path)) return false;
+    }
     if (glob_opt) |glob_pat| {
-        if (glob_pat.len > 0 and !repo_query.glob_match(glob_pat, rel_path)) return false;
+        if (glob_pat.len > 0) {
+            if (!matches_glob_expr(glob_pat, rel_path)) return false;
+        }
     }
     return true;
+}
+
+/// Evaluates `glob_pat`, splitting on top-level commas (outside `{...}`).
+/// Parts starting with `!` are exclusions; remaining parts are positive alternatives.
+fn matches_glob_expr(glob_pat: []const u8, rel_path: []const u8) bool {
+    var has_positive = false;
+    var matched_positive = false;
+    var brace_depth: u32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= glob_pat.len) : (i += 1) {
+        if (i < glob_pat.len) {
+            if (glob_pat[i] == '{') {
+                brace_depth += 1;
+                continue;
+            }
+            if (glob_pat[i] == '}') {
+                brace_depth -|= 1;
+                continue;
+            }
+            if (glob_pat[i] != ',' or brace_depth > 0) continue;
+        }
+        const raw = std.mem.trim(u8, glob_pat[start..i], " \t");
+        start = i + 1;
+        if (raw.len == 0) continue;
+        if (raw[0] == '!') {
+            if (raw.len > 1 and repo_query.glob_match(raw[1..], rel_path)) return false;
+        } else {
+            has_positive = true;
+            if (!matched_positive and repo_query.glob_match(raw, rel_path)) {
+                matched_positive = true;
+            }
+        }
+    }
+    return !has_positive or matched_positive;
 }
 
 fn discover_files(
@@ -1415,7 +1591,7 @@ fn try_fff_discover(
         if (req.depth) |max_depth| {
             if (relative_depth(norm_base, rel) > max_depth) continue;
         }
-        if (!matches_filters(rel, req.glob, req.ext)) continue;
+        if (!matches_filters(rel, req.glob, req.ext, req.exclude)) continue;
         try out.append(arena, .{ .rel_path = rel, .size = hit.size });
     }
     std.mem.sortUnstable(CandidateFile, out.items, {}, candidate_less);
@@ -1667,7 +1843,7 @@ fn walk_dir(
                 }
                 try child_dirs.append(arena, child_rel);
             } else if (entry.kind == .file) {
-                if (!matches_filters(child_rel, req.glob, req.ext)) continue;
+                if (!matches_filters(child_rel, req.glob, req.ext, req.exclude)) continue;
                 const file_size: u64 = if (req.resolve_mode() == .files)
                     (dir.statFile(ctx.io, entry.name, .{}) catch continue).size
                 else
@@ -1780,6 +1956,7 @@ const RawContentHit = struct {
     line: u32,
     col: u32,
     text: []const u8,
+    match: []const u8,
     before: []const ContextLine,
     after: []const ContextLine,
 };
@@ -1918,10 +2095,14 @@ fn scan_content_shard_inner(
                     )
                 else
                     &[_]ContextLine{};
+                const m_start = @min(hit.line_text.len, @as(usize, hit.col - 1));
+                const m_end = @min(hit.line_text.len, m_start + hit.match_len);
+                const dup_text = try keep.dupe(u8, hit.line_text);
                 try file_raw.append(keep, .{
                     .line = line_num,
                     .col = hit.col,
-                    .text = try keep.dupe(u8, hit.line_text),
+                    .text = dup_text,
+                    .match = dup_text[m_start..m_end],
                     .before = before,
                     .after = after,
                 });
@@ -1938,13 +2119,14 @@ fn scan_content_shard_inner(
                 const line_text = lines[idx];
                 if ((idx & 255) == 0) try check_limits(ctx);
                 defer _ = match_arena_state.reset(.retain_capacity);
-                const col = (try match_line(
+                const hit_opt = try match_line_first(
                     match_arena_state.allocator(),
                     line_text,
                     matcher,
                     ignore_case,
                     &local_cache,
-                )) orelse continue;
+                );
+                const lm = hit_opt orelse continue;
                 file_hits_count +|= 1;
                 if (collected_hits >= max_rows) continue;
                 collected_hits += 1;
@@ -1956,10 +2138,14 @@ fn scan_content_shard_inner(
                     try collect_context(keep, lines, idx, ctx_lines, false)
                 else
                     &[_]ContextLine{};
+                const dup_text = try keep.dupe(u8, line_text);
+                const m_start = @min(dup_text.len, @as(usize, lm.col - 1));
+                const m_end = @min(dup_text.len, m_start + lm.match.len);
                 try file_raw.append(keep, .{
                     .line = @intCast(idx + 1),
-                    .col = col,
-                    .text = try keep.dupe(u8, line_text),
+                    .col = lm.col,
+                    .text = dup_text,
+                    .match = dup_text[m_start..m_end],
                     .before = before,
                     .after = after,
                 });
@@ -2107,11 +2293,15 @@ fn run_content_mode_parallel(
                     sym_name orelse "",
                     h.line,
                 );
+                const dup_text = try arena.dupe(u8, h.text);
+                const m_start = @min(dup_text.len, @as(usize, h.col - 1));
+                const m_end = @min(dup_text.len, m_start + h.match.len);
                 try rows.append(arena, .{
                     .path = fm.rel_path,
                     .line = h.line,
                     .col = h.col,
-                    .text = try arena.dupe(u8, h.text),
+                    .text = dup_text,
+                    .match = dup_text[m_start..m_end],
                     .symbol = sym_name,
                     .kind = sym_kind,
                     .role = role,
@@ -2159,7 +2349,24 @@ fn run_content_mode(
     const pattern = req.pattern.?;
     const ctx_lines = @min(req.context, CONTEXT_MAX);
     const line_range = req.lines;
-    if (candidates.len >= PARALLEL_FILES_MIN) {
+    if (resolve_multiline(req, pattern)) {
+        return run_multiline_mode(
+            arena,
+            scratch_gpa,
+            ctx,
+            root_dir,
+            candidates,
+            req,
+            ignore_case,
+            regex_cache,
+            max_rows,
+            out_budget,
+        );
+    }
+    const has_captures = req.regex and pattern_has_capture_group(pattern);
+    if (!req.extract and req.kinds.is_all() and !has_captures and
+        candidates.len >= PARALLEL_FILES_MIN)
+    {
         return run_content_mode_parallel(
             arena,
             scratch_gpa,
@@ -2196,8 +2403,11 @@ fn run_content_mode(
             }) orelse continue;
         var entries_opt: ?[]const read_defs.Entry = null;
         var defs_computed = false;
+        var classifier: TreeClassifier = .{};
+        var tree_built = false;
+        defer classifier.deinit();
 
-        if (matcher.can_scan_file()) {
+        if (!req.extract and req.kinds.is_all() and !has_captures and matcher.can_scan_file()) {
             var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
             var line_num: u32 = 1;
             var counted_to: usize = 0;
@@ -2213,17 +2423,14 @@ fn run_content_mode(
                 if (!seen.found_existing) {
                     try unique.append(arena, cand.rel_path);
                 }
-
                 if (rows.items.len >= max_rows) {
                     truncated = true;
                     continue;
                 }
-
                 if (!defs_computed) {
                     defs_computed = true;
                     entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
                 }
-
                 var sym_name: ?[]const u8 = null;
                 var sym_kind: ?[]const u8 = null;
                 const entries = entries_opt orelse &.{};
@@ -2240,7 +2447,6 @@ fn run_content_mode(
                     sym_name orelse "",
                     line_num,
                 );
-
                 const before = if (ctx_lines > 0)
                     try collect_context_around(
                         arena,
@@ -2265,12 +2471,15 @@ fn run_content_mode(
                     )
                 else
                     &[_]ContextLine{};
-
+                const dup_text = try arena.dupe(u8, hit.line_text);
+                const m_start = @min(dup_text.len, @as(usize, hit.col - 1));
+                const m_end = @min(dup_text.len, m_start + hit.match_len);
                 try rows.append(arena, .{
                     .path = cand.rel_path,
                     .line = line_num,
                     .col = hit.col,
-                    .text = try arena.dupe(u8, hit.line_text),
+                    .text = dup_text,
+                    .match = dup_text[m_start..m_end],
                     .symbol = sym_name,
                     .kind = sym_kind,
                     .role = role,
@@ -2281,86 +2490,103 @@ fn run_content_mode(
             continue;
         }
 
-        // A file with none of the literals has no matching line: skip the split and the lines.
         if (!matcher.may_match(bytes, ignore_case)) continue;
-
         const lines = try line_finder.split_lines(file_arena, bytes);
         const start_idx: usize = if (line_range) |r|
             @min(lines.len, @as(usize, r.first - 1))
         else
             0;
         const end_idx: usize = if (line_range) |r| @min(lines.len, @as(usize, r.last)) else lines.len;
-
         for (start_idx..end_idx) |idx| {
             const line_text = lines[idx];
             if ((idx & 255) == 0) try check_limits(ctx);
             defer _ = match_arena_state.reset(.retain_capacity);
-            const col_opt = try match_line(
+            var line_matches: std.ArrayList(LineMatch) = .empty;
+            try match_line_rich(
                 match_arena_state.allocator(),
                 line_text,
                 matcher,
                 ignore_case,
                 regex_cache,
+                req.extract,
+                &line_matches,
             );
-            const col = col_opt orelse continue;
-
-            total_hits +|= 1;
-            const seen = try seen_paths.getOrPut(arena, cand.rel_path);
-            if (!seen.found_existing) {
-                try unique.append(arena, cand.rel_path);
-            }
-
-            if (rows.items.len >= max_rows) {
-                truncated = true;
-                continue;
-            }
-
-            if (!defs_computed) {
-                defs_computed = true;
-                entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
-            }
+            if (line_matches.items.len == 0) continue;
 
             const line_num: u32 = @intCast(idx + 1);
-            var sym_name: ?[]const u8 = null;
-            var sym_kind: ?[]const u8 = null;
-            const entries = entries_opt orelse &.{};
-            if (read_defs.innermost(entries, line_num, false)) |enc| {
-                sym_name = try arena.dupe(u8, enc.name);
-                sym_kind = @tagName(enc.kind);
+            const line_byte_off: usize = if (line_text.len > 0)
+                @intFromPtr(line_text.ptr) - @intFromPtr(bytes.ptr)
+            else
+                0;
+            if (!req.kinds.is_all() and !tree_built) {
+                tree_built = true;
+                classifier = TreeClassifier.init(cand.rel_path, bytes);
             }
-            assert(col >= 1);
-            const role = hit_role.of(
-                cand.rel_path,
-                line_text,
-                col - 1,
-                entries,
-                sym_name orelse "",
-                line_num,
-            );
 
-            const before = if (ctx_lines > 0)
-                try collect_context(arena, lines, idx, ctx_lines, true)
-            else
-                &[_]ContextLine{};
-            const after = if (ctx_lines > 0)
-                try collect_context(arena, lines, idx, ctx_lines, false)
-            else
-                &[_]ContextLine{};
+            for (line_matches.items) |lm| {
+                if (!defs_computed) {
+                    defs_computed = true;
+                    entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
+                }
+                var sym_name: ?[]const u8 = null;
+                var sym_kind: ?[]const u8 = null;
+                const entries = entries_opt orelse &.{};
+                if (read_defs.innermost(entries, line_num, false)) |enc| {
+                    sym_name = try arena.dupe(u8, enc.name);
+                    sym_kind = @tagName(enc.kind);
+                }
+                assert(lm.col >= 1);
+                const role = hit_role.of(
+                    cand.rel_path,
+                    line_text,
+                    lm.col - 1,
+                    entries,
+                    sym_name orelse "",
+                    line_num,
+                );
+                if (!req.kinds.is_all()) {
+                    const syntax_kind = classifier.classify(line_byte_off + (lm.col - 1)) orelse
+                        role_to_syntax_kind(role);
+                    if (!req.kinds.allows(syntax_kind)) continue;
+                }
 
-            try rows.append(arena, .{
-                .path = cand.rel_path,
-                .line = line_num,
-                .col = col,
-                .text = try arena.dupe(u8, line_text),
-                .symbol = sym_name,
-                .kind = sym_kind,
-                .role = role,
-                .before = before,
-                .after = after,
-            });
+                total_hits +|= 1;
+                const seen = try seen_paths.getOrPut(arena, cand.rel_path);
+                if (!seen.found_existing) {
+                    try unique.append(arena, cand.rel_path);
+                }
+                if (rows.items.len >= max_rows) {
+                    truncated = true;
+                    continue;
+                }
+                const before = if (ctx_lines > 0)
+                    try collect_context(arena, lines, idx, ctx_lines, true)
+                else
+                    &[_]ContextLine{};
+                const after = if (ctx_lines > 0)
+                    try collect_context(arena, lines, idx, ctx_lines, false)
+                else
+                    &[_]ContextLine{};
+                const dup_text = try arena.dupe(u8, line_text);
+                const m_start = @min(dup_text.len, @as(usize, lm.col - 1));
+                const m_end = @min(dup_text.len, m_start + lm.match.len);
+                const dup_caps = try dupe_captures(arena, lm.captures);
+                try rows.append(arena, .{
+                    .path = cand.rel_path,
+                    .line = line_num,
+                    .col = lm.col,
+                    .text = dup_text,
+                    .match = dup_text[m_start..m_end],
+                    .captures = dup_caps,
+                    .symbol = sym_name,
+                    .kind = sym_kind,
+                    .role = role,
+                    .before = before,
+                    .after = after,
+                });
+            }
         }
     }
-
     const text = try format_content_text(
         arena,
         pattern,
@@ -2801,6 +3027,7 @@ const FileLiteralHit = struct {
     raw_end: usize,
     line_text: []const u8,
     col: u32,
+    match_len: usize,
 };
 
 /// Whole-file literal scanner: searches `bytes` directly with `find_literal` and splits out only
@@ -2821,14 +3048,20 @@ const FileLiteralScanner = struct {
 
     fn next(self: *FileLiteralScanner) ?FileLiteralHit {
         if (self.pos > self.bytes.len) return null;
+        var match_len: usize = 0;
         const hit_abs: usize = switch (self.matcher) {
             .literal => |lit| blk: {
                 const rel = find_literal(self.bytes[self.pos..], lit, self.ignore_case) orelse
                     return null;
+                match_len = lit.len;
                 break :blk self.pos + rel;
             },
-            .word => |lit| find_word(self.bytes, self.pos, lit, self.ignore_case) orelse
-                return null,
+            .word => |lit| blk: {
+                const at = find_word(self.bytes, self.pos, lit, self.ignore_case) orelse
+                    return null;
+                match_len = lit.len;
+                break :blk at;
+            },
             .literals => |lits| blk: {
                 if (!self.initialized) {
                     self.initialized = true;
@@ -2837,6 +3070,7 @@ const FileLiteralScanner = struct {
                     }
                 }
                 var best: ?usize = null;
+                var best_len: usize = 0;
                 for (lits, 0..) |lit, i| {
                     if (self.next_hits[i]) |cached| {
                         if (cached < self.pos) {
@@ -2848,9 +3082,13 @@ const FileLiteralScanner = struct {
                         }
                     }
                     if (self.next_hits[i]) |at| {
-                        if (best == null or at < best.?) best = at;
+                        if (best == null or at < best.?) {
+                            best = at;
+                            best_len = lit.len;
+                        }
                     }
                 }
+                match_len = best_len;
                 break :blk best orelse return null;
             },
             .regex => unreachable,
@@ -2870,6 +3108,7 @@ const FileLiteralScanner = struct {
             .raw_end = raw_end,
             .line_text = line_text,
             .col = @intCast((hit_abs - line_start) + 1),
+            .match_len = match_len,
         };
     }
 };
@@ -3067,6 +3306,65 @@ fn find_literal(haystack: []const u8, literal: []const u8, ignore_case: bool) ?u
     return null;
 }
 
+const LineMatch = struct {
+    col: u32,
+    match: []const u8,
+    captures: []const ?[]const u8 = &.{},
+};
+
+fn role_to_syntax_kind(role: hit_role.Role) SyntaxKind {
+    return switch (role) {
+        .comment => .comment,
+        .string => .string,
+        .def, .call, .ref, .@"test" => .code,
+    };
+}
+
+fn dupe_captures(
+    arena: Allocator,
+    src: []const ?[]const u8,
+) Allocator.Error![]const ?[]const u8 {
+    if (src.len == 0) return &.{};
+    const out = try arena.alloc(?[]const u8, src.len);
+    for (src, 0..) |item, i| {
+        out[i] = if (item) |s| try arena.dupe(u8, s) else null;
+    }
+    return out;
+}
+
+/// True when `pattern` contains a capturing group `(...)`, `(?<name>...)`, or `(?P<name>...)`.
+fn pattern_has_capture_group(pattern: []const u8) bool {
+    var in_class = false;
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        const b = pattern[i];
+        if (b == '\\') {
+            i += 1;
+            continue;
+        }
+        if (in_class) {
+            if (b == ']') in_class = false;
+            continue;
+        }
+        if (b == '[') {
+            in_class = true;
+            continue;
+        }
+        if (b == '(') {
+            if (i + 1 >= pattern.len or pattern[i + 1] != '?') return true;
+            if (i + 2 < pattern.len and pattern[i + 2] == '<' and
+                i + 3 < pattern.len and pattern[i + 3] != '=' and pattern[i + 3] != '!')
+            {
+                return true;
+            }
+            if (i + 3 < pattern.len and pattern[i + 2] == 'P' and pattern[i + 3] == '<') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn match_line(
     arena: Allocator,
     line_text: []const u8,
@@ -3074,40 +3372,102 @@ fn match_line(
     ignore_case: bool,
     cache: *regex.Cache,
 ) GrepError!?u32 {
-    const pattern = switch (matcher) {
+    const lm = (try match_line_first(arena, line_text, matcher, ignore_case, cache)) orelse
+        return null;
+    return lm.col;
+}
+
+fn match_line_first(
+    arena: Allocator,
+    line_text: []const u8,
+    matcher: Matcher,
+    ignore_case: bool,
+    cache: *regex.Cache,
+) GrepError!?LineMatch {
+    var one: std.ArrayList(LineMatch) = .empty;
+    try match_line_rich(arena, line_text, matcher, ignore_case, cache, false, &one);
+    if (one.items.len == 0) return null;
+    return one.items[0];
+}
+
+fn match_line_rich(
+    arena: Allocator,
+    line_text: []const u8,
+    matcher: Matcher,
+    ignore_case: bool,
+    cache: *regex.Cache,
+    all_matches: bool,
+    out: *std.ArrayList(LineMatch),
+) GrepError!void {
+    const pattern: []const u8 = switch (matcher) {
         .literal => |literal| {
-            const pos = find_literal(line_text, literal, ignore_case) orelse return null;
-            return @intCast(pos + 1);
+            var pos: usize = 0;
+            while (pos <= line_text.len and out.items.len < LINE_MATCHES_MAX) {
+                const rel = find_literal(line_text[pos..], literal, ignore_case) orelse break;
+                const at = pos + rel;
+                try out.append(arena, .{
+                    .col = @intCast(at + 1),
+                    .match = line_text[at .. at + literal.len],
+                });
+                if (!all_matches) break;
+                pos = at + @max(literal.len, 1);
+            }
+            return;
         },
         .word => |literal| {
-            const pos = find_word(line_text, 0, literal, ignore_case) orelse return null;
-            return @intCast(pos + 1);
-        },
-        // The leftmost start of any alternative, as the regex gives.
-        .literals => |literals| {
-            var first: ?usize = null;
-            for (literals) |literal| {
-                const pos = find_literal(line_text, literal, ignore_case) orelse continue;
-                if (first == null or pos < first.?) first = pos;
+            var pos: usize = 0;
+            while (pos <= line_text.len and out.items.len < LINE_MATCHES_MAX) {
+                const at = find_word(line_text, pos, literal, ignore_case) orelse break;
+                try out.append(arena, .{
+                    .col = @intCast(at + 1),
+                    .match = line_text[at .. at + literal.len],
+                });
+                if (!all_matches) break;
+                pos = at + @max(literal.len, 1);
             }
-            return if (first) |pos| @intCast(pos + 1) else null;
+            return;
+        },
+        .literals => |literals| {
+            var pos: usize = 0;
+            while (pos <= line_text.len and out.items.len < LINE_MATCHES_MAX) {
+                var best: ?usize = null;
+                var best_len: usize = 0;
+                for (literals) |literal| {
+                    const rel = find_literal(line_text[pos..], literal, ignore_case) orelse
+                        continue;
+                    const at = pos + rel;
+                    if (best == null or at < best.?) {
+                        best = at;
+                        best_len = literal.len;
+                    }
+                }
+                const at = best orelse break;
+                try out.append(arena, .{
+                    .col = @intCast(at + 1),
+                    .match = line_text[at .. at + best_len],
+                });
+                if (!all_matches) break;
+                pos = at + @max(best_len, 1);
+            }
+            return;
         },
         .regex => |r| blk: {
             if (r.prefilter.len > 0 and find_literal(line_text, r.prefilter, ignore_case) == null) {
-                return null;
+                return;
             }
             break :blk r.pattern;
         },
     };
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
-    _ = regex.exec_cached_options(
+    const max_m: usize = if (all_matches) LINE_MATCHES_MAX else 1;
+    const groups = regex.exec_cached_options(
         arena,
         line_text,
         pattern,
         if (ignore_case) "i" else "",
         0,
-        1,
+        max_m,
         &offsets,
         false,
         regex.INTS_MAX,
@@ -3118,15 +3478,298 @@ fn match_line(
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooLong,
         error.UnknownFlag,
-        error.PosixClass,
+        error.Backreference,
         error.NestTooDeep,
         error.ProgramTooBig,
         error.BadRegex,
         => return error.InvalidRegex,
-        else => return null,
+        else => return,
     };
-    if (offsets.items.len == 0 or offsets.items[0] < 0) return null;
-    return @intCast(offsets.items[0] + 1);
+    if (groups == 0 or offsets.items.len < 2 * groups) return;
+    const stride = 2 * groups;
+    const match_count = offsets.items.len / stride;
+    for (0..match_count) |mi| {
+        const base = mi * stride;
+        const a = offsets.items[base];
+        const b = offsets.items[base + 1];
+        if (a < 0 or b < a or b > line_text.len) continue;
+        const au: usize = @intCast(a);
+        const bu: usize = @intCast(b);
+        var caps: []const ?[]const u8 = &.{};
+        if (groups > 1) {
+            const arr = try arena.alloc(?[]const u8, groups - 1);
+            for (1..groups) |g| {
+                const ga = offsets.items[base + 2 * g];
+                const gb = offsets.items[base + 2 * g + 1];
+                if (ga >= 0 and gb >= ga and gb <= line_text.len) {
+                    arr[g - 1] = line_text[@intCast(ga)..@intCast(gb)];
+                } else {
+                    arr[g - 1] = null;
+                }
+            }
+            caps = arr;
+        }
+        try out.append(arena, .{
+            .col = @intCast(au + 1),
+            .match = line_text[au..bu],
+            .captures = caps,
+        });
+    }
+}
+
+/// True when `pattern` contains an unescaped `\n` outside `[...]` character classes.
+/// Ignores `[^\n]` and literal `\\n` so single-line searches are never silently switched.
+fn pattern_has_unescaped_newline(pattern: []const u8) bool {
+    var in_class = false;
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        const b = pattern[i];
+        if (b == '\\') {
+            if (i + 1 < pattern.len) {
+                if (!in_class and pattern[i + 1] == 'n') return true;
+                i += 1;
+            }
+            continue;
+        }
+        if (in_class) {
+            if (b == ']') in_class = false;
+            continue;
+        }
+        if (b == '[') in_class = true;
+    }
+    return false;
+}
+
+fn resolve_multiline(req: GrepRequest, pattern: []const u8) bool {
+    if (req.multiline) |explicit| return explicit;
+    return req.regex and (regex.requests_dotall(pattern) or pattern_has_unescaped_newline(pattern));
+}
+
+/// Whole-file multiline content search (`multiline=true`, or auto-enabled for `(?s)` / `\n`).
+fn run_multiline_mode(
+    arena: Allocator,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    req: GrepRequest,
+    ignore_case: bool,
+    regex_cache: *regex.Cache,
+    max_rows: u32,
+    out_budget: usize,
+) GrepError!GrepResult {
+    const pattern = req.pattern.?;
+    const ctx_lines = @min(req.context, CONTEXT_MAX);
+    const line_range = req.lines;
+    var rows: std.ArrayList(ContentRow) = .empty;
+    var unique: std.ArrayList([]const u8) = .empty;
+    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var total_hits: u32 = 0;
+    var truncated = false;
+    var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer file_arena_state.deinit();
+
+    for (candidates) |cand| {
+        defer _ = file_arena_state.reset(.retain_capacity);
+        const file_arena = file_arena_state.allocator();
+        try check_limits(ctx);
+        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => continue,
+            }) orelse continue;
+        if (bytes.len == 0) continue;
+
+        var offsets: std.ArrayList(i64) = .empty;
+        defer offsets.deinit(file_arena);
+        var groups: usize = 1;
+        if (req.regex) {
+            groups = regex.exec_cached_options(
+                file_arena,
+                bytes,
+                pattern,
+                if (ignore_case) "i" else "",
+                0,
+                @min(@as(usize, max_rows) + 1, regex.MATCHES_MAX),
+                &offsets,
+                false,
+                regex.INTS_MAX,
+                -1,
+                regex_cache,
+                .{ .hash_comments = false, .dotall = false },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PatternTooLong,
+                error.UnknownFlag,
+                error.Backreference,
+                error.NestTooDeep,
+                error.ProgramTooBig,
+                error.BadRegex,
+                => return error.InvalidRegex,
+                else => continue,
+            };
+        } else {
+            var pos: usize = 0;
+            while (pos <= bytes.len and offsets.items.len / 2 < max_rows + 1) {
+                const rel = find_literal(bytes[pos..], pattern, ignore_case) orelse break;
+                const at = pos + rel;
+                try offsets.append(file_arena, @intCast(at));
+                try offsets.append(file_arena, @intCast(at + pattern.len));
+                pos = at + @max(pattern.len, 1);
+            }
+        }
+        if (groups == 0 or offsets.items.len < 2 * groups) continue;
+        const stride = 2 * groups;
+        const match_count = offsets.items.len / stride;
+
+        var entries_opt: ?[]const read_defs.Entry = null;
+        var defs_computed = false;
+        var classifier: TreeClassifier = .{};
+        var tree_built = false;
+        defer classifier.deinit();
+
+        var cur_line: u32 = 1;
+        var cur_off: usize = 0;
+        for (0..match_count) |mi| {
+            const base = mi * stride;
+            const a = offsets.items[base];
+            const b = offsets.items[base + 1];
+            if (a < 0 or b < a or b > bytes.len) continue;
+            const au: usize = @intCast(a);
+            const bu: usize = @intCast(b);
+            if (au >= cur_off) {
+                cur_line += @intCast(std.mem.count(u8, bytes[cur_off..au], "\n"));
+                cur_off = au;
+            }
+            const start_line = cur_line;
+            const span_nls: u32 = @intCast(std.mem.count(u8, bytes[au..bu], "\n"));
+            const end_line = start_line + span_nls;
+            if (line_range) |range| {
+                if (start_line < range.first) continue;
+                if (start_line > range.last) break;
+            }
+            const line_start = if (std.mem.findScalarLast(u8, bytes[0..au], '\n')) |nl|
+                nl + 1
+            else
+                0;
+            const raw_end = if (std.mem.findScalar(u8, bytes[au..], '\n')) |rel|
+                au + rel
+            else
+                bytes.len;
+            const line_text = std.mem.trimEnd(u8, bytes[line_start..raw_end], "\r");
+            const col: u32 = @intCast((au - line_start) + 1);
+
+            if (!defs_computed) {
+                defs_computed = true;
+                entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
+            }
+            var sym_name: ?[]const u8 = null;
+            var sym_kind: ?[]const u8 = null;
+            const entries = entries_opt orelse &.{};
+            if (read_defs.innermost(entries, start_line, false)) |enc| {
+                sym_name = try arena.dupe(u8, enc.name);
+                sym_kind = @tagName(enc.kind);
+            }
+            const role = hit_role.of(
+                cand.rel_path,
+                line_text,
+                col - 1,
+                entries,
+                sym_name orelse "",
+                start_line,
+            );
+            if (!req.kinds.is_all()) {
+                if (!tree_built) {
+                    tree_built = true;
+                    classifier = TreeClassifier.init(cand.rel_path, bytes);
+                }
+                const syntax_kind = classifier.classify(au) orelse role_to_syntax_kind(role);
+                if (!req.kinds.allows(syntax_kind)) continue;
+            }
+
+            total_hits +|= 1;
+            const seen = try seen_paths.getOrPut(arena, cand.rel_path);
+            if (!seen.found_existing) {
+                try unique.append(arena, cand.rel_path);
+            }
+            if (rows.items.len >= max_rows) {
+                truncated = true;
+                continue;
+            }
+            var caps: []const ?[]const u8 = &.{};
+            if (groups > 1) {
+                const arr = try arena.alloc(?[]const u8, groups - 1);
+                for (1..groups) |g| {
+                    const ga = offsets.items[base + 2 * g];
+                    const gb = offsets.items[base + 2 * g + 1];
+                    if (ga >= 0 and gb >= ga and gb <= bytes.len) {
+                        arr[g - 1] = try arena.dupe(u8, bytes[@intCast(ga)..@intCast(gb)]);
+                    } else {
+                        arr[g - 1] = null;
+                    }
+                }
+                caps = arr;
+            }
+            const before = if (ctx_lines > 0)
+                try collect_context_around(
+                    arena,
+                    bytes,
+                    line_start,
+                    raw_end,
+                    start_line,
+                    ctx_lines,
+                    true,
+                )
+            else
+                &[_]ContextLine{};
+            const after = if (ctx_lines > 0)
+                try collect_context_around(
+                    arena,
+                    bytes,
+                    line_start,
+                    raw_end,
+                    start_line,
+                    ctx_lines,
+                    false,
+                )
+            else
+                &[_]ContextLine{};
+            try rows.append(arena, .{
+                .path = cand.rel_path,
+                .line = start_line,
+                .end_line = if (end_line > start_line) end_line else 0,
+                .col = col,
+                .text = try arena.dupe(u8, line_text),
+                .match = try arena.dupe(u8, bytes[au..bu]),
+                .captures = caps,
+                .symbol = sym_name,
+                .kind = sym_kind,
+                .role = role,
+                .before = before,
+                .after = after,
+            });
+        }
+    }
+
+    const text = try format_content_text(
+        arena,
+        pattern,
+        rows.items,
+        total_hits,
+        unique.items.len,
+        ctx_lines,
+        out_budget,
+        &truncated,
+    );
+    return .{
+        .mode = .content,
+        .rows = .{ .content = rows.items },
+        .unique_paths = unique.items,
+        .total = total_hits,
+        .truncated = truncated,
+        .text = text,
+    };
 }
 
 fn extract_entries(
@@ -4944,4 +5587,103 @@ test "unified_grep: literal hash in regex, mistake hints, and lines={first, last
     try testing.expectError(error.InvalidRegex, execute(arena, &ctx, bad_braces));
     const err_msg = try format_error(arena, error.InvalidRegex, "doc.md");
     try testing.expect(std.mem.find(u8, err_msg, "escape literal braces") != null);
+}
+
+test "unified_grep: match, captures, extract, multiline, kinds, and exclude" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "a.zig",
+        .data =
+        \\pub fn load(
+        \\    gpa: Allocator,
+        \\) !void {
+        \\    if (x) return error.Alpha; // return error.InComment
+        \\    const s = "return error.InString";
+        \\    return error.Beta;
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "a_test.zig",
+        .data = "fn t() !void { return error.InTest; }\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "init.lua",
+        .data = "vim.api.nvim_buf_set_lines(0); vim.fn.expand('%'); vim.api.nvim_buf_set_lines(1)\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root };
+
+    // 1. kinds={"code"} + exclude="*_test.zig" + named capture `(?<err>\w+)`.
+    const r1 = try parse_request_json(
+        arena,
+        "{\"pattern\":\"return error\\\\.(?<err>\\\\w+)\",\"glob\":\"*.zig\"," ++
+            "\"exclude\":\"*_test.zig\",\"kinds\":[\"code\"]}",
+    );
+    const res1 = try execute(arena, &ctx, r1);
+    try testing.expectEqual(@as(u32, 2), res1.total);
+    try testing.expect(res1.has_named_groups);
+    try testing.expectEqualStrings("err", res1.group_names[1].?);
+    try testing.expectEqualStrings("Alpha", res1.rows.content[0].captures[0].?);
+    try testing.expectEqualStrings("Beta", res1.rows.content[1].captures[0].?);
+
+    // 2. extract=true emits all matches on a single line.
+    const r2 = try parse_request_json(
+        arena,
+        "{\"pattern\":\"\\\\b(?<fn>vim\\\\.[a-zA-Z0-9_.]+)\\\\s*\\\\(\",\"glob\":\"*.lua\",\"extract\":true}",
+    );
+    const res2 = try execute(arena, &ctx, r2);
+    try testing.expectEqual(@as(u32, 3), res2.total);
+    try testing.expectEqualStrings("vim.api.nvim_buf_set_lines", res2.rows.content[0].captures[0].?);
+    try testing.expectEqualStrings("vim.fn.expand", res2.rows.content[1].captures[0].?);
+    try testing.expectEqualStrings("vim.api.nvim_buf_set_lines", res2.rows.content[2].captures[0].?);
+
+    // 3. multiline=true with (?s) matches multi-line Zig signature and sets end_line.
+    const r3 = try parse_request_json(
+        arena,
+        "{\"pattern\":\"(?s)pub fn (?<name>\\\\w+)\\\\([^{]*?Allocator[^{]*?\\\\)\\\\s*!\"," ++
+            "\"glob\":\"*.zig,!*_test.zig\",\"multiline\":true}",
+    );
+    const res3 = try execute(arena, &ctx, r3);
+    try testing.expectEqual(@as(u32, 1), res3.total);
+    try testing.expectEqual(@as(u32, 1), res3.rows.content[0].line);
+    try testing.expectEqual(@as(u32, 3), res3.rows.content[0].end_line);
+    try testing.expectEqualStrings("load", res3.rows.content[0].captures[0].?);
+}
+
+test "unified_grep: match_line_rich resets match arena safely across lines" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Build a file with long lines that force match_arena_state to allocate
+    // overflow chunks and free them via reset(.retain_capacity) between lines.
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..8) |i| {
+        try buf.appendSlice(arena, "prefix_");
+        for (0..600) |_| try buf.appendSlice(arena, "abcdef0123456789 ");
+        try buf.appendSlice(arena, if (i % 2 == 0) "target(alpha)\n" else "target(beta)\n");
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.zig", .data = buf.items });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root };
+
+    const req = try parse_request_json(
+        arena,
+        "{\"pattern\":\"target\\\\((?<arg>\\\\w+)\\\\)\",\"glob\":\"*.zig\",\"extract\":true}",
+    );
+    const res = try execute(arena, &ctx, req);
+    try testing.expectEqual(@as(u32, 8), res.total);
+    try testing.expectEqualStrings("alpha", res.rows.content[0].captures[0].?);
+    try testing.expectEqualStrings("beta", res.rows.content[1].captures[0].?);
 }

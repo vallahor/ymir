@@ -780,19 +780,19 @@ pub fn card(topic: Topic) Card {
         .regex => .{
             .topic = .regex,
             .title = "Regex (re.*) vs Lua % patterns",
-            .summary = "RE2-like regex (+ lookaround), inline flags, re.*, and Lua % patterns.",
+            .summary = "RE2-like regex (+ lookaround, (?s), named groups, POSIX, hex), re.*, and Lua % patterns.",
             .body =
-            \\Regex (RE2-like + lookaround, write in [=[...]=] or [=tag[...]=tag]):
+            \\Regex (RE2-like + extensions, write in [=[...]=] or [=tag[...]=tag]):
             \\  Used by: grep{}, filter({match=...}), and re.*.
-            \\  Syntax: \d \w \s \b (?:...) (?=...) (?!...) (?<=...) (?<!...) *? +? {n,m};
-            \\    # is literal (comment only with x flag in re.*).
-            \\  Flags: combined inline (?i)(?m)(?x)(?im) or flags="im" (b=bytes).
-            \\  Unsupported (throws): (?s) dotall (use [\s\S]), backrefs (\1), \x;
-            \\  max 9 capture groups.
+            \\  Syntax: \d \w \s \b \B \A \z \xHH \u{H+} [[:alpha:]]..[[:xdigit:]]
+            \\    (?:...) (?<name>...) (?P<name>...) (?i:...) (?-i:...) (?=...) (?!...) (?<=...) (?<!...)
+            \\    *? +? ?? {n,m}; # is literal (comment only with x flag in re.*).
+            \\  Flags: leading (?i)(?m)(?s)(?x)(?ims)(?-s) or flags="imsx" (b=bytes); scoped (?i:...).
+            \\  Unsupported (throws): backrefs (\1..\9); max 9 capture groups.
             \\re.* functions:
             \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive)
             \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil
-            \\  - re.find_all(s, pat, flags?) -> list (0 groups: matches; 1 group: cap 1; >=2: tables)
+            \\  - re.find_all(s, pat, flags?) -> list (0 groups: match; 1 unnamed: cap1; >=2 or named: table)
             \\  - re.gsub(s, pat, repl, n?, flags?) -> str, count (repl: %0-%9 str, table, or fn)
             \\  - re.gmatch(s, pat, flags?) -> iterator
             \\Lua % patterns (NOT regex):

@@ -48,13 +48,13 @@ pub const JOIN_BYTES_MAX: usize = 16 << 20;
 pub const HELPER_NAMES = [_][]const u8{
     "filter",   "map",     "flat_map", "partition", "or_else", "count", "count_by", "uniq",
     "group_by", "sort_by", "take",     "sum",       "stats",   "first", "index_by", "keys",
-    "values",   "split",   "join",
+    "values",   "entries", "split",    "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
     lib_filter,   lib_map,      lib_flat_map, lib_partition, lib_or_else, lib_count, lib_count_by,
     lib_uniq,     lib_group_by, lib_sort_by,  lib_take,      lib_sum,     lib_stats, lib_first,
-    lib_index_by, lib_keys,     lib_values,   lib_split,     lib_join,
+    lib_index_by, lib_keys,     lib_values,   lib_entries,   lib_split,   lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -67,7 +67,8 @@ const PATTERN_MAGIC = "^$()%.[]*+-?";
 /// `keys`, `values` and `split` take no list, so they are no methods.
 pub const METHOD_NAMES = [_][]const u8{
     "filter",   "map",     "flat_map", "partition", "or_else", "count", "count_by", "uniq",
-    "group_by", "sort_by", "take",     "sum",       "stats",   "first", "index_by", "join",
+    "group_by", "sort_by", "take",     "sum",       "stats",   "first", "index_by", "entries",
+    "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -271,6 +272,7 @@ pub const Helper = enum {
     index_by,
     keys,
     values,
+    entries,
     split,
     join,
 
@@ -293,6 +295,7 @@ pub const Helper = enum {
             .index_by => "index_by(list, \"key\"|fn)",
             .keys => "keys(tbl)",
             .values => "values(tbl)",
+            .entries => "entries(tbl)",
             .split => "split(str, sep?)",
             .join => "join(list, sep?)",
         };
@@ -2133,6 +2136,41 @@ fn lib_values(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
+/// entries(t) / t:entries(): list of `{key = k, value = v}` in deterministic `keys(t)` order.
+/// Bridges `group_by` maps directly into method chains (`xs:group_by("k"):entries():map(...)`).
+fn lib_entries(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "entries";
+    try eval.check_stop(ev, 0);
+    const source = arg(args, 0);
+    var out = try new_out(ev);
+    switch (source.kind) {
+        .nil => return ret_out(ev, out),
+        .table => {},
+        else => return usage_error(ev, args, 0, .entries, "a table"),
+    }
+    var list: std.ArrayList(Entry) = .empty;
+    var key = NIL;
+    while (true) {
+        try eval.tick(ev, 0);
+        const entry = value.table_next(&ev.o, source.u.t, key) orelse break;
+        if (entry.k.kind == .nil) break;
+        key = entry.k;
+        if (list.items.len >= ITEMS_MAX) {
+            return too_many(ev, name, @intCast(list.items.len + 1));
+        }
+        try list.append(ev.arena, .{ .key = key, .item = entry.v, .class = key_class(key) });
+    }
+    std.sort.block(Entry, list.items, Order{ .o = &ev.o, .desc = false }, entry_less);
+    for (list.items) |entry| {
+        const pair = try value.new_table(&ev.o, ev.arena, 2, .object);
+        try value.raw_set_str(&ev.o, ev.arena, pair, "key", entry.key);
+        try value.raw_set_str(&ev.o, ev.arena, pair, "value", entry.item);
+        try push(ev, &out, name, value.table_value(pair));
+    }
+    return ret_out(ev, out);
+}
+
 // ---- tests
 
 const testing = std.testing;
@@ -2889,6 +2927,26 @@ test "data helpers: nil-safe method helpers, universal or_else, global guard, an
         .{ .setup = S.setup },
     );
     try testing.expectEqualStrings("false true\n", out.written());
+}
+test "data helpers: entries() and named captures in re.find_all" {
+    try expect_output(
+        \\local rows = {
+        \\  {grp = "b", v = 2},
+        \\  {grp = "a", v = 1},
+        \\  {grp = "a", v = 3},
+        \\}
+        \\local out = rows:group_by("grp"):entries():map(function(e)
+        \\  return e.key .. "=" .. #e.value
+        \\end)
+        \\print(out:join(","))
+        \\print(#entries(nil))
+        \\local ms = re.find_all("TODO(alice): fix\nFIXME: bar", [=[\b(?<tag>TODO|FIXME)(?:\((?<owner>[^)]+)\))?]=])
+        \\print(ms:map(function(m) return m.tag .. ":" .. (m.owner or "-") end):join(","))
+        \\local hex = re.find_all("a\x1bb", [=[(?i)\x1b[[:alpha:]]]=])
+        \\print(#hex)
+    ,
+        "a=2,b=1\n0\nTODO:alice,FIXME:-\n1\n",
+    );
 }
 test {
     _ = pipe;

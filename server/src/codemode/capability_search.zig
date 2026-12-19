@@ -560,15 +560,15 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "count_by(list, key?, top?) | uniq(list, key?) | group_by(list, key?) | " ++
             "sort_by(list, key?, \"asc\"|\"desc\"?) | take(list, n, off?) | sum(list, key?) | " ++
             "stats(list, key?) | first(list, pred?) | index_by(list, key) | keys(t) | " ++
-            "values(t) | split(text, sep?) | join(list, sep?)",
+            "values(t) | entries(t) | split(text, sep?) | join(list, sep?)",
         .example = "local r = symbols{path=\"src\"}; " ++
             "return r:filter({kind=\"function\"}):sort_by(\"line\", \"desc\"):take(15)",
         .tags = &.{
-            "filter",   "map",      "flat_map", "partition", "or_else", "count",    "count_by",
-            "uniq",     "group_by", "sort_by",  "take",      "sum",     "stats",    "first",
-            "index_by", "keys",     "values",   "split",     "join",    "data",     "rows",
-            "shape",    "dedup",    "sort",     "group",     "rank",    "top",      "pipeline",
-            "toon",     "table",    "either",   "errors",    "recover", "fallback",
+            "filter",   "map",      "flat_map", "partition", "or_else", "count",   "count_by",
+            "uniq",     "group_by", "sort_by",  "take",      "sum",     "stats",   "first",
+            "index_by", "keys",     "values",   "entries",   "split",   "join",    "data",
+            "rows",     "shape",    "dedup",    "sort",      "group",   "rank",    "top",
+            "pipeline", "toon",     "table",    "either",    "errors",  "recover", "fallback",
         },
     },
     .{
