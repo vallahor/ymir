@@ -288,3 +288,67 @@ test "dep_graph: callers multi-callee prefilter and where contains without over-
     try testing.expectEqual(@as(usize, 1), sub.total);
     try testing.expectEqualStrings("gamma_prefix_call", sub.rows[0].get("callee").?.string);
 }
+
+test "dep_graph: callers and imports on grammar-less language report enclosing and fallback" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "exact");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/App.kt",
+        .data =
+        \\import kotlin.io.println
+        \\
+        \\internal fun callerFn() {
+        \\    targetFn(42)
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "exact/main.zig",
+        .data =
+        \\const std = @import("std");
+        \\pub fn main() void {}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "exact/notes.txt",
+        .data = "plain text file without imports\n",
+    });
+
+    const callers_res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "src",
+        .callee = "targetFn",
+    }, .{});
+    try testing.expect(!callers_res.failed);
+    try testing.expectEqual(@as(usize, 1), callers_res.total);
+    try testing.expectEqualStrings("callerFn", callers_res.rows[0].get("enclosing").?.string);
+    try testing.expect(std.mem.find(u8, callers_res.text, "fallback: 1 file used") != null);
+
+    const imp_res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "src",
+    }, .{});
+    try testing.expect(!imp_res.failed);
+    try testing.expectEqual(@as(usize, 1), imp_res.total);
+    try testing.expectEqualStrings("kotlin.io.println", imp_res.rows[0].get("target").?.string);
+    try testing.expect(std.mem.find(u8, imp_res.text, "fallback: 1 file used") != null);
+
+    // Grammar-less files that produce 0 rows must NOT mark tree-sitter results as approximate.
+    const exact_imp = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "exact",
+    }, .{});
+    try testing.expect(!exact_imp.failed);
+    try testing.expectEqual(@as(usize, 1), exact_imp.total);
+    try testing.expect(std.mem.find(u8, exact_imp.text, "fallback:") == null);
+}

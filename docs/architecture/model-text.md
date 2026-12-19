@@ -204,6 +204,8 @@ shown: 24 of 24+ (next_file=72)
 ```
 
 The `shown` forms: `none`, `all`, `S of T (limit=L, next=N)`, `S of T+ (next_file=F)` and `S of T (limit=L)`.
+When `dep_graph` (`callers` or `imports`) includes rows produced without a Tree-sitter parse, it appends
+`fallback: N file(s) used line/text fallback (<reason>)` after the table.
 
 Structured: `{rows, count, more, text}` and can have `qid, issues, partial, truncated, groups, values, map, summary,
 results` (`codemode/help.zig:RETURNS`, "query").

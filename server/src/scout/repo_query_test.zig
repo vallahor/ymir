@@ -2751,3 +2751,123 @@ test "repo_query: where one_of prefilters files so multi-name symbols/refs scan 
     try std.testing.expect(std.mem.find(u8, refs_res.text, "partial=true") == null);
     try std.testing.expect(std.mem.find(u8, refs_res.details_json, "\"needle_alpha\"") != null);
 }
+
+test "repo_query: grammar-less symbols defs/refs/calls fall back with lang filter and grep" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "lib/worker.ex",
+        "defmodule Worker do\n" ++
+            "  def start(x) do\n" ++
+            "    run_job(x)\n" ++
+            "  end\n" ++
+            "  defp run_job(x) do\n" ++
+            "    helper_step(x)\n" ++
+            "  end\n" ++
+            "end\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "lib/caller.kt",
+        "fun invoke(x: Int) {\n" ++
+            "    run_job(x)\n" ++
+            "}\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/Main.hs",
+        "-- solve_puzzle comment\n" ++
+            "solve_puzzle x = helper_step x\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "docs/notes.txt",
+        "solve_puzzle and run_job are mentioned in plain text\n",
+    );
+
+    // 1. lang="ex" alias matches .ex files and extracts Elixir `defp` even with `def` present.
+    const ex_defs = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"lib\",\"lang\":\"ex\"," ++
+            "\"where\":{\"name\":\"run_job\"}}",
+        true,
+    );
+    try std.testing.expect(!ex_defs.failed);
+    try std.testing.expect(std.mem.find(u8, ex_defs.details_json, "\"run_job\"") != null);
+    try std.testing.expect(std.mem.find(u8, ex_defs.details_json, "\"end_line\":7") != null);
+    try std.testing.expect(
+        std.mem.find(u8, ex_defs.details_json, "\"coverage\":\"fallback\"") != null,
+    );
+
+    // 2. Real def exists: repo-wide name= must NOT return Kotlin call sites or .txt mentions.
+    const exact_defs = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\".\",\"where\":{\"name\":\"run_job\"}}",
+        true,
+    );
+    try std.testing.expect(!exact_defs.failed);
+    const exact_json = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        exact_defs.details_json,
+        .{},
+    );
+    const exact_rows = exact_json.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), exact_rows.len);
+    try std.testing.expectEqualStrings(
+        "lib/worker.ex",
+        exact_rows[0].object.get("path").?.string,
+    );
+
+    // 3. Grammar-less calls populate enclosing in fallback mode.
+    const ex_calls = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"lib\",\"lang\":\"elixir\"," ++
+            "\"where\":{\"callee\":\"helper_step\"}}",
+        true,
+    );
+    try std.testing.expect(!ex_calls.failed);
+    try std.testing.expect(
+        std.mem.find(u8, ex_calls.details_json, "\"enclosing\":\"run_job\"") != null,
+    );
+
+    // 4. Haskell has no heuristic def prefix; repo-wide name= triggers text/grep fallback on
+    // recognized code files only (never matching plain .txt files).
+    const hs_defs = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\".\",\"where\":{\"name\":\"solve_puzzle\"}}",
+        true,
+    );
+    try std.testing.expect(!hs_defs.failed);
+    const hs_json = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        hs_defs.details_json,
+        .{},
+    );
+    const hs_rows = hs_json.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), hs_rows.len);
+    try std.testing.expectEqualStrings("src/Main.hs", hs_rows[0].object.get("path").?.string);
+    try std.testing.expect(std.mem.find(u8, hs_defs.text, "text/grep fallback") != null);
+
+    // 5. Paged outcome emits backend "offset" key in details JSON.
+    const paged = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"lib\",\"offset\":1,\"limit\":1}",
+        true,
+    );
+    try std.testing.expect(!paged.failed);
+    try std.testing.expect(std.mem.find(u8, paged.details_json, "\"offset\":1") != null);
+}

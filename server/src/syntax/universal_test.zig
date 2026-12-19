@@ -392,3 +392,180 @@ test "universal: one reused parser gives the trees of fresh parsers across langu
         try std.testing.expectEqual(ts.ts_node_child_count(want), ts.ts_node_child_count(got));
     }
 }
+
+test "universal: grammar-less fallback covers modifiers, spans, enclosing, and text-grep" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Language ids and aliases for grammar-less extensions.
+    try std.testing.expectEqualStrings("elixir", universal.language_for_path("lib/app.ex").id);
+    try std.testing.expectEqualStrings("haskell", universal.language_for_path("src/Main.hs").id);
+    try std.testing.expectEqualStrings("kotlin", universal.language_for_path("src/App.kt").id);
+    try std.testing.expectEqualStrings("elixir", universal.fallback_lang_for_name("ex").?);
+    try std.testing.expectEqualStrings("clojure", universal.fallback_lang_for_name("cljc").?);
+    try std.testing.expectEqualStrings("", universal.language_for_path("notes.txt").id);
+    try std.testing.expectEqualStrings("", universal.language_for_path("shader.fs").id);
+
+    // Kotlin: one-line decl before braced nested-generic def, plus top-level call after close.
+    const kt_src =
+        \\data class Config(val id: Int)
+        \\internal suspend fun <T : Comparable<T>> fetchData(id: Int): T {
+        \\    val raw = loadRaw(id)
+        \\    return decode(raw)
+        \\}
+        \\topLevelCall(1)
+        \\
+    ;
+    const kt_defs = try universal.fallback_extract_symbols(arena, "src/App.kt", kt_src);
+    try std.testing.expectEqual(@as(usize, 2), kt_defs.len);
+    try std.testing.expectEqualStrings("Config", kt_defs[0].name);
+    try std.testing.expectEqual(@as(u32, 1), kt_defs[0].line);
+    try std.testing.expectEqual(@as(u32, 1), kt_defs[0].end_line);
+    try std.testing.expectEqualStrings("fetchData", kt_defs[1].name);
+    try std.testing.expectEqual(@as(u32, 2), kt_defs[1].line);
+    try std.testing.expectEqual(@as(u32, 5), kt_defs[1].end_line);
+
+    const kt_calls = try universal.fallback_extract_calls_filtered(
+        arena,
+        "src/App.kt",
+        kt_src,
+        .{ .names = &.{ "loadRaw", "topLevelCall" } },
+    );
+    try std.testing.expectEqual(@as(usize, 2), kt_calls.len);
+    try std.testing.expectEqualStrings("fetchData", kt_calls[0].enclosing);
+    try std.testing.expectEqualStrings("", kt_calls[1].enclosing);
+
+    // Elixir with public `def` + `defp` + `defmodule` + `?` suffix (guess_defs must not shadow).
+    const ex_src =
+        \\defmodule Worker do
+        \\  def start(x) do
+        \\    valid?(x)
+        \\  end
+        \\  defp valid?(x) do
+        \\    process_item(x)
+        \\  end
+        \\end
+        \\
+    ;
+    const ex_defs = try universal.fallback_extract_symbols(arena, "lib/worker.ex", ex_src);
+    try std.testing.expectEqual(@as(usize, 3), ex_defs.len);
+    try std.testing.expectEqualStrings("Worker", ex_defs[0].name);
+    try std.testing.expectEqual(@as(u32, 8), ex_defs[0].end_line);
+    try std.testing.expectEqualStrings("start", ex_defs[1].name);
+    try std.testing.expectEqual(@as(u32, 4), ex_defs[1].end_line);
+    try std.testing.expectEqualStrings("valid?", ex_defs[2].name);
+    try std.testing.expectEqual(@as(u32, 7), ex_defs[2].end_line);
+
+    const ex_refs = try universal.fallback_extract_refs_filtered(
+        arena,
+        "lib/worker.ex",
+        ex_src,
+        .{ .names = &.{"process_item"} },
+    );
+    try std.testing.expectEqual(@as(usize, 1), ex_refs.len);
+    try std.testing.expectEqualStrings("valid?", ex_refs[0].enclosing);
+
+    // Clojure kebab-case identifier and `;` comment skipping.
+    const clj_src =
+        \\; (defn skipped-fn [x] x)
+        \\(defn process-item [x]
+        \\  (+ x 1))
+        \\
+    ;
+    const clj_defs = try universal.fallback_extract_symbols(arena, "src/core.clj", clj_src);
+    try std.testing.expectEqual(@as(usize, 1), clj_defs.len);
+    try std.testing.expectEqualStrings("process-item", clj_defs[0].name);
+
+    // Haskell: `data` type def works; text/grep fallback ranks column-0 over call sites.
+    const hs_src =
+        \\-- solvePuzzle comment should be skipped
+        \\data Result a = Ok a | Err
+        \\solvePuzzle x = x + 1
+        \\helper y = solvePuzzle(y)
+        \\
+    ;
+    const hs_defs = try universal.fallback_extract_symbols(arena, "src/Main.hs", hs_src);
+    try std.testing.expectEqual(@as(usize, 1), hs_defs.len);
+    try std.testing.expectEqualStrings("Result", hs_defs[0].name);
+    const hs_grep = try universal.fallback_grep_symbols(
+        arena,
+        "src/Main.hs",
+        hs_src,
+        .{ .names = &.{"solvePuzzle"} },
+    );
+    try std.testing.expectEqual(@as(usize, 1), hs_grep.len);
+    try std.testing.expectEqual(@as(u32, 3), hs_grep[0].line);
+    try std.testing.expectEqualStrings("solvePuzzle", hs_grep[0].name);
+
+    // Definition longer than 80 lines keeps its real end_line instead of collapsing to 1 line.
+    var long_buf: std.Io.Writer.Allocating = .init(arena);
+    const lw = &long_buf.writer;
+    try lw.writeAll("fun longFunc() {\n");
+    for (0..90) |_| try lw.writeAll("    step()\n");
+    try lw.writeAll("}\n");
+    const long_defs = try universal.fallback_extract_symbols(
+        arena,
+        "src/Long.kt",
+        long_buf.written(),
+    );
+    try std.testing.expectEqual(@as(usize, 1), long_defs.len);
+    try std.testing.expectEqual(@as(u32, 1), long_defs[0].line);
+    try std.testing.expectEqual(@as(u32, 92), long_defs[0].end_line);
+    // B1: Elixir dotted module + tuple head, and Kotlin multi-line header + inline `{}` default.
+    const ex_tuple =
+        \\defmodule MyApp.Worker do
+        \\  def handle_call({:get, k}, _from, state) do
+        \\    {:reply, k, state}
+        \\  end
+        \\end
+        \\
+    ;
+    const ex_tdefs = try universal.fallback_extract_symbols(arena, "lib/t.ex", ex_tuple);
+    try std.testing.expectEqual(@as(usize, 2), ex_tdefs.len);
+    try std.testing.expectEqualStrings("MyApp.Worker", ex_tdefs[0].name);
+    try std.testing.expectEqual(@as(u32, 5), ex_tdefs[0].end_line);
+    try std.testing.expectEqualStrings("handle_call", ex_tdefs[1].name);
+    try std.testing.expectEqual(@as(u32, 4), ex_tdefs[1].end_line);
+
+    const kt_multi =
+        \\class Multi(
+        \\    val a: Int,
+        \\) {
+        \\    fun runCb(cb: () -> Unit = {}) {
+        \\        if (!isValid(user)) {
+        \\            val n = user?.name
+        \\            val f = user!!
+        \\            if (user != null) cb()
+        \\        }
+        \\    }
+        \\}
+        \\
+    ;
+    const kt_mdefs = try universal.fallback_extract_symbols(arena, "src/Multi.kt", kt_multi);
+    try std.testing.expectEqual(@as(usize, 2), kt_mdefs.len);
+    try std.testing.expectEqualStrings("Multi", kt_mdefs[0].name);
+    try std.testing.expectEqual(@as(u32, 11), kt_mdefs[0].end_line);
+    try std.testing.expectEqualStrings("runCb", kt_mdefs[1].name);
+    try std.testing.expectEqual(@as(u32, 10), kt_mdefs[1].end_line);
+
+    // B2: `!isValid(user)` must extract callee `isValid`, never `!isValid`.
+    const neg_calls = try universal.fallback_extract_calls_filtered(
+        arena,
+        "src/Multi.kt",
+        kt_multi,
+        .{ .names = &.{"isValid"} },
+    );
+    try std.testing.expectEqual(@as(usize, 1), neg_calls.len);
+    try std.testing.expectEqualStrings("isValid", neg_calls[0].callee);
+    try std.testing.expectEqualStrings("runCb", neg_calls[0].enclosing);
+
+    // B3: Kotlin `user?.name`, `user!!`, `user != null` must all match name="user".
+    const user_refs = try universal.fallback_extract_refs_filtered(
+        arena,
+        "src/Multi.kt",
+        kt_multi,
+        .{ .names = &.{"user"} },
+    );
+    try std.testing.expectEqual(@as(usize, 4), user_refs.len);
+}

@@ -173,6 +173,8 @@ pub fn execute(
 
     var raw_rows: std.ArrayList(Row) = .empty;
     var scan_truncated = discovered.truncated;
+    var fallback_files: usize = 0;
+    var fallback_kind: FallbackKind = .none;
 
     switch (req.table) {
         .imports => {
@@ -182,13 +184,19 @@ pub fn execute(
                     scan_truncated = true;
                     break;
                 }
-                const imports = try universal.extract_imports_with_fallback(
+                const imp_res = try universal.extract_imports_with_fallback_info(
                     arena,
                     file.path,
                     file.content,
                     req.stop,
                 );
-                for (imports) |imp| {
+                if (imp_res.used_fallback and imp_res.rows.len > 0) {
+                    fallback_files += 1;
+                    fallback_kind = fallback_kind.merge(
+                        if (imp_res.parse_failed) .parse_failed else .no_grammar,
+                    );
+                }
+                for (imp_res.rows) |imp| {
                     if (raw_rows.items.len >= bounds.rows_max) {
                         scan_truncated = true;
                         break;
@@ -213,7 +221,7 @@ pub fn execute(
             }
 
             const grouped_imports = req.grouped_output orelse (req.group.len == 0);
-            return file_query.run_pipeline(
+            const result = try file_query.run_pipeline(
                 arena,
                 raw_rows.items,
                 table_columns(.imports),
@@ -233,11 +241,11 @@ pub fn execute(
                 },
                 bounds,
             );
+            return append_fallback_note(arena, result, fallback_files, fallback_kind);
         },
         .callers => {
             const body_cap = bounds.effective_body_bytes();
             // Optional literal prefilter when callee is known
-
             for (discovered.files) |file| {
                 if (raw_rows.items.len >= bounds.rows_max) {
                     scan_truncated = true;
@@ -253,14 +261,15 @@ pub fn execute(
                     .names = prefilter.needles,
                     .suffix_match = true,
                 } else .{};
-                const calls = try extract_calls_with_fallback(
+                const calls_res = try extract_calls_with_fallback(
                     arena,
                     file.path,
                     file.content,
                     call_filter,
                     req.stop,
                 );
-                for (calls) |call| {
+                var added_from_file: usize = 0;
+                for (calls_res.rows) |call| {
                     if (raw_rows.items.len >= bounds.rows_max) {
                         scan_truncated = true;
                         break;
@@ -275,6 +284,13 @@ pub fn execute(
                     try row.put(arena, "callee", .{ .string = call.callee });
                     try row.put(arena, "snippet", .{ .string = cap_snippet(call.text, body_cap) });
                     try raw_rows.append(arena, row);
+                    added_from_file += 1;
+                }
+                if (calls_res.used_fallback and added_from_file > 0) {
+                    fallback_files += 1;
+                    fallback_kind = fallback_kind.merge(
+                        if (calls_res.parse_failed) .parse_failed else .no_grammar,
+                    );
                 }
             }
 
@@ -300,7 +316,7 @@ pub fn execute(
                 bounds,
             );
             if (result.failed or !grouped_out or req.select.len > 0 or req.group.len > 0) {
-                return result;
+                return append_fallback_note(arena, result, fallback_files, fallback_kind);
             }
             // Re-render grouped callers with the exact fx2 header:
             // `"path"[n]{line,enclosing,snippet:raw}:` while preserving all 5 columns in `.rows`.
@@ -323,10 +339,59 @@ pub fn execute(
             var out = result;
             out.text = fx2_res.text;
             out.truncated = result.truncated or fx2_res.trimmed;
-            return out;
+            return append_fallback_note(arena, out, fallback_files, fallback_kind);
         },
     }
 }
+
+const FallbackKind = enum {
+    none,
+    no_grammar,
+    parse_failed,
+    mixed,
+
+    fn merge(self: FallbackKind, other: FallbackKind) FallbackKind {
+        if (self == .none) return other;
+        if (other == .none or self == other) return self;
+        return .mixed;
+    }
+
+    fn detail(self: FallbackKind) []const u8 {
+        return switch (self) {
+            .none, .no_grammar => "no tree-sitter grammar; approximate",
+            .parse_failed => "tree-sitter parse failed; approximate",
+            .mixed => "no tree-sitter grammar or parse failed; approximate",
+        };
+    }
+};
+
+fn append_fallback_note(
+    arena: Allocator,
+    result: QueryResult,
+    fallback_files: usize,
+    fallback_kind: FallbackKind,
+) Allocator.Error!QueryResult {
+    if (result.failed or fallback_files == 0) return result;
+    var out = result;
+    const base = std.mem.trimEnd(u8, result.text, "\n");
+    out.text = try std.fmt.allocPrint(
+        arena,
+        "{s}\nfallback: {d} {s} used line/text fallback ({s})\n",
+        .{
+            base,
+            fallback_files,
+            if (fallback_files == 1) "file" else "files",
+            fallback_kind.detail(),
+        },
+    );
+    return out;
+}
+
+const CallsFallbackResult = struct {
+    rows: []const universal.CallRow,
+    used_fallback: bool,
+    parse_failed: bool = false,
+};
 
 fn extract_calls_with_fallback(
     arena: Allocator,
@@ -334,21 +399,38 @@ fn extract_calls_with_fallback(
     source: []const u8,
     filter: universal.NameFilter,
     stop: ?Stop,
-) Allocator.Error![]const universal.CallRow {
+) Allocator.Error!CallsFallbackResult {
     const bounded = if (source.len > universal.SOURCE_BYTES_MAX)
         source[0..universal.SOURCE_BYTES_MAX]
     else
         source;
     const info = universal.language_for_path(path);
+    var parse_failed = false;
     if (info.builtin) |builtin| {
         if (universal.parse_tree_with_stop(builtin, bounded, stop)) |tree| {
             defer ts.ts_tree_delete(tree);
             var lf: line_finder.LineFinder = .{};
             const defs = (try lf.finder().defs(arena, path, bounded)) orelse &.{};
-            return universal.extract_calls_filtered(arena, path, bounded, tree, defs, filter);
+            return .{
+                .rows = try universal.extract_calls_filtered(
+                    arena,
+                    path,
+                    bounded,
+                    tree,
+                    defs,
+                    filter,
+                ),
+                .used_fallback = false,
+                .parse_failed = false,
+            };
         }
+        parse_failed = true;
     }
-    return universal.fallback_extract_calls_filtered(arena, path, bounded, filter);
+    return .{
+        .rows = try universal.fallback_extract_calls_filtered(arena, path, bounded, filter),
+        .used_fallback = true,
+        .parse_failed = parse_failed,
+    };
 }
 
 fn content_has_any(haystack: []const u8, needles: []const []const u8) bool {

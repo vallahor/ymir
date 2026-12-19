@@ -2072,6 +2072,9 @@ fn scan_entity(
     var fallback_files: usize = 0;
     var syntax_files: usize = 0;
     var fallback_notes: std.ArrayList([]const u8) = .empty;
+    const GrepCandidate = struct { path: []const u8, data: []const u8 };
+    const FALLBACK_GREP_CANDIDATES_MAX: usize = 64;
+    var grep_candidates: std.ArrayList(GrepCandidate) = .empty;
     const parses_max = scout.effective_bounds().parses_max;
     const view: FilesView = if (entity == .files) .of(obj) else .{};
     const where_prefilter: ?JsonValue = if (prefilter_where) obj.get("where") else null;
@@ -2159,7 +2162,7 @@ fn scan_entity(
         );
     };
     const scan_name_filter: universal.NameFilter = switch (entity) {
-        .refs => .{
+        .symbols, .refs => .{
             .names = try extract_exact_column_filter(arena, where_prefilter, "name"),
         },
         .calls => .{
@@ -2405,26 +2408,38 @@ fn scan_entity(
             continue;
         }
 
-        // `symbols` reuses scout's Finder (tree-sitter + installed grammars + line fallback)
+        // `symbols` reuses scout's Finder (tree-sitter + installed grammars + line/grep fallback)
         if (entity == .symbols) {
             files_parsed += 1;
-            const syms = blk: {
-                if (try scout.finder.defs_with_metadata(arena, src.path, src.data)) |defs| {
-                    if (scout.finder.parses(src.path, src.data)) {
-                        syntax_files += 1;
-                    } else {
-                        fallback_files += 1;
-                        try record_fallback_note(
-                            arena,
-                            scout.finder,
-                            &fallback_notes,
-                            src.path,
-                            "line/text fallback (no tree-sitter grammar)",
-                        );
-                    }
-                    break :blk try universal.extract_symbols(arena, src.path, src.data, defs);
+            var used_syntax = false;
+            var finder_defs: []const Finder.Def = &.{};
+            if (try scout.finder.defs_with_metadata(arena, src.path, src.data)) |defs| {
+                if (scout.finder.parses(src.path, src.data)) {
+                    used_syntax = true;
+                    syntax_files += 1;
                 }
+                finder_defs = defs;
+            }
+            const syms: []const universal.SymbolRow = if (used_syntax)
+                try universal.extract_symbols(arena, src.path, src.data, finder_defs)
+            else blk: {
                 fallback_files += 1;
+                const fb_syms = try universal.fallback_extract_symbols(arena, src.path, src.data);
+                const merged = if (finder_defs.len > 0)
+                    try universal.merge_symbol_rows_by_line(
+                        arena,
+                        fb_syms,
+                        try universal.extract_symbols(arena, src.path, src.data, finder_defs),
+                    )
+                else
+                    fb_syms;
+                if (scan_name_filter.active() and
+                    lang_info.id.len > 0 and
+                    grep_candidates.items.len < FALLBACK_GREP_CANDIDATES_MAX and
+                    !symbol_rows_match_filter(merged, scan_name_filter))
+                {
+                    try grep_candidates.append(arena, .{ .path = src.path, .data = src.data });
+                }
                 try record_fallback_note(
                     arena,
                     scout.finder,
@@ -2432,20 +2447,9 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (no tree-sitter grammar)",
                 );
-                break :blk try universal.fallback_extract_symbols(arena, src.path, src.data);
+                break :blk merged;
             };
-            for (syms) |s| {
-                var r: Row = .empty;
-                try r.put(arena, "path", .{ .string = s.path });
-                try r.put(arena, "line", .{ .int = s.line });
-                try r.put(arena, "end_line", .{ .int = s.end_line });
-                try r.put(arena, "name", .{ .string = s.name });
-                try r.put(arena, "kind", .{ .string = @tagName(s.kind) });
-                try r.put(arena, "enclosing", .{ .string = s.enclosing });
-                try r.put(arena, "signature", .{ .string = s.signature });
-                try r.put(arena, "text", .{ .string = s.text });
-                try rows.append(arena, r);
-            }
+            try append_symbol_rows(arena, &rows, syms);
             continue;
         }
 
@@ -2598,6 +2602,44 @@ fn scan_entity(
         try append_scan_rows(arena, &rows, &scratch_row, &gate, scanned, copy);
     }
 
+    // Query-level text/grep fallback: only when a named symbols query found zero matching defs
+    // across all scanned files, scan recognized grammar-less code files so calls are never lost
+    // without polluting exact results or matching plain text files.
+    if (entity == .symbols and
+        scan_name_filter.active() and
+        grep_candidates.items.len > 0 and
+        !rows_match_name_filter(rows.items, scan_name_filter))
+    {
+        const RankedHit = struct {
+            path: []const u8,
+            rows: []const universal.SymbolRow,
+            tier: universal.GrepMatchTier,
+        };
+        var hits: std.ArrayList(RankedHit) = .empty;
+        var best_tier: universal.GrepMatchTier = .none;
+        for (grep_candidates.items) |cand| {
+            const res = try universal.fallback_grep_symbols_ranked(
+                arena,
+                cand.path,
+                cand.data,
+                scan_name_filter,
+            );
+            if (res.rows.len == 0) continue;
+            if (@backingInt(res.tier) > @backingInt(best_tier)) best_tier = res.tier;
+            try hits.append(arena, .{ .path = cand.path, .rows = res.rows, .tier = res.tier });
+        }
+        for (hits.items) |hit| {
+            if (hit.tier != best_tier) continue;
+            try append_symbol_rows(arena, &rows, hit.rows);
+            try upsert_fallback_note(
+                arena,
+                scout.finder,
+                &fallback_notes,
+                hit.path,
+                "text/grep fallback (no tree-sitter grammar; approximate matches)",
+            );
+        }
+    }
     // If `ast` failed to compile for all languages and produced 0 rows, mark fatal.
     if (entity == .ast and rows.items.len == 0 and
         compile_failed_langs.count() > 0 and compiled_ast.count() == 0)
@@ -2674,6 +2716,48 @@ fn record_fallback_note(
         if (std.mem.eql(u8, existing, note)) return;
     }
     try notes.append(arena, note);
+}
+fn upsert_fallback_note(
+    arena: Allocator,
+    finder: Finder,
+    notes: *std.ArrayList([]const u8),
+    path: []const u8,
+    reason: []const u8,
+) Allocator.Error!void {
+    const note = if (finder.missing_install(path)) |hint|
+        try std.fmt.allocPrint(arena, "{s}: {s}; {s}", .{ path, reason, hint })
+    else
+        try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, reason });
+    for (notes.items) |*existing| {
+        if (std.mem.startsWith(u8, existing.*, path) and
+            existing.*.len > path.len + 1 and
+            existing.*[path.len] == ':' and
+            existing.*[path.len + 1] == ' ')
+        {
+            existing.* = note;
+            return;
+        }
+    }
+    try notes.append(arena, note);
+}
+
+fn append_symbol_rows(
+    arena: Allocator,
+    rows: *std.ArrayList(Row),
+    syms: []const universal.SymbolRow,
+) Allocator.Error!void {
+    for (syms) |s| {
+        var r: Row = .empty;
+        try r.put(arena, "path", .{ .string = s.path });
+        try r.put(arena, "line", .{ .int = s.line });
+        try r.put(arena, "end_line", .{ .int = s.end_line });
+        try r.put(arena, "name", .{ .string = s.name });
+        try r.put(arena, "kind", .{ .string = @tagName(s.kind) });
+        try r.put(arena, "enclosing", .{ .string = s.enclosing });
+        try r.put(arena, "signature", .{ .string = s.signature });
+        try r.put(arena, "text", .{ .string = s.text });
+        try rows.append(arena, r);
+    }
 }
 
 fn append_fallback_rows(
@@ -5622,13 +5706,33 @@ fn count_lines(data: []const u8) usize {
     return newlines + @intFromBool(data[data.len - 1] != '\n');
 }
 
+fn symbol_rows_match_filter(
+    syms: []const universal.SymbolRow,
+    filter: universal.NameFilter,
+) bool {
+    for (syms) |s| {
+        if (filter.matches(s.name)) return true;
+    }
+    return false;
+}
+
+fn rows_match_name_filter(rows: []const Row, filter: universal.NameFilter) bool {
+    for (rows) |row| {
+        const val = row.get("name") orelse continue;
+        if (val == .string and filter.matches(val.string)) return true;
+    }
+    return false;
+}
 fn lang_matches(info: universal.LangInfo, filter: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(info.id, filter)) return true;
+    if (info.id.len > 0 and std.ascii.eqlIgnoreCase(info.id, filter)) return true;
     if (info.is_zon and std.ascii.eqlIgnoreCase(filter, "zon")) return true;
     if (universal.builtin_for_lang_name(filter)) |wanted| {
         if (info.builtin) |actual| {
             if (actual == wanted and !std.ascii.eqlIgnoreCase(filter, "zon")) return true;
         }
+    }
+    if (universal.fallback_lang_for_name(filter)) |canonical| {
+        if (info.id.len > 0 and std.ascii.eqlIgnoreCase(info.id, canonical)) return true;
     }
     return false;
 }

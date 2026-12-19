@@ -199,6 +199,64 @@ pub fn missing_grammar_hint(path: []const u8) ?[]const u8 {
     };
 }
 
+const FALLBACK_LANG_BY_EXT = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "ex", "elixir" },
+    .{ "exs", "elixir" },
+    .{ "dart", "dart" },
+    .{ "hs", "haskell" },
+    .{ "lhs", "haskell" },
+    .{ "scala", "scala" },
+    .{ "clj", "clojure" },
+    .{ "cljs", "clojure" },
+    .{ "cljc", "clojure" },
+    .{ "edn", "clojure" },
+    .{ "erl", "erlang" },
+    .{ "hrl", "erlang" },
+    .{ "ml", "ocaml" },
+    .{ "mli", "ocaml" },
+    .{ "nim", "nim" },
+    .{ "jl", "julia" },
+    .{ "sol", "solidity" },
+    .{ "proto", "protobuf" },
+    .{ "sql", "sql" },
+    .{ "nix", "nix" },
+    .{ "vue", "vue" },
+    .{ "svelte", "svelte" },
+    .{ "fsx", "fsharp" },
+    .{ "fsi", "fsharp" },
+    .{ "groovy", "groovy" },
+    .{ "gradle", "groovy" },
+    .{ "r", "r" },
+});
+
+const FALLBACK_LANG_ALIASES = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "kt", "kotlin" },
+    .{ "kts", "kotlin" },
+    .{ "pl", "perl" },
+    .{ "pm", "perl" },
+});
+
+fn fallback_lang_for_ext(ext: []const u8) []const u8 {
+    const trimmed = if (ext.len > 0 and ext[0] == '.') ext[1..] else ext;
+    if (trimmed.len == 0 or trimmed.len > 16) return "";
+    var buf: [16]u8 = undefined;
+    const lower = buf[0..trimmed.len];
+    std.ascii.lowerString(lower, trimmed);
+    return FALLBACK_LANG_BY_EXT.get(lower) orelse "";
+}
+
+/// Resolves a user-supplied fallback language alias or extension (e.g. "ex" -> "elixir",
+/// "kt" -> "kotlin", "cljc" -> "clojure") to its canonical language id.
+pub fn fallback_lang_for_name(name: []const u8) ?[]const u8 {
+    if (name.len == 0 or name.len > 16) return null;
+    var buf: [16]u8 = undefined;
+    const trimmed = if (name[0] == '.') name[1..] else name;
+    if (trimmed.len == 0) return null;
+    const lower = buf[0..trimmed.len];
+    std.ascii.lowerString(lower, trimmed);
+    return FALLBACK_LANG_ALIASES.get(lower) orelse FALLBACK_LANG_BY_EXT.get(lower);
+}
+
 /// Resolves canonical language id and built-in grammar for a file path.
 pub fn language_for_path(path: []const u8) LangInfo {
     const ext = grammars.extension_of(path);
@@ -211,6 +269,8 @@ pub fn language_for_path(path: []const u8) LangInfo {
             .download => |d| .{ .id = @tagName(d), .builtin = null },
         };
     }
+    const fb_id = fallback_lang_for_ext(ext);
+    if (fb_id.len > 0) return .{ .id = fb_id, .builtin = null };
     return .{ .id = "", .builtin = null };
 }
 
@@ -511,6 +571,42 @@ pub fn extract_imports(
     return rows.items;
 }
 
+/// Result of import extraction reporting whether the line/text fallback ran.
+pub const ImportsFallbackResult = struct {
+    rows: []const ImportRow,
+    used_fallback: bool,
+    parse_failed: bool = false,
+};
+/// Extracts bounded imports across languages using Tree-sitter when a built-in grammar
+/// is available and falling back to line-based extraction otherwise, reporting whether
+/// fallback extraction was used.
+pub fn extract_imports_with_fallback_info(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    stop: ?Stop,
+) Allocator.Error!ImportsFallbackResult {
+    const bounded = if (source.len > SOURCE_BYTES_MAX) source[0..SOURCE_BYTES_MAX] else source;
+    const info = language_for_path(path);
+    var parse_failed = false;
+    if (info.builtin) |builtin| {
+        if (parse_tree_with_stop(builtin, bounded, stop)) |tree| {
+            defer ts.ts_tree_delete(tree);
+            return .{
+                .rows = try extract_imports(arena, path, bounded, tree, builtin),
+                .used_fallback = false,
+                .parse_failed = false,
+            };
+        }
+        parse_failed = true;
+    }
+    return .{
+        .rows = try fallback_extract_imports(arena, path, bounded),
+        .used_fallback = true,
+        .parse_failed = parse_failed,
+    };
+}
+
 /// Extracts bounded imports across languages using Tree-sitter when a built-in grammar
 /// is available and falling back to line-based extraction otherwise.
 pub fn extract_imports_with_fallback(
@@ -519,15 +615,7 @@ pub fn extract_imports_with_fallback(
     source: []const u8,
     stop: ?Stop,
 ) Allocator.Error![]const ImportRow {
-    const bounded = if (source.len > SOURCE_BYTES_MAX) source[0..SOURCE_BYTES_MAX] else source;
-    const info = language_for_path(path);
-    if (info.builtin) |builtin| {
-        if (parse_tree_with_stop(builtin, bounded, stop)) |tree| {
-            defer ts.ts_tree_delete(tree);
-            return extract_imports(arena, path, bounded, tree, builtin);
-        }
-    }
-    return fallback_extract_imports(arena, path, bounded);
+    return (try extract_imports_with_fallback_info(arena, path, source, stop)).rows;
 }
 
 /// Extracts normalized identifier reference rows across built-in code grammars.
@@ -1836,31 +1924,227 @@ fn line_text_at(source: []const u8, target_line: u32) []const u8 {
 // Grammar-less / parse-fallback extractors (never fail when Tree-sitter is absent)
 // ---------------------------------------------------------------------------
 
+const FALLBACK_GREP_ROWS_MAX: u32 = 32;
+const GENERIC_MODIFIERS_MAX: u32 = 6;
+const ENCLOSING_STACK_MAX: usize = 64;
+
+const FallbackSyntax = enum {
+    generic,
+    clojure,
+    elixir_ruby,
+    erlang,
+    ml,
+
+    fn from_lang_id(lang_id: []const u8) FallbackSyntax {
+        return FALLBACK_SYNTAX_BY_ID.get(lang_id) orelse .generic;
+    }
+
+    fn allows_hyphen(self: FallbackSyntax) bool {
+        return switch (self) {
+            .clojure => true,
+            .generic, .elixir_ruby, .erlang, .ml => false,
+        };
+    }
+
+    fn allows_bang_question(self: FallbackSyntax) bool {
+        return switch (self) {
+            .clojure, .elixir_ruby => true,
+            .generic, .erlang, .ml => false,
+        };
+    }
+};
+
+const FALLBACK_SYNTAX_BY_ID = std.StaticStringMap(FallbackSyntax).initComptime(.{
+    .{ "clojure", .clojure },
+    .{ "elixir", .elixir_ruby },
+    .{ "ruby", .elixir_ruby },
+    .{ "erlang", .erlang },
+    .{ "ocaml", .ml },
+    .{ "fsharp", .ml },
+});
+
+/// Ranking tier for a text/grep symbol fallback result across files.
+pub const GrepMatchTier = enum(u8) {
+    none = 0,
+    any = 1,
+    col0 = 2,
+    def = 3,
+};
+
+/// Ranked result of `fallback_grep_symbols_ranked`.
+pub const GrepSymbolsResult = struct {
+    rows: []const SymbolRow,
+    tier: GrepMatchTier,
+};
+
+const GENERIC_MODIFIERS = std.StaticStringMap(void).initComptime(.{
+    .{ "pub", {} },
+    .{ "public", {} },
+    .{ "private", {} },
+    .{ "protected", {} },
+    .{ "internal", {} },
+    .{ "fileprivate", {} },
+    .{ "static", {} },
+    .{ "async", {} },
+    .{ "export", {} },
+    .{ "default", {} },
+    .{ "abstract", {} },
+    .{ "sealed", {} },
+    .{ "case", {} },
+    .{ "open", {} },
+    .{ "override", {} },
+    .{ "inline", {} },
+    .{ "final", {} },
+    .{ "virtual", {} },
+    .{ "extern", {} },
+    .{ "local", {} },
+    .{ "suspend", {} },
+    .{ "mutating", {} },
+    .{ "nonmutating", {} },
+    .{ "unsafe", {} },
+    .{ "partial", {} },
+    .{ "readonly", {} },
+    .{ "pure", {} },
+    .{ "const", {} },
+    .{ "comptime", {} },
+});
+
+const GENERIC_DEF_KEYWORDS = std.StaticStringMap(Finder.DefKind).initComptime(.{
+    .{ "fn", .function },
+    .{ "func", .function },
+    .{ "function", .function },
+    .{ "fun", .function },
+    .{ "def", .function },
+    .{ "defp", .function },
+    .{ "sub", .function },
+    .{ "proc", .procedure },
+    .{ "method", .method },
+    .{ "defmacro", .macro },
+    .{ "macro", .macro },
+    .{ "defmodule", .module },
+    .{ "module", .module },
+    .{ "namespace", .module },
+    .{ "library", .module },
+    .{ "class", .class },
+    .{ "object", .class },
+    .{ "actor", .class },
+    .{ "contract", .class },
+    .{ "struct", .@"struct" },
+    .{ "defstruct", .@"struct" },
+    .{ "record", .@"struct" },
+    .{ "message", .@"struct" },
+    .{ "enum", .@"enum" },
+    .{ "union", .@"union" },
+    .{ "interface", .interface },
+    .{ "protocol", .interface },
+    .{ "defprotocol", .interface },
+    .{ "trait", .interface },
+    .{ "service", .interface },
+    .{ "type", .type },
+    .{ "typealias", .type },
+    .{ "newtype", .type },
+    .{ "typedef", .type },
+});
+
+fn is_generic_comment(style: FallbackSyntax, line: []const u8) bool {
+    if (line.len == 0) return false;
+    if (std.mem.startsWith(u8, line, "//") or
+        std.mem.startsWith(u8, line, "#") or
+        std.mem.startsWith(u8, line, "/*") or
+        std.mem.startsWith(u8, line, "*/"))
+    {
+        return true;
+    }
+    if (std.mem.startsWith(u8, line, "--")) {
+        if (line.len == 2 or line[2] == ' ' or line[2] == '\t' or line[2] == '-') return true;
+    }
+    if (std.mem.startsWith(u8, line, "* ")) {
+        if (std.mem.findScalar(u8, line, '=') == null and
+            std.mem.findScalar(u8, line, ';') == null)
+        {
+            return true;
+        }
+    }
+    return switch (style) {
+        .clojure => line[0] == ';',
+        .erlang => line[0] == '%',
+        .ml => std.mem.startsWith(u8, line, "(*"),
+        .generic, .elixir_ruby => false,
+    };
+}
+
+fn split_source_lines(
+    arena: Allocator,
+    source: []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var pos: usize = 0;
+    while (pos <= source.len) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        try out.append(arena, std.mem.trimEnd(u8, source[pos..nl], "\r"));
+        if (nl >= source.len) break;
+        pos = nl + 1;
+    }
+    return out.items;
+}
+
+/// Merges two line-sorted symbol row slices, deduplicating by line number in favor of `primary`
+/// while preserving the wider `end_line` on ties so a shallower heuristic never shrinks spans.
+pub fn merge_symbol_rows_by_line(
+    arena: Allocator,
+    primary: []const SymbolRow,
+    extra: []const SymbolRow,
+) Allocator.Error![]const SymbolRow {
+    if (extra.len == 0) return primary;
+    if (primary.len == 0) return extra;
+    var out: std.ArrayList(SymbolRow) = .empty;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (out.items.len < ROWS_PER_FILE_MAX and (i < primary.len or j < extra.len)) {
+        if (i < primary.len and (j >= extra.len or primary[i].line < extra[j].line)) {
+            try out.append(arena, primary[i]);
+            i += 1;
+        } else if (j < extra.len and (i >= primary.len or extra[j].line < primary[i].line)) {
+            try out.append(arena, extra[j]);
+            j += 1;
+        } else {
+            var merged = primary[i];
+            const dup_line = merged.line;
+            i += 1;
+            while (j < extra.len and extra[j].line == dup_line) : (j += 1) {
+                if (extra[j].end_line > merged.end_line) merged.end_line = extra[j].end_line;
+            }
+            try out.append(arena, merged);
+        }
+    }
+    return out.items;
+}
+
 pub fn fallback_extract_symbols(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
 ) Allocator.Error![]const SymbolRow {
-    var rows: std.ArrayList(SymbolRow) = .empty;
     if (line_finder.syntax_of(path)) |syn| {
         const defs = try line_finder.defs(arena, syn, source);
         if (defs.len > 0) return extract_symbols(arena, path, source, defs);
     }
-    const guessed = try line_finder.guess_defs(arena, source);
-    if (guessed.len > 0) return extract_symbols(arena, path, source, guessed);
-    // Generic line heuristic for grammar-less languages (e.g. Swift, Kotlin, custom DSLs)
-    var line_num: u32 = 0;
-    var pos: usize = 0;
-    while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
-        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
-        const line = std.mem.trim(u8, source[pos..nl], " \t\r");
-        line_num += 1;
-        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
-        if (generic_def_name(line)) |def| {
-            try rows.append(arena, .{
+    // Merge generic keyword heuristic with line_finder.guess_defs by line so languages with
+    // mixed forms (e.g. Elixir `def` + `defp` + `defmodule`, Kotlin `class` + `fun`) keep all
+    // defs while reusing `line_finder.guess_end` for full brace/header/indentation spans.
+    const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
+    const raw_lines = try split_source_lines(arena, source);
+    var generic_rows: std.ArrayList(SymbolRow) = .empty;
+    for (raw_lines, 0..) |raw_line, idx| {
+        if (generic_rows.items.len >= ROWS_PER_FILE_MAX) break;
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (generic_def_name(style, line)) |def| {
+            const line_num: u32 = @intCast(idx + 1);
+            const end_line: u32 = @intCast(line_finder.guess_end(raw_lines, idx + 1));
+            try generic_rows.append(arena, .{
                 .path = path,
                 .line = line_num,
-                .end_line = line_num,
+                .end_line = end_line,
                 .name = def.name,
                 .kind = def.kind,
                 .enclosing = "",
@@ -1868,37 +2152,268 @@ pub fn fallback_extract_symbols(
                 .text = line,
             });
         }
-        pos = next_pos;
     }
-    return rows.items;
+    const guessed = try line_finder.guess_defs(arena, source);
+    if (guessed.len == 0) return generic_rows.items;
+    const guessed_rows = try extract_symbols(arena, path, source, guessed);
+    return merge_symbol_rows_by_line(arena, generic_rows.items, guessed_rows);
+}
+
+/// Best-effort text/grep symbol fallback returning both the matched rows and their ranking tier
+/// (`def` > `col0` > `any`) so callers can rank results across multiple candidate files.
+pub fn fallback_grep_symbols_ranked(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    filter: NameFilter,
+) Allocator.Error!GrepSymbolsResult {
+    if (!filter.active()) return .{ .rows = &.{}, .tier = .none };
+    const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
+    const allow_hyphen = style.allows_hyphen();
+    const allow_bq = style.allows_bang_question();
+    const raw_lines = try split_source_lines(arena, source);
+    var def_rows: std.ArrayList(SymbolRow) = .empty;
+    var col0_rows: std.ArrayList(SymbolRow) = .empty;
+    var any_rows: std.ArrayList(SymbolRow) = .empty;
+    for (raw_lines, 0..) |raw_line, idx| {
+        if (def_rows.items.len >= FALLBACK_GREP_ROWS_MAX) break;
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0 or is_generic_comment(style, line)) continue;
+        if (generic_def_name(style, line)) |def| {
+            if (filter.matches(def.name)) {
+                const line_num: u32 = @intCast(idx + 1);
+                try def_rows.append(arena, .{
+                    .path = path,
+                    .line = line_num,
+                    .end_line = @intCast(line_finder.guess_end(raw_lines, idx + 1)),
+                    .name = def.name,
+                    .kind = def.kind,
+                    .enclosing = "",
+                    .signature = line,
+                    .text = line,
+                });
+                continue;
+            }
+        }
+        const is_unindented = raw_line.len > 0 and raw_line[0] != ' ' and raw_line[0] != '\t';
+        var i: usize = 0;
+        while (i < line.len) {
+            if (std.ascii.isAlphabetic(line[i]) or line[i] == '_') {
+                const start = i;
+                while (i < line.len and is_ident_body_char(line[i], allow_hyphen)) : (i += 1) {}
+                if (allow_bq and i < line.len and (line[i] == '?' or line[i] == '!')) i += 1;
+                const ident = line[start..i];
+                if (ident.len >= 2 and filter.matches(ident)) {
+                    const is_col0 = is_unindented and start == 0;
+                    const target = if (is_col0) &col0_rows else &any_rows;
+                    if (target.items.len < FALLBACK_GREP_ROWS_MAX) {
+                        const line_num: u32 = @intCast(idx + 1);
+                        const after = std.mem.trimStart(u8, line[i..], " \t");
+                        const looks_fn = is_col0 and after.len > 0 and
+                            (after[0] == '(' or std.mem.startsWith(u8, after, "::") or
+                                std.mem.startsWith(u8, after, "->"));
+                        try target.append(arena, .{
+                            .path = path,
+                            .line = line_num,
+                            .end_line = @intCast(line_finder.guess_end(raw_lines, idx + 1)),
+                            .name = ident,
+                            .kind = if (looks_fn) .function else .variable,
+                            .enclosing = "",
+                            .signature = line,
+                            .text = line,
+                        });
+                    }
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if (def_rows.items.len > 0) return .{ .rows = def_rows.items, .tier = .def };
+    if (col0_rows.items.len > 0) return .{ .rows = col0_rows.items, .tier = .col0 };
+    if (any_rows.items.len > 0) return .{ .rows = any_rows.items, .tier = .any };
+    return .{ .rows = &.{}, .tier = .none };
+}
+
+/// Best-effort text/grep symbol fallback for grammar-less files when heuristic def extraction
+/// finds no symbol matching `filter`.
+pub fn fallback_grep_symbols(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    filter: NameFilter,
+) Allocator.Error![]const SymbolRow {
+    return (try fallback_grep_symbols_ranked(arena, path, source, filter)).rows;
 }
 
 const GenericDef = struct { kind: Finder.DefKind, name: []const u8 };
 
-fn generic_def_name(line: []const u8) ?GenericDef {
-    const prefixes = [_]struct { kw: []const u8, kind: Finder.DefKind }{
-        .{ .kw = "public func ", .kind = .function },
-        .{ .kw = "private func ", .kind = .function },
-        .{ .kw = "func ", .kind = .function },
-        .{ .kw = "fun ", .kind = .function },
-        .{ .kw = "fn ", .kind = .function },
-        .{ .kw = "def ", .kind = .function },
-        .{ .kw = "class ", .kind = .type },
-        .{ .kw = "struct ", .kind = .type },
-        .{ .kw = "enum ", .kind = .type },
-        .{ .kw = "protocol ", .kind = .type },
-        .{ .kw = "interface ", .kind = .type },
-    };
-    for (prefixes) |p| {
-        if (std.mem.startsWith(u8, line, p.kw)) {
-            const rest = std.mem.trimStart(u8, line[p.kw.len..], " \t");
-            var end: usize = 0;
-            while (end < rest.len and
-                (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) end += 1;
-            if (end > 0) return .{ .kind = p.kind, .name = rest[0..end] };
+fn is_ident_body_char(c: u8, allow_hyphen: bool) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or (allow_hyphen and c == '-');
+}
+
+fn read_ident(style: FallbackSyntax, s: []const u8) []const u8 {
+    if (s.len == 0) return "";
+    if (!std.ascii.isAlphabetic(s[0]) and s[0] != '_') return "";
+    var end: usize = 1;
+    while (end < s.len and (std.ascii.isAlphanumeric(s[end]) or s[end] == '_')) end += 1;
+    if (style.allows_bang_question() and end < s.len and (s[end] == '?' or s[end] == '!')) {
+        end += 1;
+    }
+    return s[0..end];
+}
+
+fn read_module_ident(style: FallbackSyntax, s: []const u8) []const u8 {
+    const first = read_ident(style, s);
+    if (first.len == 0) return "";
+    var end = first.len;
+    while (end + 1 < s.len and s[end] == '.' and
+        (std.ascii.isAlphabetic(s[end + 1]) or s[end + 1] == '_'))
+    {
+        end += 1;
+        while (end < s.len and (std.ascii.isAlphanumeric(s[end]) or s[end] == '_')) end += 1;
+    }
+    return s[0..end];
+}
+
+fn read_lisp_ident(s: []const u8) []const u8 {
+    if (s.len == 0) return "";
+    if (!std.ascii.isAlphabetic(s[0]) and s[0] != '_') return "";
+    var end: usize = 1;
+    while (end < s.len and is_ident_body_char(s[end], true)) end += 1;
+    if (end < s.len and (s[end] == '?' or s[end] == '!')) end += 1;
+    return s[0..end];
+}
+
+fn starts_with_word(s: []const u8, word: []const u8) bool {
+    if (!std.mem.startsWith(u8, s, word)) return false;
+    if (s.len == word.len) return true;
+    const next = s[word.len];
+    return !std.ascii.isAlphanumeric(next) and next != '_';
+}
+
+fn skip_angle_generics(s: []const u8) []const u8 {
+    if (s.len == 0 or s[0] != '<') return s;
+    var depth: u32 = 0;
+    for (s, 0..) |c, idx| {
+        if (c == '<') {
+            depth += 1;
+        } else if (c == '>') {
+            depth -= 1;
+            if (depth == 0) return std.mem.trimStart(u8, s[idx + 1 ..], " \t");
         }
     }
+    return s;
+}
+
+fn generic_def_name(style: FallbackSyntax, line: []const u8) ?GenericDef {
+    if (line.len == 0 or is_generic_comment(style, line)) return null;
+    // Lisp / Clojure forms: `(defn foo ...`, `(defn- foo ...`, `(defmacro foo ...`, `(def foo ...`
+    if (line[0] == '(') {
+        const inner = std.mem.trimStart(u8, line[1..], " \t");
+        const lisp_forms = [_]struct { kw: []const u8, kind: Finder.DefKind }{
+            .{ .kw = "defn- ", .kind = .function },
+            .{ .kw = "defn ", .kind = .function },
+            .{ .kw = "defmacro ", .kind = .macro },
+            .{ .kw = "defprotocol ", .kind = .interface },
+            .{ .kw = "defrecord ", .kind = .@"struct" },
+            .{ .kw = "deftype ", .kind = .type },
+            .{ .kw = "def ", .kind = .variable },
+        };
+        for (lisp_forms) |f| {
+            if (std.mem.startsWith(u8, inner, f.kw)) {
+                const rest = std.mem.trimStart(u8, inner[f.kw.len..], " \t");
+                const name = read_lisp_ident(rest);
+                if (name.len > 0) return .{ .kind = f.kind, .name = name };
+            }
+        }
+        return null;
+    }
+    // Colon-colon declaration form (e.g. `name :: proc|struct|enum|union`).
+    if (std.mem.find(u8, line, "::")) |cc_idx| {
+        const lhs = std.mem.trim(u8, line[0..cc_idx], " \t");
+        const ident = read_ident(style, lhs);
+        if (ident.len > 0 and ident.len == lhs.len) {
+            const rhs = std.mem.trimStart(u8, line[cc_idx + 2 ..], " \t");
+            if (starts_with_word(rhs, "proc")) return .{ .kind = .procedure, .name = ident };
+            if (starts_with_word(rhs, "struct")) return .{ .kind = .@"struct", .name = ident };
+            if (starts_with_word(rhs, "enum")) return .{ .kind = .@"enum", .name = ident };
+            if (starts_with_word(rhs, "union")) return .{ .kind = .@"union", .name = ident };
+        }
+    }
+    // Strip leading visibility/qualifiers (`public static async ...`) then match a def keyword.
+    var rest = line;
+    var mods: u32 = 0;
+    while (mods < GENERIC_MODIFIERS_MAX) : (mods += 1) {
+        var tok_end: usize = 0;
+        while (tok_end < rest.len and
+            (std.ascii.isAlphanumeric(rest[tok_end]) or rest[tok_end] == '_')) tok_end += 1;
+        if (tok_end == 0 or tok_end >= rest.len) return null;
+        if (rest[tok_end] != ' ' and rest[tok_end] != '\t') return null;
+        const tok = rest[0..tok_end];
+        const after = std.mem.trimStart(u8, rest[tok_end..], " \t");
+        // `data` is a modifier in Kotlin (`data class`/`data object`), else a Haskell type def.
+        if (std.mem.eql(u8, tok, "data")) {
+            if (starts_with_word(after, "class") or starts_with_word(after, "object")) {
+                rest = after;
+                continue;
+            }
+            const name = read_ident(style, after);
+            if (name.len > 0) return .{ .kind = .type, .name = name };
+            return null;
+        }
+        if (GENERIC_DEF_KEYWORDS.get(tok)) |kind| {
+            // Skip optional Kotlin/Swift generic params (`fun <T : Comparable<T>> foo`).
+            const name_src = skip_angle_generics(after);
+            const name = if (kind == .module)
+                read_module_ident(style, name_src)
+            else
+                read_ident(style, name_src);
+            if (name.len > 0) return .{ .kind = kind, .name = name };
+            return null;
+        }
+        if (!GENERIC_MODIFIERS.has(tok)) return null;
+        rest = after;
+    }
     return null;
+}
+
+/// Linearly populates `row.enclosing` for line-sorted `rows` from line-sorted `defs`.
+fn assign_enclosing_symbols(comptime RowT: type, defs: []const SymbolRow, rows: []RowT) void {
+    if (defs.len == 0 or rows.len == 0) return;
+    var active: [ENCLOSING_STACK_MAX]usize = undefined;
+    var active_len: usize = 0;
+    var def_idx: usize = 0;
+    for (rows) |*row| {
+        const line_num = row.line;
+        while (def_idx < defs.len and defs[def_idx].line < line_num) : (def_idx += 1) {
+            const d = defs[def_idx];
+            if (d.end_line <= d.line or d.end_line < line_num) continue;
+            if (active_len < ENCLOSING_STACK_MAX) {
+                active[active_len] = def_idx;
+                active_len += 1;
+            } else {
+                active[ENCLOSING_STACK_MAX - 1] = def_idx;
+            }
+        }
+        var write_idx: usize = 0;
+        var best_name: []const u8 = "";
+        var best_span: u32 = std.math.maxInt(u32);
+        for (active[0..active_len]) |di| {
+            const d = defs[di];
+            if (d.end_line < line_num) continue;
+            active[write_idx] = di;
+            write_idx += 1;
+            const span = d.end_line - d.line;
+            if (span <= best_span) {
+                best_span = span;
+                best_name = d.name;
+            }
+        }
+        active_len = write_idx;
+        row.enclosing = best_name;
+    }
 }
 
 pub fn fallback_extract_calls(
@@ -1915,6 +2430,8 @@ pub fn fallback_extract_calls_filtered(
     source: []const u8,
     filter: NameFilter,
 ) Allocator.Error![]const CallRow {
+    const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
+    const allow_bq = style.allows_bang_question();
     var rows: std.ArrayList(CallRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;
@@ -1923,17 +2440,30 @@ pub fn fallback_extract_calls_filtered(
         const line = std.mem.trim(u8, source[pos..nl], " \t\r");
         line_num += 1;
         const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
-        if (!std.mem.startsWith(u8, line, "//") and !std.mem.startsWith(u8, line, "#")) {
+        if (line.len > 0 and !is_generic_comment(style, line) and
+            generic_def_name(style, line) == null)
+        {
             var i: usize = 0;
             while (i < line.len and rows.items.len < ROWS_PER_FILE_MAX) : (i += 1) {
                 if (line[i] != '(' or i == 0) continue;
+                // Accept `?`/`!` only as a suffix directly before `(` in languages that allow it,
+                // never as a prefix like `!isValid(x)`.
                 var start = i;
-                while (start > 0 and (std.ascii.isAlphanumeric(line[start - 1]) or
-                    line[start - 1] == '_' or line[start - 1] == '.')) start -= 1;
-                const cand = line[start..i];
-                if (cand.len >= 2 and !is_control_keyword(cand) and
-                    generic_def_name(line) == null and filter.matches(cand))
-                {
+                if (allow_bq and (line[start - 1] == '?' or line[start - 1] == '!')) {
+                    start -= 1;
+                }
+                while (start > 0) {
+                    const prev = line[start - 1];
+                    if (std.ascii.isAlphanumeric(prev) or prev == '_' or prev == '.') {
+                        start -= 1;
+                    } else if (prev == ':' and start >= 2 and line[start - 2] == ':') {
+                        start -= 2;
+                    } else {
+                        break;
+                    }
+                }
+                const cand = std.mem.trimStart(u8, line[start..i], ".:");
+                if (cand.len >= 2 and !is_control_keyword(cand) and filter.matches(cand)) {
                     try rows.append(arena, .{
                         .path = path,
                         .line = line_num,
@@ -1946,6 +2476,10 @@ pub fn fallback_extract_calls_filtered(
         }
         pos = next_pos;
     }
+    if (rows.items.len > 0) {
+        const defs = try fallback_extract_symbols(arena, path, source);
+        assign_enclosing_symbols(CallRow, defs, rows.items);
+    }
     return rows.items;
 }
 
@@ -1954,11 +2488,16 @@ const CONTROL_KEYWORDS = std.StaticStringMap(void).initComptime(.{
     .{ "for", {} },
     .{ "while", {} },
     .{ "switch", {} },
+    .{ "until", {} },
+    .{ "unless", {} },
     .{ "return", {} },
     .{ "catch", {} },
     .{ "guard", {} },
     .{ "sizeof", {} },
     .{ "typeof", {} },
+    .{ "proc", {} },
+    .{ "func", {} },
+    .{ "fn", {} },
 });
 
 fn is_control_keyword(s: []const u8) bool {
@@ -2331,6 +2870,9 @@ pub fn fallback_extract_refs_filtered(
     source: []const u8,
     filter: NameFilter,
 ) Allocator.Error![]const RefRow {
+    const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
+    const allow_hyphen = style.allows_hyphen();
+    const allow_bq = style.allows_bang_question();
     var rows: std.ArrayList(RefRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;
@@ -2339,13 +2881,13 @@ pub fn fallback_extract_refs_filtered(
         const line = std.mem.trim(u8, source[pos..nl], " \t\r");
         line_num += 1;
         const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
-        if (!std.mem.startsWith(u8, line, "//") and !std.mem.startsWith(u8, line, "#")) {
+        if (line.len > 0 and !is_generic_comment(style, line)) {
             var i: usize = 0;
             while (i < line.len and rows.items.len < ROWS_PER_FILE_MAX) {
                 if (std.ascii.isAlphabetic(line[i]) or line[i] == '_') {
                     const start = i;
-                    while (i < line.len and
-                        (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
+                    while (i < line.len and is_ident_body_char(line[i], allow_hyphen)) : (i += 1) {}
+                    if (allow_bq and i < line.len and (line[i] == '?' or line[i] == '!')) i += 1;
                     const ident = line[start..i];
                     if (ident.len >= 2 and filter.matches(ident)) {
                         try rows.append(arena, .{
@@ -2363,6 +2905,10 @@ pub fn fallback_extract_refs_filtered(
             }
         }
         pos = next_pos;
+    }
+    if (rows.items.len > 0) {
+        const defs = try fallback_extract_symbols(arena, path, source);
+        assign_enclosing_symbols(RefRow, defs, rows.items);
     }
     return rows.items;
 }

@@ -909,7 +909,7 @@ fn guess_c_like(line: []const u8, w: []const u8) ?Found {
 
 /// The last line (from 1) of the guessed declaration on line `first`: its closing brace, for a
 /// header that ends in `:` the last line indented more than it, else `first`.
-fn guess_end(lines: []const []const u8, first: usize) usize {
+pub fn guess_end(lines: []const []const u8, first: usize) usize {
     if (first < 1 or first > lines.len) return first;
     const head = std.mem.trimEnd(u8, lines[first - 1], SPACES);
     const indent = guess_indent(lines[first - 1]);
