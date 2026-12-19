@@ -69,27 +69,28 @@ local g = grep{pattern="OLD_SYM", path="server/src"}
 return edit{qid=g.qid, find="OLD_SYM", with="NEW_SYM"}
 ```
 
-### CM2b. Prefer `symbols{}` (AST) over `grep{}`/`read{}` for defs, callers, refs, and imports
+### CM2b. Default to `symbols{}` (AST) over `grep{}`/`read{}` for structured code search
 
-`symbols{}` parses ASTs and skips comment/string noise. Accepts `name="foo"` or `names={"a","b"}`
-across all kinds, and `body=true` on `kind="defs"` to return `N#tag` bodies ready for `edit{}` in
-one call. Columns by `kind`:
-- `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text, body?`
-- `refs`: `path, line, name, enclosing, kind, text`
-- `callers`: `path, line, enclosing, callee, snippet`
-- `imports`: `path, line, target, kind, resolved_path`
-- `calls`: `path, line, callee, enclosing, text`
+Use `symbols{}` FIRST for any structured code search on any language (AST + text fallback;
+skips comment/string noise); reserve `grep{}` for string literals, comments, TODOs, logs, or non-code.
+Return `symbols{...}` results **directly** (NOT `.rows`) so `body=true`, `callers`, and `refs`
+render `N#tag` lines authorized for immediate `edit{}` without a follow-up `read{}`:
+- `name="fn"|{"fn","Type"}` (exact match; `names` also accepted as alias), `match="a|b"` (case-insensitive substring/OR on symbol names), `context=N` (`0..10` surrounding `N#tag` lines for multi-line calls or insertion context)
+- `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text, body?` (omit `name`/`match` for file outline; `body=true` emits `N#tag` bodies)
+- `callers`: call sites (`path, line, enclosing, callee, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
+- `refs`: all code identifiers — defs + imports + calls + uses + interpolated expressions (`path, line, name, enclosing, kind, text`, emits `N#tag` lines)
+- `imports`: `path, line, target, alias, kind, resolved_path`
+- `calls`: `path, line, callee, enclosing, text` (+ derived `leaf`, `receiver`)
 
-Jump straight to one or more definitions with `N#tag` bodies and inspect real callers in 1 call:
+Signature refactor or fuzzy lookup in 1 call (ready for immediate `edit{}`):
 
 ```lua
 return {
-  defs = symbols{path="server/src", names={"render_call", "format_row"}, body=true},
-  callers = symbols{kind="callers", names={"render_call", "format_row"}, path="server/src"}
-    :pick({"path", "line", "enclosing", "snippet"}),
+  defs = symbols{path="server/src", name={"render_call", "format_row"}, body=true},
+  callers = symbols{kind="callers", name="render_call", path="server/src", context=3},
+  fuzzy = symbols{path="server/src/codemode", match="schema|budget", body=true},
 }
 ```
-
 Surgical AST-scoped rename (`symbols{kind="refs"}` -> `edit{qid=...}` with `kinds={"code"}`):
 
 ```lua
@@ -260,7 +261,7 @@ return {
 Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Prefer a
 named tag absent from the body (`[=edit[...]=edit]`, `[=e[...]=e]`) over stacked `=` (`[==[`,
 `[=====[`), and close with both `]` brackets. Use `line=N, before|after=[=edit[...]=edit]` for pure
-insertions, and `lines={a,b}, replace=...` for replacements. `write{}`, formatters (`zig fmt`), and `run{}` commands that touch a file invalidate prior `read{}` snapshots: re-read or pass `seen=true` (positional only, never with `steps`) when lines come from fresh `check{}`/compiler/lint/diff output.
+insertions, and `lines={a,b}, replace=...` for replacements. Formatters (`zig fmt`) and `run{}` commands that touch a file invalidate prior `read{}` snapshots (`write{content=...}` and `write{append=...}` keep read-state authorized for written/appended lines, and `check{}`/`tests{}` failure snippets authorize their rendered line windows): re-read or pass `seen=true` (positional only, never with `steps`) when lines come from other compiler/lint/diff output.
 
 ```lua
 edit{
@@ -511,7 +512,8 @@ return {saved = #saved, open_items = open_items, write_failed = failed}
 
 - **Build `argv` from a list (`table.unpack`):** `table.unpack(paths)` avoids manual `for` loops when passing a list of paths to `run{cmd=...}`. In Lua 5.4, `table.unpack` expands all elements **only** in the last table slot.
 - **Concat & dedupe lists:** `({list_a, list_b}):flat_map():uniq()` joins and deduplicates lists without `for`.
-- **2-line `run{}` -> `git{"commit"}` short-circuit:** `run{}` defaults to `expect="ok"`, so a failed check/test run stops the script before `git{"commit", ...}` with no `if r.ok` branch needed (`check{}` and `tests{}` are optional repo-configured helpers discoverable via `signature("check")` / `signature("tests")`, while `run{}` works in every workspace).
+- **2-line `run{}` -> `git{"commit"}` short-circuit:** `run{}` defaults to `expect="ok"`, so a failed check/test run stops the script before `git{"commit", ...}` with no `if r.ok` branch needed. When `check{}` or `tests{}` appear in Core tools (configured or auto-detected zero-config from project markers + `PATH`), prefer them over `run{}` for diagnostics and parsed test failures.
+- **String slicing vs line slicing:** `s:take(n)` splits a string into a line list; use `s:sub(1, n)` to slice characters before chaining `:replace(...)` or `:trim()`.
 - **Homonym-safe multi-file rename:** query `symbols{kind="defs", ...}` first to exclude unrelated homonyms in other modules, then preview with `edit{paths=..., regex=true, kinds={"code"}, dry=true}`.
 - **File-only size queries:** include `kind="file"` in `files{where=...}` so directories (which lack `lines`/`bytes`) are excluded cleanly.
 

@@ -482,11 +482,11 @@ test "codemode recent text: a one-line text is its path; another text has no dat
         \\text(tostring(("plain").nope))
     , r.opts());
     try testing.expectEqual(0, r.fake.calls.items.len);
-    const want = "a.txt B\n[string \"codemode\"]:2: text has no field 'items': NAME{...} " ++
-        "returns text; NAME(args, {structured=true}) returns tool-specific data (plain " ++
-        "read: .lines strings, .total; symbol/outline/region read: .items, no top-level " ++
-        ".lines/.text; symbols or kinds+body: item.text; grep: .rows; run: .exit, " ++
-        ".text, .tail, .spill)\nnil";
+    const want = "a.txt B\n[string \"codemode\"]:2: text has no field 'items': value is a " ++
+        "string (not a tool result table). Core tools return tables directly (read: " ++
+        ".lines/.content/.items; grep/files/symbols/db: .rows; run: .ok/.exit/.text/.tail). " ++
+        "For try(expr) that may return a string/number (e.g. json.decode, write), use " ++
+        "or_else(try(expr), fb) or type(r) == \"table\" and r.ok == false\nnil";
     try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
 }
 
@@ -7916,7 +7916,7 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
             .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
                 "field zz; fields: pattern, patterns, path, paths, glob, ext, regex, case, " ++
-                "count, depth, max, limit, context, lines, expand, body",
+                "count, depth, max, limit, context, lines, expand, body, where, select, order",
         },
         .{
             .code = "text(stat{pth='a.txt'})",
@@ -10007,14 +10007,38 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
     try testing.expect(e_ext.is_error);
     try expect_has(e_ext.text, "changed since last read");
 
-    // 4. write{path, append=...} invalidates without authorizing the newly appended lines.
+    // 4. write{path, append=...} preserves previously read prefix and authorizes appended lines,
+    //    while keeping unread prefix lines and empty appends unauthorized.
     try tree.tmp.dir.writeFile(io, .{ .sub_path = "appended.zig", .data = "a1\na2\n" });
     _ = try tree.run("text(read{path='appended.zig', lines={1, 2}})");
-    const w_app = try tree.run("write{path='appended.zig', append='a3\\n'}");
+    const w_app = try tree.run("text(write{path='appended.zig', append='a3\\n'})");
     try testing.expect(!w_app.is_error);
-    const e_app = try tree.run("edit{path='appended.zig', line=3, replace='A3'}");
-    try testing.expect(e_app.is_error);
-    try expect_has(e_app.text, "changed since last read");
+    try expect_has(w_app.text, "lines 3-3 of 3");
+    const e_app = try tree.run("text(edit{path='appended.zig', line=3, replace='A3'})");
+    try testing.expect(!e_app.is_error);
+    try testing.expect(std.mem.find(u8, e_app.text, "not previously read") == null);
+    const e_pre = try tree.run("text(edit{path='appended.zig', line=1, replace='A1'})");
+    try testing.expect(!e_pre.is_error);
+    try testing.expect(std.mem.find(u8, e_pre.text, "not previously read") == null);
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "unread_append.zig", .data = "u1\nu2\n" });
+    const w_unr = try tree.run("text(write{path='unread_append.zig', append='u3\\n'})");
+    try testing.expect(!w_unr.is_error);
+    const e_unr_new = try tree.run("text(edit{path='unread_append.zig', line=3, replace='U3'})");
+    try testing.expect(!e_unr_new.is_error);
+    try testing.expect(std.mem.find(u8, e_unr_new.text, "not previously read") == null);
+    const e_unr_old = try tree.run("text(edit{path='unread_append.zig', line=1, replace='U1'})");
+    try testing.expect(!e_unr_old.is_error);
+    try expect_has(e_unr_old.text, "were not previously read");
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "empty_append.zig", .data = "e1\ne2\n" });
+    const w_emp = try tree.run("text(write{path='empty_append.zig', append=''})");
+    try testing.expect(!w_emp.is_error);
+    try expect_has(w_emp.text, "(+0 lines)");
+    try testing.expect(std.mem.find(u8, w_emp.text, ", lines ") == null);
+    const e_emp = try tree.run("text(edit{path='empty_append.zig', line=2, replace='E2'})");
+    try testing.expect(!e_emp.is_error);
+    try expect_has(e_emp.text, "were not previously read");
 }
 test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, and taint guard" {
     var tree: GrepTree = undefined;
@@ -13773,11 +13797,19 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
         \\  limit = 1,
         \\  select = {"path", "line"},
         \\}
+        \\local gf = grep{
+        \\  pattern = "alpha",
+        \\  path = "src",
+        \\  where = {path = {not_suffix = "b.zig"}},
+        \\}
+        \\local rd = read{qid = gf.qid}
         \\return (g.count .. "|" .. g.more .. "|" .. (g.qid ~= "") .. "|" ..
-        \\  g.rows[1].path .. ":" .. g.rows[1].line .. "|" .. (g.rows[1].text == nil))
+        \\  g.rows[1].path .. ":" .. g.rows[1].line .. "|" .. (g.rows[1].text == nil) .. "|" ..
+        \\  (gf.text:find("b.zig", 1, true) == nil) .. "|" .. (gf.text:find("a.zig", 1, true) ~= nil) .. "|" ..
+        \\  gf.total .. "|" .. #rd.items)
     , o);
     try testing.expect(!r.result.failed);
-    try testing.expectEqualStrings("1|true|true|src/a.zig:3|true", r.result.text);
+    try testing.expectEqualStrings("1|true|true|src/a.zig:3|true|true|true|2|1", r.result.text);
 }
 
 test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers glob, and calls name" {
@@ -14030,6 +14062,26 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
     try testing.expect(
         std.mem.find(u8, args3, "\"callee\":{\"one_of\":[\"alpha\",\"beta\"]}") != null,
     );
+    // 1b. Unified name={...} list form and match="a|b" -> where.<col>.icontains routing.
+    try r.go("symbols{path='src', name={'alpha','beta'}}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"one_of\":[\"alpha\",\"beta\"]") != null);
+
+    try r.go("symbols{path='src', match='retry|backoff'}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"icontains\":[\"retry\",\"backoff\"]") != null);
+
+    try r.go("symbols{kind='callers', path='src', match='retry'}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"callee\":{\"icontains\":\"retry\"}") != null);
+
+    try r.go("symbols{path='src', name='alpha', match='beta'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+
+    try r.go("symbols{path='src', name='alpha', context=99}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "0..10") != null);
 
     // 2. Rejects name + names together, empty names, and body=true on non-defs kinds.
     try r.go("symbols{path='src', name='alpha', names={'beta'}}", o);

@@ -2477,9 +2477,18 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
             break :blk std.mem.find(u8, s, val.string) == null;
         },
         .icontains => blk: {
-            if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
-            break :blk std.ascii.findIgnoreCase(s, val.string) != null;
+            if (val == .string) break :blk std.ascii.findIgnoreCase(s, val.string) != null;
+            if (val == .array) {
+                for (val.array.items) |item| {
+                    if (item == .string and item.string.len > 0 and
+                        std.ascii.findIgnoreCase(s, item.string) != null)
+                    {
+                        break :blk true;
+                    }
+                }
+            }
+            break :blk false;
         },
         .not_icontains => blk: {
             if (val != .string) break :blk true;

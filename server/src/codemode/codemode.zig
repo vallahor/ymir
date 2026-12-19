@@ -46,6 +46,8 @@ pub const CapabilitySet = policy_layers.CapabilitySet;
 const harness_catalog = @import("../harness/catalog.zig");
 const file_cache = @import("../harness/file_cache.zig");
 const model_text = @import("../harness/model_text.zig");
+const hit_role = @import("../harness/hit_role.zig");
+const failure_lines = @import("../harness/failure_lines.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const unified_edit = @import("unified_edit.zig");
@@ -1157,15 +1159,17 @@ fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!v
     store.read_history.invalidate(canonical);
 }
 
-fn write_is_whole_content(arena: Allocator, args_json: []const u8) bool {
+const WriteMode = enum { whole, append, other };
+
+fn write_mode(arena: Allocator, args_json: []const u8) WriteMode {
     const WriteKey = enum { content, append };
-    if (args_json.len == 0) return false;
+    if (args_json.len == 0) return .other;
     var scanner: std.json.Scanner = .initCompleteInput(arena, args_json);
-    if ((scanner.next() catch return false) != .object_begin) return false;
+    if ((scanner.next() catch return .other) != .object_begin) return .other;
     var has_content = false;
     var has_append = false;
     while (true) {
-        const key_tok = scanner.next() catch return false;
+        const key_tok = scanner.next() catch return .other;
         switch (key_tok) {
             .object_end => break,
             .string => |key| {
@@ -1173,14 +1177,15 @@ fn write_is_whole_content(arena: Allocator, args_json: []const u8) bool {
                     .content => has_content = true,
                     .append => has_append = true,
                 };
-                scanner.skipValue() catch return false;
+                scanner.skipValue() catch return .other;
             },
-            else => return false,
+            else => return .other,
         }
     }
-    return has_content and !has_append;
+    if (has_content and !has_append) return .whole;
+    if (has_append and !has_content) return .append;
+    return .other;
 }
-
 /// Records the full line range of a whole-file `write{path, content=...}` in `read_history`
 /// with `.edit_only` scope so immediate follow-up `edit{}` calls do not trigger spurious
 /// `changed since last read` refusals while subsequent `read{}` calls still return full lines.
@@ -1212,6 +1217,115 @@ fn record_whole_write_read(runner: *Runner, raw_path: []const u8) Allocator.Erro
         &.{.{ .first = 1, .last = total }},
         .edit_only,
     );
+}
+fn parse_append_line_range(text: []const u8) ?unified_read.LineRange {
+    const marker = ", lines ";
+    const start = std.mem.findLast(u8, text, marker) orelse return null;
+    const after = text[start + marker.len ..];
+    const of_pos = std.mem.find(u8, after, " of ") orelse return null;
+    const range_str = after[0..of_pos];
+    const dash = std.mem.findScalar(u8, range_str, '-') orelse return null;
+    const first = std.fmt.parseInt(u32, range_str[0..dash], 10) catch return null;
+    const last = std.fmt.parseInt(u32, range_str[dash + 1 ..], 10) catch return null;
+    if (first == 0 or last < first) return null;
+    return .{ .first = first, .last = last };
+}
+
+/// Updates session read-state after `write{path, append=...}`: preserves previously read prefix
+/// ranges whose line hashes still match and authorizes the newly appended lines with `.edit_only`.
+fn record_append_write_read(
+    runner: *Runner,
+    raw_path: []const u8,
+    receipt_text: []const u8,
+) Allocator.Error!void {
+    if (raw_path.len == 0 or runner.options.root.len == 0) return;
+    // Empty append on an existing file did not add any lines; leave read-state untouched.
+    if (std.mem.endsWith(u8, receipt_text, " (+0 lines)")) return;
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    var scratch_state: std.heap.ArenaAllocator = .init(store_gpa);
+    defer scratch_state.deinit();
+    const id = (try unified_read.load_file_identity(
+        scratch_state.allocator(),
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse {
+        try invalidate_read_path(runner, raw_path);
+        return;
+    };
+    const total: u32 = @intCast(id.lines.len);
+    if (total == 0) return;
+    const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+    const span: unified_read.LineRange = parse_append_line_range(receipt_text) orelse blk: {
+        if (std.mem.startsWith(u8, receipt_text, "Created ")) {
+            break :blk .{ .first = 1, .last = total };
+        }
+        try invalidate_read_path(runner, raw_path);
+        return;
+    };
+    const first = @min(span.first, total);
+    const last = @min(@max(span.last, first), total);
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    try store.read_history.record_append_write(
+        store_gpa,
+        id.canonical_path,
+        id.bytes,
+        id.mtime_ns,
+        total,
+        call_num,
+        first,
+        last,
+    );
+}
+
+/// Registers source windows rendered in `check{}` / `tests{}` failure snippets into session
+/// read-state with `.edit_only` scope so follow-up positional `edit{}` calls on those lines
+/// succeed without spurious `changed since last read` refusals. Strictly enforces canonical
+/// containment inside `runner.options.root`.
+fn record_failure_snippet_reads(runner: *const Runner, text: []const u8) Allocator.Error!void {
+    if (text.len == 0 or runner.options.root.len == 0) return;
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    var scratch_state: std.heap.ArenaAllocator = .init(store_gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const windows = try failure_lines.parse_rendered_windows(scratch, text);
+    if (windows.len == 0) return;
+    const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+    for (windows) |w| {
+        if (!try failure_lines.is_within_checkout(scratch, io, runner.options.root, w.path)) {
+            continue;
+        }
+        const id = (try unified_read.load_file_identity(
+            scratch,
+            io,
+            runner.options.root,
+            w.path,
+        )) orelse continue;
+        const total: u32 = @intCast(id.lines.len);
+        if (total == 0 or w.from > total) continue;
+        const capped_to = @min(w.to, total);
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        try store.read_history.record_shown_scoped(
+            store_gpa,
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+            total,
+            call_num,
+            &.{.{ .first = w.from, .last = capped_to }},
+            .edit_only,
+        );
+    }
+}
+
+fn note_snippet_reads(ev: *Eval, text: []const u8) Allocator.Error!void {
+    return record_failure_snippet_reads(runner_of(ev), text);
 }
 fn invalidate_all_reads(runner: *Runner) void {
     const store = runner.options.session_store orelse return;
@@ -3124,6 +3238,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     const disc_link = discovery_link(runner.options);
     runner.discovery_generation = if (disc_link) |l| l.generation else 0;
     helpers.bind_discovery(ev, disc_link);
+    helpers.bind_snippet_reads(ev, note_snippet_reads);
     try wrap_mcp_signature(ev, runner);
     // Mail and run waits share the router; subagent sessions also allow wait{} to end the turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
@@ -3263,6 +3378,7 @@ const OptionalField = enum {
     files_changed,
     filters,
     filters_source,
+    first,
     fork,
     groups,
     head,
@@ -5379,9 +5495,13 @@ fn record_nested(
         else => false,
     };
     if (is_write and !result.failed and !runner.internal_write) {
-        try invalidate_read_path(runner, call.path);
-        if (write_is_whole_content(runner.arena, args_json)) {
-            try record_whole_write_read(runner, call.path);
+        switch (write_mode(runner.arena, args_json)) {
+            .whole => {
+                try invalidate_read_path(runner, call.path);
+                try record_whole_write_read(runner, call.path);
+            },
+            .append => try record_append_write_read(runner, call.path, result.text),
+            .other => try invalidate_read_path(runner, call.path),
         }
     }
     const patch = if (target.is_patch() and !result.failed)
@@ -5586,6 +5706,9 @@ fn outcome_test_run(
     else
         "";
     const has_inline_snippets = std.mem.find(u8, existing_text, "\n--- ") != null;
+    if (!ok and has_inline_snippets) {
+        try record_failure_snippet_reads(runner, existing_text);
+    }
     const note = if (ok)
         (if (outcome_passed(runner)) "\n" ++ outcome_pieces.PASS_LINE else "")
     else if (has_inline_snippets)
@@ -6528,11 +6651,27 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (helper == .claim) return lua_claim(ev, runner, fields);
     var symbols_body = false;
     var symbols_offset: u64 = 0;
+    var symbols_context: u32 = 0;
     if (helper == .symbols and fields.kind == .table) {
         const body_v = value.raw_get_str(&ev.o, fields.u.t, "body");
         if (body_v.kind != .nil) {
             symbols_body = value.truthy(body_v);
             try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "body", NIL);
+        }
+        const ctx_v = value.raw_get_str(&ev.o, fields.u.t, "context");
+        if (ctx_v.kind != .nil) {
+            const raw_ctx: i64 = if (ctx_v.kind == .int)
+                ctx_v.u.i
+            else if (ctx_v.kind == .float and @floor(ctx_v.u.f) == ctx_v.u.f and
+                ctx_v.u.f >= 0 and ctx_v.u.f <= 10)
+                @intFromFloat(ctx_v.u.f)
+            else
+                return eval.throw_at_caller(ev, "symbols{}: context must be an integer 0..10");
+            if (raw_ctx < 0 or raw_ctx > 10) {
+                return eval.throw_at_caller(ev, "symbols{}: context must be an integer 0..10");
+            }
+            symbols_context = @intCast(raw_ctx);
+            try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "context", NIL);
         }
         const off_v = value.raw_get_str(&ev.o, fields.u.t, "offset");
         if (off_v.kind == .int and off_v.u.i > 0) {
@@ -6862,7 +7001,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try helpers.rows_without_null(ev, details.u.t);
             try ensure_tabular_envelope(ev, details.u.t);
             if (symbols_body) {
-                try attach_symbol_bodies(ev, runner, details.u.t, &result.text, symbols_offset);
+                try attach_symbol_bodies(ev, runner, details.u.t, &result.text, symbols_offset, symbols_context);
+            } else if (helper == .symbols) {
+                try attach_symbol_line_tags(ev, runner, details.u.t, &result.text, symbols_context);
             }
         }
         if (details.kind == .table and is_mail_wait) {
@@ -6963,6 +7104,7 @@ fn attach_symbol_bodies(
     tbl: TableId,
     result_text: *[]const u8,
     request_offset: u64,
+    context_lines: u32,
 ) LuaFailure!void {
     const io = runner.options.io orelse return;
     if (runner.options.root.len == 0) return;
@@ -7049,11 +7191,13 @@ fn attach_symbol_bodies(
             skipped_rows += 1;
             continue;
         }
-        const emit_last: u32 = @min(last, first +| (SYMBOLS_BODY_LINES_MAX - 1));
+        const ctx_first: u32 = if (first > context_lines) first - context_lines else 1;
+        const ctx_last: u32 = @min(@as(u32, @intCast(lines.len)), last +| context_lines);
+        const emit_last: u32 = @min(ctx_last, ctx_first +| (SYMBOLS_BODY_LINES_MAX - 1));
 
         var dup = false;
         for (seen_spans.items) |s| {
-            if (s.first == first and s.last == emit_last and std.mem.eql(u8, s.path, rel_path)) {
+            if (s.first == ctx_first and s.last == emit_last and std.mem.eql(u8, s.path, rel_path)) {
                 dup = true;
                 break;
             }
@@ -7080,23 +7224,23 @@ fn attach_symbol_bodies(
         const enc_v = value.raw_get_str(&ev.o, row_v.u.t, "enclosing");
         const sym_name = if (name_v.kind == .string) value.as_str(&ev.o, name_v) else "symbol";
         const enc_name = if (enc_v.kind == .string) value.as_str(&ev.o, enc_v) else "";
-        const span_lines = last - first + 1;
         if (enc_name.len > 0) {
             w.print("{s}.{s}", .{ enc_name, sym_name }) catch return error.OutOfMemory;
         } else {
             w.writeAll(sym_name) catch return error.OutOfMemory;
         }
+        const shown_span = ctx_last - ctx_first + 1;
         w.print(
             " \xc2\xb7 {s}:{d}-{d} \xc2\xb7 {d} {s}\n",
-            .{ rel_path, first, last, span_lines, if (span_lines == 1) "line" else "lines" },
+            .{ rel_path, ctx_first, ctx_last, shown_span, if (shown_span == 1) "line" else "lines" },
         ) catch return error.OutOfMemory;
 
-        var ln: u32 = first;
-        var shown_last: u32 = first;
+        var ln: u32 = ctx_first;
+        var shown_last: u32 = ctx_first;
         while (ln <= emit_last) : (ln += 1) {
             const raw_line = std.mem.trimEnd(u8, lines[ln - 1], "\r");
             const approx_bytes = @min(raw_line.len, harness_files.LINE_BYTES_MAX) + 64;
-            if (ln > first and block.written().len + approx_bytes > SYMBOLS_BODY_BYTES_MAX) {
+            if (ln > ctx_first and block.written().len + approx_bytes > SYMBOLS_BODY_BYTES_MAX) {
                 break;
             }
             const tag = model_text.line_tag(raw_line);
@@ -7115,11 +7259,11 @@ fn attach_symbol_bodies(
             }
             shown_last = ln;
         }
-        if (shown_last < last) {
+        if (shown_last < ctx_last) {
             w.print(
                 "... [body cut: {d} of {d} lines shown; " ++
                     "read{{path=\"{s}\", lines={{{d},{d}}}}}]\n",
-                .{ shown_last - first + 1, span_lines, rel_path, shown_last + 1, last },
+                .{ shown_last - ctx_first + 1, shown_span, rel_path, shown_last + 1, ctx_last },
             ) catch return error.OutOfMemory;
         }
 
@@ -7131,9 +7275,10 @@ fn attach_symbol_bodies(
             cut_rows_consumed = @intCast(idx - 1);
             break;
         }
+        const body_end = @min(last, shown_last);
         const raw_body = try join_raw_lines(
             ev.arena,
-            lines[first - 1 .. shown_last],
+            lines[first - 1 .. @max(first, body_end)],
             SYMBOLS_ROW_BODY_BYTES_MAX,
         );
         try value.raw_set_str(
@@ -7145,7 +7290,7 @@ fn attach_symbol_bodies(
         );
         if (shown_bodies > 0) bw.writeByte('\n') catch return error.OutOfMemory;
         bw.writeAll(block_bytes) catch return error.OutOfMemory;
-        try seen_spans.append(scratch, .{ .path = rel_path, .first = first, .last = emit_last });
+        try seen_spans.append(scratch, .{ .path = rel_path, .first = ctx_first, .last = emit_last });
         shown_bodies += 1;
     }
 
@@ -7204,6 +7349,159 @@ fn attach_symbol_bodies(
     fw.writeAll(bodies_out.written()) catch return error.OutOfMemory;
 
     const formatted = try ev.arena.dupe(u8, full_out.written());
+    result_text.* = formatted;
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "text",
+        try value.str_copy(&ev.o, ev.arena, formatted),
+    );
+    try record_shown_from_text(runner, scratch, "", formatted, false, .edit_only);
+    // Avoid repeating the same definition bodies in the trailing explore block.
+    runner.explore_block = "";
+    if (runner.options.explore) |exp| exp.done.store(true, .release);
+}
+
+/// Enriches grouped fx2 `symbols{}` text (e.g. `callers`, `refs`, `defs`, `imports`, `calls`)
+/// with `N#tag` line references computed from the workspace files, updates `details.text`, and
+/// records those shown lines with `.edit_only` scope so immediate follow-up `edit{}` calls on
+/// caller/ref lines work without an extra `read{}` or `grep{}`.
+fn attach_symbol_line_tags(
+    ev: *Eval,
+    runner: *Runner,
+    tbl: TableId,
+    result_text: *[]const u8,
+    context_lines: u32,
+) LuaFailure!void {
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0) return;
+    const orig = result_text.*;
+    if (orig.len == 0 or std.mem.find(u8, orig, "\"[") == null) return;
+
+    const backing = runner.gpa orelse runner.arena;
+    var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    var read_filter: capability.ReadFilter = undefined;
+    const read_gate = try grep_read_gate(runner, scratch, &read_filter);
+
+    var root_dir = std.Io.Dir.cwd().openDir(io, runner.options.root, .{}) catch return;
+    defer root_dir.close(io);
+
+    var orig_lines: std.ArrayList([]const u8) = .empty;
+    var split_it = std.mem.splitScalar(u8, orig, '\n');
+    while (split_it.next()) |raw_l| try orig_lines.append(scratch, raw_l);
+
+    var file_lines_cache: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var out: std.Io.Writer.Allocating = .init(scratch);
+    const w = &out.writer;
+
+    var cur_lines: ?[]const []const u8 = null;
+    var in_group = false;
+    var tagged_any = false;
+    var group_matched: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var group_emitted: std.AutoHashMapUnmanaged(u32, void) = .empty;
+
+    for (orig_lines.items, 0..) |raw_line, idx| {
+        if (idx > 0) w.writeByte('\n') catch return error.OutOfMemory;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) {
+            in_group = false;
+            cur_lines = null;
+            group_matched.clearRetainingCapacity();
+            group_emitted.clearRetainingCapacity();
+            w.writeAll(raw_line) catch return error.OutOfMemory;
+            continue;
+        }
+        if (try parse_fx2_group_path(scratch, line)) |path| {
+            in_group = true;
+            cur_lines = null;
+            group_matched.clearRetainingCapacity();
+            group_emitted.clearRetainingCapacity();
+            const allowed = if (read_gate) |gate|
+                try gate.allows_fn(gate.context, scratch, path)
+            else
+                true;
+            if (allowed) {
+                cur_lines = try cached_symbol_file_lines(
+                    io,
+                    scratch,
+                    root_dir,
+                    &file_lines_cache,
+                    path,
+                );
+                if (context_lines > 0 and cur_lines != null) {
+                    var look = idx + 1;
+                    while (look < orig_lines.items.len) : (look += 1) {
+                        const peek = std.mem.trimEnd(u8, orig_lines.items[look], "\r");
+                        if (peek.len == 0 or (try parse_fx2_group_path(scratch, peek)) != null) break;
+                        if (parse_fx2_row_line(peek)) |mln| {
+                            try group_matched.put(scratch, mln, {});
+                        }
+                    }
+                }
+            }
+            w.writeAll(raw_line) catch return error.OutOfMemory;
+            continue;
+        }
+        if (in_group) {
+            if (cur_lines) |flines| {
+                if (std.mem.startsWith(u8, line, "  ") and line.len >= 4 and
+                    line[2] >= '0' and line[2] <= '9')
+                {
+                    if (std.mem.findScalarPos(u8, line, 2, ',')) |comma| {
+                        const cell = line[2..comma];
+                        if (std.mem.findScalar(u8, cell, '#') == null) {
+                            if (std.fmt.parseInt(u32, cell, 10)) |ln| {
+                                if (ln >= 1 and ln <= flines.len) {
+                                    if (context_lines > 0) {
+                                        const before_start: u32 = if (ln > context_lines) ln - context_lines else 1;
+                                        var c_ln: u32 = before_start;
+                                        while (c_ln < ln) : (c_ln += 1) {
+                                            if (!group_matched.contains(c_ln) and !group_emitted.contains(c_ln)) {
+                                                const cl = std.mem.trimEnd(u8, flines[c_ln - 1], "\r");
+                                                const ctag = model_text.line_tag(cl);
+                                                w.print("  {d}#{s},ctx,{s}\n", .{ c_ln, &ctag, cl }) catch
+                                                    return error.OutOfMemory;
+                                                try group_emitted.put(scratch, c_ln, {});
+                                            }
+                                        }
+                                    }
+                                    const file_line = std.mem.trimEnd(u8, flines[ln - 1], "\r");
+                                    const tag = model_text.line_tag(file_line);
+                                    w.print("  {d}#{s}{s}", .{ ln, &tag, raw_line[comma..] }) catch
+                                        return error.OutOfMemory;
+                                    if (context_lines > 0) try group_emitted.put(scratch, ln, {});
+                                    if (context_lines > 0) {
+                                        const after_end: u32 = @min(@as(u32, @intCast(flines.len)), ln +| context_lines);
+                                        var c_ln: u32 = ln + 1;
+                                        while (c_ln <= after_end) : (c_ln += 1) {
+                                            if (group_matched.contains(c_ln)) break;
+                                            if (!group_emitted.contains(c_ln)) {
+                                                const cl = std.mem.trimEnd(u8, flines[c_ln - 1], "\r");
+                                                const ctag = model_text.line_tag(cl);
+                                                w.print("\n  {d}#{s},ctx,{s}", .{ c_ln, &ctag, cl }) catch
+                                                    return error.OutOfMemory;
+                                                try group_emitted.put(scratch, c_ln, {});
+                                            }
+                                        }
+                                    }
+                                    tagged_any = true;
+                                    continue;
+                                }
+                            } else |_| {}
+                        }
+                    }
+                }
+            }
+        }
+        w.writeAll(raw_line) catch return error.OutOfMemory;
+    }
+
+    if (!tagged_any) return;
+    const formatted = try ev.arena.dupe(u8, out.written());
     result_text.* = formatted;
     try value.raw_set_str(
         &ev.o,
@@ -14118,7 +14416,8 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
                 const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
                 const counted = try native_count_result(ev, lib.arg(out, 0), spec);
                 if (has_query_opts and counted.kind == .table) {
-                    try apply_grep_query_opts(ev, counted.u.t, q_where, q_order, q_select, q_limit);
+                    const pat_v = value.raw_get_str(&ev.o, fields_val.u.t, "pattern");
+                    try apply_grep_query_opts(ev, runner, counted.u.t, pat_v, q_where, q_order, q_select, q_limit);
                 }
                 return lib.ret1(ev, counted);
             }
@@ -14129,7 +14428,8 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
     if (native_text) |shown| {
         const tbl_val = try native_grep_table(ev, fields_val.u.t, shown, func);
         if (has_query_opts and tbl_val.kind == .table) {
-            try apply_grep_query_opts(ev, tbl_val.u.t, q_where, q_order, q_select, q_limit);
+            const pat_v = value.raw_get_str(&ev.o, fields_val.u.t, "pattern");
+            try apply_grep_query_opts(ev, runner, tbl_val.u.t, pat_v, q_where, q_order, q_select, q_limit);
         }
         return lib.ret1(ev, tbl_val);
     }
@@ -14160,7 +14460,8 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
         return lib.ret1(ev, try expect_failure(ev, message, null));
     };
     if (has_query_opts and out.len > 0 and out[0].kind == .table) {
-        try apply_grep_query_opts(ev, out[0].u.t, q_where, q_order, q_select, q_limit);
+        const pat_v = value.raw_get_str(&ev.o, fields_val.u.t, "pattern");
+        try apply_grep_query_opts(ev, runner, out[0].u.t, pat_v, q_where, q_order, q_select, q_limit);
     }
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "grep", null, form, out);
@@ -14172,7 +14473,9 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
 
 fn apply_grep_query_opts(
     ev: *Eval,
+    runner: *Runner,
     tbl: TableId,
+    pattern_v: Value,
     where_v: Value,
     order_v: Value,
     select_v: Value,
@@ -14199,8 +14502,9 @@ fn apply_grep_query_opts(
             }
         }
         current = out_tbl;
+        try set_val(ev, tbl, "total", value.int_value(@intCast(kept)));
     }
-
+    const post_where_len = value.raw_len(&ev.o, current);
     // 2. ORDER: "col", "+col", "-col", "col asc", "col desc".
     if (order_v.kind != .nil) {
         if (order_v.kind != .string) {
@@ -14263,6 +14567,7 @@ fn apply_grep_query_opts(
     // Rebuild unique paths before SELECT might drop `path`.
     const final_len = value.raw_len(&ev.o, current);
     const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var paths_list: std.ArrayList([]const u8) = .empty;
     var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
     var p_idx: usize = 0;
     var r_idx: i64 = 1;
@@ -14276,9 +14581,9 @@ fn apply_grep_query_opts(
         if (!gop.found_existing) {
             p_idx += 1;
             try set_idx(ev, paths_tbl, p_idx, pv);
+            try paths_list.append(ev.arena, ps);
         }
     }
-
     // 4. SELECT: string or list of column names.
     if (select_v.kind != .nil) {
         var cols: std.ArrayList([]const u8) = .empty;
@@ -14318,8 +14623,107 @@ fn apply_grep_query_opts(
     try set_val(ev, tbl, "rows", value.table_value(current));
     try set_val(ev, tbl, "count", value.int_value(final_len));
     const prev_more = value.truthy(value.raw_get_str(&ev.o, tbl, "more"));
-    try set_val(ev, tbl, "more", value.bool_value(prev_more or trimmed_by_limit));
+    const now_more = prev_more or trimmed_by_limit;
+    try set_val(ev, tbl, "more", value.bool_value(now_more));
     try set_val(ev, tbl, "paths", value.table_value(paths_tbl));
+
+    // 5. Rebuild `.text` and update the registered `qid` handle so printed results and
+    // `read{qid=g.qid}` stay consistent with `where`/`order`/`select`/`limit`.
+    const pattern_str = if (pattern_v.kind == .string) value.as_str(&ev.o, pattern_v) else "";
+    const total_for_header: u64 = blk: {
+        if (where_v.kind != .nil) break :blk @intCast(@max(0, post_where_len));
+        const tv = value.raw_get_str(&ev.o, tbl, "total");
+        if (tv.kind == .int and tv.u.i >= 0) break :blk @intCast(tv.u.i);
+        break :blk @intCast(@max(0, final_len));
+    };
+    const rebuilt_text = try render_filtered_grep_text(
+        ev,
+        current,
+        pattern_str,
+        total_for_header,
+        paths_list.items.len,
+        select_v.kind != .nil,
+    );
+    try set_str(ev, tbl, "text", rebuilt_text);
+
+    const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
+    if (qid_v.kind == .string) {
+        const qid = value.as_str(&ev.o, qid_v);
+        if (qid.len > 0) {
+            const store = runner.handle_store();
+            if (store.get(qid)) |existing| {
+                const spec_copy = try ev.arena.dupe(u8, existing.spec_json);
+                const returned: u32 = @intCast(@min(@max(0, final_len), std.math.maxInt(u32)));
+                _ = try store.save_with_id(
+                    qid,
+                    existing.backend,
+                    spec_copy,
+                    rebuilt_text,
+                    "{}",
+                    0,
+                    returned,
+                    returned,
+                    now_more,
+                    paths_list.items,
+                );
+            }
+        }
+    }
+}
+
+fn render_filtered_grep_text(
+    ev: *Eval,
+    rows_tbl: TableId,
+    pattern: []const u8,
+    total: u64,
+    files: usize,
+    custom_select: bool,
+) LuaFailure![]const u8 {
+    const row_count: usize = @intCast(@max(0, value.raw_len(&ev.o, rows_tbl)));
+    if (row_count == 0) return "No matches.";
+    if (!custom_select) {
+        var hits: std.ArrayList(model_text.Hit) = .empty;
+        try hits.ensureTotalCapacity(ev.arena, row_count);
+        var all_content = true;
+        for (0..row_count) |i| {
+            const row = value.raw_get(&ev.o, rows_tbl, value.int_value(@intCast(i + 1)));
+            if (row.kind != .table) {
+                all_content = false;
+                break;
+            }
+            const pv = value.raw_get_str(&ev.o, row.u.t, "path");
+            const lv = value.raw_get_str(&ev.o, row.u.t, "line");
+            const tv = value.raw_get_str(&ev.o, row.u.t, "text");
+            if (pv.kind != .string or lv.kind != .int or lv.u.i < 0 or tv.kind != .string) {
+                all_content = false;
+                break;
+            }
+            const line_text = value.as_str(&ev.o, tv);
+            const role_v = value.raw_get_str(&ev.o, row.u.t, "role");
+            const role: ?hit_role.Role = if (role_v.kind == .string)
+                std.meta.stringToEnum(hit_role.Role, value.as_str(&ev.o, role_v))
+            else
+                null;
+            const enc_v = value.raw_get_str(&ev.o, row.u.t, "enclosing");
+            const enc = if (enc_v.kind == .string) value.as_str(&ev.o, enc_v) else "";
+            hits.appendAssumeCapacity(.{
+                .path = value.as_str(&ev.o, pv),
+                .line = @intCast(lv.u.i),
+                .text = line_text,
+                .role = role,
+                .enclosing = enc,
+                .tag = model_text.line_tag(line_text),
+            });
+        }
+        if (all_content) {
+            var out: std.Io.Writer.Allocating = .init(ev.arena);
+            model_text.grep(&out.writer, pattern, total, files, hits.items, hits.items.len) catch
+                return error.OutOfMemory;
+            return out.written();
+        }
+    }
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    return lua_host.show(ev, value.table_value(rows_tbl), &buf);
 }
 
 /// The per-file read filter of a grep scan (`capability.ReadFilter`).

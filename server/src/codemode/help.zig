@@ -464,20 +464,24 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{rows, count, more, qid, text}: list and filter repo files and directories using " ++
         "shared QueryOpts. Parallel-safe with read{}/grep{}. Pipe r.qid into read{qid=r.qid}." },
     .{ "symbols", "symbols{kind?:\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-        "path?:string, paths?:string[]|qid, qid?:qid, name?:string, names?:string[], " ++
-        "body?:boolean, glob?:string, lang?:string, symbol?:string, callee?:string, " ++
-        "callees?:string[], where?:table, select?:field|field[], order?:field|field[], " ++
-        "limit?:integer, offset?:integer, group?:field|field[], agg?:table, having?:table, " ++
-        "continue?:qid, recall?:qid, schema?:boolean, full?:boolean} -> " ++
+        "path?:string, paths?:string[]|qid, qid?:qid, name?:string|string[], names?:string[], " ++
+        "body?:boolean, match?:string|string[], context?:integer, glob?:string, lang?:string, " ++
+        "symbol?:string, callee?:string, callees?:string[], where?:table, select?:field|field[], " ++
+        "order?:field|field[], limit?:integer, offset?:integer, group?:field|field[], agg?:table, " ++
+        "having?:table, continue?:qid, recall?:qid, schema?:boolean, full?:boolean} -> " ++
         "{rows, count, more, qid, text}: " ++
-        "AST symbol query (parallel-safe, skips comment/string noise). Columns: " ++
+        "DEFAULT for structured code search on ANY language (AST + text fallback; parallel-safe, " ++
+        "skips comment/string noise). " ++
+        "name=\"fn\"|{\"fn\",\"Type\"} (exact), match=\"a|b\" (case-insensitive substring/OR on " ++
+        "symbol names), body=true on defs (prints N#tag bodies ready for edit{}), context=N " ++
+        "(0..10 surrounding N#tag lines for multi-line calls/edits). " ++
+        "Kinds: defs (defs/consts/types; omit name/match for file outline), callers (call sites " ++
+        "with N#tag lines), refs (all code identifiers with N#tag lines), imports, calls. Return " ++
+        "symbols{} directly (NOT .rows) to print N#tag lines. Columns: " ++
         "defs={path,line,end_line,name,kind,enclosing,signature,text,body?}, " ++
-        "refs={path,line,name,enclosing,kind,text}, " ++
-        "callers={path,line,enclosing,callee,snippet}, " ++
+        "refs={path,line,name,enclosing,kind,text}, callers={path,line,enclosing,callee,snippet}, " ++
         "imports={path,line,target,alias,kind,resolved_path}, " ++
-        "calls={path,line,callee,enclosing,text} (+ derived leaf,receiver). " ++
-        "With kind=\"defs\" and body=true, returns numbered N#tag definition bodies " ++
-        "ready for edit{}. " ++
+        "calls={path,line,callee,enclosing,text} (+ leaf,receiver). " ++
         "Pipe r.qid into read{qid=r.qid} or edit{qid=r.qid, ...}." },
     .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<path.db>\", " ++
         "from?:table|entity|qid, sql?:string, args?:any[], of?:session|run, project?:string, " ++
@@ -588,10 +592,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "region?:integer|{line:integer, context?:integer}, symbol?:string, " ++
         "symbols?:string[], outline?:boolean, kinds?:string[], body?:boolean, " ++
         "skeleton?:boolean, callees?:boolean, callers?:boolean, " ++
-        "paths?:string[]|qid, qid?:string} -> text (plain read; {structured=true} -> " ++
-        "{path, first, last, total, lines} | {path, items}) or text-printable table " ++
-        "{mode, entries, paths, content?, lines?, data?, json?, rows?, truncated, text} " ++
-        "(unified options). Bare read{path} reads whole file up to 800 lines." },
+        "paths?:string[]|qid, qid?:string} -> table " ++
+        "({path, content, text, lines, total, first, last} | {path, items, total, text} | " ++
+        "{items, paths, text} | {path, data, json, text} | {rows, items, text}). " ++
+        "Bare read{path} reads whole file up to 800 lines." },
     .{ "edit", "edit{path, lines={a,b}, replace=...} after a read; line=N with before|after " ++
         "inserts; edits={...} applies disjoint pre-call ranges in any order (same snapshot; " ++
         "no sorting needed). write{}, formatters (zig fmt), and file-modifying run{} " ++
@@ -1034,12 +1038,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "symbols", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "kind",   "path",     "paths",      "qid",      "glob",    "lang",      "name",
-                "names",  "body",     "symbol",     "callee",   "callees", "from_line", "to_line",
-                "match",  "inside",   "not_inside", "captures", "rev",     "range",     "base",
-                "staged", "where",    "select",     "order",    "limit",   "offset",    "group",
-                "agg",    "having",   "count",      "format",   "by",      "value",     "slice",
-                "full",   "continue", "cursor",     "recall",   "schema",  "partial",
+                "kind",    "path",   "paths",    "qid",        "glob",     "lang",    "name",
+                "names",   "body",   "context",  "symbol",     "callee",   "callees", "from_line",
+                "to_line", "match",  "inside",   "not_inside", "captures", "rev",     "range",
+                "base",    "staged", "where",    "select",     "order",    "limit",   "offset",
+                "group",   "agg",    "having",   "count",      "format",   "by",      "value",
+                "slice",   "full",   "continue", "cursor",     "recall",   "schema",  "partial",
             },
             .required = &.{},
         },

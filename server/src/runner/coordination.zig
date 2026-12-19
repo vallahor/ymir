@@ -21283,7 +21283,7 @@ test "query reference: database classification by file" {
     );
     try testing.expect(copied.failed);
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
+        "db: not a readable SQLite file; db{target=...} reads target=\"project\", \"planner\", " ++
             "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         copied.text,
     );
@@ -21295,7 +21295,7 @@ test "query reference: database classification by file" {
         const want = if (std.mem.eql(u8, name, "two_link.db"))
             "is locked by its session settings (cross_read)"
         else
-            "not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
+            "not a readable SQLite file; db{target=...} reads target=\"project\", \"planner\", " ++
                 "\"ymir\", \"session\", a session or run id, or a .db file in this checkout";
         const outside = std.mem.find(u8, result.text, want) != null;
         if (!result.failed or !outside) {

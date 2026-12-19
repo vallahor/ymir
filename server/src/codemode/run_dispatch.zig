@@ -453,7 +453,7 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
             .{ std.json.fmt(r.path, .{}), r.lines orelse 10 },
         ),
         .line_count => |r| try w.print(
-            "read({{path={f}, limit=1}}, {{structured=true}}).total",
+            "read{{path={f}, limit=1}}.total",
             .{std.json.fmt(r.path, .{})},
         ),
         .stat => |s| try w.print("stat{{path={f}}}", .{std.json.fmt(s.path, .{})}),
@@ -1264,7 +1264,7 @@ test "run_dispatch: file read fast paths (cat, head, tail, wc -l)" {
     try testing.expectEqualStrings("server/src/root.zig", wc_plan.native.line_count.path);
     try testing.expectEqualStrings(
         "hint: ran natively; next time use " ++
-            "read({path=\"server/src/root.zig\", limit=1}, {structured=true}).total",
+            "read{path=\"server/src/root.zig\", limit=1}.total",
         try format_native_hint(arena, wc_plan.native),
     );
 }

@@ -60,6 +60,10 @@ pub const Options = struct {
     commitment_available: ?bool = null,
     /// Whether the role/catalog can edit or write files. `form == .oracle` implies read-only.
     can_edit: bool = true,
+    /// Project has at least one available `check{}` checker (configured or language-detected on PATH).
+    has_check: bool = false,
+    /// Project has an available `tests{}` runner (configured or language-detected on PATH).
+    has_tests: bool = false,
     /// Capabilities disabled by active access policy / sandbox network posture.
     /// Empty (the default) produces byte-for-byte identical output with zero cache impact.
     disabled_caps: CapabilitySet = CapabilitySet.empty,
@@ -79,16 +83,43 @@ pub const Options = struct {
 /// tools for the role's capabilities, the discovery line, the role tail, and the project lines.
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     const editable = options.allows_edit();
+    const emit_check = options.has_check and !options.disabled_caps.contains(.shell);
+    const emit_tests = options.has_tests and !options.disabled_caps.contains(.shell);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, prompts.DIRECT_INTRO);
-    try out.appendSlice(
-        arena,
-        if (editable) prompts.DIRECT_PATTERNS_EDIT else prompts.DIRECT_PATTERNS_RO,
-    );
-    try out.appendSlice(
-        arena,
-        if (editable) prompts.DIRECT_CORE_EDIT else prompts.DIRECT_CORE_RO,
-    );
+    const patterns = if (editable) prompts.DIRECT_PATTERNS_EDIT else prompts.DIRECT_PATTERNS_RO;
+    if (editable and (emit_check or emit_tests)) {
+        const verify_recipe = if (emit_check and emit_tests)
+            prompts.VERIFY_RECIPE_BOTH
+        else if (emit_check)
+            prompts.VERIFY_RECIPE_CHECK
+        else
+            prompts.VERIFY_RECIPE_TESTS;
+        const run_recipe_needle = "- Run argv & expect:";
+        if (std.mem.find(u8, patterns, run_recipe_needle)) |pos| {
+            try out.appendSlice(arena, patterns[0..pos]);
+            try out.appendSlice(arena, verify_recipe);
+            try out.appendSlice(arena, patterns[pos..]);
+        } else {
+            try out.appendSlice(arena, patterns);
+        }
+    } else {
+        try out.appendSlice(arena, patterns);
+    }
+    const core = if (editable) prompts.DIRECT_CORE_EDIT else prompts.DIRECT_CORE_RO;
+    if (emit_check or emit_tests) {
+        const run_tool_needle = "- run{cmd=";
+        if (std.mem.find(u8, core, run_tool_needle)) |pos| {
+            try out.appendSlice(arena, core[0..pos]);
+            if (emit_check) try out.appendSlice(arena, prompts.CHECK_TOOL_LINE);
+            if (emit_tests) try out.appendSlice(arena, prompts.TESTS_TOOL_LINE);
+            try out.appendSlice(arena, core[pos..]);
+        } else {
+            try out.appendSlice(arena, core);
+        }
+    } else {
+        try out.appendSlice(arena, core);
+    }
     try out.appendSlice(arena, prompts.DIRECT_JIT);
     switch (options.form) {
         .main => {
@@ -638,7 +669,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "plan{title=\"...\", steps={...}} | plan{step=N, state=\"done\"}",
+        "plan{title=\"...\", steps={...}} | plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
     ) != null);
     for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
         try testing.expect(std.mem.find(
@@ -908,7 +939,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "plan{title=\"...\", steps={...}} | plan{step=N, state=\"done\"}",
+        "plan{title=\"...\", steps={...}} | plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "  bulk:\n") != null);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
@@ -1079,7 +1110,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         for ([_][]const u8{
             "help{load=\"plan\"}",
             "plan{title=\"...\", steps={...}}",
-            "plan{step=N, state=\"done\"}",
+            "plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
         }) |needle| {
             errdefer std.debug.print("missing: {s}\n", .{needle});
             try testing.expect(std.mem.find(u8, desc, needle) != null);
@@ -1110,4 +1141,51 @@ test "codemode description: error forms, result states and the cuts of their rec
     });
     try testing.expect(std.mem.find(u8, eval_desc, "pass after file changes") == null);
     try testing.expect(std.mem.find(u8, eval_desc, "signature(\"done\")") != null);
+}
+
+test "codemode description: dynamic check and tests projection respects capabilities" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const both = try build(arena, .{
+        .form = .main,
+        .has_check = true,
+        .has_tests = true,
+    });
+    try testing.expect(std.mem.find(u8, both, "- check{paths?} -> {ok,report,text,items}") != null);
+    try testing.expect(std.mem.find(u8, both, "- tests{packages?, names?, seconds?} -> ") != null);
+    try testing.expect(std.mem.find(u8, both, "- Verify (prefer over run{}):") != null);
+    try testing.expect(has_balanced_delimiters(both));
+    try testing.expect(!has_forbidden_lua_tostring(both));
+    // Verify zero frequency markers (MUST/CRITICAL) on any check/tests line.
+    var it = std.mem.splitScalar(u8, both, '\n');
+    while (it.next()) |line| {
+        const has_marker = std.mem.find(u8, line, "MUST") != null or
+            std.mem.find(u8, line, "CRITICAL") != null;
+        if (has_marker) try testing.expect(std.mem.find(u8, line, "tests{") == null);
+    }
+
+    // Disabling shell drops check{} and tests{} too.
+    const no_shell = try build(arena, .{
+        .form = .main,
+        .has_check = true,
+        .has_tests = true,
+        .disabled_caps = CapabilitySet.initOne(.shell),
+    });
+    try testing.expect(std.mem.find(u8, no_shell, "- check{paths?}") == null);
+    try testing.expect(std.mem.find(u8, no_shell, "- tests{packages?") == null);
+    try testing.expect(std.mem.find(u8, no_shell, "- Verify (prefer over run{}):") == null);
+
+    // Closed-world plan state enum and string :take note stay intact.
+    try testing.expect(std.mem.find(
+        u8,
+        both,
+        "state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        both,
+        "Strings: :filter/:take/:split return a line list (use s:sub(1,n) for chars)",
+    ) != null);
 }

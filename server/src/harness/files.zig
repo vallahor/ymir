@@ -1357,14 +1357,36 @@ pub fn write(
         counted,
         "\n",
     ) + @intFromBool(counted.len > 0 and counted[counted.len - 1] != '\n');
-    const text = if (is_append and existed)
-        try arena.print("Appended {s} (+{d} lines)", .{ shown_path, lines })
-    else
-        try arena.print("{s} {s} ({d} lines)", .{
-            if (existed) "Wrote" else "Created",
-            shown_path,
-            lines,
-        });
+    const text = if (is_append and existed) blk: {
+        if (given.len == 0) {
+            break :blk try arena.print("Appended {s} (+0 lines)", .{shown_path});
+        }
+        const old_lines = std.mem.count(
+            u8,
+            old,
+            "\n",
+        ) + @intFromBool(old.len > 0 and old[old.len - 1] != '\n');
+        const new_total = std.mem.count(
+            u8,
+            content,
+            "\n",
+        ) + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
+        const first_line: usize = if (old_lines == 0)
+            1
+        else if (old[old.len - 1] == '\n')
+            old_lines + 1
+        else
+            old_lines;
+        const last_line: usize = @max(first_line, new_total);
+        break :blk try arena.print(
+            "Appended {s} (+{d} lines, lines {d}-{d} of {d})",
+            .{ shown_path, lines, first_line, last_line, new_total },
+        );
+    } else try arena.print("{s} {s} ({d} lines)", .{
+        if (existed) "Wrote" else "Created",
+        shown_path,
+        lines,
+    });
     const change = if (structured) try change_patch(arena, old, content) else ChangePatch{};
     const details = if (structured) try change_details(arena, WriteDetails, .{
         .path = shown_path,
@@ -2179,9 +2201,11 @@ fn apply_position_edits(
     }) catch return error.OutOfMemory;
 
     var delta: i64 = 0;
+    const OmittedSpan = struct { first: u32, last: u32 };
     var shown_regions: std.ArrayList(model_text.ReadRange) = .empty;
+    var omitted_spans: std.ArrayList(OmittedSpan) = .empty;
     var receipt_lines_used: usize = 0;
-    const RECEIPT_LINES_MAX: usize = 40;
+    const RECEIPT_LINES_MAX: usize = 80;
     var pos_shown: usize = 0;
     var first_line: u32 = 1;
     for (splices.items, 0..) |s, idx| {
@@ -2236,15 +2260,27 @@ fn apply_position_edits(
                     }) catch return error.OutOfMemory;
                 },
             }
-            if (s.new_count > 0 and new_first >= 1 and new_first <= new_total and
-                receipt_lines_used < RECEIPT_LINES_MAX)
-            {
-                const rem: u32 = @intCast(RECEIPT_LINES_MAX - receipt_lines_used);
-                const capped_end = @min(new_total, @min(new_last, new_first + rem - 1));
-                if (capped_end >= new_first) {
-                    const slice = new_lines[new_first - 1 .. capped_end];
-                    try shown_regions.append(arena, .{ .first = new_first, .lines = slice });
-                    receipt_lines_used += slice.len;
+            if (s.new_count > 0 and new_first >= 1 and new_first <= new_total) {
+                const actual_last = @min(new_total, new_last);
+                if (receipt_lines_used < RECEIPT_LINES_MAX) {
+                    const rem: u32 = @intCast(RECEIPT_LINES_MAX - receipt_lines_used);
+                    const capped_end = @min(actual_last, new_first + rem - 1);
+                    if (capped_end >= new_first) {
+                        const slice = new_lines[new_first - 1 .. capped_end];
+                        try shown_regions.append(arena, .{ .first = new_first, .lines = slice });
+                        receipt_lines_used += slice.len;
+                    }
+                    if (capped_end < actual_last) {
+                        try omitted_spans.append(arena, .{
+                            .first = capped_end + 1,
+                            .last = actual_last,
+                        });
+                    }
+                } else {
+                    try omitted_spans.append(arena, .{
+                        .first = new_first,
+                        .last = actual_last,
+                    });
                 }
             }
         }
@@ -2254,6 +2290,34 @@ fn apply_position_edits(
         w.writeByte('\n') catch return error.OutOfMemory;
         model_text.read_ranges(w, shown_path, new_total, shown_regions.items) catch
             return error.OutOfMemory;
+    }
+    if (omitted_spans.items.len > 0) {
+        w.writeAll("\n... receipt omitted lines ") catch return error.OutOfMemory;
+        for (omitted_spans.items, 0..) |span, oidx| {
+            if (oidx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+            if (span.first == span.last) {
+                w.print("{d}", .{span.first}) catch return error.OutOfMemory;
+            } else {
+                w.print("{d}-{d}", .{ span.first, span.last }) catch return error.OutOfMemory;
+            }
+        }
+        w.print(" (cap {d} lines; read{{path=", .{RECEIPT_LINES_MAX}) catch
+            return error.OutOfMemory;
+        std.json.Stringify.encodeJsonString(shown_path, .{}, w) catch return error.OutOfMemory;
+        if (omitted_spans.items.len == 1) {
+            w.print(", lines={{{d}, {d}}}}} to inspect)", .{
+                omitted_spans.items[0].first,
+                omitted_spans.items[0].last,
+            }) catch return error.OutOfMemory;
+        } else {
+            w.writeAll(", lines={") catch return error.OutOfMemory;
+            for (omitted_spans.items, 0..) |span, oidx| {
+                if (oidx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                w.print("{{{d}, {d}}}", .{ span.first, span.last }) catch
+                    return error.OutOfMemory;
+            }
+            w.writeAll("}} to inspect)") catch return error.OutOfMemory;
+        }
     }
 
     const change = if (form == .text) ChangePatch{} else try change_patch(arena, original, content);

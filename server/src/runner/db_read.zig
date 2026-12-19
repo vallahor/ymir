@@ -162,7 +162,7 @@ pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error
                 "db{target=..., schema=true}",
         },
         error.UnregisteredFile => "not a readable SQLite file; db{target=...} reads " ++
-            "db=\"project\", \"planner\", \"ymir\", \"session\", a session or run id, or a .db " ++
+            "target=\"project\", \"planner\", \"ymir\", \"session\", a session or run id, or a .db " ++
             "file in this checkout",
         error.NoConversation => "that session has no conversation database",
         error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
@@ -3924,7 +3924,7 @@ test "db read: the state ymir.db reads by name and by its path, kv values as tex
         .{},
     );
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
+        "db: not a readable SQLite file; db{target=...} reads target=\"project\", \"planner\", " ++
             "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         refused.text,
     );
@@ -4039,7 +4039,7 @@ fn expect_registered_file(
     const other_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ basename, sql });
     const refused = try db(place, io, arena, other_args, &stop, null, .{});
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; db{target=...} reads db=\"project\", \"planner\", " ++
+        "db: not a readable SQLite file; db{target=...} reads target=\"project\", \"planner\", " ++
             "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         refused.text,
     );

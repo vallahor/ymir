@@ -648,8 +648,10 @@ pub fn extract_refs_filtered(
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
         var descend = true;
-        if (std.mem.find(u8, k, "comment") != null or is_string_node(k)) {
+        if (std.mem.find(u8, k, "comment") != null) {
             descend = false;
+        } else if (is_string_node(k)) {
+            descend = string_has_interpolation(node);
         } else if (ts.ts_node_child_count(node) == 0 and ts.ts_node_is_named(node)) {
             descend = false;
             if (is_identifier_kind(k)) {
@@ -1446,6 +1448,7 @@ const CALL_NODE_KINDS = std.StaticStringMap(CallNodeKind).initComptime(.{
     .{ "member_call_expression", .call },
     .{ "scoped_call_expression", .call },
     .{ "macro_invocation", .call },
+    .{ "command", .call },
     .{ "new_expression", .new_expr },
 });
 
@@ -1588,6 +1591,20 @@ const STRING_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
 
 fn is_string_node(kind: []const u8) bool {
     return STRING_NODE_KINDS.has(kind);
+}
+
+fn string_has_interpolation(node: ts.Node) bool {
+    const count = ts.ts_node_named_child_count(node);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const ck = ts.kind(ts.ts_node_named_child(node, i));
+        if (std.mem.find(u8, ck, "interpolat") != null or
+            std.mem.find(u8, ck, "substitution") != null)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 pub fn unquote_string(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
@@ -2684,6 +2701,51 @@ pub fn fallback_extract_calls_filtered(
             }
         }
         pos = next_pos;
+    }
+    // Languages without parenthesized calls (e.g. Shell, Makefile, Tcl) miss the `(` scan above.
+    // When callers explicitly filtered by callee names, scan non-comment, non-def lines for
+    // word-boundary identifier occurrences so fallback calls still return actionable rows.
+    if (rows.items.len == 0 and filter.names.len > 0) {
+        var f_line_num: u32 = 0;
+        var f_pos: usize = 0;
+        while (f_pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+            const nl = std.mem.findScalarPos(u8, source, f_pos, '\n') orelse source.len;
+            const line = std.mem.trim(u8, source[f_pos..nl], " \t\r");
+            f_line_num += 1;
+            const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+            if (line.len > 0 and !is_generic_comment(style, line) and
+                generic_def_name(style, line) == null)
+            {
+                for (filter.names) |needle| {
+                    if (needle.len == 0) continue;
+                    var search_from: usize = 0;
+                    var matched_line = false;
+                    while (std.mem.findPos(u8, line, search_from, needle)) |at| {
+                        const before_ok = at == 0 or
+                            (!std.ascii.isAlphanumeric(line[at - 1]) and line[at - 1] != '_');
+                        const end_at = at + needle.len;
+                        const after_ok = end_at >= line.len or
+                            (!std.ascii.isAlphanumeric(line[end_at]) and line[end_at] != '_');
+                        if (before_ok and after_ok) {
+                            matched_line = true;
+                            break;
+                        }
+                        search_from = at + 1;
+                    }
+                    if (matched_line and rows.items.len < ROWS_PER_FILE_MAX) {
+                        try rows.append(arena, .{
+                            .path = path,
+                            .line = f_line_num,
+                            .callee = needle,
+                            .enclosing = "",
+                            .text = line,
+                        });
+                        break;
+                    }
+                }
+            }
+            f_pos = next_pos;
+        }
     }
     if (rows.items.len > 0) {
         const defs = try fallback_extract_symbols(arena, path, source);

@@ -1155,6 +1155,7 @@ pub fn run(
     checks_with_parsers.io = io;
     checks_with_parsers.files = loads.checks_files;
     checks_with_parsers.launch = launch;
+    checks_with_parsers.path_env = init.environ_map.get("PATH") orelse "";
     session_tools.harness.checks = checks_with_parsers;
     try gate.load_reviewer_checks(loads.checks_files);
     session_tools.harness.context.grep_column = std.meta.stringToEnum(

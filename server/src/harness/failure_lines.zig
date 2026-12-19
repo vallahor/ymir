@@ -32,7 +32,7 @@ pub const FileLine = struct {
     line: u32,
 };
 
-const RenderedWindow = struct {
+pub const RenderedWindow = struct {
     path: []const u8,
     from: u32,
     to: u32,
@@ -172,9 +172,16 @@ pub fn format_snippets(
             var cut = @min(block.items.len, avail);
             if (std.mem.findScalarLast(u8, block.items[0..cut], '\n')) |nl| cut = nl;
             if (cut == 0) break;
-            try out.appendSlice(arena, header);
+            const kept_count: u32 = @intCast(std.mem.count(u8, block.items[0..cut], "\n"));
+            if (kept_count == 0) break;
+            const actual_last: u32 = first_kept + kept_count - 1;
+            const cut_header = try arena.print(
+                "{s}--- {s}:{d} (lines {d}-{d}) ---",
+                .{ if (out.items.len > 0) "\n" else "", rel, loc.line, first_kept, actual_last },
+            );
+            try out.appendSlice(arena, cut_header);
             try out.appendSlice(arena, block.items[0..cut]);
-            windows[window_count] = .{ .path = rel, .from = first_kept, .to = last_kept };
+            windows[window_count] = .{ .path = rel, .from = first_kept, .to = actual_last };
             window_count += 1;
             break;
         }
@@ -184,6 +191,77 @@ pub fn format_snippets(
         window_count += 1;
     }
     return out.items;
+}
+
+/// Parses `--- <path>:<line> (lines <from>-<to>) ---` headers emitted by `format_snippets`
+/// so callers (e.g. session read-state) can authorize the exact rendered source windows.
+pub fn parse_rendered_windows(
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error![]const RenderedWindow {
+    if (text.len == 0) return &.{};
+    var out: std.ArrayList(RenderedWindow) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    const max_windows = SNIPPET_MAX * 4;
+    while (it.next()) |raw_line| {
+        if (out.items.len >= max_windows) break;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "--- ")) continue;
+        if (!std.mem.endsWith(u8, line, ") ---")) continue;
+        const inner = line["--- ".len .. line.len - ") ---".len];
+        const marker = " (lines ";
+        const split_at = std.mem.findLast(u8, inner, marker) orelse continue;
+        const loc_part = inner[0..split_at];
+        const range_part = inner[split_at + marker.len ..];
+        const colon = std.mem.findScalarLast(u8, loc_part, ':') orelse continue;
+        const path = loc_part[0..colon];
+        // Never accept absolute, Windows-separator, NUL, or parent-traversal paths.
+        if (path.len == 0 or path[0] == '/' or std.mem.findScalar(u8, path, 0) != null or
+            std.mem.findScalar(u8, path, '\\') != null) continue;
+        var has_parent = false;
+        var segs = std.mem.splitScalar(u8, path, '/');
+        while (segs.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) {
+                has_parent = true;
+                break;
+            }
+        }
+        if (has_parent) continue;
+        _ = std.fmt.parseInt(u32, loc_part[colon + 1 ..], 10) catch continue;
+        const dash = std.mem.findScalar(u8, range_part, '-') orelse continue;
+        const from = std.fmt.parseInt(u32, range_part[0..dash], 10) catch continue;
+        const to = std.fmt.parseInt(u32, range_part[dash + 1 ..], 10) catch continue;
+        if (from == 0 or to < from) continue;
+        try out.append(arena, .{ .path = path, .from = from, .to = to });
+    }
+    return out.items;
+}
+
+/// Returns true iff `rel_path` resolves canonically inside `root` (blocks symlinks & traversal).
+pub fn is_within_checkout(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    rel_path: []const u8,
+) Allocator.Error!bool {
+    const clean_root = std.mem.trimEnd(u8, root, "/");
+    if (clean_root.len == 0 or rel_path.len == 0) return false;
+    const rel = checkout_rel_path(clean_root, rel_path) orelse return false;
+    var root_dir = std.Io.Dir.cwd().openDir(io, clean_root, .{}) catch return false;
+    defer root_dir.close(io);
+    const real_root_raw = root_dir.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const real_root = if (real_root_raw.len > 1)
+        std.mem.trimEnd(u8, real_root_raw, "/")
+    else
+        real_root_raw;
+    const real_file = root_dir.realPathFileAlloc(io, rel, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return within_root(real_root, real_file);
 }
 
 /// Extracts `path:line` locations from failure text and formats bounded checkout snippets.
@@ -640,4 +718,28 @@ test "failure_lines: format_snippets attaches bounded context and rejects outsid
     try testing.expect(std.mem.find(u8, rendered, "src/a.zig:17") == null);
     try testing.expect(std.mem.find(u8, rendered, "passwd") == null);
     try testing.expect(rendered.len <= SNIPPET_BYTES_MAX);
+}
+
+test "failure_lines: parse_rendered_windows extracts rendered path and line ranges" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\failed: 1 of 2
+        \\--- /etc/passwd:1 (lines 1-5) ---
+        \\--- ../escape.zig:1 (lines 1-5) ---
+        \\--- src/agent/api_events_test.odin:294 (lines 284-296) ---
+        \\>  294 | expect(x)
+        \\--- src/runner/runner.zig:12 (lines 2-22) ---
+        \\>   12 | try ok();
+        \\--- invalid header ---
+    ;
+    const wins = try parse_rendered_windows(arena, text);
+    try testing.expectEqual(@as(usize, 2), wins.len);
+    try testing.expectEqualStrings("src/agent/api_events_test.odin", wins[0].path);
+    try testing.expectEqual(@as(u32, 284), wins[0].from);
+    try testing.expectEqual(@as(u32, 296), wins[0].to);
+    try testing.expectEqualStrings("src/runner/runner.zig", wins[1].path);
+    try testing.expectEqual(@as(u32, 2), wins[1].from);
+    try testing.expectEqual(@as(u32, 22), wins[1].to);
 }

@@ -547,11 +547,20 @@ pub const SessionCatalog = struct {
         full.powershell = session.harness.powershell_version() != null;
         full.tree_sitter = session.covers(.tree_sitter);
         full.disabled_caps.setUnion(session.codemode.disabled_caps());
-        if (full.form == .oracle or
-            (session.codemode.catalog.find("edit") == null and
-                session.codemode.catalog.find("write") == null))
         {
-            full.can_edit = false;
+            var check_scratch: std.heap.ArenaAllocator = .init(session.gpa);
+            defer check_scratch.deinit();
+            const cs = check_scratch.allocator();
+            if (!full.has_check and session.codemode.catalog.find("check") != null) {
+                full.has_check = try session.codemode.checks.has_check_tool(cs);
+            }
+            if (!full.has_tests and session.codemode.catalog.find("test_run") != null) {
+                // Read-only / reviewer PolicyGate allows only explicit checks.json runners.
+                full.has_tests = if (full.allows_edit())
+                    try session.codemode.checks.has_tests_runner(cs)
+                else
+                    session.codemode.checks.runner("tests") != null;
+            }
         }
         if (session.codemode.coordination != null) {
             if (full.subagent_available == null) {

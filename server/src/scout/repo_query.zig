@@ -3138,9 +3138,16 @@ fn eval_op(
             break :blk std.mem.find(u8, text, arg.string) == null;
         },
         .icontains => blk: {
-            if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
-            break :blk contains_ci(text, arg.string);
+            if (arg == .string) break :blk contains_ci(text, arg.string);
+            if (arg == .array) {
+                for (arg.array.items) |item| {
+                    if (item == .string and item.string.len > 0 and contains_ci(text, item.string)) {
+                        break :blk true;
+                    }
+                }
+            }
+            break :blk false;
         },
         .not_icontains => blk: {
             if (arg != .string) break :blk true;

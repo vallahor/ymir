@@ -8,3 +8,8 @@
   "async"? @context
   "def" @context
   name: (_) @name) @item
+
+(module
+  (expression_statement
+    (assignment
+      left: (identifier) @name) @item))

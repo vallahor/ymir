@@ -111,7 +111,7 @@ pub fn call(
     const checks = try context.checks.reread(arena);
     if (action == .runners) return .{ .text = try runners_json(arena, checks) };
     const k = kind orelse return refused(KIND_REFUSAL);
-    const r = checks.runner(@tagName(k)) orelse return refused(try arena.print(
+    const r = (try checks.resolve_runner(arena, k)) orelse return refused(try arena.print(
         "test_run: the project has no {s} runner in .ymir/checks.json: run the project's own " ++
             "test command with bash. A runner can be added there{s} (formats: {s}).",
         .{
@@ -787,7 +787,7 @@ fn runners_json(arena: Allocator, checks: checks_config.Config) Allocator.Error!
     var out: std.ArrayList(u8) = .empty;
     try out.append(arena, '{');
     for ([_]checks_config.Kind{ .tests, .headless }) |kind| {
-        const r = checks.runner(@tagName(kind)) orelse continue;
+        const r = (try checks.resolve_runner(arena, kind)) orelse continue;
         const words = try checks_config.words(arena, r, &.{}, &.{});
         try out.print(arena, "\"{t}\":{s},", .{ kind, try quoted(arena, words) });
     }

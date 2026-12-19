@@ -475,3 +475,34 @@ test "dep_graph: imports exposes alias, flat negative ops, count_distinct, and s
     try testing.expectEqual(@as(i64, 2), agg_res.rows[0].get("edges").?.int);
     try testing.expectEqual(@as(i64, 2), agg_res.rows[0].get("files").?.int);
 }
+
+test "dep_graph: bash command callers via AST" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "lib");
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/retry.sh",
+        .data = "#!/bin/sh\ncompute_backoff() {\n  echo \"$1\"\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bin/deploy.sh",
+        .data = "#!/bin/sh\ndeploy_wait() {\n  compute_backoff \"$1\" 3\n}\n",
+    });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = ".",
+        .callee = "compute_backoff",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), res.total);
+    try testing.expectEqualStrings("bin/deploy.sh", res.rows[0].get("path").?.string);
+    try testing.expectEqual(@as(i64, 3), res.rows[0].get("line").?.int);
+}

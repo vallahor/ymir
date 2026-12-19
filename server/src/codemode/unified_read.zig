@@ -436,6 +436,57 @@ pub const ReadHistory = struct {
         }
         try self.files.put(gpa, key, rec);
     }
+    /// Updates read history after `write{path, append=...}`: preserves previously shown ranges
+    /// within the unchanged prefix (verified by per-line hashes) and authorizes the newly appended
+    /// `[first_appended..last_appended]` lines with `.edit_only` scope.
+    pub fn record_append_write(
+        self: *ReadHistory,
+        gpa: Allocator,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        total_lines: u32,
+        call_num: u32,
+        first_appended: u32,
+        last_appended: u32,
+    ) Allocator.Error!void {
+        if (first_appended == 0 or last_appended < first_appended) return;
+        var merged: std.ArrayList(LineRange) = .empty;
+        defer merged.deinit(gpa);
+        const prefix_len: usize = @intCast(first_appended - 1);
+        if (prefix_len > 0) {
+            if (self.files.getPtr(canonical_path)) |rec| {
+                if (rec.valid and rec.line_hashes.items.len >= prefix_len) {
+                    var new_hashes: std.ArrayList(u64) = .empty;
+                    defer new_hashes.deinit(gpa);
+                    try hash_lines_into(gpa, &new_hashes, bytes);
+                    if (new_hashes.items.len >= prefix_len and
+                        std.mem.eql(u64, rec.line_hashes.items[0..prefix_len], new_hashes.items[0..prefix_len]))
+                    {
+                        const prefix_u32: u32 = @intCast(prefix_len);
+                        for (rec.shown.items) |r| {
+                            if (r.first > prefix_u32) continue;
+                            try merged.append(gpa, .{
+                                .first = r.first,
+                                .last = @min(r.last, prefix_u32),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        try merged.append(gpa, .{ .first = first_appended, .last = last_appended });
+        try self.record_shown_scoped(
+            gpa,
+            canonical_path,
+            bytes,
+            mtime_ns,
+            total_lines,
+            call_num,
+            merged.items,
+            .edit_only,
+        );
+    }
 
     /// Records a tool-applied edit on `canonical_path`: invalidates `valid` (so re-reads always
     /// fetch fresh text), while preserving `view_shown` and appending `hunks` to map untouched

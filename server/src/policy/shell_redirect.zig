@@ -142,12 +142,12 @@ pub const RedirectTarget = enum(u8) {
 pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
     .read = "read{}",
     .grep = "grep{}",
-    .query = "query{}",
+    .query = "db{}",
     .git = "git{args={...}}",
     .http = "http{}",
     .stat = "stat{}",
     .disk_free = "disk_free{}",
-    .procs = "procs{}",
+    .procs = "db{from=\"procs\"}",
     .wait = "wait{}",
     .lua_inline = "Lua inline",
 });

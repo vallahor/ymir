@@ -895,15 +895,15 @@ test "codemode reference: shell hints" {
         .files = &.{try fixture.dir.realPathFileAlloc(io, path, arena)},
     };
     var shell: Shell = .{};
-    const log = "hint: no log file needed: local r=run({cmd=...},{structured=true}) " ++
+    const log = "hint: no log file needed: local r=run{cmd=...} " ++
         "gives r.exit, r.tail and r.spill (the whole output when cut: for l in " ++
         "lines(r.spill) do ... end); a chain that stops at the first failure: " ++
         "steps{{name, command}, ...}";
     const pipe = "hint: | tail hides the exit (the pipe gives tail's) and drops what is above " ++
-        "it: run({cmd=...},{structured=true}) gives r.exit, r.tail (the last " ++
+        "it: run{cmd=...} gives r.exit, r.tail (the last " ++
         "30 lines) and r.spill (the whole output when cut)";
     const echo = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit with " ++
-        "run(args,{structured=true})), and steps{{name, command}, ...} " ++
+        "run{cmd=...}), and steps{{name, command}, ...} " ++
         "names the step that failed";
     const runner_hint = "hint: this is the project's tests runner: tests{packages={\"pk\"}} " ++
         "runs it and returns the failures as data (name, path, line, message) with its exit";

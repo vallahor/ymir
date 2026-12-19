@@ -300,6 +300,7 @@ pub fn execute(
         },
         .callers => {
             const body_cap = disc_bounds.effective_body_bytes();
+            var matched_files: usize = 0;
             // Optional literal prefilter when callee is known
             for (filtered_files) |file| {
                 if (raw_rows.items.len >= disc_bounds.rows_max) {
@@ -343,11 +344,14 @@ pub fn execute(
                         added_from_file += 1;
                     }
                 }
-                if (calls_res.used_fallback and added_from_file > 0) {
-                    fallback_files += 1;
-                    fallback_kind = fallback_kind.merge(
-                        if (calls_res.parse_failed) .parse_failed else .no_grammar,
-                    );
+                if (added_from_file > 0) {
+                    matched_files += 1;
+                    if (calls_res.used_fallback) {
+                        fallback_files += 1;
+                        fallback_kind = fallback_kind.merge(
+                            if (calls_res.parse_failed) .parse_failed else .no_grammar,
+                        );
+                    }
                 }
             }
 
@@ -357,7 +361,7 @@ pub fn execute(
                 raw_rows.items,
                 table_columns(.callers),
                 "callers",
-                filtered_files.len,
+                if (matched_files > 0) matched_files else filtered_files.len,
                 scan_truncated,
                 .{
                     .where = req.where,

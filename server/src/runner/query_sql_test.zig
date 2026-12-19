@@ -305,7 +305,7 @@ test "query_sql: db= on the state ymir.db gives the rows that db{} gives" {
     );
     try testing.expect(refused.failed);
     try testing.expectEqualStrings(
-        "Error: query: not a readable SQLite file; db{target=...} reads db=\"project\", " ++
+        "Error: query: not a readable SQLite file; db{target=...} reads target=\"project\", " ++
             "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in this " ++
             "checkout\n" ++
             "Next step: db{target=\"ymir\", from=\"kv\", limit=20}",

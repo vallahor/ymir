@@ -21,6 +21,7 @@ const Value = std.json.Value;
 const json5 = @import("../settings/json5.zig");
 const changed_files = @import("../harness/changed_files.zig");
 const git_run = @import("../git/run.zig");
+const platform_paths = @import("../platform/paths.zig");
 
 const EXAMPLE_DEPTH_MAX: u32 = 64;
 const ZIG_BUILD_BYTES_MAX: usize = 512 * 1024;
@@ -64,6 +65,7 @@ pub const Config = struct {
     /// steps{} and gate{} call reads again with `io`. Empty: the runners and the gate stay.
     files: []const []const u8 = &.{},
     launch: []const u8 = "",
+    path_env: []const u8 = "",
     languages: @import("../settings/languages.zig").Table = .{},
 
     /// The config as the files are now: their runners and gate, with these parsers, io and
@@ -76,6 +78,7 @@ pub const Config = struct {
         fresh.io = config.io;
         fresh.files = config.files;
         fresh.launch = config.launch;
+        fresh.path_env = config.path_env;
         fresh.languages = config.languages;
         return fresh;
     }
@@ -139,8 +142,232 @@ pub const Config = struct {
         }
         return null;
     }
+    /// Resolves a runner: explicit checks.json entry wins; for `.tests`, falls back to
+    /// zero-config detection from `languages.json` markers + PATH binary availability.
+    pub fn resolve_runner(
+        config: Config,
+        arena: Allocator,
+        kind: Kind,
+    ) Allocator.Error!?*const Runner {
+        if (config.runner(@tagName(kind))) |explicit| return explicit;
+        if (kind != .tests) return null;
+        const detected = (try config.detect_tests_runner(arena)) orelse return null;
+        const copy = try arena.create(Runner);
+        copy.* = detected;
+        return copy;
+    }
+
+    /// True when a `tests{}` runner is configured or auto-detected with its binary on PATH.
+    pub fn has_tests_runner(config: Config, arena: Allocator) Allocator.Error!bool {
+        return (try config.resolve_runner(arena, .tests)) != null;
+    }
+
+    /// Auto-detects a `tests` runner from project markers and `languages.json` when the runner's
+    /// executable exists on `path_env`. Returns null when `io`, `launch`, or `path_env` is empty.
+    pub fn detect_tests_runner(config: Config, arena: Allocator) Allocator.Error!?Runner {
+        const io = config.io orelse return null;
+        if (config.launch.len == 0 or config.path_env.len == 0) return null;
+        var folder = config.launch;
+        const top = try changed_files.git_root(arena, io, folder) orelse folder;
+        for (0..EXAMPLE_DEPTH_MAX) |_| {
+            if (folder.len == 0) break;
+            if (try detect_js_tests_runner(arena, io, folder, config.path_env)) |js_runner| {
+                return js_runner;
+            }
+            for (config.languages.entries) |entry| {
+                const lang_id = entry.id;
+                if (std.mem.eql(u8, lang_id, "javascript") or
+                    std.mem.eql(u8, lang_id, "bun") or
+                    std.mem.eql(u8, lang_id, "deno")) continue;
+                const hint = std.json.parseFromSliceLeaky(struct {
+                    run: []const []const u8 = &.{},
+                    args: []const []const u8 = &.{},
+                    filter: []const u8 = "",
+                    format: []const u8 = "",
+                }, arena, entry.get("test") orelse continue, .{
+                    .ignore_unknown_fields = true,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                if (hint.run.len == 0 or hint.run[0].len == 0) continue;
+                const markers = std.json.parseFromSliceLeaky(
+                    []const []const u8,
+                    arena,
+                    entry.get("markers") orelse continue,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                var matched_marker: ?[]const u8 = null;
+                for (markers) |marker| {
+                    if (try has_marker_or_src(io, arena, folder, marker)) {
+                        matched_marker = marker;
+                        break;
+                    }
+                }
+                const mm = matched_marker orelse continue;
+                if (try platform_paths.find_program(
+                    arena,
+                    io,
+                    config.path_env,
+                    hint.run[0],
+                ) == null) continue;
+                var default_args = hint.args;
+                if (default_args.len == 1 and std.mem.eql(u8, default_args[0], ".") and
+                    !try has_marker(io, arena, folder, mm))
+                {
+                    const src_dir = try std.fs.path.join(arena, &.{ folder, "src" });
+                    if (try has_marker(io, arena, src_dir, mm)) {
+                        default_args = &.{"src"};
+                    }
+                }
+                var run_words: std.ArrayList([]const u8) = .empty;
+                try run_words.appendSlice(arena, hint.run);
+                if (hint.filter.len > 0) try run_words.append(arena, hint.filter);
+                return .{
+                    .id = "tests",
+                    .run = run_words.items,
+                    .args = default_args,
+                    .format = hint.format,
+                };
+            }
+            if (std.mem.eql(u8, folder, top)) break;
+            const parent = std.fs.path.dirname(folder) orelse break;
+            if (parent.len >= folder.len) break;
+            folder = parent;
+        }
+        return null;
+    }
+
+    /// True when `check{}` has at least one configured or language-matched checker on PATH.
+    pub fn has_check_tool(config: Config, arena: Allocator) Allocator.Error!bool {
+        const io = config.io orelse return false;
+        if (config.launch.len == 0 or config.path_env.len == 0) return false;
+        for (config.files) |file| {
+            if (file.len == 0) continue;
+            const data = std.Io.Dir.cwd().readFileAlloc(
+                io,
+                file,
+                arena,
+                .limited(json5.BYTES_MAX_DEFAULT),
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const parsed = json5.parse(arena, data, .{}, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (parsed == .object) {
+                if (parsed.object.get("checks")) |checks_val| {
+                    if (checks_val == .array) {
+                        for (checks_val.array.items) |item| {
+                            if (item != .object) continue;
+                            const en = item.object.get("enabled");
+                            if (en == null or en.? != .bool or en.?.bool) return true;
+                        }
+                    }
+                }
+            }
+        }
+        var folder = config.launch;
+        const top = try changed_files.git_root(arena, io, folder) orelse folder;
+        for (0..EXAMPLE_DEPTH_MAX) |_| {
+            if (folder.len == 0) break;
+            for (config.languages.entries) |entry| {
+                const lint = std.json.parseFromSliceLeaky(struct {
+                    id: []const u8 = "",
+                    run: []const []const u8 = &.{},
+                }, arena, entry.get("lint") orelse continue, .{
+                    .ignore_unknown_fields = true,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                const prog = if (lint.run.len > 0 and lint.run[0].len > 0)
+                    lint.run[0]
+                else if (lint.id.len > 0)
+                    (try lint_program_by_id(arena, config.languages.entries, lint.id)) orelse continue
+                else
+                    continue;
+                var matched = false;
+                if (entry.get("markers")) |raw_markers| {
+                    const markers = std.json.parseFromSliceLeaky(
+                        []const []const u8,
+                        arena,
+                        raw_markers,
+                        .{},
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => &[_][]const u8{},
+                    };
+                    for (markers) |marker| {
+                        if (try has_marker_or_src(io, arena, folder, marker)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) {
+                    if (entry.get("extensions")) |raw_exts| {
+                        const exts = std.json.parseFromSliceLeaky(
+                            []const []const u8,
+                            arena,
+                            raw_exts,
+                            .{},
+                        ) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => &[_][]const u8{},
+                        };
+                        for (exts) |ext| {
+                            const pat = try arena.print("*{s}", .{ext});
+                            if (try has_marker_or_src(io, arena, folder, pat)) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!matched) continue;
+                if (try platform_paths.find_program(
+                    arena,
+                    io,
+                    config.path_env,
+                    prog,
+                ) != null) return true;
+            }
+            if (std.mem.eql(u8, folder, top)) break;
+            const parent = std.fs.path.dirname(folder) orelse break;
+            if (parent.len >= folder.len) break;
+            folder = parent;
+        }
+        return false;
+    }
 };
 
+fn lint_program_by_id(
+    arena: Allocator,
+    entries: []const @import("../settings/languages.zig").Entry,
+    id: []const u8,
+) Allocator.Error!?[]const u8 {
+    for (entries) |entry| {
+        const lint = std.json.parseFromSliceLeaky(struct {
+            id: []const u8 = "",
+            run: []const []const u8 = &.{},
+        }, arena, entry.get("lint") orelse continue, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (std.mem.eql(u8, lint.id, id) and lint.run.len > 0 and lint.run[0].len > 0) {
+            return lint.run[0];
+        }
+    }
+    return null;
+}
 fn has_marker(io: std.Io, arena: Allocator, folder: []const u8, marker: []const u8) Allocator.Error!bool {
     if (std.mem.findAny(u8, marker, "*?[") == null) {
         const path = try std.fs.path.join(arena, &.{ folder, marker });
@@ -156,6 +383,117 @@ fn has_marker(io: std.Io, arena: Allocator, folder: []const u8, marker: []const 
         if (entry.kind != .directory and matches(marker, entry.name)) return true;
     }
     return false;
+}
+fn has_marker_or_src(
+    io: std.Io,
+    arena: Allocator,
+    folder: []const u8,
+    marker: []const u8,
+) Allocator.Error!bool {
+    if (try has_marker(io, arena, folder, marker)) return true;
+    if (std.mem.findAny(u8, marker, "*?[") == null) return false;
+    const src_dir = try std.fs.path.join(arena, &.{ folder, "src" });
+    if (try has_marker(io, arena, src_dir, marker)) return true;
+    // Check 1 level under `src/` (e.g. `src/core/*.c`).
+    var dir = std.Io.Dir.cwd().openDir(io, src_dir, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var entries = dir.iterate();
+    for (0..64) |_| {
+        const entry = (entries.next(io) catch return false) orelse return false;
+        if (entry.kind != .directory) continue;
+        const sub = try std.fs.path.join(arena, &.{ src_dir, entry.name });
+        if (try has_marker(io, arena, sub, marker)) return true;
+    }
+    return false;
+}
+
+fn detect_js_tests_runner(
+    arena: Allocator,
+    io: std.Io,
+    folder: []const u8,
+    path_env: []const u8,
+) Allocator.Error!?Runner {
+    if ((try has_marker(io, arena, folder, "bun.lock")) or
+        (try has_marker(io, arena, folder, "bun.lockb")))
+    {
+        if (try platform_paths.find_program(arena, io, path_env, "bun") != null) {
+            return .{
+                .id = "tests",
+                .run = &.{ "bun", "test", "{args}", "--test-name-pattern={name}" },
+                .format = "lines",
+            };
+        }
+    }
+    if ((try has_marker(io, arena, folder, "deno.json")) or
+        (try has_marker(io, arena, folder, "deno.jsonc")))
+    {
+        if (try platform_paths.find_program(arena, io, path_env, "deno") != null) {
+            return .{
+                .id = "tests",
+                .run = &.{ "deno", "test", "{args}", "--filter={name}" },
+                .format = "lines",
+            };
+        }
+    }
+    if (!try has_marker(io, arena, folder, "package.json")) return null;
+    if (try has_marker(io, arena, folder, "vitest.config.*")) {
+        if (try platform_paths.find_program(arena, io, path_env, "npx") != null) {
+            return .{
+                .id = "tests",
+                .run = &.{ "npx", "vitest", "run", "{args}", "--testNamePattern={name}" },
+                .format = "lines",
+            };
+        }
+    }
+    if (try has_marker(io, arena, folder, "jest.config.*")) {
+        if (try platform_paths.find_program(arena, io, path_env, "npx") != null) {
+            return .{
+                .id = "tests",
+                .run = &.{ "npx", "jest", "{args}", "--testNamePattern={name}" },
+                .format = "lines",
+            };
+        }
+    }
+    if (try package_json_has_test_script(arena, io, folder)) {
+        if (try platform_paths.find_program(arena, io, path_env, "npm") != null) {
+            return .{
+                .id = "tests",
+                .run = &.{ "npm", "test", "--", "{args}" },
+                .format = "lines",
+            };
+        }
+    }
+    return null;
+}
+
+fn package_json_has_test_script(
+    arena: Allocator,
+    io: std.Io,
+    folder: []const u8,
+) Allocator.Error!bool {
+    const pkg_path = try std.fs.path.join(arena, &.{ folder, "package.json" });
+    const raw = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        pkg_path,
+        arena,
+        .limited(256 * 1024),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (parsed != .object) return false;
+    const scripts = parsed.object.get("scripts") orelse return false;
+    if (scripts != .object) return false;
+    const test_val = scripts.object.get("test") orelse return false;
+    if (test_val != .string) return false;
+    const cmd = std.mem.trim(u8, test_val.string, " \t\r\n");
+    if (cmd.len == 0) return false;
+    if (std.mem.find(u8, cmd, "no test specified") != null) return false;
+    return true;
 }
 
 /// The config as the files apply one by one. Everything lives in the arena.
@@ -307,6 +645,7 @@ pub fn words(
             }
             continue;
         }
+        if (std.mem.find(u8, word, "{names}") != null and joined.len == 0) continue;
         const s = try std.mem.replaceOwned(u8, arena, word, "{names}", joined);
         if (i == 0 and std.mem.findAny(u8, s, "/=") == null) {
             try command.print(arena, "{s} ", .{s});
@@ -1363,4 +1702,90 @@ test "checks config: discovers repo build.zig steps and notes ui-only changes fo
     try tmp.dir.createDirPath(io, "server");
     try tmp.dir.writeFile(io, .{ .sub_path = "server/main.zig", .data = "pub const y = 2;\n" });
     try std.testing.expectEqualStrings("", try ui_only_changes_note(arena, io, root, &runner));
+}
+
+test "checks config: zero-config detects tests and check runners via markers and PATH" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.createDirPath(io, "bin");
+    for ([_][]const u8{ "go", "bun", "npm", "zig" }) |exe| {
+        const sub = try std.fs.path.join(arena, &.{ "bin", exe });
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "#!/bin/sh\nexit 0\n" });
+        const f = try tmp.dir.openFile(io, sub, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .executable_file);
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const bin_dir = try std.fs.path.join(arena, &.{ root, "bin" });
+    const languages = @import("../settings/languages.zig");
+    const table = try languages.merge(arena, &.{});
+
+    // Go project -> go test with -run={name} and default ./...
+    try tmp.dir.createDirPath(io, "go_proj");
+    try tmp.dir.writeFile(io, .{ .sub_path = "go_proj/go.mod", .data = "module demo\n" });
+    const go_cfg: Config = .{
+        .io = io,
+        .launch = try std.fs.path.join(arena, &.{ root, "go_proj" }),
+        .path_env = bin_dir,
+        .languages = table,
+    };
+    const go_r = (try go_cfg.resolve_runner(arena, .tests)).?;
+    try std.testing.expectEqualStrings("gotest", go_r.format);
+    try std.testing.expectEqualStrings("go test ./... -run=TestFoo", try words(arena, go_r, &.{}, &.{"TestFoo"}));
+    try std.testing.expectEqualStrings("go test ./...", try words(arena, go_r, &.{}, &.{}));
+    try std.testing.expect(try go_cfg.has_check_tool(arena));
+
+    // Bun project -> bun test
+    try tmp.dir.createDirPath(io, "bun_proj");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bun_proj/bun.lock", .data = "" });
+    const bun_cfg: Config = .{
+        .io = io,
+        .launch = try std.fs.path.join(arena, &.{ root, "bun_proj" }),
+        .path_env = bin_dir,
+        .languages = table,
+    };
+    const bun_r = (try bun_cfg.resolve_runner(arena, .tests)).?;
+    try std.testing.expectEqualStrings(
+        "bun test --test-name-pattern=add",
+        try words(arena, bun_r, &.{}, &.{"add"}),
+    );
+
+    // package.json without scripts.test -> no auto-detected tests runner
+    try tmp.dir.createDirPath(io, "js_notest");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "js_notest/package.json",
+        .data = "{\"name\":\"demo\",\"scripts\":{\"test\":\"echo \\\"Error: no test specified\\\" && exit 1\"}}",
+    });
+    const js_none: Config = .{
+        .io = io,
+        .launch = try std.fs.path.join(arena, &.{ root, "js_notest" }),
+        .path_env = bin_dir,
+        .languages = table,
+    };
+    try std.testing.expect(try js_none.resolve_runner(arena, .tests) == null);
+
+    // Docs-only project -> neither check nor tests
+    try tmp.dir.createDirPath(io, "docs_only");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs_only/README.md", .data = "# hi\n" });
+    const docs_cfg: Config = .{
+        .io = io,
+        .launch = try std.fs.path.join(arena, &.{ root, "docs_only" }),
+        .path_env = bin_dir,
+        .languages = table,
+    };
+    try std.testing.expect(!try docs_cfg.has_check_tool(arena));
+    try std.testing.expect(!try docs_cfg.has_tests_runner(arena));
+
+    // Empty path_env -> no auto-detection
+    const no_path: Config = .{
+        .io = io,
+        .launch = try std.fs.path.join(arena, &.{ root, "go_proj" }),
+        .languages = table,
+    };
+    try std.testing.expect(try no_path.resolve_runner(arena, .tests) == null);
 }

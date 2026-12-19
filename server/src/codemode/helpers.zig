@@ -115,10 +115,10 @@ const FILES_FIELDS = [_][]const u8{
     "ext",  "kind",  "lines", "bytes", "mtime",
 } ++ QUERY_OPTS_FIELDS;
 const SYMBOLS_FIELDS = [_][]const u8{
-    "kind",   "path",   "paths",      "qid",      "glob",    "lang",      "name",
-    "names",  "body",   "symbol",     "callee",   "callees", "from_line", "to_line",
-    "match",  "inside", "not_inside", "captures", "rev",     "range",     "base",
-    "staged",
+    "kind",    "path",   "paths",   "qid",        "glob",     "lang",    "name",
+    "names",   "body",   "context", "symbol",     "callee",   "callees", "from_line",
+    "to_line", "match",  "inside",  "not_inside", "captures", "rev",     "range",
+    "base",    "staged",
 } ++ QUERY_OPTS_FIELDS;
 const DB_FIELDS = [_][]const u8{
     "target",     "from",     "sql",     "args",     "of",     "project",   "with",    "queries",
@@ -719,6 +719,8 @@ const Context = struct {
     stop: *const std.atomic.Value(bool),
     /// The session's signature() and contract() dedup; null: every lookup is full.
     discovery: ?discovery.Link = null,
+    /// Records source snippet windows rendered in `check{}` failures into session read-state.
+    note_snippet_reads: ?*const fn (*Eval, []const u8) Allocator.Error!void = null,
 };
 
 /// The native function of each helper; null: the helper is bound elsewhere (the file helpers,
@@ -933,6 +935,21 @@ pub fn bind_discovery(ev: *Eval, link: ?discovery.Link) void {
         if (!is_helper_native(builtin)) continue;
         const context: *Context = @ptrCast(@alignCast(pointer));
         context.discovery = link;
+        return;
+    }
+}
+/// Gives the helpers' context the callback that records rendered failure snippets into read-state.
+pub fn bind_snippet_reads(
+    ev: *Eval,
+    cb: ?*const fn (*Eval, []const u8) Allocator.Error!void,
+) void {
+    const states = ev.o.natives.items(.state);
+    const builtins = ev.o.natives.items(.builtin);
+    for (states, builtins) |state, builtin| {
+        const pointer = state orelse continue;
+        if (!is_helper_native(builtin)) continue;
+        const context: *Context = @ptrCast(@alignCast(pointer));
+        context.note_snippet_reads = cb;
         return;
     }
 }
@@ -1693,36 +1710,112 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
     }
     const name_val = get(ev, t, "name");
     const names_val = get(ev, t, "names");
+    const match_val = get(ev, t, "match");
     if (name_val.kind != .nil and names_val.kind != .nil) {
         return eval.throw_at_caller(ev, "symbols{}: pass name or names, not both");
     }
+    if (match_val.kind != .nil and (name_val.kind != .nil or names_val.kind != .nil)) {
+        return eval.throw_at_caller(ev, "symbols{}: pass match or name/names, not both");
+    }
     if (name_val.kind != .nil) {
         try put(ev, t, "name", NIL);
-        switch (kind) {
-            .callers => {
-                if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", name_val);
-            },
-            .imports => try merge_where_field(ev, t, "target", name_val),
-            .calls => try merge_where_field(ev, t, "callee", name_val),
-            .defs, .refs => try merge_where_field(ev, t, "name", name_val),
+        if (name_val.kind == .table) {
+            const clean_names = try validate_symbols_names(ev, name_val);
+            switch (kind) {
+                .callers => {
+                    if (get(ev, t, "callee").kind != .nil or get(ev, t, "callees").kind != .nil) {
+                        return eval.throw_at_caller(
+                            ev,
+                            "symbols{}: pass name/names or callee/callees, not both",
+                        );
+                    }
+                    try put(ev, t, "callees", value.table_value(clean_names));
+                },
+                .imports => try merge_where_one_of(ev, t, "target", clean_names),
+                .calls => try merge_where_one_of(ev, t, "callee", clean_names),
+                .defs, .refs => try merge_where_one_of(ev, t, "name", clean_names),
+            }
+        } else {
+            switch (kind) {
+                .callers => {
+                    if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", name_val);
+                },
+                .imports => try merge_where_field(ev, t, "target", name_val),
+                .calls => try merge_where_field(ev, t, "callee", name_val),
+                .defs, .refs => try merge_where_field(ev, t, "name", name_val),
+            }
         }
     } else if (names_val.kind != .nil) {
-        const clean_names = try validate_symbols_names(ev, names_val);
         try put(ev, t, "names", NIL);
-        switch (kind) {
-            .callers => {
-                if (get(ev, t, "callee").kind != .nil or get(ev, t, "callees").kind != .nil) {
-                    return eval.throw_at_caller(
-                        ev,
-                        "symbols{}: pass names or callee/callees, not both",
-                    );
-                }
-                try put(ev, t, "callees", value.table_value(clean_names));
-            },
-            .imports => try merge_where_one_of(ev, t, "target", clean_names),
-            .calls => try merge_where_one_of(ev, t, "callee", clean_names),
-            .defs, .refs => try merge_where_one_of(ev, t, "name", clean_names),
+        if (names_val.kind == .string) {
+            switch (kind) {
+                .callers => {
+                    if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", names_val);
+                },
+                .imports => try merge_where_field(ev, t, "target", names_val),
+                .calls => try merge_where_field(ev, t, "callee", names_val),
+                .defs, .refs => try merge_where_field(ev, t, "name", names_val),
+            }
+        } else {
+            const clean_names = try validate_symbols_names(ev, names_val);
+            switch (kind) {
+                .callers => {
+                    if (get(ev, t, "callee").kind != .nil or get(ev, t, "callees").kind != .nil) {
+                        return eval.throw_at_caller(
+                            ev,
+                            "symbols{}: pass names or callee/callees, not both",
+                        );
+                    }
+                    try put(ev, t, "callees", value.table_value(clean_names));
+                },
+                .imports => try merge_where_one_of(ev, t, "target", clean_names),
+                .calls => try merge_where_one_of(ev, t, "callee", clean_names),
+                .defs, .refs => try merge_where_one_of(ev, t, "name", clean_names),
+            }
         }
+    } else if (match_val.kind != .nil) {
+        try put(ev, t, "match", NIL);
+        const col: []const u8 = switch (kind) {
+            .imports => "target",
+            .callers, .calls => "callee",
+            .defs, .refs => "name",
+        };
+        const ic_val: Value = if (match_val.kind == .string) blk: {
+            const raw = value.as_str(&ev.o, match_val);
+            if (raw.len == 0) {
+                return eval.throw_at_caller(ev, "symbols{}: match must be a non-empty string or list");
+            }
+            if (std.mem.findScalar(u8, raw, '|') == null) {
+                break :blk match_val;
+            }
+            const parts_tbl = try value.new_table(&ev.o, ev.arena, 4, .array);
+            var out_idx: i64 = 1;
+            var it = std.mem.splitScalar(u8, raw, '|');
+            while (it.next()) |part| {
+                const trimmed = std.mem.trim(u8, part, " \t");
+                if (trimmed.len == 0) continue;
+                try value.raw_set(
+                    &ev.o,
+                    ev.arena,
+                    parts_tbl,
+                    value.int_value(out_idx),
+                    try value.str_copy(&ev.o, ev.arena, trimmed),
+                );
+                out_idx += 1;
+            }
+            if (out_idx == 1) {
+                return eval.throw_at_caller(ev, "symbols{}: match must be a non-empty string or list");
+            }
+            break :blk value.table_value(parts_tbl);
+        } else if (match_val.kind == .table) blk: {
+            const clean = try validate_symbols_names(ev, match_val);
+            break :blk value.table_value(clean);
+        } else {
+            return eval.throw_at_caller(ev, "symbols{}: match must be a non-empty string or list");
+        };
+        const op = try new_table(ev);
+        try put(ev, op, "icontains", ic_val);
+        try merge_where_field(ev, t, col, value.table_value(op));
     }
     if ((kind == .callers or kind == .imports) and
         get(ev, t, "qid").kind == .nil and get(ev, t, "paths").kind == .nil)
@@ -3383,8 +3476,11 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 report,
                 parsed_items,
             );
-            if (enriched.ptr != report.ptr) {
+            if (enriched.ptr != report.ptr and enriched.len > report.len) {
                 report_value = try value.str_copy(&ev.o, ev.arena, enriched);
+                if (c.context.note_snippet_reads) |note_cb| {
+                    try note_cb(ev, enriched[report.len..]);
+                }
             }
         }
     }
@@ -3652,7 +3748,7 @@ fn run_runner(
     const ev = c.ev;
     const arena = ev.arena;
     c.context.checks = try c.context.checks.reread(arena);
-    const r = c.context.checks.runner(@tagName(kind)) orelse {
+    const r = (try c.context.checks.resolve_runner(arena, kind)) orelse {
         const message = try arena.print(
             "test_run: the project has no {s} runner in .ymir/checks.json: run the project's own " ++
                 "test command with bash. A runner can be added there{s} (formats: {s}).",
@@ -4067,6 +4163,7 @@ fn runner_report(
     );
     if (!ok) {
         if (c.context.checks.io) |io| {
+            const before_len = summary_text.len;
             summary_text = try test_report.attach_snippets(
                 arena,
                 io,
@@ -4075,6 +4172,11 @@ fn runner_report(
                 report,
                 test_report.FAILURES_SHOWN_MAX,
             );
+            if (summary_text.len > before_len) {
+                if (c.context.note_snippet_reads) |note_cb| {
+                    try note_cb(ev, summary_text[before_len..]);
+                }
+            }
         }
     }
     try put_text(ev, out, "text", summary_text);

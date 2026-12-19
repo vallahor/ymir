@@ -800,15 +800,39 @@ pub const Diagnostic = struct {
 
 pub fn parse_lines(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var failures: std.ArrayList(Failure) = .empty;
+    var passed: u32 = 0;
     var failed: u32 = 0;
+    var skipped: u32 = 0;
+    var node_failed: u32 = 0;
+    const node_info = "\xe2\x84\xb9 "; // "ℹ " from Node.js built-in test runner spec reporter
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, node_info)) {
+            const rest = line[node_info.len..];
+            if (std.mem.startsWith(u8, rest, "pass ")) {
+                if (std.fmt.parseInt(u32, std.mem.trim(u8, rest[5..], " \t"), 10)) |n| passed +|= n else |_| {}
+                continue;
+            }
+            if (std.mem.startsWith(u8, rest, "fail ")) {
+                if (std.fmt.parseInt(u32, std.mem.trim(u8, rest[5..], " \t"), 10)) |n| node_failed +|= n else |_| {}
+                continue;
+            }
+            if (std.mem.startsWith(u8, rest, "skipped ")) {
+                if (std.fmt.parseInt(u32, std.mem.trim(u8, rest[8..], " \t"), 10)) |n| skipped +|= n else |_| {}
+                continue;
+            }
+        }
         const failure = failure_of(line) orelse continue;
         failed +|= 1;
         if (failures.items.len < FAILURES_MAX) try failures.append(arena, failure);
     }
-    return .{ .failed = failed, .failures = failures.items };
+    return .{
+        .passed = passed,
+        .failed = @max(failed, node_failed),
+        .skipped = skipped,
+        .failures = failures.items,
+    };
 }
 
 /// The failure one output line names: a diagnostic that is an error or an issue; null: none.
@@ -1135,7 +1159,7 @@ fn failures_text(w: *Writer, shown: []const Failure, total: usize) Writer.Error!
                 try w.writeByte(',');
             }
             if (has_change) {
-                try model_text.cell(w, g.commit);
+                try write_last_change(w, g.commit);
                 try w.writeByte(',');
             }
             try model_text.raw(w, row.code);
@@ -1143,7 +1167,17 @@ fn failures_text(w: *Writer, shown: []const Failure, total: usize) Writer.Error!
     }
 }
 
-/// A failure's row: the place of its top frame (its own place when it has no frame), the
+const LAST_CHANGE_BYTES_MAX: usize = 80;
+
+fn write_last_change(w: *Writer, commit: []const u8) Writer.Error!void {
+    if (commit.len <= LAST_CHANGE_BYTES_MAX) return model_text.cell(w, commit);
+    var cut: usize = LAST_CHANGE_BYTES_MAX - 3;
+    while (cut > 0 and (commit[cut] & 0xC0) == 0x80) cut -= 1;
+    var buf: [LAST_CHANGE_BYTES_MAX]u8 = undefined;
+    @memcpy(buf[0..cut], commit[0..cut]);
+    @memcpy(buf[cut .. cut + 3], "...");
+    return model_text.cell(w, buf[0 .. cut + 3]);
+}
 /// frame's definition when it is not the test itself, and the frame's line.
 const Row = struct { path: []const u8, line: u32, in: []const u8 = "", code: []const u8 = "" };
 
@@ -1838,4 +1872,27 @@ test "test_report: attach_snippets covers ±10 lines for compile errors and raw 
         FAILURES_SHOWN_MAX,
     );
     try testing.expectEqualStrings(with_raw, again);
+}
+
+test "test_report: last_change truncates long commit subjects UTF-8 safely" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var long_commit: std.ArrayList(u8) = .empty;
+    // 76 ASCII bytes + a 3-byte UTF-8 char ("é" / "€") straddling byte 77.
+    for (0..76) |_| try long_commit.append(arena, 'a');
+    try long_commit.appendSlice(arena, "€tail-beyond-limit");
+    const failures = [_]Failure{.{
+        .name = "pkg.test_long",
+        .path = "src/a.zig",
+        .line = 10,
+        .message = "boom",
+        .commit = long_commit.items,
+    }};
+    var out: Writer.Allocating = .init(arena);
+    try failures_text(&out.writer, &failures, 1);
+    const rendered = out.written();
+    try testing.expect(std.unicode.utf8ValidateSlice(rendered));
+    try testing.expect(std.mem.find(u8, rendered, "...") != null);
+    try testing.expect(std.mem.find(u8, rendered, long_commit.items) == null);
 }

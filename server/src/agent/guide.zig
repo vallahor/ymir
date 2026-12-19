@@ -635,8 +635,8 @@ pub fn hint(
             const wait = @max(seconds, WAIT_MIN);
             if (starts_job(command)) return format_text(
                 arena,
-                "{s}\nlocal j = run({{cmd=[=[<the command that starts the job>]=], " ++
-                    "background=true}}, {{structured=true}}).job\nlocal r = wait_for{{job=j, " ++
+                "{s}\nlocal j = run{{cmd=[=[<the command that starts the job>]=], " ++
+                    "background=true}}.job\nlocal r = wait_for{{job=j, " ++
                     "match=\"<the line that means done>\", seconds={d}}}\ntext(r.tail)",
                 .{ TEXT.get(.wait), wait },
             );

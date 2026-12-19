@@ -503,20 +503,24 @@ fn is_word_list(document: *const Document, value: Index) bool {
     return true;
 }
 
-/// `{"run": a non-empty argv, "format"?: a string}`.
+/// `{"run": a non-empty argv, "args"?: string[], "filter"?: a string, "format"?: a string}`.
 fn is_command(document: *const Document, value: Index) bool {
     if (document.tag(value) != .object) return false;
     var has_run = false;
     for (0..document.len(value)) |position| {
         const entry = document.member(value, @intCast(position));
-        const field = std.meta.stringToEnum(enum { run, format }, entry.name) orelse return false;
+        const field = std.meta.stringToEnum(
+            enum { run, args, filter, format },
+            entry.name,
+        ) orelse return false;
         switch (field) {
             .run => {
                 if (!is_word_list(document, entry.value) or document.len(entry.value) == 0)
                     return false;
                 has_run = true;
             },
-            .format => if (document.tag(entry.value) != .string) return false,
+            .args => if (!is_word_list(document, entry.value)) return false,
+            .filter, .format => if (document.tag(entry.value) != .string) return false,
         }
     }
     return has_run;

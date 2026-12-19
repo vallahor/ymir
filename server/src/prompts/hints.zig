@@ -73,7 +73,7 @@ pub const codemode = struct {
             "Next step: replace // with -- for line comments in Lua.",
         .syntax_plus_plus = "Error: Lua syntax error (++ is not a Lua operator).\n" ++
             "Next step: use .. to join strings (or raw [=[...]=] for multi-line text), " ++
-            "and i += 1 to increment.",
+            "and i = i + 1 to increment.",
         .syntax_js_decl = "Error: Lua syntax error (const/let/var declaration).\n" ++
             "Next step: declare variables with local x = ... in Lua.",
         .syntax_python_def = "Error: Lua syntax error (Python def).\n" ++
@@ -542,15 +542,15 @@ pub const shell = struct {
 
     pub const HABIT_TEXT = std.enums.EnumArray(Habit, []const u8).init(.{
         .none = "",
-        .log_file = "hint: no log file needed: local r=run({cmd=...},{structured=true}) " ++
+        .log_file = "hint: no log file needed: local r=run{cmd=...} " ++
             "gives r.exit, r.tail and r.spill (the whole output when cut: for l in " ++
             "lines(r.spill) do ... end); a chain that stops at the first failure: " ++
             "steps{{name, command}, ...}",
         .pipe_tail = "hint: | tail hides the exit (the pipe gives tail's) and drops what is " ++
-            "above it: run({cmd=...},{structured=true}) gives r.exit, r.tail (the last 30 " ++
+            "above it: run{cmd=...} gives r.exit, r.tail (the last 30 " ++
             "lines) and r.spill (the whole output when cut)",
         .echo_exit = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit " ++
-            "with run(args,{structured=true})), and steps{{name, command}, ...} names the step " ++
+            "with run{cmd=...}), and steps{{name, command}, ...} names the step " ++
             "that failed",
     });
 

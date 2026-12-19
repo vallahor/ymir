@@ -106,8 +106,8 @@ pub const DESCRIPTION =
     "files{}, symbols{}, db{}, git{}, run{}, http{}, help(), continue{}, " ++
     "mcp.<server>.<tool>{}). Native permissions and validation still apply; completed effects " ++
     "are not rolled back.\n" ++
-    "Calls: call built-ins directly without prefixes (pass {structured=true} as a second arg " ++
-    "where a text-default call returns a table). expect=\"ok\" (default) raises on a failure; " ++
+    "Calls: call built-ins directly without prefixes (all core tools return tables with .text, " ++
+    "except write{} which returns a string receipt). expect=\"ok\" (default) raises on a failure; " ++
     "expect=\"fail\" or \"any\" returns it. A failure the script does not read (r.ok, r.exit " ++
     "and the other outcome fields) stops the run before the next call with an effect; reads " ++
     "still run.\n" ++

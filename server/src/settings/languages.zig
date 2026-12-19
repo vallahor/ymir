@@ -217,7 +217,8 @@ test "settings languages: the default list, a new id first, an override, remove 
     const default = try merge(arena, &.{});
     try testing.expectEqualStrings("go", default.entries[0].id);
     try testing.expectEqualStrings(
-        "{\"run\":[\"go\",\"test\",\"{args}\"],\"format\":\"gotest\"}",
+        "{\"run\":[\"go\",\"test\",\"{args}\"],\"args\":[\"./...\"]," ++
+            "\"filter\":\"-run={name}\",\"format\":\"gotest\"}",
         default.entries[0].get("test").?,
     );
     const rust = default.find("rust").?;
