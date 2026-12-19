@@ -219,9 +219,9 @@ pub fn execute_json(
         .window = json_u32(obj.get("window")),
         .where = obj.get("where"),
         .select = try file_query.parse_string_array(arena, obj.get("select")),
-        .group = try file_query.parse_string_array(arena, obj.get("group")),
+        .group = try file_query.parse_column_array(arena, obj.get("group")),
         .agg = obj.get("agg"),
-        .order = try file_query.parse_string_array(arena, obj.get("order")),
+        .order = try file_query.parse_column_array(arena, obj.get("order")),
         .limit = json_u32(obj.get("limit")),
         .offset = json_u32(obj.get("offset")) orelse 0,
         .grouped_output = if (obj.get("grouped")) |v|

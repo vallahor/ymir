@@ -235,8 +235,8 @@ pub fn execute_json(
     } else null;
 
     const select = try file_query.parse_string_array(arena, obj.get("select"));
-    const group = try file_query.parse_string_array(arena, obj.get("group"));
-    const order = try file_query.parse_string_array(arena, obj.get("order"));
+    const group = try file_query.parse_column_array(arena, obj.get("group"));
+    const order = try file_query.parse_column_array(arena, obj.get("order"));
     const limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
         .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
         else => null,

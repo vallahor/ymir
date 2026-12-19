@@ -364,10 +364,32 @@ pub fn parse_roots_with_max(
         if (list != .array or list.array.items.len == 0 or
             list.array.items.len > max_roots)
         {
+            const got_zero = list == .array and list.array.items.len == 0;
             const msg = if (max_roots == ROOTS_MAX)
-                "paths must contain 1..4 roots"
+                if (got_zero)
+                    "paths must contain 1..4 roots (got 0; check if an earlier filter returned " ++
+                        "empty)"
+                else
+                    "paths must contain 1..4 roots"
+            else if (got_zero)
+                try std.fmt.allocPrint(
+                    arena,
+                    "paths must contain 1..{d} paths (got 0; check if an earlier filter " ++
+                        "returned empty)",
+                    .{max_roots},
+                )
+            else if (list == .array)
+                try std.fmt.allocPrint(
+                    arena,
+                    "paths must contain 1..{d} paths (got {d})",
+                    .{ max_roots, list.array.items.len },
+                )
             else
-                try std.fmt.allocPrint(arena, "paths must contain 1..{d} paths", .{max_roots});
+                try std.fmt.allocPrint(
+                    arena,
+                    "paths must contain 1..{d} paths (got non-array)",
+                    .{max_roots},
+                );
             return .{ .failure = msg };
         }
         for (list.array.items) |x| {

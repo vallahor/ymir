@@ -278,8 +278,8 @@ pub fn execute_json(
         ".";
     const files = try parse_string_array(arena, obj.get("files"));
     const select = try parse_string_array(arena, obj.get("select"));
-    const group = try parse_string_array(arena, obj.get("group"));
-    const order = try parse_string_array(arena, obj.get("order"));
+    const group = try parse_column_array(arena, obj.get("group"));
+    const order = try parse_column_array(arena, obj.get("order"));
     const limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
         .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
         else => null,
@@ -3364,6 +3364,30 @@ pub fn parse_string_array(arena: Allocator, val: ?JsonValue) Allocator.Error![]c
     var list: std.ArrayList([]const u8) = .empty;
     for (v.array.items) |item| {
         if (item == .string) try list.append(arena, item.string);
+    }
+    return list.items;
+}
+fn append_column_parts(
+    arena: Allocator,
+    list: *std.ArrayList([]const u8),
+    raw: []const u8,
+) Allocator.Error!void {
+    var parts = std.mem.splitScalar(u8, raw, ',');
+    while (parts.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        if (trimmed.len > 0) try list.append(arena, trimmed);
+    }
+}
+
+pub fn parse_column_array(arena: Allocator, val: ?JsonValue) Allocator.Error![]const []const u8 {
+    const v = val orelse return &.{};
+    var list: std.ArrayList([]const u8) = .empty;
+    switch (v) {
+        .string => |s| try append_column_parts(arena, &list, s),
+        .array => |arr| for (arr.items) |item| {
+            if (item == .string) try append_column_parts(arena, &list, item.string);
+        },
+        else => {},
     }
     return list.items;
 }

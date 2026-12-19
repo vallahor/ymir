@@ -199,6 +199,7 @@ const SLICE_BYTES_MAX: usize = 160;
 const DEFAULT_LIMIT: u32 = 64;
 const MAX_LIMIT: u32 = 1024;
 const SCAN_ROWS_MAX: usize = 32_768;
+const SCAN_ROWS_AGG_MAX: usize = 131_072;
 const STORE_PAYLOAD_BYTES_MAX: usize = 256 * 1024;
 const PARSE_DEADLINE_MS: u64 = 5_000;
 const FFF_FILES_FETCH_MAX: u32 = 4096;
@@ -295,6 +296,11 @@ fn effective_repo_parses_max(scout: *const Scout, obj: std.json.ObjectMap) u32 {
         return @max(configured, FULL_PARSES_MAX);
     }
     return @max(configured, REPO_PARSES_MAX);
+}
+fn effective_scan_rows_max(obj: std.json.ObjectMap) usize {
+    const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
+    const is_agg = obj.get("group") != null or obj.get("agg") != null;
+    return if (is_full or is_agg) SCAN_ROWS_AGG_MAX else SCAN_ROWS_MAX;
 }
 
 /// Runs a unified repository/AST query from raw JSON arguments.
@@ -1419,14 +1425,8 @@ fn execute_single(
 
     // Parse `group` / `agg` up front so zero-hit fallback skips aggregate queries.
     var group_cols: std.ArrayList([]const u8) = .empty;
-    if (obj.get("group")) |gv| {
-        switch (gv) {
-            .string => |s| if (s.len > 0) try group_cols.append(arena, s),
-            .array => |arr| for (arr.items) |it| {
-                if (it == .string and it.string.len > 0) try group_cols.append(arena, it.string);
-            },
-            else => {},
-        }
+    for (try parse_column_list(arena, obj.get("group"))) |col| {
+        try group_cols.append(arena, col);
     }
     const is_aggregate = group_cols.items.len > 0 or obj.get("agg") != null;
 
@@ -1657,10 +1657,31 @@ fn execute_single(
     const more = end < total or next_file_index != null;
     const next_offset: ?usize = if (end < total) end else null;
 
-    // Determine output columns
+    // Determine output columns (for aggregates, keep group_cols then requested agg order)
     const columns = if (select_cols.len > 0)
         select_cols
-    else if (page.len > 0)
+    else if (page.len > 0 and is_aggregate) blk: {
+        var ordered: std.ArrayList([]const u8) = .empty;
+        for (group_cols.items) |gc| {
+            if (page[0].contains(gc) and !contains_str(ordered.items, gc)) {
+                try ordered.append(arena, gc);
+            }
+        }
+        if (obj.get("agg")) |av| if (av == .object) {
+            for (av.object.keys()) |ak| {
+                if (page[0].contains(ak) and !contains_str(ordered.items, ak)) {
+                    try ordered.append(arena, ak);
+                }
+            }
+        };
+        if (page[0].contains("count") and !contains_str(ordered.items, "count")) {
+            try ordered.append(arena, "count");
+        }
+        for (try row_keys(arena, page[0])) |rk| {
+            if (!contains_str(ordered.items, rk)) try ordered.append(arena, rk);
+        }
+        break :blk ordered.items;
+    } else if (page.len > 0)
         try row_keys(arena, page[0])
     else
         shown_columns;
@@ -2291,6 +2312,7 @@ fn scan_entity(
     const FALLBACK_GREP_CANDIDATES_MAX: usize = 64;
     var grep_candidates: std.ArrayList(GrepCandidate) = .empty;
     const parses_max = effective_repo_parses_max(scout, obj);
+    const scan_rows_max = effective_scan_rows_max(obj);
     const view: FilesView = if (entity == .files) .of(obj) else .{};
     const where_prefilter: ?JsonValue = if (prefilter_where) obj.get("where") else null;
     const path_prefix: []const u8 = if (where_prefilter) |wv|
@@ -2440,7 +2462,9 @@ fn scan_entity(
             };
         };
 
-        if (rows.items.len + gate.dropped >= SCAN_ROWS_MAX) {
+        if (rows.items.len >= scan_rows_max or
+            rows.items.len + gate.dropped >= scan_rows_max * 2)
+        {
             return .{
                 .rows = rows.items,
                 .partial = .scan_rows_max,
@@ -4436,7 +4460,7 @@ fn parse_order_spec(raw: []const u8) OrderSpec {
 }
 
 fn apply_order(arena: Allocator, rows: []Row, order_val: JsonValue) Allocator.Error!void {
-    const raw_specs = try parse_string_list(arena, order_val);
+    const raw_specs = try parse_column_list(arena, order_val);
     if (raw_specs.len == 0) return;
     var specs: std.ArrayList(OrderSpec) = .empty;
     for (raw_specs) |s| {
@@ -5906,6 +5930,31 @@ fn build_zero_hit_fallback(
     );
     return .{ .rows = pool[0..take], .note = note };
 }
+fn append_split_columns(
+    arena: Allocator,
+    out: *std.ArrayList([]const u8),
+    raw: []const u8,
+) Allocator.Error!void {
+    var parts = std.mem.splitScalar(u8, raw, ',');
+    while (parts.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        if (trimmed.len > 0) try out.append(arena, trimmed);
+    }
+}
+
+fn parse_column_list(arena: Allocator, val: ?JsonValue) Allocator.Error![]const []const u8 {
+    const v = val orelse return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    switch (v) {
+        .string => |s| try append_split_columns(arena, &out, s),
+        .array => |arr| for (arr.items) |item| {
+            if (item == .string) try append_split_columns(arena, &out, item.string);
+        },
+        else => {},
+    }
+    return out.items;
+}
+
 fn parse_string_list(arena: Allocator, val: ?JsonValue) Allocator.Error![]const []const u8 {
     const v = val orelse return &.{};
     var out: std.ArrayList([]const u8) = .empty;

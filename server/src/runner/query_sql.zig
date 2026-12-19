@@ -1523,7 +1523,24 @@ const SqlBuilder = struct {
                     "query: {s} cannot be empty",
                     .{field_name},
                 ));
-                try list.append(b.arena, s);
+                if (field != .select and std.mem.findScalar(u8, s, ',') != null) {
+                    var parts = std.mem.splitScalar(u8, s, ',');
+                    while (parts.next()) |raw_part| {
+                        const part = std.mem.trim(u8, raw_part, " \t");
+                        if (part.len == 0) continue;
+                        if (list.items.len >= FIELDS_MAX) return b.invalid(try b.arena.print(
+                            "query: {s} takes 1 to {d} field names",
+                            .{ field_name, FIELDS_MAX },
+                        ));
+                        try list.append(b.arena, part);
+                    }
+                    if (list.items.len == 0) return b.invalid(try b.arena.print(
+                        "query: {s} cannot be empty",
+                        .{field_name},
+                    ));
+                } else {
+                    try list.append(b.arena, s);
+                }
             },
             .array => |arr| {
                 if (arr.items.len == 0 or arr.items.len > FIELDS_MAX) {
@@ -1539,8 +1556,29 @@ const SqlBuilder = struct {
                             .{field_name},
                         ));
                     }
-                    try list.append(b.arena, item.string);
+                    if (field != .select and std.mem.findScalar(u8, item.string, ',') != null) {
+                        var parts = std.mem.splitScalar(u8, item.string, ',');
+                        while (parts.next()) |raw_part| {
+                            const part = std.mem.trim(u8, raw_part, " \t");
+                            if (part.len == 0) continue;
+                            if (list.items.len >= FIELDS_MAX) return b.invalid(try b.arena.print(
+                                "query: {s} takes 1 to {d} field names",
+                                .{ field_name, FIELDS_MAX },
+                            ));
+                            try list.append(b.arena, part);
+                        }
+                    } else {
+                        if (list.items.len >= FIELDS_MAX) return b.invalid(try b.arena.print(
+                            "query: {s} takes 1 to {d} field names",
+                            .{ field_name, FIELDS_MAX },
+                        ));
+                        try list.append(b.arena, item.string);
+                    }
                 }
+                if (list.items.len == 0) return b.invalid(try b.arena.print(
+                    "query: {s} cannot be empty",
+                    .{field_name},
+                ));
             },
             else => return b.invalid(switch (field) {
                 .order => "query: order must be a column name or list of column names; " ++

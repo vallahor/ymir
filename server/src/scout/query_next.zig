@@ -215,6 +215,21 @@ pub fn fix_column(
         .order, .group, .select => blk: {
             switch (value) {
                 .string => |s| {
+                    if (std.mem.findScalar(u8, s, ',') != null) {
+                        var items: std.json.Array = .empty;
+                        var parts = std.mem.splitScalar(u8, s, ',');
+                        while (parts.next()) |raw_part| {
+                            const part = std.mem.trim(u8, raw_part, " \t");
+                            if (part.len == 0) continue;
+                            const item = try fix_list_item(arena, clause, part, name, replacement);
+                            if (item) |text| try items.append(arena, .{ .string = text });
+                        }
+                        break :blk switch (items.items.len) {
+                            0 => null,
+                            1 => items.items[0],
+                            else => .{ .array = items },
+                        };
+                    }
                     const item = try fix_list_item(arena, clause, s, name, replacement);
                     break :blk if (item) |text| .{ .string = text } else null;
                 },
@@ -223,6 +238,22 @@ pub fn fix_column(
                     for (arr.items) |entry| {
                         if (entry != .string) {
                             try items.append(arena, entry);
+                            continue;
+                        }
+                        if (std.mem.findScalar(u8, entry.string, ',') != null) {
+                            var parts = std.mem.splitScalar(u8, entry.string, ',');
+                            while (parts.next()) |raw_part| {
+                                const part = std.mem.trim(u8, raw_part, " \t");
+                                if (part.len == 0) continue;
+                                const item = try fix_list_item(
+                                    arena,
+                                    clause,
+                                    part,
+                                    name,
+                                    replacement,
+                                );
+                                if (item) |text| try items.append(arena, .{ .string = text });
+                            }
                             continue;
                         }
                         const item = try fix_list_item(
@@ -299,14 +330,17 @@ pub fn find_unknown_column(
         };
         for (items) |item| {
             if (item != .string) continue;
-            const name = if (clause == .order)
-                order_column(item.string)
-            else
-                std.mem.trim(u8, item.string, " \t");
-            if (name.len == 0 or contains(valid, name)) continue;
-            if (dotted_is_relation and std.mem.findScalar(u8, name, '.') != null) continue;
-            if (clause == .order and contains(order_extra, name)) continue;
-            return .{ .clause = clause, .name = name };
+            var parts = std.mem.splitScalar(u8, item.string, ',');
+            while (parts.next()) |raw_part| {
+                const name = if (clause == .order)
+                    order_column(raw_part)
+                else
+                    std.mem.trim(u8, raw_part, " \t");
+                if (name.len == 0 or contains(valid, name)) continue;
+                if (dotted_is_relation and std.mem.findScalar(u8, name, '.') != null) continue;
+                if (clause == .order and contains(order_extra, name)) continue;
+                return .{ .clause = clause, .name = name };
+            }
         }
     }
     return null;
@@ -721,5 +755,39 @@ test "query_next: unknown_column_error rewrites flattened <col>_<op> predicates"
         u8,
         merge_err,
         "Next step: files{where={path={prefix=\"src/\", suffix=\".zig\"}}}",
+    ) != null);
+}
+test "query_next: comma-separated group and order columns validate and fix per column" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const valid = &[_][]const u8{ "path", "line", "callee", "enclosing" };
+
+    const ok_parsed = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"from\":\"calls\",\"group\":\"path,callee\",\"order\":\"-calls,path\"}",
+        .{},
+    );
+    try std.testing.expectEqual(
+        @as(?ColumnFault, null),
+        find_unknown_column(ok_parsed.object, valid, &.{}, &.{"calls"}, false),
+    );
+
+    const bad_parsed = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"from\":\"calls\",\"group\":\"path,calle\"}",
+        .{},
+    );
+    const fault = find_unknown_column(bad_parsed.object, valid, &.{}, &.{}, false) orelse
+        return error.TestExpectedEqual;
+    try std.testing.expectEqual(Clause.group, fault.clause);
+    try std.testing.expectEqualStrings("calle", fault.name);
+    const err_text = try unknown_column_error(arena, "calls", bad_parsed.object, fault, valid);
+    try std.testing.expect(std.mem.find(
+        u8,
+        err_text,
+        "group={\"path\", \"callee\"}",
     ) != null);
 }

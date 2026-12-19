@@ -3148,3 +3148,39 @@ test "repo_query: lean TOON drops duplicate signature, ext, zero frecency, forma
         return error.TestUnexpectedResult;
     }
 }
+test "repo_query: comma-separated group and empty paths error clarity" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/a.lua",
+        "vim.api.nvim_set_hl(0, 'A', {})\nvim.api.nvim_set_hl(0, 'B', {})\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/b.lua",
+        "vim.api.nvim_set_hl(0, 'C', {})\n",
+    );
+    const g_comma = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"src\",\"group\":\"path,callee\"," ++
+            "\"agg\":{\"calls\":\"count\"},\"order\":\"-calls,path\"}",
+        true,
+    );
+    try std.testing.expect(!g_comma.failed);
+    try std.testing.expect(std.mem.find(u8, g_comma.text, "src/a.lua") != null);
+    try std.testing.expect(std.mem.find(u8, g_comma.text, "src/b.lua") != null);
+
+    const empty_paths = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"paths\":[]}",
+        true,
+    );
+    try std.testing.expect(empty_paths.failed);
+    try std.testing.expect(std.mem.find(u8, empty_paths.text, "got 0") != null);
+}

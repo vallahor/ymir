@@ -118,8 +118,8 @@ pub fn execute_json(
         }
     }
     const select = try file_query.parse_string_array(arena, obj.get("select"));
-    const group = try file_query.parse_string_array(arena, obj.get("group"));
-    const order = try file_query.parse_string_array(arena, obj.get("order"));
+    const group = try file_query.parse_column_array(arena, obj.get("group"));
+    const order = try file_query.parse_column_array(arena, obj.get("order"));
     const limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
         .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
         else => null,
@@ -454,6 +454,19 @@ const CallsFallbackResult = struct {
     parse_failed: bool = false,
 };
 
+fn is_non_code_data_ext(path: []const u8) bool {
+    const dot = std.mem.findScalarLast(u8, path, '.') orelse return false;
+    const ext = path[dot + 1 ..];
+    const non_code = [_][]const u8{
+        "txt",  "md",  "markdown", "rst", "json", "jsonl", "yaml", "yml",
+        "toml", "csv", "tsv",      "svg", "xml",  "lock",  "log",  "patch",
+        "diff",
+    };
+    for (non_code) |item| {
+        if (std.ascii.eqlIgnoreCase(ext, item)) return true;
+    }
+    return false;
+}
 fn extract_calls_with_fallback(
     arena: Allocator,
     path: []const u8,
@@ -461,6 +474,9 @@ fn extract_calls_with_fallback(
     filter: universal.NameFilter,
     stop: ?Stop,
 ) Allocator.Error!CallsFallbackResult {
+    if (is_non_code_data_ext(path)) {
+        return .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
+    }
     const bounded = if (source.len > universal.SOURCE_BYTES_MAX)
         source[0..universal.SOURCE_BYTES_MAX]
     else

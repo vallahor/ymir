@@ -1341,7 +1341,9 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
 
     var written_files: []WrittenFile = &.{};
     if (!plan.dry and changed_paths.len > 0) {
-        const pattern_shifts = plan.is_regex or
+        const pattern_shifts = if (plan.is_regex)
+            regex_can_shift_lines(plan.find, plan.repl)
+        else
             std.mem.count(u8, plan.find, "\n") != std.mem.count(u8, plan.repl, "\n");
         written_files = try arena.alloc(WrittenFile, changed.items.len);
         for (changed.items, contents.items, written_files) |f, after_bytes, *wf| {
@@ -1386,6 +1388,18 @@ const StepFile = struct {
     disk_content: []const u8,
     line_shifted: bool,
 };
+fn regex_can_shift_lines(find: []const u8, repl: []const u8) bool {
+    if (std.mem.findAny(u8, repl, "\n\r") != null) return true;
+    if (std.mem.findAny(u8, find, "\n\r") != null) return true;
+    const multiline_tokens = [_][]const u8{
+        "\\n", "\\r", "\\s", "\\x0a", "\\x0d", "[^", "[[:space:]]", "(?",
+    };
+    for (multiline_tokens) |tok| {
+        if (std.mem.find(u8, find, tok) != null) return true;
+    }
+    return false;
+}
+
 fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResult {
     const targets = switch (try resolve_targets(arena, files, plan.target)) {
         .ok => |paths| paths,
@@ -1491,8 +1505,10 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
                     } };
                 }
                 if (res.count > 0) {
-                    if (step.is_regex or
-                        std.mem.count(u8, step.find, "\n") != std.mem.count(u8, step.repl, "\n"))
+                    const nl_diff = std.mem.count(u8, step.find, "\n") !=
+                        std.mem.count(u8, step.repl, "\n");
+                    if ((step.is_regex and regex_can_shift_lines(step.find, step.repl)) or
+                        (!step.is_regex and nl_diff))
                     {
                         step_shifted = true;
                     }

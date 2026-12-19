@@ -3860,8 +3860,8 @@ fn take_join_shape(
 ) Allocator.Error!file_query.PipelineSpec {
     var shape: file_query.PipelineSpec = .{ .row_source = .not_files, .open_columns = true };
     shape.select = try file_query.parse_string_array(arena, target.get("select"));
-    shape.order = try file_query.parse_string_array(arena, target.get("order"));
-    shape.group = try file_query.parse_string_array(arena, target.get("group"));
+    shape.order = try file_query.parse_column_array(arena, target.get("order"));
+    shape.group = try file_query.parse_column_array(arena, target.get("group"));
     shape.agg = target.get("agg");
     if (target.get("limit")) |value| {
         if (value == .integer and value.integer >= 0) {
