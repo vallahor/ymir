@@ -604,31 +604,36 @@ pub fn card(topic: Topic) Card {
             \\    nil keys sort last; stable)
             \\  take(xs, n) -> the first n | take(xs, -n) -> the last n |
             \\    take(xs, n, offset) -> n items from item offset (1-based)
+            \\  slice(read|list|str, first, last?) -> 1-based inclusive lines joined by "\n"
+            \\    (respects read{}.first; clamps to valid bounds; disjoint -> "")
             \\  count(xs) -> integer | count(xs, pred) -> the number of matches | count(nil) -> 0
             \\    count(str, pat) counts a Lua pattern
             \\    count(str, s, true) counts the literal text s
             \\    (on a plain list a string pred is a field test: count(r.rows, "error"))
-            \\  count_by(xs, key_or_fn?, top?) -> list of {key, count}, highest count first;
-            \\    count_by(names, 15) counts the values of a plain list
-            \\  group_by(xs, key_or_fn) -> {[key]=list}
+            \\  top(xs, key_or_fn?, n?=15) | top(xs, n?=15) -> list of {key, count}, desc (alias count_by)
+            \\  contains(xs|str, val) -> boolean (list: exact element; string: substring)
+            \\  agg(xs, group_k?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"})
+            \\    -> list of {[group_k]=key, ...} rows (nil group_k -> 1 summary row)
+            \\  union(a, b, ...) -> flat spliced list (auto-unwraps tool results, skips nil/{}/try-fail)
+            \\  group_by(xs, key_or_fn) -> {[key]=list} (chain with :entries() -> {{key,value}})
             \\  index_by(xs, key_or_fn) -> {[key]=item} (the last item wins)
             \\  uniq(xs, key_or_fn?) -> list: the first item of each key, in input order (an item
             \\    with a nil key is left out)
-            \\  sum(xs, key_or_fn?) -> number
+            \\  sum(xs, key_or_fn?) -> number (empty -> 0)
             \\  stats(xs, key_or_fn?) -> {count, sum, min?, max?, avg?} (an empty list gives only
             \\    count=0 and sum=0)
-            \\  keys(tbl) -> sorted list of the keys | values(tbl) -> list
+            \\  keys(tbl) -> sorted list of the keys | values(tbl) -> list | entries(tbl) -> {{key,value}}
             \\  split(s, sep?="\n") -> list (sep is literal text) | join(xs, sep?="\n") -> string
-            \\  re.find_all(s, regex) -> list of matches
+            \\  re.find_all(s, regex) -> list of matches (str/cap1; caps[] if >=2 groups)
             \\Chaining with `:` (the free-function form also works; names:map(f) equals
             \\map(names, f)):
             \\  - Each list, tool result (read, grep, files, symbols, db, pick) and string takes the helpers as
             \\    methods. Only `:` finds a helper: a plain d.map is nil.
-            \\  - A string takes filter, take, count and split.
-            \\  - On a tool result a raw field always wins: files{}.count is the integer field.
-            \\    Count rows with count(q) or q:filter(...):count().
-            \\  - group_by, index_by and stats return a keyed table, not a list: end the chain
-            \\    there.
+            \\  - Non-function fields like r.count or r.next never block `:count()` or `:next()`.
+            \\  - A string takes filter, map, flat_map, take, slice, count and split.
+            \\  - Result pipes: r:next(), r:all(max_pages?=8), r:read(opts?), r:edit(opts),
+            \\    r:rename(new_name, opts?), e:check().
+            \\  - group_by, index_by and stats return a keyed table; chain :entries() to iterate.
             \\Default files{}/db{from=...} columns (select={...} REPLACES them; name each column that
             \\you read):
             \\  - files: path, mtime, lang, bytes, lines, ext (a dir row has no lines and no

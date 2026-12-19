@@ -940,6 +940,8 @@ const QueryOutcome = struct {
     map_value: []const u8 = "",
     group_by: []const []const u8 = &.{},
     total: usize = 0,
+    totals_rows: ?usize = null,
+    totals_files: ?usize = null,
     offset: u32 = 0,
     limit: u32 = DEFAULT_LIMIT,
     /// Null: the scan saw every row it was asked for.
@@ -1557,7 +1559,11 @@ fn execute_single(
 
     // 2. Group & Aggregate (`group` / `agg`)
     var working_rows: []Row = filtered.items;
+    var totals_rows: ?usize = null;
+    var totals_files: ?usize = null;
     if (is_aggregate) {
+        totals_rows = filtered.items.len;
+        totals_files = (try collect_record_files(arena, filtered.items)).len;
         working_rows = try apply_group_agg(
             arena,
             working_rows,
@@ -1711,6 +1717,8 @@ fn execute_single(
         .map_value = map_value,
         .group_by = group_cols.items,
         .total = total,
+        .totals_rows = totals_rows,
+        .totals_files = totals_files,
         .offset = offset,
         .limit = capped_limit,
         .partial = partial,
@@ -5050,6 +5058,12 @@ fn encode_outcome_json(
         o.partial != null,
         o.more,
     }) catch return error.OutOfMemory;
+    if (o.totals_rows) |tr| {
+        w.print(",\"totals\":{{\"rows\":{d},\"files\":{d}}}", .{
+            tr,
+            o.totals_files orelse 0,
+        }) catch return error.OutOfMemory;
+    }
     if (o.partial) |reason| {
         w.print(",\"partial_reason\":\"{t}\"", .{reason}) catch return error.OutOfMemory;
     }

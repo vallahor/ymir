@@ -150,15 +150,17 @@ Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
 - For structured text/API extraction & aggregation over code/comments, push down into `grep{}`
   using named captures `(?<k>...)`, `kinds={"code"}`, `exclude="*_test.zig"`, `multiline=true`,
   and `group`/`agg` (auto-extracts all matches/line up to 50k hits) instead of `flat_map` + `re.find_all`.
-- When grouping in-memory Lua lists, chain `xs:group_by("k"):entries():map(...)` instead of `pairs()` loops; sort descending with `:sort_by("-col")` or `:sort_by("col", "desc")`.
+- Prefer `:agg(group_k, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"})` or `:top(k?, n?=15)` over manual `:group_by():entries():map()` boilerplate; `:sort_by("-col")` sorts descending.
+- Chain result pipes directly instead of passing `qid=`/`continue=` manually: `r:next()`, `r:all(max_pages?=8)`, `r:read(opts?)`, `r:edit(opts)` (scopes bulk/steps ONLY to matched files), `symbols{kind="refs", name="old"}:rename("new", {max_files=30})`, and `e:check()`.
+- Use `r:slice(first, last)` (respects `read{}.first`, clamps bounds) and `symbols{body=true}` (`d.body` raw source) instead of `r.lines:take(end-start+1, start):join("\n")`.
+- Combine multiple results cleanly with `union(a, b, ...)`; check exact list membership with `xs:contains(val)` (e.g., `t.passed_names:contains("test_new")` to confirm new tests ran in 1 package `tests{}` call).
+- Grouped `files{}` / `symbols{}` / `grep{}` queries automatically include `r.totals = {rows, files}` across all scanned matches (no duplicate 2nd query needed).
 - For indexed filter+map over lines without `for i, l in ipairs(...)` loops, return a scalar (or `nil` to skip) directly from `:flat_map`:
   `r.lines:flat_map(function(l, i) if l:contains("FAIL") then return i .. ": " .. l end end)`.
-- Exclude test files via `glob="*.zig,!*_test.zig"` on `files`/`symbols`/`grep` (and exclude multiple prefixes with list operators `where={path={not_prefix={"ui/app/","ui/ymui/titan/"}}}`); exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
-- `defs.kind` values are `function`, `method`, `variable`, `test` (`where={kind="fn"}` auto-expands to `function`+`method`).
-- `full=true` disables column truncation, not row pagination: check `.more` and raise `limit`
-  (or page with `continue=r.qid`).
-- Always guard `paths` (`#ps > 0`) before `symbols{paths=ps}` and never `read{}` hundreds of
-  files into Lua memory.
+- Exclude test files via `glob="*.zig,!*_test.zig"` on `files`/`symbols`/`grep`/`edit` (and exclude multiple prefixes with list operators `where={path={not_prefix={"ui/app/","ui/ymui/titan/"}}}`); exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
+- `defs.kind` values are `function`, `method`, `variable`, `test` (`where={kind="fn"}` auto-expands to `function`+`method`; top-level defs have `enclosing=""`).
+- `full=true` disables column truncation, not row pagination: check `.more` and raise `limit` or drain via `r:all()`.
+- Always guard `path` lists (`#ps > 0`) before `symbols{path=ps}` and never `read{}` hundreds of files into Lua memory.
 
 ### CM3. Read a definition whole, or read <=800L files whole once
 

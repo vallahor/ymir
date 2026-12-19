@@ -223,6 +223,7 @@ pub const EditField = enum {
     kinds,
     steps,
     expect,
+    max_files,
     dry,
 
     pub fn class(field: EditField) FieldClass {
@@ -231,7 +232,7 @@ pub const EditField = enum {
             .expect => .option,
             .mode, .path, .lines, .line, .last, .replace, .before, .after => .advertised,
             .edits, .seen, .force, .glob, .paths, .qid, .find, .with => .advertised,
-            .regex, .kinds, .steps, .dry => .advertised,
+            .regex, .kinds, .steps, .max_files, .dry => .advertised,
         };
     }
 };
@@ -768,9 +769,9 @@ test "codemode surface: the derived field lists keep the order that the field er
     try expect_names(&.{ "expand", "ignoreCase", "in", "list" }, &NATIVE_GREP_KEYS);
 
     try expect_names(&.{
-        "mode",   "path",  "file", "lines", "line", "last", "replace", "before", "after", "edits",
-        "seen",   "force", "glob", "paths", "qid",  "find", "with",    "regex",  "kinds", "steps",
-        "expect", "dry",
+        "mode",   "path",      "file", "lines", "line", "last", "replace", "before", "after", "edits",
+        "seen",   "force",     "glob", "paths", "qid",  "find", "with",    "regex",  "kinds", "steps",
+        "expect", "max_files", "dry",
     }, &EDIT_REQUEST_FIELDS);
     try expect_names(&.{
         "method",      "url",       "headers",    "query",

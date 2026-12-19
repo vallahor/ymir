@@ -355,13 +355,13 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "write", "write{path=\"notes.txt\", content=\"text\"}" },
     .{
         "run",
-        "local r = run({cmd=\"zig build check\"}, {structured=true}); print(r.exit, r.tail)",
+        "local r = run{cmd={\"zig\",\"build\",\"check\"}, timeout=120, expect=\"any\"}; return {exit=r.exit, tail=r.tail}",
     },
     .{ "stat", "local s = stat{path=\"src/main.zig\"}; text(s.text)" },
     .{ "disk_free", "local d = disk_free{}; text(d.text)" },
     .{ "git", "text(git{paths={\"src/main.zig\"}, hunks=true})" },
     .{ "check", "local r = check{paths={\"src/main.zig\"}}; text(r)" },
-    .{ "tests", "local r = tests{names={\"my_test\"}}; text(r.text)" },
+    .{ "tests", "local r = tests{names={\"my_test\"}}; return {ok=r.ok, passed_names=r.passed_names}" },
     .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
     .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },
     .{ "help", "text(help(\"git\"))" },
@@ -369,10 +369,10 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "resume", "resume{run=\"r1\", edit=1, lines={10, 12}, replace=\"new line\"}" },
     .{ "pick", "text(pick(r, {\"path\", \"line\"}))" },
     .{ "wait_for", "text(wait_for{path=\"run.log\", match=\"EXIT\", seconds=120})" },
-    .{ "procs", "text(procs{match=\"zig\"})" },
+    .{ "procs", "return db{from=\"procs\"}" },
     .{
         "lines",
-        "for l, n in lines(\"run.log\") do if l:find(\"ERR\", 1, true) then print(n, l) end end",
+        "return read{path=\"run.log\"}.lines:flat_map(function(l, i) if l:contains(\"ERR\") then return i .. \":\" .. l end end)",
     },
     .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
     .{
@@ -453,34 +453,22 @@ pub const WORKFLOW_GUIDE =
 
 /// The read{} line of both cores: 1 line per mode with exact result fields.
 const READ_SHAPES =
-    "- read{path|paths|qid, lines?={a,b}|{{a,b},{c,d}}, tail?, json?|jsonl?, symbol?|symbols?, " ++
-    "outline?} -> table (each mode has .text):\n" ++
-    "  path -> {path,content,text,lines,total,first,last}: content = raw file string; .lines = " ++
-    "list of raw lines (lines={a,b} is 1-based inclusive; lines={{a,b},{c,d}} reads multiple " ++
-    "ranges -> {mode,entries={{first,last,content,lines,text}},text,total}, no top-level .lines); " ++
-    "text = N#tag refs for edits. Whole-file read caps at <=800 lines / 48 KiB (check r.last < " ++
-    "r.total; for larger files use lines={{a,b},{c,d}} or tail=N (max 2000; refreshes read " ++
-    "state when un-filtered); or git{\"show\",\"HEAD:\"..p}).\n" ++
-    "  paths={\"a\",\"b\"} | qid=g.qid -> {items={{path,content,text,total,first,last}},paths," ++
-    "text} (up to 400 lines each; 0-hit qid -> empty items={}; cannot combine with lines=).\n" ++
-    "  json=true -> {path,data,json,text} (r.data.key); jsonl=true -> {rows,items,text} " ++
-    "(1 decoded object per non-blank line; r.rows[1].key; no r.jsonl).\n" ++
-    "  outline=true | symbol=\"name\" | symbols={\"a\",\"b\"} -> {path,items={{name,first," ++
-    "last}},total,text}: symbol(s) need exact def names (outline=true or grep{} first); text " ++
-    "= whole definitions.\n";
+    "- read{path, lines?={a,b}|{{a,b},{c,d}}, tail?, json?|jsonl?} -> table (each mode has .text):\n" ++
+    "  path=\"a\" -> {path,content,text,lines,total,first,last}: content=raw string, lines=line list " ++
+    "(<=800L/48KiB; lines={a,b} 1-based inclusive; lines={{a,b},{c,d}} -> {entries={{first,last," ++
+    "content,lines,text}},text,total} with NO top-level .lines; tail=N max 2000; text=N#tag refs).\n" ++
+    "  path={\"a\",\"b\"} (or r:read(opts?)) -> {items={{path,content,text,total,first,last}},paths,text} " ++
+    "(<=400L/file; accepts lines={a,b}/tail=N).\n" ++
+    "  json=true -> {path,data,json,text}; jsonl=true -> {rows,items,text} (1 obj/line, no 800L cap).\n";
 /// The grep{} line of both cores.
 const GREP_LINE =
-    "- grep{pattern|patterns, path?, glob?, exclude?, regex?=true, extract?, multiline?, kinds?, " ++
-    "context?, body?, where?, select?, group?, agg?, order?, limit?} -> " ++
-    "{rows,count,more,qid,paths,total,text} (rows: {path,line,col?,text,match,cap1?,captures?," ++
-    "end_line?,<named>?}): text/regex search for string literals, comments, TODOs, logs, or " ++
-    "non-code (for code defs, constants, types, refs, callers, imports, or calls, use symbols{} " ++
-    "instead). pattern is RE2+lookaround+(?<k>...) regex by default; regex=false is literal; " ++
-    "patterns={\"a\",\"b\"} matches any. glob=\"*.zig,!*_test.zig\" or exclude=\"*_test.zig\"; " ++
-    "kinds={\"code\"|\"comment\"|\"string\"}; extract=true (all matches/line); multiline=true " ++
-    "(auto on (?s)/\\n); group/agg scans 50k hits (lower/upper(col), count, count_distinct, " ++
-    "uniq, first). context=N; body=true adds whole defs; no continue (limit<=2000), no " ++
-    "offset/full; where uses :filter ops; qid -> read/edit. Zero hits: rows={}, count=0, total=0.\n";
+    "- grep{pattern, path?, glob?, regex?=true, extract?, multiline?, kinds?={\"code\"|\"comment\"|" ++
+    "\"string\"}, context?, body?, where?, select?, group?, agg?, order?, limit?} -> " ++
+    "{rows,count,total,totals?,more,qid,paths,text} (rows: {path,line,col?,text,match,cap1?," ++
+    "captures?,end_line?,<named>?}): text/regex/strings/comments/logs (for code defs/refs/callers/" ++
+    "imports/calls use symbols{}). pattern=\"re\"|{\"a\",\"b\"} (RE2+lookaround+(?<k>...); " ++
+    "regex=false literal); extract=true (all matches/line); multiline=true (auto on (?s)/\\n); " ++
+    "group/agg scans 50k hits and adds r.totals={rows,files}. limit<=2000; 0 hits -> rows={}, total=0.\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,state,text,tail,ms,job?} (no .stdout -- use .text/.tail; tail = last 30 lines): " ++
@@ -488,68 +476,67 @@ const RUN_LINE =
     "(>45s bg jobs & run{job=J, wait?=seconds|true, kill?}: help{load=\"waits\"}).\n";
 /// Core-tool signature lines injected dynamically when the project has checkers / test runners.
 pub const CHECK_TOOL_LINE =
-    "- check{paths?} -> {ok,report,text,items}: fast compiler/type/lint diagnostics (no tests); " ++
-    "prefer over run{} while editing; omit paths to check uncommitted changes.\n";
+    "- check{paths?} -> {ok,report,text,items}: fast compiler/type/lint diagnostics (no tests, " ++
+    "no throw); prefer over run{} while editing; omit paths to check uncommitted changes.\n";
 pub const TESTS_TOOL_LINE =
-    "- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit}: " ++
-    "structured project test runner with parsed failures & source snippets; prefer over run{} " ++
-    "for tests.\n";
+    "- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,passed_names,failures,text," ++
+    "exit}: structured test runner (no throw; passed_names={name,...} confirms new tests ran in " ++
+    "1 package call e.g. r.passed_names:contains(\"test_x\"); names fails closed on 0 match; " ++
+    "prefer 1 package call instead of names+packages back-to-back).\n";
 pub const VERIFY_RECIPE_BOTH =
-    "- Verify (prefer over run{}): check{paths={p}} while editing; " ++
-    "tests{packages?, names?={\"test_fn\"}} once after final edit (parsed failures + snippets)\n";
+    "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing; " ++
+    "1 tests{packages=...} call after final edit (confirm new tests via r.passed_names)\n";
 pub const VERIFY_RECIPE_CHECK =
-    "- Verify (prefer over run{}): check{paths={p}} while editing " ++
+    "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing " ++
     "(omit paths for all uncommitted changes)\n";
 pub const VERIFY_RECIPE_TESTS =
-    "- Verify (prefer over run{}): tests{packages?, names?={\"test_fn\"}} once after final edit " ++
-    "(parsed failures + snippets)\n";
+    "- Verify (prefer over run{}): 1 tests{packages=...} call after final edit " ++
+    "(confirm new tests via r.passed_names)\n";
 /// Lua & pattern notes of both cores (full regex syntax lives in help{load="regex"}).
 const LUA_LINE =
     "Lua: fields marked ? or absent row cols (dir has no lines) can be nil -> (r.exit or \"-\"). " ++
     "Result text/rows/items/lines are never nil (no `or \"\"`/`or {}`). " ++
     "skill{load=\"name\"} -> string. Built-ins: s:trim(), s:replace(old, new) (literal), " ++
     "s:starts_with(p), s:ends_with(p), s:contains(p), json.encode(v)->str, json.decode(s)->val " ++
-    "(returns table or primitive; throws on bad JSON -- wrap with " ++
-    "try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
-    "Patterns: grep{}, filter({match=...}), and re.* " ++
-    "(re.find(s,pat,init?,flags?)->s,e,caps...|nil, " ++
-    "re.find_all(s,pat,flags?)->list (str/cap1; caps[] if >=2 groups, c[1]=cap1), named " ++
-    "(?<k>...) -> tbl.k, re.gsub(s,pat,repl,n?,flags?)->str,count) use regex (RE2 + lookaround " ++
-    "+ (?s)/(?<k>...)) in [=tag[...]=tag] or [=[...]=]; string.* and count(str, pat) use Lua % " ++
-    "patterns (literal: s:find(\"x\", 1, true), count(s, \"\\n\", true)). Full regex: help{load=\"regex\"}.";
+    "(wrap in try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
+    "Patterns: grep{}, filter({match=...}), and re.* (re.find(s,pat,init?,flags?), " ++
+    "re.find_all(s,pat,flags?) -> str/cap1 or caps[] if >=2 groups, 0 hits->{}, " ++
+    "re.gsub(s,pat,repl,n?,flags?) with $1/$2) use RE2+lookaround+(?s)/(?<k>...) in [=tag[...]=tag]; " ++
+    "string.* and count(s,pat) use Lua % patterns (literal: s:find(x,1,true), count(s,lit,true)). " ++
+    "Full regex: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
 const CORE_QUERY =
-    "Shared QueryOpts (files, symbols, db; where?, select?, group?, agg?, order?, limit?, " ++
-    "offset?, schema?, continue?, full?) -> {rows,count,more,qid,text}:\n" ++
-    "  where: {col=v} | {col={op=v}} (ne|gt|lt|ge|le|like|not_like|contains|not_contains|" ++
-    "icontains|prefix|not_prefix|suffix|not_suffix|not_in|null|between, [\"in\"]|one_of={...}; " ++
-    "prefix/suffix/contains ops accept a string or list e.g. not_prefix={\"a/\",\"b/\"}; " ++
-    "glob supports comma !exclusions e.g. glob=\"*.zig,!*_test.zig\"; ANDed); " ++
-    "select={\"col\",...} REPLACES defaults; group=\"col\"|{\"c1\",\"c2\"}; " ++
-    "agg={calls=\"count\",files=\"count_distinct(path)\"}; order=\"col\"|\"-col\"|{...}; " ++
-    "limit=N (<=1024); offset=N; schema=true (call before unknown cols); continue=r.qid (next " ++
-    "page); full=true (untruncated cols; still paginates -- check .more / raise limit); " ++
-    "guard empty with if r.rows[1] then ... or r:first(); read hits: read{qid=r.qid}.\n" ++
-    "- files{path?=\".\", glob?, depth?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
-    "recursive file/dir listing; depth=1 lists direct children; " ++
-    "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes).\n" ++
-    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?|paths?|qid?, " ++
-    "name?|names?, body?, match?, context?, glob?, lang?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
-    "DEFAULT for code search on ANY language (AST + text fallback; skips comments/strings). " ++
-    "name=\"fn\"|{\"fn\",\"Type\"} (exact), match=\"a|b\" (case-insensitive substring/OR on symbol names), " ++
-    "body=true on defs (N#tag bodies), context=N (0..10 surrounding N#tag lines for multi-line calls/edits). " ++
-    "Kinds: defs (defs/consts/types; omit name/match for file outline), callers (call sites), " ++
-    "refs (all code identifiers), imports, calls. Return symbols{} directly (not .rows) for N#tag edits. " ++
-    "refs:{path,line,name,enclosing,kind,text}, callers:{path,line,enclosing,callee,snippet}, " ++
-    "imports:{path,line,target,alias,kind,resolved_path}, calls:{path,line,callee,enclosing,text} " ++
-    "(+ leaf,receiver). Aggregate repo counts with group+agg instead of paginating all rows.\n" ++
-    "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
-    "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite (path = checkout .db) " ++
-    "& Ymir entities (of= scope). from= entities (sessions, runs, reports, handoffs " ++
-    "[where={run|status}], plans, backlog, lessons, commits, procs) take NO target=; never " ++
-    "combine target= + from= + schema=true (use db{from=\"backlog\", schema=true} or " ++
-    "db{target=\"planner\", schema=true}). Call help{db=\"session\"|\"project\"|\"planner\"|" ++
-    "\"ymir\"} or help{load=\"db\"} FIRST for exact tables and SQL recipes.\n";
+    "Shared Scope (files, symbols, grep, edit): path?=\".\"|\"file\"|{\"a\",\"b\"}, " ++
+    "glob?=\"*.zig,!*_test.zig\" (comma-separated, ! excludes).\n" ++
+    "Shared QueryOpts (files, symbols, db; grep supports where/select/group/agg/order/limit):\n" ++
+    "  where={col=v | col={op=v}} (ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|" ++
+    "prefix|not_prefix|suffix|not_suffix|not_in|null=true/false|between={a,b}|[\"in\"]|one_of; " ++
+    "prefix/suffix/contains accept str or list e.g. not_prefix={\"a/\",\"b/\"}); " ++
+    "select={\"col\",...} (REPLACES defaults); group=\"col\"|{\"c1\",\"c2\"}; " ++
+    "agg={calls=\"count\",files=\"count_distinct(path)\"}; order=\"col\"|\"-col\"; " ++
+    "limit=N (<=1024; grep<=2000); offset=N; schema=true; full=true.\n" ++
+    "  Prefer server group/agg over client :agg() on >1024-row repos: grouped queries include " ++
+    "r.totals={rows,files} across all matches. agg without group returns 1 summary row.\n" ++
+    "Result Pipes (chain on any query/search/edit result; 0-hit is safe no-op; spans ALL matched files):\n" ++
+    "  r:next() -> next page | r:all(max_pages?=8) -> drain pages into combined list (files/symbols/db)\n" ++
+    "  r:read(opts?) -> read matched files (lines/tail) | r:edit(opts) -> bulk edit ONLY matched files\n" ++
+    "  r:rename(new_name, opts?) -> AST-safe code rename on symbols{kind=\"refs\"} (opts: {dry?,max_files?,expect?}; returns edit receipt)\n" ++
+    "  e:check() -> checks e.changed_paths (no-op if 0 written or dry)\n" ++
+    "- files{path?, glob?, depth?, ...QueryOpts} -> {rows,count,totals?,more,qid,text}: " ++
+    "rows:{path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (default files only; depth= adds dirs).\n" ++
+    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, match?, " ++
+    "body?, context?, glob?, lang?, ...QueryOpts} -> {rows,count,totals?,more,qid,text}: " ++
+    "DEFAULT for ALL code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; " ++
+    "match=\"a|b\"; body=true adds N#tag .text AND raw d.body; context=N (0..10 N#tag lines). " ++
+    "Return directly for N#tag edits.\n" ++
+    "  defs:{path,line,end_line,name,kind,enclosing} (top-level enclosing=\"\"; omit name/match for outline; " ++
+    "kind=\"fn\"->function+method) | calls:{path,line,callee,receiver,leaf,enclosing,text} " ++
+    "(e.g. titan.ui.label->receiver=\"titan.ui\",leaf=\"label\") | callers:{path,line,enclosing,callee,snippet} " ++
+    "| refs:{path,line,name,enclosing,kind,text} | imports:{path,line,target,alias,kind,resolved_path}.\n" ++
+    "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, of?, ...QueryOpts} -> " ++
+    "{rows,count,more,qid?,columns?,text}: from= (sessions, runs, reports, handoffs, plans, backlog, " ++
+    "lessons, commits, procs) takes NO target=; call help{db=...} or db{target=...,schema=true} / " ++
+    "db{from=...,schema=true} BEFORE unknown tables/cols.\n";
 /// The 3 waits and run management calls for roles that delegate.
 fn wait_forms(comptime starter: []const u8) []const u8 {
     return "Waits (never poll; wait only when idle; full fields: help{load=\"waits\"}): " ++
@@ -594,48 +581,37 @@ pub const DIRECT_INTRO =
 /// Data helper contracts with first-class `:` chaining and copy-ready pipelines.
 const DIRECT_SHAPE =
     "- Data helpers (REQUIRED -- NEVER write for/ipairs/pairs/gmatch loops or out[#out+1]=...; " ++
-    "full card: help{load=\"data\"}). Always prefer `:` method chains (`xs:filter(...):map(...)" ++
-    ":sort_by(...):take(10)`); free-function form (`map(xs, f)`) also works. Auto-unwrap xs: " ++
-    "read{path} -> .lines, read{paths|qid|outline|symbol(s)} -> .items, grep/files/symbols/db/read{jsonl} " ++
-    "-> .rows, string -> lines, try-fail -> {}. key_or_fn = \"field\" | \"a.b\" | fn(x, i).\n" ++
-    "  :filter(pred) -> list. pred: {k=v} | {k={op=v}} (ANDed; contains|not_contains|prefix|" ++
-    "starts_with|not_prefix|suffix|ends_with|not_suffix|match|ne|lt|le|lte|gt|ge|gte|not_in, " ++
-    "[\"in\"]|one_of|any_of={...}; unknown op throws) | bare {op=v} on strings | fn(x, i).\n" ++
-    "  :map(key_or_fn) -> list. :flat_map(key_or_fn?) -> spliced list (skips nil/{}/try-fail; " ++
-    "accepts scalars directly, so indexed filter+map needs no loop: " ++
-    "xs:flat_map(function(l, i) if l:contains(\"ERR\") then return i .. \":\" .. l end end)). " ++
-    ":partition(pred?) -> {ok,err} (no pred: splits try() ok==false into err; with pred: matches " ++
-    "into ok, rest into err). :or_else(val|fn) works on any value (table, nil, primitive) to " ++
-    "recover nil/ok==false lazily.\n" ++
-    "  :pick({\"name\",\"line\"}) -> list+receipt: keeps named fields + path & line if " ++
-    "present; empty -> {}; strict (missing field throws); chains.\n" ++
-    "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?) (shorthand :sort_by(\"-col\") for desc). " ++
-    ":first() -> 1st item|nil. " ++
-    ":take(n|-n) or :take(n, start_idx) (1-based start). :count(pred?) (on str: count(s, pat) " ++
-    "Lua %, count(s, lit, true) literal). :count_by(key_or_fn?, top?) -> {{key,count}} desc. " ++
-    ":uniq(key_or_fn?), :sum(key_or_fn?), keys(tbl), values(tbl), " ++
-    "s:split(sep?=\"\\n\"), :join(sep?=\"\\n\").\n" ++
-    "  Keyed (chain with :entries() -> {{key,value}}): :group_by(key_or_fn?) -> {[k]=list}, " ++
-    ":index_by(key_or_fn) -> {[k]=item}, :stats(key_or_fn?) -> {count,sum,min?,max?,avg?}.\n" ++
-    "  Strings: :filter/:take/:split return a line list (use s:sub(1,n) for chars); " ++
-    ":count, :trim, :replace, :starts_with, :ends_with, :contains.\n";
+    "full card: help{load=\"data\"}). Always chain `:` methods (auto-unwraps .rows/.items/.lines/" ++
+    ".entries/strings; `:method()` never collides with non-function fields like `.count`). " ++
+    "k_or_fn = \"field\" | \"a.b\" | fn(x, i).\n" ++
+    "  :filter(pred) (pred: {k=v} | {k={op=v}} | bare {op=v} on strings | fn(x,i)) | :map(k_or_fn) (skips nil)\n" ++
+    "  :flat_map(k_or_fn?) (splices arrays; keeps non-empty dicts/scalars; skips nil/{}/try-fail)\n" ++
+    "  :partition(pred?) -> {ok,err} (no pred: ok==false -> err) | :or_else(fb|fn) | :pick({\"a\",\"b\"}) (strict)\n" ++
+    "  :sort_by(k_or_fn?, \"-col\"|\"asc\"|\"desc\"?) | :first(pred?) | :take(n|-n, start?)\n" ++
+    "  :slice(first, last) -> 1-based inclusive lines joined by \"\\n\" (read{}, line lists, strings; respects r.first; clamps, disjoint -> \"\")\n" ++
+    "  :count(pred?) (page rows on query result; repo total is r.totals.rows/r.total) | :uniq(k?) | :sum(k_or_fn?) (empty -> 0)\n" ++
+    "  :top(n?) | :top(k_or_fn, n?=15) -> {{key,count}} desc (alias :count_by) | :contains(v) (list: exact elem; str: substr)\n" ++
+    "  :agg(group_k?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}) -> list of {[group_k]=k, ...}\n" ++
+    "  :group_by(k) | :index_by(k) | :stats(k?) | :entries() -> {{key,value}} | keys(t) | values(t) | :split(sep?) | :join(sep?)\n" ++
+    "  union(a, b, ...) -> flat spliced list (auto-unwraps results, skips nil/{}/try-fail)\n" ++
+    "  Strings: :filter/:map/:flat_map/:take/:slice/:split/:count/:trim/:replace/:starts_with/:ends_with/:contains.\n";
 const RECIPE_READS =
-    "- Batch reads: return { a = read{path=\"a\"}, out = read{path=\"big.zig\", " ++
-    "outline=true}, bc = read{paths={\"b\",\"c\"}}, " ++
-    "hits = grep{pattern=\"TODO|FIXME\", path=\"src\"} } -- never split <=800L.\n";
+    "- Batch reads & explore+totals: return { a = read{path=\"a\"}, bc = read{path={\"b\",\"c\"}}, " ++
+    "top = symbols{kind=\"calls\", path=\"ui\", glob=\"*.zig,!*_test.zig\", where={callee={prefix=\"titan.\"}}, " ++
+    "group=\"callee\", agg={calls=\"count\", files=\"count_distinct(path)\"}, order=\"-calls\", limit=20} } -- never split <=800L; grouped r.totals has {rows,files}.\n";
 const RECIPE_SYMBOLS =
-    "- AST jump & callers: (ALWAYS start with symbols{}, not grep{}; return directly for N#tag edits) " ++
-    "return { defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
-    "callers = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=3} } | " ++
-    "fuzzy: symbols{path=\"src\", match=\"retry|backoff\", body=true}\n";
+    "- Blast radius & AST jump: (ALWAYS start with symbols{}, not grep{}; return directly for N#tag edits) " ++
+    "local d = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}; " ++
+    "local c = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2}; " ++
+    "return { defs=d, callers=c, files=union(d, c):uniq(\"path\"):count() } | fuzzy: symbols{path=\"src\", match=\"retry|backoff\", body=true}\n";
 const RECIPE_QUERY =
-    "- Query: return files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
-    "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}\n";
+    "- Query & pivot: return { big = files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
+    "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}, " ++
+    "by_tool = rows:agg(\"tool\", {calls=\"count\", errs=\"count_if(isError)\", avg_ms=\"avg(ms)\"}):sort_by(\"-calls\") }\n";
 const RECIPE_EXTRACT =
-    "- Extract (no char loops): local r = read{path=p}; local s = symbols{path=p}; " ++
-    "return s:map(function(d) return { name=d.name, vals=re.find_all(r.lines:take(" ++
-    "d.end_line-d.line+1, d.line):join(\"\\n\"), [=[\"(?:\\\\.|[^\"\\\\])*\"]=]):map(" ++
-    "function(x) return try(json.decode(x)):or_else(x) end) } end)\n";
+    "- Extract per-def (no char loops): return symbols{path=p, where={kind=\"const\", enclosing=\"\"}, body=true}" ++
+    ":map(function(d) local v = re.find_all(d.body, [=[\"(?:\\\\.|[^\"\\\\])*\"]=]); " ++
+    "return { name=d.name, line=d.line, end_line=d.end_line, vals=v } end)\n";
 /// The shell argv recipe of both recipe lists. Prefix `\n- Run argv & expect:` matches SHELL_CUTS.
 const RECIPE_RUNS =
     "- Run argv & expect: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}} | local r = " ++
@@ -645,11 +621,8 @@ const RECIPE_RUNS =
 const RECIPE_TRY =
     "- Parallel try & fallback: return { a = try(read{path=\"a\"}), cfg = " ++
     "try(read{path=\"cfg.json\", json=true}):or_else({data={}}) }\n" ++
-    "- Fan-out skip fail: return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", " ++
-    "path=p}) end):count_by(\"path\", 15)\n" ++
-    "- Fan-out keep fail: local p = paths:map(function(x) local r = try(read{path=x}); " ++
-    "return {ok=r.ok, path=x, err=r.error} end):partition(); return { ok = p.ok:map(\"path\"), " ++
-    "bad = p.err }\n";
+    "- Fan-out skip/keep fail: return paths:flat_map(function(p) return try(grep{pattern=\"TODO\", " ++
+    "path=p}) end):top(\"path\", 15)\n";
 
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =
@@ -663,9 +636,12 @@ pub const DIRECT_PATTERNS_EDIT =
     "directly without re-reading; insert via line+before|after, never replace): " ++
     "edit{path=p1, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", " ++
     "after=[=e[...]=e]}}}; edit{path=p2, line=d, before=[=e[...]=e]}\n" ++
-    "- AST refs & rename: local refs = symbols{kind=\"refs\", name={\"old_fn\",\"CONST\"}, " ++
-    "path=\"src\"}; edit{qid=refs.qid, find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, " ++
-    "kinds={\"code\"}}\n" ++
+    "- Safe AST rename + check: local e = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", " ++
+    "glob=\"*.zig,!*_test.zig\"}:rename(\"new_fn\", {max_files=30}); return { edit=e, check=e:check() }\n" ++
+    "- Scoped migration: local e = grep{pattern=[=[\\bold_api\\b]=], path=\"ui\", glob=\"*.zig,!*_test.zig\", " ++
+    "kinds={\"code\"}}:edit{steps={{find=[=[\\bold_api\\b]=], with=\"new_api\", regex=true, kinds={\"code\"}}, " ++
+    "{insert=[=[const api = @import(\"api.zig\");]=], after=[=[const std = @import(\"std\");]=], unless=\"api.zig\"}}, " ++
+    "max_files=30}; return { edit=e, check=e:check() }\n" ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;
@@ -689,25 +665,15 @@ pub const DIRECT_CORE_EDIT =
     READ_SHAPES ++
     GREP_LINE ++
     CORE_QUERY ++
-    "- edit: 2 forms (never mix) -> {ok,text,files_changed,edits_applied,changed_paths} " ++
-    "(text = receipt with new N#tag refs); refusal throws and writes nothing.\n" ++
-    "  positional (session-read): edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
-    "replace|before|after, edits?, seen?, force?, dry?}: lines+replace swaps inclusive a..b; " ++
-    "line+before|after inserts; line+replace swaps 1 line. Whole lines (trailing \\n optional), " ++
-    "no old text; replace=\"\" deletes; replace=\"\\n\" leaves 1 empty line. edits={{...}} " ++
-    "batches disjoint pre-call ops in any order (before on a / after on b are disjoint from " ++
-    "replace {a,b}; lines renumber after the call). seen=true (positional only, plain int " ++
-    "lines={a,b} without fake #00 tags, never with steps) skips read check after write/fmt/run " ++
-    "or for compiler/lint/diff lines.\n" ++
-    "  bulk:\n" ++
-    "    replace-all: edit{path|paths|glob|qid, find=\"old\", with=\"new\", regex?=false, " ++
-    "kinds?={\"code\"|\"comment\"|\"string\"}, expect?, dry?}: replaces every match of find with " ++
-    "with (single pattern -- no steps needed).\n" ++
-    "    multi-step: edit{path|paths|glob|qid, steps={{find, with, regex?, kinds?}|" ++
-    "{insert, after?|before?, last?, unless?}|{delete}}, expect?, dry?}: sequential passes.\n" ++
-    "    expect?=N is optional & top-level only (never inside steps); omit expect unless " ++
-    "guarding an exact known count (never guess -- dry=true returns preview receipt + " ++
-    "edits_applied/files_changed without writing, written=false).\n" ++
+    "- edit: positional OR bulk (never mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} " ++
+    "(refusal throws & writes nothing).\n" ++
+    "  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, " ++
+    "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; edits={{...}} batches disjoint ops; " ++
+    "seen=true uses plain int lines).\n" ++
+    "  bulk: edit{path|glob|qid, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1/$2 captures) | " ++
+    "(after/before/unless are regex; unless is file-wide; missing anchor skips; exceeding max_files throws & writes nothing). " ++
+    "(after/before/unless literal; unless file-wide; missing anchor skips; exceeding max_files throws & writes nothing). " ++
+    "Or chain r:edit{...} / refs:rename(\"new\", {max_files=30}).\n" ++
     "- write{path, content} -> string receipt (not table; creates/replaces); " ++
     "write{path, append=\"text\"}.\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: " ++

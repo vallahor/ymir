@@ -680,6 +680,17 @@ fn json_with(
     // ran: the tests this call ran (cached ones passed before and did not run again).
     const ran = @as(i64, report.passed) - report.cached_tests + report.failed;
     try b.print(arena, ",\"ran\":{d}", .{ran});
+    try b.appendSlice(arena, ",\"passed_names\":[");
+    const listed_cap: usize = switch (shape.detail) {
+        .all => report.listed.len,
+        .no_frames, .no_bodies => @min(report.listed.len, 256),
+        .first_line => @min(report.listed.len, 64),
+    };
+    for (report.listed[0..listed_cap], 0..) |entry, li| {
+        if (li > 0) try b.append(arena, ',');
+        try b.appendSlice(arena, try quoted(arena, entry.name));
+    }
+    try b.append(arena, ']');
     if (report.cached_tests > 0) {
         try b.print(arena, ",\"cached_tests\":{d}", .{report.cached_tests});
     }

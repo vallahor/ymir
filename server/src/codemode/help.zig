@@ -611,11 +611,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "edits:{{lines:{a,b}, replace:string, seen?:boolean|\"lint\"} | {line:integer, " ++
         "before|after|replace:string, seen?:boolean|\"lint\"}, ...}, seen?:boolean|\"lint\", " ++
         "force?:boolean, dry?:boolean} | edit{path|paths|glob|qid, find:string, with:string, " ++
-        "mode?:\"replace\"|\"steps\", regex?:boolean, kinds?:string[], expect?:integer, " ++
-        "force?:boolean, dry?:boolean} | edit{path|paths|glob|qid, " ++
+        "mode?:\"replace\"|\"steps\", regex?:boolean, kinds?:string[], max_files?:integer, " ++
+        "expect?:integer, force?:boolean, dry?:boolean} | edit{path|paths|glob|qid, " ++
         "steps:{{find,with,regex?,kinds?}|{insert,before|after,last?,unless?}|{delete,...}}, " ++
-        "mode?:\"replace\"|\"steps\", expect?:integer, force?:boolean, dry?:boolean} -> " ++
-        "{ok, mode, files_changed, edits_applied, changed_paths, text}. Atomic per call; " ++
+        "mode?:\"replace\"|\"steps\", max_files?:integer, expect?:integer, force?:boolean, " ++
+        "dry?:boolean} -> {ok, mode, files_changed, edits_applied, changed_paths, by_file, " ++
+        "written, text}. Atomic per call; " ++
         "positional edits use inclusive lines from read{} (<=64/call); bulk replaces every match " ++
         "(single find/with needs no steps; expect? is optional & top-level only -- omit or preview " ++
         "with dry=true; skips files >1 MiB); force=true accepts syntax-guard refusals." },
@@ -1510,8 +1511,8 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "edit",
         "[{\"mode\":\"data\",\"optional\":[\"ok\",\"files_changed\",\"edits_applied\"," ++
-            "\"changed_paths\",\"mode\"],\"required\":[\"text\"],\"shape\":\"table\"," ++
-            "\"when\":\"always\"}]",
+            "\"changed_paths\",\"by_file\",\"written\",\"mode\"],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{
         "git",
@@ -1527,7 +1528,7 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "grep",
         \\[
-        \\    {"mode":"data","optional":["groups","qid","total","truncated"],"required":["rows","count","more","paths","mode","text"],"shape":"table","when":"default (without context, expand, or body)"},
+        \\    {"mode":"data","optional":["groups","qid","total","totals","truncated"],"required":["rows","count","more","paths","mode","text"],"shape":"table","when":"default (without context, expand, or body)"},
         \\    {"mode":"text","shape":"string","when":"with context, expand, or body"},
         \\    {"item":{"optional":["col","symbol","kind","last","def","before","after"],
         \\      "required":["path","line","text"]},"mode":"lines",
@@ -1548,13 +1549,13 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{
         "files",
-        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"issues\",\"partial\",\"truncated\"]," ++
+        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"total\",\"totals\",\"issues\",\"partial\",\"truncated\"]," ++
             "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{
         "symbols",
-        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"issues\",\"partial\",\"truncated\"]," ++
+        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"total\",\"totals\",\"issues\",\"partial\",\"truncated\"]," ++
             "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },
@@ -1597,7 +1598,7 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "tests",
         \\[
-        \\    {"mode":"report","optional":["kind","log","ms","error","stack","results","uncounted","ran","cached_tests"],"required":["ok","passed","failed","skipped","cached","timed_out","exit_code","exit","failures","leaks","text"],"shape":"table","when":"always"}
+        \\    {"mode":"report","optional":["kind","log","ms","error","stack","results","uncounted","ran","cached_tests","passed_names"],"required":["ok","passed","failed","skipped","cached","timed_out","exit_code","exit","failures","leaks","text"],"shape":"table","when":"always"}
         \\]
     },
     .{

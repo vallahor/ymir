@@ -66,6 +66,7 @@ pub const ReplacePlan = struct {
     top: u8 = 0,
     keep: ?[3]bool = null,
     expect: ?u32 = null,
+    max_files: ?u32 = null,
     dry: bool = false,
 };
 
@@ -73,6 +74,7 @@ pub const StepsPlan = struct {
     target: TargetSpec,
     steps: []const Step,
     expect: ?u32 = null,
+    max_files: ?u32 = null,
     dry: bool = false,
 };
 
@@ -82,6 +84,11 @@ pub const EditPlan = union(EditMode) {
     steps: StepsPlan,
 };
 
+pub const FileEditCount = struct {
+    path: []const u8,
+    edits: u32,
+};
+
 /// Structured result returned by `edit{}` and serialized to `Outcome.details_json`.
 pub const UnifiedEditResult = struct {
     ok: bool,
@@ -89,10 +96,10 @@ pub const UnifiedEditResult = struct {
     files_changed: u32 = 0,
     edits_applied: u32 = 0,
     changed_paths: []const []const u8 = &.{},
+    by_file: ?[]const FileEditCount = null,
     written: bool = false,
     text: []const u8 = "",
 };
-
 pub const WrittenFile = struct {
     path: []const u8,
     before_bytes: []const u8,
@@ -374,6 +381,7 @@ const TopField = enum {
     kinds,
     steps,
     expect,
+    max_files,
     dry,
 };
 
@@ -517,28 +525,48 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
     const glob_val = get(o, "glob");
     const paths_val = get(o, "paths");
     const qid_val = get(o, "qid");
+    const path_plus_glob = path_val != null and glob_val != null and paths_val == null and qid_val == null;
     const count = @as(u8, @intFromBool(path_val != null)) +
-        @intFromBool(glob_val != null) +
-        @intFromBool(paths_val != null) +
-        @intFromBool(qid_val != null);
+        @as(u8, @intFromBool(glob_val != null)) +
+        @as(u8, @intFromBool(paths_val != null)) +
+        @as(u8, @intFromBool(qid_val != null));
     if (count == 0) {
         return .{ .err = "Error: edit{}: missing target (path, glob, paths, or qid).\n" ++
             "Next step: pass path=\"src/a.zig\", glob=\"src/**/*.zig\", " ++
             "paths={\"src/a.zig\"}, or paths=r.qid." };
     }
-    if (count > 1) {
+    if (count > 1 and !path_plus_glob) {
         return .{ .err = "Error: edit{}: specify only one target (path, glob, paths, or qid).\n" ++
-            "Next step: keep a single target field." };
+            "Next step: keep a single target field (or path + glob together)." };
     }
-    if (path_val) |pv| {
-        const s = string_of(pv) orelse "";
-        if (s.len == 0) {
-            return .{ .err = "Error: edit{}: path must be a non-empty string.\n" ++
-                "Next step: pass a relative path inside the workspace, e.g. path=\"src/a.zig\"." };
+    if (path_val != null and !path_plus_glob) {
+        const pv = path_val.?;
+        switch (pv) {
+            .string => |s| {
+                if (s.len == 0) {
+                    return .{ .err = "Error: edit{}: path must be a non-empty string.\n" ++
+                        "Next step: pass a relative path inside the workspace, e.g. path=\"src/a.zig\"." };
+                }
+                const one = try arena.alloc([]const u8, 1);
+                one[0] = s;
+                return .{ .ok = .{ .paths = one } };
+            },
+            .array => |arr| {
+                if (arr.items.len == 0) return .{ .ok = .{ .paths = &.{} } };
+                var list: std.ArrayList([]const u8) = .empty;
+                for (arr.items, 1..) |item, i| {
+                    if (item != .string or item.string.len == 0) {
+                        return .{ .err = try arena.print(
+                            "Error: edit{{}}: path item {d} must be a non-empty string.",
+                            .{i},
+                        ) };
+                    }
+                    try list.append(arena, item.string);
+                }
+                return .{ .ok = .{ .paths = list.items } };
+            },
+            else => return .{ .err = "Error: edit{}: path must be a non-empty string or list of strings." },
         }
-        const one = try arena.alloc([]const u8, 1);
-        one[0] = s;
-        return .{ .ok = .{ .paths = one } };
     }
     if (qid_val) |qv| {
         const s = string_of(qv) orelse "";
@@ -549,14 +577,40 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
         return .{ .ok = .{ .qid = s } };
     }
     if (glob_val) |gv| {
+        const prefix_dir: []const u8 = if (path_plus_glob) blk: {
+            const ps = string_of(path_val.?) orelse "";
+            const trimmed = std.mem.trimEnd(u8, ps, "/");
+            if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".")) break :blk "";
+            break :blk trimmed;
+        } else "";
         var patterns: std.ArrayList([]const u8) = .empty;
+        const append_scoped = struct {
+            fn add(a: Allocator, out: *std.ArrayList([]const u8), dir: []const u8, raw_pat: []const u8) Allocator.Error!void {
+                var it = std.mem.splitScalar(u8, raw_pat, ',');
+                while (it.next()) |part| {
+                    const p = std.mem.trim(u8, part, " \t");
+                    if (p.len == 0) continue;
+                    const neg = p[0] == '!';
+                    const body = if (neg) p[1..] else p;
+                    if (dir.len == 0) {
+                        try out.append(a, p);
+                    } else if (std.mem.findScalar(u8, body, '/') != null) {
+                        const joined = try a.print("{s}{s}/{s}", .{ if (neg) "!" else "", dir, body });
+                        try out.append(a, joined);
+                    } else {
+                        const joined = try a.print("{s}{s}/**/{s}", .{ if (neg) "!" else "", dir, body });
+                        try out.append(a, joined);
+                    }
+                }
+            }
+        }.add;
         switch (gv) {
             .string => |s| {
                 if (s.len == 0) {
                     return .{ .err = "Error: edit{}: glob pattern must not be empty.\n" ++
                         "Next step: pass a glob such as glob=\"src/**/*.zig\"." };
                 }
-                try patterns.append(arena, s);
+                try append_scoped(arena, &patterns, prefix_dir, s);
             },
             .array => |arr| {
                 if (arr.items.len == 0) {
@@ -573,7 +627,7 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
                             .{i},
                         ) };
                     }
-                    try patterns.append(arena, item.string);
+                    try append_scoped(arena, &patterns, prefix_dir, item.string);
                 }
             },
             else => {
@@ -779,11 +833,11 @@ fn check_mode_fields(
         const allowed = switch (mode) {
             .replace => switch (tf) {
                 .mode, .path, .glob, .paths, .qid, .find => true,
-                .with, .regex, .kinds, .expect, .dry => true,
+                .with, .regex, .kinds, .expect, .max_files, .dry => true,
                 else => false,
             },
             .steps => switch (tf) {
-                .mode, .path, .glob, .paths, .qid, .steps, .expect, .dry => true,
+                .mode, .path, .glob, .paths, .qid, .steps, .expect, .max_files, .dry => true,
                 else => false,
             },
         };
@@ -883,6 +937,11 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .ok => |n| n,
                 .err => |msg| return .{ .err = msg },
             };
+            const max_files: ?u32 = switch (try parse_u32_opt(arena, "max_files", get(o, "max_files"))) {
+                .none => null,
+                .ok => |n| n,
+                .err => |msg| return .{ .err = msg },
+            };
             return .{ .ok = .{ .replace = .{
                 .target = target,
                 .find = find,
@@ -891,6 +950,7 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .top = refs.top,
                 .keep = keep,
                 .expect = expect,
+                .max_files = max_files,
                 .dry = dry,
             } } };
         },
@@ -912,10 +972,16 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .ok => |n| n,
                 .err => |msg| return .{ .err = msg },
             };
+            const max_files: ?u32 = switch (try parse_u32_opt(arena, "max_files", get(o, "max_files"))) {
+                .none => null,
+                .ok => |n| n,
+                .err => |msg| return .{ .err = msg },
+            };
             return .{ .ok = .{ .steps = .{
                 .target = target,
                 .steps = steps,
                 .expect = expect,
+                .max_files = max_files,
                 .dry = dry,
             } } };
         },
@@ -935,15 +1001,58 @@ fn normalize_path_key(path: []const u8) []const u8 {
     return key;
 }
 
+fn glob_matches_slice(pat: []const u8, s: []const u8) bool {
+    var pi: usize = 0;
+    var si: usize = 0;
+    var star_pi: ?usize = null;
+    var star_si: usize = 0;
+    while (si < s.len) {
+        if (pi < pat.len and (pat[pi] == '?' or pat[pi] == s[si])) {
+            pi += 1;
+            si += 1;
+        } else if (pi < pat.len and pat[pi] == '*') {
+            star_pi = pi;
+            star_si = si;
+            pi += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pat.len and pat[pi] == '*') : (pi += 1) {}
+    return pi == pat.len;
+}
+
+fn glob_matches_path(pat: []const u8, path: []const u8) bool {
+    if (glob_matches_slice(pat, path)) return true;
+    // Also match `dir/**/*.ext` against direct children `dir/foo.ext`.
+    if (std.mem.find(u8, pat, "/**/")) |idx| {
+        const prefix = pat[0..idx];
+        const suffix = pat[idx + 4 ..];
+        if (std.mem.startsWith(u8, path, prefix) and path.len > prefix.len and path[prefix.len] == '/') {
+            if (glob_matches_slice(suffix, path[prefix.len + 1 ..])) return true;
+        }
+    }
+    return false;
+}
+
 fn resolve_targets(
     arena: Allocator,
     files: Files,
     spec: TargetSpec,
 ) Failure!ResolvedTargets {
     var raw: std.ArrayList([]const u8) = .empty;
+    var excludes: std.ArrayList([]const u8) = .empty;
     switch (spec) {
         .glob => |patterns| {
             for (patterns) |pattern| {
+                if (pattern.len > 0 and pattern[0] == '!') {
+                    try excludes.append(arena, pattern[1..]);
+                    continue;
+                }
                 const found = try files.find(arena, pattern, file_helpers.FILES_MAX);
                 if (found.err.len > 0) {
                     return .{ .err = try arena.print(
@@ -991,6 +1100,14 @@ fn resolve_targets(
             return .{ .err = "Error: edit{}: empty path in target list.\n" ++
                 "Next step: pass non-empty relative paths inside the workspace." };
         }
+        var excluded = false;
+        for (excludes.items) |ex| {
+            if (glob_matches_path(ex, path)) {
+                excluded = true;
+                break;
+            }
+        }
+        if (excluded) continue;
         const key = normalize_path_key(path);
         const gop = try seen.getOrPut(arena, key);
         if (!gop.found_existing) try dedup.append(arena, path);
@@ -1273,6 +1390,20 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         try w.print(arena, "\n{s}: {d} (line {d}: {s})", .{ f.path, f.count, f.line, f.preview });
     }
 
+    if (plan.max_files) |limit_files| {
+        if (changed.items.len > limit_files) {
+            return .{ .result = .{
+                .ok = false,
+                .mode = .replace,
+                .files_changed = @intCast(changed.items.len),
+                .edits_applied = total,
+                .text = try arena.print(
+                    "Error: edit{{}}: {d} files would change, exceeding max_files={d}. No file was written.\n{s}",
+                    .{ changed.items.len, limit_files, w.items },
+                ),
+            } };
+        }
+    }
     if (plan.expect) |want| {
         if (want != total) {
             const ctx_text: []const u8 = if (changed.items.len > 0)
@@ -1381,6 +1512,8 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         try std.mem.concat(arena, u8, &.{ "dry run: ", w.items })
     else
         w.items;
+    const by_file = try arena.alloc(FileEditCount, changed.items.len);
+    for (changed.items, by_file) |f, *out_f| out_f.* = .{ .path = f.path, .edits = f.count };
     return .{
         .result = .{
             .ok = true,
@@ -1388,6 +1521,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
             .files_changed = @intCast(changed_paths.len),
             .edits_applied = total,
             .changed_paths = changed_paths,
+            .by_file = by_file,
             .written = !plan.dry and changed_paths.len > 0,
             .text = text,
         },
@@ -1715,6 +1849,20 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         }
     }
 
+    if (plan.max_files) |limit_files| {
+        if (changed.items.len > limit_files) {
+            return .{ .result = .{
+                .ok = false,
+                .mode = .steps,
+                .files_changed = @intCast(changed.items.len),
+                .edits_applied = edits_applied,
+                .text = try arena.print(
+                    "Error: edit{{}}: {d} files would change, exceeding max_files={d}. No file was written.\n{s}",
+                    .{ changed.items.len, limit_files, w.items },
+                ),
+            } };
+        }
+    }
     if (plan.expect) |want| {
         const actual = if (has_find) total_replaced else edits_applied;
         if (want != actual) {
@@ -1847,6 +1995,10 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         try std.mem.concat(arena, u8, &.{ "dry run: ", w.items })
     else
         w.items;
+    const by_file = try arena.alloc(FileEditCount, changed.items.len);
+    for (changed.items, by_file) |f, *out_f| {
+        out_f.* = .{ .path = f.path, .edits = f.replaced + f.inserted + f.deleted };
+    }
     return .{
         .result = .{
             .ok = true,
@@ -1854,6 +2006,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             .files_changed = @intCast(changed_paths.len),
             .edits_applied = edits_applied,
             .changed_paths = changed_paths,
+            .by_file = by_file,
             .written = !plan.dry and write_names.items.len > 0,
             .text = text,
         },
@@ -2055,4 +2208,41 @@ test "unified_edit: dry=true reports counts without writing or retaining written
     const step_prefix = "dry run: 2 replacements, 0 inserts and 0 deleted lines in 2 files";
     try testing.expect(std.mem.startsWith(u8, step_out.outcome.text, step_prefix));
     try testing.expectEqual(@as(usize, 0), mock.write_calls);
+}
+test "unified_edit: max_files refuses before writing and path+glob scopes patterns" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var mock: MockFiles = .{ .entries = &.{
+        .{ .path = "src/a.zig", .content = "const x = old_name;\n" },
+        .{ .path = "src/b.zig", .content = "const y = old_name;\n" },
+        .{ .path = "src/c_test.zig", .content = "const z = old_name;\n" },
+    } };
+    const f = mock.as_files();
+
+    const over_args = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        \\{"path":"src","glob":"*.zig,!*_test.zig","find":"old_name","with":"new_name","max_files":1}
+    ,
+        .{},
+    );
+    const over_out = try edit_with_writes(arena, f, over_args);
+    try testing.expect(over_out.outcome.failed);
+    try testing.expectEqual(@as(usize, 0), over_out.written_files.len);
+    try testing.expectEqual(@as(usize, 0), mock.write_calls);
+    try testing.expect(std.mem.find(u8, over_out.outcome.text, "exceeding max_files=1") != null);
+
+    const ok_args = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        \\{"path":"src","glob":"*.zig,!*_test.zig","find":"old_name","with":"new_name","max_files":2}
+    ,
+        .{},
+    );
+    const ok_out = try edit_with_writes(arena, f, ok_args);
+    try testing.expect(!ok_out.outcome.failed);
+    try testing.expectEqual(@as(usize, 2), ok_out.written_files.len);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, ok_out.outcome.details_json, .{});
+    try testing.expectEqual(@as(usize, 2), parsed.object.get("by_file").?.array.items.len);
 }

@@ -3324,3 +3324,25 @@ test "repo_query: structured explicit limit keeps all page_rows under tight inli
     try std.testing.expectEqual(@as(i64, 30), parsed.object.get("count").?.integer);
     try std.testing.expect(!parsed.object.get("more").?.bool);
 }
+test "repo_query: grouped query emits totals.rows and totals.files across all matches" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "pkg/a.zig", "pub fn alpha() void {}\npub fn beta() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "pkg/b.zig", "pub fn gamma() void {}\n");
+
+    const r = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"pkg\",\"group\":\"kind\",\"agg\":{\"n\":\"count\"},\"limit\":1}",
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+    const totals = parsed.object.get("totals").?.object;
+    try std.testing.expectEqual(@as(i64, 3), totals.get("rows").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), totals.get("files").?.integer);
+}

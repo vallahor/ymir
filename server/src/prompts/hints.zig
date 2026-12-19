@@ -141,8 +141,8 @@ pub const codemode = struct {
         .concat_boolean = "a boolean joins text with .. (\"ok=\" .. ok); this error means " ++
             "a nil: check the table fields (r.text / r.report) instead of unpacking " ++
             "multiple values.",
-        .wait_mail_not_table = "wait{mail=true} returns string | (nil, reason), not a table; " ++
-            "use local m, why = wait{mail=true}; text(m or why) (or bare wait{mail=true}).",
+        .wait_mail_not_table = "wait{mail=true} returns {woke, text, why?}; " ++
+            "check m.woke and m.text (or bare wait{mail=true}).",
         .skill_not_table = "skill{load=...} returns a status string (not a table) and " ++
             "auto-outputs it; use bare skill{load=\"...\"} or local s = skill{load=\"...\"}; " ++
             "text(s).",

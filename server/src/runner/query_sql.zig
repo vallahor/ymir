@@ -2394,7 +2394,7 @@ fn run_raw_db(
             };
         }
     }
-    const RawAllowed = enum { db, sql, schema, args, limit, project, of, partial };
+    const RawAllowed = enum { db, sql, schema, args, limit, full, project, of, partial };
     for (try sorted_object_keys(arena, obj)) |key| {
         if (std.meta.stringToEnum(RawAllowed, key) == null) {
             const val = obj.get(key) orelse .null;

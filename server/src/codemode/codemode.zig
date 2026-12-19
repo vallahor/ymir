@@ -3235,6 +3235,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     if (data_helpers.list_methods(ev)) |methods| {
         const pick = value.raw_get_str(&ev.o, ev.globals, "pick");
         if (pick.kind == .function) try value.raw_set_str(&ev.o, ev.arena, methods, "pick", pick);
+        try register_result_pipes(ev, methods);
         runner.list_methods = methods;
     }
     runner.read_call_num = begin_read_call(runner.options);
@@ -3510,7 +3511,7 @@ fn table_method(ev: *Eval, _: TableId, k: Value) LuaFailure!Value {
 }
 
 /// The helpers a string takes as methods: s:filter(...), s:take(-3), s:count(p), s:split(",").
-const TEXT_METHODS = [_][]const u8{ "filter", "map", "flat_map", "take", "count", "split" };
+const TEXT_METHODS = [_][]const u8{ "filter", "map", "flat_map", "take", "slice", "count", "split" };
 
 /// The text helper `key` as a method of a string; null for any other name.
 fn text_method(ev: *Eval, key: []const u8) ?Value {
@@ -3520,6 +3521,318 @@ fn text_method(ev: *Eval, key: []const u8) ?Value {
         return if (m.kind == .function) m else null;
     }
     return null;
+}
+fn register_result_pipes(ev: *Eval, methods: TableId) LuaFailure!void {
+    const entries = [_]struct { []const u8, value.Builtin }{
+        .{ "next", lua_pipe_next },
+        .{ "all", lua_pipe_all },
+        .{ "read", lua_pipe_read },
+        .{ "edit", lua_pipe_edit },
+        .{ "rename", lua_pipe_rename },
+        .{ "check", lua_pipe_check },
+    };
+    for (entries) |entry| {
+        const f = try lib.builtin(ev, entry[0], entry[1]);
+        try value.raw_set_str(&ev.o, ev.arena, methods, entry[0], f);
+    }
+}
+
+fn pipe_empty_query(ev: *Eval) LuaFailure!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const rows = try value.new_table(&ev.o, ev.arena, 0, .array);
+    try set_val(ev, out, "rows", value.table_value(rows));
+    try set_val(ev, out, "count", value.int_value(0));
+    try set_val(ev, out, "total", value.int_value(0));
+    try set_val(ev, out, "more", value.bool_value(false));
+    try set_str(ev, out, "text", "");
+    return helpers.text_result(ev, out);
+}
+
+fn pipe_empty_read(ev: *Eval) LuaFailure!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const items = try value.new_table(&ev.o, ev.arena, 0, .array);
+    const paths = try value.new_table(&ev.o, ev.arena, 0, .array);
+    try set_val(ev, out, "items", value.table_value(items));
+    try set_val(ev, out, "paths", value.table_value(paths));
+    try set_str(ev, out, "text", "");
+    return helpers.text_result(ev, out);
+}
+
+fn pipe_empty_edit(ev: *Eval, src: ?TableId, op_name: []const u8) LuaFailure!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const paths = try value.new_table(&ev.o, ev.arena, 0, .array);
+    const by_file = try value.new_table(&ev.o, ev.arena, 0, .array);
+    try set_val(ev, out, "ok", value.bool_value(true));
+    try set_val(ev, out, "files_changed", value.int_value(0));
+    try set_val(ev, out, "edits_applied", value.int_value(0));
+    try set_val(ev, out, "changed_paths", value.table_value(paths));
+    try set_val(ev, out, "by_file", value.table_value(by_file));
+    try set_val(ev, out, "written", value.bool_value(false));
+    var unread: i64 = 0;
+    var is_partial = false;
+    if (src) |t| {
+        const uv = value.raw_get_str(&ev.o, t, "files_unread");
+        if (uv.kind == .int and uv.u.i > 0) unread = uv.u.i;
+        const pv = value.raw_get_str(&ev.o, t, "partial");
+        if (pv.kind == .bool and pv.u.b) is_partial = true;
+    }
+    const msg = if (unread > 0)
+        try ev.arena.print(
+            "{s}: 0 files changed (0 matched rows; {d} file(s) skipped over byte limit — try grep{{...}}:edit{{...}} or edit{{path=..., glob=..., kinds={{\"code\"}}}})",
+            .{ op_name, unread },
+        )
+    else if (is_partial)
+        try ev.arena.print("{s}: 0 files changed (0 matched rows; partial scan)", .{op_name})
+    else
+        try ev.arena.print("{s}: 0 files changed (0 matched files)", .{op_name});
+    try set_str(ev, out, "text", msg);
+    return helpers.text_result(ev, out);
+}
+fn pipe_is_empty_result(ev: *Eval, tbl: TableId) bool {
+    const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
+    if (qid_v.kind != .string or value.as_str(&ev.o, qid_v).len == 0) return true;
+    const count_v = value.raw_get_str(&ev.o, tbl, "count");
+    if (count_v.kind == .int and count_v.u.i == 0) {
+        const rows_v = value.raw_get_str(&ev.o, tbl, "rows");
+        if (rows_v.kind != .table or value.raw_len(&ev.o, rows_v.u.t) == 0) return true;
+    }
+    return false;
+}
+
+fn pipe_query_tool_name(from_str: []const u8) []const u8 {
+    if (std.mem.eql(u8, from_str, "files")) return "files";
+    if (std.mem.eql(u8, from_str, "defs") or
+        std.mem.eql(u8, from_str, "refs") or
+        std.mem.eql(u8, from_str, "callers") or
+        std.mem.eql(u8, from_str, "imports") or
+        std.mem.eql(u8, from_str, "calls"))
+    {
+        return "symbols";
+    }
+    return "db";
+}
+
+fn pipe_fetch_next(ev: *Eval, tbl: TableId) LuaFailure!Value {
+    const more_v = value.raw_get_str(&ev.o, tbl, "more");
+    if (more_v.kind == .bool and !more_v.u.b) return pipe_empty_query(ev);
+    const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
+    if (qid_v.kind != .string or value.as_str(&ev.o, qid_v).len == 0) return pipe_empty_query(ev);
+    const from_v = value.raw_get_str(&ev.o, tbl, "from");
+    const tool_name = if (from_v.kind == .string)
+        pipe_query_tool_name(value.as_str(&ev.o, from_v))
+    else
+        "files";
+    const fn_v = value.raw_get_str(&ev.o, ev.globals, tool_name);
+    if (fn_v.kind != .function) return eval.throw_at_caller(ev, "next: query tool unavailable");
+    const call_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_val(ev, call_tbl, "continue", qid_v);
+    const vals = try eval.call_value(ev, fn_v, &.{value.table_value(call_tbl)});
+    return if (vals.len > 0) vals[0] else try pipe_empty_query(ev);
+}
+
+/// r:next(): fetches the next page of a paginated files{}/symbols{}/db{} result via continue=r.qid.
+fn lua_pipe_next(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const self_v = lib.arg(args, 0);
+    if (self_v.kind != .table) return lib.ret1(ev, try pipe_empty_query(ev));
+    return lib.ret1(ev, try pipe_fetch_next(ev, self_v.u.t));
+}
+
+/// r:all(max_pages?=8): drains up to max_pages (1..20) of a paginated files{}/symbols{}/db{} result.
+fn lua_pipe_all(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const self_v = lib.arg(args, 0);
+    if (self_v.kind != .table) return lib.ret1(ev, try pipe_empty_query(ev));
+    const max_v = lib.arg(args, 1);
+    const max_pages: u32 = switch (max_v.kind) {
+        .nil => 8,
+        .int => @intCast(std.math.clamp(max_v.u.i, 1, 20)),
+        else => return eval.throw_at_caller(ev, "all(max_pages?): max_pages must be an integer (1..20)"),
+    };
+    const combined = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var total_n: usize = 0;
+    var cur = self_v.u.t;
+    var page: u32 = 1;
+    var last_more = false;
+    while (true) {
+        try eval.tick(ev, 0);
+        const rows_v = value.raw_get_str(&ev.o, cur, "rows");
+        if (rows_v.kind == .table) {
+            const rlen = value.raw_len(&ev.o, rows_v.u.t);
+            var ri: i64 = 1;
+            while (ri <= rlen) : (ri += 1) {
+                const item = value.raw_get(&ev.o, rows_v.u.t, value.int_value(ri));
+                if (item.kind == .nil) continue;
+                total_n += 1;
+                if (total_n > @as(usize, @intCast(data_helpers.ITEMS_MAX))) {
+                    return data_helpers.too_many(ev, "all", @intCast(total_n));
+                }
+                try set_idx(ev, combined, total_n, item);
+            }
+        }
+        const more_v = value.raw_get_str(&ev.o, cur, "more");
+        last_more = more_v.kind == .bool and more_v.u.b;
+        if (!last_more or page >= max_pages) break;
+        const next_v = try pipe_fetch_next(ev, cur);
+        if (next_v.kind != .table) {
+            last_more = false;
+            break;
+        }
+        const next_rows = value.raw_get_str(&ev.o, next_v.u.t, "rows");
+        if (next_rows.kind != .table or value.raw_len(&ev.o, next_rows.u.t) == 0) {
+            last_more = false;
+            break;
+        }
+        cur = next_v.u.t;
+        page += 1;
+    }
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_val(ev, out, "rows", value.table_value(combined));
+    try set_val(ev, out, "count", value.int_value(@intCast(total_n)));
+    try set_val(ev, out, "pages", value.int_value(page));
+    try set_val(ev, out, "more", value.bool_value(last_more));
+    try set_val(ev, out, "truncated", value.bool_value(last_more));
+    const qid_v = value.raw_get_str(&ev.o, cur, "qid");
+    if (qid_v.kind == .string) try set_val(ev, out, "qid", qid_v);
+    const from_v = value.raw_get_str(&ev.o, cur, "from");
+    if (from_v.kind == .string) try set_val(ev, out, "from", from_v);
+    try set_str(ev, out, "text", try ev.arena.print("all: {d} rows ({d} pages, more={})", .{ total_n, page, last_more }));
+    return lib.ret1(ev, helpers.text_result(ev, out));
+}
+
+/// r:read(opts?): reads files matched by r.qid (safe no-op on 0-hit results).
+fn lua_pipe_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const self_v = lib.arg(args, 0);
+    if (self_v.kind != .table or pipe_is_empty_result(ev, self_v.u.t)) {
+        return lib.ret1(ev, try pipe_empty_read(ev));
+    }
+    const read_fn = value.raw_get_str(&ev.o, ev.globals, "read");
+    if (read_fn.kind != .function) return eval.throw_at_caller(ev, "read: tool unavailable");
+    const call_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const opts_v = lib.arg(args, 1);
+    if (opts_v.kind == .table) {
+        var k = NIL;
+        while (value.table_next(&ev.o, opts_v.u.t, k)) |entry| {
+            if (entry.k.kind == .nil) break;
+            k = entry.k;
+            try value.raw_set(&ev.o, ev.arena, call_tbl, entry.k, entry.v);
+        }
+    } else if (opts_v.kind != .nil) {
+        return eval.throw_at_caller(ev, "r:read(opts?): expected an optional options table");
+    }
+    try set_val(ev, call_tbl, "qid", value.raw_get_str(&ev.o, self_v.u.t, "qid"));
+    return eval.call_value(ev, read_fn, &.{value.table_value(call_tbl)});
+}
+
+/// r:edit(opts): runs bulk edit{qid=r.qid, ...} scoped only to files matched by r (safe no-op on 0 hits).
+fn lua_pipe_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const self_v = lib.arg(args, 0);
+    const opts_v = lib.arg(args, 1);
+    if (opts_v.kind != .table) return eval.throw_at_caller(ev, "r:edit(opts): expected an edit options table");
+    if (self_v.kind != .table or pipe_is_empty_result(ev, self_v.u.t)) {
+        const src_t: ?TableId = if (self_v.kind == .table) self_v.u.t else null;
+        return lib.ret1(ev, try pipe_empty_edit(ev, src_t, "edit"));
+    }
+    const edit_fn = value.raw_get_str(&ev.o, ev.globals, "edit");
+    if (edit_fn.kind != .function) return eval.throw_at_caller(ev, "edit: tool unavailable");
+    const call_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var k = NIL;
+    while (value.table_next(&ev.o, opts_v.u.t, k)) |entry| {
+        if (entry.k.kind == .nil) break;
+        k = entry.k;
+        try value.raw_set(&ev.o, ev.arena, call_tbl, entry.k, entry.v);
+    }
+    try set_val(ev, call_tbl, "qid", value.raw_get_str(&ev.o, self_v.u.t, "qid"));
+    return eval.call_value(ev, edit_fn, &.{value.table_value(call_tbl)});
+}
+
+fn escape_regex_ident(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s) |c| {
+        switch (c) {
+            '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$' => {
+                try out.append(arena, '\\');
+                try out.append(arena, c);
+            },
+            else => try out.append(arena, c),
+        }
+    }
+    return out.items;
+}
+
+/// r:rename(new_name, opts?): AST-safe code-only identifier rename over symbols{kind="refs"} result.
+fn lua_pipe_rename(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const self_v = lib.arg(args, 0);
+    const new_v = lib.arg(args, 1);
+    if (new_v.kind != .string or value.as_str(&ev.o, new_v).len == 0) {
+        return eval.throw_at_caller(ev, "r:rename(new_name, opts?): new_name must be a non-empty string");
+    }
+    if (self_v.kind != .table or pipe_is_empty_result(ev, self_v.u.t)) {
+        const src_t: ?TableId = if (self_v.kind == .table) self_v.u.t else null;
+        return lib.ret1(ev, try pipe_empty_edit(ev, src_t, "rename"));
+    }
+    const rows_v = value.raw_get_str(&ev.o, self_v.u.t, "rows");
+    if (rows_v.kind != .table) return lib.ret1(ev, try pipe_empty_edit(ev, self_v.u.t, "rename"));
+    const first_row = value.raw_get(&ev.o, rows_v.u.t, value.int_value(1));
+    if (first_row.kind != .table) return lib.ret1(ev, try pipe_empty_edit(ev, self_v.u.t, "rename"));
+    const old_v = value.raw_get_str(&ev.o, first_row.u.t, "name");
+    if (old_v.kind != .string or value.as_str(&ev.o, old_v).len == 0) {
+        return eval.throw_at_caller(ev, "r:rename(): receiver must be a symbols{kind=\"refs\", name=\"...\"} result");
+    }
+    const old_name = try ev.arena.dupe(u8, value.as_str(&ev.o, old_v));
+    const escaped = try escape_regex_ident(ev.arena, old_name);
+    const pat = try ev.arena.print("\\b{s}\\b", .{escaped});
+    const edit_fn = value.raw_get_str(&ev.o, ev.globals, "edit");
+    if (edit_fn.kind != .function) return eval.throw_at_caller(ev, "edit: tool unavailable");
+
+    const call_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const opts_v = lib.arg(args, 2);
+    if (opts_v.kind == .table) {
+        var k = NIL;
+        while (value.table_next(&ev.o, opts_v.u.t, k)) |entry| {
+            if (entry.k.kind == .nil) break;
+            k = entry.k;
+            try value.raw_set(&ev.o, ev.arena, call_tbl, entry.k, entry.v);
+        }
+    } else if (opts_v.kind != .nil) {
+        return eval.throw_at_caller(ev, "r:rename(new_name, opts?): opts must be a table or nil");
+    }
+    try set_val(ev, call_tbl, "qid", value.raw_get_str(&ev.o, self_v.u.t, "qid"));
+    try set_str(ev, call_tbl, "find", pat);
+    try set_val(ev, call_tbl, "with", new_v);
+    try set_val(ev, call_tbl, "regex", value.bool_value(true));
+    const kinds_tbl = try value.new_table(&ev.o, ev.arena, 1, .array);
+    try set_idx_str(ev, kinds_tbl, 1, "code");
+    try set_val(ev, call_tbl, "kinds", value.table_value(kinds_tbl));
+    return eval.call_value(ev, edit_fn, &.{value.table_value(call_tbl)});
+}
+
+/// e:check(): runs check{paths=e.changed_paths} on an edit/rename result (safe no-op if 0 files written).
+fn lua_pipe_check(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const self_v = lib.arg(args, 0);
+    const skip = blk: {
+        if (self_v.kind != .table) break :blk true;
+        const written_v = value.raw_get_str(&ev.o, self_v.u.t, "written");
+        if (written_v.kind == .bool and !written_v.u.b) break :blk true;
+        const fc_v = value.raw_get_str(&ev.o, self_v.u.t, "files_changed");
+        if (fc_v.kind == .int and fc_v.u.i == 0) break :blk true;
+        const cp_v = value.raw_get_str(&ev.o, self_v.u.t, "changed_paths");
+        if (cp_v.kind != .table or value.raw_len(&ev.o, cp_v.u.t) == 0) break :blk true;
+        break :blk false;
+    };
+    if (skip) {
+        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+        const items = try value.new_table(&ev.o, ev.arena, 0, .array);
+        try set_val(ev, out, "ok", value.bool_value(true));
+        try set_val(ev, out, "skipped", value.bool_value(true));
+        try set_val(ev, out, "items", value.table_value(items));
+        try set_str(ev, out, "report", "");
+        try set_str(ev, out, "text", "check skipped (0 files written)");
+        return lib.ret1(ev, helpers.text_result(ev, out));
+    }
+    const check_fn = value.raw_get_str(&ev.o, ev.globals, "check");
+    if (check_fn.kind != .function) return eval.throw_at_caller(ev, "check: tool unavailable");
+    const call_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_val(ev, call_tbl, "paths", value.raw_get_str(&ev.o, self_v.u.t, "changed_paths"));
+    return eval.call_value(ev, check_fn, &.{value.table_value(call_tbl)});
 }
 /// The capability check of op on arg: "" allowed, else the refusal line.
 fn effects_cap(
@@ -11817,6 +12130,25 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         try set_val(ev, tbl, "path", given);
         fields_val = value.table_value(tbl);
     }
+    // Singular-or-list path normalization: read{path={"a","b"}} -> read{paths={"a","b"}}.
+    if (fields_val.kind == .table) {
+        const p_v = value.raw_get_str(&ev.o, fields_val.u.t, "path");
+        const ps_v = value.raw_get_str(&ev.o, fields_val.u.t, "paths");
+        if (p_v.kind == .table and ps_v.kind == .nil) {
+            const cloned = try value.new_table(&ev.o, ev.arena, 0, .object);
+            var k = NIL;
+            while (value.table_next(&ev.o, fields_val.u.t, k)) |entry| {
+                if (entry.k.kind == .nil) break;
+                k = entry.k;
+                if (entry.k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, entry.k), "path")) {
+                    try set_val(ev, cloned, "paths", entry.v);
+                } else {
+                    try value.raw_set(&ev.o, ev.arena, cloned, entry.k, entry.v);
+                }
+            }
+            fields_val = value.table_value(cloned);
+        }
+    }
 
     const is_structured = is_structured_call(ev, args);
 
@@ -14559,6 +14891,25 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
     } else if (given.kind != .table) {
         return eval.throw_at_caller(ev, "grep: expected a table of options or a pattern string");
     }
+    // Singular-or-list pattern normalization: grep{pattern={"a","b"}} -> grep{patterns={"a","b"}}.
+    if (fields_val.kind == .table) {
+        const p_v = value.raw_get_str(&ev.o, fields_val.u.t, "pattern");
+        const ps_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
+        if (p_v.kind == .table and ps_v.kind == .nil) {
+            const cloned = try value.new_table(&ev.o, ev.arena, 0, .object);
+            var k = NIL;
+            while (value.table_next(&ev.o, fields_val.u.t, k)) |entry| {
+                if (entry.k.kind == .nil) break;
+                k = entry.k;
+                if (entry.k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, entry.k), "pattern")) {
+                    try set_val(ev, cloned, "patterns", entry.v);
+                } else {
+                    try value.raw_set(&ev.o, ev.arena, cloned, entry.k, entry.v);
+                }
+            }
+            fields_val = value.table_value(cloned);
+        }
+    }
     var q_where = NIL;
     var q_order = NIL;
     var q_select = NIL;
@@ -15081,6 +15432,21 @@ fn apply_grep_query_opts(
     // 1b. GROUP + AGG: aggregate matching rows on server before ordering/limiting.
     const grouped = group_v.kind != .nil or agg_v.kind != .nil;
     if (grouped) {
+        var seen_files: std.StringHashMapUnmanaged(void) = .empty;
+        var fi: i64 = 1;
+        while (fi <= post_where_len) : (fi += 1) {
+            const row = value.raw_get(&ev.o, current, value.int_value(fi));
+            if (row.kind != .table) continue;
+            const pv = value.raw_get_str(&ev.o, row.u.t, "path");
+            if (pv.kind == .string) {
+                const ps = try ev.arena.dupe(u8, value.as_str(&ev.o, pv));
+                try seen_files.put(ev.arena, ps, {});
+            }
+        }
+        const totals_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_val(ev, totals_tbl, "rows", value.int_value(post_where_len));
+        try set_val(ev, totals_tbl, "files", value.int_value(@intCast(seen_files.count())));
+        try set_val(ev, tbl, "totals", value.table_value(totals_tbl));
         current = try apply_grep_group_agg(ev, current, group_v, agg_v);
     }
 

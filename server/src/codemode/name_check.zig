@@ -194,9 +194,10 @@ const SingleReturn = enum {
             .run => "r.ok, r.exit, r.state, r.text, r.tail, r.ms, r.job",
             .read => "r.path, r.first, r.last, r.total, r.lines, r.text|items",
             .grep => "r.rows, r.count, r.more, r.qid, r.paths, r.total, r.text",
-            .files, .symbols, .db => "r.rows, r.count, r.more, r.qid, r.text",
+            .files, .symbols => "r.rows, r.count, r.total, r.more, r.qid, r.text",
+            .db => "r.rows, r.count, r.more, r.qid, r.text",
             .check => "r.ok, r.report, r.items, r.text",
-            .tests => "r.ok, r.passed, r.ran, r.cached, r.failed, " ++
+            .tests => "r.ok, r.passed, r.passed_names, r.ran, r.cached, r.failed, " ++
                 "r.failures, r.leaks, r.log, r.text",
             else => null,
         };
@@ -216,7 +217,11 @@ const SingleReturn = enum {
                 enum { matches, hits, files, results, output },
                 field,
             ) != null) "{rows, count, more, qid, paths, total, text}" else null,
-            .files, .symbols, .db => if (std.meta.stringToEnum(
+            .files, .symbols => if (std.meta.stringToEnum(
+                enum { results, items, files, data },
+                field,
+            ) != null) "{rows, count, total, more, qid, text}" else null,
+            .db => if (std.meta.stringToEnum(
                 enum { results, items, files, data, total },
                 field,
             ) != null) "{rows, count, more, qid, text}" else null,
@@ -227,7 +232,7 @@ const SingleReturn = enum {
             .tests => if (std.meta.stringToEnum(
                 enum { output, stdout, report, tail },
                 field,
-            ) != null) "{ok, passed, ran, cached, failed, failures, leaks, log, text}" else null,
+            ) != null) "{ok, passed, passed_names, ran, cached, failed, failures, leaks, log, text}" else null,
             else => null,
         };
     }
@@ -885,12 +890,19 @@ test "codemode name_check: known-wrong alias field reads on single-return locals
     ) != null);
 
     // Allowed: valid fields, method calls, reassigned locals, pcall-protected reads.
+    try testing.expect(std.mem.find(
+        u8,
+        (try test_check_source(arena, &parser, "local d = db{from='runs'}; text(d.total)")).?,
+        "d.total: db{} result has no field 'total'",
+    ) != null);
     try testing.expectEqual(@as(?[]const u8, null), try test_check_source(
         arena,
         &parser,
         "local r = run{cmd='x'}; text(r.tail); local _ = r:match('x'); " ++
             "local r2 = run{cmd='x'}; r2 = {}; text(r2.stdout); " ++
-            "local r3 = read{path='a'}; pcall(function() return r3.body end)",
+            "local r3 = read{path='a'}; pcall(function() return r3.body end); " ++
+            "local s = symbols{kind='refs', name='x'}; text(s.total); " ++
+            "local f = files{path='.'}; text(f.total)",
     ));
 }
 

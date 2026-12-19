@@ -70,14 +70,12 @@ const Refuses = enum { plan, read, edit };
 
 /// The field names shown on a `read{}` field refusal (unified + catalog fields, primary first).
 pub const READ_FIELDS_TEXT =
-    "path, lines, whole, paths, qid, json, jsonl, tail, match, match_regex, max_bytes, " ++
-    "region, symbol, symbols, outline, kinds, body, skeleton, callees, callers, " ++
-    "offset, limit";
+    "path, lines, paths, qid, json, jsonl, tail, outline, symbol, symbols";
 
 /// The field names shown on an `edit{}` field refusal (positional + multi-file fields).
 pub const EDIT_FIELDS_TEXT =
     "path, lines, line, last, replace, before, after, edits, seen, glob, paths, qid, find, " ++
-    "with, steps, dry";
+    "with, regex, kinds, steps, max_files, expect, dry";
 const DisplayTool = enum { read, edit };
 
 /// The displayed field list for bare tools whose codemode surface extends their catalog schema.
