@@ -3802,7 +3802,7 @@ fn parse_failed(ev: *Eval, log: Value, why: []const u8) LuaFailure!TableId {
     try put(ev, r, "exit_code", value.int_value(-1));
     try put(ev, r, "exit", value.int_value(-1));
     try put(ev, r, "log", log);
-    for ([_][]const u8{ "failures", "leaks", "results", "passed_names" }) |field| {
+    for ([_][]const u8{ "failures", "leaks", "results" }) |field| {
         try put(ev, r, field, value.table_value(try new_object(ev)));
     }
     try put_text(ev, r, "error", why);
@@ -4111,7 +4111,6 @@ fn runner_report(
         try put(ev, out, "exit_code", value.int_value(-1));
         try put(ev, out, "exit", value.int_value(-1));
         try put(ev, out, "failures", value.table_value(try new_list(ev)));
-        try put(ev, out, "passed_names", value.table_value(try new_list(ev)));
         try put(ev, out, "leaks", value.table_value(try new_list(ev)));
         try put_text(ev, out, "error", why);
         try put_text(ev, out, "text", try std.mem.concat(arena, u8, &.{ "FAIL: ", why }));
@@ -4188,11 +4187,13 @@ fn runner_report(
     if (report.not_ran.len > 0) try put_text(ev, out, "not_ran", report.not_ran);
     const ran = @as(i64, report.passed) - report.cached_tests + report.failed;
     try put(ev, out, "ran", value.int_value(ran));
-    const passed_names = try new_list(ev);
-    for (report.listed, 1..) |entry, idx| {
-        try set_at(ev, passed_names, @intCast(idx), try value.str_copy(&ev.o, ev.arena, entry.name));
+    if (report.listed.len > 0) {
+        const passed_names = try new_list(ev);
+        for (report.listed, 1..) |entry, idx| {
+            try set_at(ev, passed_names, @intCast(idx), try value.str_copy(&ev.o, ev.arena, entry.name));
+        }
+        try put(ev, out, "passed_names", value.table_value(passed_names));
     }
-    try put(ev, out, "passed_names", value.table_value(passed_names));
     if (report.cached_tests > 0) try put(
         ev,
         out,

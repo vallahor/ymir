@@ -361,7 +361,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "disk_free", "local d = disk_free{}; text(d.text)" },
     .{ "git", "text(git{paths={\"src/main.zig\"}, hunks=true})" },
     .{ "check", "local r = check{paths={\"src/main.zig\"}}; text(r)" },
-    .{ "tests", "local r = tests{names={\"my_test\"}}; return {ok=r.ok, passed_names=r.passed_names}" },
+    .{ "tests", "local r = tests{packages={\"src/pkg\"}}; return {ok=r.ok, passed=r.passed, failures=r.failures}" },
     .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
     .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },
     .{ "help", "text(help(\"git\"))" },
@@ -479,19 +479,20 @@ pub const CHECK_TOOL_LINE =
     "- check{paths?} -> {ok,report,text,items}: fast compiler/type/lint diagnostics (no tests, " ++
     "no throw); prefer over run{} while editing; omit paths to check uncommitted changes.\n";
 pub const TESTS_TOOL_LINE =
-    "- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,passed_names,failures,text," ++
-    "exit}: structured test runner (no throw; passed_names={name,...} confirms new tests ran in " ++
-    "1 package call e.g. r.passed_names:contains(\"test_x\"); names fails closed on 0 match; " ++
-    "prefer 1 package call instead of names+packages back-to-back).\n";
+    "- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit} " ++
+    "(passed_names? when runner lists names): structured test runner (no throw; ok=true on " ++
+    "packages means every test in those packages ran -- do not re-run with names= after a " ++
+    "passing package run; names fails closed on 0 match).\n";
 pub const VERIFY_RECIPE_BOTH =
     "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing; " ++
-    "1 tests{packages=...} call after final edit (confirm new tests via r.passed_names)\n";
+    "1 tests{packages=...} call after final edit (if ok=true, all tests in those packages ran -- " ++
+    "do not re-run with names=)\n";
 pub const VERIFY_RECIPE_CHECK =
     "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing " ++
     "(omit paths for all uncommitted changes)\n";
 pub const VERIFY_RECIPE_TESTS =
     "- Verify (prefer over run{}): 1 tests{packages=...} call after final edit " ++
-    "(confirm new tests via r.passed_names)\n";
+    "(if ok=true, all tests in those packages ran -- do not re-run with names=)\n";
 /// Lua & pattern notes of both cores (full regex syntax lives in help{load="regex"}).
 const LUA_LINE =
     "Lua: fields marked ? or absent row cols (dir has no lines) can be nil -> (r.exit or \"-\"). " ++

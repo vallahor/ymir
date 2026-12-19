@@ -103,8 +103,9 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
         "changed and is listed in missing.",
-    .repeat_tests = "tests{} ran twice in a row with no edit in between. Check r.passed_names " ++
-        "or the prior failure output instead of re-running tests without an edit.",
+    .repeat_tests = "tests{} ran twice in a row with no edit in between. All tests in those " ++
+        "packages already ran and passed (or see the prior failure output); do not re-run tests{} " ++
+        "without an edit.",
     .route_loose = "These lanes belong together: use workflow.start{name=\"lane\", args={...}} " ++
         "or workflow.start{code=[=[local a=subagent.%s{task=args.a, accept=args.accept_a}; " ++
         "local r=subagent.review{of=a.run}]=], args={...}} " ++

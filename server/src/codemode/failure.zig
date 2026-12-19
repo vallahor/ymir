@@ -86,9 +86,14 @@ pub const READS_MAX: u32 = 256;
 
 /// Global functions of the base library and of the codemode globals that only compute.
 const PURE_GLOBALS = std.StaticStringMap(void).initComptime(.{
-    .{"ipairs"},   .{"pairs"}, .{"next"},   .{"select"}, .{"type"},     .{"tostring"},
-    .{"tonumber"}, .{"error"}, .{"assert"}, .{"rawget"}, .{"rawequal"}, .{"rawlen"},
-    .{"unpack"},   .{"text"},  .{"print"},
+    .{"ipairs"},   .{"pairs"},       .{"next"},      .{"select"},   .{"type"},     .{"tostring"},
+    .{"tonumber"}, .{"error"},       .{"assert"},    .{"rawget"},   .{"rawequal"}, .{"rawlen"},
+    .{"unpack"},   .{"text"},        .{"print"},     .{"filter"},   .{"map"},      .{"flat_map"},
+    .{"take"},     .{"top"},         .{"slice"},     .{"contains"}, .{"agg"},      .{"union"},
+    .{"count"},    .{"count_by"},    .{"group_by"},  .{"index_by"}, .{"sort_by"},  .{"uniq"},
+    .{"sum"},      .{"stats"},       .{"first"},     .{"join"},     .{"split"},    .{"pick"},
+    .{"entries"},  .{"partition"},   .{"or_else"},   .{"keys"},     .{"values"},   .{"trim"},
+    .{"replace"},  .{"starts_with"}, .{"ends_with"},
 });
 /// Library tables whose functions only compute (table.insert and the like change a table the
 /// script holds, not the world).
@@ -97,11 +102,21 @@ const PURE_LIBRARIES = std.StaticStringMap(void).initComptime(.{
 });
 /// The pure libraries whose functions change a table argument in place.
 const ChangingLibrary = enum { table };
-/// String methods (s:find(...)): they only compute.
-const STRING_METHODS = std.StaticStringMap(void).initComptime(.{
-    .{"byte"},  .{"find"},  .{"format"}, .{"gmatch"},  .{"gsub"}, .{"len"},
-    .{"lower"}, .{"match"}, .{"rep"},    .{"reverse"}, .{"sub"},  .{"upper"},
-    .{"split"}, .{"trim"},  .{"lines"},  .{"starts"},  .{"ends"},
+/// Pure string and data-helper methods (s:find(...), xs:filter(...)): they only compute
+/// (any script callback argument is still walked for effects).
+const PURE_METHODS = std.StaticStringMap(void).initComptime(.{
+    .{"byte"},      .{"find"},     .{"format"},   .{"gmatch"},  .{"gsub"},    .{"len"},
+    .{"lower"},     .{"match"},    .{"rep"},      .{"reverse"}, .{"sub"},     .{"upper"},
+    .{"split"},     .{"trim"},     .{"lines"},    .{"starts"},  .{"ends"},    .{"starts_with"},
+    .{"ends_with"}, .{"contains"}, .{"replace"},  .{"slice"},   .{"filter"},  .{"map"},
+    .{"flat_map"},  .{"take"},     .{"top"},      .{"agg"},     .{"union"},   .{"count"},
+    .{"count_by"},  .{"group_by"}, .{"index_by"}, .{"sort_by"}, .{"uniq"},    .{"sum"},
+    .{"stats"},     .{"first"},    .{"join"},     .{"pick"},    .{"entries"}, .{"partition"},
+    .{"or_else"},
+});
+/// Result pipe methods that only read (pagination and piped reads).
+const READ_METHODS = std.StaticStringMap(void).initComptime(.{
+    .{"next"}, .{"all"}, .{"read"},
 });
 
 /// A call that ended.
@@ -357,8 +372,19 @@ const Walk = struct {
                 try walk.push_list(node.list, item.proto);
             },
             .method_call => {
+                const args = ast.span_ids(node.list);
+                for (args) |arg| {
+                    const passed = walk.proto_of(ast.full(arg), item.proto);
+                    if (passed != 0) try walk.body(passed);
+                }
                 const method = if (node.name != 0) ast.name_text(node.name) else "";
-                if (!STRING_METHODS.has(method)) walk.note(.write);
+                if (PURE_METHODS.has(method)) {
+                    // Pure helper/string method: effects come only from walked args/callbacks.
+                } else if (READ_METHODS.has(method)) {
+                    walk.note(.read);
+                } else {
+                    walk.note(.write);
+                }
                 try walk.push(node.a, item.proto);
                 try walk.push_list(node.list, item.proto);
             },
@@ -1183,4 +1209,65 @@ test "codemode failure: next_step names applied edits, failed tool, and resume l
         .edited = &.{},
     });
     try testing.expectEqualStrings("Next step: fix the Lua error at line 7.", lua_err);
+}
+
+test "codemode failure: pure data-helper methods stay pure while effectful callbacks and pipes stay write" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src =
+        \\local r = tests{packages={"src/a"}}
+        \\return { ok=r.ok, names=r.passed_names:filter(function(n) return n:contains("x") end) }
+    ;
+    const Empty = struct {
+        var dummy: u8 = 0;
+        const vtable: catalog_module.Catalog.VTable = .{
+            .list = list,
+            .start = start,
+            .wait = wait,
+        };
+        fn list(_: *anyopaque) []const catalog_module.Tool {
+            return &.{};
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            unreachable;
+        }
+        fn wait(
+            _: *anyopaque,
+            _: catalog_module.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!catalog_module.Result {
+            unreachable;
+        }
+        fn catalog() catalog_module.Catalog {
+            return .{ .context = @ptrCast(&dummy), .vtable = &vtable };
+        }
+    };
+    var parser: @import("../lua/parser.zig") = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    try testing.expect(try parser.parse(src, .{}));
+    const stmts = try statements(a, &parser.ast, Empty.catalog());
+    try testing.expectEqual(@as(usize, 2), stmts.len);
+    try testing.expectEqual(Effect.none, stmts[1].effect);
+
+    const src_eff =
+        \\local function mut(p) edit{path=p, find="a", with="b"} end
+        \\local r = files{path="src"}
+        \\local x = r:all()
+        \\local y = r:map(mut)
+        \\local z = r:rename("new")
+    ;
+    try testing.expect(try parser.parse(src_eff, .{}));
+    const stmts_eff = try statements(a, &parser.ast, Empty.catalog());
+    try testing.expectEqual(@as(usize, 5), stmts_eff.len);
+    try testing.expectEqual(Effect.read, stmts_eff[2].effect);
+    try testing.expectEqual(Effect.write, stmts_eff[3].effect);
+    try testing.expectEqual(Effect.write, stmts_eff[4].effect);
 }

@@ -153,7 +153,7 @@ Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
 - Prefer `:agg(group_k, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"})` or `:top(k?, n?=15)` over manual `:group_by():entries():map()` boilerplate; `:sort_by("-col")` sorts descending.
 - Chain result pipes directly instead of passing `qid=`/`continue=` manually: `r:next()`, `r:all(max_pages?=8)`, `r:read(opts?)`, `r:edit(opts)` (scopes bulk/steps ONLY to matched files), `symbols{kind="refs", name="old"}:rename("new", {max_files=30})`, and `e:check()`.
 - Use `r:slice(first, last)` (respects `read{}.first`, clamps bounds) and `symbols{body=true}` (`d.body` raw source) instead of `r.lines:take(end-start+1, start):join("\n")`.
-- Combine multiple results cleanly with `union(a, b, ...)`; check exact list membership with `xs:contains(val)` (e.g., `t.passed_names:contains("test_new")` to confirm new tests ran in 1 package `tests{}` call).
+- Combine multiple results cleanly with `union(a, b, ...)`; check exact list membership with `xs:contains(val)` (and trust a passing `tests{packages=...}` run without re-running `names=`).
 - Grouped `files{}` / `symbols{}` / `grep{}` queries automatically include `r.totals = {rows, files}` across all scanned matches (no duplicate 2nd query needed).
 - For indexed filter+map over lines without `for i, l in ipairs(...)` loops, return a scalar (or `nil` to skip) directly from `:flat_map`:
   `r.lines:flat_map(function(l, i) if l:contains("FAIL") then return i .. ": " .. l end end)`.
