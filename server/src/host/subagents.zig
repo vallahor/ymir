@@ -33,6 +33,7 @@ const housekeeping = @import("../subagent/housekeeping.zig");
 const lifetime = @import("../subagent/lifetime.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
 const retention = @import("../subagent/retention.zig");
+const subagent_name = @import("../subagent/subagent_name.zig");
 const created_paths = @import("../subagent/created_paths.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
@@ -793,6 +794,7 @@ pub fn start_run(
     h: *Host,
     index: u32,
     session: []const u8,
+    name: []const u8,
     task: []const u8,
     model: []const u8,
     plan: i64,
@@ -814,7 +816,9 @@ pub fn start_run(
     var taken = false;
     defer if (!taken) run.deinit(h.gpa);
     run.parent = try h.gpa.print("sup:{s}", .{session});
+    const resolved_name = try subagent_name.resolve(h.arena.allocator(), name, task);
     try run.set(h.gpa, "id", run_id);
+    if (resolved_name.source != .fallback) try run.set(h.gpa, "name", resolved_name.text);
     try run.set(h.gpa, "task", task);
     try run.set(h.gpa, "model", model);
     try run.set(h.gpa, "cwd", h.projects.items[index].root);

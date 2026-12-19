@@ -11,6 +11,7 @@ const status_module = @import("status.zig");
 const git_facts = @import("git_facts.zig");
 const planner = @import("planner.zig");
 const journal = @import("../workflow/journal.zig");
+const subagent_name = @import("subagent_name.zig");
 
 const Run = run_module.Run;
 
@@ -103,6 +104,26 @@ pub fn from_run(
             }
         } else |_| {}
     }
+    const wire_name: []const u8 = blk: {
+        if (run.role == .workflow) {
+            const generic = run.name.len == 0 or
+                std.ascii.eqlIgnoreCase(run.name, "workflow") or
+                (run.workflow_name.len > 0 and
+                    std.ascii.eqlIgnoreCase(run.name, run.workflow_name));
+            if (generic and run.task.len > 0) {
+                break :blk subagent_name.resolve_workflow(
+                    arena,
+                    "",
+                    run.workflow_name,
+                    run.task,
+                ) catch run.name;
+            }
+        } else if (run.name.len == 0 and run.task.len > 0) {
+            const inferred_name = subagent_name.resolve(arena, "", run.task) catch null;
+            if (inferred_name) |n| if (n.source != .fallback) break :blk n.text;
+        }
+        break :blk run.name;
+    };
 
     return .{
         .session = run.id,
@@ -112,7 +133,7 @@ pub fn from_run(
         .model = run.model,
         .effort = effort_of(run.thinking),
         .usage = usage_of(run.usage()),
-        .name = run.name,
+        .name = wire_name,
         .task = run.task,
         .agent = @tagName(run.role),
         .role = @tagName(run.role),
@@ -757,4 +778,32 @@ test "subagents info: from_run ignores stale phase on parked sleeping and reacti
     try testing.expectEqualStrings("queued", waking_info.state);
     try testing.expectEqualStrings("queued", waking_info.phase);
     try testing.expectEqualStrings("resume", waking_info.reason);
+}
+test "subagents info: from_run derives names for generic workflow and blank worker" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const wf: Run = .{
+        .id = "yw_wf1",
+        .parent = "sup:s_1",
+        .role = .workflow,
+        .name = "lane",
+        .workflow_name = "lane",
+        .task = "Load `zig-lang` skill before writing code.\nFix sidebar worker names",
+        .state = .running,
+    };
+    const wf_info = from_run(arena, &wf, 0, null, .{ .name = "lane" });
+    try testing.expectEqualStrings("Fix sidebar worker names", wf_info.name);
+
+    const worker: Run = .{
+        .id = "yw_w1",
+        .parent = "yw_wf1",
+        .role = .subagent,
+        .name = "",
+        .task = "Fix scroll follow-tail on stream",
+        .state = .running,
+    };
+    const w_info = from_run(arena, &worker, 1, null, null);
+    try testing.expectEqualStrings("Fix scroll follow-tail on stream", w_info.name);
 }

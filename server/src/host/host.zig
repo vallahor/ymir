@@ -2403,10 +2403,12 @@ fn start_subagent(
     };
     var run_buffer: [19]u8 = undefined;
     const model = string_member(h, params, "model") orelse "";
+    const name = string_member(h, params, "name") orelse "";
     const run_id = subagents.start_run(
         h,
         project_index,
         session,
+        name,
         task,
         model,
         plan,

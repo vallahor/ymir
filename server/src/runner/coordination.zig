@@ -14269,6 +14269,9 @@ fn workflow_call_inner(
                 break :blk if (av.string.len > 0) av.string else name;
             } else name;
             var wf_task: []const u8 = "workflow";
+            if (obj.get("task")) |tv| {
+                if (tv == .string and tv.string.len > 0) wf_task = tv.string;
+            }
             var arg_name: []const u8 = "";
             if (obj.get("title")) |tv| {
                 if (tv == .string and tv.string.len > 0) arg_name = tv.string;
@@ -14280,8 +14283,14 @@ fn workflow_call_inner(
             }
             if (obj.get("args")) |av| {
                 if (av == .object) {
-                    if (av.object.get("task")) |tv| {
-                        if (tv == .string and tv.string.len > 0) wf_task = tv.string;
+                    const task_keys = [_][]const u8{ "task", "brief", "goal", "issue", "prompt" };
+                    for (task_keys) |tk| {
+                        if (av.object.get(tk)) |tv| {
+                            if (tv == .string and tv.string.len > 0) {
+                                wf_task = tv.string;
+                                break;
+                            }
+                        }
                     }
                     if (av.object.get("name")) |nv| {
                         if (nv == .string and nv.string.len > 0) arg_name = nv.string;

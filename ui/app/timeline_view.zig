@@ -1482,6 +1482,21 @@ pub const View = struct {
         }
         view.session_seen.items[oldest] = item;
     }
+    /// Records the session's current row count as seen when leaving it (src/gui/app_unseen.odin:25)
+    /// so returning later only marks items added while away instead of jumping back to old rows.
+    pub fn mark_session_seen(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        sid: []const u8,
+    ) void {
+        if (sid.len == 0) return;
+        const rows_now = timeline.row_count();
+        if (rows_now == 0) return;
+        view.record_session_seen(gpa, timeline, sid, rows_now) catch |err| {
+            std.log.warn("timeline: mark_session_seen failed: {t}", .{err});
+        };
+    }
 
     fn track_session_unseen(
         view: *View,
@@ -2379,6 +2394,8 @@ pub const View = struct {
             .follow => {
                 // As the Scroll to end pill: away from the end, the list moves only on a request.
                 view.cursor = null;
+                view.unseen_at = null;
+                view.unseen_reveal = false;
                 view.follow_requested = true;
             },
             .copy => view.copy_pending = view.cursor != null,
@@ -5925,12 +5942,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (options.session) |sid| {
         if (sid.len > 0) try view.track_session_unseen(gpa, timeline, sid, rows_now);
     }
-    if (!view.restore_top and rows_now > view.rows_seen) {
+    if (!view.restore_top and !view.unseen_reveal and rows_now > view.rows_seen) {
         // A sent prompt shows: the view goes to the end and follows it again.
         for (view.rows_seen..rows_now) |index| {
             const r = timeline.row(@intCast(index));
             if (r.kind != .user_message or r.automatic) continue;
             view.cursor = null;
+            view.unseen_at = null;
+            view.unseen_reveal = false;
+            if (options.session) |sid| {
+                if (sid.len > 0) try view.record_session_seen(gpa, timeline, sid, rows_now);
+            }
             view.follow_requested = true;
             break;
         }
@@ -6246,7 +6268,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else if (view.cursor == null and view.away)
         null
     else if (view.cursor != null and view.cursor_pointed)
-        null
+        (if (view.away) null else count - 1)
     else
         view.reveal(count);
     // If the retained ScrollState was evicted (e.g. a hidden frame or parent box change),
@@ -6308,10 +6330,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         });
     };
     const pinned_to_tail = view.follow_requested or
-        (!view.away and !finding and view.cursor == null and !vbar_dragged and
-            unseen_jump == null and find_top == null and resize_top == null and
-            window.first >= last_first);
-    // A wheel scroll, jump, or fold toggle can land `window.first` on rows still at an old width.
+        (!view.away and !finding and (view.cursor == null or view.cursor_pointed) and
+            !vbar_dragged and unseen_jump == null and find_top == null and
+            resize_top == null and window.first >= last_first);
     // Lay out the newly visible rows (plus overscan) immediately while keeping `window.first` on
     // its row, then reclamp to the updated scroll end so shrinking rows leave no blank band.
     if (window.first < message_count) {
@@ -6502,6 +6523,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (measured_rows) {
         window.end = window.first;
         var used = view.drawn_origin;
+        var vis_relayed = false;
         while (window.end < count and used < height) : (window.end += 1) {
             if (window.end < message_count) {
                 const vis_row = view.row_of_line(window.end);
@@ -6516,10 +6538,30 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         view.sum_starts(timeline);
                         message_count = view.line_count();
                         count = message_count + @intFromBool(running);
+                        vis_relayed = true;
                     }
                 }
             }
             used += band(view, ctx, window.end).height();
+        }
+        if (vis_relayed and pinned_to_tail and count > 0) {
+            const new_last = first_ending_at(view, ctx, count - 1, height);
+            if (new_last > window.first) {
+                last_first = new_last;
+                window.first = new_last;
+                if (try titan.scroll.ScrollBookmark.save_if_present(ctx, window.id)) |saved| {
+                    var bookmark = saved;
+                    bookmark.state.offset = new_last;
+                    bookmark.state.wheeled = false;
+                    try bookmark.restore(ctx, window.id);
+                }
+                window.end = window.first;
+                used = view.drawn_origin;
+                while (window.end < count and used < height) : (window.end += 1) {
+                    used += band(view, ctx, window.end).height();
+                }
+                ctx.redo_frame(@src());
+            }
         }
         // How far the content goes past the view, up to the distance that still follows.
         below = used - height;
@@ -6568,7 +6610,18 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx)));
     if (!vbar_changed and (view.cursor == null or view.cursor_pointed) and
         !(view.restore_top and rows_now == 0))
+    {
         view.away = !at_tail;
+        if (at_tail and !vbar_dragged and !finding) {
+            if (try titan.scroll.ScrollBookmark.save_if_present(ctx, window.id)) |saved| {
+                if (saved.state.wheeled) {
+                    var bookmark = saved;
+                    bookmark.state.wheeled = false;
+                    try bookmark.restore(ctx, window.id);
+                }
+            }
+        }
+    }
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
@@ -7232,6 +7285,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         if (try scroll_to_end(view, ctx, options.queued)) {
             view.cursor = null;
+            view.unseen_at = null;
+            view.unseen_reveal = false;
+            if (options.session) |sid| {
+                if (sid.len > 0) try view.record_session_seen(gpa, timeline, sid, rows_now);
+            }
             view.follow_requested = true;
             ctx.refresh(@src());
         }

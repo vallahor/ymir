@@ -4092,8 +4092,16 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                         } else if (parsed.object.get("label")) |lv| {
                             if (lv == .string and lv.string.len > 0) nested_label = lv.string;
                         }
-                        if (parsed.object.get("task")) |tv| {
-                            if (tv == .string and tv.string.len > 0) nested_task = tv.string;
+                        const task_keys = [_][]const u8{
+                            "task", "brief", "goal", "issue", "prompt",
+                        };
+                        for (task_keys) |tk| {
+                            if (parsed.object.get(tk)) |tv| {
+                                if (tv == .string and tv.string.len > 0) {
+                                    nested_task = tv.string;
+                                    break;
+                                }
+                            }
                         }
                     }
                 } else |_| {}

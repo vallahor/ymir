@@ -453,7 +453,9 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
             if (!can_down) continue;
             // At most maxInt(u32) events of WHEEL_ROWS_MAX + 1 rows each: far inside i64.
             moved += wheel_rows(&scroll.remainder, down);
-            scroll.wheeled = true;
+            const following_tail = !scroll.wheeled and options.reveal != null and
+                options.reveal.? >= max_offset;
+            if (!(down > 0 and following_tail)) scroll.wheeled = true;
         }
     }
     if (options.nudge != 0) {

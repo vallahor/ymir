@@ -1833,3 +1833,100 @@ test "view launcher: + menu contains zero subagent entries when subagents exist"
         _ = try t.settle(ctx, &app);
     }
 }
+test "session panel keep: leaving marks rows seen and same-session switch keeps main scroll" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const other_items = [_]client.wire.Item{.{
+        .id = "o_m0",
+        .kind = .agent_message,
+        .status = .completed,
+        .data = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            alloc,
+            "{\"text\":\"Other session message.\"}",
+            .{},
+        ),
+    }};
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{
+        .{ .id = "alpha", .status = .idle },
+        .{ .id = "beta", .status = .idle },
+    });
+    try app.set_current("alpha");
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "alpha", .status = .idle, .last_seq = 1 },
+        .items = try make_chat_items(alloc, 0, 5),
+    });
+    _ = try t.settle(ctx, &app);
+
+    // Leave alpha while it grows to 65 items, return (shows New since), then leave again.
+    try app.switch_session("beta", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "beta", .status = .idle, .last_seq = 1 },
+        .items = &other_items,
+    });
+    _ = try t.settle(ctx, &app);
+
+    try app.switch_session("alpha", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "alpha", .status = .idle, .last_seq = 2 },
+        .items = try make_chat_items(alloc, 0, 65),
+    });
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.unseen_at != null);
+
+    // Click Scroll to end, then leave and come back: must stay at tail, never jump back to row 5.
+    app.view.follow_requested = true;
+    app.view.unseen_at = null;
+    app.view.unseen_reveal = false;
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.scroll_anchor.follow_tail);
+
+    try app.switch_session("beta", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "beta", .status = .idle, .last_seq = 1 },
+        .items = &other_items,
+    });
+    _ = try t.settle(ctx, &app);
+
+    try app.switch_session("alpha", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "alpha", .status = .idle, .last_seq = 2 },
+        .items = try make_chat_items(alloc, 0, 65),
+    });
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.unseen_at == null);
+    try T.expect(!app.view.away);
+    try T.expect(app.view.scroll_anchor.follow_tail);
+    try T.expect(std.mem.find(u8, t.recorded(), "Main message 64") != null);
+
+    // Same-session switch while a subagent tab is active must restore main scroll choices cleanly.
+    try app.update_subagent(.{ .session = "w_1", .state = "done", .name = "Worker" });
+    app.open_subagent(0);
+    _ = try t.settle(ctx, &app);
+    try app.switch_session("alpha", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "alpha", .status = .idle, .last_seq = 2 },
+        .items = try make_chat_items(alloc, 0, 65),
+    });
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(@as(?u32, null), app.active_subagent_tab());
+    try T.expect(!app.view.away);
+    try T.expect(app.view.scroll_anchor.follow_tail);
+    try T.expect(std.mem.find(u8, t.recorded(), "Main message 64") != null);
+}

@@ -122,6 +122,7 @@ const DESCRIPTION_BYTES_MAX = 320;
 const TASK_BYTES_MAX = 512;
 const PLAN_LABEL_BYTES_MAX = "P step ".len + 2 * 19; // Two positive i64 values.
 const AGENT_BYTES_MAX = 32;
+const NAME_BYTES_MAX = 96;
 const MODEL_BYTES_MAX = 64;
 const THINKING_BYTES_MAX = 16;
 const RESULT_BYTES_MAX = 192;
@@ -374,7 +375,7 @@ pub const BackgroundMeta = struct {
     started_ms: i64 = 0,
     ended_ms: i64 = 0,
     depth: u8 = 0,
-    name: InlineText(AGENT_BYTES_MAX) = .{},
+    name: InlineText(NAME_BYTES_MAX) = .{},
     of: InlineText(ID_MAX) = .{},
     parent_id: InlineText(ID_MAX) = .{},
     task: InlineText(DESCRIPTION_BYTES_MAX) = .{},
@@ -677,7 +678,7 @@ pub const Range = struct { start: u32 = 0, count: u32 = 0 };
 pub const NeedYou = struct {
     id: RunId,
     display: InlineText(DISPLAY_BYTES_MAX) = .{},
-    name: InlineText(AGENT_BYTES_MAX) = .{},
+    name: InlineText(NAME_BYTES_MAX) = .{},
     result: InlineText(RESULT_BYTES_MAX) = .{},
 
     fn from_wire(entry: wire.SubagentInfo) Error!NeedYou {
@@ -2045,8 +2046,19 @@ pub const Tabs = struct {
             self.meta[i].ctx_window =
                 subagent_activity.model_window(&.{}, self.meta[i].model.get());
         }
-        if (data.name.len > 0 and (self.identities[i].name_len orelse 0) == 0) {
-            self.set_name(subagent, data.name);
+        if (data.name.len > 0 and !std.mem.eql(u8, data.name, data.session)) {
+            const cur_len = self.identities[i].name_len orelse 0;
+            const cur_name = self.identities[i].name[0..cur_len];
+            const replaceable = cur_len == 0 or
+                std.mem.eql(u8, cur_name, data.session) or
+                (self.meta[i].role == .workflow and
+                    (std.ascii.eqlIgnoreCase(cur_name, "workflow") or
+                        (self.meta[i].workflow_name.len > 0 and
+                            std.ascii.eqlIgnoreCase(
+                                cur_name,
+                                self.meta[i].workflow_name.get(),
+                            ))));
+            if (replaceable) self.set_name(subagent, data.name);
         }
         const plan = data.plan orelse 0;
         const step = data.step orelse 0;
@@ -2184,8 +2196,19 @@ pub const Tabs = struct {
             for (saved) |old| {
                 if (!std.mem.eql(u8, old.id.get(), entry.session)) continue;
                 self.identities[i] = old.identity;
-                if (entry.name.len > 0 and (self.identities[i].name_len orelse 0) == 0) {
-                    self.set_name(subagent, entry.name);
+                if (entry.name.len > 0 and !std.mem.eql(u8, entry.name, entry.session)) {
+                    const cur_len = self.identities[i].name_len orelse 0;
+                    const cur_name = self.identities[i].name[0..cur_len];
+                    const replaceable = cur_len == 0 or
+                        std.mem.eql(u8, cur_name, entry.session) or
+                        (self.meta[i].role == .workflow and
+                            (std.ascii.eqlIgnoreCase(cur_name, "workflow") or
+                                (self.meta[i].workflow_name.len > 0 and
+                                    std.ascii.eqlIgnoreCase(
+                                        cur_name,
+                                        self.meta[i].workflow_name.get(),
+                                    ))));
+                    if (replaceable) self.set_name(subagent, entry.name);
                 }
                 self.own_plans[i] = old.own_plan;
                 self.plan_picks[i] = old.plan_pick;

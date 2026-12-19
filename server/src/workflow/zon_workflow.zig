@@ -980,8 +980,22 @@ fn compile_spec(
             "local _qs = (not _q) and ((args and args.query_skip) or \"zon workflow\") or nil\n" ++
             "local _wf_label = (args and (args.name or args.title or args.label)) or \"\"\n" ++
             "if _wf_label == \"\" and _task ~= \"\" then\n" ++
-            "  local _l = _task:match(\"[^\\r\\n]+\") or \"\"\n" ++
-            "  _l = _l:gsub(\"^[#%-%*>%s`]+\", \"\"):gsub(\"%s+\", \" \"):gsub(\"%s+$\", \"\")\n" ++
+            "  local _l, _first = \"\", \"\"\n" ++
+            "  for _line in _task:gmatch(\"[^\\r\\n]+\") do\n" ++
+            "    local _t = _line:gsub(\"^[#%-%*>%s`]+\", \"\")" ++
+            ":gsub(\"%s+\", \" \"):gsub(\"%s+$\", \"\")\n" ++
+            "    if _t ~= \"\" then\n" ++
+            "      if _first == \"\" then _first = _t end\n" ++
+            "      local _lo = _t:lower()\n" ++
+            "      local _sk = (_lo:find(\"^load \") or _lo:find(\"^use \")) " ++
+            "and _lo:find(\"skill\", 1, true)\n" ++
+            "      if not _sk then\n" ++
+            "        _l = _t\n" ++
+            "        break\n" ++
+            "      end\n" ++
+            "    end\n" ++
+            "  end\n" ++
+            "  if _l == \"\" then _l = _first end\n" ++
             "  if #_l > 36 then\n" ++
             "    local _cut = 36\n" ++
             "    while _cut > 1 and _l:byte(_cut + 1) >= 128 and _l:byte(_cut + 1) < 192 do\n" ++

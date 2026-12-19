@@ -645,3 +645,29 @@ test "workflow opening: extract_script prefers fallback task when timeline is pa
         workflow_opening.extract_script(&app.subagent_timeline, "initial_workflow_script()"),
     );
 }
+test "workflow opening: prefers resolved workflow title over generic blueprint name" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    try app.update_subagent(.{
+        .session = "wf_lane_1",
+        .state = "running",
+        .role = "workflow",
+        .name = "Fix sidebar workers",
+        .workflow = .{
+            .name = "lane",
+            .step = 1,
+            .verb = "start",
+            .state = "running",
+        },
+    });
+    app.open_subagent(0);
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "workflow_opening_header", "Fix sidebar workers"));
+}

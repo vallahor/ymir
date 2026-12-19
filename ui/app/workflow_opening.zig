@@ -399,13 +399,17 @@ pub fn draw(ctx: *Context, opts: DrawOptions) DrawError!Action {
 
     const summary = collect_summary(opts.tabs, opts.workflow_index);
     const badge = workflow_status_badge(meta, wf_state);
-    const title = if (meta.workflow_name.len > 0)
+    const generic_title = opts.workflow_title.len == 0 or
+        std.mem.eql(u8, opts.workflow_title, "Workflow") or
+        std.mem.eql(u8, opts.workflow_title, "Unnamed subagent");
+    const title = if (!generic_title)
+        opts.workflow_title
+    else if (meta.workflow_name.len > 0)
         meta.workflow_name.get()
     else if (opts.workflow_title.len > 0)
         opts.workflow_title
     else
         run_id;
-
     const script = extract_script(opts.timeline, meta.task.get());
     const script_long = script.len > 0 and is_long_script(script);
     const script_expanded = script_long and opts.state.is_script_expanded(run_id);

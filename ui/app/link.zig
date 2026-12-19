@@ -1810,7 +1810,9 @@ fn perform_intent(
                 return err;
             };
             if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
-            if (read.session.title.len > 0) app.subagents.set_name(subagent, read.session.title);
+            if (read.session.title.len > 0 and !std.mem.eql(u8, read.session.title, id)) {
+                app.subagents.set_name(subagent, read.session.title);
+            }
             app.subagents.set_display(subagent, .null);
             for (read.settings) |setting| {
                 if (std.mem.eql(u8, setting.key, "x-ymir/state")) {

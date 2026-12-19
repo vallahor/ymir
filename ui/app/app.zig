@@ -1670,6 +1670,7 @@ pub const App = struct {
             list.close_tab(app.subagent_tab_id(index));
         }
         const left = app.diff_view_id();
+        if (app.subagents.active == index) app.save_active_subagent_cache();
         app.subagents.close(index);
         app.switch_diff_view(left);
     }
@@ -2742,6 +2743,7 @@ pub const App = struct {
         try app.reserve_session(id);
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
+        if (same and app.active_subagent_tab() != null) app.activate_subagent_tab(null);
         if (!same) {
             try app.put_away();
             const at = app.view_index(id);
@@ -2765,6 +2767,7 @@ pub const App = struct {
                 app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
                 app.views.items[0].viewed_ms = app.next_view_ms(app.toasts.live_ms orelse 0);
                 app.views.items[0].mode_highlight = app.status.mode_highlight_state;
+                app.view.mark_session_seen(app.gpa, &app.timeline, old);
                 app.save_session_panel_keep();
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
@@ -3097,7 +3100,10 @@ pub const App = struct {
             try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
         }
         errdefer comptime unreachable;
-        if (app.current()) |old| app.stash_subagents(app.btw.parent_of(old));
+        if (app.current()) |old| {
+            app.view.mark_session_seen(app.gpa, &app.timeline, old);
+            app.stash_subagents(app.btw.parent_of(old));
+        }
         app.save_session_panel_keep();
         app.order_pending = false;
         app.shell_item_len = 0;

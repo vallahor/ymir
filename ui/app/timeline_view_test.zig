@@ -2156,6 +2156,45 @@ test "timeline follow: scrolled up, new text stays below; Scroll to end and a pr
     try testing.expect(try shows(&f, "next prompt"));
     try testing.expect(!try shows(&f, "Scroll to end"));
 }
+test "timeline follow: pointer cursor at bottom and downward wheel keep following streamed text" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    try testing.expect(try shows(&f, "Streamed paragraph 40."));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+
+    // Clicking at the bottom sets cursor_pointed while !away: streaming must keep following.
+    f.view.cursor = 0;
+    f.view.cursor_pointed = true;
+    const arena = f.arena.allocator();
+    var offset = body.items.len;
+    const chunk1 = "Streamed chunk one.\n\nStreamed chunk two.\n\nStreamed chunk three.\n\n";
+    const chunk1_json =
+        "Streamed chunk one.\\n\\nStreamed chunk two.\\n\\nStreamed chunk three.\\n\\n";
+    try apply(&f.timeline, arena, try arena.print(
+        "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
+            "\"field\":\"text\",\"offset\":{d},\"text\":\"{s}\"}}}}",
+        .{ offset, chunk1_json },
+    ));
+    offset += chunk1.len;
+    try testing.expect(try shows(&f, "Streamed chunk three."));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+
+    // Downward wheel while following the tail must not detach from the bottom.
+    const point = try Testing.center_of(f.ctx, "timeline");
+    try f.renderer.push(.{ .wheel = .{ .position = point, .delta = .{ .x = 0, .y = 1 } } });
+    const chunk2 = "Streamed chunk four.\\n\\nStreamed chunk five.\\n\\nStreamed chunk six.\\n\\n";
+    try apply(&f.timeline, arena, try arena.print(
+        "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
+            "\"field\":\"text\",\"offset\":{d},\"text\":\"{s}\"}}}}",
+        .{ offset, chunk2 },
+    ));
+    try testing.expect(try shows(&f, "Streamed chunk six."));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+}
 
 // reference: src/gui/app_center.odin:343-348 (a new composer height draws the frame again with the
 // timeline pinned to its end)

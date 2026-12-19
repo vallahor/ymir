@@ -32,8 +32,7 @@ pub fn resolve(arena: Allocator, given: []const u8, task: []const u8) Allocator.
 }
 /// The display name of a workflow run: an explicit label (`args.name`/`title`/`label`) passes
 /// through in standard form; else a concise topic inferred from `task` distinguishes parallel
-/// runs of the same blueprint (e.g. `"lane: Fix sidebar workers"` instead of `"lane"` or
-/// `"workflow"`).
+/// runs of the same blueprint (e.g. `"Fix sidebar workers"` instead of `"lane"` or `"workflow"`).
 pub fn resolve_workflow(
     arena: Allocator,
     explicit: []const u8,
@@ -45,19 +44,7 @@ pub fn resolve_workflow(
     const clean_kind = try standard(arena, stripped_kind);
     const has_task = task.len > 0 and !std.mem.eql(u8, task, "workflow");
     if (has_task) {
-        if (try infer(arena, task)) |topic| {
-            if (clean_kind) |k| {
-                const generic_kind = std.ascii.eqlIgnoreCase(k, "workflow") or
-                    std.ascii.eqlIgnoreCase(k, "nested-workflow");
-                if (!generic_kind) {
-                    if (starts_with_kind(topic, k)) return topic;
-                    const combined = try std.fmt.allocPrint(arena, "{s}: {s}", .{ k, topic });
-                    const clipped = combined[0..utf8_cut(combined, NAME_BYTES_MAX)];
-                    if (try standard(arena, clipped)) |text| return text;
-                }
-            }
-            return topic;
-        }
+        if (try infer(arena, task)) |topic| return topic;
     }
     if (clean_kind) |k| return k;
     return if (kind.len > 0) kind else "workflow";
@@ -69,14 +56,20 @@ fn strip_workflow_ext(kind: []const u8) []const u8 {
     return kind;
 }
 
-fn starts_with_kind(topic: []const u8, kind: []const u8) bool {
-    if (topic.len < kind.len) return false;
-    if (!std.ascii.eqlIgnoreCase(topic[0..kind.len], kind)) return false;
-    if (topic.len == kind.len) return true;
-    const next = topic[kind.len];
-    return !std.ascii.isAlphanumeric(next) and next != '_';
+/// True for leading boilerplate skill-loading instructions (e.g. "Load `zig-lang` skill before
+/// writing code.") so topic inference advances to the real task description on the next line.
+fn is_skill_preamble_line(line: []const u8) bool {
+    const trimmed = std.mem.trim(u8, line, " \t#*->`");
+    if (trimmed.len < 10) return false;
+    const starts_load = std.ascii.startsWithIgnoreCase(trimmed, "load ") or
+        std.ascii.startsWithIgnoreCase(trimmed, "use ");
+    if (!starts_load) return false;
+    var i: usize = 0;
+    while (i + 5 <= trimmed.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(trimmed[i .. i + 5], "skill")) return true;
+    }
+    return false;
 }
-
 /// `raw` in the standard form: blank and control runs become one space, the ends are trimmed,
 /// and a leading lane code with `:` or `-` (`NM3: topic`, `WC2-topic`) becomes `CODE topic`,
 /// as the GUI derives display titles. `raw` itself when it is already standard. Null when no
@@ -95,9 +88,13 @@ pub fn standard(arena: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
 /// in the standard form. Null when the line has no words.
 fn infer(arena: Allocator, task: []const u8) Allocator.Error!?[]const u8 {
     var lines = std.mem.tokenizeAny(u8, task, "\r\n");
+    var first_nonblank: ?[]const u8 = null;
     const line = while (lines.next()) |item| {
-        if (std.mem.trim(u8, item, " \t").len > 0) break item;
-    } else return null;
+        if (std.mem.trim(u8, item, " \t").len == 0) continue;
+        if (first_nonblank == null) first_nonblank = item;
+        if (is_skill_preamble_line(item)) continue;
+        break item;
+    } else first_nonblank orelse return null;
     const scanned = line[0..utf8_cut(line, SCAN_BYTES_MAX)];
     const collapsed = collapse(scanned, try arena.alloc(u8, scanned.len));
     const out = try arena.alloc(u8, INFERRED_BYTES_MAX);
@@ -208,8 +205,18 @@ test "subagent_name: resolve_workflow distinguishes runs by task while preservin
         try resolve_workflow(arena, "custom-lane", "lane", "Fix sidebar workers"),
     );
     try testing.expectEqualStrings(
-        "lane: Fix sidebar workers",
+        "Fix sidebar workers",
         try resolve_workflow(arena, "", "lane", "Fix sidebar workers"),
+    );
+    try testing.expectEqualStrings(
+        "Implement Phase 2C GUI polish",
+        try resolve_workflow(
+            arena,
+            "",
+            "lane",
+            "Load both `zig-lang` and `titan` skills before writing code.\n" ++
+                "Implement **Phase 2C** GUI polish",
+        ),
     );
     try testing.expectEqualStrings(
         "Review Phase 3A diff",
