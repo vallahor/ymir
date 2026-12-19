@@ -1043,7 +1043,7 @@ test "repo_query bench: TOON savings, ContextBudget, error recovery, fff vs walk
     for (err_reqs) |req| {
         const r = try run_repo_query(&fx.scout, arena, req, true);
         if (r.failed and std.mem.find(u8, r.text, "Error:") != null and
-            std.mem.find(u8, r.text, "Next step: query{") != null)
+            std.mem.find(u8, r.text, "Next step: ") != null)
         {
             recovered += 1;
         }

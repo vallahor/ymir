@@ -787,12 +787,12 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
 test "codemode: a nil field of a helper result names the field and the fields it has" {
     const Want = struct { use: []const u8, text: []const u8 };
     // The fields of a structured read of lines.
-    const fields = "has fields path, first, last, lines, total, text";
+    const fields = "has fields path, first, last, lines, total, content, text";
     const cases = [_]Want{
         .{
-            .use = "for l in string.lines(r.content) do text(l) end",
+            .use = "for l in string.lines(r.data) do text(l) end",
             .text = "string.lines: a string is required, got nil\n" ++
-                "r.content is nil: r has no field 'content'; r " ++ fields ++ "\n",
+                "r.data is nil: r has no field 'data' (did you mean 'path'?); r " ++ fields ++ "\n",
         },
         .{
             .use = "for _, l in ipairs(r.items) do text(l) end",
@@ -804,9 +804,9 @@ test "codemode: a nil field of a helper result names the field and the fields it
             .text = "r.rows is nil: r has no field 'rows'; r " ++ fields ++ "\n",
         },
         .{
-            .use = "local _ = #r.content",
-            .text = "attempt to get length of a nil value (field 'content')\n" ++
-                "r.content is nil: r has no field 'content'; r " ++ fields ++ "\n",
+            .use = "local _ = #r.data",
+            .text = "attempt to get length of a nil value (field 'data')\n" ++
+                "r.data is nil: r has no field 'data' (did you mean 'path'?); r " ++ fields ++ "\n",
         },
     };
     for (cases) |c| {
@@ -1792,7 +1792,7 @@ test "codemode: parallel is an unknown name: a call gives the unknown-name resul
             "no code ran: the check before the run found it\nhint: there is no parallel: " ++
             "built-in helpers include text, print, store, load, claim, " ++
             "check, tests, headless, steps, gate, git, stacks, wait_for, procs, search, " ++
-            "decision, me, parent, siblings, db, query, transcript, lines, signature, outcome, " ++
+            "decision, me, parent, siblings, files, symbols, db, transcript, lines, signature, outcome, " ++
             "fmt; call help(\"...\") to search all calls.\n" ++
             ">    1 | parallel({function() return read{path=\"a\"} end})",
         r.result.text,
@@ -3429,7 +3429,7 @@ test "codemode stream on: one complete argument object checks names before outpu
             "no code ran: the check before the run found it\n" ++
             "hint: there is no nosuch_tool: built-in helpers include text, print, store, load, " ++
             "claim, check, tests, headless, steps, gate, git, stacks, wait_for, procs, search, " ++
-            "decision, me, parent, siblings, db, query, transcript, lines, signature, outcome, " ++
+            "decision, me, parent, siblings, files, symbols, db, transcript, lines, signature, outcome, " ++
             "fmt; call help(\"...\") to search all calls.\n" ++
             ">    2 | text(nosuch_tool{path='x'})",
         result.text,
@@ -7617,7 +7617,7 @@ test "codemode human MCP namespace, schema help, and unified edit/grep/run signa
         \\local esig = signature("edit")
         \\assert(esig:find("lines:{a,b}, replace:string", 1, true))
         \\assert(not esig:find("old:string", 1, true))
-        \\assert(esig:find("glob|paths|qid", 1, true))
+        \\assert(esig:find("path|paths|glob|qid", 1, true))
         \\assert(esig:find("expect?:integer", 1, true))
         \\local econ = contract("edit")
         \\assert(#econ.args.variants == 5)
@@ -7787,7 +7787,7 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
         \\[script error]
         \\[string "codemode"]:1: Error: file not found: missing.txt
         \\Nearest folder that exists: .. It has: a.txt, b.zig.
-        \\Next step: read a path made from the folder and the names above.
+        \\Next step: read a confirmed name above or run files{path=..., depth=1}; never guess filenames.
         \\>    1 | text(read{path='missing.txt', whole=true})
         \\summary: the script failed at line 1 after 3 calls; 1 ok (1 read-only); 1 not run
         \\calls[2]{n,status,tool,arg:raw}:
@@ -8569,8 +8569,8 @@ test "codemode: ergonomic Lua keeps // comment, nil concat, and kept slips as er
     // inside pcall it still raises the standard Lua error.
     try r.go(
         \\local res = read({path="a.txt"}, {structured=true})
-        \\text("first: " .. res.content)
-        \\local ok, err = pcall(function() return "first: " .. res.content end)
+        \\text("first: " .. res.data)
+        \\local ok, err = pcall(function() return "first: " .. res.data end)
         \\text(ok, err)
     , r.opts());
     try testing.expect(!r.result.failed);
@@ -8578,14 +8578,13 @@ test "codemode: ergonomic Lua keeps // comment, nil concat, and kept slips as er
     try testing.expect(std.mem.find(
         u8,
         r.result.text,
-        "soft-concat [err#1] at line 2: attempted to concatenate nil (field 'content')",
+        "soft-concat [err#1] at line 2: attempted to concatenate nil (field 'data')",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
         r.result.text,
-        "attempt to concatenate a nil value (field 'content')",
+        "attempt to concatenate a nil value (field 'data')",
     ) != null);
-    // = in a condition stays a syntax error with its hint.
     try r.go("if a = 1 then end", r.opts());
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "= assigns; a comparison takes ==") != null);
@@ -10483,7 +10482,7 @@ test "codemode resume: ring resumes older run, omits run for latest, and native 
     const ls_res = try tree.run("text(run{argv={'ls', 'only_dirs'}})");
     try testing.expect(!ls_res.is_error);
     try expect_has(ls_res.text, "alpha/\nbeta/");
-    try expect_has(ls_res.text, "query{from=\"files\", path=\"only_dirs\", where={depth=1}}");
+    try expect_has(ls_res.text, "files{path=\"only_dirs\", depth=1}");
     try testing.expect(std.mem.find(u8, ls_res.text, "No matching files.") == null);
 }
 test "codemode read: unified read accepts full=true as alias for whole=true" {
@@ -12242,9 +12241,10 @@ test "codemode method chaining: lists, strings and tool data take the data helpe
         \\local n = 0
         \\for _ in pairs(top) do n = n + 1 end
         \\assert(n == 2 and #top == 2)
-        \\local ok = pcall(function() return r.first end)
-        \\assert(not ok)
+        \\assert(r.first == nil and r:first().name == "a")
         \\assert(r.map == nil and r:map("name"):join(",") == "a,b,c,d")
+        \\assert(("ok\nFAIL 2\nerr"):flat_map(function(l, i) if l:contains("FAIL") then return i .. ":" .. l end end):join(",") == "2:FAIL 2")
+        \\assert(r:sort_by("-line"):map("name"):join(",") == "d,c,b,a")
         \\local names = {"a", "b"}
         \\assert(names:map(function(x) return x .. "!" end):join(",") == "a!,b!")
         \\assert(names:flat_map(function(x) return {x, x .. "2"} end):count() == 4)
@@ -12839,13 +12839,6 @@ test "codemode: bare control helpers auto-emit receipts without duplicating expl
                 "return 'id=' .. id",
             .want_bare = "decision #9 recorded",
             .want_captured = "id=9",
-        },
-        .{
-            .bare = "subagent.cancel{id='w1'}",
-            .explicit = "text(subagent.cancel{id='w1'})",
-            .captured = "local c = subagent.cancel{id='w1'}; return 'state=' .. c.state",
-            .want_bare = "w1 · cancelled",
-            .want_captured = "state=cancelled",
         },
         .{
             .bare = "wait{mail=true}",
@@ -13710,12 +13703,12 @@ test "codemode run running job: state=running sets ok=false without tripping exp
     r.fake.completion = "{\"exit\":-1,\"state\":\"running\",\"job\":\"b1\",\"ms\":45000}";
     try r.go(
         \\local j = run{cmd="zig build test"}
-        \\return (j.ok .. "|" .. j.exit .. "|" .. j.state .. "|" .. j.job)
+        \\return (j.ok .. "|" .. j.exit .. "|" .. j.state .. "|" .. j.job .. "|" .. (j.tail:contains("job=b1") and "has_bg" or "no_bg"))
     ,
         r.opts(),
     );
     try testing.expect(!r.result.failed);
-    try testing.expectEqualStrings("false|-1|running|b1", r.result.text);
+    try testing.expectEqualStrings("false|-1|running|b1|has_bg", r.result.text);
 }
 test "codemode retry: retries throws and ok=false up to bounded attempts" {
     var r: Run = .init();
@@ -13987,6 +13980,27 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
     try r.go("symbols{kind='calls', name='parse', path='src'}", o);
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"callee\":\"parse\"") != null);
+    // 5. callers without name/names/match throws clear error; defs where={kind="fn"} expands.
+    try r.go("symbols{kind='callers', path='src'}", o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "use kind=\"calls\"");
+
+    try r.go("symbols{kind='callers', name='parse', path='src', glob='*.zig,!*_test.zig'}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\":\"*.zig,!*_test.zig\"") != null);
+
+    try r.go("symbols{path='src', where={kind='fn'}}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"one_of\":[\"function\",\"method\"]") != null);
+
+    // 6. Positional grep captures serialize as TOON array, not string-keyed "1" object.
+    const r_caps = try tree.run(
+        \\local g = grep{pattern=[=[const (\w+) = (\d+)]=], path="src/demo.zig"}
+        \\return g.rows:take(1)
+    );
+    try testing.expect(!r_caps.is_error);
+    try expect_has(r_caps.text, "captures[2]:");
+    try testing.expect(std.mem.find(u8, r_caps.text, "\"1\":") == null);
 }
 
 test "codemode symbols: names={} routing and body=true with N#tag freshness" {

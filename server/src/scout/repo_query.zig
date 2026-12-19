@@ -4699,14 +4699,19 @@ fn render_outcome(
 
     // Compute any inline-cap row shrink BEFORE persisting in Scout.store so stored `next_offset`
     // matches the `next=` cursor printed in `.text` and `continue=qid` never skips or restarts.
+    // On `structured=true` calls (Lua `files{}` / `symbols{}` / `db{}`), keep all requested
+    // `outcome.page_rows` in `effective` (`details_json` `.rows` and `continue=qid` cursor) and
+    // apply `inline_cap` only to `text_outcome` so Lua pipelines with explicit `limit` are not
+    // chopped to ~9-20 KiB of TOON text.
     var effective = outcome;
+    var text_outcome = outcome;
     var body_text = full_body_text;
     var shrunk_cap: ?usize = null;
     if (limits.inline_bytes) |inline_cap| {
         const probe_qid = if (scout.store != null) "s0000-00" else "";
         const probe_text = try format_rendered_text(
             arena,
-            effective,
+            text_outcome,
             probe_qid,
             body_text,
             null,
@@ -4746,9 +4751,12 @@ fn render_outcome(
                     hi = mid - 1;
                 }
             }
-            effective = best_outcome;
+            text_outcome = best_outcome;
             body_text = best_body;
             shrunk_cap = inline_cap;
+            const has_explicit_limit = outcome.request == .object and
+                outcome.request.object.get("limit") != null;
+            if (!structured or !has_explicit_limit) effective = best_outcome;
         }
     }
 
@@ -4773,7 +4781,7 @@ fn render_outcome(
         }
     }
 
-    var rendered_text = try format_rendered_text(arena, effective, qid, body_text, shrunk_cap);
+    var rendered_text = try format_rendered_text(arena, text_outcome, qid, body_text, shrunk_cap);
     if (limits.inline_bytes) |inline_cap| {
         if (rendered_text.len > inline_cap) {
             rendered_text = try trim_to_inline_cap(arena, rendered_text, inline_cap);

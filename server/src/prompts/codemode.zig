@@ -523,7 +523,8 @@ const CORE_QUERY =
     "offset?, schema?, continue?, full?) -> {rows,count,more,qid,text}:\n" ++
     "  where: {col=v} | {col={op=v}} (ne|gt|lt|ge|le|like|not_like|contains|not_contains|" ++
     "icontains|prefix|not_prefix|suffix|not_suffix|not_in|null|between, [\"in\"]|one_of={...}; " ++
-    "no match -- use contains/not_suffix/like; ANDed); " ++
+    "prefix/suffix/contains ops accept a string or list e.g. not_prefix={\"a/\",\"b/\"}; " ++
+    "glob supports comma !exclusions e.g. glob=\"*.zig,!*_test.zig\"; ANDed); " ++
     "select={\"col\",...} REPLACES defaults; group=\"col\"|{\"c1\",\"c2\"}; " ++
     "agg={calls=\"count\",files=\"count_distinct(path)\"}; order=\"col\"|\"-col\"|{...}; " ++
     "limit=N (<=1024); offset=N; schema=true (call before unknown cols); continue=r.qid (next " ++
@@ -600,13 +601,16 @@ const DIRECT_SHAPE =
     "  :filter(pred) -> list. pred: {k=v} | {k={op=v}} (ANDed; contains|not_contains|prefix|" ++
     "starts_with|not_prefix|suffix|ends_with|not_suffix|match|ne|lt|le|lte|gt|ge|gte|not_in, " ++
     "[\"in\"]|one_of|any_of={...}; unknown op throws) | bare {op=v} on strings | fn(x, i).\n" ++
-    "  :map(key_or_fn) -> list. :flat_map(key_or_fn?) -> spliced list (skips nil/{}/try-fail). " ++
+    "  :map(key_or_fn) -> list. :flat_map(key_or_fn?) -> spliced list (skips nil/{}/try-fail; " ++
+    "accepts scalars directly, so indexed filter+map needs no loop: " ++
+    "xs:flat_map(function(l, i) if l:contains(\"ERR\") then return i .. \":\" .. l end end)). " ++
     ":partition(pred?) -> {ok,err} (no pred: splits try() ok==false into err; with pred: matches " ++
     "into ok, rest into err). :or_else(val|fn) works on any value (table, nil, primitive) to " ++
     "recover nil/ok==false lazily.\n" ++
     "  :pick({\"name\",\"line\"}) -> list+receipt: keeps named fields + path & line if " ++
     "present; empty -> {}; strict (missing field throws); chains.\n" ++
-    "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?). :first() -> 1st item|nil. " ++
+    "  :sort_by(key_or_fn?, \"asc\"|\"desc\"?) (shorthand :sort_by(\"-col\") for desc). " ++
+    ":first() -> 1st item|nil. " ++
     ":take(n|-n) or :take(n, start_idx) (1-based start). :count(pred?) (on str: count(s, pat) " ++
     "Lua %, count(s, lit, true) literal). :count_by(key_or_fn?, top?) -> {{key,count}} desc. " ++
     ":uniq(key_or_fn?), :sum(key_or_fn?), keys(tbl), values(tbl), " ++

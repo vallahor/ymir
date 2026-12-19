@@ -378,8 +378,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .symbols = .{
         .fields = &SYMBOLS_FIELDS,
         .usage = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-            "path?|paths?|qid?, name?|names?, body?, glob?, lang?, where?, select?, group?, " ++
-            "order?, limit?, continue?, schema?}",
+            "path?|paths?|qid?, name?|names?, body?, match?, context?, glob?, lang?, " ++
+            "where?, select?, group?, agg?, order?, limit?, offset?, continue?, full?, schema?}",
         .returns = "{rows, count, more, qid, text}",
     },
     .changes = .{
@@ -1817,6 +1817,19 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         try put(ev, op, "icontains", ic_val);
         try merge_where_field(ev, t, col, value.table_value(op));
     }
+    if (kind == .callers and
+        get(ev, t, "callee").kind == .nil and get(ev, t, "callees").kind == .nil and
+        get(ev, t, "qid").kind == .nil and get(ev, t, "where").kind == .nil and
+        get(ev, t, "continue").kind == .nil and get(ev, t, "recall").kind == .nil and
+        get(ev, t, "schema").kind == .nil)
+    {
+        return eval.throw_at_caller(
+            ev,
+            "symbols{kind=\"callers\"} requires name=, names=, or match=; " ++
+                "use kind=\"calls\" to list or aggregate all calls",
+        );
+    }
+    if (kind == .defs) try normalize_defs_where_kind(ev, t);
     if ((kind == .callers or kind == .imports) and
         get(ev, t, "qid").kind == .nil and get(ev, t, "paths").kind == .nil)
     {
@@ -1826,8 +1839,8 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                 return eval.throw_at_caller(ev, "symbols{}: glob must be a string");
             }
             const g_clean = std.mem.trimStart(u8, value.as_str(&ev.o, glob_val), "/");
-            try put(ev, t, "glob", NIL);
-            if (g_clean.len > 0) {
+            if (g_clean.len > 0 and std.mem.findAny(u8, g_clean, "!,") == null) {
+                try put(ev, t, "glob", NIL);
                 const path_val = get(ev, t, "path");
                 const raw_p = if (path_val.kind == .string) value.as_str(&ev.o, path_val) else "";
                 if (std.mem.findAny(u8, raw_p, "*?[") == null) {
@@ -1850,6 +1863,64 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                 }
             }
         }
+    }
+}
+/// Expands `where={kind="fn"|"func"}` (and `"fn"` inside `in`/`one_of`/`any_of`) on
+/// `symbols{kind="defs"}` into `{"function", "method"}`.
+fn normalize_defs_where_kind(ev: *Eval, t: TableId) LuaFailure!void {
+    const where_v = get(ev, t, "where");
+    if (where_v.kind != .table) return;
+    const kv = get(ev, where_v.u.t, "kind");
+    if (kv.kind == .string) {
+        const s = value.as_str(&ev.o, kv);
+        if (std.mem.eql(u8, s, "fn") or std.mem.eql(u8, s, "func")) {
+            const arr = try new_list(ev);
+            try value.raw_set(&ev.o, ev.arena, arr, value.int_value(1), try value.str_copy(&ev.o, ev.arena, "function"));
+            try value.raw_set(&ev.o, ev.arena, arr, value.int_value(2), try value.str_copy(&ev.o, ev.arena, "method"));
+            const op = try new_table(ev);
+            try put(ev, op, "one_of", value.table_value(arr));
+            try put(ev, where_v.u.t, "kind", value.table_value(op));
+        }
+        return;
+    }
+    if (kv.kind != .table) return;
+    const list_ops = [_][]const u8{ "in", "one_of", "any_of" };
+    for (list_ops) |op_name| {
+        const lv = get(ev, kv.u.t, op_name);
+        if (lv.kind != .table) continue;
+        const n = value.raw_len(&ev.o, lv.u.t);
+        var has_alias = false;
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const item = at(ev, lv.u.t, i);
+            if (item.kind == .string) {
+                const s = value.as_str(&ev.o, item);
+                if (std.mem.eql(u8, s, "fn") or std.mem.eql(u8, s, "func")) {
+                    has_alias = true;
+                    break;
+                }
+            }
+        }
+        if (!has_alias) continue;
+        const expanded = try new_list(ev);
+        var out_idx: i64 = 1;
+        i = 1;
+        while (i <= n) : (i += 1) {
+            const item = at(ev, lv.u.t, i);
+            if (item.kind == .string) {
+                const s = value.as_str(&ev.o, item);
+                if (std.mem.eql(u8, s, "fn") or std.mem.eql(u8, s, "func")) {
+                    try value.raw_set(&ev.o, ev.arena, expanded, value.int_value(out_idx), try value.str_copy(&ev.o, ev.arena, "function"));
+                    out_idx += 1;
+                    try value.raw_set(&ev.o, ev.arena, expanded, value.int_value(out_idx), try value.str_copy(&ev.o, ev.arena, "method"));
+                    out_idx += 1;
+                    continue;
+                }
+            }
+            try value.raw_set(&ev.o, ev.arena, expanded, value.int_value(out_idx), item);
+            out_idx += 1;
+        }
+        try put(ev, kv.u.t, op_name, value.table_value(expanded));
     }
 }
 

@@ -3510,7 +3510,7 @@ fn table_method(ev: *Eval, _: TableId, k: Value) LuaFailure!Value {
 }
 
 /// The helpers a string takes as methods: s:filter(...), s:take(-3), s:count(p), s:split(",").
-const TEXT_METHODS = [_][]const u8{ "filter", "take", "count", "split" };
+const TEXT_METHODS = [_][]const u8{ "filter", "map", "flat_map", "take", "count", "split" };
 
 /// The text helper `key` as a method of a string; null for any other name.
 fn text_method(ev: *Eval, key: []const u8) ?Value {
@@ -9171,7 +9171,21 @@ fn completed_bash(
     try value.raw_set_str(store, arena, out, "state", state);
     const is_running = state.kind == .string and std.mem.eql(u8, value.as_str(store, state), "running");
     var tail = value.raw_get_str(store, metadata, "tail");
-    if (tail.kind == .nil) {
+    const tail_empty = tail.kind == .nil or
+        (tail.kind == .string and value.as_str(store, tail).len == 0);
+    if (is_running and tail_empty) {
+        const jv = value.raw_get_str(store, metadata, "job");
+        const jid = if (jv.kind == .string) value.as_str(store, jv) else "";
+        const note = if (jid.len > 0)
+            try std.fmt.allocPrint(
+                arena,
+                "[running in background: job={s}; pass timeout=N or wait_for{{job=\"{s}\"}}]",
+                .{ jid, jid },
+            )
+        else
+            "[running in background; pass timeout=N]";
+        tail = try value.str_copy(store, arena, note);
+    } else if (tail.kind == .nil) {
         tail = try value.str_copy(store, arena, "");
     }
     try value.raw_set_str(store, arena, out, "tail", tail);
@@ -15588,7 +15602,7 @@ fn grep_rows_to_lua(
                     &ev.o,
                     ev.arena,
                     @intCast(row.captures.len),
-                    .object,
+                    if (has_named) .object else .array,
                 );
                 for (row.captures, 0..) |cap_opt, ci| {
                     if (cap_opt) |cap| {

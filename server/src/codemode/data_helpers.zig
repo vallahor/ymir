@@ -393,6 +393,13 @@ fn list_arg(ev: *Eval, args: []const Value, i: usize, helper: Helper) Error!?Lis
     switch (v.kind) {
         .nil => return null,
         .table => {},
+        .string => {
+            const t = try split_lines_table(ev, value.as_str(&ev.o, v));
+            const n = try table_meta.tlen(ev, t);
+            if (n < 0) return negative_length(ev, i, helper);
+            if (n > ITEMS_MAX) return too_many(ev, @tagName(helper), n);
+            return .{ .t = t, .n = n };
+        },
         .int, .float => {
             @branchHint(.cold);
             const msg = try ev.arena.print(
@@ -1674,8 +1681,18 @@ fn lib_sort_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const name = "sort_by";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .sort_by);
-    const selector = try selector_arg(ev, args, 1, .sort_by, true);
-    const desc = try order_arg(ev, args, 2);
+    var desc_shorthand = false;
+    var key_args = [2]Value{ arg(args, 0), arg(args, 1) };
+    if (arg(args, 2).kind == .nil and key_args[1].kind == .string) {
+        const raw = value.as_str(&ev.o, key_args[1]);
+        if (raw.len > 1 and raw[0] == '-') {
+            key_args[1] = try value.str_copy(&ev.o, ev.arena, raw[1..]);
+            desc_shorthand = true;
+        }
+    }
+    const sel_slice: []const Value = if (desc_shorthand) &key_args else args;
+    const selector = try selector_arg(ev, sel_slice, 1, .sort_by, true);
+    const desc = desc_shorthand or try order_arg(ev, args, 2);
     const l = list orelse return ret_out(ev, try new_out(ev));
     var entries: std.ArrayList(Entry) = .empty;
     try entries.ensureTotalCapacity(ev.arena, @intCast(l.n));
@@ -2946,6 +2963,23 @@ test "data helpers: entries() and named captures in re.find_all" {
         \\print(#hex)
     ,
         "a=2,b=1\n0\nTODO:alice,FIXME:-\n1\n",
+    );
+}
+test "data helpers: sort_by -col shorthand and flat_map scalar indexed filter" {
+    try expect_output(
+        \\local rows = {
+        \\  {name = "a", total = 5},
+        \\  {name = "b", total = 12},
+        \\  {name = "c", total = 3},
+        \\}
+        \\print(rows:sort_by("-total"):map("name"):join(","))
+        \\local text = "ok\nFAIL: one\npass\nerror: two"
+        \\local hits = flat_map(text, function(l, i)
+        \\  if re.find(l, "FAIL|error:") then return i .. ":" .. l end
+        \\end)
+        \\print(hits:join(" | "))
+    ,
+        "b,a,c\n2:FAIL: one | 4:error: two\n",
     );
 }
 test {

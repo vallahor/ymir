@@ -3287,3 +3287,40 @@ test "repo_query: calls receiver/leaf prefilter, non-code txt skip, array not_pr
     try std.testing.expectEqual(@as(usize, 1), arr_rows.len);
     try std.testing.expectEqualStrings("titan.spacer", arr_rows[0].object.get("callee").?.string);
 }
+
+test "repo_query: structured explicit limit keeps all page_rows under tight inline_bytes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    var src: std.Io.Writer.Allocating = .init(arena);
+    const w = &src.writer;
+    for (0..30) |i| {
+        try w.print("pub const ITEM_{d:0>2} = \"row_{d:0>2}_", .{ i, i });
+        for (0..550) |_| try w.writeByte('a');
+        try w.writeAll("\";\n");
+    }
+    try TestFixture.write_file(fx.tmp.dir, "src/big_strings.zig", src.written());
+
+    const guard = context_budget.WindowGuard.enter(32_768);
+    defer guard.exit();
+
+    // Explicit `limit=100` in structured Lua mode returns all 30 rows in details_json while
+    // keeping `.text` bounded by the 10 KiB inline cap.
+    const r = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"strings\",\"path\":\"src/big_strings.zig\"," ++
+            "\"full\":true,\"select\":[\"line\",\"value\"],\"limit\":100}",
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    try std.testing.expect(r.text.len <= 10 * 1024);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+    try std.testing.expectEqual(@as(usize, 30), parsed.object.get("rows").?.array.items.len);
+    try std.testing.expectEqual(@as(i64, 30), parsed.object.get("count").?.integer);
+    try std.testing.expect(!parsed.object.get("more").?.bool);
+}

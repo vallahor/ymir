@@ -150,9 +150,11 @@ Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
 - For structured text/API extraction & aggregation over code/comments, push down into `grep{}`
   using named captures `(?<k>...)`, `kinds={"code"}`, `exclude="*_test.zig"`, `multiline=true`,
   and `group`/`agg` (auto-extracts all matches/line up to 50k hits) instead of `flat_map` + `re.find_all`.
-- When grouping in-memory Lua lists, chain `xs:group_by("k"):entries():map(...)` instead of `pairs()` loops.
-- Exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
-- `defs.kind` values are `function`, `method`, `variable`, `test` (not `"fn"`).
+- When grouping in-memory Lua lists, chain `xs:group_by("k"):entries():map(...)` instead of `pairs()` loops; sort descending with `:sort_by("-col")` or `:sort_by("col", "desc")`.
+- For indexed filter+map over lines without `for i, l in ipairs(...)` loops, return a scalar (or `nil` to skip) directly from `:flat_map`:
+  `r.lines:flat_map(function(l, i) if l:contains("FAIL") then return i .. ": " .. l end end)`.
+- Exclude test files via `glob="*.zig,!*_test.zig"` on `files`/`symbols`/`grep` (and exclude multiple prefixes with list operators `where={path={not_prefix={"ui/app/","ui/ymui/titan/"}}}`); exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
+- `defs.kind` values are `function`, `method`, `variable`, `test` (`where={kind="fn"}` auto-expands to `function`+`method`).
 - `full=true` disables column truncation, not row pagination: check `.more` and raise `limit`
   (or page with `continue=r.qid`).
 - Always guard `paths` (`#ps > 0`) before `symbols{paths=ps}` and never `read{}` hundreds of
