@@ -2205,7 +2205,7 @@ fn apply_position_edits(
     var shown_regions: std.ArrayList(model_text.ReadRange) = .empty;
     var omitted_spans: std.ArrayList(OmittedSpan) = .empty;
     var receipt_lines_used: usize = 0;
-    const RECEIPT_LINES_MAX: usize = 80;
+    const RECEIPT_LINES_MAX: usize = 24;
     var pos_shown: usize = 0;
     var first_line: u32 = 1;
     for (splices.items, 0..) |s, idx| {
@@ -5592,9 +5592,43 @@ fn glob_matches(glob: []const u8, relative: []const u8) bool {
     return glob_util.glob_match(glob, name);
 }
 
-/// A find pattern or a grep glob keeps the file at `relative`: a plain glob when it matches, a
-/// negated one (`!glob`, as rg's `-g`) when neither the file nor a folder on its path matches.
+/// A find pattern or a grep glob keeps the file at `relative`. Supports comma-separated
+/// patterns (preserving `{a,b}` brace groups) with `!glob` exclusions (matching ripgrep `-g`
+/// semantics: any matching `!glob` excludes the file or its ancestor folder; if positive globs
+/// are present, at least one must match).
 fn glob_keeps(glob: []const u8, relative: []const u8) bool {
+    if (glob.len == 0) return glob_matches(glob, relative);
+    var has_positive = false;
+    var matched_positive = false;
+    var brace_depth: u32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= glob.len) : (i += 1) {
+        if (i < glob.len) {
+            if (glob[i] == '{') {
+                brace_depth += 1;
+                continue;
+            }
+            if (glob[i] == '}') {
+                brace_depth -|= 1;
+                continue;
+            }
+            if (glob[i] != ',' or brace_depth > 0) continue;
+        }
+        const token = std.mem.trim(u8, glob[start..i], " \t");
+        start = i + 1;
+        if (token.len == 0) continue;
+        if (token[0] == '!') {
+            if (!glob_keeps_one(token, relative)) return false;
+        } else {
+            has_positive = true;
+            if (!matched_positive and glob_matches(token, relative)) matched_positive = true;
+        }
+    }
+    return !has_positive or matched_positive;
+}
+
+fn glob_keeps_one(glob: []const u8, relative: []const u8) bool {
     if (glob.len == 0 or glob[0] != '!') return glob_matches(glob, relative);
     const left_out = glob[1..];
     var start: usize = 0;
@@ -5603,7 +5637,6 @@ fn glob_keeps(glob: []const u8, relative: []const u8) bool {
     }
     return !glob_matches(left_out, relative);
 }
-
 // find and ls --------------------------------------------------------------------------------
 
 pub fn find(
@@ -6933,4 +6966,15 @@ test "files G03: fast literal scanner matches line oracle across edge cases and 
         }
         try Cases.check(&arena_state, buf[0..doc_len], needle_buf[0..needle_len]);
     }
+}
+
+test "harness files: glob_keeps supports comma-separated globs with exclusions" {
+    try testing.expect(glob_keeps("*.odin,!*_test.odin", "src/agent/adapter.odin"));
+    try testing.expect(!glob_keeps("*.odin,!*_test.odin", "src/agent/adapter_test.odin"));
+    try testing.expect(!glob_keeps("*.odin,!*_test.odin", "src/agent/readme.md"));
+    try testing.expect(glob_keeps("*.zig,*.odin,!*_test.*", "src/main.zig"));
+    try testing.expect(glob_keeps("*.zig,*.odin,!*_test.*", "src/main.odin"));
+    try testing.expect(!glob_keeps("*.zig,*.odin,!*_test.*", "src/main_test.zig"));
+    try testing.expect(glob_keeps("!*_test.odin", "src/agent/adapter.odin"));
+    try testing.expect(!glob_keeps("!*_test.odin", "src/agent/adapter_test.odin"));
 }

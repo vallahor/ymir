@@ -976,7 +976,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "max_files?, expect?, dry?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Safe AST rename + check:") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Scoped migration:") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "Blast radius & AST jump:") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "AST jump & callers:") != null);
     try testing.expect(std.mem.find(u8, main_desc, "entries={{first,last,content,lines,text}}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "0-hit is safe no-op") != null);
     try testing.expect(std.mem.find(u8, main_desc, "callers:{path,line,enclosing,callee,snippet}") != null);

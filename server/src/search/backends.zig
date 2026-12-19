@@ -960,6 +960,34 @@ pub const GrepRequest = struct {
     one: bool,
 };
 
+/// Splits a comma-separated glob (preserving commas inside `{...}` brace groups) into
+/// individual ripgrep `-g <pattern>` arguments.
+fn append_rg_globs(
+    arena: Allocator,
+    argv: *std.ArrayList([]const u8),
+    pattern: []const u8,
+) Allocator.Error!void {
+    if (pattern.len == 0) return;
+    var brace_depth: u32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= pattern.len) : (i += 1) {
+        if (i < pattern.len) {
+            if (pattern[i] == '{') {
+                brace_depth += 1;
+                continue;
+            }
+            if (pattern[i] == '}') {
+                brace_depth -|= 1;
+                continue;
+            }
+            if (pattern[i] != ',' or brace_depth > 0) continue;
+        }
+        const token = std.mem.trim(u8, pattern[start..i], " \t");
+        start = i + 1;
+        if (token.len > 0) try argv.appendSlice(arena, &.{ "-g", token });
+    }
+}
 pub fn rg_lines(
     searcher: *Searcher,
     arena: Allocator,
@@ -987,10 +1015,12 @@ pub fn rg_lines(
     if (request.context > 0) argv.appendSliceAssumeCapacity(&.{
         "-C", try arena.print("{d}", .{request.context}),
     });
-    if (!request.one and request.glob.len > 0)
-        argv.appendSliceAssumeCapacity(&.{ "-g", request.glob, "-g", "!.git" });
-    for (excludes) |glob| argv.appendSliceAssumeCapacity(&.{ "-g", glob });
-    argv.appendSliceAssumeCapacity(&.{ "-e", request.pattern, if (request.one) full else "." });
+    if (!request.one and request.glob.len > 0) {
+        try append_rg_globs(arena, &argv, request.glob);
+        try argv.appendSlice(arena, &.{ "-g", "!.git" });
+    }
+    for (excludes) |glob| try argv.appendSlice(arena, &.{ "-g", glob });
+    try argv.appendSlice(arena, &.{ "-e", request.pattern, if (request.one) full else "." });
     const cwd = if (request.one) std.fs.path.dirname(full) orelse full else full;
     return searcher.rg_output(arena, cwd, argv.items, stop);
 }
@@ -1008,7 +1038,10 @@ pub fn rg_admitted(
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ program, "--no-config", "--no-ignore", "--color", "never" });
     switch (request) {
-        .find => |pattern| try argv.appendSlice(arena, &.{ "--files", "--null", "-g", pattern }),
+        .find => |pattern| {
+            try argv.appendSlice(arena, &.{ "--files", "--null" });
+            try append_rg_globs(arena, &argv, pattern);
+        },
         .grep => |g| {
             try argv.appendSlice(arena, &.{
                 "--line-number",
@@ -1021,7 +1054,7 @@ pub fn rg_admitted(
             if (g.context > 0) try argv.appendSlice(arena, &.{
                 "-C", try arena.print("{d}", .{g.context}),
             });
-            if (g.glob.len > 0) try argv.appendSlice(arena, &.{ "-g", g.glob });
+            if (g.glob.len > 0) try append_rg_globs(arena, &argv, g.glob);
             try argv.appendSlice(arena, &.{ "-e", g.pattern });
         },
     }
@@ -1078,15 +1111,11 @@ pub fn rg_paths(
         "--null",
         "--color",
         "never",
-        "-g",
-        pattern,
-        "-g",
-        "!.git",
-        "-g",
-        "!.ymir/local",
     };
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &base);
+    try append_rg_globs(arena, &argv, pattern);
+    try argv.appendSlice(arena, &.{ "-g", "!.git", "-g", "!.ymir/local" });
     for (excludes) |glob| try argv.appendSlice(arena, &.{ "-g", glob });
     try argv.append(arena, ".");
     return searcher.rg_output(arena, cwd, argv.items, stop);

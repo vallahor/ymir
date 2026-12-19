@@ -484,15 +484,15 @@ pub const TESTS_TOOL_LINE =
     "packages means every test in those packages ran -- do not re-run with names= after a " ++
     "passing package run; names fails closed on 0 match).\n";
 pub const VERIFY_RECIPE_BOTH =
-    "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing; " ++
-    "1 tests{packages=...} call after final edit (if ok=true, all tests in those packages ran -- " ++
-    "do not re-run with names=)\n";
+    "- Verify (prefer over run{}): batch source edits + check{paths={p}} (or e:check()) in 1 call " ++
+    "(no need to return edit{}); 1 tests{packages=...} call after final edit " ++
+    "(if ok=true, all tests in those packages ran -- stop and answer; do not re-read or re-run with names=)\n";
 pub const VERIFY_RECIPE_CHECK =
-    "- Verify (prefer over run{}): check{paths={p}} (or e:check()) while editing " ++
+    "- Verify (prefer over run{}): batch source edits + check{paths={p}} (or e:check()) in 1 call " ++
     "(omit paths for all uncommitted changes)\n";
 pub const VERIFY_RECIPE_TESTS =
     "- Verify (prefer over run{}): 1 tests{packages=...} call after final edit " ++
-    "(if ok=true, all tests in those packages ran -- do not re-run with names=)\n";
+    "(if ok=true, all tests in those packages ran -- stop and answer; do not re-read or re-run with names=)\n";
 /// Lua & pattern notes of both cores (full regex syntax lives in help{load="regex"}).
 const LUA_LINE =
     "Lua: fields marked ? or absent row cols (dir has no lines) can be nil -> (r.exit or \"-\"). " ++
@@ -601,10 +601,10 @@ const RECIPE_READS =
     "top = symbols{kind=\"calls\", path=\"ui\", glob=\"*.zig,!*_test.zig\", where={callee={prefix=\"titan.\"}}, " ++
     "group=\"callee\", agg={calls=\"count\", files=\"count_distinct(path)\"}, order=\"-calls\", limit=20} } -- never split <=800L; grouped r.totals has {rows,files}.\n";
 const RECIPE_SYMBOLS =
-    "- Blast radius & AST jump: (ALWAYS start with symbols{}, not grep{}; return directly for N#tag edits) " ++
-    "local d = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}; " ++
-    "local c = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2}; " ++
-    "return { defs=d, callers=c, files=union(d, c):uniq(\"path\"):count() } | fuzzy: symbols{path=\"src\", match=\"retry|backoff\", body=true}\n";
+    "- AST jump & callers: (ALWAYS start with symbols{}, not grep{}; return directly for N#tag edits) " ++
+    "return { defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
+    "callers = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2} } | " ++
+    "fuzzy: symbols{path=\"src\", match=\"retry|backoff\", body=true}\n";
 const RECIPE_QUERY =
     "- Query & pivot: return { big = files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
     "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}, " ++
@@ -634,15 +634,15 @@ pub const DIRECT_PATTERNS_EDIT =
     RECIPE_QUERY ++
     RECIPE_EXTRACT ++
     "- Edit/insert (fresh lines/\"N#tag\" from read{} or symbols{body=true|callers|refs} -- edit " ++
-    "directly without re-reading; insert via line+before|after, never replace): " ++
+    "directly without re-reading; batch all source edits in 1 call without returning edit{}; insert via line+before|after, never replace): " ++
     "edit{path=p1, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", " ++
     "after=[=e[...]=e]}}}; edit{path=p2, line=d, before=[=e[...]=e]}\n" ++
     "- Safe AST rename + check: local e = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", " ++
-    "glob=\"*.zig,!*_test.zig\"}:rename(\"new_fn\", {max_files=30}); return { edit=e, check=e:check() }\n" ++
+    "glob=\"*.zig,!*_test.zig\"}:rename(\"new_fn\", {max_files=30}); return { files=e.files_changed, edits=e.edits_applied, check=e:check() }\n" ++
     "- Scoped migration: local e = grep{pattern=[=[\\bold_api\\b]=], path=\"ui\", glob=\"*.zig,!*_test.zig\", " ++
     "kinds={\"code\"}}:edit{steps={{find=[=[\\bold_api\\b]=], with=\"new_api\", regex=true, kinds={\"code\"}}, " ++
     "{insert=[=[const api = @import(\"api.zig\");]=], after=[=[const std = @import(\"std\");]=], unless=\"api.zig\"}}, " ++
-    "max_files=30}; return { edit=e, check=e:check() }\n" ++
+    "max_files=30}; return { files=e.files_changed, edits=e.edits_applied, check=e:check() }\n" ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;
@@ -672,8 +672,8 @@ pub const DIRECT_CORE_EDIT =
     "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; edits={{...}} batches disjoint ops; " ++
     "seen=true uses plain int lines).\n" ++
     "  bulk: edit{path|glob|qid, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1/$2 captures) | " ++
+    "steps={{find, with, regex?, kinds?}|{insert, after?|before?, last?, unless?}|{delete}} " ++
     "(after/before/unless are regex; unless is file-wide; missing anchor skips; exceeding max_files throws & writes nothing). " ++
-    "(after/before/unless literal; unless file-wide; missing anchor skips; exceeding max_files throws & writes nothing). " ++
     "Or chain r:edit{...} / refs:rename(\"new\", {max_files=30}).\n" ++
     "- write{path, content} -> string receipt (not table; creates/replaces); " ++
     "write{path, append=\"text\"}.\n" ++
