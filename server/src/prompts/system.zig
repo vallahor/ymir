@@ -16,6 +16,8 @@ const INTRO =
 const GUARD_EDIT =
     "- Edit directly with seen=true when lines are already in context or fresh from " ++
     "check{}/lint/compiler output; keep diffs surgical.\n" ++
+    "- Stop reading once you can name the exact target and fix: act (edit, delegate, answer) " ++
+    "or call ask_user{} early instead of scanning more adjacent files.\n" ++
     "- On code changes only (skip for docs/copy), verify at the end after the last edit " ++
     "with check{} and narrow tests{}.\n";
 const GUARD_READ =

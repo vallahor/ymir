@@ -548,7 +548,9 @@ fn render_agy_agent_md(
             "Do not write scratch or temporary files under <appDataDir> or " ++
             "antigravity-cli/brain/ " ++
             "(they live inside Ymir's protected state folder and are blocked by policy); keep " ++
-            "temporary data in Lua variables or store()/load().\n",
+            "temporary data in Lua variables or store()/load().\n" ++
+            "Tool response cap is ~9 KB on this backend: prefer symbols{{body=true}}, narrow " ++
+            "line slices, or Lua filtering over returning several large reads in one call.\n",
         .{system_prompt},
     );
 }
@@ -962,7 +964,9 @@ test "backend_products: file rendering for claude-code and antigravity" {
             "Do not write scratch or temporary files under <appDataDir> or " ++
             "antigravity-cli/brain/ " ++
             "(they live inside Ymir's protected state folder and are blocked by policy); keep " ++
-            "temporary data in Lua variables or store()/load().\n",
+            "temporary data in Lua variables or store()/load().\n" ++
+            "Tool response cap is ~9 KB on this backend: prefer symbols{body=true}, narrow " ++
+            "line slices, or Lua filtering over returning several large reads in one call.\n",
         agy_files[0].content,
     );
     // Rules block must NOT be baked into ymir.md (rules_place == .every_prompt).

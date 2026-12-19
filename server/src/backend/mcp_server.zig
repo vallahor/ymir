@@ -1051,25 +1051,164 @@ fn effective_max_response_bytes(self: *McpServer, kind: context_budget.PayloadKi
     return 0;
 }
 
+const MAX_SECTIONS: usize = 32;
+const SECTION_PREFIX = "=== ";
+const SECTION_SUFFIX = " ===";
+
+const SectionSpan = struct {
+    name: []const u8,
+    start: usize,
+    end: usize,
+};
+
+fn parse_section_header(line: []const u8) ?[]const u8 {
+    if (line.len <= SECTION_PREFIX.len + SECTION_SUFFIX.len) return null;
+    if (!std.mem.startsWith(u8, line, SECTION_PREFIX)) return null;
+    if (!std.mem.endsWith(u8, line, SECTION_SUFFIX)) return null;
+    const name = line[SECTION_PREFIX.len .. line.len - SECTION_SUFFIX.len];
+    if (name.len == 0) return null;
+    return name;
+}
+
+/// Splits a codemode multi-key table output (`=== key ===\n...`) into bounded section spans.
+/// Returns `0` when fewer than 2 top-level sections exist so callers keep normal prefix cutting.
+fn collect_sections(body: []const u8, out: *[MAX_SECTIONS]SectionSpan) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.findScalarPos(u8, body, pos, '\n') orelse body.len;
+        const line = body[pos..nl];
+        if (parse_section_header(line)) |name| {
+            if (count > 0) out[count - 1].end = pos;
+            if (count == MAX_SECTIONS) return 0;
+            out[count] = .{ .name = name, .start = pos, .end = body.len };
+            count += 1;
+        }
+        pos = if (nl < body.len) nl + 1 else body.len;
+    }
+    return if (count >= 2) count else 0;
+}
+
+const SectionCut = struct {
+    text: []const u8,
+    kept_bytes: usize,
+    dropped_keys: []const u8,
+};
+
+/// Allocates `room` bytes fairly across `=== key ===` sections: small sections stay whole and
+/// oversized sections share the remaining room equally instead of letting the first key starve
+/// later keys.
+fn cut_sections_fairly(
+    arena: Allocator,
+    body: []const u8,
+    sections: []const SectionSpan,
+    room: usize,
+) Allocator.Error!SectionCut {
+    assert(sections.len >= 2);
+    assert(sections.len <= MAX_SECTIONS);
+    if (room == 0) {
+        return .{ .text = "", .kept_bytes = 0, .dropped_keys = "" };
+    }
+
+    var fits: [MAX_SECTIONS]bool = @splat(false);
+    var rem_room: usize = room;
+    var rem_count: usize = sections.len;
+
+    // Water-filling pass: keep any section that fits within the current equal share.
+    var settled = false;
+    while (!settled and rem_count > 0) {
+        settled = true;
+        const share = rem_room / rem_count;
+        for (sections, 0..) |sec, i| {
+            if (fits[i]) continue;
+            const sec_len = sec.end - sec.start;
+            if (sec_len <= share) {
+                fits[i] = true;
+                rem_room -= sec_len;
+                rem_count -= 1;
+                settled = false;
+            }
+        }
+    }
+
+    const big_share: usize = if (rem_count > 0) rem_room / rem_count else 0;
+    var out: std.ArrayList(u8) = .empty;
+    var dropped: std.ArrayList(u8) = .empty;
+    var kept_bytes: usize = 0;
+
+    for (sections, 0..) |sec, i| {
+        const raw = body[sec.start..sec.end];
+        if (fits[i]) {
+            if (out.items.len + raw.len <= room) {
+                try out.appendSlice(arena, raw);
+                kept_bytes += raw.len;
+                continue;
+            }
+        }
+        const avail = room -| out.items.len;
+        const budget = @min(big_share, avail);
+        const nl = std.mem.findScalar(u8, raw, '\n') orelse raw.len;
+        const header_len = if (nl < raw.len) nl + 1 else raw.len;
+        var marker_buf: [64]u8 = undefined;
+        const max_marker = std.fmt.bufPrint(
+            &marker_buf,
+            "\n... [{s} cut: {d}/{d} B]\n",
+            .{ sec.name, raw.len, raw.len },
+        ) catch "\n... [cut]\n";
+        if (budget <= header_len + max_marker.len) {
+            if (dropped.items.len > 0) try dropped.appendSlice(arena, ", ");
+            try dropped.appendSlice(arena, sec.name);
+            continue;
+        }
+        const body_room = budget - max_marker.len;
+        const prefix = trim.line_prefix(raw, body_room);
+        const kept_sec = if (prefix.len >= header_len) prefix else raw[0..header_len];
+        const marker = std.fmt.bufPrint(
+            &marker_buf,
+            "\n... [{s} cut: {d}/{d} B]\n",
+            .{ sec.name, kept_sec.len, raw.len },
+        ) catch "\n... [cut]\n";
+        if (out.items.len + kept_sec.len + marker.len > room) {
+            if (dropped.items.len > 0) try dropped.appendSlice(arena, ", ");
+            try dropped.appendSlice(arena, sec.name);
+            continue;
+        }
+        try out.appendSlice(arena, kept_sec);
+        try out.appendSlice(arena, marker);
+        kept_bytes += kept_sec.len;
+    }
+
+    return .{
+        .text = out.items,
+        .kept_bytes = kept_bytes,
+        .dropped_keys = dropped.items,
+    };
+}
+
 fn format_spill_notice(
     arena: Allocator,
     kept_bytes: usize,
     total_bytes: usize,
     spill_path: []const u8,
+    dropped_keys: []const u8,
 ) Allocator.Error![]const u8 {
     const remaining = total_bytes -| kept_bytes;
+    const dropped_clause = if (dropped_keys.len > 0)
+        try std.fmt.allocPrint(arena, "; dropped keys: {s}", .{dropped_keys})
+    else
+        "";
     return if (spill_path.len > 0)
         std.fmt.allocPrint(
             arena,
-            "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining); " ++
+            "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining){s}; " ++
                 "full output saved to {s}]\n",
-            .{ kept_bytes, total_bytes, remaining, spill_path },
+            .{ kept_bytes, total_bytes, remaining, dropped_clause, spill_path },
         )
     else
         std.fmt.allocPrint(
             arena,
-            "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining)]\n",
-            .{ kept_bytes, total_bytes, remaining },
+            "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining){s}]\n",
+            .{ kept_bytes, total_bytes, remaining, dropped_clause },
         );
 }
 
@@ -1096,16 +1235,49 @@ fn apply_response_cap_and_envelope(
     const env_limit = @min(cap / 2, MAX_PIGGYBACK_ENVELOPE_BYTES);
     const env_slice = utf8_prefix(envelope, env_limit);
     const spill_path = self.write_spill_file(arena, body);
+
+    var sections_buf: [MAX_SECTIONS]SectionSpan = undefined;
+    const section_count = if (payload_kind == .code)
+        collect_sections(body, &sections_buf)
+    else
+        0;
+
+    // Reserve worst-case dropped-keys length when multiple sections exist so the final notice fits.
+    var max_dropped_len: usize = 0;
+    if (section_count >= 2) {
+        max_dropped_len = "; dropped keys: ".len;
+        for (sections_buf[0..section_count], 0..) |sec, i| {
+            if (i > 0) max_dropped_len += 2;
+            max_dropped_len += sec.name.len;
+        }
+        max_dropped_len = @min(max_dropped_len, cap / 4);
+    }
+
     // Measure the worst-case notice length first: kept and remaining each have at most the
     // digits of body.len (the notice with kept 0 has one kept digit).
-    const zero_notice = try format_spill_notice(arena, 0, body.len, spill_path);
+    const zero_notice = try format_spill_notice(arena, 0, body.len, spill_path, "");
     const digits_max: usize = @intCast(std.fmt.count("{d}", .{body.len}));
-    const max_overhead = zero_notice.len + digits_max - 1 + env_slice.len;
+    const max_overhead = zero_notice.len + digits_max - 1 + max_dropped_len + env_slice.len;
     const room = if (cap > max_overhead) cap - max_overhead else 0;
-    // Raw output keeps whole lines from the head and the tail; other output keeps whole lines
-    // from the head. Each cut ends at a line break when one is within the room.
+
+    var dropped_keys: []const u8 = "";
     const cut: trim.HeadTail = switch (payload_kind) {
         .code => code: {
+            if (section_count >= 2) {
+                const sec_cut = try cut_sections_fairly(
+                    arena,
+                    body,
+                    sections_buf[0..section_count],
+                    room,
+                );
+                if (sec_cut.text.len > 0) {
+                    dropped_keys = utf8_prefix(
+                        sec_cut.dropped_keys,
+                        max_dropped_len -| "; dropped keys: ".len,
+                    );
+                    break :code .{ .text = sec_cut.text, .kept_bytes = sec_cut.kept_bytes };
+                }
+            }
             const prefix = trim.line_prefix(body, room);
             break :code .{ .text = prefix, .kept_bytes = prefix.len };
         },
@@ -1114,7 +1286,7 @@ fn apply_response_cap_and_envelope(
             break :raw .{ .text = prefix, .kept_bytes = prefix.len };
         },
     };
-    const notice = try format_spill_notice(arena, cut.kept_bytes, body.len, spill_path);
+    const notice = try format_spill_notice(arena, cut.kept_bytes, body.len, spill_path, dropped_keys);
     assert(room == 0 or cut.text.len + notice.len + env_slice.len <= cap);
     return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ cut.text, notice, env_slice });
 }
@@ -2820,6 +2992,45 @@ test "backend_mcp: explicit max_response_bytes override takes precedence over dy
     try std.testing.expect(std.mem.find(u8, raw_cut, last_line) != null);
     const raw_notice = std.mem.find(u8, raw_cut, "\n... [truncated for ACP").?;
     try std.testing.expect(raw_notice > marker);
+}
+
+test "backend_mcp: multi-section code response allocates cap fairly across keys" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Stub = struct {
+        fn run(
+            _: ?*anyopaque,
+            gpa: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+        ) Allocator.Error!McpServer.CallResult {
+            return .{ .text = try gpa.dupe(u8, "ok") };
+        }
+    };
+    var srv: McpServer = .{};
+    srv.config = .{
+        .run_codemode = Stub.run,
+        .max_response_bytes = 900,
+    };
+
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(arena, "=== big_alpha ===\n");
+    for (0..30) |i| try body.print(arena, "alpha line {d:0>2} abcdefghijklmnopqrstuvwxyz\n", .{i});
+    try body.appendSlice(arena, "\n=== big_beta ===\n");
+    for (0..30) |i| try body.print(arena, "beta  line {d:0>2} abcdefghijklmnopqrstuvwxyz\n", .{i});
+    try body.appendSlice(arena, "\n=== small_tail ===\nsummary: 3 hits\n");
+
+    const capped = try srv.apply_response_cap_and_envelope(arena, body.items, "", .code);
+    try std.testing.expect(capped.len <= 900);
+    // Small key at the end is preserved whole instead of starved by big_alpha.
+    try std.testing.expect(std.mem.find(u8, capped, "=== small_tail ===\nsummary: 3 hits\n") != null);
+    // Both large keys receive a slice rather than big_alpha starving big_beta.
+    try std.testing.expect(std.mem.find(u8, capped, "=== big_alpha ===\n") != null);
+    try std.testing.expect(std.mem.find(u8, capped, "=== big_beta ===\n") != null);
+    try std.testing.expect(std.mem.find(u8, capped, "truncated for ACP") != null);
 }
 
 test "backend_mcp: mcp_server force_stop stops active run, handles idle, and enforces auth" {

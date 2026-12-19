@@ -210,3 +210,19 @@ pub const COMPOSITE_TEXT = std.enums.EnumArray(Composite, []const u8).init(.{
 
 /// The resume line of a kept run that a failed check stopped.
 pub const RESUME_MARK = "resume: run r";
+
+/// Consecutive read-only call milestones for edit-capable agents.
+pub const READ_STREAK_MILESTONES = [_]u32{ 8, 15, 25 };
+
+/// Returns true on progressive read-only streak thresholds (8, 15, 25, 35, 45, ...).
+pub fn read_streak_milestone(streak: u32) bool {
+    for (READ_STREAK_MILESTONES) |milestone| {
+        if (streak == milestone) return true;
+    }
+    return streak > 25 and (streak - 25) % 10 == 0;
+}
+
+pub const READ_STREAK_FMT =
+    "{d} consecutive read-only calls with no edit, delegation, or answer yet. " ++
+    "If you already located the cause or target, act now (edit, start a workflow, or answer); " ++
+    "if user scope is ambiguous, call ask_user{{}} now instead of reading more files.";

@@ -36,6 +36,9 @@ const AcpAdapter = backend.wire_acp;
 const CodexAdapter = backend.wire_codex;
 const Session = backend.session;
 const FoldController = backend.fold;
+const prompt_guides = @import("../prompts/guides.zig");
+const NestedOp = @import("../codemode/NestedOp.zig");
+const prompt_system = @import("../prompts/system.zig");
 
 const agent_module = @import("agent.zig");
 const Output = agent_module.Output;
@@ -705,6 +708,10 @@ codemode_details: std.StringHashMapUnmanaged(CodemodeMeta) = .empty,
 /// Current in-flight proxied model call buffered until its assistant row is written to session.db.
 pending_call: PendingCall = .{},
 prompt_seq: u64 = 0,
+/// Consecutive read-only codemode calls in the current turn (edit-capable roles only).
+read_only_streak: u32 = 0,
+/// Milestone count queued by `run_codemode_cb` for `post_call_envelope_cb` (0: none).
+pending_read_streak_nudge: u32 = 0,
 next_approval_nonce: u64 = 1,
 pending_approval: ?PendingApproval = null,
 /// Per-driver random nonce so resumed or restarted sessions never collide in `dedupe_key`.
@@ -1304,6 +1311,8 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
         self.turn_saw_output = false;
         self.turn_usage_reported = false;
         self.recorded_in_turn_calls = 0;
+        self.read_only_streak = 0;
+        self.pending_read_streak_nudge = 0;
         self.prompt_seq += 1;
         var id_buf: [32]u8 = undefined;
         const pid = std.fmt.bufPrint(&id_buf, "p-{d}", .{self.prompt_seq}) catch "p";
@@ -1897,6 +1906,8 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 self.turn_saw_output = false;
                 self.turn_usage_reported = false;
                 self.recorded_in_turn_calls = 0;
+                self.read_only_streak = 0;
+                self.pending_read_streak_nudge = 0;
                 self.usage_turn_seq += 1;
                 self.runner_message_open = false;
                 self.clear_codemode_details_locked();
@@ -2803,6 +2814,9 @@ fn run_codemode_cb(
             .refused = res.refused,
         });
     }
+    if (!res.refused and res.ops.len > 0) {
+        self.record_codemode_read_streak(res.ops);
+    }
     return .{
         .text = try gpa.dupe(u8, res.text),
         .is_error = res.is_error,
@@ -2879,12 +2893,15 @@ fn post_call_envelope_cb(
     const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
     var queued: []Session.PiggybackSteer = &.{};
     var sources: ?notes_module.Sources = null;
+    var streak_nudge: u32 = 0;
     {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (!self.initialized) return "";
         queued = try self.session.take_queued_steers_for_piggyback(arena);
         sources = self.config.notes;
+        streak_nudge = self.pending_read_streak_nudge;
+        self.pending_read_streak_nudge = 0;
     }
 
     var pushed_steers: []const []const u8 = &.{};
@@ -2901,7 +2918,7 @@ fn post_call_envelope_cb(
     }
 
     if (queued.len == 0 and pushed_steers.len == 0 and
-        pushed_mail.len == 0 and status_text.len == 0)
+        pushed_mail.len == 0 and status_text.len == 0 and streak_nudge == 0)
     {
         return "";
     }
@@ -2920,8 +2937,15 @@ fn post_call_envelope_cb(
     if (status_text.len > 0) {
         try append_envelope_line(arena, &buf, "[ymir status] ", status_text);
     }
+    if (streak_nudge > 0) {
+        const nudge_text = try std.fmt.allocPrint(
+            arena,
+            prompt_guides.READ_STREAK_FMT,
+            .{streak_nudge},
+        );
+        try append_envelope_line(arena, &buf, prompt_guides.PREFIX, nudge_text);
+    }
     if (buf.items.len <= 5) return "";
-
     if (pushed_steers.len > 0 or pushed_mail.len > 0 or status_text.len > 0) {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -2930,6 +2954,38 @@ fn post_call_envelope_cb(
         }
     }
     return buf.items;
+}
+
+fn can_edit(self: *const BackendDriver) bool {
+    if (self.config.codemode_tool) |tool| {
+        if (!tool.can_edit()) return false;
+    }
+    if (std.mem.startsWith(u8, self.config.system_prompt, prompt_system.PROMPT_HEAD_READ)) {
+        return false;
+    }
+    return true;
+}
+
+fn record_codemode_read_streak(self: *BackendDriver, ops: []const NestedOp) void {
+    const editable = self.can_edit();
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (!editable) {
+        self.read_only_streak = 0;
+        self.pending_read_streak_nudge = 0;
+        return;
+    }
+    for (ops) |op| {
+        if (op.tool.breaks_read_streak()) {
+            self.read_only_streak = 0;
+            self.pending_read_streak_nudge = 0;
+            return;
+        }
+    }
+    self.read_only_streak +|= 1;
+    if (prompt_guides.read_streak_milestone(self.read_only_streak)) {
+        self.pending_read_streak_nudge = self.read_only_streak;
+    }
 }
 
 fn append_envelope_line(
@@ -4642,4 +4698,60 @@ test "backend_driver: compaction_end calls notes.folded to reset lesson_hints" {
         want,
         try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
     );
+}
+
+test "backend_driver: read-only streak nudge fires for edit roles and skips read-only roles" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const SystemClock = @import("../clock.zig").SystemClock;
+    var clock: SystemClock = .{ .io = testing.io };
+    var drv = BackendDriver.init(testing.allocator, testing.io, clock.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .system_prompt = prompt_system.PROMPT_HEAD,
+    });
+    defer drv.deinit();
+    try drv.prepare();
+
+    const ro_ops = [_]NestedOp{.{
+        .tool = .{ .builtin = .read },
+        .outcome = .ok,
+        .duration_ms = 1,
+        .bytes_in = 10,
+        .bytes_out = 100,
+    }};
+    for (0..7) |_| {
+        drv.record_codemode_read_streak(&ro_ops);
+        try testing.expectEqualStrings("", try post_call_envelope_cb(&drv, arena));
+    }
+    drv.record_codemode_read_streak(&ro_ops);
+    const nudge = try post_call_envelope_cb(&drv, arena);
+    try testing.expect(std.mem.find(u8, nudge, "[ymir guide] 8 consecutive read-only calls") != null);
+
+    // An edit resets the streak.
+    const edit_ops = [_]NestedOp{.{
+        .tool = .{ .builtin = .edit },
+        .outcome = .ok,
+        .duration_ms = 1,
+        .bytes_in = 10,
+        .bytes_out = 10,
+    }};
+    drv.record_codemode_read_streak(&edit_ops);
+    try testing.expectEqual(@as(u32, 0), drv.read_only_streak);
+
+    // Read-only roles (reviewer/eval/oracle/summarize) NEVER receive the nudge.
+    var ro_drv = BackendDriver.init(testing.allocator, testing.io, clock.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .system_prompt = prompt_system.PROMPT_HEAD_READ,
+    });
+    defer ro_drv.deinit();
+    try ro_drv.prepare();
+    for (0..12) |_| {
+        ro_drv.record_codemode_read_streak(&ro_ops);
+        try testing.expectEqualStrings("", try post_call_envelope_cb(&ro_drv, arena));
+    }
 }

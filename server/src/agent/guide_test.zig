@@ -3612,3 +3612,33 @@ test "first-try: shell tree change emits once, not on read-only scripts or with 
     const ro4 = try guide.turn(arena, ctx, &read_script, false);
     try testing.expectEqualStrings("", ro4);
 }
+
+test "guide: progressive read-only streak fires at 8 for edit roles and never for read-only roles" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const ctx_edit: Guide.Context = .{ .io = testing.io, .can_edit = true };
+    const read_call = [_]Call{.{ .name = "grep", .args = "{\"pattern\":\"x\"}" }};
+
+    for (0..7) |_| {
+        const line = try guide.turn(arena, ctx_edit, &read_call, false);
+        try testing.expect(std.mem.find(u8, line, "consecutive read-only calls") == null);
+    }
+    const eighth = try guide.turn(arena, ctx_edit, &read_call, false);
+    try testing.expect(std.mem.find(u8, eighth, "[ymir guide] 8 consecutive read-only calls") != null);
+
+    // New user request resets the streak.
+    guide.request();
+    try testing.expectEqual(@as(u32, 0), guide.read_only_streak);
+
+    // Read-only roles (can_edit = false) NEVER receive the edit-nudge streak line.
+    const ctx_ro: Guide.Context = .{ .io = testing.io, .can_edit = false };
+    for (0..12) |_| {
+        const line = try guide.turn(arena, ctx_ro, &read_call, false);
+        try testing.expect(std.mem.find(u8, line, "consecutive read-only calls") == null);
+    }
+}

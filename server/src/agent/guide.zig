@@ -26,6 +26,8 @@ const helpers = @import("../codemode/helpers.zig");
 const effort_escalate = @import("effort_escalate.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const model_text = @import("../harness/model_text.zig");
+const NestedOp = @import("../codemode/NestedOp.zig");
+const tool_names = @import("../codemode/tool_names.zig");
 const Tools = @import("tools.zig").Tools;
 const prompts = @import("../prompts/guides.zig");
 
@@ -83,6 +85,8 @@ sliced_reads: std.ArrayList([]u8) = .empty,
 read_ranges: std.ArrayList(ReadRange) = .empty,
 /// True when a `tests{}` call ran since the last non-failed edit or write.
 tests_ran_since_edit: bool = false,
+/// Consecutive read-only batches in the current user request (reset on any action or new request).
+read_only_streak: u32 = 0,
 
 /// A background job of the session: its number (b1: 1) and its command.
 const Job = struct {
@@ -217,6 +221,8 @@ pub const Context = struct {
     results: [][]const u8 = &.{},
     /// Coordination route state for the 9 route guide kinds.
     route: route_module.RouteContext = .{},
+    /// Whether this role can edit files (false for reviewer, eval, oracle, summarize).
+    can_edit: bool = true,
 };
 
 pub fn init(gpa: Allocator) Guide {
@@ -308,6 +314,7 @@ pub fn ensure_print(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemor
 pub fn request(guide: *Guide) void {
     guide.phase.why_sent = false;
     guide.phase.clear_done();
+    guide.read_only_streak = 0;
 }
 
 /// The guide text of one batch, each line with `PREFIX`: a hint line, or else the phase line
@@ -428,8 +435,28 @@ pub fn turn(
         }
     }
     const ran = ran_buffer[0..ran_count];
+    var streak_line: []const u8 = "";
+    if (context.can_edit and ran.len > 0) {
+        const batch_has_action = has_phase_op or has_action_call(ran);
+        if (batch_has_action) {
+            guide.read_only_streak = 0;
+        } else {
+            guide.read_only_streak +|= 1;
+            if (prompts.read_streak_milestone(guide.read_only_streak)) {
+                streak_line = try arena.print(
+                    PREFIX ++ prompts.READ_STREAK_FMT,
+                    .{guide.read_only_streak},
+                );
+            }
+        }
+    } else if (!context.can_edit) {
+        guide.read_only_streak = 0;
+    }
     const pair = try guide.lines(arena, context, ran, explored);
-    if (pair.hint.len > 0) return join(arena, pair.hint, pair.edits);
+    if (pair.hint.len > 0) {
+        const base = try join(arena, pair.hint, pair.edits);
+        return join(arena, base, streak_line);
+    }
     // A batch that edits keeps its phase line: the Tests line comes after it.
     const tests = try guide.hint_tests(arena, context, ran);
     const tests_line = if (tests.len > 0 and guide.pick(.tests))
@@ -469,20 +496,39 @@ pub fn turn(
     }
     // A pure read-only batch does not repeat a `.changed` reminder already emitted.
     if (state.phase == .changed and !has_phase_op and state.changed_notified) {
-        return join(arena, tests_line, pair.edits);
+        const base = try join(arena, tests_line, pair.edits);
+        return join(arena, base, streak_line);
     }
     // The line the last result ended with is still in the context: not again (compare without WHY).
     const dedup = line_without_why(line);
-    if (eql(dedup, state.last_line)) return join(arena, tests_line, pair.edits);
+    if (eql(dedup, state.last_line)) {
+        const base = try join(arena, tests_line, pair.edits);
+        return join(arena, base, streak_line);
+    }
     try guide.set(&state.last_line, dedup);
     if (state.phase == .changed) state.changed_notified = true;
     if (std.mem.find(u8, line, phase_module.WHY) != null) state.why_sent = true;
-    return join(arena, try join(arena, line, tests_line), pair.edits);
+    const base = try join(arena, try join(arena, line, tests_line), pair.edits);
+    return join(arena, base, streak_line);
 }
 
 fn line_without_why(line: []const u8) []const u8 {
     if (std.mem.find(u8, line, "\n" ++ phase_module.WHY)) |idx| return line[0..idx];
     return line;
+}
+
+fn has_action_call(calls: []const Call) bool {
+    for (calls) |call| {
+        if (eql(call.name, tool_names.CODEMODE_NAME)) continue;
+        const tool = NestedOp.Tool.from_call(tool_names.CallName.decode(call.name));
+        if (tool.breaks_read_streak()) return true;
+        // Dotted coordination actions like `workflow.start` or `subagent.code`.
+        if (std.mem.findScalar(u8, call.name, '.')) |dot| {
+            const prefix = NestedOp.Tool.from_call(tool_names.CallName.decode(call.name[0..dot]));
+            if (prefix.breaks_read_streak()) return true;
+        }
+    }
+    return false;
 }
 
 /// The hint text of one batch, without the phase line: its hint line and the Edits line,

@@ -4474,6 +4474,7 @@ fn prepare_finished_batch(
         .revert = offers_revert(guide_schemas),
         .results = texts,
         .route = route,
+        .can_edit = !std.mem.startsWith(u8, native.config.head, prompt.PROMPT_HEAD_READ),
     };
     // A result with the explore block holds the next script: the guide adds no hint.
     const explored = for (texts) |text| {

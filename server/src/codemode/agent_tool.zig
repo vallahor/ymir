@@ -721,6 +721,12 @@ pub fn disabled_caps(tool: *const AgentTool) codemode.CapabilitySet {
     return now.unionWith(tool.role_caps);
 }
 
+/// Whether this tool belongs to an edit-capable session (false for consultants, read-only roles
+/// like reviewer/eval/oracle/summarize, and read-only policy mode).
+pub fn can_edit(tool: *const AgentTool) bool {
+    return !tool.consultant and !tool.disabled_caps().contains(.write);
+}
+
 pub fn bash_preference(tool: *const AgentTool) bool {
     return switch (tool.bash_preferred_next.load(.acquire)) {
         .initial => tool.bash_preferred,
