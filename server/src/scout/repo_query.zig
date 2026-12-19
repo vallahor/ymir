@@ -1076,6 +1076,7 @@ fn execute_single(
 
         // Collect literal pre-filters from `where` + `contains` + `literal` + `match`
         var literals: std.ArrayList([]const u8) = .empty;
+        var any_groups: std.ArrayList([]const []const u8) = .empty;
         if (obj.get("contains")) |v| {
             if (v == .string and v.string.len > 0) try literals.append(arena, v.string);
         }
@@ -1083,15 +1084,21 @@ fn execute_single(
             if (v == .string and v.string.len > 0) try literals.append(arena, v.string);
         }
         if (entity != .files) {
-            if (obj.get("where")) |wv| try extract_where_literals(arena, wv, &literals);
+            if (obj.get("where")) |wv| {
+                try extract_where_literals(arena, wv, &literals, &any_groups);
+            }
         }
+        const literal_prefilter: LiteralPrefilter = .{
+            .all = literals.items,
+            .any_groups = any_groups.items,
+        };
         const path_prefix: []const u8 = if (obj.get("where")) |wv|
             extract_where_path_prefix(wv)
         else
             "";
         const scan_res = blk: {
             // Fast fff in-memory frecency path for `from="files"` when line counts are not needed.
-            if (entity == .files and start_file_index == 0 and literals.items.len == 0 and
+            if (entity == .files and start_file_index == 0 and !literal_prefilter.active() and
                 !query_needs_lines(obj) and !FilesView.of(obj).wide)
             {
                 if (searcher) |s| {
@@ -1111,8 +1118,13 @@ fn execute_single(
             }
 
             // Fast fff `multi_grep` / `live_grep_ex` prefilter when literals are present.
-            if (entity != .files and start_file_index == 0 and literals.items.len > 0) {
+            if (entity != .files and start_file_index == 0 and literal_prefilter.active()) {
                 if (searcher) |s| {
+                    const fff_lits: []const []const u8 = if (literals.items.len > 0)
+                        literals.items
+                    else
+                        any_groups.items[0];
+                    const allow_single_fallback = literals.items.len > 0 or fff_lits.len == 1;
                     switch (try try_fff_prefilter_sources(
                         scout,
                         arena,
@@ -1121,7 +1133,8 @@ fn execute_single(
                         roots,
                         glob_pat,
                         lang_filter,
-                        literals.items,
+                        fff_lits,
+                        allow_single_fallback,
                         opts,
                     )) {
                         .aborted => |fatal| break :blk ScanResult{ .fatal_error = fatal },
@@ -1136,7 +1149,7 @@ fn execute_single(
                                 obj,
                                 glob_pat,
                                 lang_filter,
-                                literals.items,
+                                literal_prefilter,
                                 0,
                                 true,
                                 &prefilter_issues,
@@ -1160,7 +1173,7 @@ fn execute_single(
 
             // Native walk fallback: avoid reading file content eagerly for `from="files"`
             // unless content literals (`contains`/`literal`) are present.
-            const need_content = entity != .files or literals.items.len > 0;
+            const need_content = entity != .files or literal_prefilter.active();
             const max_depth: ?u32 = if (entity == .files)
                 if (obj.get("where")) |wv| extract_where_max_depth(wv) else null
             else
@@ -1194,7 +1207,7 @@ fn execute_single(
                 obj,
                 glob_pat,
                 lang_filter,
-                literals.items,
+                literal_prefilter,
                 start_file_index,
                 true,
                 &issues,
@@ -1375,7 +1388,7 @@ fn execute_single(
                             obj,
                             glob_pat,
                             lang_filter,
-                            &.{},
+                            .{},
                             start_file_index,
                             false,
                             &dummy_issues,
@@ -1613,6 +1626,7 @@ const FileScanContext = struct {
     entity: RepoEntity,
     ast_inside: []const []const u8,
     ast_not_inside: []const []const u8,
+    name_filter: universal.NameFilter = .{},
     stop: Stop,
 };
 
@@ -1662,7 +1676,16 @@ fn scan_file(
     const path = src.path;
     const data = src.data;
     return switch (context.entity) {
-        .calls => .{ .calls = try universal.extract_calls(arena, path, data, tree, defs) },
+        .calls => .{
+            .calls = try universal.extract_calls_filtered(
+                arena,
+                path,
+                data,
+                tree,
+                defs,
+                context.name_filter,
+            ),
+        },
         .strings => .{ .strings = try universal.extract_strings(arena, path, data, tree, defs) },
         .comments => .{
             .comments = try universal.extract_comments(arena, path, data, tree, defs),
@@ -1670,7 +1693,16 @@ fn scan_file(
         .imports => .{
             .imports = try universal.extract_imports(arena, path, data, tree, task.builtin),
         },
-        .refs => .{ .refs = try universal.extract_refs(arena, path, data, tree, defs) },
+        .refs => .{
+            .refs = try universal.extract_refs_filtered(
+                arena,
+                path,
+                data,
+                tree,
+                defs,
+                context.name_filter,
+            ),
+        },
         .pairs => .{
             .pairs = try universal.extract_pairs(arena, path, data, tree, task.lang_info),
         },
@@ -1823,12 +1855,38 @@ fn append_scan_rows(
     }
 }
 
+/// Byte-level literal prefilter combining required literals (`all`, AND) with disjunctive
+/// groups (`any_groups`, e.g. `where={name={one_of={"a","b"}}}` where each group is OR).
+const LiteralPrefilter = struct {
+    all: []const []const u8 = &.{},
+    any_groups: []const []const []const u8 = &.{},
+
+    fn active(self: LiteralPrefilter) bool {
+        return self.all.len > 0 or self.any_groups.len > 0;
+    }
+
+    fn matches(self: LiteralPrefilter, data: []const u8) bool {
+        if (self.all.len > 0 and !ast_query.file_passes_prefilter(data, self.all)) return false;
+        for (self.any_groups) |group| {
+            var hit = false;
+            for (group) |lit| {
+                if (lit.len == 0 or std.mem.find(u8, data, lit) != null) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) return false;
+        }
+        return true;
+    }
+};
+
 /// The filters that decide, before any count changes, which files the scan loop parses.
 const ScanPlanFilter = struct {
     entity: RepoEntity,
     glob_pat: []const u8,
     lang_filter: []const u8,
-    literals: []const []const u8,
+    prefilter: LiteralPrefilter,
     compiled_ast: *const std.AutoHashMapUnmanaged(grammars.Builtin, ast_query.CompiledQuery),
     compile_failed: *const std.AutoHashMapUnmanaged(grammars.Builtin, void),
 };
@@ -1841,7 +1899,7 @@ fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?Sca
     const lang_info = universal.language_for_path(src.path);
     if (filter.lang_filter.len > 0 and !lang_matches(lang_info, filter.lang_filter)) return null;
     if (src.data.len == 0) return null;
-    if (filter.literals.len > 0 and !ast_query.file_passes_prefilter(src.data, filter.literals)) {
+    if (filter.prefilter.active() and !filter.prefilter.matches(src.data)) {
         return null;
     }
     const builtin = lang_info.builtin orelse return null;
@@ -2001,7 +2059,7 @@ fn scan_entity(
     obj: std.json.ObjectMap,
     glob_pat: []const u8,
     lang_filter: []const u8,
-    literals: []const []const u8,
+    prefilter: LiteralPrefilter,
     start_file_index: usize,
     prefilter_where: bool,
     issues: *std.ArrayList(Issue),
@@ -2033,8 +2091,7 @@ fn scan_entity(
     var ast_inside: []const []const u8 = &.{};
     var ast_not_inside: []const []const u8 = &.{};
     var all_literals: std.ArrayList([]const u8) = .empty;
-    try all_literals.appendSlice(arena, literals);
-
+    try all_literals.appendSlice(arena, prefilter.all);
     if (entity == .ast) {
         const ast_next =
             "db{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}";
@@ -2068,6 +2125,10 @@ fn scan_entity(
         const match_lits = try ast_query.extract_literals(arena, ast_match_src);
         try all_literals.appendSlice(arena, match_lits);
     }
+    const scan_prefilter: LiteralPrefilter = .{
+        .all = all_literals.items,
+        .any_groups = prefilter.any_groups,
+    };
 
     // Cache compiled AST queries per built-in grammar during this scan.
     var compiled_ast: std.AutoHashMapUnmanaged(grammars.Builtin, ast_query.CompiledQuery) = .empty;
@@ -2097,11 +2158,21 @@ fn scan_entity(
             @min(PARSE_DEADLINE_MS, @as(u64, @intCast(remaining))),
         );
     };
+    const scan_name_filter: universal.NameFilter = switch (entity) {
+        .refs => .{
+            .names = try extract_exact_column_filter(arena, where_prefilter, "name"),
+        },
+        .calls => .{
+            .names = try extract_exact_column_filter(arena, where_prefilter, "callee"),
+        },
+        else => .{},
+    };
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
         .ast_inside = ast_inside,
         .ast_not_inside = ast_not_inside,
+        .name_filter = scan_name_filter,
         .stop = parse_stop,
     };
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
@@ -2215,14 +2286,12 @@ fn scan_entity(
                 }
             }
 
-            if (all_literals.items.len > 0 and src.source_limit) {
+            if (scan_prefilter.active() and src.source_limit) {
                 files_scanned += 1;
                 try unread.append(arena, src.path);
                 continue;
             }
-            if (all_literals.items.len > 0 and
-                !ast_query.file_passes_prefilter(src.data, all_literals.items))
-            {
+            if (scan_prefilter.active() and !scan_prefilter.matches(src.data)) {
                 files_scanned += 1;
                 files_skipped_prefilter += 1;
                 continue;
@@ -2273,9 +2342,7 @@ fn scan_entity(
         }
 
         // Fast literal pre-filter before tree-sitter parsing!
-        if (all_literals.items.len > 0 and
-            !ast_query.file_passes_prefilter(src.data, all_literals.items))
-        {
+        if (scan_prefilter.active() and !scan_prefilter.matches(src.data)) {
             files_scanned += 1;
             files_skipped_prefilter += 1;
             continue;
@@ -2395,7 +2462,14 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (no tree-sitter grammar)",
                 );
-                try append_fallback_rows(arena, entity, src.path, src.data, &rows);
+                try append_fallback_rows(
+                    arena,
+                    entity,
+                    src.path,
+                    src.data,
+                    scan_name_filter,
+                    &rows,
+                );
             } else if (entity == .ast or entity == .pairs) {
                 fallback_files += 1;
                 try record_fallback_note(
@@ -2460,7 +2534,7 @@ fn scan_entity(
                     .entity = entity,
                     .glob_pat = glob_pat,
                     .lang_filter = lang_filter,
-                    .literals = all_literals.items,
+                    .prefilter = scan_prefilter,
                     .compiled_ast = &compiled_ast,
                     .compile_failed = &compile_failed_langs,
                 }, task, parses_left);
@@ -2500,7 +2574,14 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (tree-sitter parse failed)",
                 );
-                try append_fallback_rows(arena, entity, src.path, src.data, &rows);
+                try append_fallback_rows(
+                    arena,
+                    entity,
+                    src.path,
+                    src.data,
+                    scan_name_filter,
+                    &rows,
+                );
             } else if (entity == .ast or entity == .pairs) {
                 fallback_files += 1;
                 try record_fallback_note(
@@ -2600,10 +2681,16 @@ fn append_fallback_rows(
     entity: RepoEntity,
     path: []const u8,
     data: []const u8,
+    name_filter: universal.NameFilter,
     rows: *std.ArrayList(Row),
 ) Allocator.Error!void {
     switch (entity) {
-        .calls => for (try universal.fallback_extract_calls(arena, path, data)) |c| {
+        .calls => for (try universal.fallback_extract_calls_filtered(
+            arena,
+            path,
+            data,
+            name_filter,
+        )) |c| {
             var r: Row = .empty;
             try r.put(arena, "path", .{ .string = c.path });
             try r.put(arena, "line", .{ .int = c.line });
@@ -2639,7 +2726,12 @@ fn append_fallback_rows(
             try r.put(arena, "text", .{ .string = imp.text });
             try rows.append(arena, r);
         },
-        .refs => for (try universal.fallback_extract_refs(arena, path, data)) |rf| {
+        .refs => for (try universal.fallback_extract_refs_filtered(
+            arena,
+            path,
+            data,
+            name_filter,
+        )) |rf| {
             var r: Row = .empty;
             try r.put(arena, "path", .{ .string = rf.path });
             try r.put(arena, "line", .{ .int = rf.line });
@@ -3054,7 +3146,8 @@ fn contains_ci(haystack: []const u8, needle: []const u8) bool {
 fn extract_where_literals(
     arena: Allocator,
     where_val: JsonValue,
-    out: *std.ArrayList([]const u8),
+    all_out: *std.ArrayList([]const u8),
+    any_groups_out: *std.ArrayList([]const []const u8),
 ) Allocator.Error!void {
     if (where_val != .object) return;
     var it = where_val.object.iterator();
@@ -3064,19 +3157,75 @@ fn extract_where_literals(
         // Only columns whose value is guaranteed to appear verbatim in file source bytes
         if (!is_source_text_column(col)) continue;
         switch (val) {
-            .string => |s| if (s.len >= 2) try out.append(arena, s),
+            .string => |s| if (s.len >= 2) try all_out.append(arena, s),
             .object => |ops| {
                 const keys = [_][]const u8{
                     "eq", "contains", "prefix", "starts_with", "suffix", "ends_with",
                 };
                 for (keys) |k| {
                     if (ops.get(k)) |v| {
-                        if (v == .string and v.string.len >= 2) try out.append(arena, v.string);
+                        if (v == .string and v.string.len >= 2) try all_out.append(arena, v.string);
+                    }
+                }
+                if (ops.get("one_of") orelse ops.get("in")) |lv| {
+                    if (lv == .array and lv.array.items.len > 0) {
+                        var group: std.ArrayList([]const u8) = .empty;
+                        var valid = true;
+                        for (lv.array.items) |item| {
+                            if (item != .string or item.string.len < 2) {
+                                valid = false;
+                                break;
+                            }
+                            try group.append(arena, item.string);
+                        }
+                        if (valid and group.items.len == 1) {
+                            try all_out.append(arena, group.items[0]);
+                        } else if (valid and group.items.len > 1) {
+                            try any_groups_out.append(arena, group.items);
+                        }
                     }
                 }
             },
             else => {},
         }
+    }
+}
+
+/// Extracts exact equality / `one_of` / `in` string values for `col` from `where`,
+/// for pushdown filtering during AST extraction (`refs.name`, `calls.callee`).
+fn extract_exact_column_filter(
+    arena: Allocator,
+    where_val: ?JsonValue,
+    col: []const u8,
+) Allocator.Error![]const []const u8 {
+    const w = where_val orelse return &.{};
+    if (w != .object) return &.{};
+    const val = w.object.get(col) orelse return &.{};
+    switch (val) {
+        .string => |s| {
+            if (s.len == 0) return &.{};
+            const out = try arena.alloc([]const u8, 1);
+            out[0] = s;
+            return out;
+        },
+        .object => |ops| {
+            if (ops.get("eq")) |eqv| {
+                if (eqv == .string and eqv.string.len > 0) {
+                    const out = try arena.alloc([]const u8, 1);
+                    out[0] = eqv.string;
+                    return out;
+                }
+            }
+            const list_v = ops.get("one_of") orelse ops.get("in") orelse return &.{};
+            if (list_v != .array or list_v.array.items.len == 0) return &.{};
+            var list: std.ArrayList([]const u8) = .empty;
+            for (list_v.array.items) |item| {
+                if (item != .string or item.string.len == 0) return &.{};
+                try list.append(arena, item.string);
+            }
+            return list.items;
+        },
+        else => return &.{},
     }
 }
 
@@ -4230,6 +4379,12 @@ fn encode_outcome_json(
     }
     if (o.files_unread > 0) {
         w.print(",\"files_unread\":{d}", .{o.files_unread}) catch return error.OutOfMemory;
+    }
+    if (o.offset > 0) {
+        w.print(",\"offset\":{d}", .{o.offset}) catch return error.OutOfMemory;
+    }
+    if (o.start_file_index > 0) {
+        w.print(",\"start_file\":{d}", .{o.start_file_index}) catch return error.OutOfMemory;
     }
     if (o.next_offset) |no| {
         w.print(",\"next\":{d}", .{no}) catch return error.OutOfMemory;
@@ -5943,16 +6098,18 @@ fn try_fff_prefilter_sources(
     glob_pat: []const u8,
     lang_filter: []const u8,
     literals: []const []const u8,
+    allow_single_fallback: bool,
     opts: RunOptions,
 ) Allocator.Error!FffPrefilterResult {
     if (roots.len != 1 or literals.len == 0) return .fallback;
     const start_abs = try resolve_fff_start_abs(scout, arena, roots[0]) orelse return .fallback;
-
     var clean_lits: std.ArrayList([]const u8) = .empty;
     for (literals) |lit| {
         if (lit.len >= 2 and Searcher.fff_multi_literal(lit)) try clean_lits.append(arena, lit);
     }
     if (clean_lits.items.len == 0) return .fallback;
+    // Dropping any pattern from an OR group would over-filter; fall back to native scan instead.
+    if (!allow_single_fallback and clean_lits.items.len != literals.len) return .fallback;
 
     const stop = make_fff_stop(scout, opts);
     const classify: fff.ClassifyMode = switch (entity) {
@@ -5984,7 +6141,9 @@ fn try_fff_prefilter_sources(
         }) |mres| {
             break :blk mres;
         }
-        // Fallback when `fff_multi_grep_ex` is unavailable: only safe raw `fff_word` literals.
+        // Fallback when `fff_multi_grep_ex` is unavailable: only safe when a single literal
+        // is an AND constraint (never for a multi-literal OR group, which would over-filter).
+        if (!allow_single_fallback) return .fallback;
         const safe_word: []const u8 = for (clean_lits.items) |lit| {
             if (Searcher.fff_word(lit, true)) break lit;
         } else return .fallback;

@@ -463,15 +463,20 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{rows, count, more, qid, text}: list and filter repo files and directories using " ++
         "shared QueryOpts. Parallel-safe with read{}/grep{}. Pipe r.qid into read{qid=r.qid}." },
     .{ "symbols", "symbols{kind?:\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-        "path?:string, paths?:string[]|qid, name?:string, glob?:string, lang?:string, " ++
-        "symbol?:string, callee?:string, where?:table, select?:field|field[], " ++
-        "order?:field|field[], limit?:integer, offset?:integer, group?:field|field[], " ++
-        "agg?:table, having?:table, continue?:qid, recall?:qid, schema?:boolean, " ++
-        "full?:boolean} -> {rows, count, more, qid, text}: AST symbol query (parallel-safe, " ++
-        "skips comment/string noise). Columns: defs={path,line,end_line,name,kind,enclosing," ++
-        "signature,text}, refs={path,line,name,enclosing,kind,text}, callers={path,line," ++
-        "enclosing,callee,snippet}, imports={path,line,target,kind,resolved_path}, calls={path," ++
-        "line,callee,enclosing,text}. Pipe r.qid into read{qid=r.qid} or edit{qid=r.qid, ...}." },
+        "path?:string, paths?:string[]|qid, name?:string, names?:string[], body?:boolean, " ++
+        "glob?:string, lang?:string, symbol?:string, callee?:string, callees?:string[], " ++
+        "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
+        "offset?:integer, group?:field|field[], agg?:table, having?:table, continue?:qid, " ++
+        "recall?:qid, schema?:boolean, full?:boolean} -> {rows, count, more, qid, text}: " ++
+        "AST symbol query (parallel-safe, skips comment/string noise). Columns: " ++
+        "defs={path,line,end_line,name,kind,enclosing,signature,text,body?}, " ++
+        "refs={path,line,name,enclosing,kind,text}, " ++
+        "callers={path,line,enclosing,callee,snippet}, " ++
+        "imports={path,line,target,kind,resolved_path}, " ++
+        "calls={path,line,callee,enclosing,text}. " ++
+        "With kind=\"defs\" and body=true, returns numbered N#tag definition bodies " ++
+        "ready for edit{}. " ++
+        "Pipe r.qid into read{qid=r.qid} or edit{qid=r.qid, ...}." },
     .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<path.db>\", " ++
         "from?:table|entity|qid, sql?:string, args?:any[], of?:session|run, project?:string, " ++
         "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
@@ -1027,13 +1032,13 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "symbols", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "kind",       "path",     "paths",     "glob",    "lang",   "name",
-                "symbol",     "callee",   "from_line", "to_line", "match",  "inside",
-                "not_inside", "captures", "rev",       "range",   "base",   "staged",
-                "where",      "select",   "order",     "limit",   "offset", "group",
-                "agg",        "having",   "count",     "format",  "by",     "value",
-                "slice",      "full",     "continue",  "cursor",  "recall", "schema",
-                "partial",
+                "kind",    "path",   "paths",  "glob",       "lang",     "name",
+                "names",   "body",   "symbol", "callee",     "callees",  "from_line",
+                "to_line", "match",  "inside", "not_inside", "captures", "rev",
+                "range",   "base",   "staged", "where",      "select",   "order",
+                "limit",   "offset", "group",  "agg",        "having",   "count",
+                "format",  "by",     "value",  "slice",      "full",     "continue",
+                "cursor",  "recall", "schema", "partial",
             },
             .required = &.{},
         },

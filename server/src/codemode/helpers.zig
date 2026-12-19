@@ -115,9 +115,10 @@ const FILES_FIELDS = [_][]const u8{
     "ext",  "kind",  "lines", "bytes", "mtime",
 } ++ QUERY_OPTS_FIELDS;
 const SYMBOLS_FIELDS = [_][]const u8{
-    "kind",       "path",     "paths",     "glob",    "lang",  "name",
-    "symbol",     "callee",   "from_line", "to_line", "match", "inside",
-    "not_inside", "captures", "rev",       "range",   "base",  "staged",
+    "kind",    "path",  "paths",  "glob",       "lang",     "name",
+    "names",   "body",  "symbol", "callee",     "callees",  "from_line",
+    "to_line", "match", "inside", "not_inside", "captures", "rev",
+    "range",   "base",  "staged",
 } ++ QUERY_OPTS_FIELDS;
 const DB_FIELDS = [_][]const u8{
     "target",     "from",     "sql",     "args",     "of",     "project",   "with",    "queries",
@@ -377,7 +378,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .symbols = .{
         .fields = &SYMBOLS_FIELDS,
         .usage = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-            "path?, name?, glob?, lang?, where?, select?, order?, limit?, continue?, schema?}",
+            "path?, name?|names?, body?, glob?, lang?, where?, select?, order?, limit?, " ++
+            "continue?, schema?}",
         .returns = "{rows, count, more, qid, text}",
     },
     .changes = .{
@@ -1648,6 +1650,28 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         );
     };
     try put(ev, t, "kind", NIL);
+    const body_val = get(ev, t, "body");
+    if (body_val.kind != .nil) {
+        if (body_val.kind != .bool) {
+            return eval.throw_at_caller(ev, "symbols{}: body must be a boolean");
+        }
+        if (body_val.u.b) {
+            if (kind != .defs) {
+                return eval.throw_at_caller(
+                    ev,
+                    "symbols{}: body=true is only supported with kind=\"defs\"",
+                );
+            }
+            const sel_val = get(ev, t, "select");
+            if (sel_val.kind != .nil and !select_includes_body_keys(ev, sel_val)) {
+                return eval.throw_at_caller(
+                    ev,
+                    "symbols{}: body=true requires \"path\" and \"line\" in select " ++
+                        "(or omit select)",
+                );
+            }
+        }
+    }
     if (get(ev, t, "continue").kind == .nil and get(ev, t, "recall").kind == .nil) {
         const entity: []const u8 = switch (kind) {
             .defs => "symbols",
@@ -1659,6 +1683,10 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         try put_text(ev, t, "from", entity);
     }
     const name_val = get(ev, t, "name");
+    const names_val = get(ev, t, "names");
+    if (name_val.kind != .nil and names_val.kind != .nil) {
+        return eval.throw_at_caller(ev, "symbols{}: pass name or names, not both");
+    }
     if (name_val.kind != .nil) {
         try put(ev, t, "name", NIL);
         switch (kind) {
@@ -1668,6 +1696,23 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             .imports => try merge_where_field(ev, t, "target", name_val),
             .calls => try merge_where_field(ev, t, "callee", name_val),
             .defs, .refs => try merge_where_field(ev, t, "name", name_val),
+        }
+    } else if (names_val.kind != .nil) {
+        const clean_names = try validate_symbols_names(ev, names_val);
+        try put(ev, t, "names", NIL);
+        switch (kind) {
+            .callers => {
+                if (get(ev, t, "callee").kind != .nil or get(ev, t, "callees").kind != .nil) {
+                    return eval.throw_at_caller(
+                        ev,
+                        "symbols{}: pass names or callee/callees, not both",
+                    );
+                }
+                try put(ev, t, "callees", value.table_value(clean_names));
+            },
+            .imports => try merge_where_one_of(ev, t, "target", clean_names),
+            .calls => try merge_where_one_of(ev, t, "callee", clean_names),
+            .defs, .refs => try merge_where_one_of(ev, t, "name", clean_names),
         }
     }
     if (kind == .callers or kind == .imports) {
@@ -1702,6 +1747,49 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             }
         }
     }
+}
+
+fn validate_symbols_names(ev: *Eval, names_val: Value) LuaFailure!TableId {
+    const err_msg = "symbols{}: names must be a non-empty list of non-empty strings";
+    if (names_val.kind != .table) return eval.throw_at_caller(ev, err_msg);
+    const n = value.raw_len(&ev.o, names_val.u.t);
+    if (n <= 0) return eval.throw_at_caller(ev, err_msg);
+    const out = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var idx: i64 = 1;
+    while (idx <= n) : (idx += 1) {
+        const item = value.raw_get(&ev.o, names_val.u.t, value.int_value(idx));
+        if (item.kind != .string or value.as_str(&ev.o, item).len == 0) {
+            return eval.throw_at_caller(ev, err_msg);
+        }
+        try value.raw_set(&ev.o, ev.arena, out, value.int_value(idx), item);
+    }
+    return out;
+}
+fn select_includes_body_keys(ev: *Eval, sel_val: Value) bool {
+    if (sel_val.kind != .table) return false;
+    const n = value.raw_len(&ev.o, sel_val.u.t);
+    var has_path = false;
+    var has_line = false;
+    var idx: i64 = 1;
+    while (idx <= n) : (idx += 1) {
+        const item = value.raw_get(&ev.o, sel_val.u.t, value.int_value(idx));
+        if (item.kind != .string) continue;
+        const s = value.as_str(&ev.o, item);
+        if (std.mem.eql(u8, s, "path")) has_path = true;
+        if (std.mem.eql(u8, s, "line")) has_line = true;
+    }
+    return has_path and has_line;
+}
+
+fn merge_where_one_of(
+    ev: *Eval,
+    t: TableId,
+    col: []const u8,
+    list_tbl: TableId,
+) LuaFailure!void {
+    const op = try new_table(ev);
+    try put(ev, op, "one_of", value.table_value(list_tbl));
+    try merge_where_field(ev, t, col, value.table_value(op));
 }
 
 fn merge_where_field(ev: *Eval, t: TableId, col: []const u8, val: Value) LuaFailure!void {

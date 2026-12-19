@@ -13885,3 +13885,264 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"callee\":\"parse\"") != null);
 }
+
+test "codemode symbols: names={} routing and body=true with N#tag freshness" {
+    const cm_helpers = @import("helpers.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/demo.zig",
+        .data =
+        \\pub fn alpha(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\
+        \\pub fn beta(y: u32) u32 {
+        \\    return y + 2;
+        \\}
+        \\
+        ,
+    });
+    var many_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer many_buf.deinit();
+    for (0..50) |i| {
+        try many_buf.writer.print("pub fn f_{d}() void {{}}\n", .{i});
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/many.zig",
+        .data = many_buf.written(),
+    });
+
+    const SymCoord = struct {
+        last: [512]u8 = undefined,
+        last_len: usize = 0,
+        fn call(
+            ctx: *anyopaque,
+            arena: std.mem.Allocator,
+            _: cm_helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(args_json.len, self.last.len);
+            @memcpy(self.last[0..n], args_json[0..n]);
+            self.last_len = n;
+            const is_off12 = std.mem.find(u8, args_json, "\"offset\":12") != null;
+            const is_cont_off = std.mem.find(u8, args_json, "\"continue\":\"s1-cont\"") != null;
+            const is_cont_nf = std.mem.find(u8, args_json, "\"continue\":\"s1-nf\"") != null;
+            const is_cont_nf_next = std.mem.find(
+                u8,
+                args_json,
+                "\"continue\":\"s1-nf-next\"",
+            ) != null;
+            if (is_off12 or is_cont_off or is_cont_nf or is_cont_nf_next) {
+                var jb: std.Io.Writer.Allocating = .init(arena);
+                jb.writer.writeAll("{\"rows\":[") catch return error.OutOfMemory;
+                for (0..45) |i| {
+                    if (i > 0) jb.writer.writeByte(',') catch return error.OutOfMemory;
+                    jb.writer.print(
+                        "{{\"path\":\"src/many.zig\",\"line\":{d},\"end_line\":{d}," ++
+                            "\"name\":\"f_{d}\",\"kind\":\"function\",\"enclosing\":\"\"," ++
+                            "\"signature\":\"pub fn f_{d}() void\"}}",
+                        .{ i + 1, i + 1, i, i },
+                    ) catch return error.OutOfMemory;
+                }
+                const tail_json = if (is_cont_off)
+                    "],\"count\":45,\"offset\":200,\"more\":true,\"next\":245,\"qid\":\"s2-cont\"}"
+                else if (is_cont_nf)
+                    "],\"count\":45,\"start_file\":77,\"more\":true," ++
+                        "\"next_file\":141,\"qid\":\"s2-nf\"}"
+                else if (is_cont_nf_next)
+                    "],\"count\":45,\"start_file\":77,\"offset\":10,\"more\":true," ++
+                        "\"next\":55,\"qid\":\"s2-nfn\"}"
+                else
+                    "],\"count\":45,\"offset\":12,\"more\":false,\"qid\":\"s2-many\"}";
+                jb.writer.writeAll(tail_json) catch return error.OutOfMemory;
+                return .{
+                    .text = try arena.dupe(
+                        u8,
+                        "summary: symbols (45 rows, qid=s2-many)\n" ++
+                            "shown: 13-57 of 57\n" ++
+                            "\"src/many.zig\"[45]{line,end_line,name,kind}:\n" ++
+                            "  1,1,f_0,function\n",
+                    ),
+                    .details_json = jb.written(),
+                };
+            }
+            const details =
+                "{\"rows\":[{\"path\":\"src/demo.zig\",\"line\":1,\"end_line\":3," ++
+                "\"name\":\"alpha\",\"kind\":\"function\",\"enclosing\":\"\"," ++
+                "\"signature\":\"pub fn alpha(x: u32) u32\"," ++
+                "\"text\":\"pub fn alpha(x: u32) u32\"}]," ++
+                "\"count\":1,\"more\":false,\"qid\":\"s1-test\"}";
+            return .{
+                .text = try arena.dupe(
+                    u8,
+                    "summary: symbols (1 row, qid=s1-test, partial=true, " ++
+                        "partial_reason=parses_max)\n" ++
+                        "shown: 1 of 1+ (next_file=77)\n" ++
+                        "\"src/demo.zig\"[1]{line,end_line,name,kind}:\n" ++
+                        "  1,3,alpha,function\n" ++
+                        "note: files_unread: big.zig\n" ++
+                        "fallback:\n" ++
+                        "  - ext.foo: line/text fallback\n",
+                ),
+                .details_json = try arena.dupe(u8, details),
+            };
+        }
+        fn last_args(self: *const @This()) []const u8 {
+            return self.last[0..self.last_len];
+        }
+    };
+
+    var coord: SymCoord = .{};
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.io = io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    o.root = root;
+    o.session_store = &store;
+    o.store_allocator = testing.allocator;
+    o.coordination = .{ .context = &coord, .call = SymCoord.call };
+    // 1. names={} routes to where.name.one_of for defs/refs, callee for calls,
+    // callees for callers.
+    try r.go("symbols{path='src', names={'alpha','beta'}}", o);
+    try testing.expect(!r.result.failed);
+    const args1 = coord.last_args();
+    try testing.expect(std.mem.find(u8, args1, "\"one_of\":[\"alpha\",\"beta\"]") != null);
+
+    try r.go("symbols{kind='callers', path='src', names={'alpha','beta'}}", o);
+    try testing.expect(!r.result.failed);
+    const args2 = coord.last_args();
+    try testing.expect(std.mem.find(u8, args2, "\"callees\":[\"alpha\",\"beta\"]") != null);
+
+    try r.go("symbols{kind='calls', path='src', names={'alpha','beta'}}", o);
+    try testing.expect(!r.result.failed);
+    const args3 = coord.last_args();
+    try testing.expect(
+        std.mem.find(u8, args3, "\"callee\":{\"one_of\":[\"alpha\",\"beta\"]}") != null,
+    );
+
+    // 2. Rejects name + names together, empty names, and body=true on non-defs kinds.
+    try r.go("symbols{path='src', name='alpha', names={'beta'}}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+
+    try r.go("symbols{path='src', names={}}", o);
+    try testing.expect(r.result.failed);
+
+    try r.go("symbols{kind='refs', path='src', name='alpha', body=true}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "kind=\"defs\"") != null);
+
+    try r.go("symbols{path='src', name='alpha', select={'name'}, body=true}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "select") != null);
+
+    try r.go("symbols{kind='callers', path='src', names={'alpha'}, callee='beta'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+
+    // 3. body=true attaches raw row.body, preserves summary/shown and post-table
+    // note:/fallback: lines, formats N#tag lines, and records exact read_history spans.
+    try r.go(
+        \\local s = symbols{path="src", name="alpha", body=true}
+        \\local ed = edit{path="src/demo.zig", lines={2, 2}, replace="    return x + 10;", dry=true}
+        \\return s.rows[1].body .. "\n---\n" .. s.text .. "\n---\n" ..
+        \\  ed.edits_applied .. "\n---\n" .. s.more
+    , o);
+    errdefer std.debug.print("symbols body test err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"body\"") == null);
+    const out1 = r.result.text;
+    try testing.expect(
+        std.mem.find(u8, out1, "partial=true, partial_reason=parses_max, 1 body)") != null,
+    );
+    try testing.expect(std.mem.find(u8, out1, "shown: 1 of 1+ (next_file=77)") != null);
+    try testing.expect(std.mem.find(u8, out1, "note: files_unread: big.zig") != null);
+    try testing.expect(std.mem.find(u8, out1, "  - ext.foo: line/text fallback") != null);
+    try testing.expect(
+        std.mem.find(u8, out1, "alpha \xc2\xb7 src/demo.zig:1-3 \xc2\xb7 3 lines") != null,
+    );
+    try testing.expect(std.mem.find(u8, out1, "1#") != null);
+    try testing.expect(std.mem.find(u8, out1, "return x + 1;") != null);
+    try testing.expect(std.mem.find(u8, out1, "\n---\n1\n---\nfalse") != null);
+    const unified_read = @import("unified_read.zig");
+    var id_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer id_arena.deinit();
+    const id = (try unified_read.load_file_identity(
+        id_arena.allocator(),
+        io,
+        root,
+        "src/demo.zig",
+    )).?;
+    const shown_res = store.read_history.resolve_edit_range(
+        id.canonical_path,
+        id.bytes,
+        id.mtime_ns,
+        1,
+        3,
+    );
+    try testing.expect(shown_res == .exact);
+    const unshown_res = store.read_history.resolve_edit_range(
+        id.canonical_path,
+        id.bytes,
+        id.mtime_ns,
+        5,
+        7,
+    );
+    try testing.expect(unshown_res == .not_shown);
+    // 4. body=true cap cut uses backend offset (explicit offset=12 -> 52,
+    // continue=qid with backend offset=200 -> 240, next_file-resumed uses continue+offset
+    // when batch has next offset, or omits offset when continue would advance files).
+    try r.go("return symbols{path='src', offset=12, body=true}.text", o);
+    errdefer std.debug.print("symbols body cut test err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            r.result.text,
+            "bodies: 40 of 45 on page shown (body cap reached; pass offset=52,",
+        ) != null,
+    );
+
+    try r.go("return symbols{continue='s1-cont', body=true}.text", o);
+    errdefer std.debug.print("symbols continue cut err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            r.result.text,
+            "bodies: 40 of 45 on page shown (body cap reached; pass offset=240,",
+        ) != null,
+    );
+
+    try r.go("return symbols{continue='s1-nf', body=true}.text", o);
+    errdefer std.debug.print("symbols next_file cut err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            r.result.text,
+            "bodies: 40 of 45 on page shown (body cap reached; narrow with path=/names=,",
+        ) != null,
+    );
+
+    try r.go("return symbols{continue='s1-nf-next', body=true}.text", o);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            r.result.text,
+            "bodies: 40 of 45 on page shown (body cap reached; " ++
+                "pass continue=\"s2-nfn\", offset=50,",
+        ) != null,
+    );
+}

@@ -239,3 +239,52 @@ test "dep_graph: callers prefilter scans past files_max unrelated files" {
     try testing.expectEqual(@as(usize, 1), res.total);
     try testing.expectEqualStrings("mod.needle_fn", res.rows[0].get("callee").?.string);
 }
+
+test "dep_graph: callers multi-callee prefilter and where contains without over-filtering" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    for (0..5) |i| {
+        const name = try std.fmt.allocPrint(arena, "src/u_{d}.zig", .{i});
+        try write_file(io, tmp.dir, name, "pub fn noise() void {}\n");
+    }
+    try write_file(io, tmp.dir, "src/x.zig",
+        \\pub fn run() void {
+        \\    mod.alpha_fn();
+        \\    beta_fn();
+        \\    gamma_prefix_call();
+        \\}
+        \\
+    );
+
+    const multi = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "src",
+        .callees = &.{ "alpha_fn", "beta_fn" },
+    }, .{ .files_max = 3 });
+    try testing.expect(!multi.failed);
+    try testing.expectEqual(@as(usize, 2), multi.total);
+
+    // where={callee={contains="gamma_prefix"}} must not be over-filtered by exact AST pushdown.
+    const json_req = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        \\{
+        \\  "from": "callers",
+        \\  "path": "src",
+        \\  "where": { "callee": { "contains": "gamma_prefix" } }
+        \\}
+    ,
+        .{},
+    );
+    const sub = try dep_graph.execute_json(io, arena, tmp.dir, json_req, .{ .files_max = 3 });
+    try testing.expect(!sub.failed);
+    try testing.expectEqual(@as(usize, 1), sub.total);
+    try testing.expectEqualStrings("gamma_prefix_call", sub.rows[0].get("callee").?.string);
+}

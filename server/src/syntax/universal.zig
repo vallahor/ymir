@@ -148,8 +148,36 @@ pub const LangInfo = struct {
 
 pub const SOURCE_BYTES_MAX: u32 = 16 << 20;
 const NODES_MAX: u32 = 200_000;
+const NODES_FILTERED_MAX: u32 = 2_000_000;
 const ROWS_PER_FILE_MAX: u32 = 4096;
 const RECURSION_MAX: u32 = 64;
+
+/// Optional pushdown filter for `extract_refs_filtered` / `extract_calls_filtered`.
+/// Filtering before `rows.append` avoids saturating `ROWS_PER_FILE_MAX` on unrelated
+/// identifiers in large files.
+pub const NameFilter = struct {
+    names: []const []const u8 = &.{},
+    /// When true, `mod.foo` and `ns::foo` also match a plain wanted name `foo`.
+    suffix_match: bool = false,
+
+    pub fn active(self: NameFilter) bool {
+        return self.names.len > 0;
+    }
+
+    pub fn matches(self: NameFilter, candidate: []const u8) bool {
+        if (self.names.len == 0) return true;
+        for (self.names) |wanted| {
+            if (std.mem.eql(u8, candidate, wanted)) return true;
+            if (self.suffix_match and std.mem.findAny(u8, wanted, ".:") == null and
+                candidate.len > wanted.len and std.mem.endsWith(u8, candidate, wanted))
+            {
+                const sep = candidate[candidate.len - wanted.len - 1];
+                if (sep == '.' or sep == ':') return true;
+            }
+        }
+        return false;
+    }
+};
 
 const SPECIAL_EXTENSIONS = std.StaticStringMap(enum { zon }).initComptime(.{
     .{ "zon", .zon },
@@ -335,24 +363,39 @@ pub fn extract_calls(
     tree: *const ts.Tree,
     defs: []const Finder.Def,
 ) Allocator.Error![]const CallRow {
+    return extract_calls_filtered(arena, path, source, tree, defs, .{});
+}
+
+/// Extracts normalized function/method call rows, pushing `filter` into the AST walk.
+pub fn extract_calls_filtered(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+) Allocator.Error![]const CallRow {
     var rows: std.ArrayList(CallRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
 
+    const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
-    walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+    walk: while (visited < nodes_limit and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
         if (is_call_node(k)) {
             if (callee_of(node, k, source)) |callee| {
-                const start_line = ts.ts_node_start_point(node).row + 1;
-                try rows.append(arena, .{
-                    .path = path,
-                    .line = start_line,
-                    .callee = callee,
-                    .enclosing = enclosing_name(defs, start_line),
-                    .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
-                });
+                if (filter.matches(callee)) {
+                    const start_line = ts.ts_node_start_point(node).row + 1;
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = start_line,
+                        .callee = callee,
+                        .enclosing = enclosing_name(defs, start_line),
+                        .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
+                    });
+                }
             }
         }
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
@@ -495,12 +538,25 @@ pub fn extract_refs(
     tree: *const ts.Tree,
     defs: []const Finder.Def,
 ) Allocator.Error![]const RefRow {
+    return extract_refs_filtered(arena, path, source, tree, defs, .{});
+}
+
+/// Extracts normalized identifier reference rows, pushing `filter` into the AST walk.
+pub fn extract_refs_filtered(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+) Allocator.Error![]const RefRow {
     var rows: std.ArrayList(RefRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
 
+    const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
-    walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+    walk: while (visited < nodes_limit and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
         var descend = true;
@@ -510,7 +566,7 @@ pub fn extract_refs(
             descend = false;
             if (is_identifier_kind(k)) {
                 const name = ts.text(node, source);
-                if (name.len > 0) {
+                if (name.len > 0 and filter.matches(name)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
                     const kind: RefKind = classify_ref(node, defs, start_line, name);
                     try rows.append(arena, .{
@@ -1850,6 +1906,15 @@ pub fn fallback_extract_calls(
     path: []const u8,
     source: []const u8,
 ) Allocator.Error![]const CallRow {
+    return fallback_extract_calls_filtered(arena, path, source, .{});
+}
+
+pub fn fallback_extract_calls_filtered(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    filter: NameFilter,
+) Allocator.Error![]const CallRow {
     var rows: std.ArrayList(CallRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;
@@ -1860,14 +1925,14 @@ pub fn fallback_extract_calls(
         const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
         if (!std.mem.startsWith(u8, line, "//") and !std.mem.startsWith(u8, line, "#")) {
             var i: usize = 0;
-            while (i < line.len) : (i += 1) {
+            while (i < line.len and rows.items.len < ROWS_PER_FILE_MAX) : (i += 1) {
                 if (line[i] != '(' or i == 0) continue;
                 var start = i;
                 while (start > 0 and (std.ascii.isAlphanumeric(line[start - 1]) or
                     line[start - 1] == '_' or line[start - 1] == '.')) start -= 1;
                 const cand = line[start..i];
                 if (cand.len >= 2 and !is_control_keyword(cand) and
-                    generic_def_name(line) == null)
+                    generic_def_name(line) == null and filter.matches(cand))
                 {
                     try rows.append(arena, .{
                         .path = path,
@@ -2257,6 +2322,15 @@ pub fn fallback_extract_refs(
     path: []const u8,
     source: []const u8,
 ) Allocator.Error![]const RefRow {
+    return fallback_extract_refs_filtered(arena, path, source, .{});
+}
+
+pub fn fallback_extract_refs_filtered(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    filter: NameFilter,
+) Allocator.Error![]const RefRow {
     var rows: std.ArrayList(RefRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;
@@ -2273,7 +2347,7 @@ pub fn fallback_extract_refs(
                     while (i < line.len and
                         (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
                     const ident = line[start..i];
-                    if (ident.len >= 2) {
+                    if (ident.len >= 2 and filter.matches(ident)) {
                         try rows.append(arena, .{
                             .path = path,
                             .line = line_num,
@@ -2291,4 +2365,65 @@ pub fn fallback_extract_refs(
         pos = next_pos;
     }
     return rows.items;
+}
+
+test "universal: filtered refs/calls extraction finds symbols past ROWS_PER_FILE_MAX" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var src_buf: std.Io.Writer.Allocating = .init(arena);
+    const sw = &src_buf.writer;
+    for (0..1200) |i| {
+        try sw.print(
+            "fn pad_{d}(a: u32, b: u32) u32 {{ const c = a + b; return c; }}\n",
+            .{i},
+        );
+    }
+    try sw.writeAll(
+        "fn tail_target(x: u32) u32 { return x + 1; }\n" ++
+            "pub fn caller() u32 { return tail_target(42); }\n",
+    );
+    const src_text = src_buf.written();
+
+    const tree = parse_tree(.zig, src_text) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    // Unfiltered extract_refs hits ROWS_PER_FILE_MAX and misses tail_target.
+    const unfiltered_refs = try extract_refs(arena, "big.zig", src_text, tree, &.{});
+    try testing.expectEqual(@as(usize, ROWS_PER_FILE_MAX), unfiltered_refs.len);
+
+    // Filtered extract_refs_filtered pushes the name filter into the walk and finds both hits.
+    const filtered_refs = try extract_refs_filtered(
+        arena,
+        "big.zig",
+        src_text,
+        tree,
+        &.{},
+        .{ .names = &.{"tail_target"} },
+    );
+    try testing.expectEqual(@as(usize, 2), filtered_refs.len);
+    for (filtered_refs) |rf| try testing.expectEqualStrings("tail_target", rf.name);
+
+    // Filtered extract_calls_filtered finds the call past the padding functions.
+    const filtered_calls = try extract_calls_filtered(
+        arena,
+        "big.zig",
+        src_text,
+        tree,
+        &.{},
+        .{ .names = &.{"tail_target"}, .suffix_match = true },
+    );
+    try testing.expectEqual(@as(usize, 1), filtered_calls.len);
+    try testing.expectEqualStrings("tail_target", filtered_calls[0].callee);
+
+    // Fallback extractors also push down the filter past ROWS_PER_FILE_MAX.
+    const fb_refs = try fallback_extract_refs_filtered(
+        arena,
+        "big.txt",
+        src_text,
+        .{ .names = &.{"tail_target"} },
+    );
+    try testing.expectEqual(@as(usize, 2), fb_refs.len);
 }

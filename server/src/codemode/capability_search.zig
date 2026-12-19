@@ -110,10 +110,14 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "AST query for symbol definitions (line..end_line), references, callers " ++
             "(snippet), imports (target/resolved_path), or calls without comment/string noise. " ++
             "Returns {rows, count, more, qid, text}.",
-        .signature = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, where?, select?, order?, limit?, continue?, schema?}",
-        .example = "local r = symbols{kind=\"callers\", name=\"parse\", path=\"src\"}",
-        .tags = &.{ "symbols", "defs", "refs", "callers", "imports", "calls", "ast" },
-        .args = &.{ "kind", "path", "name", "glob", "lang", "where", "select", "order", "limit", "continue", "schema" },
+        .signature = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
+            "path?, name?|names?, body?, where?, select?, order?, limit?, continue?, schema?}",
+        .example = "local r = symbols{path=\"src\", names={\"parse\",\"format\"}, body=true}",
+        .tags = &.{ "symbols", "defs", "refs", "callers", "imports", "calls", "ast", "body" },
+        .args = &.{
+            "kind",  "path",   "name",  "names", "body",     "glob",   "lang",
+            "where", "select", "order", "limit", "continue", "schema",
+        },
     },
     .{
         .name = "db",

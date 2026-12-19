@@ -90,6 +90,7 @@ const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
+const confine = @import("../search/confine.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
 const tree_print = @import("../agent/tree_print.zig");
@@ -6525,6 +6526,23 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
     }
     if (helper == .claim) return lua_claim(ev, runner, fields);
+    var symbols_body = false;
+    var symbols_offset: u64 = 0;
+    if (helper == .symbols and fields.kind == .table) {
+        const body_v = value.raw_get_str(&ev.o, fields.u.t, "body");
+        if (body_v.kind != .nil) {
+            symbols_body = value.truthy(body_v);
+            try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "body", NIL);
+        }
+        const off_v = value.raw_get_str(&ev.o, fields.u.t, "offset");
+        if (off_v.kind == .int and off_v.u.i > 0) {
+            symbols_offset = @intCast(off_v.u.i);
+        } else if (off_v.kind == .float and off_v.u.f > 0 and
+            @floor(off_v.u.f) == off_v.u.f and off_v.u.f < 9_007_199_254_740_992.0)
+        {
+            symbols_offset = @intFromFloat(off_v.u.f);
+        }
+    }
     const db_uses_query = helper == .db and helpers.db_uses_query_backend(ev, fields);
     if (db_uses_query) {
         try helpers.normalize_db_for_query(ev, fields);
@@ -6843,6 +6861,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (details.kind == .table and is_tabular) {
             try helpers.rows_without_null(ev, details.u.t);
             try ensure_tabular_envelope(ev, details.u.t);
+            if (symbols_body) {
+                try attach_symbol_bodies(ev, runner, details.u.t, &result.text, symbols_offset);
+            }
         }
         if (details.kind == .table and is_mail_wait) {
             try value.raw_set_str(&ev.o, ev.arena, details.u.t, "woke", value.bool_value(true));
@@ -6920,6 +6941,446 @@ fn ensure_tabular_envelope(ev: *Eval, tbl: TableId) LuaFailure!void {
     }
 }
 
+const SYMBOLS_BODY_BYTES_MAX: usize = 48 * 1024;
+const SYMBOLS_BODY_ROWS_MAX: u32 = 40;
+const SYMBOLS_BODY_LINES_MAX: u32 = 400;
+const SYMBOLS_ROW_BODY_BYTES_MAX: usize = 16 * 1024;
+const SYMBOLS_BODY_FILE_BYTES_MAX: usize = 2 * 1024 * 1024;
+
+const SymbolBodySpan = struct {
+    path: []const u8,
+    first: u32,
+    last: u32,
+};
+
+/// Enriches `symbols{kind="defs", body=true}` results with `read_defs`-format `N#tag`
+/// definition bodies, sets `row.body` (raw code), updates `details.text` (preserving original
+/// summary/partial/shown headers + numbered bodies), and records `.edit_only` freshness so
+/// `edit{}` works without a 2nd `read{}`.
+fn attach_symbol_bodies(
+    ev: *Eval,
+    runner: *Runner,
+    tbl: TableId,
+    result_text: *[]const u8,
+    request_offset: u64,
+) LuaFailure!void {
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0) return;
+    const rows_v = value.raw_get_str(&ev.o, tbl, "rows");
+    if (rows_v.kind != .table) return;
+    const total_rows = value.raw_len(&ev.o, rows_v.u.t);
+    if (total_rows <= 0) return;
+
+    const backing = runner.gpa orelse runner.arena;
+    var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    var read_filter: capability.ReadFilter = undefined;
+    const read_gate = try grep_read_gate(runner, scratch, &read_filter);
+
+    var root_dir = std.Io.Dir.cwd().openDir(io, runner.options.root, .{}) catch return;
+    defer root_dir.close(io);
+
+    var file_lines_cache: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var seen_spans: std.ArrayList(SymbolBodySpan) = .empty;
+    var bodies_out: std.Io.Writer.Allocating = .init(scratch);
+    const bw = &bodies_out.writer;
+
+    var shown_bodies: u32 = 0;
+    var skipped_rows: u32 = 0;
+    var cut_by_budget = false;
+    var cut_rows_consumed: u64 = 0;
+    var idx: i64 = 1;
+    while (idx <= total_rows) : (idx += 1) {
+        if (shown_bodies >= SYMBOLS_BODY_ROWS_MAX) {
+            cut_by_budget = true;
+            cut_rows_consumed = @intCast(idx - 1);
+            break;
+        }
+        const row_v = value.raw_get(&ev.o, rows_v.u.t, value.int_value(idx));
+        if (row_v.kind != .table) continue;
+        const path_v = value.raw_get_str(&ev.o, row_v.u.t, "path");
+        const line_v = value.raw_get_str(&ev.o, row_v.u.t, "line");
+        const end_v = value.raw_get_str(&ev.o, row_v.u.t, "end_line");
+        if (path_v.kind != .string or line_v.kind != .int) {
+            skipped_rows += 1;
+            continue;
+        }
+
+        // Dupe path out of `ev.o.bytes` before any `value.str_copy` can reallocate it.
+        const raw_rel_path = value.as_str(&ev.o, path_v);
+        if (raw_rel_path.len == 0 or line_v.u.i < 1 or line_v.u.i > std.math.maxInt(u32)) {
+            skipped_rows += 1;
+            continue;
+        }
+        const rel_path = try scratch.dupe(u8, raw_rel_path);
+        const first: u32 = @intCast(line_v.u.i);
+        const raw_last: u32 = if (end_v.kind == .int and end_v.u.i >= line_v.u.i and
+            end_v.u.i <= std.math.maxInt(u32))
+            @intCast(end_v.u.i)
+        else
+            first;
+
+        if (read_gate) |gate| {
+            const allowed = try gate.allows_fn(gate.context, scratch, rel_path);
+            if (!allowed) {
+                skipped_rows += 1;
+                continue;
+            }
+        }
+
+        const lines = try cached_symbol_file_lines(
+            io,
+            scratch,
+            root_dir,
+            &file_lines_cache,
+            rel_path,
+        ) orelse {
+            skipped_rows += 1;
+            continue;
+        };
+        if (first > lines.len) {
+            skipped_rows += 1;
+            continue;
+        }
+        const last: u32 = @min(raw_last, @as(u32, @intCast(lines.len)));
+        if (last < first) {
+            skipped_rows += 1;
+            continue;
+        }
+        const emit_last: u32 = @min(last, first +| (SYMBOLS_BODY_LINES_MAX - 1));
+
+        var dup = false;
+        for (seen_spans.items) |s| {
+            if (s.first == first and s.last == emit_last and std.mem.eql(u8, s.path, rel_path)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            const raw_body = try join_raw_lines(
+                ev.arena,
+                lines[first - 1 .. emit_last],
+                SYMBOLS_ROW_BODY_BYTES_MAX,
+            );
+            try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                row_v.u.t,
+                "body",
+                try value.str_copy(&ev.o, ev.arena, raw_body),
+            );
+            continue;
+        }
+
+        var block: std.Io.Writer.Allocating = .init(scratch);
+        const w = &block.writer;
+        const name_v = value.raw_get_str(&ev.o, row_v.u.t, "name");
+        const enc_v = value.raw_get_str(&ev.o, row_v.u.t, "enclosing");
+        const sym_name = if (name_v.kind == .string) value.as_str(&ev.o, name_v) else "symbol";
+        const enc_name = if (enc_v.kind == .string) value.as_str(&ev.o, enc_v) else "";
+        const span_lines = last - first + 1;
+        if (enc_name.len > 0) {
+            w.print("{s}.{s}", .{ enc_name, sym_name }) catch return error.OutOfMemory;
+        } else {
+            w.writeAll(sym_name) catch return error.OutOfMemory;
+        }
+        w.print(
+            " \xc2\xb7 {s}:{d}-{d} \xc2\xb7 {d} {s}\n",
+            .{ rel_path, first, last, span_lines, if (span_lines == 1) "line" else "lines" },
+        ) catch return error.OutOfMemory;
+
+        var ln: u32 = first;
+        var shown_last: u32 = first;
+        while (ln <= emit_last) : (ln += 1) {
+            const raw_line = std.mem.trimEnd(u8, lines[ln - 1], "\r");
+            const approx_bytes = @min(raw_line.len, harness_files.LINE_BYTES_MAX) + 64;
+            if (ln > first and block.written().len + approx_bytes > SYMBOLS_BODY_BYTES_MAX) {
+                break;
+            }
+            const tag = model_text.line_tag(raw_line);
+            w.print("{d:>6}#{s}\t", .{ ln, &tag }) catch return error.OutOfMemory;
+            if (raw_line.len > harness_files.LINE_BYTES_MAX) {
+                w.print(
+                    "{s}\xe2\x80\xa6 [line cut: {d} of {d} bytes shown]\n",
+                    .{
+                        harness_files.utf8_prefix(raw_line, harness_files.LINE_BYTES_MAX),
+                        harness_files.LINE_BYTES_MAX,
+                        raw_line.len,
+                    },
+                ) catch return error.OutOfMemory;
+            } else {
+                w.print("{s}\n", .{raw_line}) catch return error.OutOfMemory;
+            }
+            shown_last = ln;
+        }
+        if (shown_last < last) {
+            w.print(
+                "... [body cut: {d} of {d} lines shown; " ++
+                    "read{{path=\"{s}\", lines={{{d},{d}}}}}]\n",
+                .{ shown_last - first + 1, span_lines, rel_path, shown_last + 1, last },
+            ) catch return error.OutOfMemory;
+        }
+
+        const block_bytes = block.written();
+        if (shown_bodies > 0 and
+            bodies_out.written().len + block_bytes.len > SYMBOLS_BODY_BYTES_MAX)
+        {
+            cut_by_budget = true;
+            cut_rows_consumed = @intCast(idx - 1);
+            break;
+        }
+        const raw_body = try join_raw_lines(
+            ev.arena,
+            lines[first - 1 .. shown_last],
+            SYMBOLS_ROW_BODY_BYTES_MAX,
+        );
+        try value.raw_set_str(
+            &ev.o,
+            ev.arena,
+            row_v.u.t,
+            "body",
+            try value.str_copy(&ev.o, ev.arena, raw_body),
+        );
+        if (shown_bodies > 0) bw.writeByte('\n') catch return error.OutOfMemory;
+        bw.writeAll(block_bytes) catch return error.OutOfMemory;
+        try seen_spans.append(scratch, .{ .path = rel_path, .first = first, .last = emit_last });
+        shown_bodies += 1;
+    }
+
+    if (shown_bodies == 0) {
+        if (skipped_rows > 0) {
+            const noted = try ev.arena.print(
+                "{s}\nnote: body=true skipped {d} {s} " ++
+                    "(read gate, file size cap, or missing location)\n",
+                .{
+                    std.mem.trimEnd(u8, result_text.*, "\n"),
+                    skipped_rows,
+                    if (skipped_rows == 1) "row" else "rows",
+                },
+            );
+            result_text.* = noted;
+            try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                tbl,
+                "text",
+                try value.str_copy(&ev.o, ev.arena, noted),
+            );
+        }
+        return;
+    }
+
+    const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
+    const qid_str = if (qid_v.kind == .string)
+        try scratch.dupe(u8, value.as_str(&ev.o, qid_v))
+    else
+        "";
+    const backend_off_v = value.raw_get_str(&ev.o, tbl, "offset");
+    const page_offset: u64 = if (backend_off_v.kind == .int and backend_off_v.u.i >= 0)
+        @intCast(backend_off_v.u.i)
+    else
+        request_offset;
+    const start_file_v = value.raw_get_str(&ev.o, tbl, "start_file");
+    const resumed_file_batch = start_file_v.kind == .int and start_file_v.u.i > 0;
+    const next_v = value.raw_get_str(&ev.o, tbl, "next");
+    const has_batch_next = next_v.kind == .int and next_v.u.i > 0;
+
+    var full_out: std.Io.Writer.Allocating = .init(scratch);
+    const fw = &full_out.writer;
+    try write_symbol_bodies_header(
+        fw,
+        result_text.*,
+        total_rows,
+        shown_bodies,
+        skipped_rows,
+        cut_by_budget,
+        page_offset + cut_rows_consumed,
+        resumed_file_batch,
+        has_batch_next,
+        qid_str,
+    );
+    fw.writeAll(bodies_out.written()) catch return error.OutOfMemory;
+
+    const formatted = try ev.arena.dupe(u8, full_out.written());
+    result_text.* = formatted;
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "text",
+        try value.str_copy(&ev.o, ev.arena, formatted),
+    );
+    try record_shown_from_text(runner, scratch, "", formatted, false, .edit_only);
+}
+
+/// Preserves the underlying query's `summary:` (including `partial=true`, `partial_reason=...`,
+/// `files_unread=...`, `coverage=...`), `shown:` (including `next_file=...` / `next=...`), and
+/// any `note:`/`hint:`/`fallback:` lines (including post-table footers) when formatting
+/// `symbols{..., body=true}` output.
+fn write_symbol_bodies_header(
+    fw: *std.Io.Writer,
+    orig_text: []const u8,
+    total_rows: i64,
+    shown_bodies: u32,
+    skipped_rows: u32,
+    cut_by_budget: bool,
+    next_offset: u64,
+    resumed_file_batch: bool,
+    has_batch_next: bool,
+    qid_str: []const u8,
+) Allocator.Error!void {
+    const body_word: []const u8 = if (shown_bodies == 1) "body" else "bodies";
+    var saw_summary = false;
+    var saw_shown = false;
+    var in_fallback_list = false;
+    var lines_it = std.mem.splitScalar(u8, orig_text, '\n');
+    while (lines_it.next()) |raw_ln| {
+        const ln = std.mem.trimEnd(u8, raw_ln, "\r");
+        if (!saw_summary and std.mem.startsWith(u8, ln, "summary: ")) {
+            saw_summary = true;
+            in_fallback_list = false;
+            if (ln.len > 0 and ln[ln.len - 1] == ')') {
+                fw.print(
+                    "{s}, {d} {s})\n",
+                    .{ ln[0 .. ln.len - 1], shown_bodies, body_word },
+                ) catch return error.OutOfMemory;
+            } else {
+                fw.print("{s} ({d} {s})\n", .{ ln, shown_bodies, body_word }) catch
+                    return error.OutOfMemory;
+            }
+            continue;
+        }
+        if (!saw_shown and std.mem.startsWith(u8, ln, "shown: ")) {
+            saw_shown = true;
+            in_fallback_list = false;
+            fw.print("{s}\n", .{ln}) catch return error.OutOfMemory;
+            continue;
+        }
+        if (std.mem.startsWith(u8, ln, "note: ") or
+            std.mem.startsWith(u8, ln, "hint: ") or
+            std.mem.startsWith(u8, ln, "fallback: "))
+        {
+            in_fallback_list = false;
+            fw.print("{s}\n", .{ln}) catch return error.OutOfMemory;
+            continue;
+        }
+        if (std.mem.eql(u8, ln, "fallback:")) {
+            in_fallback_list = true;
+            fw.writeAll("fallback:\n") catch return error.OutOfMemory;
+            continue;
+        }
+        if (in_fallback_list and std.mem.startsWith(u8, ln, "  - ")) {
+            fw.print("{s}\n", .{ln}) catch return error.OutOfMemory;
+            continue;
+        }
+        in_fallback_list = false;
+    }
+    if (!saw_summary) {
+        if (qid_str.len > 0) {
+            fw.print(
+                "summary: symbols ({d} defs, {d} {s}, qid={s})\n",
+                .{ total_rows, shown_bodies, body_word, qid_str },
+            ) catch return error.OutOfMemory;
+        } else {
+            fw.print(
+                "summary: symbols ({d} defs, {d} {s})\n",
+                .{ total_rows, shown_bodies, body_word },
+            ) catch return error.OutOfMemory;
+        }
+    }
+    if (!saw_shown) {
+        fw.writeAll("shown: all\n") catch return error.OutOfMemory;
+    }
+    if (cut_by_budget) {
+        if (!resumed_file_batch) {
+            fw.print(
+                "bodies: {d} of {d} on page shown (body cap reached; pass offset={d}, " ++
+                    "narrow with path=/names=, or use read{{path, lines}})\n",
+                .{ shown_bodies, total_rows, next_offset },
+            ) catch return error.OutOfMemory;
+        } else if (has_batch_next and qid_str.len > 0) {
+            fw.print(
+                "bodies: {d} of {d} on page shown (body cap reached; " ++
+                    "pass continue=\"{s}\", offset={d}, narrow with path=/names=, " ++
+                    "or use read{{path, lines}})\n",
+                .{ shown_bodies, total_rows, qid_str, next_offset },
+            ) catch return error.OutOfMemory;
+        } else {
+            fw.print(
+                "bodies: {d} of {d} on page shown (body cap reached; " ++
+                    "narrow with path=/names=, or use read{{path, lines}})\n",
+                .{ shown_bodies, total_rows },
+            ) catch return error.OutOfMemory;
+        }
+    }
+    if (skipped_rows > 0) {
+        fw.print(
+            "note: body=true skipped {d} {s} (read gate, file size cap, or missing location)\n",
+            .{ skipped_rows, if (skipped_rows == 1) "row" else "rows" },
+        ) catch return error.OutOfMemory;
+    }
+    fw.writeByte('\n') catch return error.OutOfMemory;
+}
+
+fn cached_symbol_file_lines(
+    io: std.Io,
+    scratch: Allocator,
+    root_dir: std.Io.Dir,
+    cache: *std.StringHashMapUnmanaged([]const []const u8),
+    rel_path: []const u8,
+) Allocator.Error!?[]const []const u8 {
+    if (cache.get(rel_path)) |existing| return existing;
+    const file = confine.open_file(io, root_dir, rel_path) catch return null;
+    defer file.close(io);
+    const st = file.stat(io) catch return null;
+    if (st.size > SYMBOLS_BODY_FILE_BYTES_MAX) return null;
+    const size: usize = @intCast(st.size);
+    const buf = try scratch.alloc(u8, size);
+    var read_n: usize = 0;
+    while (read_n < size) {
+        const chunk = file.readPositional(io, &.{buf[read_n..]}, read_n) catch return null;
+        if (chunk == 0) break;
+        read_n += chunk;
+    }
+    const content = buf[0..read_n];
+    var lines_list: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |ln| try lines_list.append(scratch, ln);
+    if (lines_list.items.len > 0 and content.len > 0 and content[content.len - 1] == '\n') {
+        _ = lines_list.pop();
+    }
+    try cache.put(scratch, try scratch.dupe(u8, rel_path), lines_list.items);
+    return lines_list.items;
+}
+
+fn join_raw_lines(
+    arena: Allocator,
+    lines: []const []const u8,
+    bytes_max: usize,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    for (lines, 0..) |ln, i| {
+        const trimmed = std.mem.trimEnd(u8, ln, "\r");
+        const clipped = if (trimmed.len > harness_files.LINE_BYTES_MAX)
+            harness_files.utf8_prefix(trimmed, harness_files.LINE_BYTES_MAX)
+        else
+            trimmed;
+        const need_sep: usize = if (i > 0) 1 else 0;
+        const cur = out.written().len;
+        if (cur + need_sep >= bytes_max) break;
+        if (need_sep > 0) w.writeByte('\n') catch return error.OutOfMemory;
+        const rem = bytes_max - out.written().len;
+        if (clipped.len > rem) {
+            w.writeAll(harness_files.utf8_prefix(clipped, rem)) catch return error.OutOfMemory;
+            break;
+        }
+        w.writeAll(clipped) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
 /// Non-empty ids requests a run wait (with optional mail wake-up); empty ids without mail
 /// requests no run and does not take mail.
 fn wait_for_runs(ev: *Eval, fields: Value) bool {

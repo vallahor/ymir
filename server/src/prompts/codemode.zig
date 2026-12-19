@@ -506,12 +506,14 @@ const CORE_QUERY =
     "- files{path?=\".\", glob?, depth?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
     "recursive file/dir listing; depth=1 lists direct children; " ++
     "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes).\n" ++
-    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, name?, glob?, " ++
-    "lang?, ...QueryOpts} -> {rows,count,more,qid,text}: AST symbol query (skips " ++
-    "comment/string noise); defs:{path,line,end_line,name,kind,enclosing,signature,text}, " ++
-    "refs:{path,line,name,enclosing,kind,text}, callers:{path,line,enclosing,callee,snippet}, " ++
-    "imports:{path,line,target,kind,resolved_path}, calls:{path,line,callee,enclosing,text} " ++
-    "(name= filters exact callee).\n" ++
+    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?|paths?, " ++
+    "name?|names?, body?, glob?, lang?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
+    "AST symbol query (prefer over grep for known symbols; skips comment/string noise; " ++
+    "body=true on defs returns N#tag bodies with fresh lines); defs:{path,line,end_line," ++
+    "name,kind,enclosing,signature,text,body?}, refs:{path,line,name,enclosing,kind,text}, " ++
+    "callers:{path,line,enclosing,callee,snippet}, imports:{path,line,target,kind," ++
+    "resolved_path}, calls:{path,line,callee,enclosing,text} " ++
+    "(name/names filters exact callee).\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
     "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite & Ymir entities " ++
     "(of= scope). from= entities (sessions, runs, reports, handoffs, plans, backlog, lessons, " ++
@@ -580,13 +582,12 @@ const DIRECT_SHAPE =
     "  Strings support :filter, :take, :count, :split, :trim, :replace.\n";
 const RECIPE_READS =
     "- Batch reads: return { a = read{path=\"a\"}, sl = read{path=\"big.zig\", " ++
-    "lines={{1,80},{300,380}}}, bc = read{paths={\"b\",\"c\"}}, hits = grep{pattern=\"sym\", " ++
-    "path=\"src\", body=true} } -- never split <=800L.\n";
+    "lines={{1,80},{300,380}}}, bc = read{paths={\"b\",\"c\"}}, " ++
+    "hits = grep{pattern=\"TODO|FIXME\", path=\"src\"} } -- never split <=800L.\n";
 const RECIPE_SYMBOLS =
-    "- AST jump & callers: local d = symbols{path=\"src\", name=\"fn\"}:first(); " ++
-    "return { def = d, code = d and read{path=d.path, lines={d.line, d.end_line}}, " ++
-    "callers = symbols{kind=\"callers\", name=\"fn\", path=\"src\"}:pick({\"enclosing\"," ++
-    "\"snippet\"}) }\n";
+    "- AST jump & callers: return { defs = symbols{path=\"src\", names={\"fn_a\",\"fn_b\"}, " ++
+    "body=true}, callers = symbols{kind=\"callers\", names={\"fn_a\",\"fn_b\"}, path=\"src\"}:" ++
+    "pick({\"enclosing\",\"snippet\"}) } -- prefer over grep for known symbol names.\n";
 const RECIPE_QUERY =
     "- Query: return files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
     "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}\n";

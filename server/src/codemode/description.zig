@@ -954,6 +954,8 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "0-hit qid -> empty items={}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "callers:{path,line,enclosing,callee,snippet}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "kinds={\"code\"}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "name?|names?, body?") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "body=true on defs") != null);
 }
 
 test "codemode description: error forms, result states and the cuts of their recipes" {

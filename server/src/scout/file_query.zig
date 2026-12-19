@@ -96,6 +96,8 @@ pub const Bounds = struct {
     body_bytes_max: u32 = 0,
     /// Optional literal substring prefilter: files lacking it do not consume `files_max`.
     contains_filter: []const u8 = "",
+    /// Optional multi-literal prefilter (OR): file passes if any needle is present.
+    contains_any: []const []const u8 = &.{},
 
     pub fn active_budget() context_budget.ContextBudget {
         return context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);
@@ -805,7 +807,8 @@ fn walk_directory(
         }
         const scan_max = @max(bounds.files_max, 8_192);
         const scanned_bytes_max = @min(bounds.total_bytes_max *| 8, 128 * 1024 * 1024);
-        if (bounds.contains_filter.len > 0 and
+        const has_filter = bounds.contains_filter.len > 0 or bounds.contains_any.len > 0;
+        if (has_filter and
             (files_scanned.* >= scan_max or scanned_bytes.* >= scanned_bytes_max))
         {
             truncated.* = true;
@@ -891,9 +894,7 @@ fn walk_directory(
             };
             files_scanned.* += 1;
             scanned_bytes.* += data.len;
-            if (bounds.contains_filter.len > 0 and
-                std.mem.find(u8, data, bounds.contains_filter) == null)
-            {
+            if (!content_matches_bounds(data, bounds)) {
                 arena.free(data);
                 arena.free(rel_path);
                 continue;
@@ -909,6 +910,19 @@ fn walk_directory(
             });
         }
     }
+}
+
+fn content_matches_bounds(data: []const u8, bounds: Bounds) bool {
+    if (bounds.contains_filter.len > 0) {
+        if (std.mem.find(u8, data, bounds.contains_filter) == null) return false;
+    }
+    if (bounds.contains_any.len > 0) {
+        for (bounds.contains_any) |needle| {
+            if (needle.len > 0 and std.mem.find(u8, data, needle) != null) return true;
+        }
+        return false;
+    }
+    return true;
 }
 
 const ReadError = error{ OutOfMemory, TooBig, Skipped, Missing };

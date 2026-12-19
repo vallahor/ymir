@@ -2207,3 +2207,43 @@ test "query: files depth lists direct files and folders relative to root or path
     try testing.expect(saw_sub_dir);
     try testing.expect(saw_deep_dir);
 }
+test "query dispatch: callers accepts callees array through validate_virtual_keys" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    try write_file(
+        fx.tmp.dir,
+        "src/main.zig",
+        \\pub fn run() void {
+        \\    alpha();
+        \\    beta();
+        \\    gamma();
+        \\}
+        \\
+        ,
+    );
+    const res = try fx.coord.query(
+        arena,
+        "{\"from\":\"callers\",\"path\":\"src\",\"callees\":[\"alpha\",\"beta\"]}",
+    );
+    try testing.expect(!res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        res.details_json,
+        .{},
+    );
+    const rows = parsed.object.get("rows").?.array.items;
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    var saw_alpha = false;
+    var saw_beta = false;
+    for (rows) |row| {
+        const c = row.object.get("callee").?.string;
+        if (std.mem.eql(u8, c, "alpha")) saw_alpha = true;
+        if (std.mem.eql(u8, c, "beta")) saw_beta = true;
+    }
+    try testing.expect(saw_alpha);
+    try testing.expect(saw_beta);
+}

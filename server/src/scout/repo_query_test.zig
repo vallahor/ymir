@@ -2702,3 +2702,52 @@ test "repo_query: parallel scan output equals the serial scan for each parsed en
         std.mem.count(u8, some.details_json, "helper_"),
     );
 }
+test "repo_query: where one_of prefilters files so multi-name symbols/refs scan past parses_max" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    // Write 80 unrelated files (> parses_max = 64) plus 2 files holding the target symbols.
+    for (0..80) |i| {
+        const sub = try std.fmt.allocPrint(arena, "many/f_{d:0>3}.zig", .{i});
+        const body = try std.fmt.allocPrint(arena, "pub fn filler_{d}() void {{}}\n", .{i});
+        try TestFixture.write_file(fx.tmp.dir, sub, body);
+    }
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "many/zzz_a.zig",
+        "pub fn needle_alpha() u32 {\n    return 1;\n}\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "many/zzz_b.zig",
+        "pub fn needle_beta() u32 {\n    return needle_alpha();\n}\n",
+    );
+
+    const defs_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"many\"," ++
+            "\"where\":{\"name\":{\"one_of\":[\"needle_alpha\",\"needle_beta\"]}}}",
+        true,
+    );
+    try std.testing.expect(!defs_res.failed);
+    try std.testing.expect(std.mem.find(u8, defs_res.text, "partial=true") == null);
+    try std.testing.expect(std.mem.find(u8, defs_res.details_json, "\"needle_alpha\"") != null);
+    try std.testing.expect(std.mem.find(u8, defs_res.details_json, "\"needle_beta\"") != null);
+
+    const refs_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"refs\",\"path\":\"many\"," ++
+            "\"where\":{\"name\":{\"one_of\":[\"needle_alpha\",\"needle_beta\"]}}}",
+        true,
+    );
+    try std.testing.expect(!refs_res.failed);
+    try std.testing.expect(std.mem.find(u8, refs_res.text, "partial=true") == null);
+    try std.testing.expect(std.mem.find(u8, refs_res.details_json, "\"needle_alpha\"") != null);
+}

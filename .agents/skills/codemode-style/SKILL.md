@@ -71,22 +71,21 @@ return edit{qid=g.qid, find="OLD_SYM", with="NEW_SYM"}
 
 ### CM2b. Prefer `symbols{}` (AST) over `grep{}`/`read{}` for defs, callers, refs, and imports
 
-`symbols{}` parses ASTs and skips comment/string noise. Columns by `kind`:
-- `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text`
+`symbols{}` parses ASTs and skips comment/string noise. Accepts `name="foo"` or `names={"a","b"}`
+across all kinds, and `body=true` on `kind="defs"` to return `N#tag` bodies ready for `edit{}` in
+one call. Columns by `kind`:
+- `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text, body?`
 - `refs`: `path, line, name, enclosing, kind, text`
 - `callers`: `path, line, enclosing, callee, snippet`
 - `imports`: `path, line, target, kind, resolved_path`
 - `calls`: `path, line, callee, enclosing, text`
 
-Jump straight to a definition's exact lines and inspect real callers in 1 call:
+Jump straight to one or more definitions with `N#tag` bodies and inspect real callers in 1 call:
 
 ```lua
-local s = symbols{path="server/src", name="render_call"}
-local d = s.rows[1]
 return {
-  def = d,
-  code = d and read{path=d.path, lines={d.line, d.end_line}},
-  callers = symbols{kind="callers", name="render_call", path="server/src"}
+  defs = symbols{path="server/src", names={"render_call", "format_row"}, body=true},
+  callers = symbols{kind="callers", names={"render_call", "format_row"}, path="server/src"}
     :pick({"path", "line", "enclosing", "snippet"}),
 }
 ```

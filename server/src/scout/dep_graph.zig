@@ -52,6 +52,8 @@ pub const QueryRequest = struct {
     files: []const []const u8 = &.{},
     /// Optional callee symbol filter for `callers` (matches exact or `.callee`/`::callee` suffix).
     callee: []const u8 = "",
+    /// Optional multi-callee filter for `callers` (OR across exact or `.callee`/`::callee`).
+    callees: []const []const u8 = &.{},
     where: ?JsonValue = null,
     select: []const []const u8 = &.{},
     group: []const []const u8 = &.{},
@@ -96,7 +98,15 @@ pub fn execute_json(
     else
         ".";
     const files = try file_query.parse_string_array(arena, obj.get("files"));
-    const callee = if (obj.get("callee")) |v| (if (v == .string) v.string else "") else "";
+    var callee: []const u8 = "";
+    var callees = try file_query.parse_string_array(arena, obj.get("callees"));
+    if (obj.get("callee")) |v| {
+        if (v == .string) {
+            callee = v.string;
+        } else if (v == .array and callees.len == 0) {
+            callees = try file_query.parse_string_array(arena, v);
+        }
+    }
     const select = try file_query.parse_string_array(arena, obj.get("select"));
     const group = try file_query.parse_string_array(arena, obj.get("group"));
     const order = try file_query.parse_string_array(arena, obj.get("order"));
@@ -118,6 +128,7 @@ pub fn execute_json(
         .path = path_spec,
         .files = files,
         .callee = callee,
+        .callees = callees,
         .where = obj.get("where"),
         .select = select,
         .group = group,
@@ -137,12 +148,16 @@ pub fn execute(
     req: QueryRequest,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
-    const prefilter = if (req.table == .callers)
-        extract_callee_prefilter(req.callee, req.where)
+    const prefilter: CalleePrefilter = if (req.table == .callers)
+        try extract_callee_prefilters(arena, req.callee, req.callees, req.where)
     else
-        "";
+        .{};
     var disc_bounds = bounds;
-    if (prefilter.len > 0) disc_bounds.contains_filter = prefilter;
+    if (prefilter.needles.len == 1) {
+        disc_bounds.contains_filter = prefilter.needles[0];
+    } else if (prefilter.needles.len > 1) {
+        disc_bounds.contains_any = prefilter.needles;
+    }
     const discovered = try file_query.discover_files(
         io,
         arena,
@@ -228,14 +243,21 @@ pub fn execute(
                     scan_truncated = true;
                     break;
                 }
-                if (prefilter.len > 0 and std.mem.find(u8, file.content, prefilter) == null) {
+                if (prefilter.needles.len > 0 and
+                    !content_has_any(file.content, prefilter.needles))
+                {
                     continue;
                 }
 
+                const call_filter: universal.NameFilter = if (prefilter.exact_for_ast) .{
+                    .names = prefilter.needles,
+                    .suffix_match = true,
+                } else .{};
                 const calls = try extract_calls_with_fallback(
                     arena,
                     file.path,
                     file.content,
+                    call_filter,
                     req.stop,
                 );
                 for (calls) |call| {
@@ -243,7 +265,7 @@ pub fn execute(
                         scan_truncated = true;
                         break;
                     }
-                    if (req.callee.len > 0 and !callee_matches(call.callee, req.callee)) {
+                    if (!callee_matches_request(call.callee, req.callee, req.callees)) {
                         continue;
                     }
                     var row: Row = .empty;
@@ -310,6 +332,7 @@ fn extract_calls_with_fallback(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
+    filter: universal.NameFilter,
     stop: ?Stop,
 ) Allocator.Error![]const universal.CallRow {
     const bounded = if (source.len > universal.SOURCE_BYTES_MAX)
@@ -322,27 +345,88 @@ fn extract_calls_with_fallback(
             defer ts.ts_tree_delete(tree);
             var lf: line_finder.LineFinder = .{};
             const defs = (try lf.finder().defs(arena, path, bounded)) orelse &.{};
-            return universal.extract_calls(arena, path, bounded, tree, defs);
+            return universal.extract_calls_filtered(arena, path, bounded, tree, defs, filter);
         }
     }
-    return universal.fallback_extract_calls(arena, path, bounded);
+    return universal.fallback_extract_calls_filtered(arena, path, bounded, filter);
 }
 
-fn extract_callee_prefilter(callee: []const u8, where_val: ?JsonValue) []const u8 {
-    if (callee.len > 0) return callee;
-    const w = where_val orelse return "";
-    if (w != .object) return "";
-    const cv = w.object.get("callee") orelse return "";
-    if (cv == .string) return cv.string;
+fn content_has_any(haystack: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (needle.len > 0 and std.mem.find(u8, haystack, needle) != null) return true;
+    }
+    return false;
+}
+
+const CalleePrefilter = struct {
+    needles: []const []const u8 = &.{},
+    /// True when `needles` represent exact/suffix callee names (safe for AST pushdown).
+    /// False for substring filters like `where={callee={contains=...}}`.
+    exact_for_ast: bool = false,
+};
+
+fn extract_callee_prefilters(
+    arena: Allocator,
+    callee: []const u8,
+    callees: []const []const u8,
+    where_val: ?JsonValue,
+) Allocator.Error!CalleePrefilter {
+    if (callee.len > 0 or callees.len > 0) {
+        var list: std.ArrayList([]const u8) = .empty;
+        if (callee.len > 0) try list.append(arena, callee);
+        for (callees) |c| {
+            if (c.len > 0) try list.append(arena, c);
+        }
+        return .{ .needles = list.items, .exact_for_ast = true };
+    }
+    const w = where_val orelse return .{};
+    if (w != .object) return .{};
+    const cv = w.object.get("callee") orelse return .{};
+    if (cv == .string and cv.string.len > 0) {
+        const out = try arena.alloc([]const u8, 1);
+        out[0] = cv.string;
+        return .{ .needles = out, .exact_for_ast = true };
+    }
     if (cv == .object) {
         if (cv.object.get("eq")) |eqv| {
-            if (eqv == .string) return eqv.string;
+            if (eqv == .string and eqv.string.len > 0) {
+                const out = try arena.alloc([]const u8, 1);
+                out[0] = eqv.string;
+                return .{ .needles = out, .exact_for_ast = true };
+            }
         }
         if (cv.object.get("contains")) |cnt| {
-            if (cnt == .string) return cnt.string;
+            if (cnt == .string and cnt.string.len > 0) {
+                const out = try arena.alloc([]const u8, 1);
+                out[0] = cnt.string;
+                return .{ .needles = out, .exact_for_ast = false };
+            }
+        }
+        if (cv.object.get("one_of") orelse cv.object.get("in")) |lv| {
+            if (lv == .array and lv.array.items.len > 0) {
+                var list: std.ArrayList([]const u8) = .empty;
+                for (lv.array.items) |item| {
+                    if (item != .string or item.string.len == 0) return .{};
+                    try list.append(arena, item.string);
+                }
+                return .{ .needles = list.items, .exact_for_ast = true };
+            }
         }
     }
-    return "";
+    return .{};
+}
+
+fn callee_matches_request(
+    actual: []const u8,
+    callee: []const u8,
+    callees: []const []const u8,
+) bool {
+    if (callee.len == 0 and callees.len == 0) return true;
+    if (callee.len > 0 and callee_matches(actual, callee)) return true;
+    for (callees) |wanted| {
+        if (wanted.len > 0 and callee_matches(actual, wanted)) return true;
+    }
+    return false;
 }
 
 fn callee_matches(actual: []const u8, wanted: []const u8) bool {
