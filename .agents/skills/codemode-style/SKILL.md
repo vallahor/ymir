@@ -106,12 +106,26 @@ return {
 }
 ```
 
-Module-boundary import audit (`kind="imports"`):
+Inspect callers before signature / error-return edits (`symbols{kind="callers"}`):
 
 ```lua
+local callers = symbols{kind="callers", names={"fn_a", "fn_b"}, path="src"}
+local missing_try = callers:filter(function(c)
+  return not c.snippet:find("try ", 1, true)
+end)
 return {
-  violations = symbols{kind="imports", path="ui/ymui", where={target={contains="sdl"}}},
-  top_imports = symbols{kind="imports", path="server/src/codemode"}:count_by("target", 15),
+  sites = missing_try:pick({"path", "line", "enclosing", "snippet"}),
+  by_file = missing_try:group_by("path"),
+}
+```
+
+Whole-repo module usage exploration (`symbols{kind="imports"}` -> `symbols{kind="calls", qid=...}`):
+
+```lua
+local imp = symbols{kind="imports", path="src", where={target="core"}}
+return {
+  top_calls = symbols{kind="calls", qid=imp.qid, group="callee", order="-count", limit=30},
+  top_imports = symbols{kind="imports", path="src"}:count_by("target", 15),
 }
 ```
 

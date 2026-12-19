@@ -211,6 +211,8 @@ pub const PathJoin = struct {
 pub const QueryResult = struct {
     text: []const u8 = "",
     rows: []const Row = &.{},
+    /// All post-filter rows before offset/limit slicing (for qid handle path capture).
+    all_rows: []const Row = &.{},
     columns: []const []const u8 = &.{},
     total: usize = 0,
     shown: usize = 0,
@@ -2203,6 +2205,7 @@ pub fn run_pipeline(
     return .{
         .text = rendered.text,
         .rows = projected.items,
+        .all_rows = working,
         .columns = active_cols,
         .total = total,
         .shown = projected.items.len,

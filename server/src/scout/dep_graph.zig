@@ -13,6 +13,7 @@ const line_finder = @import("line_finder.zig");
 const Stop = @import("../search/stop.zig");
 const file_query = @import("file_query.zig");
 const query_next = @import("query_next.zig");
+const repo_query = @import("repo_query.zig");
 
 pub const CellValue = file_query.CellValue;
 pub const Row = file_query.Row;
@@ -50,6 +51,9 @@ pub const QueryRequest = struct {
     path: []const u8 = ".",
     /// Explicit repo-relative file list (e.g. from `qid` pipelining). When non-empty, skips walk.
     files: []const []const u8 = &.{},
+    glob: []const u8 = "",
+    lang: []const u8 = "",
+    full: bool = false,
     /// Optional callee symbol filter for `callers` (matches exact or `.callee`/`::callee` suffix).
     callee: []const u8 = "",
     /// Optional multi-callee filter for `callers` (OR across exact or `.callee`/`::callee`).
@@ -76,7 +80,7 @@ pub fn execute_json(
     if (request != .object) {
         return file_query.fail_result(
             "Error: dep_graph: request must be a JSON object.\n" ++
-                "Next step: query{from=\"imports\", path=\".\"}",
+                "Next step: symbols{kind=\"imports\", path=\".\"}",
         );
     }
     const obj = request.object;
@@ -97,7 +101,13 @@ pub fn execute_json(
         (if (v == .string and v.string.len > 0) v.string else ".")
     else
         ".";
-    const files = try file_query.parse_string_array(arena, obj.get("files"));
+    var files = try file_query.parse_string_array(arena, obj.get("files"));
+    if (files.len == 0) {
+        files = try file_query.parse_string_array(arena, obj.get("paths"));
+    }
+    const glob_pat = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+    const lang_filter = if (obj.get("lang")) |v| (if (v == .string) v.string else "") else "";
+    const full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
     var callee: []const u8 = "";
     var callees = try file_query.parse_string_array(arena, obj.get("callees"));
     if (obj.get("callee")) |v| {
@@ -127,6 +137,9 @@ pub fn execute_json(
         .table = table,
         .path = path_spec,
         .files = files,
+        .glob = glob_pat,
+        .lang = lang_filter,
+        .full = full,
         .callee = callee,
         .callees = callees,
         .where = obj.get("where"),
@@ -148,21 +161,45 @@ pub fn execute(
     req: QueryRequest,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
-    const prefilter: CalleePrefilter = if (req.table == .callers)
-        try extract_callee_prefilters(arena, req.callee, req.callees, req.where)
-    else
-        .{};
+    if (req.glob.len > 0) {
+        if (repo_query.glob_brace_error(req.glob)) |why| {
+            return file_query.fail_result(why);
+        }
+    }
+    const prefilter: CalleePrefilter = switch (req.table) {
+        .callers => try extract_callee_prefilters(arena, req.callee, req.callees, req.where),
+        .imports => try extract_where_column_prefilter(arena, req.where, "target"),
+    };
+    const GRAPH_FILES_MAX: usize = 512;
+    const GRAPH_FULL_FILES_MAX: usize = 2048;
+    const GRAPH_FULL_BYTES_MAX: usize = 64 * 1024 * 1024;
+    const GRAPH_FULL_ROWS_MAX: usize = 50_000;
+    const GRAPH_FULL_LIMIT_MAX: u32 = 2000;
+    const default_files_max = (Bounds{}).files_max;
     var disc_bounds = bounds;
+    if (bounds.files_max >= default_files_max) {
+        if (req.full or req.group.len > 0 or req.files.len > 0) {
+            disc_bounds.files_max = @max(disc_bounds.files_max, GRAPH_FULL_FILES_MAX);
+        } else {
+            disc_bounds.files_max = @max(disc_bounds.files_max, GRAPH_FILES_MAX);
+        }
+    }
+    if (req.full) {
+        disc_bounds.total_bytes_max = @max(disc_bounds.total_bytes_max, GRAPH_FULL_BYTES_MAX);
+        disc_bounds.rows_max = @max(disc_bounds.rows_max, GRAPH_FULL_ROWS_MAX);
+        disc_bounds.max_limit = @max(disc_bounds.max_limit, GRAPH_FULL_LIMIT_MAX);
+    }
     if (prefilter.needles.len == 1) {
         disc_bounds.contains_filter = prefilter.needles[0];
     } else if (prefilter.needles.len > 1) {
         disc_bounds.contains_any = prefilter.needles;
     }
+    const walk_path = try combine_path_and_glob(arena, req.path, req.glob, req.files.len > 0);
     const discovered = try file_query.discover_files(
         io,
         arena,
         root_dir,
-        req.path,
+        walk_path,
         req.files,
         null,
         disc_bounds,
@@ -170,6 +207,13 @@ pub fn execute(
     if (discovered.error_text.len > 0) {
         return file_query.fail_result(discovered.error_text);
     }
+
+    const filtered_files = try filter_discovered_files(
+        arena,
+        discovered.files,
+        if (req.files.len > 0 or std.mem.findAny(u8, req.path, "*?[") != null) req.glob else "",
+        req.lang,
+    );
 
     var raw_rows: std.ArrayList(Row) = .empty;
     var scan_truncated = discovered.truncated;
@@ -179,8 +223,8 @@ pub fn execute(
     switch (req.table) {
         .imports => {
             var resolve_cache: std.StringHashMapUnmanaged([]const u8) = .empty;
-            for (discovered.files) |file| {
-                if (raw_rows.items.len >= bounds.rows_max) {
+            for (filtered_files) |file| {
+                if (raw_rows.items.len >= disc_bounds.rows_max) {
                     scan_truncated = true;
                     break;
                 }
@@ -197,7 +241,7 @@ pub fn execute(
                     );
                 }
                 for (imp_res.rows) |imp| {
-                    if (raw_rows.items.len >= bounds.rows_max) {
+                    if (raw_rows.items.len >= disc_bounds.rows_max) {
                         scan_truncated = true;
                         break;
                     }
@@ -226,7 +270,7 @@ pub fn execute(
                 raw_rows.items,
                 table_columns(.imports),
                 "imports",
-                discovered.files.len,
+                filtered_files.len,
                 scan_truncated,
                 .{
                     .where = req.where,
@@ -239,15 +283,15 @@ pub fn execute(
                     .grouped_output = grouped_imports,
                     .raw_tail_col = null,
                 },
-                bounds,
+                disc_bounds,
             );
             return append_fallback_note(arena, result, fallback_files, fallback_kind);
         },
         .callers => {
-            const body_cap = bounds.effective_body_bytes();
+            const body_cap = disc_bounds.effective_body_bytes();
             // Optional literal prefilter when callee is known
-            for (discovered.files) |file| {
-                if (raw_rows.items.len >= bounds.rows_max) {
+            for (filtered_files) |file| {
+                if (raw_rows.items.len >= disc_bounds.rows_max) {
                     scan_truncated = true;
                     break;
                 }
@@ -270,7 +314,7 @@ pub fn execute(
                 );
                 var added_from_file: usize = 0;
                 for (calls_res.rows) |call| {
-                    if (raw_rows.items.len >= bounds.rows_max) {
+                    if (raw_rows.items.len >= disc_bounds.rows_max) {
                         scan_truncated = true;
                         break;
                     }
@@ -300,7 +344,7 @@ pub fn execute(
                 raw_rows.items,
                 table_columns(.callers),
                 "callers",
-                discovered.files.len,
+                filtered_files.len,
                 scan_truncated,
                 .{
                     .where = req.where,
@@ -313,7 +357,7 @@ pub fn execute(
                     .grouped_output = grouped_out,
                     .raw_tail_col = "snippet",
                 },
-                bounds,
+                disc_bounds,
             );
             if (result.failed or !grouped_out or req.select.len > 0 or req.group.len > 0) {
                 return append_fallback_note(arena, result, fallback_files, fallback_kind);
@@ -326,7 +370,7 @@ pub fn execute(
                 result.rows,
                 &.{ "path", "line", "enclosing", "snippet" },
                 result.total,
-                @min(req.limit orelse bounds.effective_default_limit(), bounds.max_limit),
+                @min(req.limit orelse disc_bounds.effective_default_limit(), disc_bounds.max_limit),
                 result.files_scanned,
                 result.truncated,
                 true,
@@ -447,6 +491,64 @@ const CalleePrefilter = struct {
     exact_for_ast: bool = false,
 };
 
+fn combine_path_and_glob(
+    arena: Allocator,
+    path_spec: []const u8,
+    glob_pat: []const u8,
+    has_explicit_files: bool,
+) Allocator.Error![]const u8 {
+    if (has_explicit_files or glob_pat.len == 0 or std.mem.findAny(u8, path_spec, "*?[") != null) {
+        return path_spec;
+    }
+    const g_clean = std.mem.trimStart(u8, glob_pat, "/");
+    if (g_clean.len == 0) return path_spec;
+    const p_str = if (std.mem.eql(u8, path_spec, "/"))
+        "/"
+    else
+        std.mem.trimEnd(u8, path_spec, "/");
+    if (p_str.len == 0 or std.mem.eql(u8, p_str, ".")) {
+        if (std.mem.findScalar(u8, g_clean, '/') != null) return g_clean;
+        return std.fmt.allocPrint(arena, "**/{s}", .{g_clean});
+    }
+    if (std.mem.eql(u8, p_str, "/")) {
+        return std.fmt.allocPrint(arena, "/{s}", .{g_clean});
+    }
+    if (std.mem.findScalar(u8, g_clean, '/') != null) {
+        return std.fmt.allocPrint(arena, "{s}/{s}", .{ p_str, g_clean });
+    }
+    return std.fmt.allocPrint(arena, "{s}/**/{s}", .{ p_str, g_clean });
+}
+
+fn matches_lang_filter(path: []const u8, lang_filter: []const u8) bool {
+    if (lang_filter.len == 0) return true;
+    const info = universal.language_for_path(path);
+    if (info.id.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(info.id, lang_filter)) return true;
+    if (universal.builtin_for_lang_name(lang_filter)) |b| {
+        if (info.builtin == b) return true;
+    }
+    if (universal.fallback_lang_for_name(lang_filter)) |fb| {
+        if (std.ascii.eqlIgnoreCase(info.id, fb)) return true;
+    }
+    return false;
+}
+
+fn filter_discovered_files(
+    arena: Allocator,
+    files: []const file_query.DiscoveredFile,
+    glob_pat: []const u8,
+    lang_filter: []const u8,
+) Allocator.Error![]const file_query.DiscoveredFile {
+    if (glob_pat.len == 0 and lang_filter.len == 0) return files;
+    var out: std.ArrayList(file_query.DiscoveredFile) = .empty;
+    for (files) |file| {
+        if (glob_pat.len > 0 and !repo_query.glob_match(glob_pat, file.path)) continue;
+        if (!matches_lang_filter(file.path, lang_filter)) continue;
+        try out.append(arena, file);
+    }
+    return out.items;
+}
+
 fn extract_callee_prefilters(
     arena: Allocator,
     callee: []const u8,
@@ -461,9 +563,17 @@ fn extract_callee_prefilters(
         }
         return .{ .needles = list.items, .exact_for_ast = true };
     }
+    return extract_where_column_prefilter(arena, where_val, "callee");
+}
+
+fn extract_where_column_prefilter(
+    arena: Allocator,
+    where_val: ?JsonValue,
+    col: []const u8,
+) Allocator.Error!CalleePrefilter {
     const w = where_val orelse return .{};
     if (w != .object) return .{};
-    const cv = w.object.get("callee") orelse return .{};
+    const cv = w.object.get(col) orelse return .{};
     if (cv == .string and cv.string.len > 0) {
         const out = try arena.alloc([]const u8, 1);
         out[0] = cv.string;
@@ -477,14 +587,22 @@ fn extract_callee_prefilters(
                 return .{ .needles = out, .exact_for_ast = true };
             }
         }
-        if (cv.object.get("contains")) |cnt| {
-            if (cnt == .string and cnt.string.len > 0) {
-                const out = try arena.alloc([]const u8, 1);
-                out[0] = cnt.string;
-                return .{ .needles = out, .exact_for_ast = false };
+        const substr_ops = [_][]const u8{
+            "contains", "prefix", "starts_with", "suffix", "ends_with",
+        };
+        for (substr_ops) |op| {
+            if (cv.object.get(op)) |sv| {
+                if (sv == .string and sv.string.len > 0) {
+                    const out = try arena.alloc([]const u8, 1);
+                    out[0] = sv.string;
+                    return .{ .needles = out, .exact_for_ast = false };
+                }
             }
         }
-        if (cv.object.get("one_of") orelse cv.object.get("in")) |lv| {
+        if (cv.object.get("one_of") orelse
+            cv.object.get("in") orelse
+            cv.object.get("any_of")) |lv|
+        {
             if (lv == .array and lv.array.items.len > 0) {
                 var list: std.ArrayList([]const u8) = .empty;
                 for (lv.array.items) |item| {

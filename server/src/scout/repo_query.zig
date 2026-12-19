@@ -260,6 +260,34 @@ fn format_error_prompt(
 ) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "Error: {s}\nNext step: {s}", .{ message, next_step });
 }
+fn next_step_for_entity(arena: Allocator, from_name: []const u8) Allocator.Error![]const u8 {
+    if (std.meta.stringToEnum(RepoEntity, from_name)) |ent| {
+        return switch (ent) {
+            .symbols => "symbols{kind=\"defs\", path=\".\", limit=20}",
+            .refs => "symbols{kind=\"refs\", path=\".\", limit=20}",
+            .calls => "symbols{kind=\"calls\", path=\".\", limit=20}",
+            else => arena.print("db{{from=\"{s}\", path=\".\", limit=20}}", .{from_name}),
+        };
+    }
+    return arena.print("db{{from=\"{s}\", path=\".\", limit=20}}", .{from_name});
+}
+
+const DEFAULT_SCOUT_PARSES_MAX: u32 = (scout_query.Bounds{}).parses_max;
+const REPO_PARSES_MAX: u32 = 512;
+const FULL_PARSES_MAX: u32 = 2048;
+
+fn effective_repo_parses_max(scout: *const Scout, obj: std.json.ObjectMap) u32 {
+    const configured = scout.effective_bounds().parses_max;
+    // Honor explicit low test overrides (e.g. `fx.scout.bounds.parses_max = 1`).
+    if (configured < DEFAULT_SCOUT_PARSES_MAX) return configured;
+    const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
+    const has_group = obj.get("group") != null;
+    const has_explicit_paths = obj.get("paths") != null;
+    if (is_full or has_group or has_explicit_paths) {
+        return @max(configured, FULL_PARSES_MAX);
+    }
+    return @max(configured, REPO_PARSES_MAX);
+}
 
 /// Runs a unified repository/AST query from raw JSON arguments.
 pub fn run_repo_query(
@@ -1007,10 +1035,11 @@ fn execute_single(
         if (scope_obj.get("path") == null and scope_obj.get("paths") == null) {
             try scope_obj.put(arena, "path", .{ .string = "." });
         }
-        const parsed_roots = try scout_query.parse_roots(
+        const parsed_roots = try scout_query.parse_roots_with_max(
             arena,
             .{ .object = scope_obj },
             scout.access_tree().checkout,
+            scout_query.FILE_PATHS_MAX,
         );
         roots = switch (parsed_roots) {
             .request => |r| r.roots,
@@ -1021,11 +1050,7 @@ fn execute_single(
                 .error_text = try format_error_prompt(
                     arena,
                     reason,
-                    try std.fmt.allocPrint(
-                        arena,
-                        "db{{from=\"{s}\", path=\".\", limit=20}}",
-                        .{from_name},
-                    ),
+                    try next_step_for_entity(arena, from_name),
                 ),
                 .issues = issues.items,
             },
@@ -1043,11 +1068,7 @@ fn execute_single(
                     .error_text = try format_error_prompt(
                         arena,
                         try std.fmt.allocPrint(arena, "query blocked: {s}", .{denied}),
-                        try std.fmt.allocPrint(
-                            arena,
-                            "db{{from=\"{s}\", path=\".\", limit=20}}",
-                            .{from_name},
-                        ),
+                        try next_step_for_entity(arena, from_name),
                     ),
                     .issues = issues.items,
                 };
@@ -2075,7 +2096,7 @@ fn scan_entity(
     const GrepCandidate = struct { path: []const u8, data: []const u8 };
     const FALLBACK_GREP_CANDIDATES_MAX: usize = 64;
     var grep_candidates: std.ArrayList(GrepCandidate) = .empty;
-    const parses_max = scout.effective_bounds().parses_max;
+    const parses_max = effective_repo_parses_max(scout, obj);
     const view: FilesView = if (entity == .files) .of(obj) else .{};
     const where_prefilter: ?JsonValue = if (prefilter_where) obj.get("where") else null;
     const path_prefix: []const u8 = if (where_prefilter) |wv|
@@ -3251,7 +3272,13 @@ fn extract_where_literals(
                         if (v == .string and v.string.len >= 2) try all_out.append(arena, v.string);
                     }
                 }
-                if (ops.get("one_of") orelse ops.get("in")) |lv| {
+                if (ops.get("like")) |lv| {
+                    if (lv == .string) {
+                        const pref = like_static_prefix(lv.string);
+                        if (pref.len >= 2) try all_out.append(arena, pref);
+                    }
+                }
+                if (ops.get("one_of") orelse ops.get("in") orelse ops.get("any_of")) |lv| {
                     if (lv == .array and lv.array.items.len > 0) {
                         var group: std.ArrayList([]const u8) = .empty;
                         var valid = true;
@@ -4501,6 +4528,9 @@ fn encode_outcome_json(
     }
     w.writeAll(",\"rows\":") catch return error.OutOfMemory;
     try write_rows_json(w, o.page_rows);
+    if (o.all_rows.len > o.page_rows.len) {
+        try write_all_paths_json(arena, w, o.all_rows);
+    }
     if (o.fallback_rows.len > 0) {
         w.writeAll(",\"fallback_rows\":") catch return error.OutOfMemory;
         try write_rows_json(w, o.fallback_rows);
@@ -4520,6 +4550,28 @@ fn encode_outcome_json(
     }
     w.writeAll("]}") catch return error.OutOfMemory;
     return out.written();
+}
+const ALL_PATHS_JSON_MAX: usize = 512;
+
+fn write_all_paths_json(
+    arena: Allocator,
+    w: *std.Io.Writer,
+    rows: []const Row,
+) Allocator.Error!void {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var count: usize = 0;
+    w.writeAll(",\"all_paths\":[") catch return error.OutOfMemory;
+    for (rows) |row| {
+        if (count >= ALL_PATHS_JSON_MAX) break;
+        const cell = row.get("path") orelse continue;
+        if (cell != .string or cell.string.len == 0) continue;
+        if (seen.contains(cell.string)) continue;
+        try seen.put(arena, cell.string, {});
+        if (count > 0) w.writeAll(",") catch return error.OutOfMemory;
+        w.print("{f}", .{std.json.fmt(cell.string, .{})}) catch return error.OutOfMemory;
+        count += 1;
+    }
+    w.writeAll("]") catch return error.OutOfMemory;
 }
 
 fn encode_store_payload(arena: Allocator, o: QueryOutcome) Allocator.Error![]const u8 {

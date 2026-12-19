@@ -14146,3 +14146,81 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         ) != null,
     );
 }
+test "codemode symbols: qid validation and Lua-level imports -> calls/callers routing" {
+    const cm_helpers = @import("helpers.zig");
+    const QidCoord = struct {
+        last: [1024]u8 = undefined,
+        last_len: usize = 0,
+        fn call(
+            ctx: *anyopaque,
+            arena: std.mem.Allocator,
+            _: cm_helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(args_json.len, self.last.len);
+            @memcpy(self.last[0..n], args_json[0..n]);
+            self.last_len = n;
+            if (std.mem.find(u8, args_json, "\"from\":\"imports\"") != null) {
+                return .{
+                    .text = "summary: imports (1 row, qid=q_imp_1)\n",
+                    .details_json = try arena.dupe(
+                        u8,
+                        "{\"qid\":\"q_imp_1\",\"count\":1,\"total\":1,\"more\":false," ++
+                            "\"rows\":[{\"path\":\"src/a.zig\",\"line\":1,\"target\":\"core\"}]}",
+                    ),
+                };
+            }
+            return .{
+                .text = "summary: calls (1 row, qid=q_calls_1)\n",
+                .details_json = try arena.dupe(
+                    u8,
+                    "{\"qid\":\"q_calls_1\",\"count\":1,\"total\":1,\"more\":false," ++
+                        "\"rows\":[{\"callee\":\"core.run\",\"count\":3}]}",
+                ),
+            };
+        }
+        fn last_args(self: *const @This()) []const u8 {
+            return self.last[0..self.last_len];
+        }
+    };
+
+    var coord: QidCoord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = QidCoord.call };
+    try r.go("return symbols{qid=''}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "non-empty string") != null);
+
+    try r.go("return symbols{qid='q_imp_1', path='src'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+
+    try r.go("return symbols{qid='q_imp_1', paths={'src/a.zig'}}", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+
+    // 2. Flagship Lua recipe: imports -> calls with qid=imp.qid and group="callee".
+    try r.go(
+        \\local imp = symbols{kind="imports", path="src", where={target="core"}}
+        \\local top = symbols{kind="calls", qid=imp.qid, group="callee", order="-count", limit=20}
+        \\return imp.qid .. "|" .. top.rows[1].callee
+    , o);
+    errdefer std.debug.print("qid recipe err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("q_imp_1|core.run", r.result.text);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"qid\":\"q_imp_1\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"group\":\"callee\"") != null);
+
+    // 3. callers with qid + glob keeps glob explicit (does not fold into nonexistent path).
+    try r.go("return symbols{kind='callers', qid='q_imp_1', glob='*.zig'}", o);
+    errdefer std.debug.print("callers qid glob err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"qid\":\"q_imp_1\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\":\"*.zig\"") != null);
+}

@@ -569,3 +569,131 @@ test "universal: grammar-less fallback covers modifiers, spans, enclosing, and t
     );
     try std.testing.expectEqual(@as(usize, 4), user_refs.len);
 }
+
+test "universal: callee_of normalizes fluent chains and pointer-type calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\fn render(cx: *elements.Cx(TitleBar)) void {
+        \\    const node = div()
+        \\        .flex_row()
+        \\        .gap(.sm)
+        \\        .child(titan.Button.wide("ok"));
+        \\    _ = node;
+        \\    _ = cx;
+        \\}
+    ;
+    const tree = universal.parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{.{ .name = "render", .kind = .function, .first = 1, .last = 8 }};
+    const calls = try universal.extract_calls(arena, "ui.zig", src, tree, &defs);
+
+    var saw_cx = false;
+    var saw_div = false;
+    var saw_flex = false;
+    var saw_gap = false;
+    var saw_child = false;
+    var saw_wide = false;
+    for (calls) |c| {
+        try std.testing.expect(std.mem.findAny(u8, c.callee, "(\r\n") == null);
+        try std.testing.expect(!std.mem.startsWith(u8, c.callee, "*"));
+        if (std.mem.eql(u8, c.callee, "elements.Cx")) saw_cx = true;
+        if (std.mem.eql(u8, c.callee, "div")) saw_div = true;
+        if (std.mem.eql(u8, c.callee, ".flex_row")) saw_flex = true;
+        if (std.mem.eql(u8, c.callee, ".gap")) saw_gap = true;
+        if (std.mem.eql(u8, c.callee, ".child")) saw_child = true;
+        if (std.mem.eql(u8, c.callee, "titan.Button.wide")) saw_wide = true;
+    }
+    try std.testing.expect(saw_cx);
+    try std.testing.expect(saw_div);
+    try std.testing.expect(saw_flex);
+    try std.testing.expect(saw_gap);
+    try std.testing.expect(saw_child);
+    try std.testing.expect(saw_wide);
+}
+
+test "universal: classify_ref marks only binding identifier as definition on alias lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\const SettingsRow = titan.components.SettingsRow;
+        \\const Maker = ns.Maker();
+    ;
+    const tree = universal.parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{
+        .{ .name = "SettingsRow", .kind = .constant, .first = 1, .last = 1 },
+        .{ .name = "Maker", .kind = .constant, .first = 2, .last = 2 },
+    };
+    const refs = try universal.extract_refs(arena, "alias.zig", src, tree, &defs);
+
+    var sr_defs: usize = 0;
+    var sr_uses: usize = 0;
+    var mk_defs: usize = 0;
+    var mk_calls: usize = 0;
+    for (refs) |r| {
+        if (std.mem.eql(u8, r.name, "SettingsRow")) {
+            if (r.kind == .definition) sr_defs += 1;
+            if (r.kind == .use) sr_uses += 1;
+        }
+        if (std.mem.eql(u8, r.name, "Maker")) {
+            if (r.kind == .definition) mk_defs += 1;
+            if (r.kind == .call) mk_calls += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), sr_defs);
+    try std.testing.expectEqual(@as(usize, 1), sr_uses);
+    try std.testing.expectEqual(@as(usize, 1), mk_defs);
+    try std.testing.expectEqual(@as(usize, 1), mk_calls);
+}
+
+test "universal: classify_ref keeps C++ out-of-line qualified method definitions" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\void Foo::bar() {
+        \\    bar();
+        \\}
+        \\void ns::Foo::baz() {
+        \\    baz();
+        \\}
+    ;
+    const tree = universal.parse_tree(.cpp, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{
+        .{ .name = "bar", .kind = .method, .first = 1, .last = 3 },
+        .{ .name = "baz", .kind = .method, .first = 4, .last = 6 },
+    };
+    const refs = try universal.extract_refs(arena, "foo.cpp", src, tree, &defs);
+
+    var bar_defs: usize = 0;
+    var bar_calls: usize = 0;
+    var baz_defs: usize = 0;
+    var baz_calls: usize = 0;
+    var scope_defs: usize = 0;
+    for (refs) |r| {
+        if (std.mem.eql(u8, r.name, "bar")) {
+            if (r.kind == .definition) bar_defs += 1;
+            if (r.kind == .call) bar_calls += 1;
+        } else if (std.mem.eql(u8, r.name, "baz")) {
+            if (r.kind == .definition) baz_defs += 1;
+            if (r.kind == .call) baz_calls += 1;
+        } else if (std.mem.eql(u8, r.name, "ns") or std.mem.eql(u8, r.name, "Foo")) {
+            if (r.kind == .definition) scope_defs += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), bar_defs);
+    try std.testing.expectEqual(@as(usize, 1), bar_calls);
+    try std.testing.expectEqual(@as(usize, 1), baz_defs);
+    try std.testing.expectEqual(@as(usize, 1), baz_calls);
+    try std.testing.expectEqual(@as(usize, 0), scope_defs);
+}

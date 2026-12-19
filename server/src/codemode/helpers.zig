@@ -115,10 +115,10 @@ const FILES_FIELDS = [_][]const u8{
     "ext",  "kind",  "lines", "bytes", "mtime",
 } ++ QUERY_OPTS_FIELDS;
 const SYMBOLS_FIELDS = [_][]const u8{
-    "kind",    "path",  "paths",  "glob",       "lang",     "name",
-    "names",   "body",  "symbol", "callee",     "callees",  "from_line",
-    "to_line", "match", "inside", "not_inside", "captures", "rev",
-    "range",   "base",  "staged",
+    "kind",   "path",   "paths",      "qid",      "glob",    "lang",      "name",
+    "names",  "body",   "symbol",     "callee",   "callees", "from_line", "to_line",
+    "match",  "inside", "not_inside", "captures", "rev",     "range",     "base",
+    "staged",
 } ++ QUERY_OPTS_FIELDS;
 const DB_FIELDS = [_][]const u8{
     "target",     "from",     "sql",     "args",     "of",     "project",   "with",    "queries",
@@ -378,8 +378,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .symbols = .{
         .fields = &SYMBOLS_FIELDS,
         .usage = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-            "path?, name?|names?, body?, glob?, lang?, where?, select?, order?, limit?, " ++
-            "continue?, schema?}",
+            "path?|paths?|qid?, name?|names?, body?, glob?, lang?, where?, select?, group?, " ++
+            "order?, limit?, continue?, schema?}",
         .returns = "{rows, count, more, qid, text}",
     },
     .changes = .{
@@ -1672,6 +1672,15 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             }
         }
     }
+    const qid_val = get(ev, t, "qid");
+    if (qid_val.kind != .nil) {
+        if (qid_val.kind != .string or value.as_str(&ev.o, qid_val).len == 0) {
+            return eval.throw_at_caller(ev, "symbols{}: qid must be a non-empty string");
+        }
+        if (get(ev, t, "path").kind != .nil or get(ev, t, "paths").kind != .nil) {
+            return eval.throw_at_caller(ev, "symbols{}: pass qid or path/paths, not both");
+        }
+    }
     if (get(ev, t, "continue").kind == .nil and get(ev, t, "recall").kind == .nil) {
         const entity: []const u8 = switch (kind) {
             .defs => "symbols",
@@ -1715,7 +1724,9 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             .defs, .refs => try merge_where_one_of(ev, t, "name", clean_names),
         }
     }
-    if (kind == .callers or kind == .imports) {
+    if ((kind == .callers or kind == .imports) and
+        get(ev, t, "qid").kind == .nil and get(ev, t, "paths").kind == .nil)
+    {
         const glob_val = get(ev, t, "glob");
         if (glob_val.kind != .nil) {
             if (glob_val.kind != .string) {

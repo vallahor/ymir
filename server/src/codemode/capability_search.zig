@@ -111,12 +111,15 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "(snippet), imports (target/resolved_path), or calls without comment/string noise. " ++
             "Returns {rows, count, more, qid, text}.",
         .signature = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-            "path?, name?|names?, body?, where?, select?, order?, limit?, continue?, schema?}",
+            "path?|paths?|qid?, name?|names?, body?, where?, select?, group?, order?, " ++
+            "limit?, continue?, schema?}",
         .example = "local r = symbols{path=\"src\", names={\"parse\",\"format\"}, body=true}",
-        .tags = &.{ "symbols", "defs", "refs", "callers", "imports", "calls", "ast", "body" },
+        .tags = &.{
+            "symbols", "defs", "refs", "callers", "imports", "calls", "ast", "body", "qid",
+        },
         .args = &.{
-            "kind",  "path",   "name",  "names", "body",     "glob",   "lang",
-            "where", "select", "order", "limit", "continue", "schema",
+            "kind", "path",  "paths",  "qid",   "name",  "names", "body",     "glob",
+            "lang", "where", "select", "group", "order", "limit", "continue", "schema",
         },
     },
     .{

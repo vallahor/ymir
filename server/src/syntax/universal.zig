@@ -1453,21 +1453,97 @@ fn is_call_node(kind: []const u8) bool {
     return CALL_NODE_KINDS.has(kind);
 }
 
+const CALLEE_WRAPPER_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "pointer_type", {} },
+    .{ "nullable_type", {} },
+    .{ "optional_type", {} },
+    .{ "parenthesized_expression", {} },
+    .{ "pointer_expression", {} },
+});
+
+const MEMBER_EXPR_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "field_expression", {} },
+    .{ "member_expression", {} },
+    .{ "attribute", {} },
+    .{ "selector_expression", {} },
+    .{ "scoped_identifier", {} },
+    .{ "qualified_identifier", {} },
+    .{ "field_access", {} },
+    .{ "navigation_expression", {} },
+    .{ "method_expression", {} },
+});
+
+const CALLEE_UNWRAP_DEPTH_MAX: u32 = 8;
+
+fn unwrap_callee_target(node: ts.Node) ts.Node {
+    var cur = node;
+    var depth: u32 = 0;
+    while (depth < CALLEE_UNWRAP_DEPTH_MAX) : (depth += 1) {
+        if (!CALLEE_WRAPPER_KINDS.has(ts.kind(cur))) break;
+        const count = ts.ts_node_named_child_count(cur);
+        if (count == 0) break;
+        cur = ts.ts_node_named_child(cur, count - 1);
+    }
+    return cur;
+}
+
+fn strip_leading_callee_ops(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    while (s.len > 0 and (s[0] == '*' or s[0] == '&')) {
+        s = std.mem.trimStart(u8, s[1..], " \t");
+    }
+    return s;
+}
+
+fn member_suffix_of(target: ts.Node, source: []const u8) ?[]const u8 {
+    const member_fields = [_][]const u8{ "member", "field", "property", "attribute", "name" };
+    var member: ?ts.Node = null;
+    for (member_fields) |f| {
+        const ch = ts.ts_node_child_by_field_name(target, f.ptr, @intCast(f.len));
+        if (!ts.ts_node_is_null(ch)) {
+            member = ch;
+            break;
+        }
+    }
+    const member_node = member orelse blk: {
+        const count = ts.ts_node_named_child_count(target);
+        if (count < 2) return null;
+        const last = ts.ts_node_named_child(target, count - 1);
+        if (!MEMBER_EXPR_KINDS.has(ts.kind(target)) and !is_identifier_kind(ts.kind(last))) {
+            return null;
+        }
+        break :blk last;
+    };
+    const m_text = strip_leading_callee_ops(ts.text(member_node, source));
+    if (m_text.len == 0 or std.mem.findAny(u8, m_text, "(\r\n") != null) return null;
+    const m_start = ts.ts_node_start_byte(member_node);
+    const m_end = ts.ts_node_end_byte(member_node);
+    if (m_start > 0 and m_end <= source.len and source[m_start - 1] == '.') {
+        return source[m_start - 1 .. m_end];
+    }
+    return m_text;
+}
+
 fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
     const fields = [_][]const u8{ "function", "method", "name", "macro", "constructor" };
+    var raw_target: ?ts.Node = null;
     for (fields) |f| {
         const child = ts.ts_node_child_by_field_name(node, f.ptr, @intCast(f.len));
         if (!ts.ts_node_is_null(child)) {
-            const text = std.mem.trim(u8, ts.text(child, source), " \t\r\n");
-            if (text.len > 0) return text;
+            raw_target = child;
+            break;
         }
     }
-    if (ts.ts_node_named_child_count(node) > 0) {
-        const first = ts.ts_node_named_child(node, 0);
-        const text = std.mem.trim(u8, ts.text(first, source), " \t\r\n");
-        if (text.len > 0 and CALL_NODE_KINDS.get(kind) != .new_expr) return text;
+    if (raw_target == null and ts.ts_node_named_child_count(node) > 0 and
+        CALL_NODE_KINDS.get(kind) != .new_expr)
+    {
+        raw_target = ts.ts_node_named_child(node, 0);
     }
-    return null;
+    const target = unwrap_callee_target(raw_target orelse return null);
+    const text = strip_leading_callee_ops(ts.text(target, source));
+    if (text.len == 0) return null;
+    if (std.mem.findAny(u8, text, "(\r\n") == null) return text;
+    return member_suffix_of(target, source);
 }
 
 const STRING_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
@@ -1826,9 +1902,113 @@ fn is_identifier_kind(kind: []const u8) bool {
     return IDENT_NODE_KINDS.has(kind);
 }
 
+const NON_DEF_PARENT_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "field_expression", {} },
+    .{ "member_expression", {} },
+    .{ "attribute", {} },
+    .{ "selector_expression", {} },
+    .{ "scoped_identifier", {} },
+    .{ "qualified_identifier", {} },
+    .{ "field_access", {} },
+    .{ "navigation_expression", {} },
+    .{ "call_expression", {} },
+    .{ "call", {} },
+    .{ "function_call", {} },
+    .{ "method_invocation", {} },
+    .{ "invocation_expression", {} },
+    .{ "arguments", {} },
+    .{ "argument_list", {} },
+    .{ "parameter", {} },
+    .{ "formal_parameter", {} },
+    .{ "parameters", {} },
+    .{ "pointer_type", {} },
+    .{ "slice_type", {} },
+    .{ "array_type", {} },
+    .{ "optional_type", {} },
+    .{ "nullable_type", {} },
+    .{ "error_union_type", {} },
+    .{ "generic_type", {} },
+    .{ "type_arguments", {} },
+    .{ "return_statement", {} },
+    .{ "binary_expression", {} },
+    .{ "unary_expression", {} },
+    .{ "initializer_list", {} },
+    .{ "struct_initializer", {} },
+    .{ "array_initializer", {} },
+});
+
+const BINDING_DECL_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "variable_declaration", {} },
+    .{ "variable_declarator", {} },
+    .{ "const_item", {} },
+    .{ "let_declaration", {} },
+    .{ "assignment", {} },
+    .{ "short_var_declaration", {} },
+    .{ "function_declaration", {} },
+    .{ "function_prototype", {} },
+    .{ "function_definition", {} },
+    .{ "function_item", {} },
+});
+
+const QUALIFIED_DEF_DEPTH_MAX: u8 = 8;
+
+const QUALIFIED_DEF_GRANDPARENT_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "function_declarator", {} },
+    .{ "function_definition", {} },
+    .{ "method_declaration", {} },
+});
+
+fn is_qualified_scope_kind(kind: []const u8) bool {
+    return std.mem.eql(u8, kind, "qualified_identifier") or
+        std.mem.eql(u8, kind, "scoped_identifier");
+}
+
+fn is_qualified_def_name(node: ts.Node, parent: ts.Node, parent_kind: []const u8) bool {
+    if (!is_qualified_scope_kind(parent_kind)) return false;
+    var cur = node;
+    var anc = parent;
+    var depth: u8 = 0;
+    while (depth < QUALIFIED_DEF_DEPTH_MAX) : (depth += 1) {
+        const count = ts.ts_node_named_child_count(anc);
+        if (count == 0) return false;
+        const last = ts.ts_node_named_child(anc, count - 1);
+        if (!ts.ts_node_eq(last, cur)) return false;
+        const next = ts.ts_node_parent(anc);
+        if (ts.ts_node_is_null(next)) return false;
+        const next_kind = ts.kind(next);
+        if (is_qualified_scope_kind(next_kind)) {
+            cur = anc;
+            anc = next;
+            continue;
+        }
+        return QUALIFIED_DEF_GRANDPARENT_KINDS.has(next_kind);
+    }
+    return false;
+}
+
+fn is_def_binding_node(node: ts.Node) bool {
+    const parent = ts.ts_node_parent(node);
+    if (ts.ts_node_is_null(parent)) return true;
+    const pk = ts.kind(parent);
+    if (is_qualified_def_name(node, parent, pk)) return true;
+    if (NON_DEF_PARENT_KINDS.has(pk)) return false;
+    if (BINDING_DECL_KINDS.has(pk)) {
+        const name_n = ts.ts_node_child_by_field_name(parent, "name", 4);
+        if (!ts.ts_node_is_null(name_n)) return ts.ts_node_eq(name_n, node);
+        const count = ts.ts_node_named_child_count(parent);
+        for (0..count) |i| {
+            const ch = ts.ts_node_named_child(parent, @intCast(i));
+            if (is_identifier_kind(ts.kind(ch))) return ts.ts_node_eq(ch, node);
+        }
+    }
+    return true;
+}
+
 fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []const u8) RefKind {
-    for (defs) |def| {
-        if (def.first == line and std.mem.eql(u8, def.name, name)) return .definition;
+    if (is_def_binding_node(node)) {
+        for (defs) |def| {
+            if (def.first == line and std.mem.eql(u8, def.name, name)) return .definition;
+        }
     }
     const parent = ts.ts_node_parent(node);
     if (!ts.ts_node_is_null(parent)) {

@@ -352,3 +352,63 @@ test "dep_graph: callers and imports on grammar-less language report enclosing a
     try testing.expectEqual(@as(usize, 1), exact_imp.total);
     try testing.expect(std.mem.find(u8, exact_imp.text, "fallback:") == null);
 }
+
+test "dep_graph: glob, lang, full, and imports target prefilter" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/a.zig",
+        .data =
+        \\const core = @import("core");
+        \\pub fn useCore() void { core.run(); }
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/b.py",
+        .data =
+        \\import core
+        \\def use_py():
+        \\    core.run()
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/other.zig",
+        .data =
+        \\const std = @import("std");
+        \\pub fn nop() void {}
+        \\
+        ,
+    });
+
+    const json_val = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src\",\"lang\":\"zig\"," ++
+            "\"where\":{\"target\":\"core\"},\"full\":true}",
+        .{},
+    );
+    const res = try dep_graph.execute_json(io, arena, tmp.dir, json_val, .{ .files_max = 2 });
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), res.total);
+    try testing.expectEqualStrings("src/a.zig", res.rows[0].get("path").?.string);
+
+    const glob_val = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src\",\"glob\":\"*.py\"}",
+        .{},
+    );
+    const py_res = try dep_graph.execute_json(io, arena, tmp.dir, glob_val, .{});
+    try testing.expect(!py_res.failed);
+    try testing.expectEqual(@as(usize, 1), py_res.total);
+    try testing.expectEqualStrings("src/b.py", py_res.rows[0].get("path").?.string);
+}

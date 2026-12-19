@@ -2871,3 +2871,123 @@ test "repo_query: grammar-less symbols defs/refs/calls fall back with lang filte
     try std.testing.expect(!paged.failed);
     try std.testing.expect(std.mem.find(u8, paged.details_json, "\"offset\":1") != null);
 }
+test "repo_query: >64 files scan budget, like/any_of prefilter, all_paths, and FILE_PATHS_MAX" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    const file_count: usize = 70;
+    for (0..file_count) |i| {
+        const rel = try arena.print("many/m_{d:0>3}.zig", .{i});
+        const body = if (i % 2 == 0)
+            try arena.print("pub fn f_{d}() void {{ alphaTarget(); }}\n", .{i})
+        else
+            try arena.print("pub fn f_{d}() void {{ betaTarget(); }}\n", .{i});
+        try TestFixture.write_file(fx.tmp.dir, rel, body);
+    }
+
+    // 1. Default repo_query budget (>64 files) scans all 70 files without parses_max truncation.
+    const all_calls = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"many\",\"group\":\"callee\"}",
+        true,
+    );
+    try std.testing.expect(!all_calls.failed);
+    const parsed_all = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        all_calls.details_json,
+        .{},
+    );
+    try std.testing.expectEqual(false, parsed_all.object.get("partial").?.bool);
+    try std.testing.expectEqual(
+        @as(i64, file_count),
+        parsed_all.object.get("files_parsed").?.integer,
+    );
+
+    // 2. `like` and `any_of` prefilter literals skip non-matching files before parsing.
+    const like_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"many\"," ++
+            "\"where\":{\"callee\":{\"like\":\"alphaTarget%\"}}}",
+        true,
+    );
+    try std.testing.expect(!like_res.failed);
+    const parsed_like = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        like_res.details_json,
+        .{},
+    );
+    try std.testing.expectEqual(@as(i64, 35), parsed_like.object.get("total").?.integer);
+    try std.testing.expectEqual(
+        @as(i64, 35),
+        parsed_like.object.get("files_skipped_prefilter").?.integer,
+    );
+
+    const any_skip_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"many\"," ++
+            "\"where\":{\"callee\":{\"any_of\":[\"alphaTarget\",\"gammaTarget\"]}}}",
+        true,
+    );
+    try std.testing.expect(!any_skip_res.failed);
+    const parsed_any_skip = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        any_skip_res.details_json,
+        .{},
+    );
+    try std.testing.expectEqual(@as(i64, 35), parsed_any_skip.object.get("total").?.integer);
+    try std.testing.expectEqual(
+        @as(i64, 35),
+        parsed_any_skip.object.get("files_skipped_prefilter").?.integer,
+    );
+
+    const any_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"many\"," ++
+            "\"where\":{\"callee\":{\"any_of\":[\"alphaTarget\",\"betaTarget\"]}},\"limit\":2}",
+        true,
+    );
+    try std.testing.expect(!any_res.failed);
+    const parsed_any = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        any_res.details_json,
+        .{},
+    );
+    try std.testing.expectEqual(@as(i64, file_count), parsed_any.object.get("total").?.integer);
+    // 3. Paged query emits deduplicated `all_paths` covering all 70 files despite limit=2.
+    const all_paths = parsed_any.object.get("all_paths").?.array.items;
+    try std.testing.expectEqual(file_count, all_paths.len);
+    // 4. Concrete paths > 4 (e.g. 8 files) succeed, while > FILE_PATHS_MAX (513) fails cleanly.
+    var eight_buf: std.Io.Writer.Allocating = .init(arena);
+    try eight_buf.writer.writeAll("{\"from\":\"symbols\",\"paths\":[");
+    for (0..8) |i| {
+        if (i > 0) try eight_buf.writer.writeAll(",");
+        try eight_buf.writer.print("\"many/m_{d:0>3}.zig\"", .{i});
+    }
+    try eight_buf.writer.writeAll("]}");
+    const eight_res = try run_repo_query(&fx.scout, arena, eight_buf.written(), true);
+    try std.testing.expect(!eight_res.failed);
+    try std.testing.expect(std.mem.find(u8, eight_res.text, "f_7") != null);
+
+    var over_buf: std.Io.Writer.Allocating = .init(arena);
+    try over_buf.writer.writeAll("{\"from\":\"symbols\",\"paths\":[");
+    for (0..513) |i| {
+        if (i > 0) try over_buf.writer.writeAll(",");
+        try over_buf.writer.print("\"many/f_{d}.zig\"", .{i});
+    }
+    try over_buf.writer.writeAll("]}");
+    const over_res = try run_repo_query(&fx.scout, arena, over_buf.written(), true);
+    try std.testing.expect(over_res.failed);
+    try std.testing.expect(std.mem.find(u8, over_res.text, "512") != null);
+}

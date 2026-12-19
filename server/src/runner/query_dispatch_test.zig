@@ -2247,3 +2247,138 @@ test "query dispatch: callers accepts callees array through validate_virtual_key
     try testing.expect(saw_alpha);
     try testing.expect(saw_beta);
 }
+
+test "query dispatch: qid scoping across imports/files -> calls/callers/imports, closed-world" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    try write_file(
+        fx.tmp.dir,
+        "src/mod1.zig",
+        "const core = @import(\"core\");\npub fn f1() void { core.hit(); }\n",
+    );
+    try write_file(
+        fx.tmp.dir,
+        "src/mod2.zig",
+        "const other = @import(\"other\");\npub fn f2() void { other.miss(); }\n",
+    );
+    try write_file(fx.tmp.dir, "src/mod3.zig", "pub fn f3() void {}\n");
+    try write_file(fx.tmp.dir, "src/mod4.zig", "pub fn f4() void {}\n");
+    try write_file(fx.tmp.dir, "src/mod5.zig", "pub fn f5() void {}\n");
+    try write_file(
+        fx.tmp.dir,
+        "src/mod6.zig",
+        "const core = @import(\"core\");\npub fn f6() void { core.extra(); }\n",
+    );
+    try write_file(fx.tmp.dir, "data/cfg.json", "{\"k\":1}\n");
+
+    // 1. imports with limit=1 still captures ALL matched paths (mod1 + mod6) in qid handle.
+    const imp = try fx.coord.query(
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src\",\"lang\":\"zig\"," ++
+            "\"where\":{\"target\":\"core\"},\"full\":true,\"limit\":1}",
+    );
+    try testing.expect(!imp.failed);
+    const imp_qid = try extract_qid(arena, imp.details_json);
+    try testing.expect(imp_qid.len > 0);
+
+    // 2. Scope calls by imp.qid: sees both mod1 (core.hit) and mod6 (core.extra), not mod2.
+    const calls_args = try arena.print(
+        "{{\"from\":\"calls\",\"qid\":\"{s}\",\"group\":\"callee\",\"order\":\"-count\"}}",
+        .{imp_qid},
+    );
+    const calls = try fx.coord.query(arena, calls_args);
+    try testing.expect(!calls.failed);
+    try testing.expect(std.mem.find(u8, calls.text, "core.hit") != null);
+    try testing.expect(std.mem.find(u8, calls.text, "core.extra") != null);
+    try testing.expect(std.mem.find(u8, calls.text, "other.miss") == null);
+
+    // 3. Scope callers and imports by imp.qid.
+    const callers_args = try arena.print(
+        "{{\"from\":\"callers\",\"qid\":\"{s}\",\"callee\":\"hit\"}}",
+        .{imp_qid},
+    );
+    const callers = try fx.coord.query(arena, callers_args);
+    try testing.expect(!callers.failed);
+    try testing.expect(std.mem.find(u8, callers.text, "src/mod1.zig") != null);
+    try testing.expect(std.mem.find(u8, callers.text, "src/mod2.zig") == null);
+
+    const re_imp_args = try arena.print(
+        "{{\"from\":\"imports\",\"qid\":\"{s}\"}}",
+        .{imp_qid},
+    );
+    const re_imp = try fx.coord.query(arena, re_imp_args);
+    try testing.expect(!re_imp.failed);
+    try testing.expect(std.mem.find(u8, re_imp.text, "src/mod6.zig") != null);
+
+    // 4. files qid as source handle into calls (with limit=1 on files, still sees all matched).
+    const f_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"path\":{\"contains\":\"mod1\"}}," ++
+            "\"limit\":1}",
+    );
+    try testing.expect(!f_res.failed);
+    const f_qid = try extract_qid(arena, f_res.details_json);
+    const f_calls_args = try arena.print(
+        "{{\"from\":\"calls\",\"qid\":\"{s}\"}}",
+        .{f_qid},
+    );
+    const f_calls = try fx.coord.query(arena, f_calls_args);
+    try testing.expect(!f_calls.failed);
+    try testing.expect(std.mem.find(u8, f_calls.text, "core.hit") != null);
+    try testing.expect(std.mem.find(u8, f_calls.text, "other.miss") == null);
+
+    // 5. Empty imports handle -> graceful 0-row pipeline result (not error).
+    const empty_imp = try fx.coord.query(
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src\",\"where\":{\"target\":\"nonexistent_pkg\"}}",
+    );
+    try testing.expect(!empty_imp.failed);
+    const empty_qid = try extract_qid(arena, empty_imp.details_json);
+    const empty_calls_args = try arena.print(
+        "{{\"from\":\"calls\",\"qid\":\"{s}\"}}",
+        .{empty_qid},
+    );
+    const empty_calls = try fx.coord.query(arena, empty_calls_args);
+    try testing.expect(!empty_calls.failed);
+    try testing.expect(std.mem.find(u8, empty_calls.text, "0 paths in source handle") != null);
+
+    // 6. Reject qid + path together.
+    const both_args = try arena.print(
+        "{{\"from\":\"calls\",\"qid\":\"{s}\",\"path\":\"src\"}}",
+        .{imp_qid},
+    );
+    const both = try fx.coord.query(arena, both_args);
+    try testing.expect(both.failed);
+
+    // 7. >4 concrete paths in repo_query (`paths` with 5 files) must succeed.
+    const five = try fx.coord.query(
+        arena,
+        "{\"from\":\"symbols\",\"paths\":[" ++
+            "\"src/mod1.zig\",\"src/mod2.zig\",\"src/mod3.zig\"," ++
+            "\"src/mod4.zig\",\"src/mod5.zig\"]}",
+    );
+    try testing.expect(!five.failed);
+    try testing.expect(std.mem.find(u8, five.text, "f5") != null);
+
+    // 8. Closed-world key validation per backend: unsupported keys must fail with unknown field.
+    const bad_cases = [_][]const u8{
+        "{\"from\":\"imports\",\"path\":\"src\",\"having\":{\"count\":{\"gt\":1}}}",
+        "{\"from\":\"imports\",\"path\":\"src\",\"count\":true}",
+        "{\"from\":\"callers\",\"path\":\"src\",\"having\":{\"count\":{\"gt\":1}}}",
+        "{\"from\":\"callers\",\"path\":\"src\",\"count\":true}",
+        "{\"from\":\"json\",\"path\":\"data\",\"full\":true}",
+        "{\"from\":\"json\",\"path\":\"data\",\"glob\":\"*.json\"}",
+        "{\"from\":\"json\",\"path\":\"data\",\"lang\":\"json\"}",
+        "{\"from\":\"procs\",\"full\":true}",
+        "{\"from\":\"procs\",\"lang\":\"zig\"}",
+    };
+    for (bad_cases) |bad_json| {
+        const res = try fx.coord.query(arena, bad_json);
+        errdefer std.debug.print("expected unknown-field refusal for: {s}\n", .{bad_json});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "unknown field") != null);
+    }
+}

@@ -31,7 +31,9 @@ const Def = Finder.Def;
 
 pub const QUERIES_MAX: u32 = 8;
 pub const ROOTS_MAX: u32 = 4;
-/// Rows a query returns at most (its `limit`).
+/// Cap on explicit file lists passed via `paths` or `qid` pipelining in repo queries.
+pub const FILE_PATHS_MAX: u32 = 512;
+/// Cap on rows returned by a single composed scout query.
 pub const ROWS_MAX: u32 = 128;
 /// The default page of an occurrences or references query.
 const HITS_DEFAULT: u32 = 8;
@@ -337,6 +339,15 @@ pub fn parse_roots(
     v: JsonValue,
     checkout: ?[]const u8,
 ) Allocator.Error!Parsed {
+    return parse_roots_with_max(arena, v, checkout, ROOTS_MAX);
+}
+
+pub fn parse_roots_with_max(
+    arena: Allocator,
+    v: JsonValue,
+    checkout: ?[]const u8,
+    max_roots: u32,
+) Allocator.Error!Parsed {
     const one = get(v, "path");
     const many = get(v, "paths");
     if (one == null and many == null) return .{
@@ -351,9 +362,14 @@ pub fn parse_roots(
     } else {
         const list = many.?;
         if (list != .array or list.array.items.len == 0 or
-            list.array.items.len > ROOTS_MAX) return .{
-            .failure = "paths must contain 1..4 roots",
-        };
+            list.array.items.len > max_roots)
+        {
+            const msg = if (max_roots == ROOTS_MAX)
+                "paths must contain 1..4 roots"
+            else
+                try std.fmt.allocPrint(arena, "paths must contain 1..{d} paths", .{max_roots});
+            return .{ .failure = msg };
+        }
         for (list.array.items) |x| {
             const p = string_of(x) orelse return .{
                 .failure = "paths must contain nonempty strings",

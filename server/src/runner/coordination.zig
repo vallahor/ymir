@@ -2961,6 +2961,7 @@ const VirtualArgKey = enum {
     path,
     paths,
     files,
+    qid,
     where,
     select,
     group,
@@ -2984,7 +2985,6 @@ const VirtualArgKey = enum {
     to_line,
     window,
     tail,
-
     const ALL_NAMES: []const []const u8 = blk: {
         const fields = @typeInfo(VirtualArgKey).@"enum".field_names;
         var arr: [fields.len][]const u8 = undefined;
@@ -2994,15 +2994,20 @@ const VirtualArgKey = enum {
     };
 };
 
-/// A key that one table reads and no other, besides the keys of `VirtualArgKey`.
+/// Keys accepted only by specific virtual tables, besides the shared `VirtualArgKey` set.
 const TableArgKey = enum {
     /// `procs`: the processes whose command holds this text.
     match,
+    /// Graph tables (`imports`, `callers`): file glob, language filter, and full-scan budget.
+    glob,
+    lang,
+    full,
 
     fn takes(from_name: []const u8, key: []const u8) bool {
         const own = std.meta.stringToEnum(TableArgKey, key) orelse return false;
         return switch (own) {
             .match => std.meta.stringToEnum(obs_query.ObsTable, from_name) == .procs,
+            .glob, .lang, .full => dep_graph.is_graph_table(from_name),
         };
     }
 };
@@ -3464,6 +3469,7 @@ fn extract_virtual_handle_meta(
     arena: Allocator,
     io: ?std.Io,
     cwd: []const u8,
+    backend: QueryBackend,
     effective_obj: std.json.ObjectMap,
     rows: []const file_query.Row,
 ) Allocator.Error!VirtualHandleMeta {
@@ -3471,21 +3477,24 @@ fn extract_virtual_handle_meta(
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var cloneable = true;
 
-    // Record all requested/scanned input paths first so Gate always checks them even when
-    // `select` omits `path`, query aggregates without `path`, or table has no `path` column.
-    if (effective_obj.get("path")) |v| {
-        try collect_input_path_field(arena, io, cwd, v, false, &out, &seen, &cloneable);
-    }
-    if (effective_obj.get("paths")) |v| {
-        try collect_input_path_field(arena, io, cwd, v, true, &out, &seen, &cloneable);
-    }
-    if (effective_obj.get("files")) |v| {
-        try collect_input_path_field(arena, io, cwd, v, true, &out, &seen, &cloneable);
+    // For non-graph virtual tables, record requested/scanned input paths so Gate checks them
+    // even when `select` omits `path`, query aggregates without `path`, or table has no `path`.
+    // Graph tables (`imports`, `callers`) scope downstream `qid=`/`read{}`/`edit{}` to matching
+    // result row paths only (never polluting handles with a scanned root directory like `ui`).
+    if (backend != .graph) {
+        if (effective_obj.get("path")) |v| {
+            try collect_input_path_field(arena, io, cwd, v, false, &out, &seen, &cloneable);
+        }
+        if (effective_obj.get("paths")) |v| {
+            try collect_input_path_field(arena, io, cwd, v, true, &out, &seen, &cloneable);
+        }
+        if (effective_obj.get("files")) |v| {
+            try collect_input_path_field(arena, io, cwd, v, true, &out, &seen, &cloneable);
+        }
     }
     if (effective_obj.get("db")) |v| {
         if (v != .null) cloneable = false;
     }
-
     for (rows) |row| {
         var it = row.iterator();
         while (it.next()) |entry| {
@@ -3592,22 +3601,36 @@ fn record_repo_handle_paths(
 
     var paths_out: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    if (parsed.object.get("rows")) |rows_val| {
-        if (rows_val == .array) {
-            for (rows_val.array.items) |item| {
+    if (parsed.object.get("all_paths")) |all_val| {
+        if (all_val == .array) {
+            for (all_val.array.items) |item| {
                 if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
-                if (item != .object) continue;
-                var it = item.object.iterator();
-                while (it.next()) |entry| {
+                if (item != .string) continue;
+                const trimmed = query_session.confined_handle_path(item.string) orelse continue;
+                if (seen.contains(trimmed)) continue;
+                try seen.put(arena, trimmed, {});
+                try paths_out.append(arena, trimmed);
+            }
+        }
+    }
+    if (paths_out.items.len == 0) {
+        if (parsed.object.get("rows")) |rows_val| {
+            if (rows_val == .array) {
+                for (rows_val.array.items) |item| {
                     if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
-                    if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
-                    if (entry.value_ptr.* != .string) continue;
-                    const trimmed = query_session.confined_handle_path(
-                        entry.value_ptr.string,
-                    ) orelse continue;
-                    if (seen.contains(trimmed)) continue;
-                    try seen.put(arena, trimmed, {});
-                    try paths_out.append(arena, trimmed);
+                    if (item != .object) continue;
+                    var it = item.object.iterator();
+                    while (it.next()) |entry| {
+                        if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
+                        if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
+                        if (entry.value_ptr.* != .string) continue;
+                        const trimmed = query_session.confined_handle_path(
+                            entry.value_ptr.string,
+                        ) orelse continue;
+                        if (seen.contains(trimmed)) continue;
+                        try seen.put(arena, trimmed, {});
+                        try paths_out.append(arena, trimmed);
+                    }
                 }
             }
         }
@@ -3959,8 +3982,23 @@ fn resolve_pipeline(
         } };
     }
 
-    // Syntax B: query{from="<target_entity>", path="<qid>" | paths="<qid>", ...}
+    // Syntax B: query{from="<target_entity>", qid="<qid>" | path="<qid>" | paths="<qid>", ...}
+    if (raw_obj.get("qid")) |qv| {
+        if (raw_obj.get("path") != null or raw_obj.get("paths") != null) {
+            return .{
+                .err = "Error: query: pass \"qid\" or \"path\"/\"paths\", not both.\n" ++
+                    "Next step: symbols{qid=r.qid}",
+            };
+        }
+        if (qv != .string or qv.string.len == 0) {
+            return .{
+                .err = "Error: query: \"qid\" must be a non-empty handle string.\n" ++
+                    "Next step: symbols{qid=r.qid}",
+            };
+        }
+    }
     const handle_key: ?[]const u8 = blk: {
+        if (raw_obj.get("qid") != null) break :blk "qid";
         if (raw_obj.get("paths")) |pv| {
             if (pv == .string and pv.string.len > 0 and
                 (is_known_handle(coordination, pv.string) or
@@ -4290,12 +4328,14 @@ fn run_virtual_query(
         has_more,
         qid,
     );
+    const handle_rows = if (qres.all_rows.len > 0) qres.all_rows else qres.rows;
     const handle_meta = try extract_virtual_handle_meta(
         arena,
         coordination.io,
         root_path,
+        backend,
         effective_obj,
-        qres.rows,
+        handle_rows,
     );
     _ = try coordination.query_state.virtual_handles.save_with_id(
         qid,

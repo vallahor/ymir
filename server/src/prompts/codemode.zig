@@ -496,17 +496,18 @@ const LUA_LINE =
     "true), count(s, \"\\n\", true)). Full regex flags: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
 const CORE_QUERY =
-    "Shared QueryOpts (files, symbols, db; where?, select?, order?, limit?, offset?, " ++
-    "schema?, continue?, full?) -> {rows,count,more,qid,text}:\n" ++
+    "Shared QueryOpts (files, symbols, db; where?, select?, group?, order?, limit?, " ++
+    "offset?, schema?, continue?, full?) -> {rows,count,more,qid,text}:\n" ++
     "  where: {col=v} | {col={op=v}} (ne|gt|lt|ge|le|like|contains|icontains|prefix|suffix|" ++
     "not_in|null|between, [\"in\"]|one_of={...}; no match -- use contains/like; ANDed); " ++
-    "select={\"col\",...} REPLACES defaults; order=\"col\"|\"-col\"; limit=N; offset=N; " ++
-    "schema=true (call before unknown cols); continue=r.qid (next page); full=true; guard " ++
-    "empty with if r.rows[1] then ... or r:first(); read hits: read{qid=r.qid}.\n" ++
+    "select={\"col\",...} REPLACES defaults; group=\"col\"; order=\"col\"|\"-col\"; " ++
+    "limit=N; offset=N; schema=true (call before unknown cols); continue=r.qid (next page); " ++
+    "full=true; guard empty with if r.rows[1] then ... or r:first(); " ++
+    "read hits: read{qid=r.qid}.\n" ++
     "- files{path?=\".\", glob?, depth?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
     "recursive file/dir listing; depth=1 lists direct children; " ++
     "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes).\n" ++
-    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?|paths?, " ++
+    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?|paths?|qid?, " ++
     "name?|names?, body?, glob?, lang?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
     "AST symbol query (prefer over grep for known symbols; skips comment/string noise; " ++
     "body=true on defs returns N#tag bodies with fresh lines); defs:{path,line,end_line," ++
@@ -587,7 +588,10 @@ const RECIPE_READS =
 const RECIPE_SYMBOLS =
     "- AST jump & callers: return { defs = symbols{path=\"src\", names={\"fn_a\",\"fn_b\"}, " ++
     "body=true}, callers = symbols{kind=\"callers\", names={\"fn_a\",\"fn_b\"}, path=\"src\"}:" ++
-    "pick({\"enclosing\",\"snippet\"}) } -- prefer over grep for known symbol names.\n";
+    "pick({\"enclosing\",\"snippet\"}) } -- prefer over grep for known symbol names.\n" ++
+    "- Repo usage: local imp = symbols{kind=\"imports\", path=\"src\", " ++
+    "where={target=\"core\"}}; return symbols{kind=\"calls\", qid=imp.qid, " ++
+    "group=\"callee\", order=\"-count\", limit=30}\n";
 const RECIPE_QUERY =
     "- Query: return files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
     "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}\n";
@@ -622,9 +626,11 @@ pub const DIRECT_PATTERNS_EDIT =
     "- Edit/insert (fresh lines/\"N#tag\"; insert via line+before|after, never replace): " ++
     "edit{path=p1, edits={{lines={a,b}, replace=[=e[...]=e]}, {line=\"c#tag\", " ++
     "after=[=e[...]=e]}}}; edit{path=p2, line=d, before=[=e[...]=e]}\n" ++
-    "- AST rename: local refs = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", " ++
-    "glob=\"*.zig\"}; edit{qid=refs.qid, find=[=[\\bold_fn\\b]=], with=\"new_fn\", " ++
-    "regex=true, kinds={\"code\"}}\n" ++
+    "- AST rename & signature refactor: local refs = symbols{kind=\"refs\", name=\"old_fn\", " ++
+    "path=\"src\"}; edit{qid=refs.qid, find=[=[\\bold_fn\\b]=], with=\"new_fn\", regex=true, " ++
+    "kinds={\"code\"}} | local cs = symbols{kind=\"callers\", names={\"fn_a\",\"fn_b\"}, " ++
+    "path=\"src\"}; return cs:filter(function(r) return not r.snippet:find(\"try \", 1, true) " ++
+    "end):group_by(\"path\")\n" ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;

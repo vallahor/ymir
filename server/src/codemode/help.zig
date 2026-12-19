@@ -463,11 +463,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{rows, count, more, qid, text}: list and filter repo files and directories using " ++
         "shared QueryOpts. Parallel-safe with read{}/grep{}. Pipe r.qid into read{qid=r.qid}." },
     .{ "symbols", "symbols{kind?:\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-        "path?:string, paths?:string[]|qid, name?:string, names?:string[], body?:boolean, " ++
-        "glob?:string, lang?:string, symbol?:string, callee?:string, callees?:string[], " ++
-        "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
-        "offset?:integer, group?:field|field[], agg?:table, having?:table, continue?:qid, " ++
-        "recall?:qid, schema?:boolean, full?:boolean} -> {rows, count, more, qid, text}: " ++
+        "path?:string, paths?:string[]|qid, qid?:qid, name?:string, names?:string[], " ++
+        "body?:boolean, glob?:string, lang?:string, symbol?:string, callee?:string, " ++
+        "callees?:string[], where?:table, select?:field|field[], order?:field|field[], " ++
+        "limit?:integer, offset?:integer, group?:field|field[], agg?:table, having?:table, " ++
+        "continue?:qid, recall?:qid, schema?:boolean, full?:boolean} -> " ++
+        "{rows, count, more, qid, text}: " ++
         "AST symbol query (parallel-safe, skips comment/string noise). Columns: " ++
         "defs={path,line,end_line,name,kind,enclosing,signature,text,body?}, " ++
         "refs={path,line,name,enclosing,kind,text}, " ++
@@ -1032,13 +1033,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "symbols", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "kind",    "path",   "paths",  "glob",       "lang",     "name",
-                "names",   "body",   "symbol", "callee",     "callees",  "from_line",
-                "to_line", "match",  "inside", "not_inside", "captures", "rev",
-                "range",   "base",   "staged", "where",      "select",   "order",
-                "limit",   "offset", "group",  "agg",        "having",   "count",
-                "format",  "by",     "value",  "slice",      "full",     "continue",
-                "cursor",  "recall", "schema", "partial",
+                "kind",   "path",     "paths",      "qid",      "glob",    "lang",      "name",
+                "names",  "body",     "symbol",     "callee",   "callees", "from_line", "to_line",
+                "match",  "inside",   "not_inside", "captures", "rev",     "range",     "base",
+                "staged", "where",    "select",     "order",    "limit",   "offset",    "group",
+                "agg",    "having",   "count",      "format",   "by",      "value",     "slice",
+                "full",   "continue", "cursor",     "recall",   "schema",  "partial",
             },
             .required = &.{},
         },

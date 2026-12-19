@@ -329,6 +329,8 @@ These renderers also write fx2 or TOON text:
 - `harness/files.zig:where_hint`: the paths of a hint.
 - `subagent/handoff.zig`: the qid packet of a handoff, as TOON.
 - `scout/render.zig`: scout hits as `"path"[n]{line,text:raw}:` tables.
+- `syntax/universal.zig:callee_of`: normalizes chained/fluent call receivers (`a().b().c()`) to
+  `.c` (no embedded arguments or newlines) and strips leading `*`/`&` from type-call callees.
 
 ## Gaps
 
