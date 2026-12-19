@@ -1487,10 +1487,39 @@ fn unwrap_callee_target(node: ts.Node) ts.Node {
     return cur;
 }
 
+const CALLEE_LEADING_KEYWORDS = [_][]const u8{
+    "try",
+    "await",
+    "comptime",
+    "nosuspend",
+    "catch",
+};
+
+fn is_callee_kw_sep(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n' or
+        c == '!' or c == '~' or c == '&' or c == '*';
+}
+
 fn strip_leading_callee_ops(raw: []const u8) []const u8 {
     var s = std.mem.trim(u8, raw, " \t\r\n");
-    while (s.len > 0 and (s[0] == '*' or s[0] == '&')) {
-        s = std.mem.trimStart(u8, s[1..], " \t");
+    var steps: u32 = 0;
+    while (s.len > 0 and steps < CALLEE_UNWRAP_DEPTH_MAX) : (steps += 1) {
+        if (s[0] == '*' or s[0] == '&' or s[0] == '!' or s[0] == '~') {
+            s = std.mem.trimStart(u8, s[1..], " \t\r\n");
+            continue;
+        }
+        var stripped_kw = false;
+        for (CALLEE_LEADING_KEYWORDS) |kw| {
+            if (s.len > kw.len and
+                std.mem.startsWith(u8, s, kw) and
+                is_callee_kw_sep(s[kw.len]))
+            {
+                s = std.mem.trimStart(u8, s[kw.len..], " \t\r\n");
+                stripped_kw = true;
+                break;
+            }
+        }
+        if (!stripped_kw) break;
     }
     return s;
 }

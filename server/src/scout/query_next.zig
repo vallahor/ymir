@@ -521,11 +521,17 @@ fn path_for_name(
 }
 
 /// Suffixes of `<col>_<op>` in `where` that map directly to `where={<col>={<op>=val}}`.
-/// Longest suffixes come first so `path_starts_with` splits into `path` + `starts_with`.
 const WHERE_OP_SUFFIXES = [_][]const u8{
+    "not_starts_with",
+    "not_icontains",
+    "not_ends_with",
+    "not_contains",
     "starts_with",
+    "not_prefix",
+    "not_suffix",
     "ends_with",
     "icontains",
+    "not_like",
     "contains",
     "between",
     "not_in",

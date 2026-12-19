@@ -37,7 +37,7 @@ pub const GraphTable = enum {
 /// The columns of each graph table, for `where`, `select` and `schema=true`.
 pub fn table_columns(table: GraphTable) []const []const u8 {
     return switch (table) {
-        .imports => &.{ "path", "line", "target", "kind", "resolved_path" },
+        .imports => &.{ "path", "line", "target", "alias", "kind", "resolved_path" },
         .callers => &.{ "path", "line", "enclosing", "callee", "snippet" },
     };
 }
@@ -171,22 +171,30 @@ pub fn execute(
         .imports => try extract_where_column_prefilter(arena, req.where, "target"),
     };
     const GRAPH_FILES_MAX: usize = 512;
-    const GRAPH_FULL_FILES_MAX: usize = 2048;
+    const GRAPH_FULL_FILES_MAX: usize = 4096;
     const GRAPH_FULL_BYTES_MAX: usize = 64 * 1024 * 1024;
     const GRAPH_FULL_ROWS_MAX: usize = 50_000;
     const GRAPH_FULL_LIMIT_MAX: u32 = 2000;
-    const default_files_max = (Bounds{}).files_max;
+    const default_bounds: Bounds = .{};
+    const needs_wide_scan = req.full or req.where != null or req.group.len > 0 or
+        req.files.len > 0;
     var disc_bounds = bounds;
-    if (bounds.files_max >= default_files_max) {
-        if (req.full or req.group.len > 0 or req.files.len > 0) {
+    if (bounds.files_max >= default_bounds.files_max) {
+        if (needs_wide_scan) {
             disc_bounds.files_max = @max(disc_bounds.files_max, GRAPH_FULL_FILES_MAX);
         } else {
             disc_bounds.files_max = @max(disc_bounds.files_max, GRAPH_FILES_MAX);
         }
     }
-    if (req.full) {
-        disc_bounds.total_bytes_max = @max(disc_bounds.total_bytes_max, GRAPH_FULL_BYTES_MAX);
-        disc_bounds.rows_max = @max(disc_bounds.rows_max, GRAPH_FULL_ROWS_MAX);
+    if (req.full or req.where != null or req.group.len > 0) {
+        if (bounds.total_bytes_max >= default_bounds.total_bytes_max) {
+            disc_bounds.total_bytes_max = @max(disc_bounds.total_bytes_max, GRAPH_FULL_BYTES_MAX);
+        }
+        if (bounds.rows_max >= default_bounds.rows_max) {
+            disc_bounds.rows_max = @max(disc_bounds.rows_max, GRAPH_FULL_ROWS_MAX);
+        }
+    }
+    if ((req.full or req.limit != null) and bounds.max_limit >= default_bounds.max_limit) {
         disc_bounds.max_limit = @max(disc_bounds.max_limit, GRAPH_FULL_LIMIT_MAX);
     }
     if (prefilter.needles.len == 1) {
@@ -258,9 +266,12 @@ pub fn execute(
                     try row.put(arena, "path", .{ .string = imp.path });
                     try row.put(arena, "line", .{ .int = @intCast(imp.line) });
                     try row.put(arena, "target", .{ .string = imp.target });
+                    try row.put(arena, "alias", .{ .string = imp.alias });
                     try row.put(arena, "kind", .{ .string = @tagName(imp.kind) });
                     try row.put(arena, "resolved_path", .{ .string = resolved });
-                    try raw_rows.append(arena, row);
+                    if (file_query.matches_where_precheck(row, req.where)) {
+                        try raw_rows.append(arena, row);
+                    }
                 }
             }
 
@@ -327,8 +338,10 @@ pub fn execute(
                     try row.put(arena, "enclosing", .{ .string = call.enclosing });
                     try row.put(arena, "callee", .{ .string = call.callee });
                     try row.put(arena, "snippet", .{ .string = cap_snippet(call.text, body_cap) });
-                    try raw_rows.append(arena, row);
-                    added_from_file += 1;
+                    if (file_query.matches_where_precheck(row, req.where)) {
+                        try raw_rows.append(arena, row);
+                        added_from_file += 1;
+                    }
                 }
                 if (calls_res.used_fallback and added_from_file > 0) {
                     fallback_files += 1;

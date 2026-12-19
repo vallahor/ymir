@@ -79,17 +79,24 @@ const SqlWhereOp = enum {
     le,
     lte,
     like,
+    not_like,
     in,
     one_of,
     any_of,
     not_in,
     null,
     contains,
+    not_contains,
     icontains,
+    not_icontains,
     prefix,
     starts_with,
+    not_prefix,
+    not_starts_with,
     suffix,
     ends_with,
+    not_suffix,
+    not_ends_with,
     between,
     any,
     not,
@@ -103,13 +110,18 @@ const SqlWhereOp = enum {
             .ge, .gte => .ge,
             .le, .lte => .le,
             .like => .like,
+            .not_like => .not_like,
             .in, .one_of, .any_of => .in,
             .not_in => .not_in,
             .null => .null,
             .contains => .contains,
+            .not_contains => .not_contains,
             .icontains => .icontains,
+            .not_icontains => .not_icontains,
             .prefix, .starts_with => .prefix,
+            .not_prefix, .not_starts_with => .not_prefix,
             .suffix, .ends_with => .suffix,
+            .not_suffix, .not_ends_with => .not_suffix,
             .between => .between,
             .any => .any,
             .not => .not,
@@ -1651,8 +1663,14 @@ const SqlBuilder = struct {
             },
             else => return b.invalid("query: agg value must be a function table or string"),
         }
+        if (func != .count and (target.len == 0 or std.mem.eql(u8, target, "*"))) {
+            return b.invalid(try b.arena.print(
+                "query: agg '{s}': {t} needs a column",
+                .{ alias, func },
+            ));
+        }
         const func_sql = switch (func) {
-            .count => "COUNT",
+            .count, .count_distinct => "COUNT",
             .sum => "SUM",
             .avg => "AVG",
             .min => "MIN",
@@ -1662,7 +1680,10 @@ const SqlBuilder = struct {
             "COUNT(*)"
         else blk: {
             const col_expr = try b.resolve_expr(target);
-            break :blk try b.arena.print("{s}({s})", .{ func_sql, col_expr });
+            break :blk if (func == .count_distinct)
+                try b.arena.print("COUNT(DISTINCT {s})", .{col_expr})
+            else
+                try b.arena.print("{s}({s})", .{ func_sql, col_expr });
         };
         return .{ .alias = alias, .func = func, .expr_sql = expr_sql };
     }
@@ -1833,46 +1854,92 @@ const SqlBuilder = struct {
                 try b.bind_scalar(val.array.items[1], field_name);
                 try out.print(" AND ({s} >= ? AND {s} <= ?)", .{ expr, expr });
             },
-            .like => {
-                if (val != .string) return b.invalid("query: like takes a string pattern");
+            .like, .not_like => {
+                if (val != .string) {
+                    return b.invalid(try b.arena.print("query: {t} takes a string pattern", .{op}));
+                }
                 try b.bind(val);
-                try out.print(" AND {s} LIKE ?", .{expr});
+                if (op == .like) {
+                    try out.print(" AND {s} LIKE ?", .{expr});
+                } else {
+                    try out.print(" AND ({s} IS NULL OR {s} NOT LIKE ?)", .{ expr, expr });
+                }
             },
-            .contains => {
-                if (val != .string) return b.invalid("query: contains takes a string");
+            .contains, .not_contains => {
+                if (val != .string) {
+                    return b.invalid(try b.arena.print("query: {t} takes a string", .{op}));
+                }
                 try b.bind(val);
-                try out.print(" AND instr({s}, ?) > 0", .{expr});
+                if (op == .contains) {
+                    try out.print(" AND instr({s}, ?) > 0", .{expr});
+                } else {
+                    try out.print(" AND ({s} IS NULL OR instr({s}, ?) = 0)", .{ expr, expr });
+                }
             },
-            .icontains => {
-                if (val != .string) return b.invalid("query: icontains takes a string");
+            .icontains, .not_icontains => {
+                if (val != .string) {
+                    return b.invalid(try b.arena.print("query: {t} takes a string", .{op}));
+                }
                 const lower = try std.ascii.allocLowerString(b.arena, val.string);
                 const escaped = try Query.escape_like(b.arena, lower);
                 const pat = try b.arena.print("%{s}%", .{escaped});
                 try b.bind(.{ .string = pat });
-                try out.print(" AND lower({s}) LIKE ? ESCAPE '\\'", .{expr});
-            },
-            .prefix => {
-                if (val != .string) return b.invalid("query: prefix takes a string");
-                if (val.string.len == 0) {
-                    try out.print(" AND {s} IS NOT NULL", .{expr});
+                if (op == .icontains) {
+                    try out.print(" AND lower({s}) LIKE ? ESCAPE '\\'", .{expr});
                 } else {
-                    try b.bind(val);
-                    try out.print(" AND instr({s}, ?) = 1", .{expr});
+                    try out.print(
+                        " AND ({s} IS NULL OR lower({s}) NOT LIKE ? ESCAPE '\\')",
+                        .{ expr, expr },
+                    );
                 }
             },
-            .suffix => {
-                if (val != .string) return b.invalid("query: suffix takes a string");
+            .prefix, .not_prefix => {
+                if (val != .string) {
+                    return b.invalid(try b.arena.print("query: {t} takes a string", .{op}));
+                }
                 if (val.string.len == 0) {
-                    try out.print(" AND {s} IS NOT NULL", .{expr});
+                    try out.print(
+                        " AND {s} IS {s}NULL",
+                        .{ expr, if (op == .prefix) "NOT " else "" },
+                    );
+                } else {
+                    try b.bind(val);
+                    if (op == .prefix) {
+                        try out.print(" AND instr({s}, ?) = 1", .{expr});
+                    } else {
+                        try out.print(
+                            " AND ({s} IS NULL OR instr({s}, ?) <> 1)",
+                            .{ expr, expr },
+                        );
+                    }
+                }
+            },
+            .suffix, .not_suffix => {
+                if (val != .string) {
+                    return b.invalid(try b.arena.print("query: {t} takes a string", .{op}));
+                }
+                if (val.string.len == 0) {
+                    try out.print(
+                        " AND {s} IS {s}NULL",
+                        .{ expr, if (op == .suffix) "NOT " else "" },
+                    );
                 } else {
                     try b.bind(val);
                     try b.bind(val);
                     try b.bind(val);
-                    try out.print(
-                        " AND (length({s}) >= length(?) AND " ++
-                            "substr({s}, length({s}) - length(?) + 1) = ?)",
-                        .{ expr, expr, expr },
-                    );
+                    if (op == .suffix) {
+                        try out.print(
+                            " AND (length({s}) >= length(?) AND " ++
+                                "substr({s}, length({s}) - length(?) + 1) = ?)",
+                            .{ expr, expr, expr },
+                        );
+                    } else {
+                        try out.print(
+                            " AND ({s} IS NULL OR length({s}) < length(?) OR " ++
+                                "substr({s}, length({s}) - length(?) + 1) <> ?)",
+                            .{ expr, expr, expr, expr },
+                        );
+                    }
                 }
             },
             .in, .not_in => {
@@ -4022,6 +4089,13 @@ test "query_sql: gte, lte, one_of, any_of normalize cleanly and detect conflicti
     try testing.expectEqual(Query.Operator.le, SqlWhereOp.lte.to_operator());
     try testing.expectEqual(Query.Operator.in, SqlWhereOp.one_of.to_operator());
     try testing.expectEqual(Query.Operator.in, SqlWhereOp.any_of.to_operator());
+    try testing.expectEqual(Query.Operator.not_like, SqlWhereOp.not_like.to_operator());
+    try testing.expectEqual(Query.Operator.not_contains, SqlWhereOp.not_contains.to_operator());
+    try testing.expectEqual(Query.Operator.not_icontains, SqlWhereOp.not_icontains.to_operator());
+    try testing.expectEqual(Query.Operator.not_prefix, SqlWhereOp.not_prefix.to_operator());
+    try testing.expectEqual(Query.Operator.not_prefix, SqlWhereOp.not_starts_with.to_operator());
+    try testing.expectEqual(Query.Operator.not_suffix, SqlWhereOp.not_suffix.to_operator());
+    try testing.expectEqual(Query.Operator.not_suffix, SqlWhereOp.not_ends_with.to_operator());
 }
 
 test "query_sql: unified raw db schema=true, sql= read-only, write refusal, missing-mode" {
@@ -4130,6 +4204,10 @@ test "query_sql: unified raw db schema=true, sql= read-only, write refusal, miss
         .{ "{\"name\":{\"starts_with\":\"al\"}}", "alpha", "beta" },
         .{ "{\"name\":{\"ends_with\":\"eta\"}}", "beta", "alpha" },
         .{ "{\"name\":{\"eq\":[\"beta\"]}}", "beta", "alpha" },
+        .{ "{\"name\":{\"not_contains\":\"alp\"}}", "beta", "alpha" },
+        .{ "{\"name\":{\"not_prefix\":\"al\"}}", "beta", "alpha" },
+        .{ "{\"name\":{\"not_suffix\":\"eta\"}}", "alpha", "beta" },
+        .{ "{\"name\":{\"not_like\":\"%pha\"}}", "beta", "alpha" },
     };
     for (wheres) |case| {
         const res = try run_sql_query(place, io, arena, try arena.print(
@@ -4141,6 +4219,17 @@ test "query_sql: unified raw db schema=true, sql= read-only, write refusal, miss
         try testing.expect(std.mem.find(u8, res.text, case[1]) != null);
         try testing.expect(std.mem.find(u8, res.text, case[2]) == null);
     }
+    const cd_res = try run_sql_query(
+        place,
+        io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"items\"," ++
+            "\"agg\":{\"distinct_names\":\"count_distinct(name)\"}}",
+        .{},
+    );
+    errdefer std.debug.print("count_distinct: {s}\n", .{cd_res.text});
+    try testing.expect(!cd_res.failed);
+    try testing.expect(std.mem.find(u8, cd_res.text, "2") != null);
 
     // 5. Omitting from, schema=true, and sql returns a clear error naming all three.
     const missing_res = try run_sql_query(

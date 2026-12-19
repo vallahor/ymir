@@ -579,7 +579,8 @@ pub fn card(topic: Topic) Card {
             \\  filter(xs, pred) -> list
             \\    pred: {field=value} exact | {field={op=value}} | function(x, i) -> boolean |
             \\      a bare {op=value} on a string or a list of strings
-            \\    op: contains|prefix|starts_with|suffix|ends_with|match|ne|lt|le|lte|gt|ge|gte|not_in
+            \\    op: contains|not_contains|prefix|starts_with|not_prefix|not_starts_with|suffix|
+            \\      ends_with|not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|not_in
             \\      (match is a regex; unknown op throws)
             \\    1 value of a list: {field={["in"]={"a","b"}}} or one_of/any_of={"a","b"}
             \\    strings: filter(r.text, {match="fail|warn"}) | filter(names, {contains="TODO"})

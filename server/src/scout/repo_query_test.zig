@@ -2991,3 +2991,83 @@ test "repo_query: >64 files scan budget, like/any_of prefilter, all_paths, and F
     try std.testing.expect(over_res.failed);
     try std.testing.expect(std.mem.find(u8, over_res.text, "512") != null);
 }
+
+test "repo_query: calls derived leaf/receiver, flat negative ops, and count_distinct" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "pkg/a.zig",
+        \\pub fn work(ctx: anytype) void {
+        \\    ctx.refresh();
+        \\    if (!value.truthy(ctx)) ctx.refresh();
+        \\}
+        \\test "inline" {
+        \\    testing.expect(true);
+        \\}
+        \\
+        ,
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "pkg/b.zig",
+        \\pub fn other(probe: anytype) void {
+        \\    probe.ctx.refresh();
+        \\}
+        \\
+        ,
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "pkg/a_test.zig",
+        \\pub fn t(ctx: anytype) void {
+        \\    ctx.refresh();
+        \\    testing.expect(true);
+        \\}
+        \\
+        ,
+    );
+
+    // 1. Prod-only calls grouped by derived leaf with count_distinct(path).
+    const leaf_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"pkg\",\"where\":{" ++
+            "\"path\":{\"not_suffix\":\"_test.zig\"}," ++
+            "\"enclosing\":{\"not_prefix\":\"\\\"\"}" ++
+            "},\"group\":\"leaf\"," ++
+            "\"agg\":{\"calls\":\"count\",\"files\":\"count_distinct(path)\"}," ++
+            "\"order\":\"-calls\"}",
+        true,
+    );
+    try std.testing.expect(!leaf_res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        leaf_res.details_json,
+        .{},
+    );
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("refresh", rows[0].object.get("leaf").?.string);
+    try std.testing.expectEqual(@as(i64, 3), rows[0].object.get("calls").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), rows[0].object.get("files").?.integer);
+    try std.testing.expectEqualStrings("truthy", rows[1].object.get("leaf").?.string);
+
+    // 2. Derived receiver filter and select work cleanly.
+    const recv_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"pkg\",\"where\":{" ++
+            "\"receiver\":\"probe.ctx\",\"path\":{\"not_contains\":\"_test\"}" ++
+            "},\"select\":[\"callee\",\"leaf\",\"receiver\"]}",
+        true,
+    );
+    try std.testing.expect(!recv_res.failed);
+    try std.testing.expect(std.mem.find(u8, recv_res.text, "probe.ctx.refresh") != null);
+    try std.testing.expect(std.mem.find(u8, recv_res.text, "probe.ctx") != null);
+}

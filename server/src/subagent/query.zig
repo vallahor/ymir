@@ -866,13 +866,18 @@ pub const Operator = enum {
     ge,
     le,
     like,
+    not_like,
     in,
     not_in,
     null,
     contains,
+    not_contains,
     icontains,
+    not_icontains,
     prefix,
+    not_prefix,
     suffix,
+    not_suffix,
     between,
     any,
     not,
@@ -889,17 +894,24 @@ const InputOperator = enum {
     le,
     lte,
     like,
+    not_like,
     in,
     one_of,
     any_of,
     not_in,
     null,
     contains,
+    not_contains,
     icontains,
+    not_icontains,
     prefix,
     starts_with,
+    not_prefix,
+    not_starts_with,
     suffix,
     ends_with,
+    not_suffix,
+    not_ends_with,
     between,
     any,
     not,
@@ -913,13 +925,18 @@ const InputOperator = enum {
             .ge, .gte => .ge,
             .le, .lte => .le,
             .like => .like,
+            .not_like => .not_like,
             .in, .one_of, .any_of => .in,
             .not_in => .not_in,
             .null => .null,
             .contains => .contains,
+            .not_contains => .not_contains,
             .icontains => .icontains,
+            .not_icontains => .not_icontains,
             .prefix, .starts_with => .prefix,
+            .not_prefix, .not_starts_with => .not_prefix,
             .suffix, .ends_with => .suffix,
+            .not_suffix, .not_ends_with => .not_suffix,
             .between => .between,
             .any => .any,
             .not => .not,
@@ -934,6 +951,7 @@ fn parse_operator(key: []const u8) ?Operator {
 
 pub const AggFunc = enum {
     count,
+    count_distinct,
     sum,
     avg,
     min,
@@ -1613,70 +1631,111 @@ fn operator(
             try builder.where_value(ref, value.array.items[1], false);
             try out.print(" AND ({s} >= ? AND {s} <= ?)", .{ raw, raw });
         },
-        .like => {
+        .like, .not_like => {
             if (column.kind != .text) return builder.invalid(try arena.print(
-                "query: like is for text; {t}.{t} is {s}",
-                .{
-                    ref.owner, column.name, kind_text(column.kind),
-                },
+                "query: {t} is for text; {t}.{t} is {s}",
+                .{ op, ref.owner, column.name, kind_text(column.kind) },
             ));
             try builder.where_value(ref, value, true);
-            try out.print(" AND {s} LIKE ?", .{try ref.expression(arena, false)});
+            const expr = try ref.expression(arena, false);
+            if (op == .like) {
+                try out.print(" AND {s} LIKE ?", .{expr});
+            } else {
+                try out.print(" AND ({s} IS NULL OR {s} NOT LIKE ?)", .{ expr, expr });
+            }
         },
-        .contains => {
+        .contains, .not_contains => {
             if (column.kind != .text) return builder.invalid(try arena.print(
-                "query: contains is for text; {t}.{t} is {s}",
-                .{ ref.owner, column.name, kind_text(column.kind) },
+                "query: {t} is for text; {t}.{t} is {s}",
+                .{ op, ref.owner, column.name, kind_text(column.kind) },
             ));
-            if (value != .string) return builder.invalid("query: contains takes a string");
+            if (value != .string) {
+                return builder.invalid(try arena.print("query: {t} takes a string", .{op}));
+            }
             try builder.bind(value);
-            try out.print(" AND instr({s}, ?) > 0", .{try ref.expression(arena, false)});
+            const expr = try ref.expression(arena, false);
+            if (op == .contains) {
+                try out.print(" AND instr({s}, ?) > 0", .{expr});
+            } else {
+                try out.print(" AND ({s} IS NULL OR instr({s}, ?) = 0)", .{ expr, expr });
+            }
         },
-        .icontains => {
+        .icontains, .not_icontains => {
             if (column.kind != .text) return builder.invalid(try arena.print(
-                "query: icontains is for text; {t}.{t} is {s}",
-                .{ ref.owner, column.name, kind_text(column.kind) },
+                "query: {t} is for text; {t}.{t} is {s}",
+                .{ op, ref.owner, column.name, kind_text(column.kind) },
             ));
-            if (value != .string) return builder.invalid("query: icontains takes a string");
+            if (value != .string) {
+                return builder.invalid(try arena.print("query: {t} takes a string", .{op}));
+            }
             const lower = try std.ascii.allocLowerString(arena, value.string);
             const escaped = try escape_like(arena, lower);
             const pattern = try arena.print("%{s}%", .{escaped});
             try builder.bind(.{ .string = pattern });
-            try out.print(" AND lower({s}) LIKE ? ESCAPE '\\'", .{
-                try ref.expression(arena, false),
-            });
-        },
-        .prefix => {
-            if (column.kind != .text) return builder.invalid(try arena.print(
-                "query: prefix is for text; {t}.{t} is {s}",
-                .{ ref.owner, column.name, kind_text(column.kind) },
-            ));
-            if (value != .string) return builder.invalid("query: prefix takes a string");
-            if (value.string.len == 0) {
-                try out.print(" AND {s} IS NOT NULL", .{try ref.expression(arena, false)});
+            const expr = try ref.expression(arena, false);
+            if (op == .icontains) {
+                try out.print(" AND lower({s}) LIKE ? ESCAPE '\\'", .{expr});
             } else {
-                try builder.bind(value);
-                try out.print(" AND instr({s}, ?) = 1", .{try ref.expression(arena, false)});
+                try out.print(
+                    " AND ({s} IS NULL OR lower({s}) NOT LIKE ? ESCAPE '\\')",
+                    .{ expr, expr },
+                );
             }
         },
-        .suffix => {
+        .prefix, .not_prefix => {
             if (column.kind != .text) return builder.invalid(try arena.print(
-                "query: suffix is for text; {t}.{t} is {s}",
-                .{ ref.owner, column.name, kind_text(column.kind) },
+                "query: {t} is for text; {t}.{t} is {s}",
+                .{ op, ref.owner, column.name, kind_text(column.kind) },
             ));
-            if (value != .string) return builder.invalid("query: suffix takes a string");
+            if (value != .string) {
+                return builder.invalid(try arena.print("query: {t} takes a string", .{op}));
+            }
+            const expr = try ref.expression(arena, false);
             if (value.string.len == 0) {
-                try out.print(" AND {s} IS NOT NULL", .{try ref.expression(arena, false)});
-            } else {
-                const expr = try ref.expression(arena, false);
-                try builder.bind(value);
-                try builder.bind(value);
-                try builder.bind(value);
                 try out.print(
-                    " AND (length({s}) >= length(?) AND " ++
-                        "substr({s}, length({s}) - length(?) + 1) = ?)",
-                    .{ expr, expr, expr },
+                    " AND {s} IS {s}NULL",
+                    .{ expr, if (op == .prefix) "NOT " else "" },
                 );
+            } else {
+                try builder.bind(value);
+                if (op == .prefix) {
+                    try out.print(" AND instr({s}, ?) = 1", .{expr});
+                } else {
+                    try out.print(" AND ({s} IS NULL OR instr({s}, ?) <> 1)", .{ expr, expr });
+                }
+            }
+        },
+        .suffix, .not_suffix => {
+            if (column.kind != .text) return builder.invalid(try arena.print(
+                "query: {t} is for text; {t}.{t} is {s}",
+                .{ op, ref.owner, column.name, kind_text(column.kind) },
+            ));
+            if (value != .string) {
+                return builder.invalid(try arena.print("query: {t} takes a string", .{op}));
+            }
+            const expr = try ref.expression(arena, false);
+            if (value.string.len == 0) {
+                try out.print(
+                    " AND {s} IS {s}NULL",
+                    .{ expr, if (op == .suffix) "NOT " else "" },
+                );
+            } else {
+                try builder.bind(value);
+                try builder.bind(value);
+                try builder.bind(value);
+                if (op == .suffix) {
+                    try out.print(
+                        " AND (length({s}) >= length(?) AND " ++
+                            "substr({s}, length({s}) - length(?) + 1) = ?)",
+                        .{ expr, expr, expr },
+                    );
+                } else {
+                    try out.print(
+                        " AND ({s} IS NULL OR length({s}) < length(?) OR " ++
+                            "substr({s}, length({s}) - length(?) + 1) <> ?)",
+                        .{ expr, expr, expr, expr },
+                    );
+                }
             }
         },
         .in, .not_in => {
@@ -2000,8 +2059,14 @@ fn parse_agg_spec(
         },
         else => return builder.invalid("query: agg value must be a function table or string"),
     }
+    if (func != .count and (target.len == 0 or std.mem.eql(u8, target, "*"))) {
+        return builder.invalid(try arena.print(
+            "query: agg '{s}': {t} needs a column, as {{{t}=\"col\"}}",
+            .{ alias, func, func },
+        ));
+    }
     const func_sql = switch (func) {
-        .count => "COUNT",
+        .count, .count_distinct => "COUNT",
         .sum => "SUM",
         .avg => "AVG",
         .min => "MIN",
@@ -2012,7 +2077,10 @@ fn parse_agg_spec(
     else blk: {
         const ref = try builder.resolve(target);
         const col_expr = try ref.expression(arena, true);
-        break :blk try arena.print("{s}({s})", .{ func_sql, col_expr });
+        break :blk if (func == .count_distinct)
+            try arena.print("COUNT(DISTINCT {s})", .{col_expr})
+        else
+            try arena.print("{s}({s})", .{ func_sql, col_expr });
     };
     return .{ .alias = alias, .func = func, .expr_sql = expr_sql };
 }

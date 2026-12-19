@@ -14224,3 +14224,28 @@ test "codemode symbols: qid validation and Lua-level imports -> calls/callers ro
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"qid\":\"q_imp_1\"") != null);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\":\"*.zig\"") != null);
 }
+
+test "codemode filter: flat negative string ops work on tables and string lists" {
+    var r: Run = .init();
+    defer r.deinit();
+    const o = r.opts();
+    try r.go(
+        \\local xs = {
+        \\  { path = "src/a.zig", enclosing = "work" },
+        \\  { path = "src/top.zig" },
+        \\  { path = "src/a_test.zig", enclosing = "t" },
+        \\  { path = "vendor/b.zig", enclosing = "v" },
+        \\  { path = "src/skip_me.zig", enclosing = "\"inline\"" },
+        \\}
+        \\local kept = xs:filter({
+        \\  path = { not_suffix = "_test.zig", not_prefix = "vendor/", not_contains = "skip" },
+        \\  enclosing = { not_prefix = "\"" },
+        \\}):map("path"):join(",")
+        \\local strs = ({"a.zig", "a_test.zig", "vendor/b.zig"}):filter({
+        \\  not_suffix = "_test.zig", not_prefix = "vendor/"
+        \\}):join(",")
+        \\return kept .. "|" .. strs
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("src/a.zig,src/top.zig|a.zig", r.result.text);
+}

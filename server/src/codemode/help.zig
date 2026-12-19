@@ -358,8 +358,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
     .{ "filter", "filter(list|str, pred:table|string|function) -> list: the items (or lines " ++
         "of a string / text tool result) that a match pattern {k=v|op, ...} or operator table " ++
-        "{contains|prefix|starts_with|suffix|ends_with|match|ne|lt|le|lte|gt|ge|gte|in|one_of|" ++
-        "any_of|not_in=...} matches, that have a truthy field \"key\" (\"a.b\" is a nested " ++
+        "{contains|not_contains|prefix|starts_with|not_prefix|not_starts_with|suffix|ends_with|" ++
+        "not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|in|one_of|any_of|not_in=...} " ++
+        "matches, that have a truthy field \"key\" (\"a.b\" is a nested " ++
         "path), or that fn(item, i) accepts. Unknown ops throw. Pure; nil gives {}." },
     .{ "map", "map(list, key_or_fn:string|function) -> list: item[key] (\"a.b\" is a nested " ++
         "path) or fn(item, i) of each item; a nil result is left out. Pure; a nil list gives " ++
@@ -473,8 +474,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "defs={path,line,end_line,name,kind,enclosing,signature,text,body?}, " ++
         "refs={path,line,name,enclosing,kind,text}, " ++
         "callers={path,line,enclosing,callee,snippet}, " ++
-        "imports={path,line,target,kind,resolved_path}, " ++
-        "calls={path,line,callee,enclosing,text}. " ++
+        "imports={path,line,target,alias,kind,resolved_path}, " ++
+        "calls={path,line,callee,enclosing,text} (+ derived leaf,receiver). " ++
         "With kind=\"defs\" and body=true, returns numbered N#tag definition bodies " ++
         "ready for edit{}. " ++
         "Pipe r.qid into read{qid=r.qid} or edit{qid=r.qid, ...}." },

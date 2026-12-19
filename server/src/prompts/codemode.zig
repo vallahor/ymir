@@ -146,10 +146,11 @@ const FILES_WRITE =
     "edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
     "write{path, content|append}. Never guess unread lines.\n";
 const QUERY_LINE =
-    "  Query: files{}, symbols{}, db{} share QueryOpts (where?, select?, order?, limit?, offset?, " ++
-    "schema?, continue?, full?) -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
-    "contains|icontains|like|prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|" ++
-    "null|[\"not\"]=...}} (files: kind=\"dir\" lists folders; depth=1 lists direct entries; " ++
+    "  Query: files{}, symbols{}, db{} share QueryOpts (where?, select?, group?, agg?, order?, " ++
+    "limit?, offset?, schema?, continue?, full?) -> {rows,count,more,qid,text}. Filter ops: " ++
+    "where={col=val|{ne|contains|not_contains|icontains|like|not_like|prefix|not_prefix|" ++
+    "suffix|not_suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|null|[\"not\"]=...}} " ++
+    "(files: kind=\"dir\" lists folders; depth=1 lists direct entries; " ++
     "paths=d.qid lists their files). " ++
     "db{} entities: Files (json, jsonl, sections, zon, toml, csv, env), " ++
     "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
@@ -496,14 +497,16 @@ const LUA_LINE =
     "true), count(s, \"\\n\", true)). Full regex flags: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
 const CORE_QUERY =
-    "Shared QueryOpts (files, symbols, db; where?, select?, group?, order?, limit?, " ++
+    "Shared QueryOpts (files, symbols, db; where?, select?, group?, agg?, order?, limit?, " ++
     "offset?, schema?, continue?, full?) -> {rows,count,more,qid,text}:\n" ++
-    "  where: {col=v} | {col={op=v}} (ne|gt|lt|ge|le|like|contains|icontains|prefix|suffix|" ++
-    "not_in|null|between, [\"in\"]|one_of={...}; no match -- use contains/like; ANDed); " ++
-    "select={\"col\",...} REPLACES defaults; group=\"col\"; order=\"col\"|\"-col\"; " ++
+    "  where: {col=v} | {col={op=v}} (ne|gt|lt|ge|le|like|not_like|contains|not_contains|" ++
+    "icontains|prefix|not_prefix|suffix|not_suffix|not_in|null|between, [\"in\"]|one_of={...}; " ++
+    "no match -- use contains/not_suffix/like; ANDed); " ++
+    "select={\"col\",...} REPLACES defaults; group=\"col\"; " ++
+    "agg={calls=\"count\",files=\"count_distinct(path)\"}; order=\"col\"|\"-col\"; " ++
     "limit=N; offset=N; schema=true (call before unknown cols); continue=r.qid (next page); " ++
-    "full=true; guard empty with if r.rows[1] then ... or r:first(); " ++
-    "read hits: read{qid=r.qid}.\n" ++
+    "full=true (untruncated cols; still paginates -- check .more / raise limit); " ++
+    "guard empty with if r.rows[1] then ... or r:first(); read hits: read{qid=r.qid}.\n" ++
     "- files{path?=\".\", glob?, depth?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
     "recursive file/dir listing; depth=1 lists direct children; " ++
     "rows:{path,mtime,kind?,depth?,lang?,lines?,bytes?,ext?} (dir lacks lines/bytes).\n" ++
@@ -511,10 +514,10 @@ const CORE_QUERY =
     "name?|names?, body?, glob?, lang?, ...QueryOpts} -> {rows,count,more,qid,text}: " ++
     "AST symbol query (prefer over grep for known symbols; skips comment/string noise; " ++
     "body=true on defs returns N#tag bodies with fresh lines); defs:{path,line,end_line," ++
-    "name,kind,enclosing,signature,text,body?}, refs:{path,line,name,enclosing,kind,text}, " ++
-    "callers:{path,line,enclosing,callee,snippet}, imports:{path,line,target,kind," ++
-    "resolved_path}, calls:{path,line,callee,enclosing,text} " ++
-    "(name/names filters exact callee).\n" ++
+    "name,kind,enclosing,signature,text,body?} (kind: function|method|variable|test|...), " ++
+    "refs:{path,line,name,enclosing,kind,text}, callers:{path,line,enclosing,callee,snippet}, " ++
+    "imports:{path,line,target,alias,kind,resolved_path}, calls:{path,line,callee,enclosing," ++
+    "text} (+ derived leaf,receiver for where/group/select; name/names filters exact callee).\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, " ++
     "of?, ...QueryOpts} -> {rows,count,more,qid?,columns?,text}: SQLite & Ymir entities " ++
     "(of= scope). from= entities (sessions, runs, reports, handoffs, plans, backlog, lessons, " ++
@@ -564,9 +567,9 @@ const DIRECT_SHAPE =
     ":sort_by(...):take(10)`); free-function form (`map(xs, f)`) also works. Auto-unwrap xs: " ++
     "read{path} -> .lines, read{paths|qid|outline|symbol(s)} -> .items, grep/files/symbols/db/read{jsonl} " ++
     "-> .rows, string -> lines, try-fail -> {}. key_or_fn = \"field\" | \"a.b\" | fn(x, i).\n" ++
-    "  :filter(pred) -> list. pred: {k=v} | {k={op=v}} (ANDed; contains|prefix|starts_with|" ++
-    "suffix|ends_with|match|ne|lt|le|lte|gt|ge|gte|not_in, [\"in\"]|one_of|any_of={...}; " ++
-    "unknown op throws) | bare {op=v} on strings ({match=\"fail|warn\"}) | fn(x, i).\n" ++
+    "  :filter(pred) -> list. pred: {k=v} | {k={op=v}} (ANDed; contains|not_contains|prefix|" ++
+    "starts_with|not_prefix|suffix|ends_with|not_suffix|match|ne|lt|le|lte|gt|ge|gte|not_in, " ++
+    "[\"in\"]|one_of|any_of={...}; unknown op throws) | bare {op=v} on strings | fn(x, i).\n" ++
     "  :map(key_or_fn) -> list. :flat_map(key_or_fn?) -> spliced list (skips nil/{}/try-fail). " ++
     ":partition(pred?) -> {ok,err} (no pred: splits try() ok==false into err; with pred: matches " ++
     "into ok, rest into err). :or_else(val|fn) recovers nil/ok==false lazily (on " ++
@@ -589,9 +592,11 @@ const RECIPE_SYMBOLS =
     "- AST jump & callers: return { defs = symbols{path=\"src\", names={\"fn_a\",\"fn_b\"}, " ++
     "body=true}, callers = symbols{kind=\"callers\", names={\"fn_a\",\"fn_b\"}, path=\"src\"}:" ++
     "pick({\"enclosing\",\"snippet\"}) } -- prefer over grep for known symbol names.\n" ++
-    "- Repo usage: local imp = symbols{kind=\"imports\", path=\"src\", " ++
-    "where={target=\"core\"}}; return symbols{kind=\"calls\", qid=imp.qid, " ++
-    "group=\"callee\", order=\"-count\", limit=30}\n";
+    "- Repo usage (prod only): local imp = symbols{kind=\"imports\", path=\"src\", " ++
+    "where={target=\"core\", path={not_suffix=\"_test.zig\"}}}; return symbols{kind=\"calls\", " ++
+    "qid=imp.qid, where={path={not_suffix=\"_test.zig\"}, enclosing={not_prefix=\"\\\"\"}}, " ++
+    "group=\"callee\", agg={calls=\"count\", files=\"count_distinct(path)\"}, " ++
+    "order=\"-calls\", limit=30}\n";
 const RECIPE_QUERY =
     "- Query: return files{path=\"src\", glob=\"*.zig\", where={lines={gt=300}}, " ++
     "select={\"path\",\"lines\"}, order=\"-lines\", limit=10}\n";

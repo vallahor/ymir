@@ -411,10 +411,15 @@ pub fn predicate_arg(
 /// or directly on scalar/string lists (`filter(paths, {contains = "test"})`).
 const FilterOp = enum {
     contains,
+    not_contains,
     prefix,
     starts_with,
+    not_prefix,
+    not_starts_with,
     suffix,
     ends_with,
+    not_suffix,
+    not_ends_with,
     match,
     ne,
     lt,
@@ -430,7 +435,8 @@ const FilterOp = enum {
 };
 
 const FILTER_OP_LIST =
-    "contains, prefix, starts_with, suffix, ends_with, match, " ++
+    "contains, not_contains, prefix, starts_with, not_prefix, not_starts_with, " ++
+    "suffix, ends_with, not_suffix, not_ends_with, match, " ++
     "ne, lt, le, lte, gt, ge, gte, in, one_of, any_of, not_in";
 
 fn is_op_table(ev: *Eval, t: TableId) Error!bool {
@@ -514,8 +520,11 @@ const MatchOp = struct {
 
 pub const CompiledOp = union(enum) {
     contains: Value,
+    not_contains: Value,
     prefix: Value,
+    not_prefix: Value,
     suffix: Value,
+    not_suffix: Value,
     match: MatchOp,
     ne: Value,
     lt: Value,
@@ -603,8 +612,11 @@ fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
         const op = std.meta.stringToEnum(FilterOp, raw_name).?;
         const compiled: CompiledOp = switch (op) {
             .contains => .{ .contains = entry.v },
+            .not_contains => .{ .not_contains = entry.v },
             .prefix, .starts_with => .{ .prefix = entry.v },
+            .not_prefix, .not_starts_with => .{ .not_prefix = entry.v },
             .suffix, .ends_with => .{ .suffix = entry.v },
+            .not_suffix, .not_ends_with => .{ .not_suffix = entry.v },
             .match => .{ .match = .{ .pat = entry.v } },
             .ne => .{ .ne = entry.v },
             .lt => .{ .lt = entry.v },
@@ -736,10 +748,16 @@ fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
         const ok = switch (op.*) {
             .contains => |v| got.kind == .string and v.kind == .string and
                 fast_contains(value.as_str(&ev.o, got), value.as_str(&ev.o, v)),
+            .not_contains => |v| v.kind == .string and (got.kind != .string or
+                !fast_contains(value.as_str(&ev.o, got), value.as_str(&ev.o, v))),
             .prefix => |v| got.kind == .string and v.kind == .string and
                 std.mem.startsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v)),
+            .not_prefix => |v| v.kind == .string and (got.kind != .string or
+                !std.mem.startsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v))),
             .suffix => |v| got.kind == .string and v.kind == .string and
                 std.mem.endsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v)),
+            .not_suffix => |v| v.kind == .string and (got.kind != .string or
+                !std.mem.endsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v))),
             .match => |*m| blk: {
                 if (m.pat.kind != .string) {
                     return eval.throw_at_caller(ev, "filter: {match = ...} expects a string regex");
@@ -775,10 +793,16 @@ pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) E
     for (ops) |*op| {
         const ok = switch (op.*) {
             .contains => |v| v.kind == .string and fast_contains(line, value.as_str(&ev.o, v)),
+            .not_contains => |v| v.kind == .string and
+                !fast_contains(line, value.as_str(&ev.o, v)),
             .prefix => |v| v.kind == .string and
                 std.mem.startsWith(u8, line, value.as_str(&ev.o, v)),
+            .not_prefix => |v| v.kind == .string and
+                !std.mem.startsWith(u8, line, value.as_str(&ev.o, v)),
             .suffix => |v| v.kind == .string and
                 std.mem.endsWith(u8, line, value.as_str(&ev.o, v)),
+            .not_suffix => |v| v.kind == .string and
+                !std.mem.endsWith(u8, line, value.as_str(&ev.o, v)),
             .match => |*m| try eval_compiled_regex(ev, line, m),
             .ne => |v| !(v.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, v))),
             .lt => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) == .lt,

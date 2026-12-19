@@ -46,17 +46,24 @@ pub const WhereOp = enum {
     le,
     lte,
     like,
+    not_like,
     in,
     one_of,
     any_of,
     not_in,
     null,
     contains,
+    not_contains,
     icontains,
+    not_icontains,
     prefix,
     starts_with,
+    not_prefix,
+    not_starts_with,
     suffix,
     ends_with,
+    not_suffix,
+    not_ends_with,
     between,
     any,
     not,
@@ -66,6 +73,7 @@ pub const WhereOp = enum {
 
 pub const AggOp = enum {
     count,
+    count_distinct,
     sum,
     avg,
     min,
@@ -3095,6 +3103,11 @@ fn eval_op(
             const text = try cell.format_text(arena);
             break :blk sql_like(arg.string, text);
         },
+        .not_like => blk: {
+            if (arg != .string) break :blk true;
+            const text = try cell.format_text(arena);
+            break :blk !sql_like(arg.string, text);
+        },
         .in, .one_of, .any_of => blk: {
             if (arg != .array) break :blk false;
             for (arg.array.items) |item| {
@@ -3119,20 +3132,40 @@ fn eval_op(
             const text = try cell.format_text(arena);
             break :blk std.mem.find(u8, text, arg.string) != null;
         },
+        .not_contains => blk: {
+            if (arg != .string) break :blk true;
+            const text = try cell.format_text(arena);
+            break :blk std.mem.find(u8, text, arg.string) == null;
+        },
         .icontains => blk: {
             if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
             break :blk contains_ci(text, arg.string);
+        },
+        .not_icontains => blk: {
+            if (arg != .string) break :blk true;
+            const text = try cell.format_text(arena);
+            break :blk !contains_ci(text, arg.string);
         },
         .prefix, .starts_with => blk: {
             if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
             break :blk std.mem.startsWith(u8, text, arg.string);
         },
+        .not_prefix, .not_starts_with => blk: {
+            if (arg != .string) break :blk true;
+            const text = try cell.format_text(arena);
+            break :blk !std.mem.startsWith(u8, text, arg.string);
+        },
         .suffix, .ends_with => blk: {
             if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
             break :blk std.mem.endsWith(u8, text, arg.string);
+        },
+        .not_suffix, .not_ends_with => blk: {
+            if (arg != .string) break :blk true;
+            const text = try cell.format_text(arena);
+            break :blk !std.mem.endsWith(u8, text, arg.string);
         },
         .between => blk: {
             if (arg != .array or arg.array.items.len != 2) break :blk false;
@@ -3902,7 +3935,7 @@ fn apply_group_agg(
             try r.put(arena, gc, b.key_cells[i]);
         }
         for (specs.items) |sp| {
-            const val = compute_agg(sp, b.members.items);
+            const val = try compute_agg(arena, sp, b.members.items);
             try r.put(arena, sp.alias, val);
         }
         try out.append(arena, r);
@@ -3910,7 +3943,11 @@ fn apply_group_agg(
     return out.items;
 }
 
-fn compute_agg(spec: AggSpec, members: []const Row) CellValue {
+fn compute_agg(
+    arena: Allocator,
+    spec: AggSpec,
+    members: []const Row,
+) Allocator.Error!CellValue {
     switch (spec.op) {
         .count => {
             if (spec.field.len == 0 or (spec.field.len == 1 and spec.field[0] == '*')) {
@@ -3922,6 +3959,16 @@ fn compute_agg(spec: AggSpec, members: []const Row) CellValue {
                 if (c != .null) n += 1;
             }
             return .{ .int = n };
+        },
+        .count_distinct => {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            for (members) |m| {
+                const c = row_cell(m, spec.field);
+                if (c == .null) continue;
+                const txt = try c.format_text(arena);
+                try seen.put(arena, txt, {});
+            }
+            return .{ .int = @intCast(seen.count()) };
         },
         .sum => {
             var total: f64 = 0;
@@ -4702,7 +4749,7 @@ pub fn entity_columns(entity: RepoEntity) []const []const u8 {
             "path", "line",      "end_line",  "name",
             "kind", "enclosing", "signature", "text",
         },
-        .calls => &.{ "path", "line", "callee", "enclosing", "text" },
+        .calls => &CALLS_COLUMNS,
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
         .comments => &.{ "path", "line", "text", "enclosing", "kind" },
         .imports => &.{ "path", "line", "target", "alias", "text" },
@@ -4715,6 +4762,12 @@ pub fn entity_columns(entity: RepoEntity) []const []const u8 {
     };
 }
 
+/// `leaf` and `receiver` are derived on demand from `callee` so default `from="calls"` columns
+/// stay compact while `where={leaf=...}`, `group="leaf"`, and `select` can query them directly.
+const CALLS_COLUMNS = [_][]const u8{
+    "path", "line", "callee", "enclosing", "text", "leaf", "receiver",
+};
+
 /// `target` and `name` are last: `target` is computed only when named, and `name` (basename of
 /// `path`) is derived on demand so default `from="files"` columns stay compact.
 const FILES_COLUMNS = [_][]const u8{
@@ -4722,12 +4775,30 @@ const FILES_COLUMNS = [_][]const u8{
     "mtime", "kind", "ignored", "tree_size", "depth", "target",
     "name",
 };
-/// The columns a query with no rows and no `select` shows; `target` and `name` are omitted.
+/// The columns a query with no rows and no `select` shows; derived trailing cols are omitted.
 fn default_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
         .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 2],
+        .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 2],
         else => entity_columns(entity),
     };
+}
+
+const CalleeParts = struct {
+    receiver: []const u8,
+    leaf: []const u8,
+};
+
+fn split_callee_parts(callee: []const u8) CalleeParts {
+    const dot = std.mem.findScalarLast(u8, callee, '.');
+    const colons = std.mem.findLast(u8, callee, "::");
+    if (dot != null and (colons == null or dot.? > colons.? + 1)) {
+        return .{ .receiver = callee[0..dot.?], .leaf = callee[dot.? + 1 ..] };
+    }
+    if (colons) |pos| {
+        return .{ .receiver = callee[0..pos], .leaf = callee[pos + 2 ..] };
+    }
+    return .{ .receiver = "", .leaf = callee };
 }
 
 fn file_basename(path: []const u8) []const u8 {
@@ -4740,6 +4811,12 @@ fn row_cell(row: Row, key: []const u8) CellValue {
     if (row.get(key)) |v| return v;
     if (std.mem.eql(u8, key, "kind")) {
         if (row.get("node_kind")) |v| return v;
+    }
+    if (std.mem.eql(u8, key, "leaf") or std.mem.eql(u8, key, "receiver")) {
+        if (row.get("callee")) |cv| if (cv == .string) {
+            const parts = split_callee_parts(cv.string);
+            return .{ .string = if (key[0] == 'l') parts.leaf else parts.receiver };
+        };
     }
     if (std.mem.eql(u8, key, "name")) {
         if (row.get("path")) |pv| if (pv == .string) {
@@ -5213,7 +5290,17 @@ fn collect_search_terms(
                         while (oit.next()) |oentry| {
                             if (std.meta.stringToEnum(WhereOp, oentry.key_ptr.*)) |op_tag| {
                                 switch (op_tag) {
-                                    .ne, .not_in, .not => continue,
+                                    .ne,
+                                    .not_in,
+                                    .not,
+                                    .not_like,
+                                    .not_contains,
+                                    .not_icontains,
+                                    .not_prefix,
+                                    .not_starts_with,
+                                    .not_suffix,
+                                    .not_ends_with,
+                                    => continue,
                                     else => {},
                                 }
                             }
@@ -6421,7 +6508,17 @@ fn append_where_value_terms(
             while (oit.next()) |oentry| {
                 if (std.meta.stringToEnum(WhereOp, oentry.key_ptr.*)) |op_tag| {
                     switch (op_tag) {
-                        .ne, .not_in, .not => continue,
+                        .ne,
+                        .not_in,
+                        .not,
+                        .not_like,
+                        .not_contains,
+                        .not_icontains,
+                        .not_prefix,
+                        .not_starts_with,
+                        .not_suffix,
+                        .not_ends_with,
+                        => continue,
                         else => {},
                     }
                 }

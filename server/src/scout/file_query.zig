@@ -44,16 +44,23 @@ pub const WhereOp = enum {
     any_of,
     not_in,
     contains,
+    not_contains,
     /// `contains` with ASCII case folded, as SQL `icontains`.
     icontains,
+    not_icontains,
     starts_with,
     /// `starts_with`, by the name the SQL entities use.
     prefix,
+    not_starts_with,
+    not_prefix,
     ends_with,
     /// `ends_with`, by the name the SQL entities use.
     suffix,
+    not_ends_with,
+    not_suffix,
     /// A pattern where `%` is any text and `_` is one byte (`like_match`).
     like,
+    not_like,
     gt,
     ge,
     gte,
@@ -66,6 +73,7 @@ pub const WhereOp = enum {
 /// Closed set of aggregation operators.
 pub const AggOp = enum {
     count,
+    count_distinct,
     sum,
     min,
     max,
@@ -2379,6 +2387,15 @@ fn find_unknown_operator(where_obj: std.json.ObjectMap) ?OperatorFault {
     return null;
 }
 
+/// Fast pre-filter for callers that populate `raw_rows` before `run_pipeline`.
+/// Returns `true` when `where_val` is absent, malformed, or uses an unknown operator so
+/// `run_pipeline` still reports the exact validation error.
+pub fn matches_where_precheck(row: Row, where_val: ?JsonValue) bool {
+    const w = where_val orelse return true;
+    if (w != .object) return true;
+    return eval_where(row, w.object) catch true;
+}
+
 fn eval_where(row: Row, where_obj: std.json.ObjectMap) WhereError!bool {
     var it = where_obj.iterator();
     while (it.next()) |entry| {
@@ -2389,7 +2406,6 @@ fn eval_where(row: Row, where_obj: std.json.ObjectMap) WhereError!bool {
     }
     return true;
 }
-
 fn has_single_segment_key_eq(where_obj: std.json.ObjectMap) bool {
     const kv = where_obj.get("key") orelse return false;
     if (kv != .string or kv.string.len == 0) return false;
@@ -2455,25 +2471,50 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.mem.find(u8, s, val.string) != null;
         },
+        .not_contains => blk: {
+            if (val != .string) break :blk true;
+            const s = cell_as_str(cell) orelse break :blk true;
+            break :blk std.mem.find(u8, s, val.string) == null;
+        },
         .icontains => blk: {
             if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.ascii.findIgnoreCase(s, val.string) != null;
+        },
+        .not_icontains => blk: {
+            if (val != .string) break :blk true;
+            const s = cell_as_str(cell) orelse break :blk true;
+            break :blk std.ascii.findIgnoreCase(s, val.string) == null;
         },
         .starts_with, .prefix => blk: {
             if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.mem.startsWith(u8, s, val.string);
         },
+        .not_starts_with, .not_prefix => blk: {
+            if (val != .string) break :blk true;
+            const s = cell_as_str(cell) orelse break :blk true;
+            break :blk !std.mem.startsWith(u8, s, val.string);
+        },
         .ends_with, .suffix => blk: {
             if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.mem.endsWith(u8, s, val.string);
         },
+        .not_ends_with, .not_suffix => blk: {
+            if (val != .string) break :blk true;
+            const s = cell_as_str(cell) orelse break :blk true;
+            break :blk !std.mem.endsWith(u8, s, val.string);
+        },
         .like => blk: {
             if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk like_match(val.string, s);
+        },
+        .not_like => blk: {
+            if (val != .string) break :blk true;
+            const s = cell_as_str(cell) orelse break :blk true;
+            break :blk !like_match(val.string, s);
         },
         .gt => (compare_cell_json(cell, val) orelse return false) == .gt,
         .ge, .gte => blk: {
@@ -2777,7 +2818,7 @@ fn apply_group_agg(
     if (buckets.count() == 0 and group_cols.len == 0) {
         var r: Row = .empty;
         for (specs.items) |sp| {
-            try r.put(arena, sp.out_name, compute_agg(sp, &.{}));
+            try r.put(arena, sp.out_name, try compute_agg(arena, sp, &.{}));
         }
         try out_rows.append(arena, r);
         return .{ .rows = out_rows.items, .columns = cols.items };
@@ -2791,7 +2832,7 @@ fn apply_group_agg(
             try out_row.put(arena, gc, members[0].get(gc) orelse .null);
         }
         for (specs.items) |sp| {
-            try out_row.put(arena, sp.out_name, compute_agg(sp, members));
+            try out_row.put(arena, sp.out_name, try compute_agg(arena, sp, members));
         }
         try out_rows.append(arena, out_row);
     }
@@ -2799,7 +2840,11 @@ fn apply_group_agg(
     return .{ .rows = out_rows.items, .columns = cols.items };
 }
 
-fn compute_agg(spec: AggSpec, members: []const Row) CellValue {
+fn compute_agg(
+    arena: Allocator,
+    spec: AggSpec,
+    members: []const Row,
+) Allocator.Error!CellValue {
     return switch (spec.op) {
         .count => blk: {
             if (spec.field.len == 0 or std.mem.eql(u8, spec.field, "*")) {
@@ -2811,6 +2856,16 @@ fn compute_agg(spec: AggSpec, members: []const Row) CellValue {
                 if (c != .null) n += 1;
             }
             break :blk .{ .int = n };
+        },
+        .count_distinct => blk: {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            for (members) |m| {
+                const c = m.get(spec.field) orelse .null;
+                if (c == .null) continue;
+                const txt = try c.format_text(arena);
+                try seen.put(arena, txt, {});
+            }
+            break :blk .{ .int = @intCast(seen.count()) };
         },
         .sum => blk: {
             var total: f64 = 0;

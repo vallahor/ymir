@@ -119,15 +119,39 @@ return {
 }
 ```
 
-Whole-repo module usage exploration (`symbols{kind="imports"}` -> `symbols{kind="calls", qid=...}`):
+Whole-repo module usage exploration (prod-only, with `alias`, `leaf`/`receiver`, `not_suffix`,
+and distinct file counts):
 
 ```lua
-local imp = symbols{kind="imports", path="src", where={target="core"}}
+local imp = symbols{
+  kind="imports", path="src",
+  where={
+    resolved_path={contains="src/core/"},
+    path={not_prefix="src/core/", not_suffix="_test.zig"},
+  },
+  limit=500,
+}
 return {
-  top_calls = symbols{kind="calls", qid=imp.qid, group="callee", order="-count", limit=30},
-  top_imports = symbols{kind="imports", path="src"}:count_by("target", 15),
+  aliases = imp.rows:pick({"path", "alias", "resolved_path"}):take(20),
+  top_calls = symbols{
+    kind="calls", qid=imp.qid,
+    where={path={not_suffix="_test.zig"}, enclosing={not_prefix="\""}},
+    group="leaf",
+    agg={calls="count", files="count_distinct(path)"},
+    order="-calls", limit=30,
+  },
 }
 ```
+
+Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
+- Use `not_suffix` / `not_prefix` / `not_contains` / `not_like` in `where` (and `:filter`)
+  instead of RE2 lookaround `^(?!...)`.
+- Exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
+- `defs.kind` values are `function`, `method`, `variable`, `test` (not `"fn"`).
+- `full=true` disables column truncation, not row pagination: check `.more` and raise `limit`
+  (or page with `continue=r.qid`).
+- Always guard `paths` (`#ps > 0`) before `symbols{paths=ps}` and never `read{}` hundreds of
+  files into Lua memory.
 
 ### CM3. Read a definition whole, or read <=800L files whole once
 

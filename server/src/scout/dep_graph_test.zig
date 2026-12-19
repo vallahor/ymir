@@ -412,3 +412,66 @@ test "dep_graph: glob, lang, full, and imports target prefilter" {
     try testing.expectEqual(@as(usize, 1), py_res.total);
     try testing.expectEqualStrings("src/b.py", py_res.rows[0].get("path").?.string);
 }
+
+test "dep_graph: imports exposes alias, flat negative ops, count_distinct, and scans >512 files" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "a_pad");
+    try tmp.dir.createDirPath(io, "z_mod");
+    try tmp.dir.createDirPath(io, "z_use");
+    // Write 520 padding files alphabetically before z_use/ so default 512 cap would miss z_use/.
+    var i: usize = 0;
+    while (i < 520) : (i += 1) {
+        const sub = try std.fmt.allocPrint(arena, "a_pad/f_{d:0>3}.zig", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "pub fn n() void {}\n" });
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "z_mod/target.zig",
+        .data = "pub fn run() void {}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "z_use/prod.zig",
+        .data = "const lua_t = @import(\"../z_mod/target.zig\");\n" ++
+            "pub fn go() void { lua_t.run(); }\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "z_use/prod_test.zig",
+        .data = "const t = @import(\"../z_mod/target.zig\");\ntest \"t\" { t.run(); }\n",
+    });
+
+    // 1. where on resolved_path scans past 512 files, excludes *_test.zig, and exposes alias.
+    const imp_req = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"from\":\"imports\",\"path\":\".\",\"where\":{" ++
+            "\"resolved_path\":{\"contains\":\"z_mod/target.zig\"}," ++
+            "\"path\":{\"not_suffix\":\"_test.zig\",\"not_prefix\":\"z_mod/\"}" ++
+            "},\"limit\":50}",
+        .{},
+    );
+    const imp_res = try dep_graph.execute_json(io, arena, tmp.dir, imp_req, .{});
+    try testing.expect(!imp_res.failed);
+    try testing.expectEqual(@as(usize, 1), imp_res.total);
+    try testing.expectEqualStrings("z_use/prod.zig", imp_res.rows[0].get("path").?.string);
+    try testing.expectEqualStrings("lua_t", imp_res.rows[0].get("alias").?.string);
+
+    // 2. group + count_distinct(path) works on imports.
+    const agg_req = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"from\":\"imports\",\"path\":\"z_use\",\"group\":\"resolved_path\"," ++
+            "\"agg\":{\"edges\":\"count\",\"files\":\"count_distinct(path)\"}}",
+        .{},
+    );
+    const agg_res = try dep_graph.execute_json(io, arena, tmp.dir, agg_req, .{});
+    try testing.expect(!agg_res.failed);
+    try testing.expectEqual(@as(usize, 1), agg_res.rows.len);
+    try testing.expectEqual(@as(i64, 2), agg_res.rows[0].get("edges").?.int);
+    try testing.expectEqual(@as(i64, 2), agg_res.rows[0].get("files").?.int);
+}

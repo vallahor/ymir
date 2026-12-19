@@ -697,3 +697,94 @@ test "universal: classify_ref keeps C++ out-of-line qualified method definitions
     try std.testing.expectEqual(@as(usize, 1), baz_calls);
     try std.testing.expectEqual(@as(usize, 0), scope_defs);
 }
+
+test "universal: extract_calls strips unary operators and keywords from callee" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\pub fn check_all(v: anytype) !bool {
+        \\    if (!value.truthy(v)) return false;
+        \\    const ok = !std.mem.eql(u8, "a", "b");
+        \\    const x = try foo.bar(v);
+        \\    const p = &baz();
+        \\    _ = comptime make();
+        \\    return ok and x and p != null;
+        \\}
+    ;
+    const tree = universal.parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{
+        .{ .name = "check_all", .kind = .function, .first = 1, .last = 8 },
+    };
+    const calls = try universal.extract_calls(arena, "src/check.zig", src, tree, &defs);
+    var saw_truthy = false;
+    var saw_eql = false;
+    var saw_bar = false;
+    var saw_baz = false;
+    var saw_make = false;
+    for (calls) |c| {
+        try std.testing.expect(!std.mem.startsWith(u8, c.callee, "!"));
+        try std.testing.expect(!std.mem.startsWith(u8, c.callee, "&"));
+        try std.testing.expect(!std.mem.startsWith(u8, c.callee, "try "));
+        if (std.mem.eql(u8, c.callee, "value.truthy")) saw_truthy = true;
+        if (std.mem.eql(u8, c.callee, "std.mem.eql")) saw_eql = true;
+        if (std.mem.eql(u8, c.callee, "foo.bar")) saw_bar = true;
+        if (std.mem.eql(u8, c.callee, "baz")) saw_baz = true;
+        if (std.mem.eql(u8, c.callee, "make")) saw_make = true;
+    }
+    try std.testing.expect(saw_truthy);
+    try std.testing.expect(saw_eql);
+    try std.testing.expect(saw_bar);
+    try std.testing.expect(saw_baz);
+    try std.testing.expect(saw_make);
+}
+
+test "universal: extract_calls preserves keyword-named identifiers and member receivers" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const go_src =
+        \\package p
+        \\func f() {
+        \\    try_foo()
+        \\    try()
+        \\    try.run()
+        \\    catch.handle()
+        \\    await.poll()
+        \\    comptime.eval()
+        \\}
+    ;
+    const tree = universal.parse_tree(.go, go_src) orelse
+        return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{
+        .{ .name = "f", .kind = .function, .first = 2, .last = 9 },
+    };
+    const calls = try universal.extract_calls(arena, "src/f.go", go_src, tree, &defs);
+    var saw_try_foo = false;
+    var saw_try_bare = false;
+    var saw_try_run = false;
+    var saw_catch_handle = false;
+    var saw_await_poll = false;
+    var saw_comptime_eval = false;
+    for (calls) |c| {
+        try std.testing.expect(!std.mem.startsWith(u8, c.callee, "."));
+        if (std.mem.eql(u8, c.callee, "try_foo")) saw_try_foo = true;
+        if (std.mem.eql(u8, c.callee, "try")) saw_try_bare = true;
+        if (std.mem.eql(u8, c.callee, "try.run")) saw_try_run = true;
+        if (std.mem.eql(u8, c.callee, "catch.handle")) saw_catch_handle = true;
+        if (std.mem.eql(u8, c.callee, "await.poll")) saw_await_poll = true;
+        if (std.mem.eql(u8, c.callee, "comptime.eval")) saw_comptime_eval = true;
+    }
+    try std.testing.expect(saw_try_foo);
+    try std.testing.expect(saw_try_bare);
+    try std.testing.expect(saw_try_run);
+    try std.testing.expect(saw_catch_handle);
+    try std.testing.expect(saw_await_poll);
+    try std.testing.expect(saw_comptime_eval);
+}
