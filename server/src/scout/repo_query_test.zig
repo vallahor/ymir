@@ -3184,3 +3184,106 @@ test "repo_query: comma-separated group and empty paths error clarity" {
     try std.testing.expect(empty_paths.failed);
     try std.testing.expect(std.mem.find(u8, empty_paths.text, "got 0") != null);
 }
+
+test "repo_query: calls receiver/leaf prefilter, non-code txt skip, array not_prefix, and negated glob" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/app/view.zig",
+        \\const titan = @import("titan");
+        \\pub fn draw() void {
+        \\    titan.label("ok");
+        \\    titan.Button.draw();
+        \\}
+        \\
+        ,
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/app/view_test.zig",
+        \\const titan = @import("titan");
+        \\test "draw" {
+        \\    titan.label("test");
+        \\}
+        \\
+        ,
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/gui/main.zig",
+        \\const titan = @import("titan");
+        \\pub fn run() void {
+        \\    titan.spacer();
+        \\}
+        \\
+        ,
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "server/unrelated.zig",
+        \\pub fn work() void {
+        \\    helper();
+        \\}
+        \\
+        ,
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/app/testdata/frame_pixels.txt",
+        \\draw_pixel(1, 2)
+        \\
+        ,
+    );
+
+    // 1. receiver prefilter skips server/unrelated.zig and skips .txt testdata fallback.
+    const recv_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"where\":{\"receiver\":\"titan\"},\"group\":\"callee\"," ++
+            "\"agg\":{\"calls\":\"count\"},\"order\":\"-calls\"}",
+        true,
+    );
+    try std.testing.expect(!recv_res.failed);
+    const recv_json = try std.json.parseFromSliceLeaky(JsonValue, arena, recv_res.details_json, .{});
+    try std.testing.expect(recv_json.object.get("files_skipped_prefilter").?.integer >= 1);
+    try std.testing.expectEqual(@as(i64, 0), recv_json.object.get("fallback_files").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), recv_json.object.get("rows").?.array.items.len);
+
+    // 2. receiver prefix matches both `titan` and `titan.Button`, and glob excludes `_test.zig`.
+    const pref_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"ui\",\"glob\":\"*.zig,!*_test.zig\"," ++
+            "\"where\":{\"receiver\":{\"prefix\":\"titan\"}},\"group\":\"callee\"," ++
+            "\"agg\":{\"calls\":\"count\"},\"order\":\"callee\"}",
+        true,
+    );
+    try std.testing.expect(!pref_res.failed);
+    const pref_json = try std.json.parseFromSliceLeaky(JsonValue, arena, pref_res.details_json, .{});
+    const pref_rows = pref_json.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), pref_rows.len);
+    try std.testing.expectEqualStrings("titan.Button.draw", pref_rows[0].object.get("callee").?.string);
+    try std.testing.expectEqualStrings("titan.label", pref_rows[1].object.get("callee").?.string);
+    try std.testing.expectEqual(@as(i64, 1), pref_rows[1].object.get("calls").?.integer);
+    try std.testing.expectEqualStrings("titan.spacer", pref_rows[2].object.get("callee").?.string);
+
+    // 3. Array not_prefix excludes multiple directory prefixes in one predicate.
+    const arr_res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"where\":{\"callee\":{\"prefix\":\"titan.\"}," ++
+            "\"path\":{\"not_prefix\":[\"ui/app/\",\"server/\"]}},\"group\":\"callee\"," ++
+            "\"agg\":{\"calls\":\"count\"}}",
+        true,
+    );
+    try std.testing.expect(!arr_res.failed);
+    const arr_json = try std.json.parseFromSliceLeaky(JsonValue, arena, arr_res.details_json, .{});
+    const arr_rows = arr_json.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), arr_rows.len);
+    try std.testing.expectEqualStrings("titan.spacer", arr_rows[0].object.get("callee").?.string);
+}

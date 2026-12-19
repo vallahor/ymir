@@ -152,30 +152,108 @@ const NODES_FILTERED_MAX: u32 = 2_000_000;
 const ROWS_PER_FILE_MAX: u32 = 4096;
 const RECURSION_MAX: u32 = 64;
 
+/// Receiver and leaf parts split from a qualified callee (`a.b.c` -> `a.b` + `c`, `ns::fn` -> `ns` + `fn`).
+pub const CalleeParts = struct {
+    receiver: []const u8,
+    leaf: []const u8,
+};
+
+pub fn split_callee_parts(callee: []const u8) CalleeParts {
+    const dot = std.mem.findScalarLast(u8, callee, '.');
+    const colons = std.mem.findLast(u8, callee, "::");
+    if (dot != null and (colons == null or dot.? > colons.? + 1)) {
+        return .{ .receiver = callee[0..dot.?], .leaf = callee[dot.? + 1 ..] };
+    }
+    if (colons) |pos| {
+        return .{ .receiver = callee[0..pos], .leaf = callee[pos + 2 ..] };
+    }
+    return .{ .receiver = "", .leaf = callee };
+}
+
 /// Optional pushdown filter for `extract_refs_filtered` / `extract_calls_filtered`.
 /// Filtering before `rows.append` avoids saturating `ROWS_PER_FILE_MAX` on unrelated
 /// identifiers in large files.
 pub const NameFilter = struct {
     names: []const []const u8 = &.{},
+    prefixes: []const []const u8 = &.{},
+    receivers: []const []const u8 = &.{},
+    receiver_prefixes: []const []const u8 = &.{},
+    leaves: []const []const u8 = &.{},
     /// When true, `mod.foo` and `ns::foo` also match a plain wanted name `foo`.
     suffix_match: bool = false,
 
     pub fn active(self: NameFilter) bool {
-        return self.names.len > 0;
+        return self.names.len > 0 or
+            self.prefixes.len > 0 or
+            self.receivers.len > 0 or
+            self.receiver_prefixes.len > 0 or
+            self.leaves.len > 0;
     }
 
     pub fn matches(self: NameFilter, candidate: []const u8) bool {
-        if (self.names.len == 0) return true;
-        for (self.names) |wanted| {
-            if (std.mem.eql(u8, candidate, wanted)) return true;
-            if (self.suffix_match and std.mem.findAny(u8, wanted, ".:") == null and
-                candidate.len > wanted.len and std.mem.endsWith(u8, candidate, wanted))
-            {
-                const sep = candidate[candidate.len - wanted.len - 1];
-                if (sep == '.' or sep == ':') return true;
+        if (self.names.len > 0) {
+            var ok = false;
+            for (self.names) |wanted| {
+                if (std.mem.eql(u8, candidate, wanted)) {
+                    ok = true;
+                    break;
+                }
+                if (self.suffix_match and std.mem.findAny(u8, wanted, ".:") == null and
+                    candidate.len > wanted.len and std.mem.endsWith(u8, candidate, wanted))
+                {
+                    const sep = candidate[candidate.len - wanted.len - 1];
+                    if (sep == '.' or sep == ':') {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if (!ok) return false;
+        }
+        if (self.prefixes.len > 0) {
+            var ok = false;
+            for (self.prefixes) |pref| {
+                if (std.mem.startsWith(u8, candidate, pref)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) return false;
+        }
+        if (self.receivers.len > 0 or self.receiver_prefixes.len > 0 or self.leaves.len > 0) {
+            const parts = split_callee_parts(candidate);
+            if (self.receivers.len > 0) {
+                var ok = false;
+                for (self.receivers) |r| {
+                    if (std.mem.eql(u8, parts.receiver, r)) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) return false;
+            }
+            if (self.receiver_prefixes.len > 0) {
+                var ok = false;
+                for (self.receiver_prefixes) |rp| {
+                    if (std.mem.startsWith(u8, parts.receiver, rp)) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) return false;
+            }
+            if (self.leaves.len > 0) {
+                var ok = false;
+                for (self.leaves) |l| {
+                    if (std.mem.eql(u8, parts.leaf, l)) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) return false;
             }
         }
-        return false;
+        return true;
     }
 };
 
@@ -1918,25 +1996,34 @@ fn first_string_child(
 const ZIG_ALIAS_NODES = std.StaticStringMap(enum {
     variable_declaration,
     identifier,
+    stop,
 }).initComptime(.{
     .{ "variable_declaration", .variable_declaration },
     .{ "identifier", .identifier },
+    .{ "call_expression", .stop },
+    .{ "arguments", .stop },
+    .{ "parameter", .stop },
+    .{ "function_declaration", .stop },
 });
 
 fn zig_import_alias(node: ts.Node, source: []const u8) []const u8 {
     var cur = ts.ts_node_parent(node);
     var depth: u32 = 0;
     while (!ts.ts_node_is_null(cur) and depth < 4) : (depth += 1) {
-        if (ZIG_ALIAS_NODES.get(ts.kind(cur)) == .variable_declaration) {
-            const count = ts.ts_node_named_child_count(cur);
-            for (0..count) |i| {
-                const ch = ts.ts_node_named_child(cur, @intCast(i));
-                if (ZIG_ALIAS_NODES.get(ts.kind(ch)) == .identifier) {
-                    return ts.text(ch, source);
+        if (ZIG_ALIAS_NODES.get(ts.kind(cur))) |kind| switch (kind) {
+            .stop => return "",
+            .variable_declaration => {
+                const count = ts.ts_node_named_child_count(cur);
+                for (0..count) |i| {
+                    const ch = ts.ts_node_named_child(cur, @intCast(i));
+                    if (ZIG_ALIAS_NODES.get(ts.kind(ch)) == .identifier) {
+                        return ts.text(ch, source);
+                    }
                 }
-            }
-            return "";
-        }
+                return "";
+            },
+            .identifier => {},
+        };
         cur = ts.ts_node_parent(cur);
     }
     return "";
@@ -3346,4 +3433,29 @@ test "universal: filtered refs/calls extraction finds symbols past ROWS_PER_FILE
         .{ .names = &.{"tail_target"} },
     );
     try testing.expectEqual(@as(usize, 2), fb_refs.len);
+}
+
+test "universal: zig_import_alias ignores call expressions around @import" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\const titan = @import("titan");
+        \\const markdown = @import("titan").markdown;
+        \\pub fn clip(s: []const u8) []const u8 {
+        \\    const clipped = @import("titan").markdown.clip_utf8(s, 8);
+        \\    return clipped;
+        \\}
+        \\
+    ;
+    const tree = parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const rows = try extract_imports(arena, "a.zig", src, tree, .zig);
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expectEqualStrings("titan", rows[0].alias);
+    try testing.expectEqualStrings("markdown", rows[1].alias);
+    try testing.expectEqualStrings("", rows[2].alias);
 }

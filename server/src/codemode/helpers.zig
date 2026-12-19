@@ -2466,7 +2466,7 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         }
         for (fields.items) |field| {
             if (std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "line")) continue;
-            const v = pick_field(ev, item.u.t, field);
+            const v = try pick_field(ev, item.u.t, field);
             try put(ev, kept, field, v);
             if (parts > 0) try lines.append(ev.arena, ' ');
             parts += 1;
@@ -2519,12 +2519,37 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     return lib.ret1(ev, text_result(ev, out));
 }
 
-/// `item[field]`. A field with a dot ("a.b") that the item does not have is a path: each part is
-/// read from the table before it, and a part that is not there gives nil.
-fn pick_field(ev: *Eval, item: TableId, field: []const u8) Value {
+/// Derives `receiver` or `leaf` from a qualified `callee` (`a.b.c` -> `a.b` + `c`, `ns::fn` -> `ns` + `fn`).
+fn derived_callee_field(callee: []const u8, field: []const u8) ?[]const u8 {
+    const is_leaf = std.mem.eql(u8, field, "leaf");
+    const is_receiver = !is_leaf and std.mem.eql(u8, field, "receiver");
+    if (!is_leaf and !is_receiver) return null;
+    const dot = std.mem.findScalarLast(u8, callee, '.');
+    const colons = std.mem.findLast(u8, callee, "::");
+    if (dot != null and (colons == null or dot.? > colons.? + 1)) {
+        return if (is_leaf) callee[dot.? + 1 ..] else callee[0..dot.?];
+    }
+    if (colons) |pos| {
+        return if (is_leaf) callee[pos + 2 ..] else callee[0..pos];
+    }
+    return if (is_leaf) callee else "";
+}
+
+/// `item[field]`. Derives `receiver`/`leaf` from `callee` on `calls` rows when omitted from default
+/// columns. A field with a dot ("a.b") that the item does not have is a path: each part is read
+/// from the table before it, and a part that is not there gives nil.
+fn pick_field(ev: *Eval, item: TableId, field: []const u8) LuaFailure!Value {
     const direct = get(ev, item, field);
     if (direct.kind != .nil) return direct;
-    if (std.mem.findScalar(u8, field, '.') == null) return NIL;
+    if (std.mem.findScalar(u8, field, '.') == null) {
+        const callee = get(ev, item, "callee");
+        if (callee.kind == .string) {
+            if (derived_callee_field(value.as_str(&ev.o, callee), field)) |part| {
+                return value.str_copy(&ev.o, ev.arena, part);
+            }
+        }
+        return NIL;
+    }
     var node = value.table_value(item);
     var parts = std.mem.splitScalar(u8, field, '.');
     while (parts.next()) |part| {
@@ -2535,12 +2560,12 @@ fn pick_field(ev: *Eval, item: TableId, field: []const u8) Value {
 }
 
 /// True when one of the first `count` items has a value at the end of the dotted path `field`.
-fn pick_path_found(ev: *Eval, all: TableId, single: bool, count: i64, field: []const u8) bool {
+fn pick_path_found(ev: *Eval, all: TableId, single: bool, count: i64, field: []const u8) LuaFailure!bool {
     if (std.mem.findScalar(u8, field, '.') == null) return false;
     var i: i64 = 1;
     while (i <= count) : (i += 1) {
         const item = if (single) value.table_value(all) else at(ev, all, i);
-        if (pick_field(ev, item.u.t, field).kind != .nil) return true;
+        if ((try pick_field(ev, item.u.t, field)).kind != .nil) return true;
     }
     return false;
 }
@@ -2623,10 +2648,12 @@ fn pick_known(
     }
     var missing: std.ArrayList([]const u8) = .empty;
     var unselected: std.ArrayList([]const u8) = .empty;
+    const has_callee = contains(keys.items, "callee");
     for (fields) |field| {
         if (contains(keys.items, field)) continue;
+        if (has_callee and (std.mem.eql(u8, field, "receiver") or std.mem.eql(u8, field, "leaf"))) continue;
         if (entity_name == null and contains(&PICK_KNOWN, field)) continue;
-        if (pick_path_found(ev, all, single, count, field)) continue;
+        if (try pick_path_found(ev, all, single, count, field)) continue;
         if (entity_name) |ent| {
             if (subagent_query.entity_has_field(ent, field)) {
                 if (!contains(unselected.items, field)) try unselected.append(ev.arena, field);

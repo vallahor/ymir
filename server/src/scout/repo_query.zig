@@ -568,18 +568,30 @@ const WalkPathFilterCtx = struct {
         const np_keys = [_][]const u8{ "not_prefix", "not_starts_with" };
         for (np_keys) |k| {
             if (pv.object.get(k)) |v| {
-                if (v == .string and v.string.len > 0) {
-                    const np = v.string;
-                    if (std.mem.startsWith(u8, path, np)) return false;
-                    if (np.len == path.len + 1 and np[path.len] == '/' and
-                        std.mem.eql(u8, path, np[0..path.len]))
-                    {
-                        return false;
-                    }
-                }
+                if (dir_blocked_by_not_prefix(path, v)) return false;
             }
         }
         return true;
+    }
+
+    fn dir_matches_not_prefix(path: []const u8, np: []const u8) bool {
+        if (np.len == 0) return false;
+        if (std.mem.startsWith(u8, path, np)) return true;
+        return np.len == path.len + 1 and np[path.len] == '/' and
+            std.mem.eql(u8, path, np[0..path.len]);
+    }
+
+    fn dir_blocked_by_not_prefix(path: []const u8, v: JsonValue) bool {
+        return switch (v) {
+            .string => |np| dir_matches_not_prefix(path, np),
+            .array => |arr| blk: {
+                for (arr.items) |item| {
+                    if (item == .string and dir_matches_not_prefix(path, item.string)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
     }
 
     fn allow_file_cb(raw: *const anyopaque, path: []const u8) bool {
@@ -2406,6 +2418,10 @@ fn scan_entity(
         },
         .calls => .{
             .names = try extract_exact_column_filter(arena, where_prefilter, "callee"),
+            .prefixes = try extract_prefix_column_filter(arena, where_prefilter, "callee"),
+            .receivers = try extract_exact_column_filter(arena, where_prefilter, "receiver"),
+            .receiver_prefixes = try extract_prefix_column_filter(arena, where_prefilter, "receiver"),
+            .leaves = try extract_exact_column_filter(arena, where_prefilter, "leaf"),
         },
         else => .{},
     };
@@ -2655,6 +2671,11 @@ fn scan_entity(
         // `symbols` uses parallel ScanPrefetch for built-in TreeFinder grammars; non-builtin or
         // custom finders stay on the finder + line/grep fallback path.
         if (entity == .symbols and (!TreeFinder.is_tree_finder(scout.finder) or lang_info.builtin == null)) {
+            if (lang_info.builtin == null and lang_info.id.len == 0 and
+                glob_pat.len == 0 and sources.len > 1 and is_non_code_fallback_file(src.path))
+            {
+                continue;
+            }
             files_parsed += 1;
             var used_syntax = false;
             var finder_defs: []const Finder.Def = &.{};
@@ -2703,6 +2724,12 @@ fn scan_entity(
             if (entity == .calls or entity == .strings or entity == .comments or
                 entity == .imports or entity == .refs)
             {
+                if ((entity == .calls or entity == .imports or entity == .refs) and
+                    lang_info.id.len == 0 and glob_pat.len == 0 and sources.len > 1 and
+                    is_non_code_fallback_file(src.path))
+                {
+                    continue;
+                }
                 fallback_files += 1;
                 try record_fallback_note(
                     arena,
@@ -3374,51 +3401,36 @@ fn eval_op(
             break :blk is_null == want_null;
         },
         .contains => blk: {
-            if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
-            break :blk std.mem.find(u8, text, arg.string) != null;
+            break :blk match_string_or_array(text, arg, .contains);
         },
         .not_contains => blk: {
-            if (arg != .string) break :blk true;
             const text = try cell.format_text(arena);
-            break :blk std.mem.find(u8, text, arg.string) == null;
+            break :blk !match_string_or_array(text, arg, .contains);
         },
         .icontains => blk: {
             const text = try cell.format_text(arena);
-            if (arg == .string) break :blk contains_ci(text, arg.string);
-            if (arg == .array) {
-                for (arg.array.items) |item| {
-                    if (item == .string and item.string.len > 0 and contains_ci(text, item.string)) {
-                        break :blk true;
-                    }
-                }
-            }
-            break :blk false;
+            break :blk match_string_or_array(text, arg, .icontains);
         },
         .not_icontains => blk: {
-            if (arg != .string) break :blk true;
             const text = try cell.format_text(arena);
-            break :blk !contains_ci(text, arg.string);
+            break :blk !match_string_or_array(text, arg, .icontains);
         },
         .prefix, .starts_with => blk: {
-            if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
-            break :blk std.mem.startsWith(u8, text, arg.string);
+            break :blk match_string_or_array(text, arg, .prefix);
         },
         .not_prefix, .not_starts_with => blk: {
-            if (arg != .string) break :blk true;
             const text = try cell.format_text(arena);
-            break :blk !std.mem.startsWith(u8, text, arg.string);
+            break :blk !match_string_or_array(text, arg, .prefix);
         },
         .suffix, .ends_with => blk: {
-            if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
-            break :blk std.mem.endsWith(u8, text, arg.string);
+            break :blk match_string_or_array(text, arg, .suffix);
         },
         .not_suffix, .not_ends_with => blk: {
-            if (arg != .string) break :blk true;
             const text = try cell.format_text(arena);
-            break :blk !std.mem.endsWith(u8, text, arg.string);
+            break :blk !match_string_or_array(text, arg, .suffix);
         },
         .between => blk: {
             if (arg != .array or arg.array.items.len != 2) break :blk false;
@@ -3561,43 +3573,38 @@ fn path_passes_where(where_val: ?JsonValue, path: []const u8) bool {
                 const ok: bool = switch (op) {
                     .eq => if (arg == .string) std.mem.eql(u8, path, arg.string) else true,
                     .ne => if (arg == .string) !std.mem.eql(u8, path, arg.string) else true,
-                    .prefix, .starts_with => if (arg == .string)
-                        std.mem.startsWith(u8, path, arg.string)
+                    .prefix, .starts_with => if (arg == .string or arg == .array)
+                        match_string_or_array(path, arg, .prefix)
                     else
                         true,
-                    .not_prefix, .not_starts_with => if (arg == .string)
-                        !std.mem.startsWith(u8, path, arg.string)
+                    .not_prefix, .not_starts_with => if (arg == .string or arg == .array)
+                        !match_string_or_array(path, arg, .prefix)
                     else
                         true,
-                    .suffix, .ends_with => if (arg == .string)
-                        std.mem.endsWith(u8, path, arg.string)
+                    .suffix, .ends_with => if (arg == .string or arg == .array)
+                        match_string_or_array(path, arg, .suffix)
                     else
                         true,
-                    .not_suffix, .not_ends_with => if (arg == .string)
-                        !std.mem.endsWith(u8, path, arg.string)
+                    .not_suffix, .not_ends_with => if (arg == .string or arg == .array)
+                        !match_string_or_array(path, arg, .suffix)
                     else
                         true,
-                    .contains => if (arg == .string)
-                        std.mem.find(u8, path, arg.string) != null
+                    .contains => if (arg == .string or arg == .array)
+                        match_string_or_array(path, arg, .contains)
                     else
                         true,
-                    .not_contains => if (arg == .string)
-                        std.mem.find(u8, path, arg.string) == null
+                    .not_contains => if (arg == .string or arg == .array)
+                        !match_string_or_array(path, arg, .contains)
                     else
                         true,
-                    .icontains => switch (arg) {
-                        .string => |s| contains_ci(path, s),
-                        .array => |arr| blk: {
-                            for (arr.items) |item| {
-                                if (item == .string and item.string.len > 0 and contains_ci(path, item.string)) {
-                                    break :blk true;
-                                }
-                            }
-                            break :blk false;
-                        },
-                        else => true,
-                    },
-                    .not_icontains => if (arg == .string) !contains_ci(path, arg.string) else true,
+                    .icontains => if (arg == .string or arg == .array)
+                        match_string_or_array(path, arg, .icontains)
+                    else
+                        true,
+                    .not_icontains => if (arg == .string or arg == .array)
+                        !match_string_or_array(path, arg, .icontains)
+                    else
+                        true,
                     .like => if (arg == .string) sql_like(arg.string, path) else true,
                     .not_like => if (arg == .string) !sql_like(arg.string, path) else true,
                     .in, .one_of, .any_of => if (arg == .array) blk: {
@@ -3649,7 +3656,26 @@ fn extract_where_literals(
                 };
                 for (keys) |k| {
                     if (ops.get(k)) |v| {
-                        if (v == .string and v.string.len >= 2) try all_out.append(arena, v.string);
+                        switch (v) {
+                            .string => |s| if (s.len >= 2) try all_out.append(arena, s),
+                            .array => |arr| if (arr.items.len > 0) {
+                                var group: std.ArrayList([]const u8) = .empty;
+                                var valid = true;
+                                for (arr.items) |item| {
+                                    if (item != .string or item.string.len < 2) {
+                                        valid = false;
+                                        break;
+                                    }
+                                    try group.append(arena, item.string);
+                                }
+                                if (valid and group.items.len == 1) {
+                                    try all_out.append(arena, group.items[0]);
+                                } else if (valid and group.items.len > 1) {
+                                    try any_groups_out.append(arena, group.items);
+                                }
+                            },
+                            else => {},
+                        }
                     }
                 }
                 if (ops.get("icontains")) |iv| {
@@ -3742,9 +3768,102 @@ fn extract_exact_column_filter(
     }
 }
 
+/// Extracts `prefix` / `starts_with` string values (single or list) for `col` from `where`,
+/// for pushdown filtering during AST call extraction (`calls.callee`, `calls.receiver`).
+fn extract_prefix_column_filter(
+    arena: Allocator,
+    where_val: ?JsonValue,
+    col: []const u8,
+) Allocator.Error![]const []const u8 {
+    const w = where_val orelse return &.{};
+    if (w != .object) return &.{};
+    const val = w.object.get(col) orelse return &.{};
+    if (val != .object) return &.{};
+    const pv = val.object.get("prefix") orelse val.object.get("starts_with") orelse return &.{};
+    return switch (pv) {
+        .string => |s| blk: {
+            if (s.len == 0) break :blk &.{};
+            const out = try arena.alloc([]const u8, 1);
+            out[0] = s;
+            break :blk out;
+        },
+        .array => |arr| blk: {
+            if (arr.items.len == 0) break :blk &.{};
+            var list: std.ArrayList([]const u8) = .empty;
+            for (arr.items) |item| {
+                if (item != .string or item.string.len == 0) break :blk &.{};
+                try list.append(arena, item.string);
+            }
+            break :blk list.items;
+        },
+        else => &.{},
+    };
+}
+
+const StringMatchKind = enum { contains, icontains, prefix, suffix };
+
+fn match_string_one(text: []const u8, needle: []const u8, kind: StringMatchKind) bool {
+    return switch (kind) {
+        .contains => std.mem.find(u8, text, needle) != null,
+        .icontains => contains_ci(text, needle),
+        .prefix => std.mem.startsWith(u8, text, needle),
+        .suffix => std.mem.endsWith(u8, text, needle),
+    };
+}
+
+/// Evaluates a string-or-array argument against `text`.
+/// Evaluates a string-or-array argument against `text`, returning true if any string matches
+/// (false for non-string/non-array so `not_*` callers inverting the result stay permissive).
+fn match_string_or_array(
+    text: []const u8,
+    arg: JsonValue,
+    kind: StringMatchKind,
+) bool {
+    return switch (arg) {
+        .string => |s| match_string_one(text, s, kind),
+        .array => |arr| blk: {
+            for (arr.items) |item| {
+                if (item == .string and (kind != .icontains or item.string.len > 0) and
+                    match_string_one(text, item.string, kind))
+                {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+const NON_CODE_FALLBACK_EXTS = std.StaticStringMap(void).initComptime(.{
+    .{ "txt", {} },
+    .{ "log", {} },
+    .{ "out", {} },
+    .{ "tsv", {} },
+    .{ "csv", {} },
+    .{ "diff", {} },
+    .{ "patch", {} },
+    .{ "snap", {} },
+    .{ "expected", {} },
+    .{ "golden", {} },
+    .{ "lock", {} },
+    .{ "sum", {} },
+    .{ "svg", {} },
+});
+
+fn is_non_code_fallback_file(path: []const u8) bool {
+    const ext = grammars.extension_of(path);
+    if (ext.len == 0 or ext.len > 12) return false;
+    var buf: [12]u8 = undefined;
+    for (ext, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    return NON_CODE_FALLBACK_EXTS.has(buf[0..ext.len]);
+}
+
 const SOURCE_TEXT_COLUMNS = std.StaticStringMap(void).initComptime(.{
     .{ "name", {} },
     .{ "callee", {} },
+    .{ "receiver", {} },
+    .{ "leaf", {} },
     .{ "key", {} },
     .{ "target", {} },
     .{ "text", {} },
@@ -3893,8 +4012,8 @@ fn extract_where_max_depth(where_val: JsonValue) ?u32 {
 fn has_prunable_glob(glob_pat: []const u8) bool {
     if (glob_pat.len == 0) return false;
     if (std.mem.find(u8, glob_pat, "**") != null) return false;
-    // Alternatives are matched on the whole path: a segment of one cannot prune a directory.
-    if (std.mem.findScalar(u8, glob_pat, '{') != null) return false;
+    // Alternatives and comma-separated excludes are matched on the whole path.
+    if (std.mem.findAny(u8, glob_pat, "{,!") != null) return false;
     return std.mem.findScalar(u8, glob_pat, '/') != null;
 }
 
@@ -5175,22 +5294,7 @@ fn default_columns(entity: RepoEntity) []const []const u8 {
     };
 }
 
-const CalleeParts = struct {
-    receiver: []const u8,
-    leaf: []const u8,
-};
-
-fn split_callee_parts(callee: []const u8) CalleeParts {
-    const dot = std.mem.findScalarLast(u8, callee, '.');
-    const colons = std.mem.findLast(u8, callee, "::");
-    if (dot != null and (colons == null or dot.? > colons.? + 1)) {
-        return .{ .receiver = callee[0..dot.?], .leaf = callee[dot.? + 1 ..] };
-    }
-    if (colons) |pos| {
-        return .{ .receiver = callee[0..pos], .leaf = callee[pos + 2 ..] };
-    }
-    return .{ .receiver = "", .leaf = callee };
-}
+const split_callee_parts = universal.split_callee_parts;
 
 fn file_basename(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
@@ -6464,10 +6568,43 @@ pub fn glob_brace_error(pattern: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Glob matcher supporting `*`, `**`, `?` and `{a,b}` over slash-separated paths.
+/// Glob matcher supporting `*`, `**`, `?`, `{a,b}`, and top-level comma-separated includes /
+/// `!excludes` (outside `{...}`) over slash-separated paths.
 /// A pattern without `/` matches either the full path or the basename (like `*.zig`).
 /// A glob whose groups `glob_brace_error` refuses matches no path.
 pub fn glob_match(pattern: []const u8, path: []const u8) bool {
+    if (pattern.len == 0) return false;
+    var has_positive = false;
+    var matched_positive = false;
+    var brace_depth: u32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= pattern.len) : (i += 1) {
+        if (i < pattern.len) {
+            if (pattern[i] == '{') {
+                brace_depth += 1;
+                continue;
+            }
+            if (pattern[i] == '}') {
+                brace_depth -|= 1;
+                continue;
+            }
+            if (pattern[i] != ',' or brace_depth > 0) continue;
+        }
+        const raw = std.mem.trim(u8, pattern[start..i], " \t");
+        start = i + 1;
+        if (raw.len == 0) continue;
+        if (raw[0] == '!') {
+            if (raw.len > 1 and glob_match_single(raw[1..], path)) return false;
+        } else {
+            has_positive = true;
+            if (!matched_positive and glob_match_single(raw, path)) matched_positive = true;
+        }
+    }
+    return !has_positive or matched_positive;
+}
+
+fn glob_match_single(pattern: []const u8, path: []const u8) bool {
     if (std.mem.findScalar(u8, pattern, '{') == null) return glob_match_plain(pattern, path);
     const braces = GlobBraces.parse(pattern) catch return false;
     if (braces.group_count == 0) return glob_match_plain(pattern, path);

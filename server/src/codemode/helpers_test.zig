@@ -1702,7 +1702,7 @@ test "codemode helpers: pick keeps the fields of each item" {
         .{ .source = "return tostring(pick(json.null, {'path'}).total)", .text = "0" },
         .{
             .source = "return tostring(pick({items={}, more=json.null}, {'a'}).truncated)",
-            .text = "true",
+            .text = "false",
         },
         // The fields as string arguments, with max after them.
         .{
@@ -1755,6 +1755,19 @@ test "codemode helpers: pick keeps the fields of each item" {
             .source = "return select(2, pcall(pick, {entity='runs', " ++
                 "columns={'id','state'}, rows={{id='r1',state='done'}}}, {'zz'}))",
             .text = "pick: unknown field zz; fields: id, state",
+        },
+    });
+}
+
+test "codemode helpers: pick derives receiver and leaf from callee" {
+    try expect_cases(&.{
+        .{
+            .source = "local p = pick({{path='ui/a.zig', line=10, callee='titan.Button.draw'}," ++
+                "{path='ui/b.zig', line=20, callee='div'}}, {'path','line','callee','receiver','leaf'}) " ++
+                "return json.encode(p.items)",
+            .text = "[{\"callee\":\"titan.Button.draw\",\"leaf\":\"draw\",\"line\":10," ++
+                "\"path\":\"ui/a.zig\",\"receiver\":\"titan.Button\"}," ++
+                "{\"callee\":\"div\",\"leaf\":\"div\",\"line\":20,\"path\":\"ui/b.zig\",\"receiver\":\"\"}]",
         },
     });
 }
