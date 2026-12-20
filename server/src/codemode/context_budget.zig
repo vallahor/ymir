@@ -90,6 +90,8 @@ pub const ContextBudget = struct {
     tier: ContextTier,
     /// Inline byte cap for structured/code output (`read`, `scout`, `diff`).
     inline_code_bytes: u32,
+    /// Pre-transport byte cap for structured Lua `read{}` data (`lines`, `content`).
+    read_data_bytes: u32,
     /// Inline byte cap for raw bash/log output (strictly tighter than `inline_code_bytes`).
     inline_raw_bytes: u32,
     /// Dynamic MCP response spill threshold before clamping against any transport ceiling.
@@ -127,6 +129,7 @@ pub const ContextBudget = struct {
                 .tier = .compact,
                 .inline_raw_bytes = 8 * 1024,
                 .inline_code_bytes = 12 * 1024,
+                .read_data_bytes = 12 * 1024,
                 .mcp_response_bytes = 12 * 1024,
                 .scout_packet_bytes_max = 16 * 1024,
                 .scout_file_bytes_max = 512 * 1024,
@@ -141,6 +144,7 @@ pub const ContextBudget = struct {
                 .tier = .standard,
                 .inline_raw_bytes = 12 * 1024,
                 .inline_code_bytes = 24 * 1024,
+                .read_data_bytes = 24 * 1024,
                 .mcp_response_bytes = 24 * 1024,
                 .scout_packet_bytes_max = 24 * 1024,
                 .scout_file_bytes_max = 1024 * 1024,
@@ -155,6 +159,7 @@ pub const ContextBudget = struct {
                 .tier = .large,
                 .inline_raw_bytes = 16 * 1024,
                 .inline_code_bytes = 32 * 1024,
+                .read_data_bytes = 32 * 1024,
                 .mcp_response_bytes = 32 * 1024,
                 .scout_packet_bytes_max = 32 * 1024,
                 .scout_file_bytes_max = 1536 * 1024,
@@ -169,6 +174,7 @@ pub const ContextBudget = struct {
                 .tier = .huge,
                 .inline_raw_bytes = 16 * 1024,
                 .inline_code_bytes = 40 * 1024,
+                .read_data_bytes = 40 * 1024,
                 .mcp_response_bytes = 40 * 1024,
                 .scout_packet_bytes_max = 40 * 1024,
                 .scout_file_bytes_max = 2048 * 1024,
@@ -211,6 +217,7 @@ pub const ContextBudget = struct {
         const query_inline = @min(inline_code, @max(8 * 1024, inline_code * 3 / 4));
         var out = base;
         out.inline_code_bytes = inline_code;
+        out.read_data_bytes = inline_code;
         out.inline_raw_bytes = inline_raw;
         out.mcp_response_bytes = inline_code;
         out.scout_packet_bytes_max = inline_code;
@@ -470,6 +477,7 @@ test "codemode context_budget: clamp_to_transport and nested WindowGuard.enter_w
     try testing.expectEqual(ContextTier.huge, clamped.tier);
     try testing.expectEqual(@as(u32, 9_200), clamped.mcp_response_bytes);
     try testing.expectEqual(@as(u32, 8_400), clamped.inline_code_bytes);
+    try testing.expectEqual(@as(u32, 40 * 1024), clamped.read_data_bytes);
     try testing.expectEqual(@as(u32, 8_400), clamped.inline_raw_bytes);
     try testing.expectEqual(@as(u32, 8_400), clamped.query_inline_bytes);
     try testing.expectEqual(@as(u32, 8_400), clamped.scout_packet_bytes_max);
@@ -506,6 +514,7 @@ test "codemode context_budget: clamp_to_transport and nested WindowGuard.enter_w
             const tb = active().?;
             try testing.expectEqual(ContextTier.standard, tb.tier);
             try testing.expectEqual(@as(u32, 8_400), tb.inline_code_bytes);
+            try testing.expectEqual(@as(u32, 24 * 1024), tb.read_data_bytes);
         }
         try testing.expectEqual(ContextTier.huge, active().?.tier);
         try testing.expectEqual(@as(u32, 8_400), active().?.inline_code_bytes);

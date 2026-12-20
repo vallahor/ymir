@@ -1012,7 +1012,7 @@ pub fn render_unseen_ranges(
         .base = 0,
         .lines = id.lines,
     };
-    const res = try run_ranges(arena, loaded, unseen, budget);
+    const res = try run_ranges(arena, loaded, unseen, budget, budget);
     var actually_shown: std.ArrayList(LineRange) = .empty;
     for (res.entries) |entry| {
         if (entry.first > 0 and entry.last >= entry.first) {
@@ -1295,6 +1295,14 @@ pub const Payload = union(enum) {
 };
 
 /// One file entry in a `ReadResult`.
+pub const LuaData = struct {
+    lines: ?[]const []const u8 = null,
+    content: ?[]const u8 = null,
+    first: u32 = 0,
+    last: u32 = 0,
+    truncated: bool = false,
+};
+
 pub const ReadEntry = struct {
     path: []const u8,
     first: u32,
@@ -1302,6 +1310,9 @@ pub const ReadEntry = struct {
     total: u32,
     truncated: bool = false,
     payload: Payload,
+    /// Optional wider Lua data view populated when a transport cap truncates `text` tighter
+    /// than the pre-transport window budget (`read_data_bytes`).
+    lua_data: ?LuaData = null,
     /// The definitions that a `.symbol` read shows; its payload is their text.
     definitions: []const OutlineItem = &.{},
     /// Raw UTF-8 bytes of the file when parsed into `.json_value` or `.jsonl_values`.
@@ -1707,6 +1718,7 @@ pub fn execute(
     last_error_detail.clear();
     const mode = try req.resolve_mode();
     const budget = resolve_output_budget(ctx, req.max_bytes);
+    const data_budget = resolve_data_budget(ctx, req.max_bytes);
 
     var root_dir = Io.Dir.openDirAbsolute(ctx.io, ctx.root_path, .{}) catch {
         return error.IoError;
@@ -1728,7 +1740,7 @@ pub fn execute(
         }
         return err;
     };
-    return run_mode(arena, ctx, loaded, mode, req, budget);
+    return run_mode(arena, ctx, loaded, mode, req, budget, data_budget);
 }
 
 fn run_mode(
@@ -1738,12 +1750,13 @@ fn run_mode(
     mode: ReadMode,
     req: ReadRequest,
     budget: usize,
+    data_budget: usize,
 ) ReadError!ReadResult {
     return switch (mode) {
-        .slice => run_slice(arena, loaded, req, budget),
-        .whole => run_whole(arena, loaded, budget),
-        .lines => run_lines(arena, loaded, req, budget),
-        .ranges => run_ranges(arena, loaded, req.ranges, budget),
+        .slice => run_slice(arena, loaded, req, budget, data_budget),
+        .whole => run_whole(arena, loaded, budget, data_budget),
+        .lines => run_lines(arena, loaded, req, budget, data_budget),
+        .ranges => run_ranges(arena, loaded, req.ranges, budget, data_budget),
         .json => run_json(arena, loaded, budget),
         .jsonl => run_jsonl(arena, loaded, req, budget),
         .outline => run_outline(arena, ctx, loaded, req.ranges, budget),
@@ -1926,6 +1939,59 @@ fn resolve_output_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
     return @max(chosen, 128);
 }
 
+fn resolve_data_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
+    const base = if (ctx.max_output_bytes) |b|
+        b
+    else if (context_budget.active()) |cb|
+        cb.read_data_bytes
+    else
+        DEFAULT_OUTPUT_BYTES;
+    const chosen = if (req_cap) |r| @min(base, r) else base;
+    return @max(chosen, 128);
+}
+
+fn decimal_digits(n: u32) usize {
+    if (n < 10) return 1;
+    if (n < 100) return 2;
+    if (n < 1_000) return 3;
+    if (n < 10_000) return 4;
+    if (n < 100_000) return 5;
+    if (n < 1_000_000) return 6;
+    return 10;
+}
+
+fn slice_lines_for_data_budget(
+    loaded: LoadedFile,
+    first: u32,
+    target_last: u32,
+    used: *usize,
+    data_budget: usize,
+) LuaData {
+    if (first == 0 or first > target_last) {
+        return .{ .lines = &.{}, .first = 0, .last = 0, .truncated = false };
+    }
+    var actual_last: u32 = 0;
+    var count: usize = 0;
+    var trunc = false;
+    var ln = first;
+    while (ln <= target_last) : (ln += 1) {
+        const raw_bytes = loaded.line(ln).len + 1;
+        if ((used.* > 0 or count > 0) and used.* + raw_bytes > data_budget) {
+            trunc = true;
+            break;
+        }
+        used.* += raw_bytes;
+        actual_last = ln;
+        count += 1;
+    }
+    const slice: []const []const u8 = if (count == 0)
+        &.{}
+    else
+        loaded.lines[first - 1 - loaded.base ..][0..count];
+    const data_first: u32 = if (count == 0) 0 else first;
+    return .{ .lines = slice, .first = data_first, .last = actual_last, .truncated = trunc };
+}
+
 fn load_file(
     arena: Allocator,
     ctx: *const ReadContext,
@@ -2067,6 +2133,7 @@ fn run_slice(
     loaded: LoadedFile,
     req: ReadRequest,
     budget: usize,
+    data_budget: usize,
 ) Allocator.Error!ReadResult {
     const total = loaded.total;
     const offset = req.offset orelse 1;
@@ -2099,6 +2166,12 @@ fn run_slice(
         body,
         truncated,
     );
+    const lua_data: ?LuaData = if (data_budget > budget and truncated and first > 0) blk: {
+        var used: usize = 0;
+        var ld = slice_lines_for_data_budget(loaded, first, target_last, &used, data_budget);
+        if (target_last < total) ld.truncated = true;
+        break :blk ld;
+    } else null;
     const entries = try arena.alloc(ReadEntry, 1);
     entries[0] = .{
         .path = loaded.display_path,
@@ -2107,6 +2180,7 @@ fn run_slice(
         .total = total,
         .truncated = truncated,
         .payload = .{ .text = body },
+        .lua_data = lua_data,
     };
     return .{ .mode = .slice, .entries = entries, .truncated = truncated, .text = text };
 }
@@ -2115,6 +2189,7 @@ fn run_whole(
     arena: Allocator,
     loaded: LoadedFile,
     budget: usize,
+    data_budget: usize,
 ) Allocator.Error!ReadResult {
     const total = loaded.total;
     const reserve: usize = 160;
@@ -2137,6 +2212,20 @@ fn run_whole(
     else
         content;
 
+    const lua_data: ?LuaData = if (data_budget > budget and truncated) blk: {
+        const data_trunc = loaded.bytes.len > data_budget;
+        const full_content = if (data_trunc)
+            utf8_prefix(loaded.bytes, data_budget)
+        else
+            loaded.bytes;
+        const full_last: u32 = if (data_trunc) count_lines_in(full_content) else total;
+        break :blk .{
+            .content = full_content,
+            .first = first,
+            .last = full_last,
+            .truncated = data_trunc,
+        };
+    } else null;
     const entries = try arena.alloc(ReadEntry, 1);
     entries[0] = .{
         .path = loaded.display_path,
@@ -2145,6 +2234,7 @@ fn run_whole(
         .total = total,
         .truncated = truncated,
         .payload = .{ .text = content },
+        .lua_data = lua_data,
     };
     return .{ .mode = .whole, .entries = entries, .truncated = truncated, .text = text };
 }
@@ -2154,6 +2244,7 @@ fn run_lines(
     loaded: LoadedFile,
     req: ReadRequest,
     budget: usize,
+    data_budget: usize,
 ) Allocator.Error!ReadResult {
     const total = loaded.total;
     const offset = req.offset orelse 1;
@@ -2190,6 +2281,12 @@ fn run_lines(
         body,
         truncated,
     );
+    const lua_data: ?LuaData = if (data_budget > budget and truncated and first > 0) blk: {
+        var used: usize = 0;
+        var ld = slice_lines_for_data_budget(loaded, first, target_last, &used, data_budget);
+        if (target_last < total) ld.truncated = true;
+        break :blk ld;
+    } else null;
     const entries = try arena.alloc(ReadEntry, 1);
     entries[0] = .{
         .path = loaded.display_path,
@@ -2198,6 +2295,7 @@ fn run_lines(
         .total = total,
         .truncated = truncated,
         .payload = .{ .lines = slice },
+        .lua_data = lua_data,
     };
     return .{ .mode = .lines, .entries = entries, .truncated = truncated, .text = text };
 }
@@ -2207,6 +2305,7 @@ fn run_ranges(
     loaded: LoadedFile,
     ranges: []const LineRange,
     budget: usize,
+    data_budget: usize,
 ) Allocator.Error!ReadResult {
     const total = loaded.total;
     const reserve: usize = 160;
@@ -2227,7 +2326,8 @@ fn run_ranges(
         if (first > 0 and !truncated) {
             var ln = first;
             while (ln <= target_last) : (ln += 1) {
-                const row_bytes = 12 + loaded.line(ln).len;
+                // Exact `model_text.read_ranges` line cost: "  <ln>#<2B tag>\t<line>\n".
+                const row_bytes = 7 + decimal_digits(ln) + loaded.line(ln).len;
                 if ((used > 0 or count > 0) and used + row_bytes > cap) {
                     truncated = true;
                     range_trunc = true;
@@ -2256,6 +2356,29 @@ fn run_ranges(
             .payload = .{ .lines = slice },
         };
         rendered[idx] = .{ .first = entry_first, .lines = slice };
+    }
+
+    if (data_budget > budget and truncated) {
+        var data_used: usize = 0;
+        var data_truncated = false;
+        for (ranges, 0..) |r, idx| {
+            const first: u32 = if (total == 0 or r.first > total) 0 else r.first;
+            const target_last: u32 = if (first == 0) 0 else @min(total, r.last);
+            if (first == 0) continue;
+            if (data_truncated) {
+                entries[idx].lua_data = .{ .lines = &.{}, .last = 0, .truncated = true };
+                continue;
+            }
+            const ld = slice_lines_for_data_budget(
+                loaded,
+                first,
+                target_last,
+                &data_used,
+                data_budget,
+            );
+            if (ld.truncated) data_truncated = true;
+            entries[idx].lua_data = ld;
+        }
     }
 
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -4156,6 +4279,11 @@ test "unified_read: clamped transport cap limits output and records only emitted
     try testing.expect(r_ranges.text.len <= 9_200);
     try testing.expect(r_ranges.entries[0].last < 300);
     try testing.expect(std.mem.find(u8, r_ranges.text, next_prefix) != null);
+    // Lua data view uses pre-transport read_data_bytes (40 KiB) so scripts do not lose lines.
+    const r_ld = r_ranges.entries[0].lua_data.?;
+    try testing.expect(!r_ld.truncated);
+    try testing.expectEqual(@as(u32, 300), r_ld.last);
+    try testing.expectEqual(@as(usize, 300), r_ld.lines.?.len);
     var hist: ReadHistory = .{};
     defer hist.deinit(gpa);
     const emitted_last = r_lines.entries[0].last;
@@ -4418,8 +4546,8 @@ test "unified_read: windowed modes render the same bytes as a full split" {
             for ([_]usize{ 1 << 20, 200, 40 }) |budget| {
                 const whole = try split_loaded(arena, "f.zig", bytes, .all);
                 const window = try split_loaded(arena, "f.zig", bytes, line_want(mode, req));
-                const want = try run_mode(arena, &c, whole, mode, req, budget);
-                const got = try run_mode(arena, &c, window, mode, req, budget);
+                const want = try run_mode(arena, &c, whole, mode, req, budget, budget);
+                const got = try run_mode(arena, &c, window, mode, req, budget, budget);
                 try expect_same_result(want, got);
                 compared += 1;
             }
@@ -4434,8 +4562,8 @@ test "unified_read: windowed modes render the same bytes as a full split" {
     const json_window = try split_loaded(arena, "f.json", json_bytes, json_want);
     try testing.expectEqual(0, json_window.lines.len);
     try expect_same_result(
-        try run_mode(arena, &c, json_whole, json_mode, json_req, 1 << 20),
-        try run_mode(arena, &c, json_window, json_mode, json_req, 1 << 20),
+        try run_mode(arena, &c, json_whole, json_mode, json_req, 1 << 20, 1 << 20),
+        try run_mode(arena, &c, json_window, json_mode, json_req, 1 << 20, 1 << 20),
     );
 }
 

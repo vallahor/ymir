@@ -13486,21 +13486,42 @@ fn outline_items_to_lua(ev: *Eval, items: []const unified_read.OutlineItem) LuaF
 fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "mode", @tagName(res.mode));
-    try set_val(ev, out, "truncated", value.bool_value(res.truncated));
     try set_str(ev, out, "text", res.text);
 
+    var any_lua_data = false;
+    var any_lua_truncated = false;
     const entries_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     for (res.entries, 0..) |entry, idx| {
         try set_idx_str(ev, paths_tbl, idx + 1, entry.path);
 
         const et = try value.new_table(&ev.o, ev.arena, 0, .object);
+        const eff_first = if (entry.lua_data) |ld| ld.first else entry.first;
+        const eff_last = if (entry.lua_data) |ld| ld.last else entry.last;
+        const eff_trunc = if (entry.lua_data) |ld| ld.truncated else entry.truncated;
+        if (entry.lua_data != null) any_lua_data = true;
+        if (eff_trunc) any_lua_truncated = true;
+
         try set_str(ev, et, "path", entry.path);
-        try set_val(ev, et, "first", value.int_value(@intCast(entry.first)));
-        try set_val(ev, et, "last", value.int_value(@intCast(entry.last)));
+        try set_val(ev, et, "first", value.int_value(@intCast(eff_first)));
+        try set_val(ev, et, "last", value.int_value(@intCast(eff_last)));
         try set_val(ev, et, "total", value.int_value(@intCast(entry.total)));
-        try set_val(ev, et, "truncated", value.bool_value(entry.truncated));
-        switch (entry.payload) {
+        try set_val(ev, et, "truncated", value.bool_value(eff_trunc));
+        if (entry.lua_data) |ld| {
+            if (ld.lines) |ls| {
+                const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                for (ls, 0..) |ln, li| try set_idx_str(ev, ltbl, li + 1, ln);
+                try set_val(ev, et, "lines", try recent_text.lines_list(ev, ltbl));
+                const joined = try std.mem.join(ev.arena, "\n", ls);
+                try set_str(ev, et, "content", joined);
+                try set_str(ev, et, "text", joined);
+            } else if (ld.content) |raw| {
+                try set_str(ev, et, "content", raw);
+                try set_str(ev, et, "text", raw);
+                const list = try line_list(ev, raw);
+                try set_val(ev, et, "lines", try recent_text.lines_list(ev, list.table));
+            }
+        } else switch (entry.payload) {
             .text => |s| {
                 try set_str(ev, et, "content", s);
                 try set_str(ev, et, "text", s);
@@ -13565,10 +13586,13 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
 
         if (res.entries.len == 1 and res.mode != .batch) {
             try set_str(ev, out, "path", entry.path);
-            try set_val(ev, out, "first", value.int_value(@intCast(entry.first)));
-            try set_val(ev, out, "last", value.int_value(@intCast(entry.last)));
+            try set_val(ev, out, "first", value.int_value(@intCast(eff_first)));
+            try set_val(ev, out, "last", value.int_value(@intCast(eff_last)));
             try set_val(ev, out, "total", value.int_value(@intCast(entry.total)));
-            switch (entry.payload) {
+            if (entry.lua_data != null) {
+                try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines"));
+                try set_val(ev, out, "content", value.raw_get_str(&ev.o, et, "content"));
+            } else switch (entry.payload) {
                 .text => |s| {
                     try set_str(ev, out, "content", s);
                     const lines = value.raw_get_str(&ev.o, et, "lines");
@@ -13602,6 +13626,12 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         try set_str(ev, out, "path", res.entries[0].path);
         try set_val(ev, out, "total", value.int_value(@intCast(res.entries[0].total)));
     }
+    try set_val(
+        ev,
+        out,
+        "truncated",
+        value.bool_value(if (any_lua_data) any_lua_truncated else res.truncated),
+    );
     try set_val(ev, out, "entries", value.table_value(entries_tbl));
     if (res.mode == .batch) {
         try set_val(ev, out, "items", value.table_value(entries_tbl));

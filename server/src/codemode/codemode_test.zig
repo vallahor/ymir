@@ -15306,3 +15306,42 @@ test "codemode lazy: count_if pushdown, schema_check !method, OptionalField, and
     try expect_has(r.result.text, "n: 20000");
     try expect_has(r.result.text, "last: 20000");
 }
+test "codemode read: transport cap keeps r.lines and r.content full while r.text stays bounded" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    var body: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer body.deinit();
+    for (1..246) |i| {
+        try body.writer.print("local v_{d:0>3} = \"0123456789abcdef\"\n", .{i});
+    }
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "render.lua",
+        .data = body.written(),
+    });
+
+    const guard = @import("context_budget.zig").WindowGuard.enter_with_transport(1_048_576, 9_200);
+    defer guard.exit();
+
+    // 1. Single range: Lua r.lines / r.content see all 245 lines, while r.text stays within cap.
+    try tree.expect_text(
+        "1|245|245|false|true",
+        "local r = read{path='render.lua', lines={1, 245}}; " ++
+            "text(r.first..'|'..r.last..'|'..#r.lines..'|'..r.truncated..'|'..(#r.text <= 8400))",
+    );
+
+    // 2. Direct return emits bounded r.text with Next step:.
+    const direct = try tree.run("return read{path='render.lua', lines={1, 245}}");
+    try testing.expect(!direct.is_error);
+    try testing.expect(direct.text.len <= 8_400);
+    try expect_has(direct.text, "Next step: read{path=\"render.lua\", lines={");
+    // 3. Multi-range keeps exact per-entry first/last/lines even when range 2 fell past text cap.
+    try tree.expect_text(
+        "1|180|180|200|245|46|false",
+        "local r = read{path='render.lua', lines={{1, 180}, {200, 245}}}; " ++
+            "local e1, e2 = r.entries[1], r.entries[2]; " ++
+            "text(e1.first..'|'..e1.last..'|'..#e1.lines..'|'..e2.first..'|'..e2.last..'|'.." ++
+            "#e2.lines..'|'..r.truncated)",
+    );
+}

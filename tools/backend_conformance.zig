@@ -28,7 +28,7 @@ const same = host_link.same;
 const encode = lua_json.encode;
 const decode = lua_json.decode;
 
-const USAGE = "usage: zig build backend_conformance -- [--claude-only|--agy-only] [--keep-tmp]\n";
+const USAGE = "usage: zig build backend_conformance -- [--claude-only|--agy-only] [--agy-payload-bytes N] [--keep-tmp]\n";
 
 const Semver = [3]u32;
 const CLAUDE_MIN: Semver = .{ 2, 1, 332 };
@@ -50,6 +50,7 @@ const READ_MS_MIN = 100;
 /// config passes it inline to `/bin/sh -c`, so it answers line by line on stdio.
 const MCP_STDIO_LOOP =
     \\log="$1"
+    \\payload_file="$2"
     \\while IFS= read -r line; do
     \\  [ -z "$line" ] && continue
     \\  id=$(printf '%s\n' "$line" | /usr/bin/sed -En
@@ -82,9 +83,15 @@ const MCP_STDIO_LOOP =
     \\      ;;
     \\    *'"method":"tools/call"'*|*'"method": "tools/call"'*)
     \\      [ -n "$log" ] && printf 'call\n' >> "$log"
-    \\      printf '{"jsonrpc":"2.0","id":%s,"result":
+    \\      if [ -n "$payload_file" ] && [ -f "$payload_file" ]; then
+    \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"' "$id"
+    \\        /bin/cat "$payload_file"
+    \\        printf '"}],"isError":false}}\n'
+    \\      else
+    \\        printf '{"jsonrpc":"2.0","id":%s,"result":
 ++
     \\{"content":[{"type":"text","text":"probe_ok"}],"isError":false}}\n' "$id"
+    \\      fi
     \\      ;;
     \\    *)
     \\      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,
@@ -153,6 +160,7 @@ const Config = struct {
     claude: bool = true,
     agy: bool = true,
     keep_tmp: bool = false,
+    agy_payload_bytes: u32 = 0,
 };
 
 const Front = union(enum) { exit: u8, run: Config };
@@ -160,13 +168,25 @@ const Front = union(enum) { exit: u8, run: Config };
 /// The arguments, in order: help prints the usage, an unknown one exits 2.
 fn front(args: []const []const u8, output: common.Output) Io.Writer.Error!Front {
     var config: Config = .{};
-    for (args[@min(args.len, 1)..]) |a| {
+    var i: usize = @min(args.len, 1);
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
         if (std.mem.eql(u8, a, "--claude-only")) {
             config.agy = false;
         } else if (std.mem.eql(u8, a, "--agy-only")) {
             config.claude = false;
         } else if (std.mem.eql(u8, a, "--keep-tmp")) {
             config.keep_tmp = true;
+        } else if (std.mem.eql(u8, a, "--agy-payload-bytes")) {
+            i += 1;
+            if (i >= args.len) {
+                try output.print_err("backend_conformance: --agy-payload-bytes needs N\n", .{});
+                return .{ .exit = 2 };
+            }
+            config.agy_payload_bytes = std.fmt.parseInt(u32, args[i], 10) catch {
+                try output.print_err("backend_conformance: invalid --agy-payload-bytes: {s}\n", .{args[i]});
+                return .{ .exit = 2 };
+            };
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             try output.print("{s}", .{USAGE});
             return .{ .exit = 0 };
@@ -414,16 +434,26 @@ fn which(
     return null;
 }
 
-/// The MCP config of a product: the stdio loop with its call log.
-fn mcp_config(arena: std.mem.Allocator, call_log: []const u8, agy: bool) error{OutOfMemory}![]u8 {
+/// The MCP config of a product: the stdio loop with its call log and optional payload file.
+fn mcp_config(
+    arena: std.mem.Allocator,
+    call_log: []const u8,
+    payload_file: []const u8,
+    agy: bool,
+) error{OutOfMemory}![]u8 {
     const tail = if (agy)
         ",\"timeoutSeconds\":-1,\"tools\":{\"codemode\":{\"eager\":true}}"
     else
         "";
     return arena.print(
-        "{{\"mcpServers\":{{\"ymir\":{{\"args\":[\"-c\",{f},\"_\",{f}]," ++
+        "{{\"mcpServers\":{{\"ymir\":{{\"args\":[\"-c\",{f},\"_\",{f},{f}]," ++
             "\"command\":\"/bin/sh\"{s}}}}}}}",
-        .{ std.json.fmt(MCP_STDIO_LOOP, .{}), std.json.fmt(call_log, .{}), tail },
+        .{
+            std.json.fmt(MCP_STDIO_LOOP, .{}),
+            std.json.fmt(call_log, .{}),
+            std.json.fmt(payload_file, .{}),
+            tail,
+        },
     );
 }
 
@@ -691,7 +721,7 @@ const Probe = struct {
         try c.mkdir(ctmp);
         const mcp_path = try c.join(&.{ dir, "mcp.json" });
         const sys_path = try c.join(&.{ dir, "system.md" });
-        try c.write(mcp_path, try mcp_config(c.arena, call_log, false));
+        try c.write(mcp_path, try mcp_config(c.arena, call_log, "", false));
         try c.write(sys_path, "You are a concise assistant. Reply briefly.");
 
         const prefix = try clean_env_argv(c.arena, c.env, &CLAUDE_DROP, &.{"ANTHROPIC_"}, &.{
@@ -816,7 +846,27 @@ const Probe = struct {
         };
     }
 
-    fn probe_agy(c: *Probe) Error!bool {
+    fn build_payload(arena: std.mem.Allocator, target_bytes: u32) error{OutOfMemory}![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, "HEAD_TOK_1111\\n");
+        var line_no: u32 = 1;
+        var mid_written = false;
+        while (out.items.len + 80 < target_bytes) : (line_no += 1) {
+            if (!mid_written and out.items.len >= target_bytes / 2) {
+                try out.appendSlice(arena, "MID_TOK_5555\\n");
+                mid_written = true;
+            }
+            const row = try arena.print(
+                "row_{d:0>4}_abcdefghijklmnopqrstuvwxyz0123456789abcdefghijkl\\n",
+                .{line_no},
+            );
+            try out.appendSlice(arena, row);
+        }
+        try out.appendSlice(arena, "TAIL_TOK_9999");
+        return out.items;
+    }
+
+    fn probe_agy(c: *Probe, payload_bytes: u32) Error!bool {
         try c.print("\n=== Antigravity (antigravity / agy) ===\n", .{});
         var exe: ?[]const u8 = null;
         if (c.home.len > 0) {
@@ -839,10 +889,16 @@ const Probe = struct {
         const call_log = try c.join(&.{ dir, "mcp_calls.log" });
         const agents_dir = try c.join(&.{ dir, "config/agents" });
         for ([_][]const u8{ dir, atmp, queue_dir, agents_dir }) |d| try c.mkdir(d);
+        var payload_file: []const u8 = "";
+        if (payload_bytes > 0) {
+            payload_file = try c.join(&.{ dir, "payload.txt" });
+            try c.write(payload_file, try build_payload(c.arena, payload_bytes));
+        }
         try c.write(try c.join(&.{ agents_dir, "ymir.md" }), AGY_AGENT);
         try c.write(try c.join(&.{ dir, "config/mcp_config.json" }), try mcp_config(
             c.arena,
             call_log,
+            payload_file,
             true,
         ));
         const rel_home = try folder_rel_home(c.arena, c.home, dir);
@@ -867,7 +923,7 @@ const Probe = struct {
         const h = try c.spawn(argv, null, err_path, "agy") orelse return false;
         var a: Agy = .{ .c = c.*, .h = h, .queue_dir = queue_dir };
         defer a.h.kill();
-        const pass = try a.run(t0, call_log);
+        const pass = try a.run(t0, call_log, payload_bytes);
         c.why = a.c.why;
         return pass;
     }
@@ -995,7 +1051,7 @@ const Agy = struct {
         return false;
     }
 
-    fn run(a: *Agy, t0: Io.Timestamp, call_log: []const u8) Probe.Error!bool {
+    fn run(a: *Agy, t0: Io.Timestamp, call_log: []const u8, payload_bytes: u32) Probe.Error!bool {
         const arena = a.c.arena;
         // 1. initialize with clientInfo {"name":"ymir","version":"0.1.0-dev"}.
         try a.send_raw("{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":" ++
@@ -1059,11 +1115,15 @@ const Agy = struct {
         // 5. Turn 2: one codemode call, no permission prompt, the tool surface.
         var reply2: std.ArrayList(u8) = .empty;
         const t2: Io.Timestamp = .now(a.c.io, .awake);
+        const turn2_prompt = if (payload_bytes > 0)
+            "Call mcp_ymir_codemode once with code 'return 1'. Then reply ONLY with: (1) every token matching HEAD_TOK_*, MID_TOK_*, or TAIL_TOK_* that you saw in the tool result, and (2) quote any truncation/omission notice verbatim if present (else write 'NO_TRUNCATION')."
+        else
+            "Call mcp_ymir_codemode once with code 'return 1', then reply with OK.";
         try a.send_raw(try prompt_request(
             arena,
             5,
             session_id,
-            "Call mcp_ymir_codemode once with code 'return 1', then reply with OK.",
+            turn2_prompt,
         ));
         const p2 = try a.read_until(5, &reply2, 60000);
         const turn2_ms = ms_since(a.c.io, t2);
@@ -1090,6 +1150,10 @@ const Agy = struct {
             AGY_OVERHEAD_BUDGET,
         });
         try a.c.print("  turn1 reply: {s}\n", .{try collapse_space(arena, reply1.items)});
+        if (payload_bytes > 0) {
+            try a.c.print("  payload_bytes: {d}\n", .{payload_bytes});
+            try a.c.print("  turn2 reply: {s}\n", .{try collapse_space(arena, reply2.items)});
+        }
         try a.c.print("  turn2 codemode_called: {}, mcp_called: {}, permission_prompts: {d}\n", .{
             a.saw_codemode_call,
             mcp_called,
@@ -1207,7 +1271,7 @@ pub fn main(init: std.process.Init) !u8 {
 fn probe_all(c: *Probe, config: Config) Probe.Error!bool {
     try c.mkdir(c.work_dir);
     const ok_claude = !config.claude or try c.probe_claude();
-    const ok_agy = !config.agy or try c.probe_agy();
+    const ok_agy = !config.agy or try c.probe_agy(config.agy_payload_bytes);
     return ok_claude and ok_agy;
 }
 
