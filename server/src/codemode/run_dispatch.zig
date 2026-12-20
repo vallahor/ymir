@@ -1662,7 +1662,7 @@ test "run_dispatch: pre-run guard unwraps sh -c/bash -c redirects and allows bui
 
     // Unwrapped ls, git, and inline python -> typed redirects.
     const ls_v = try pre_run_guard(arena, .{ .command = "sh -c 'ls -la'" }, .{});
-    try testing.expectEqual(RedirectTarget.query, ls_v.refuse.redirect.first.target());
+    try testing.expectEqual(RedirectTarget.files, ls_v.refuse.redirect.first.target());
 
     const git_v = try pre_run_guard(arena, .{ .command = "bash -c 'git status'" }, .{});
     try testing.expectEqual(RedirectTarget.git, git_v.refuse.redirect.first.target());

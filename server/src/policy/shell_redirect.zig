@@ -125,7 +125,7 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
 pub const RedirectTarget = enum(u8) {
     read,
     grep,
-    query,
+    files,
     git,
     http,
     stat,
@@ -142,7 +142,7 @@ pub const RedirectTarget = enum(u8) {
 pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
     .read = "read{}",
     .grep = "grep{}",
-    .query = "db{}",
+    .files = "files{}",
     .git = "git{args={...}}",
     .http = "http{}",
     .stat = "stat{}",
@@ -156,7 +156,7 @@ pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
 pub const Redirect = union(RedirectTarget) {
     read: ShellCommand,
     grep: ShellCommand,
-    query: ShellCommand,
+    files: ShellCommand,
     git: ShellCommand,
     http: ShellCommand,
     stat: ShellCommand,
@@ -1256,9 +1256,9 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
         .ls => if (!seg.unwrapped and total_segments == 1 and has_recursive_ls(args))
             null
         else
-            .{ .query = .ls },
-        .find => if (has_find_mutating_action(args)) null else .{ .query = .find },
-        .fd => if (has_fd_exec(args)) null else .{ .query = .fd },
+            .{ .files = .ls },
+        .find => if (has_find_mutating_action(args)) null else .{ .files = .find },
+        .fd => if (has_fd_exec(args)) null else .{ .files = .fd },
         .stat => .{ .stat = .stat },
         .df => .{ .disk_free = .df },
         .ps, .pgrep => .{ .procs = cmd },
@@ -1758,7 +1758,11 @@ test "shell_redirect: redirects pure shell-outs and allows legitimate builds/tes
     );
 
     const ls_hit = (try check_redirect(arena, "sh -c 'ls -la'")).?;
-    try testing.expectEqual(RedirectTarget.query, ls_hit.first.target());
+    try testing.expectEqual(RedirectTarget.files, ls_hit.first.target());
+    try testing.expectEqualStrings(
+        "Refused pre-run: Use files{} instead of run{}.",
+        try ls_hit.format_refusal(arena),
+    );
 
     const git_hit = (try check_redirect(arena, "bash -c 'git status'")).?;
     try testing.expectEqual(RedirectTarget.git, git_hit.first.target());
