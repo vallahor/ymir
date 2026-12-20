@@ -782,6 +782,15 @@ pub const Renderer = struct {
         r.cached_generation = 0;
         return .{ .texture_bytes_freed = freed };
     }
+    /// Releases transient GPU render targets and offscreen caches when the window becomes hidden
+    /// or minimized. Surfaces are recreated on demand by `ensure_target` on the next visible frame.
+    pub fn release_hidden_gpu_resources(r: *Renderer) void {
+        r.invalidate_target();
+        r.shadow_painter.clear();
+        _ = r.images.trim_textures(r.gpa, false);
+        _ = r.release_color_atlas();
+        r.cached_generation = 0;
+    }
     pub fn begin_frame(r: *Renderer) error{}!void {
         r.images.begin_frame(r.gpa);
         const before = r.measure_state.generation;

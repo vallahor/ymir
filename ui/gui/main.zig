@@ -1040,6 +1040,7 @@ fn app_loop(
     // The open folder chooser is for Settings > Plugins, not for a project.
     var picking_plugin = false;
     var budget_logged = false;
+    var was_hidden = false;
     var floats: @import("float_windows.zig") = .{
         .display = renderer.display,
         .paint_mode = renderer.paint_mode,
@@ -1321,8 +1322,13 @@ fn app_loop(
             pending = .forced;
         }
         const visibility = renderer.window_visibility();
+        const is_hidden = visibility == .hidden;
+        if (is_hidden and !was_hidden) {
+            renderer.release_hidden_gpu_resources();
+        }
+        was_hidden = is_hidden;
         const activity = gui.pacing.activity_of(visibility, last_input_ms, loop_now);
-        const throttled = visibility != .focused and activity == .idle;
+        const throttled = is_hidden or (visibility != .focused and activity == .idle);
         connection.set_throttled(throttled);
         if (loop_now >= proc_next_ms) {
             proc_next_ms = loop_now + if (throttled) @as(u64, 10_000) else @as(u64, 2_000);
