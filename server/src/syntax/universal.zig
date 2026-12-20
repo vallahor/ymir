@@ -149,9 +149,9 @@ pub const LangInfo = struct {
 };
 
 pub const SOURCE_BYTES_MAX: u32 = 16 << 20;
-const NODES_MAX: u32 = 200_000;
+const NODES_MAX: u32 = 1_000_000;
 const NODES_FILTERED_MAX: u32 = 2_000_000;
-const ROWS_PER_FILE_MAX: u32 = 4096;
+const ROWS_PER_FILE_MAX: u32 = 16_384;
 const RECURSION_MAX: u32 = 64;
 
 /// Receiver and leaf parts split from a qualified callee (`a.b.c` -> `a.b` + `c`, `ns::fn` -> `ns` + `fn`).
@@ -395,6 +395,9 @@ pub const NameFilter = struct {
     leaves: []const []const u8 = &.{},
     /// When true, `mod.foo` and `ns::foo` also match a plain wanted name `foo`.
     suffix_match: bool = false,
+    /// Optional O(1) lookup sets populated by callers when `names`/`leaves` has >= 8 items.
+    name_set: ?*const std.StringHashMapUnmanaged(void) = null,
+    leaf_set: ?*const std.StringHashMapUnmanaged(void) = null,
 
     pub fn active(self: NameFilter) bool {
         return self.names.len > 0 or
@@ -406,23 +409,38 @@ pub const NameFilter = struct {
 
     pub fn matches(self: NameFilter, candidate: []const u8) bool {
         if (self.names.len > 0) {
-            var ok = false;
-            for (self.names) |wanted| {
-                if (std.mem.eql(u8, candidate, wanted)) {
-                    ok = true;
-                    break;
+            if (!self.suffix_match) {
+                if (self.name_set) |ns| {
+                    if (!ns.contains(candidate)) return false;
+                } else {
+                    var ok = false;
+                    for (self.names) |wanted| {
+                        if (std.mem.eql(u8, candidate, wanted)) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (!ok) return false;
                 }
-                if (self.suffix_match and std.mem.findAny(u8, wanted, ".:") == null and
-                    candidate.len > wanted.len and std.mem.endsWith(u8, candidate, wanted))
-                {
-                    const sep = candidate[candidate.len - wanted.len - 1];
-                    if (sep == '.' or sep == ':') {
+            } else {
+                var ok = false;
+                for (self.names) |wanted| {
+                    if (std.mem.eql(u8, candidate, wanted)) {
                         ok = true;
                         break;
                     }
+                    if (std.mem.findAny(u8, wanted, ".:") == null and
+                        candidate.len > wanted.len and std.mem.endsWith(u8, candidate, wanted))
+                    {
+                        const sep = candidate[candidate.len - wanted.len - 1];
+                        if (sep == '.' or sep == ':') {
+                            ok = true;
+                            break;
+                        }
+                    }
                 }
+                if (!ok) return false;
             }
-            if (!ok) return false;
         }
         if (self.prefixes.len > 0) {
             var ok = false;
@@ -457,14 +475,18 @@ pub const NameFilter = struct {
                 if (!ok) return false;
             }
             if (self.leaves.len > 0) {
-                var ok = false;
-                for (self.leaves) |l| {
-                    if (std.mem.eql(u8, parts.leaf, l)) {
-                        ok = true;
-                        break;
+                if (self.leaf_set) |ls| {
+                    if (!ls.contains(parts.leaf)) return false;
+                } else {
+                    var ok = false;
+                    for (self.leaves) |l| {
+                        if (std.mem.eql(u8, parts.leaf, l)) {
+                            ok = true;
+                            break;
+                        }
                     }
+                    if (!ok) return false;
                 }
-                if (!ok) return false;
             }
         }
         return true;
@@ -3468,10 +3490,17 @@ pub fn fallback_extract_imports(
                 }
             } else {
                 const raw = std.mem.trim(u8, rest, " \t;\"'");
-                const target = if (std.mem.find(u8, raw, " as ")) |as_idx|
+                const before_as = if (std.mem.find(u8, raw, " as ")) |as_idx|
                     std.mem.trim(u8, raw[0..as_idx], " \t")
                 else
                     raw;
+                const target = if (std.mem.findScalar(u8, before_as, ',')) |comma|
+                    if (std.mem.findScalar(u8, before_as[0..comma], '{') == null)
+                        std.mem.trimEnd(u8, before_as[0..comma], " \t")
+                    else
+                        before_as
+                else
+                    before_as;
                 if (target.len > 0) {
                     try rows.append(arena, .{
                         .path = path,
@@ -3640,7 +3669,7 @@ test "universal: filtered refs/calls extraction finds symbols past ROWS_PER_FILE
 
     var src_buf: std.Io.Writer.Allocating = .init(arena);
     const sw = &src_buf.writer;
-    for (0..1200) |i| {
+    for (0..3000) |i| {
         try sw.print(
             "fn pad_{d}(a: u32, b: u32) u32 {{ const c = a + b; return c; }}\n",
             .{i},

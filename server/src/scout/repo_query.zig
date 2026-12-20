@@ -203,8 +203,11 @@ const MAX_LIMIT: u32 = 1024;
 /// Default Lua `.rows` working-set cap when `limit` is omitted (`.text` stays bounded to
 /// `context_budget.query_default_rows` and `query_inline_bytes`).
 pub const LUA_ROWS_MAX: u32 = 4096;
+/// Higher cap for grouped/aggregated Lua queries (e.g. `:agg`, `:anti_join` distinct keys)
+/// where rows are compact key/count tuples and truncating at 4096 silently drops groups.
+pub const LUA_AGG_ROWS_MAX: u32 = 65_536;
 const SCAN_ROWS_MAX: usize = 32_768;
-const SCAN_ROWS_AGG_MAX: usize = 131_072;
+const SCAN_ROWS_AGG_MAX: usize = 1_048_576;
 const STORE_PAYLOAD_BYTES_MAX: usize = 256 * 1024;
 const PARSE_DEADLINE_MS: u64 = 5_000;
 const FFF_FILES_FETCH_MAX: u32 = 4096;
@@ -1132,8 +1135,9 @@ fn execute_single(
         scout_query.option(obj.get("_rows_limit"), 0, 1)
     else
         null;
+    const lua_cap: u32 = if (obj.get("group") != null) LUA_AGG_ROWS_MAX else LUA_ROWS_MAX;
     const capped_limit: u32 = if (lua_rows_limit) |lr|
-        @min(@max(lr, text_limit_capped), LUA_ROWS_MAX)
+        @min(@max(lr, text_limit_capped), lua_cap)
     else
         text_limit_capped;
     const decoupled_text_limit: ?u32 = if (lua_rows_limit != null) text_limit_capped else null;
@@ -2503,7 +2507,7 @@ fn scan_entity(
             @min(PARSE_DEADLINE_MS, @as(u64, @intCast(remaining))),
         );
     };
-    const scan_name_filter: universal.NameFilter = switch (entity) {
+    var scan_name_filter: universal.NameFilter = switch (entity) {
         .symbols, .refs => .{
             .names = try extract_exact_column_filter(arena, where_prefilter, "name"),
         },
@@ -2516,6 +2520,18 @@ fn scan_entity(
         },
         else => .{},
     };
+    var name_filter_set: std.StringHashMapUnmanaged(void) = .empty;
+    if (scan_name_filter.names.len >= 8) {
+        try name_filter_set.ensureTotalCapacity(arena, @intCast(scan_name_filter.names.len));
+        for (scan_name_filter.names) |nm| name_filter_set.putAssumeCapacity(nm, {});
+        scan_name_filter.name_set = &name_filter_set;
+    }
+    var leaf_filter_set: std.StringHashMapUnmanaged(void) = .empty;
+    if (scan_name_filter.leaves.len >= 8) {
+        try leaf_filter_set.ensureTotalCapacity(arena, @intCast(scan_name_filter.leaves.len));
+        for (scan_name_filter.leaves) |lf| leaf_filter_set.putAssumeCapacity(lf, {});
+        scan_name_filter.leaf_set = &leaf_filter_set;
+    }
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
@@ -5480,7 +5496,15 @@ fn normalize_files_top_filters(
         if (where_obj.get("kind") == null) try where_obj.put(arena, "kind", kv);
     }
     if (top_depth) |dv| {
-        if (where_obj.get("depth") == null) try where_obj.put(arena, "depth", dv);
+        if (where_obj.get("depth") == null) {
+            if (json_nonneg_u32(dv) != null) {
+                var bound_obj: std.json.ObjectMap = .empty;
+                try bound_obj.put(arena, "le", dv);
+                try where_obj.put(arena, "depth", .{ .object = bound_obj });
+            } else {
+                try where_obj.put(arena, "depth", dv);
+            }
+        }
     }
     try fixed.put(arena, "where", .{ .object = where_obj });
     return fixed;

@@ -2490,6 +2490,27 @@ test "repo_query: files supports where={name=...}, select name, and top-level ki
     try std.testing.expectEqualStrings("build.zig.zon", merged_rows[0].object.get("name").?.string);
     try std.testing.expectEqualStrings("root.txt", merged_rows[1].object.get("path").?.string);
     try std.testing.expectEqualStrings("root.txt", merged_rows[1].object.get("name").?.string);
+    // 4. Top-level depth=3 acts as an upper bound (depths 1..=3), not exact depth==3.
+    const up_to_3 = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"depth\":3,\"order\":[\"path\"]}",
+        true,
+    );
+    try std.testing.expect(!up_to_3.failed);
+    const p_up3 = try std.json.parseFromSliceLeaky(JsonValue, arena, up_to_3.details_json, .{});
+    const up3_rows = p_up3.object.get("rows").?.array.items;
+    var saw_d1 = false;
+    var saw_d2 = false;
+    var saw_d3 = false;
+    for (up3_rows) |row| {
+        const d = row.object.get("depth").?.integer;
+        try std.testing.expect(d >= 1 and d <= 3);
+        if (d == 1) saw_d1 = true;
+        if (d == 2) saw_d2 = true;
+        if (d == 3) saw_d3 = true;
+    }
+    try std.testing.expect(saw_d1 and saw_d2 and saw_d3);
 }
 
 test "repo_query: files depth=1 emits no unknown-field note and prunes recursion" {
