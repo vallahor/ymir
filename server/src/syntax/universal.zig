@@ -743,6 +743,11 @@ pub fn extract_calls(
     return extract_calls_filtered(arena, path, source, tree, defs, .{});
 }
 
+pub const CallsExtract = struct {
+    rows: []const CallRow,
+    truncated: bool,
+};
+
 /// Extracts normalized function/method call rows, pushing `filter` into the AST walk.
 pub fn extract_calls_filtered(
     arena: Allocator,
@@ -752,6 +757,18 @@ pub fn extract_calls_filtered(
     defs: []const Finder.Def,
     filter: NameFilter,
 ) Allocator.Error![]const CallRow {
+    return (try extract_calls_filtered_status(arena, path, source, tree, defs, filter)).rows;
+}
+
+/// Extracts normalized function/method call rows and reports whether a per-file cap stopped the walk.
+pub fn extract_calls_filtered_status(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+) Allocator.Error!CallsExtract {
     var rows: std.ArrayList(CallRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
@@ -787,7 +804,8 @@ pub fn extract_calls_filtered(
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
         }
     }
-    return rows.items;
+    const truncated = visited >= nodes_limit or rows.items.len >= ROWS_PER_FILE_MAX;
+    return .{ .rows = rows.items, .truncated = truncated };
 }
 
 /// Extracts normalized string literal rows (`value` unquoted, `text` raw).
@@ -967,6 +985,11 @@ pub fn extract_refs(
     return extract_refs_filtered(arena, path, source, tree, defs, .{});
 }
 
+pub const RefsExtract = struct {
+    rows: []const RefRow,
+    truncated: bool,
+};
+
 /// Extracts normalized identifier reference rows, pushing `filter` into the AST walk.
 pub fn extract_refs_filtered(
     arena: Allocator,
@@ -976,6 +999,18 @@ pub fn extract_refs_filtered(
     defs: []const Finder.Def,
     filter: NameFilter,
 ) Allocator.Error![]const RefRow {
+    return (try extract_refs_filtered_status(arena, path, source, tree, defs, filter)).rows;
+}
+
+/// Extracts normalized identifier reference rows and reports whether a per-file cap stopped the walk.
+pub fn extract_refs_filtered_status(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+) Allocator.Error!RefsExtract {
     var rows: std.ArrayList(RefRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
@@ -1014,7 +1049,8 @@ pub fn extract_refs_filtered(
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
         }
     }
-    return rows.items;
+    const truncated = visited >= nodes_limit or rows.items.len >= ROWS_PER_FILE_MAX;
+    return .{ .rows = rows.items, .truncated = truncated };
 }
 
 /// Extracts Markdown headings, fenced code blocks, and links in one pass.

@@ -133,8 +133,8 @@ pub fn deinit(store: *Store) void {
 /// Bounded, content-addressed, thread-safe cache of extracted AST entity rows per file.
 /// Owned by `Store` and freed on `Store.deinit()`; resets cleanly at its entry or byte cap.
 pub const AstCache = struct {
-    pub const ENTRIES_MAX: u32 = 4096;
-    pub const BYTES_MAX: usize = 24 * 1024 * 1024;
+    pub const ENTRIES_MAX: u32 = 8192;
+    pub const BYTES_MAX: usize = 96 * 1024 * 1024;
 
     pub const Key = struct {
         entity: u8,
@@ -152,10 +152,15 @@ pub const AstCache = struct {
         comments: []const universal.CommentRow,
     };
 
+    pub const CachedEntry = struct {
+        entry: Entry,
+        complete: bool = true,
+    };
+
     gpa: Allocator,
     mutex: std.Io.Mutex = .init,
     arena: std.heap.ArenaAllocator,
-    map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    map: std.AutoHashMapUnmanaged(Key, CachedEntry) = .empty,
     bytes_used: usize = 0,
 
     pub fn init(gpa: Allocator) AstCache {
@@ -182,12 +187,15 @@ pub const AstCache = struct {
         io: std.Io,
         dst_arena: Allocator,
         key: Key,
-    ) Allocator.Error!?Entry {
+    ) Allocator.Error!?CachedEntry {
         // Skipping cache lookup on cancellation is intentional; caller handles stop.
         self.mutex.lock(io) catch return null;
         defer self.mutex.unlock(io);
         const hit = self.map.get(key) orelse return null;
-        return try clone_entry(dst_arena, hit, null);
+        return .{
+            .entry = try clone_entry(dst_arena, hit.entry, null),
+            .complete = hit.complete,
+        };
     }
 
     pub fn put(
@@ -195,6 +203,7 @@ pub const AstCache = struct {
         io: std.Io,
         key: Key,
         entry: Entry,
+        complete: bool,
     ) Allocator.Error!void {
         const needed = entry_bytes(entry);
         if (needed > BYTES_MAX / 4) return;
@@ -209,36 +218,66 @@ pub const AstCache = struct {
         }
         var added_bytes: usize = 0;
         const stored = try clone_entry(self.arena.allocator(), entry, &added_bytes);
-        try self.map.put(self.gpa, key, stored);
+        try self.map.put(self.gpa, key, .{ .entry = stored, .complete = complete });
         self.bytes_used += added_bytes;
+    }
+
+    fn path_bytes(first_path: []const u8, path: []const u8) usize {
+        return if (std.mem.eql(u8, path, first_path)) 0 else path.len;
     }
 
     fn entry_bytes(entry: Entry) usize {
         var n: usize = 0;
         switch (entry) {
             .symbols => |items| {
-                for (items) |s| n += s.path.len + s.name.len + s.enclosing.len + s.signature.len + s.text.len;
+                const shared = if (items.len > 0) items[0].path else "";
+                n += shared.len;
+                for (items) |s| {
+                    n += path_bytes(shared, s.path) + s.name.len + s.enclosing.len +
+                        s.signature.len + s.text.len;
+                }
                 return n + items.len * @sizeOf(universal.SymbolRow);
             },
             .calls => |items| {
                 comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 7);
-                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len + c.resolved_callee.len;
+                const shared = if (items.len > 0) items[0].path else "";
+                n += shared.len;
+                for (items) |c| {
+                    n += path_bytes(shared, c.path) + c.callee.len + c.enclosing.len +
+                        c.text.len + c.resolved_callee.len;
+                }
                 return n + items.len * @sizeOf(universal.CallRow);
             },
             .imports => |items| {
-                for (items) |imp| n += imp.path.len + imp.target.len + imp.alias.len + imp.text.len;
+                const shared = if (items.len > 0) items[0].path else "";
+                n += shared.len;
+                for (items) |imp| {
+                    n += path_bytes(shared, imp.path) + imp.target.len + imp.alias.len + imp.text.len;
+                }
                 return n + items.len * @sizeOf(universal.ImportRow);
             },
             .refs => |items| {
-                for (items) |r| n += r.path.len + r.name.len + r.enclosing.len + r.text.len;
+                const shared = if (items.len > 0) items[0].path else "";
+                n += shared.len;
+                for (items) |r| {
+                    n += path_bytes(shared, r.path) + r.name.len + r.enclosing.len + r.text.len;
+                }
                 return n + items.len * @sizeOf(universal.RefRow);
             },
             .strings => |items| {
-                for (items) |s| n += s.path.len + s.value.len + s.enclosing.len + s.text.len;
+                const shared = if (items.len > 0) items[0].path else "";
+                n += shared.len;
+                for (items) |s| {
+                    n += path_bytes(shared, s.path) + s.value.len + s.enclosing.len + s.text.len;
+                }
                 return n + items.len * @sizeOf(universal.StringRow);
             },
             .comments => |items| {
-                for (items) |c| n += c.path.len + c.text.len + c.enclosing.len;
+                const shared = if (items.len > 0) items[0].path else "";
+                n += shared.len;
+                for (items) |c| {
+                    n += path_bytes(shared, c.path) + c.text.len + c.enclosing.len;
+                }
                 return n + items.len * @sizeOf(universal.CommentRow);
             },
         }
@@ -257,17 +296,33 @@ pub const AstCache = struct {
         return slice;
     }
 
+    fn take_shared_path(
+        slab: []u8,
+        at: *usize,
+        shared_src: []const u8,
+        shared_dst: []const u8,
+        path: []const u8,
+    ) []const u8 {
+        if (std.mem.eql(u8, path, shared_src)) return shared_dst;
+        return take_str(slab, at, path);
+    }
+
     fn clone_entry(dst: Allocator, entry: Entry, bytes_out: ?*usize) Allocator.Error!Entry {
         switch (entry) {
             .symbols => |items| {
                 const out = try dst.alloc(universal.SymbolRow, items.len);
-                var n: usize = 0;
-                for (items) |s| n += s.path.len + s.name.len + s.enclosing.len + s.signature.len + s.text.len;
+                const shared_src = if (items.len > 0) items[0].path else "";
+                var n: usize = shared_src.len;
+                for (items) |s| {
+                    n += path_bytes(shared_src, s.path) + s.name.len + s.enclosing.len +
+                        s.signature.len + s.text.len;
+                }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
+                const shared_dst = take_str(slab, &at, shared_src);
                 for (items, out) |s, *d| {
                     d.* = s;
-                    d.path = take_str(slab, &at, s.path);
+                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, s.path);
                     d.name = take_str(slab, &at, s.name);
                     d.enclosing = take_str(slab, &at, s.enclosing);
                     d.signature = take_str(slab, &at, s.signature);
@@ -279,13 +334,18 @@ pub const AstCache = struct {
             .calls => |items| {
                 comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 7);
                 const out = try dst.alloc(universal.CallRow, items.len);
-                var n: usize = 0;
-                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len + c.resolved_callee.len;
+                const shared_src = if (items.len > 0) items[0].path else "";
+                var n: usize = shared_src.len;
+                for (items) |c| {
+                    n += path_bytes(shared_src, c.path) + c.callee.len + c.enclosing.len +
+                        c.text.len + c.resolved_callee.len;
+                }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
+                const shared_dst = take_str(slab, &at, shared_src);
                 for (items, out) |c, *d| {
                     d.* = c;
-                    d.path = take_str(slab, &at, c.path);
+                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, c.path);
                     d.callee = take_str(slab, &at, c.callee);
                     d.enclosing = take_str(slab, &at, c.enclosing);
                     d.text = take_str(slab, &at, c.text);
@@ -296,13 +356,17 @@ pub const AstCache = struct {
             },
             .imports => |items| {
                 const out = try dst.alloc(universal.ImportRow, items.len);
-                var n: usize = 0;
-                for (items) |imp| n += imp.path.len + imp.target.len + imp.alias.len + imp.text.len;
+                const shared_src = if (items.len > 0) items[0].path else "";
+                var n: usize = shared_src.len;
+                for (items) |imp| {
+                    n += path_bytes(shared_src, imp.path) + imp.target.len + imp.alias.len + imp.text.len;
+                }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
+                const shared_dst = take_str(slab, &at, shared_src);
                 for (items, out) |imp, *d| {
                     d.* = imp;
-                    d.path = take_str(slab, &at, imp.path);
+                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, imp.path);
                     d.target = take_str(slab, &at, imp.target);
                     d.alias = take_str(slab, &at, imp.alias);
                     d.text = take_str(slab, &at, imp.text);
@@ -312,13 +376,17 @@ pub const AstCache = struct {
             },
             .refs => |items| {
                 const out = try dst.alloc(universal.RefRow, items.len);
-                var n: usize = 0;
-                for (items) |r| n += r.path.len + r.name.len + r.enclosing.len + r.text.len;
+                const shared_src = if (items.len > 0) items[0].path else "";
+                var n: usize = shared_src.len;
+                for (items) |r| {
+                    n += path_bytes(shared_src, r.path) + r.name.len + r.enclosing.len + r.text.len;
+                }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
+                const shared_dst = take_str(slab, &at, shared_src);
                 for (items, out) |r, *d| {
                     d.* = r;
-                    d.path = take_str(slab, &at, r.path);
+                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, r.path);
                     d.name = take_str(slab, &at, r.name);
                     d.enclosing = take_str(slab, &at, r.enclosing);
                     d.text = take_str(slab, &at, r.text);
@@ -328,13 +396,17 @@ pub const AstCache = struct {
             },
             .strings => |items| {
                 const out = try dst.alloc(universal.StringRow, items.len);
-                var n: usize = 0;
-                for (items) |s| n += s.path.len + s.value.len + s.enclosing.len + s.text.len;
+                const shared_src = if (items.len > 0) items[0].path else "";
+                var n: usize = shared_src.len;
+                for (items) |s| {
+                    n += path_bytes(shared_src, s.path) + s.value.len + s.enclosing.len + s.text.len;
+                }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
+                const shared_dst = take_str(slab, &at, shared_src);
                 for (items, out) |s, *d| {
                     d.* = s;
-                    d.path = take_str(slab, &at, s.path);
+                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, s.path);
                     d.value = take_str(slab, &at, s.value);
                     d.enclosing = take_str(slab, &at, s.enclosing);
                     d.text = take_str(slab, &at, s.text);
@@ -344,13 +416,17 @@ pub const AstCache = struct {
             },
             .comments => |items| {
                 const out = try dst.alloc(universal.CommentRow, items.len);
-                var n: usize = 0;
-                for (items) |c| n += c.path.len + c.text.len + c.enclosing.len;
+                const shared_src = if (items.len > 0) items[0].path else "";
+                var n: usize = shared_src.len;
+                for (items) |c| {
+                    n += path_bytes(shared_src, c.path) + c.text.len + c.enclosing.len;
+                }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
+                const shared_dst = take_str(slab, &at, shared_src);
                 for (items, out) |c, *d| {
                     d.* = c;
-                    d.path = take_str(slab, &at, c.path);
+                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, c.path);
                     d.text = take_str(slab, &at, c.text);
                     d.enclosing = take_str(slab, &at, c.enclosing);
                 }

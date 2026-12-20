@@ -3412,3 +3412,72 @@ test "repo_query: _rows_limit decouples Lua rows from text cap while keeping con
     try std.testing.expectEqual(@as(usize, 20), rows2.len);
     try std.testing.expectEqualStrings("fn_30", rows2[0].object.get("name").?.string);
 }
+test "repo_query: batch ScanCache reuses globbed/broader walks and AstCache serves complete filtered calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/ymui/core.zig",
+        "pub fn draw() void { div(); open(); }\npub fn div() void {}\npub fn open() void {}\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/ymui/testing/helper.zig",
+        "pub fn fake() void { div(); }\npub fn div() void {}\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/app/view.zig",
+        "pub fn render() void { div(); label(); }\npub fn div() void {}\npub fn label() void {}\n",
+    );
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "ui/app/view_test.zig",
+        "test \"x\" { div(); }\n",
+    );
+
+    // 1. Batched calls over overlapping roots (`ui/ymui` listed before `ui`) with glob + different where.path.
+    const batch_req =
+        \\{"queries":[
+        \\  {"id":"ymui","from":"calls","path":"ui/ymui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_contains":"/testing/"}},"group":"callee","agg":{"calls":"count"}},
+        \\  {"id":"all","from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_contains":"/testing/"}},"group":"callee","agg":{"calls":"count"},"order":"-calls"},
+        \\  {"id":"ext","from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_prefix":"ui/ymui/","not_contains":"/testing/"}},"group":"callee","agg":{"calls":"count"}}
+        \\]}
+    ;
+    const rb = try run_repo_query(&fx.scout, arena, batch_req, true);
+    try std.testing.expect(!rb.failed);
+    const pb = try std.json.parseFromSliceLeaky(JsonValue, arena, rb.details_json, .{});
+    const qs = pb.object.get("queries").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), qs.len);
+    // ymui: div(1), open(1); all: div(2), open(1), label(1); ext: div(1), label(1).
+    try std.testing.expectEqual(@as(i64, 2), qs[0].object.get("totals").?.object.get("rows").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), qs[1].object.get("totals").?.object.get("rows").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), qs[2].object.get("totals").?.object.get("rows").?.integer);
+
+    // 2. AstCache now holds complete unfiltered calls; a filtered leaf query reuses it cleanly.
+    const store = fx.scout.store.?;
+    try std.testing.expect(store.ast_cache.map.count() >= 2);
+    const filtered_req =
+        \\{"from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_contains":"/testing/"},"leaf":{"one_of":["div","label"]}},"group":"leaf","agg":{"calls":"count"},"order":"-calls"}
+    ;
+    const rf = try run_repo_query(&fx.scout, arena, filtered_req, true);
+    try std.testing.expect(!rf.failed);
+    const pf = try std.json.parseFromSliceLeaky(JsonValue, arena, rf.details_json, .{});
+    const rows = pf.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("div", rows[0].object.get("leaf").?.string);
+    try std.testing.expectEqual(@as(i64, 2), rows[0].object.get("calls").?.integer);
+    try std.testing.expectEqualStrings("label", rows[1].object.get("leaf").?.string);
+    try std.testing.expectEqual(@as(i64, 1), rows[1].object.get("calls").?.integer);
+
+    // 3. AstCache respects `complete = false` (incomplete entry must not answer filtered lookup).
+    const key = Store.AstCache.make_key(.calls, "fake.zig", "fn a() void { foo(); }");
+    try store.ast_cache.put(std.testing.io, key, .{ .calls = &.{} }, false);
+    const got = (try store.ast_cache.get_copy(std.testing.io, arena, key)).?;
+    try std.testing.expect(!got.complete);
+}

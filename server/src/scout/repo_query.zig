@@ -500,11 +500,27 @@ pub fn clone_handle(
 // ---------------------------------------------------------------------------
 
 const ScanCache = struct {
-    loaded: bool = false,
-    loaded_content: bool = false,
-    collected: scout_query.Collected = .{ .sources = &.{} },
-    roots: []const []const u8 = &.{},
-    path_prefix: []const u8 = "",
+    const ENTRIES_MAX: usize = 8;
+
+    const Entry = struct {
+        loaded_content: bool,
+        collected: scout_query.Collected,
+        roots: []const []const u8,
+        path_prefix: []const u8,
+        glob_pat: []const u8,
+        lang_filter: []const u8,
+    };
+
+    const BatchScan = struct {
+        scan: FileScan,
+        complete: bool,
+    };
+
+    in_batch: bool = false,
+    entries: [ENTRIES_MAX]Entry = undefined,
+    entry_len: usize = 0,
+    /// Unfiltered `FileScan` entries materialized in this batch's arena (zero mutex, zero clone).
+    batch_scans: std.AutoHashMapUnmanaged(Store.AstCache.Key, BatchScan) = .empty,
 
     fn ensure(
         self: *ScanCache,
@@ -512,31 +528,84 @@ const ScanCache = struct {
         arena: Allocator,
         roots: []const []const u8,
         need_content: bool,
+        allow_broader_roots: bool,
         path_prefix: []const u8,
+        glob_pat: []const u8,
+        lang_filter: []const u8,
         path_filter: ?scout_query.PathFilter,
     ) Allocator.Error!scout_query.Collected {
-        if (self.loaded and (!need_content or self.loaded_content) and
-            same_roots(self.roots, roots) and
-            (std.mem.eql(u8, self.path_prefix, path_prefix) or
-                (self.path_prefix.len == 0 and path_prefix.len > 0)))
-        {
-            if (path_filter == null and std.mem.eql(u8, self.path_prefix, path_prefix)) {
-                return self.collected;
+        for (self.entries[0..self.entry_len]) |e| {
+            if (need_content and !e.loaded_content) continue;
+            const same_glob = std.mem.eql(u8, e.glob_pat, glob_pat);
+            const same_lang = std.mem.eql(u8, e.lang_filter, lang_filter);
+            if (e.glob_pat.len > 0 and !same_glob) continue;
+            if (e.lang_filter.len > 0 and !same_lang) continue;
+
+            const exact_roots = same_roots(e.roots, roots);
+            const prefix_covered = std.mem.eql(u8, e.path_prefix, path_prefix) or
+                (e.path_prefix.len == 0 and path_prefix.len > 0);
+            const broader_roots = allow_broader_roots and !exact_roots and !e.collected.partial and
+                !e.collected.non_source_partial and e.path_prefix.len == 0 and
+                roots_covered_by(e.roots, roots);
+            if (!(exact_roots and prefix_covered) and !broader_roots) continue;
+
+            if (exact_roots and std.mem.eql(u8, e.path_prefix, path_prefix) and
+                same_glob and same_lang and path_filter == null)
+            {
+                return e.collected;
             }
-            var filtered: std.ArrayList(scout_query.Source) = .empty;
-            for (self.collected.sources) |src| {
-                if (path_prefix.len > 0 and !std.mem.startsWith(u8, src.path, path_prefix)) continue;
-                if (path_filter) |pf| {
-                    if (!pf.allow_file(pf.ctx, src.path)) continue;
-                }
-                try filtered.append(arena, src);
-            }
-            var out = self.collected;
-            out.sources = filtered.items;
-            return out;
+            return try filter_collected(
+                arena,
+                e.collected,
+                if (exact_roots) &.{} else roots,
+                path_prefix,
+                if (same_glob) "" else glob_pat,
+                if (same_lang) "" else lang_filter,
+                path_filter,
+            );
         }
+
         const tree = scout.access_tree();
         const bounds = scout.effective_bounds();
+
+        // In a batch, cache walks filtered only by `(glob_pat, lang_filter)` so queries over
+        // the same scope with different `where.path` predicates reuse one disk walk.
+        if (self.in_batch and path_filter != null) {
+            const batch_filter_ctx: WalkPathFilterCtx = .{
+                .entity = .calls,
+                .glob_pat = glob_pat,
+                .lang_filter = lang_filter,
+                .where_val = null,
+            };
+            const walk_pf: ?scout_query.PathFilter = if (batch_filter_ctx.active())
+                batch_filter_ctx.as_filter()
+            else
+                null;
+            const collected = try scout_query.collect_sources_filtered(
+                scout.io,
+                arena,
+                tree,
+                scout.finder,
+                bounds,
+                roots,
+                need_content,
+                path_prefix,
+                walk_pf,
+            );
+            if (self.entry_len < ENTRIES_MAX) {
+                self.entries[self.entry_len] = .{
+                    .loaded_content = need_content,
+                    .collected = collected,
+                    .roots = roots,
+                    .path_prefix = path_prefix,
+                    .glob_pat = if (walk_pf != null) glob_pat else "",
+                    .lang_filter = if (walk_pf != null) lang_filter else "",
+                };
+                self.entry_len += 1;
+            }
+            return try filter_collected(arena, collected, &.{}, "", "", "", path_filter);
+        }
+
         const collected = try scout_query.collect_sources_filtered(
             scout.io,
             arena,
@@ -548,16 +617,78 @@ const ScanCache = struct {
             path_prefix,
             path_filter,
         );
-        if (path_filter == null) {
-            self.collected = collected;
-            self.roots = roots;
-            self.path_prefix = path_prefix;
-            self.loaded = true;
-            self.loaded_content = need_content;
+        if (path_filter == null and self.entry_len < ENTRIES_MAX) {
+            self.entries[self.entry_len] = .{
+                .loaded_content = need_content,
+                .collected = collected,
+                .roots = roots,
+                .path_prefix = path_prefix,
+                .glob_pat = "",
+                .lang_filter = "",
+            };
+            self.entry_len += 1;
         }
         return collected;
     }
+
+    fn filter_collected(
+        arena: Allocator,
+        base: scout_query.Collected,
+        roots: []const []const u8,
+        path_prefix: []const u8,
+        glob_pat: []const u8,
+        lang_filter: []const u8,
+        path_filter: ?scout_query.PathFilter,
+    ) Allocator.Error!scout_query.Collected {
+        var filtered: std.ArrayList(scout_query.Source) = .empty;
+        for (base.sources) |src| {
+            if (roots.len > 0 and !source_in_roots(roots, src.path)) continue;
+            if (path_prefix.len > 0 and !std.mem.startsWith(u8, src.path, path_prefix)) continue;
+            if (glob_pat.len > 0 and !glob_match(glob_pat, src.path)) continue;
+            if (lang_filter.len > 0) {
+                const lang_info = universal.language_for_path(src.path);
+                if (!lang_matches(lang_info, lang_filter)) continue;
+            }
+            if (path_filter) |pf| {
+                if (!pf.allow_file(pf.ctx, src.path)) continue;
+            }
+            try filtered.append(arena, src);
+        }
+        var out = base;
+        out.sources = filtered.items;
+        return out;
+    }
 };
+
+fn root_covers_path(root: []const u8, path: []const u8) bool {
+    const clean = std.mem.trimEnd(u8, root, "/");
+    if (clean.len == 0 or std.mem.eql(u8, clean, ".")) return true;
+    if (std.mem.eql(u8, path, clean)) return true;
+    return path.len > clean.len and path[clean.len] == '/' and std.mem.startsWith(u8, path, clean);
+}
+
+fn source_in_roots(roots: []const []const u8, path: []const u8) bool {
+    for (roots) |r| {
+        if (root_covers_path(r, path)) return true;
+    }
+    return false;
+}
+
+fn roots_covered_by(cached_roots: []const []const u8, req_roots: []const []const u8) bool {
+    if (req_roots.len == 0) return false;
+    for (req_roots) |req| {
+        const clean_req = std.mem.trimEnd(u8, req, "/");
+        var covered = false;
+        for (cached_roots) |cr| {
+            if (root_covers_path(cr, clean_req)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
 
 const WalkPathFilterCtx = struct {
     entity: RepoEntity,
@@ -877,14 +1008,14 @@ fn run_batch(
         };
     }
 
-    var cache: ScanCache = .{};
+    var cache: ScanCache = .{ .in_batch = items.len >= 2 };
     var batch_rows: std.StringHashMapUnmanaged([]Row) = .empty;
     const outcomes = try arena.alloc(QueryOutcome, items.len);
     const merged_objs = try arena.alloc(std.json.ObjectMap, items.len);
     const sub_ids = try arena.alloc([]const u8, items.len);
     const order = try arena.alloc(usize, items.len);
     const prio = try arena.alloc(u8, items.len);
-
+    const path_len = try arena.alloc(usize, items.len);
     const root_obj = root_request.object;
     for (items, 0..) |item, idx| {
         if (item != .object) {
@@ -919,6 +1050,12 @@ fn run_batch(
         const is_files = std.mem.eql(u8, from_s, "files");
         const has_ref = if (merged.get("paths")) |pv| (pv == .string) else false;
         prio[idx] = if (has_ref) 3 else if (!has_glob and !is_files) 0 else if (!has_glob) 1 else 2;
+        path_len[idx] = if (merged.get("path")) |pv|
+            (if (pv == .string) pv.string.len else std.math.maxInt(usize))
+        else if (merged.get("paths") != null)
+            std.math.maxInt(usize)
+        else
+            0;
     }
 
     // Only reorder independent queries (when no query references an earlier batch id).
@@ -928,13 +1065,18 @@ fn run_batch(
         break;
     };
     if (!any_dep and items.len >= 2) {
-        // Stable insertion sort by priority (n <= 16).
+        // Stable insertion sort by priority, then broader (shorter) path first (n <= 16).
         for (1..order.len) |i| {
             const key_idx = order[i];
             const key_p = prio[key_idx];
+            const key_len = path_len[key_idx];
             var j = i;
-            while (j > 0 and prio[order[j - 1]] > key_p) : (j -= 1) {
-                order[j] = order[j - 1];
+            while (j > 0) : (j -= 1) {
+                const prev_idx = order[j - 1];
+                const prev_p = prio[prev_idx];
+                if (prev_p < key_p) break;
+                if (prev_p == key_p and path_len[prev_idx] <= key_len) break;
+                order[j] = prev_idx;
             }
             order[j] = key_idx;
         }
@@ -1352,6 +1494,7 @@ fn execute_single(
                             const pf_res = try scan_entity(
                                 scout,
                                 arena,
+                                cache,
                                 entity,
                                 prefiltered,
                                 obj,
@@ -1409,7 +1552,17 @@ fn execute_single(
                     if (prune_glob) glob_pat else "",
                 )
             else
-                try cache.ensure(scout, arena, roots, need_content, path_prefix, walk_filter);
+                try cache.ensure(
+                    scout,
+                    arena,
+                    roots,
+                    need_content,
+                    entity != .files,
+                    path_prefix,
+                    glob_pat,
+                    lang_filter,
+                    walk_filter,
+                );
             // A `files` row measures a file the load bound left out, so only a walk
             // fault leaves its rows incomplete.
             if (collected.non_source_partial) {
@@ -1420,6 +1573,7 @@ fn execute_single(
             break :blk try scan_entity(
                 scout,
                 arena,
+                cache,
                 entity,
                 collected.sources,
                 obj,
@@ -1437,7 +1591,7 @@ fn execute_single(
         if (entity == .files and start_file_index == 0 and scan_res.fatal_error.len == 0 and
             query_names_column(obj, "target"))
         {
-            const collected = try cache.ensure(scout, arena, roots, false, path_prefix, null);
+            const collected = try cache.ensure(scout, arena, roots, false, false, path_prefix, "", "", null);
             raw_rows = try with_link_rows(
                 scout,
                 arena,
@@ -1589,6 +1743,9 @@ fn execute_single(
                             arena,
                             roots,
                             entity != .files,
+                            entity != .files,
+                            "",
+                            "",
                             "",
                             null,
                         );
@@ -1596,6 +1753,7 @@ fn execute_single(
                         const rescan = try scan_entity(
                             scout,
                             arena,
+                            cache,
                             entity,
                             collected.sources,
                             obj,
@@ -1892,24 +2050,51 @@ const FileScan = union(enum) {
 
 /// Parses `src` once and reads the entity's items and the enclosing definitions from that
 /// one tree. Pure for a given file: a worker and the scan loop give the same items.
+fn filter_cached_scan(
+    arena: Allocator,
+    scan: FileScan,
+    name_filter: universal.NameFilter,
+) Allocator.Error!FileScan {
+    if (!name_filter.active()) return scan;
+    return switch (scan) {
+        .calls => |items| blk: {
+            var out: std.ArrayList(universal.CallRow) = .empty;
+            for (items) |c| {
+                if (name_filter.matches(c.callee)) try out.append(arena, c);
+            }
+            break :blk .{ .calls = out.items };
+        },
+        .refs => |items| blk: {
+            var out: std.ArrayList(universal.RefRow) = .empty;
+            for (items) |r| {
+                if (name_filter.matches(r.name)) try out.append(arena, r);
+            }
+            break :blk .{ .refs = out.items };
+        },
+        else => scan,
+    };
+}
+
 fn ast_cache_lookup(
     scout: *Scout,
     arena: Allocator,
     entity: RepoEntity,
     src: scout_query.Source,
     name_filter: universal.NameFilter,
-) Allocator.Error!?FileScan {
+) Allocator.Error!?ScanCache.BatchScan {
     switch (entity) {
         .symbols, .calls, .imports, .refs, .strings, .comments => {},
         else => return null,
     }
-    // Filtered calls/refs scans use a larger node budget and cap only matching rows,
-    // so never answer a filtered calls/refs query from an unfiltered cached extraction.
-    if (name_filter.active() and (entity == .calls or entity == .refs)) return null;
     const key = Store.AstCache.make_key(entity, src.path, src.data);
     const store = scout.store orelse return null;
     const hit = (try store.ast_cache.get_copy(scout.io, arena, key)) orelse return null;
-    return switch (hit) {
+    // Filtered calls/refs scans use a larger node budget and cap only matching rows,
+    // so only answer a filtered query from an unfiltered cache entry when it was complete.
+    if (name_filter.active() and (entity == .calls or entity == .refs) and !hit.complete) {
+        return null;
+    }
+    const scan: FileScan = switch (hit.entry) {
         .symbols => |items| .{ .symbols = items },
         .imports => |items| .{ .imports = items },
         .strings => |items| .{ .strings = items },
@@ -1917,6 +2102,7 @@ fn ast_cache_lookup(
         .calls => |items| .{ .calls = items },
         .refs => |items| .{ .refs = items },
     };
+    return .{ .scan = scan, .complete = hit.complete };
 }
 
 fn ast_cache_store(
@@ -1925,6 +2111,7 @@ fn ast_cache_store(
     src: scout_query.Source,
     name_filter: universal.NameFilter,
     result: FileScan,
+    complete: bool,
 ) Allocator.Error!void {
     if (name_filter.active()) return;
     const entry: Store.AstCache.Entry = switch (result) {
@@ -1938,7 +2125,7 @@ fn ast_cache_store(
     };
     const key = Store.AstCache.make_key(entity, src.path, src.data);
     const store = scout.store orelse return;
-    try store.ast_cache.put(scout.io, key, entry);
+    try store.ast_cache.put(scout.io, key, entry, complete);
 }
 
 fn scan_file(
@@ -1949,7 +2136,7 @@ fn scan_file(
     task: ScanTask,
 ) Allocator.Error!FileScan {
     if (try ast_cache_lookup(context.scout, arena, context.entity, src, context.name_filter)) |cached| {
-        return cached;
+        return try filter_cached_scan(arena, cached.scan, context.name_filter);
     }
     const tree = parser.parse(task.builtin, src.data, context.stop) orelse return .failed;
     defer ts.ts_tree_delete(tree);
@@ -1974,19 +2161,22 @@ fn scan_file(
     };
     const path = src.path;
     const data = src.data;
+    var complete = true;
     const result: FileScan = switch (context.entity) {
         .symbols => .{
             .symbols = try universal.extract_symbols(arena, path, data, defs),
         },
-        .calls => .{
-            .calls = try universal.extract_calls_filtered(
+        .calls => blk: {
+            const res = try universal.extract_calls_filtered_status(
                 arena,
                 path,
                 data,
                 tree,
                 defs,
                 context.name_filter,
-            ),
+            );
+            complete = !res.truncated;
+            break :blk .{ .calls = res.rows };
         },
         .strings => .{ .strings = try universal.extract_strings(arena, path, data, tree, defs) },
         .comments => .{
@@ -1995,15 +2185,17 @@ fn scan_file(
         .imports => .{
             .imports = try universal.extract_imports(arena, path, data, tree, task.builtin),
         },
-        .refs => .{
-            .refs = try universal.extract_refs_filtered(
+        .refs => blk: {
+            const res = try universal.extract_refs_filtered_status(
                 arena,
                 path,
                 data,
                 tree,
                 defs,
                 context.name_filter,
-            ),
+            );
+            complete = !res.truncated;
+            break :blk .{ .refs = res.rows };
         },
         .pairs => .{
             .pairs = try universal.extract_pairs(arena, path, data, tree, task.lang_info),
@@ -2020,7 +2212,7 @@ fn scan_file(
         },
         else => unreachable,
     };
-    try ast_cache_store(context.scout, context.entity, src, context.name_filter, result);
+    try ast_cache_store(context.scout, context.entity, src, context.name_filter, result, complete);
     return result;
 }
 
@@ -2079,32 +2271,60 @@ fn append_scan_rows(
 ) Allocator.Error!void {
     switch (scanned) {
         .failed => unreachable,
-        .symbols => |items| for (items) |s| {
+        .symbols => |items| {
+            if (items.len == 0) return;
             scratch.clearRetainingCapacity();
-            try scratch.put(arena, "path", .{ .string = s.path });
-            try scratch.put(arena, "line", .{ .int = s.line });
-            try scratch.put(arena, "end_line", .{ .int = s.end_line });
-            try scratch.put(arena, "lines", .{ .int = @max(@as(i64, 1), s.end_line - s.line + 1) });
-            try scratch.put(arena, "name", .{ .string = s.name });
-            try scratch.put(arena, "kind", .{ .string = @tagName(s.kind) });
-            try scratch.put(arena, "enclosing", .{ .string = s.enclosing });
-            try scratch.put(arena, "signature", .{ .string = s.signature });
-            try scratch.put(arena, "text", .{ .string = s.text });
-            try keep_row(arena, rows, scratch, gate, copy);
+            try scratch.ensureTotalCapacity(arena, 9);
+            scratch.putAssumeCapacity("path", .{ .string = "" });
+            scratch.putAssumeCapacity("line", .{ .int = 0 });
+            scratch.putAssumeCapacity("end_line", .{ .int = 0 });
+            scratch.putAssumeCapacity("lines", .{ .int = 1 });
+            scratch.putAssumeCapacity("name", .{ .string = "" });
+            scratch.putAssumeCapacity("kind", .{ .string = "" });
+            scratch.putAssumeCapacity("enclosing", .{ .string = "" });
+            scratch.putAssumeCapacity("signature", .{ .string = "" });
+            scratch.putAssumeCapacity("text", .{ .string = "" });
+            const vals = scratch.entries.items(.value);
+            for (items) |s| {
+                vals[0] = .{ .string = s.path };
+                vals[1] = .{ .int = s.line };
+                vals[2] = .{ .int = s.end_line };
+                vals[3] = .{ .int = @max(@as(i64, 1), s.end_line - s.line + 1) };
+                vals[4] = .{ .string = s.name };
+                vals[5] = .{ .string = @tagName(s.kind) };
+                vals[6] = .{ .string = s.enclosing };
+                vals[7] = .{ .string = s.signature };
+                vals[8] = .{ .string = s.text };
+                try keep_row(arena, rows, scratch, gate, copy);
+            }
         },
-        .calls => |items| for (items) |c| {
-            const parts = split_callee_parts(c.callee);
+        .calls => |items| {
+            if (items.len == 0) return;
             scratch.clearRetainingCapacity();
-            try scratch.put(arena, "path", .{ .string = c.path });
-            try scratch.put(arena, "line", .{ .int = c.line });
-            try scratch.put(arena, "callee", .{ .string = c.callee });
-            try scratch.put(arena, "receiver", .{ .string = parts.receiver });
-            try scratch.put(arena, "leaf", .{ .string = parts.leaf });
-            try scratch.put(arena, "resolved_callee", .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee });
-            try scratch.put(arena, "in_test", .{ .boolean = c.in_test });
-            try scratch.put(arena, "enclosing", .{ .string = c.enclosing });
-            try scratch.put(arena, "text", .{ .string = c.text });
-            try keep_row(arena, rows, scratch, gate, copy);
+            try scratch.ensureTotalCapacity(arena, 9);
+            scratch.putAssumeCapacity("path", .{ .string = "" });
+            scratch.putAssumeCapacity("line", .{ .int = 0 });
+            scratch.putAssumeCapacity("callee", .{ .string = "" });
+            scratch.putAssumeCapacity("receiver", .{ .string = "" });
+            scratch.putAssumeCapacity("leaf", .{ .string = "" });
+            scratch.putAssumeCapacity("resolved_callee", .{ .string = "" });
+            scratch.putAssumeCapacity("in_test", .{ .boolean = false });
+            scratch.putAssumeCapacity("enclosing", .{ .string = "" });
+            scratch.putAssumeCapacity("text", .{ .string = "" });
+            const vals = scratch.entries.items(.value);
+            for (items) |c| {
+                const parts = split_callee_parts(c.callee);
+                vals[0] = .{ .string = c.path };
+                vals[1] = .{ .int = c.line };
+                vals[2] = .{ .string = c.callee };
+                vals[3] = .{ .string = parts.receiver };
+                vals[4] = .{ .string = parts.leaf };
+                vals[5] = .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee };
+                vals[6] = .{ .boolean = c.in_test };
+                vals[7] = .{ .string = c.enclosing };
+                vals[8] = .{ .string = c.text };
+                try keep_row(arena, rows, scratch, gate, copy);
+            }
         },
         .strings => |items| for (items) |s| {
             scratch.clearRetainingCapacity();
@@ -2397,6 +2617,7 @@ const ScanPrefetch = struct {
 fn scan_entity(
     scout: *Scout,
     arena: Allocator,
+    cache: *ScanCache,
     entity: RepoEntity,
     sources: []const scout_query.Source,
     obj: std.json.ObjectMap,
@@ -2919,8 +3140,35 @@ fn scan_entity(
             .compiled = if (entity == .ast) compiled_ast.get(builtin) else null,
         };
         const scanned: FileScan, const copy: bool = scanned: {
+            const batch_cacheable = cache.in_batch and switch (entity) {
+                .symbols, .calls, .imports, .refs, .strings, .comments => true,
+                else => false,
+            };
+            const bkey = if (batch_cacheable)
+                Store.AstCache.make_key(entity, src.path, src.data)
+            else
+                undefined;
+            if (batch_cacheable) {
+                if (cache.batch_scans.get(bkey)) |hit| {
+                    if (!scan_name_filter.active() or
+                        (entity != .calls and entity != .refs) or
+                        hit.complete)
+                    {
+                        break :scanned .{
+                            try filter_cached_scan(arena, hit.scan, scan_name_filter),
+                            false,
+                        };
+                    }
+                }
+            }
             if (try ast_cache_lookup(scout, arena, entity, src, scan_name_filter)) |cached| {
-                break :scanned .{ cached, false };
+                if (batch_cacheable) {
+                    try cache.batch_scans.put(arena, bkey, cached);
+                }
+                break :scanned .{
+                    try filter_cached_scan(arena, cached.scan, scan_name_filter),
+                    false,
+                };
             }
             var found = prefetch.take(idx);
             if (found == null and prefetch.drained()) {
