@@ -45,8 +45,8 @@ pub const Failure = enum {
 };
 
 /// Every effort a route names. A source string outside this set is dropped and counted.
-/// `max` and `ultra` are shown when a route offers them and sent only when picked by name.
-pub const Effort = enum { off, minimal, low, medium, high, xhigh, max, ultra };
+/// `max`, `ultra`, and `persistent` are shown when a route offers them and sent only when picked.
+pub const Effort = enum { off, minimal, low, medium, high, xhigh, max, ultra, persistent };
 pub const Efforts = std.EnumSet(Effort);
 
 /// Why a route's list needs a refresh.

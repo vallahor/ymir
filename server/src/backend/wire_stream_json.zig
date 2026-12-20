@@ -779,7 +779,11 @@ fn map_stop_reason(reason: []const u8) wire.MessageStop {
 }
 
 fn map_tool_name(self: *const StreamJsonAdapter, raw_name: []const u8) []const u8 {
-    if (std.mem.eql(u8, raw_name, self.tool_name)) return wire.CODEMODE_TOOL;
+    if (std.mem.eql(u8, raw_name, self.tool_name) or
+        std.mem.eql(u8, raw_name, wire.CODEMODE_TOOL))
+    {
+        return wire.CODEMODE_TOOL;
+    }
     return raw_name;
 }
 
@@ -1155,4 +1159,23 @@ test "wire_stream_json: synthetic MCP error, thinking, interrupt, subagent and e
     // stderr_line produces no events.
     const err_evs = try adapter.stderr_line(arena, "some warning");
     try testing.expectEqual(@as(usize, 0), err_evs.len);
+}
+
+test "wire_stream_json: maps bare codemode tool name alongside prefixed MCP name" {
+    var adapter = try StreamJsonAdapter.init(testing.allocator, DEFAULT_TOOL_NAME);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const out = try adapter.decode(
+        arena,
+        "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-5\"," ++
+            "\"content\":[{\"type\":\"tool_use\",\"id\":\"tu-bare-1\"," ++
+            "\"name\":\"codemode\",\"input\":{\"code\":\"return 1\"}}]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), out.events.len);
+    try testing.expectEqualStrings("tu-bare-1", out.events[0].tool_start.id);
+    try testing.expectEqualStrings(wire.CODEMODE_TOOL, out.events[0].tool_start.name);
 }

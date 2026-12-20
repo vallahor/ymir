@@ -159,6 +159,8 @@ rules_block: []u8 = &.{},
 supports_system_prompt_append: bool = false,
 supports_mid_turn_steer: bool = false,
 supports_session_resume: bool = false,
+supports_eager_mcp_servers: bool = false,
+cancel_in_flight: bool = false,
 resume_session_id: []u8 = &.{},
 inline_media_bytes: usize = 0,
 stream_idle_stalls: u32 = 0,
@@ -290,7 +292,7 @@ pub fn encode(
             }
         },
         .cancel => {
-            if (self.session_id.len > 0) {
+            if (self.session_id.len > 0 and !self.cancel_in_flight) {
                 var buf: std.ArrayList(u8) = .empty;
                 try buf.appendSlice(
                     arena,
@@ -299,6 +301,7 @@ pub fn encode(
                 try wire.append_json_string(&buf, arena, self.session_id);
                 try buf.appendSlice(arena, "}}");
                 try lines.append(arena, buf.items);
+                if (self.has_pending_prompt()) self.cancel_in_flight = true;
             }
             // Cancel any open permission requests so the child does not stall waiting on them.
             var it = self.pending_asks.iterator();
@@ -365,6 +368,8 @@ pub fn encode(
             self.supports_system_prompt_append = false;
             self.supports_mid_turn_steer = false;
             self.supports_session_resume = false;
+            self.supports_eager_mcp_servers = false;
+            self.cancel_in_flight = false;
             free_slice(self.gpa, &self.resume_session_id);
             self.inline_media_bytes = 0;
             self.stream_idle_stalls = 0;
@@ -443,6 +448,7 @@ pub fn decode(
         .session_new, .session_resume => {
             self.auth_attempts = 0;
             self.auth_in_flight = false;
+            self.cancel_in_flight = false;
             try self.decode_session_new_result(arena, res, &events, &replies);
             free_slice(self.gpa, &self.resume_session_id);
         },
@@ -458,6 +464,7 @@ pub fn decode(
             self.stream_idle_stalls = 0;
             try self.decode_prompt_usage(arena, res, &events);
             if (!self.has_pending_prompt()) {
+                self.cancel_in_flight = false;
                 try self.decode_prompt_stop(arena, res, &events);
             }
         },
@@ -1028,6 +1035,7 @@ fn decode_error_response(
                 },
             });
             if (!self.has_pending_prompt()) {
+                self.cancel_in_flight = false;
                 self.clear_tools();
                 try events.append(arena, .{
                     .turn_end = .{ .stop = .@"error", .message = quota_text },
@@ -1052,6 +1060,7 @@ fn decode_error_response(
                 self.supports_mid_turn_steer = false;
             }
             if (!self.has_pending_prompt()) {
+                self.cancel_in_flight = false;
                 self.clear_tools();
                 try events.append(arena, .{
                     .turn_end = .{ .stop = .@"error", .message = display },
@@ -1111,6 +1120,28 @@ fn append_authenticate(
     try self.append_call(arena, lines, .authenticate, "authenticate", params.items);
 }
 
+fn append_antigravity_meta(
+    self: *const AcpAdapter,
+    arena: Allocator,
+    params: *std.ArrayList(u8),
+) Allocator.Error!void {
+    const emit_prompt = self.supports_system_prompt_append and self.rules_block.len > 0;
+    const emit_eager = self.supports_eager_mcp_servers;
+    if (!emit_prompt and !emit_eager) return;
+
+    try params.appendSlice(arena, ",\"_meta\":{\"antigravity\":{");
+    if (emit_prompt) {
+        try params.appendSlice(arena, "\"systemPrompt\":{\"append\":");
+        try wire.append_json_string(params, arena, self.rules_block);
+        try params.append(arena, '}');
+    }
+    if (emit_eager) {
+        if (emit_prompt) try params.append(arena, ',');
+        try params.appendSlice(arena, "\"eagerMcpServers\":[\"ymir\"]");
+    }
+    try params.appendSlice(arena, "}}");
+}
+
 fn append_session_new(
     self: *AcpAdapter,
     arena: Allocator,
@@ -1120,14 +1151,7 @@ fn append_session_new(
     try params.appendSlice(arena, "{\"cwd\":");
     try wire.append_json_string(&params, arena, self.cwd);
     try params.appendSlice(arena, ",\"mcpServers\":[]");
-    if (self.supports_system_prompt_append and self.rules_block.len > 0) {
-        try params.appendSlice(
-            arena,
-            ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":",
-        );
-        try wire.append_json_string(&params, arena, self.rules_block);
-        try params.appendSlice(arena, "}}}");
-    }
+    try self.append_antigravity_meta(arena, &params);
     try params.append(arena, '}');
     try self.append_call(arena, lines, .session_new, "session/new", params.items);
 }
@@ -1155,14 +1179,7 @@ fn append_session_resume(
     try params.appendSlice(arena, ",\"cwd\":");
     try wire.append_json_string(&params, arena, self.cwd);
     try params.appendSlice(arena, ",\"mcpServers\":[]");
-    if (self.supports_system_prompt_append and self.rules_block.len > 0) {
-        try params.appendSlice(
-            arena,
-            ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":",
-        );
-        try wire.append_json_string(&params, arena, self.rules_block);
-        try params.appendSlice(arena, "}}}");
-    }
+    try self.append_antigravity_meta(arena, &params);
     try params.append(arena, '}');
     try self.append_call(arena, lines, .session_resume, "session/resume", params.items);
 }
@@ -1218,12 +1235,19 @@ fn apply_initialize_capabilities(self: *AcpAdapter, res: std.json.Value) void {
     const agent_info = wire.json_field(res, "agentInfo");
     const agent_name = wire.json_str(agent_info, "name");
     const agent_ver = wire.json_str(agent_info, "version");
-    const ver_ok = if (descriptor.Semver.parse(agent_ver)) |ver|
+    const is_antigravity = std.mem.indexOf(u8, agent_name, "Antigravity") != null;
+    const parsed_ver = descriptor.Semver.parse(agent_ver);
+    const ver_ok = if (parsed_ver) |ver|
         ver.at_least(.{ .major = 1, .minor = 5, .patch = 0 })
     else
         false;
+    const eager_ver_ok = if (parsed_ver) |ver|
+        ver.at_least(.{ .major = 1, .minor = 5, .patch = 26 })
+    else
+        false;
     self.supports_mid_turn_steer = self.supports_system_prompt_append or
-        (std.mem.indexOf(u8, agent_name, "Antigravity") != null and ver_ok);
+        (is_antigravity and ver_ok);
+    self.supports_eager_mcp_servers = is_antigravity and eager_ver_ok;
 }
 
 fn has_pending_prompt(self: *const AcpAdapter) bool {
@@ -2870,4 +2894,116 @@ test "wire_acp: session/resume negotiates capability and falls back cleanly to s
         try testing.expectEqual(@as(usize, 1), ready.events.len);
         try testing.expectEqualStrings("conv-fresh-3", ready.events[0].ready.session_id);
     }
+}
+
+test "wire_acp: agy 1.5.26+ emits eagerMcpServers on session/new and session/resume with cwd" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. agy 1.5.26+ with rules_block emits both systemPrompt.append and eagerMcpServers.
+    {
+        var adapter = try AcpAdapter.init(gpa, "", "");
+        defer adapter.deinit();
+        _ = try adapter.encode(arena, .{
+            .start = .{ .cwd = "/repo/wt-2", .rules_block = "[rules]", .@"resume" = "conv-9" },
+        });
+        const init_out = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":true}," ++
+                "\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}}}," ++
+                "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.6.1\"}}}",
+        );
+        try testing.expectEqual(@as(usize, 1), init_out.lines.len);
+        try testing.expect(
+            std.mem.indexOf(u8, init_out.lines[0], "\"method\":\"session/resume\"") != null,
+        );
+        try testing.expect(
+            std.mem.indexOf(u8, init_out.lines[0], "\"cwd\":\"/repo/wt-2\"") != null,
+        );
+        try testing.expect(
+            std.mem.indexOf(
+                u8,
+                init_out.lines[0],
+                "\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"[rules]\"}," ++
+                    "\"eagerMcpServers\":[\"ymir\"]}}",
+            ) != null,
+        );
+    }
+
+    // 2. agy 1.5.26+ without rules_block still emits eagerMcpServers on session/new.
+    {
+        var adapter = try AcpAdapter.init(gpa, "", "");
+        defer adapter.deinit();
+        _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo" } });
+        const init_out = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.26\"}}}",
+        );
+        try testing.expectEqual(@as(usize, 1), init_out.lines.len);
+        try testing.expect(
+            std.mem.indexOf(
+                u8,
+                init_out.lines[0],
+                "\"_meta\":{\"antigravity\":{\"eagerMcpServers\":[\"ymir\"]}}",
+            ) != null,
+        );
+    }
+
+    // 3. agy 1.5.20 omits eagerMcpServers.
+    {
+        var adapter = try AcpAdapter.init(gpa, "", "");
+        defer adapter.deinit();
+        _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo" } });
+        const init_out = try adapter.decode(
+            arena,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.20\"}}}",
+        );
+        try testing.expectEqual(@as(usize, 1), init_out.lines.len);
+        try testing.expect(std.mem.indexOf(u8, init_out.lines[0], "eagerMcpServers") == null);
+    }
+}
+
+test "wire_acp: serialize session/cancel while a prompt is in flight" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var adapter = try AcpAdapter.init(gpa, "", "");
+    defer adapter.deinit();
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo" } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-c1\"}}",
+    );
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "work" }} } });
+    const prompt_id = adapter.next_id;
+
+    // First cancel emits session/cancel; a second cancel while still in flight is deduplicated.
+    const c1 = try adapter.encode(arena, .cancel);
+    try testing.expectEqual(@as(usize, 1), c1.lines.len);
+    const c2 = try adapter.encode(arena, .cancel);
+    try testing.expectEqual(@as(usize, 0), c2.lines.len);
+
+    // Once the cancelled prompt settles, a later prompt can be cancelled normally again.
+    _ = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"cancelled\"}}}}",
+            .{prompt_id},
+        ),
+    );
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "next" }} } });
+    const c3 = try adapter.encode(arena, .cancel);
+    try testing.expectEqual(@as(usize, 1), c3.lines.len);
 }

@@ -947,11 +947,9 @@ pub fn steer_with_options(
             try self.steer_queue.append(self.gpa, owned);
         },
         .acp, .codex_app_server => {
-            if (self.desc.wire == .acp and
-                self.acp_native_steer and
-                !self.mcp_tool_in_flight and
-                self.state == .in_turn)
-            {
+            const native_steer_ok = (self.desc.wire == .acp and self.acp_native_steer) or
+                self.desc.wire == .codex_app_server;
+            if (native_steer_ok and !self.mcp_tool_in_flight and self.state == .in_turn) {
                 var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
@@ -970,7 +968,7 @@ pub fn steer_with_options(
                     try self.handle_adapter_events(out.events);
                     return;
                 }
-                self.acp_native_steer = false;
+                if (self.desc.wire == .acp) self.acp_native_steer = false;
             }
             // Rule 2 (ACP / Codex app-server):
             // Non-urgent notices and queued follow-ups stay queued for MCP piggyback or

@@ -1175,17 +1175,19 @@ pub const DbPricer = struct {
         .{ "gemini-pro-orchestrator-g1-pro", "gemini-4-argon" },
         .{ "gemini-pro-orchestrator-neon", "gemini-4-neon" },
         .{ "gemini-pro-orchestrator", "gemini-4-carbon" },
+        .{ "antigravity-model-1532", "gemini-4-neon" },
     });
 
     /// Maps Antigravity model variants that share base model rates:
-    /// - Orchestrator aliases (`gemini-pro-orchestrator-*`) map to their underlying Gemini models.
-    /// - Gemini `-h` high-effort variants (e.g. `gemini-4-neon-h`) map to the base Gemini model,
-    ///   leaving non-Gemini `-h` models (e.g. `glm-4.7-h`) untouched.
+    /// - Orchestrator aliases (`gemini-pro-orchestrator-*`) and numeric runtime ids
+    ///   (`antigravity-model-1532`) map to their underlying Gemini models.
+    /// - Gemini `-h` / `-b` variants (e.g. `gemini-4-neon-h`, `gemini-4-neon-b`) map to the base
+    ///   Gemini model, leaving non-Gemini `-h`/`-b` models (e.g. `glm-4.7-h`) untouched.
     fn rate_model_alias(bare: []const u8) ?[]const u8 {
         if (RATE_MODEL_ALIASES.get(bare)) |mapped| return mapped;
         if (std.mem.startsWith(u8, bare, "gemini-") and
-            std.mem.endsWith(u8, bare, "-h") and
-            bare.len > "gemini-".len + "-h".len)
+            bare.len > "gemini-".len + 2 and
+            (std.mem.endsWith(u8, bare, "-h") or std.mem.endsWith(u8, bare, "-b")))
         {
             return bare[0 .. bare.len - 2];
         }
@@ -2050,6 +2052,17 @@ test "spend prices: antigravity Gemini -h variants and orchestrator models resol
     try testing.expectApproxEqAbs(
         @as(f64, 1.5),
         pricer.cost("antigravity", "gemini-4-neon-h", tokens).?,
+        1e-12,
+    );
+    // Gemini -b variant and Antigravity numeric runtime id 1532 resolve to base gemini-4-neon.
+    try testing.expectApproxEqAbs(
+        @as(f64, 1.5),
+        pricer.cost("antigravity", "gemini-4-neon-b", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 1.5),
+        pricer.cost("antigravity", "antigravity-model-1532", tokens).?,
         1e-12,
     );
     // Orchestrator Argon, Neon, and Carbon resolve to their base Gemini rates.

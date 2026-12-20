@@ -24,6 +24,7 @@ const PendingCall = enum {
     mcp_server_status_list,
     turn_start,
     turn_interrupt,
+    turn_steer,
 };
 
 /// Closed set of incoming server->client JSON-RPC request methods that must be denied.
@@ -57,6 +58,15 @@ const TurnStatus = enum {
     interrupted,
     failed,
     inProgress,
+};
+/// Closed set of `codexErrorInfo` string variants that represent hard quota exhaustion.
+/// Transient rate limits (`rateLimitExceeded`, HTTP 429 retries) are intentionally excluded.
+const CodexQuotaError = enum {
+    usageLimitExceeded,
+    apiKeySpendLimitExceeded,
+    projectSpendLimitExceeded,
+    organizationSpendLimitExceeded,
+    gatewaySpendLimitExceeded,
 };
 
 const TokenTotals = struct {
@@ -144,7 +154,12 @@ pub fn encode(
             try lines.append(arena, try self.format_turn_start(arena, req_id, p.blocks));
             try events.append(arena, .request_start);
         },
-        .steer => {},
+        .steer => |p| {
+            if (self.thread_id.len > 0 and self.active_turn_id.len > 0) {
+                const req_id = try self.alloc_call(.turn_steer);
+                try lines.append(arena, try self.format_turn_steer(arena, req_id, p.blocks));
+            }
+        },
         .cancel => {
             if (self.thread_id.len > 0 and self.active_turn_id.len > 0) {
                 const req_id = try self.alloc_call(.turn_interrupt);
@@ -293,7 +308,7 @@ fn handle_response(
                     .turn_end = .{ .stop = .@"error", .message = text },
                 });
             },
-            .turn_interrupt => {},
+            .turn_interrupt, .turn_steer => {},
         }
         return;
     }
@@ -335,7 +350,7 @@ fn handle_response(
                 try replace_owned(self.gpa, &self.active_turn_id, turn_id);
             }
         },
-        .turn_interrupt => {},
+        .turn_interrupt, .turn_steer => {},
     }
 }
 
@@ -512,6 +527,14 @@ fn handle_notification(
                 if (wire.json_field(turn_obj, "error")) |err_obj| {
                     const msg = wire.json_str(err_obj, "message");
                     if (msg.len > 0) err_msg = try arena.dupe(u8, msg);
+                    if (is_quota_exhausted_error(err_obj)) {
+                        try events.append(arena, .{
+                            .limit = .{
+                                .text = if (err_msg.len > 0) err_msg else "usage limit exceeded",
+                                .status = .rejected,
+                            },
+                        });
+                    }
                 }
             }
             try events.append(arena, .{
@@ -524,6 +547,16 @@ fn handle_notification(
             if (will_retry) return;
             const err_obj = wire.json_field(p, "error");
             const msg = wire.json_str(err_obj, "message");
+            if (is_quota_exhausted_error(err_obj)) {
+                const limit_text = if (msg.len > 0)
+                    try arena.dupe(u8, msg)
+                else
+                    "usage limit exceeded";
+                try events.append(arena, .{
+                    .limit = .{ .text = limit_text, .status = .rejected },
+                });
+                return;
+            }
             if (msg.len > 0) {
                 try events.append(arena, .{
                     .err = .{ .class = .turn, .message = try arena.dupe(u8, msg) },
@@ -749,6 +782,41 @@ fn format_thread_resume(
     return out.toOwnedSlice(arena);
 }
 
+fn is_quota_exhausted_error(err_obj: ?std.json.Value) bool {
+    const info = wire.json_field(err_obj, "codexErrorInfo") orelse return false;
+    return switch (info) {
+        .string => |s| std.meta.stringToEnum(CodexQuotaError, s) != null,
+        else => false,
+    };
+}
+
+fn append_user_input_blocks(
+    out: *std.ArrayList(u8),
+    arena: Allocator,
+    blocks: []const wire.Block,
+) Allocator.Error!void {
+    for (blocks, 0..) |blk, i| {
+        if (i > 0) try out.append(arena, ',');
+        switch (blk) {
+            .text => |t| {
+                try out.appendSlice(arena, "{\"type\":\"text\",\"text\":");
+                try wire.append_json_string(out, arena, t);
+                try out.append(arena, '}');
+            },
+            .image => |img| {
+                try out.appendSlice(arena, "{\"type\":\"image\",\"url\":");
+                const uri = try std.fmt.allocPrint(
+                    arena,
+                    "data:{s};base64,{s}",
+                    .{ img.media_type, img.data },
+                );
+                try wire.append_json_string(out, arena, uri);
+                try out.append(arena, '}');
+            },
+        }
+    }
+}
+
 fn format_turn_start(
     self: *const CodexAdapter,
     arena: Allocator,
@@ -763,26 +831,7 @@ fn format_turn_start(
     );
     try wire.append_json_string(&out, arena, self.thread_id);
     try out.appendSlice(arena, ",\"input\":[");
-    for (blocks, 0..) |blk, i| {
-        if (i > 0) try out.append(arena, ',');
-        switch (blk) {
-            .text => |t| {
-                try out.appendSlice(arena, "{\"type\":\"text\",\"text\":");
-                try wire.append_json_string(&out, arena, t);
-                try out.append(arena, '}');
-            },
-            .image => |img| {
-                try out.appendSlice(arena, "{\"type\":\"image\",\"url\":");
-                const uri = try std.fmt.allocPrint(
-                    arena,
-                    "data:{s};base64,{s}",
-                    .{ img.media_type, img.data },
-                );
-                try wire.append_json_string(&out, arena, uri);
-                try out.append(arena, '}');
-            },
-        }
-    }
+    try append_user_input_blocks(&out, arena, blocks);
     try out.appendSlice(
         arena,
         "],\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\"," ++
@@ -797,6 +846,27 @@ fn format_turn_start(
         try wire.append_json_string(&out, arena, self.level);
     }
     try out.appendSlice(arena, "}}");
+    return out.toOwnedSlice(arena);
+}
+
+fn format_turn_steer(
+    self: *const CodexAdapter,
+    arena: Allocator,
+    req_id: i64,
+    blocks: []const wire.Block,
+) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/steer\",\"params\":{{\"threadId\":",
+        .{req_id},
+    );
+    try wire.append_json_string(&out, arena, self.thread_id);
+    try out.appendSlice(arena, ",\"expectedTurnId\":");
+    try wire.append_json_string(&out, arena, self.active_turn_id);
+    try out.appendSlice(arena, ",\"input\":[");
+    try append_user_input_blocks(&out, arena, blocks);
+    try out.appendSlice(arena, "]}}");
     return out.toOwnedSlice(arena);
 }
 
@@ -1264,4 +1334,105 @@ test "wire_codex: enforces view_image=false, plugins=false, and approvalsReviewe
     try testing.expect(std.mem.find(u8, resume_line, "\"view_image\":false") != null);
     try testing.expect(std.mem.find(u8, resume_line, "\"plugins\":false") != null);
     try testing.expect(std.mem.find(u8, resume_line, "\"approvalsReviewer\":\"user\"") != null);
+}
+
+test "wire_codex: native turn/steer sends expectedTurnId and ignores non-steerable rejection" {
+    var adapter = try CodexAdapter.init(testing.allocator, DEFAULT_TOOL_NAME);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo", .model = "gpt-6.2-sol" } });
+    _ = try adapter.decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex\"}}");
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-s1\"}}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[{\"name\":\"ymir\"}]}}",
+    );
+
+    // Before a turn is active, steer produces no lines so Session falls back to steer_queue.
+    const idle_steer = try adapter.encode(arena, .{
+        .steer = .{ .blocks = &.{.{ .text = "wait" }} },
+    });
+    try testing.expectEqual(@as(usize, 0), idle_steer.lines.len);
+
+    // Start turn and learn active_turn_id.
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "start" }} } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"turn\":{\"id\":\"turn-7\"}}}",
+    );
+
+    // Mid-turn steer emits turn/steer with threadId, expectedTurnId, and input blocks.
+    const steer_out = try adapter.encode(arena, .{
+        .steer = .{ .blocks = &.{.{ .text = "focus on tests" }} },
+    });
+    try testing.expectEqual(@as(usize, 1), steer_out.lines.len);
+    try testing.expect(std.mem.find(u8, steer_out.lines[0], "\"method\":\"turn/steer\"") != null);
+    try testing.expect(std.mem.find(u8, steer_out.lines[0], "\"threadId\":\"thr-s1\"") != null);
+    try testing.expect(
+        std.mem.find(u8, steer_out.lines[0], "\"expectedTurnId\":\"turn-7\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, steer_out.lines[0], "\"text\":\"focus on tests\"") != null,
+    );
+
+    // A rejected turn/steer (e.g. activeTurnNotSteerable) must not fail or end the active turn.
+    const rej_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32600,\"message\":\"not steerable\"}}",
+    );
+    try testing.expectEqual(@as(usize, 0), rej_out.events.len);
+}
+
+test "wire_codex: distinguishes hard usageLimitExceeded from transient 429 rate limits" {
+    var adapter = try CodexAdapter.init(testing.allocator, DEFAULT_TOOL_NAME);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo", .model = "gpt-6.2-sol" } });
+    _ = try adapter.decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex\"}}");
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-q1\"}}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[{\"name\":\"ymir\"}]}}",
+    );
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "go" }} } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}",
+    );
+
+    // Transient 429 rateLimitExceeded must NOT emit a quota-rejected limit event.
+    const rl_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"error\",\"params\":{\"threadId\":\"thr-q1\"," ++
+            "\"willRetry\":false,\"error\":{\"message\":\"HTTP 429 too many requests\"," ++
+            "\"codexErrorInfo\":\"rateLimitExceeded\"}}}",
+    );
+    try testing.expectEqual(@as(usize, 1), rl_out.events.len);
+    try testing.expectEqual(wire.ErrorClass.turn, rl_out.events[0].err.class);
+
+    // Hard usageLimitExceeded emits a rejected limit event alongside turn_end error.
+    const quota_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-q1\"," ++
+            "\"turn\":{\"id\":\"turn-1\",\"status\":\"failed\",\"error\":{" ++
+            "\"message\":\"Weekly quota reached\"," ++
+            "\"codexErrorInfo\":\"usageLimitExceeded\"}}}}",
+    );
+    try testing.expectEqual(@as(usize, 2), quota_out.events.len);
+    try testing.expectEqual(wire.LimitStatus.rejected, quota_out.events[0].limit.status);
+    try testing.expectEqual(wire.TurnStop.@"error", quota_out.events[1].turn_end.stop);
 }

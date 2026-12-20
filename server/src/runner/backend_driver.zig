@@ -2661,6 +2661,7 @@ fn mcp_config(self: *BackendDriver) McpServer.Config {
             null,
         .spill_dir = self.spill_dir_buf.items,
         .enable_http = (self.config.product == .antigravity),
+        .read_only_tool = if (self.config.codemode_tool) |tool| !tool.can_edit() else false,
     };
 }
 

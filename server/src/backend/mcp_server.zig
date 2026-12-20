@@ -212,6 +212,9 @@ pub const Config = struct {
     /// When true, also bind a local loopback HTTP/1.1 MCP listener on 127.0.0.1:0 with a
     /// per-instance random bearer token.
     enable_http: bool = false,
+    /// When true, advertise MCP `annotations` (`readOnlyHint: true`, `destructiveHint: false`)
+    /// on the codemode tool so Auto-mode runtimes know this session cannot mutate workspace state.
+    read_only_tool: bool = false,
 };
 
 pub const StartError = unix_socket.ListenError || error{
@@ -742,11 +745,15 @@ fn force_stop_enabled(self: *const McpServer) bool {
 }
 
 fn handle_tools_list(self: *McpServer, id_json: []const u8) Allocator.Error![]u8 {
+    const ann = if (self.config.read_only_tool)
+        ",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}"
+    else
+        "";
     if (self.force_stop_enabled()) {
         return std.fmt.allocPrint(
             self.gpa,
             "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[" ++
-                "{{\"name\":{f},\"description\":{f},\"inputSchema\":{s}}}," ++
+                "{{\"name\":{f},\"description\":{f},\"inputSchema\":{s}{s}}}," ++
                 "{{\"name\":{f},\"description\":{f},\"inputSchema\":{s}}}" ++
                 "]}}}}",
             .{
@@ -754,6 +761,7 @@ fn handle_tools_list(self: *McpServer, id_json: []const u8) Allocator.Error![]u8
                 std.json.fmt(AgentTool.NAME, .{}),
                 std.json.fmt(self.config.codemode_description, .{}),
                 self.config.codemode_schema,
+                ann,
                 std.json.fmt(FORCE_STOP_NAME, .{}),
                 std.json.fmt(FORCE_STOP_DESCRIPTION, .{}),
                 FORCE_STOP_SCHEMA,
@@ -763,12 +771,13 @@ fn handle_tools_list(self: *McpServer, id_json: []const u8) Allocator.Error![]u8
     return std.fmt.allocPrint(
         self.gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[{{\"name\":{f}," ++
-            "\"description\":{f},\"inputSchema\":{s}}}]}}}}",
+            "\"description\":{f},\"inputSchema\":{s}{s}}}]}}}}",
         .{
             id_json,
             std.json.fmt(AgentTool.NAME, .{}),
             std.json.fmt(self.config.codemode_description, .{}),
             self.config.codemode_schema,
+            ann,
         },
     );
 }
@@ -3403,4 +3412,32 @@ test "backend_mcp: loopback HTTP transport handles MCP JSON-RPC, auth, status co
         defer gpa.free(resp);
         try std.testing.expectEqual(@as(u32, 2), server.initialized_clients());
     }
+}
+
+test "mcp_server: read_only_tool advertises MCP readOnlyHint and destructiveHint annotations" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server: McpServer = undefined;
+    try server.start(gpa, io, .{
+        .codemode_description = "ro-desc",
+        .codemode_schema = "{\"type\":\"object\"}",
+        .read_only_tool = true,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+    });
+    defer server.deinit();
+
+    const fd = try connect_blocking(server.socket_path());
+    defer fd_module.close(fd);
+    try send_line(fd, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+    const resp = try recv_line(gpa, fd);
+    defer gpa.free(resp);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), tools.len);
+    const ann = tools[0].object.get("annotations").?.object;
+    try std.testing.expect(ann.get("readOnlyHint").?.bool);
+    try std.testing.expect(!ann.get("destructiveHint").?.bool);
 }
