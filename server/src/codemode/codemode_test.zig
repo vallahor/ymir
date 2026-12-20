@@ -15126,3 +15126,114 @@ test "codemode e2e: re.match integer index diagnostics and pathless grep select 
     try testing.expect(std.mem.find(u8, r_sel.text, "  :1#") == null);
     try expect_has(r_sel.text, "  1#");
 }
+test "codemode lazy pushdown: reject operator negation merge, partial scan warning, and next_file :all()" {
+    const FakeCoord = struct {
+        calls: u32 = 0,
+        last_buf: [4096]u8 = undefined,
+        last_len: usize = 0,
+        mode: enum { reject_agg, partial_agg, next_file_all } = .reject_agg,
+
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            helper: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            _ = helper;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            const n = @min(args_json.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], args_json[0..n]);
+            self.last_len = n;
+            return switch (self.mode) {
+                .reject_agg => .{
+                    .text = "summary: calls (1 row)\n",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"titan.elements.div\",\"calls\":746}],\"count\":1,\"total\":1,\"more\":false,\"partial\":false}",
+                    ),
+                },
+                .partial_agg => .{
+                    .text = "summary: calls (1 row)\n",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"build.addArg\",\"calls\":4}],\"count\":1,\"total\":1,\"more\":true,\"partial\":true,\"partial_reason\":\"scan_rows_max\",\"files_scanned\":12}",
+                    ),
+                },
+                .next_file_all => if (std.mem.find(u8, args_json, "\"_start_file\":283") != null) .{
+                    .text = "summary: calls (1 row)\n",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"from\":\"calls\",\"rows\":[{\"path\":\"tools/b.zig\"}],\"count\":1,\"total\":1,\"more\":false,\"partial\":false,\"qid\":\"s2-nf\"}",
+                    ),
+                } else .{
+                    .text = "summary: calls (1 row)\n",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"from\":\"calls\",\"rows\":[{\"path\":\"ui/a.zig\"}],\"count\":1,\"total\":1,\"more\":true,\"partial\":true,\"partial_reason\":\"scan_rows_max\",\"next_file\":283,\"qid\":\"s1-nf\"}",
+                    ),
+                },
+            };
+        }
+
+        fn last(self: *const @This()) []const u8 {
+            return self.last_buf[0..self.last_len];
+        }
+    };
+
+    var coord: FakeCoord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = FakeCoord.call };
+
+    // 1. Multiple :reject{path={contains=...}} push down and merge into not_contains array alongside :agg().
+    coord.mode = .reject_agg;
+    coord.calls = 0;
+    try r.go(
+        \\return symbols{kind="calls", path="."}
+        \\  :where{in_test=false, resolved_callee={contains="titan"}}
+        \\  :reject{path={contains="/testing/"}}
+        \\  :reject{path={contains="/tests/"}}
+        \\  :agg("resolved_callee", {calls="count"}, "-calls")
+        \\  :take(10)
+    , o);
+    errdefer std.debug.print("reject_agg res: {s}\nargs: {s}\n", .{ r.result.text, coord.last() });
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), coord.calls);
+    try expect_has(coord.last(), "\"not_contains\":[\"/testing/\",\"/tests/\"]");
+    try expect_has(coord.last(), "\"group\":\"resolved_callee\"");
+    try expect_has(coord.last(), "\"calls\":\"count\"");
+    try expect_has(r.result.text, "titan.elements.div");
+
+    // 2. Partial scan on pushed-down :agg() emits an explicit note instead of silently truncating.
+    coord.mode = .partial_agg;
+    coord.calls = 0;
+    try r.go(
+        \\return symbols{kind="calls", path="."}
+        \\  :agg("resolved_callee", {calls="count"}, "-calls")
+        \\  :take(5)
+    , o);
+    errdefer std.debug.print("partial_agg res: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, more=true)");
+
+    // 3. :all() advances via _start_file when page 1 has next_file (no offset duplication).
+    coord.mode = .next_file_all;
+    coord.calls = 0;
+    try r.go(
+        \\local all_rows = symbols{kind="calls", path={"ui", "tools"}}:all()
+        \\return { n = all_rows.count, p1 = all_rows.rows[1].path, p2 = all_rows.rows[2].path }
+    , o);
+    errdefer std.debug.print("next_file_all res: {s}\nargs: {s}\n", .{ r.result.text, coord.last() });
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 2), coord.calls);
+    try expect_has(coord.last(), "\"_start_file\":283");
+    try expect_has(coord.last(), "\"_rows_limit\":4096");
+    try expect_has(r.result.text, "n: 2");
+    try expect_has(r.result.text, "p1: ui/a.zig");
+    try expect_has(r.result.text, "p2: tools/b.zig");
+}

@@ -69,11 +69,18 @@ pub const GrepExecFn = *const fn (
     agg_scan: bool,
     limit_override: ?u32,
 ) LuaFailure!Value;
+pub const NotePartialFn = *const fn (
+    ev: *Eval,
+    tbl: TableId,
+    helper: helpers.Helper,
+    has_post: bool,
+) LuaFailure!void;
 
 pub const Callbacks = struct {
     exec: ExecuteFn,
     enrich: EnrichFn,
     exec_grep: ?GrepExecFn = null,
+    note_partial: ?NotePartialFn = null,
 };
 
 pub const PlanState = enum(u8) {
@@ -666,6 +673,12 @@ pub const Store = struct {
                 try value.raw_set_str(&ev.o, ev.arena, decoded.u.t, "text", try value.str_copy(&ev.o, ev.arena, text));
                 _ = helpers.text_result(ev, decoded.u.t);
             }
+            if (cbs.note_partial) |note_fn| {
+                const has_post = target.post_steps.len > 0 or target.sink != null;
+                if (target.adapt != .raw_source or has_post) {
+                    try note_fn(ev, decoded.u.t, target.source.helper, has_post);
+                }
+            }
         }
 
         // Adapt native result to the Lua value produced by the pushed-down stage.
@@ -1170,6 +1183,113 @@ fn is_pushable_where_op(name: []const u8) bool {
     return std.meta.stringToEnum(PushOp, name) != null;
 }
 
+fn negated_where_op(name: []const u8) ?[]const u8 {
+    const NegOp = enum {
+        contains,
+        not_contains,
+        icontains,
+        not_icontains,
+        prefix,
+        starts_with,
+        not_prefix,
+        not_starts_with,
+        suffix,
+        ends_with,
+        not_suffix,
+        not_ends_with,
+        like,
+        not_like,
+        in,
+        one_of,
+        any_of,
+        not_in,
+    };
+    const op = std.meta.stringToEnum(NegOp, name) orelse return null;
+    return switch (op) {
+        .contains => "not_contains",
+        .not_contains => "contains",
+        .icontains => "not_icontains",
+        .not_icontains => "icontains",
+        .prefix, .starts_with => "not_prefix",
+        .not_prefix, .not_starts_with => "prefix",
+        .suffix, .ends_with => "not_suffix",
+        .not_suffix, .not_ends_with => "suffix",
+        .like => "not_like",
+        .not_like => "like",
+        .in, .one_of, .any_of => "not_in",
+        .not_in => "in",
+    };
+}
+
+fn is_neg_list_merge_op(name: []const u8) bool {
+    const MergeOp = enum {
+        not_contains,
+        not_icontains,
+        not_prefix,
+        not_starts_with,
+        not_suffix,
+        not_ends_with,
+    };
+    return std.meta.stringToEnum(MergeOp, name) != null;
+}
+
+fn append_val_items(ev: *Eval, dst: TableId, val: Value) LuaFailure!void {
+    if (val.kind == .table) {
+        const n = value.raw_len(&ev.o, val.u.t);
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const elem = value.raw_get(&ev.o, val.u.t, value.int_value(i));
+            if (elem.kind != .nil) {
+                const next_i = value.raw_len(&ev.o, dst) + 1;
+                try value.raw_set(&ev.o, ev.arena, dst, value.int_value(next_i), elem);
+            }
+        }
+    } else if (val.kind != .nil) {
+        const next_i = value.raw_len(&ev.o, dst) + 1;
+        try value.raw_set(&ev.o, ev.arena, dst, value.int_value(next_i), val);
+    }
+}
+
+fn can_merge_op_tables(ev: *Eval, dst: TableId, src: TableId) bool {
+    var k = NIL;
+    for (0..32) |_| {
+        const e = value.table_next(&ev.o, src, k) orelse return false;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (e.k.kind != .string) return false;
+        const op_name = value.as_str(&ev.o, e.k);
+        const existing = value.raw_get(&ev.o, dst, e.k);
+        if (existing.kind == .nil) continue;
+        if (!is_neg_list_merge_op(op_name)) return false;
+        if (existing.kind != .string and existing.kind != .table) return false;
+        if (e.v.kind != .string and e.v.kind != .table) return false;
+    }
+    return true;
+}
+
+fn merge_op_tables(ev: *Eval, dst: TableId, src: TableId) LuaFailure!void {
+    var k = NIL;
+    for (0..32) |_| {
+        const e = value.table_next(&ev.o, src, k) orelse break;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        const existing = value.raw_get(&ev.o, dst, e.k);
+        if (existing.kind == .nil) {
+            const copy_v = if (e.v.kind == .table) blk: {
+                const sub = try value.new_table(&ev.o, ev.arena, 0, .none);
+                try deep_copy_into(ev, sub, e.v.u.t, 0);
+                break :blk value.table_value(sub);
+            } else e.v;
+            try value.raw_set(&ev.o, ev.arena, dst, e.k, copy_v);
+        } else {
+            const merged = try value.new_table(&ev.o, ev.arena, 2, .array);
+            try append_val_items(ev, merged, existing);
+            try append_val_items(ev, merged, e.v);
+            try value.raw_set(&ev.o, ev.arena, dst, e.k, value.table_value(merged));
+        }
+    }
+}
+
 fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool) LuaFailure!bool {
     if (pred_v.kind != .table) return false;
     const pred_t = pred_v.u.t;
@@ -1185,9 +1305,29 @@ fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool)
         const col = value.as_str(&ev.o, e.k);
         if (col.len == 0 or std.mem.findScalar(u8, col, '.') != null) return false;
         if (negate) {
-            // Only push single-column scalar equality negation `{col = scalar}` -> `{col = {ne = scalar}}`.
+            // Only push single-column negation (De Morgan on multi-column would be OR).
             if (clause_count > 0) return false;
-            if (e.v.kind != .string and e.v.kind != .int and e.v.kind != .bool) return false;
+            switch (e.v.kind) {
+                .string, .int, .bool => {},
+                .table => {
+                    var op_count: usize = 0;
+                    var ok_k = NIL;
+                    for (0..8) |_| {
+                        const oe = value.table_next(&ev.o, e.v.u.t, ok_k) orelse return false;
+                        if (oe.k.kind == .nil) break;
+                        ok_k = oe.k;
+                        if (oe.k.kind != .string) return false;
+                        const op_name = value.as_str(&ev.o, oe.k);
+                        const ok_ne = std.mem.eql(u8, op_name, "ne") and
+                            (oe.v.kind == .string or oe.v.kind == .int or oe.v.kind == .bool);
+                        if (!ok_ne and negated_where_op(op_name) == null) return false;
+                        op_count += 1;
+                        if (op_count > 1) return false;
+                    }
+                    if (op_count != 1) return false;
+                },
+                else => return false,
+            }
         } else {
             switch (e.v.kind) {
                 .string, .int, .bool => {},
@@ -1220,32 +1360,70 @@ fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool)
         break :blk nt;
     } else return false;
 
-    // Check for column conflicts with existing where clauses.
-    k = NIL;
-    for (0..64) |_| {
-        const e = value.table_next(&ev.o, pred_t, k) orelse return false;
-        if (e.k.kind == .nil) break;
-        k = e.k;
-        if (value.raw_get(&ev.o, where_t, e.k).kind != .nil) return false;
-    }
-
-    // Merge clauses into `where_t`.
+    // Build normalized clause map (applying negation) before checking conflicts / merging.
+    const norm_t = try value.new_table(&ev.o, ev.arena, @intCast(clause_count), .object);
     k = NIL;
     for (0..64) |_| {
         const e = value.table_next(&ev.o, pred_t, k) orelse break;
         if (e.k.kind == .nil) break;
         k = e.k;
         if (negate) {
-            const ne_tbl = try value.new_table(&ev.o, ev.arena, 1, .object);
-            try value.raw_set_str(&ev.o, ev.arena, ne_tbl, "ne", e.v);
-            try value.raw_set(&ev.o, ev.arena, where_t, e.k, value.table_value(ne_tbl));
+            if (e.v.kind == .table) {
+                const oe = value.table_next(&ev.o, e.v.u.t, NIL) orelse return false;
+                const op_name = value.as_str(&ev.o, oe.k);
+                if (std.mem.eql(u8, op_name, "ne")) {
+                    try value.raw_set(&ev.o, ev.arena, norm_t, e.k, oe.v);
+                } else {
+                    const neg_name = negated_where_op(op_name) orelse return false;
+                    const op_tbl = try value.new_table(&ev.o, ev.arena, 1, .object);
+                    const copy_v = if (oe.v.kind == .table) blk: {
+                        const sub = try value.new_table(&ev.o, ev.arena, 0, .none);
+                        try deep_copy_into(ev, sub, oe.v.u.t, 0);
+                        break :blk value.table_value(sub);
+                    } else oe.v;
+                    try value.raw_set_str(&ev.o, ev.arena, op_tbl, neg_name, copy_v);
+                    try value.raw_set(&ev.o, ev.arena, norm_t, e.k, value.table_value(op_tbl));
+                }
+            } else {
+                const ne_tbl = try value.new_table(&ev.o, ev.arena, 1, .object);
+                try value.raw_set_str(&ev.o, ev.arena, ne_tbl, "ne", e.v);
+                try value.raw_set(&ev.o, ev.arena, norm_t, e.k, value.table_value(ne_tbl));
+            }
         } else {
             const copy_v = if (e.v.kind == .table) blk: {
                 const sub = try value.new_table(&ev.o, ev.arena, 0, .none);
                 try deep_copy_into(ev, sub, e.v.u.t, 0);
                 break :blk value.table_value(sub);
             } else e.v;
-            try value.raw_set(&ev.o, ev.arena, where_t, e.k, copy_v);
+            try value.raw_set(&ev.o, ev.arena, norm_t, e.k, copy_v);
+        }
+    }
+
+    // Check for column conflicts with existing where clauses (allow merging op tables).
+    k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, norm_t, k) orelse return false;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        const cur = value.raw_get(&ev.o, where_t, e.k);
+        if (cur.kind == .nil) continue;
+        if (cur.kind == .table and e.v.kind == .table and can_merge_op_tables(ev, cur.u.t, e.v.u.t)) {
+            continue;
+        }
+        return false;
+    }
+
+    // Merge normalized clauses into `where_t`.
+    k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, norm_t, k) orelse break;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        const cur = value.raw_get(&ev.o, where_t, e.k);
+        if (cur.kind == .table and e.v.kind == .table) {
+            try merge_op_tables(ev, cur.u.t, e.v.u.t);
+        } else {
+            try value.raw_set(&ev.o, ev.arena, where_t, e.k, e.v);
         }
     }
     return true;

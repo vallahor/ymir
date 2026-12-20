@@ -3284,6 +3284,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         .exec = lazy_exec_coord,
         .enrich = lazy_enrich_tabular,
         .exec_grep = lazy_exec_grep,
+        .note_partial = lazy_note_partial,
     } };
     ev.lazy_store = lazy_store;
     ev.on_force_lazy = lazy_force_table;
@@ -3703,6 +3704,54 @@ fn lazy_enrich_tabular(
         try attach_symbol_line_tags(ev, runner, tbl, text, symbols_context);
     }
 }
+fn lazy_note_partial(
+    ev: *Eval,
+    tbl: TableId,
+    helper: helpers.Helper,
+    has_post: bool,
+) LuaFailure!void {
+    const runner = runner_of(ev);
+    const partial_v = value.raw_get_str(&ev.o, tbl, "partial");
+    const is_partial = partial_v.kind == .bool and partial_v.u.b;
+    const more_v = value.raw_get_str(&ev.o, tbl, "more");
+    const is_more = more_v.kind == .bool and more_v.u.b;
+    if (!is_partial and !(is_more and has_post)) return;
+    const msg = if (is_partial) blk: {
+        const reason_v = value.raw_get_str(&ev.o, tbl, "partial_reason");
+        const reason = if (reason_v.kind == .string) value.as_str(&ev.o, reason_v) else "limit";
+        const scanned_v = value.raw_get_str(&ev.o, tbl, "files_scanned");
+        if (scanned_v.kind == .int and scanned_v.u.i > 0) {
+            break :blk try runner.arena.print(
+                "note: partial scan: {s} stopped early ({s}; {d} files scanned, more=true) -- narrow path/glob or refine filters",
+                .{ @tagName(helper), reason, scanned_v.u.i },
+            );
+        }
+        break :blk try runner.arena.print(
+            "note: partial scan: {s} stopped early ({s}, more=true) -- narrow path/glob or refine filters",
+            .{ @tagName(helper), reason },
+        );
+    } else blk: {
+        const count_v = value.raw_get_str(&ev.o, tbl, "count");
+        const total_v = value.raw_get_str(&ev.o, tbl, "total");
+        const got: i64 = if (count_v.kind == .int) count_v.u.i else 0;
+        if (total_v.kind == .int and total_v.u.i > got) {
+            break :blk try runner.arena.print(
+                "note: truncated input: {s} returned {d} of {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
+                .{ @tagName(helper), got, total_v.u.i },
+            );
+        }
+        break :blk try runner.arena.print(
+            "note: truncated input: {s} returned {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
+            .{ @tagName(helper), got },
+        );
+    };
+    for (runner.truncated_notes.items) |existing| {
+        if (std.mem.eql(u8, existing, msg)) return;
+    }
+    if (runner.truncated_notes.items.len < TRUNCATED_NOTES_MAX) {
+        try runner.truncated_notes.append(runner.arena, msg);
+    }
+}
 
 fn lazy_exec_grep(
     ev: *Eval,
@@ -3933,9 +3982,15 @@ fn pipe_fetch_next(ev: *Eval, tbl: TableId) LuaFailure!Value {
     const call_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_val(ev, call_tbl, "continue", qid_v);
     if (helper == .files or helper == .symbols) {
+        try set_val(ev, call_tbl, "_rows_limit", value.int_value(unified_grep.LUA_DEFAULT_ROWS));
         const next_v = value.raw_get_str(&ev.o, tbl, "next");
         if (next_v.kind == .int and next_v.u.i > 0) {
             try set_val(ev, call_tbl, "offset", next_v);
+        } else {
+            const next_file_v = value.raw_get_str(&ev.o, tbl, "next_file");
+            if (next_file_v.kind == .int and next_file_v.u.i > 0) {
+                try set_val(ev, call_tbl, "_start_file", next_file_v);
+            }
         }
     }
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(call_tbl)}));
