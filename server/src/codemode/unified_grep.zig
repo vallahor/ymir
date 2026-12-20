@@ -3221,6 +3221,12 @@ fn required_literal_of(pattern: []const u8) []const u8 {
         if (in_class) {
             if (b == '\\' and i + 1 < pattern.len) {
                 i += 2;
+            } else if (b == '[' and i + 2 < pattern.len and pattern[i + 1] == ':') {
+                if (std.mem.find(u8, pattern[i + 2 ..], ":]")) |rel| {
+                    i += 2 + rel + 2;
+                } else {
+                    i += 1;
+                }
             } else {
                 if (b == ']') in_class = false;
                 i += 1;
@@ -3230,7 +3236,24 @@ fn required_literal_of(pattern: []const u8) []const u8 {
         if (b == '\\') {
             if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
             run_len = 0;
-            i += if (i + 1 < pattern.len) @as(usize, 2) else 1;
+            if (i + 1 < pattern.len) {
+                const next = pattern[i + 1];
+                if (next == 'x' or next == 'u') {
+                    if (i + 2 < pattern.len and pattern[i + 2] == '{') {
+                        if (std.mem.findScalarPos(u8, pattern, i + 3, '}')) |close| {
+                            i = close + 1;
+                            continue;
+                        }
+                    } else {
+                        const width: usize = if (next == 'x') 4 else 6;
+                        i = @min(i + width, pattern.len);
+                        continue;
+                    }
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if (b == '[') {
@@ -3271,7 +3294,7 @@ fn required_literal_of(pattern: []const u8) []const u8 {
                 if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
                 return best;
             };
-            if (i + 1 < close and pattern[i + 1] == '0' and run_len > 0) run_len -= 1;
+            if (i + 1 < close and (pattern[i + 1] == '0' or pattern[i + 1] == ',' or pattern[i + 1] == '+') and run_len > 0) run_len -= 1;
             if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
             run_len = 0;
             i = close + 1;
@@ -3415,11 +3438,19 @@ fn pattern_has_capture_group(pattern: []const u8) bool {
             continue;
         }
         if (in_class) {
+            if (b == '[' and i + 2 < pattern.len and pattern[i + 1] == ':') {
+                if (std.mem.find(u8, pattern[i + 2 ..], ":]")) |rel| {
+                    i += 2 + rel + 1;
+                    continue;
+                }
+            }
             if (b == ']') in_class = false;
             continue;
         }
         if (b == '[') {
             in_class = true;
+            if (i + 1 < pattern.len and pattern[i + 1] == '^') i += 1;
+            if (i + 1 < pattern.len and pattern[i + 1] == ']') i += 1;
             continue;
         }
         if (b == '(') {
@@ -4960,6 +4991,16 @@ test "unified_grep: word-boundary fast path and regex prefilter" {
     try testing.expectEqualStrings("a", required_literal_of("ab?c"));
     try testing.expectEqualStrings("", required_literal_of("foo|bar"));
     try testing.expectEqualStrings("", required_literal_of("(?i)\\bend_span\\b"));
+    // POSIX classes, hex escapes, and {,M}/{+0,M} must not produce false-negative prefilters.
+    try testing.expectEqualStrings("", required_literal_of("[[:digit:]]+"));
+    try testing.expectEqualStrings("", required_literal_of("[[:alpha:]foo]"));
+    try testing.expectEqualStrings("", required_literal_of("\\x41"));
+    try testing.expectEqualStrings("", required_literal_of("\\u0041"));
+    try testing.expectEqualStrings("", required_literal_of("\\u{41}"));
+    try testing.expectEqualStrings("fo", required_literal_of("foo{,3}"));
+    try testing.expectEqualStrings("fo", required_literal_of("foo{+0,3}"));
+    try testing.expect(!pattern_has_capture_group("[]()]"));
+    try testing.expect(pattern_has_capture_group("[[:alpha:]](a)"));
     const re_res = try execute(arena, &ctx, .{
         .pattern = "^\\s*Tool_Call_Data\\s*::",
         .regex = true,

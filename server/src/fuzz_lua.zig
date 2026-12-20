@@ -7,6 +7,7 @@ const testing = std.testing;
 const Smith = testing.Smith;
 const Allocator = std.mem.Allocator;
 
+const pike = @import("regex/pike.zig");
 const regex = @import("regex/regex.zig");
 const regex_call = @import("regex/call.zig");
 const grep_syntax = @import("regex/grep_syntax.zig");
@@ -50,6 +51,26 @@ const REGEX_CORPUS: []const []const u8 = &.{
     "(?x)(foo # comment\n)\x00foo\x00$1\x00",
     "(?i)[À-ÿ]\x00\u{0100}É\x00*\x00",
     "(?i)[ÿ-Ā]\x00Ÿ\x00*\x00",
+    "ab|a.*$\x00abc\x00X\x00",
+    "(a.*$)+\x00abc\x00X\x00",
+    "(a.*$)b?\x00abc\x00X\x00",
+    "a(b)|(a.*$)\x00ab\x00$1:$2\x00",
+    "foo)bar\x00foo)bar\x00X\x00",
+    "foo[bar\x00foobar\x00X\x00",
+    "foo{1,2\x00foo\x00X\x00",
+    "foo\\\x00foo\x00X\x00",
+    "[a-\\d]\x00abcd\x00X\x00",
+    "[0-[:digit:]]\x000123\x00X\x00",
+    "a(|)(b)\x00ab\x00%1:%2\x00",
+    "(?i)foo(?-i)bar\x00FOObar FOOBAR\x00X\x00",
+    "(?b)\\u{0161}\x00a\x00X\x00",
+    "(?b)\\xff\x00a\xff\x00X\x00",
+    "b\x00aa\x80b\x00X\x00",
+    "(?s).(?<=a)\x00a\x00X\x00b",
+    "(?x) a # comment\n b\x00ab\x00X\x00",
+    "[[:digit:]]+\x0012345\x00X\x00",
+    "\\x41\x00A\x00X\x00",
+    "foo{,3}\x00fo foo\x00X\x00",
 };
 
 const LUA_CORPUS: []const []const u8 = &.{
@@ -117,16 +138,90 @@ fn fuzz_regex_one(_: void, smith: *Smith) anyerror!void {
         .hash_comments = (mode & 4) != 0,
         .dotall = (mode & 32) != 0,
     }) catch {};
-    // 3. regex.Matcher compile + is_match must never panic or leak.
-    if (regex.Matcher.compile(gpa, pattern, .{
+    // 3. regex.Matcher compile + is_match must agree with regex.exec_cached_options.
+    const opts: regex.ExecOptions = .{
         .hash_comments = (mode & 4) != 0,
         .dotall = (mode & 32) != 0,
-    })) |m_val| {
+    };
+    if (regex.Matcher.compile(gpa, pattern, opts)) |m_val| {
         var matcher = m_val;
         defer matcher.deinit();
-        _ = matcher.is_match(text) catch {};
+        if (matcher.is_match(text)) |m_hit| {
+            var exec_out: std.ArrayList(i64) = .empty;
+            defer exec_out.deinit(gpa);
+            if (regex.exec_cached_options(
+                gpa,
+                text,
+                pattern,
+                "",
+                0,
+                1,
+                &exec_out,
+                false,
+                regex.INTS_MAX,
+                -1,
+                null,
+                opts,
+            )) |_| {
+                errdefer std.debug.print(
+                    "FUZZ_MISMATCH[Matcher]: pat={any} text={any} opts={any} m_hit={} exec_len={d}\n",
+                    .{ pattern, text, opts, m_hit, exec_out.items.len },
+                );
+                try testing.expectEqual(m_hit, exec_out.items.len > 0);
+            } else |_| {}
+        } else |_| {}
     } else |_| {}
 
+    // 3b. Differential oracle: pike optimized + fast paths vs unoptimized + plain Pike VM
+    // across start, mid, and end-of-subject positions (including invalid UTF-8 and byte mode).
+    {
+        var arena_opt: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_opt.deinit();
+        var arena_raw: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_raw.deinit();
+        const pike_flags: pike.Flags = .{
+            .case_insensitive = (mode & 1) != 0,
+            .ignore_whitespace = (mode & 2) != 0,
+            .hash_comments = (mode & 4) != 0,
+            .unicode = (mode & 8) != 0,
+            .dotall = (mode & 32) != 0,
+            .multiline = (mode & 64) != 0,
+        };
+        if (pike.create(arena_opt.allocator(), pattern, pike_flags)) |prog_opt| {
+            if (pike.create_unoptimized(arena_raw.allocator(), pattern, pike_flags)) |prog_raw| {
+                const run_budget: usize = 64 * 1024;
+                var m_fast = pike.Machine.init(gpa, &prog_opt, run_budget) catch return;
+                defer m_fast.deinit(gpa);
+                var m_plain = pike.Machine.init(gpa, &prog_opt, run_budget) catch return;
+                defer m_plain.deinit(gpa);
+                var m_raw = pike.Machine.init(gpa, &prog_raw, run_budget) catch return;
+                defer m_raw.deinit(gpa);
+                const starts = [_]usize{ 0, text.len / 2, text.len };
+                for (starts) |pos| {
+                    // Valid UTF-8 boundary check only when unicode mode requires starting on a char.
+                    const r_fast = pike.run(gpa, &m_fast, &prog_opt, text, pos, pike_flags.unicode) catch continue;
+                    const r_plain = pike.run_plain(gpa, &m_plain, &prog_opt, text, pos, pike_flags.unicode) catch continue;
+                    errdefer std.debug.print(
+                        "FUZZ_MISMATCH[pike]: pat={any} text={any} pos={d} flags={any} fast={}({any}) plain={}({any})\n",
+                        .{ pattern, text, pos, pike_flags, r_fast.matched, r_fast.saved[0..4], r_plain.matched, r_plain.saved[0..4] },
+                    );
+                    try testing.expectEqual(r_plain.matched, r_fast.matched);
+                    if (r_plain.matched) {
+                        try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
+                    }
+                    const r_raw = pike.run_plain(gpa, &m_raw, &prog_raw, text, pos, pike_flags.unicode) catch continue;
+                    errdefer std.debug.print(
+                        "FUZZ_MISMATCH[opt]: pat={any} text={any} pos={d} flags={any} opt={}({any}) raw={}({any})\n",
+                        .{ pattern, text, pos, pike_flags, r_fast.matched, r_fast.saved[0..4], r_raw.matched, r_raw.saved[0..4] },
+                    );
+                    try testing.expectEqual(r_raw.matched, r_fast.matched);
+                    if (r_raw.matched) {
+                        try testing.expectEqualSlices(i64, &r_raw.saved, &r_fast.saved);
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
     // 4. regex_call.run across ops ('f', 'g', 'G', 's', 'l') in regex and Lua-pattern modes.
     const ops = [_]u8{ 'f', 'g', 'G', 's', 'l' };
     const op = ops[mode % ops.len];
@@ -151,6 +246,15 @@ fn fuzz_regex_one(_: void, smith: *Smith) anyerror!void {
             const a = res.ints.items[i];
             const b = res.ints.items[i + 1];
             if (a == -1 and b == -1) continue;
+            if (is_lua and (b == -2 or b == -3)) {
+                try testing.expect(a >= 0);
+                try testing.expect(@as(usize, @intCast(a)) <= text.len);
+                continue;
+            }
+            errdefer std.debug.print(
+                "FUZZ_MISMATCH[span]: lua={} op={c} pat={any} text={any} a={d} b={d}\n",
+                .{ is_lua, op, pattern, text, a, b },
+            );
             try testing.expect(a >= 0);
             try testing.expect(b >= a);
             try testing.expect(@as(usize, @intCast(b)) <= text.len);
@@ -221,10 +325,144 @@ fn fuzz_json_one(_: void, smith: *Smith) anyerror!void {
     }) catch {};
 }
 
+fn append_structured_regex(
+    smith: *Smith,
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    groups: *u32,
+    depth: u32,
+) Allocator.Error!void {
+    const atoms = [_][]const u8{
+        "a",     "b",        "c",           "A",            "1",
+        "\n",    " ",
+        "é",
+        "k",     "\u{212A}", "s",           "\u{017F}",     ".",
+        "^",     "$",        "\\A",         "\\z",          "\\b",
+        "\\B",   "\\d",      "\\w",         "\\s",          "\\D",
+        "\\W",   "\\S",      "\\x41",       "\\u{00e9}",    "\\xff",
+        "[a-c]", "[^a]",     "[[:digit:]]", "[[:^alpha:]]", ".*$",
+        ".+$",   "(?i)",     "(?-i)",       "(?m)",         "(?-m)",
+        "(?s)",  "(?-s)",
+    };
+    const quants = [_][]const u8{
+        "", "", "", "*", "+", "?", "*?", "+?", "??", "{1,2}", "{0,2}?", "{2}", "{1,}",
+    };
+    const count = smith.valueRangeAtMost(u8, 1, 4);
+    for (0..count) |_| {
+        const kind = smith.value(u8) % 12;
+        if (kind < 8 or depth >= 3) {
+            const atom = atoms[smith.value(u8) % atoms.len];
+            try out.appendSlice(gpa, atom);
+            if (!std.mem.startsWith(u8, atom, "(?") and !std.mem.endsWith(u8, atom, "$")) {
+                try out.appendSlice(gpa, quants[smith.value(u8) % quants.len]);
+            }
+        } else {
+            const gkind = smith.value(u8) % 7;
+            switch (gkind) {
+                0 => {
+                    if (groups.* < 5) {
+                        groups.* += 1;
+                        try out.append(gpa, '(');
+                    } else {
+                        try out.appendSlice(gpa, "(?:");
+                    }
+                },
+                1 => try out.appendSlice(gpa, "(?:"),
+                2 => try out.appendSlice(gpa, "(?i:"),
+                3 => try out.appendSlice(gpa, "(?-s:"),
+                4 => try out.appendSlice(gpa, "(?="),
+                5 => try out.appendSlice(gpa, "(?!"),
+                else => try out.appendSlice(gpa, if (smith.value(bool)) "(?<=" else "(?<!"),
+            }
+            try append_structured_regex(smith, out, gpa, groups, depth + 1);
+            try out.append(gpa, ')');
+            if (gkind <= 3) try out.appendSlice(gpa, quants[smith.value(u8) % quants.len]);
+        }
+    }
+    if (depth < 3 and smith.value(u8) % 4 == 0) {
+        try out.append(gpa, '|');
+        if (smith.value(u8) % 5 != 0) {
+            try append_structured_regex(smith, out, gpa, groups, depth + 1);
+        }
+    }
+}
+
+fn fuzz_regex_structured_one(_: void, smith: *Smith) anyerror!void {
+    const gpa = testing.allocator;
+    var pat_list: std.ArrayList(u8) = .empty;
+    defer pat_list.deinit(gpa);
+    var groups: u32 = 0;
+    try append_structured_regex(smith, &pat_list, gpa, &groups, 0);
+    const pattern = pat_list.items;
+    if (pattern.len == 0 or pattern.len > PATTERN_MAX) return;
+
+    const subj_pieces = [_][]const u8{
+        "a", "b",        "c", "A",        "B",    "1",    " ", "\n", "ab", "abc", "axc",
+        "é",
+        "É",
+        "k", "\u{212A}", "s", "\u{017F}", "\xff", "\x80",
+    };
+    var txt_list: std.ArrayList(u8) = .empty;
+    defer txt_list.deinit(gpa);
+    const pieces = smith.valueRangeAtMost(u8, 0, 12);
+    for (0..pieces) |_| {
+        try txt_list.appendSlice(gpa, subj_pieces[smith.value(u8) % subj_pieces.len]);
+    }
+    const text = txt_list.items;
+    const mode = smith.value(u8);
+    const flags: pike.Flags = .{
+        .case_insensitive = (mode & 1) != 0,
+        .ignore_whitespace = false,
+        .hash_comments = false,
+        .unicode = (mode & 2) != 0,
+        .dotall = (mode & 4) != 0,
+        .multiline = (mode & 8) != 0,
+    };
+
+    var arena_opt: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_opt.deinit();
+    var arena_raw: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_raw.deinit();
+    const prog_opt = pike.create(arena_opt.allocator(), pattern, flags) catch return;
+    const prog_raw = pike.create_unoptimized(arena_raw.allocator(), pattern, flags) catch return;
+
+    const run_budget: usize = 64 * 1024;
+    var m_fast = pike.Machine.init(gpa, &prog_opt, run_budget) catch return;
+    defer m_fast.deinit(gpa);
+    var m_plain = pike.Machine.init(gpa, &prog_opt, run_budget) catch return;
+    defer m_plain.deinit(gpa);
+    var m_raw = pike.Machine.init(gpa, &prog_raw, run_budget) catch return;
+    defer m_raw.deinit(gpa);
+
+    const starts = [_]usize{ 0, text.len / 2, text.len };
+    for (starts) |pos| {
+        const r_fast = pike.run(gpa, &m_fast, &prog_opt, text, pos, flags.unicode) catch continue;
+        const r_plain = pike.run_plain(gpa, &m_plain, &prog_opt, text, pos, flags.unicode) catch continue;
+        errdefer std.debug.print(
+            "STRUCT_MISMATCH[fast_vs_plain]: pat=\"{s}\" text={any} pos={d} flags={any} fast={}({any}) plain={}({any})\n",
+            .{ pattern, text, pos, flags, r_fast.matched, r_fast.saved[0..6], r_plain.matched, r_plain.saved[0..6] },
+        );
+        try testing.expectEqual(r_plain.matched, r_fast.matched);
+        if (r_plain.matched) {
+            try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
+        }
+        const r_raw = pike.run_plain(gpa, &m_raw, &prog_raw, text, pos, flags.unicode) catch continue;
+        errdefer std.debug.print(
+            "STRUCT_MISMATCH[opt_vs_raw]: pat=\"{s}\" text={any} pos={d} flags={any} opt={}({any}) raw={}({any})\n",
+            .{ pattern, text, pos, flags, r_fast.matched, r_fast.saved[0..6], r_raw.matched, r_raw.saved[0..6] },
+        );
+        try testing.expectEqual(r_raw.matched, r_fast.matched);
+        if (r_raw.matched) {
+            try testing.expectEqualSlices(i64, &r_raw.saved, &r_fast.saved);
+        }
+    }
+}
+
 fn fuzz_combined_one(_: void, smith: *Smith) anyerror!void {
-    switch (smith.value(u8) % 3) {
+    switch (smith.value(u8) % 4) {
         0 => try fuzz_regex_one({}, smith),
-        1 => try fuzz_lua_one({}, smith),
+        1 => try fuzz_regex_structured_one({}, smith),
+        2 => try fuzz_lua_one({}, smith),
         else => try fuzz_json_one({}, smith),
     }
 }
@@ -235,6 +473,10 @@ test "fuzz: combined regex, lua 5.4 vm, and json" {
 
 test "fuzz: regex compile, exec, call, and grep_syntax" {
     try testing.fuzz({}, fuzz_regex_one, .{ .corpus = REGEX_CORPUS });
+}
+
+test "fuzz: regex structured differential oracle" {
+    try testing.fuzz({}, fuzz_regex_structured_one, .{ .corpus = REGEX_CORPUS });
 }
 
 test "fuzz: lua 5.4 parser and vm eval" {

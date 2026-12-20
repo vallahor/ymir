@@ -345,14 +345,17 @@ const InlineFlags = struct {
     ignore_whitespace: ?bool = null,
     dotall: ?bool = null,
     multiline: ?bool = null,
-    byte_mode: bool = false,
+    byte_mode: ?bool = null,
 
     fn apply(self: InlineFlags, flags: *pike.Flags, multiline: *bool) void {
         if (self.case_insensitive) |v| flags.case_insensitive = v;
-        if (self.ignore_whitespace) |v| flags.ignore_whitespace = v;
+        if (self.ignore_whitespace) |v| {
+            flags.ignore_whitespace = v;
+            flags.hash_comments = v;
+        }
         if (self.dotall) |v| flags.dotall = v;
         if (self.multiline) |v| multiline.* = v;
-        if (self.byte_mode) flags.unicode = false;
+        if (self.byte_mode) |v| flags.unicode = !v;
     }
 };
 
@@ -390,9 +393,7 @@ fn split_inline_flags(pattern_in: []const u8) InlineFlags {
             'm' => out.multiline = !neg,
             's' => out.dotall = !neg,
             'x' => out.ignore_whitespace = !neg,
-            'b' => if (!neg) {
-                out.byte_mode = true;
-            },
+            'b' => out.byte_mode = !neg,
             else => unreachable,
         };
         rest = rest[close + 1 ..];
@@ -404,9 +405,16 @@ fn split_inline_flags(pattern_in: []const u8) InlineFlags {
 /// True when `x` (verbose / ignore-whitespace) mode is active in `flags` or a leading inline
 /// `(?...x...)` prefix. Without `x`, `#` is a literal byte rather than a line comment.
 pub fn hash_comments_enabled(pattern: []const u8, flags: []const u8) bool {
-    if (std.mem.findScalar(u8, flags, 'x') != null) return true;
+    var enabled = false;
+    var neg = false;
+    for (flags) |c| switch (c) {
+        '-' => neg = true,
+        'x' => enabled = !neg,
+        else => {},
+    };
     const split = split_inline_flags(pattern);
-    return split.ignore_whitespace orelse false;
+    if (split.ignore_whitespace) |v| enabled = v;
+    return enabled;
 }
 
 /// True when `(?s)` is explicitly enabled at the start of `pattern`.
@@ -497,6 +505,7 @@ fn apply_flag_text(
         },
         'x' => {
             flags.ignore_whitespace = !neg;
+            flags.hash_comments = !neg;
             saw_flag = true;
         },
         's' => {
@@ -504,7 +513,7 @@ fn apply_flag_text(
             saw_flag = true;
         },
         'b' => {
-            if (!neg) flags.unicode = false;
+            flags.unicode = neg;
             saw_flag = true;
         },
         'm' => {
@@ -612,12 +621,35 @@ fn compile_program(
 fn check_syntax(pattern: []const u8) error{NestTooDeep}!void {
     var depth: usize = 0;
     var escaped = false;
-    for (pattern) |c| {
+    var in_class = false;
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        const c = pattern[i];
         if (escaped) {
             escaped = false;
-        } else if (c == '\\') {
+            continue;
+        }
+        if (c == '\\') {
             escaped = true;
-        } else if (c == '(') {
+            continue;
+        }
+        if (in_class) {
+            if (c == '[' and i + 2 < pattern.len and pattern[i + 1] == ':') {
+                if (std.mem.find(u8, pattern[i + 2 ..], ":]")) |rel| {
+                    i += 2 + rel + 1;
+                    continue;
+                }
+            }
+            if (c == ']') in_class = false;
+            continue;
+        }
+        if (c == '[') {
+            in_class = true;
+            if (i + 1 < pattern.len and pattern[i + 1] == '^') i += 1;
+            if (i + 1 < pattern.len and pattern[i + 1] == ']') i += 1;
+            continue;
+        }
+        if (c == '(') {
             depth += 1;
             if (depth > DEPTH_MAX) return error.NestTooDeep;
         } else if (c == ')') depth -|= 1;
@@ -792,4 +824,40 @@ test "regex: named captures work in byte mode and invalid flags fail" {
         error.BadRegex,
         exec(gpa, "abc", "[z-a]", "", 0, 1, &out, false, INTS_MAX, -1),
     );
+}
+test "regex: Matcher (?x) comments, -x flag, class parens depth, and byte-mode edge cases" {
+    const gpa = testing.allocator;
+
+    // 1. Matcher.compile with hash_comments=false still honors inline (?x) comments.
+    var m = try Matcher.compile(gpa, "(?x) a # comment\n b", .{ .hash_comments = false });
+    defer m.deinit();
+    try testing.expect(try m.is_match("ab"));
+    try testing.expect(!(try m.is_match("a#comment\nb")));
+
+    // 2. -x flag must NOT enable hash comments, and (?x)(?-x) disables them.
+    try testing.expect(!hash_comments_enabled("a#b", "-x"));
+    try testing.expect(!hash_comments_enabled("(?-x)a#b", "x"));
+    var out: std.ArrayList(i64) = .empty;
+    defer out.deinit(gpa);
+    _ = try exec(gpa, "a#b", "a#b", "-x", 0, 1, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 0, 3 }, out.items);
+
+    // 3. Literal '(' inside [...] must not trip NestTooDeep.
+    var many_parens: [DEPTH_MAX + 10]u8 = @splat('(');
+    many_parens[0] = '[';
+    many_parens[many_parens.len - 1] = ']';
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "(", &many_parens, "", 0, 1, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 0, 1 }, out.items);
+
+    // 4. Byte mode: \xff matches 0xff, \u{0161} does not match 'a', init==s.len does not panic.
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "a\xff", "\\xff", "b", 0, 1, &out, false, INTS_MAX, -1);
+    try testing.expectEqualSlices(i64, &.{ 1, 2 }, out.items);
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "a", "\\u{0161}", "b", 0, 1, &out, false, INTS_MAX, -1);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    out.clearRetainingCapacity();
+    _ = try exec(gpa, "a", "(?s).(?<=a)", "b", 1, 1, &out, false, INTS_MAX, -1);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
 }

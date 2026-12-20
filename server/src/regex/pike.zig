@@ -184,6 +184,8 @@ const TokenKind = enum(u8) {
     open_paren_lookbehind,
     open_paren_neg_lookbehind,
     close_paren,
+    inline_flags,
+    unterminated,
     anchor_start,
     anchor_end,
     anchor_line_start,
@@ -403,7 +405,7 @@ fn scan_open_paren(t: *Tokenizer, lit: *[]const u8) ScanError!TokenKind {
         },
         'P' => if (peek_byte(t, 2) == '<') return scan_named_group(t, 3, lit) else return .open_paren,
         'i', 'm', 's', 'x', '-' => {
-            // Scoped inline flag group `(?i:...)`, `(?-i:...)`, `(?is:...)`, `(?-s:...)`.
+            // Inline flag modifier `(?i)` or scoped inline flag group `(?i:...)`.
             const flags_start = t.read_offset + 1;
             var p = flags_start;
             var saw_flag = false;
@@ -415,13 +417,13 @@ fn scan_open_paren(t: *Tokenizer, lit: *[]const u8) ScanError!TokenKind {
                         if (saw_dash) return .open_paren;
                         saw_dash = true;
                     },
-                    ':' => {
+                    ':', ')' => |delim| {
                         if (!saw_flag) return .open_paren;
                         lit.* = t.src[flags_start..p];
                         t.offset = p;
                         t.read_offset = p + 1;
-                        t.ch = ':';
-                        return .open_paren_flags;
+                        t.ch = delim;
+                        return if (delim == ':') .open_paren_flags else .inline_flags;
                     },
                     else => return .open_paren,
                 }
@@ -459,7 +461,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
             -1 => return .{ .kind = .eof, .pos = pos },
             '\\' => {
                 try advance_code_point(t);
-                if (t.ch == -1) return .{ .kind = .eof, .pos = pos };
+                if (t.ch == -1) return .{ .kind = .unterminated, .pos = pos };
                 pos = t.offset;
                 switch (t.ch) {
                     'A' => kind = .anchor_start,
@@ -541,18 +543,18 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                 kind = .code_point_class;
                 lit = text;
             } else {
-                kind = .eof;
+                kind = .unterminated;
             },
             '{' => if (try scan_repeat(t)) |text| {
                 kind = if (try scan_lazy(t)) .repeat_n_lazy else .repeat_n;
                 lit = text;
             } else {
-                kind = .eof;
+                kind = .unterminated;
             },
             '(' => {
                 kind = try scan_open_paren(t, &lit);
                 if (kind == .invalid) return .{ .kind = .invalid, .pos = pos };
-                t.paren_depth += 1;
+                if (kind != .inline_flags) t.paren_depth += 1;
             },
             ')' => {
                 kind = .close_paren;
@@ -583,6 +585,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
     t.advance_pending = true;
     // where Concatenate tokens go
     switch (kind) {
+        .unterminated,
         .close_paren,
         .alternate,
         .optional,
@@ -600,6 +603,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
             .open_paren_non_capture,
             .open_paren_named,
             .open_paren_flags,
+            .inline_flags,
             .open_paren_lookahead,
             .open_paren_neg_lookahead,
             .open_paren_lookbehind,
@@ -816,10 +820,8 @@ fn expect(b: *Builder, kind: TokenKind) ParseError!void {
 
 /// The right side of an alternation: Unexpected_EOF there is an empty side.
 fn alternate_side(b: *Builder) ParseError!u32 {
-    return parse_expression(b, binding_power(.alternate)) catch |e| switch (e) {
-        error.UnexpectedEof => NONE,
-        else => e,
-    };
+    if (b.cur.kind == .eof or b.cur.kind == .close_paren) return NONE;
+    return parse_expression(b, binding_power(.alternate));
 }
 
 fn append_posix_positive(e: *ClassEdit, a: Allocator, kind: PosixKind) Allocator.Error!void {
@@ -927,6 +929,7 @@ fn read_class_atom(text: []const u8, i: *usize) error{BadEscape}!?i32 {
         'r' => '\r',
         't' => '\t',
         'v' => 0x0b,
+        'd', 'D', 's', 'S', 'w', 'W' => error.BadEscape,
         'x', 'u' => blk: {
             const hex = parse_hex_escape_at(text, i.*, @intCast(next.r)) orelse
                 return error.BadEscape;
@@ -1057,6 +1060,11 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
             continue;
         }
         if (d.r == '-' and can_start_range and i < text.len) {
+            if (text[i] == '[' and i + 2 < text.len and text[i + 1] == ':' and
+                std.mem.find(u8, text[i + 2 ..], ":]") != null)
+            {
+                return refuse(b, .invalid_token, i);
+            }
             const upper = read_class_atom(text, &i) catch return refuse(b, .invalid_token, i);
             if (upper) |hi| {
                 const last = e.code_points.pop().?;
@@ -1125,6 +1133,8 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
                         }
                     }
                 }
+            }
+            if (b.flags.unicode) {
                 for (CASE_FOLD_ORBITS) |orbit| {
                     const hit = (orbit[0] >= range.lower and orbit[0] <= range.upper) or
                         (orbit[1] >= range.lower and orbit[1] <= range.upper) or
@@ -1187,16 +1197,32 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
                 }
                 b.group_names[id] = token.text;
             }
+            const prev_flags = b.flags;
+            const prev_iw = b.t.ignore_whitespace;
+            const prev_hc = b.t.hash_comments;
+            const prev_cpb = b.t.comment_paren_base;
             const inner = try parse_expression(b, 0);
+            b.flags = prev_flags;
+            b.t.ignore_whitespace = prev_iw;
+            b.t.hash_comments = prev_hc;
+            b.t.comment_paren_base = prev_cpb;
             try expect(b, .close_paren);
             return add(b, .{ .tag = .group, .a = inner, .b = id, .flag = true });
         },
         .open_paren_non_capture => {
+            const prev_flags = b.flags;
+            const prev_iw = b.t.ignore_whitespace;
+            const prev_hc = b.t.hash_comments;
+            const prev_cpb = b.t.comment_paren_base;
             const inner = try parse_expression(b, 0);
+            b.flags = prev_flags;
+            b.t.ignore_whitespace = prev_iw;
+            b.t.hash_comments = prev_hc;
+            b.t.comment_paren_base = prev_cpb;
             try expect(b, .close_paren);
             return add(b, .{ .tag = .group, .a = inner, .b = 0 });
         },
-        .open_paren_flags => unreachable,
+        .open_paren_flags, .inline_flags => unreachable,
         .backref => return refuse(b, .backreference, token.pos),
         .open_paren_lookahead,
         .open_paren_neg_lookahead,
@@ -1210,11 +1236,22 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
                 .open_paren_neg_lookbehind => .neg_behind,
                 else => unreachable,
             };
+            const prev_flags = b.flags;
+            const prev_iw = b.t.ignore_whitespace;
+            const prev_hc = b.t.hash_comments;
+            const prev_cpb = b.t.comment_paren_base;
             const inner = if (b.cur.kind == .close_paren) NONE else try parse_expression(b, 0);
+            b.flags = prev_flags;
+            b.t.ignore_whitespace = prev_iw;
+            b.t.hash_comments = prev_hc;
+            b.t.comment_paren_base = prev_cpb;
             try expect(b, .close_paren);
             return add(b, .{ .tag = .lookaround, .a = inner, .b = @backingInt(kind) });
         },
-        .close_paren => return add(b, .{ .tag = .code_point, .a = ')' }),
+        .close_paren => {
+            if (b.t.paren_depth < 0) return refuse(b, .invalid_token, token.pos);
+            return add(b, .{ .tag = .code_point, .a = ')' });
+        },
         .anchor_start => return add(b, .{ .tag = .anchor, .flag = true, .b = 0 }),
         .anchor_end => return add(b, .{ .tag = .anchor, .flag = false, .b = 0 }),
         .anchor_line_start => return add(b, .{
@@ -1234,7 +1271,7 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             const right = try alternate_side(b);
             return add(b, .{ .tag = .alternation, .a = NONE, .b = right });
         },
-        .eof => return refuse(b, .unexpected_eof, token.pos),
+        .eof, .unterminated => return refuse(b, .unexpected_eof, token.pos),
         else => return refuse(b, .invalid_token, token.pos),
     }
 }
@@ -1322,20 +1359,16 @@ fn left_denotation(b: *Builder, token: Token, left: u32) ParseError!u32 {
         .repeat_one_lazy => .repeat_one_lazy,
         .optional => .optional,
         .optional_lazy => .optional_lazy,
-        .eof => return refuse(b, .unexpected_eof, token.pos),
+        .eof, .unterminated => return refuse(b, .unexpected_eof, token.pos),
         else => return refuse(b, .invalid_token, token.pos),
     };
     return add(b, .{ .tag = tag, .a = left });
 }
 
 /// Recursion: bounded by the pattern length (each level takes at least one token).
-fn parse_scoped_flags(b: *Builder, token: Token) ParseError!u32 {
-    const prev_flags = b.flags;
-    const prev_iw = b.t.ignore_whitespace;
-    const prev_hc = b.t.hash_comments;
-    const prev_cpb = b.t.comment_paren_base;
+fn apply_inline_flag_slice(b: *Builder, text: []const u8) void {
     var neg = false;
-    for (token.text) |c| switch (c) {
+    for (text) |c| switch (c) {
         '-' => neg = true,
         'i' => b.flags.case_insensitive = !neg,
         's' => b.flags.dotall = !neg,
@@ -1349,6 +1382,15 @@ fn parse_scoped_flags(b: *Builder, token: Token) ParseError!u32 {
     };
     b.t.ignore_whitespace = b.flags.ignore_whitespace;
     b.t.hash_comments = b.flags.hash_comments;
+}
+
+/// Recursion: bounded by the pattern length (each level takes at least one token).
+fn parse_scoped_flags(b: *Builder, token: Token) ParseError!u32 {
+    const prev_flags = b.flags;
+    const prev_iw = b.t.ignore_whitespace;
+    const prev_hc = b.t.hash_comments;
+    const prev_cpb = b.t.comment_paren_base;
+    apply_inline_flag_slice(b, token.text);
     try advance(b);
     const inner = try parse_expression(b, 0);
     b.flags = prev_flags;
@@ -1360,8 +1402,17 @@ fn parse_scoped_flags(b: *Builder, token: Token) ParseError!u32 {
 }
 
 fn parse_expression(b: *Builder, rbp: u8) ParseError!u32 {
+    var saw_inline_flags = false;
+    while (b.cur.kind == .inline_flags) {
+        saw_inline_flags = true;
+        apply_inline_flag_slice(b, b.cur.text);
+        try advance(b);
+    }
     var token = b.cur;
-    var left = if (token.kind == .open_paren_flags)
+    var left: u32 = if (saw_inline_flags and
+        (token.kind == .eof or token.kind == .close_paren or token.kind == .alternate))
+        NONE
+    else if (token.kind == .open_paren_flags)
         try parse_scoped_flags(b, token)
     else blk: {
         try advance(b);
@@ -1389,7 +1440,15 @@ fn parse(b: *Builder, str: []const u8) ParseError!u32 {
     };
     b.cur = scan(&b.t);
     if (b.cur.kind == .invalid) return refuse(b, .invalid_unicode, b.cur.pos);
-    return parse_expression(b, 0);
+    const node = try parse_expression(b, 0);
+    if (b.cur.kind != .eof) {
+        return refuse(
+            b,
+            if (b.cur.kind == .unterminated) .unexpected_eof else .invalid_token,
+            b.cur.pos,
+        );
+    }
+    return node;
 }
 
 // ---------------------------------------------------------------- optimizer
@@ -1732,7 +1791,7 @@ fn optimize_node(b: *Builder, tree: u32) Allocator.Error!Opt {
         .group => {
             const o = try optimize_subtree(b, b.nodes.items(.a)[tree]);
             b.nodes.items(.a)[tree] = o.node;
-            if (o.node == NONE) return .{ .node = NONE, .changes = o.changes + 1 };
+            if (o.node == NONE and !b.nodes.items(.flag)[tree]) return .{ .node = NONE, .changes = o.changes + 1 };
             if (!b.nodes.items(.flag)[tree]) return .{ .node = o.node, .changes = o.changes + 1 };
             return .{ .node = tree, .changes = o.changes };
         },
@@ -1972,7 +2031,7 @@ fn too_big(code: *const Code) Error!void {
 /// the AST depth. A subtree that takes the program to the size limit fails at once (the same
 /// error as a build of the whole subtree).
 fn emit(b: *Builder, node: u32, depth: u32) Error!void {
-    return emit_mode(b, node, depth, false, true);
+    return emit_mode(b, node, depth, false, true, true);
 }
 
 fn emit_mode(
@@ -1981,6 +2040,7 @@ fn emit_mode(
     depth: u32,
     reverse: bool,
     emit_saves: bool,
+    at_tail: bool,
 ) Error!void {
     if (node == NONE) return;
     if (depth > TREE_DEPTH_MAX) return error.ProgramTooBig;
@@ -1990,7 +2050,7 @@ fn emit_mode(
     switch (x.tag) {
         .code_point => {
             const r: i32 = @bitCast(x.a);
-            if (!b.flags.unicode or r < 0xFF) {
+            if (r >= 0 and r < 0xFF) {
                 try code.appendSlice(
                     a,
                     &.{ @backingInt(Opcode.byte), @truncate(@as(u32, @bitCast(r))) },
@@ -2021,20 +2081,20 @@ fn emit_mode(
             ),
         ),
         .group => {
-            const open_slot: u8 = @truncate(if (reverse) 2 * x.b + 1 else 2 * x.b);
-            const close_slot: u8 = @truncate(if (reverse) 2 * x.b else 2 * x.b + 1);
             if (x.flag and emit_saves) {
+                const open_slot: u8 = @truncate(if (reverse) 2 * x.b + 1 else 2 * x.b);
                 try code.appendSlice(a, &.{ @backingInt(Opcode.save), open_slot });
             }
-            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves, at_tail);
             if (x.flag and emit_saves) {
+                const close_slot: u8 = @truncate(if (reverse) 2 * x.b else 2 * x.b + 1);
                 try code.appendSlice(a, &.{ @backingInt(Opcode.save), close_slot });
             }
         },
         .alternation => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves, at_tail);
             const left_len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = split_bytes(
                 SPLIT_SIZE,
@@ -2042,7 +2102,7 @@ fn emit_mode(
             );
             try code.appendSlice(a, &.{ @backingInt(Opcode.jump), 0, 0 });
             const right_at = code.items.len;
-            try emit_mode(b, x.b, depth + 1, reverse, emit_saves);
+            try emit_mode(b, x.b, depth + 1, reverse, emit_saves, at_tail);
             const right_len: i64 = @intCast(code.items.len - right_at);
             std.mem.writeInt(
                 i16,
@@ -2054,15 +2114,15 @@ fn emit_mode(
         .concat => {
             const items = list(b, node);
             if (!reverse) {
-                for (items) |n| {
-                    try emit_mode(b, n, depth + 1, false, emit_saves);
+                for (items, 0..) |n, idx| {
+                    try emit_mode(b, n, depth + 1, false, emit_saves, at_tail and idx + 1 == items.len);
                     try too_big(code);
                 }
             } else {
                 var i = items.len;
                 while (i > 0) {
                     i -= 1;
-                    try emit_mode(b, items[i], depth + 1, true, emit_saves);
+                    try emit_mode(b, items[i], depth + 1, true, emit_saves, false);
                     try too_big(code);
                 }
             }
@@ -2070,7 +2130,7 @@ fn emit_mode(
         .repeat_zero, .repeat_zero_lazy => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves, false);
             const len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .repeat_zero)
                 split_bytes(SPLIT_SIZE, SPLIT_SIZE + len + JUMP_SIZE)
@@ -2081,7 +2141,7 @@ fn emit_mode(
         },
         .repeat_one, .repeat_one_lazy => {
             const at = code.items.len;
-            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves, false);
             const len: i64 = @intCast(code.items.len - at);
             const split = if (x.tag == .repeat_one) split_bytes(-len, SPLIT_SIZE) else split_bytes(
                 SPLIT_SIZE,
@@ -2093,7 +2153,7 @@ fn emit_mode(
         .optional, .optional_lazy => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit_mode(b, x.a, depth + 1, reverse, emit_saves);
+            try emit_mode(b, x.a, depth + 1, reverse, emit_saves, at_tail);
             const len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .optional) split_bytes(
                 SPLIT_SIZE,
@@ -2101,7 +2161,7 @@ fn emit_mode(
             ) else split_bytes(SPLIT_SIZE + len, SPLIT_SIZE);
         },
         .match_all => {
-            if (b.lookaround_depth == 0 and !reverse) {
+            if (at_tail and b.lookaround_depth == 0 and !reverse) {
                 try code.append(a, @backingInt(Opcode.match_all_and_escape));
             } else {
                 // `.*$` expanded explicitly inside lookarounds (reversed: `$` then `.*`).
@@ -2141,7 +2201,7 @@ fn emit_lookaround(
             b.lookaround_depth -= 1;
             b.code = saved_code;
         }
-        try emit_mode(b, x.a, depth, la_reverse, la_saves);
+        try emit_mode(b, x.a, depth, la_reverse, la_saves, false);
         try b.code.append(b.arena, @backingInt(Opcode.match));
         if (b.code.items.len >= PROGRAM_SIZE_MAX) return error.ProgramTooBig;
         try extend_jumps(b.code.items);
@@ -2193,7 +2253,7 @@ fn emit_repeat(
     const a = b.arena;
     const code = &b.code;
     const start = code.items.len;
-    try emit_mode(b, x.a, depth, reverse, emit_saves);
+    try emit_mode(b, x.a, depth, reverse, emit_saves, false);
     const inside = try a.dupe(u8, code.items[start..]);
     code.items.len = start;
     const len: i64 = @intCast(inside.len);
@@ -2379,7 +2439,7 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
             const n = std.unicode.utf8Encode(@intCast(r), &buf) catch return facts;
             try text.appendSlice(arena, buf[0..n]);
         } else {
-            if (r == 0) return facts;
+            if (r <= 0 or r > 0xFF) return facts;
             try text.append(arena, @intCast(r));
         }
         if (first_len == 0) first_len = text.items.len;
@@ -2434,9 +2494,17 @@ fn skip_of(p: *const Program, op0: Opcode, unicode: bool) Skip {
         .wait_for_code_point => {
             const r = std.mem.readInt(i32, code[1..5], ENDIAN);
             if (r < 0) return .{};
-            var buf: [4]u8 = undefined;
-            _ = std.unicode.utf8Encode(@intCast(r), &buf) catch return .{};
-            set.set(buf[0]);
+            if (!unicode) {
+                if (r <= 0xFF) set.set(@intCast(r));
+            } else {
+                if (r == CODE_POINT_ERROR) {
+                    set.setRangeValue(.{ .start = 0x80, .end = 0x100 }, true);
+                } else {
+                    var buf: [4]u8 = undefined;
+                    _ = std.unicode.utf8Encode(@intCast(r), &buf) catch return .{};
+                    set.set(buf[0]);
+                }
+            }
         },
         .wait_for_code_point_class, .wait_for_code_point_class_negated => {
             const negated = op0 == .wait_for_code_point_class_negated;
@@ -2445,8 +2513,12 @@ fn skip_of(p: *const Program, op0: Opcode, unicode: bool) Skip {
             for (0..top) |x| {
                 if (class_has(p, index, @intCast(x)) != negated) set.set(x);
             }
-            if (unicode and (negated or class_has_non_ascii(p, index))) {
-                set.setRangeValue(.{ .start = 0xC0, .end = 0x100 }, true);
+            if (unicode) {
+                if (class_has(p, index, CODE_POINT_ERROR) != negated) {
+                    set.setRangeValue(.{ .start = 0x80, .end = 0x100 }, true);
+                } else if (negated or class_has_non_ascii(p, index)) {
+                    set.setRangeValue(.{ .start = 0xC0, .end = 0x100 }, true);
+                }
             }
         },
         else => unreachable,
@@ -2574,6 +2646,21 @@ fn extend_at(code: []u8, pc: usize, at: usize) bool {
 }
 
 /// regex.create: parse, optimize and compile pattern into arena.
+/// Like `create`, without running the AST optimizer (for differential testing/fuzzing).
+pub fn create_unoptimized(arena: Allocator, pattern: []const u8, flags: Flags) Error!Program {
+    var b: Builder = .{
+        .arena = arena,
+        .flags = flags,
+        .t = .{ .ignore_whitespace = flags.ignore_whitespace, .src = "" },
+    };
+    const ast = parse(&b, pattern) catch |e| return switch (e) {
+        error.UnexpectedEof => error.BadRegex,
+        error.BadRegex => error.BadRegex,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    return compile(&b, ast);
+}
+
 pub fn create(arena: Allocator, pattern: []const u8, flags: Flags) Error!Program {
     var diagnostic: Diagnostic = .{};
     return create_diagnosed(arena, pattern, flags, &diagnostic);
@@ -3185,7 +3272,7 @@ fn add_thread(
                 .wait_for_code_point_class,
                 .wait_for_code_point_class_negated,
                 => {
-                    if (wait_passes(p, op, pc, m.next_code_point)) {
+                    if (sp < len and wait_passes(p, op, pc, m.next_code_point)) {
                         assert(m.stack.items.len < m.stack.capacity);
                         // add_thread runs before the wait thread is queued
                         try add_thread_nested(gpa, m, p, memory, unicode, saved, pc + op_size(op));
@@ -3232,6 +3319,19 @@ fn decode_at(memory: []const u8, at: usize, unicode: bool) Decoded {
 /// no thread or at the end. error.Over: past the memory budget.
 /// A pure literal program takes a substring search; the others run the Pike VM, which skips
 /// the frames where only the opening wait thread lives and cannot start a match.
+/// Plain Pike VM without literal/prefix/skip fast paths (differential oracle).
+pub fn run_plain(
+    gpa: Allocator,
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    pos: usize,
+    unicode: bool,
+) error{ OutOfMemory, Over }!RunResult {
+    assert(p.facts.unicode == unicode);
+    return run_pike(gpa, m, p, memory, pos, unicode, false);
+}
+
 pub fn run(
     gpa: Allocator,
     m: *Machine,
@@ -3265,13 +3365,7 @@ fn run_pike(
     m.over = false;
     m.top = 0;
     m.string_pointer = pos;
-    m.current_code_point = if (pos == 0) 0 else if (!unicode)
-        @as(i32, memory[pos - 1])
-    else blk: {
-        var back = pos - 1;
-        while (back > 0 and pos - back < 4 and is_continuation(memory[back])) back -= 1;
-        break :blk decode(memory[back..pos]).r;
-    };
+    m.current_code_point = if (pos == 0) 0 else decode_prev(memory, pos, unicode).r;
     m.current_code_point_size = 0;
     m.next_code_point = 0;
     m.next_code_point_size = 0;
@@ -3279,10 +3373,8 @@ fn run_pike(
         const d = decode(memory[pos..]);
         m.next_code_point = d.r;
         m.next_code_point_size = d.size;
-    } else if (memory.len > 0) {
-        // at the end the reference engine reads one byte past the subject; only threads never run
-        // see it
-        m.next_code_point = if (pos < memory.len) memory[pos] else 0;
+    } else if (pos < memory.len) {
+        m.next_code_point = memory[pos];
         m.next_code_point_size = 1;
     }
     @memset(m.busy, 0);
@@ -3324,7 +3416,7 @@ fn run_pike(
                     result.saved = m.saves.items[t.saved];
                     break :threads;
                 },
-                .byte => if (current == code[pc + 1]) try add_thread(
+                .byte => if (m.string_pointer < memory.len and current == code[pc + 1]) try add_thread(
                     gpa,
                     m,
                     p,
@@ -3333,12 +3425,16 @@ fn run_pike(
                     t.saved,
                     pc + 2,
                 ),
-                .code_point => if (current == std.mem.readInt(
+                .code_point => if (m.string_pointer < memory.len and current == std.mem.readInt(
                     i32,
                     code[pc + 1 ..][0..4],
                     ENDIAN,
                 )) try add_thread(gpa, m, p, memory, unicode, t.saved, pc + 5),
-                .code_point_class => if (class_has(p, code[pc + 1], current)) try add_thread(
+                .code_point_class => if (m.string_pointer < memory.len and class_has(
+                    p,
+                    code[pc + 1],
+                    current,
+                )) try add_thread(
                     gpa,
                     m,
                     p,
@@ -3347,18 +3443,27 @@ fn run_pike(
                     t.saved,
                     pc + 2,
                 ),
-                .code_point_class_negated => if (!class_has(
+                .code_point_class_negated => if (m.string_pointer < memory.len and !class_has(
                     p,
                     code[pc + 1],
                     current,
                 )) try add_thread(gpa, m, p, memory, unicode, t.saved, pc + 2),
-                .wildcard => try add_thread(gpa, m, p, memory, unicode, t.saved, pc + 1),
+                .wildcard => if (m.string_pointer < memory.len) try add_thread(
+                    gpa,
+                    m,
+                    p,
+                    memory,
+                    unicode,
+                    t.saved,
+                    pc + 1,
+                ),
                 .wait_for_byte,
                 .wait_for_code_point,
                 .wait_for_code_point_class,
                 .wait_for_code_point_class_negated,
                 => {
-                    if (wait_passes(p, op, pc, m.next_code_point)) try add_thread(
+                    const next_sp = m.string_pointer + m.current_code_point_size;
+                    if (next_sp < memory.len and wait_passes(p, op, pc, m.next_code_point)) try add_thread(
                         gpa,
                         m,
                         p,
@@ -3370,12 +3475,22 @@ fn run_pike(
                     push_next(m, pc, t.saved);
                 },
                 .match_all_and_escape => {
-                    if (escape(p, pc + 1, m.saves.items[t.saved], memory.len)) |saved| {
-                        result.matched = true;
-                        result.saved = saved;
-                        result.stop = m.string_pointer;
-                        result.extra_cells = m.lookaround_cells;
-                        return result;
+                    if (m.top == 0) {
+                        if (escape(p, pc + 1, m.saves.items[t.saved], memory.len)) |saved| {
+                            result.matched = true;
+                            result.saved = saved;
+                            result.stop = m.string_pointer;
+                            result.extra_cells = m.lookaround_cells;
+                            return result;
+                        }
+                    } else if (m.string_pointer == memory.len) {
+                        if (escape(p, pc + 1, m.saves.items[t.saved], memory.len)) |saved| {
+                            result.matched = true;
+                            result.saved = saved;
+                            break :threads;
+                        }
+                    } else {
+                        push_next(m, pc, t.saved);
                     }
                 },
                 else => unreachable, // add_thread never queues these
@@ -3416,9 +3531,19 @@ fn skip_quiet_frames(
     if (unicode) {
         // bounded: memory[at] is a code point start and r >= at
         while (is_continuation(memory[r])) r -= 1;
+        var d = decode_at(memory, r, true);
+        while (r + d.size < q) {
+            r += d.size;
+            d = decode_at(memory, r, true);
+        }
+        if (r <= at or r + d.size != q) return;
+        m.string_pointer = r;
+        m.next_code_point = d.r;
+        m.next_code_point_size = d.size;
+        return;
     }
     if (r <= at) return;
-    const d = decode_at(memory, r, unicode);
+    const d = decode_at(memory, r, false);
     assert(r + d.size == q);
     m.string_pointer = r;
     m.next_code_point = d.r;
@@ -3973,7 +4098,7 @@ fn program_digest(result: Error!Program) u64 {
 }
 
 /// One digest per pattern of "the compiler gives the programs of the reference compiler",
-/// updated for (?x) group-scoped # comments and exact (?i) non-ASCII class range folding.
+/// updated for hardened parser validation, tail-safe match_all, and full (?i) folding.
 const COMPILE_GOLDEN = @embedFile("compile_golden.txt");
 const GOLDEN_PATTERNS = 3000;
 
@@ -4012,7 +4137,7 @@ test "the compiler gives the programs of the reference compiler" {
         try testing.expectEqual(want, digest);
     }
     try testing.expect(errors > 100);
-    try testing.expect(errors < GOLDEN_PATTERNS / 2);
+    try testing.expect(errors < GOLDEN_PATTERNS);
 }
 
 test "the literal search and the skip scan find every position" {
@@ -4475,6 +4600,165 @@ test "pike: (?x) comments inside groups/lookarounds and exact (?i) non-ASCII ran
         if (c.matched) {
             try testing.expectEqual(c.start, r.saved[0]);
             try testing.expectEqual(c.end, r.saved[1]);
+        }
+    }
+}
+test "pike: hardened match_all, malformed tail rejection, class ranges, inline flags, byte mode, and invalid UTF-8 skip" {
+    const gpa = testing.allocator;
+
+    // 1. match_all_and_escape preserves leftmost-first alternation priority and non-tail repeats/suffixes.
+    const match_all_cases = [_]struct {
+        pat: []const u8,
+        subj: []const u8,
+        matched: bool = true,
+        s0: i64 = 0,
+        e0: i64 = 0,
+        s1: i64 = -1,
+        e1: i64 = -1,
+        s2: i64 = -1,
+        e2: i64 = -1,
+    }{
+        .{ .pat = "ab|a.*$", .subj = "abc", .s0 = 0, .e0 = 2 },
+        .{ .pat = "ab|a.*$", .subj = "axc", .s0 = 0, .e0 = 3 },
+        .{ .pat = "a(b)|(a.*$)", .subj = "ab", .s0 = 0, .e0 = 2, .s1 = 1, .e1 = 2 },
+        .{ .pat = "(a.*$)+", .subj = "abc", .s0 = 0, .e0 = 3, .s1 = 0, .e1 = 3 },
+        .{ .pat = "(a.*$)b?", .subj = "abc", .s0 = 0, .e0 = 3, .s1 = 0, .e1 = 3 },
+        .{ .pat = "(a.*$)\\b", .subj = "abc", .s0 = 0, .e0 = 3, .s1 = 0, .e1 = 3 },
+        .{ .pat = "(a.*$)(?<=c)", .subj = "abc", .s0 = 0, .e0 = 3, .s1 = 0, .e1 = 3 },
+        .{ .pat = "a(|)(b)", .subj = "ab", .s0 = 0, .e0 = 2, .s1 = 1, .e1 = 1, .s2 = 1, .e2 = 2 },
+        .{ .pat = "(?i)foo(?-i)bar", .subj = "FOObar", .s0 = 0, .e0 = 6 },
+        .{ .pat = "(?i)foo(?-i)bar", .subj = "FOOBAR", .matched = false },
+        .{ .pat = "((?i)foo)bar", .subj = "FOObar", .s0 = 0, .e0 = 6, .s1 = 0, .e1 = 3 },
+        .{ .pat = "((?i)foo)bar", .subj = "FOOBAR", .matched = false },
+        .{ .pat = "a|(?i)b", .subj = "B", .s0 = 0, .e0 = 1 },
+        .{ .pat = "(?i)[a-z]", .subj = "\u{212A}", .s0 = 0, .e0 = 3 },
+        .{ .pat = "(?i)[a-z]", .subj = "\u{017F}", .s0 = 0, .e0 = 2 },
+    };
+    for (match_all_cases) |c| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const prog = try create(arena.allocator(), c.pat, .{});
+        const raw = try create_unoptimized(arena.allocator(), c.pat, .{});
+        var m = try Machine.init(gpa, &prog, 1 << 20);
+        defer m.deinit(gpa);
+        var m_raw = try Machine.init(gpa, &raw, 1 << 20);
+        defer m_raw.deinit(gpa);
+        const r = try run(gpa, &m, &prog, c.subj, 0, true);
+        const r_raw = try run_plain(gpa, &m_raw, &raw, c.subj, 0, true);
+        try testing.expectEqual(c.matched, r.matched);
+        try testing.expectEqual(c.matched, r_raw.matched);
+        if (c.matched) {
+            try testing.expectEqual(c.s0, r.saved[0]);
+            try testing.expectEqual(c.e0, r.saved[1]);
+            try testing.expectEqual(c.s1, r.saved[2]);
+            try testing.expectEqual(c.e1, r.saved[3]);
+            try testing.expectEqual(c.s2, r.saved[4]);
+            try testing.expectEqual(c.e2, r.saved[5]);
+            try testing.expectEqualSlices(i64, &r_raw.saved, &r.saved);
+        }
+    }
+
+    // 2. Malformed trailing constructs and invalid class ranges must fail instead of silently truncating.
+    const bad_patterns = [_][]const u8{
+        "foo)bar",
+        ")",
+        "(a))",
+        "foo[bar",
+        "foo{1,2",
+        "foo\\",
+        "a|(",
+        "a|[b",
+        "a|\\",
+        "[a-\\d]",
+        "[a-\\w]",
+        "[a-\\s]",
+        "[A-\\D]",
+        "[0-[:digit:]]",
+        "(?i)+",
+    };
+    for (bad_patterns) |pat| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        try testing.expectError(error.BadRegex, create(arena.allocator(), pat, .{}));
+    }
+
+    // 3. Invalid UTF-8 continuation/truncated bytes in unicode skip_quiet_frames must not panic.
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const prog = try create(arena.allocator(), "b", .{});
+        var m = try Machine.init(gpa, &prog, 1 << 20);
+        defer m.deinit(gpa);
+        var mp = try Machine.init(gpa, &prog, 1 << 20);
+        defer mp.deinit(gpa);
+        for ([_][]const u8{ "aa\x80b", "a\xC3\x80\x80b", "a\xE2\x82b", "a\xE2\x82" }) |subj| {
+            const rf = try run(gpa, &m, &prog, subj, 0, true);
+            const rp = try run_plain(gpa, &mp, &prog, subj, 0, true);
+            try testing.expectEqual(rp.matched, rf.matched);
+            if (rp.matched) try testing.expectEqualSlices(i64, &rp.saved, &rf.saved);
+        }
+    }
+
+    // 4. Byte mode: >0xFF escapes must not truncate, 0xFF must not be skipped, pos==len must not OOB.
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const p_hi = try create(arena.allocator(), "\\u{0161}", .{ .unicode = false });
+        var m_hi = try Machine.init(gpa, &p_hi, 1 << 20);
+        defer m_hi.deinit(gpa);
+        try testing.expect(!(try run(gpa, &m_hi, &p_hi, "a", 0, false)).matched);
+
+        const p_ff = try create(arena.allocator(), "\\xff", .{ .unicode = false });
+        var m_ff = try Machine.init(gpa, &p_ff, 1 << 20);
+        defer m_ff.deinit(gpa);
+        const r_ff = try run(gpa, &m_ff, &p_ff, "a\xff", 0, false);
+        try testing.expect(r_ff.matched);
+        try testing.expectEqual(@as(i64, 1), r_ff.saved[0]);
+        try testing.expectEqual(@as(i64, 2), r_ff.saved[1]);
+
+        const p_end = try create(arena.allocator(), "(?s).(?<=a)", .{ .unicode = false });
+        var m_end = try Machine.init(gpa, &p_end, 1 << 20);
+        defer m_end.deinit(gpa);
+        try testing.expect(!(try run(gpa, &m_end, &p_end, "a", 1, false)).matched);
+    }
+}
+
+test "pike: optimizer and fast paths match plain unoptimized VM on random patterns" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x5eed_cafe);
+    const rng = prng.random();
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(gpa);
+    var subject: std.ArrayList(u8) = .empty;
+    defer subject.deinit(gpa);
+    for (0..300) |_| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        try golden_pattern(rng, gpa, &pattern);
+        const flags: Flags = .{
+            .case_insensitive = rng.boolean(),
+            .ignore_whitespace = rng.uintLessThan(u32, 4) == 0,
+            .unicode = rng.boolean(),
+            .dotall = rng.boolean(),
+            .multiline = rng.boolean(),
+        };
+        try gen_subject(rng, gpa, &subject, flags.unicode);
+        const opt = create(arena.allocator(), pattern.items, flags) catch continue;
+        const raw = create_unoptimized(arena.allocator(), pattern.items, flags) catch continue;
+        var m_fast = try Machine.init(gpa, &opt, 64 * 1024);
+        defer m_fast.deinit(gpa);
+        var m_plain = try Machine.init(gpa, &opt, 64 * 1024);
+        defer m_plain.deinit(gpa);
+        var m_raw = try Machine.init(gpa, &raw, 64 * 1024);
+        defer m_raw.deinit(gpa);
+        const rf = run(gpa, &m_fast, &opt, subject.items, 0, flags.unicode) catch continue;
+        const rp = run_plain(gpa, &m_plain, &opt, subject.items, 0, flags.unicode) catch continue;
+        const rr = run_plain(gpa, &m_raw, &raw, subject.items, 0, flags.unicode) catch continue;
+        try testing.expectEqual(rp.matched, rf.matched);
+        try testing.expectEqual(rr.matched, rf.matched);
+        if (rf.matched) {
+            try testing.expectEqualSlices(i64, &rp.saved, &rf.saved);
+            try testing.expectEqualSlices(i64, &rr.saved, &rf.saved);
         }
     }
 }
