@@ -210,8 +210,11 @@ pub const LUA_ROWS_MAX: u32 = 4096;
 pub const LUA_AGG_ROWS_MAX: u32 = 65_536;
 const SCAN_ROWS_MAX: usize = 32_768;
 const SCAN_ROWS_AGG_MAX: usize = 1_048_576;
+const SCAN_ROWS_STREAM_MAX: usize = 4_194_304;
+const STREAM_GROUPS_MAX: usize = 262_144;
 const STORE_PAYLOAD_BYTES_MAX: usize = 256 * 1024;
 const PARSE_DEADLINE_MS: u64 = 5_000;
+const PARSE_DEADLINE_AGG_MS: u64 = 25_000;
 const FFF_FILES_FETCH_MAX: u32 = 4096;
 const FFF_PREFILTER_HITS_MAX: u32 = 2048;
 
@@ -300,9 +303,11 @@ fn effective_repo_parses_max(scout: *const Scout, obj: std.json.ObjectMap) u32 {
     // Honor explicit low test overrides (e.g. `fx.scout.bounds.parses_max = 1`).
     if (configured < DEFAULT_SCOUT_PARSES_MAX) return configured;
     const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
-    const has_group = obj.get("group") != null;
+    const is_count = if (obj.get("count")) |v| (v == .bool and v.bool) else false;
+    const has_group = obj.get("group") != null or obj.get("agg") != null;
+    const has_where = obj.get("where") != null;
     const has_explicit_paths = obj.get("paths") != null;
-    if (is_full or has_group or has_explicit_paths) {
+    if (is_full or is_count or has_group or has_where or has_explicit_paths) {
         return @max(configured, FULL_PARSES_MAX);
     }
     return @max(configured, REPO_PARSES_MAX);
@@ -311,6 +316,11 @@ fn effective_scan_rows_max(obj: std.json.ObjectMap) usize {
     const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
     const is_agg = obj.get("group") != null or obj.get("agg") != null;
     return if (is_full or is_agg) SCAN_ROWS_AGG_MAX else SCAN_ROWS_MAX;
+}
+fn effective_parse_deadline_ms(obj: std.json.ObjectMap) u64 {
+    const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
+    const is_agg = obj.get("group") != null or obj.get("agg") != null;
+    return if (is_full or is_agg) PARSE_DEADLINE_AGG_MS else PARSE_DEADLINE_MS;
 }
 
 /// Runs a unified repository/AST query from raw JSON arguments.
@@ -1298,6 +1308,9 @@ fn execute_single(
     var raw_rows: []Row = &.{};
     var roots: []const []const u8 = &.{};
     var partial: ?Partial = null;
+    var pre_aggregated: bool = false;
+    var pre_agg_rows: usize = 0;
+    var pre_agg_files: usize = 0;
     var next_file_index: ?usize = null;
     var files_scanned: usize = 0;
     var files_parsed: usize = 0;
@@ -1615,6 +1628,9 @@ fn execute_single(
         fallback_files = scan_res.fallback_files;
         coverage = scan_res.coverage;
         fallback_notes = scan_res.fallback_notes;
+        pre_aggregated = scan_res.pre_aggregated;
+        pre_agg_rows = scan_res.pre_agg_rows;
+        pre_agg_files = scan_res.pre_agg_files;
         if (scan_res.fatal_error.len > 0) {
             return .{
                 .entity_name = from_name,
@@ -1666,11 +1682,15 @@ fn execute_single(
 
     // 1. Filter rows with `where`
     var filtered: std.ArrayList(Row) = .empty;
-    if (obj.get("where")) |where_val| {
-        for (raw_rows) |row| {
-            if (try eval_where(arena, row, where_val, &issues)) {
-                try filtered.append(arena, row);
+    if (!pre_aggregated) {
+        if (obj.get("where")) |where_val| {
+            for (raw_rows) |row| {
+                if (try eval_where(arena, row, where_val, &issues)) {
+                    try filtered.append(arena, row);
+                }
             }
+        } else {
+            try filtered.appendSlice(arena, raw_rows);
         }
     } else {
         try filtered.appendSlice(arena, raw_rows);
@@ -1802,9 +1822,12 @@ fn execute_single(
 
     // 2. Group & Aggregate (`group` / `agg`)
     var working_rows: []Row = filtered.items;
-    const totals_rows: ?usize = filtered.items.len;
-    const totals_files: ?usize = (try collect_record_files(arena, filtered.items)).len;
-    if (is_aggregate) {
+    const totals_rows: ?usize = if (pre_aggregated) pre_agg_rows else filtered.items.len;
+    const totals_files: ?usize = if (pre_aggregated)
+        pre_agg_files
+    else
+        (try collect_record_files(arena, filtered.items)).len;
+    if (is_aggregate and !pre_aggregated) {
         working_rows = try apply_group_agg(
             arena,
             working_rows,
@@ -2009,6 +2032,9 @@ const ScanResult = struct {
     coverage: Coverage = .syntax,
     fallback_notes: []const []const u8 = &.{},
     fatal_error: []const u8 = "",
+    pre_aggregated: bool = false,
+    pre_agg_rows: usize = 0,
+    pre_agg_files: usize = 0,
 };
 
 /// Workers that parse files ahead of the scan loop at most.
@@ -2222,11 +2248,141 @@ fn scan_file(
 /// A row is dropped only after a kept row passed `where`, and only when `eval_where`
 /// fails on it with no issue: the caller would drop it the same way, its filtered rows
 /// are not empty, so its zero-hit fallback never reads the full row pool.
+/// Streaming single-column `count` accumulator (used for `:anti_join` / `:semi_join` /
+/// `:agg("col", {n="count"})`) so large `refs`/`calls` scans hold O(unique keys) instead of
+/// materializing one hash-map Row per occurrence.
+const StreamDistinct = struct {
+    const Entry = struct {
+        key: []const u8,
+        val: CellValue,
+    };
+
+    group_col: []const u8,
+    count_alias: []const u8,
+    counts: std.StringHashMapUnmanaged(i64) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    matched_rows: usize = 0,
+    matched_files: usize = 0,
+    current_file_counted: bool = false,
+    aborted: bool = false,
+
+    fn maybe_init(entity: RepoEntity, obj: std.json.ObjectMap) ?StreamDistinct {
+        switch (entity) {
+            .symbols, .calls, .refs, .imports, .strings, .comments, .pairs => {},
+            else => return null,
+        }
+        if (obj.get("having") != null) return null;
+        const gval = obj.get("group") orelse return null;
+        const group_col: []const u8 = switch (gval) {
+            .string => |s| if (s.len > 0 and std.mem.findScalar(u8, s, ',') == null)
+                s
+            else
+                return null,
+            .array => |arr| if (arr.items.len == 1 and
+                arr.items[0] == .string and
+                arr.items[0].string.len > 0 and
+                std.mem.findScalar(u8, arr.items[0].string, ',') == null)
+                arr.items[0].string
+            else
+                return null,
+            else => return null,
+        };
+        const count_alias: []const u8 = blk: {
+            const av = obj.get("agg") orelse break :blk "count";
+            switch (av) {
+                .string => |s| {
+                    if (std.mem.eql(u8, s, "count") or std.mem.eql(u8, s, "count(*)")) {
+                        break :blk "count";
+                    }
+                    return null;
+                },
+                .object => |m| {
+                    if (m.count() != 1) return null;
+                    var it = m.iterator();
+                    const kv = it.next() orelse return null;
+                    if (kv.value_ptr.* != .string) return null;
+                    const expr = kv.value_ptr.string;
+                    if (!std.mem.eql(u8, expr, "count") and !std.mem.eql(u8, expr, "count(*)")) {
+                        return null;
+                    }
+                    break :blk kv.key_ptr.*;
+                },
+                else => return null,
+            }
+        };
+        return .{ .group_col = group_col, .count_alias = count_alias };
+    }
+
+    fn record(self: *StreamDistinct, arena: Allocator, val: CellValue) Allocator.Error!void {
+        var num_buf: [96]u8 = undefined;
+        var tmp_key: []const u8 = undefined;
+        var owned_tmp = false;
+        switch (val) {
+            .string => |s| {
+                if (s.len + 1 <= num_buf.len) {
+                    num_buf[0] = 's';
+                    @memcpy(num_buf[1 .. 1 + s.len], s);
+                    tmp_key = num_buf[0 .. 1 + s.len];
+                } else {
+                    const buf = try arena.alloc(u8, s.len + 1);
+                    buf[0] = 's';
+                    @memcpy(buf[1..], s);
+                    tmp_key = buf;
+                    owned_tmp = true;
+                }
+            },
+            .int => |n| {
+                tmp_key = std.fmt.bufPrint(&num_buf, "i{d}", .{n}) catch "i0";
+            },
+            .float => |f| {
+                tmp_key = std.fmt.bufPrint(&num_buf, "f{d}", .{f}) catch "f0";
+            },
+            .boolean => |b| {
+                tmp_key = if (b) "b1" else "b0";
+            },
+            .null => {
+                tmp_key = "n";
+            },
+        }
+        const gop = try self.counts.getOrPut(arena, tmp_key);
+        if (!gop.found_existing) {
+            const key_owned = if (owned_tmp) tmp_key else try arena.dupe(u8, tmp_key);
+            gop.key_ptr.* = key_owned;
+            gop.value_ptr.* = 1;
+            const cell_owned: CellValue = switch (val) {
+                .string => .{ .string = key_owned[1..] },
+                else => |other| other,
+            };
+            try self.entries.append(arena, .{ .key = key_owned, .val = cell_owned });
+        } else {
+            gop.value_ptr.* += 1;
+        }
+        self.matched_rows += 1;
+        if (!self.current_file_counted) {
+            self.current_file_counted = true;
+            self.matched_files += 1;
+        }
+    }
+
+    fn emit_rows(self: *const StreamDistinct, arena: Allocator, rows: *std.ArrayList(Row)) Allocator.Error!void {
+        try rows.ensureUnusedCapacity(arena, self.entries.items.len);
+        for (self.entries.items) |entry| {
+            const n = self.counts.get(entry.key) orelse 0;
+            var r: Row = .empty;
+            try r.ensureTotalCapacity(arena, 2);
+            r.putAssumeCapacity(self.group_col, entry.val);
+            r.putAssumeCapacity(self.count_alias, .{ .int = n });
+            rows.appendAssumeCapacity(r);
+        }
+    }
+};
+
 const RowGate = struct {
     where: ?JsonValue,
     hit_seen: bool = false,
-    /// Rows dropped; they still count toward `SCAN_ROWS_MAX`.
+    /// Rows dropped; they still count toward the examined-row bound.
     dropped: usize = 0,
+    stream_distinct: ?*StreamDistinct = null,
 };
 
 /// Appends `scratch` to `rows` as a new row unless `gate` drops it. `copy`: the values
@@ -2238,6 +2394,25 @@ fn keep_row(
     gate: *RowGate,
     copy: bool,
 ) Allocator.Error!void {
+    if (gate.stream_distinct) |sd| {
+        if (!sd.aborted) {
+            if (gate.where) |clause| {
+                var scratch_issues: std.ArrayList(Issue) = .empty;
+                const passes = try eval_where(arena, scratch.*, clause, &scratch_issues);
+                if (scratch_issues.items.len > 0 and sd.matched_rows == 0) {
+                    sd.aborted = true;
+                } else if (!passes) {
+                    gate.dropped += 1;
+                    return;
+                }
+            }
+            if (!sd.aborted) {
+                const val = scratch.get(sd.group_col) orelse CellValue.null;
+                try sd.record(arena, val);
+                return;
+            }
+        }
+    }
     if (gate.where) |clause| {
         var scratch_issues: std.ArrayList(Issue) = .empty;
         const passes = try eval_where(arena, scratch.*, clause, &scratch_issues);
@@ -2355,15 +2530,26 @@ fn append_scan_rows(
             try scratch.put(arena, "text", .{ .string = imp.text });
             try keep_row(arena, rows, scratch, gate, copy);
         },
-        .refs => |items| for (items) |rf| {
+        .refs => |items| {
+            if (items.len == 0) return;
             scratch.clearRetainingCapacity();
-            try scratch.put(arena, "path", .{ .string = rf.path });
-            try scratch.put(arena, "line", .{ .int = rf.line });
-            try scratch.put(arena, "name", .{ .string = rf.name });
-            try scratch.put(arena, "enclosing", .{ .string = rf.enclosing });
-            try scratch.put(arena, "kind", .{ .string = @tagName(rf.kind) });
-            try scratch.put(arena, "text", .{ .string = rf.text });
-            try keep_row(arena, rows, scratch, gate, copy);
+            try scratch.ensureTotalCapacity(arena, 6);
+            scratch.putAssumeCapacity("path", .{ .string = "" });
+            scratch.putAssumeCapacity("line", .{ .int = 0 });
+            scratch.putAssumeCapacity("name", .{ .string = "" });
+            scratch.putAssumeCapacity("enclosing", .{ .string = "" });
+            scratch.putAssumeCapacity("kind", .{ .string = "" });
+            scratch.putAssumeCapacity("text", .{ .string = "" });
+            const vals = scratch.values();
+            for (items) |rf| {
+                vals[0] = .{ .string = rf.path };
+                vals[1] = .{ .int = rf.line };
+                vals[2] = .{ .string = rf.name };
+                vals[3] = .{ .string = rf.enclosing };
+                vals[4] = .{ .string = @tagName(rf.kind) };
+                vals[5] = .{ .string = rf.text };
+                try keep_row(arena, rows, scratch, gate, copy);
+            }
         },
         .pairs => |items| for (items) |p| {
             scratch.clearRetainingCapacity();
@@ -2709,11 +2895,12 @@ fn scan_entity(
         while (it.next()) |cq| cq.deinit();
     }
     var compile_failed_langs: std.AutoHashMapUnmanaged(grammars.Builtin, void) = .empty;
+    const parse_deadline_ms = effective_parse_deadline_ms(obj);
     const parse_stop: Stop = blk: {
         const limit_ms = opts.deadline_ms orelse break :blk Stop.after_ms(
             scout.io,
             opts.stop,
-            PARSE_DEADLINE_MS,
+            parse_deadline_ms,
         );
         const now_ms = std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
         const remaining = limit_ms -| now_ms;
@@ -2727,7 +2914,7 @@ fn scan_entity(
         break :blk Stop.after_ms(
             scout.io,
             opts.stop,
-            @min(PARSE_DEADLINE_MS, @as(u64, @intCast(remaining))),
+            @min(parse_deadline_ms, @as(u64, @intCast(remaining))),
         );
     };
     var scan_name_filter: universal.NameFilter = switch (entity) {
@@ -2765,12 +2952,17 @@ fn scan_entity(
     };
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
     defer prefetch.deinit();
-    var gate: RowGate = .{ .where = where_prefilter };
+    var stream_distinct_opt = StreamDistinct.maybe_init(entity, obj);
+    var gate: RowGate = .{
+        .where = where_prefilter,
+        .stream_distinct = if (stream_distinct_opt != null) &stream_distinct_opt.? else null,
+    };
     var scratch_row: Row = .empty;
 
     for (sources, 0..) |src, idx| {
         if (idx < start_file_index) continue;
         if (src.kind != .file and !view.wide) continue;
+        if (gate.stream_distinct) |sd| sd.current_file_counted = false;
 
         parse_stop.check() catch |err| switch (err) {
             error.Canceled => return .{ .fatal_error = "query: interrupted" },
@@ -2780,6 +2972,8 @@ fn scan_entity(
                         return .{ .fatal_error = "query: deadline exceeded" };
                     }
                 }
+                const pre_agg = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
+                if (pre_agg) try gate.stream_distinct.?.emit_rows(arena, &rows);
                 return .{
                     .rows = rows.items,
                     .partial = .deadline,
@@ -2790,11 +2984,16 @@ fn scan_entity(
                     .fallback_files = fallback_files,
                     .coverage = compute_coverage(syntax_files, fallback_files),
                     .fallback_notes = fallback_notes.items,
+                    .pre_aggregated = pre_agg,
+                    .pre_agg_rows = if (pre_agg) gate.stream_distinct.?.matched_rows else 0,
+                    .pre_agg_files = if (pre_agg) gate.stream_distinct.?.matched_files else 0,
                 };
             },
         };
 
         scout.io.checkCancel() catch {
+            const pre_agg = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
+            if (pre_agg) try gate.stream_distinct.?.emit_rows(arena, &rows);
             return .{
                 .rows = rows.items,
                 .partial = .deadline,
@@ -2805,12 +3004,21 @@ fn scan_entity(
                 .fallback_files = fallback_files,
                 .coverage = compute_coverage(syntax_files, fallback_files),
                 .fallback_notes = fallback_notes.items,
+                .pre_aggregated = pre_agg,
+                .pre_agg_rows = if (pre_agg) gate.stream_distinct.?.matched_rows else 0,
+                .pre_agg_files = if (pre_agg) gate.stream_distinct.?.matched_files else 0,
             };
         };
 
-        if (rows.items.len >= scan_rows_max or
-            rows.items.len + gate.dropped >= scan_rows_max * 2)
-        {
+        const stream_active = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
+        const limit_hit = if (stream_active)
+            gate.stream_distinct.?.counts.count() >= STREAM_GROUPS_MAX or
+                gate.stream_distinct.?.matched_rows + gate.dropped >= SCAN_ROWS_STREAM_MAX
+        else
+            rows.items.len >= scan_rows_max or
+                rows.items.len + gate.dropped >= @max(scan_rows_max * 2, SCAN_ROWS_AGG_MAX);
+        if (limit_hit) {
+            if (stream_active) try gate.stream_distinct.?.emit_rows(arena, &rows);
             return .{
                 .rows = rows.items,
                 .partial = .scan_rows_max,
@@ -2821,6 +3029,9 @@ fn scan_entity(
                 .fallback_files = fallback_files,
                 .coverage = compute_coverage(syntax_files, fallback_files),
                 .fallback_notes = fallback_notes.items,
+                .pre_aggregated = stream_active,
+                .pre_agg_rows = if (stream_active) gate.stream_distinct.?.matched_rows else 0,
+                .pre_agg_files = if (stream_active) gate.stream_distinct.?.matched_files else 0,
             };
         }
 
@@ -3225,7 +3436,13 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (tree-sitter parse failed)",
                 );
-                try append_symbol_rows(arena, &rows, fb_syms);
+                if (gate.stream_distinct != null and !gate.stream_distinct.?.aborted) {
+                    var fb_rows: std.ArrayList(Row) = .empty;
+                    try append_symbol_rows(arena, &fb_rows, fb_syms);
+                    for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
+                } else {
+                    try append_symbol_rows(arena, &rows, fb_syms);
+                }
             } else if (entity == .calls or entity == .strings or entity == .comments or
                 entity == .imports or entity == .refs)
             {
@@ -3237,14 +3454,27 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (tree-sitter parse failed)",
                 );
-                try append_fallback_rows(
-                    arena,
-                    entity,
-                    src.path,
-                    src.data,
-                    scan_name_filter,
-                    &rows,
-                );
+                if (gate.stream_distinct != null and !gate.stream_distinct.?.aborted) {
+                    var fb_rows: std.ArrayList(Row) = .empty;
+                    try append_fallback_rows(
+                        arena,
+                        entity,
+                        src.path,
+                        src.data,
+                        scan_name_filter,
+                        &fb_rows,
+                    );
+                    for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
+                } else {
+                    try append_fallback_rows(
+                        arena,
+                        entity,
+                        src.path,
+                        src.data,
+                        scan_name_filter,
+                        &rows,
+                    );
+                }
             } else if (entity == .ast or entity == .pairs) {
                 fallback_files += 1;
                 try record_fallback_note(
@@ -3341,6 +3571,8 @@ fn scan_entity(
             .message = try unread_message(arena, unread.items),
         });
     }
+    const pre_agg = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
+    if (pre_agg) try gate.stream_distinct.?.emit_rows(arena, &rows);
     return .{
         .rows = rows.items,
         .partial = partial,
@@ -3351,6 +3583,9 @@ fn scan_entity(
         .fallback_files = fallback_files,
         .coverage = compute_coverage(syntax_files, fallback_files),
         .fallback_notes = fallback_notes.items,
+        .pre_aggregated = pre_agg,
+        .pre_agg_rows = if (pre_agg) gate.stream_distinct.?.matched_rows else 0,
+        .pre_agg_files = if (pre_agg) gate.stream_distinct.?.matched_files else 0,
     };
 }
 

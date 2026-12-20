@@ -200,17 +200,36 @@ pub fn split_callee_parts(callee: []const u8) CalleeParts {
 
 pub fn is_test_path(path: []const u8) bool {
     if (std.mem.find(u8, path, "_test.") != null) return true;
+    if (std.mem.find(u8, path, "_tests.") != null) return true;
     if (std.mem.find(u8, path, ".test.") != null) return true;
     if (std.mem.find(u8, path, ".spec.") != null) return true;
+    if (std.mem.find(u8, path, "_spec.") != null) return true;
+    if (std.mem.find(u8, path, "_fixture.") != null) return true;
+    if (std.mem.find(u8, path, "_fixtures.") != null) return true;
+    if (std.mem.find(u8, path, "_bench.") != null) return true;
     if (std.mem.find(u8, path, "/tests/") != null) return true;
     if (std.mem.find(u8, path, "/test/") != null) return true;
-    if (std.mem.startsWith(u8, path, "tests/") or std.mem.startsWith(u8, path, "test/")) return true;
+    if (std.mem.find(u8, path, "/testing/") != null) return true;
+    if (std.mem.find(u8, path, "/__tests__/") != null) return true;
+    if (std.mem.find(u8, path, "/testdata/") != null) return true;
+    if (std.mem.find(u8, path, "/fixtures/") != null) return true;
+    if (std.mem.startsWith(u8, path, "tests/") or
+        std.mem.startsWith(u8, path, "test/") or
+        std.mem.startsWith(u8, path, "testing/") or
+        std.mem.startsWith(u8, path, "__tests__/") or
+        std.mem.startsWith(u8, path, "testdata/") or
+        std.mem.startsWith(u8, path, "fixtures/"))
+    {
+        return true;
+    }
     const base = std.fs.path.basename(path);
-    return std.mem.startsWith(u8, base, "test_") or std.mem.startsWith(u8, base, "tests_");
+    return std.mem.startsWith(u8, base, "test_") or
+        std.mem.startsWith(u8, base, "tests_") or
+        std.mem.startsWith(u8, base, "testing.");
 }
 
 const FILE_ALIASES_MAX: usize = 256;
-const ALIAS_HOPS_MAX: usize = 3;
+const ALIAS_HOPS_MAX: usize = 8;
 
 const FileAliasMap = struct {
     entries: std.StringHashMapUnmanaged([]const u8) = .empty,

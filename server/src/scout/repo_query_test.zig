@@ -3508,3 +3508,34 @@ test "repo_query: agg supports count_if (including negated methods and unquoted 
     try std.testing.expectEqual(@as(i64, 3), rows[0].object.get("is_div").?.integer);
     try std.testing.expect(rows[0].object.get("sample_path").?.string.len > 0);
 }
+test "repo_query: streaming distinct count on refs where kind!=definition matches totals" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "pkg/a.zig", "pub fn used_cb() void {}\npub fn dead_fn() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "pkg/b.zig", "const cb = used_cb;\npub fn main() void { cb(); }\n");
+
+    const req =
+        \\{"from":"refs","path":"pkg","glob":"*.zig","where":{"kind":{"ne":"definition"}},"group":"name","agg":{"_n":"count"}}
+    ;
+    const r = try run_repo_query(&fx.scout, arena, req, true);
+    try std.testing.expect(!r.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    var saw_used_cb = false;
+    var saw_dead_fn = false;
+    for (rows) |row| {
+        const nm = row.object.get("name").?.string;
+        if (std.mem.eql(u8, nm, "used_cb")) saw_used_cb = true;
+        if (std.mem.eql(u8, nm, "dead_fn")) saw_dead_fn = true;
+    }
+    try std.testing.expect(saw_used_cb);
+    try std.testing.expect(!saw_dead_fn);
+    const totals = parsed.object.get("totals").?.object;
+    try std.testing.expect(totals.get("rows").?.integer >= 1);
+    try std.testing.expect(totals.get("files").?.integer >= 1);
+}
