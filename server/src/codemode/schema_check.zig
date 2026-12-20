@@ -1,0 +1,964 @@
+//! Row-polymorphic static schema & type checker for codemode functional collection pipelines.
+//! Runs on the parsed Lua AST before any I/O or execution (wired from `static_check.check_from`).
+//! Infers closed/open record schemas for built-in sources (`files{}`, `symbols{}`, `grep{}`)
+//! across local bindings and method chains (`:filter`, `:reject`, `:pick`, `:agg`, `:sort_by`,
+//! `:top`, `:count_by`, `:group_by`, `:uniq`, `:sum`, `:stats`, `:min_by`, `:max_by`, `:map`,
+//! `:index_by`, `:join_by`, `:left_join`, `:semi_join`, `:anti_join`, `:first`, `:last`,
+//! `:count`, `:any`, `:every`, `:none`, `:partition`), catching unknown columns, invalid filter
+//! operators, and obvious type mismatches in <0.2 ms before any disk scan runs.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ast_module = @import("../lua/ast.zig");
+const Ast = ast_module.Ast;
+const NodeId = ast_module.NodeId;
+const data_helpers = @import("data_helpers.zig");
+const name_check = @import("name_check.zig");
+
+const DEPTH_MAX: u32 = 32;
+const COLS_MAX: usize = 64;
+
+pub const ColType = enum(u8) {
+    str,
+    int,
+    bool,
+    any,
+};
+
+pub const ColDef = struct {
+    name: []const u8,
+    ty: ColType,
+};
+
+pub const RowSchema = union(enum) {
+    closed: []const ColDef,
+    open: []const ColDef,
+    scalar: ColType,
+    unknown,
+
+    fn find_col(self: RowSchema, name: []const u8) ?ColDef {
+        const cols = switch (self) {
+            .closed, .open => |c| c,
+            else => return null,
+        };
+        for (cols) |col| {
+            if (std.mem.eql(u8, col.name, name)) return col;
+        }
+        return null;
+    }
+
+    fn closed_cols(self: RowSchema) ?[]const ColDef {
+        return switch (self) {
+            .closed => |c| c,
+            else => null,
+        };
+    }
+};
+
+const FILES_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "lang", .ty = .str },
+    .{ .name = "bytes", .ty = .int },
+    .{ .name = "lines", .ty = .int },
+    .{ .name = "ext", .ty = .str },
+    .{ .name = "frecency", .ty = .int },
+    .{ .name = "mtime", .ty = .int },
+    .{ .name = "kind", .ty = .str },
+    .{ .name = "ignored", .ty = .bool },
+    .{ .name = "tree_size", .ty = .int },
+    .{ .name = "depth", .ty = .int },
+    .{ .name = "target", .ty = .str },
+    .{ .name = "name", .ty = .str },
+};
+
+const DEFS_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "end_line", .ty = .int },
+    .{ .name = "name", .ty = .str },
+    .{ .name = "kind", .ty = .str },
+    .{ .name = "enclosing", .ty = .str },
+    .{ .name = "signature", .ty = .str },
+    .{ .name = "text", .ty = .str },
+    .{ .name = "body", .ty = .str },
+    .{ .name = "lines", .ty = .int },
+};
+
+const CALLS_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "callee", .ty = .str },
+    .{ .name = "enclosing", .ty = .str },
+    .{ .name = "text", .ty = .str },
+    .{ .name = "leaf", .ty = .str },
+    .{ .name = "receiver", .ty = .str },
+    .{ .name = "resolved_callee", .ty = .str },
+    .{ .name = "in_test", .ty = .bool },
+};
+
+const REFS_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "name", .ty = .str },
+    .{ .name = "enclosing", .ty = .str },
+    .{ .name = "kind", .ty = .str },
+    .{ .name = "text", .ty = .str },
+};
+
+const IMPORTS_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "target", .ty = .str },
+    .{ .name = "alias", .ty = .str },
+    .{ .name = "kind", .ty = .str },
+    .{ .name = "resolved_path", .ty = .str },
+    .{ .name = "module", .ty = .str },
+};
+
+const CALLERS_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "enclosing", .ty = .str },
+    .{ .name = "callee", .ty = .str },
+    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "snippet", .ty = .str },
+};
+
+const GREP_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "col", .ty = .int },
+    .{ .name = "text", .ty = .str },
+    .{ .name = "match", .ty = .str },
+    .{ .name = "cap1", .ty = .str },
+    .{ .name = "captures", .ty = .any },
+    .{ .name = "end_line", .ty = .int },
+    .{ .name = "enclosing", .ty = .str },
+    .{ .name = "body", .ty = .str },
+};
+
+const TOP_COLS = [_]ColDef{
+    .{ .name = "key", .ty = .any },
+    .{ .name = "count", .ty = .int },
+};
+
+const ENTRIES_COLS = [_]ColDef{
+    .{ .name = "key", .ty = .any },
+    .{ .name = "value", .ty = .any },
+};
+
+const Checker = struct {
+    arena: Allocator,
+    tree: *const Ast,
+    defined: *const name_check.Defined,
+    protected: []const bool,
+    var_schemas: []RowSchema,
+    reassigned: []bool,
+    checked: []bool,
+    problems: *std.ArrayList([]const u8),
+
+    fn report(self: *Checker, line: i32, msg: []const u8) Allocator.Error!void {
+        const l: u32 = @intCast(@max(line, 1));
+        const full = try self.arena.print("[string \"codemode\"]:{d}: {s}", .{ l, msg });
+        try self.problems.append(self.arena, full);
+    }
+
+    fn strip_paren(self: *const Checker, id: NodeId) NodeId {
+        var cur = id;
+        var steps: u32 = 0;
+        while (cur != 0 and steps < DEPTH_MAX) : (steps += 1) {
+            const n = self.tree.full(cur);
+            if (n.kind != .paren) break;
+            cur = n.a;
+        }
+        return cur;
+    }
+
+    fn literal_str(self: *const Checker, id: NodeId) ?[]const u8 {
+        const cur = self.strip_paren(id);
+        if (cur == 0) return null;
+        const n = self.tree.full(cur);
+        if (n.kind != .string) return null;
+        return self.tree.str_text(@intCast(n.v));
+    }
+
+    fn table_field(self: *const Checker, tbl_id: NodeId, want: []const u8) ?NodeId {
+        const cur = self.strip_paren(tbl_id);
+        if (cur == 0) return null;
+        const n = self.tree.full(cur);
+        if (n.kind != .table) return null;
+        const vals = self.tree.span_ids(n.list);
+        const keys = self.tree.span_ids(n.list2);
+        var found: ?NodeId = null;
+        for (vals, keys) |vid, kid| {
+            if (kid == 0) continue;
+            const k = self.literal_str(kid) orelse continue;
+            if (std.mem.eql(u8, k, want)) found = vid;
+        }
+        return found;
+    }
+
+    fn literal_str_list(self: *Checker, id: NodeId) Allocator.Error!?[]const []const u8 {
+        const cur = self.strip_paren(id);
+        if (cur == 0) return null;
+        const n = self.tree.full(cur);
+        if (n.kind == .string) {
+            const one = try self.arena.alloc([]const u8, 1);
+            one[0] = self.tree.str_text(@intCast(n.v));
+            return one;
+        }
+        if (n.kind != .table) return null;
+        const vals = self.tree.span_ids(n.list);
+        const keys = self.tree.span_ids(n.list2);
+        var out: std.ArrayList([]const u8) = .empty;
+        for (vals, keys) |vid, kid| {
+            if (kid != 0) return null;
+            const s = self.literal_str(vid) orelse return null;
+            if (out.items.len >= COLS_MAX) return null;
+            try out.append(self.arena, s);
+        }
+        return out.items;
+    }
+
+    fn source_schema(self: *Checker, call_id: NodeId) Allocator.Error!RowSchema {
+        const node = self.tree.full(call_id);
+        const callee = self.tree.full(node.a);
+        if (callee.kind != .global or callee.a != 0) return .unknown;
+        const name = self.tree.name_text(callee.name);
+        if (self.defined.has(name)) return .unknown;
+
+        const args = self.tree.span_ids(node.list);
+        const arg0: NodeId = if (args.len > 0) self.strip_paren(args[0]) else 0;
+
+        // Check for schema=true or count=true which change output shape.
+        if (arg0 != 0) {
+            if (self.table_field(arg0, "schema")) |sv| {
+                if (self.tree.full(self.strip_paren(sv)).kind == .true) return .unknown;
+            }
+            if (self.table_field(arg0, "continue") != null) return .unknown;
+        }
+
+        var base: RowSchema = .unknown;
+        if (std.mem.eql(u8, name, "files")) {
+            base = .{ .closed = &FILES_COLS };
+        } else if (std.mem.eql(u8, name, "symbols")) {
+            const kind_node = if (arg0 != 0) self.table_field(arg0, "kind") else null;
+            if (kind_node == null) {
+                base = .{ .closed = &DEFS_COLS };
+            } else if (self.literal_str(kind_node.?)) |ks| {
+                if (std.mem.eql(u8, ks, "defs")) {
+                    base = .{ .closed = &DEFS_COLS };
+                } else if (std.mem.eql(u8, ks, "calls")) {
+                    base = .{ .closed = &CALLS_COLS };
+                } else if (std.mem.eql(u8, ks, "refs")) {
+                    base = .{ .closed = &REFS_COLS };
+                } else if (std.mem.eql(u8, ks, "imports")) {
+                    base = .{ .closed = &IMPORTS_COLS };
+                } else if (std.mem.eql(u8, ks, "callers")) {
+                    base = .{ .closed = &CALLERS_COLS };
+                } else {
+                    return .unknown;
+                }
+            } else {
+                return .unknown;
+            }
+        } else if (std.mem.eql(u8, name, "grep")) {
+            if (arg0 != 0) {
+                if (self.table_field(arg0, "count")) |cv| {
+                    if (self.tree.full(self.strip_paren(cv)).kind == .true) return .unknown;
+                }
+                if (self.table_field(arg0, "pattern")) |pv| {
+                    if (self.literal_str(pv)) |pat| {
+                        if (std.mem.find(u8, pat, "(?<") != null) {
+                            base = .{ .open = &GREP_COLS };
+                        } else {
+                            base = .{ .closed = &GREP_COLS };
+                        }
+                    } else {
+                        base = .{ .open = &GREP_COLS };
+                    }
+                } else {
+                    base = .{ .closed = &GREP_COLS };
+                }
+            } else {
+                base = .{ .closed = &GREP_COLS };
+            }
+        } else {
+            return .unknown;
+        }
+
+        // Derive output schema if source call itself specifies `agg`, `group`, or `select`.
+        if (arg0 != 0) {
+            if (self.table_field(arg0, "agg")) |agg_id| {
+                const grp_id = self.table_field(arg0, "group") orelse 0;
+                return self.derive_agg_schema(base, grp_id, agg_id, false, 0);
+            }
+            if (self.table_field(arg0, "select")) |sel_id| {
+                if (try self.literal_str_list(sel_id)) |sel_cols| {
+                    return self.project_schema(base, sel_cols);
+                }
+                return .unknown;
+            }
+        }
+        return base;
+    }
+
+    fn project_schema(self: *Checker, base: RowSchema, cols: []const []const u8) Allocator.Error!RowSchema {
+        var out: std.ArrayList(ColDef) = .empty;
+        for (cols) |cname| {
+            const ty: ColType = if (base.find_col(cname)) |c| c.ty else .any;
+            try out.append(self.arena, .{ .name = cname, .ty = ty });
+        }
+        return .{ .closed = out.items };
+    }
+
+    fn infer(self: *Checker, id: NodeId, depth: u32) Allocator.Error!RowSchema {
+        if (id == 0 or depth >= DEPTH_MAX) return .unknown;
+        const cur = self.strip_paren(id);
+        if (cur == 0) return .unknown;
+        const n = self.tree.full(cur);
+        switch (n.kind) {
+            .local => {
+                const vid: usize = @intCast(n.v);
+                if (vid < self.var_schemas.len and !self.reassigned[vid]) {
+                    return self.var_schemas[vid];
+                }
+                return .unknown;
+            },
+            .call => return self.source_schema(cur),
+            .method_call => return self.check_method(cur, depth),
+            else => return .unknown,
+        }
+    }
+
+    fn check_method(self: *Checker, id: NodeId, depth: u32) Allocator.Error!RowSchema {
+        const node = self.tree.full(id);
+        const recv_schema = try self.infer(node.a, depth + 1);
+        const mname = self.tree.name_text(node.name);
+        const args = self.tree.span_ids(node.list);
+        const do_report = !self.protected[id] and !self.checked[id];
+        if (id < self.checked.len) self.checked[id] = true;
+
+        const HelperMethod = enum {
+            filter,
+            reject,
+            partition,
+            first,
+            last,
+            count,
+            any,
+            every,
+            none,
+            sort_by,
+            group_by,
+            uniq,
+            sum,
+            stats,
+            top,
+            count_by,
+            min_by,
+            max_by,
+            pick,
+            map,
+            index_by,
+            agg,
+            take,
+            drop,
+            reverse,
+            compact,
+            entries,
+            join_by,
+            left_join,
+            semi_join,
+            anti_join,
+        };
+        const hm = std.meta.stringToEnum(HelperMethod, mname) orelse return .unknown;
+
+        switch (hm) {
+            .filter, .reject, .partition, .first, .last, .count, .any, .every, .none => {
+                if (args.len >= 1 and do_report) {
+                    try self.check_predicate(recv_schema, args[0], mname, node.line);
+                }
+                return switch (hm) {
+                    .filter, .reject => recv_schema,
+                    else => .unknown,
+                };
+            },
+            .sort_by => {
+                if (args.len >= 1 and do_report) {
+                    if (self.literal_str(args[0])) |raw| {
+                        const col = if (raw.len > 1 and raw[0] == '-') raw[1..] else raw;
+                        _ = try self.check_col_exists(recv_schema, col, mname, node.line);
+                    }
+                }
+                return recv_schema;
+            },
+            .group_by, .uniq, .min_by, .max_by => {
+                if (args.len >= 1 and do_report) {
+                    if (self.literal_str(args[0])) |col| {
+                        _ = try self.check_col_exists(recv_schema, col, mname, node.line);
+                    }
+                }
+                return if (hm == .uniq) recv_schema else .unknown;
+            },
+            .sum, .stats => {
+                if (args.len >= 1 and do_report) {
+                    if (self.literal_str(args[0])) |col| {
+                        if (try self.check_col_exists(recv_schema, col, mname, node.line)) |cdef| {
+                            if (cdef.ty == .str or cdef.ty == .bool) {
+                                const msg = try self.arena.print(
+                                    "{s}: column \"{s}\" has type {t}, expected numeric",
+                                    .{ mname, col, cdef.ty },
+                                );
+                                try self.report(node.line, msg);
+                            }
+                        }
+                    }
+                }
+                return .unknown;
+            },
+            .top, .count_by => {
+                if (args.len >= 1 and do_report) {
+                    if (self.literal_str(args[0])) |col| {
+                        _ = try self.check_col_exists(recv_schema, col, mname, node.line);
+                    }
+                }
+                return .{ .closed = &TOP_COLS };
+            },
+            .pick => {
+                if (args.len == 0) return .unknown;
+                var picked: std.ArrayList([]const u8) = .empty;
+                if (self.literal_str(args[0]) != null) {
+                    for (args) |aid| {
+                        if (self.literal_str(aid)) |s| {
+                            try picked.append(self.arena, s);
+                        } else break;
+                    }
+                } else if (try self.literal_str_list(args[0])) |list| {
+                    try picked.appendSlice(self.arena, list);
+                } else {
+                    return .unknown;
+                }
+                if (do_report) {
+                    for (picked.items) |col| {
+                        _ = try self.check_col_exists(recv_schema, col, mname, node.line);
+                    }
+                }
+                return self.project_schema(recv_schema, picked.items);
+            },
+            .map => {
+                if (args.len >= 1) {
+                    if (self.literal_str(args[0])) |col| {
+                        if (do_report) {
+                            if (try self.check_col_exists(recv_schema, col, mname, node.line)) |cdef| {
+                                return .{ .scalar = cdef.ty };
+                            }
+                        } else if (recv_schema.find_col(col)) |cdef| {
+                            return .{ .scalar = cdef.ty };
+                        }
+                    }
+                }
+                return .unknown;
+            },
+            .index_by => {
+                if (args.len >= 1 and do_report) {
+                    if (self.literal_str(args[0])) |col| {
+                        _ = try self.check_col_exists(recv_schema, col, mname, node.line);
+                    }
+                    if (args.len >= 2) {
+                        if (self.literal_str(args[1])) |vcol| {
+                            _ = try self.check_col_exists(recv_schema, vcol, mname, node.line);
+                        }
+                    }
+                }
+                return .unknown;
+            },
+            .agg => {
+                if (args.len == 0) return .unknown;
+                const arg0 = self.strip_paren(args[0]);
+                const arg1: NodeId = if (args.len >= 2) self.strip_paren(args[1]) else 0;
+                const multi_group = arg0 != 0 and arg1 != 0 and
+                    self.tree.full(arg0).kind == .table and self.tree.full(arg1).kind == .table;
+                const ungrouped = arg0 != 0 and self.tree.full(arg0).kind == .table and !multi_group;
+                const grp_id: NodeId = if (ungrouped) 0 else arg0;
+                const spec_id: NodeId = if (ungrouped) arg0 else arg1;
+                const ord_idx: usize = if (ungrouped) 1 else 2;
+                const ord_id: NodeId = if (args.len > ord_idx) args[ord_idx] else 0;
+                const out_schema = try self.derive_agg_schema(recv_schema, grp_id, spec_id, do_report, node.line);
+                if (ord_id != 0 and do_report) {
+                    if (self.literal_str(ord_id)) |raw_ord| {
+                        const ord_col = if (raw_ord.len > 1 and raw_ord[0] == '-') raw_ord[1..] else raw_ord;
+                        _ = try self.check_col_exists(out_schema, ord_col, "agg(order)", node.line);
+                    }
+                }
+                return out_schema;
+            },
+            .take, .drop, .reverse, .compact => return recv_schema,
+            .entries => return .{ .closed = &ENTRIES_COLS },
+            .join_by, .left_join, .semi_join, .anti_join => {
+                if (args.len < 2) return .unknown;
+                const rhs_schema = try self.infer(args[0], depth + 1);
+                if (args.len >= 2 and do_report) {
+                    if (self.literal_str(args[1])) |lk| {
+                        _ = try self.check_col_exists(recv_schema, lk, mname, node.line);
+                        const rk = if (args.len >= 3) self.literal_str(args[2]) else lk;
+                        if (rk) |right_col| {
+                            if (rhs_schema != .scalar) {
+                                _ = try self.check_col_exists(rhs_schema, right_col, mname, node.line);
+                            }
+                        }
+                    }
+                }
+                if (hm == .semi_join or hm == .anti_join) return recv_schema;
+                const lc = recv_schema.closed_cols() orelse return .unknown;
+                const rc = rhs_schema.closed_cols() orelse return .unknown;
+                var merged: std.ArrayList(ColDef) = .empty;
+                try merged.appendSlice(self.arena, lc);
+                for (rc) |c| {
+                    if (recv_schema.find_col(c.name) == null and merged.items.len < COLS_MAX) {
+                        try merged.append(self.arena, c);
+                    }
+                }
+                return .{ .closed = merged.items };
+            },
+        }
+    }
+
+    fn derive_agg_schema(
+        self: *Checker,
+        base: RowSchema,
+        grp_id: NodeId,
+        spec_id: NodeId,
+        do_report: bool,
+        line: i32,
+    ) Allocator.Error!RowSchema {
+        var out: std.ArrayList(ColDef) = .empty;
+        if (grp_id != 0) {
+            const gn = self.tree.full(self.strip_paren(grp_id));
+            if (gn.kind == .function) {
+                try out.append(self.arena, .{ .name = "key", .ty = .any });
+            } else if (try self.literal_str_list(grp_id)) |gcols| {
+                for (gcols) |gc| {
+                    const cdef = if (do_report)
+                        try self.check_col_exists(base, gc, "agg", line)
+                    else
+                        base.find_col(gc);
+                    try out.append(self.arena, .{ .name = gc, .ty = if (cdef) |c| c.ty else .any });
+                }
+            } else if (gn.kind != .nil) {
+                return .unknown;
+            }
+        }
+        if (spec_id == 0) return .unknown;
+        const sn = self.tree.full(self.strip_paren(spec_id));
+        if (sn.kind != .table) return .unknown;
+        const vals = self.tree.span_ids(sn.list);
+        const keys = self.tree.span_ids(sn.list2);
+        for (vals, keys) |vid, kid| {
+            const alias = if (kid != 0) self.literal_str(kid) else null;
+            const expr = self.literal_str(vid);
+            var out_ty: ColType = .any;
+            if (expr) |e| {
+                out_ty = try self.check_agg_expr(base, e, do_report, line);
+            }
+            if (alias) |a| {
+                if (out.items.len < COLS_MAX) {
+                    try out.append(self.arena, .{ .name = a, .ty = out_ty });
+                }
+            }
+        }
+        return .{ .closed = out.items };
+    }
+
+    fn check_agg_expr(
+        self: *Checker,
+        base: RowSchema,
+        expr: []const u8,
+        do_report: bool,
+        line: i32,
+    ) Allocator.Error!ColType {
+        const trimmed = std.mem.trim(u8, expr, " \t");
+        if (std.mem.eql(u8, trimmed, "count") or std.mem.eql(u8, trimmed, "count(*)")) return .int;
+        const open_p = std.mem.findScalar(u8, trimmed, '(') orelse {
+            if (do_report) {
+                const msg = try self.arena.print(
+                    "agg: unknown aggregation \"{s}\" (use count, count_if(col), count_distinct(col), sum(col), avg(col), min(col), max(col), first(col))",
+                    .{trimmed},
+                );
+                try self.report(line, msg);
+            }
+            return .any;
+        };
+        if (trimmed[trimmed.len - 1] != ')') return .any;
+        const op_name = std.mem.trim(u8, trimmed[0..open_p], " \t");
+        const col_name = std.mem.trim(u8, trimmed[open_p + 1 .. trimmed.len - 1], " \t");
+        const AggFn = enum { count, count_if, count_distinct, sum, avg, min, max, first };
+        const agg_fn = std.meta.stringToEnum(AggFn, op_name) orelse {
+            if (do_report) {
+                const msg = try self.arena.print(
+                    "agg: unknown function \"{s}\" in \"{s}\" (valid: count, count_if, count_distinct, sum, avg, min, max, first)",
+                    .{ op_name, trimmed },
+                );
+                try self.report(line, msg);
+            }
+            return .any;
+        };
+        var check_col = col_name;
+        if (agg_fn == .count_if) {
+            if (std.mem.findScalar(u8, col_name, ':')) |p| {
+                check_col = std.mem.trim(u8, col_name[0..p], " \t");
+            } else if (std.mem.find(u8, col_name, "==")) |p| {
+                check_col = std.mem.trim(u8, col_name[0..p], " \t");
+            } else if (std.mem.find(u8, col_name, "!=")) |p| {
+                check_col = std.mem.trim(u8, col_name[0..p], " \t");
+            } else if (std.mem.find(u8, col_name, "~=")) |p| {
+                check_col = std.mem.trim(u8, col_name[0..p], " \t");
+            }
+        }
+        if (check_col.len > 0 and !std.mem.eql(u8, check_col, "*") and do_report) {
+            if (try self.check_col_exists(base, check_col, "agg", line)) |cdef| {
+                if ((agg_fn == .sum or agg_fn == .avg) and (cdef.ty == .str or cdef.ty == .bool)) {
+                    const msg = try self.arena.print(
+                        "agg: {s}({s}) requires a numeric column, but \"{s}\" has type {t}",
+                        .{ op_name, check_col, check_col, cdef.ty },
+                    );
+                    try self.report(line, msg);
+                }
+            }
+        }
+        return switch (agg_fn) {
+            .count, .count_if, .count_distinct, .sum, .avg => .int,
+            .min, .max, .first => if (base.find_col(col_name)) |c| c.ty else .any,
+        };
+    }
+
+    fn check_predicate(
+        self: *Checker,
+        schema: RowSchema,
+        pred_id: NodeId,
+        method: []const u8,
+        line: i32,
+    ) Allocator.Error!void {
+        const cur = self.strip_paren(pred_id);
+        if (cur == 0) return;
+        const n = self.tree.full(cur);
+        if (n.kind == .string) {
+            const col = self.tree.str_text(@intCast(n.v));
+            _ = try self.check_col_exists(schema, col, method, line);
+            return;
+        }
+        if (n.kind != .table) return;
+        const cols = schema.closed_cols() orelse return;
+        _ = cols;
+        const vals = self.tree.span_ids(n.list);
+        const keys = self.tree.span_ids(n.list2);
+        // Check if this is a bare scalar-op table (only valid on scalar collections).
+        var all_ops = vals.len > 0;
+        for (keys) |kid| {
+            if (kid == 0) {
+                all_ops = false;
+                break;
+            }
+            const k = self.literal_str(kid) orelse {
+                all_ops = false;
+                break;
+            };
+            if (std.meta.stringToEnum(data_helpers.FilterOp, k) == null or schema.find_col(k) != null) {
+                all_ops = false;
+                break;
+            }
+        }
+        if (all_ops and schema == .scalar) return;
+
+        for (vals, keys) |vid, kid| {
+            if (kid == 0) continue;
+            const col = self.literal_str(kid) orelse continue;
+            // Dotted keys ("a.b") skip strict check on nested fields.
+            if (std.mem.findScalar(u8, col, '.') != null) continue;
+            const cdef = (try self.check_col_exists(schema, col, method, line)) orelse continue;
+            try self.check_col_predicate_val(cdef, vid, method, line);
+        }
+    }
+
+    fn check_col_predicate_val(
+        self: *Checker,
+        col: ColDef,
+        val_id: NodeId,
+        method: []const u8,
+        line: i32,
+    ) Allocator.Error!void {
+        const cur = self.strip_paren(val_id);
+        if (cur == 0) return;
+        const n = self.tree.full(cur);
+        switch (n.kind) {
+            .string => if (col.ty == .int or col.ty == .bool) {
+                const msg = try self.arena.print(
+                    "{s}: column \"{s}\" has type {t}, got string literal",
+                    .{ method, col.name, col.ty },
+                );
+                try self.report(line, msg);
+            },
+            .int, .float => if (col.ty == .str or col.ty == .bool) {
+                const msg = try self.arena.print(
+                    "{s}: column \"{s}\" has type {t}, got number literal",
+                    .{ method, col.name, col.ty },
+                );
+                try self.report(line, msg);
+            },
+            .true, .false => if (col.ty == .str or col.ty == .int) {
+                const msg = try self.arena.print(
+                    "{s}: column \"{s}\" has type {t}, got boolean literal",
+                    .{ method, col.name, col.ty },
+                );
+                try self.report(line, msg);
+            },
+            .table => {
+                const vals = self.tree.span_ids(n.list);
+                const keys = self.tree.span_ids(n.list2);
+                for (vals, keys) |op_vid, op_kid| {
+                    if (op_kid == 0) continue;
+                    const op_name = self.literal_str(op_kid) orelse continue;
+                    const op = std.meta.stringToEnum(data_helpers.FilterOp, op_name) orelse {
+                        const hint = suggest_filter_op(op_name);
+                        const msg = if (hint) |h|
+                            try self.arena.print(
+                                "{s}: unknown filter operator \"{s}\" on \"{s}\"; did you mean \"{s}\"?",
+                                .{ method, op_name, col.name, h },
+                            )
+                        else
+                            try self.arena.print(
+                                "{s}: unknown filter operator \"{s}\" on \"{s}\" (valid: ne, gt, ge, lt, le, between, null, in, not_in, contains, icontains, prefix, suffix, match)",
+                                .{ method, op_name, col.name },
+                            );
+                        try self.report(line, msg);
+                        continue;
+                    };
+                    const ov = self.tree.full(self.strip_paren(op_vid));
+                    switch (op) {
+                        .contains,
+                        .not_contains,
+                        .icontains,
+                        .not_icontains,
+                        .prefix,
+                        .starts_with,
+                        .not_prefix,
+                        .not_starts_with,
+                        .suffix,
+                        .ends_with,
+                        .not_suffix,
+                        .not_ends_with,
+                        .match,
+                        => if (col.ty == .int or col.ty == .bool) {
+                            const msg = try self.arena.print(
+                                "{s}: string operator \"{s}\" cannot be used on {t} column \"{s}\"",
+                                .{ method, op_name, col.ty, col.name },
+                            );
+                            try self.report(line, msg);
+                        },
+                        .gt, .ge, .gte, .lt, .le, .lte => {
+                            if (col.ty == .bool) {
+                                const msg = try self.arena.print(
+                                    "{s}: order operator \"{s}\" cannot be used on bool column \"{s}\"",
+                                    .{ method, op_name, col.name },
+                                );
+                                try self.report(line, msg);
+                            } else if (col.ty == .int and ov.kind == .string) {
+                                const msg = try self.arena.print(
+                                    "{s}: numeric column \"{s}\" with \"{s}\" expects a number, got string",
+                                    .{ method, col.name, op_name },
+                                );
+                                try self.report(line, msg);
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn check_col_exists(
+        self: *Checker,
+        schema: RowSchema,
+        col: []const u8,
+        method: []const u8,
+        line: i32,
+    ) Allocator.Error!?ColDef {
+        if (std.mem.findScalar(u8, col, '.') != null) return null;
+        if (schema.find_col(col)) |c| return c;
+        const closed = schema.closed_cols() orelse return null;
+        const best = closest_col(closed, col);
+        var list_buf: std.ArrayList(u8) = .empty;
+        for (closed, 0..) |c, i| {
+            if (i > 0) try list_buf.appendSlice(self.arena, ", ");
+            try list_buf.appendSlice(self.arena, c.name);
+        }
+        const msg = if (best) |b|
+            try self.arena.print(
+                "{s}: unknown column \"{s}\"; did you mean \"{s}\"? (columns: {s})",
+                .{ method, col, b, list_buf.items },
+            )
+        else
+            try self.arena.print(
+                "{s}: unknown column \"{s}\" (columns: {s})",
+                .{ method, col, list_buf.items },
+            );
+        try self.report(line, msg);
+        return null;
+    }
+};
+
+fn suggest_filter_op(bad: []const u8) ?[]const u8 {
+    const Aliases = [_]struct { []const u8, []const u8 }{
+        .{ "eq", "direct value {col = val}" },
+        .{ "neq", "ne" },
+        .{ "not_eq", "ne" },
+        .{ "greater", "gt" },
+        .{ "greater_than", "gt" },
+        .{ "less", "lt" },
+        .{ "less_than", "lt" },
+        .{ "regex", "match" },
+        .{ "pattern", "match" },
+        .{ "is_null", "null" },
+        .{ "notin", "not_in" },
+        .{ "has", "contains" },
+    };
+    for (Aliases) |pair| {
+        if (std.ascii.eqlIgnoreCase(bad, pair[0])) return pair[1];
+    }
+    return null;
+}
+
+fn closest_col(cols: []const ColDef, target: []const u8) ?[]const u8 {
+    // Common semantic aliases LLMs confuse across schemas.
+    const Semantic = [_]struct { []const u8, []const u8 }{
+        .{ "loc", "lines" },
+        .{ "size", "bytes" },
+        .{ "file", "path" },
+        .{ "filename", "name" },
+        .{ "extension", "ext" },
+        .{ "type", "kind" },
+        .{ "caller", "enclosing" },
+        .{ "symbol", "name" },
+        .{ "func", "name" },
+        .{ "fn", "name" },
+        .{ "import", "target" },
+        .{ "code", "text" },
+    };
+    for (Semantic) |pair| {
+        if (std.ascii.eqlIgnoreCase(target, pair[0])) {
+            for (cols) |c| {
+                if (std.mem.eql(u8, c.name, pair[1])) return c.name;
+            }
+        }
+    }
+    var best: ?[]const u8 = null;
+    var best_dist: usize = 3;
+    for (cols) |c| {
+        const d = edit_distance_capped(target, c.name, 3);
+        if (d < best_dist) {
+            best_dist = d;
+            best = c.name;
+        }
+    }
+    return best;
+}
+
+fn edit_distance_capped(a: []const u8, b: []const u8, cap: usize) usize {
+    if (a.len > 32 or b.len > 32) return cap;
+    const diff = if (a.len > b.len) a.len - b.len else b.len - a.len;
+    if (diff >= cap) return cap;
+    var prev: [33]usize = undefined;
+    var curr: [33]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+    for (a, 0..) |ca, i| {
+        curr[0] = i + 1;
+        var row_min: usize = curr[0];
+        for (b, 0..) |cb, j| {
+            const cost: usize = if (std.ascii.toLower(ca) == std.ascii.toLower(cb)) 0 else 1;
+            curr[j + 1] = @min(@min(prev[j + 1] + 1, curr[j] + 1), prev[j] + cost);
+            row_min = @min(row_min, curr[j + 1]);
+        }
+        if (row_min >= cap) return cap;
+        @memcpy(prev[0 .. b.len + 1], curr[0 .. b.len + 1]);
+    }
+    return prev[b.len];
+}
+
+/// Runs flow-sensitive row-polymorphic static schema checking on `tree` from node `first`,
+/// appending any problems found to `problems`.
+pub fn check_from(
+    arena: Allocator,
+    tree: *const Ast,
+    first: u32,
+    defined: *const name_check.Defined,
+    protected: []const bool,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const kinds = tree.nodes.items(.kind);
+    const n_nodes = kinds.len;
+    if (first >= n_nodes) return;
+
+    // 1. Find max VarId and mark any local that is ever reassigned so we never false-positive.
+    var max_var: u32 = 0;
+    for (kinds, 0..) |k, idx| {
+        if (k == .local_decl or k == .local_function or k == .num_for or k == .gen_for) {
+            const vars = tree.span_ids(tree.full(@intCast(idx)).vars);
+            for (vars) |v| max_var = @max(max_var, v);
+        } else if (k == .local) {
+            const v: u32 = @intCast(tree.full(@intCast(idx)).v);
+            max_var = @max(max_var, v);
+        }
+    }
+    const var_count: usize = @as(usize, max_var) + 1;
+    const var_schemas = try arena.alloc(RowSchema, var_count);
+    @memset(var_schemas, .unknown);
+    const reassigned = try arena.alloc(bool, var_count);
+    @memset(reassigned, false);
+    const checked = try arena.alloc(bool, n_nodes);
+    @memset(checked, false);
+
+    for (kinds, 0..) |k, idx| {
+        if (k != .assign) continue;
+        const targets = tree.span_ids(tree.full(@intCast(idx)).list2);
+        for (targets) |tid| {
+            const tn = tree.full(tid);
+            if (tn.kind == .local) {
+                const vid: usize = @intCast(tn.v);
+                if (vid < reassigned.len) reassigned[vid] = true;
+            }
+        }
+    }
+
+    var checker: Checker = .{
+        .arena = arena,
+        .tree = tree,
+        .defined = defined,
+        .protected = protected,
+        .var_schemas = var_schemas,
+        .reassigned = reassigned,
+        .checked = checked,
+        .problems = problems,
+    };
+
+    // 2. Propagate schemas across local declarations in AST order.
+    for (kinds, 0..) |k, idx| {
+        if (k != .local_decl) continue;
+        const n = tree.full(@intCast(idx));
+        const vars = tree.span_ids(n.vars);
+        const vals = tree.span_ids(n.list);
+        const count = @min(vars.len, vals.len);
+        for (0..count) |i| {
+            const vid: usize = @intCast(vars[i]);
+            if (vid < var_schemas.len and !reassigned[vid]) {
+                var_schemas[vid] = try checker.infer(vals[i], 0);
+            }
+        }
+    }
+
+    // 3. Check all method_call nodes from `first` onward (outermost chains infer inner ones too).
+    for (kinds[first..], first..) |k, idx| {
+        if (k != .method_call or checked[idx] or protected[idx]) continue;
+        _ = try checker.check_method(@intCast(idx), 0);
+    }
+}

@@ -176,6 +176,8 @@ pub const Table = struct {
     text_key: Str = .empty,
     /// Meta.handle: a host object handle, opaque; 0 is none.
     handle: u32 = 0,
+    /// Pending lazy collection plan ID (1-based; 0 = materialized/normal table). Fits in tail pad.
+    lazy_plan: u32 = 0,
 };
 
 /// The evaluator state (eval.zig).

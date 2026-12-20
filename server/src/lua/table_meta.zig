@@ -16,6 +16,7 @@ const Error = value.Error;
 
 /// luaL_len: #t with __len, which must give an integer.
 pub fn tlen(ev: *Eval, t: TableId) Error!i64 {
+    try eval.force_if_lazy(ev, t);
     const mt = meta.table_mt(ev, t);
     if (mt == .none) return value.raw_len(&ev.o, t);
     const h = value.raw_get_str(&ev.o, mt, "__len");
@@ -30,12 +31,14 @@ pub fn tlen(ev: *Eval, t: TableId) Error!i64 {
 
 /// lua_geti: t[i].
 pub inline fn tget(ev: *Eval, t: TableId, i: i64) Error!Value {
+    try eval.force_if_lazy(ev, t);
     if (meta.table_mt(ev, t) == .none) return value.raw_get(&ev.o, t, value.int_value(i));
     return eval.index_value(ev, value.table_value(t), value.int_value(i), null);
 }
 
 /// lua_seti: t[i] = v.
 pub inline fn tset(ev: *Eval, t: TableId, i: i64, v: Value) Error!void {
+    try eval.force_if_lazy(ev, t);
     if (meta.table_mt(ev, t) == .none) return value.raw_set(
         &ev.o,
         ev.arena,

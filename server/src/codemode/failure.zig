@@ -86,14 +86,17 @@ pub const READS_MAX: u32 = 256;
 
 /// Global functions of the base library and of the codemode globals that only compute.
 const PURE_GLOBALS = std.StaticStringMap(void).initComptime(.{
-    .{"ipairs"},   .{"pairs"},  .{"next"},    .{"select"},      .{"type"},      .{"tostring"},
-    .{"tonumber"}, .{"error"},  .{"assert"},  .{"rawget"},      .{"rawequal"},  .{"rawlen"},
-    .{"unpack"},   .{"text"},   .{"print"},   .{"filter"},      .{"map"},       .{"flat_map"},
-    .{"each"},     .{"reduce"}, .{"take"},    .{"top"},         .{"slice"},     .{"contains"},
-    .{"agg"},      .{"union"},  .{"count"},   .{"count_by"},    .{"group_by"},  .{"index_by"},
-    .{"sort_by"},  .{"uniq"},   .{"sum"},     .{"stats"},       .{"first"},     .{"join"},
-    .{"split"},    .{"pick"},   .{"entries"}, .{"partition"},   .{"or_else"},   .{"keys"},
-    .{"values"},   .{"trim"},   .{"replace"}, .{"starts_with"}, .{"ends_with"},
+    .{"ipairs"},   .{"pairs"},     .{"next"},      .{"select"},      .{"type"},      .{"tostring"},
+    .{"tonumber"}, .{"error"},     .{"assert"},    .{"rawget"},      .{"rawequal"},  .{"rawlen"},
+    .{"unpack"},   .{"text"},      .{"print"},     .{"filter"},      .{"map"},       .{"flat_map"},
+    .{"each"},     .{"reduce"},    .{"take"},      .{"top"},         .{"slice"},     .{"contains"},
+    .{"agg"},      .{"union"},     .{"count"},     .{"count_by"},    .{"group_by"},  .{"index_by"},
+    .{"sort_by"},  .{"uniq"},      .{"sum"},       .{"stats"},       .{"first"},     .{"join"},
+    .{"split"},    .{"pick"},      .{"entries"},   .{"partition"},   .{"or_else"},   .{"keys"},
+    .{"values"},   .{"trim"},      .{"replace"},   .{"starts_with"}, .{"ends_with"}, .{"reject"},
+    .{"drop"},     .{"last"},      .{"min_by"},    .{"max_by"},      .{"any"},       .{"every"},
+    .{"none"},     .{"reverse"},   .{"compact"},   .{"chunk"},       .{"zip"},       .{"pipe"},
+    .{"join_by"},  .{"left_join"}, .{"semi_join"}, .{"anti_join"},
 });
 /// Library tables whose functions only compute (table.insert and the like change a table the
 /// script holds, not the world).
@@ -105,14 +108,17 @@ const ChangingLibrary = enum { table };
 /// Pure string and data-helper methods (s:find(...), xs:filter(...)): they only compute
 /// (any script callback argument is still walked for effects).
 const PURE_METHODS = std.StaticStringMap(void).initComptime(.{
-    .{"byte"},      .{"find"},     .{"format"},   .{"gmatch"},  .{"gsub"},    .{"len"},
-    .{"lower"},     .{"match"},    .{"rep"},      .{"reverse"}, .{"sub"},     .{"upper"},
-    .{"split"},     .{"trim"},     .{"lines"},    .{"starts"},  .{"ends"},    .{"starts_with"},
-    .{"ends_with"}, .{"contains"}, .{"replace"},  .{"slice"},   .{"filter"},  .{"map"},
-    .{"flat_map"},  .{"take"},     .{"top"},      .{"agg"},     .{"union"},   .{"count"},
-    .{"count_by"},  .{"group_by"}, .{"index_by"}, .{"sort_by"}, .{"uniq"},    .{"sum"},
-    .{"stats"},     .{"first"},    .{"join"},     .{"pick"},    .{"entries"}, .{"partition"},
-    .{"or_else"},   .{"each"},     .{"reduce"},
+    .{"byte"},      .{"find"},     .{"format"},   .{"gmatch"},  .{"gsub"},      .{"len"},
+    .{"lower"},     .{"match"},    .{"rep"},      .{"reverse"}, .{"sub"},       .{"upper"},
+    .{"split"},     .{"trim"},     .{"lines"},    .{"starts"},  .{"ends"},      .{"starts_with"},
+    .{"ends_with"}, .{"contains"}, .{"replace"},  .{"slice"},   .{"filter"},    .{"map"},
+    .{"flat_map"},  .{"take"},     .{"top"},      .{"agg"},     .{"union"},     .{"count"},
+    .{"count_by"},  .{"group_by"}, .{"index_by"}, .{"sort_by"}, .{"uniq"},      .{"sum"},
+    .{"stats"},     .{"first"},    .{"join"},     .{"pick"},    .{"entries"},   .{"partition"},
+    .{"or_else"},   .{"each"},     .{"reduce"},   .{"reject"},  .{"drop"},      .{"last"},
+    .{"min_by"},    .{"max_by"},   .{"any"},      .{"every"},   .{"none"},      .{"compact"},
+    .{"chunk"},     .{"zip"},      .{"pipe"},     .{"join_by"}, .{"left_join"}, .{"semi_join"},
+    .{"anti_join"},
 });
 /// Result pipe methods that only read (pagination and piped reads).
 const READ_METHODS = std.StaticStringMap(void).initComptime(.{

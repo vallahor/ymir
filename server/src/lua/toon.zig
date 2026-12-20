@@ -66,6 +66,7 @@ fn count(ev: *const Eval, table: TableId) u32 {
 /// The input is a value accepted by the JSON codec. Its cardinality and byte limits bound
 /// the traversal; the TOON depth limit bounds recursive field and item calls.
 pub fn encode(ev: *Eval, input: Value, options: Options) Error!?[]const u8 {
+    try eval.force_value_lazy(ev, input);
     var output: Out = .empty;
     const ok = switch (kind(ev, input)) {
         .array => try write_array(ev, &output, input.u.t, options, .root, 1),

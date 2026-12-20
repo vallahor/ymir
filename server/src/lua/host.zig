@@ -188,6 +188,7 @@ pub fn parts_hint(ev: *Eval, n: usize) Error![]const u8 {
 /// JSON fallback (empty objects, or `show_cut` when json.encode refuses a table). The text is in
 /// `buf`, a literal, the byte store, the run arena or `ev.json_buf`: use it before the next show.
 pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const u8 {
+    try eval.force_value_lazy(ev, v);
     switch (v.kind) {
         .string => return value.as_str(&ev.o, v),
         .nil => return "nil",

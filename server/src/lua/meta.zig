@@ -279,6 +279,7 @@ fn text_of(ev: *Eval, t: TableId) Error!Value {
 /// tostring of the engine's tagged tables, as a string value: a text-tagged table gives its text.
 pub fn tostring_value(ev: *Eval, v: Value) Error!Value {
     if (v.kind == .string) return v;
+    if (v.kind == .table) try eval.force_if_lazy(ev, v.u.t);
     if (v.kind == .table and ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) return text_of(
         ev,
         v.u.t,
@@ -339,6 +340,7 @@ pub fn lib_getmetatable(ev: *Eval, args: []const Value, f: FuncId) Error![]const
     _ = f;
     if (args.len == 0) return lib.arg_error(ev, 0, "getmetatable", "value expected");
     const v = args[0];
+    if (v.kind == .table) try eval.force_if_lazy(ev, v.u.t);
     if (v.kind == .table and table_mt(ev, v.u.t) == .none) {
         return lib.ret1(ev, try meta_of_tag(ev, ev.o.tables.items(.meta)[@backingInt(v.u.t)]));
     }

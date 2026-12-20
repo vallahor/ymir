@@ -144,6 +144,28 @@ fn parse_order(ev: *const Eval, args: []const Value) ?bool {
         else => null,
     };
 }
+fn parse_sort_pure(ev: *Eval, args: []const Value) Error!?struct { sel: dh.Selector, desc: bool } {
+    var key_args_buf: [2]Value = .{ NIL, NIL };
+    var neg_shorthand = false;
+    const raw_key = if (args.len > 0) args[0] else NIL;
+    if (raw_key.kind == .string) {
+        const s = value.as_str(&ev.o, raw_key);
+        if (s.len > 1 and s[0] == '-') {
+            neg_shorthand = true;
+            key_args_buf[0] = try value.str_copy(&ev.o, ev.arena, s[1..]);
+        } else {
+            key_args_buf[0] = raw_key;
+        }
+    } else {
+        key_args_buf[0] = raw_key;
+    }
+    const sel = (try parse_selector_pure(ev, key_args_buf[0..1], .sort_by, true)) orelse return null;
+    const desc = if (args.len < 2 or args[1].kind == .nil)
+        neg_shorthand
+    else
+        (parse_order(ev, args) orelse return null);
+    return .{ .sel = sel, .desc = desc };
+}
 
 const MidStage = union(enum) {
     filter: struct { pred: dh.CompiledPredicate, in_idx: i64 = 0 },
@@ -442,6 +464,7 @@ pub fn exec_pipe(
     } else {
         if (ev.on_table_method == null) return null;
         if (base.kind == .table) {
+            if (eval.is_lazy_table(ev, base.u.t)) return null;
             if (meta.table_mt(ev, base.u.t) != .none) return null;
             const raw = value.raw_get_str(&ev.o, base.u.t, @tagName(stages[0].stage));
             if (raw.kind != .nil and
@@ -594,8 +617,9 @@ pub fn exec_pipe(
         if (fused_top_k) {
             if (ev.cs.top != .none) ev.cs.line = stages[sink_start].line;
             const sargs = stage_args[sink_start];
-            const sel = (try parse_selector_pure(ev, sargs, .sort_by, true)) orelse return null;
-            const desc = parse_order(ev, sargs) orelse return null;
+            const parsed_sort = (try parse_sort_pure(ev, sargs)) orelse return null;
+            const sel = parsed_sort.sel;
+            const desc = parsed_sort.desc;
             const k: usize = @intCast(@min(top_k_take.n, dh.ITEMS_MAX));
             var heap: std.ArrayList(TopEntry) = .empty;
             if (k > 0) try heap.ensureTotalCapacityPrecise(ev.arena, k);
@@ -646,8 +670,9 @@ pub fn exec_pipe(
                 break :blk .{ .count_by = .{ .sel = sel, .top = top, .seen = seen } };
             },
             .sort_by => {
-                const sel = (try parse_selector_pure(ev, sargs, .sort_by, true)) orelse return null;
-                const desc = parse_order(ev, sargs) orelse return null;
+                const parsed_sort = (try parse_sort_pure(ev, sargs)) orelse return null;
+                const sel = parsed_sort.sel;
+                const desc = parsed_sort.desc;
                 break :blk .{ .sort_by = .{ .sel = sel, .desc = desc } };
             },
             .take => {

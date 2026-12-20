@@ -654,7 +654,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "r:all(max_pages?=8) -> plain row list (keep r.totals on r before :all())",
+            "r:all(max_pages?=32) -> full rows (also drains grep{}; omits limit -> up to 4096 rows in Lua while .text stays compact)",
         ) != null);
     }
     for ([_][]const u8{ direct_sub, direct_oracle }) |desc| {
@@ -915,7 +915,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "r:rename(new_name, opts?)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "r:slice(first, last)") == null or true);
     try testing.expect(std.mem.find(u8, main_desc, ":slice(first, last)") != null);
-    try testing.expect(std.mem.find(u8, main_desc, ":agg(group_k?,") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":agg(group?,") != null);
     try testing.expect(std.mem.find(u8, main_desc, ", workflow") != null);
     try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat,init?,flags?)") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":each(fn)") != null);
@@ -983,7 +983,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "AST jump & callers:") != null);
     try testing.expect(std.mem.find(u8, main_desc, "entries={{first,last,content,lines,text}}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "0-hit is safe no-op") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "callers:{path,line,enclosing,callee,snippet}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "callers:{path,line,enclosing,callee,in_test,snippet}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "kinds={\"code\"}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "path?, name?, match?, body?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "body=true adds N#tag .text AND raw d.body") != null);
@@ -1018,7 +1018,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         "string.* and count(s,pat) use Lua % patterns",
         ":uniq(k?) | :sum(k_or_fn?)",
         ":group_by(k) | :index_by(k, val_k_or_fn?) | :stats(k?)",
-        ":agg(group_k?,",
+        ":agg(group?,",
         "ok iff exit == 0 (no throw)",
         "(>45s bg jobs & run{job=J, wait?=seconds|true, kill?}: help{load=\"waits\"})",
         "- Run argv & expect: run{cmd={\"zig\",\"fmt\",table.unpack(paths)}}",
@@ -1181,6 +1181,6 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(
         u8,
         both,
-        "Strings: :filter/:map/:flat_map/:take/:slice/:split/:count/:trim/:replace/:starts_with/:ends_with/:contains.",
+        "Strings: :filter/:map/:flat_map/:take/:slice/:split/:count/:trim/:replace/:starts_with/:ends_with/:contains (plus :reject/:drop/:first/:last/:any/:every/:none).",
     ) != null);
 }

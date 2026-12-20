@@ -552,23 +552,22 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "filter",
         .kind = .builtin,
-        .summary = "Data helpers that shape rows for a TOON table without a manual loop: " ++
-            "filter, map, flat_map, partition, or_else, count, count_by, uniq, group_by, " ++
-            "sort_by, take, sum, stats, first, index_by, keys, values, split, join.",
-        .signature = "filter(list|str, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn?)" ++
-            " | partition(list, pred?) | or_else(val, fallback|fn) | count(list, pred?) | " ++
-            "count_by(list, key?, top?) | uniq(list, key?) | group_by(list, key?) | " ++
-            "sort_by(list, key?, \"asc\"|\"desc\"?) | take(list, n, off?) | sum(list, key?) | " ++
-            "stats(list, key?) | first(list, pred?) | index_by(list, key) | keys(t) | " ++
-            "values(t) | entries(t) | split(text, sep?) | join(list, sep?)",
-        .example = "local r = symbols{path=\"src\"}; " ++
-            "return r:filter({kind=\"function\"}):sort_by(\"line\", \"desc\"):take(15)",
+        .summary = "Data helpers (lazy pushdown & shared scan on files{}/symbols{}) that shape rows without loops: " ++
+            "filter, reject, map, flat_map, each, reduce, partition, or_else, count, count_by, top, uniq, group_by, " ++
+            "sort_by, take, drop, slice, sum, stats, first, last, min_by, max_by, any, every, none, reverse, compact, " ++
+            "chunk, zip, pipe, join_by, left_join, semi_join, anti_join, index_by, agg, union, keys, values, entries, split, join.",
+        .signature = "filter/reject(list|str, pred) | map/flat_map | sort_by | take/drop | first/last | min_by/max_by | " ++
+            "any/every/none | agg(group?, spec, order?) | top/count_by | join_by/left_join/semi_join/anti_join(rhs, lk?, rk?) | " ++
+            "reverse | compact | chunk(n) | zip(rhs) | pipe(fn, ...) | partition | or_else | reduce | each | uniq | group_by | index_by | sum | stats | union | keys | values | entries | split | join",
+        .example = "return files{path=\"src\"}:filter({ext=\"zig\"}):agg({n=\"count\", bytes=\"sum(bytes)\"})",
         .tags = &.{
-            "filter",   "map",      "flat_map", "partition", "or_else", "count",   "count_by",
-            "uniq",     "group_by", "sort_by",  "take",      "sum",     "stats",   "first",
-            "index_by", "keys",     "values",   "entries",   "split",   "join",    "data",
-            "rows",     "shape",    "dedup",    "sort",      "group",   "rank",    "top",
-            "pipeline", "toon",     "table",    "either",    "errors",  "recover", "fallback",
+            "filter",   "reject",   "map",     "flat_map", "partition", "or_else",   "count",     "count_by",
+            "uniq",     "group_by", "sort_by", "take",     "drop",      "sum",       "stats",     "first",
+            "last",     "min_by",   "max_by",  "any",      "every",     "none",      "reverse",   "compact",
+            "chunk",    "zip",      "pipe",    "join_by",  "left_join", "semi_join", "anti_join", "agg",
+            "union",    "index_by", "keys",    "values",   "entries",   "split",     "join",      "data",
+            "rows",     "shape",    "dedup",   "sort",     "group",     "rank",      "top",       "lazy",
+            "pipeline", "toon",     "table",   "either",   "errors",    "recover",   "fallback",
         },
     },
     .{

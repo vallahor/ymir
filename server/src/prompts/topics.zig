@@ -579,12 +579,15 @@ pub fn card(topic: Topic) Card {
             \\  filter(xs, pred) -> list
             \\    pred: {field=value} exact | {field={op=value}} | function(x, i) -> boolean |
             \\      a bare {op=value} on a string or a list of strings
-            \\    op: contains|not_contains|prefix|starts_with|not_prefix|not_starts_with|suffix|
-            \\      ends_with|not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|not_in
-            \\      (match is a regex; unknown op throws)
+            \\    op: contains|not_contains|icontains|not_icontains|prefix|starts_with|not_prefix|
+            \\      not_starts_with|suffix|ends_with|not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|between|null|not_in
+            \\      (match is a regex; string ops accept str or list; unknown op throws)
+            \\  reject(xs|str, pred) -> list (inverse of filter)
             \\    1 value of a list: {field={["in"]={"a","b"}}} or one_of/any_of={"a","b"}
             \\    strings: filter(r.text, {match="fail|warn"}) | filter(names, {contains="TODO"})
             \\  first(xs, pred?) -> 1 item | nil
+            \\  last(xs, pred?) -> 1 item | nil | min_by(xs, k_or_fn) -> item|nil | max_by(xs, k_or_fn) -> item|nil
+            \\  any(xs, pred?) -> bool | every(xs, pred) -> bool | none(xs, pred?) -> bool (short-circuit)
             \\  map(xs, key_or_fn) -> list (a nil result is left out)
             \\  flat_map(xs, key_or_fn?) -> list: each inner list is spliced in; nil, {} and a
             \\    try(...) failure table add nothing
@@ -606,14 +609,19 @@ pub fn card(topic: Topic) Card {
             \\    key is desc even with 2nd arg; nil keys sort last; stable)
             \\  take(xs, n) -> the first n | take(xs, -n) -> the last n |
             \\    take(xs, n, offset) -> n items from item offset (1-based)
+            \\  drop(xs, n) -> skip first n (negative drops last |n|) | reverse(xs) -> reversed list
+            \\  compact(xs) -> drop nil/json.null/""/try-fail | chunk(xs, n) -> batches | zip(xs, ys) -> {{a,b}}
+            \\  pipe(x, fn, ...) -> fn(x, ...) inline in a `:` chain
+            \\  join_by(xs, ys, lk, rk?) | left_join(xs, ys, lk, rk?) | semi_join(xs, ys, lk?, rk?) | anti_join(xs, ys, lk?, rk?)
+            \\    -> O(N+M) hash joins (semi_join/anti_join also work on scalar lists; rk defaults to lk)
             \\  slice(read|list|str, first, last?) -> 1-based inclusive lines joined by "\n"
             \\    (respects read{}.first; clamps to bounds; disjoint range -> "")
             \\  count(xs, pred?) -> number | count(str|result, pat, plain?) -> matches
             \\  count_by(xs, key_or_fn?, top?) -> list of {key, count}, desc
             \\  top(xs, key_or_fn?, n?=15) | top(xs, n?=15) -> list of {key, count}, desc (alias count_by)
             \\  contains(xs|str, val) -> boolean (list: exact element; string: substring)
-            \\  agg(xs, group_k?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)
-            \\    -> list of {[group_k]=key, ...} rows (ungrouped :agg(spec) -> 1-row list; count_if counts truthy f; optional order="-col")
+            \\  agg(xs, group?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)
+            \\    -> list of grouped rows (group: "col"|{"c1","c2"}|fn; ungrouped :agg(spec) -> 1-row list; count_if counts truthy f; optional order="-col")
             \\  union(a, b, ...) -> flat spliced list (auto-unwraps tool results, skips nil/{}/try-fail)
             \\  group_by(xs, key_or_fn) -> {[key]=list} (chain with :entries() -> {{key,value}})
             \\  index_by(xs, key_or_fn, val_or_fn?) -> {[key]=item|val} (the last item wins)
@@ -631,7 +639,7 @@ pub fn card(topic: Topic) Card {
             \\    methods. Only `:` finds a helper: a plain d.map is nil.
             \\  - Non-function fields like r.count or r.next never block `:count()` or `:next()`.
             \\  - A string takes filter, map, flat_map, take, slice, count and split.
-            \\  - Result pipes: r:next(), r:all(max_pages?=8), r:read(opts?), r:edit(opts),
+            \\  - Result pipes: r:next(), r:all(max_pages?=32), r:read(opts?), r:edit(opts),
             \\    r:rename(new_name, opts?), e:check().
             \\  - group_by, index_by and stats return a keyed table; chain :entries() to iterate.
             \\Default files{}/db{from=...} columns (select={...} REPLACES them; name each column that
@@ -795,8 +803,8 @@ pub fn card(topic: Topic) Card {
             \\  Flags: leading (?i)(?m)(?s)(?x)(?ims)(?-s) or flags="imsx" (b=bytes); scoped (?i:...).
             \\  Unsupported (throws): backrefs (\1..\9); max 9 capture groups.
             \\re.* functions:
-            \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive)
-            \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil
+            \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive; ^ anchors to string start, not init)
+            \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil (^ anchors to string start, not init)
             \\  - re.find_all(s, pat, flags?) -> list (0 groups: match; 1 unnamed: cap1; >=2 or named: table)
             \\  - re.gsub(s, pat, repl, n?, flags?) -> str, count (repl: %0-%9 str, table, or fn)
             \\  - re.gmatch(s, pat, flags?) -> iterator

@@ -86,6 +86,7 @@ const end_checks = @import("../subagent/end_checks.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
 const prefetch_module = @import("prefetch.zig");
+const lazy_collection = @import("lazy_collection.zig");
 const shell_hints = @import("../harness/shell_hints.zig");
 const repair = @import("repair.zig");
 const resume_module = @import("resume.zig");
@@ -923,6 +924,10 @@ const Runner = struct {
     /// Soft-nil method (`nil:helper()` outside pcall) footer notes collected during this run.
     soft_nil_notes: std.ArrayList(eval.SoftNilNote) = .empty,
     soft_nil_count: u32 = 0,
+    /// Query results whose `.rows` were implicitly truncated (`more=true` without explicit `limit=`),
+    /// tracked so whole-set Lua helpers (`:map`, `:filter`, `:each`, `:agg`, etc.) emit a footer note.
+    truncated_tables: std.ArrayList(TruncatedTable) = .empty,
+    truncated_notes: std.ArrayList([]const u8) = .empty,
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
@@ -3274,6 +3279,12 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_string_field = string_field;
     ev.on_text_table_miss = text_table_miss;
     ev.on_table_method = table_method;
+    const lazy_store = try ev.arena.create(lazy_collection.Store);
+    lazy_store.* = .{ .callbacks = .{ .exec = lazy_exec_coord, .enrich = lazy_enrich_tabular } };
+    ev.lazy_store = lazy_store;
+    ev.on_force_lazy = lazy_force_table;
+    ev.on_force_values = lazy_force_values;
+    ev.on_force_all_lazy = lazy_force_all;
     ev.on_soft_concat = record_soft_concat;
     ev.on_nil_method = data_helpers.nil_method;
     ev.on_value_method = data_helpers.value_method;
@@ -3503,15 +3514,199 @@ fn list_method(ev: *Eval, key: []const u8) ?Value {
     return if (m.kind == .function) m else null;
 }
 
-/// t:KEY(...) of a table with no KEY (Eval.on_table_method): the list helper KEY, so a plain
-/// list and a tool result take the helpers as methods; nil for any other name.
-fn table_method(ev: *Eval, _: TableId, k: Value) LuaFailure!Value {
-    if (k.kind != .string) return NIL;
-    return list_method(ev, value.as_str(&ev.o, k)) orelse NIL;
+const TRUNCATED_TABLES_MAX: usize = 32;
+const TRUNCATED_NOTES_MAX: usize = 8;
+
+const TruncUnit = enum { rows, lines };
+
+const TruncatedTable = struct {
+    result_tbl: TableId,
+    rows_tbl: TableId,
+    tool: []const u8,
+    unit: TruncUnit = .rows,
+    got: i64,
+    total: ?i64,
+};
+
+/// Whole-set Lua helper methods that silently produce wrong totals/subsets on truncated input.
+const TruncWarnMethod = enum {
+    map,
+    filter,
+    flat_map,
+    each,
+    reduce,
+    agg,
+    top,
+    count_by,
+    count,
+    sum,
+    stats,
+    group_by,
+    index_by,
+    uniq,
+    partition,
+    sort_by,
+    contains,
+};
+
+fn record_truncated_table(
+    ev: *Eval,
+    runner: *Runner,
+    result_tbl: TableId,
+    tool: []const u8,
+) LuaFailure!void {
+    if (runner.truncated_tables.items.len >= TRUNCATED_TABLES_MAX) return;
+    const rows_v = value.raw_get_str(&ev.o, result_tbl, "rows");
+    const lines_v = value.raw_get_str(&ev.o, result_tbl, "lines");
+    const is_lines = rows_v.kind != .table and lines_v.kind == .table;
+    const unit: TruncUnit = if (is_lines) .lines else .rows;
+    const rows_tbl: TableId = if (is_lines)
+        lines_v.u.t
+    else if (rows_v.kind == .table)
+        rows_v.u.t
+    else
+        .none;
+    const got: i64 = blk: {
+        if (!is_lines) {
+            const cv = value.raw_get_str(&ev.o, result_tbl, "count");
+            if (cv.kind == .int) break :blk cv.u.i;
+        }
+        if (rows_tbl != .none) break :blk value.raw_len(&ev.o, rows_tbl);
+        break :blk 0;
+    };
+    const total: ?i64 = blk: {
+        const tv = value.raw_get_str(&ev.o, result_tbl, "total");
+        if (tv.kind == .int and tv.u.i > got) break :blk tv.u.i;
+        const tot_v = value.raw_get_str(&ev.o, result_tbl, "totals");
+        if (tot_v.kind == .table) {
+            const tr = value.raw_get_str(&ev.o, tot_v.u.t, "rows");
+            if (tr.kind == .int and tr.u.i > got) break :blk tr.u.i;
+        }
+        break :blk null;
+    };
+    try runner.truncated_tables.append(runner.arena, .{
+        .result_tbl = result_tbl,
+        .rows_tbl = rows_tbl,
+        .tool = tool,
+        .unit = unit,
+        .got = got,
+        .total = total,
+    });
 }
 
+fn note_truncated_table_use(ev: *Eval, tbl: TableId, method: []const u8) LuaFailure!void {
+    const runner = runner_of(ev);
+    if (runner.truncated_tables.items.len == 0) return;
+    if (std.meta.stringToEnum(TruncWarnMethod, method) == null) return;
+    for (runner.truncated_tables.items) |entry| {
+        if (entry.result_tbl != tbl and (entry.rows_tbl == .none or entry.rows_tbl != tbl)) continue;
+        const msg = switch (entry.unit) {
+            .rows => if (entry.total) |tot|
+                try runner.arena.print(
+                    "note: truncated input: {s} returned {d} of {d} rows (more=true); :{s}() ran on partial rows -- narrow scope, use server group=/agg=, or call :all()",
+                    .{ entry.tool, entry.got, tot, method },
+                )
+            else
+                try runner.arena.print(
+                    "note: truncated input: {s} returned {d} rows (more=true); :{s}() ran on partial rows -- narrow scope, use server group=/agg=, or call :all()",
+                    .{ entry.tool, entry.got, method },
+                ),
+            .lines => if (entry.total) |tot|
+                try runner.arena.print(
+                    "note: truncated input: {s} returned {d} of {d} lines (truncated=true); :{s}() ran on partial lines -- use grep{{}}/symbols{{}} or read{{lines={{a,b}}}}",
+                    .{ entry.tool, entry.got, tot, method },
+                )
+            else
+                try runner.arena.print(
+                    "note: truncated input: {s} returned {d} lines (truncated=true); :{s}() ran on partial lines -- use grep{{}}/symbols{{}} or read{{lines={{a,b}}}}",
+                    .{ entry.tool, entry.got, method },
+                ),
+        };
+        for (runner.truncated_notes.items) |existing| {
+            if (std.mem.eql(u8, existing, msg)) return;
+        }
+        if (runner.truncated_notes.items.len < TRUNCATED_NOTES_MAX) {
+            try runner.truncated_notes.append(runner.arena, msg);
+        }
+        return;
+    }
+}
+
+fn lazy_store_of(ev: *Eval) ?*lazy_collection.Store {
+    const raw = ev.lazy_store orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+fn lazy_force_table(ev: *Eval, target: TableId) LuaFailure!void {
+    if (lazy_store_of(ev)) |store| try store.force_table(ev, target);
+}
+
+fn lazy_force_values(ev: *Eval, vals: []const Value) LuaFailure!void {
+    if (lazy_store_of(ev)) |store| try store.force_values(ev, vals);
+}
+
+fn lazy_force_all(ev: *Eval) LuaFailure!void {
+    if (lazy_store_of(ev)) |store| try store.force_all(ev);
+}
+
+fn lazy_exec_coord(
+    ev: *Eval,
+    helper: helpers.Helper,
+    args_json: []const u8,
+) LuaFailure!lazy_collection.ExecResult {
+    const runner = runner_of(ev);
+    const coord = runner.options.coordination orelse {
+        return .{ .text = "coordination unavailable", .details_json = "", .failed = true };
+    };
+    try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
+    const res = try call_coordination(ev, runner, coord, helper, args_json);
+    runner.last_details = try runner.arena.dupe(u8, res.details_json);
+    try eval.check_stop(ev, 0);
+    return .{
+        .text = res.text,
+        .details_json = res.details_json,
+        .failed = res.failed,
+    };
+}
+
+fn lazy_enrich_tabular(
+    ev: *Eval,
+    tbl: TableId,
+    text: *[]const u8,
+    helper: helpers.Helper,
+    had_explicit_limit: bool,
+    symbols_body: bool,
+    symbols_offset: u64,
+    symbols_context: u32,
+) LuaFailure!void {
+    const runner = runner_of(ev);
+    if (!had_explicit_limit and value.truthy(value.raw_get_str(&ev.o, tbl, "more"))) {
+        try record_truncated_table(ev, runner, tbl, @tagName(helper));
+    }
+    if (symbols_body) {
+        try attach_symbol_bodies(ev, runner, tbl, text, symbols_offset, symbols_context);
+    } else if (helper == .symbols) {
+        try attach_symbol_line_tags(ev, runner, tbl, text, symbols_context);
+    }
+}
+
+/// t:KEY(...) of a table with no KEY (Eval.on_table_method): the list helper KEY, so a plain
+/// list and a tool result take the helpers as methods; nil for any other name.
+fn table_method(ev: *Eval, tbl: TableId, k: Value) LuaFailure!Value {
+    if (k.kind != .string) return NIL;
+    const name = value.as_str(&ev.o, k);
+    if (eval.is_lazy_table(ev, tbl)) {
+        if (lazy_store_of(ev)) |store| return store.lookup_lazy_method(ev, tbl, name);
+    }
+    const fn_val = list_method(ev, name) orelse return NIL;
+    try note_truncated_table_use(ev, tbl, name);
+    return fn_val;
+}
 /// The helpers a string takes as methods: s:filter(...), s:take(-3), s:count(p), s:split(",").
-const TEXT_METHODS = [_][]const u8{ "filter", "map", "flat_map", "take", "slice", "count", "split" };
+const TEXT_METHODS = [_][]const u8{
+    "filter", "reject", "map", "flat_map", "take", "drop", "slice", "count", "split", "first", "last", "any", "every", "none",
+};
 
 /// The text helper `key` as a method of a string; null for any other name.
 fn text_method(ev: *Eval, key: []const u8) ?Value {
@@ -3612,11 +3807,45 @@ fn pipe_query_tool_name(from_str: []const u8) []const u8 {
     return "db";
 }
 
+fn is_grep_result_table(ev: *Eval, tbl: TableId) bool {
+    const from_v = value.raw_get_str(&ev.o, tbl, "from");
+    if (from_v.kind == .string) return false;
+    const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
+    if (qid_v.kind == .string and std.mem.endsWith(u8, value.as_str(&ev.o, qid_v), "-gr")) {
+        return true;
+    }
+    return value.raw_get_str(&ev.o, tbl, "mode").kind == .string;
+}
+
+fn pipe_grep_all(ev: *Eval, tbl: TableId) LuaFailure!?Value {
+    const runner = runner_of(ev);
+    const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
+    if (qid_v.kind != .string) return null;
+    const qid = value.as_str(&ev.o, qid_v);
+    if (qid.len == 0) return null;
+    const store = runner.handle_store_const() orelse return null;
+    const existing = store.get(qid) orelse return null;
+    if (existing.spec_json.len == 0) return null;
+    const spec_val = json.decode(
+        ev,
+        try value.str_copy(&ev.o, ev.arena, existing.spec_json),
+    ) catch return null;
+    if (spec_val.kind != .table) return null;
+    const vals = try execute_unified_grep(ev, runner, spec_val, true, false);
+    if (vals.len == 0 or vals[0].kind != .table) return null;
+    const full = vals[0].u.t;
+    if (value.truthy(value.raw_get_str(&ev.o, full, "more"))) {
+        try record_truncated_table(ev, runner, full, "grep:all");
+    }
+    return vals[0];
+}
+
 fn pipe_fetch_next(ev: *Eval, tbl: TableId) LuaFailure!Value {
     const more_v = value.raw_get_str(&ev.o, tbl, "more");
     if (more_v.kind == .bool and !more_v.u.b) return pipe_empty_query(ev);
     const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
     if (qid_v.kind != .string or value.as_str(&ev.o, qid_v).len == 0) return pipe_empty_query(ev);
+    if (is_grep_result_table(ev, tbl)) return pipe_empty_query(ev);
     const from_v = value.raw_get_str(&ev.o, tbl, "from");
     const tool_name = if (from_v.kind == .string)
         pipe_query_tool_name(value.as_str(&ev.o, from_v))
@@ -3626,6 +3855,12 @@ fn pipe_fetch_next(ev: *Eval, tbl: TableId) LuaFailure!Value {
     if (fn_v.kind != .function) return eval.throw_at_caller(ev, "next: query tool unavailable");
     const call_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_val(ev, call_tbl, "continue", qid_v);
+    if (std.mem.eql(u8, tool_name, "files") or std.mem.eql(u8, tool_name, "symbols")) {
+        const next_v = value.raw_get_str(&ev.o, tbl, "next");
+        if (next_v.kind == .int and next_v.u.i > 0) {
+            try set_val(ev, call_tbl, "offset", next_v);
+        }
+    }
     const vals = try eval.call_value(ev, fn_v, &.{value.table_value(call_tbl)});
     return if (vals.len > 0) vals[0] else try pipe_empty_query(ev);
 }
@@ -3637,16 +3872,22 @@ fn lua_pipe_next(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     return lib.ret1(ev, try pipe_fetch_next(ev, self_v.u.t));
 }
 
-/// r:all(max_pages?=8): drains up to max_pages (1..20) of a paginated files{}/symbols{}/db{} result.
+/// r:all(max_pages?=32): drains up to max_pages (1..64) of a paginated files{}/symbols{}/db{} or grep{} result.
 fn lua_pipe_all(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const self_v = lib.arg(args, 0);
     if (self_v.kind != .table) return lib.ret1(ev, try pipe_empty_query(ev));
     const max_v = lib.arg(args, 1);
     const max_pages: u32 = switch (max_v.kind) {
-        .nil => 8,
-        .int => @intCast(std.math.clamp(max_v.u.i, 1, 20)),
-        else => return eval.throw_at_caller(ev, "all(max_pages?): max_pages must be an integer (1..20)"),
+        .nil => 32,
+        .int => @intCast(std.math.clamp(max_v.u.i, 1, 64)),
+        else => return eval.throw_at_caller(ev, "all(max_pages?): max_pages must be an integer (1..64)"),
     };
+    const first_more = value.truthy(value.raw_get_str(&ev.o, self_v.u.t, "more"));
+    if (first_more and is_grep_result_table(ev, self_v.u.t)) {
+        if (try pipe_grep_all(ev, self_v.u.t)) |full_grep| {
+            return lib.ret1(ev, full_grep);
+        }
+    }
     const combined = try value.new_table(&ev.o, ev.arena, 0, .array);
     var total_n: usize = 0;
     var cur = self_v.u.t;
@@ -3690,14 +3931,25 @@ fn lua_pipe_all(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Va
     try set_val(ev, out, "pages", value.int_value(page));
     try set_val(ev, out, "more", value.bool_value(last_more));
     try set_val(ev, out, "truncated", value.bool_value(last_more));
+    const totals_v = value.raw_get_str(&ev.o, self_v.u.t, "totals");
+    if (totals_v.kind == .table) try set_val(ev, out, "totals", totals_v);
+    const total_v = value.raw_get_str(&ev.o, self_v.u.t, "total");
+    if (total_v.kind == .int) try set_val(ev, out, "total", total_v);
     const qid_v = value.raw_get_str(&ev.o, cur, "qid");
     if (qid_v.kind == .string) try set_val(ev, out, "qid", qid_v);
     const from_v = value.raw_get_str(&ev.o, cur, "from");
     if (from_v.kind == .string) try set_val(ev, out, "from", from_v);
     try set_str(ev, out, "text", try ev.arena.print("all: {d} rows ({d} pages, more={})", .{ total_n, page, last_more }));
+    if (last_more) {
+        const runner = runner_of(ev);
+        const tool_label = if (from_v.kind == .string)
+            pipe_query_tool_name(value.as_str(&ev.o, from_v))
+        else
+            "query";
+        try record_truncated_table(ev, runner, out, tool_label);
+    }
     return lib.ret1(ev, helpers.text_result(ev, out));
 }
-
 /// r:read(opts?): reads files matched by r.qid (safe no-op on 0-hit results).
 fn lua_pipe_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const self_v = lib.arg(args, 0);
@@ -3724,6 +3976,7 @@ fn lua_pipe_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
 
 /// r:edit(opts): runs bulk edit{qid=r.qid, ...} scoped only to files matched by r (safe no-op on 0 hits).
 fn lua_pipe_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
     const self_v = lib.arg(args, 0);
     const opts_v = lib.arg(args, 1);
     if (opts_v.kind != .table) return eval.throw_at_caller(ev, "r:edit(opts): expected an edit options table");
@@ -3760,6 +4013,7 @@ fn escape_regex_ident(arena: Allocator, s: []const u8) Allocator.Error![]const u
 
 /// r:rename(new_name, opts?): AST-safe code-only identifier rename over symbols{kind="refs"} result.
 fn lua_pipe_rename(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
     const self_v = lib.arg(args, 0);
     const new_v = lib.arg(args, 1);
     if (new_v.kind != .string or value.as_str(&ev.o, new_v).len == 0) {
@@ -4996,6 +5250,8 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     );
     const tool = runner.tools[index];
     if (tool.effect != .read) try eval.check_tainted_args(ev, args);
+    if (tool.effect != .read) try eval.force_all_lazy(ev);
+    try eval.force_values_lazy(ev, args);
     const given = lib.arg(args, 0);
     const read = try call_fields(ev, tool.name, args, runner.helper_call);
     const fields = read.fields;
@@ -6989,6 +7245,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         => true,
         else => false,
     };
+    if (!is_read_helper) try eval.force_all_lazy(ev);
+    try eval.force_values_lazy(ev, args);
     if (!is_read_helper) try eval.check_tainted_args(ev, args);
     if (helper == .done or helper == .msg) runner.silent_tool_ran = true;
     const name = @tagName(helper);
@@ -7069,10 +7327,54 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (db_uses_query) {
         try helpers.normalize_db_for_query(ev, fields);
     }
-    const args_json = if (fields.kind == .nil) "{}" else blk: {
+    const had_explicit_limit = fields.kind == .table and
+        value.raw_get_str(&ev.o, fields.u.t, "limit").kind != .nil;
+    const is_db_list = db_uses_query and !(fields.kind == .table and
+        (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema")) or
+            value.truthy(value.raw_get_str(&ev.o, fields.u.t, "count")) or
+            value.raw_get_str(&ev.o, fields.u.t, "sql").kind != .nil));
+    const is_repo_list = ((helper == .files or helper == .symbols) and
+        !(fields.kind == .table and value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema")))) or
+        is_db_list;
+    if (!ev.call_discard and (helper == .files or helper == .symbols) and runner.options.coordination != null and
+        !(fields.kind == .table and (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema")) or
+            value.raw_get_str(&ev.o, fields.u.t, "continue").kind != .nil)))
+    {
+        if (lazy_store_of(ev)) |store| {
+            if (store.can_add()) {
+                const copy = if (fields.kind == .table) try args_value(ev, fields, 0) else NIL;
+                const lazy_val = try store.create_source(
+                    ev,
+                    helper,
+                    copy,
+                    symbols_body,
+                    symbols_offset,
+                    symbols_context,
+                    noted.note,
+                    had_explicit_limit,
+                );
+                return lib.ret1(ev, lazy_val);
+            }
+        }
+    }
+    const args_json = if (fields.kind == .nil)
+        if (is_repo_list)
+            try ev.arena.print("{{\"_rows_limit\":{d}}}", .{unified_grep.LUA_DEFAULT_ROWS})
+        else
+            "{}"
+    else blk: {
         const copy = try args_value(ev, fields, 0);
         if (helper == .plan and fields.kind == .table and copy.kind == .table) {
             plan_arrays(ev, fields.u.t, copy.u.t);
+        }
+        if (is_repo_list and !had_explicit_limit and copy.kind == .table) {
+            try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                copy.u.t,
+                "_rows_limit",
+                value.int_value(unified_grep.LUA_DEFAULT_ROWS),
+            );
         }
         break :blk try ev.arena.dupe(u8, try json.encode(ev, &.{copy}));
     };
@@ -7383,6 +7685,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (details.kind == .table and is_tabular) {
             try helpers.rows_without_null(ev, details.u.t);
             try ensure_tabular_envelope(ev, details.u.t);
+            if (!had_explicit_limit and value.truthy(value.raw_get_str(&ev.o, details.u.t, "more"))) {
+                try record_truncated_table(ev, runner, details.u.t, @tagName(helper));
+            }
             if (symbols_body) {
                 try attach_symbol_bodies(ev, runner, details.u.t, &result.text, symbols_offset, symbols_context);
             } else if (helper == .symbols) {
@@ -7467,6 +7772,8 @@ fn ensure_tabular_envelope(ev: *Eval, tbl: TableId) LuaFailure!void {
 
 const SYMBOLS_BODY_BYTES_MAX: usize = 48 * 1024;
 const SYMBOLS_BODY_ROWS_MAX: u32 = 40;
+const SYMBOLS_LUA_BODY_BYTES_MAX: usize = 2 * 1024 * 1024;
+const SYMBOLS_LUA_BODY_ROWS_MAX: u32 = 512;
 const SYMBOLS_BODY_LINES_MAX: u32 = 400;
 const SYMBOLS_ROW_BODY_BYTES_MAX: usize = 16 * 1024;
 const SYMBOLS_BODY_FILE_BYTES_MAX: usize = 2 * 1024 * 1024;
@@ -7513,14 +7820,20 @@ fn attach_symbol_bodies(
     const bw = &bodies_out.writer;
 
     var shown_bodies: u32 = 0;
+    var lua_bodies: u32 = 0;
+    var lua_body_bytes: usize = 0;
     var skipped_rows: u32 = 0;
     var cut_by_budget = false;
     var cut_rows_consumed: u64 = 0;
     var idx: i64 = 1;
     while (idx <= total_rows) : (idx += 1) {
-        if (shown_bodies >= SYMBOLS_BODY_ROWS_MAX) {
+        if (!cut_by_budget and shown_bodies >= SYMBOLS_BODY_ROWS_MAX) {
             cut_by_budget = true;
             cut_rows_consumed = @intCast(idx - 1);
+        }
+        if (cut_by_budget and (lua_bodies >= SYMBOLS_LUA_BODY_ROWS_MAX or
+            lua_body_bytes >= SYMBOLS_LUA_BODY_BYTES_MAX))
+        {
             break;
         }
         const row_v = value.raw_get(&ev.o, rows_v.u.t, value.int_value(idx));
@@ -7577,6 +7890,23 @@ fn attach_symbol_bodies(
         const ctx_first: u32 = if (first > context_lines) first - context_lines else 1;
         const ctx_last: u32 = @min(@as(u32, @intCast(lines.len)), last +| context_lines);
         const emit_last: u32 = @min(ctx_last, ctx_first +| (SYMBOLS_BODY_LINES_MAX - 1));
+        if (cut_by_budget) {
+            const raw_body = try join_raw_lines(
+                ev.arena,
+                lines[first - 1 .. @max(first, @min(last, emit_last))],
+                SYMBOLS_ROW_BODY_BYTES_MAX,
+            );
+            try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                row_v.u.t,
+                "body",
+                try value.str_copy(&ev.o, ev.arena, raw_body),
+            );
+            lua_bodies += 1;
+            lua_body_bytes += raw_body.len;
+            continue;
+        }
 
         var dup = false;
         for (seen_spans.items) |s| {
@@ -7598,9 +7928,10 @@ fn attach_symbol_bodies(
                 "body",
                 try value.str_copy(&ev.o, ev.arena, raw_body),
             );
+            lua_bodies += 1;
+            lua_body_bytes += raw_body.len;
             continue;
         }
-
         var block: std.Io.Writer.Allocating = .init(scratch);
         const w = &block.writer;
         const name_v = value.raw_get_str(&ev.o, row_v.u.t, "name");
@@ -7656,7 +7987,25 @@ fn attach_symbol_bodies(
         {
             cut_by_budget = true;
             cut_rows_consumed = @intCast(idx - 1);
-            break;
+            if (lua_bodies < SYMBOLS_LUA_BODY_ROWS_MAX and
+                lua_body_bytes < SYMBOLS_LUA_BODY_BYTES_MAX)
+            {
+                const raw_body = try join_raw_lines(
+                    ev.arena,
+                    lines[first - 1 .. @max(first, @min(last, emit_last))],
+                    SYMBOLS_ROW_BODY_BYTES_MAX,
+                );
+                try value.raw_set_str(
+                    &ev.o,
+                    ev.arena,
+                    row_v.u.t,
+                    "body",
+                    try value.str_copy(&ev.o, ev.arena, raw_body),
+                );
+                lua_bodies += 1;
+                lua_body_bytes += raw_body.len;
+            }
+            continue;
         }
         const body_end = @min(last, shown_last);
         const raw_body = try join_raw_lines(
@@ -7671,6 +8020,8 @@ fn attach_symbol_bodies(
             "body",
             try value.str_copy(&ev.o, ev.arena, raw_body),
         );
+        lua_bodies += 1;
+        lua_body_bytes += raw_body.len;
         if (shown_bodies > 0) bw.writeByte('\n') catch return error.OutOfMemory;
         bw.writeAll(block_bytes) catch return error.OutOfMemory;
         try seen_spans.append(scratch, .{ .path = rel_path, .first = ctx_first, .last = emit_last });
@@ -8901,6 +9252,7 @@ fn is_dropped(dropped: []const []const u8, key: []const u8) bool {
 fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
     if (v.kind != .table or v.u.t == ev.json_null or depth >= ARGS_DEPTH_MAX) return v;
     const t = v.u.t;
+    try eval.force_if_lazy(ev, t);
     const kind = ev.o.tables.items(.meta)[@backingInt(t)];
     if (kind == .text) return v;
     const copy = try value.new_table(&ev.o, ev.arena, 0, kind);
@@ -10403,6 +10755,14 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         if (runner.soft_nil_count > shown_total) {
             const extra = runner.soft_nil_count - shown_total;
             try footer.print(arena, "\n... and {d} more soft-nil method calls", .{extra});
+        }
+        try part(&w, arena, "", footer.items);
+    }
+    if (runner.truncated_notes.items.len > 0) {
+        var footer: std.ArrayList(u8) = .empty;
+        for (runner.truncated_notes.items, 0..) |note, i| {
+            if (i > 0) try footer.append(arena, '\n');
+            try footer.appendSlice(arena, note);
         }
         try part(&w, arena, "", footer.items);
     }
@@ -12557,7 +12917,13 @@ fn execute_unified_read(
             .structured = is_structured,
             .number = 0,
         });
-        return lib.ret1(ev, try read_result_to_lua(ev, res));
+        const lua_val = try read_result_to_lua(ev, res);
+        if (res.truncated and req.limit == null and req.ranges.len == 0 and req.tail == null and
+            lua_val.kind == .table)
+        {
+            try record_truncated_table(ev, runner, lua_val.u.t, "read");
+        }
+        return lib.ret1(ev, lua_val);
     }
 
     // Fallback when running over a fake catalog without a real root directory.
@@ -15102,6 +15468,14 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
             q_limit,
         );
     }
+    const had_explicit_grep_limit = q_limit.kind != .nil or (fields_val.kind == .table and
+        (value.raw_get_str(&ev.o, fields_val.u.t, "limit").kind != .nil or
+            value.raw_get_str(&ev.o, fields_val.u.t, "max").kind != .nil));
+    if (!had_explicit_grep_limit and out.len > 0 and out[0].kind == .table and
+        value.truthy(value.raw_get_str(&ev.o, out[0].u.t, "more")))
+    {
+        try record_truncated_table(ev, runner, out[0].u.t, "grep");
+    }
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "grep", null, form, out);
     }
@@ -15788,7 +16162,13 @@ fn execute_unified_grep(
             try unified_grep.format_error(ev.arena, err, ""),
         ),
     };
-    if (agg_scan) req.scan_max = unified_grep.AGG_SCAN_CAP;
+    if (agg_scan) {
+        req.scan_max = unified_grep.AGG_SCAN_CAP;
+        req.text_max_rows = unified_grep.default_text_rows(req.resolve_mode());
+    } else if (req.max == null) {
+        req.scan_max = unified_grep.LUA_DEFAULT_ROWS;
+        req.text_max_rows = unified_grep.default_text_rows(req.resolve_mode());
+    }
     if (auto_extract) req.extract = true;
     // Enforce PolicyGate before scanning files.
     const gate_tool = if (req.pattern != null or req.patterns.len > 0) "grep" else "find";
@@ -15899,9 +16279,9 @@ fn grep_result_to_lua(
     try set_str(ev, out, "mode", @tagName(res.mode));
     try set_str(ev, out, "qid", qid);
     try set_val(ev, out, "count", value.int_value(@intCast(res.rows.len())));
-    try set_val(ev, out, "more", value.bool_value(res.truncated));
+    try set_val(ev, out, "more", value.bool_value(res.rows_truncated));
     try set_val(ev, out, "total", value.int_value(@intCast(res.total)));
-    try set_val(ev, out, "truncated", value.bool_value(res.truncated));
+    try set_val(ev, out, "truncated", value.bool_value(res.rows_truncated));
     try set_str(ev, out, "text", res.text);
     const totals_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_val(ev, totals_tbl, "rows", value.int_value(@intCast(res.total)));
@@ -16101,6 +16481,7 @@ fn quote_argv_for_shell(arena: Allocator, argv: []const []const u8) Allocator.Er
 }
 
 fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
     try eval.check_tainted_args(ev, args);
     const runner = runner_of(ev);
     const given = lib.arg(args, 0);

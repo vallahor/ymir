@@ -17,6 +17,7 @@ const helpers = @import("helpers.zig");
 const unified_read = @import("unified_read.zig");
 const tool_fields = @import("tool_fields.zig");
 const name_check = @import("name_check.zig");
+const schema_check = @import("schema_check.zig");
 const catalog = @import("catalog.zig");
 const Tool = catalog.Tool;
 const subagent_module = @import("../subagent/subagent.zig");
@@ -102,6 +103,7 @@ pub fn check_from(
         if (kind != .call or protected[index]) continue;
         try call_problems(arena, tree, @intCast(index), &defined, tools, &positions, &problems);
     }
+    try schema_check.check_from(arena, tree, first, &defined, protected, &problems);
     if (problems.items.len == 0) return null;
     var text: std.ArrayList(u8) = .empty;
     for (problems.items[0..@min(problems.items.len, PROBLEMS_SHOWN)], 0..) |problem, i| {
@@ -798,6 +800,7 @@ pub const BareEditField = enum {
     regex,
     kinds,
     steps,
+    max_files,
     expect,
     dry,
 };
@@ -822,6 +825,7 @@ pub const BareGrepField = enum {
     extract,
     multiline,
     kinds,
+    exclude,
     where,
     select,
     group,
@@ -1843,4 +1847,56 @@ test "codemode static check: bare read, grep, and edit accept table list for pat
             try check_bare_source(arena, &parser, call),
         );
     }
+}
+test "codemode static check: row-polymorphic schema checker catches bad cols, ops, and types" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    // Valid pipelines pass cleanly (including local propagation, pick, agg, joins, named grep captures).
+    const valid = [_][]const u8{
+        "local f = files{path='.'}; return f:filter({ext='zig', lines={between={10, 500}}}):agg('ext', {n='count', b='sum(bytes)'}, '-b')",
+        "local c = symbols{path='src', kind='calls'}; return c:filter({in_test=false}):top('callee', 15)",
+        "local d = symbols{path='src'}; local c = symbols{path='src', kind='calls'}; return d:anti_join(c, 'name', 'leaf')",
+        "return files{path='.'}:pick({'path','bytes'}):sort_by('-bytes')",
+        "return files{path='.'}:map('path'):filter({contains='.zig'})",
+        "return grep{pattern='(?<sym>\\\\w+)', path='src'}:filter({sym='foo'})",
+        "local f = files{path='.'}; f = {}; return f:filter({anything=1})",
+        "return try(files{path='.'}:filter({nonexistent=1}))",
+    };
+    for (valid) |src| {
+        try testing.expectEqual(@as(?[]const u8, null), try check_bare_source(arena, &parser, src));
+    }
+
+    // Invalid pipelines are caught before I/O with helpful column/op/type diagnostics.
+    const bad_col = (try check_bare_source(arena, &parser, "return symbols{path='src', kind='calls'}:filter({caller='foo'})")) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad_col, "did you mean \"enclosing\"") != null);
+
+    const bad_agg_col = (try check_bare_source(arena, &parser, "return files{path='.'}:agg({n='count', x='sum(loc)'})")) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad_agg_col, "did you mean \"lines\"") != null);
+
+    const bad_sum_type = (try check_bare_source(arena, &parser, "return files{path='.'}:sum('path')")) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad_sum_type, "expected numeric") != null);
+
+    const bad_pick = (try check_bare_source(arena, &parser, "return files{path='.'}:pick({'path','bytes'}):sort_by('-lines')")) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad_pick, "unknown column \"lines\"") != null);
+
+    const bad_agg_ord = (try check_bare_source(arena, &parser, "return files{path='.'}:agg('ext', {n='count'}, '-bytes')")) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad_agg_ord, "unknown column \"bytes\"") != null);
+
+    const bad_op = (try check_bare_source(arena, &parser, "return files{path='.'}:filter({lines={greater_than=100}})")) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad_op, "did you mean \"gt\"") != null);
+
+    const bad_val_type = (try check_bare_source(arena, &parser, "return files{path='.'}:filter({lines={gt='100'}})")) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, bad_val_type, "expects a number, got string") != null);
 }

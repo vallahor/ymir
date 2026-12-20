@@ -167,10 +167,15 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
-        \\  filter=true, map=true, flat_map=true, partition=true, or_else=true, count=true,
-        \\  count_by=true, uniq=true, group_by=true, sort_by=true, take=true, sum=true, stats=true,
-        \\  first=true, index_by=true, keys=true, values=true, split=true, join=true,
-        \\}
+        \\  filter=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
+        \\  or_else=true, count=true, count_by=true, top=true, uniq=true, group_by=true,
+        \\  sort_by=true, take=true, slice=true, contains=true, agg=true, union=true, sum=true,
+        \\  stats=true, first=true, index_by=true, keys=true, values=true, entries=true,
+        \\  split=true, join=true,
+        \\  reject=true, drop=true, last=true, min_by=true, max_by=true, any=true,
+        \\  every=true, none=true, reverse=true, compact=true, chunk=true, zip=true,
+        \\  pipe=true, join_by=true, left_join=true, semi_join=true, anti_join=true,
+        \\} 
         \\local namespaces = { "git", "agent", "workflow" }
         \\local checked = 0
         \\local fails = {}
@@ -337,7 +342,7 @@ test "contract parity 3: every help.EXAMPLES and capability_search example parse
             try testing.expect(std.mem.find(u8, ex, "new=") == null);
         }
         if (std.mem.eql(u8, key, "re")) {
-            try testing.expect(std.mem.find(u8, ex, "re.find(line,") != null);
+            try testing.expect(std.mem.find(u8, ex, "re.match(line,") != null);
             try testing.expect(std.mem.find(u8, ex, "%w") == null);
         }
         if (std.mem.eql(u8, key, "subagent")) {
@@ -496,7 +501,9 @@ test "contract parity 5: static_check matches unified read, edit, and grep REQUE
     }
 
     // 5c. static_check.BareGrepField <-> unified_grep.REQUEST_FIELDS + literal/expand/body.
-    const grep_all = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "literal", "expand", "body" };
+    const grep_all = unified_grep.REQUEST_FIELDS ++ [_][]const u8{
+        "literal", "expand", "body", "where", "select", "group", "agg", "order", "offset",
+    };
     inline for (@typeInfo(static_check.BareGrepField).@"enum".field_names) |name| {
         try testing.expect(has_field(&grep_all, name));
     }

@@ -1,0 +1,1268 @@
+//! Lazy functional collection algebra, relational pushdown, and multi-query shared-scan
+//! batch optimizer for codemode (`files{}`, `symbols{}`).
+//!
+//! Sources return lightweight lazy table handles (`Table.lazy_plan != 0`, zero visible metatable,
+//! `type(v) == "table"`). Pure combinators (`:filter`, `:reject`, `:pick`, `:map`, `:sort_by`,
+//! `:take`, `:drop`, `:agg`, `:top`, `:count_by`, `:uniq`, `:flat_map`, `:group_by`, `:index_by`,
+//! `:partition`, `:reverse`, `:compact`, `:chunk`, `:zip`, `:slice`, `:stats`, `:join_by`,
+//! `:left_join`, `:semi_join`, `:anti_join`) append immutable DAG nodes in O(1) with 0 I/O.
+//!
+//! At the first strictness barrier (table observation, scalar sink, `return`, `try` exit, or any
+//! mutating effect), `force_*` runs:
+//!   1. Dead-plan elimination: unreferenced intermediate nodes are never materialized.
+//!   2. Relational pushdown: fuses filter/reject -> `where`, sort -> `order`, take/drop/first/
+//!      any/none/min_by/max_by -> `limit`/`offset`, agg/top/count/sum -> `group`/`agg`/`order`,
+//!      pick/pluck -> `select` (eliminating `lines` / `text` I/O).
+//!   3. Multi-query shared-scan batching: compatible `repo_query` plans execute in one
+//!      `queries=[...]` batch sharing `ScanCache` (1 disk walk) and `AstCache` (1 AST parse).
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const value = @import("../lua/value.zig");
+const eval = @import("../lua/eval.zig");
+const lib = @import("../lua/lib.zig");
+const json = @import("../lua/json.zig");
+const helpers = @import("helpers.zig");
+const data_helpers = @import("data_helpers.zig");
+const unified_grep = @import("unified_grep.zig");
+
+const Eval = eval.Eval;
+const Value = value.Value;
+const TableId = value.TableId;
+const FuncId = value.FuncId;
+const LuaFailure = value.Error;
+const NIL = value.NIL;
+
+pub const MAX_PLANS: u32 = 256;
+pub const MAX_CHAIN_DEPTH: u32 = 32;
+pub const MAX_BATCH_SIZE: usize = 16;
+const WALK_DEPTH_MAX: u32 = 32;
+
+pub const ExecResult = struct {
+    text: []const u8,
+    details_json: []const u8,
+    failed: bool,
+};
+
+pub const ExecuteFn = *const fn (
+    ev: *Eval,
+    helper: helpers.Helper,
+    args_json: []const u8,
+) LuaFailure!ExecResult;
+
+pub const EnrichFn = *const fn (
+    ev: *Eval,
+    tbl: TableId,
+    text: *[]const u8,
+    helper: helpers.Helper,
+    had_explicit_limit: bool,
+    symbols_body: bool,
+    symbols_offset: u64,
+    symbols_context: u32,
+) LuaFailure!void;
+
+pub const Callbacks = struct {
+    exec: ExecuteFn,
+    enrich: EnrichFn,
+};
+
+pub const PlanState = enum(u8) {
+    pending,
+    forcing,
+    materialized,
+};
+
+pub const ChainMethod = enum {
+    filter,
+    reject,
+    pick,
+    map,
+    flat_map,
+    sort_by,
+    take,
+    drop,
+    agg,
+    top,
+    count_by,
+    uniq,
+    group_by,
+    index_by,
+    partition,
+    reverse,
+    compact,
+    chunk,
+    zip,
+    slice,
+    stats,
+    join_by,
+    left_join,
+    semi_join,
+    anti_join,
+};
+
+pub const SinkMethod = enum {
+    count,
+    sum,
+    first,
+    any,
+    none,
+    min_by,
+    max_by,
+};
+
+const SourceSpec = struct {
+    helper: helpers.Helper,
+    fields_table: TableId,
+    symbols_body: bool = false,
+    symbols_offset: u64 = 0,
+    symbols_context: u32 = 0,
+    noted_note: []const u8 = "",
+    had_explicit_limit: bool = false,
+    is_repo_batchable: bool = false,
+};
+
+const ChainStep = struct {
+    parent_id: u32, // 1-based PlanId
+    method: ChainMethod,
+    args: []const Value,
+};
+
+const Plan = struct {
+    table_id: TableId,
+    state: PlanState = .pending,
+    out_degree: u32 = 0,
+    root_id: u32, // 1-based PlanId of root source
+    kind: union(enum) {
+        source: SourceSpec,
+        chain: ChainStep,
+    },
+};
+
+const AdaptMode = union(enum) {
+    raw_source,
+    rows_list,
+    pluck: []const u8,
+    top_pairs: []const u8,
+    agg_rows,
+    scalar_count,
+    scalar_sum,
+    first_row,
+    any_bool,
+    none_bool,
+};
+
+const SinkSpec = struct {
+    method: SinkMethod,
+    args: []const Value,
+};
+
+const CompiledTarget = struct {
+    plan_id: u32, // 1-based; 0 for ephemeral sink target
+    target_table: TableId, // .none for ephemeral sink target
+    source: SourceSpec,
+    args_json: []const u8,
+    adapt: AdaptMode,
+    post_steps: []const ChainStep,
+    sink: ?SinkSpec = null,
+    sink_result: Value = NIL,
+    batchable: bool = false,
+};
+
+pub const Store = struct {
+    plans: std.ArrayList(Plan) = .empty,
+    chain_fns: [std.enums.values(ChainMethod).len]Value = @splat(NIL),
+    sink_fns: [std.enums.values(SinkMethod).len]Value = @splat(NIL),
+    callbacks: ?Callbacks = null,
+
+    pub fn can_add(self: *const Store) bool {
+        return self.plans.items.len < MAX_PLANS;
+    }
+
+    pub fn get(self: *Store, plan_id: u32) ?*Plan {
+        if (plan_id == 0 or plan_id > self.plans.items.len) return null;
+        return &self.plans.items[plan_id - 1];
+    }
+
+    pub fn create_source(
+        self: *Store,
+        ev: *Eval,
+        helper: helpers.Helper,
+        fields: Value,
+        symbols_body: bool,
+        symbols_offset: u64,
+        symbols_context: u32,
+        noted_note: []const u8,
+        had_explicit_limit: bool,
+    ) LuaFailure!Value {
+        assert(self.can_add());
+        const snap = try clone_fields_table(ev, fields);
+        const batchable = is_repo_batchable_source(ev, helper, snap);
+        const t = try value.new_table(&ev.o, ev.arena, 0, .object);
+        const plan_id: u32 = @intCast(self.plans.items.len + 1);
+        try self.plans.append(ev.arena, .{
+            .table_id = t,
+            .state = .pending,
+            .out_degree = 0,
+            .root_id = plan_id,
+            .kind = .{ .source = .{
+                .helper = helper,
+                .fields_table = snap,
+                .symbols_body = symbols_body,
+                .symbols_offset = symbols_offset,
+                .symbols_context = symbols_context,
+                .noted_note = noted_note,
+                .had_explicit_limit = had_explicit_limit,
+                .is_repo_batchable = batchable,
+            } },
+        });
+        ev.o.tables.items(.lazy_plan)[@backingInt(t)] = plan_id;
+        ev.lazy_created += 1;
+        ev.lazy_pending += 1;
+        return value.table_value(t);
+    }
+
+    pub fn lookup_lazy_method(self: *Store, ev: *Eval, tbl: TableId, name: []const u8) LuaFailure!Value {
+        const plan_id = ev.o.tables.items(.lazy_plan)[@backingInt(tbl)];
+        if (plan_id == 0) return NIL;
+        const plan = self.get(plan_id) orelse return NIL;
+        if (plan.state != .pending) return NIL;
+
+        if (std.meta.stringToEnum(ChainMethod, name)) |cm| {
+            if (!self.can_add()) return NIL;
+            const idx = @backingInt(cm);
+            if (self.chain_fns[idx].kind == .nil) {
+                const f = try lib.builtin(ev, @tagName(cm), lua_lazy_chain);
+                const vals = try ev.arena.alloc(Value, 1);
+                vals[0] = value.int_value(@intCast(idx));
+                const ni = ev.o.native_index(@backingInt(f.u.func));
+                ev.o.natives.items(.vals)[ni] = vals;
+                ev.o.natives.items(.state)[ni] = self;
+                self.chain_fns[idx] = f;
+            }
+            return self.chain_fns[idx];
+        }
+        if (std.meta.stringToEnum(SinkMethod, name)) |sm| {
+            const idx = @backingInt(sm);
+            if (self.sink_fns[idx].kind == .nil) {
+                const f = try lib.builtin(ev, @tagName(sm), lua_lazy_sink);
+                const vals = try ev.arena.alloc(Value, 1);
+                vals[0] = value.int_value(@intCast(idx));
+                const ni = ev.o.native_index(@backingInt(f.u.func));
+                ev.o.natives.items(.vals)[ni] = vals;
+                ev.o.natives.items(.state)[ni] = self;
+                self.sink_fns[idx] = f;
+            }
+            return self.sink_fns[idx];
+        }
+        return NIL;
+    }
+
+    fn is_batchable_agg_leaf(self: *Store, cand: *const Plan) bool {
+        if (cand.state != .pending or cand.out_degree != 0) return false;
+        const is_agg = switch (cand.kind) {
+            .chain => |ch| ch.method == .agg or ch.method == .top or ch.method == .count_by,
+            .source => false,
+        };
+        if (!is_agg) return false;
+        const root = self.get(cand.root_id) orelse return false;
+        return switch (root.kind) {
+            .source => |s| s.is_repo_batchable,
+            .chain => false,
+        };
+    }
+
+    pub fn force_table(self: *Store, ev: *Eval, target: TableId) LuaFailure!void {
+        const plan_id = ev.o.tables.items(.lazy_plan)[@backingInt(target)];
+        if (plan_id == 0) return;
+        const p = self.get(plan_id) orelse return;
+        if (p.state != .pending) return;
+
+        // Materialize target + any pending repo-batchable terminal agg leaves in one shared scan!
+        var ids: std.ArrayList(u32) = .empty;
+        try ids.append(ev.arena, plan_id);
+        for (self.plans.items, 1..) |*cand, idx| {
+            const cid: u32 = @intCast(idx);
+            if (cid == plan_id) continue;
+            if (self.is_batchable_agg_leaf(cand)) {
+                try ids.append(ev.arena, cid);
+            }
+        }
+        _ = try self.materialize_plan_ids(ev, ids.items, null);
+    }
+
+    pub fn force_values(self: *Store, ev: *Eval, vals: []const Value) LuaFailure!void {
+        if (ev.lazy_pending == 0) return;
+        var ids: std.ArrayList(u32) = .empty;
+        var seen: std.AutoHashMapUnmanaged(TableId, void) = .empty;
+        for (vals) |v| {
+            try collect_lazy_ids(ev, v, 0, &seen, &ids);
+        }
+        if (ids.items.len == 0) return;
+        _ = try self.materialize_plan_ids(ev, ids.items, null);
+    }
+
+    pub fn force_all(self: *Store, ev: *Eval) LuaFailure!void {
+        if (ev.lazy_pending == 0) return;
+        var ids: std.ArrayList(u32) = .empty;
+        for (self.plans.items, 1..) |*cand, idx| {
+            if (cand.state == .pending) try ids.append(ev.arena, @intCast(idx));
+        }
+        if (ids.items.len == 0) return;
+        _ = try self.materialize_plan_ids(ev, ids.items, null);
+    }
+
+    fn materialize_plan_ids(
+        self: *Store,
+        ev: *Eval,
+        plan_ids: []const u32,
+        ephemeral_sink: ?struct {
+            parent_id: u32,
+            method: SinkMethod,
+            args: []const Value,
+        },
+    ) LuaFailure!Value {
+        const cbs = self.callbacks orelse return NIL;
+
+        var targets: std.ArrayList(CompiledTarget) = .empty;
+        for (plan_ids) |pid| {
+            const p = self.get(pid) orelse continue;
+            if (p.state != .pending) continue;
+            p.state = .forcing;
+            const ct = try self.compile_plan(ev, pid, null);
+            try targets.append(ev.arena, ct);
+        }
+        var sink_idx: ?usize = null;
+        if (ephemeral_sink) |es| {
+            sink_idx = targets.items.len;
+            const ct = try self.compile_plan(ev, es.parent_id, .{
+                .method = es.method,
+                .args = es.args,
+            });
+            try targets.append(ev.arena, ct);
+        }
+        if (targets.items.len == 0) return NIL;
+
+        // Partition into repo_query-batchable targets vs individual targets.
+        var batch_indices: std.ArrayList(usize) = .empty;
+        var single_indices: std.ArrayList(usize) = .empty;
+        for (targets.items, 0..) |*t, idx| {
+            if (t.batchable) {
+                try batch_indices.append(ev.arena, idx);
+            } else {
+                try single_indices.append(ev.arena, idx);
+            }
+        }
+
+        // Execute repo_query batchable targets in shared-scan chunks of <= MAX_BATCH_SIZE.
+        if (batch_indices.items.len >= 2) {
+            var pos: usize = 0;
+            while (pos < batch_indices.items.len) {
+                const end = @min(pos + MAX_BATCH_SIZE, batch_indices.items.len);
+                const chunk = batch_indices.items[pos..end];
+                if (chunk.len >= 2) {
+                    try self.exec_batch_chunk(ev, cbs, targets.items, chunk);
+                } else {
+                    try self.exec_single_target(ev, cbs, &targets.items[chunk[0]]);
+                }
+                pos = end;
+            }
+        } else if (batch_indices.items.len == 1) {
+            try self.exec_single_target(ev, cbs, &targets.items[batch_indices.items[0]]);
+        }
+
+        for (single_indices.items) |idx| {
+            try self.exec_single_target(ev, cbs, &targets.items[idx]);
+        }
+
+        if (sink_idx) |si| return targets.items[si].sink_result;
+        return NIL;
+    }
+
+    fn exec_batch_chunk(
+        self: *Store,
+        ev: *Eval,
+        cbs: Callbacks,
+        all_targets: []CompiledTarget,
+        chunk: []const usize,
+    ) LuaFailure!void {
+        var json_buf: std.Io.Writer.Allocating = .init(ev.arena);
+        const w = &json_buf.writer;
+        w.writeAll("{\"queries\":[") catch return error.OutOfMemory;
+        for (chunk, 0..) |tidx, i| {
+            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll(all_targets[tidx].args_json) catch return error.OutOfMemory;
+        }
+        w.writeAll("]}") catch return error.OutOfMemory;
+
+        const batch_res = try cbs.exec(ev, .files, json_buf.written());
+        if (batch_res.failed) {
+            // Fall back to individual execution so the exact failing query reports its own error.
+            for (chunk) |tidx| {
+                try self.exec_single_target(ev, cbs, &all_targets[tidx]);
+            }
+            return;
+        }
+        const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, batch_res.details_json));
+        const q_arr = if (decoded.kind == .table)
+            value.raw_get_str(&ev.o, decoded.u.t, "queries")
+        else
+            NIL;
+        if (q_arr.kind != .table or value.raw_len(&ev.o, q_arr.u.t) != @as(i64, @intCast(chunk.len))) {
+            for (chunk) |tidx| {
+                try self.exec_single_target(ev, cbs, &all_targets[tidx]);
+            }
+            return;
+        }
+        const texts = try split_batch_texts(ev.arena, batch_res.text, chunk.len);
+        for (chunk, 0..) |tidx, i| {
+            const sub_val = value.raw_get(&ev.o, q_arr.u.t, value.int_value(@intCast(i + 1)));
+            try self.finish_target(ev, cbs, &all_targets[tidx], sub_val, texts[i]);
+        }
+    }
+
+    fn exec_single_target(
+        self: *Store,
+        ev: *Eval,
+        cbs: Callbacks,
+        target: *CompiledTarget,
+    ) LuaFailure!void {
+        const res = try cbs.exec(ev, target.source.helper, target.args_json);
+        if (res.failed) {
+            self.mark_done(ev, target.plan_id, target.target_table);
+            return eval.throw(ev, res.text);
+        }
+        const decoded = if (res.details_json.len > 0)
+            try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json))
+        else
+            value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
+        try self.finish_target(ev, cbs, target, decoded, res.text);
+    }
+
+    fn mark_done(self: *Store, ev: *Eval, plan_id: u32, tbl: TableId) void {
+        if (tbl != .none and ev.o.tables.items(.lazy_plan)[@backingInt(tbl)] != 0) {
+            ev.o.tables.items(.lazy_plan)[@backingInt(tbl)] = 0;
+            if (ev.lazy_pending > 0) ev.lazy_pending -= 1;
+        }
+        if (self.get(plan_id)) |p| p.state = .materialized;
+    }
+
+    fn finish_target(
+        self: *Store,
+        ev: *Eval,
+        cbs: Callbacks,
+        target: *CompiledTarget,
+        decoded: Value,
+        raw_text: []const u8,
+    ) LuaFailure!void {
+        var text = raw_text;
+        if (target.source.noted_note.len > 0 and text.len > 0) {
+            text = try std.mem.concat(ev.arena, u8, &.{ text, "\n", target.source.noted_note });
+        }
+        if (decoded.kind == .table) {
+            try helpers.rows_without_null(ev, decoded.u.t);
+            try ensure_tabular_fields(ev, decoded.u.t);
+            if (target.adapt == .raw_source or target.source.symbols_body or target.source.symbols_context > 0) {
+                try cbs.enrich(
+                    ev,
+                    decoded.u.t,
+                    &text,
+                    target.source.helper,
+                    target.source.had_explicit_limit,
+                    target.source.symbols_body,
+                    target.source.symbols_offset,
+                    target.source.symbols_context,
+                );
+            }
+            if (target.adapt == .raw_source) {
+                try value.raw_set_str(&ev.o, ev.arena, decoded.u.t, "text", try value.str_copy(&ev.o, ev.arena, text));
+                _ = helpers.text_result(ev, decoded.u.t);
+            }
+        }
+
+        // Adapt native result to the Lua value produced by the pushed-down stage.
+        var cur: Value = try adapt_result(ev, decoded, target.adapt);
+
+        // Execute any remaining unpushed post-stages via standard data_helpers.
+        for (target.post_steps) |step| {
+            cur = try run_post_step(ev, cur, @tagName(step.method), step.args);
+        }
+        if (target.sink) |s| {
+            cur = try run_post_step(ev, cur, @tagName(s.method), s.args);
+        }
+        if (target.target_table == .none) {
+            target.sink_result = cur;
+            return;
+        }
+
+        // Swap materialized result into the lazy TableId in-place.
+        if (target.target_table != .none) {
+            if (cur.kind == .table) {
+                swap_table_into(ev, target.target_table, cur.u.t);
+            } else {
+                ev.o.tables.items(.lazy_plan)[@backingInt(target.target_table)] = 0;
+            }
+            if (ev.lazy_pending > 0) ev.lazy_pending -= 1;
+        }
+        if (self.get(target.plan_id)) |p| p.state = .materialized;
+    }
+
+    fn compile_plan(
+        self: *Store,
+        ev: *Eval,
+        plan_id: u32,
+        sink: ?SinkSpec,
+    ) LuaFailure!CompiledTarget {
+        // Walk lineage from plan_id up to root source.
+        var rev: [MAX_CHAIN_DEPTH]ChainStep = undefined;
+        var count: usize = 0;
+        var cur_id = plan_id;
+        var source_spec: SourceSpec = undefined;
+        while (true) {
+            const p = self.get(cur_id) orelse break;
+            switch (p.kind) {
+                .source => |src| {
+                    source_spec = src;
+                    break;
+                },
+                .chain => |ch| {
+                    if (count < MAX_CHAIN_DEPTH) {
+                        rev[count] = ch;
+                        count += 1;
+                    }
+                    cur_id = ch.parent_id;
+                },
+            }
+        }
+        const steps = try ev.arena.alloc(ChainStep, count);
+        for (0..count) |i| steps[i] = rev[count - 1 - i];
+
+        // Clone source fields table for safe mutation during pushdown.
+        const fields = try clone_fields_table(ev, value.table_value(source_spec.fields_table));
+        var has_limit = value.raw_get_str(&ev.o, fields, "limit").kind != .nil or
+            value.raw_get_str(&ev.o, fields, "offset").kind != .nil;
+        var has_agg = value.raw_get_str(&ev.o, fields, "group").kind != .nil or
+            value.raw_get_str(&ev.o, fields, "agg").kind != .nil;
+        const has_select = value.raw_get_str(&ev.o, fields, "select").kind != .nil;
+
+        var adapt: AdaptMode = if (steps.len == 0 and sink == null) .raw_source else .rows_list;
+        var pushed: usize = 0;
+        var explicit_limit = source_spec.had_explicit_limit;
+
+        for (steps, 0..) |step, i| {
+            const is_last = (i + 1 == steps.len) and (sink == null);
+            var ok = false;
+            switch (step.method) {
+                .filter => {
+                    if (!has_limit and !has_agg and step.args.len >= 1) {
+                        if (try try_push_where_table(ev, fields, step.args[0], false)) {
+                            ok = true;
+                        }
+                    }
+                },
+                .reject => {
+                    if (!has_limit and !has_agg and step.args.len >= 1) {
+                        if (try try_push_where_table(ev, fields, step.args[0], true)) {
+                            ok = true;
+                        }
+                    }
+                },
+                .sort_by => {
+                    if (!has_limit and !has_agg and step.args.len >= 1) {
+                        if (try try_push_sort(ev, fields, step.args)) {
+                            ok = true;
+                        }
+                    }
+                },
+                .drop => {
+                    if (!has_limit and step.args.len >= 1 and step.args[0].kind == .int and step.args[0].u.i >= 0) {
+                        try value.raw_set_str(&ev.o, ev.arena, fields, "offset", step.args[0]);
+                        has_limit = true;
+                        ok = true;
+                    }
+                },
+                .take => {
+                    if (step.args.len >= 1 and step.args[0].kind == .int and step.args[0].u.i > 0) {
+                        const existing_lim = value.raw_get_str(&ev.o, fields, "limit");
+                        const extra_off: i64 = if (step.args.len >= 2 and step.args[1].kind == .int and step.args[1].u.i > 1)
+                            step.args[1].u.i - 1
+                        else
+                            0;
+                        if (existing_lim.kind == .nil and (extra_off == 0 or value.raw_get_str(&ev.o, fields, "offset").kind == .nil)) {
+                            try value.raw_set_str(&ev.o, ev.arena, fields, "limit", step.args[0]);
+                            if (extra_off > 0) {
+                                try value.raw_set_str(&ev.o, ev.arena, fields, "offset", value.int_value(extra_off));
+                            }
+                            has_limit = true;
+                            explicit_limit = true;
+                            ok = true;
+                        }
+                    }
+                },
+                .map => {
+                    if (is_last and !has_select and !has_agg and step.args.len >= 1 and step.args[0].kind == .string) {
+                        const col = value.as_str(&ev.o, step.args[0]);
+                        if (col.len > 0 and std.mem.findScalar(u8, col, '.') == null) {
+                            const sel = try value.new_table(&ev.o, ev.arena, 1, .array);
+                            try value.raw_set(&ev.o, ev.arena, sel, value.int_value(1), step.args[0]);
+                            try value.raw_set_str(&ev.o, ev.arena, fields, "select", value.table_value(sel));
+                            adapt = .{ .pluck = try ev.arena.dupe(u8, col) };
+                            ok = true;
+                        }
+                    }
+                },
+                .pick => {
+                    // Projection pushdown hint: push `select` to skip `lines`/`text` while still
+                    // running `pick` post-stage to preserve its `{items, shown, total, text}` shape.
+                    if (!has_select and !has_agg and is_last) {
+                        try try_push_pick_select_hint(ev, fields, step.args);
+                    }
+                    ok = false;
+                },
+                .agg => {
+                    if (!has_limit and !has_agg and step.args.len >= 1) {
+                        if (try try_push_agg(ev, fields, step.args)) {
+                            has_agg = true;
+                            adapt = .agg_rows;
+                            ok = true;
+                        }
+                    }
+                },
+                .top, .count_by => {
+                    if (!has_limit and !has_agg and step.args.len >= 1 and step.args[0].kind == .string) {
+                        const col = value.as_str(&ev.o, step.args[0]);
+                        const default_n: ?i64 = if (step.method == .top) 15 else null;
+                        const n_opt: ?i64 = if (step.args.len >= 2 and step.args[1].kind == .int)
+                            step.args[1].u.i
+                        else if (step.args.len >= 2 and step.args[1].kind != .nil)
+                            -1
+                        else
+                            default_n;
+                        if (col.len > 0 and std.mem.findScalar(u8, col, '.') == null and (n_opt == null or n_opt.? > 0)) {
+                            try value.raw_set_str(&ev.o, ev.arena, fields, "group", step.args[0]);
+                            const agg_t = try value.new_table(&ev.o, ev.arena, 1, .object);
+                            try value.raw_set_str(&ev.o, ev.arena, agg_t, "count", try value.str_copy(&ev.o, ev.arena, "count"));
+                            try value.raw_set_str(&ev.o, ev.arena, fields, "agg", value.table_value(agg_t));
+                            try value.raw_set_str(&ev.o, ev.arena, fields, "order", try value.str_copy(&ev.o, ev.arena, "-count"));
+                            if (n_opt) |lim| {
+                                try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(lim));
+                                has_limit = true;
+                            }
+                            has_agg = true;
+                            if (has_limit) explicit_limit = true;
+                            adapt = .{ .top_pairs = try ev.arena.dupe(u8, col) };
+                            ok = true;
+                        }
+                    }
+                },
+                else => {},
+            }
+            if (!ok) break;
+            pushed = i + 1;
+        }
+
+        // Try pushing terminal scalar sink when all earlier steps were pushed!
+        var rem_sink = sink;
+        if (sink) |s| {
+            if (pushed == steps.len) {
+                switch (s.method) {
+                    .count => {
+                        const pred_ok = s.args.len == 0 or s.args[0].kind == .nil or
+                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false));
+                        if (pred_ok and !has_limit and !has_agg) {
+                            const agg_t = try value.new_table(&ev.o, ev.arena, 1, .object);
+                            try value.raw_set_str(&ev.o, ev.arena, agg_t, "c", try value.str_copy(&ev.o, ev.arena, "count"));
+                            try value.raw_set_str(&ev.o, ev.arena, fields, "agg", value.table_value(agg_t));
+                            adapt = .scalar_count;
+                            explicit_limit = true;
+                            rem_sink = null;
+                        }
+                    },
+                    .sum => {
+                        if (!has_limit and !has_agg and s.args.len >= 1 and s.args[0].kind == .string) {
+                            const col = value.as_str(&ev.o, s.args[0]);
+                            if (col.len > 0 and std.mem.findScalar(u8, col, '.') == null) {
+                                const agg_t = try value.new_table(&ev.o, ev.arena, 1, .object);
+                                const expr = try ev.arena.print("sum({s})", .{col});
+                                try value.raw_set_str(&ev.o, ev.arena, agg_t, "s", try value.str_copy(&ev.o, ev.arena, expr));
+                                try value.raw_set_str(&ev.o, ev.arena, fields, "agg", value.table_value(agg_t));
+                                adapt = .scalar_sum;
+                                explicit_limit = true;
+                                rem_sink = null;
+                            }
+                        }
+                    },
+                    .first, .any, .none => {
+                        const pred_ok = s.args.len == 0 or s.args[0].kind == .nil or
+                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false));
+                        if (pred_ok and !has_limit) {
+                            try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(1));
+                            adapt = switch (s.method) {
+                                .first => .first_row,
+                                .any => .any_bool,
+                                .none => .none_bool,
+                                else => unreachable,
+                            };
+                            explicit_limit = true;
+                            rem_sink = null;
+                        }
+                    },
+                    .min_by, .max_by => {
+                        if (!has_limit and !has_agg and s.args.len >= 1 and s.args[0].kind == .string) {
+                            const col = value.as_str(&ev.o, s.args[0]);
+                            if (col.len > 0 and std.mem.findScalar(u8, col, '.') == null) {
+                                const ord = if (s.method == .max_by)
+                                    try ev.arena.print("-{s}", .{col})
+                                else
+                                    col;
+                                try value.raw_set_str(&ev.o, ev.arena, fields, "order", try value.str_copy(&ev.o, ev.arena, ord));
+                                try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(1));
+                                adapt = .first_row;
+                                explicit_limit = true;
+                                rem_sink = null;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        if (!explicit_limit) {
+            try value.raw_set_str(&ev.o, ev.arena, fields, "_rows_limit", value.int_value(unified_grep.LUA_DEFAULT_ROWS));
+        }
+
+        const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
+        const target_tbl: TableId = if (sink != null)
+            .none
+        else if (self.get(plan_id)) |p|
+            p.table_id
+        else
+            .none;
+
+        return .{
+            .plan_id = if (sink != null) 0 else plan_id,
+            .target_table = target_tbl,
+            .source = source_spec,
+            .args_json = encoded,
+            .adapt = adapt,
+            .post_steps = steps[pushed..],
+            .sink = rem_sink,
+            .batchable = source_spec.is_repo_batchable,
+        };
+    }
+};
+
+fn lua_lazy_chain(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const ni = ev.o.native_index(@backingInt(f));
+    const store: *Store = @ptrCast(@alignCast(ev.o.natives.items(.state)[ni].?));
+    const method: ChainMethod = @fromBackingInt(@intCast(@as(usize, @intCast(ev.o.natives.items(.vals)[ni][0].u.i))));
+    const recv = lib.arg(args, 0);
+    if (recv.kind != .table or !eval.is_lazy_table(ev, recv.u.t) or !store.can_add()) {
+        // Fallback to eager helper if called on non-lazy table.
+        const eager = value.raw_get_str(&ev.o, ev.globals, @tagName(method));
+        if (eager.kind == .function) return eval.call_value(ev, eager, args);
+        return lib.ret1(ev, NIL);
+    }
+    const parent_id = ev.o.tables.items(.lazy_plan)[@backingInt(recv.u.t)];
+    const parent = store.get(parent_id) orelse return lib.ret1(ev, NIL);
+    const root_id = parent.root_id;
+    parent.out_degree += 1;
+
+    const rest = if (args.len > 1) try ev.arena.dupe(Value, args[1..]) else &.{};
+    const child_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    const child_id: u32 = @intCast(store.plans.items.len + 1);
+    try store.plans.append(ev.arena, .{
+        .table_id = child_tbl,
+        .state = .pending,
+        .out_degree = 0,
+        .root_id = root_id,
+        .kind = .{ .chain = .{
+            .parent_id = parent_id,
+            .method = method,
+            .args = rest,
+        } },
+    });
+    ev.o.tables.items(.lazy_plan)[@backingInt(child_tbl)] = child_id;
+    ev.lazy_created += 1;
+    ev.lazy_pending += 1;
+    return lib.ret1(ev, value.table_value(child_tbl));
+}
+
+fn lua_lazy_sink(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const ni = ev.o.native_index(@backingInt(f));
+    const store: *Store = @ptrCast(@alignCast(ev.o.natives.items(.state)[ni].?));
+    const method: SinkMethod = @fromBackingInt(@intCast(@as(usize, @intCast(ev.o.natives.items(.vals)[ni][0].u.i))));
+    const recv = lib.arg(args, 0);
+    if (recv.kind != .table or !eval.is_lazy_table(ev, recv.u.t)) {
+        const eager = value.raw_get_str(&ev.o, ev.globals, @tagName(method));
+        if (eager.kind == .function) return eval.call_value(ev, eager, args);
+        return lib.ret1(ev, NIL);
+    }
+    const parent_id = ev.o.tables.items(.lazy_plan)[@backingInt(recv.u.t)];
+    _ = store.get(parent_id) orelse return lib.ret1(ev, NIL);
+    const rest = if (args.len > 1) try ev.arena.dupe(Value, args[1..]) else &.{};
+
+    // Include pending repo-batchable terminal agg leaves for free shared-scan batching!
+    var sibling_ids: std.ArrayList(u32) = .empty;
+    for (store.plans.items, 1..) |*cand, idx| {
+        const cid: u32 = @intCast(idx);
+        if (cid == parent_id) continue;
+        if (store.is_batchable_agg_leaf(cand)) {
+            try sibling_ids.append(ev.arena, cid);
+        }
+    }
+    const res = try store.materialize_plan_ids(ev, sibling_ids.items, .{
+        .parent_id = parent_id,
+        .method = method,
+        .args = rest,
+    });
+    return lib.ret1(ev, res);
+}
+
+fn collect_lazy_ids(
+    ev: *const Eval,
+    v: Value,
+    depth: u32,
+    seen: *std.AutoHashMapUnmanaged(TableId, void),
+    out: *std.ArrayList(u32),
+) Allocator.Error!void {
+    if (depth >= WALK_DEPTH_MAX or v.kind != .table) return;
+    const t = v.u.t;
+    if (seen.contains(t)) return;
+    try seen.put(ev.arena, t, {});
+    const pid = ev.o.tables.items(.lazy_plan)[@backingInt(t)];
+    if (pid != 0) {
+        try out.append(ev.arena, pid);
+        return;
+    }
+    const ti = @backingInt(t);
+    for (ev.o.tables.items(.arr)[ti].items) |item| {
+        if (item.kind == .table) try collect_lazy_ids(ev, item, depth + 1, seen, out);
+    }
+    for (ev.o.tables.items(.vals)[ti].items) |val| {
+        if (val.kind == .table) try collect_lazy_ids(ev, val, depth + 1, seen, out);
+    }
+}
+
+fn is_repo_batchable_source(ev: *const Eval, helper: helpers.Helper, fields: TableId) bool {
+    if (helper == .files) return true;
+    if (helper != .symbols) return false;
+    const from_v = value.raw_get_str(&ev.o, fields, "from");
+    if (from_v.kind != .string) return true;
+    const from_s = value.as_str(&ev.o, from_v);
+    return std.mem.eql(u8, from_s, "symbols") or
+        std.mem.eql(u8, from_s, "calls") or
+        std.mem.eql(u8, from_s, "refs");
+}
+
+fn clone_fields_table(ev: *Eval, fields: Value) LuaFailure!TableId {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    if (fields.kind != .table) return out;
+    try deep_copy_into(ev, out, fields.u.t, 0);
+    return out;
+}
+
+fn deep_copy_into(ev: *Eval, dst: TableId, src: TableId, depth: u32) LuaFailure!void {
+    if (depth >= 8) return;
+    try eval.force_if_lazy(ev, src);
+    var k = NIL;
+    for (0..256) |_| {
+        const e = value.table_next(&ev.o, src, k) orelse break;
+        if (e.k.kind == .nil) break;
+        const val = if (e.v.kind == .table) blk: {
+            const sub = try value.new_table(&ev.o, ev.arena, 0, .none);
+            try deep_copy_into(ev, sub, e.v.u.t, depth + 1);
+            break :blk value.table_value(sub);
+        } else e.v;
+        try value.raw_set(&ev.o, ev.arena, dst, e.k, val);
+        k = e.k;
+    }
+}
+
+fn is_pushable_where_op(name: []const u8) bool {
+    const PushOp = enum {
+        ne,
+        lt,
+        le,
+        lte,
+        gt,
+        ge,
+        gte,
+        between,
+        null,
+        in,
+        one_of,
+        any_of,
+        not_in,
+        contains,
+        not_contains,
+        icontains,
+        not_icontains,
+        prefix,
+        starts_with,
+        not_prefix,
+        not_starts_with,
+        suffix,
+        ends_with,
+        not_suffix,
+        not_ends_with,
+    };
+    return std.meta.stringToEnum(PushOp, name) != null;
+}
+
+fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool) LuaFailure!bool {
+    if (pred_v.kind != .table) return false;
+    const pred_t = pred_v.u.t;
+    var clause_count: usize = 0;
+
+    // Validate all clauses first before mutating `fields.where`.
+    var k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, pred_t, k) orelse return false;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (e.k.kind != .string) return false;
+        const col = value.as_str(&ev.o, e.k);
+        if (col.len == 0 or std.mem.findScalar(u8, col, '.') != null) return false;
+        if (negate) {
+            // Only push single-column scalar equality negation `{col = scalar}` -> `{col = {ne = scalar}}`.
+            if (clause_count > 0) return false;
+            if (e.v.kind != .string and e.v.kind != .int and e.v.kind != .bool) return false;
+        } else {
+            switch (e.v.kind) {
+                .string, .int, .bool => {},
+                .table => {
+                    var ok_ops: usize = 0;
+                    var ok_k = NIL;
+                    for (0..32) |_| {
+                        const oe = value.table_next(&ev.o, e.v.u.t, ok_k) orelse return false;
+                        if (oe.k.kind == .nil) break;
+                        ok_k = oe.k;
+                        if (oe.k.kind != .string) return false;
+                        if (!is_pushable_where_op(value.as_str(&ev.o, oe.k))) return false;
+                        ok_ops += 1;
+                    }
+                    if (ok_ops == 0) return false;
+                },
+                else => return false,
+            }
+        }
+        clause_count += 1;
+    }
+    if (clause_count == 0) return false;
+
+    const existing_v = value.raw_get_str(&ev.o, fields, "where");
+    const where_t: TableId = if (existing_v.kind == .table)
+        existing_v.u.t
+    else if (existing_v.kind == .nil) blk: {
+        const nt = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try value.raw_set_str(&ev.o, ev.arena, fields, "where", value.table_value(nt));
+        break :blk nt;
+    } else return false;
+
+    // Check for column conflicts with existing where clauses.
+    k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, pred_t, k) orelse return false;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (value.raw_get(&ev.o, where_t, e.k).kind != .nil) return false;
+    }
+
+    // Merge clauses into `where_t`.
+    k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, pred_t, k) orelse break;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (negate) {
+            const ne_tbl = try value.new_table(&ev.o, ev.arena, 1, .object);
+            try value.raw_set_str(&ev.o, ev.arena, ne_tbl, "ne", e.v);
+            try value.raw_set(&ev.o, ev.arena, where_t, e.k, value.table_value(ne_tbl));
+        } else {
+            const copy_v = if (e.v.kind == .table) blk: {
+                const sub = try value.new_table(&ev.o, ev.arena, 0, .none);
+                try deep_copy_into(ev, sub, e.v.u.t, 0);
+                break :blk value.table_value(sub);
+            } else e.v;
+            try value.raw_set(&ev.o, ev.arena, where_t, e.k, copy_v);
+        }
+    }
+    return true;
+}
+
+fn try_push_sort(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!bool {
+    if (args.len == 0 or args[0].kind != .string) return false;
+    const raw = value.as_str(&ev.o, args[0]);
+    if (raw.len == 0 or std.mem.findScalar(u8, raw, '.') != null) return false;
+    var desc = false;
+    var col = raw;
+    if (raw.len > 1 and raw[0] == '-') {
+        desc = true;
+        col = raw[1..];
+    }
+    if (args.len >= 2 and args[1].kind != .nil) {
+        if (args[1].kind == .string) {
+            const ds = value.as_str(&ev.o, args[1]);
+            if (std.mem.eql(u8, ds, "desc")) {
+                desc = true;
+            } else if (std.mem.eql(u8, ds, "asc")) {
+                desc = false;
+            } else return false;
+        } else if (args[1].kind == .bool) {
+            desc = args[1].u.b;
+        } else return false;
+    }
+    const ord = if (desc) try ev.arena.print("-{s}", .{col}) else col;
+    try value.raw_set_str(&ev.o, ev.arena, fields, "order", try value.str_copy(&ev.o, ev.arena, ord));
+    return true;
+}
+
+fn try_push_pick_select_hint(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!void {
+    if (args.len == 0) return;
+    var cols: std.ArrayList(Value) = .empty;
+    if (args[0].kind == .string) {
+        for (args) |a| {
+            if (a.kind != .string) break;
+            const s = value.as_str(&ev.o, a);
+            if (s.len == 0 or std.mem.findScalar(u8, s, '.') != null) return;
+            try cols.append(ev.arena, a);
+        }
+    } else if (args[0].kind == .table) {
+        const n = value.raw_len(&ev.o, args[0].u.t);
+        if (n <= 0 or n > 32) return;
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const v = value.raw_get(&ev.o, args[0].u.t, value.int_value(i));
+            if (v.kind != .string) return;
+            const s = value.as_str(&ev.o, v);
+            if (s.len == 0 or std.mem.findScalar(u8, s, '.') != null) return;
+            try cols.append(ev.arena, v);
+        }
+    } else return;
+    if (cols.items.len == 0) return;
+    const sel = try value.new_table(&ev.o, ev.arena, @intCast(cols.items.len), .array);
+    for (cols.items, 1..) |c, idx| {
+        try value.raw_set(&ev.o, ev.arena, sel, value.int_value(@intCast(idx)), c);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, fields, "select", value.table_value(sel));
+}
+
+fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId) bool {
+    var count: usize = 0;
+    var k = NIL;
+    for (0..32) |_| {
+        const e = value.table_next(&ev.o, spec_t, k) orelse return false;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (e.k.kind != .string or e.v.kind != .string) return false;
+        const expr = std.mem.trim(u8, value.as_str(&ev.o, e.v), " \t");
+        if (std.mem.eql(u8, expr, "count") or std.mem.eql(u8, expr, "count(*)")) {
+            count += 1;
+            continue;
+        }
+        const open_p = std.mem.findScalar(u8, expr, '(') orelse return false;
+        if (expr[expr.len - 1] != ')') return false;
+        const op_s = std.mem.trim(u8, expr[0..open_p], " \t");
+        const col_s = std.mem.trim(u8, expr[open_p + 1 .. expr.len - 1], " \t");
+        if (col_s.len == 0 or std.mem.findScalar(u8, col_s, '.') != null) return false;
+        const PushAgg = enum { count, count_distinct, sum, avg, min, max };
+        if (std.meta.stringToEnum(PushAgg, op_s) == null) return false;
+        count += 1;
+    }
+    return count > 0;
+}
+
+fn try_push_agg(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!bool {
+    const a0 = if (args.len > 0) args[0] else NIL;
+    const a1 = if (args.len > 1) args[1] else NIL;
+    const multi_group = a0.kind == .table and a1.kind == .table;
+    const ungrouped = a0.kind == .table and !multi_group;
+    const group_v = if (ungrouped) NIL else a0;
+    const spec_v = if (ungrouped) a0 else a1;
+    const order_v = if (ungrouped) a1 else (if (args.len > 2) args[2] else NIL);
+
+    if (spec_v.kind != .table) return false;
+    if (!is_pushable_agg_spec(ev, spec_v.u.t)) return false;
+
+    if (group_v.kind == .string) {
+        const gs = value.as_str(&ev.o, group_v);
+        if (gs.len == 0 or std.mem.findScalar(u8, gs, '.') != null) return false;
+    } else if (group_v.kind == .table) {
+        const gn = value.raw_len(&ev.o, group_v.u.t);
+        if (gn <= 0 or gn > 16) return false;
+        var gi: i64 = 1;
+        while (gi <= gn) : (gi += 1) {
+            const gv = value.raw_get(&ev.o, group_v.u.t, value.int_value(gi));
+            if (gv.kind != .string) return false;
+            const gs = value.as_str(&ev.o, gv);
+            if (gs.len == 0 or std.mem.findScalar(u8, gs, '.') != null) return false;
+        }
+    } else if (group_v.kind != .nil) {
+        return false;
+    }
+
+    if (order_v.kind != .nil and order_v.kind != .string) return false;
+
+    if (group_v.kind != .nil) {
+        const gcopy = if (group_v.kind == .table) blk: {
+            const sub = try value.new_table(&ev.o, ev.arena, 0, .array);
+            try deep_copy_into(ev, sub, group_v.u.t, 0);
+            break :blk value.table_value(sub);
+        } else group_v;
+        try value.raw_set_str(&ev.o, ev.arena, fields, "group", gcopy);
+    }
+    const scopy = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try deep_copy_into(ev, scopy, spec_v.u.t, 0);
+    try value.raw_set_str(&ev.o, ev.arena, fields, "agg", value.table_value(scopy));
+    if (order_v.kind == .string) {
+        try value.raw_set_str(&ev.o, ev.arena, fields, "order", order_v);
+    }
+    return true;
+}
+
+fn ensure_tabular_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
+    if (value.raw_get_str(&ev.o, tbl, "rows").kind == .nil) {
+        const empty = try value.new_table(&ev.o, ev.arena, 0, .array);
+        try value.raw_set_str(&ev.o, ev.arena, tbl, "rows", value.table_value(empty));
+    }
+    if (value.raw_get_str(&ev.o, tbl, "count").kind == .nil) {
+        const rows = value.raw_get_str(&ev.o, tbl, "rows");
+        const n: i64 = if (rows.kind == .table) value.raw_len(&ev.o, rows.u.t) else 0;
+        try value.raw_set_str(&ev.o, ev.arena, tbl, "count", value.int_value(n));
+    }
+    if (value.raw_get_str(&ev.o, tbl, "total").kind == .nil) {
+        try value.raw_set_str(&ev.o, ev.arena, tbl, "total", value.raw_get_str(&ev.o, tbl, "count"));
+    }
+    if (value.raw_get_str(&ev.o, tbl, "more").kind == .nil) {
+        try value.raw_set_str(&ev.o, ev.arena, tbl, "more", value.bool_value(false));
+    }
+}
+
+fn rows_of(ev: *const Eval, decoded: Value) ?TableId {
+    if (decoded.kind != .table) return null;
+    const r = value.raw_get_str(&ev.o, decoded.u.t, "rows");
+    if (r.kind == .table) return r.u.t;
+    return null;
+}
+
+fn adapt_result(ev: *Eval, decoded: Value, mode: AdaptMode) LuaFailure!Value {
+    switch (mode) {
+        .raw_source => return decoded,
+        .rows_list, .agg_rows => {
+            if (rows_of(ev, decoded)) |rt| return value.table_value(rt);
+            return value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array));
+        },
+        .pluck => |col| {
+            const out = try value.new_table(&ev.o, ev.arena, 0, .array);
+            const rt = rows_of(ev, decoded) orelse return value.table_value(out);
+            const n = value.raw_len(&ev.o, rt);
+            var out_i: i64 = 1;
+            var i: i64 = 1;
+            while (i <= n) : (i += 1) {
+                const row = value.raw_get(&ev.o, rt, value.int_value(i));
+                if (row.kind != .table) continue;
+                const v = value.raw_get_str(&ev.o, row.u.t, col);
+                if (v.kind == .nil) continue;
+                try value.raw_set(&ev.o, ev.arena, out, value.int_value(out_i), v);
+                out_i += 1;
+            }
+            return value.table_value(out);
+        },
+        .top_pairs => |col| {
+            const out = try value.new_table(&ev.o, ev.arena, 0, .array);
+            const rt = rows_of(ev, decoded) orelse return value.table_value(out);
+            const n = value.raw_len(&ev.o, rt);
+            var out_i: i64 = 1;
+            var i: i64 = 1;
+            while (i <= n) : (i += 1) {
+                const row = value.raw_get(&ev.o, rt, value.int_value(i));
+                if (row.kind != .table) continue;
+                const pair = try value.new_table(&ev.o, ev.arena, 2, .object);
+                try value.raw_set_str(&ev.o, ev.arena, pair, "key", value.raw_get_str(&ev.o, row.u.t, col));
+                try value.raw_set_str(&ev.o, ev.arena, pair, "count", value.raw_get_str(&ev.o, row.u.t, "count"));
+                try value.raw_set(&ev.o, ev.arena, out, value.int_value(out_i), value.table_value(pair));
+                out_i += 1;
+            }
+            return value.table_value(out);
+        },
+        .scalar_count => {
+            const rt = rows_of(ev, decoded) orelse return value.int_value(0);
+            const row = value.raw_get(&ev.o, rt, value.int_value(1));
+            if (row.kind != .table) return value.int_value(0);
+            const cv = value.raw_get_str(&ev.o, row.u.t, "c");
+            return if (cv.kind == .int or cv.kind == .float) cv else value.int_value(0);
+        },
+        .scalar_sum => {
+            const rt = rows_of(ev, decoded) orelse return value.int_value(0);
+            const row = value.raw_get(&ev.o, rt, value.int_value(1));
+            if (row.kind != .table) return value.int_value(0);
+            const sv = value.raw_get_str(&ev.o, row.u.t, "s");
+            return if (sv.kind == .int or sv.kind == .float) sv else value.int_value(0);
+        },
+        .first_row => {
+            const rt = rows_of(ev, decoded) orelse return NIL;
+            return value.raw_get(&ev.o, rt, value.int_value(1));
+        },
+        .any_bool => {
+            const rt = rows_of(ev, decoded) orelse return value.bool_value(false);
+            return value.bool_value(value.raw_len(&ev.o, rt) > 0);
+        },
+        .none_bool => {
+            const rt = rows_of(ev, decoded) orelse return value.bool_value(true);
+            return value.bool_value(value.raw_len(&ev.o, rt) == 0);
+        },
+    }
+}
+
+fn run_post_step(ev: *Eval, recv: Value, method_name: []const u8, args: []const Value) LuaFailure!Value {
+    const fn_val = value.raw_get_str(&ev.o, ev.globals, method_name);
+    if (fn_val.kind != .function) return recv;
+    const call_args = try ev.arena.alloc(Value, 1 + args.len);
+    call_args[0] = recv;
+    for (args, 0..) |a, i| call_args[1 + i] = a;
+    const res = try eval.call_value(ev, fn_val, call_args);
+    return if (res.len > 0) res[0] else NIL;
+}
+
+fn swap_table_into(ev: *Eval, dst: TableId, src: TableId) void {
+    const di = @backingInt(dst);
+    const si = @backingInt(src);
+    if (di == si) {
+        ev.o.tables.items(.lazy_plan)[di] = 0;
+        return;
+    }
+    ev.o.tables.items(.arr)[di] = ev.o.tables.items(.arr)[si];
+    ev.o.tables.items(.keys)[di] = ev.o.tables.items(.keys)[si];
+    ev.o.tables.items(.vals)[di] = ev.o.tables.items(.vals)[si];
+    ev.o.tables.items(.index)[di] = ev.o.tables.items(.index)[si];
+    ev.o.tables.items(.meta)[di] = ev.o.tables.items(.meta)[si];
+    ev.o.tables.items(.result)[di] = ev.o.tables.items(.result)[si];
+    ev.o.tables.items(.mt)[di] = ev.o.tables.items(.mt)[si];
+    ev.o.tables.items(.text_key)[di] = ev.o.tables.items(.text_key)[si];
+    ev.o.tables.items(.handle)[di] = ev.o.tables.items(.handle)[si];
+    ev.o.tables.items(.lazy_plan)[di] = 0;
+
+    ev.o.tables.items(.arr)[si] = .empty;
+    ev.o.tables.items(.keys)[si] = .empty;
+    ev.o.tables.items(.vals)[si] = .empty;
+    ev.o.tables.items(.index)[si] = .empty;
+    ev.o.tables.items(.lazy_plan)[si] = 0;
+}
+
+fn split_batch_texts(arena: Allocator, full_text: []const u8, count: usize) Allocator.Error![][]const u8 {
+    const out = try arena.alloc([]const u8, count);
+    @memset(out, "");
+    var pos: usize = 0;
+    for (0..count) |i| {
+        const hdr = try std.fmt.allocPrint(arena, "=== q{d} ===\n", .{i + 1});
+        const start_hdr = std.mem.findPos(u8, full_text, pos, hdr) orelse break;
+        const body_start = start_hdr + hdr.len;
+        const body_end = if (i + 1 < count) blk: {
+            const next_hdr = try std.fmt.allocPrint(arena, "\n=== q{d} ===\n", .{i + 2});
+            break :blk std.mem.findPos(u8, full_text, body_start, next_hdr) orelse full_text.len;
+        } else full_text.len;
+        out[i] = full_text[body_start..body_end];
+        pos = body_end;
+    }
+    return out;
+}

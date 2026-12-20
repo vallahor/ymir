@@ -374,7 +374,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "lines",
         "return read{path=\"run.log\"}.lines:flat_map(function(l, i) if l:contains(\"ERR\") then return i .. \":\" .. l end end)",
     },
-    .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
+    .{ "re", "local m = re.match(line, [=[fn (\\w+)]=]); if m then print(m) end" },
     .{
         "db",
         "text(db{target=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})",
@@ -507,7 +507,7 @@ const LUA_LINE =
     "(NEVER Lua %w in RE2): re.match(s,pat,init?,flags?) -> match|cap1,cap2... (captures directly); " ++
     "re.find(s,pat,init?,flags?) -> start,end,caps... (byte positions FIRST, not captures!); " ++
     "re.find_all(s,pat,flags?) -> str/cap1 or caps[] if >=2 groups, 0 hits->{}; " ++
-    "re.gsub(s,pat,repl,n?,flags?) with $1/$2. " ++
+    "re.gsub(s,pat,repl,n?,flags?) (repl: %0-%9 str, table, or fn). " ++
     "string.* and count(s,pat) use Lua % patterns (literal: s:find(x,1,true), count(s,lit,true)). " ++
     "Full regex: help{load=\"regex\"}.";
 /// Unified code query contract; DB/SQLite/session/scope details live behind help{db=...}.
@@ -521,10 +521,10 @@ const CORE_QUERY =
     "select={\"col\",...} (REPLACES defaults); group=\"col\"|{\"c1\",\"c2\"}; " ++
     "agg={calls=\"count\",files=\"count_distinct(path)\"}; order=\"col\"|\"-col\"; " ++
     "limit=N (<=1024; grep<=2000); offset=N; schema=true; full=true.\n" ++
-    "  Prefer server group/agg over client :agg() on >1024-row repos: files/symbols/grep ALWAYS " ++
-    "include r.totals={rows,files} across all matches (pre-group when grouped). agg without group returns 1 summary row.\n" ++
+    "  Prefer server group/agg or lazy :agg() on >1024-row repos: files/symbols/grep ALWAYS " ++
+    "include r.totals={rows,files,groups?} across all post-where matches (pre-group/limit; groups=distinct groups). agg without group returns 1 summary row.\n" ++
     "Result Pipes (chain on any query/search/edit result; 0-hit is safe no-op; spans ALL matched files):\n" ++
-    "  r:next() -> next page | r:all(max_pages?=8) -> plain row list (keep r.totals on r before :all())\n" ++
+    "  r:next() -> next page | r:all(max_pages?=32) -> full rows (also drains grep{}; omits limit -> up to 4096 rows in Lua while .text stays compact)\n" ++
     "  r:read(opts?) -> read matched files (lines/tail) | r:edit(opts) -> bulk edit ONLY matched files\n" ++
     "  r:rename(new_name, opts?) -> AST-safe code rename on symbols{kind=\"refs\"} (opts: {dry?,max_files?,expect?}; returns edit receipt)\n" ++
     "  e:check() -> checks e.changed_paths (no-op if 0 written or dry)\n" ++
@@ -535,10 +535,11 @@ const CORE_QUERY =
     "DEFAULT for ALL code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; " ++
     "match=\"a|b\"; body=true adds N#tag .text AND raw d.body; context=N (0..10 N#tag lines). " ++
     "Return directly for N#tag edits.\n" ++
-    "  defs:{path,line,end_line,name,kind,enclosing} (top-level enclosing=\"\"; omit name/match for outline; " ++
-    "kind=\"fn\"->function+method) | calls:{path,line,callee,receiver,leaf,enclosing,text} " ++
-    "(e.g. titan.ui.label->receiver=\"titan.ui\",leaf=\"label\") | callers:{path,line,enclosing,callee,snippet} " ++
-    "| refs:{path,line,name,enclosing,kind,text} | imports:{path,line,target,alias,kind,resolved_path}.\n" ++
+    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; omit name/match for outline; " ++
+    "where={kind=\"fn\"}->function+method) | calls:{path,line,callee,receiver,leaf,resolved_callee,in_test,enclosing,text} " ++
+    "(e.g. titan.ui.label->receiver=\"titan.ui\",leaf=\"label\"; resolved_callee expands local aliases & works in where/group/:filter) | " ++
+    "callers:{path,line,enclosing,callee,in_test,snippet} | refs:{path,line,name,enclosing,kind,text} | " ++
+    "imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, of?, ...QueryOpts} -> " ++
     "{rows,count,more,qid?,columns?,text}: from= (sessions, runs, reports, handoffs, plans, backlog, " ++
     "lessons, commits, procs) takes NO target=; call help{db=...} or db{target=...,schema=true} / " ++
@@ -590,18 +591,21 @@ const DIRECT_SHAPE =
     "full card: help{load=\"data\"}). Always chain `:` methods (auto-unwraps .rows/.items/.lines/" ++
     ".entries/strings; `:method()` never collides with non-function fields like `.count`). " ++
     "k_or_fn = \"field\" | \"a.b\" | fn(x, i).\n" ++
-    "  :filter(pred) (pred: {k=v} | {k={op=v}} | bare {op=v} on strings | fn(x,i)) | :map(k_or_fn) (skips nil)\n" ++
-    "  :flat_map(k_or_fn?) (splices arrays; keeps non-empty dicts/scalars; skips nil/{}/try-fail)\n" ++
-    "  :each(fn) (side-effects fn(x,i), returns self) | :reduce(init, fn) (fn(acc,x,i)->next_acc; replaces stateful loops)\n" ++
+    "  Lazy pushdown & shared scan: files{}/symbols{} are lazy & statically schema-checked -- chaining :filter/:reject/:sort_by/:take/:drop/:pick/:map/:agg/:top/:count/:sum/:first/:any/:none/:min_by/:max_by pushes down natively and shares 1 disk/AST scan across queries in `return {...}` (where=/agg= params also work).\n" ++
+    "  :filter(pred) | :reject(pred) (pred: {k=v} | {k={op=v}} | bare {op=v} on strings | fn(x,i); ops: ne,gt,ge,lt,le,between,null,in/one_of,not_in,contains,icontains,prefix,suffix,match; str ops take str|list) | :map(k_or_fn) (skips nil)\n" ++
+    "  :flat_map(k_or_fn?) (splices arrays; keeps non-empty dicts/scalars; skips nil/{}/try-fail) | :compact() (drops nil/\"\"/try-fail)\n" ++
+    "  :each(fn) (side-effects fn(x,i), returns self) | :reduce(init, fn) (fn(acc,x,i)->next_acc) | :pipe(fn, ...) (inline fn(xs,...))\n" ++
     "  :partition(pred?) -> {ok,err} (no pred: ok==false -> err) | :or_else(fb|fn) | :pick({\"a\",\"b\"}) (strict)\n" ++
-    "  :sort_by(k_or_fn?, \"-col\"|\"asc\"|\"desc\"?) (leading \"-\" always desc) | :first(pred?) | :take(n|-n, start?)\n" ++
+    "  :sort_by(k_or_fn?, \"-col\"|\"asc\"|\"desc\"?) (leading \"-\" always desc) | :first(pred?) | :last(pred?) | :min_by(k) | :max_by(k)\n" ++
+    "  :take(n|-n, start?) | :drop(n|-n) | :reverse() | :chunk(n) | :zip(ys) | :any(pred?) | :every(pred) | :none(pred?)\n" ++
     "  :slice(first, last) -> 1-based inclusive lines joined by \"\\n\" (read{}, line lists, strings; respects r.first; clamps, disjoint -> \"\")\n" ++
-    "  :count(pred?) (page rows on query result; repo total is r.totals.rows/r.total) | :uniq(k?) | :sum(k_or_fn?) (empty -> 0)\n" ++
+    "  :count(pred?) (pushed down on lazy files/symbols; page rows on materialized result, repo total is r.totals.rows/r.total) | :uniq(k?) | :sum(k_or_fn?) (empty -> 0)\n" ++
     "  :top(n?) | :top(k_or_fn, n?=15) -> {{key,count}} desc (alias :count_by) | :contains(v) (list: exact elem; str: substr)\n" ++
-    "  :agg(group_k?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?) -> list (ungrouped `:agg(spec)` -> 1-row list; `count_if(f)` counts truthy f; optional order=\"-col\")\n" ++
+    "  :agg(group?, {col=\"count\"|\"count_if(f|f=='v'|f!='v'|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?) -> list (group: \"col\"|{\"c1\",\"c2\"}|fn; ungrouped `:agg(spec)` -> 1-row list; optional order=\"-col\")\n" ++
+    "  :join_by(ys, lk, rk?) | :left_join(ys, lk, rk?) | :semi_join(ys, lk?, rk?) | :anti_join(ys, lk?, rk?) (O(N+M) hash joins; semi/anti also take scalar lists)\n" ++
     "  :group_by(k) | :index_by(k, val_k_or_fn?) | :stats(k?) | :entries() -> {{key,value}} | keys(t) | values(t) | :split(sep?) | :join(sep?)\n" ++
     "  union(a, b, ...) -> flat spliced list (auto-unwraps results, skips nil/{}/try-fail)\n" ++
-    "  Strings: :filter/:map/:flat_map/:take/:slice/:split/:count/:trim/:replace/:starts_with/:ends_with/:contains.\n";
+    "  Strings: :filter/:map/:flat_map/:take/:slice/:split/:count/:trim/:replace/:starts_with/:ends_with/:contains (plus :reject/:drop/:first/:last/:any/:every/:none).\n";
 const RECIPE_READS =
     "- Turn 1 discovery (1 parallel call): return { a = read{path=\"named_file\"}, " ++
     "hits = grep{pattern=\"handler|event\", path=\"src/pkg\", body=true}, " ++

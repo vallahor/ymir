@@ -387,18 +387,35 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "no key, group_by(xs) groups by the item." },
     .{ "sort_by", "sort_by(list, key_or_fn?:string|function, order?:\"asc\"|\"desc\"|boolean) " ++
         "-> list: a new list in the order of item[key], fn(item, i) or the item itself; " ++
-        "\"desc\" or true is descending. Numbers come before strings, a nil key is last, equal " ++
-        "keys keep the order of the input." },
+        "leading \"-\" (e.g. \"-calls\") always sorts descending; \"desc\" or true is descending. " ++
+        "Numbers come before strings, a nil key is last, equal keys keep the order of the input." },
     .{ "take", "take(list|str, n:integer, offset?:integer (1)) -> list: first n items/lines " ++
         "starting at offset, or last -n when n < 0. Pure; nil gives {}; tool results unwrap." },
+    .{ "slice", "slice(read_res|list|str, first:integer, last:integer) -> string: 1-based " ++
+        "inclusive line slice joined by \"\\n\" (respects read{}.first; clamps bounds; disjoint " ++
+        "gives \"\"). Pure; nil gives \"\"." },
+    .{ "top", "top(list, key_or_fn?:string|function, n?:integer (15)) | top(list, n?:integer) " ++
+        "-> list of {key, count}: frequency table sorted by count descending (alias of count_by)." },
+    .{ "contains", "contains(list|str, val) -> boolean: exact element membership on a list, or " ++
+        "literal substring check on a string. Pure; nil gives false." },
+    .{ "each", "each(list, fn(item, i)) -> list: runs fn for side effects on each item and " ++
+        "returns the original list/result unchanged. nil gives nil." },
+    .{ "reduce", "reduce(list, init, fn(acc, item, i) -> next_acc) -> acc: folds items into " ++
+        "one accumulated value without loops. Pure; nil/empty gives init." },
+    .{ "agg", "agg(list, group?:string|string[]|function, {col=\"count\"|\"count_if(f)\"|" ++
+        "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, " ++
+        "order?:string) -> list: grouped or 1-row ungrouped (:agg(spec)) aggregation; group " ++
+        "accepts \"col\", {\"c1\",\"c2\"}, or fn(item, i); optional order=\"-col\" sorts." },
+    .{ "union", "union(a, b, ...) -> list: flat spliced list across inputs (auto-unwraps tool " ++
+        "results; skips nil, empty tables, and try() failures with ok == false)." },
     .{ "sum", "sum(list, key_or_fn?:string|function) -> number: sums numbers (or item[key], " ++
         "or fn(item, i)), skipping nil. Pure; nil/empty gives 0; tool results unwrap." },
     .{ "stats", "stats(list, key_or_fn?:string|function) -> {count, sum, min?, max?, avg?}: " ++
         "single-pass numeric summary ({count=0, sum=0} when empty). Pure; tool results unwrap." },
     .{ "first", "first(list, pred?:table|string|function) -> item|nil: first non-nil item, " ++
         "or first item matching pred (same forms as filter). Pure; nil gives nil." },
-    .{ "index_by", "index_by(list, key_or_fn:string|function) -> table: lookup map " ++
-        "{[key] = item} (last wins; nil/NaN keys skipped). Pure; nil gives {}." },
+    .{ "index_by", "index_by(list, key_or_fn:string|function, val_k_or_fn?:string|function) " ++
+        "-> table: lookup map {[key] = item|val} (last wins; nil/NaN keys skipped). Pure; nil gives {}." },
     .{ "partition", "partition(list, pred?:table|string|function) -> {ok=list, err=list}: " ++
         "without pred, splits try(...) failure tables (item.ok == false) into err and everything " ++
         "else into ok; with pred (same forms as filter), splits matches into ok and rest into " ++
@@ -422,6 +439,23 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "join", "join(list, sep?:string (\"\\n\")) -> string: joins string/number items of list " ++
         "(or a tool result's rows, items or lines) with sep, skipping nil items. join(nil) is " ++
         "\"\"." },
+    .{ "reject", "reject(list|str, pred:table|string|function) -> list: inverse of filter — keeps items/lines not matching pred." },
+    .{ "drop", "drop(list|str, n:integer) -> list: drops the first n items (or last |n| when n < 0)." },
+    .{ "last", "last(list, pred?:table|string|function) -> item|nil: last item (or last matching pred), or nil." },
+    .{ "min_by", "min_by(list, key_or_fn:string|function) -> item|nil: item minimizing key_or_fn in O(N)." },
+    .{ "max_by", "max_by(list, key_or_fn:string|function) -> item|nil: item maximizing key_or_fn in O(N)." },
+    .{ "any", "any(list, pred?:table|string|function) -> boolean: true if any item matches pred (omitted: non-empty; short-circuits)." },
+    .{ "every", "every(list, pred:table|string|function) -> boolean: true if every item matches pred (empty: true; short-circuits)." },
+    .{ "none", "none(list, pred?:table|string|function) -> boolean: true if no item matches pred (omitted: empty; short-circuits)." },
+    .{ "reverse", "reverse(list) -> list: returns items in reverse order." },
+    .{ "compact", "compact(list) -> list: drops nil, json.null, empty strings, and try() failure tables {ok=false}." },
+    .{ "chunk", "chunk(list, size:integer) -> list of lists: splits list into batches of at most size items." },
+    .{ "zip", "zip(list1, list2) -> list of {a, b}: pairs items from two lists up to min(#list1, #list2)." },
+    .{ "pipe", "pipe(val, fn:function, ...) -> any: calls fn(val, ...) inline inside a `:` chain." },
+    .{ "join_by", "join_by(left, right, left_key:string|function, right_key?:string|function) -> list: O(N+M) inner hash join merging matching row fields." },
+    .{ "left_join", "left_join(left, right, left_key:string|function, right_key?:string|function) -> list: O(N+M) left outer hash join enriching left rows with matching right fields." },
+    .{ "semi_join", "semi_join(left, right, left_key?:string|function, right_key?:string|function) -> list: keeps left items whose key exists in right (also accepts scalar lists)." },
+    .{ "anti_join", "anti_join(left, right, left_key?:string|function, right_key?:string|function) -> list: keeps left items whose key is absent from right (dead-code/diff; also accepts scalar lists)." },
 
     .{ "parent", "me() -> {id, name, state, kind=\"subagent\", phase, reason, plan, " ++
         "step} of this subagent; " ++
@@ -479,9 +513,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "with N#tag lines), refs (all code identifiers with N#tag lines), imports, calls. Return " ++
         "symbols{} directly (NOT .rows) to print N#tag lines. Columns: " ++
         "defs={path,line,end_line,name,kind,enclosing,signature,text,body?}, " ++
-        "refs={path,line,name,enclosing,kind,text}, callers={path,line,enclosing,callee,snippet}, " ++
-        "imports={path,line,target,alias,kind,resolved_path}, " ++
-        "calls={path,line,callee,enclosing,text} (+ leaf,receiver). " ++
+        "refs={path,line,name,enclosing,kind,text}, callers={path,line,enclosing,callee,in_test,snippet}, " ++
+        "imports={path,line,target,alias,kind,resolved_path,module}, " ++
+        "calls={path,line,callee,receiver,leaf,resolved_callee,in_test,enclosing,text}. " ++
         "Pipe r.qid into read{qid=r.qid} or edit{qid=r.qid, ...}." },
     .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<path.db>\", " ++
         "from?:table|entity|qid, sql?:string, args?:any[], of?:session|run, project?:string, " ++

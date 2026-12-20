@@ -76,6 +76,7 @@ pub fn type_error(
 pub fn check_table(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!TableId {
     const v = arg(args, i);
     if (v.kind != .table) return type_error(ev, args, i, name, "table");
+    try eval.force_if_lazy(ev, v.u.t);
     return v.u.t;
 }
 
@@ -372,7 +373,10 @@ fn lib_rawlen(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const v = arg(args, 0);
     switch (v.kind) {
-        .table => return ret1(ev, value.int_value(value.raw_len(&ev.o, v.u.t))),
+        .table => {
+            try eval.force_if_lazy(ev, v.u.t);
+            return ret1(ev, value.int_value(value.raw_len(&ev.o, v.u.t)));
+        },
         .string => return ret1(ev, value.int_value(v.n)),
         else => return arg_error(ev, 0, "rawlen", "table or string expected"),
     }
@@ -396,6 +400,7 @@ fn lib_next(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_pairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     if (args.len == 0) return arg_error(ev, 0, "pairs", "value expected");
+    if (args[0].kind == .table) try eval.force_if_lazy(ev, args[0].u.t);
     if (try meta.pairs_meta(ev, args[0])) |r| return r;
     return ret3(ev, ev.next_fn, args[0], NIL);
 }

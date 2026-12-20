@@ -77,10 +77,10 @@ Return `symbols{...}` results **directly** (NOT `.rows`) so `body=true`, `caller
 render `N#tag` lines authorized for immediate `edit{}` without a follow-up `read{}`:
 - `name="fn"|{"fn","Type"}` (exact match; `names` also accepted as alias), `match="a|b"` (case-insensitive substring/OR on symbol names), `context=N` (`0..10` surrounding `N#tag` lines for multi-line calls or insertion context)
 - `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text, body?` (omit `name`/`match` for file outline; `body=true` emits `N#tag` bodies)
-- `callers`: call sites (`path, line, enclosing, callee, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
+- `callers`: call sites (`path, line, enclosing, callee, in_test, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
 - `refs`: all code identifiers — defs + imports + calls + uses + interpolated expressions (`path, line, name, enclosing, kind, text`, emits `N#tag` lines)
-- `imports`: `path, line, target, alias, kind, resolved_path`
-- `calls`: `path, line, callee, enclosing, text` (+ derived `leaf`, `receiver`)
+- `imports`: `path, line, target, alias, kind, resolved_path, module`
+- `calls`: `path, line, callee, receiver, leaf, resolved_callee, in_test, enclosing, text`
 
 Signature refactor or fuzzy lookup in 1 call (ready for immediate `edit{}`):
 
@@ -150,8 +150,8 @@ Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
 - For structured text/API extraction & aggregation over code/comments, push down into `grep{}`
   using named captures `(?<k>...)`, `kinds={"code"}`, `exclude="*_test.zig"`, `multiline=true`,
   and `group`/`agg` (auto-extracts all matches/line up to 50k hits) instead of `flat_map` + `re.find_all`.
-- Prefer `:agg(group_k, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"})` or `:top(k?, n?=15)` over manual `:group_by():entries():map()` boilerplate; `:sort_by("-col")` sorts descending.
-- Chain result pipes directly instead of passing `qid=`/`continue=` manually: `r:next()`, `r:all(max_pages?=8)`, `r:read(opts?)`, `r:edit(opts)` (scopes bulk/steps ONLY to matched files), `symbols{kind="refs", name="old"}:rename("new", {max_files=30})`, and `e:check()`.
+- Prefer `:agg(group, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)` (where `group` is `"col"`, `{"c1","c2"}`, or `fn`) or `:top(k?, n?=15)` over manual `:group_by():entries():map()` boilerplate; `:sort_by("-col")` sorts descending.
+- Chain result pipes directly instead of passing `qid=`/`continue=` manually: `r:next()`, `r:all(max_pages?=32)` (drains `files`/`symbols`/`db` and `grep`), `r:read(opts?)`, `r:edit(opts)` (scopes bulk/steps ONLY to matched files), `symbols{kind="refs", name="old"}:rename("new", {max_files=30})`, and `e:check()`. Omitting `limit=` on `grep`/`files`/`symbols` keeps up to 4096 rows in Lua `.rows` while keeping `.text` bounded to the display budget.
 - Use `r:slice(first, last)` (respects `read{}.first`, clamps bounds) and `symbols{body=true}` (`d.body` raw source) instead of `r.lines:take(end-start+1, start):join("\n")`.
 - Combine multiple results cleanly with `union(a, b, ...)`; check exact list membership with `xs:contains(val)` (and trust a passing `tests{packages=...}` run without re-running `names=`).
 - Grouped `files{}` / `symbols{}` / `grep{}` queries automatically include `r.totals = {rows, files}` across all scanned matches (no duplicate 2nd query needed).
@@ -521,7 +521,9 @@ return {saved = #saved, open_items = open_items, write_failed = failed}
 - **Build `argv` from a list (`table.unpack`):** `table.unpack(paths)` avoids manual `for` loops when passing a list of paths to `run{cmd=...}`. In Lua 5.4, `table.unpack` expands all elements **only** in the last table slot.
 - **Concat & dedupe lists:** `({list_a, list_b}):flat_map():uniq()` joins and deduplicates lists without `for`.
 - **2-line `run{}` -> `git{"commit"}` short-circuit:** `run{}` defaults to `expect="ok"`, so a failed check/test run stops the script before `git{"commit", ...}` with no `if r.ok` branch needed. When `check{}` or `tests{}` appear in Core tools (configured or auto-detected zero-config from project markers + `PATH`), prefer them over `run{}` for diagnostics and parsed test failures.
-- **Zero-loop side effects, folding, and key-value maps:** use `:each(fn)` instead of abusing `:map` for side effects, `:reduce(init, fn)` for stateful accumulation/pairing, `:index_by(k, val_k_or_fn?)` for key-value maps, `:agg(spec)` (1-row list) or `:agg(group_k, spec, "-col")` for aggregate+sort in one step, and `re.match(s, pat)` (not `re.find`, which returns byte positions first) for regex captures.
+- **Zero-loop side effects, folding, and key-value maps:** use `:each(fn)` instead of abusing `:map` for side effects, `:reduce(init, fn)` for stateful accumulation/pairing, `:index_by(k, val_k_or_fn?)` for key-value maps, `:agg(spec)` (1-row list) or `:agg("col"|{"c1","c2"}, spec, "-col")` for aggregate+sort in one step, and `re.match(s, pat)` (not `re.find`, which returns byte positions first) for regex captures (`re.gsub` uses `%0-%9`, table, or fn).
+- **Lazy pushdown & shared scan on `files{}`/`symbols{}`:** `files{}` and `symbols{}` return lazy collections that are statically row-schema checked before any I/O. Chain `:filter`/`:reject`/`:sort_by`/`:take`/`:drop`/`:pick`/`:map`/`:agg`/`:top`/`:count`/`:sum`/`:first`/`:any`/`:none`/`:min_by`/`:max_by` freely — the runtime pushes them down natively and merges multiple queries in `return {...}` into one shared disk/AST scan (with strict pre-mutation snapshotting before `edit{}`/`write{}`/`run{}`/`git{}`).
+- **Relational hash joins & FP combinators:** combine multi-source queries in O(N+M) without loops using `:join_by(rhs, lk, rk?)` (inner), `:left_join(rhs, lk, rk?)` (enrich), `:semi_join(rhs, lk?, rk?)` (exists / set intersection), `:anti_join(rhs, lk?, rk?)` (dead code / missing tests / set difference), plus `:reject`, `:any`, `:every`, `:none`, `:min_by`, `:max_by`, `:last`, `:drop`, `:reverse`, `:compact`, `:chunk`, `:zip`, and `:pipe(fn, ...)`. `:filter()` and `:reject()` share full operator parity with `where=` (`icontains`, `between`, `null`, list-OR on string ops).
 - **1-call edit + check + gated tests:** once discovery is done, batch all source + test edits, run `local c = check{paths={...}}`, and if `c.ok` immediately run `tests{packages={...}}` in the same script; stop as soon as tests pass.
 - **String slicing & literal checks:** `s:take(n)` splits a string into a line list; use `s:sub(1, n)` to slice characters before chaining `:replace(...)` or `:trim()`, and use `s:starts_with(p)`, `s:ends_with(p)`, or `s:contains(p)` for literal checks (and `group={"col1","col2"}` or `group="col1,col2"` for multi-column grouping).
 - **Homonym-safe multi-file rename:** query `symbols{kind="defs", ...}` first to exclude unrelated homonyms in other modules, then preview with `edit{paths=..., regex=true, kinds={"code"}, dry=true}`.

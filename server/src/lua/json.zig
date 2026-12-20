@@ -192,6 +192,7 @@ pub fn is_object(o: *const Objects, t: TableId) bool {
 pub fn encode(ev: *Eval, args: []const Value) Error![]const u8 {
     const from_lua = ev.builtin_lua; // error(msg, 2) has no position when a builtin called it
     try eval.check_stop(ev, 0);
+    try eval.force_values_lazy(ev, args);
     var w: Walk = .{ .null_table = ev.json_null, .text_max = text_max(ev) };
     for (args, 0..) |a, i| {
         w.record = i == 0;

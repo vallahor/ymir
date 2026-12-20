@@ -13992,6 +13992,12 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
     try r.go("symbols{path='src', where={kind='fn'}}", o);
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"one_of\":[\"function\",\"method\"]") != null);
+    try r.go("symbols{path='src', where={kind='const'}}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"one_of\":[\"constant\",\"variable\"]") != null);
+    try r.go("symbols{path='src', where={kind='var'}}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"kind\":\"variable\"") != null);
 
     // 6. Positional grep captures serialize as TOON array, not string-keyed "1" object.
     const r_caps = try tree.run(
@@ -14250,6 +14256,10 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
             "bodies: 40 of 45 on page shown (body cap reached; pass offset=52,",
         ) != null,
     );
+    // Programmatic Lua `row.body` is still populated past the 40-body display `.text` cap.
+    try r.go("local s = symbols{path='src', offset=12, body=true}; return s:count(function(d) return type(d.body) == 'string' and #d.body > 0 end)", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("45", std.mem.trim(u8, r.result.text, " \t\r\n"));
 
     try r.go("return symbols{continue='s1-cont', body=true}.text", o);
     errdefer std.debug.print("symbols continue cut err: {s}\n", .{r.result.text});
@@ -14592,4 +14602,225 @@ test "codemode grep: upper(col) grouping, uniq(col)/first(col) agg, multi-key or
     errdefer std.debug.print("uniq agg err: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("a.zig:3=0x1a,0x2b|b.zig:2=0x05,0x2b", r.result.text);
+}
+
+test "codemode: grep working set avoids default display truncation, grep:all() drains, and truncated input warns" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 180 hits exceed the 100/150 display default rows.
+    var lua_src: std.ArrayList(u8) = .empty;
+    for (0..180) |i| {
+        try lua_src.print(arena, "local alias_{d} = vim.api.fn_{d}\n", .{ i, i % 3 });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "init.lua", .data = lua_src.items });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // Compact window sets query_default_rows = 30.
+    const guard = codemode.context_budget.WindowGuard.enter(32_768);
+    defer guard.exit();
+
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.root = root;
+    o.io = io;
+    o.session_store = &store;
+    o.store_allocator = testing.allocator;
+
+    // 1. Omitted limit collects all 180 rows in Lua (more=false) while keeping `.text` capped to 30 rows.
+    try r.go(
+        \\local g = grep{pattern = [=[local alias_\d+ = vim\.api\.\w+]=], glob = "*.lua"}
+        \\return #g.rows .. "|" .. g.count .. "|" .. g.total .. "|" .. g.more .. "|" .. (g.text:contains("shown: 30 of 180"))
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("180|180|180|false|true", r.result.text);
+
+    // 2. Explicit small limit=10 followed by :all() drains all 180 matches via grep:all().
+    try r.go(
+        \\local g = grep{pattern = [=[local alias_\d+ = vim\.api\.\w+]=], glob = "*.lua", limit = 10}
+        \\local full = g:all()
+        \\return g.count .. "|" .. g.more .. "|" .. full.count .. "|" .. full.more
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("10|true|180|false", r.result.text);
+
+    // 3. When an implicit-limit query result is truncated, whole-set helpers (:each on .rows)
+    //    emit a truncated-input footer note, while :take does not.
+    const TruncCoord = struct {
+        fn call(
+            _: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            return .{
+                .text = "summary: defs (2 of 50)\n",
+                .details_json = try a.dupe(
+                    u8,
+                    "{\"from\":\"defs\",\"count\":2,\"total\":50,\"more\":true,\"qid\":\"s1-tr\",\"rows\":[{\"name\":\"a\"},{\"name\":\"b\"}]}",
+                ),
+            };
+        }
+    };
+    var trunc_ctx: u8 = 0;
+    var o2 = o;
+    o2.coordination = .{ .context = &trunc_ctx, .call = TruncCoord.call };
+
+    // Whole-set helper on .rows emits truncated-input footer note.
+    try r.go(
+        \\local s = symbols{path="src"}
+        \\local names = {}
+        \\s.rows:each(function(x) names[#names+1] = x.name end)
+        \\return names:join(",")
+    ,
+        o2,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "a,b") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "note: truncated input: symbols returned 2 of 50 rows (more=true); :each() ran on partial rows") != null);
+
+    // :take(1) does NOT emit a truncated-input warning.
+    try r.go(
+        \\local s = symbols{path="src"}
+        \\return s:take(1)[1].name
+    ,
+        o2,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("a", r.result.text);
+}
+
+test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim, effect barrier, and try" {
+    const LazyCoord = struct {
+        calls: u32 = 0,
+        last_buf: [4096]u8 = undefined,
+        last_len: usize = 0,
+        fail_next: bool = false,
+
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            helper: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            _ = helper;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            const n = @min(args_json.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], args_json[0..n]);
+            self.last_len = n;
+            if (self.fail_next) {
+                self.fail_next = false;
+                return .{ .text = "path does not exist", .details_json = "", .failed = true };
+            }
+            if (std.mem.find(u8, args_json, "\"queries\":[") != null) {
+                return .{
+                    .text = "=== q1 ===\nsummary: q1\n=== q2 ===\nsummary: q2\n",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"queries\":[" ++
+                            "{\"rows\":[{\"n\":5,\"bytes\":100}],\"count\":1,\"total\":1,\"more\":false}," ++
+                            "{\"rows\":[{\"n\":9,\"bytes\":500}],\"count\":1,\"total\":1,\"more\":false}" ++
+                            "]}",
+                    ),
+                };
+            }
+            if (std.mem.find(u8, args_json, "\"c\":\"count\"") != null) {
+                return .{
+                    .text = "summary: agg (1 row)\n",
+                    .details_json = try a.dupe(u8, "{\"rows\":[{\"c\":42}],\"count\":1,\"total\":1,\"more\":false}"),
+                };
+            }
+            return .{
+                .text = "summary: files (2 rows)\n",
+                .details_json = try a.dupe(
+                    u8,
+                    "{\"rows\":[{\"path\":\"a.zig\",\"ext\":\"zig\",\"bytes\":10},{\"path\":\"b.zig\",\"ext\":\"zig\",\"bytes\":20}],\"count\":2,\"total\":2,\"more\":false}",
+                ),
+            };
+        }
+
+        fn last(self: *const @This()) []const u8 {
+            return self.last_buf[0..self.last_len];
+        }
+    };
+
+    var coord: LazyCoord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = LazyCoord.call };
+
+    // 1. Multi-query shared-scan batching + agg/filter pushdown: 2 lazy queries -> 1 batched call!
+    try r.go(
+        \\local f_zig = files{path=".", glob="*.zig"}:filter({ext="zig"}):agg({n="count", bytes="sum(bytes)"})
+        \\local f_all = files{path="."}:agg({n="count", bytes="sum(bytes)"})
+        \\return { zig = f_zig[1].n, all = f_all[1].n }
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), coord.calls);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"queries\":[") != null);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"ext\":\"zig\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"bytes\":\"sum(bytes)\"") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "zig: 5") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "all: 9") != null);
+
+    // 2. Dead-plan elimination + scalar count pushdown: base is never materialized; count pushed to agg!
+    coord.calls = 0;
+    try r.go(
+        \\local base = files{path="."}
+        \\return base:filter({ext="zig"}):count()
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), coord.calls);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"c\":\"count\"") != null);
+    try testing.expectEqualStrings("42", r.result.text);
+
+    // 3. try(expr) forces lazy plans inside the protected region and catches failures cleanly!
+    coord.calls = 0;
+    coord.fail_next = true;
+    try r.go(
+        \\local res = try(files{path="nonexistent"})
+        \\return { ok = res.ok, has_err = res.text:contains("does not exist") }
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), coord.calls);
+    try testing.expect(std.mem.find(u8, r.result.text, "ok: false") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "has_err: true") != null);
+
+    // 4. Effect barrier: mutating write{} forces pending lazy snapshot BEFORE executing!
+    coord.calls = 0;
+    try r.go(
+        \\local snap = files{path="."}
+        \\write{path="out.txt", content="hi"}
+        \\return #snap.rows
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), coord.calls);
+    try testing.expectEqualStrings("2", r.result.text);
 }

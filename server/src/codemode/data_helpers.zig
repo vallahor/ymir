@@ -46,17 +46,21 @@ pub const KEYS_MAX: u32 = 256;
 pub const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "filter",   "map",   "flat_map", "each",     "reduce",  "partition", "or_else", "count",
-    "count_by", "top",   "uniq",     "group_by", "sort_by", "take",      "slice",   "sum",
-    "stats",    "first", "index_by", "contains", "agg",     "union",     "keys",    "values",
-    "entries",  "split", "join",
+    "filter",    "reject",    "map",       "flat_map", "each",     "reduce",  "partition", "or_else",
+    "count",     "count_by",  "top",       "uniq",     "group_by", "sort_by", "take",      "drop",
+    "slice",     "sum",       "stats",     "first",    "last",     "min_by",  "max_by",    "any",
+    "every",     "none",      "reverse",   "compact",  "chunk",    "zip",     "pipe",      "join_by",
+    "left_join", "semi_join", "anti_join", "index_by", "contains", "agg",     "union",     "keys",
+    "values",    "entries",   "split",     "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
-    lib_filter, lib_map,      lib_flat_map, lib_each,    lib_reduce,   lib_partition, lib_or_else,
-    lib_count,  lib_count_by, lib_top,      lib_uniq,    lib_group_by, lib_sort_by,   lib_take,
-    lib_slice,  lib_sum,      lib_stats,    lib_first,   lib_index_by, lib_contains,  lib_agg,
-    lib_union,  lib_keys,     lib_values,   lib_entries, lib_split,    lib_join,
+    lib_filter,    lib_reject,    lib_map,       lib_flat_map, lib_each,     lib_reduce,  lib_partition, lib_or_else,
+    lib_count,     lib_count_by,  lib_top,       lib_uniq,     lib_group_by, lib_sort_by, lib_take,      lib_drop,
+    lib_slice,     lib_sum,       lib_stats,     lib_first,    lib_last,     lib_min_by,  lib_max_by,    lib_any,
+    lib_every,     lib_none,      lib_reverse,   lib_compact,  lib_chunk,    lib_zip,     lib_pipe,      lib_join_by,
+    lib_left_join, lib_semi_join, lib_anti_join, lib_index_by, lib_contains, lib_agg,     lib_union,     lib_keys,
+    lib_values,    lib_entries,   lib_split,     lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -68,9 +72,11 @@ const PATTERN_MAGIC = "^$()%.[]*+-?";
 /// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
 /// `keys`, `values`, `split`, and `union` are globals rather than list methods.
 pub const METHOD_NAMES = [_][]const u8{
-    "filter",   "map",   "flat_map", "each",     "reduce",  "partition", "or_else", "count",
-    "count_by", "top",   "uniq",     "group_by", "sort_by", "take",      "slice",   "sum",
-    "stats",    "first", "index_by", "contains", "agg",     "entries",   "join",
+    "filter",    "reject",    "map",       "flat_map", "each",     "reduce",  "partition", "or_else",
+    "count",     "count_by",  "top",       "uniq",     "group_by", "sort_by", "take",      "drop",
+    "slice",     "sum",       "stats",     "first",    "last",     "min_by",  "max_by",    "any",
+    "every",     "none",      "reverse",   "compact",  "chunk",    "zip",     "pipe",      "join_by",
+    "left_join", "semi_join", "anti_join", "index_by", "contains", "agg",     "entries",   "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -118,6 +124,7 @@ pub fn table_method(ev: *Eval, t: TableId, k: Value) Error!Value {
 
 const NilDataMethod = enum {
     filter,
+    reject,
     map,
     flat_map,
     each,
@@ -130,10 +137,26 @@ const NilDataMethod = enum {
     group_by,
     sort_by,
     take,
+    drop,
     slice,
     sum,
     stats,
     first,
+    last,
+    min_by,
+    max_by,
+    any,
+    every,
+    none,
+    reverse,
+    compact,
+    chunk,
+    zip,
+    pipe,
+    join_by,
+    left_join,
+    semi_join,
+    anti_join,
     index_by,
     agg,
     join,
@@ -143,7 +166,9 @@ const NilDataMethod = enum {
     fn fallback_desc(self: NilDataMethod) []const u8 {
         return switch (self) {
             .count, .sum => "0",
-            .first, .each => "nil",
+            .first, .last, .min_by, .max_by, .each => "nil",
+            .any => "false",
+            .every, .none => "true",
             .reduce => "init",
             .join, .slice => "\"\"",
             .partition => "{ok={},err={}}",
@@ -264,6 +289,7 @@ pub fn nil_method(ev: *Eval, k: Value, site: eval.Site) Error!Value {
 /// The helpers, each with the call form that its argument errors show.
 pub const Helper = enum {
     filter,
+    reject,
     map,
     flat_map,
     each,
@@ -277,10 +303,26 @@ pub const Helper = enum {
     group_by,
     sort_by,
     take,
+    drop,
     slice,
     sum,
     stats,
     first,
+    last,
+    min_by,
+    max_by,
+    any,
+    every,
+    none,
+    reverse,
+    compact,
+    chunk,
+    zip,
+    pipe,
+    join_by,
+    left_join,
+    semi_join,
+    anti_join,
     index_by,
     contains,
     agg,
@@ -294,6 +336,7 @@ pub const Helper = enum {
     pub fn usage(helper: Helper) []const u8 {
         return switch (helper) {
             .filter => "filter(list|str, {k=v|op}|op|\"key\"|fn)",
+            .reject => "reject(list|str, {k=v|op}|op|\"key\"|fn)",
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn?)",
             .each => "each(list, fn)",
@@ -307,13 +350,29 @@ pub const Helper = enum {
             .group_by => "group_by(list, \"key\"|fn?)",
             .sort_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
             .take => "take(list|str, n, offset?)",
+            .drop => "drop(list|str, n)",
             .slice => "slice(read|list|str, first, last?)",
             .sum => "sum(list, \"key\"|fn?)",
             .stats => "stats(list, \"key\"|fn?)",
             .first => "first(list, {k=v|op}|op|\"key\"|fn?)",
+            .last => "last(list, {k=v|op}|op|\"key\"|fn?)",
+            .min_by => "min_by(list, \"key\"|fn)",
+            .max_by => "max_by(list, \"key\"|fn)",
+            .any => "any(list, pred?)",
+            .every => "every(list, pred)",
+            .none => "none(list, pred?)",
+            .reverse => "reverse(list)",
+            .compact => "compact(list)",
+            .chunk => "chunk(list, size)",
+            .zip => "zip(list1, list2)",
+            .pipe => "pipe(val, fn, ...)",
+            .join_by => "join_by(left, right, left_key, right_key?)",
+            .left_join => "left_join(left, right, left_key, right_key?)",
+            .semi_join => "semi_join(left, right, left_key, right_key?)",
+            .anti_join => "anti_join(left, right, left_key, right_key?)",
             .index_by => "index_by(list, \"key\"|fn, \"val\"|fn?)",
             .contains => "contains(list|str, val)",
-            .agg => "agg(list, group_key_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?)",
+            .agg => "agg(list, group_k_or_list_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?)",
             .@"union" => "union(list1, list2, ...)",
             .keys => "keys(tbl)",
             .values => "values(tbl)",
@@ -371,6 +430,7 @@ const ResultField = enum { rows, items, lines, entries };
 /// its rows, items or lines list; if none is a table (e.g. `read{}`/`run{}` where `.lines` is a
 /// line count), splits `.content` or `.text` into lines. Any other table is the list itself.
 pub fn unwrap_result(ev: *Eval, t: TableId) Error!TableId {
+    try eval.force_if_lazy(ev, t);
     if (ev.o.tables.items(.meta)[@backingInt(t)] != .text) return t;
     if (value.raw_get(&ev.o, t, value.int_value(1)).kind != .nil) return t;
     var lines_is_count = false;
@@ -582,9 +642,11 @@ pub fn predicate_arg(
 
 /// Filter operators matching `query{where=...}` syntax, usable inside `{k = {op = val}}`
 /// or directly on scalar/string lists (`filter(paths, {contains = "test"})`).
-const FilterOp = enum {
+pub const FilterOp = enum {
     contains,
     not_contains,
+    icontains,
+    not_icontains,
     prefix,
     starts_with,
     not_prefix,
@@ -601,6 +663,8 @@ const FilterOp = enum {
     gt,
     ge,
     gte,
+    between,
+    null,
     in,
     one_of,
     any_of,
@@ -608,9 +672,9 @@ const FilterOp = enum {
 };
 
 const FILTER_OP_LIST =
-    "contains, not_contains, prefix, starts_with, not_prefix, not_starts_with, " ++
-    "suffix, ends_with, not_suffix, not_ends_with, match, " ++
-    "ne, lt, le, lte, gt, ge, gte, in, one_of, any_of, not_in";
+    "contains, not_contains, icontains, not_icontains, prefix, starts_with, not_prefix, " ++
+    "not_starts_with, suffix, ends_with, not_suffix, not_ends_with, match, " ++
+    "ne, lt, le, lte, gt, ge, gte, between, null, in, one_of, any_of, not_in";
 
 fn is_op_table(ev: *Eval, t: TableId) Error!bool {
     var key = NIL;
@@ -692,18 +756,22 @@ const MatchOp = struct {
 };
 
 pub const CompiledOp = union(enum) {
-    contains: Value,
-    not_contains: Value,
-    prefix: Value,
-    not_prefix: Value,
-    suffix: Value,
-    not_suffix: Value,
+    contains: []const Value,
+    not_contains: []const Value,
+    icontains: []const Value,
+    not_icontains: []const Value,
+    prefix: []const Value,
+    not_prefix: []const Value,
+    suffix: []const Value,
+    not_suffix: []const Value,
     match: MatchOp,
     ne: Value,
     lt: Value,
     le: Value,
     gt: Value,
     ge: Value,
+    between: struct { lo: Value, hi: Value },
+    is_null: bool,
     in: []const Value,
     not_in: []const Value,
 
@@ -773,6 +841,23 @@ fn compile_list_op(ev: *Eval, v: Value, op_name: []const u8) Error![]const Value
     return elems;
 }
 
+fn compile_str_or_list(ev: *Eval, v: Value, op_name: []const u8) Error![]const Value {
+    if (v.kind == .table) return compile_list_op(ev, v, op_name);
+    const one = try ev.arena.alloc(Value, 1);
+    one[0] = v;
+    return one;
+}
+
+fn compile_between_op(ev: *Eval, v: Value) Error!struct { lo: Value, hi: Value } {
+    if (v.kind != .table) return eval.throw_at_caller(ev, "filter: {between = {lo, hi}} expects a 2-element list");
+    const list_n = try table_meta.tlen(ev, v.u.t);
+    if (list_n != 2) return eval.throw_at_caller(ev, "filter: {between = {lo, hi}} expects a 2-element list");
+    return .{
+        .lo = try table_meta.tget(ev, v.u.t, 1),
+        .hi = try table_meta.tget(ev, v.u.t, 2),
+    };
+}
+
 fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
     var ops: std.ArrayList(CompiledOp) = .empty;
     errdefer for (ops.items) |*op| op.deinit();
@@ -784,18 +869,25 @@ fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
         const raw_name = value.as_str(&ev.o, entry.k);
         const op = std.meta.stringToEnum(FilterOp, raw_name).?;
         const compiled: CompiledOp = switch (op) {
-            .contains => .{ .contains = entry.v },
-            .not_contains => .{ .not_contains = entry.v },
-            .prefix, .starts_with => .{ .prefix = entry.v },
-            .not_prefix, .not_starts_with => .{ .not_prefix = entry.v },
-            .suffix, .ends_with => .{ .suffix = entry.v },
-            .not_suffix, .not_ends_with => .{ .not_suffix = entry.v },
+            .contains => .{ .contains = try compile_str_or_list(ev, entry.v, raw_name) },
+            .not_contains => .{ .not_contains = try compile_str_or_list(ev, entry.v, raw_name) },
+            .icontains => .{ .icontains = try compile_str_or_list(ev, entry.v, raw_name) },
+            .not_icontains => .{ .not_icontains = try compile_str_or_list(ev, entry.v, raw_name) },
+            .prefix, .starts_with => .{ .prefix = try compile_str_or_list(ev, entry.v, raw_name) },
+            .not_prefix, .not_starts_with => .{ .not_prefix = try compile_str_or_list(ev, entry.v, raw_name) },
+            .suffix, .ends_with => .{ .suffix = try compile_str_or_list(ev, entry.v, raw_name) },
+            .not_suffix, .not_ends_with => .{ .not_suffix = try compile_str_or_list(ev, entry.v, raw_name) },
             .match => .{ .match = .{ .pat = entry.v } },
             .ne => .{ .ne = entry.v },
             .lt => .{ .lt = entry.v },
             .le, .lte => .{ .le = entry.v },
             .gt => .{ .gt = entry.v },
             .ge, .gte => .{ .ge = entry.v },
+            .between => blk_b: {
+                const pair = try compile_between_op(ev, entry.v);
+                break :blk_b .{ .between = .{ .lo = pair.lo, .hi = pair.hi } };
+            },
+            .null => .{ .is_null = value.truthy(entry.v) },
             .in, .one_of, .any_of => .{ .in = try compile_list_op(ev, entry.v, raw_name) },
             .not_in => .{ .not_in = try compile_list_op(ev, entry.v, raw_name) },
         };
@@ -916,21 +1008,49 @@ inline fn fast_contains(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+inline fn fast_icontains(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    const first_lo = std.ascii.toLower(needle[0]);
+    const limit = haystack.len - needle.len + 1;
+    for (0..limit) |i| {
+        if (std.ascii.toLower(haystack[i]) != first_lo) continue;
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+inline fn any_str_op(
+    ev: *const Eval,
+    s: []const u8,
+    needles: []const Value,
+    comptime mode: enum { contains, icontains, prefix, suffix },
+) bool {
+    for (needles) |v| {
+        if (v.kind != .string) continue;
+        const n = value.as_str(&ev.o, v);
+        const hit = switch (mode) {
+            .contains => fast_contains(s, n),
+            .icontains => fast_icontains(s, n),
+            .prefix => std.mem.startsWith(u8, s, n),
+            .suffix => std.mem.endsWith(u8, s, n),
+        };
+        if (hit) return true;
+    }
+    return false;
+}
+
 fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
     for (ops) |*op| {
         const ok = switch (op.*) {
-            .contains => |v| got.kind == .string and v.kind == .string and
-                fast_contains(value.as_str(&ev.o, got), value.as_str(&ev.o, v)),
-            .not_contains => |v| v.kind == .string and (got.kind != .string or
-                !fast_contains(value.as_str(&ev.o, got), value.as_str(&ev.o, v))),
-            .prefix => |v| got.kind == .string and v.kind == .string and
-                std.mem.startsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v)),
-            .not_prefix => |v| v.kind == .string and (got.kind != .string or
-                !std.mem.startsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v))),
-            .suffix => |v| got.kind == .string and v.kind == .string and
-                std.mem.endsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v)),
-            .not_suffix => |v| v.kind == .string and (got.kind != .string or
-                !std.mem.endsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, v))),
+            .contains => |vs| got.kind == .string and any_str_op(ev, value.as_str(&ev.o, got), vs, .contains),
+            .not_contains => |vs| got.kind != .string or !any_str_op(ev, value.as_str(&ev.o, got), vs, .contains),
+            .icontains => |vs| got.kind == .string and any_str_op(ev, value.as_str(&ev.o, got), vs, .icontains),
+            .not_icontains => |vs| got.kind != .string or !any_str_op(ev, value.as_str(&ev.o, got), vs, .icontains),
+            .prefix => |vs| got.kind == .string and any_str_op(ev, value.as_str(&ev.o, got), vs, .prefix),
+            .not_prefix => |vs| got.kind != .string or !any_str_op(ev, value.as_str(&ev.o, got), vs, .prefix),
+            .suffix => |vs| got.kind == .string and any_str_op(ev, value.as_str(&ev.o, got), vs, .suffix),
+            .not_suffix => |vs| got.kind != .string or !any_str_op(ev, value.as_str(&ev.o, got), vs, .suffix),
             .match => |*m| blk: {
                 if (m.pat.kind != .string) {
                     return eval.throw_at_caller(ev, "filter: {match = ...} expects a string regex");
@@ -943,6 +1063,12 @@ fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
             .le => |v| eval_order(ev, .le, got, v),
             .gt => |v| eval_order(ev, .gt, got, v),
             .ge => |v| eval_order(ev, .ge, got, v),
+            .between => |b| eval_order(ev, .ge, got, b.lo) and eval_order(ev, .le, got, b.hi),
+            .is_null => |want_null| blk: {
+                const is_n = got.kind == .nil or
+                    (got.kind == .table and ev.json_null != .none and got.u.t == ev.json_null);
+                break :blk is_n == want_null;
+            },
             .in => |elems| blk: {
                 for (elems) |elem| {
                     if (value.raw_equal(&ev.o, got, elem)) break :blk true;
@@ -965,23 +1091,24 @@ fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
 pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) Error!bool {
     for (ops) |*op| {
         const ok = switch (op.*) {
-            .contains => |v| v.kind == .string and fast_contains(line, value.as_str(&ev.o, v)),
-            .not_contains => |v| v.kind == .string and
-                !fast_contains(line, value.as_str(&ev.o, v)),
-            .prefix => |v| v.kind == .string and
-                std.mem.startsWith(u8, line, value.as_str(&ev.o, v)),
-            .not_prefix => |v| v.kind == .string and
-                !std.mem.startsWith(u8, line, value.as_str(&ev.o, v)),
-            .suffix => |v| v.kind == .string and
-                std.mem.endsWith(u8, line, value.as_str(&ev.o, v)),
-            .not_suffix => |v| v.kind == .string and
-                !std.mem.endsWith(u8, line, value.as_str(&ev.o, v)),
+            .contains => |vs| any_str_op(ev, line, vs, .contains),
+            .not_contains => |vs| !any_str_op(ev, line, vs, .contains),
+            .icontains => |vs| any_str_op(ev, line, vs, .icontains),
+            .not_icontains => |vs| !any_str_op(ev, line, vs, .icontains),
+            .prefix => |vs| any_str_op(ev, line, vs, .prefix),
+            .not_prefix => |vs| !any_str_op(ev, line, vs, .prefix),
+            .suffix => |vs| any_str_op(ev, line, vs, .suffix),
+            .not_suffix => |vs| !any_str_op(ev, line, vs, .suffix),
             .match => |*m| try eval_compiled_regex(ev, line, m),
             .ne => |v| !(v.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, v))),
             .lt => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) == .lt,
             .le => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) != .gt,
             .gt => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) == .gt,
             .ge => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) != .lt,
+            .between => |b| b.lo.kind == .string and b.hi.kind == .string and
+                std.mem.order(u8, line, value.as_str(&ev.o, b.lo)) != .lt and
+                std.mem.order(u8, line, value.as_str(&ev.o, b.hi)) != .gt,
+            .is_null => |want_null| !want_null,
             .in => |elems| blk: {
                 for (elems) |elem| {
                     if (elem.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, elem))) {
@@ -1746,7 +1873,7 @@ fn lib_keys(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var out = try new_out(ev);
     switch (source.kind) {
         .nil => return ret_out(ev, out),
-        .table => {},
+        .table => try eval.force_if_lazy(ev, source.u.t),
         else => return usage_error(ev, args, 0, .keys, "a table"),
     }
     var entries: std.ArrayList(Entry) = .empty;
@@ -2204,7 +2331,7 @@ fn lib_values(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var out = try new_out(ev);
     switch (source.kind) {
         .nil => return ret_out(ev, out),
-        .table => {},
+        .table => try eval.force_if_lazy(ev, source.u.t),
         else => return usage_error(ev, args, 0, .values, "a table"),
     }
     var entries: std.ArrayList(Entry) = .empty;
@@ -2234,7 +2361,7 @@ fn lib_entries(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var out = try new_out(ev);
     switch (source.kind) {
         .nil => return ret_out(ev, out),
-        .table => {},
+        .table => try eval.force_if_lazy(ev, source.u.t),
         else => return usage_error(ev, args, 0, .entries, "a table"),
     }
     var list: std.ArrayList(Entry) = .empty;
@@ -2294,6 +2421,7 @@ fn lib_slice(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     };
     const first_line = first_v.u.i;
     var base_first: i64 = 1;
+    if (target.kind == .table) try eval.force_if_lazy(ev, target.u.t);
     if (target.kind == .table and ev.o.tables.items(.meta)[@backingInt(target.u.t)] == .text) {
         const rf = value.raw_get_str(&ev.o, target.u.t, "first");
         if (rf.kind == .int and rf.u.i >= 1) base_first = rf.u.i;
@@ -2354,13 +2482,106 @@ fn lib_contains(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 const AggOp = enum { count, count_if, count_distinct, sum, avg, min, max, first };
 
+const CountIfPred = union(enum) {
+    truthy,
+    eq_str: []const u8,
+    ne_str: []const u8,
+    eq_int: i64,
+    ne_int: i64,
+    eq_bool: bool,
+    ne_bool: bool,
+    starts_with: []const u8,
+    ends_with: []const u8,
+    contains: []const u8,
+};
+
 const AggCol = struct {
     out_name: []const u8,
     op: AggOp,
     key: ?Key,
+    count_if_pred: CountIfPred = .truthy,
 };
 
-fn parse_agg_spec_expr(raw: []const u8) ?struct { op: AggOp, field: []const u8 } {
+fn unquote_agg_lit(raw: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, raw, " \t");
+    if (t.len >= 2 and ((t[0] == '\'' and t[t.len - 1] == '\'') or (t[0] == '"' and t[t.len - 1] == '"'))) {
+        return t[1 .. t.len - 1];
+    }
+    return null;
+}
+
+fn is_valid_agg_field(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '.')) return false;
+    }
+    return true;
+}
+
+fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
+    const inner = std.mem.trim(u8, raw_inner, " \t");
+    if (inner.len == 0) return null;
+    if (is_valid_agg_field(inner)) return .{ .field = inner, .pred = .truthy };
+
+    // Method predicates: col:starts_with('p'), col:ends_with('s'), col:contains('x')
+    if (std.mem.findScalar(u8, inner, ':')) |colon| {
+        const col = std.mem.trim(u8, inner[0..colon], " \t");
+        if (!is_valid_agg_field(col)) return null;
+        const rest = std.mem.trim(u8, inner[colon + 1 ..], " \t");
+        const lp = std.mem.findScalar(u8, rest, '(') orelse return null;
+        if (rest[rest.len - 1] != ')') return null;
+        const mname = std.mem.trim(u8, rest[0..lp], " \t");
+        const lit = unquote_agg_lit(rest[lp + 1 .. rest.len - 1]) orelse return null;
+        if (std.mem.eql(u8, mname, "starts_with")) return .{ .field = col, .pred = .{ .starts_with = lit } };
+        if (std.mem.eql(u8, mname, "ends_with")) return .{ .field = col, .pred = .{ .ends_with = lit } };
+        if (std.mem.eql(u8, mname, "contains")) return .{ .field = col, .pred = .{ .contains = lit } };
+        return null;
+    }
+
+    // Comparison predicates: col == lit | col != lit | col ~= lit
+    const op_info: ?struct { pos: usize, neg: bool } = if (std.mem.find(u8, inner, "==")) |p|
+        .{ .pos = p, .neg = false }
+    else if (std.mem.find(u8, inner, "!=")) |p|
+        .{ .pos = p, .neg = true }
+    else if (std.mem.find(u8, inner, "~=")) |p|
+        .{ .pos = p, .neg = true }
+    else
+        null;
+    const oi = op_info orelse return null;
+    const col = std.mem.trim(u8, inner[0..oi.pos], " \t");
+    if (!is_valid_agg_field(col)) return null;
+    const rhs = std.mem.trim(u8, inner[oi.pos + 2 ..], " \t");
+    if (unquote_agg_lit(rhs)) |s| {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_str = s } else .{ .eq_str = s } };
+    }
+    if (std.mem.eql(u8, rhs, "true")) {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_bool = true } else .{ .eq_bool = true } };
+    }
+    if (std.mem.eql(u8, rhs, "false")) {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_bool = false } else .{ .eq_bool = false } };
+    }
+    if (std.fmt.parseInt(i64, rhs, 10)) |n| {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_int = n } else .{ .eq_int = n } };
+    } else |_| {}
+    return null;
+}
+
+fn eval_count_if_pred(ev: *const Eval, v: Value, pred: CountIfPred) bool {
+    return switch (pred) {
+        .truthy => value.truthy(v),
+        .eq_str => |s| v.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, v), s),
+        .ne_str => |s| v.kind != .string or !std.mem.eql(u8, value.as_str(&ev.o, v), s),
+        .eq_int => |n| v.kind == .int and v.u.i == n,
+        .ne_int => |n| v.kind != .int or v.u.i != n,
+        .eq_bool => |b| v.kind == .bool and v.u.b == b,
+        .ne_bool => |b| v.kind != .bool or v.u.b != b,
+        .starts_with => |p| v.kind == .string and std.mem.startsWith(u8, value.as_str(&ev.o, v), p),
+        .ends_with => |s| v.kind == .string and std.mem.endsWith(u8, value.as_str(&ev.o, v), s),
+        .contains => |sub| v.kind == .string and fast_contains(value.as_str(&ev.o, v), sub),
+    };
+}
+
+fn parse_agg_spec_expr(raw: []const u8) ?struct { op: AggOp, field: []const u8, count_if_pred: CountIfPred = .truthy } {
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (std.mem.eql(u8, trimmed, "count") or std.mem.eql(u8, trimmed, "count(*)")) {
         return .{ .op = .count, .field = "" };
@@ -2370,7 +2591,11 @@ fn parse_agg_spec_expr(raw: []const u8) ?struct { op: AggOp, field: []const u8 }
     const op_name = std.mem.trim(u8, trimmed[0..lp], " \t");
     const col_field = std.mem.trim(u8, trimmed[lp + 1 .. trimmed.len - 1], " \t");
     const op = std.meta.stringToEnum(AggOp, op_name) orelse return null;
-    if (op != .count and col_field.len == 0) return null;
+    if (op == .count_if) {
+        const ci = parse_count_if_expr(col_field) orelse return null;
+        return .{ .op = .count_if, .field = ci.field, .count_if_pred = ci.pred };
+    }
+    if (op != .count and !is_valid_agg_field(col_field)) return null;
     return .{ .op = op, .field = col_field };
 }
 
@@ -2399,7 +2624,7 @@ const AggState = struct {
             .count => self.count += 1,
             .count_if => {
                 const v = try field(ev, item, col.key.?);
-                if (value.truthy(v)) self.count += 1;
+                if (eval_count_if_pred(ev, v, col.count_if_pred)) self.count += 1;
             },
             .count_distinct => {
                 const v = try field(ev, item, col.key.?);
@@ -2486,7 +2711,8 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .agg);
-    const ungrouped_shorthand = arg(args, 1).kind == .table;
+    const multi_group = arg(args, 1).kind == .table and arg(args, 2).kind == .table;
+    const ungrouped_shorthand = arg(args, 1).kind == .table and !multi_group;
     const group_v = if (ungrouped_shorthand) NIL else arg(args, 1);
     const spec_idx: usize = if (ungrouped_shorthand) 1 else 2;
     const order_idx: usize = if (ungrouped_shorthand) 2 else 3;
@@ -2506,16 +2732,49 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         }
     }
 
-    const group_col_name: ?[]const u8 = switch (group_v.kind) {
-        .nil => null,
-        .string => try ev.arena.dupe(u8, value.as_str(&ev.o, group_v)),
-        .function => "key",
-        else => return usage_error(ev, args, 1, .agg, "a field name, function, or nil"),
+    const GroupCol = struct {
+        name: []const u8,
+        key: Key,
     };
-    const selector: ?Selector = if (group_v.kind == .nil)
-        null
-    else
-        try selector_arg(ev, args, 1, .agg, false);
+    const GROUP_COLS_MAX: usize = 16;
+    var multi_cols: std.ArrayList(GroupCol) = .empty;
+    var group_col_name: ?[]const u8 = null;
+    var selector: ?Selector = null;
+
+    if (multi_group) {
+        const gt = group_v.u.t;
+        const gn = value.raw_len(&ev.o, gt);
+        if (gn <= 0) {
+            return usage_error(ev, args, 1, .agg, "a non-empty list of group column names like {\"c1\", \"c2\"}");
+        }
+        if (gn > GROUP_COLS_MAX) {
+            return eval.throw_at_caller(ev, "agg: at most 16 group columns");
+        }
+        var gi: i64 = 1;
+        while (gi <= gn) : (gi += 1) {
+            const gv = value.raw_get(&ev.o, gt, value.int_value(gi));
+            if (gv.kind != .string or value.as_str(&ev.o, gv).len == 0) {
+                return usage_error(ev, args, 1, .agg, "a list of non-empty group column name strings");
+            }
+            const cname = try ev.arena.dupe(u8, value.as_str(&ev.o, gv));
+            try multi_cols.append(ev.arena, .{
+                .name = cname,
+                .key = try key_of(ev, .agg, gv),
+            });
+        }
+    } else {
+        group_col_name = switch (group_v.kind) {
+            .nil => null,
+            .string => try ev.arena.dupe(u8, value.as_str(&ev.o, group_v)),
+            .function => "key",
+            else => return usage_error(ev, args, 1, .agg, "a field name, list of field names, function, or nil"),
+        };
+        selector = if (group_v.kind == .nil)
+            null
+        else
+            try selector_arg(ev, args, 1, .agg, false);
+    }
+
     var cols: std.ArrayList(AggCol) = .empty;
     var sk = NIL;
     while (true) {
@@ -2523,7 +2782,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         if (entry.k.kind == .nil) break;
         sk = entry.k;
         if (entry.k.kind != .string or entry.v.kind != .string) {
-            return usage_error(ev, args, 2, .agg, "{col=\"count\"|\"sum(f)\"|...}");
+            return usage_error(ev, args, spec_idx, .agg, "{col=\"count\"|\"sum(f)\"|...}");
         }
         const raw_expr = value.as_str(&ev.o, entry.v);
         const parsed = parse_agg_spec_expr(raw_expr) orelse {
@@ -2534,10 +2793,19 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             try key_of(ev, .agg, try value.str_copy(&ev.o, ev.arena, parsed.field))
         else
             null;
+        const cloned_pred: CountIfPred = switch (parsed.count_if_pred) {
+            .eq_str => |s| .{ .eq_str = try ev.arena.dupe(u8, s) },
+            .ne_str => |s| .{ .ne_str = try ev.arena.dupe(u8, s) },
+            .starts_with => |s| .{ .starts_with = try ev.arena.dupe(u8, s) },
+            .ends_with => |s| .{ .ends_with = try ev.arena.dupe(u8, s) },
+            .contains => |s| .{ .contains = try ev.arena.dupe(u8, s) },
+            else => |other| other,
+        };
         try cols.append(ev.arena, .{
             .out_name = try ev.arena.dupe(u8, value.as_str(&ev.o, entry.k)),
             .op = parsed.op,
             .key = col_key,
+            .count_if_pred = cloned_pred,
         });
     }
     if (cols.items.len == 0) {
@@ -2546,10 +2814,13 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
     const AggBucket = struct {
         key_val: Value,
+        key_vals: []Value = &.{},
         states: []AggState,
     };
     var buckets: std.ArrayList(AggBucket) = .empty;
     var index: std.StringHashMapUnmanaged(usize) = .empty;
+    var composite_buf: std.Io.Writer.Allocating = .init(ev.arena);
+    var cur_vals_buf: [GROUP_COLS_MAX]Value = undefined;
 
     if (list) |l| {
         const has_mt = meta.table_mt(ev, l.t) != .none;
@@ -2558,7 +2829,32 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             try eval.tick(ev, 0);
             const item = try fast_get(ev, l.t, has_mt, i);
             if (item.kind == .nil) continue;
-            const bucket_idx: usize = if (selector) |sel| blk: {
+            const bucket_idx: usize = if (multi_group) blk: {
+                composite_buf.clearRetainingCapacity();
+                const cw = &composite_buf.writer;
+                var skip_row = false;
+                for (multi_cols.items, 0..) |gc, gi| {
+                    const raw_k = try field(ev, item, gc.key);
+                    const key_str_val = (try stringify_group_key(ev, raw_k, "agg", i)) orelse {
+                        skip_row = true;
+                        break;
+                    };
+                    const ks = value.as_str(&ev.o, key_str_val);
+                    cw.print("{d}:{s}|", .{ ks.len, ks }) catch return error.OutOfMemory;
+                    cur_vals_buf[gi] = raw_k;
+                }
+                if (skip_row) continue;
+                const ck = composite_buf.written();
+                if (index.get(ck)) |bi| break :blk bi;
+                const dup_k = try ev.arena.dupe(u8, ck);
+                const key_vals = try ev.arena.dupe(Value, cur_vals_buf[0..multi_cols.items.len]);
+                const states = try ev.arena.alloc(AggState, cols.items.len);
+                @memset(states, .{});
+                const bi = buckets.items.len;
+                try buckets.append(ev.arena, .{ .key_val = NIL, .key_vals = key_vals, .states = states });
+                try index.put(ev.arena, dup_k, bi);
+                break :blk bi;
+            } else if (selector) |sel| blk: {
                 const raw_k = try select(ev, sel, item, i);
                 const key_str_val = (try stringify_group_key(ev, raw_k, "agg", i)) orelse continue;
                 const ks = value.as_str(&ev.o, key_str_val);
@@ -2585,7 +2881,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         }
     }
 
-    if (selector == null and buckets.items.len == 0) {
+    if (!multi_group and selector == null and buckets.items.len == 0) {
         const states = try ev.arena.alloc(AggState, cols.items.len);
         @memset(states, .{});
         try buckets.append(ev.arena, .{ .key_val = NIL, .states = states });
@@ -2594,7 +2890,11 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var out = try new_out_cap(ev, buckets.items.len);
     for (buckets.items) |*b| {
         const row = try value.new_table(&ev.o, ev.arena, 0, .object);
-        if (group_col_name) |gname| {
+        if (multi_group) {
+            for (multi_cols.items, 0..) |gc, gi| {
+                try value.raw_set_str(&ev.o, ev.arena, row, gc.name, b.key_vals[gi]);
+            }
+        } else if (group_col_name) |gname| {
             try value.raw_set_str(&ev.o, ev.arena, row, gname, b.key_val);
         }
         for (cols.items, 0..) |col, ci| {
@@ -2630,6 +2930,7 @@ fn lib_union(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         const v = args[ai];
         if (v.kind == .nil) continue;
         if (v.kind == .table) {
+            try eval.force_if_lazy(ev, v.u.t);
             if (ev.json_null != .none and v.u.t == ev.json_null) continue;
             const ok_v = value.raw_get_str(&ev.o, v.u.t, "ok");
             if (ok_v.kind == .bool and !ok_v.u.b) continue;
@@ -2645,6 +2946,424 @@ fn lib_union(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         }
     }
     return ret_out(ev, out);
+}
+/// reject(list|str, pred): inverse of filter — keeps items/lines that do NOT match `pred`.
+fn lib_reject(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "reject";
+    try eval.check_stop(ev, 0);
+    const source = arg(args, 0);
+    const raw_pred = try predicate_arg(ev, args, 1, .reject, false);
+    if (source.kind == .nil) return ret_out(ev, try new_out(ev));
+    if (source.kind == .string) {
+        var compiled = try compile_predicate(ev, raw_pred);
+        defer compiled.deinit();
+        const raw = try ev.arena.dupe(u8, value.as_str(&ev.o, source));
+        var out = try new_out(ev);
+        if (raw.len == 0) return ret_out(ev, out);
+        var it = std.mem.splitScalar(u8, raw, '\n');
+        var i: i64 = 1;
+        while (it.next()) |line| : (i += 1) {
+            try eval.tick(ev, 0);
+            const item = try value.str_copy(&ev.o, ev.arena, line);
+            if (!try matches_compiled(ev, &compiled, item, i)) try push(ev, &out, name, item);
+        }
+        return ret_out(ev, out);
+    }
+    if (source.kind != .table) return usage_error(ev, args, 0, .reject, "a table or a string");
+    const unwrapped = try unwrap_result(ev, source.u.t);
+    const n = try table_meta.tlen(ev, unwrapped);
+    if (n < 0) return negative_length(ev, 0, .reject);
+    if (n > ITEMS_MAX) return too_many(ev, name, n);
+    var out = try new_out(ev);
+    if (n == 0) return ret_out(ev, out);
+    var compiled = try compile_predicate(ev, raw_pred);
+    defer compiled.deinit();
+    const has_mt = meta.table_mt(ev, unwrapped) != .none;
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, unwrapped, has_mt, i);
+        if (!try matches_compiled(ev, &compiled, item, i)) try push(ev, &out, name, item);
+    }
+    return ret_out(ev, out);
+}
+
+/// any(list, pred?): true iff at least one item matches `pred` (short-circuits; omitted pred = non-empty).
+fn lib_any(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, .any)) orelse return lib.ret1(ev, value.bool_value(false));
+    const raw_pred = try predicate_arg(ev, args, 1, .any, true);
+    if (list.n == 0) return lib.ret1(ev, value.bool_value(false));
+    if (raw_pred == .all) return lib.ret1(ev, value.bool_value(true));
+    var compiled = try compile_predicate(ev, raw_pred);
+    defer compiled.deinit();
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    var i: i64 = 1;
+    while (i <= list.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, list.t, has_mt, i);
+        if (try matches_compiled(ev, &compiled, item, i)) return lib.ret1(ev, value.bool_value(true));
+    }
+    return lib.ret1(ev, value.bool_value(false));
+}
+
+/// every(list, pred): true iff every item matches `pred` (short-circuits; empty list is vacuously true).
+fn lib_every(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, .every)) orelse return lib.ret1(ev, value.bool_value(true));
+    const raw_pred = try predicate_arg(ev, args, 1, .every, false);
+    if (list.n == 0) return lib.ret1(ev, value.bool_value(true));
+    var compiled = try compile_predicate(ev, raw_pred);
+    defer compiled.deinit();
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    var i: i64 = 1;
+    while (i <= list.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, list.t, has_mt, i);
+        if (!try matches_compiled(ev, &compiled, item, i)) return lib.ret1(ev, value.bool_value(false));
+    }
+    return lib.ret1(ev, value.bool_value(true));
+}
+
+/// none(list, pred?): true iff no item matches `pred` (short-circuits; omitted pred = empty).
+fn lib_none(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, .none)) orelse return lib.ret1(ev, value.bool_value(true));
+    const raw_pred = try predicate_arg(ev, args, 1, .none, true);
+    if (list.n == 0) return lib.ret1(ev, value.bool_value(true));
+    if (raw_pred == .all) return lib.ret1(ev, value.bool_value(false));
+    var compiled = try compile_predicate(ev, raw_pred);
+    defer compiled.deinit();
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    var i: i64 = 1;
+    while (i <= list.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, list.t, has_mt, i);
+        if (try matches_compiled(ev, &compiled, item, i)) return lib.ret1(ev, value.bool_value(false));
+    }
+    return lib.ret1(ev, value.bool_value(true));
+}
+
+/// last(list, pred?): last item (or last matching `pred`), or nil if none.
+fn lib_last(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, .last)) orelse return lib.ret1(ev, NIL);
+    const raw_pred = try predicate_arg(ev, args, 1, .last, true);
+    if (list.n == 0) return lib.ret1(ev, NIL);
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    if (raw_pred == .all) return lib.ret1(ev, try fast_get(ev, list.t, has_mt, list.n));
+    var compiled = try compile_predicate(ev, raw_pred);
+    defer compiled.deinit();
+    var i: i64 = list.n;
+    while (i >= 1) : (i -= 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, list.t, has_mt, i);
+        if (try matches_compiled(ev, &compiled, item, i)) return lib.ret1(ev, item);
+    }
+    return lib.ret1(ev, NIL);
+}
+
+fn extreme_by(ev: *Eval, args: []const Value, helper: Helper, pick_max: bool) Error![]const Value {
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, helper)) orelse return lib.ret1(ev, NIL);
+    const selector = try selector_arg(ev, args, 1, helper, false);
+    if (list.n == 0) return lib.ret1(ev, NIL);
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    const ord = Order{ .o = &ev.o, .desc = pick_max };
+    var has_best = false;
+    var best: Entry = undefined;
+    var i: i64 = 1;
+    while (i <= list.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, list.t, has_mt, i);
+        const key = try select(ev, selector, item, i);
+        if (key.kind == .nil) continue;
+        const cand: Entry = .{ .key = key, .item = item, .class = key_class(key) };
+        if (!has_best or entry_less(ord, cand, best)) {
+            best = cand;
+            has_best = true;
+        }
+    }
+    return lib.ret1(ev, if (has_best) best.item else NIL);
+}
+
+fn lib_min_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return extreme_by(ev, args, .min_by, false);
+}
+
+fn lib_max_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return extreme_by(ev, args, .max_by, true);
+}
+
+/// drop(list|str, n): skips first `n` items (or drops last `|n|` when `n < 0`).
+fn lib_drop(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const source = arg(args, 0);
+    const nv = arg(args, 1);
+    if (nv.kind != .int) return usage_error(ev, args, 1, .drop, "an integer");
+    const n_drop = nv.u.i;
+    if (source.kind == .nil) return ret_out(ev, try new_out(ev));
+    const list = (try list_arg(ev, args, 0, .drop)) orelse return ret_out(ev, try new_out(ev));
+    var out = try new_out(ev);
+    if (list.n == 0) return ret_out(ev, out);
+    const start: i64 = if (n_drop >= 0) n_drop +| 1 else 1;
+    const stop: i64 = if (n_drop >= 0) list.n else list.n +| n_drop;
+    if (start > stop or stop < 1) return ret_out(ev, out);
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    var i: i64 = @max(@as(i64, 1), start);
+    while (i <= @min(list.n, stop)) : (i += 1) {
+        try eval.tick(ev, 0);
+        try push(ev, &out, "drop", try fast_get(ev, list.t, has_mt, i));
+    }
+    return ret_out(ev, out);
+}
+
+/// reverse(list): returns items in reverse order.
+fn lib_reverse(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, .reverse)) orelse return ret_out(ev, try new_out(ev));
+    var out = try new_out_cap(ev, @intCast(list.n));
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    var i: i64 = list.n;
+    while (i >= 1) : (i -= 1) {
+        try eval.tick(ev, 0);
+        try push(ev, &out, "reverse", try fast_get(ev, list.t, has_mt, i));
+    }
+    return ret_out(ev, out);
+}
+
+/// compact(list): drops nil, json.null, empty strings "", and failed try() tables `{ok=false}`.
+fn lib_compact(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, .compact)) orelse return ret_out(ev, try new_out(ev));
+    var out = try new_out(ev);
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    var i: i64 = 1;
+    while (i <= list.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, list.t, has_mt, i);
+        if (item.kind == .nil) continue;
+        if (item.kind == .string and item.n == 0) continue;
+        if (item.kind == .table) {
+            if (ev.json_null != .none and item.u.t == ev.json_null) continue;
+            const ok_v = value.raw_get_str(&ev.o, item.u.t, "ok");
+            if (ok_v.kind == .bool and !ok_v.u.b) continue;
+        }
+        try push(ev, &out, "compact", item);
+    }
+    return ret_out(ev, out);
+}
+
+/// chunk(list, size): splits list into sub-lists of at most `size` items.
+fn lib_chunk(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = (try list_arg(ev, args, 0, .chunk)) orelse return ret_out(ev, try new_out(ev));
+    const sz_v = arg(args, 1);
+    if (sz_v.kind != .int or sz_v.u.i < 1) return usage_error(ev, args, 1, .chunk, "a positive integer");
+    const size = sz_v.u.i;
+    var out = try new_out(ev);
+    if (list.n == 0) return ret_out(ev, out);
+    const has_mt = meta.table_mt(ev, list.t) != .none;
+    var i: i64 = 1;
+    while (i <= list.n) {
+        const end = @min(list.n, i +| size -| 1);
+        var grp = try new_out_cap(ev, @intCast(end - i + 1));
+        while (i <= end) : (i += 1) {
+            try eval.tick(ev, 0);
+            try push(ev, &grp, "chunk", try fast_get(ev, list.t, has_mt, i));
+        }
+        try push(ev, &out, "chunk", value.table_value(grp.t));
+    }
+    return ret_out(ev, out);
+}
+
+/// zip(list1, list2): pairs items `{{x1, y1}, ...}` up to `min(#list1, #list2)`.
+fn lib_zip(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const left = (try list_arg(ev, args, 0, .zip)) orelse return ret_out(ev, try new_out(ev));
+    const right = (try list_arg(ev, args, 1, .zip)) orelse return ret_out(ev, try new_out(ev));
+    const n = @min(left.n, right.n);
+    var out = try new_out_cap(ev, @intCast(n));
+    const l_mt = meta.table_mt(ev, left.t) != .none;
+    const r_mt = meta.table_mt(ev, right.t) != .none;
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const pair = try value.new_table(&ev.o, ev.arena, 2, .array);
+        try value.raw_set(&ev.o, ev.arena, pair, value.int_value(1), try fast_get(ev, left.t, l_mt, i));
+        try value.raw_set(&ev.o, ev.arena, pair, value.int_value(2), try fast_get(ev, right.t, r_mt, i));
+        try push(ev, &out, "zip", value.table_value(pair));
+    }
+    return ret_out(ev, out);
+}
+
+/// pipe(val, fn, ...): functional pipeline composition `x:pipe(f, a, b)` == `f(x, a, b)`.
+fn lib_pipe(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const val = arg(args, 0);
+    const func = arg(args, 1);
+    if (func.kind != .function and meta.metamethod(ev, func, .call).kind == .nil) {
+        return usage_error(ev, args, 1, .pipe, "a function");
+    }
+    const extra = if (args.len > 2) args[2..] else &.{};
+    const call_args = try ev.arena.alloc(Value, 1 + extra.len);
+    call_args[0] = val;
+    for (extra, 0..) |a, idx| call_args[1 + idx] = a;
+    return eval.call_value(ev, func, call_args);
+}
+
+const JoinMode = enum { inner, left, semi, anti };
+
+fn join_key_bytes(ev: *Eval, raw: Value, buf: *[value.NUMBER_TEXT_MAX]u8) ?[]const u8 {
+    return switch (raw.kind) {
+        .nil => null,
+        .string => value.as_str(&ev.o, raw),
+        .int => value.int_text(buf, raw.u.i),
+        .float => value.fmt_float(buf, raw.u.f),
+        .bool => if (raw.u.b) "true" else "false",
+        else => null,
+    };
+}
+
+fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value) Error!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    if (left_item.kind == .table) {
+        var k = NIL;
+        for (0..KEYS_MAX + 1) |_| {
+            const e = value.table_next(&ev.o, left_item.u.t, k) orelse break;
+            if (e.k.kind == .nil) break;
+            try value.raw_set(&ev.o, ev.arena, out, e.k, e.v);
+            k = e.k;
+        }
+    }
+    if (right_item.kind == .table) {
+        var k = NIL;
+        for (0..KEYS_MAX + 1) |_| {
+            const e = value.table_next(&ev.o, right_item.u.t, k) orelse break;
+            if (e.k.kind == .nil) break;
+            if (value.raw_get(&ev.o, out, e.k).kind == .nil) {
+                try value.raw_set(&ev.o, ev.arena, out, e.k, e.v);
+            }
+            k = e.k;
+        }
+    }
+    return value.table_value(out);
+}
+
+fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode) Error![]const Value {
+    try eval.check_stop(ev, 0);
+    const left = (try list_arg(ev, args, 0, helper)) orelse return ret_out(ev, try new_out(ev));
+    const right_opt = try list_arg(ev, args, 1, helper);
+    const is_set_mode = mode == .semi or mode == .anti;
+    const has_left_key = arg(args, 2).kind != .nil;
+    const left_sel: ?Selector = if (has_left_key or !is_set_mode)
+        try selector_arg(ev, args, 2, helper, false)
+    else
+        null;
+    const has_right_key = arg(args, 3).kind != .nil;
+    const right_sel: ?Selector = if (has_right_key)
+        try selector_arg(ev, args, 3, helper, false)
+    else
+        left_sel;
+
+    var out = try new_out(ev);
+    if (left.n == 0) return ret_out(ev, out);
+    const l_mt = meta.table_mt(ev, left.t) != .none;
+
+    if (right_opt == null or right_opt.?.n == 0) {
+        if (mode == .left or mode == .anti) {
+            var i: i64 = 1;
+            while (i <= left.n) : (i += 1) {
+                try eval.tick(ev, 0);
+                try push(ev, &out, @tagName(helper), try fast_get(ev, left.t, l_mt, i));
+            }
+        }
+        return ret_out(ev, out);
+    }
+
+    const right = right_opt.?;
+    const r_mt = meta.table_mt(ev, right.t) != .none;
+    var index: std.StringHashMapUnmanaged(std.ArrayList(Value)) = .empty;
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+
+    var ri: i64 = 1;
+    while (ri <= right.n) : (ri += 1) {
+        try eval.tick(ev, 0);
+        const r_item = try fast_get(ev, right.t, r_mt, ri);
+        const r_raw = if (right_sel == null or (is_set_mode and r_item.kind != .table and !has_right_key))
+            r_item
+        else
+            try select(ev, right_sel.?, r_item, ri);
+        const k_slice = join_key_bytes(ev, r_raw, &buf) orelse continue;
+        const owned_k = try ev.arena.dupe(u8, k_slice);
+        const gop = try index.getOrPut(ev.arena, owned_k);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        if (mode == .inner or mode == .left) {
+            try gop.value_ptr.append(ev.arena, r_item);
+        }
+    }
+
+    var li: i64 = 1;
+    while (li <= left.n) : (li += 1) {
+        try eval.tick(ev, 0);
+        const l_item = try fast_get(ev, left.t, l_mt, li);
+        const l_raw = if (left_sel == null or (is_set_mode and l_item.kind != .table))
+            l_item
+        else
+            try select(ev, left_sel.?, l_item, li);
+        const k_slice = join_key_bytes(ev, l_raw, &buf);
+        const matched = if (k_slice) |ks| index.get(ks) else null;
+        switch (mode) {
+            .semi => if (matched != null) try push(ev, &out, @tagName(helper), l_item),
+            .anti => if (matched == null) try push(ev, &out, @tagName(helper), l_item),
+            .inner => if (matched) |matches| {
+                for (matches.items) |r_item| {
+                    try push(ev, &out, @tagName(helper), try merge_row_tables(ev, l_item, r_item));
+                }
+            },
+            .left => if (matched) |matches| {
+                for (matches.items) |r_item| {
+                    try push(ev, &out, @tagName(helper), try merge_row_tables(ev, l_item, r_item));
+                }
+            } else {
+                try push(ev, &out, @tagName(helper), l_item);
+            },
+        }
+    }
+    return ret_out(ev, out);
+}
+
+fn lib_join_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return exec_hash_join(ev, args, .join_by, .inner);
+}
+
+fn lib_left_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return exec_hash_join(ev, args, .left_join, .left);
+}
+
+fn lib_semi_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return exec_hash_join(ev, args, .semi_join, .semi);
+}
+
+fn lib_anti_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return exec_hash_join(ev, args, .anti_join, .anti);
 }
 
 // ---- tests
@@ -3486,8 +4205,82 @@ test "data helpers: each, reduce, index_by value, sort_by -col with order, and a
         \\print(s3:map("k"):join(","))
         \\local u = rows:agg({n = "count", ok_n = "count_if(ok)", tot = "sum(v)"}):first()
         \\print(u.n, u.ok_n, u.tot)
+        \\local mrows = {
+        \\  {canon = "vim.keymap.set", raw = "keymap", path = "a.lua"},
+        \\  {canon = "vim.keymap.set", raw = "keymap", path = "b.lua"},
+        \\  {canon = "vim.keymap.set", raw = "map", path = "a.lua"},
+        \\}
+        \\local mg = mrows:agg({"canon", "raw"}, {calls = "count", files = "count_distinct(path)"}, "-calls")
+        \\print(mg:map(function(x) return x.canon .. "|" .. x.raw .. "=" .. x.calls .. "/" .. x.files end):join(","))
     ,
-        "4 a,b,a,c\n5\n3 10 1\nb=10,a=5,c=1\nb,a,c\nc,a,b\n4 3 16\n",
+        "4 a,b,a,c\n5\n3 10 1\nb=10,a=5,c=1\nb,a,c\nc,a,b\n4 3 16\nvim.keymap.set|keymap=2/2,vim.keymap.set|map=1/1\n",
+    );
+}
+test "data helpers: relational joins, quantifiers, extremes, structural ops, and FilterOp parity" {
+    try expect_output(
+        \\local defs = {
+        \\  {name = "alpha", path = "a.zig", lines = 120},
+        \\  {name = "beta", path = "b.zig", lines = 40},
+        \\  {name = "gamma", path = "c.zig", lines = 300},
+        \\}
+        \\local calls = {
+        \\  {leaf = "alpha", count = 5},
+        \\  {leaf = "gamma", count = 2},
+        \\}
+        \\local dead = defs:anti_join(calls, "name", "leaf"):map("name"):join(",")
+        \\local live = defs:semi_join(calls, "name", "leaf"):map("name"):join(",")
+        \\local inner = defs:join_by(calls, "name", "leaf"):map(function(r) return r.name .. ":" .. r.count end):join(",")
+        \\local left = defs:left_join(calls, "name", "leaf"):map(function(r) return r.name .. ":" .. (r.count or 0) end):join(",")
+        \\local sdiff = ({"a","b","c"}):anti_join({"b"}):join(",")
+        \\local sinter = ({"a","b","c"}):semi_join({"b","c"}):join(",")
+        \\print(dead, live, inner, left, sdiff, sinter)
+        \\print(defs:any({lines = {gt = 200}}), defs:every({lines = {gt = 10}}), defs:none({name = "zzz"}))
+        \\print(defs:min_by("lines").name, defs:max_by("lines").name, defs:last().name)
+        \\print(defs:reject({name = "beta"}):map("name"):join(","))
+        \\print(defs:drop(1):map("name"):join(","), defs:reverse():map("name"):join(","))
+        \\local cmp = ({"x", "", {ok = false}, "y"}):compact():join(",")
+        \\local chk = ({1,2,3,4,5}):chunk(2):map(function(g) return #g end):join(",")
+        \\local zp = ({"a","b"}):zip({1,2,3}):map(function(p) return p[1] .. p[2] end):join(",")
+        \\local pp = defs:pipe(function(xs, mult) return #xs * mult end, 10)
+        \\print(cmp, chk, zp, pp)
+        \\-- FilterOp parity: icontains, between, null, list-OR on contains/prefix
+        \\local items = {
+        \\  {p = "src/Foo.zig", n = 50, tag = "ok"},
+        \\  {p = "vendor/Bar.zig", n = 150},
+        \\  {p = "src/baz.zig", n = 250, tag = "ok"},
+        \\}
+        \\print(items:filter({p = {icontains = "foo"}}):count())
+        \\print(items:filter({n = {between = {40, 160}}}):count())
+        \\print(items:filter({tag = {null = true}}):count())
+        \\print(items:filter({p = {not_prefix = {"vendor/", "tmp/"}}}):count())
+    ,
+        "beta alpha,gamma alpha:5,gamma:2 alpha:5,beta:0,gamma:2 a,c b,c\n" ++
+            "true true true\n" ++
+            "beta gamma gamma\n" ++
+            "alpha,gamma\n" ++
+            "beta,gamma gamma,beta,alpha\n" ++
+            "x,y 2,2,1 a1,b2 30\n" ++
+            "1\n2\n1\n2\n",
+    );
+}
+test "data helpers: agg count_if supports ==, !=, starts_with, ends_with, contains and rejects invalid expr" {
+    try expect_output(
+        \\local imps = {
+        \\  {p = "a.zig", target = "std", ok = true},
+        \\  {p = "a.zig", target = "./foo.zig", ok = false},
+        \\  {p = "a.zig", target = "../bar.zig", ok = true},
+        \\}
+        \\local ia = imps:agg("p", {
+        \\  tot = "count",
+        \\  ok_n = "count_if(ok)",
+        \\  s = "count_if(target == 'std')",
+        \\  non_s = "count_if(target != 'std')",
+        \\  rel = "count_if(target:ends_with('.zig'))",
+        \\  up = "count_if(target:starts_with('..'))",
+        \\}):first()
+        \\print(ia.tot, ia.ok_n, ia.s, ia.non_s, ia.rel, ia.up)
+    ,
+        "3 2 1 2 2 1\n",
     );
 }
 test {

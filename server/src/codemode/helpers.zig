@@ -1865,21 +1865,49 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         }
     }
 }
-/// Expands `where={kind="fn"|"func"}` (and `"fn"` inside `in`/`one_of`/`any_of`) on
-/// `symbols{kind="defs"}` into `{"function", "method"}`.
+const DefKindAlias = enum {
+    @"fn",
+    func,
+    @"const",
+    @"var",
+
+    fn expanded(self: DefKindAlias) []const []const u8 {
+        return switch (self) {
+            .@"fn", .func => &.{ "function", "method" },
+            .@"const" => &.{ "constant", "variable" },
+            .@"var" => &.{"variable"},
+        };
+    }
+};
+
+/// Expands shorthand `where={kind=...}` aliases (`"fn"|"func"` -> `{"function", "method"}`,
+/// `"const"` -> `{"constant", "variable"}`, `"var"` -> `{"variable"}`) on `symbols{kind="defs"}`,
+/// both as scalar strings and inside `in`/`one_of`/`any_of`.
 fn normalize_defs_where_kind(ev: *Eval, t: TableId) LuaFailure!void {
     const where_v = get(ev, t, "where");
     if (where_v.kind != .table) return;
     const kv = get(ev, where_v.u.t, "kind");
     if (kv.kind == .string) {
         const s = value.as_str(&ev.o, kv);
-        if (std.mem.eql(u8, s, "fn") or std.mem.eql(u8, s, "func")) {
-            const arr = try new_list(ev);
-            try value.raw_set(&ev.o, ev.arena, arr, value.int_value(1), try value.str_copy(&ev.o, ev.arena, "function"));
-            try value.raw_set(&ev.o, ev.arena, arr, value.int_value(2), try value.str_copy(&ev.o, ev.arena, "method"));
-            const op = try new_table(ev);
-            try put(ev, op, "one_of", value.table_value(arr));
-            try put(ev, where_v.u.t, "kind", value.table_value(op));
+        if (std.meta.stringToEnum(DefKindAlias, s)) |alias| {
+            const targets = alias.expanded();
+            if (targets.len == 1) {
+                try put(ev, where_v.u.t, "kind", try value.str_copy(&ev.o, ev.arena, targets[0]));
+            } else {
+                const arr = try new_list(ev);
+                for (targets, 1..) |target, idx| {
+                    try value.raw_set(
+                        &ev.o,
+                        ev.arena,
+                        arr,
+                        value.int_value(@intCast(idx)),
+                        try value.str_copy(&ev.o, ev.arena, target),
+                    );
+                }
+                const op = try new_table(ev);
+                try put(ev, op, "one_of", value.table_value(arr));
+                try put(ev, where_v.u.t, "kind", value.table_value(op));
+            }
         }
         return;
     }
@@ -1893,12 +1921,11 @@ fn normalize_defs_where_kind(ev: *Eval, t: TableId) LuaFailure!void {
         var i: i64 = 1;
         while (i <= n) : (i += 1) {
             const item = at(ev, lv.u.t, i);
-            if (item.kind == .string) {
-                const s = value.as_str(&ev.o, item);
-                if (std.mem.eql(u8, s, "fn") or std.mem.eql(u8, s, "func")) {
-                    has_alias = true;
-                    break;
-                }
+            if (item.kind == .string and
+                std.meta.stringToEnum(DefKindAlias, value.as_str(&ev.o, item)) != null)
+            {
+                has_alias = true;
+                break;
             }
         }
         if (!has_alias) continue;
@@ -1908,12 +1935,17 @@ fn normalize_defs_where_kind(ev: *Eval, t: TableId) LuaFailure!void {
         while (i <= n) : (i += 1) {
             const item = at(ev, lv.u.t, i);
             if (item.kind == .string) {
-                const s = value.as_str(&ev.o, item);
-                if (std.mem.eql(u8, s, "fn") or std.mem.eql(u8, s, "func")) {
-                    try value.raw_set(&ev.o, ev.arena, expanded, value.int_value(out_idx), try value.str_copy(&ev.o, ev.arena, "function"));
-                    out_idx += 1;
-                    try value.raw_set(&ev.o, ev.arena, expanded, value.int_value(out_idx), try value.str_copy(&ev.o, ev.arena, "method"));
-                    out_idx += 1;
+                if (std.meta.stringToEnum(DefKindAlias, value.as_str(&ev.o, item))) |alias| {
+                    for (alias.expanded()) |target| {
+                        try value.raw_set(
+                            &ev.o,
+                            ev.arena,
+                            expanded,
+                            value.int_value(out_idx),
+                            try value.str_copy(&ev.o, ev.arena, target),
+                        );
+                        out_idx += 1;
+                    }
                     continue;
                 }
             }
@@ -3519,6 +3551,7 @@ const check_outcome = @import("../checks/outcome.zig");
 /// diagnostics. items: the details' items, else the diagnostic lines of the text. A tool error
 /// is the text with ok false: diagnostics and failed checks do not raise.
 fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
     const c: Call = .of(ev, f);
     try c.tool_for();
     var t = lib.arg(args, 0);
@@ -3633,6 +3666,7 @@ fn check_items_value(ev: *Eval, items: []const check_items.Item) LuaFailure!Valu
 /// tests{packages=, names=, seconds=} or tests('pkg'): the project's tests runner of
 /// checks.json, run by one bash call; its output is parsed here.
 fn lua_tests(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
     return lua_runner(ev, args, f, .tests);
 }
 
@@ -9035,6 +9069,7 @@ fn git_args(
 /// `__call` metamethod on the global `git` table: strips `self` (`args[0]`) and delegates to
 /// `lua_git` (or its `lua_entry` wrapper), keeping `git{...}` 100% backward compatible.
 fn lua_git_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const target = vals[0].u.func;
     const builtin = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(target))];

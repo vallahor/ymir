@@ -33,9 +33,12 @@ const SyntaxKind = file_helpers.Kind;
 const TreeClassifier = unified_edit.TreeClassifier;
 const query_session = @import("../runner/query_session.zig");
 
-/// Maximum results returned in a single unified `grep{}` call.
+/// Maximum results returned in a single explicit-limit unified `grep{}` call.
 pub const MAX_RESULTS_CAP: u32 = 2000;
-/// Maximum results scanned internally when aggregating (`group`/`agg`).
+/// Default Lua `.rows` working-set cap when `limit`/`max` is omitted (`.text` stays bounded to
+/// `context_budget.query_default_rows` and `query_inline_bytes`).
+pub const LUA_DEFAULT_ROWS: u32 = 4096;
+/// Maximum results scanned internally when aggregating (`group`/`agg`) or draining `:all()`.
 pub const AGG_SCAN_CAP: u32 = 50_000;
 /// Maximum `exclude` glob patterns in one request.
 pub const EXCLUDE_MAX: usize = 32;
@@ -198,8 +201,10 @@ pub const GrepRequest = struct {
     multiline: ?bool = null,
     kinds: KindMask = .{},
     exclude: []const []const u8 = &.{},
-    /// Optional internal cap override (used by `group`/`agg` to scan past `MAX_RESULTS_CAP`).
+    /// Optional internal cap override (used by `group`/`agg`/Lua working set to scan past `MAX_RESULTS_CAP`).
     scan_max: ?u32 = null,
+    /// Optional `.text` display row cap (keeps model-visible `.text` lean while `.rows` holds full Lua data).
+    text_max_rows: ?u32 = null,
     /// Resolves the closed `GrepMode` from the request fields.
     pub fn resolve_mode(self: GrepRequest) GrepMode {
         if (self.patterns.len > 0) return if (self.count) .count else .content;
@@ -342,6 +347,8 @@ pub const GrepResult = struct {
     unique_paths: []const []const u8,
     total: u32,
     truncated: bool,
+    /// True only when `.rows` dropped matches (`rows.len() < total`), distinct from `.text` display clipping.
+    rows_truncated: bool = false,
     text: []const u8,
     groups: []const PatternGroup = &.{},
     group_names: regex.GroupNames = @splat(null),
@@ -718,7 +725,7 @@ const LastErrorDetail = struct {
     }
 
     fn set(self: *LastErrorDetail, err: GrepError, target: []const u8, detail: []const u8) void {
-        if (detail.len == 0) {
+        if (detail.len == 0 and !(err == error.MissingPath and target.len > 0)) {
             self.clear();
             return;
         }
@@ -730,6 +737,20 @@ const LastErrorDetail = struct {
         const dlen = @min(detail.len, self.detail_buf.len);
         @memcpy(self.detail_buf[0..dlen], detail[0..dlen]);
         self.detail_len = dlen;
+    }
+
+    const MissingDetail = struct {
+        target: []const u8,
+        detail: []const u8,
+    };
+
+    fn take_missing(self: *LastErrorDetail) ?MissingDetail {
+        if (!self.valid or self.err != error.MissingPath) return null;
+        self.valid = false;
+        return .{
+            .target = self.target_buf[0..self.target_len],
+            .detail = self.detail_buf[0..self.detail_len],
+        };
     }
 
     fn take(self: *LastErrorDetail, err: GrepError, target: []const u8) ?[]const u8 {
@@ -772,7 +793,7 @@ pub fn format_error_with_context(
     err: GrepError,
     target_path: []const u8,
 ) Allocator.Error![]const u8 {
-    if (err == error.MissingPath and !last_error_detail.valid) {
+    if (err == error.MissingPath and (!last_error_detail.valid or last_error_detail.err != error.MissingPath)) {
         const hint = try compute_missing_hint(arena, ctx.io, ctx.root_path, target_path);
         last_error_detail.set(error.MissingPath, target_path, hint);
     }
@@ -799,7 +820,12 @@ pub fn format_error(
 ) Allocator.Error![]const u8 {
     return switch (err) {
         error.MissingPath => blk: {
-            const hint = last_error_detail.take(error.MissingPath, target_path) orelse "";
+            const missing = last_error_detail.take_missing();
+            const reported_path = if (missing) |m|
+                (if (m.target.len > 0) m.target else target_path)
+            else
+                target_path;
+            const hint = if (missing) |m| m.detail else "";
             const next_step = switch (classify_missing_hint(hint)) {
                 .list_query => "pass the existing folder above to grep{pattern=..., path=...} " ++
                     "or run the query above to list it; never guess filenames.",
@@ -811,7 +837,7 @@ pub fn format_error(
             break :blk std.fmt.allocPrint(
                 arena,
                 "Error: path not found: {s}{s}\nNext step: {s}",
-                .{ target_path, hint, next_step },
+                .{ reported_path, hint, next_step },
             );
         },
         error.InvalidEnum => std.fmt.allocPrint(
@@ -930,8 +956,11 @@ pub fn execute(
         @min(cap, AGG_SCAN_CAP)
     else
         resolve_max_rows(mode, req.max);
+    const text_max_rows = if (req.text_max_rows) |cap|
+        @min(cap, max_rows)
+    else
+        max_rows;
     const out_budget = resolve_output_budget(ctx);
-
     // Pre-validate regex before walking so an invalid explicit regex fails fast on empty trees.
     // When `regex` was omitted (implicit default), fall back to literal matching with a note.
     const scratch_gpa = ctx.scratch_gpa orelse arena;
@@ -988,6 +1017,7 @@ pub fn execute(
             mode,
             &regex_cache,
             max_rows,
+            text_max_rows,
             out_budget,
         )
     else blk: {
@@ -996,7 +1026,7 @@ pub fn execute(
         else
             false;
         break :blk switch (mode) {
-            .files => try run_files_mode(arena, candidates, max_rows, out_budget),
+            .files => try run_files_mode(arena, candidates, max_rows, text_max_rows, out_budget),
             .content => content: {
                 const pattern = effective_req.pattern.?;
                 const matcher = try matcher_of(arena, pattern, effective_req.regex);
@@ -1016,6 +1046,7 @@ pub fn execute(
                     ignore_case,
                     &regex_cache,
                     max_rows,
+                    text_max_rows,
                     out_budget,
                 );
                 if (effective_req.regex) {
@@ -1046,6 +1077,7 @@ pub fn execute(
                     effective_req.lines,
                     &regex_cache,
                     max_rows,
+                    text_max_rows,
                     out_budget,
                 );
             },
@@ -1069,6 +1101,7 @@ pub fn execute(
                 mode,
                 &regex_cache,
                 max_rows,
+                text_max_rows,
                 out_budget,
             );
             if (alt_result.total > 0) {
@@ -1194,6 +1227,7 @@ fn run_multi_pattern(
     mode: GrepMode,
     regex_cache: *regex.Cache,
     max_rows: u32,
+    text_max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
     assert(req.patterns.len > 0);
@@ -1206,8 +1240,8 @@ fn run_multi_pattern(
     var out_text: std.ArrayList(u8) = .empty;
     var total_hits: u32 = 0;
     var any_truncated = false;
+    var any_rows_truncated = false;
     const per_budget = @max(out_budget / req.patterns.len, 512);
-
     for (req.patterns, 0..) |pat, idx| {
         const ic = resolve_ignore_case(req.case, pat);
         var sub_req = req;
@@ -1227,6 +1261,7 @@ fn run_multi_pattern(
                 ic,
                 regex_cache,
                 max_rows,
+                text_max_rows,
                 per_budget,
             ),
             .count => try run_count_mode(
@@ -1240,6 +1275,7 @@ fn run_multi_pattern(
                 sub_req.lines,
                 regex_cache,
                 max_rows,
+                text_max_rows,
                 per_budget,
             ),
             .files => unreachable,
@@ -1278,7 +1314,7 @@ fn run_multi_pattern(
         try out_text.appendSlice(arena, group_text);
         total_hits +|= sub.total;
         if (sub.truncated) any_truncated = true;
-
+        if (sub.rows_truncated) any_rows_truncated = true;
         for (sub.unique_paths) |p| {
             const seen = try seen_paths.getOrPut(arena, p);
             if (!seen.found_existing) try unique.append(arena, p);
@@ -1301,6 +1337,7 @@ fn run_multi_pattern(
         .unique_paths = unique.items,
         .total = total_hits,
         .truncated = any_truncated,
+        .rows_truncated = any_rows_truncated,
         .text = out_text.items,
         .groups = groups,
     };
@@ -1355,6 +1392,11 @@ fn resolve_max_rows(mode: GrepMode, requested: ?u32) u32 {
         .files => DEFAULT_MAX_FILES,
         .content, .count => DEFAULT_MAX_CONTENT,
     };
+}
+
+/// Default `.text` preview row cap for `mode` from the active context budget.
+pub fn default_text_rows(mode: GrepMode) u32 {
+    return resolve_max_rows(mode, null);
 }
 
 fn resolve_output_budget(ctx: *const GrepContext) usize {
@@ -1915,6 +1957,7 @@ fn run_files_mode(
     arena: Allocator,
     candidates: []const CandidateFile,
     max_rows: u32,
+    text_max_rows: u32,
     out_budget: usize,
 ) Allocator.Error!GrepResult {
     const total: u32 = @intCast(@min(candidates.len, std.math.maxInt(u32)));
@@ -1933,14 +1976,17 @@ fn run_files_mode(
         paths.appendAssumeCapacity(cand.rel_path);
     }
 
-    var truncated = candidates.len > keep;
-    const text = try format_files_text(arena, paths.items, total, out_budget, &truncated);
+    const rows_truncated = candidates.len > keep;
+    var truncated = rows_truncated;
+    const text_keep = @min(paths.items.len, @as(usize, text_max_rows));
+    const text = try format_files_text(arena, paths.items[0..text_keep], total, out_budget, &truncated);
     return .{
         .mode = .files,
         .rows = .{ .files = rows.items },
         .unique_paths = paths.items,
         .total = total,
         .truncated = truncated,
+        .rows_truncated = rows_truncated,
         .text = text,
     };
 }
@@ -2177,6 +2223,7 @@ fn run_content_mode_parallel(
     ctx_lines: u32,
     line_range: ?LineRange,
     max_rows: u32,
+    text_max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
     const worker_count: usize = @min(PARALLEL_WORKERS_MAX, @max(@as(usize, 2), candidates.len / 8));
@@ -2313,10 +2360,12 @@ fn run_content_mode_parallel(
         }
     }
 
+    const rows_truncated = truncated or rows.items.len < total_hits;
+    const text_keep = @min(rows.items.len, @as(usize, text_max_rows));
     const text = try format_content_text(
         arena,
         pattern,
-        rows.items,
+        rows.items[0..text_keep],
         total_hits,
         unique.items.len,
         ctx_lines,
@@ -2329,6 +2378,7 @@ fn run_content_mode_parallel(
         .unique_paths = unique.items,
         .total = total_hits,
         .truncated = truncated,
+        .rows_truncated = rows_truncated,
         .text = text,
     };
 }
@@ -2344,6 +2394,7 @@ fn run_content_mode(
     ignore_case: bool,
     regex_cache: *regex.Cache,
     max_rows: u32,
+    text_max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
     const pattern = req.pattern.?;
@@ -2360,6 +2411,7 @@ fn run_content_mode(
             ignore_case,
             regex_cache,
             max_rows,
+            text_max_rows,
             out_budget,
         );
     }
@@ -2379,6 +2431,7 @@ fn run_content_mode(
             ctx_lines,
             line_range,
             max_rows,
+            text_max_rows,
             out_budget,
         );
     }
@@ -2587,10 +2640,12 @@ fn run_content_mode(
             }
         }
     }
+    const rows_truncated = truncated or rows.items.len < total_hits;
+    const text_keep = @min(rows.items.len, @as(usize, text_max_rows));
     const text = try format_content_text(
         arena,
         pattern,
-        rows.items,
+        rows.items[0..text_keep],
         total_hits,
         unique.items.len,
         ctx_lines,
@@ -2603,6 +2658,7 @@ fn run_content_mode(
         .unique_paths = unique.items,
         .total = total_hits,
         .truncated = truncated,
+        .rows_truncated = rows_truncated,
         .text = text,
     };
 }
@@ -2730,6 +2786,7 @@ fn run_count_mode_parallel(
     ignore_case: bool,
     line_range: ?LineRange,
     max_rows: u32,
+    text_max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
     const worker_count: usize = @min(PARALLEL_WORKERS_MAX, @max(@as(usize, 2), candidates.len / 8));
@@ -2811,9 +2868,11 @@ fn run_count_mode_parallel(
         }
     }
 
+    const rows_truncated = truncated;
+    const text_keep = @min(rows.items.len, @as(usize, text_max_rows));
     const text = try format_count_text(
         arena,
-        rows.items,
+        rows.items[0..text_keep],
         total_hits,
         unique.items.len,
         out_budget,
@@ -2825,6 +2884,7 @@ fn run_count_mode_parallel(
         .unique_paths = unique.items,
         .total = total_hits,
         .truncated = truncated,
+        .rows_truncated = rows_truncated,
         .text = text,
     };
 }
@@ -2840,6 +2900,7 @@ fn run_count_mode(
     line_range: ?LineRange,
     regex_cache: *regex.Cache,
     max_rows: u32,
+    text_max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
     if (candidates.len >= PARALLEL_FILES_MIN) {
@@ -2853,6 +2914,7 @@ fn run_count_mode(
             ignore_case,
             line_range,
             max_rows,
+            text_max_rows,
             out_budget,
         );
     }
@@ -2926,9 +2988,11 @@ fn run_count_mode(
         }
     }
 
+    const rows_truncated = truncated;
+    const text_keep = @min(rows.items.len, @as(usize, text_max_rows));
     const text = try format_count_text(
         arena,
-        rows.items,
+        rows.items[0..text_keep],
         total_hits,
         unique.items.len,
         out_budget,
@@ -2940,6 +3004,7 @@ fn run_count_mode(
         .unique_paths = unique.items,
         .total = total_hits,
         .truncated = truncated,
+        .rows_truncated = rows_truncated,
         .text = text,
     };
 }
@@ -3556,6 +3621,7 @@ fn run_multiline_mode(
     ignore_case: bool,
     regex_cache: *regex.Cache,
     max_rows: u32,
+    text_max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
     const pattern = req.pattern.?;
@@ -3752,10 +3818,12 @@ fn run_multiline_mode(
         }
     }
 
+    const rows_truncated = truncated or rows.items.len < total_hits;
+    const text_keep = @min(rows.items.len, @as(usize, text_max_rows));
     const text = try format_content_text(
         arena,
         pattern,
-        rows.items,
+        rows.items[0..text_keep],
         total_hits,
         unique.items.len,
         ctx_lines,
@@ -3768,6 +3836,7 @@ fn run_multiline_mode(
         .unique_paths = unique.items,
         .total = total_hits,
         .truncated = truncated,
+        .rows_truncated = rows_truncated,
         .text = text,
     };
 }
@@ -4437,6 +4506,14 @@ test "unified_grep: unconfined paths, invalid enums, and invalid regex" {
     const err_text = try format_error(arena, error.MissingPath, "does_not_exist");
     try testing.expect(std.mem.find(u8, err_text, "Next step:") != null);
 
+    // Multi-path MissingPath reports the actual missing path, not req.paths[0].
+    try testing.expectError(
+        error.MissingPath,
+        execute(arena, &c, .{ .paths = &.{ "ok.txt", "missing_second.txt" } }),
+    );
+    const multi_err = try format_error_with_context(arena, &c, error.MissingPath, "ok.txt");
+    try testing.expect(std.mem.find(u8, multi_err, "missing_second.txt") != null);
+    try testing.expect(std.mem.find(u8, multi_err, "path not found: ok.txt") == null);
     // Invalid regex rejected cleanly.
     try testing.expectError(
         error.InvalidRegex,
@@ -5686,4 +5763,32 @@ test "unified_grep: match_line_rich resets match arena safely across lines" {
     try testing.expectEqual(@as(u32, 8), res.total);
     try testing.expectEqualStrings("alpha", res.rows.content[0].captures[0].?);
     try testing.expectEqualStrings("beta", res.rows.content[1].captures[0].?);
+}
+
+test "unified_grep: text_max_rows caps rendered text while scan_max keeps full Lua rows" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var src: std.ArrayList(u8) = .empty;
+    for (0..25) |i| {
+        try src.print(arena, "const hit_{d} = {d};\n", .{ i, i });
+    }
+    try fx.write("hits.zig", src.items);
+
+    const ctx = fx.ctx();
+    const res = try execute(arena, &ctx, .{
+        .pattern = "hit_\\d+",
+        .scan_max = LUA_DEFAULT_ROWS,
+        .text_max_rows = 5,
+    });
+    try testing.expectEqual(@as(u32, 25), res.total);
+    try testing.expectEqual(@as(usize, 25), res.rows.content.len);
+    try testing.expect(!res.rows_truncated);
+    try testing.expect(res.truncated);
+    try testing.expect(std.mem.find(u8, res.text, "shown: 5 of 25 matches") != null);
 }

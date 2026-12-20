@@ -260,6 +260,13 @@ pub const Eval = struct {
     /// t:k(...) when t[k] is nil or non-callable (no function or `__call`): the embedder's method
     /// of a table (codemode: the list helpers, so {"a"}:map(f) and q:count() work). t.k stays raw.
     on_table_method: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
+    /// Lazy collection forcing hooks (0-overhead when `lazy_plan == 0` / `lazy_pending == 0`).
+    on_force_lazy: ?*const fn (ev: *Eval, target: TableId) Error!void = null,
+    on_force_values: ?*const fn (ev: *Eval, values: []const Value) Error!void = null,
+    on_force_all_lazy: ?*const fn (ev: *Eval) Error!void = null,
+    lazy_created: u32 = 0,
+    lazy_store: ?*anyopaque = null,
+    lazy_pending: u32 = 0,
     /// `nil:k(...)` on a non-global receiver: embedder nil-safe helper method, or nil to throw.
     on_nil_method: ?*const fn (ev: *Eval, k: Value, site: Site) Error!Value = null,
     /// `v:k(...)` on a non-table, non-nil value (e.g. `:or_else()` on strings/numbers/booleans).
@@ -634,6 +641,7 @@ fn make_closure(ev: *Eval, pid: ast.ProtoId) Error!Value {
 pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
     switch (t.kind) {
         .table => {
+            try force_if_lazy(ev, t.u.t);
             if (t.u.t == ev.watch) watched(ev, k);
             const v = value.raw_get(&ev.o, t.u.t, k);
             if (v.kind != .nil) return v;
@@ -685,6 +693,7 @@ fn watched(ev: *Eval, k: Value) void {
 fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
     switch (t.kind) {
         .table => {
+            try force_if_lazy(ev, t.u.t);
             if (t.u.t == ev.watch) watched(ev, value.str_value(key.s));
             const v = value.raw_get_key(&ev.o, t.u.t, key);
             if (v.kind != .nil) return v;
@@ -712,9 +721,41 @@ fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
     }
     return index_error(ev, t, site);
 }
+pub inline fn is_lazy_table(ev: *const Eval, t: TableId) bool {
+    return ev.o.tables.items(.lazy_plan)[@backingInt(t)] != 0;
+}
+
+pub inline fn force_if_lazy(ev: *Eval, t: TableId) Error!void {
+    if (ev.o.tables.items(.lazy_plan)[@backingInt(t)] != 0) {
+        @branchHint(.cold);
+        if (ev.on_force_lazy) |force| try force(ev, t);
+    }
+}
+
+pub inline fn force_value_lazy(ev: *Eval, v: Value) Error!void {
+    if (ev.lazy_pending != 0) {
+        @branchHint(.cold);
+        if (ev.on_force_values) |force_vals| try force_vals(ev, &.{v});
+    }
+}
+
+pub inline fn force_values_lazy(ev: *Eval, vals: []const Value) Error!void {
+    if (ev.lazy_pending != 0) {
+        @branchHint(.cold);
+        if (ev.on_force_values) |force_vals| try force_vals(ev, vals);
+    }
+}
+
+pub inline fn force_all_lazy(ev: *Eval) Error!void {
+    if (ev.lazy_pending != 0) {
+        @branchHint(.cold);
+        if (ev.on_force_all_lazy) |force_all| try force_all(ev);
+    }
+}
 
 /// set_index for a constant string key, hashed once (eval_ast.Code).
 fn set_key(ev: *Eval, t: Value, key: value.StrKey, v: Value, site: Site) Error!void {
+    if (t.kind == .table) try force_if_lazy(ev, t.u.t);
     if (t.kind != .table or ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) {
         @branchHint(.unlikely);
         return meta.newindex_meta(ev, t, value.str_value(key.s), v, site);
@@ -738,6 +779,7 @@ fn index_error(ev: *Eval, t: Value, site: ?Site) Error {
 
 /// t[k] = v with metatables. site null: no node.
 pub fn set_index(ev: *Eval, t: Value, k: Value, v: Value, site: ?Site) Error!void {
+    if (t.kind == .table) try force_if_lazy(ev, t.u.t);
     if (t.kind != .table or ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) {
         @branchHint(.unlikely);
         return meta.newindex_meta(ev, t, k, v, site);
@@ -1145,11 +1187,14 @@ fn concat_text(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error!?Part
         .bool => return .{ .text = if (v.u.b) "true" else "false" },
         .int => return .{ .text = value.int_text(buf, v.u.i) },
         .float => return .{ .text = value.fmt_float(buf, v.u.f) },
-        .table => if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text or
-            meta.has_tostring(ev, v))
-        {
-            const s = try meta.tostring_meta(ev, v);
-            return .{ .str = value.str_of(s), .taint_err = s.taint_err };
+        .table => {
+            try force_if_lazy(ev, v.u.t);
+            if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text or
+                meta.has_tostring(ev, v))
+            {
+                const s = try meta.tostring_meta(ev, v);
+                return .{ .str = value.str_of(s), .taint_err = s.taint_err };
+            }
         },
         else => {},
     }
@@ -1370,6 +1415,7 @@ fn unary_op(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
         .len => switch (x.kind) {
             .string => return value.int_value(x.n),
             .table => {
+                try force_if_lazy(ev, x.u.t);
                 // A text result with a list (pick, query, grep, transcript, read) counts its rows,
                 // items or lines: #read{...} == #r.lines. Plain text without a list gives its
                 // byte length, as r:len() and #r.text do.
@@ -1978,6 +2024,13 @@ fn lookup_method(ev: *Eval, obj: Value, name_idx: u32, site: Site) Error!Value {
             if (m.kind != .nil) return m;
         }
     }
+    if (obj.kind == .table and is_lazy_table(ev, obj.u.t)) {
+        if (ev.on_table_method) |on_method| {
+            const m = try on_method(ev, obj.u.t, value.str_value(k.s));
+            if (m.kind != .nil) return m;
+        }
+        try force_if_lazy(ev, obj.u.t);
+    }
     var v = try index_key(ev, obj, k, site);
     if (obj.kind == .table) {
         const callable = v.kind == .function or meta.metamethod(ev, v, .call).kind != .nil;
@@ -2106,6 +2159,19 @@ fn run_pipe(
 /// No `try_leave` stops the run (`run_ir`).
 const NO_STOP: u32 = std.math.maxInt(u32);
 
+fn run_try_body(
+    ev: *Eval,
+    f: ir.Fn,
+    start: u32,
+    chunk: bool,
+    leave: u32,
+    lazy_mark: u32,
+) Error!?[]const Value {
+    const end = try run_ir(ev, f, start, chunk, leave);
+    if (ev.lazy_created > lazy_mark) try force_all_lazy(ev);
+    return end;
+}
+
 /// `try(expr)` (ir.zig `try_enter` at R[a]): the expression's instructions from `start` to the
 /// `try_leave` at pc `leave` run in the running frame as pcall runs a function. An error closes
 /// the `<close>` values of the calls it left and gives the failure value; the engine's own
@@ -2126,7 +2192,8 @@ fn try_region(ev: *Eval, f: ir.Fn, a: u32, start: u32, leave: u32, chunk: bool) 
     const line = cs.line;
     ev.depth += 1;
     ev.protected += 1;
-    const end = run_ir(ev, f, start, chunk, leave) catch |e| {
+    const lazy_mark = ev.lazy_created;
+    const end = run_try_body(ev, f, start, chunk, leave, lazy_mark) catch |e| {
         ev.protected -= 1;
         ev.depth -= 1;
         // the engine's own limits are not Lua errors
