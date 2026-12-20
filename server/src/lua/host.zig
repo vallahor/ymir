@@ -220,6 +220,7 @@ fn show_encoded(ev: *Eval, v: Value) Error![]const u8 {
         if (e != error.LuaError or ev.unsupported) return e;
         return show_cut(ev, v);
     };
+    if (try show_collapsed_map(ev, v.u.t)) |collapsed| return collapsed;
     if (try @import("toon.zig").show_value(ev, v)) |t| return t;
     return s;
 }
@@ -300,15 +301,9 @@ fn show_sections(ev: *Eval, t: TableId) Error!?[]const u8 {
     }
     assert(count > 0);
 
-    var joined: std.ArrayList(u8) = .empty;
+    var rendered: [SECTIONS_MAX][]const u8 = undefined;
     var number: [value.NUMBER_TEXT_MAX]u8 = undefined;
     for (sections[0..count], 0..) |section, index| {
-        if (index > 0) try joined.appendSlice(ev.arena, "\n\n");
-        if (!list) {
-            try joined.appendSlice(ev.arena, "=== ");
-            try joined.appendSlice(ev.arena, section.key);
-            try joined.appendSlice(ev.arena, " ===\n");
-        }
         const text = switch (section.v.kind) {
             .bool => if (section.v.u.b) "true" else "false",
             .int => value.int_text(&number, section.v.u.i),
@@ -316,7 +311,123 @@ fn show_sections(ev: *Eval, t: TableId) Error!?[]const u8 {
             .table => try show_section_table(ev, section.v),
             else => value.as_str(&ev.o, try meta.tostring_value(ev, section.v)),
         };
-        try joined.appendSlice(ev.arena, text);
+        rendered[index] = if (section.v.kind == .int or section.v.kind == .float)
+            try ev.arena.dupe(u8, text)
+        else
+            text;
+    }
+
+    var emitted: [SECTIONS_MAX]bool = @splat(false);
+    var joined: std.ArrayList(u8) = .empty;
+    var wrote_any = false;
+    for (sections[0..count], 0..) |section, index| {
+        if (emitted[index]) continue;
+        emitted[index] = true;
+        if (wrote_any) try joined.appendSlice(ev.arena, "\n\n");
+        wrote_any = true;
+        const body = rendered[index];
+        if (!list) {
+            try joined.appendSlice(ev.arena, "=== ");
+            try joined.appendSlice(ev.arena, section.key);
+            var dup_count: usize = 0;
+            if (is_collapsible_section(body)) {
+                for (index + 1..count) |j| {
+                    if (emitted[j]) continue;
+                    if (std.mem.eql(u8, rendered[j], body)) {
+                        emitted[j] = true;
+                        dup_count += 1;
+                        try joined.appendSlice(ev.arena, ", ");
+                        try joined.appendSlice(ev.arena, sections[j].key);
+                    }
+                }
+            }
+            if (dup_count > 0) try joined.appendSlice(ev.arena, " (identical)");
+            try joined.appendSlice(ev.arena, " ===\n");
+        }
+        try joined.appendSlice(ev.arena, body);
+    }
+    return joined.items;
+}
+
+/// Multi-line bodies of meaningful size collapse when two keys in the same turn map are identical.
+fn is_collapsible_section(text: []const u8) bool {
+    return text.len >= 40 and std.mem.findScalar(u8, text, '\n') != null;
+}
+
+/// Collapses a plain named map (`show_encoded`) only when 2+ keys render to the exact same
+/// multi-line table body, emitting `=== k1, k2 (identical) ===` once instead of duplicating rows.
+/// Returns null when there are no collapsible duplicates so normal TOON output stays unchanged.
+fn show_collapsed_map(ev: *Eval, t: TableId) Error!?[]const u8 {
+    if (ev.o.tables.items(.meta)[@backingInt(t)] != .none) return null;
+    var sections: [SECTIONS_MAX]Section = undefined;
+    var count: usize = 0;
+    var entries: json.Entries = .{};
+    while (entries.next(&ev.o, t)) |entry| {
+        if (count == SECTIONS_MAX) return null;
+        if (entry.k.kind != .string) return null;
+        if (entry.v.kind == .nil or entry.v.kind == .function or
+            entry.v.kind == .thread or entry.v.kind == .pending) return null;
+        sections[count] = .{ .key = value.as_str(&ev.o, entry.k), .v = entry.v };
+        count += 1;
+    }
+    if (count < 2) return null;
+    std.mem.sort(Section, sections[0..count], {}, Section.before);
+
+    var rendered: [SECTIONS_MAX][]const u8 = undefined;
+    var number: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    for (sections[0..count], 0..) |section, index| {
+        const text = switch (section.v.kind) {
+            .bool => if (section.v.u.b) "true" else "false",
+            .int => try ev.arena.dupe(u8, value.int_text(&number, section.v.u.i)),
+            .float => try ev.arena.dupe(u8, cm_json.json_float_text(&number, section.v.u.f) orelse return null),
+            .table => blk: {
+                const s = try json.encode(ev, &.{section.v});
+                break :blk (try @import("toon.zig").show_value(ev, section.v)) orelse try ev.arena.dupe(u8, s);
+            },
+            else => value.as_str(&ev.o, try meta.tostring_value(ev, section.v)),
+        };
+        rendered[index] = text;
+    }
+
+    var has_dup = false;
+    for (0..count) |i| {
+        if (!is_collapsible_section(rendered[i])) continue;
+        for (i + 1..count) |j| {
+            if (std.mem.eql(u8, rendered[j], rendered[i])) {
+                has_dup = true;
+                break;
+            }
+        }
+        if (has_dup) break;
+    }
+    if (!has_dup) return null;
+
+    var emitted: [SECTIONS_MAX]bool = @splat(false);
+    var joined: std.ArrayList(u8) = .empty;
+    var wrote_any = false;
+    for (sections[0..count], 0..) |section, index| {
+        if (emitted[index]) continue;
+        emitted[index] = true;
+        if (wrote_any) try joined.appendSlice(ev.arena, "\n\n");
+        wrote_any = true;
+        const body = rendered[index];
+        try joined.appendSlice(ev.arena, "=== ");
+        try joined.appendSlice(ev.arena, section.key);
+        var dup_count: usize = 0;
+        if (is_collapsible_section(body)) {
+            for (index + 1..count) |j| {
+                if (emitted[j]) continue;
+                if (std.mem.eql(u8, rendered[j], body)) {
+                    emitted[j] = true;
+                    dup_count += 1;
+                    try joined.appendSlice(ev.arena, ", ");
+                    try joined.appendSlice(ev.arena, sections[j].key);
+                }
+            }
+        }
+        if (dup_count > 0) try joined.appendSlice(ev.arena, " (identical)");
+        try joined.appendSlice(ev.arena, " ===\n");
+        try joined.appendSlice(ev.arena, body);
     }
     return joined.items;
 }
@@ -331,7 +442,12 @@ fn show_section_table(ev: *Eval, v: Value) Error![]const u8 {
         try meta.tostring_value(ev, v),
     );
     if (meta.has_tostring(ev, v)) return value.as_str(&ev.o, try meta.tostring_meta(ev, v));
-    return show_encoded(ev, v);
+    const s = json.encode(ev, &.{v}) catch |e| {
+        if (e != error.LuaError or ev.unsupported) return e;
+        return show_cut(ev, v);
+    };
+    if (try @import("toon.zig").show_value(ev, v)) |t| return t;
+    return s;
 }
 
 /// The deepest nesting the TOON shape check follows.
@@ -577,4 +693,42 @@ test "show: a section does not make sections of a map inside it" {
     try std.testing.expect(std.mem.startsWith(u8, shown, "=== inner ===\nn: 1\nr:"));
     try std.testing.expect(std.mem.endsWith(u8, shown, "\n\n=== outer ===\nouter text"));
     try std.testing.expect(std.mem.find(u8, shown, "=== r ===") == null);
+}
+test "show: collapses identical multiline sections and duplicate multiline tables in a return map" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    const w = &sink.writer;
+    var writers: WriterHost = .{ .text = w, .console = w, .err = w };
+    var ev: Eval = undefined;
+    try ev.init(arena_state.allocator(), writers.host());
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    const dup_text = "=== summary ===\nrow 1: titan.elements.div = 746\nrow 2: titan.elements.open = 525";
+    const sec_map = try test_object(&ev, &.{
+        .{ "a_res", try test_text_result(&ev, dup_text) },
+        .{ "b_res", try test_text_result(&ev, dup_text) },
+        .{ "count", value.int_value(2) },
+    });
+    const sec_out = try show(&ev, sec_map, &buf);
+    try std.testing.expect(std.mem.find(u8, sec_out, "=== a_res, b_res (identical) ===\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sec_out, "titan.elements.div = 746"));
+
+    const row1 = try test_object(&ev, &.{
+        .{ "callee", try value.str_copy(&ev.o, ev.arena, "titan.elements.div") },
+        .{ "calls", value.int_value(746) },
+    });
+    const row2 = try test_object(&ev, &.{
+        .{ "callee", try value.str_copy(&ev.o, ev.arena, "titan.elements.open") },
+        .{ "calls", value.int_value(525) },
+    });
+    const tbl1 = try test_list(&ev, &.{ row1, row2 });
+    const tbl2 = try test_list(&ev, &.{ row1, row2 });
+    const plain_dup = try test_object(&ev, &.{
+        .{ "titan_ext", tbl1 },
+        .{ "titan_resolved", tbl2 },
+        .{ "total", value.int_value(2) },
+    });
+    const plain_out = try show(&ev, plain_dup, &buf);
+    try std.testing.expect(std.mem.find(u8, plain_out, "=== titan_ext, titan_resolved (identical) ===\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, plain_out, "titan.elements.div"));
 }

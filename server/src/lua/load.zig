@@ -434,6 +434,9 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (args.len <= 1 and v.kind == .string) {
         if (ev.host.vtable.load) |load_kept| {
             if (try load_kept(ev.host.ctx, value.as_str(&ev.o, v), ev.arena)) |kept| {
+                const prev_mib = ev.json_text_max_mib;
+                ev.json_text_max_mib = @max(prev_mib, 4);
+                defer ev.json_text_max_mib = prev_mib;
                 return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, kept)));
             }
         }
@@ -506,7 +509,12 @@ fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try origin.call_arg(ev, "store", 1, v);
         return e;
     }
-    const encoded = json.encode(ev, &.{v}) catch |e| {
+    const store_limits: json.EncodeLimits = .{
+        .nodes_max = json.NODES_MAX * 4,
+        .array_items_max = json.ARRAY_ITEMS_MAX * 4,
+        .object_keys_max = json.OBJECT_KEYS_MAX * 4,
+    };
+    const encoded = json.encode_with_limits(ev, &.{v}, store_limits) catch |e| {
         if (e == error.LuaError) try origin.call_arg(ev, "store", 1, v);
         return e;
     };

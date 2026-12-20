@@ -34,10 +34,18 @@ fn text_max(ev: *const Eval) u32 {
 /// A key of an object being written, in `Eval.json_pairs` (a stack shared by the nesting).
 pub const Pair = struct { key: value.Str, v: Value };
 
+/// Cardinality limits for `encode_with_limits` (defaults match `json.encode`).
+pub const EncodeLimits = struct {
+    nodes_max: u32 = NODES_MAX,
+    array_items_max: u32 = ARRAY_ITEMS_MAX,
+    object_keys_max: u32 = OBJECT_KEYS_MAX,
+};
+
 /// The first walk.
 const Walk = struct {
     null_table: TableId,
     text_max: u32,
+    limits: EncodeLimits = .{},
     nodes: u32 = 1, // the registry's node of the argument list
     ancestors: [DEPTH_MAX + 1]TableId = undefined,
     /// The first error json_from_nodes gives, in node order: it counts only when the walk
@@ -100,7 +108,7 @@ fn census(o: *const Objects, t: TableId, limit: u32) ?Census {
 /// by DEPTH_MAX.
 fn extract(o: *const Objects, w: *Walk, v: Value, depth: u32) ?[]const u8 {
     if (depth > DEPTH_MAX) return "JSON depth limit (64)";
-    if (w.nodes == NODES_MAX) return "JSON node limit (65536)";
+    if (w.nodes >= w.limits.nodes_max) return "JSON node limit (65536)";
     w.nodes += 1;
     switch (v.kind) {
         .bool, .int => return null,
@@ -130,7 +138,7 @@ fn extract(o: *const Objects, w: *Walk, v: Value, depth: u32) ?[]const u8 {
 fn extract_table(o: *const Objects, w: *Walk, t: TableId, depth: u32) ?[]const u8 {
     const meta = o.tables.items(.meta)[@backingInt(t)];
     const array = meta == .array;
-    const c = census(o, t, ARRAY_ITEMS_MAX) orelse return "JSON cardinality limit";
+    const c = census(o, t, w.limits.array_items_max) orelse return "JSON cardinality limit";
     var object = meta == .object or c.other;
     if (!array and object and c.ints > 0 and c.max == c.ints) {
         // an array part and string keys: no JSON form, after the walk
@@ -153,7 +161,7 @@ fn extract_table(o: *const Objects, w: *Walk, t: TableId, depth: u32) ?[]const u
     }
     if (array and (object or c.max != c.count)) return "array must have contiguous integer keys";
     if (!array and c.count == 0) object = true;
-    if (object and c.count > OBJECT_KEYS_MAX) return "JSON cardinality limit";
+    if (object and c.count > w.limits.object_keys_max) return "JSON cardinality limit";
     if (!object and c.max != c.count) return "sparse JSON array";
     if (object) {
         var it: Entries = .{};
@@ -190,10 +198,15 @@ pub fn is_object(o: *const Objects, t: TableId) bool {
 /// json.encode of args: the text, in
 /// `ev.json_buf` until the next call, or the Lua error.
 pub fn encode(ev: *Eval, args: []const Value) Error![]const u8 {
+    return encode_with_limits(ev, args, .{});
+}
+
+/// Like `encode`, with explicit node and cardinality limits (used by `store()`).
+pub fn encode_with_limits(ev: *Eval, args: []const Value, limits: EncodeLimits) Error![]const u8 {
     const from_lua = ev.builtin_lua; // error(msg, 2) has no position when a builtin called it
     try eval.check_stop(ev, 0);
     try eval.force_values_lazy(ev, args);
-    var w: Walk = .{ .null_table = ev.json_null, .text_max = text_max(ev) };
+    var w: Walk = .{ .null_table = ev.json_null, .text_max = text_max(ev), .limits = limits };
     for (args, 0..) |a, i| {
         w.record = i == 0;
         if (extract(&ev.o, &w, a, 0)) |msg| return eval.throw(ev, msg);
@@ -514,7 +527,7 @@ const Decoder = struct {
             if (!try value.raw_add_key(&ev.o, ev.arena, t, k, v)) return error.Unexpected;
             n += 1;
         }
-        if (n > OBJECT_KEYS_MAX) d.fail_late("JSON object cardinality limit");
+        if (n > OBJECT_KEYS_MAX * d.ev.json_text_max_mib) d.fail_late("JSON object cardinality limit");
         return value.table_value(t);
     }
 };
