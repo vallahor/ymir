@@ -504,7 +504,7 @@ const CORE_QUERY =
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection: " ++
     "DEFAULT for code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text + d.body; context=0..10.\n" ++
     "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method) | " ++
-    "calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} (prefer resolved_callee: expands local/import aliases) | " ++
+    "calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} (prefer resolved_callee: AST-resolved target including local/import aliases) | " ++
     "callers:{path,line,enclosing,callee,in_test,snippet} | refs:{path,line,name,enclosing,kind,text} | " ++
     "imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|repo_db, from?, sql?, args?, of?, schema?} -> #ref:Collection " ++
@@ -529,7 +529,8 @@ pub const DIRECT_INTRO =
     "Flow: terse 1-stmt/line Lua, no comments; fresh VM per call (store(k,v)/load(k) persists across turns). " ++
     "Consecutive read{}, grep{}, files{}, symbols{} run in parallel; effects run in order. " ++
     "End with `return { k = v, ... }` (nil omitted; text()/print() return nil). " ++
-    "Batch all named files + target symbols + test list in turn 1, then apply all edits + check/tests in 1 call; keep final answer concise (<=6 lines).\n" ++
+    "Each call is a full program: combine parallel queries, relational pushdown (:where/:reject/:agg/:join_by/:anti_join), and Lua 5.4 to compute the exact answer in 1 call, then stop as soon as output satisfies the request." ++
+    " Batch all named files + target symbols + test list in turn 1, then apply all edits + check/tests in 1 call; keep final answer concise (<=6 lines).\n" ++
     "Errors: throws stop immediately (applied writes stay; resume{run=\"rN\", ...}). " ++
     "Failed run/git stops before next effect unless you pass expect=\"any\" or read r.ok/r.exit/r.tail " ++
     "(never try() run/git; expect=\"fail\"/dry: help{load=\"expect\"}). retry{attempts=N, fn=fn, delay_ms?=0}; pcall(f, x).\n" ++
@@ -544,8 +545,8 @@ const DIRECT_SHAPE =
     "  Lazy pushdown & shared scan: files{}, symbols{}, grep{}, db{} push down :where/:reject/:select/:sort_by/:take/:drop/:agg/:top/:count/:sum/:first/:any/:none/:min_by/:max_by " ++
     "& batch files/symbols into 1 scan in `return {...}` (static schema-checked).\n" ++
     "  #ref:where -- :where(pred) | :reject(pred): pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
-    "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|in|not_in|null=true/false|between={a,b}|match " ++
-    "(prefix/suffix/contains take str or list; Lua keyword: [\"in\"]={...}).\n" ++
+    "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|match " ++
+    "(prefix/suffix/contains take str or list; one_of is Lua-safe for [\"in\"]={...}).\n" ++
     "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i)):\n" ++
     "    :select({\"a\",\"b\"}) | :sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?) | :take(n|-n, start?) | :drop(n|-n)\n" ++
     "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn, {col=\"count\"|\"count_if(f|!f|f==v|f!=v|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?) -> list (ungrouped -> 1-row list)\n" ++
@@ -553,7 +554,7 @@ const DIRECT_SHAPE =
     "    :group_by(k) | :index_by(k, val?) | :contains(v) | :slice(first, last) | :split(sep?) | :join(sep?) | :or_else(fb|fn)\n" ++
     "  Sinks: :count(pred?) | :sum(k?) | :first(pred?) | :last(pred?) | :min_by(k) | :max_by(k) | :any(pred?) | :every(pred) | :none(pred?)\n" ++
     "  Joins O(N+M): :join_by(ys, lk, rk?) | :left_join(ys, lk, rk?) | :semi_join(ys, lk?, rk?) | :anti_join(ys, lk?, rk?)\n" ++
-    "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) | :read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit (AST-safe on symbols refs) | e:check() (checks changed_paths)\n" ++
+    "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; use lazy :where/:agg/:count instead) | :read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit (AST-safe on symbols refs) | e:check() (checks changed_paths)\n" ++
     "  More (:each/:reduce/:partition/:compact/:reverse/:chunk/:zip/:stats/:entries/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++

@@ -580,7 +580,7 @@ pub fn card(topic: Topic) Card {
             \\    pred: {field=value} exact | {field={op=value}} | function(x, i) -> boolean |
             \\      a bare {op=value} on a string or a list of strings
             \\    op: contains|not_contains|icontains|not_icontains|prefix|starts_with|not_prefix|
-            \\      not_starts_with|suffix|ends_with|not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|between|null|in|not_in
+            \\      not_starts_with|suffix|ends_with|not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|between|null|one_of|not_in
             \\      (match is a regex; string ops accept str or list; unknown op throws)
             \\    1 value of a list: {field={["in"]={"a","b"}}} or one_of/any_of={"a","b"}
             \\    strings: r.text:where{match="fail|warn"} | names:where{contains="TODO"}
