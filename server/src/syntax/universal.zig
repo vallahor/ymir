@@ -3549,7 +3549,14 @@ fn extract_rust_use(line: []const u8) ?[]const u8 {
         rest = std.mem.trimStart(u8, rest[4..], " \t");
     }
     if (!std.mem.startsWith(u8, rest, "use ")) return null;
-    const target = std.mem.trim(u8, rest[4..], " \t;");
+    const raw_target = std.mem.trim(u8, rest[4..], " \t;");
+    const target = if (std.mem.findScalar(u8, raw_target, ',')) |comma|
+        if (std.mem.findScalar(u8, raw_target[0..comma], '{') == null)
+            std.mem.trimEnd(u8, raw_target[0..comma], " \t")
+        else
+            raw_target
+    else
+        raw_target;
     if (target.len == 0) return null;
     return target;
 }

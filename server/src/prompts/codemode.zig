@@ -485,11 +485,10 @@ pub const TESTS_TOOL_LINE =
     "packages means every test in those packages ran -- do not re-run with names= after a " ++
     "passing package run; names fails closed on 0 match).\n";
 pub const VERIFY_RECIPE_BOTH =
-    "- Edit + verify + test in 1 call (prefer over run{}): batch ALL source + test edits (append " ++
-    "focused tests to existing *_test.* files), then `local c = check{paths={...}}; if not c.ok " ++
-    "then return {check=c} end; local t = tests{packages={...}}; return {check_ok=true, " ++
-    "tests={ok=t.ok, passed=t.passed, failed=t.failed, failures=t.failures}}` (if t.ok, stop and " ++
-    "answer in <=5 terse bullets; never re-run with names=)\n";
+    "- Edit + verify + test in 1 call (prefer over run{}): check{paths={...}} after edits, then " ++
+    "`local c = check{paths={...}}; if not c.ok then return {check=c} end; local t = tests{packages={...}}; " ++
+    "return {check_ok=true, tests={ok=t.ok, passed=t.passed, failed=t.failed, failures=t.failures}}` " ++
+    "(if t.ok, stop and answer in <=5 terse bullets; never re-run with names=).\n";
 pub const VERIFY_RECIPE_CHECK =
     "- Verify (prefer over run{}): check{paths={p}} (or e:check()) in the same script after editing " ++
     "(omit paths for all uncommitted changes)\n";
@@ -573,11 +572,9 @@ pub const DIRECT_INTRO =
     "batch all named files + target symbols + test list in turn 1, then apply all edits + check/tests in 1 call; keep final answer concise (<=6 lines).\n" ++
     "Errors & Stop rule: throws (missing file, refused edit, bad arg) stop at once (writes " ++
     "stay; resume{run=\"rN\", ...}). Wrap throwing calls with try(expr) (1 expr, never " ++
-    "try(f, x)): ok -> value (adds ok=true if table); err -> {ok=false, text, error, " ++
-    "rows={}, items={}, lines={}}; test r.ok == false (never `not r.ok`; only plain lists " ++
-    "have ok == nil; .ok on str/num throws -- for expr returning a primitive like json.decode, " ++
-    "use try(expr):or_else(fb) or type(r)==\"table\" and r.ok==false). Failed run defaults to " ++
-    "expect=\"ok\" (returns ok=false and stops before next effect unless you read " ++
+    "try(f, x)): ok -> value (+ok=true if table); err -> {ok=false, text, error, rows={}, items={}, lines={}}; " ++
+    "test r.ok == false (never `not r.ok`; only plain lists have ok == nil; .ok on str/num throws -- for primitives like json.decode use try(expr):or_else(fb)). " ++
+    "Failed run defaults to expect=\"ok\" (returns ok=false and stops before next effect unless you read " ++
     "r.ok/r.exit/r.tail). Pass expect=\"any\" on run/git to continue with fields intact " ++
     "(never try() run/git; " ++
     "expect=\"fail\"/dry: help{load=\"expect\"}). retry{attempts=N, fn=fn, delay_ms?=0} " ++
@@ -591,9 +588,9 @@ const DIRECT_SHAPE =
     "full card: help{load=\"data\"}). Always chain `:` methods (auto-unwraps .rows/.items/.lines/" ++
     ".entries/strings; `:method()` never collides with non-function fields like `.count`). " ++
     "k_or_fn = \"field\" | \"a.b\" | fn(x, i).\n" ++
-    "  Lazy pushdown & shared scan: files{}/symbols{} are lazy & statically schema-checked -- chaining :filter/:reject/:sort_by/:take/:drop/:pick/:map/:agg/:top/:count/:sum/:first/:any/:none/:min_by/:max_by pushes down natively and shares 1 disk/AST scan across queries in `return {...}` (where=/agg= params also work).\n" ++
-    "  :filter(pred) | :reject(pred) (pred: {k=v} | {k={op=v}} | bare {op=v} on strings | fn(x,i); ops: ne,gt,ge,lt,le,between,null,in/one_of,not_in,contains,icontains,prefix,suffix,match; str ops take str|list) | :map(k_or_fn) (skips nil)\n" ++
-    "  :flat_map(k_or_fn?) (splices arrays; keeps non-empty dicts/scalars; skips nil/{}/try-fail) | :compact() (drops nil/\"\"/try-fail)\n" ++
+    "  Lazy pushdown & shared scan: files{}/symbols{} push down :filter/:reject/:sort_by/:take/:drop/:pick/:map/:agg/:top/:count/:sum/:first/:any/:none/:min_by/:max_by & share 1 scan in `return {...}` (static schema-checked; where=/agg= also work).\n" ++
+    "  :filter(pred) | :reject(pred) (pred: {k=v} | {k={op=v}} | bare {op=v} on strings | fn(x,i); ops = where ops + match) | :map(k_or_fn) (skips nil)\n" ++
+    "  :flat_map(k_or_fn?) (splices arrays; skips nil/{}/try-fail) | :compact() (drops nil/\"\"/try-fail)\n" ++
     "  :each(fn) (side-effects fn(x,i), returns self) | :reduce(init, fn) (fn(acc,x,i)->next_acc) | :pipe(fn, ...) (inline fn(xs,...))\n" ++
     "  :partition(pred?) -> {ok,err} (no pred: ok==false -> err) | :or_else(fb|fn) | :pick({\"a\",\"b\"}) (strict)\n" ++
     "  :sort_by(k_or_fn?, \"-col\"|\"asc\"|\"desc\"?) (leading \"-\" always desc) | :first(pred?) | :last(pred?) | :min_by(k) | :max_by(k)\n" ++
@@ -609,9 +606,8 @@ const DIRECT_SHAPE =
 const RECIPE_READS =
     "- Turn 1 discovery (1 parallel call): return { a = read{path=\"named_file\"}, " ++
     "hits = grep{pattern=\"handler|event\", path=\"src/pkg\", body=true}, " ++
-    "refs = grep{pattern=\"field_or_sym\", path=\"src/pkg\"}, " ++
     "tests = files{path={\"src/pkg1\",\"src/pkg2\"}, glob=\"*_test.*\", select={\"path\",\"lines\"}} } " ++
-    "-- read <=800L files whole; on >800L files use grep{body=true}/symbols{body=true} instead of dumping whole files.\n";
+    "-- read <=800L files whole; on >800L use grep{body=true}/symbols{body=true}.\n";
 const RECIPE_SYMBOLS =
     "- AST jump & callers: (ALWAYS start with symbols{}, not grep{}; return directly for N#tag edits) " ++
     "return { defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
@@ -652,10 +648,9 @@ pub const DIRECT_PATTERNS_EDIT =
     "after=[=e[...]=e]}}}; edit{path=p2, line=e, before=[=e[...]=e]}\n" ++
     "- Safe AST rename + check: local e = symbols{kind=\"refs\", name=\"old_fn\", path=\"src\", " ++
     "glob=\"*.zig,!*_test.zig\"}:rename(\"new_fn\", {max_files=30}); return { files=e.files_changed, edits=e.edits_applied, check=e:check() }\n" ++
-    "- Scoped migration: local e = grep{pattern=[=[\\bold_api\\b]=], path=\"ui\", glob=\"*.zig,!*_test.zig\", " ++
-    "kinds={\"code\"}}:edit{steps={{find=[=[\\bold_api\\b]=], with=\"new_api\", regex=true, kinds={\"code\"}}, " ++
-    "{insert=[=[const api = @import(\"api.zig\");]=], after=[=[const std = @import(\"std\");]=], unless=\"api.zig\"}}, " ++
-    "max_files=30}; return { files=e.files_changed, edits=e.edits_applied, check=e:check() }\n" ++
+    "- Scoped migration: local e = grep{pattern=[=[\\bold_api\\b]=], path=\"ui\", glob=\"*.zig,!*_test.zig\", kinds={\"code\"}}" ++
+    ":edit{steps={{find=[=[\\bold_api\\b]=], with=\"new_api\", regex=true, kinds={\"code\"}}, " ++
+    "{insert=[=[const api = @import(\"api.zig\");]=], after=[=[const std = @import(\"std\");]=], unless=\"api.zig\"}}, max_files=30}; return { edits=e.edits_applied, check=e:check() }\n" ++
     RECIPE_RUNS ++
     RECIPE_TRY ++
     DIRECT_SHAPE;

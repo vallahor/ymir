@@ -7677,6 +7677,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // me() or parent() with no run: nil.
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
     if (result.details_json.len > 0) {
+        const prev_mib = ev.json_text_max_mib;
+        ev.json_text_max_mib = @max(prev_mib, 8);
+        defer ev.json_text_max_mib = prev_mib;
         const details = try json.decode(
             ev,
             try value.str_copy(&ev.o, ev.arena, result.details_json),
@@ -8133,6 +8136,78 @@ fn skip_toon_mid_columns(line: []const u8, first_comma: usize, mid_cols: usize) 
     return pos;
 }
 
+const FlatToonColumns = struct {
+    line_col: usize,
+    path_col: usize,
+};
+
+fn parse_flat_toon_header(line: []const u8) ?FlatToonColumns {
+    if (line.len < 6 or line[0] != '[') return null;
+    const br_end = std.mem.findScalarPos(u8, line, 1, ']') orelse return null;
+    if (br_end + 1 >= line.len or line[br_end + 1] != '{') return null;
+    const brace_end = std.mem.findScalarPos(u8, line, br_end + 2, '}') orelse return null;
+    if (brace_end + 1 >= line.len or line[brace_end + 1] != ':') return null;
+    const cols_str = line[br_end + 2 .. brace_end];
+    var line_col: ?usize = null;
+    var path_col: ?usize = null;
+    var col_idx: usize = 0;
+    var it = std.mem.splitScalar(u8, cols_str, ',');
+    while (it.next()) |raw_col| : (col_idx += 1) {
+        const name = if (std.mem.findScalar(u8, raw_col, ':')) |c| raw_col[0..c] else raw_col;
+        if (std.mem.eql(u8, name, "line")) line_col = col_idx;
+        if (std.mem.eql(u8, name, "path")) path_col = col_idx;
+    }
+    if (line_col == null or path_col == null) return null;
+    return .{ .line_col = line_col.?, .path_col = path_col.? };
+}
+
+const ToonCellSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+fn split_toon_row_cells(line: []const u8, out: []ToonCellSpan) usize {
+    if (!std.mem.startsWith(u8, line, "  ")) return 0;
+    var count: usize = 0;
+    var i: usize = 2;
+    var cell_start: usize = 2;
+    var in_quotes = false;
+    var escaped = false;
+    while (i < line.len) : (i += 1) {
+        const ch = line[i];
+        if (in_quotes) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_quotes = true;
+            continue;
+        }
+        if (ch == ',') {
+            if (count >= out.len) return 0;
+            out[count] = .{ .start = cell_start, .end = i };
+            count += 1;
+            cell_start = i + 1;
+        }
+    }
+    if (count >= out.len) return 0;
+    out[count] = .{ .start = cell_start, .end = line.len };
+    return count + 1;
+}
+
+fn unquote_toon_cell(scratch: Allocator, cell: []const u8) Allocator.Error![]const u8 {
+    if (cell.len >= 2 and cell[0] == '"' and cell[cell.len - 1] == '"') {
+        return std.json.parseFromSliceLeaky([]const u8, scratch, cell, .{}) catch
+            cell[1 .. cell.len - 1];
+    }
+    return cell;
+}
 fn attach_symbol_line_tags(
     ev: *Eval,
     runner: *Runner,
@@ -8143,7 +8218,11 @@ fn attach_symbol_line_tags(
     const io = runner.options.io orelse return;
     if (runner.options.root.len == 0) return;
     const orig = result_text.*;
-    if (orig.len == 0 or std.mem.find(u8, orig, "\"[") == null) return;
+    if (orig.len == 0 or
+        (std.mem.find(u8, orig, "\"[") == null and std.mem.find(u8, orig, "]{") == null))
+    {
+        return;
+    }
 
     const backing = runner.gpa orelse runner.arena;
     var scratch_arena: std.heap.ArenaAllocator = .init(backing);
@@ -8166,6 +8245,7 @@ fn attach_symbol_line_tags(
 
     var cur_lines: ?[]const []const u8 = null;
     var in_group = false;
+    var flat_cols: ?FlatToonColumns = null;
     var tagged_any = false;
     var group_matched: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var group_emitted: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -8176,9 +8256,17 @@ fn attach_symbol_line_tags(
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0) {
             in_group = false;
+            flat_cols = null;
             cur_lines = null;
             group_matched.clearRetainingCapacity();
             group_emitted.clearRetainingCapacity();
+            w.writeAll(raw_line) catch return error.OutOfMemory;
+            continue;
+        }
+        if (parse_flat_toon_header(line)) |fc| {
+            in_group = false;
+            cur_lines = null;
+            flat_cols = fc;
             w.writeAll(raw_line) catch return error.OutOfMemory;
             continue;
         }
@@ -8330,6 +8418,49 @@ fn attach_symbol_line_tags(
                             } else |_| {}
                         }
                     }
+                }
+            }
+        }
+        if (flat_cols) |fc| {
+            var spans: [32]ToonCellSpan = undefined;
+            const n_cells = split_toon_row_cells(line, &spans);
+            const need_col = @max(fc.line_col, fc.path_col);
+            if (n_cells > need_col) {
+                const line_span = spans[fc.line_col];
+                const line_cell = line[line_span.start..line_span.end];
+                if (std.mem.findScalar(u8, line_cell, '#') == null) {
+                    if (std.fmt.parseInt(u32, line_cell, 10)) |ln| {
+                        const path_span = spans[fc.path_col];
+                        const rel_path = try unquote_toon_cell(
+                            scratch,
+                            line[path_span.start..path_span.end],
+                        );
+                        const allowed = if (read_gate) |gate|
+                            try gate.allows_fn(gate.context, scratch, rel_path)
+                        else
+                            true;
+                        if (allowed and rel_path.len > 0) {
+                            if (try cached_symbol_file_lines(
+                                io,
+                                scratch,
+                                root_dir,
+                                &file_lines_cache,
+                                rel_path,
+                            )) |flines| {
+                                if (ln >= 1 and ln <= flines.len) {
+                                    const file_line = std.mem.trimEnd(u8, flines[ln - 1], "\r");
+                                    const tag = model_text.line_tag(file_line);
+                                    w.writeAll(raw_line[0..line_span.end]) catch
+                                        return error.OutOfMemory;
+                                    w.print("#{s}", .{&tag}) catch return error.OutOfMemory;
+                                    w.writeAll(raw_line[line_span.end..]) catch
+                                        return error.OutOfMemory;
+                                    tagged_any = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    } else |_| {}
                 }
             }
         }
@@ -13854,6 +13985,17 @@ fn prepare_single_file_edit(
     var sim_edits: std.ArrayList(SimEdit) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
     var unshown: std.ArrayList([]const u8) = .empty;
+    const TagMismatch = struct {
+        item_idx: usize,
+        eff_first: u32,
+        eff_last: u32,
+        win_first: u32,
+        win_last: u32,
+        reason: []const u8,
+        op: PosEditOp,
+        op_text: []const u8,
+    };
+    var tag_mismatches: std.ArrayList(TagMismatch) = .empty;
     var first_sim_op: PosEditOp = .replace;
     var first_sim_text: []const u8 = "";
     for (item_tables.items, 1..) |it, item_idx| {
@@ -14004,6 +14146,19 @@ fn prepare_single_file_edit(
         const total: u32 = @intCast(id.lines.len);
         var eff_first = first;
         var eff_last = last;
+        const has_any_tag = first_tag != null or last_tag != null;
+        const direct_in_bounds = first >= 1 and last <= total;
+        const direct_first_ok = if (first_tag) |wt|
+            direct_in_bounds and std.mem.eql(u8, &model_text.line_tag(id.lines[first - 1]), &wt)
+        else
+            true;
+        const direct_last_ok = if (last_tag) |wt|
+            direct_in_bounds and std.mem.eql(u8, &model_text.line_tag(id.lines[last - 1]), &wt)
+        else
+            true;
+        const direct_tags_match = has_any_tag and direct_in_bounds and direct_first_ok and direct_last_ok;
+        const full_tags_match = direct_tags_match and first_tag != null and
+            (first == last or last_tag != null);
         if (item_seen == .none) {
             const res: unified_read.EditRangeResolution =
                 if (runner.options.session_store) |store| blk: {
@@ -14023,35 +14178,52 @@ fn prepare_single_file_edit(
                     eff_last = r.last;
                 },
                 .mapped => |m| {
-                    eff_first = m.mapped.first;
-                    eff_last = m.mapped.last;
-                    // Rewrite Lua table to mapped range so files.zig splices at the new lines.
-                    const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
-                    try value.raw_set(
-                        &ev.o,
-                        ev.arena,
-                        arr,
-                        value.int_value(1),
-                        value.int_value(eff_first),
-                    );
-                    try value.raw_set(
-                        &ev.o,
-                        ev.arena,
-                        arr,
-                        value.int_value(2),
-                        value.int_value(eff_last),
-                    );
-                    try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
-                    try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
-                    try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
-                    try notes.append(
-                        scratch,
-                        try std.fmt.allocPrint(
+                    const mapped_in_bounds = m.mapped.first >= 1 and m.mapped.last <= total;
+                    const mapped_first_ok = if (first_tag) |wt|
+                        mapped_in_bounds and
+                            std.mem.eql(u8, &model_text.line_tag(id.lines[m.mapped.first - 1]), &wt)
+                    else
+                        true;
+                    const mapped_last_ok = if (last_tag) |wt|
+                        mapped_in_bounds and
+                            std.mem.eql(u8, &model_text.line_tag(id.lines[m.mapped.last - 1]), &wt)
+                    else
+                        true;
+                    const mapped_tags_match = mapped_in_bounds and mapped_first_ok and mapped_last_ok;
+                    if (direct_tags_match and !mapped_tags_match) {
+                        eff_first = first;
+                        eff_last = last;
+                    } else {
+                        eff_first = m.mapped.first;
+                        eff_last = m.mapped.last;
+                        // Rewrite Lua table to mapped range so files.zig splices at the new lines.
+                        const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
+                        try value.raw_set(
+                            &ev.o,
+                            ev.arena,
+                            arr,
+                            value.int_value(1),
+                            value.int_value(eff_first),
+                        );
+                        try value.raw_set(
+                            &ev.o,
+                            ev.arena,
+                            arr,
+                            value.int_value(2),
+                            value.int_value(eff_last),
+                        );
+                        try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
+                        try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
+                        try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
+                        try notes.append(
                             scratch,
-                            "lines {d}-{d} are now {d}-{d}",
-                            .{ m.orig.first, m.orig.last, eff_first, eff_last },
-                        ),
-                    );
+                            try std.fmt.allocPrint(
+                                scratch,
+                                "lines {d}-{d} are now {d}-{d}",
+                                .{ m.orig.first, m.orig.last, eff_first, eff_last },
+                            ),
+                        );
+                    }
                 },
                 .not_shown => {
                     if (first >= 1 and last <= total) {
@@ -14062,7 +14234,10 @@ fn prepare_single_file_edit(
                     }
                 },
                 .touched => {
-                    return eval.throw_at_caller(
+                    if (full_tags_match) {
+                        eff_first = first;
+                        eff_last = last;
+                    } else return eval.throw_at_caller(
                         ev,
                         try format_pos_refusal(
                             ev.arena,
@@ -14086,33 +14261,38 @@ fn prepare_single_file_edit(
                     );
                 },
                 .changed => {
-                    const read_first: u32 = if (total == 0) 1 else @min(@max(first, 1), total);
-                    const read_last: u32 = if (total == 0)
-                        read_first
-                    else
-                        @min(@max(last, read_first), total);
-                    return eval.throw_at_caller(
-                        ev,
-                        try format_pos_refusal(
-                            ev.arena,
-                            runner,
-                            try std.fmt.allocPrint(
+                    if (full_tags_match) {
+                        eff_first = first;
+                        eff_last = last;
+                    } else {
+                        const read_first: u32 = if (total == 0) 1 else @min(@max(first, 1), total);
+                        const read_last: u32 = if (total == 0)
+                            read_first
+                        else
+                            @min(@max(last, read_first), total);
+                        return eval.throw_at_caller(
+                            ev,
+                            try format_pos_refusal(
                                 ev.arena,
-                                "edit: {s} changed since last read " ++
-                                    "(write{{}}, a formatter, or run{{}} modified the file on " ++
-                                    "disk; re-read with read{{path=\"{s}\", lines={{{d}, " ++
-                                    "{d}}}}}, or pass seen=\"lint\"|true on edit{{}} if lines " ++
-                                    "come from current check/lint output)",
-                                .{ id.display_path, raw_path, read_first, read_last },
+                                runner,
+                                try std.fmt.allocPrint(
+                                    ev.arena,
+                                    "edit: {s} changed since last read " ++
+                                        "(write{{}}, a formatter, or run{{}} modified the file on " ++
+                                        "disk; re-read with read{{path=\"{s}\", lines={{{d}, " ++
+                                        "{d}}}}}, or pass seen=\"lint\"|true on edit{{}} if lines " ++
+                                        "come from current check/lint output)",
+                                    .{ id.display_path, raw_path, read_first, read_last },
+                                ),
+                                raw_path,
+                                id,
+                                first,
+                                last,
+                                op,
+                                op_text,
                             ),
-                            raw_path,
-                            id,
-                            first,
-                            last,
-                            op,
-                            op_text,
-                        ),
-                    );
+                        );
+                    }
                 },
             }
         }
@@ -14192,20 +14372,16 @@ fn prepare_single_file_edit(
                             seen_note,
                         },
                     );
-                return eval.throw_at_caller(
-                    ev,
-                    try format_pos_refusal(
-                        ev.arena,
-                        runner,
-                        reason,
-                        raw_path,
-                        id,
-                        eff_first,
-                        eff_last,
-                        op,
-                        op_text,
-                    ),
-                );
+                try tag_mismatches.append(scratch, .{
+                    .item_idx = item_idx,
+                    .eff_first = eff_first,
+                    .eff_last = eff_last,
+                    .win_first = eff_first,
+                    .win_last = eff_last,
+                    .reason = reason,
+                    .op = op,
+                    .op_text = op_text,
+                });
             }
         }
         if (last_tag) |want| {
@@ -14263,22 +14439,16 @@ fn prepare_single_file_edit(
                         (if (n_ln > eff_last and n_ln - eff_last < 8) n_ln else eff_last)
                     else
                         eff_last;
-                    return eval.throw_at_caller(
-                        ev,
-                        try format_pos_refusal_window(
-                            ev.arena,
-                            runner,
-                            reason,
-                            raw_path,
-                            id,
-                            eff_first,
-                            eff_last,
-                            win_first,
-                            win_last,
-                            op,
-                            op_text,
-                        ),
-                    );
+                    try tag_mismatches.append(scratch, .{
+                        .item_idx = item_idx,
+                        .eff_first = eff_first,
+                        .eff_last = eff_last,
+                        .win_first = win_first,
+                        .win_last = win_last,
+                        .reason = reason,
+                        .op = op,
+                        .op_text = op_text,
+                    });
                 }
             }
         }
@@ -14327,6 +14497,53 @@ fn prepare_single_file_edit(
             .last = eff_last,
             .op = op,
         });
+    }
+    if (tag_mismatches.items.len == 1) {
+        const tm = tag_mismatches.items[0];
+        if (prep.before_id) |id| {
+            return eval.throw_at_caller(
+                ev,
+                try format_pos_refusal_window(
+                    ev.arena,
+                    runner,
+                    tm.reason,
+                    raw_path,
+                    id,
+                    tm.eff_first,
+                    tm.eff_last,
+                    tm.win_first,
+                    tm.win_last,
+                    tm.op,
+                    tm.op_text,
+                ),
+            );
+        }
+    } else if (tag_mismatches.items.len > 1) {
+        if (prep.before_id) |id| {
+            var out: std.Io.Writer.Allocating = .init(ev.arena);
+            const w = &out.writer;
+            w.print(
+                "edit: {d} tag mismatches in {s} (fix all tags in one retry):\n",
+                .{ tag_mismatches.items.len, id.display_path },
+            ) catch return error.OutOfMemory;
+            for (tag_mismatches.items) |tm| {
+                w.print("- edit {d}: {s}\n", .{ tm.item_idx, tm.reason }) catch
+                    return error.OutOfMemory;
+                const total_lines: u32 = @intCast(id.lines.len);
+                if (total_lines > 0) {
+                    const wf: u32 = if (tm.win_first > 2) tm.win_first - 2 else 1;
+                    const wl: u32 = @min(total_lines, tm.win_last + 2);
+                    var ln = wf;
+                    while (ln <= wl) : (ln += 1) {
+                        const raw_line = std.mem.trimEnd(u8, id.lines[ln - 1], "\r");
+                        const tag = model_text.line_tag(raw_line);
+                        w.print("  {d}#{s}\t{s}\n", .{ ln, &tag, raw_line }) catch
+                            return error.OutOfMemory;
+                    }
+                }
+            }
+            return eval.throw_at_caller(ev, out.written());
+        }
     }
 
     if (spans.items.len > 1) {
@@ -15998,7 +16215,7 @@ fn apply_grep_query_opts(
         if (tv.kind == .int and tv.u.i >= 0) break :blk @intCast(tv.u.i);
         break :blk @intCast(@max(0, final_len));
     };
-    const rebuilt_text = try render_filtered_grep_text(
+    var rebuilt_text = try render_filtered_grep_text(
         ev,
         current,
         pattern_str,
@@ -16007,7 +16224,9 @@ fn apply_grep_query_opts(
         select_v.kind != .nil or grouped,
     );
     try set_str(ev, tbl, "text", rebuilt_text);
-
+    if (select_v.kind != .nil and !grouped) {
+        try attach_symbol_line_tags(ev, runner, tbl, &rebuilt_text, 0);
+    }
     const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
     if (qid_v.kind == .string) {
         const qid = value.as_str(&ev.o, qid_v);

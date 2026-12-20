@@ -14824,3 +14824,103 @@ test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim,
     try testing.expectEqual(@as(u32, 1), coord.calls);
     try testing.expectEqualStrings("2", r.result.text);
 }
+
+test "codemode edit: fresh disk #tag beats stale mapped/touched shift and batches multi-edit mismatches" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "shift.txt", .data = "a\nb\nc\nd\ne\nf\n" });
+    const rd = try tree.run("text(read{path='shift.txt'})");
+    try testing.expect(!rd.is_error);
+
+    const model_text = @import("../harness/model_text.zig");
+    const ta = model_text.line_tag("a");
+    // Insert 2 lines after line 1 -> shifts old lines 2..6 to 4..8.
+    const e1 = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='shift.txt', line='1#{s}', after='x1\\nx2'}}",
+        .{&ta},
+    ));
+    try testing.expect(!e1.is_error);
+
+    // Caller now targets current disk line 6 ("d") using fresh tag from grep/symbols without re-reading.
+    // Previously resolve_edit_range mapped 6 -> 8 and rejected with false-positive tag mismatch!
+    const td = model_text.line_tag("d");
+    const e2 = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='shift.txt', line='6#{s}', replace='D_NEW'}}",
+        .{&td},
+    ));
+    try testing.expect(!e2.is_error);
+
+    // Caller targets a previously touched line (line 2 = "x1") with exact current disk tag -> accepted!
+    const tx1 = model_text.line_tag("x1");
+    const e3 = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='shift.txt', line='2#{s}', replace='X1_NEW'}}",
+        .{&tx1},
+    ));
+    try testing.expect(!e3.is_error);
+
+    const rd2 = try tree.run("text(read{path='shift.txt'})");
+    try testing.expect(!rd2.is_error);
+    // Multi-edit batch with TWO bad tags reports BOTH mismatches in a single refusal.
+    const bad_multi = try tree.run(
+        \\edit{path="shift.txt", edits={
+        \\  {line="1#ff", replace="A2"},
+        \\  {line="4#ee", replace="B2"},
+        \\}}
+    );
+    try testing.expect(bad_multi.is_error);
+    try expect_has(bad_multi.text, "2 tag mismatches");
+    try expect_has(bad_multi.text, "edit 1:");
+    try expect_has(bad_multi.text, "edit 2:");
+}
+
+test "codemode grep/symbols: custom select grep and regex conformance end-to-end" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "sample.zig",
+        .data = "pub fn alpha() void {\n    const hex = \"abcd\";\n}\n",
+    });
+
+    const model_text = @import("../harness/model_text.zig");
+    const t2 = model_text.line_tag("    const hex = \"abcd\";");
+
+    // 1. grep with custom select={"path","line","text"} must still emit line#tag.
+    const g = try tree.run(
+        \\return grep{path="sample.zig", pattern="[a-f]{2,4}", select={"path","line","text"}}
+    );
+    try testing.expect(!g.is_error);
+    const want_tag = try std.fmt.allocPrint(arena, "2#{s}", .{&t2});
+    try expect_has(g.text, want_tag);
+
+    // 2. End-to-end re.* conformance: greedy {2,4}, lazy {2,4}?, negated class alt, leading ], (?m) cross-line.
+    const r = try tree.run(
+        \\return {
+        \\  greedy = re.match("aaaa", "a{2,4}"),
+        \\  lazy = re.match("aaaa", "a{2,4}?"),
+        \\  neg_alt = re.match("a", "a|[^b]"),
+        \\  rbracket = re.match("]", "[]a]"),
+        \\  ml = re.match("x\nfoo\nbar\ny", "(?m)^foo\\nbar$"),
+        \\}
+    );
+    try testing.expect(!r.is_error);
+    try expect_has(r.text, "=== greedy ===\naaaa");
+    try expect_has(r.text, "=== lazy ===\naa");
+    try expect_has(r.text, "=== neg_alt ===\na");
+    try expect_has(r.text, "=== rbracket ===\n]");
+    try expect_has(r.text, "=== ml ===\nfoo\nbar");
+}

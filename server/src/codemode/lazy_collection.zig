@@ -402,6 +402,9 @@ pub const Store = struct {
             }
             return;
         }
+        const prev_mib = ev.json_text_max_mib;
+        ev.json_text_max_mib = @max(prev_mib, 8);
+        defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, batch_res.details_json));
         const q_arr = if (decoded.kind == .table)
             value.raw_get_str(&ev.o, decoded.u.t, "queries")
@@ -431,10 +434,12 @@ pub const Store = struct {
             self.mark_done(ev, target.plan_id, target.target_table);
             return eval.throw(ev, res.text);
         }
-        const decoded = if (res.details_json.len > 0)
-            try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json))
-        else
-            value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
+        const decoded = if (res.details_json.len > 0) blk: {
+            const prev_mib = ev.json_text_max_mib;
+            ev.json_text_max_mib = @max(prev_mib, 8);
+            defer ev.json_text_max_mib = prev_mib;
+            break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
+        } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
         try self.finish_target(ev, cbs, target, decoded, res.text);
     }
 
