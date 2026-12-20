@@ -1415,7 +1415,11 @@ fn wrap_rows_as_collection(
     // Render bounded edit-ready .text with line#tag whenever rows include line + text.
     var txt: std.Io.Writer.Allocating = .init(ev.arena);
     const w = &txt.writer;
-    w.print("summary: grep ({d} rows in {d} files)\n", .{ n, pi }) catch return error.OutOfMemory;
+    if (n > 0 and pi == 0) {
+        w.print("summary: grep ({d} rows)\n", .{n}) catch return error.OutOfMemory;
+    } else {
+        w.print("summary: grep ({d} rows in {d} files)\n", .{ n, pi }) catch return error.OutOfMemory;
+    }
     const show_max: i64 = @min(n, 50);
     var si: i64 = 1;
     while (si <= show_max) : (si += 1) {
@@ -1428,7 +1432,11 @@ fn wrap_rows_as_collection(
         if (lv.kind == .int and tv.kind == .string) {
             const ts = value.as_str(&ev.o, tv);
             const tag = model_text.line_tag(ts);
-            w.print("  {s}:{d}#{s}\t{s}\n", .{ ps, lv.u.i, &tag, ts }) catch return error.OutOfMemory;
+            if (ps.len > 0) {
+                w.print("  {s}:{d}#{s}\t{s}\n", .{ ps, lv.u.i, &tag, ts }) catch return error.OutOfMemory;
+            } else {
+                w.print("  {d}#{s}\t{s}\n", .{ lv.u.i, &tag, ts }) catch return error.OutOfMemory;
+            }
         } else {
             // Render all present selected columns cleanly instead of dropping non-path/line/text fields.
             w.writeAll("  ") catch return error.OutOfMemory;

@@ -15086,3 +15086,43 @@ test "codemode e2e: Loop-1 adversarial regressions (regex \\b, non-part captures
     try expect_has(res.text, "ren_bad_ok: false");
     try expect_has(res.text, "after_nan: kept");
 }
+
+test "codemode e2e: re.match integer index diagnostics and pathless grep select summary" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "dup.zig",
+        .data = "fn alpha() void {}\nfn beta() void {}\n",
+    });
+
+    const r_str_idx = try tree.run(
+        \\local m = re.match("const X = 42;", "= ([^;]+);")
+        \\return m[1]
+    );
+    errdefer std.debug.print("r_str_idx: {s}\n", .{r_str_idx.text});
+    try testing.expect(r_str_idx.is_error);
+    try expect_has(r_str_idx.text, "cannot index a string with integer 1");
+    try expect_has(r_str_idx.text, "re.match returns string capture(s), not a table");
+
+    const r_nil_idx = try tree.run(
+        \\return re.match("design", [=re["([^"]+)"]=re])[1]
+    );
+    errdefer std.debug.print("r_nil_idx: {s}\n", .{r_nil_idx.text});
+    try testing.expect(r_nil_idx.is_error);
+    try expect_has(r_nil_idx.text, "re.match(...) returned nil");
+    try expect_has(r_nil_idx.text, "re.match returns string capture(s) or nil, not a table");
+
+    const r_sel = try tree.run(
+        \\local g = grep{pattern = "fn ", path = "dup.zig"}:select{"line", "text"}
+        \\return { txt = g.text }
+    );
+    errdefer std.debug.print("r_sel: {s}\n", .{r_sel.text});
+    try testing.expect(!r_sel.is_error);
+    try expect_has(r_sel.text, "summary: grep (2 rows)");
+    try testing.expect(std.mem.find(u8, r_sel.text, "0 files") == null);
+    try testing.expect(std.mem.find(u8, r_sel.text, "  :1#") == null);
+    try expect_has(r_sel.text, "  1#");
+}

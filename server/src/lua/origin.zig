@@ -336,6 +336,7 @@ fn slip_fix(
                 .{ x, x, x, name, x, name },
             );
         }
+        if (try match_index_fix(arena, c, n, line)) |mfix| return mfix;
         return "";
     }
     if (v.kind != .table or x.len == 0) return "";
@@ -352,6 +353,39 @@ fn slip_fix(
         .{ x, x },
     );
     return arena.print("{s} is a table: .. joins text, json.encode({s}) gives its text", .{ x, x });
+}
+/// `re.match(...)[1]` or `local m = re.match(...); m[1]` where the match returned nil:
+/// remind that match returns string capture(s), not a table.
+fn match_index_fix(
+    arena: Allocator,
+    c: *const Code,
+    n: ast.Full,
+    line: i32,
+) Allocator.Error!?[]const u8 {
+    const call_node: ast.Full = switch (n.kind) {
+        .call, .method_call => n,
+        .local => blk: {
+            const o = find_origin(c, @intCast(n.v), 0, line);
+            if (o.kind != .value) return null;
+            const rhs = eval_ast.full(c, o.rhs);
+            if (rhs.kind != .call and rhs.kind != .method_call) return null;
+            break :blk rhs;
+        },
+        else => return null,
+    };
+    const callee_name = if (call_node.kind == .method_call)
+        eval_ast.name_text(c, call_node.name)
+    else
+        try expr_text(arena, c, call_node.a);
+    const is_match = std.mem.eql(u8, callee_name, "re.match") or
+        std.mem.eql(u8, callee_name, "string.match") or
+        (call_node.kind == .method_call and std.mem.eql(u8, callee_name, "match"));
+    if (!is_match) return null;
+    return try arena.print(
+        "{s} returns string capture(s) or nil, not a table: assign `local c1, c2 = ...` " ++
+            "(and guard nil) instead of indexing [1]",
+        .{callee_name},
+    );
 }
 
 /// t[0] that is nil: a list read from 0, or # of a table with named fields only (0).

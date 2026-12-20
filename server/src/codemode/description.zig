@@ -892,7 +892,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, ":slice(first, last)") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":agg(group?=") != null);
     try testing.expect(std.mem.find(u8, main_desc, ", workflow") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat)->caps") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat)->str|c1,c2|nil") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":each") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":reduce") != null);
     try testing.expect(std.mem.find(u8, main_desc, "store(k,v)/load(k)") != null);

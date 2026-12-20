@@ -487,8 +487,9 @@ pub const VERIFY_RECIPE_TESTS =
 const LUA_LINE =
     "Lua: ?-fields or absent cols can be nil -> (r.exit or \"-\"); text/rows/items/lines are never nil. " ++
     "skill{load=\"name\"} -> str. s:trim/replace/starts_with/ends_with/contains; json.encode(v), json.decode(s) (wrap in try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
-    "Patterns (RE2 in grep{}, :where{match=}, re.*; never Lua %w): re.match(s,pat)->caps; re.find(s,pat)->s,e,caps; " ++
-    "re.find_all(s,pat)->list; re.gsub(s,pat,repl) (full regex: help{load=\"regex\"}).\n";
+    "Patterns (RE2 in grep{}, :where{match=}, re.*; never Lua %w): re.match(s,pat)->str|c1,c2|nil (multiple returns, NOT a table); " ++
+    "re.find(s,pat)->s,e,c1,...|nil; re.find_all(s,pat)->list (0 groups: match, 1 group: cap1, >=2/named: table); " ++
+    "re.gsub(s,pat,repl) (full regex: help{load=\"regex\"}).\n";
 /// The query sources shared by both cores (all return #ref:Collection).
 const CORE_QUERY =
     "- files{path?, glob?, depth?} -> #ref:Collection of {path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs).\n" ++

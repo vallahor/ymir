@@ -4496,6 +4496,17 @@ fn read_whole(
 /// recent plain result comes from its text (bash, find, ls) or from its call made again as data
 /// (read, grep); a data field of another text is an error that says how to get data.
 fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Value {
+    if (k.kind == .int and lib_value.kind == .nil) {
+        return eval.throw_at_caller(
+            ev,
+            try ev.arena.print(
+                "cannot index a string with integer {d}: strings are not tables " ++
+                    "(use s:sub(i, i) for a byte; re.match returns string capture(s), " ++
+                    "not a table, and 1-group re.find_all returns cap1 strings directly)",
+                .{k.u.i},
+            ),
+        );
+    }
     if (k.kind != .string) return lib_value;
     const runner = runner_of(ev);
     const key = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
