@@ -78,9 +78,9 @@ render `N#tag` lines authorized for immediate `edit{}` without a follow-up `read
 - `name="fn"|{"fn","Type"}` (exact match; `names` also accepted as alias), `match="a|b"` (case-insensitive substring/OR on symbol names), `context=N` (`0..10` surrounding `N#tag` lines for multi-line calls or insertion context)
 - `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text, body?` (omit `name`/`match` for file outline; `body=true` emits `N#tag` bodies)
 - `callers`: call sites (`path, line, enclosing, callee, in_test, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
-- `refs`: all code identifiers — defs + imports + calls + uses + interpolated expressions (`path, line, name, enclosing, kind, text`, emits `N#tag` lines)
+- `refs`: all code identifiers — `kind="definition"|"call"|"use"` (`path, line, name, enclosing, kind, text`, emits `N#tag` lines; for unused/dead symbols anti-join `defs` against `refs:where{kind={ne="definition"}}` so callbacks and function values count as used)
 - `imports`: `path, line, target, alias, kind, resolved_path, module`
-- `calls`: `path, line, callee, receiver, leaf, resolved_callee, in_test, enclosing, text` (`resolved_callee` expands local and import aliases)
+- `calls`: `path, line, callee, receiver, leaf, resolved_callee, in_test, enclosing, text` (direct call sites; `resolved_callee` expands per-file imports and chained local aliases like `const a = m.sub; a.fn() -> m.sub.fn`; `in_test` covers inline test blocks and test/spec/fixture/bench paths)
 
 Signature refactor or fuzzy lookup in 1 call (ready for immediate `edit{}`):
 

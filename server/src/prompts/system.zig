@@ -28,11 +28,15 @@ const GUARD_READ =
     "- Batch reads and cite exact paths and line numbers.\n";
 const GUARD_COMMON =
     "- Codemode tools (files{}, symbols{}, grep{}, db{}) run full server-side scans, AST " ++
-    "resolution, and relational pushdown over the requested scope -- unless output reports " ++
-    "more=true, partial, or truncated, the result is complete and authoritative.\n" ++
+    "resolution, and relational pushdown over the requested scope -- unless the specific key you " ++
+    "need reports more=true, partial, or cut, that key is complete and authoritative (ignore cuts " ++
+    "in auxiliary keys).\n" ++
     "- After every tool result, check whether the output you already have answers the user's " ++
     "request; if so, stop and answer immediately. Make another call only for a concrete gap " ++
-    "(an error, more=true/partial truncation, missing required scope, or code edits/checks).\n" ++
+    "(an error, partial/cut on a required key, missing required scope, or code edits/checks) -- " ++
+    "never spend extra turns re-verifying complete scans, auditing local aliases already expanded " ++
+    "by resolved_callee, or manually merging minor re-export splits when the answer/ranking is " ++
+    "already clear (note visible alias splits inline).\n" ++
     "- Verify before claiming done; report checks run and what was not checked.\n" ++
     "- Never leak secrets/local paths or run destructive git/fs ops without approval.\n" ++
     "- Resolve safe choices yourself; call ask_user{} only for costly ambiguities. Reply in 2-4 " ++

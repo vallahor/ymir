@@ -37,6 +37,7 @@ Two exceptions and two related rules:
   does the same when a plain named map contains duplicate multiline tables). Other plain tables render as TOON 4.4
   (`lua/toon.zig:show_value`, wrapping long primitive arrays and using optional-field tables for row lists), falling
   back to compact JSON only for empty objects (`{}`). A scalar prints as itself.
+- **Codemode scan footer & per-key cuts:** pushed-down lazy queries (`:agg`, `:count`, `:anti_join`, `:semi_join`) append a 1-line `scan: <kind> [path="..."] complete (N files, M rows)` footer (`codemode/codemode.zig:lazy_note_partial`, `report`), and partial/truncated scans scope their `note: partial scan:` / `note: truncated input:` line by kind and path. When a multi-key response exceeds the byte budget, `codemode/trim.zig:cut_sections_fairly` keeps small keys and trailing `scan:`/`note:` footers whole and reports `; cut keys: ... (other keys complete)` in the spill notice (`backend/mcp_server.zig:format_spill_notice`, `codemode/trim.zig:fit_sections`).
 - **`{structured=true}` returns data, not text.** "The structured result of a call keeps every field; scripts read
   that, not this text" (`harness/model_text.zig`, file header). A script must read fields, not parse the text.
 
