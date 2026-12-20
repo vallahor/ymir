@@ -33,6 +33,8 @@ pub const Flags = struct {
     unicode: bool = true,
     /// When true (default), `.` matches every code point including `\n`; false makes `.` `[^\n]`.
     dotall: bool = true,
+    /// When true, `^` and `$` match at line boundaries (`\n`); `\A`/`\z` always match text bounds.
+    multiline: bool = false,
 };
 
 pub const Error = error{ BadRegex, ProgramTooBig } || Allocator.Error;
@@ -141,6 +143,9 @@ const TokenKind = enum(u8) {
     close_paren,
     anchor_start,
     anchor_end,
+    anchor_line_start,
+    anchor_line_end,
+    repeat_n_lazy,
     word_boundary,
     non_word_boundary,
     backref,
@@ -221,7 +226,11 @@ fn scan_class(t: *Tokenizer) ScanError!?[]const u8 {
             }
             continue;
         }
-        if (t.ch == ']') return t.src[start..t.offset];
+        if (t.ch == ']') {
+            const is_leading = t.offset == start or
+                (t.offset == start + 1 and t.src[start] == '^');
+            if (!is_leading) return t.src[start..t.offset];
+        }
     }
 }
 
@@ -349,7 +358,7 @@ fn scan_open_paren(t: *Tokenizer, lit: *[]const u8) ScanError!TokenKind {
             else => return scan_named_group(t, 2, lit),
         },
         'P' => if (peek_byte(t, 2) == '<') return scan_named_group(t, 3, lit) else return .open_paren,
-        'i', 's', 'x', '-' => {
+        'i', 'm', 's', 'x', '-' => {
             // Scoped inline flag group `(?i:...)`, `(?-i:...)`, `(?is:...)`, `(?-s:...)`.
             const flags_start = t.read_offset + 1;
             var p = flags_start;
@@ -357,7 +366,7 @@ fn scan_open_paren(t: *Tokenizer, lit: *[]const u8) ScanError!TokenKind {
             var saw_dash = false;
             while (p < t.src.len) : (p += 1) {
                 switch (t.src[p]) {
-                    'i', 's', 'x' => saw_flag = true,
+                    'i', 'm', 's', 'x' => saw_flag = true,
                     '-' => {
                         if (saw_dash) return .open_paren;
                         saw_dash = true;
@@ -491,7 +500,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                 kind = .eof;
             },
             '{' => if (try scan_repeat(t)) |text| {
-                kind = .repeat_n;
+                kind = if (try scan_lazy(t)) .repeat_n_lazy else .repeat_n;
                 lit = text;
             } else {
                 kind = .eof;
@@ -505,8 +514,8 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                 kind = .close_paren;
                 t.paren_depth -= 1;
             },
-            '^' => kind = .anchor_start,
-            '$' => kind = .anchor_end,
+            '^' => kind = .anchor_line_start,
+            '$' => kind = .anchor_line_end,
             else => {
                 if (t.ignore_whitespace) {
                     switch (t.ch) {
@@ -539,6 +548,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
         .repeat_one,
         .repeat_one_lazy,
         .repeat_n,
+        .repeat_n_lazy,
         => {},
         else => switch (t.last_kind) {
             .invalid,
@@ -729,7 +739,7 @@ fn binding_power(kind: TokenKind) u8 {
     return switch (kind) {
         .alternate => 1,
         .concatenate => 2,
-        .repeat_zero, .repeat_one, .repeat_zero_lazy, .repeat_one_lazy, .repeat_n => 3,
+        .repeat_zero, .repeat_one, .repeat_zero_lazy, .repeat_one_lazy, .repeat_n, .repeat_n_lazy => 3,
         .optional, .optional_lazy => 4,
         .open_paren,
         .open_paren_non_capture,
@@ -1033,6 +1043,7 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
                 '-' => neg = true,
                 'i' => b.flags.case_insensitive = !neg,
                 's' => b.flags.dotall = !neg,
+                'm' => b.flags.multiline = !neg,
                 'x' => b.flags.ignore_whitespace = !neg,
                 else => unreachable,
             };
@@ -1061,8 +1072,18 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             return add(b, .{ .tag = .lookaround, .a = inner, .b = @backingInt(kind) });
         },
         .close_paren => return add(b, .{ .tag = .code_point, .a = ')' }),
-        .anchor_start => return add(b, .{ .tag = .anchor, .flag = true }),
-        .anchor_end => return add(b, .{ .tag = .anchor }),
+        .anchor_start => return add(b, .{ .tag = .anchor, .flag = true, .b = 0 }),
+        .anchor_end => return add(b, .{ .tag = .anchor, .flag = false, .b = 0 }),
+        .anchor_line_start => return add(b, .{
+            .tag = .anchor,
+            .flag = true,
+            .b = if (b.flags.multiline) 1 else 0,
+        }),
+        .anchor_line_end => return add(b, .{
+            .tag = .anchor,
+            .flag = false,
+            .b = if (b.flags.multiline) 1 else 0,
+        }),
         .word_boundary => return add(b, .{ .tag = .word_boundary }),
         .non_word_boundary => return add(b, .{ .tag = .word_boundary, .flag = true }),
         .alternate => {
@@ -1122,7 +1143,13 @@ fn repeat_n(b: *Builder, token: Token, left: u32) ParseError!u32 {
         return refuse(b, .invalid_repetition, token.pos);
     return add(
         b,
-        .{ .tag = .repeat_n, .a = left, .lower = bounds.lower, .upper = bounds.upper },
+        .{
+            .tag = .repeat_n,
+            .a = left,
+            .flag = (token.kind == .repeat_n_lazy),
+            .lower = bounds.lower,
+            .upper = bounds.upper,
+        },
     );
 }
 
@@ -1145,7 +1172,7 @@ fn left_denotation(b: *Builder, token: Token, left: u32) ParseError!u32 {
             }
             return new_concat(b, &.{ left, right });
         },
-        .repeat_n => return repeat_n(b, token, left),
+        .repeat_n, .repeat_n_lazy => return repeat_n(b, token, left),
         .repeat_zero => .repeat_zero,
         .repeat_zero_lazy => .repeat_zero_lazy,
         .repeat_one => .repeat_one,
@@ -1324,7 +1351,7 @@ fn optimize_concat(b: *Builder, tree: u32) Allocator.Error!Opt {
         const sub = nodes[i];
         const next = nodes[i + 1];
         if (tag_of(b, sub) == .repeat_zero and tag_of(b, as[sub]) == .wildcard and
-            tag_of(b, next) == .anchor and !flags[next])
+            tag_of(b, next) == .anchor and !flags[next] and b.nodes.items(.b)[next] == 0)
         {
             _ = tags;
             const m = try add(b, .{ .tag = .match_all });
@@ -1334,7 +1361,7 @@ fn optimize_concat(b: *Builder, tree: u32) Allocator.Error!Opt {
             return .{ .node = tree, .changes = 1 }; // the break leaves the switch
         }
         if (tag_of(b, sub) == .repeat_one and tag_of(b, as[sub]) == .wildcard and
-            tag_of(b, next) == .anchor and !flags[next])
+            tag_of(b, next) == .anchor and !flags[next] and b.nodes.items(.b)[next] == 0)
         {
             const wildcard = as[sub];
             const m = try add(b, .{ .tag = .match_all });
@@ -1396,7 +1423,7 @@ fn optimize_alternation(b: *Builder, tree: u32) Allocator.Error!Opt {
         return .{ .node = try new_class(b, false), .changes = 1 };
     }
     // Class Union: `[a0]|[b1]` => `[a0b1]`
-    if (lt == .class and rt == .class) {
+    if (lt == .class and rt == .class and !b.nodes.items(.flag)[left] and !b.nodes.items(.flag)[right]) {
         try class_load(b, left);
         const r = b.nodes.get(right);
         try b.edit.code_points.appendSlice(b.arena, b.code_points.items[r.a..][0..r.b]);
@@ -1405,14 +1432,14 @@ fn optimize_alternation(b: *Builder, tree: u32) Allocator.Error!Opt {
         return .{ .node = left, .changes = 1 };
     }
     // `[a-b]|c` => `[a-bc]`
-    if (lt == .class and rt == .code_point) {
+    if (lt == .class and !b.nodes.items(.flag)[left] and rt == .code_point) {
         try class_load(b, left);
         try b.edit.code_points.append(b.arena, @bitCast(as[right]));
         try class_store(b, left, &b.edit);
         return .{ .node = left, .changes = 1 };
     }
     // `a|[b-c]` => `[b-ca]`
-    if (lt == .code_point and rt == .class) {
+    if (lt == .code_point and rt == .class and !b.nodes.items(.flag)[right]) {
         try class_load(b, right);
         try b.edit.code_points.append(b.arena, @bitCast(as[left]));
         try class_store(b, right, &b.edit);
@@ -1574,6 +1601,8 @@ pub const Opcode = enum(u8) {
     wait_for_code_point_class_negated,
     match_all_and_escape,
     assert_lookaround,
+    assert_begin_line,
+    assert_end_line,
 };
 
 /// An opcode's size with its operands.
@@ -1583,6 +1612,8 @@ fn op_size(op: Opcode) usize {
         .wildcard,
         .assert_start,
         .assert_end,
+        .assert_begin_line,
+        .assert_end_line,
         .assert_word_boundary,
         .assert_non_word_boundary,
         .match_all_and_escape,
@@ -1799,10 +1830,13 @@ fn emit_mode(
             try code.appendSlice(a, &.{ @backingInt(op), b.class_index[node] });
         },
         .wildcard => try code.append(a, @backingInt(Opcode.wildcard)),
-        .anchor => try code.append(
-            a,
-            @backingInt(if (x.flag) Opcode.assert_start else Opcode.assert_end),
-        ),
+        .anchor => {
+            const op: Opcode = if (x.b != 0)
+                (if (x.flag) .assert_begin_line else .assert_end_line)
+            else
+                (if (x.flag) .assert_start else .assert_end);
+            try code.append(a, @backingInt(op));
+        },
         .word_boundary => try code.append(
             a,
             @backingInt(
@@ -1988,24 +2022,33 @@ fn emit_repeat(
     const len: i64 = @intCast(inside.len);
     const lower = x.lower;
     const upper = x.upper;
+    const lazy = x.flag;
+    const opt_split = if (lazy)
+        split_bytes(SPLIT_SIZE + len, SPLIT_SIZE)
+    else
+        split_bytes(SPLIT_SIZE, SPLIT_SIZE + len);
     if (lower == upper) { // e{N} => e^N
         try repeat_append(code, a, inside, &.{}, lower);
     } else if (lower == -1 and upper > 0) { // e{,M} => e?^M
-        try repeat_append(code, a, inside, &split_bytes(SPLIT_SIZE, SPLIT_SIZE + len), upper);
-    } else if (lower >= 0 and upper == -1) { // e{N,} => e^N e*
+        try repeat_append(code, a, inside, &opt_split, upper);
+    } else if (lower >= 0 and upper == -1) { // e{N,} => e^N e* (or e*? when lazy)
         try repeat_append(code, a, inside, &.{}, lower);
-        try code.appendSlice(a, &split_bytes(SPLIT_SIZE, SPLIT_SIZE + len + JUMP_SIZE));
+        const star_split = if (lazy)
+            split_bytes(SPLIT_SIZE + len + JUMP_SIZE, SPLIT_SIZE)
+        else
+            split_bytes(SPLIT_SIZE, SPLIT_SIZE + len + JUMP_SIZE);
+        try code.appendSlice(a, &star_split);
         try code.appendSlice(a, inside);
         try code.append(a, @backingInt(Opcode.jump));
         try put_i16(code, a, -len - SPLIT_SIZE);
-    } else { // e{N,M} => e^N e?^(M-N), with a lazy split
+    } else { // e{N,M} => e^N e?^(M-N) (greedy by default; lazy when `?` follows)
         assert(lower >= 0 and upper > 0);
         try repeat_append(code, a, inside, &.{}, lower);
         try repeat_append(
             code,
             a,
             inside,
-            &split_bytes(SPLIT_SIZE + len, SPLIT_SIZE),
+            &opt_split,
             upper - lower,
         );
     }
@@ -2646,6 +2689,14 @@ fn sub_add_thread(
                     pc += 1;
                     continue :resolve;
                 },
+                .assert_begin_line => if (sp == 0 or memory[sp - 1] == '\n') {
+                    pc += 1;
+                    continue :resolve;
+                },
+                .assert_end_line => if (sp == memory.len or memory[sp] == '\n') {
+                    pc += 1;
+                    continue :resolve;
+                },
                 .assert_word_boundary, .assert_non_word_boundary => {
                     const left = sp > 0 and is_word_class(left_cp);
                     const right = sp < memory.len and is_word_class(right_cp);
@@ -2908,6 +2959,14 @@ fn add_thread(
                     continue :resolve;
                 },
                 .assert_end => if (sp == len) {
+                    pc += 1;
+                    continue :resolve;
+                },
+                .assert_begin_line => if (sp == 0 or memory[sp - 1] == '\n') {
+                    pc += 1;
+                    continue :resolve;
+                },
+                .assert_end_line => if (sp == len or memory[sp] == '\n') {
                     pc += 1;
                     continue :resolve;
                 },
@@ -3990,4 +4049,106 @@ test "lookaround supports ahead/behind, variable behind, utf8, captures, and nes
         }.call,
         .{},
     );
+}
+
+test "regex conformance: greedy/lazy bounded repeats, negated class union, leading ], native multiline" {
+    const Case = struct {
+        pattern: []const u8,
+        subject: []const u8,
+        flags: Flags = .{},
+        matched: bool,
+        start: i32 = 0,
+        end: i32 = 0,
+    };
+    const cases = [_]Case{
+        // Greedy vs lazy bounded repeats {n,m}, {n,}, {,m}.
+        .{ .pattern = "a{2,4}", .subject = "aaaa", .matched = true, .start = 0, .end = 4 },
+        .{ .pattern = "a{2,4}?", .subject = "aaaa", .matched = true, .start = 0, .end = 2 },
+        .{ .pattern = "a{0,3}", .subject = "aaaaa", .matched = true, .start = 0, .end = 3 },
+        .{ .pattern = "a{0,3}?", .subject = "aaaaa", .matched = true, .start = 0, .end = 0 },
+        .{ .pattern = "a{2,}", .subject = "aaaaa", .matched = true, .start = 0, .end = 5 },
+        .{ .pattern = "a{2,}?", .subject = "aaaaa", .matched = true, .start = 0, .end = 2 },
+        .{ .pattern = "a{,3}", .subject = "aaaaa", .matched = true, .start = 0, .end = 3 },
+        .{ .pattern = "a{,3}?", .subject = "aaaaa", .matched = true, .start = 0, .end = 0 },
+        .{ .pattern = "(?:ab){2,3}", .subject = "abababab", .matched = true, .start = 0, .end = 6 },
+        .{ .pattern = "(?:ab){2,3}?", .subject = "abababab", .matched = true, .start = 0, .end = 4 },
+        // Negated class alternation must never corrupt into negated union.
+        .{ .pattern = "a|[^b]", .subject = "a", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "[^a]|b", .subject = "b", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "[^b]|[a]", .subject = "a", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "[^a]|[^b]", .subject = "a", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "[^a]|[^b]", .subject = "b", .matched = true, .start = 0, .end = 1 },
+        // Leading `]` in character class is literal.
+        .{ .pattern = "[]a]", .subject = "]", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "[]a]", .subject = "a", .matched = true, .start = 0, .end = 1 },
+        .{ .pattern = "[^]a]", .subject = "]", .matched = false },
+        .{ .pattern = "[^]a]", .subject = "z", .matched = true, .start = 0, .end = 1 },
+        // Native multiline `^`/`$` across `\n` while `\A`/`\z` remain text-anchored.
+        .{
+            .pattern = "^foo\\nbar$",
+            .subject = "x\nfoo\nbar\ny",
+            .flags = .{ .multiline = true },
+            .matched = true,
+            .start = 2,
+            .end = 9,
+        },
+        .{
+            .pattern = "^fn a.*?^\\}",
+            .subject = "head\nfn a() {\n  x\n}\ntail",
+            .flags = .{ .multiline = true, .dotall = true },
+            .matched = true,
+            .start = 5,
+            .end = 19,
+        },
+        .{
+            .pattern = "\\Afoo",
+            .subject = "x\nfoo",
+            .flags = .{ .multiline = true },
+            .matched = false,
+        },
+        .{
+            .pattern = "bar\\z",
+            .subject = "bar\ny",
+            .flags = .{ .multiline = true },
+            .matched = false,
+        },
+        // Scoped inline `(?m:...)` flag group.
+        .{
+            .pattern = "(?m:^foo$)",
+            .subject = "x\nfoo\ny",
+            .matched = true,
+            .start = 2,
+            .end = 5,
+        },
+        // Lookaround with multiline line anchors.
+        .{
+            .pattern = "(?<=^)foo",
+            .subject = "a\nfoo",
+            .flags = .{ .multiline = true },
+            .matched = true,
+            .start = 2,
+            .end = 5,
+        },
+        .{
+            .pattern = "foo(?=$)",
+            .subject = "foo\nb",
+            .flags = .{ .multiline = true },
+            .matched = true,
+            .start = 0,
+            .end = 3,
+        },
+    };
+    for (cases) |c| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const prog = try create(arena.allocator(), c.pattern, c.flags);
+        var m = try Machine.init(testing.allocator, &prog, 1 << 20);
+        defer m.deinit(testing.allocator);
+        const r = try run(testing.allocator, &m, &prog, c.subject, 0, c.flags.unicode);
+        try testing.expectEqual(c.matched, r.matched);
+        if (c.matched) {
+            try testing.expectEqual(c.start, r.saved[0]);
+            try testing.expectEqual(c.end, r.saved[1]);
+        }
+    }
 }

@@ -113,6 +113,7 @@ pub const Matcher = struct {
         };
         var multiline = false;
         split.apply(&flags, &multiline);
+        flags.multiline = multiline;
         try check_syntax(pattern);
         if (!std.unicode.utf8ValidateSlice(pattern)) flags.unicode = false;
 
@@ -180,27 +181,14 @@ pub const Matcher = struct {
         const prog = if (use_unicode) &matcher.unicode_prog.? else &matcher.byte_prog.?;
         const vm = if (use_unicode) &matcher.unicode_vm.? else &matcher.byte_vm.?;
         const ops = prog.ops;
-        var cells: usize = 0;
-        var line_start: usize = 0;
-        while (line_start <= s.len) {
-            var line_end = s.len;
-            if (matcher.multiline) {
-                if (std.mem.findScalar(u8, s[line_start..], '\n')) |nl| {
-                    line_end = line_start + nl;
-                }
-            }
-            const seg = s[line_start..line_end];
-            if ((seg.len + 1) * ops > RUN_CELLS) return error.SubjectTooLarge;
-            const r = pike.run(matcher.gpa, vm, prog, seg, 0, use_unicode) catch |e| switch (e) {
-                error.Over => return error.MemoryLimit,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            if (r.matched) return true;
-            cells += (r.stop + 1) * ops + r.extra_cells;
-            if (cells > CALL_CELLS) return error.WorkLimit;
-            if (!matcher.multiline) break;
-            line_start = line_end + 1;
-        }
+        if ((s.len + 1) * ops > RUN_CELLS) return error.SubjectTooLarge;
+        const r = pike.run(matcher.gpa, vm, prog, s, 0, use_unicode) catch |e| switch (e) {
+            error.Over => return error.MemoryLimit,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (r.matched) return true;
+        const cells = (r.stop + 1) * ops + r.extra_cells;
+        if (cells > CALL_CELLS) return error.WorkLimit;
         return false;
     }
 };
@@ -444,6 +432,7 @@ pub fn extract_group_names(
     var multiline = false;
     try apply_flag_text(flag_text_in, &flags, &multiline);
     split.apply(&flags, &multiline);
+    flags.multiline = multiline;
     try check_syntax(split.pattern);
     if (!std.unicode.utf8ValidateSlice(split.pattern)) flags.unicode = false;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -512,6 +501,7 @@ pub fn exec_cached_options(
     var multiline = false;
     try apply_flag_text(flag_text_in, &flags, &multiline);
     split.apply(&flags, &multiline);
+    flags.multiline = multiline;
     try check_syntax(pattern);
     // Unicode mode must not see invalid UTF-8; byte mode reads one byte per step
     if (!std.unicode.utf8ValidateSlice(s) or
@@ -542,25 +532,9 @@ pub fn exec_cached_options(
         .out_max = out_max,
         .last_end = last,
     };
-    // m: each line (without its "\n") is a subject of its own, so ^ and $ hold at line bounds
-    // and a match never spans a newline
     const limit = if (strict) max_matches + 1 else max_matches;
     const from: usize = @intCast(init);
-    var line_start: usize = 0;
-    // bounded: line_start grows each pass
-    while (scan.found < limit and line_start <= s.len) {
-        var line_end = s.len;
-        if (multiline) {
-            if (std.mem.findScalar(u8, s[line_start..], '\n')) |nl| line_end = line_start + nl;
-        }
-        if (line_end < from) {
-            line_start = line_end + 1;
-            continue;
-        }
-        try segment(&scan, s, line_start, line_end, @max(from, line_start), limit);
-        if (!multiline) break;
-        line_start = line_end + 1;
-    }
+    try segment(&scan, s, 0, s.len, from, limit);
     if (scan.found > max_matches) return error.RegexMatchLimit;
     return groups;
 }
