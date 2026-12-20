@@ -80,7 +80,7 @@ render `N#tag` lines authorized for immediate `edit{}` without a follow-up `read
 - `callers`: call sites (`path, line, enclosing, callee, in_test, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
 - `refs`: all code identifiers — defs + imports + calls + uses + interpolated expressions (`path, line, name, enclosing, kind, text`, emits `N#tag` lines)
 - `imports`: `path, line, target, alias, kind, resolved_path, module`
-- `calls`: `path, line, callee, receiver, leaf, resolved_callee, in_test, enclosing, text`
+- `calls`: `path, line, callee, receiver, leaf, resolved_callee, in_test, enclosing, text` (`resolved_callee` expands local and import aliases)
 
 Signature refactor or fuzzy lookup in 1 call (ready for immediate `edit{}`):
 
@@ -110,56 +110,45 @@ return {
 Inspect callers before signature / error-return edits (`symbols{kind="callers"}`):
 
 ```lua
-local callers = symbols{kind="callers", names={"fn_a", "fn_b"}, path="src"}
-local missing_try = callers:filter(function(c)
+local callers = symbols{kind="callers", name={"fn_a", "fn_b"}, path="src"}
+local missing_try = callers:where(function(c)
   return not c.snippet:find("try ", 1, true)
 end)
 return {
-  sites = missing_try:pick({"path", "line", "enclosing", "snippet"}),
+  sites = missing_try:select{"path", "line", "enclosing", "snippet"},
   by_file = missing_try:group_by("path"),
 }
 ```
 
-Whole-repo module usage exploration (prod-only, with `alias`, `leaf`/`receiver`, `not_suffix`,
-and distinct file counts):
+Whole-repo module usage exploration (prod-only, Collection-first chaining with lazy pushdown):
 
 ```lua
-local imp = symbols{
-  kind="imports", path="src",
-  where={
-    resolved_path={contains="src/core/"},
-    path={not_prefix="src/core/", not_suffix="_test.zig"},
-  },
-  limit=500,
-}
+local imp = symbols{kind="imports", path="src"}
+  :where{resolved_path={contains="src/core/"}, path={not_prefix="src/core/", not_suffix="_test.zig"}}
+  :take(500)
+local imp_paths = imp:uniq("path"):map("path")
 return {
-  aliases = imp.rows:pick({"path", "alias", "resolved_path"}):take(20),
-  top_calls = symbols{
-    kind="calls", qid=imp.qid,
-    where={path={not_suffix="_test.zig"}, enclosing={not_prefix="\""}},
-    group="leaf",
-    agg={calls="count", files="count_distinct(path)"},
-    order="-calls", limit=30,
-  },
+  aliases = imp:select{"path", "alias", "resolved_path"}:take(20),
+  top_calls = #imp_paths > 0 and symbols{kind="calls", path=imp_paths}
+    :where{path={not_suffix="_test.zig"}, enclosing={not_prefix="\""}}
+    :agg("leaf", {calls="count", files="count_distinct(path)"}, "-calls")
+    :take(30) or {},
 }
 ```
 
-Key `symbols{}` rules that prevent silent 0-row queries and OOMs:
-- Prefer `not_suffix` / `not_prefix` / `not_contains` / `not_like` in `where` (and `:filter`)
-  over negative lookaround `^(?!...)` when filtering prefixes/suffixes.
-- For structured text/API extraction & aggregation over code/comments, push down into `grep{}`
-  using named captures `(?<k>...)`, `kinds={"code"}`, `exclude="*_test.zig"`, `multiline=true`,
-  and `group`/`agg` (auto-extracts all matches/line up to 50k hits) instead of `flat_map` + `re.find_all`.
-- Prefer `:agg(group, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)` (where `group` is `"col"`, `{"c1","c2"}`, or `fn`) or `:top(k?, n?=15)` over manual `:group_by():entries():map()` boilerplate; `:sort_by("-col")` sorts descending.
-- Chain result pipes directly instead of passing `qid=`/`continue=` manually: `r:next()`, `r:all(max_pages?=32)` (drains `files`/`symbols`/`db` and `grep`), `r:read(opts?)`, `r:edit(opts)` (scopes bulk/steps ONLY to matched files), `symbols{kind="refs", name="old"}:rename("new", {max_files=30})`, and `e:check()`. Omitting `limit=` on `grep`/`files`/`symbols` keeps up to 4096 rows in Lua `.rows` while keeping `.text` bounded to the display budget.
+Key Collection & `symbols{}` rules that prevent silent 0-row queries and OOMs:
+- All query sources (`files{}`, `symbols{}`, `grep{}`, `db{}`) take ONLY source params and return a `Collection`; chain `:where{}`, `:reject{}`, `:select{}`, `:sort_by()`, `:take()`, `:drop()`, `:agg()`, `:top()`, `:count()` (lazy-pushed down on `files`/`symbols`/`grep`/`db` and shared-scan batched in `return {...}`).
+- Prefer `not_suffix` / `not_prefix` / `not_contains` / `not_like` in `:where{}` over negative lookaround `^(?!...)` when filtering prefixes/suffixes.
+- For structured text/API extraction & aggregation over code/comments, use `grep{pattern=..., kinds={"code"}, glob="*.zig,!*_test.zig", multiline=true}` with named captures `(?<k>...)` and chain `:agg(...)` / `:top(...)` (automatically scans up to 50k hits).
+- Prefer `:agg(group?, {col="count"|"count_if(f|f=='v'|f!='v'|f:starts_with('p')|f:ends_with('s')|f:contains('x'))"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)` or `:top(k?, n?=15)` over manual `:group_by():entries():map()` boilerplate; `:sort_by("-col")` or `:sort_by({"path", "line"})` sorts single or multi-key.
+- Chain result pipes directly: `r:next()`, `r:all(max_pages?=32)` (drains `files`/`symbols`/`db` and `grep`), `r:read(opts?)`, `r:edit(opts)` (scopes bulk/steps ONLY to matched files), `symbols{kind="refs", name="old"}:rename("new", {max_files=30})`, and `e:check()`.
 - Use `r:slice(first, last)` (respects `read{}.first`, clamps bounds) and `symbols{body=true}` (`d.body` raw source) instead of `r.lines:take(end-start+1, start):join("\n")`.
 - Combine multiple results cleanly with `union(a, b, ...)`; check exact list membership with `xs:contains(val)` (and trust a passing `tests{packages=...}` run without re-running `names=`).
-- Grouped `files{}` / `symbols{}` / `grep{}` queries automatically include `r.totals = {rows, files}` across all scanned matches (no duplicate 2nd query needed).
+- Collections include `r.totals = {rows, files, groups?}` across all scanned matches (no duplicate 2nd query needed).
 - For indexed filter+map over lines without `for i, l in ipairs(...)` loops, return a scalar (or `nil` to skip) directly from `:flat_map`:
   `r.lines:flat_map(function(l, i) if l:contains("FAIL") then return i .. ": " .. l end end)`.
-- Exclude test files via `glob="*.zig,!*_test.zig"` on `files`/`symbols`/`grep`/`edit` (and exclude multiple prefixes with list operators `where={path={not_prefix={"ui/app/","ui/ymui/titan/"}}}`); exclude Zig inline `test "..."` blocks with `enclosing={not_prefix="\""}`.
-- `defs.kind` values are `function`, `method`, `variable`, `test` (`where={kind="fn"}` auto-expands to `function`+`method`; top-level defs have `enclosing=""`).
-- `full=true` disables column truncation, not row pagination: check `.more` and raise `limit` or drain via `r:all()`.
+- Exclude test files via `glob="*.zig,!*_test.zig"` on `files`/`symbols`/`grep`/`edit` (and exclude multiple prefixes with list operators `:where{path={not_prefix={"ui/app/","ui/ymui/titan/"}}}`); exclude Zig inline `test "..."` blocks with `:where{enclosing={not_prefix="\""}}`.
+- `defs.kind` values are `function`, `method`, `variable`, `test` (`:where{kind="fn"}` auto-expands to `function`+`method`; top-level defs have `enclosing=""`).
 - Always guard `path` lists (`#ps > 0`) before `symbols{path=ps}` and never `read{}` hundreds of files into Lua memory.
 
 ### CM3. Read a definition whole, or read <=800L files whole once

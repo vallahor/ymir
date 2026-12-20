@@ -54,7 +54,7 @@ pub fn hint_for(
     }
     if (has(msg, "not enough memory")) {
         return "script hit the Lua VM memory limit -- avoid per-file loops/fan-out returning " ++
-            "huge tables; use symbols{path=..., group=...}, read{paths=...}, or filter/summarize" ++
+            "huge tables; use symbols{path=...}:agg(...), read{path={...}}, or :where()/:select()/:take()" ++
             " inside each step";
     }
     if (has(msg, "subject and pattern must be strings, got table") and has(code, "re.find_all")) {
@@ -70,8 +70,8 @@ pub fn hint_for(
             "before indexing";
     }
     if (has(msg, "grep: unknown field continue")) {
-        return "grep{} has no continue pagination (limit<=2000); narrow path/glob or use " ++
-            "symbols{} for paginated/grouped scans";
+        return "grep{} has no continue pagination; narrow path/glob or chain " ++
+            ":where()/:agg()/:take() (or use symbols{} for AST queries)";
     }
     // range="HEAD" (one ref) or show= with log=: what the call meant takes another field
     if (has(

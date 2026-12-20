@@ -66,6 +66,7 @@ fn heap_sift_down(items: []TopEntry, order: dh.Order, start: usize) void {
 
 fn stage_to_helper(s: ir.PipeStage) dh.Helper {
     return switch (s) {
+        .where => .where,
         .filter => .filter,
         .map => .map,
         .take => .take,
@@ -474,7 +475,7 @@ pub fn exec_pipe(
             }
         } else if (base.kind == .string) {
             if (ev.on_string_field == null) return null;
-            if (stages[0].stage != .filter and stages[0].stage != .take) return null;
+            if (stages[0].stage != .filter and stages[0].stage != .where and stages[0].stage != .take) return null;
             const st_name = @tagName(stages[0].stage);
             // User-defined `string.<name>` takes precedence over `on_string_field`.
             const str_lib = value.raw_get_str(&ev.o, ev.globals, "string");
@@ -526,7 +527,7 @@ pub fn exec_pipe(
             break :blk .{ .table = .{ .t = t, .start = 1, .end = n } };
         },
         .string => blk: {
-            if (stages[0].stage != .filter) return null;
+            if (stages[0].stage != .filter and stages[0].stage != .where) return null;
             break :blk .{ .string_lines = base };
         },
         else => return null,
@@ -556,7 +557,7 @@ pub fn exec_pipe(
 
     // Check if the final stage itself is a streaming stage (collect sink).
     const last_is_collect = !fused_top_k and switch (stages[last].stage) {
-        .filter, .map, .uniq => true,
+        .where, .filter, .map, .uniq => true,
         .take => if (parse_take(stage_args[last])) |tk| tk.n >= 0 else false,
         else => false,
     };
@@ -568,8 +569,9 @@ pub fn exec_pipe(
         if (ev.cs.top != .none) ev.cs.line = stages[i].line;
         const sargs = stage_args[i];
         switch (stages[i].stage) {
-            .filter => {
-                const raw_pred = (try parse_predicate_pure(ev, sargs, .filter, false)) orelse
+            .where, .filter => {
+                const helper = stage_to_helper(stages[i].stage);
+                const raw_pred = (try parse_predicate_pure(ev, sargs, helper, false)) orelse
                     return null;
                 mid[mid_len] = .{ .filter = .{ .pred = try dh.compile_predicate(ev, raw_pred) } };
                 mid_len += 1;

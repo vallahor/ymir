@@ -576,15 +576,16 @@ pub fn card(topic: Topic) Card {
             \\name, a nested path "a.b", or function(x, i). Never write a manual loop for these
             \\jobs.
             \\Signatures:
-            \\  filter(xs, pred) -> list
+            \\  where(xs|str, pred) -> Collection|list (alias: filter)
             \\    pred: {field=value} exact | {field={op=value}} | function(x, i) -> boolean |
             \\      a bare {op=value} on a string or a list of strings
             \\    op: contains|not_contains|icontains|not_icontains|prefix|starts_with|not_prefix|
-            \\      not_starts_with|suffix|ends_with|not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|between|null|not_in
+            \\      not_starts_with|suffix|ends_with|not_suffix|not_ends_with|match|ne|lt|le|lte|gt|ge|gte|between|null|in|not_in
             \\      (match is a regex; string ops accept str or list; unknown op throws)
-            \\  reject(xs|str, pred) -> list (inverse of filter)
             \\    1 value of a list: {field={["in"]={"a","b"}}} or one_of/any_of={"a","b"}
-            \\    strings: filter(r.text, {match="fail|warn"}) | filter(names, {contains="TODO"})
+            \\    strings: r.text:where{match="fail|warn"} | names:where{contains="TODO"}
+            \\  reject(xs|str, pred) -> Collection|list (inverse of where)
+            \\  select(xs, {"col1","col2"}) -> Collection|list (projects columns; pushes down on files/symbols/db)
             \\  first(xs, pred?) -> 1 item | nil
             \\  last(xs, pred?) -> 1 item | nil | min_by(xs, k_or_fn) -> item|nil | max_by(xs, k_or_fn) -> item|nil
             \\  any(xs, pred?) -> bool | every(xs, pred) -> bool | none(xs, pred?) -> bool (short-circuit)

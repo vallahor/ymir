@@ -1304,6 +1304,8 @@ pub const ReadEntry = struct {
     payload: Payload,
     /// The definitions that a `.symbol` read shows; its payload is their text.
     definitions: []const OutlineItem = &.{},
+    /// Raw UTF-8 bytes of the file when parsed into `.json_value` or `.jsonl_values`.
+    raw_content: ?[]const u8 = null,
 };
 
 /// Structured result returned by unified `read{}`.
@@ -2313,6 +2315,7 @@ fn run_json(
         .total = total,
         .truncated = truncated,
         .payload = .{ .json_value = parsed },
+        .raw_content = loaded.bytes,
     };
     return .{ .mode = .json, .entries = entries, .truncated = truncated, .text = text };
 }
@@ -2392,6 +2395,7 @@ fn run_jsonl(
         .total = loaded.total,
         .truncated = truncated,
         .payload = .{ .jsonl_values = selected },
+        .raw_content = loaded.bytes,
     };
     return .{ .mode = .jsonl, .entries = entries, .truncated = truncated, .text = out.items };
 }

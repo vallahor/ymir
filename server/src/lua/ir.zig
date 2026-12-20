@@ -140,6 +140,7 @@ pub const Tag = enum(u8) {
 /// Data helpers eligible for compile-time pipeline fusion (`Tag.pipe`).
 pub const PipeStage = enum(u8) {
     filter,
+    where,
     map,
     take,
     first,

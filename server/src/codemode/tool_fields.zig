@@ -68,6 +68,9 @@ pub const Intent = enum { msg, plan, claim };
 /// what they do (read{first=...} reads a whole page, an edit flag is not applied).
 const Refuses = enum { plan, read, edit };
 
+/// The field names shown on a `grep{}` field refusal.
+pub const GREP_FIELDS_TEXT =
+    "pattern, path, glob, regex, extract, multiline, kinds, context, body";
 /// The field names shown on a `read{}` field refusal (unified + catalog fields, primary first).
 pub const READ_FIELDS_TEXT =
     "path, lines, paths, qid, json, jsonl, tail, outline, symbol, symbols";
@@ -99,7 +102,7 @@ const Unlisted = enum {
                 "whole",       "lines",     "json", "jsonl", "tail", "paths", "qid", "match",
                 "match_regex", "max_bytes",
             },
-            .grep => &.{ "ext", "depth", "count" },
+            .grep => &.{},
             .edit => &.{ "lines", "line", "last", "replace", "before", "after", "seen", "dry" },
         };
     }

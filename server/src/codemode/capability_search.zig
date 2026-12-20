@@ -96,43 +96,33 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "files",
         .kind = .builtin,
-        .summary = "List and filter workspace files and directories using shared QueryOpts " ++
-            "(where, select, order, limit, continue, schema); depth=1 lists direct children. " ++
-            "Returns {rows, count, more, qid, text}.",
-        .signature = "files{path?, glob?, depth?, where?, select?, order?, limit?, continue?, schema?}",
+        .summary = "List workspace files and directories (depth=1 adds dirs). Returns Collection ({rows, count, total, totals, more, qid, text}); chain :where/:select/:sort_by/:take/:agg.",
+        .signature = "files{path?, glob?, depth?}",
         .example = "local f = files{path=\"src\", depth=1}",
         .tags = &.{ "files", "dirs", "list", "find", "ls", "glob", "tree" },
-        .args = &.{ "path", "paths", "glob", "depth", "where", "select", "order", "limit", "continue", "schema" },
+        .args = &.{ "path", "glob", "depth" },
     },
     .{
         .name = "symbols",
         .kind = .builtin,
-        .summary = "AST query for symbol definitions (line..end_line), references, callers " ++
-            "(snippet), imports (target/alias/resolved_path), or calls (callee/leaf/receiver) " ++
-            "without comment/string noise. Returns {rows, count, more, qid, text}.",
-        .signature = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-            "path?|paths?|qid?, name?|names?, body?, where?, select?, group?, agg?, order?, " ++
-            "limit?, continue?, schema?}",
-        .example = "local r = symbols{path=\"src\", names={\"parse\",\"format\"}, body=true}",
+        .summary = "AST query for symbol definitions (line..end_line), references, callers (snippet), imports, or calls without comment/string noise. Returns Collection; chain :where/:select/:agg/:rename.",
+        .signature = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?}",
+        .example = "local r = symbols{path=\"src\", name={\"parse\",\"format\"}, body=true}",
         .tags = &.{
             "symbols", "defs", "refs", "callers", "imports", "calls", "ast", "body", "qid",
         },
         .args = &.{
-            "kind",   "path",  "paths",  "qid",   "name", "names", "body",  "glob",
-            "lang",   "where", "select", "group", "agg",  "order", "limit", "continue",
-            "schema",
+            "kind", "path", "glob", "name", "match", "body", "context", "lang",
         },
     },
     .{
         .name = "db",
         .kind = .builtin,
-        .summary = "Query SQLite databases (target=\"session\"|\"project\"|\"planner\"|\"ymir\"|path) " ++
-            "and Ymir entities (sessions, runs, reports, handoffs, plans, backlog, lessons, commits, procs) " ++
-            "using shared QueryOpts or read-only SQL SELECT. Returns {rows, count, more, qid?, columns?, text}.",
-        .signature = "db{target?, from?, sql?, args?, of?, where?, select?, order?, limit?, continue?, schema?}",
-        .example = "local r = db{from=\"backlog\", where={state=\"open\"}, limit=20}",
+        .summary = "Query SQLite databases (target=\"session\"|\"project\"|\"planner\"|\"ymir\"|path) and Ymir entities (sessions, runs, reports, handoffs, plans, backlog, lessons, commits, procs). Returns Collection; chain :where/:select/:sort_by/:take/:agg.",
+        .signature = "db{target?, from?, sql?, args?, of?, schema?}",
+        .example = "local r = db{from=\"backlog\"}:where{state=\"open\"}:take(20)",
         .tags = &.{ "db", "sqlite", "sql", "select", "schema", "sessions", "runs", "backlog", "plans", "commits", "procs" },
-        .args = &.{ "target", "from", "sql", "args", "of", "where", "select", "order", "limit", "continue", "schema" },
+        .args = &.{ "target", "from", "sql", "args", "of", "schema" },
     },
     .{
         .name = "read",
@@ -199,17 +189,12 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "grep",
         .kind = .builtin,
-        .summary = "Search literal or regex patterns across files, or omit pattern to list/find " ++
-            "files; returns {rows, paths, qid, total, text}.",
-        .signature = "grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-            "depth?, context?, lines?, expand?, body?}",
-        .example = "local g = grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"}; " ++
-            "text(read{paths=g.qid})",
-        .tags = &.{ "search", "rg", "find", "ls", "list", "match", "regex", "text", "files" },
+        .summary = "Search literal or regex patterns across files; returns Collection ({rows, paths, qid, total, totals, text}); chain :where/:select/:agg/:take/:read/:edit.",
+        .signature = "grep{pattern, path?, glob?, regex?, extract?, multiline?, kinds?, context?, body?}",
+        .example = "local g = grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"}; text(g:read())",
+        .tags = &.{ "search", "rg", "find", "match", "regex", "text" },
         .args = &.{
-            "pattern", "patterns", "path",  "glob", "ext",     "regex", "literal",
-            "case",    "count",    "limit", "max",  "context", "lines", "depth",
-            "expand",  "body",
+            "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
         },
     },
     .{

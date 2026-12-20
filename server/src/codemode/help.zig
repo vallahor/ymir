@@ -354,6 +354,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "string.find/match/gmatch/gsub: Lua patterns." },
     .{ "fmt", "fmt(format, ...) -> string; string.format is the same: %s %d %i %f %g %e %x %X %o " ++
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
+    .{ "where", "where(list|str, pred:table|string|function) -> Collection|list: filters items (or lines) matching {k=v|op}, bare {op=v}, truthy \"key\", or fn(item, i); pushes down on files/symbols/grep/db. Pure; nil gives {}." },
+    .{ "select", "select(list, cols:string[]) -> Collection|list: projects each row to only the named columns; pushes down on files/symbols/db. Pure; nil gives {}." },
     .{ "filter", "filter(list|str, pred:table|string|function) -> list: the items (or lines " ++
         "of a string / text tool result) that a match pattern {k=v|op, ...} or operator table " ++
         "{contains|not_contains|prefix|starts_with|not_prefix|not_starts_with|suffix|ends_with|" ++
@@ -385,8 +387,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "list of its items, groups in the order of their first item. A key is a string; a " ++
         "number or boolean key becomes its text; an item with a nil key is left out. With " ++
         "no key, group_by(xs) groups by the item." },
-    .{ "sort_by", "sort_by(list, key_or_fn?:string|function, order?:\"asc\"|\"desc\"|boolean) " ++
-        "-> list: a new list in the order of item[key], fn(item, i) or the item itself; " ++
+    .{ "sort_by", "sort_by(list, key_or_fn?:string|table|function, order?:\"asc\"|\"desc\"|boolean) " ++
+        "-> list: a new list in the order of item[key], multi-key {\"a\",\"-b\"}, fn(item, i) or the item itself; " ++
         "leading \"-\" (e.g. \"-calls\") always sorts descending; \"desc\" or true is descending. " ++
         "Numbers come before strings, a nil key is last, equal keys keep the order of the input." },
     .{ "take", "take(list|str, n:integer, offset?:integer (1)) -> list: first n items/lines " ++
@@ -490,41 +492,22 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "helper's own check, and the result of each mode; an unknown part says unknown. " ++
         "tostring gives one line per part." },
 
-    .{ "files", "files{path?:string, paths?:string[]|qid, glob?:string, lang?:string, " ++
-        "depth?:integer (1=direct children), ignored?:boolean, ext?:string, kind?:string, " ++
-        "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
-        "offset?:integer, group?:field|field[], agg?:table, having?:table, format?:string, " ++
-        "continue?:qid, recall?:qid, schema?:boolean, full?:boolean} -> " ++
-        "{rows, count, more, qid, text}: list and filter repo files and directories using " ++
-        "shared QueryOpts. Parallel-safe with read{}/grep{}. Pipe r.qid into read{qid=r.qid}." },
+    .{ "files", "files{path?:string|string[], glob?:string, depth?:integer (max depth; 1=direct children)} -> " ++
+        "Collection ({rows, count, total, totals, more, qid, text}): list repo files and dirs. " ++
+        "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...), :read(), :edit{} on the returned Collection." },
     .{ "symbols", "symbols{kind?:\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-        "path?:string, paths?:string[]|qid, qid?:qid, name?:string|string[], names?:string[], " ++
-        "body?:boolean, match?:string|string[], context?:integer, glob?:string, lang?:string, " ++
-        "symbol?:string, callee?:string, callees?:string[], where?:table, select?:field|field[], " ++
-        "order?:field|field[], limit?:integer, offset?:integer, group?:field|field[], agg?:table, " ++
-        "having?:table, continue?:qid, recall?:qid, schema?:boolean, full?:boolean} -> " ++
-        "{rows, count, more, qid, text}: " ++
-        "DEFAULT for structured code search on ANY language (AST + text fallback; parallel-safe, " ++
-        "skips comment/string noise). " ++
-        "name=\"fn\"|{\"fn\",\"Type\"} (exact), match=\"a|b\" (case-insensitive substring/OR on " ++
-        "symbol names), body=true on defs (prints N#tag bodies ready for edit{}), context=N " ++
-        "(0..10 surrounding N#tag lines for multi-line calls/edits). " ++
-        "Kinds: defs (defs/consts/types; omit name/match for file outline), callers (call sites " ++
-        "with N#tag lines), refs (all code identifiers with N#tag lines), imports, calls. Return " ++
-        "symbols{} directly (NOT .rows) to print N#tag lines. Columns: " ++
-        "defs={path,line,end_line,name,kind,enclosing,signature,text,body?}, " ++
-        "refs={path,line,name,enclosing,kind,text}, callers={path,line,enclosing,callee,in_test,snippet}, " ++
-        "imports={path,line,target,alias,kind,resolved_path,module}, " ++
-        "calls={path,line,callee,receiver,leaf,resolved_callee,in_test,enclosing,text}. " ++
-        "Pipe r.qid into read{qid=r.qid} or edit{qid=r.qid, ...}." },
-    .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<path.db>\", " ++
-        "from?:table|entity|qid, sql?:string, args?:any[], of?:session|run, project?:string, " ++
-        "where?:table, select?:field|field[], order?:field|field[], limit?:integer, " ++
-        "offset?:integer, group?:field|field[], agg?:table, having?:table, format?:string, " ++
-        "continue?:qid, recall?:qid, schema?:boolean, full?:boolean, with?:table, " ++
-        "queries?:table} -> {rows, count, more, qid?, columns?, text}: query SQLite databases " ++
-        "or Ymir entities (sessions, runs, reports, handoffs, plans, backlog, lessons, commits, " ++
-        "procs) using shared QueryOpts or read-only SQL SELECT. Call help{db=...} first." },
+        "path?:string|string[], glob?:string, name?:string|string[], match?:string, " ++
+        "body?:boolean, context?:integer, lang?:string} -> " ++
+        "Collection ({rows, count, total, totals, more, qid, text}): " ++
+        "DEFAULT for structured code search on ANY language (AST + fallback; skips comment/string noise). " ++
+        "body=true on defs prints N#tag bodies ready for edit{}; context=0..10 adds surrounding N#tag lines. " ++
+        "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...), :rename(\"new\") on the returned Collection." },
+    .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<repo_path.db>\", " ++
+        "from?:\"sessions\"|\"runs\"|\"reports\"|\"handoffs\"|\"plans\"|\"backlog\"|\"lessons\"|\"commits\"|\"procs\", " ++
+        "sql?:string, args?:any[], of?:string, schema?:boolean} -> " ++
+        "Collection ({rows, count, more, qid?, columns?, text}): query SQLite DBs or structured entities. " ++
+        "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...) on the returned Collection. " ++
+        "Use help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} or schema=true to inspect tables." },
     .{ "transcript", "transcript{id?:session or run id (\"session\": this one), " ++
         "role?:\"user\"|\"assistant\"|\"toolResult\", tool?:string, grep?:string, from?:integer, " ++
         "last?:integer, limit?:integer (50), project?:string} -> " ++
@@ -654,17 +637,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "positional edits use inclusive lines from read{} (<=64/call); bulk replaces every match " ++
         "(single find/with needs no steps; expect? is optional & top-level only -- omit or preview " ++
         "with dry=true; skips files >1 MiB); force=true accepts syntax-guard refusals." },
-    .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
-        "exclude?:string|string[], ext?:string, regex?:boolean, literal?:boolean, " ++
-        "case?:\"sensitive\"|\"insensitive\"|\"smart\", extract?:boolean, multiline?:boolean, " ++
-        "kinds?:string|string[], count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
-        "context?:integer, lines?:[integer,integer], expand?:\"none\"|\"definition\", " ++
-        "body?:boolean, where?:table, select?:field|field[], group?:string|string[], " ++
-        "agg?:table, order?:string|string[]} -> {rows, count, more, qid, paths, total, text}: " ++
-        "text/regex search with match/captures/named fields, multiline, kinds={\"code\"|" ++
-        "\"comment\"|\"string\"}, exclude, and server-side group/agg pushdown (up to 50k hits; " ++
-        "lower/upper(col), count, count_distinct(col), uniq(col), first(col)). Pipes via r.qid " ++
-        "into read{qid=r.qid} and edit{qid=r.qid, find=..., with=...}." },
+    .{ "grep", "grep{pattern:string|string[], path?:string|string[], glob?:string, " ++
+        "regex?:boolean, extract?:boolean, multiline?:boolean, kinds?:{\"code\"|\"comment\"|\"string\"}, " ++
+        "context?:integer, body?:boolean} -> Collection ({rows, count, total, totals, more, qid, paths, text}): " ++
+        "text/regex search with match/captures/named fields, multiline, kinds, and enclosing body=true. " ++
+        "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...), :read(), :edit{} on the returned Collection." },
     .{ "http", "http{url:string, " ++
         "method?:\"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|\"HEAD\", " ++
         "headers?:table, query?:table, body?:string, json?:any, " ++
@@ -917,11 +894,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "grep", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "pattern", "patterns", "path",  "glob",   "ext",     "regex", "literal",
-                "case",    "count",    "limit", "max",    "context", "lines", "depth",
-                "expand",  "body",     "where", "select", "order",
+                "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
             },
-            .required = &.{},
+            .required = &.{"pattern"},
         },
     } } },
     .{ "help", Arguments{ .variants = &.{
@@ -1063,43 +1038,19 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "files", Arguments{ .variants = &.{
         .{
-            .fields = &.{
-                "path",   "paths",   "glob",  "lang",  "depth",    "ignored", "ext",
-                "kind",   "lines",   "bytes", "mtime", "where",    "select",  "order",
-                "limit",  "offset",  "group", "agg",   "having",   "count",   "format",
-                "by",     "value",   "slice", "full",  "continue", "cursor",  "recall",
-                "schema", "partial",
-            },
+            .fields = &.{ "path", "glob", "depth" },
             .required = &.{},
         },
     } } },
     .{ "symbols", Arguments{ .variants = &.{
         .{
-            .fields = &.{
-                "kind",    "path",   "paths",    "qid",        "glob",     "lang",    "name",
-                "names",   "body",   "context",  "symbol",     "callee",   "callees", "from_line",
-                "to_line", "match",  "inside",   "not_inside", "captures", "rev",     "range",
-                "base",    "staged", "where",    "select",     "order",    "limit",   "offset",
-                "group",   "agg",    "having",   "count",      "format",   "by",      "value",
-                "slice",   "full",   "continue", "cursor",     "recall",   "schema",  "partial",
-            },
+            .fields = &.{ "kind", "path", "glob", "name", "match", "body", "context", "lang" },
             .required = &.{},
         },
     } } },
     .{ "db", Arguments{ .variants = &.{
         .{
-            .fields = &.{
-                "target",     "from",     "sql",      "args",     "of",      "project",
-                "with",       "queries",  "rev",      "range",    "base",    "staged",
-                "window",     "tail",     "name",     "path",     "paths",   "files",
-                "glob",       "lang",     "id",       "match",    "pattern", "inside",
-                "not_inside", "contains", "literal",  "captures", "symbol",  "from_line",
-                "to_line",    "callee",   "to",       "pipe",     "on",      "keep",
-                "where",      "select",   "order",    "limit",    "offset",  "group",
-                "agg",        "having",   "count",    "format",   "by",      "value",
-                "slice",      "full",     "continue", "cursor",   "recall",  "schema",
-                "partial",
-            },
+            .fields = &.{ "target", "from", "sql", "args", "of", "schema" },
             .required = &.{},
         },
     } } },

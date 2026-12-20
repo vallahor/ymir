@@ -104,29 +104,15 @@ const SUBAGENT_CLEANUP_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{
     "filters", "dry", "expect", "discard",
 };
 
-const QUERY_OPTS_FIELDS = [_][]const u8{
-    "where",  "select", "order",  "limit",   "offset",
-    "group",  "agg",    "having", "count",   "format",
-    "by",     "value",  "slice",  "full",    "continue",
-    "cursor", "recall", "schema", "partial",
-};
 const FILES_FIELDS = [_][]const u8{
-    "path", "paths", "glob",  "lang",  "depth", "ignored",
-    "ext",  "kind",  "lines", "bytes", "mtime",
-} ++ QUERY_OPTS_FIELDS;
+    "path", "glob", "depth",
+};
 const SYMBOLS_FIELDS = [_][]const u8{
-    "kind",    "path",   "paths",   "qid",        "glob",     "lang",    "name",
-    "names",   "body",   "context", "symbol",     "callee",   "callees", "from_line",
-    "to_line", "match",  "inside",  "not_inside", "captures", "rev",     "range",
-    "base",    "staged",
-} ++ QUERY_OPTS_FIELDS;
+    "kind", "path", "glob", "name", "match", "body", "context", "lang",
+};
 const DB_FIELDS = [_][]const u8{
-    "target",     "from",     "sql",     "args",     "of",     "project",   "with",    "queries",
-    "rev",        "range",    "base",    "staged",   "window", "tail",      "name",    "path",
-    "paths",      "files",    "glob",    "lang",     "id",     "match",     "pattern", "inside",
-    "not_inside", "contains", "literal", "captures", "symbol", "from_line", "to_line", "callee",
-    "to",         "pipe",     "on",      "keep",
-} ++ QUERY_OPTS_FIELDS;
+    "target", "from", "sql", "args", "of", "schema",
+};
 /// The fields of git and git_data.
 const GIT_FIELDS = [_][]const u8{
     "base",
@@ -371,16 +357,13 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .files = .{
         .fields = &FILES_FIELDS,
-        .aliases = &.{ "type", "modified", "dir" },
-        .usage = "files{path?, glob?, depth?, where?, select?, order?, limit?, continue?, schema?}",
-        .returns = "{rows, count, more, qid, text}",
+        .usage = "files{path?, glob?, depth?}",
+        .returns = "Collection ({rows, count, total, totals, more, qid, text})",
     },
     .symbols = .{
         .fields = &SYMBOLS_FIELDS,
-        .usage = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", " ++
-            "path?|paths?|qid?, name?|names?, body?, match?, context?, glob?, lang?, " ++
-            "where?, select?, group?, agg?, order?, limit?, offset?, continue?, full?, schema?}",
-        .returns = "{rows, count, more, qid, text}",
+        .usage = "symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?}",
+        .returns = "Collection ({rows, count, total, totals, more, qid, text})",
     },
     .changes = .{
         .fields = &.{ "since", "limit" },
@@ -392,10 +375,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{
         .fields = &DB_FIELDS,
-        .aliases = &.{ "db", "table", "query", "q", "params" },
-        .usage = "db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, " ++
-            "from?, sql?, args?, of?, where?, select?, order?, limit?, continue?, schema?}",
-        .returns = "{rows, count, more, qid?, columns?, text}",
+        .usage = "db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|path, from?, sql?, args?, of?, schema?}",
+        .returns = "Collection ({rows, count, more, qid?, columns?, text})",
     },
     .transcript = .{
         .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
@@ -1184,9 +1165,14 @@ fn check_named_form(
                 "unknown field {s} ({s})",
                 .{ k, done_unknown_field_where(k) },
             ));
+        } else if ((helper == .files or helper == .symbols or helper == .db) and collection_op_hint(k) != null) {
+            try problems.append(ev.arena, try ev.arena.print(
+                "unknown field {s} ({s})",
+                .{ k, collection_op_hint(k).? },
+            ));
         } else if ((helper == .files or helper == .symbols or helper == .db) and is_query_column_hint(k)) {
             try problems.append(ev.arena, try ev.arena.print(
-                "unknown field {s} (put column filters inside where={{{s}=...}})",
+                "unknown field {s} (chain :where{{{s}=...}} on the returned Collection)",
                 .{ k, k },
             ));
         } else {
@@ -1365,6 +1351,29 @@ const QUERY_TABLE_COLUMNS = std.StaticStringMap(void).initComptime(.{
     .{ "run", {} },      .{ "hash", {} },      .{ "subject", {} },   .{ "date", {} },
     .{ "branch", {} },   .{ "caller", {} },    .{ "type", {} },
 });
+
+const COLLECTION_OP_HINTS = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "where", "chain :where{...} on the returned Collection" },
+    .{ "select", "chain :select{...} on the returned Collection" },
+    .{ "order", "chain :sort_by(\"col\"|\"-col\") on the returned Collection" },
+    .{ "limit", "chain :take(n) on the returned Collection" },
+    .{ "max", "chain :take(n) on the returned Collection" },
+    .{ "offset", "chain :drop(n) on the returned Collection" },
+    .{ "group", "chain :agg(group, spec, order?) or :top(col, n?) on the returned Collection" },
+    .{ "agg", "chain :agg(group?, spec, order?) on the returned Collection" },
+    .{ "count", "chain :count() on the returned Collection" },
+    .{ "having", "chain :agg(...):where{...} on the returned Collection" },
+    .{ "continue", "chain :next() or :all() on the returned Collection" },
+    .{ "cursor", "chain :next() or :all() on the returned Collection" },
+    .{ "recall", "chain :next() or :all() on the returned Collection" },
+    .{ "paths", "pass path={\"a\",\"b\"} (list) instead" },
+    .{ "patterns", "pass pattern={\"a\",\"b\"} (list) instead" },
+    .{ "names", "pass name={\"a\",\"b\"} (list) instead" },
+});
+
+pub fn collection_op_hint(key: []const u8) ?[]const u8 {
+    return COLLECTION_OP_HINTS.get(key);
+}
 
 pub fn is_query_column_hint(key: []const u8) bool {
     return QUERY_TABLE_COLUMNS.has(key);
@@ -1883,7 +1892,7 @@ const DefKindAlias = enum {
 /// Expands shorthand `where={kind=...}` aliases (`"fn"|"func"` -> `{"function", "method"}`,
 /// `"const"` -> `{"constant", "variable"}`, `"var"` -> `{"variable"}`) on `symbols{kind="defs"}`,
 /// both as scalar strings and inside `in`/`one_of`/`any_of`.
-fn normalize_defs_where_kind(ev: *Eval, t: TableId) LuaFailure!void {
+pub fn normalize_defs_where_kind(ev: *Eval, t: TableId) LuaFailure!void {
     const where_v = get(ev, t, "where");
     if (where_v.kind != .table) return;
     const kv = get(ev, where_v.u.t, "kind");

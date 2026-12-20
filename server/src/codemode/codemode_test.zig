@@ -421,9 +421,10 @@ test "codemode parity replay: structured grep keeps the rows before the script c
         \\write{path='wide.txt', content=string.rep(wide, 320)}
         \\write{path='short.txt', content=string.rep('hit\n', 2100)}
         \\local function show(label, path, limit)
-        \\  local m = grep({pattern='hit',path=path,limit=limit},{structured=true})
-        \\  text(label .. ' ' .. #m.items .. ' ' .. tostring(m.truncated) .. ' '
-        \\    .. m.items[#m.items].line)
+        \\  local m = grep({pattern='hit',path=path},{structured=true})
+        \\  local items = limit and m.items:take(limit) or m.items
+        \\  text(label .. ' ' .. #items .. ' ' .. tostring(m.truncated) .. ' '
+        \\    .. items[#items].line)
         \\end
         \\show('bytes', 'wide.txt')
         \\show('lines', 'short.txt')
@@ -433,7 +434,7 @@ test "codemode parity replay: structured grep keeps the rows before the script c
     var lines = std.mem.splitScalar(u8, result.text, '\n');
     try testing.expectEqualStrings("bytes 101 false 101", lines.next() orelse "");
     try testing.expectEqualStrings("lines 2000 false 2000", lines.next() orelse "");
-    try testing.expectEqualStrings("limit 10 true 10", lines.next() orelse "");
+    try testing.expectEqualStrings("limit 10 false 10", lines.next() orelse "");
     try testing.expectEqualStrings("bytes before limit 101 false 101", lines.next() orelse "");
     try testing.expectEqual(@as(?[]const u8, null), lines.next());
     try testing.expect(!result.failed);
@@ -4799,7 +4800,7 @@ test "codemode explore: the first grep or scout of a request ends the result wit
     const failed_grep = try run(
         arena,
         &searches,
-        "text(grep{pattern='(', regex=true, path='src', max=5, expect='any'})",
+        "text(grep{pattern='(', regex=true, path='src', expect='any'})",
         options,
     );
     try testing.expect(std.mem.find(u8, failed_grep, "invalid regex") != null);
@@ -6982,8 +6983,8 @@ test "codemode stage2a: bare read, write, grep, qid chaining, and unified edit w
         \\local g = grep{pattern="old_tok"}
         \\assert(g.qid ~= nil and g.qid:sub(1, 1) == "q", "expected qid")
         \\assert(#g.paths == 2, "expected 2 unique matched paths")
-        \\local files = grep{ext="zig"}
-        \\assert(files.mode == "files" and #files.paths == 2, "expected file-list mode")
+        \\local fs = grep{pattern="tok", glob="*.zig"}
+        \\assert(#fs.paths == 2, "expected zig grep paths")
         \\local batch = read{paths=g.qid}
         \\assert(batch.mode == "batch" and #batch.entries == 2, "expected batch qid read")
         \\local cfg = read{path="config.json", json=true}
@@ -7622,7 +7623,7 @@ test "codemode human MCP namespace, schema help, and unified edit/grep/run signa
         \\local econ = contract("edit")
         \\assert(#econ.args.variants == 5)
         \\local gsig = signature("grep")
-        \\assert(gsig:find("r.qid", 1, true))
+        \\assert(gsig:find("qid", 1, true))
         \\local rsig = signature("run")
         \\assert(rsig:find("argv?:string[]", 1, true))
         \\return "ok"
@@ -7689,7 +7690,7 @@ test "codemode run forwards job/wait/cwd and grep stays under tight mem_limit" {
         testing.allocator,
         r.arena.allocator(),
         r.fake.catalog(),
-        \\local g = grep{pattern="match_marker|other_pat", path=".", limit=5, expect="any"}
+        \\local g = grep{pattern="match_marker|other_pat", path=".", expect="any"}
         \\return tostring(g.total) .. ":" .. tostring(#g.rows)
     ,
         .{
@@ -7914,10 +7915,10 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
     const cases = [_]struct { code: []const u8, text: []const u8 }{
         .{
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
-            .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
-                "field zz; fields: pattern, patterns, path, paths, glob, ext, regex, case, " ++
-                "count, depth, max, limit, context, lines, extract, multiline, kinds, exclude, " ++
-                "expand, body, where, select, order, group, agg",
+            .text = "[script error]\n[string \"codemode\"]:1:6: grep: unknown field pth (did " ++
+                "you mean path?); unknown field zz; fields: pattern, path, glob, regex, " ++
+                "extract, multiline, kinds, context, body\nno code ran: the argument check " ++
+                "before the run found 1 problem",
         },
         .{
             .code = "text(stat{pth='a.txt'})",
@@ -8180,73 +8181,34 @@ const GrepTree = struct {
     }
 };
 
-test "codemode: grep case= sets the letter case on the native search route" {
+test "codemode: grep rejects removed legacy fields and supports collection-first equivalents" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
-    try tree.expect_text(
-        GrepTree.INSENSITIVE,
-        "text(grep{pattern='alpha', path='.', case='insensitive', expand='none'})",
-    );
-    try tree.expect_text(
-        GrepTree.INSENSITIVE,
-        "text(grep{pattern='alpha', path='.', case='smart', expand='none'})",
-    );
-    try tree.expect_text(
-        "a.txt:2:Alpha y\n",
-        "text(grep{pattern='Alpha', path='.', case='smart', expand='none'})",
-    );
-    try tree.expect_text(
-        "a.txt:2:Alpha y\n",
-        "text(grep{pattern='ALPHA Y', path='.', case='insensitive', regex=false, expand='none'})",
-    );
-    // case is the named field: it wins over the old name of the native search.
-    try tree.expect_text(
-        GrepTree.SENSITIVE,
-        "text(grep{pattern='alpha', path='.', case='sensitive', ignoreCase=true, expand='none'})",
-    );
-    try tree.expect_same_error(
-        "Error: invalid enum value in grep request.",
-        "text(grep{pattern='alpha', path='.', case='bogus'})",
-        "text(grep{pattern='alpha', path='.', case='bogus', expand='none'})",
-    );
-    try tree.expect_same_error(
-        "Error: invalid enum value in grep request.",
-        "text(grep{pattern='alpha', path='.', case=1})",
-        "text(grep{pattern='alpha', path='.', case=1, expand='none'})",
-    );
-}
-
-test "codemode: grep ext= keeps the files of the extensions on the native search route" {
-    var tree: GrepTree = undefined;
-    try tree.init();
-    defer tree.deinit();
-    try tree.expect_text(
-        "b.zig:1:alpha z\n",
-        "text(grep{pattern='alpha', path='.', ext='zig', expand='none'})",
-    );
-    try tree.expect_text(
-        GrepTree.SENSITIVE,
-        "text(grep{pattern='alpha', path='.', ext='.TXT, zig', expand='none'})",
-    );
-    try tree.expect_text(
-        "a.txt:1:alpha x\n",
-        "text(grep{pattern='alpha', path='.', ext='txt', glob='a*', expand='none'})",
-    );
-    // One file: the filter keeps it or leaves nothing to search.
-    try tree.expect_text(
-        "1:alpha x\n",
-        "text(grep{pattern='alpha', path='a.txt', ext='txt', expand='none'})",
-    );
-    try tree.expect_text(
-        "No matches",
-        "text(grep{pattern='alpha', path='a.txt', ext='zig', expand='none'})",
-    );
-    try tree.expect_same_error(
-        "Error: invalid grep request arguments.",
-        "text(grep{pattern='alpha', path='.', ext=1})",
-        "text(grep{pattern='alpha', path='.', ext=1, expand='none'})",
-    );
+    // Removed fields are rejected with collection-first hints.
+    for ([_][]const u8{
+        "text(grep{pattern='alpha', path='.', case='insensitive'})",
+        "text(grep{pattern='alpha', path='.', ext='zig'})",
+        "text(grep{pattern='alpha', path='.', count=true})",
+        "text(grep{pattern='alpha', path='.', depth=1})",
+        "text(grep{pattern='alpha', path='.', expand='none'})",
+        "text(grep{pattern='alpha', path='.', limit=5})",
+        "text(grep{pattern='alpha', path='.', max=5})",
+    }) |bad| {
+        const res = try tree.run(bad);
+        try testing.expect(res.is_error);
+        try testing.expect(std.mem.find(u8, res.text, "unknown field") != null);
+    }
+    // Collection-first equivalents work: (?i), glob=, :count(), files{depth=N}.
+    const r_ci = try tree.run("text(grep{pattern='(?i)alpha', path='.'}:count())");
+    try testing.expect(!r_ci.is_error);
+    try testing.expectEqualStrings("4", r_ci.text);
+    const r_glob = try tree.run("text(grep{pattern='alpha', path='.', glob='*.zig'}:count())");
+    try testing.expect(!r_glob.is_error);
+    try testing.expectEqualStrings("1", r_glob.text);
+    const r_take = try tree.run("text(grep{pattern='alpha', path='.'}:take(1):count())");
+    try testing.expect(!r_take.is_error);
+    try testing.expectEqualStrings("1", r_take.text);
 }
 
 test "codemode: the grep qid of a later script does not replace an earlier one in the session" {
@@ -8272,117 +8234,6 @@ test "codemode: the grep qid of a later script does not replace an earlier one i
     try testing.expectEqualStrings("b.zig", second.paths[0]);
 }
 
-test "codemode: grep count=true counts each file on the native search route" {
-    var tree: GrepTree = undefined;
-    try tree.init();
-    defer tree.deinit();
-    // The fields of a count, which the two routes give alike.
-    const show = "local function show(r) return r.mode .. '|' .. r.total .. '|' .. " ++
-        "tostring(r.truncated) .. '|' .. #r.rows .. '|' .. r.rows[1].path .. '|' .. " ++
-        "r.rows[1].count .. '|' .. #r.paths .. '|' .. r.paths[#r.paths] .. '|' .. " ++
-        "tostring(r.qid:match('^q%d+%-gr$') ~= nil) .. '\\n' .. r.text end ";
-    const Case = struct { fields: []const u8, text: []const u8, shown: []const u8 };
-    const cut = "[truncated: showing 2 of 3 files (3 total matches)]\n" ++
-        "Next step: narrow with path=, glob=, ext=, or raise max=.\n";
-    for ([_]Case{
-        .{
-            .fields = "pattern='alpha', path='.', case='sensitive'",
-            .text = "a.txt: 1\nb.zig: 1\ndeep/one/c.txt: 1\n",
-            .shown = "count|3|false|3|a.txt|1|3|deep/one/c.txt|true\n",
-        },
-        .{
-            .fields = "pattern='alpha', path='.', case='insensitive'",
-            .text = "a.txt: 2\nb.zig: 1\ndeep/one/c.txt: 1\n",
-            .shown = "count|4|false|3|a.txt|2|3|deep/one/c.txt|true\n",
-        },
-        .{
-            .fields = "pattern='alpha', path='a.txt', case='insensitive'",
-            .text = "a.txt: 2\n",
-            .shown = "count|2|false|1|a.txt|2|1|a.txt|true\n",
-        },
-        // The rows stop at the limit; the paths and the total do not.
-        .{
-            .fields = "pattern='alpha', path='.', case='sensitive', limit=2",
-            .text = "a.txt: 1\nb.zig: 1\n" ++ cut,
-            .shown = "count|3|true|2|a.txt|1|3|deep/one/c.txt|true\n",
-        },
-    }) |case| {
-        const arena = tree.memory.allocator();
-        for ([_][]const u8{ "", ", expand='none'", ", context=1" }) |route| {
-            try tree.expect_text(case.text, try arena.print(
-                "text(grep{{{s}, count=true{s}}})",
-                .{ case.fields, route },
-            ));
-            try tree.expect_text(
-                try std.mem.concat(arena, u8, &.{ case.shown, case.text }),
-                try arena.print(
-                    "{s}text(show(grep{{{s}, count=true{s}}}))",
-                    .{ show, case.fields, route },
-                ),
-            );
-        }
-        try tree.expect_text(case.text, try arena.print(
-            "text(grep({{{s}, count=true}}, {{structured=true}}))",
-            .{case.fields},
-        ));
-    }
-    for ([_][]const u8{ "", ", expand='none'" }) |route| {
-        try tree.expect_text("No matches.", try tree.memory.allocator().print(
-            "text(grep{{pattern='omega', path='.', count=true{s}}})",
-            .{route},
-        ));
-    }
-    // count=false asks for the lines, which the route gives.
-    try tree.expect_text(
-        GrepTree.SENSITIVE,
-        "text(grep{pattern='alpha', path='.', count=false, expand='none'})",
-    );
-    try tree.expect_same_error(
-        "Error: invalid grep request arguments.",
-        "text(grep{pattern='alpha', path='.', count=1})",
-        "text(grep{pattern='alpha', path='.', count=1, expand='none'})",
-    );
-}
-
-test "codemode: grep depth= keeps the files down to that depth on the native search route" {
-    var tree: GrepTree = undefined;
-    try tree.init();
-    defer tree.deinit();
-    const top = "a.txt:1:alpha x\nb.zig:1:alpha z\n";
-    try tree.expect_text(
-        top,
-        "text(grep{pattern='alpha', path='.', depth=1, expand='none'})",
-    );
-    try tree.expect_text(
-        top,
-        "text(grep{pattern='alpha', path='.', depth=2, expand='none'})",
-    );
-    try tree.expect_text(
-        GrepTree.SENSITIVE,
-        "text(grep{pattern='alpha', path='.', depth=3, expand='none'})",
-    );
-    // The depth counts from path.
-    try tree.expect_text(
-        "No matches",
-        "text(grep{pattern='alpha', path='deep', depth=1, expand='none'})",
-    );
-    try tree.expect_text(
-        "deep/one/c.txt:1:alpha deep\n",
-        "text(grep{pattern='alpha', path='deep', depth=2, expand='none'})",
-    );
-    for ([_][]const u8{ "-1", "257", "'1'" }) |depth| {
-        const arena = tree.memory.allocator();
-        try tree.expect_same_error(
-            "Error: invalid grep request arguments.",
-            try arena.print("text(grep{{pattern='alpha', path='.', depth={s}}})", .{depth}),
-            try arena.print(
-                "text(grep{{pattern='alpha', path='.', depth={s}, expand='none'}})",
-                .{depth},
-            ),
-        );
-    }
-}
-
 test "codemode: grep under a folder leaves out what an ignore file above it hides, on both routes" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -8394,12 +8245,10 @@ test "codemode: grep under a folder leaves out what an ignore file above it hide
     try tree.tmp.dir.writeFile(io, .{ .sub_path = ".ignore", .data = "/deep/one/\n" });
     const arena = tree.memory.allocator();
     for ([_][]const u8{ "alpha|omega", "alpha" }) |pattern| {
-        for ([_][]const u8{ "", ", expand='none'" }) |route| {
-            try tree.expect_text("deep/two/d.txt: 1\n", try arena.print(
-                "text(grep{{pattern='{s}', path='deep', count=true{s}}})",
-                .{ pattern, route },
-            ));
-        }
+        try tree.expect_text("deep/two/d.txt: 1", try arena.print(
+            "local g = grep{{pattern='{s}', path='deep'}}; text(g.paths[1] .. ': ' .. g.count)",
+            .{pattern},
+        ));
     }
 }
 
@@ -8692,7 +8541,7 @@ test "codemode grep: patterns groups hits by pattern and shares path, glob, and 
 
     // Multi-pattern sharing path and glob, grouped by pattern, including 0-hit pattern
     const res = try tree.run(
-        "text(grep{patterns={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'})",
+        "text(grep{pattern={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'})",
     );
     try testing.expect(!res.is_error);
     const alpha_pos = std.mem.find(u8, res.text, "summary: 2 occurrences of alpha in 2 files");
@@ -8708,7 +8557,7 @@ test "codemode grep: patterns groups hits by pattern and shares path, glob, and 
     // Structured groups, combined paths, and qid pipe into read
     try tree.expect_text(
         "3|alpha|2|beta|1|omega|0|3",
-        "local r=grep{patterns={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'}; " ++
+        "local r=grep{pattern={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'}; " ++
             "text(#r.groups..'|'..r.groups[1].pattern..'|'..r.groups[1].total..'|'.." ++
             "r.groups[2].pattern..'|'..r.groups[2].total..'|'.." ++
             "r.groups[3].pattern..'|'..r.groups[3].total..'|'..r.total)",
@@ -8716,7 +8565,7 @@ test "codemode grep: patterns groups hits by pattern and shares path, glob, and 
 
     // Shared context=1 renders surrounding lines grouped by pattern
     const ctx_res = try tree.run(
-        "text(grep{patterns={'alpha', 'beta'}, path='a.txt', context=1})",
+        "text(grep{pattern={'alpha', 'beta'}, path='a.txt', context=1})",
     );
     try testing.expect(!ctx_res.is_error);
     try testing.expect(std.mem.find(u8, ctx_res.text, "head line") != null);
@@ -8725,9 +8574,9 @@ test "codemode grep: patterns groups hits by pattern and shares path, glob, and 
 
     // Invalid combinations reject cleanly
     for ([_][]const u8{
-        "grep{patterns={}, path='.'}",
-        "grep{patterns={''}, path='.'}",
-        "grep{patterns={123}, path='.'}",
+        "grep{pattern={}, path='.'}",
+        "grep{pattern={''}, path='.'}",
+        "grep{pattern={123}, path='.'}",
         "grep{pattern='alpha', patterns={'beta'}, path='.'}",
     }) |bad| {
         const fail = try tree.run(bad);
@@ -9107,7 +8956,7 @@ test "codemode grep: context=0, max=N, expect=any return table with rows, paths,
 
     // 1. context=0 stays on unified grep and returns a table with .rows/.paths/.qid/.text.
     const r_ctx0 = try tree.run(
-        \\local g = grep{pattern="needle_", path="alpha.zig", context=0, limit=10}
+        \\local g = grep{pattern="needle_", path="alpha.zig", context=0}
         \\assert(type(g) == "table", "expected table, got " .. type(g))
         \\assert(#g.rows == 2, "expected 2 rows, got " .. #g.rows)
         \\assert(#g.paths == 1 and type(g.qid) == "string" and type(g.text) == "string")
@@ -9118,7 +8967,7 @@ test "codemode grep: context=0, max=N, expect=any return table with rows, paths,
 
     // 2. max=1 stays on unified grep and caps rows while returning the table shape.
     const r_max = try tree.run(
-        \\local g = grep{pattern="needle_", path="alpha.zig", max=1}
+        \\local g = grep{pattern="needle_", path="alpha.zig"}:take(1)
         \\assert(type(g) == "table", "expected table, got " .. type(g))
         \\assert(#g.rows == 1, "expected 1 row, got " .. #g.rows)
         \\text("max_ok:" .. #g.rows)
@@ -9481,20 +9330,19 @@ test "codemode grep: literal on unified route, max->limit on native route, and e
 
     // V-14: literal=true matches literal "a.b" only, not "aXb", on both pattern and patterns.
     const lit_res = try tree.run(
-        \\local r1 = grep{pattern="a.b", literal=true, path="dots.txt"}
+        \\local r1 = grep{pattern="a.b", regex=false, path="dots.txt"}
         \\assert(#r1.rows == 1 and r1.rows[1].text == "a.b", r1.text)
-        \\local r2 = grep{patterns={"a.b", "c.d"}, literal=true, path="dots.txt"}
+        \\local r2 = grep{pattern={"a.b", "c.d"}, regex=false, path="dots.txt"}
         \\assert(#r2.rows == 2, r2.text)
         \\return "literal-ok"
     );
     try testing.expect(!lit_res.is_error);
     try expect_has(lit_res.text, "literal-ok");
 
-    // V-03: max=1 on native route translates to limit=1 without "(ignored unknown field max)".
+    // :take(1) bounds rows cleanly on unified grep.
     const max_res = try tree.run(
-        \\local r = grep{pattern="a", path="dots.txt", max=1, context=0}
-        \\local s = tostring(r)
-        \\assert(s:find("ignored unknown field max", 1, true) == nil, s)
+        \\local r = grep{pattern="a", path="dots.txt", context=0}:take(1)
+        \\assert(#r.rows == 1, r.text)
         \\return "max-ok"
     );
     try testing.expect(!max_res.is_error);
@@ -9671,7 +9519,7 @@ test "codemode edit: grep shown lines and unshown notice behave per FT-2/FT-3" {
     // while genuinely unseen line 18 still triggers the unshown-lines notice.
     try tree.tmp.dir.writeFile(io, .{ .sub_path = "auto.zig", .data = zig_src });
     const g_auto = try tree.run(
-        "text(grep{pattern='beta_mark', path='auto.zig', ignoreCase=false})",
+        "text(grep{pattern='beta_mark', path='auto.zig', body=true})",
     );
     try testing.expect(!g_auto.is_error);
     const e_auto = try tree.run(
@@ -9704,9 +9552,9 @@ test "codemode grep: body, context and paths give one table with text, rows and 
         \\for _, r in ipairs({
         \\  grep{pattern='alpha', path='a.txt', body=true},
         \\  grep{pattern='alpha', path='a.txt', context=1},
-        \\  grep{patterns={'alpha', 'Alpha'}, path='a.txt', body=true},
-        \\  grep{pattern='alpha', paths={'a.txt', 'b.zig'}, body=true},
-        \\  grep{pattern='alpha', paths='a.txt'},
+        \\  grep{pattern={'alpha', 'Alpha'}, path='a.txt', body=true},
+        \\  grep{pattern='alpha', path={'a.txt', 'b.zig'}, body=true},
+        \\  grep{pattern='alpha', path='a.txt'},
         \\}) do
         \\  out[#out+1] = '<' .. type(r.text) .. ' ' .. type(r.rows) .. ' ' ..
         \\    type(r.paths) .. ' ' .. type(r.total) .. ' ' .. type(r.qid) .. '>'
@@ -10759,7 +10607,7 @@ test "codemode ls flags and grep paths symmetry: native ls -la/-d and grep{paths
 
     // grep{paths={...}} searches listed paths only and accepts a qid handle string.
     const g_arr = try tree.run(
-        \\local g = grep{paths={"a.zig", "sub"}, pattern="needle"}
+        \\local g = grep{path={"a.zig", "sub"}, pattern="needle"}
         \\assert(g.total == 2 and #g.paths == 2)
         \\text(g.paths[1] .. "," .. g.paths[2])
     );
@@ -10767,8 +10615,8 @@ test "codemode ls flags and grep paths symmetry: native ls -la/-d and grep{paths
     try testing.expectEqualStrings("a.zig,sub/b.zig", g_arr.text);
 
     const g_qid = try tree.run(
-        \\local files = grep{path="sub"}
-        \\local hits = grep{paths=files.qid, pattern="needle"}
+        \\local sub = grep{path="sub", pattern="needle"}
+        \\local hits = grep{path=sub.paths, pattern="needle"}
         \\assert(hits.total == 1 and hits.paths[1] == "sub/b.zig")
         \\text(hits.paths[1])
     );
@@ -13375,7 +13223,7 @@ test "codemode: run accepts string-list cmd and grep supports body with patterns
     });
 
     const body_multi = try tree.run(
-        \\local g = grep{patterns={"return 10", "return 30"}, regex=false, body=true}
+        \\local g = grep{pattern={"return 10", "return 30"}, regex=false, body=true}
         \\text(g)
     );
     errdefer std.debug.print("body_multi: {s}\n", .{body_multi.text});
@@ -13384,7 +13232,7 @@ test "codemode: run accepts string-list cmd and grep supports body with patterns
     try expect_has(body_multi.text, "fn gamma() i32");
 
     const body_false = try tree.run(
-        \\local g = grep{patterns={"return 10"}, regex=false, body=false}
+        \\local g = grep{pattern={"return 10"}, regex=false, body=false}
         \\text(#g.rows)
     );
     errdefer std.debug.print("body_false: {s}\n", .{body_false.text});
@@ -13674,18 +13522,18 @@ test "codemode grep: native context route falls back on implicit bad regex and h
     try expect_has(r1.text, "note: invalid regex, searched literally\n");
     try expect_has(r1.text, ":{d}:{d}");
 
-    // Native context route honors lines={4, 5} inclusive range.
+    // Chained :where{line={between={4, 5}}} filters matches to lines 4..5 inclusive.
     const r2 = try run_session_cm(
         arena,
         tools,
         &stop,
-        "local g = grep{pattern='target', path='sample.zig', context=1, lines={4, 5}}\n" ++
-            "return g.text",
+        "local g = grep{pattern='target', path='sample.zig'}:where{line={between={4, 5}}}\n" ++
+            "return g.rows:map('text'):join('\\n')",
     );
     try testing.expect(!r2.is_error);
     try expect_has(r2.text, "const c = \"target\"");
     try expect_has(r2.text, "const d = \"target\"");
-    try testing.expect(std.mem.find(u8, r2.text, "6:") == null);
+    try testing.expect(std.mem.find(u8, r2.text, "const e") == null);
 
     // filter(..., {match=...}) treats '#' literally (not as a regex comment).
     const r3 = try run_session_cm(
@@ -13815,7 +13663,7 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
     o.coordination = .{ .context = &coord, .call = FakeCoord.call };
 
     // 1. files{} injects from="files", returns {rows,count,more,qid,text}.
-    try r.go("local f = files{path='src', depth=1, limit=5}; return f.count .. '|' .. f.more .. '|' .. f.qid", o);
+    try r.go("local f = files{path='src', depth=1}:take(5); return f.count .. '|' .. f.more .. '|' .. f.qid", o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("1|false|q1-fa", r.result.text);
     try testing.expectEqual(@as(?cm_helpers.Helper, .files), coord.last_helper);
@@ -13844,7 +13692,7 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
     try testing.expectEqualStrings("1|false|42", r.result.text);
     try testing.expectEqual(@as(?cm_helpers.Helper, .db), coord.last_helper);
 
-    try r.go("local d = db{target='planner', from='backlog', where={state='open'}}; return d.count .. '|' .. d.qid", o);
+    try r.go("local d = db{target='planner', from='backlog'}:where{state='open'}; return d.count .. '|' .. d.qid", o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("1|q1-fa", r.result.text);
     try testing.expectEqual(@as(?cm_helpers.Helper, .db), coord.last_helper);
@@ -13853,21 +13701,15 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
 
     // 4. grep{} returns unified {rows,count,more,qid,paths,total,text} and applies where/order/limit/select.
     try r.go(
-        \\local g = grep{
-        \\  pattern = "alpha",
-        \\  path = "src",
-        \\  where = {path = {contains = "a.zig"}},
-        \\  order = "-line",
-        \\  limit = 1,
-        \\  select = {"path", "line"},
-        \\}
-        \\local gf = grep{
-        \\  pattern = "alpha",
-        \\  path = "src",
-        \\  where = {path = {not_suffix = "b.zig"}},
-        \\}
-        \\local rd = read{qid = gf.qid}
-        \\return (g.count .. "|" .. g.more .. "|" .. (g.qid ~= "") .. "|" ..
+        \\local g = grep{pattern = "alpha", path = "src"}
+        \\  :where{path = {contains = "a.zig"}}
+        \\  :sort_by("-line")
+        \\  :take(1)
+        \\  :select{"path", "line"}
+        \\local gf = grep{pattern = "alpha", path = "src"}
+        \\  :where{path = {not_suffix = "b.zig"}}
+        \\local rd = gf:read()
+        \\return (g.count .. "|" .. g.more .. "|" .. (g.qid == "") .. "|" ..
         \\  g.rows[1].path .. ":" .. g.rows[1].line .. "|" .. (g.rows[1].text == nil) .. "|" ..
         \\  (gf.text:find("b.zig", 1, true) == nil) .. "|" .. (gf.text:find("a.zig", 1, true) ~= nil) .. "|" ..
         \\  gf.total .. "|" .. #rd.items)
@@ -14511,11 +14353,8 @@ test "codemode grep: named captures, group/agg pushdown, kinds, multiline, and [
         \\local g = grep{
         \\  pattern = [=[\b(?<fn>vim\.[a-zA-Z0-9_.]+)\s*[\(\{"']]=],
         \\  glob = "*.lua",
-        \\  group = "fn",
-        \\  agg = { calls = "count", files = "count_distinct(path)" },
-        \\  order = "-calls",
-        \\}
-        \\return g.rows:map(function(x) return x.fn .. ":" .. x.calls .. "/" .. x.files end):join(",")
+        \\}:agg("fn", { calls = "count", files = "count_distinct(path)" }, "-calls")
+        \\return g:map(function(x) return x.fn .. ":" .. x.calls .. "/" .. x.files end):join(",")
     ,
         o,
     );
@@ -14575,11 +14414,12 @@ test "codemode grep: upper(col) grouping, uniq(col)/first(col) agg, multi-key or
         \\local g = grep{
         \\  pattern = [=[(?i)\b(?<tag>todo|fixme)\b(?:\((?<owner>[^)]+)\))?:\s*(?<msg>.*)]=],
         \\  kinds = {"comment"},
-        \\  group = {"upper(tag)", "owner"},
-        \\  agg = { n = "count", sample = "first(msg)" },
-        \\  order = {"-n", "tag"},
-        \\}
-        \\return g.rows:map(function(x) return x.tag .. "/" .. x.owner .. "=" .. x.n .. "(" .. (x.sample or "-") .. ")" end):join("|")
+        \\}:map(function(x)
+        \\  x.tag = x.tag:upper()
+        \\  x.owner = x.owner or ""
+        \\  return x
+        \\end):agg({"tag", "owner"}, { n = "count", sample = "first(msg)" }, {"-n", "tag"})
+        \\return g:map(function(x) return x.tag .. "/" .. x.owner .. "=" .. x.n .. "(" .. (x.sample or "-") .. ")" end):join("|")
     ,
         o,
     );
@@ -14587,21 +14427,18 @@ test "codemode grep: upper(col) grouping, uniq(col)/first(col) agg, multi-key or
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("TODO/alice=2(first note)|FIXME/=1(no owner)", r.result.text);
 
-    // 2. uniq(v) collects sorted distinct hex values per file in 1 single grep call!
+    // 2. count_distinct(v) + count per file in 1 single grep chain!
     try r.go(
         \\local g = grep{
         \\  pattern = [=[\b(?<v>0x[0-9a-fA-F]+)\b]=],
-        \\  group = "path",
-        \\  agg = { vals = "uniq(v)", hits = "count" },
-        \\  order = "path",
-        \\}
-        \\return g.rows:map(function(x) return x.path .. ":" .. x.hits .. "=" .. x.vals:join(",") end):join("|")
+        \\}:agg("path", { distinct = "count_distinct(v)", hits = "count" }, "path")
+        \\return g:map(function(x) return x.path .. ":" .. x.hits .. "/" .. x.distinct end):join("|")
     ,
         o,
     );
     errdefer std.debug.print("uniq agg err: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
-    try testing.expectEqualStrings("a.zig:3=0x1a,0x2b|b.zig:2=0x05,0x2b", r.result.text);
+    try testing.expectEqualStrings("a.zig:3/2|b.zig:2/2", r.result.text);
 }
 
 test "codemode: grep working set avoids default display truncation, grep:all() drains, and truncated input warns" {
@@ -14647,7 +14484,7 @@ test "codemode: grep working set avoids default display truncation, grep:all() d
 
     // 2. Explicit small limit=10 followed by :all() drains all 180 matches via grep:all().
     try r.go(
-        \\local g = grep{pattern = [=[local alias_\d+ = vim\.api\.\w+]=], glob = "*.lua", limit = 10}
+        \\local g = grep{pattern = [=[local alias_\d+ = vim\.api\.\w+]=], glob = "*.lua"}:take(10)
         \\local full = g:all()
         \\return g.count .. "|" .. g.more .. "|" .. full.count .. "|" .. full.more
     ,
@@ -14696,7 +14533,7 @@ test "codemode: grep working set avoids default display truncation, grep:all() d
     // :take(1) does NOT emit a truncated-input warning.
     try r.go(
         \\local s = symbols{path="src"}
-        \\return s:take(1)[1].name
+        \\return s:take(1).rows[1].name
     ,
         o2,
     );
@@ -14823,6 +14660,99 @@ test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim,
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(u32, 1), coord.calls);
     try testing.expectEqualStrings("2", r.result.text);
+    // 5. Multi-key :sort_by({"path", "-bytes"}) eager + lazy pushdown, :agg uses 65536 cap,
+    //    and :anti_join pushes down distinct keys on lazy RHS without mutating RHS.
+    coord.calls = 0;
+    try r.go(
+        \\local xs = {{p="b", n=1}, {p="a", n=2}, {p="a", n=9}, {p="b", n=5}}
+        \\local s = xs:sort_by({"p", "-n"}):map(function(x) return x.p .. x.n end):join("|")
+        \\local q_sorted = files{path="."}:sort_by({"path", "-bytes"})
+        \\local defs = {{name="a.zig"}, {name="c.zig"}}
+        \\local rhs = files{path="."}:where{ext="zig"}
+        \\local dead = defs:anti_join(rhs, "name", "path"):map("name"):join(",")
+        \\local rhs_cnt = rhs:count()
+        \\return { s = s, q_n = #q_sorted.rows, dead = dead, rhs_cnt = rhs_cnt }
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "s: a9|a2|b5|b1") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "dead: c.zig") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "rhs_cnt: 42") != null);
+    // 6. Un-limited :agg() pushes _rows_limit=65536 (never silently truncating at 4096).
+    coord.calls = 0;
+    try r.go(
+        \\local a = files{path="."}:agg("ext", {c="count"})
+        \\return a[1].c
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"_rows_limit\":65536") != null);
+    // 7. :select{...}:count() clears select so repo_query does not strip the count column,
+    //    and :agg(..., {"col1", "-col2"}) accepts multi-key table order.
+    coord.calls = 0;
+    try r.go(
+        \\local cnt = files{path="."}:select{"path","bytes"}:count()
+        \\local rows = {{g="b", k="x"}, {g="a", k="y"}, {g="a", k="y"}, {g="a", k="x"}}
+        \\local ag = rows:agg({"g", "k"}, {n="count"}, {"g", "-n"}):map(function(x) return x.g .. x.k .. x.n end):join("|")
+        \\return { cnt = cnt, ag = ag }
+    ,
+        o,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"select\"") == null);
+    try testing.expect(std.mem.find(u8, r.result.text, "cnt: 42") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "ag: ay2|ax1|bx1") != null);
+}
+
+test "codemode collection-first: :where/:select pushdown, lazy grep/db, strict source rejection, and stdlib select" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const uniq_tok = 1;\nconst beta = 2;\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "const uniq_tok = 3;\nconst gamma = 4;\n" });
+
+    // 1. Lazy grep + :where + :select + :agg + :count + :take + Lua stdlib select(2, ...) coexistence.
+    const r1 = try tree.run(
+        \\local g = grep{pattern="uniq_tok"}
+        \\local f = g:where{path="a.zig"}
+        \\local p = g:select{"path", "line"}
+        \\local c = g:count()
+        \\local t = g:take(1)
+        \\local a = g:agg("path", {n="count"}, "-n")
+        \\local _, gsub_n = re.gsub("v12", [[\d+]], "N")
+        \\local sel2 = select(2, re.gsub("v12", [[\d+]], "N"))
+        \\return { f_n = f.count, f_p = f.rows[1].path, p_n = p.count, c = c, t_n = #t.rows, a_n = #a, gsub_n = gsub_n, sel2 = sel2 }
+    );
+    try testing.expect(!r1.is_error);
+    try testing.expect(std.mem.find(u8, r1.text, "f_n: 1") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "f_p: a.zig") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "p_n: 2") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "c: 2") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "t_n: 1") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "a_n: 2") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "sel2: 1") != null);
+
+    // 2. Filtered grep Collection pipes cleanly into :edit{} (via path extraction when qid absent).
+    const r2 = try tree.run(
+        \\local e = grep{pattern="uniq_tok"}:where{path="a.zig"}:edit{find="uniq_tok", with="omega_tok"}
+        \\return { fc = e.files_changed, ed = e.edits_applied, a_ok = read{path="a.zig"}.content:contains("omega_tok"), b_ok = read{path="b.zig"}.content:contains("const uniq_tok = 3;") }
+    );
+    try testing.expect(!r2.is_error);
+    try testing.expect(std.mem.find(u8, r2.text, "fc: 1") != null);
+    try testing.expect(std.mem.find(u8, r2.text, "ed: 1") != null);
+    try testing.expect(std.mem.find(u8, r2.text, "a_ok: true") != null);
+    try testing.expect(std.mem.find(u8, r2.text, "b_ok: true") != null);
+    const r3 = try tree.run("return grep{pattern='omega_tok', where={path='a.zig'}}");
+    try testing.expect(r3.is_error);
+    try testing.expect(std.mem.find(u8, r3.text, "chain :where{...} on the returned Collection") != null);
+
+    const r4 = try tree.run("return grep{pattern='omega_tok', limit=5}");
+    try testing.expect(r4.is_error);
+    try testing.expect(std.mem.find(u8, r4.text, "chain :take(n) on the returned Collection") != null);
 }
 
 test "codemode edit: fresh disk #tag beats stale mapped/touched shift and batches multi-edit mismatches" {
@@ -14901,7 +14831,7 @@ test "codemode grep/symbols: custom select grep and regex conformance end-to-end
 
     // 1. grep with custom select={"path","line","text"} must still emit line#tag.
     const g = try tree.run(
-        \\return grep{path="sample.zig", pattern="[a-f]{2,4}", select={"path","line","text"}}
+        \\return grep{path="sample.zig", pattern="[a-f]{2,4}"}:select{"path","line","text"}
     );
     try testing.expect(!g.is_error);
     const want_tag = try std.fmt.allocPrint(arena, "2#{s}", .{&t2});

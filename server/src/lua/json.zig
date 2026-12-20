@@ -387,7 +387,8 @@ const Decoder = struct {
     }
 
     fn node(d: *Decoder) void {
-        if (d.nodes >= NODES_MAX) d.fail_late("JSON depth/node limit");
+        const max_nodes: u32 = NODES_MAX * d.ev.json_text_max_mib;
+        if (d.nodes >= max_nodes) d.fail_late("JSON depth/node limit");
         d.nodes += 1;
     }
 
@@ -488,7 +489,8 @@ const Decoder = struct {
             n += 1;
             try value.raw_set(&ev.o, ev.arena, t, value.int_value(n), v);
         }
-        if (n > ARRAY_ITEMS_MAX) d.fail_late("JSON array cardinality limit");
+        const max_items: u32 = ARRAY_ITEMS_MAX * d.ev.json_text_max_mib;
+        if (n > max_items) d.fail_late("JSON array cardinality limit");
         return value.table_value(t);
     }
 

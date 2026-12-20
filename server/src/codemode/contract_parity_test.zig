@@ -167,7 +167,7 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
-        \\  filter=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
+        \\  where=true, filter=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
         \\  or_else=true, count=true, count_by=true, top=true, uniq=true, group_by=true,
         \\  sort_by=true, take=true, slice=true, contains=true, agg=true, union=true, sum=true,
         \\  stats=true, first=true, index_by=true, keys=true, values=true, entries=true,
@@ -500,14 +500,14 @@ test "contract parity 5: static_check matches unified read, edit, and grep REQUE
         try testing.expect(!has_field(&unified_edit.REQUEST_FIELDS, removed));
     }
 
-    // 5c. static_check.BareGrepField <-> unified_grep.REQUEST_FIELDS + literal/expand/body.
-    const grep_all = unified_grep.REQUEST_FIELDS ++ [_][]const u8{
-        "literal", "expand", "body", "where", "select", "group", "agg", "order", "offset",
+    // 5c. static_check.BareGrepField <-> public Collection-first grep fields.
+    const grep_public = [_][]const u8{
+        "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
     };
     inline for (@typeInfo(static_check.BareGrepField).@"enum".field_names) |name| {
-        try testing.expect(has_field(&grep_all, name));
+        try testing.expect(has_field(&grep_public, name));
     }
-    for (grep_all) |field| {
+    for (grep_public) |field| {
         errdefer std.debug.print("grep field '{s}' missing from BareGrepField\n", .{field});
         try testing.expect(std.meta.stringToEnum(static_check.BareGrepField, field) != null);
         const snippet = try arena.print("grep{{path=\"src\", {s}=x}}", .{field});
@@ -515,6 +515,8 @@ test "contract parity 5: static_check matches unified read, edit, and grep REQUE
         if (problem) |p| try testing.expect(std.mem.find(u8, p, "unknown field") == null);
     }
     try testing.expect(std.meta.stringToEnum(static_check.BareGrepField, "kind") == null);
+    try testing.expect(std.meta.stringToEnum(static_check.BareGrepField, "where") == null);
+    try testing.expect(std.meta.stringToEnum(static_check.BareGrepField, "limit") == null);
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,14 +1312,14 @@ test "contract parity 12: each read mode gives the keys of its shape through the
         .{
             .call = "read{path='data.json', json=true}",
             .shape = .read_json,
-            .keys = &.{ .text, .data, .total },
-            .check = "r.data.port == 80",
+            .keys = &.{ .text, .content, .data, .total },
+            .check = "r.data.port == 80 and #r.content > 0",
         },
         .{
             .call = "read{path='rows.jsonl', jsonl=true}",
             .shape = .read_jsonl,
-            .keys = &.{ .text, .rows, .items, .total },
-            .check = "#r.rows == 2 and r.rows[2].n == 2",
+            .keys = &.{ .text, .content, .rows, .items, .total },
+            .check = "#r.rows == 2 and r.rows[2].n == 2 and #r.content > 0",
         },
     });
 }
@@ -1343,33 +1345,28 @@ test "contract parity 13: each grep mode gives the keys of its shape through the
             .check = "#r.rows >= 2 and #r.paths == 2",
         },
         .{
-            .call = "grep{patterns={'alpha','beta'}}",
+            .call = "grep{pattern={'alpha','beta'}}",
             .shape = .grep_result,
             .keys = &GREP_RESULT,
             .check = "#r.rows >= 3",
         },
         .{
-            .call = "grep{pattern='alpha', paths={'a.zig','notes.txt'}}",
+            .call = "grep{pattern='alpha', path={'a.zig','notes.txt'}}",
             .shape = .grep_result,
             .keys = &GREP_RESULT,
             .check = "#r.paths == 2",
         },
         .{
-            .call = "grep{pattern='alpha', count=true}",
+            .call = "grep{pattern='alpha'}:where{path='a.zig'}",
             .shape = .grep_result,
-            .keys = &GREP_RESULT,
+            .keys = &.{ .rows, .count, .total, .more, .paths },
+            .check = "r.count >= 1 and r.rows[1].path == 'a.zig'",
         },
         .{
             .call = "grep{pattern='zzz_none', expect='any'}",
             .shape = .grep_result,
             .keys = &GREP_RESULT,
             .check = "r.total == 0 and #r.rows == 0",
-        },
-        .{
-            // A native option: the row search does not take it, so the result is the text.
-            .call = "grep{pattern='alpha', expand='none'}",
-            .shape = .grep_text,
-            .keys = &.{.text},
         },
     });
 }

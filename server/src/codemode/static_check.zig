@@ -551,15 +551,20 @@ fn helper_problem(
 ) Allocator.Error!?[]const u8 {
     if (helpers.ignores_unknown(helper)) return null;
     const valid = helpers.SPECS.get(helper).fields orelse return null;
-    const query_from_files = helper == .files;
     var have: std.StringHashMapUnmanaged(void) = .empty;
     for (fields) |field| try have.put(arena, field.key, {});
     var meant: std.ArrayList([]const u8) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
         if (helpers.is_field(helper, field.key) or helpers.is_alias(helper, field.key)) continue;
-        if (query_from_files and helpers.is_files_top_filter(field.key)) continue;
         if (tool_fields.is_option(field.key)) continue;
+        if ((helper == .files or helper == .symbols or helper == .db) and helpers.collection_op_hint(field.key) != null) {
+            try meant.append(arena, try arena.print(
+                "unknown field {s} ({s})",
+                .{ field.key, helpers.collection_op_hint(field.key).? },
+            ));
+            continue;
+        }
         const fix = if (tool_fields.typo_of(field.key, valid, &.{}, true).len > 0) "" else for (
             HELPER_MEANT,
         ) |m| {
@@ -594,7 +599,7 @@ fn helper_problem(
             helpers.is_query_column_hint(key))
         {
             try meant.append(arena, try arena.print(
-                "unknown field {s} (put column filters inside where={{{s}=...}})",
+                "unknown field {s} (chain :where{{{s}=...}} on the returned Collection)",
                 .{ key, key },
             ));
         } else {
@@ -654,6 +659,15 @@ fn tool_problems(
             if (bare_satisfies_required(bk, field.key)) |req_key| {
                 try have.put(arena, req_key, {});
             }
+            if (bk == .grep) {
+                if (is_bare_unified_field(bk, field.key)) {
+                    try have.put(arena, field.key, {});
+                    continue;
+                }
+                try have.put(arena, field.key, {});
+                try unknown.append(arena, field.key);
+                continue;
+            }
             if (is_bare_unified_field(bk, field.key)) {
                 try have.put(arena, field.key, {});
                 continue;
@@ -665,6 +679,22 @@ fn tool_problems(
     std.mem.sort([]const u8, unknown.items, {}, text_less);
     var found: std.ArrayList([]const u8) = .empty;
     for (unknown.items) |k| {
+        if (bare_kind == .grep) {
+            if (helpers.collection_op_hint(k)) |hint| {
+                try found.append(arena, try arena.print("unknown field {s} ({s})", .{ k, hint }));
+            } else {
+                const want = tool_fields.typo_of(k, &GREP_FIELD_NAMES, &.{}, true);
+                if (want.len > 0) {
+                    try found.append(
+                        arena,
+                        try arena.print("unknown field {s} (did you mean {s}?)", .{ k, want }),
+                    );
+                } else {
+                    try found.append(arena, try arena.print("unknown field {s}", .{k}));
+                }
+            }
+            continue;
+        }
         // An unknown field that is no typo is dropped with a note at run time.
         const want = tool_fields.typo_of(k, schema.names, schema.required, false);
         if (want.len == 0) continue;
@@ -693,6 +723,7 @@ fn tool_problems(
         const display_fields = if (bare_kind) |bk| switch (bk) {
             .read => tool_fields.READ_FIELDS_TEXT,
             .edit => tool_fields.EDIT_FIELDS_TEXT,
+            .grep => tool_fields.GREP_FIELDS_TEXT,
             else => try std.mem.join(arena, ", ", schema.names),
         } else try std.mem.join(arena, ", ", schema.names);
         try problems.append(
@@ -805,33 +836,18 @@ pub const BareEditField = enum {
     dry,
 };
 pub const BareGrepField = enum {
-    regex,
-    literal,
-    glob,
-    limit,
-    max,
-    ext,
-    case,
-    count,
-    depth,
-    context,
-    lines,
-    expand,
-    body,
-    path,
-    paths,
     pattern,
-    patterns,
+    path,
+    glob,
+    regex,
     extract,
     multiline,
     kinds,
-    exclude,
-    where,
-    select,
-    group,
-    agg,
-    order,
-    offset,
+    context,
+    body,
+};
+const GREP_FIELD_NAMES = [_][]const u8{
+    "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
 };
 
 /// Returns the legacy required field satisfied by a bare unified target field, if any.
@@ -1483,19 +1499,19 @@ test "codemode static check: lane1 region table, grep/read parity, and revived a
 
     // L-05 / L-04: patterns/expand/body/literal pass against real catalog schemas.
     try testing.expect(try parser.parse(
-        "grep{patterns={'a', 'b'}, literal=true} " ++
-            "grep{pattern='x', expand='definition', body=true}",
+        "grep{pattern={'a', 'b'}, regex=false} " ++
+            "grep{pattern='x', body=true}",
         .{},
     ));
     try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &real_tools));
     // Confirm phantom fields are not in BareReadField / BareGrepField.
     try testing.expect(std.meta.stringToEnum(BareReadField, "batch") == null);
     try testing.expect(std.meta.stringToEnum(BareGrepField, "kind") == null);
-    try testing.expect(std.meta.stringToEnum(BareGrepField, "patterns") != null);
-    try testing.expect(std.meta.stringToEnum(BareGrepField, "expand") != null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "patterns") == null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "expand") == null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "where") == null);
     try testing.expect(std.meta.stringToEnum(BareGrepField, "body") != null);
-    try testing.expect(std.meta.stringToEnum(BareGrepField, "literal") != null);
-
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "pattern") != null);
     // V-04: expect/always options pass static_check.
     try testing.expectEqual(
         @as(?[]const u8, null),
@@ -1543,15 +1559,26 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
         try check_source(
             arena,
             &parser,
-            "files{kind='dir', depth=1} " ++
-                "files{where={name='main.zig'}} " ++
-                "db{from='procs', match='zig'} " ++
+            "files{path='src', depth=1}:where{kind='dir'} " ++
+                "files{path='.'}:where{path={contains='main.zig'}} " ++
+                "db{from='procs'}:where{cmd={contains='zig'}} " ++
                 "procs{match='zig|sleep', regex=true} " ++
                 "subagent.list{limit=10, offset=20} " ++
                 "subagent.status{run='yw_123'} " ++
                 "git{'merge', '--ff-only', 'feat'}",
         ),
     );
+    // Removed query/collection fields on files/symbols/db/grep fail strictly with Collection hints.
+    for ([_][]const u8{
+        "files{path='.', where={ext='zig'}}",
+        "symbols{path='src', group='callee', agg={n='count'}}",
+        "db{from='backlog', limit=10}",
+        "grep{pattern='foo', where={path='a.zig'}}",
+    }) |bad_call| {
+        const msg = try check_bare_source(arena, &parser, bad_call);
+        try testing.expect(msg != null);
+        try testing.expect(std.mem.find(u8, msg.?, "Collection") != null);
+    }
     try testing.expectEqual(
         @as(?[]const u8, null),
         try check_bare_source(
@@ -1568,7 +1595,7 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
         "symbols{lines=10}",
     )).?;
     try testing.expect(
-        std.mem.find(u8, sym_col, "put column filters inside where={lines=...}") != null,
+        std.mem.find(u8, sym_col, "chain :where{lines=...} on the returned Collection") != null,
     );
     const files_name = (try check_source(
         arena,
@@ -1576,7 +1603,7 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
         "files{name='a.zig'}",
     )).?;
     try testing.expect(
-        std.mem.find(u8, files_name, "put column filters inside where={name=...}") != null,
+        std.mem.find(u8, files_name, "chain :where{name=...} on the returned Collection") != null,
     );
 
     // Unknown fields on subagent.list and subagent.status are still caught.
@@ -1838,7 +1865,7 @@ test "codemode static check: bare read, grep, and edit accept table list for pat
     const ok_calls = [_][]const u8{
         "read{path={'a.zig', 'b.zig'}, lines={1, 20}}",
         "grep{pattern='foo', path={'src/a', 'src/b'}, kinds={'code'}}",
-        "grep{pattern={'foo', 'bar'}, path={'src/a', 'src/b'}, group='path', agg={n='count'}}",
+        "grep{pattern={'foo', 'bar'}, path={'src/a', 'src/b'}}:agg('path', {n='count'})",
         "edit{path={'a.zig', 'b.zig'}, find='old', with='new'}",
     };
     for (ok_calls) |call| {

@@ -50,6 +50,6 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 Project-wide work items, bugs, and follow-ups live in `planner.db` (`backlog` table), never only in chat memory:
 - **Add:** `backlog{add="[area] concise summary", kind="task"}` (or `kind="question"`).
 - **Close / block:** `backlog{id=N, done="commit or summary"}` / `backlog{id=N, blocked="reason"}`.
-- **Filter with `db{}`:** `db{from="backlog", where={state="open"}}` or narrow by tag/text
-  with `db{from="backlog", where={state="open", text={contains="[ui]"}}}` (columns:
+- **Filter with `db{}`:** `db{from="backlog"}:where{state="open"}` or narrow by tag/text
+  with `db{from="backlog"}:where{state="open", text={contains="[ui]"}}` (columns:
   `id, kind, state, run, text, decision, updated`; `from="requests"` scopes to the session tree).

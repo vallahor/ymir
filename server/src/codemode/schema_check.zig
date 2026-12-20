@@ -263,9 +263,6 @@ const Checker = struct {
             }
         } else if (std.mem.eql(u8, name, "grep")) {
             if (arg0 != 0) {
-                if (self.table_field(arg0, "count")) |cv| {
-                    if (self.tree.full(self.strip_paren(cv)).kind == .true) return .unknown;
-                }
                 if (self.table_field(arg0, "pattern")) |pv| {
                     if (self.literal_str(pv)) |pat| {
                         if (std.mem.find(u8, pat, "(?<") != null) {
@@ -284,20 +281,6 @@ const Checker = struct {
             }
         } else {
             return .unknown;
-        }
-
-        // Derive output schema if source call itself specifies `agg`, `group`, or `select`.
-        if (arg0 != 0) {
-            if (self.table_field(arg0, "agg")) |agg_id| {
-                const grp_id = self.table_field(arg0, "group") orelse 0;
-                return self.derive_agg_schema(base, grp_id, agg_id, false, 0);
-            }
-            if (self.table_field(arg0, "select")) |sel_id| {
-                if (try self.literal_str_list(sel_id)) |sel_cols| {
-                    return self.project_schema(base, sel_cols);
-                }
-                return .unknown;
-            }
         }
         return base;
     }
@@ -339,6 +322,7 @@ const Checker = struct {
         if (id < self.checked.len) self.checked[id] = true;
 
         const HelperMethod = enum {
+            where,
             filter,
             reject,
             partition,
@@ -357,6 +341,7 @@ const Checker = struct {
             count_by,
             min_by,
             max_by,
+            select,
             pick,
             map,
             index_by,
@@ -374,12 +359,12 @@ const Checker = struct {
         const hm = std.meta.stringToEnum(HelperMethod, mname) orelse return .unknown;
 
         switch (hm) {
-            .filter, .reject, .partition, .first, .last, .count, .any, .every, .none => {
+            .where, .filter, .reject, .partition, .first, .last, .count, .any, .every, .none => {
                 if (args.len >= 1 and do_report) {
                     try self.check_predicate(recv_schema, args[0], mname, node.line);
                 }
                 return switch (hm) {
-                    .filter, .reject => recv_schema,
+                    .where, .filter, .reject => recv_schema,
                     else => .unknown,
                 };
             },
@@ -424,7 +409,7 @@ const Checker = struct {
                 }
                 return .{ .closed = &TOP_COLS };
             },
-            .pick => {
+            .select, .pick => {
                 if (args.len == 0) return .unknown;
                 var picked: std.ArrayList([]const u8) = .empty;
                 if (self.literal_str(args[0]) != null) {
@@ -604,6 +589,9 @@ const Checker = struct {
         };
         var check_col = col_name;
         if (agg_fn == .count_if) {
+            if (check_col.len > 1 and check_col[0] == '!') {
+                check_col = std.mem.trim(u8, check_col[1..], " \t");
+            }
             if (std.mem.findScalar(u8, col_name, ':')) |p| {
                 check_col = std.mem.trim(u8, col_name[0..p], " \t");
             } else if (std.mem.find(u8, col_name, "==")) |p| {
