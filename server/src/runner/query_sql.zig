@@ -1035,6 +1035,7 @@ fn run_single(
             .qid = assigned_qid,
             .initial_issues = initial_issues.items,
             .partial_override = partial_flag,
+            .rows_max = lua_rows_limit orelse Query.ROWS_MAX,
         });
         // Graceful partial degradation on `select`: when some selected fields are unknown
         // alongside valid fields, return usable rows + compact warning instead of failing.
@@ -1045,6 +1046,7 @@ fn run_single(
                 .qid = assigned_qid,
                 .initial_issues = initial_issues.items,
                 .partial_override = true,
+                .rows_max = lua_rows_limit orelse Query.ROWS_MAX,
             });
             if (!partial_res.failed) {
                 switch (try check_partial_select(arena, effective_obj, from_name, partial_res)) {

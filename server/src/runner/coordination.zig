@@ -3613,13 +3613,31 @@ fn record_repo_handle_paths(
         .allocate = .alloc_always,
     }) catch return;
     if (parsed != .object) return;
-    const qid_val = parsed.object.get("qid") orelse return;
+    if (parsed.object.get("results")) |results_val| {
+        if (results_val == .array) {
+            for (results_val.array.items) |sub| {
+                if (sub != .object) continue;
+                try record_repo_handle_object(coordination, arena, sub.object, details_json, text);
+            }
+        }
+    }
+    try record_repo_handle_object(coordination, arena, parsed.object, details_json, text);
+}
+
+fn record_repo_handle_object(
+    coordination: *Coordination,
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    details_json: []const u8,
+    text: []const u8,
+) Allocator.Error!void {
+    const qid_val = obj.get("qid") orelse return;
     if (qid_val != .string or qid_val.string.len == 0) return;
     const qid = qid_val.string;
 
     var paths_out: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    if (parsed.object.get("all_paths")) |all_val| {
+    if (obj.get("all_paths")) |all_val| {
         if (all_val == .array) {
             for (all_val.array.items) |item| {
                 if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
@@ -3632,7 +3650,7 @@ fn record_repo_handle_paths(
         }
     }
     if (paths_out.items.len == 0) {
-        if (parsed.object.get("rows")) |rows_val| {
+        if (obj.get("rows")) |rows_val| {
             if (rows_val == .array) {
                 for (rows_val.array.items) |item| {
                     if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;

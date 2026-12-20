@@ -384,6 +384,11 @@ fn show_copy(ev: *Eval, c: *Cut, v: Value, depth: u32) Error!Value {
         },
         .function, .pending => return eval.str_fmt(ev, "<{s}>", .{value.type_name(v)}),
         .table => {},
+        .float => {
+            if (!std.math.isFinite(v.u.f)) return value.table_value(ev.json_null);
+            if (v.u.f == 0) return value.float_value(0.0);
+            return v;
+        },
         else => return v,
     }
     const t = v.u.t;

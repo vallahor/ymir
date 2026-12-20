@@ -793,14 +793,14 @@ pub const Store = struct {
             var ok = false;
             switch (step.method) {
                 .where, .filter => {
-                    if (!has_limit and !has_agg and step.args.len >= 1) {
+                    if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
                         if (try try_push_where_table(ev, fields, step.args[0], false)) {
                             ok = true;
                         }
                     }
                 },
                 .reject => {
-                    if (!has_limit and !has_agg and step.args.len >= 1) {
+                    if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
                         if (try try_push_where_table(ev, fields, step.args[0], true)) {
                             ok = true;
                         }
@@ -815,7 +815,7 @@ pub const Store = struct {
                     }
                 },
                 .sort_by => {
-                    if (!has_limit and !has_agg and step.args.len >= 1) {
+                    if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
                         if (try try_push_sort(ev, fields, step.args)) {
                             ok = true;
                         }
@@ -1429,10 +1429,21 @@ fn wrap_rows_as_collection(
             const ts = value.as_str(&ev.o, tv);
             const tag = model_text.line_tag(ts);
             w.print("  {s}:{d}#{s}\t{s}\n", .{ ps, lv.u.i, &tag, ts }) catch return error.OutOfMemory;
-        } else if (lv.kind == .int) {
-            w.print("  {s}:{d}\n", .{ ps, lv.u.i }) catch return error.OutOfMemory;
-        } else if (ps.len > 0) {
-            w.print("  {s}\n", .{ps}) catch return error.OutOfMemory;
+        } else {
+            // Render all present selected columns cleanly instead of dropping non-path/line/text fields.
+            w.writeAll("  ") catch return error.OutOfMemory;
+            var first_col = true;
+            var it: @import("../lua/json.zig").Entries = .{};
+            while (it.next(&ev.o, row.u.t)) |entry| {
+                if (entry.k.kind != .string) continue;
+                if (!first_col) w.writeAll(", ") catch return error.OutOfMemory;
+                first_col = false;
+                const k = value.as_str(&ev.o, entry.k);
+                var num_buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+                const vs = value.basic_tostring(&ev.o, &num_buf, entry.v);
+                w.print("{s}={s}", .{ k, vs }) catch return error.OutOfMemory;
+            }
+            w.writeByte('\n') catch return error.OutOfMemory;
         }
     }
     try value.raw_set_str(&ev.o, ev.arena, out, "text", try value.str_copy(&ev.o, ev.arena, txt.written()));

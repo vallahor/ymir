@@ -2584,12 +2584,17 @@ fn lib_slice(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try eval.tick(ev, 0);
         if (i > lo) try buf.append(ev.arena, '\n');
         const item = try table_meta.tget(ev, list.t, i);
-        if (item.kind == .string) {
-            const s = value.as_str(&ev.o, item);
-            if (buf.items.len + s.len > JOIN_BYTES_MAX) {
+        var num_buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+        const s: ?[]const u8 = switch (item.kind) {
+            .string => value.as_str(&ev.o, item),
+            .int, .float, .bool => value.basic_tostring(&ev.o, &num_buf, item),
+            else => null,
+        };
+        if (s) |piece| {
+            if (buf.items.len + piece.len > JOIN_BYTES_MAX) {
                 return eval.throw_at_caller(ev, "slice: result exceeds byte limit");
             }
-            try buf.appendSlice(ev.arena, s);
+            try buf.appendSlice(ev.arena, piece);
         }
     }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, buf.items));
@@ -2768,6 +2773,8 @@ const AggState = struct {
     num_count: i64 = 0,
     min_v: ?f64 = null,
     max_v: ?f64 = null,
+    min_s: ?Value = null,
+    max_s: ?Value = null,
     first_v: ?Value = null,
     distinct: std.StringHashMapUnmanaged(void) = .empty,
 
@@ -2822,12 +2829,26 @@ const AggState = struct {
                 const v = try field(ev, item, col.key.?);
                 if (agg_num(v)) |num| {
                     self.min_v = if (self.min_v) |cur| @min(cur, num) else num;
+                } else if (v.kind == .string) {
+                    const s = value.as_str(&ev.o, v);
+                    if (self.min_s) |cur| {
+                        if (std.mem.order(u8, s, value.as_str(&ev.o, cur)) == .lt) self.min_s = v;
+                    } else {
+                        self.min_s = v;
+                    }
                 }
             },
             .max => {
                 const v = try field(ev, item, col.key.?);
                 if (agg_num(v)) |num| {
                     self.max_v = if (self.max_v) |cur| @max(cur, num) else num;
+                } else if (v.kind == .string) {
+                    const s = value.as_str(&ev.o, v);
+                    if (self.max_s) |cur| {
+                        if (std.mem.order(u8, s, value.as_str(&ev.o, cur)) == .gt) self.max_s = v;
+                    } else {
+                        self.max_s = v;
+                    }
                 }
             },
             .first => {
@@ -2849,8 +2870,8 @@ const AggState = struct {
                 const tot = if (self.sum_is_float) self.sum_f else @as(f64, @floatFromInt(self.sum_i));
                 break :blk value.float_value(tot / @as(f64, @floatFromInt(self.num_count)));
             },
-            .min => if (self.min_v) |m| value.float_value(m) else NIL,
-            .max => if (self.max_v) |m| value.float_value(m) else NIL,
+            .min => if (self.min_v) |m| value.float_value(m) else (self.min_s orelse NIL),
+            .max => if (self.max_v) |m| value.float_value(m) else (self.max_s orelse NIL),
             .first => self.first_v orelse NIL,
         };
     }
@@ -3003,18 +3024,18 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             const bucket_idx: usize = if (multi_group) blk: {
                 composite_buf.clearRetainingCapacity();
                 const cw = &composite_buf.writer;
-                var skip_row = false;
                 for (multi_cols.items, 0..) |gc, gi| {
                     const raw_k = try field(ev, item, gc.key);
-                    const key_str_val = (try stringify_group_key(ev, raw_k, "agg", i)) orelse {
-                        skip_row = true;
-                        break;
-                    };
-                    const ks = value.as_str(&ev.o, key_str_val);
-                    cw.print("{d}:{s}|", .{ ks.len, ks }) catch return error.OutOfMemory;
+                    if (raw_k.kind == .nil) {
+                        cw.writeAll("N|") catch return error.OutOfMemory;
+                    } else if (try stringify_group_key(ev, raw_k, "agg", i)) |key_str_val| {
+                        const ks = value.as_str(&ev.o, key_str_val);
+                        cw.print("V{d}:{s}|", .{ ks.len, ks }) catch return error.OutOfMemory;
+                    } else {
+                        cw.writeAll("N|") catch return error.OutOfMemory;
+                    }
                     cur_vals_buf[gi] = raw_k;
                 }
-                if (skip_row) continue;
                 const ck = composite_buf.written();
                 if (index.get(ck)) |bi| break :blk bi;
                 const dup_k = try ev.arena.dupe(u8, ck);
@@ -3027,10 +3048,19 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
                 break :blk bi;
             } else if (selector) |sel| blk: {
                 const raw_k = try select(ev, sel, item, i);
-                const key_str_val = (try stringify_group_key(ev, raw_k, "agg", i)) orelse continue;
-                const ks = value.as_str(&ev.o, key_str_val);
-                if (index.get(ks)) |bi| break :blk bi;
-                const dup_k = try ev.arena.dupe(u8, ks);
+                composite_buf.clearRetainingCapacity();
+                const cw = &composite_buf.writer;
+                if (raw_k.kind == .nil) {
+                    cw.writeAll("N") catch return error.OutOfMemory;
+                } else if (try stringify_group_key(ev, raw_k, "agg", i)) |key_str_val| {
+                    const ks = value.as_str(&ev.o, key_str_val);
+                    cw.print("V{s}", .{ks}) catch return error.OutOfMemory;
+                } else {
+                    cw.writeAll("N") catch return error.OutOfMemory;
+                }
+                const ck = composite_buf.written();
+                if (index.get(ck)) |bi| break :blk bi;
+                const dup_k = try ev.arena.dupe(u8, ck);
                 const states = try ev.arena.alloc(AggState, cols.items.len);
                 @memset(states, .{});
                 const bi = buckets.items.len;
@@ -4512,6 +4542,24 @@ test "data helpers: where supports like and not_like on tables and string lists"
         \\print(names:where({not_like = "docs/%"}):count())
     ,
         "0\n2\n1\n2\n1\n2\n2\n",
+    );
+}
+
+test "data helpers: agg supports string min/max and preserves nil group keys" {
+    try expect_output(
+        \\local rows = {
+        \\  {a = "x", b = nil, path = "z.zig"},
+        \\  {a = "x", b = "1", path = "a.zig"},
+        \\  {a = nil, b = "1", path = "m.zig"},
+        \\}
+        \\local mm = rows:agg(nil, {mn = "min(path)", mx = "max(path)"}):first()
+        \\local mg = rows:agg({"a", "b"}, {c = "count"})
+        \\local sg = rows:agg("a", {c = "count"})
+        \\local sum_mg = mg:sum("c")
+        \\local sum_sg = sg:sum("c")
+        \\print(mm.mn, mm.mx, #mg, sum_mg, #sg, sum_sg)
+    ,
+        "a.zig z.zig 3 3 2 3\n",
     );
 }
 test {

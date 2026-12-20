@@ -15013,3 +15013,76 @@ test "codemode e2e: try() on lazy grep post-steps, like/not_like, and relational
     try expect_has(res.text, "unused_n: 2");
     try expect_has(res.text, "used_n: 1");
 }
+
+test "codemode e2e: Loop-1 adversarial regressions (regex \\b, non-part captures, rep, NaN TOON, grep, read)" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "dup.zig",
+        .data = "fn alpha() void {}\nfn beta() void { fn inner() void {} }\n",
+    });
+
+    const res = try tree.run(
+        \\local wb_gsub = re.gsub("foo bar", [[\b]], "|")
+        \\local wb_find = re.find("foobar", [[\bbar]], 4)
+        \\local wb_all = re.find_all("foobar", [[\b[a-z]{3}]])
+        \\local opt_all = re.find_all("ac abc", "a(b)?c")
+        \\local gm_n = 0
+        \\for _ in re.gmatch("ac abc", "a(b)?c") do gm_n = gm_n + 1 end
+        \\local empty_rep = string.rep("", 1 << 40)
+        \\local g_rows = grep{pattern = "fn ", path = "dup.zig"}
+        \\local g_cnt = grep{pattern = "fn ", path = "dup.zig"}:count()
+        \\local g_sel = grep{pattern = "fn ", path = "dup.zig"}:select{"line", "match"}
+        \\local g_empty_err = try(grep{pattern = "", path = "dup.zig"})
+        \\local r_zero_err = try(read{path = "dup.zig", offset = 1, limit = 0})
+        \\local r_neg_err = try(read{path = "dup.zig", offset = 1, limit = -5})
+        \\local e_rev_err = try(edit{path = "dup.zig", lines = {2, 1}, replace = "x", seen = true, dry = true})
+        \\local sl_num = ({1, 2, 3, 4, 5}):slice(2, 4)
+        \\local ren_bad = try(({rows = {{path = "dup.zig", name = "alpha"}}}):rename("1bad name", {dry = true}))
+        \\return {
+        \\  wb_gsub = wb_gsub,
+        \\  wb_find_nil = (wb_find == nil),
+        \\  wb_all_n = #wb_all,
+        \\  opt_all_n = #opt_all,
+        \\  opt_1 = opt_all[1],
+        \\  opt_2 = opt_all[2],
+        \\  gm_n = gm_n,
+        \\  empty_rep_len = #empty_rep,
+        \\  g_rows_n = #g_rows.rows,
+        \\  g_cnt = g_cnt,
+        \\  g_sel_has_match = g_sel.text:contains("match=fn "),
+        \\  g_empty_ok = g_empty_err.ok,
+        \\  r_zero_ok = r_zero_err.ok,
+        \\  r_neg_ok = r_neg_err.ok,
+        \\  e_rev_ok = e_rev_err.ok,
+        \\  sl_num = sl_num,
+        \\  ren_bad_ok = ren_bad.ok,
+        \\  nan_v = 0 / 0,
+        \\  inf_v = 1 / 0,
+        \\  after_nan = "kept",
+        \\}
+    );
+    errdefer std.debug.print("res: {s}\n", .{res.text});
+    try testing.expect(!res.is_error);
+    try expect_has(res.text, "wb_gsub: |foo| |bar|");
+    try expect_has(res.text, "wb_find_nil: true");
+    try expect_has(res.text, "wb_all_n: 1");
+    try expect_has(res.text, "opt_all_n: 2");
+    try expect_has(res.text, "opt_1: false");
+    try expect_has(res.text, "opt_2: b");
+    try expect_has(res.text, "gm_n: 2");
+    try expect_has(res.text, "empty_rep_len: 0");
+    try expect_has(res.text, "g_rows_n: 2");
+    try expect_has(res.text, "g_cnt: 2");
+    try expect_has(res.text, "g_sel_has_match: true");
+    try expect_has(res.text, "g_empty_ok: false");
+    try expect_has(res.text, "r_zero_ok: false");
+    try expect_has(res.text, "r_neg_ok: false");
+    try expect_has(res.text, "e_rev_ok: false");
+    try expect_has(res.text, "sl_num: \"2\\n3\\n4\"");
+    try expect_has(res.text, "ren_bad_ok: false");
+    try expect_has(res.text, "after_nan: kept");
+}

@@ -113,6 +113,49 @@ pub fn to_lower(c: i32) i32 {
 pub fn to_upper(c: i32) i32 {
     return case_map(c, &case_tables.TO_UPPER_RANGES, &case_tables.TO_UPPER_SINGLETS);
 }
+/// Unicode simple CaseFolding (C+S) multi-way orbits (3+ equivalent code points)
+/// beyond simple 2-way `to_lower`/`to_upper` pairs.
+const CASE_FOLD_ORBITS = [_][3]i32{
+    .{ 'k', 'K', 0x212A }, // Kelvin sign
+    .{ 's', 'S', 0x017F }, // Latin small letter long s
+    .{ 0x00E5, 0x00C5, 0x212B }, // Angstrom sign
+    .{ 0x01C4, 0x01C5, 0x01C6 }, // DZ / Dz / dz
+    .{ 0x01C7, 0x01C8, 0x01C9 }, // LJ / Lj / lj
+    .{ 0x01CA, 0x01CB, 0x01CC }, // NJ / Nj / nj
+    .{ 0x01F1, 0x01F2, 0x01F3 }, // DZ / Dz / dz
+    .{ 0x03B2, 0x0392, 0x03D0 }, // Greek beta
+    .{ 0x03B5, 0x0395, 0x03F5 }, // Greek epsilon
+    .{ 0x03B8, 0x0398, 0x03D1 }, // Greek theta
+    .{ 0x03B9, 0x0399, 0x1FBE }, // Greek iota / prosgegrammeni
+    .{ 0x03BA, 0x039A, 0x03F0 }, // Greek kappa
+    .{ 0x03BC, 0x039C, 0x00B5 }, // Greek mu / micro sign
+    .{ 0x03C0, 0x03A0, 0x03D6 }, // Greek pi
+    .{ 0x03C1, 0x03A1, 0x03F1 }, // Greek rho
+    .{ 0x03C3, 0x03A3, 0x03C2 }, // Greek sigma / final sigma
+    .{ 0x03C6, 0x03A6, 0x03D5 }, // Greek phi
+    .{ 0x03C9, 0x03A9, 0x2126 }, // Greek omega / Ohm sign
+    .{ 0x1E60, 0x1E61, 0x1E9B }, // Latin S with dot above / long s with dot
+};
+
+fn case_fold_orbit(c: i32) ?[3]i32 {
+    for (CASE_FOLD_ORBITS) |orbit| {
+        if (c == orbit[0] or c == orbit[1] or c == orbit[2]) return orbit;
+    }
+    return null;
+}
+
+fn append_case_fold_equivalents(a: Allocator, out: *std.ArrayList(i32), r: i32) !void {
+    if (case_fold_orbit(r)) |orbit| {
+        for (orbit) |cp| {
+            if (cp != r) try out.append(a, cp);
+        }
+        return;
+    }
+    const lower = to_lower(r);
+    const upper = to_upper(r);
+    if (lower != r) try out.append(a, lower);
+    if (upper != r and upper != lower) try out.append(a, upper);
+}
 
 // ---------------------------------------------------------------- tokenizer
 
@@ -527,7 +570,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                         else => {},
                     }
                 }
-                if (t.hash_comments and t.ch == '#' and t.paren_depth == t.comment_paren_base) {
+                if (t.hash_comments and t.ch == '#' and t.paren_depth >= t.comment_paren_base) {
                     try scan_comment(t);
                     continue;
                 }
@@ -1030,9 +1073,7 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
         const code_point_count = e.code_points.items.len;
         for (0..code_point_count) |k| {
             const r = e.code_points.items[k];
-            const lower = to_lower(r);
-            const upper = to_upper(r);
-            if (lower != upper) try e.code_points.append(a, if (lower != r) lower else upper);
+            try append_case_fold_equivalents(a, &e.code_points, r);
         }
         const nranges = e.ranges.items.len;
         for (0..nranges) |k| {
@@ -1054,13 +1095,41 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
                 });
             }
             if (range.upper > 0x7f) {
-                const min_lower = to_lower(range.lower);
-                const max_lower = to_lower(range.upper);
-                const min_upper = to_upper(range.lower);
-                const max_upper = to_upper(range.upper);
-                if (min_lower != min_upper and max_lower != max_upper) {
-                    try e.ranges.append(a, .{ .lower = min_lower, .upper = max_lower });
-                    try e.ranges.append(a, .{ .lower = min_upper, .upper = max_upper });
+                // Exact table-intersection case folding for non-ASCII ranges: avoids bridging
+                // uncased gaps, handles uncased endpoints, and avoids inverted folded bounds.
+                const range_tables = [_][]const i32{
+                    &case_tables.TO_LOWER_RANGES,
+                    &case_tables.TO_UPPER_RANGES,
+                };
+                for (range_tables) |tbl| {
+                    var idx: usize = 0;
+                    while (idx + 2 < tbl.len) : (idx += 3) {
+                        const lo = @max(range.lower, tbl[idx]);
+                        const hi = @min(range.upper, tbl[idx + 1]);
+                        if (lo <= hi) {
+                            const delta = tbl[idx + 2];
+                            try e.ranges.append(a, .{ .lower = lo + delta, .upper = hi + delta });
+                        }
+                    }
+                }
+                const singlet_tables = [_][]const i32{
+                    &case_tables.TO_LOWER_SINGLETS,
+                    &case_tables.TO_UPPER_SINGLETS,
+                };
+                for (singlet_tables) |tbl| {
+                    var idx: usize = 0;
+                    while (idx + 1 < tbl.len) : (idx += 2) {
+                        const cp = tbl[idx];
+                        if (cp >= range.lower and cp <= range.upper) {
+                            try e.code_points.append(a, cp + tbl[idx + 1]);
+                        }
+                    }
+                }
+                for (CASE_FOLD_ORBITS) |orbit| {
+                    const hit = (orbit[0] >= range.lower and orbit[0] <= range.upper) or
+                        (orbit[1] >= range.lower and orbit[1] <= range.upper) or
+                        (orbit[2] >= range.lower and orbit[2] <= range.upper);
+                    if (hit) try e.code_points.appendSlice(a, &orbit);
                 }
             }
         }
@@ -1074,6 +1143,11 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             const r = if (token.kind == .code_point_escaped) token.cp else decode(token.text).r;
             if (token.kind == .code_point) assert(r != 0);
             if (b.flags.case_insensitive) {
+                if (case_fold_orbit(r)) |orbit| {
+                    b.edit.clear();
+                    try b.edit.code_points.appendSlice(b.arena, &orbit);
+                    return new_class(b, false);
+                }
                 const lower = to_lower(r);
                 const upper = to_upper(r);
                 if (lower != upper) {
@@ -3191,7 +3265,13 @@ fn run_pike(
     m.over = false;
     m.top = 0;
     m.string_pointer = pos;
-    m.current_code_point = 0;
+    m.current_code_point = if (pos == 0) 0 else if (!unicode)
+        @as(i32, memory[pos - 1])
+    else blk: {
+        var back = pos - 1;
+        while (back > 0 and pos - back < 4 and is_continuation(memory[back])) back -= 1;
+        break :blk decode(memory[back..pos]).r;
+    };
     m.current_code_point_size = 0;
     m.next_code_point = 0;
     m.next_code_point_size = 0;
@@ -3893,7 +3973,7 @@ fn program_digest(result: Error!Program) u64 {
 }
 
 /// One digest per pattern of "the compiler gives the programs of the reference compiler",
-/// made by the compiler of commit 600c0b8 (before the compile speed work).
+/// updated for (?x) group-scoped # comments and exact (?i) non-ASCII class range folding.
 const COMPILE_GOLDEN = @embedFile("compile_golden.txt");
 const GOLDEN_PATTERNS = 3000;
 
@@ -4319,4 +4399,82 @@ test "regex conformance: scoped x flags, class ranges, ci ranges, and negated PO
     try testing.expectError(error.BadRegex, create(arena.allocator(), "[z-a]", .{}));
     try testing.expectError(error.BadRegex, create(arena.allocator(), "[9-0]", .{}));
     try testing.expectError(error.BadRegex, create(arena.allocator(), "[[:^bogus:]]", .{}));
+}
+
+test "pike: word boundaries at pos > 0 and full Unicode simple case-fold orbits" {
+    const gpa = testing.allocator;
+    // 1. \b and \B at pos > 0 must inspect the preceding code point.
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const prog_b = try create(arena.allocator(), "\\bbar", .{});
+        var m = try Machine.init(gpa, &prog_b, 1 << 20);
+        defer m.deinit(gpa);
+        const r_mid = try run(gpa, &m, &prog_b, "foobar", 3, true);
+        try testing.expect(!r_mid.matched);
+        const r_ok = try run(gpa, &m, &prog_b, "foo bar", 4, true);
+        try testing.expect(r_ok.matched);
+        try testing.expectEqual(@as(i64, 4), r_ok.saved[0]);
+        try testing.expectEqual(@as(i64, 7), r_ok.saved[1]);
+
+        const prog_nb = try create(arena.allocator(), "\\Bbar", .{});
+        var m2 = try Machine.init(gpa, &prog_nb, 1 << 20);
+        defer m2.deinit(gpa);
+        const r_nb = try run(gpa, &m2, &prog_nb, "foobar", 3, true);
+        try testing.expect(r_nb.matched);
+        try testing.expectEqual(@as(i64, 3), r_nb.saved[0]);
+        try testing.expectEqual(@as(i64, 6), r_nb.saved[1]);
+    }
+    // 2. Full Unicode simple case-fold orbits under (?i).
+    const orbit_cases = [_]struct { pat: []const u8, subj: []const u8 }{
+        .{ .pat = "k", .subj = "\u{212A}" },
+        .{ .pat = "\u{212A}", .subj = "k" },
+        .{ .pat = "s", .subj = "\u{017F}" },
+        .{ .pat = "\u{03C3}", .subj = "\u{03C2}" },
+        .{ .pat = "\u{03C2}", .subj = "\u{03A3}" },
+        .{ .pat = "\u{01C6}", .subj = "\u{01C5}" },
+        .{ .pat = "\u{01C4}", .subj = "\u{01C5}" },
+    };
+    for (orbit_cases) |c| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const prog = try create(arena.allocator(), c.pat, .{ .case_insensitive = true });
+        var m = try Machine.init(gpa, &prog, 1 << 20);
+        defer m.deinit(gpa);
+        const r = try run(gpa, &m, &prog, c.subj, 0, true);
+        try testing.expect(r.matched);
+        try testing.expectEqual(@as(i64, 0), r.saved[0]);
+        try testing.expectEqual(@as(i64, @intCast(c.subj.len)), r.saved[1]);
+    }
+}
+
+test "pike: (?x) comments inside groups/lookarounds and exact (?i) non-ASCII ranges" {
+    const gpa = testing.allocator;
+    const cases = [_]struct {
+        pat: []const u8,
+        subj: []const u8,
+        flags: Flags = .{},
+        matched: bool = true,
+        start: i64 = 0,
+        end: i64 = 0,
+    }{
+        .{ .pat = "(foo # comment\n)", .subj = "foo", .flags = .{ .ignore_whitespace = true, .hash_comments = true }, .start = 0, .end = 3 },
+        .{ .pat = "(?<=foo # comment\n)bar", .subj = "foobar", .flags = .{ .ignore_whitespace = true, .hash_comments = true }, .start = 3, .end = 6 },
+        .{ .pat = "[À-ÿ]", .subj = "\u{0100}", .flags = .{ .case_insensitive = true }, .matched = false },
+        .{ .pat = "[\u{00D7}-é]", .subj = "É", .flags = .{ .case_insensitive = true }, .start = 0, .end = 2 },
+        .{ .pat = "[ÿ-Ā]", .subj = "Ÿ", .flags = .{ .case_insensitive = true }, .start = 0, .end = 2 },
+    };
+    for (cases) |c| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const prog = try create(arena.allocator(), c.pat, c.flags);
+        var m = try Machine.init(gpa, &prog, 1 << 20);
+        defer m.deinit(gpa);
+        const r = try run(gpa, &m, &prog, c.subj, 0, true);
+        try testing.expectEqual(c.matched, r.matched);
+        if (c.matched) {
+            try testing.expectEqual(c.start, r.saved[0]);
+            try testing.expectEqual(c.end, r.saved[1]);
+        }
+    }
 }

@@ -3400,6 +3400,7 @@ pub const ExtraOptions = struct {
     qid: []const u8 = "",
     initial_issues: []const Issue = &.{},
     partial_override: bool = false,
+    rows_max: u32 = ROWS_MAX,
 };
 
 pub fn parse_render_options(
@@ -3546,7 +3547,8 @@ pub fn run_with_options(
         .text = "query: limit is an integer from 1 to 200",
     };
     // A limit above the cap gets the cap: the rows stay bounded and `more` says that rows remain.
-    const limit: u32 = @intCast(@min(cap.integer, @as(i64, ROWS_MAX)));
+    const rows_cap: u32 = @max(extra.rows_max, ROWS_MAX);
+    const limit: u32 = @intCast(@min(cap.integer, @as(i64, rows_cap)));
     const project_hint: []const u8 = if (args.project) |value| switch (value) {
         .string => value.string,
         else => return .{
@@ -4403,7 +4405,7 @@ pub fn render_formatted(
         );
     } else if (more) {
         try text.writer.print("… more rows (limit={d}, or offset=...)", .{
-            @min(limit * 2, ROWS_MAX),
+            @min(limit * 2, @max(limit, ROWS_MAX)),
         });
     } else {
         try text.writer.print("({d} row{s})", .{ count, if (count == 1) "" else "s" });

@@ -400,6 +400,7 @@ const InvalidRequestDetail = union(enum) {
     unknown_field: []const u8,
     wrong_type: struct { field: RequestField, expected: ValueKind },
     empty_array: RequestField,
+    empty_string: RequestField,
     too_many_items: struct { field: RequestField, max: usize, got: usize },
     invalid_array_item: struct { field: RequestField, index: usize },
     out_of_range: struct { field: RequestField, min: u32, max: u32, got: i64 },
@@ -425,6 +426,11 @@ const InvalidRequestDetail = union(enum) {
                 "{s} must not be empty",
                 .{@tagName(field)},
             ) catch "empty array field",
+            .empty_string => |field| std.fmt.bufPrint(
+                buf,
+                "{s} must not be empty",
+                .{@tagName(field)},
+            ) catch "empty string field",
             .too_many_items => |tm| std.fmt.bufPrint(
                 buf,
                 "{s} exceeds max {d} (got {d})",
@@ -492,6 +498,7 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
         switch (field) {
             .pattern => {
                 if (v != .string) return fail_type(.pattern, .string);
+                if (v.string.len == 0) return fail_invalid(.{ .empty_string = .pattern });
                 req.pattern = v.string;
             },
             .patterns => {

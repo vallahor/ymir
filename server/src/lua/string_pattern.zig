@@ -223,7 +223,17 @@ fn gmatch_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         st = next;
     }
     const k: usize = @intCast(st[GM_K].u.i);
-    if (k < st[GM_COUNT].u.i) return captures(ev, st[GM_S], st[GM_BATCH..], k);
+    if (k < st[GM_COUNT].u.i) {
+        const caps = try captures(ev, st[GM_S], st[GM_BATCH..], k);
+        // A non-participating first capture group must not yield nil to Lua's generic `for`,
+        // which terminates iteration on a nil control value.
+        if (caps.len >= 1 and caps[0].kind == .nil) {
+            const copy = try ev.arena.dupe(Value, caps);
+            copy[0] = value.FALSE;
+            return copy;
+        }
+        return caps;
+    }
     return &.{};
 }
 
@@ -406,7 +416,7 @@ fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]
             }
             const caps = try captures(ev, rc.s, r, k);
             const item: Value = if (!has_named and caps.len <= 1)
-                (if (caps.len == 1) caps[0] else NIL)
+                (if (caps.len == 1) (if (caps[0].kind == .nil) value.FALSE else caps[0]) else value.FALSE)
             else blk: {
                 const sub = try value.new_table(&ev.o, ev.arena, @intCast(caps.len), .object);
                 for (caps, 0..) |cap, idx| {
@@ -420,10 +430,8 @@ fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]
                 }
                 break :blk value.table_value(sub);
             };
-            if (item.kind != .nil) {
-                out_n += 1;
-                try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), item);
-            }
+            out_n += 1;
+            try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), item);
         }
         const more = r[r.len - 1];
         if (more.kind != .int or more.u.i != 1 or c == 0) break;

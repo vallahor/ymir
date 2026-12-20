@@ -4521,7 +4521,12 @@ fn apply_group_agg(
         for (group_cols, 0..) |gc, i| {
             const cv = row_cell(row, gc);
             kcells[i] = cv;
-            try key_buf.appendSlice(arena, try cv.format_text(arena));
+            if (cv == .null) {
+                try key_buf.appendSlice(arena, "N|");
+            } else {
+                const txt = try cv.format_text(arena);
+                try key_buf.print(arena, "V{d}:{s}|", .{ txt.len, txt });
+            }
         }
         const gop = try buckets.getOrPut(arena, key_buf.items);
         if (!gop.found_existing) {
@@ -4531,6 +4536,15 @@ fn apply_group_agg(
     }
 
     var out: std.ArrayList(Row) = .empty;
+    if (buckets.count() == 0 and group_cols.len == 0) {
+        var r: Row = .empty;
+        for (specs.items) |sp| {
+            const val = try compute_agg(arena, sp, &.{});
+            try r.put(arena, sp.alias, val);
+        }
+        try out.append(arena, r);
+        return out.items;
+    }
     var bit = buckets.iterator();
     while (bit.next()) |entry| {
         const b = entry.value_ptr.*;

@@ -333,15 +333,19 @@ fn str_format(ev: *Eval, fv: Value, args: []const Value) Error!void {
                 f = value.as_str(&ev.o, fv); // the store may have grown
                 spec = f[start..i];
                 const s = value.as_str(&ev.o, sv);
-                if (!has_prec and s.len >= LONG_STRING) {
+                if (std.mem.eql(u8, spec, "s")) {
                     try b.appendSlice(ev.arena, s);
                     continue;
                 }
-                if (!has_prec and std.mem.findScalar(u8, s, 0) != null) return fmt_arg_error(
+                if (std.mem.findScalar(u8, s, 0) != null) return fmt_arg_error(
                     ev,
                     ai,
                     "string contains zeros",
                 );
+                if (!has_prec and s.len >= LONG_STRING) {
+                    try b.appendSlice(ev.arena, s);
+                    continue;
+                }
                 // C reads at most the precision (2 digits) or the whole string (under 100 bytes)
                 var cs: [LONG_STRING + 1]u8 = undefined;
                 const k = @min(s.len, LONG_STRING);

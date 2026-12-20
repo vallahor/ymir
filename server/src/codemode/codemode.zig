@@ -4132,6 +4132,24 @@ fn lua_pipe_rename(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const
     if (new_v.kind != .string or value.as_str(&ev.o, new_v).len == 0) {
         return eval.throw_at_caller(ev, "r:rename(new_name, opts?): new_name must be a non-empty string");
     }
+    const new_name = value.as_str(&ev.o, new_v);
+    {
+        var valid_ident = true;
+        for (new_name, 0..) |ch, idx| {
+            const is_start = (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z') or ch == '_' or ch == '$' or ch >= 0x80;
+            const is_cont = is_start or (ch >= '0' and ch <= '9');
+            if ((idx == 0 and !is_start) or (idx > 0 and !is_cont)) {
+                valid_ident = false;
+                break;
+            }
+        }
+        if (!valid_ident) {
+            return eval.throw_at_caller(
+                ev,
+                "r:rename(new_name, opts?): new_name must be a valid identifier",
+            );
+        }
+    }
     if (self_v.kind != .table or pipe_is_empty_result(ev, self_v.u.t)) {
         const src_t: ?TableId = if (self_v.kind == .table) self_v.u.t else null;
         return lib.ret1(ev, try pipe_empty_edit(ev, src_t, "rename"));
@@ -4171,7 +4189,15 @@ fn lua_pipe_rename(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const
         return lib.ret1(ev, try pipe_empty_edit(ev, self_v.u.t, "rename"));
     }
     try set_str(ev, call_tbl, "find", pat);
-    try set_val(ev, call_tbl, "with", new_v);
+    var escaped_with: std.ArrayList(u8) = .empty;
+    for (new_name) |ch| {
+        if (ch == '$') {
+            try escaped_with.appendSlice(ev.arena, "$$");
+        } else {
+            try escaped_with.append(ev.arena, ch);
+        }
+    }
+    try set_str(ev, call_tbl, "with", escaped_with.items);
     try set_val(ev, call_tbl, "regex", value.bool_value(true));
     const kinds_tbl = try value.new_table(&ev.o, ev.arena, 1, .array);
     try set_idx_str(ev, kinds_tbl, 1, "code");
@@ -12761,6 +12787,24 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         }
     }
 
+    if (fields_val.kind == .table) {
+        const off_v = value.raw_get_str(&ev.o, fields_val.u.t, "offset");
+        if (off_v.kind != .nil) {
+            const n = lua_exact_int(off_v) orelse return eval.throw_at_caller(
+                ev,
+                "read: offset must be a positive integer",
+            );
+            if (n < 1) return eval.throw_at_caller(ev, "read: offset must be a positive integer");
+        }
+        const lim_v = value.raw_get_str(&ev.o, fields_val.u.t, "limit");
+        if (lim_v.kind != .nil) {
+            const n = lua_exact_int(lim_v) orelse return eval.throw_at_caller(
+                ev,
+                "read: limit must be a positive integer",
+            );
+            if (n < 1) return eval.throw_at_caller(ev, "read: limit must be a positive integer");
+        }
+    }
     const is_structured = is_structured_call(ev, args);
 
     // Standard path/offset/limit/outline/symbol delegates cleanly to the catalog `read` tool.
@@ -12941,13 +12985,23 @@ fn execute_unified_read(
     if (qid_v.kind == .string) req.qid = value.as_str(&ev.o, qid_v);
 
     const off_v = value.raw_get_str(&ev.o, tbl, "offset");
-    if (lua_exact_int(off_v)) |n| if (n > 0) {
+    if (off_v.kind != .nil) {
+        const n = lua_exact_int(off_v) orelse return eval.throw_at_caller(
+            ev,
+            "read: offset must be a positive integer",
+        );
+        if (n < 1) return eval.throw_at_caller(ev, "read: offset must be a positive integer");
         req.offset = @intCast(n);
-    };
+    }
     const lim_v = value.raw_get_str(&ev.o, tbl, "limit");
-    if (lua_exact_int(lim_v)) |n| if (n > 0) {
+    if (lim_v.kind != .nil) {
+        const n = lua_exact_int(lim_v) orelse return eval.throw_at_caller(
+            ev,
+            "read: limit must be a positive integer",
+        );
+        if (n < 1) return eval.throw_at_caller(ev, "read: limit must be a positive integer");
         req.limit = @intCast(n);
-    };
+    }
 
     req.whole = value.truthy(value.raw_get_str(&ev.o, tbl, "whole")) or
         value.truthy(value.raw_get_str(&ev.o, tbl, "full"));
@@ -13695,6 +13749,7 @@ fn parse_edit_line_range(
             value.raw_get(&ev.o, tbl, value.int_value(2)),
             err_msg,
         );
+    if (last.line < first.line) return eval.throw_at_caller(ev, err_msg);
     return .{ .first = first, .last = last };
 }
 
@@ -14588,6 +14643,12 @@ fn prepare_single_file_edit(
             try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
         }
 
+        if (eff_last < eff_first) {
+            return eval.throw_at_caller(
+                ev,
+                "edit: lines bounds must be positive integers or \"N#tag\" with start <= end",
+            );
+        }
         const new_cnt = count_new_lines_str(op_text);
         if (rep_v.kind != .nil) {
             try hunks.append(scratch, .{
@@ -15749,9 +15810,7 @@ fn exec_grep_normalized(
         try entry_expect(ev, "grep", null, grep_args[0..grep_n], &form)
     else
         grep_args[0..grep_n];
-    const auto_extract = agg_scan and
-        value.raw_get_str(&ev.o, fields_val.u.t, "extract").kind == .nil;
-    const result = execute_unified_grep(ev, runner, given_grep[0], agg_scan, auto_extract);
+    const result = execute_unified_grep(ev, runner, given_grep[0], agg_scan, false);
     const out = result catch |err| {
         if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
         if (form.expect == .ok) return err;

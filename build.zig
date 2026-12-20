@@ -845,6 +845,31 @@ pub fn build(b: *std.Build) void {
         impact.attach_runs(b, leaf_step, &.{leaf_run}, driver, test_filters);
         check.dependOn(&b.addTest(.{ .root_module = mod }).step);
     }
+    const fuzz_lua_mod = b.createModule(.{
+        .root_source_file = b.path("server/src/fuzz_lua.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .omit_frame_pointer = omit_frame_pointer,
+    });
+    if (target.result.os.tag == .macos) {
+        fuzz_lua_mod.linkFramework("IOKit", .{});
+        fuzz_lua_mod.linkFramework("CoreFoundation", .{});
+    }
+    fuzz_lua_mod.addOptions("build_options", options);
+    fuzz_lua_mod.addOptions("test_options", no_fixture_options);
+    fuzz_lua_mod.addImport("ymir_version", version_module);
+    fuzz_lua_mod.addImport("state_paths", state_paths);
+    fuzz_lua_mod.addImport("safe_root", safe_root);
+    fuzz_lua_mod.addImport("state_db", state_db);
+    fuzz_lua_mod.addImport("sqlite", sqlite);
+    const fuzz_lua_bin = b.addTest(.{ .root_module = fuzz_lua_mod });
+    const fuzz_lua_run = b.addRunArtifact(fuzz_lua_bin);
+    b.step("fuzz_lua", "Run Lua 5.4 VM and regex fuzz targets (pass --fuzz)").dependOn(&fuzz_lua_run.step);
+
+    const fuzz_cm_bin = b.addTest(.{ .root_module = server });
+    const fuzz_cm_run = b.addRunArtifact(fuzz_cm_bin);
+    b.step("fuzz_codemode", "Run full server/codemode fuzz targets (pass --fuzz)").dependOn(&fuzz_cm_run.step);
     const server_unit_bin = b.addTest(.{ .root_module = server });
     const server_unit_run = b.addRunArtifact(server_unit_bin);
     const server_unit_step = b.step(

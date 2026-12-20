@@ -28,4 +28,5 @@ test {
     _ = @import("regex/regex.zig");
     _ = @import("regex/pike.zig");
     _ = @import("regex/grep_syntax.zig");
+    _ = @import("fuzz_lua.zig");
 }

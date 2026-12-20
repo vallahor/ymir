@@ -175,10 +175,10 @@ fn lib_sub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (a < 0) a = @max(n + a + 1, 1) else if (a == 0) a = 1;
     var b: i64 = eval.to_integer_strict(&ev.o, arg(args, 2)) orelse -1;
     if (b < 0) b = n + b + 1 else if (b > n) b = n;
-    if (b -% a +% 1 > MIB) {
+    if (a <= b and a <= n and b >= 1 and (b - a + 1) > MIB) {
         const msg = try ev.arena.print(
             "string.sub: a result over 1 MiB ({d} bytes): take parts, s:sub(i, i+999999)",
-            .{b -% a +% 1},
+            .{b - a + 1},
         );
         return eval.throw(ev, msg);
     }
@@ -253,17 +253,21 @@ fn lib_byte(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_rep(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const a = try text_args(ev, args);
-    try bounded_check(ev, a);
     var sbuf: TextBuf = undefined;
     var sepbuf: TextBuf = undefined;
     var s = try lib.check_str(ev, a, 0, "f", &sbuf);
     const n = try lib.check_int(ev, a, 1, "f");
     var sep: []const u8 = "";
     if (arg(a, 2).kind != .nil) sep = try lib.check_str(ev, a, 2, "f", &sepbuf);
-    if (n <= 0) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ""));
+    if (n <= 0 or (s.len == 0 and sep.len == 0)) {
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ""));
+    }
+    try bounded_check(ev, a);
     const count: usize = @intCast(n);
     const unit = s.len + sep.len;
-    const total = unit * count - sep.len;
+    const prod = std.math.mul(usize, unit, count) catch
+        return eval.throw(ev, "resulting string too large");
+    const total = prod - sep.len;
     if (total > 1 << 31) return eval.throw(ev, "resulting string too large");
     try eval.mem_check(ev, total);
     try bounded_result(ev, total);
@@ -571,7 +575,8 @@ fn lib_utf8_offset(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
 
 /// The code point after the one at i.
 fn codes_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
-    _ = f;
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const strict = !(vals.len > 0 and value.truthy(vals[0]));
     const sv = arg(args, 0);
     const s: []const u8 = if (sv.kind == .string) value.as_str(&ev.o, sv) else "";
     const i = eval.to_integer_strict(&ev.o, arg(args, 1)) orelse 0;
@@ -581,7 +586,7 @@ fn codes_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         while (p < s.len and s[p] & 0xC0 == 0x80) p += 1;
     }
     if (p >= s.len) return lib.ret1(ev, NIL);
-    const d = utf8_decode(s, p, true) orelse return eval.rt_error(
+    const d = utf8_decode(s, p, strict) orelse return eval.rt_error(
         ev,
         eval.current_line(ev),
         "invalid UTF-8 code",
@@ -595,7 +600,10 @@ fn lib_codes(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var buf: TextBuf = undefined;
     const s = try lib.check_str(ev, args, 0, "codes", &buf);
     const sv = if (args[0].kind == .string) args[0] else try value.str_copy(&ev.o, ev.arena, s);
+    const lax = value.truthy(arg(args, 1));
     const step = try lib.builtin(ev, "for iterator", codes_step);
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(step.u.func))] =
+        try ev.arena.dupe(Value, &.{value.bool_value(lax)});
     return lib.ret3(ev, step, sv, value.int_value(0));
 }
 
@@ -642,5 +650,19 @@ test "utf8 functions" {
         \\4:8364
         \\4 7 nil 1
         \\
+    );
+}
+
+test "string and utf8: Loop-2C regressions (utf8.codes lax, string.sub mininteger, format %s NUL)" {
+    try expect_run(
+        \\local p_lax, c_lax
+        \\for p, c in utf8.codes(utf8.char(0xD800), true) do p_lax, c_lax = p, c end
+        \\local ok_strict = pcall(function() for _ in utf8.codes(utf8.char(0xD800)) do end end)
+        \\local sub_empty = string.sub("hello", 2000000, math.mininteger)
+        \\local fmt_nul = string.format("%s", "a\0b")
+        \\local ok_prec_nul = pcall(string.format, "%.5s", "a\0bcde")
+        \\print(p_lax, c_lax, ok_strict, #sub_empty, #fmt_nul, ok_prec_nul)
+    ,
+        "1 55296 false 0 3 false\n",
     );
 }
