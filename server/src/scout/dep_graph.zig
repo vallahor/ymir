@@ -37,8 +37,8 @@ pub const GraphTable = enum {
 /// The columns of each graph table, for `where`, `select` and `schema=true`.
 pub fn table_columns(table: GraphTable) []const []const u8 {
     return switch (table) {
-        .imports => &.{ "path", "line", "target", "alias", "kind", "resolved_path" },
-        .callers => &.{ "path", "line", "enclosing", "callee", "snippet" },
+        .imports => &.{ "path", "line", "target", "alias", "kind", "resolved_path", "module" },
+        .callers => &.{ "path", "line", "enclosing", "callee", "in_test", "snippet" },
     };
 }
 
@@ -64,6 +64,7 @@ pub const QueryRequest = struct {
     agg: ?JsonValue = null,
     order: []const []const u8 = &.{},
     limit: ?u32 = null,
+    text_limit: ?u32 = null,
     offset: u32 = 0,
     grouped_output: ?bool = null,
     stop: ?Stop = null,
@@ -120,10 +121,25 @@ pub fn execute_json(
     const select = try file_query.parse_string_array(arena, obj.get("select"));
     const group = try file_query.parse_column_array(arena, obj.get("group"));
     const order = try file_query.parse_column_array(arena, obj.get("order"));
-    const limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
+    const explicit_limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
         .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
         else => null,
     } else null;
+    const lua_rows_limit: ?u32 = if (explicit_limit == null) blk: {
+        const rv = obj.get("_rows_limit") orelse break :blk null;
+        if (rv == .integer and rv.integer > 0) {
+            break :blk @intCast(@min(rv.integer, file_query.LUA_ROWS_MAX));
+        }
+        break :blk null;
+    } else null;
+    const text_limit: ?u32 = if (lua_rows_limit != null)
+        @min(bounds.effective_default_limit(), bounds.max_limit)
+    else
+        null;
+    const limit: ?u32 = if (lua_rows_limit) |lr|
+        @max(lr, text_limit.?)
+    else
+        explicit_limit;
     const offset: u32 = if (obj.get("offset")) |v| switch (v) {
         .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
         else => 0,
@@ -148,6 +164,7 @@ pub fn execute_json(
         .agg = obj.get("agg"),
         .order = order,
         .limit = limit,
+        .text_limit = text_limit,
         .offset = offset,
         .grouped_output = grouped_output,
     }, bounds);
@@ -170,29 +187,20 @@ pub fn execute(
         .callers => try extract_callee_prefilters(arena, req.callee, req.callees, req.where),
         .imports => try extract_where_column_prefilter(arena, req.where, "target"),
     };
-    const GRAPH_FILES_MAX: usize = 512;
     const GRAPH_FULL_FILES_MAX: usize = 4096;
     const GRAPH_FULL_BYTES_MAX: usize = 64 * 1024 * 1024;
     const GRAPH_FULL_ROWS_MAX: usize = 50_000;
     const GRAPH_FULL_LIMIT_MAX: u32 = 2000;
     const default_bounds: Bounds = .{};
-    const needs_wide_scan = req.full or req.where != null or req.group.len > 0 or
-        req.files.len > 0;
     var disc_bounds = bounds;
     if (bounds.files_max >= default_bounds.files_max) {
-        if (needs_wide_scan) {
-            disc_bounds.files_max = @max(disc_bounds.files_max, GRAPH_FULL_FILES_MAX);
-        } else {
-            disc_bounds.files_max = @max(disc_bounds.files_max, GRAPH_FILES_MAX);
-        }
+        disc_bounds.files_max = @max(disc_bounds.files_max, GRAPH_FULL_FILES_MAX);
     }
-    if (req.full or req.where != null or req.group.len > 0) {
-        if (bounds.total_bytes_max >= default_bounds.total_bytes_max) {
-            disc_bounds.total_bytes_max = @max(disc_bounds.total_bytes_max, GRAPH_FULL_BYTES_MAX);
-        }
-        if (bounds.rows_max >= default_bounds.rows_max) {
-            disc_bounds.rows_max = @max(disc_bounds.rows_max, GRAPH_FULL_ROWS_MAX);
-        }
+    if (bounds.total_bytes_max >= default_bounds.total_bytes_max) {
+        disc_bounds.total_bytes_max = @max(disc_bounds.total_bytes_max, GRAPH_FULL_BYTES_MAX);
+    }
+    if (bounds.rows_max >= default_bounds.rows_max) {
+        disc_bounds.rows_max = @max(disc_bounds.rows_max, GRAPH_FULL_ROWS_MAX);
     }
     if ((req.full or req.limit != null) and bounds.max_limit >= default_bounds.max_limit) {
         disc_bounds.max_limit = @max(disc_bounds.max_limit, GRAPH_FULL_LIMIT_MAX);
@@ -230,18 +238,21 @@ pub fn execute(
 
     switch (req.table) {
         .imports => {
+            var worker_arenas: [GRAPH_WORKERS_MAX]std.heap.ArenaAllocator = @splat(.init(std.heap.smp_allocator));
+            defer for (&worker_arenas) |*a| a.deinit();
+            const extracted = try extract_imports_parallel(
+                io,
+                arena,
+                &worker_arenas,
+                filtered_files,
+                req.stop,
+            );
             var resolve_cache: std.StringHashMapUnmanaged([]const u8) = .empty;
-            for (filtered_files) |file| {
+            for (filtered_files, extracted) |file, imp_res| {
                 if (raw_rows.items.len >= disc_bounds.rows_max) {
                     scan_truncated = true;
                     break;
                 }
-                const imp_res = try universal.extract_imports_with_fallback_info(
-                    arena,
-                    file.path,
-                    file.content,
-                    req.stop,
-                );
                 if (imp_res.used_fallback and imp_res.rows.len > 0) {
                     fallback_files += 1;
                     fallback_kind = fallback_kind.merge(
@@ -253,22 +264,26 @@ pub fn execute(
                         scan_truncated = true;
                         break;
                     }
+                    const target_copy = try arena.dupe(u8, imp.target);
+                    const alias_copy = try arena.dupe(u8, imp.alias);
                     const resolved = try resolve_import_target(
                         io,
                         arena,
                         root_dir,
                         file.path,
-                        imp.target,
+                        target_copy,
                         imp.kind,
                         &resolve_cache,
                     );
+                    const module_name = if (resolved.len > 0) resolved else target_copy;
                     var row: Row = .empty;
-                    try row.put(arena, "path", .{ .string = imp.path });
+                    try row.put(arena, "path", .{ .string = file.path });
                     try row.put(arena, "line", .{ .int = @intCast(imp.line) });
-                    try row.put(arena, "target", .{ .string = imp.target });
-                    try row.put(arena, "alias", .{ .string = imp.alias });
+                    try row.put(arena, "target", .{ .string = target_copy });
+                    try row.put(arena, "alias", .{ .string = alias_copy });
                     try row.put(arena, "kind", .{ .string = @tagName(imp.kind) });
                     try row.put(arena, "resolved_path", .{ .string = resolved });
+                    try row.put(arena, "module", .{ .string = module_name });
                     if (file_query.matches_where_precheck(row, req.where)) {
                         try raw_rows.append(arena, row);
                     }
@@ -290,6 +305,7 @@ pub fn execute(
                     .agg = req.agg,
                     .order = req.order,
                     .limit = req.limit,
+                    .text_limit = req.text_limit,
                     .offset = req.offset,
                     .grouped_output = grouped_imports,
                     .raw_tail_col = null,
@@ -301,29 +317,26 @@ pub fn execute(
         .callers => {
             const body_cap = disc_bounds.effective_body_bytes();
             var matched_files: usize = 0;
-            // Optional literal prefilter when callee is known
-            for (filtered_files) |file| {
+            const call_filter: universal.NameFilter = if (prefilter.exact_for_ast) .{
+                .names = prefilter.needles,
+                .suffix_match = true,
+            } else .{};
+            var worker_arenas: [GRAPH_WORKERS_MAX]std.heap.ArenaAllocator = @splat(.init(std.heap.smp_allocator));
+            defer for (&worker_arenas) |*a| a.deinit();
+            const extracted = try extract_calls_parallel(
+                io,
+                arena,
+                &worker_arenas,
+                filtered_files,
+                prefilter.needles,
+                call_filter,
+                req.stop,
+            );
+            for (filtered_files, extracted) |file, calls_res| {
                 if (raw_rows.items.len >= disc_bounds.rows_max) {
                     scan_truncated = true;
                     break;
                 }
-                if (prefilter.needles.len > 0 and
-                    !content_has_any(file.content, prefilter.needles))
-                {
-                    continue;
-                }
-
-                const call_filter: universal.NameFilter = if (prefilter.exact_for_ast) .{
-                    .names = prefilter.needles,
-                    .suffix_match = true,
-                } else .{};
-                const calls_res = try extract_calls_with_fallback(
-                    arena,
-                    file.path,
-                    file.content,
-                    call_filter,
-                    req.stop,
-                );
                 var added_from_file: usize = 0;
                 for (calls_res.rows) |call| {
                     if (raw_rows.items.len >= disc_bounds.rows_max) {
@@ -333,12 +346,16 @@ pub fn execute(
                     if (!callee_matches_request(call.callee, req.callee, req.callees)) {
                         continue;
                     }
+                    const enclosing_copy = try arena.dupe(u8, call.enclosing);
+                    const callee_copy = try arena.dupe(u8, call.callee);
+                    const snippet_copy = try arena.dupe(u8, cap_snippet(call.text, body_cap));
                     var row: Row = .empty;
-                    try row.put(arena, "path", .{ .string = call.path });
+                    try row.put(arena, "path", .{ .string = file.path });
                     try row.put(arena, "line", .{ .int = @intCast(call.line) });
-                    try row.put(arena, "enclosing", .{ .string = call.enclosing });
-                    try row.put(arena, "callee", .{ .string = call.callee });
-                    try row.put(arena, "snippet", .{ .string = cap_snippet(call.text, body_cap) });
+                    try row.put(arena, "enclosing", .{ .string = enclosing_copy });
+                    try row.put(arena, "callee", .{ .string = callee_copy });
+                    try row.put(arena, "in_test", .{ .boolean = call.in_test });
+                    try row.put(arena, "snippet", .{ .string = snippet_copy });
                     if (file_query.matches_where_precheck(row, req.where)) {
                         try raw_rows.append(arena, row);
                         added_from_file += 1;
@@ -370,6 +387,7 @@ pub fn execute(
                     .agg = req.agg,
                     .order = req.order,
                     .limit = req.limit,
+                    .text_limit = req.text_limit,
                     .offset = req.offset,
                     .grouped_output = grouped_out,
                     .raw_tail_col = "snippet",
@@ -381,15 +399,21 @@ pub fn execute(
             }
             // Re-render grouped callers with the exact fx2 header:
             // `"path"[n]{line,enclosing,snippet:raw}:` while preserving all 5 columns in `.rows`.
+            const fx2_limit = req.text_limit orelse
+                @min(req.limit orelse disc_bounds.effective_default_limit(), disc_bounds.max_limit);
+            const fx2_rows = if (result.rows.len > fx2_limit)
+                result.rows[0..fx2_limit]
+            else
+                result.rows;
             const fx2_res = try file_query.render_toon_bounded(
                 arena,
                 "callers",
-                result.rows,
+                fx2_rows,
                 &.{ "path", "line", "enclosing", "snippet" },
                 result.total,
-                @min(req.limit orelse disc_bounds.effective_default_limit(), disc_bounds.max_limit),
+                fx2_limit,
                 result.files_scanned,
-                result.truncated,
+                result.scan_truncated,
                 true,
                 "snippet",
                 .{
@@ -399,7 +423,11 @@ pub fn execute(
             );
             var out = result;
             out.text = fx2_res.text;
-            out.truncated = result.truncated or fx2_res.trimmed;
+            out.text_shown = fx2_rows.len;
+            out.truncated = if (req.text_limit != null)
+                result.truncated
+            else
+                result.truncated or fx2_res.trimmed;
             return append_fallback_note(arena, out, fallback_files, fallback_kind);
         },
     }
@@ -467,8 +495,157 @@ fn is_non_code_data_ext(path: []const u8) bool {
     }
     return false;
 }
-fn extract_calls_with_fallback(
+const GRAPH_WORKERS_MAX: usize = 8;
+
+fn graph_worker_count(file_count: usize) usize {
+    if (file_count < 4) return 1;
+    const cpus: usize = std.Thread.getCpuCount() catch 4;
+    return @max(1, @min(@min(cpus, GRAPH_WORKERS_MAX), file_count / 2));
+}
+
+fn extract_imports_parallel(
+    io: Io,
     arena: Allocator,
+    worker_arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
+    files: []const file_query.DiscoveredFile,
+    stop: ?Stop,
+) Allocator.Error![]universal.ImportsFallbackResult {
+    const results = try arena.alloc(universal.ImportsFallbackResult, files.len);
+    for (results) |*r| r.* = .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
+    const workers = graph_worker_count(files.len);
+    if (workers <= 1) {
+        var parser: universal.ReusedParser = .{};
+        defer parser.deinit();
+        for (files, 0..) |file, idx| {
+            results[idx] = try universal.extract_imports_with_parser(
+                arena,
+                &parser,
+                file.path,
+                file.content,
+                stop,
+            );
+        }
+        return results;
+    }
+    var next: std.atomic.Value(usize) = .init(0);
+    const Ctx = struct {
+        files: []const file_query.DiscoveredFile,
+        results: []universal.ImportsFallbackResult,
+        arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
+        next: *std.atomic.Value(usize),
+        stop: ?Stop,
+
+        fn work(ctx: *@This(), worker: usize) void {
+            var parser: universal.ReusedParser = .{};
+            defer parser.deinit();
+            const w_arena = ctx.arenas[worker].allocator();
+            while (true) {
+                const idx = ctx.next.fetchAdd(1, .monotonic);
+                if (idx >= ctx.files.len) return;
+                const f = ctx.files[idx];
+                ctx.results[idx] = universal.extract_imports_with_parser(
+                    w_arena,
+                    &parser,
+                    f.path,
+                    f.content,
+                    ctx.stop,
+                ) catch continue;
+            }
+        }
+    };
+    var ctx: Ctx = .{
+        .files = files,
+        .results = results,
+        .arenas = worker_arenas,
+        .next = &next,
+        .stop = stop,
+    };
+    var group: std.Io.Group = .init;
+    for (0..workers) |w| {
+        group.async(io, Ctx.work, .{ &ctx, w });
+    }
+    group.await(io) catch {};
+    return results;
+}
+
+fn extract_calls_parallel(
+    io: Io,
+    arena: Allocator,
+    worker_arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
+    files: []const file_query.DiscoveredFile,
+    needles: []const []const u8,
+    call_filter: universal.NameFilter,
+    stop: ?Stop,
+) Allocator.Error![]CallsFallbackResult {
+    const results = try arena.alloc(CallsFallbackResult, files.len);
+    for (results) |*r| r.* = .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
+    const workers = graph_worker_count(files.len);
+    if (workers <= 1) {
+        var parser: universal.ReusedParser = .{};
+        defer parser.deinit();
+        for (files, 0..) |file, idx| {
+            if (needles.len > 0 and !content_has_any(file.content, needles)) continue;
+            results[idx] = try extract_calls_with_parser(
+                arena,
+                &parser,
+                file.path,
+                file.content,
+                call_filter,
+                stop,
+            );
+        }
+        return results;
+    }
+    var next: std.atomic.Value(usize) = .init(0);
+    const Ctx = struct {
+        files: []const file_query.DiscoveredFile,
+        results: []CallsFallbackResult,
+        arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
+        next: *std.atomic.Value(usize),
+        needles: []const []const u8,
+        call_filter: universal.NameFilter,
+        stop: ?Stop,
+
+        fn work(ctx: *@This(), worker: usize) void {
+            var parser: universal.ReusedParser = .{};
+            defer parser.deinit();
+            const w_arena = ctx.arenas[worker].allocator();
+            while (true) {
+                const idx = ctx.next.fetchAdd(1, .monotonic);
+                if (idx >= ctx.files.len) return;
+                const f = ctx.files[idx];
+                if (ctx.needles.len > 0 and !content_has_any(f.content, ctx.needles)) continue;
+                ctx.results[idx] = extract_calls_with_parser(
+                    w_arena,
+                    &parser,
+                    f.path,
+                    f.content,
+                    ctx.call_filter,
+                    ctx.stop,
+                ) catch continue;
+            }
+        }
+    };
+    var ctx: Ctx = .{
+        .files = files,
+        .results = results,
+        .arenas = worker_arenas,
+        .next = &next,
+        .needles = needles,
+        .call_filter = call_filter,
+        .stop = stop,
+    };
+    var group: std.Io.Group = .init;
+    for (0..workers) |w| {
+        group.async(io, Ctx.work, .{ &ctx, w });
+    }
+    group.await(io) catch {};
+    return results;
+}
+
+fn extract_calls_with_parser(
+    arena: Allocator,
+    parser: *universal.ReusedParser,
     path: []const u8,
     source: []const u8,
     filter: universal.NameFilter,
@@ -484,7 +661,7 @@ fn extract_calls_with_fallback(
     const info = universal.language_for_path(path);
     var parse_failed = false;
     if (info.builtin) |builtin| {
-        if (universal.parse_tree_with_stop(builtin, bounded, stop)) |tree| {
+        if (parser.parse(builtin, bounded, stop)) |tree| {
             defer ts.ts_tree_delete(tree);
             var lf: line_finder.LineFinder = .{};
             const defs = (try lf.finder().defs(arena, path, bounded)) orelse &.{};
@@ -629,6 +806,14 @@ fn extract_where_column_prefilter(
                     const out = try arena.alloc([]const u8, 1);
                     out[0] = sv.string;
                     return .{ .needles = out, .exact_for_ast = false };
+                }
+                if (sv == .array and sv.array.items.len > 0) {
+                    var list: std.ArrayList([]const u8) = .empty;
+                    for (sv.array.items) |item| {
+                        if (item != .string or item.string.len == 0) return .{};
+                        try list.append(arena, item.string);
+                    }
+                    return .{ .needles = list.items, .exact_for_ast = false };
                 }
             }
         }

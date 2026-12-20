@@ -70,6 +70,8 @@ pub const CallRow = struct {
     callee: []const u8,
     enclosing: []const u8,
     text: []const u8,
+    resolved_callee: []const u8 = "",
+    in_test: bool = false,
 };
 
 pub const StringRow = struct {
@@ -161,13 +163,225 @@ pub const CalleeParts = struct {
 pub fn split_callee_parts(callee: []const u8) CalleeParts {
     const dot = std.mem.findScalarLast(u8, callee, '.');
     const colons = std.mem.findLast(u8, callee, "::");
-    if (dot != null and (colons == null or dot.? > colons.? + 1)) {
-        return .{ .receiver = callee[0..dot.?], .leaf = callee[dot.? + 1 ..] };
+    const single_colon = blk: {
+        var idx: usize = callee.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (callee[idx] != ':') continue;
+            const prev_colon = idx > 0 and callee[idx - 1] == ':';
+            const next_colon = idx + 1 < callee.len and callee[idx + 1] == ':';
+            if (!prev_colon and !next_colon) break :blk idx;
+        }
+        break :blk null;
+    };
+    var best_pos: ?usize = null;
+    var sep_len: usize = 1;
+    if (dot) |pos| {
+        best_pos = pos;
+        sep_len = 1;
     }
     if (colons) |pos| {
-        return .{ .receiver = callee[0..pos], .leaf = callee[pos + 2 ..] };
+        if (best_pos == null or pos + 1 > best_pos.?) {
+            best_pos = pos;
+            sep_len = 2;
+        }
+    }
+    if (single_colon) |pos| {
+        if (best_pos == null or pos > best_pos.?) {
+            best_pos = pos;
+            sep_len = 1;
+        }
+    }
+    if (best_pos) |pos| {
+        return .{ .receiver = callee[0..pos], .leaf = callee[pos + sep_len ..] };
     }
     return .{ .receiver = "", .leaf = callee };
+}
+
+pub fn is_test_path(path: []const u8) bool {
+    if (std.mem.find(u8, path, "_test.") != null) return true;
+    if (std.mem.find(u8, path, ".test.") != null) return true;
+    if (std.mem.find(u8, path, ".spec.") != null) return true;
+    if (std.mem.find(u8, path, "/tests/") != null) return true;
+    if (std.mem.find(u8, path, "/test/") != null) return true;
+    if (std.mem.startsWith(u8, path, "tests/") or std.mem.startsWith(u8, path, "test/")) return true;
+    const base = std.fs.path.basename(path);
+    return std.mem.startsWith(u8, base, "test_") or std.mem.startsWith(u8, base, "tests_");
+}
+
+const FILE_ALIASES_MAX: usize = 256;
+const ALIAS_HOPS_MAX: usize = 3;
+
+const FileAliasMap = struct {
+    entries: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    fn put_alias(self: *FileAliasMap, arena: Allocator, alias: []const u8, target: []const u8) Allocator.Error!void {
+        if (alias.len == 0 or target.len == 0 or std.mem.eql(u8, alias, target)) return;
+        if (self.entries.getPtr(alias)) |existing| {
+            if (!std.mem.eql(u8, existing.*, target)) {
+                existing.* = "";
+            }
+            return;
+        }
+        if (self.entries.count() >= FILE_ALIASES_MAX) return;
+        try self.entries.put(arena, alias, target);
+    }
+
+    fn resolve(self: *const FileAliasMap, arena: Allocator, callee: []const u8) Allocator.Error![]const u8 {
+        if (self.entries.count() == 0 or callee.len == 0) return callee;
+        var current = callee;
+        var hop: usize = 0;
+        while (hop < ALIAS_HOPS_MAX) : (hop += 1) {
+            if (self.entries.get(current)) |exact| {
+                if (exact.len == 0 or std.mem.eql(u8, exact, current)) break;
+                current = exact;
+                continue;
+            }
+            const sep_idx = find_first_member_sep(current) orelse break;
+            const head = current[0..sep_idx];
+            const mapped = self.entries.get(head) orelse break;
+            if (mapped.len == 0 or std.mem.eql(u8, mapped, head)) break;
+            current = try std.mem.concat(arena, u8, &.{ mapped, current[sep_idx..] });
+        }
+        return current;
+    }
+};
+
+fn find_first_member_sep(s: []const u8) ?usize {
+    for (s, 0..) |c, i| {
+        if (c == '.' or c == ':') return i;
+    }
+    return null;
+}
+
+fn is_ident_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn is_ident_start(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_';
+}
+
+fn is_dotted_expr(s: []const u8) bool {
+    if (s.len == 0 or !is_ident_start(s[0])) return false;
+    var has_sep = false;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (is_ident_byte(c)) continue;
+        if (c == '.') {
+            if (i + 1 >= s.len or !is_ident_start(s[i + 1])) return false;
+            has_sep = true;
+            continue;
+        }
+        if (c == ':' and i + 1 < s.len and s[i + 1] == ':') {
+            if (i + 2 >= s.len or !is_ident_start(s[i + 2])) return false;
+            has_sep = true;
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    return has_sep;
+}
+
+fn extract_quoted_arg(rhs: []const u8, prefix: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, rhs, prefix)) return null;
+    const after = std.mem.trimStart(u8, rhs[prefix.len..], " \t");
+    if (after.len < 3) return null;
+    const open = after[0];
+    if (open == '(') {
+        const inner = std.mem.trimStart(u8, after[1..], " \t");
+        if (inner.len < 2) return null;
+        const q = inner[0];
+        if (q != '"' and q != '\'') return null;
+        const close_q = std.mem.findScalarPos(u8, inner, 1, q) orelse return null;
+        const val = inner[1..close_q];
+        return if (val.len > 0) val else null;
+    } else if (open == '"' or open == '\'') {
+        const close_q = std.mem.findScalarPos(u8, after, 1, open) orelse return null;
+        const val = after[1..close_q];
+        return if (val.len > 0) val else null;
+    }
+    return null;
+}
+
+fn strip_trailing_comment_and_semi(raw: []const u8) []const u8 {
+    var end = raw.len;
+    if (std.mem.find(u8, raw, "//")) |idx| end = @min(end, idx);
+    if (std.mem.find(u8, raw, "--")) |idx| end = @min(end, idx);
+    return std.mem.trimEnd(u8, std.mem.trim(u8, raw[0..end], " \t\r"), ";");
+}
+
+fn resolve_import_module_name(arena: Allocator, file_path: []const u8, raw: []const u8) Allocator.Error![]const u8 {
+    if (!std.mem.endsWith(u8, raw, ".zig") and
+        !std.mem.startsWith(u8, raw, "./") and
+        !std.mem.startsWith(u8, raw, "../"))
+    {
+        return raw;
+    }
+    var segs: std.ArrayList([]const u8) = .empty;
+    if (std.mem.findScalarLast(u8, file_path, '/')) |slash| {
+        var dir_it = std.mem.splitScalar(u8, file_path[0..slash], '/');
+        while (dir_it.next()) |seg| {
+            if (seg.len > 0 and !std.mem.eql(u8, seg, ".")) try segs.append(arena, seg);
+        }
+    }
+    var trimmed = raw;
+    if (std.mem.endsWith(u8, trimmed, ".zig")) trimmed = trimmed[0 .. trimmed.len - 4];
+    var rel_it = std.mem.splitScalar(u8, trimmed, '/');
+    while (rel_it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (segs.items.len > 0) _ = segs.pop();
+            continue;
+        }
+        try segs.append(arena, seg);
+    }
+    if (segs.items.len > 1 and std.mem.eql(u8, segs.items[segs.items.len - 1], "root")) {
+        _ = segs.pop();
+    }
+    if (segs.items.len == 0) return trimmed;
+    return std.mem.join(arena, "/", segs.items);
+}
+
+fn extract_file_aliases(arena: Allocator, file_path: []const u8, source: []const u8) Allocator.Error!FileAliasMap {
+    var map: FileAliasMap = .{};
+    var pos: usize = 0;
+    while (pos < source.len and map.entries.count() < FILE_ALIASES_MAX) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trim(u8, source[pos..nl], " \t\r");
+        pos = if (nl < source.len) nl + 1 else source.len;
+        if (line.len < 8) continue;
+        if (std.mem.startsWith(u8, line, "//") or std.mem.startsWith(u8, line, "--") or line[0] == '#') {
+            continue;
+        }
+        const rest = blk: {
+            if (std.mem.startsWith(u8, line, "local ")) break :blk std.mem.trimStart(u8, line[6..], " \t");
+            if (std.mem.startsWith(u8, line, "const ")) break :blk std.mem.trimStart(u8, line[6..], " \t");
+            if (std.mem.startsWith(u8, line, "pub const ")) break :blk std.mem.trimStart(u8, line[10..], " \t");
+            break :blk null;
+        } orelse continue;
+        var id_end: usize = 0;
+        while (id_end < rest.len and is_ident_byte(rest[id_end])) : (id_end += 1) {}
+        if (id_end == 0 or !is_ident_start(rest[0])) continue;
+        const alias = rest[0..id_end];
+        const after_id = std.mem.trimStart(u8, rest[id_end..], " \t");
+        if (after_id.len < 2 or after_id[0] != '=' or after_id[1] == '=') continue;
+        const rhs = strip_trailing_comment_and_semi(after_id[1..]);
+        if (rhs.len == 0) continue;
+        if (extract_quoted_arg(rhs, "require")) |mod| {
+            try map.put_alias(arena, alias, mod);
+        } else if (extract_quoted_arg(rhs, "@import")) |mod| {
+            const clean = try resolve_import_module_name(arena, file_path, mod);
+            if (clean.len > 0 and !std.mem.eql(u8, clean, alias)) {
+                try map.put_alias(arena, alias, clean);
+            }
+        } else if (is_dotted_expr(rhs)) {
+            try map.put_alias(arena, alias, rhs);
+        }
+    }
+    return map;
 }
 
 /// Optional pushdown filter for `extract_refs_filtered` / `extract_calls_filtered`.
@@ -520,6 +734,8 @@ pub fn extract_calls_filtered(
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
+    const path_in_test = is_test_path(path);
+    const aliases = try extract_file_aliases(arena, path, source);
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
@@ -530,12 +746,16 @@ pub fn extract_calls_filtered(
             if (callee_of(node, k, source)) |callee| {
                 if (filter.matches(callee)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
+                    const enc_info = enc.lookup_info(start_line);
+                    const resolved = try aliases.resolve(arena, callee);
                     try rows.append(arena, .{
                         .path = path,
                         .line = start_line,
                         .callee = callee,
-                        .enclosing = enc.lookup(start_line),
+                        .enclosing = enc_info.name,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
+                        .resolved_callee = resolved,
+                        .in_test = path_in_test or enc_info.in_test,
                     });
                 }
             }
@@ -670,11 +890,23 @@ pub fn extract_imports_with_fallback_info(
     source: []const u8,
     stop: ?Stop,
 ) Allocator.Error!ImportsFallbackResult {
+    var parser: ReusedParser = .{};
+    defer parser.deinit();
+    return extract_imports_with_parser(arena, &parser, path, source, stop);
+}
+
+pub fn extract_imports_with_parser(
+    arena: Allocator,
+    parser: *ReusedParser,
+    path: []const u8,
+    source: []const u8,
+    stop: ?Stop,
+) Allocator.Error!ImportsFallbackResult {
     const bounded = if (source.len > SOURCE_BYTES_MAX) source[0..SOURCE_BYTES_MAX] else source;
     const info = language_for_path(path);
     var parse_failed = false;
     if (info.builtin) |builtin| {
-        if (parse_tree_with_stop(builtin, bounded, stop)) |tree| {
+        if (parser.parse(builtin, bounded, stop)) |tree| {
             defer ts.ts_tree_delete(tree);
             return .{
                 .rows = try extract_imports(arena, path, bounded, tree, builtin),
@@ -2211,10 +2443,19 @@ const EnclosingCursor = struct {
         return .{ .defs = defs, .sorted = sorted };
     }
 
+    const EnclosingInfo = struct {
+        name: []const u8,
+        in_test: bool,
+    };
+
     fn lookup(self: *EnclosingCursor, line: u32) []const u8 {
-        if (self.defs.len == 0) return "";
+        return self.lookup_info(line).name;
+    }
+
+    fn lookup_info(self: *EnclosingCursor, line: u32) EnclosingInfo {
+        if (self.defs.len == 0) return .{ .name = "", .in_test = false };
         if (!self.sorted or self.overflowed or line < self.last_line) {
-            return enclosing_name(self.defs, line);
+            return enclosing_info(self.defs, line);
         }
         self.last_line = line;
         while (self.next_idx < self.defs.len and self.defs[self.next_idx].first <= line) {
@@ -2223,7 +2464,7 @@ const EnclosingCursor = struct {
             if (self.defs[idx].last >= line) {
                 if (self.active_len >= ACTIVE_MAX) {
                     self.overflowed = true;
-                    return enclosing_name(self.defs, line);
+                    return enclosing_info(self.defs, line);
                 }
                 self.active[self.active_len] = idx;
                 self.active_len += 1;
@@ -2232,11 +2473,13 @@ const EnclosingCursor = struct {
         var write: usize = 0;
         var best: []const u8 = "";
         var best_span: u32 = std.math.maxInt(u32);
+        var in_test = false;
         for (self.active[0..self.active_len]) |idx| {
             const def = self.defs[idx];
             if (def.last < line) continue;
             self.active[write] = idx;
             write += 1;
+            if (def.kind == .@"test") in_test = true;
             const span = def.last - def.first;
             if (span <= best_span) {
                 best_span = span;
@@ -2244,15 +2487,17 @@ const EnclosingCursor = struct {
             }
         }
         self.active_len = write;
-        return best;
+        return .{ .name = best, .in_test = in_test };
     }
 };
 
-fn enclosing_name(defs: []const Finder.Def, line: u32) []const u8 {
+fn enclosing_info(defs: []const Finder.Def, line: u32) EnclosingCursor.EnclosingInfo {
     var best: []const u8 = "";
     var best_span: u32 = std.math.maxInt(u32);
+    var in_test = false;
     for (defs) |def| {
         if (def.first <= line and line <= def.last) {
+            if (def.kind == .@"test") in_test = true;
             const span = def.last - def.first;
             if (span <= best_span) {
                 best_span = span;
@@ -2260,7 +2505,7 @@ fn enclosing_name(defs: []const Finder.Def, line: u32) []const u8 {
             }
         }
     }
-    return best;
+    return .{ .name = best, .in_test = in_test };
 }
 
 /// One-pass newline offset index for O(1) `line_text(line_1based)` lookups.
@@ -2848,6 +3093,8 @@ pub fn fallback_extract_calls_filtered(
 ) Allocator.Error![]const CallRow {
     const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
     const allow_bq = style.allows_bang_question();
+    const path_in_test = is_test_path(path);
+    const aliases = try extract_file_aliases(arena, path, source);
     var rows: std.ArrayList(CallRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;
@@ -2886,6 +3133,8 @@ pub fn fallback_extract_calls_filtered(
                         .callee = cand,
                         .enclosing = "",
                         .text = line,
+                        .resolved_callee = try aliases.resolve(arena, cand),
+                        .in_test = path_in_test,
                     });
                 }
             }
@@ -2929,6 +3178,8 @@ pub fn fallback_extract_calls_filtered(
                             .callee = needle,
                             .enclosing = "",
                             .text = line,
+                            .resolved_callee = try aliases.resolve(arena, needle),
+                            .in_test = path_in_test,
                         });
                         break;
                     }

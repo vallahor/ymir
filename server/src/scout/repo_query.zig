@@ -124,6 +124,8 @@ const RequestField = enum {
     contains,
     literal,
     captures,
+    _rows_limit,
+    _start_file,
 
     const ALL_NAMES: []const []const u8 = enum_names(RequestField);
 };
@@ -198,6 +200,9 @@ pub const Row = std.array_hash_map.String(CellValue);
 const SLICE_BYTES_MAX: usize = 160;
 const DEFAULT_LIMIT: u32 = 64;
 const MAX_LIMIT: u32 = 1024;
+/// Default Lua `.rows` working-set cap when `limit` is omitted (`.text` stays bounded to
+/// `context_budget.query_default_rows` and `query_inline_bytes`).
+pub const LUA_ROWS_MAX: u32 = 4096;
 const SCAN_ROWS_MAX: usize = 32_768;
 const SCAN_ROWS_AGG_MAX: usize = 131_072;
 const STORE_PAYLOAD_BYTES_MAX: usize = 256 * 1024;
@@ -507,10 +512,25 @@ const ScanCache = struct {
         path_prefix: []const u8,
         path_filter: ?scout_query.PathFilter,
     ) Allocator.Error!scout_query.Collected {
-        if (path_filter == null and self.loaded and (!need_content or self.loaded_content) and
-            same_roots(self.roots, roots) and std.mem.eql(u8, self.path_prefix, path_prefix))
+        if (self.loaded and (!need_content or self.loaded_content) and
+            same_roots(self.roots, roots) and
+            (std.mem.eql(u8, self.path_prefix, path_prefix) or
+                (self.path_prefix.len == 0 and path_prefix.len > 0)))
         {
-            return self.collected;
+            if (path_filter == null and std.mem.eql(u8, self.path_prefix, path_prefix)) {
+                return self.collected;
+            }
+            var filtered: std.ArrayList(scout_query.Source) = .empty;
+            for (self.collected.sources) |src| {
+                if (path_prefix.len > 0 and !std.mem.startsWith(u8, src.path, path_prefix)) continue;
+                if (path_filter) |pf| {
+                    if (!pf.allow_file(pf.ctx, src.path)) continue;
+                }
+                try filtered.append(arena, src);
+            }
+            var out = self.collected;
+            out.sources = filtered.items;
+            return out;
         }
         const tree = scout.access_tree();
         const bounds = scout.effective_bounds();
@@ -791,7 +811,12 @@ fn run_continue(
 
     // Drain remaining rows in the current file batch before advancing `next_file_index`.
     var resume_file_index: usize = saved_start_file;
-    if (saved_next_offset) |no| {
+    if (overrides.get("_start_file")) |sf_v| {
+        if (sf_v == .integer and sf_v.integer >= 0) {
+            resume_file_index = @intCast(sf_v.integer);
+            try merged.put(arena, "offset", .{ .integer = 0 });
+        }
+    } else if (saved_next_offset) |no| {
         if (overrides.get("offset") == null) {
             try merged.put(arena, "offset", no);
         }
@@ -801,7 +826,6 @@ fn run_continue(
             try merged.put(arena, "offset", .{ .integer = 0 });
         }
     }
-
     var cache: ScanCache = .{};
     var batch_rows: std.StringHashMapUnmanaged([]Row) = .empty;
     const outcome = try execute_single(
@@ -838,11 +862,12 @@ fn run_batch(
             .failed = true,
         };
     }
-    if (items.len > scout_query.QUERIES_MAX) {
+    const BATCH_QUERIES_MAX: usize = 16;
+    if (items.len > BATCH_QUERIES_MAX) {
         return .{
             .text = try format_error_prompt(
                 arena,
-                "too many queries in one batch (max 8)",
+                "too many queries in one batch (max 16)",
                 "db{queries={{id=\"q1\", from=\"symbols\", path=\".\", limit=20}}}",
             ),
             .failed = true,
@@ -851,11 +876,14 @@ fn run_batch(
 
     var cache: ScanCache = .{};
     var batch_rows: std.StringHashMapUnmanaged([]Row) = .empty;
-    var outcomes: std.ArrayList(QueryOutcome) = .empty;
+    const outcomes = try arena.alloc(QueryOutcome, items.len);
+    const merged_objs = try arena.alloc(std.json.ObjectMap, items.len);
+    const sub_ids = try arena.alloc([]const u8, items.len);
+    const order = try arena.alloc(usize, items.len);
+    const prio = try arena.alloc(u8, items.len);
 
     const root_obj = root_request.object;
     for (items, 0..) |item, idx| {
-        if (check_run_options(scout.io, opts)) |aborted| return aborted;
         if (item != .object) {
             return .{
                 .text = try format_error_prompt(
@@ -878,19 +906,51 @@ fn run_batch(
             (if (idv == .string) idv.string else try std.fmt.allocPrint(arena, "q{d}", .{idx + 1}))
         else
             try std.fmt.allocPrint(arena, "q{d}", .{idx + 1});
+        merged_objs[idx] = merged;
+        sub_ids[idx] = sub_id;
+        order[idx] = idx;
+        // Schedule unfiltered / content-needing scans first to maximize ScanCache reuse across
+        // queries (skipping reordering if any query references an earlier batch id via `paths`).
+        const has_glob = merged.get("glob") != null;
+        const from_s = if (merged.get("from")) |fv| (if (fv == .string) fv.string else "") else "";
+        const is_files = std.mem.eql(u8, from_s, "files");
+        const has_ref = if (merged.get("paths")) |pv| (pv == .string) else false;
+        prio[idx] = if (has_ref) 3 else if (!has_glob and !is_files) 0 else if (!has_glob) 1 else 2;
+    }
 
+    // Only reorder independent queries (when no query references an earlier batch id).
+    var any_dep = false;
+    for (prio) |p| if (p == 3) {
+        any_dep = true;
+        break;
+    };
+    if (!any_dep and items.len >= 2) {
+        // Stable insertion sort by priority (n <= 16).
+        for (1..order.len) |i| {
+            const key_idx = order[i];
+            const key_p = prio[key_idx];
+            var j = i;
+            while (j > 0 and prio[order[j - 1]] > key_p) : (j -= 1) {
+                order[j] = order[j - 1];
+            }
+            order[j] = key_idx;
+        }
+    }
+
+    for (order) |idx| {
+        if (check_run_options(scout.io, opts)) |aborted| return aborted;
         var outcome = try execute_single(
             scout,
             arena,
-            .{ .object = merged },
+            .{ .object = merged_objs[idx] },
             &cache,
             &batch_rows,
             0,
             opts,
         );
-        outcome.id = sub_id;
-        try batch_rows.put(arena, sub_id, outcome.all_rows);
-        try outcomes.append(arena, outcome);
+        outcome.id = sub_ids[idx];
+        try batch_rows.put(arena, sub_ids[idx], outcome.all_rows);
+        outcomes[idx] = outcome;
     }
 
     var text_out: std.Io.Writer.Allocating = .init(arena);
@@ -900,7 +960,7 @@ fn run_batch(
 
     jw.writeAll("{\"queries\":[") catch return error.OutOfMemory;
     var any_failed = false;
-    for (outcomes.items, 0..) |o, idx| {
+    for (outcomes, 0..) |o, idx| {
         if (o.failed) any_failed = true;
         if (idx > 0) {
             tw.writeAll("\n") catch return error.OutOfMemory;
@@ -944,6 +1004,9 @@ const QueryOutcome = struct {
     totals_files: ?usize = null,
     offset: u32 = 0,
     limit: u32 = DEFAULT_LIMIT,
+    /// When set, `.text` and `Scout.store` cap to this display row count while `page_rows` holds
+    /// the larger Lua working set.
+    text_limit: ?u32 = null,
     /// Null: the scan saw every row it was asked for.
     partial: ?Partial = null,
     more: bool = false,
@@ -1061,12 +1124,28 @@ fn execute_single(
     else
         false;
     const limits = active_limits();
-    const limit = scout_query.option(obj.get("limit"), limits.default_rows, 1) orelse
+    const has_explicit_limit = obj.get("limit") != null;
+    const text_limit_raw = scout_query.option(obj.get("limit"), limits.default_rows, 1) orelse
         limits.default_rows;
-    const capped_limit = @min(limit, MAX_LIMIT);
+    const text_limit_capped = @min(text_limit_raw, MAX_LIMIT);
+    const lua_rows_limit: ?u32 = if (!has_explicit_limit and obj.get("_rows_limit") != null)
+        scout_query.option(obj.get("_rows_limit"), 0, 1)
+    else
+        null;
+    const capped_limit: u32 = if (lua_rows_limit) |lr|
+        @min(@max(lr, text_limit_capped), LUA_ROWS_MAX)
+    else
+        text_limit_capped;
+    const decoupled_text_limit: ?u32 = if (lua_rows_limit != null) text_limit_capped else null;
+    if (obj.get("_rows_limit") != null or obj.get("_start_file") != null) {
+        var clean = try obj.clone(arena);
+        _ = clean.swapRemove("_rows_limit");
+        _ = clean.swapRemove("_start_file");
+        obj = clean;
+        request = .{ .object = obj };
+    }
     const offset = scout_query.option(obj.get("offset"), 0, 0) orelse 0;
     const searcher = resolve_searcher(scout, opts);
-
     // Determine source of rows: batch reference, stored handle refinement, or entity scan!
     var raw_rows: []Row = &.{};
     var roots: []const []const u8 = &.{};
@@ -1718,6 +1797,7 @@ fn execute_single(
         .totals_files = totals_files,
         .offset = offset,
         .limit = capped_limit,
+        .text_limit = decoupled_text_limit,
         .partial = partial,
         .more = more,
         .start_file_index = start_file_index,
@@ -2000,6 +2080,7 @@ fn append_scan_rows(
             try scratch.put(arena, "path", .{ .string = s.path });
             try scratch.put(arena, "line", .{ .int = s.line });
             try scratch.put(arena, "end_line", .{ .int = s.end_line });
+            try scratch.put(arena, "lines", .{ .int = @max(@as(i64, 1), s.end_line - s.line + 1) });
             try scratch.put(arena, "name", .{ .string = s.name });
             try scratch.put(arena, "kind", .{ .string = @tagName(s.kind) });
             try scratch.put(arena, "enclosing", .{ .string = s.enclosing });
@@ -2008,10 +2089,15 @@ fn append_scan_rows(
             try keep_row(arena, rows, scratch, gate, copy);
         },
         .calls => |items| for (items) |c| {
+            const parts = split_callee_parts(c.callee);
             scratch.clearRetainingCapacity();
             try scratch.put(arena, "path", .{ .string = c.path });
             try scratch.put(arena, "line", .{ .int = c.line });
             try scratch.put(arena, "callee", .{ .string = c.callee });
+            try scratch.put(arena, "receiver", .{ .string = parts.receiver });
+            try scratch.put(arena, "leaf", .{ .string = parts.leaf });
+            try scratch.put(arena, "resolved_callee", .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee });
+            try scratch.put(arena, "in_test", .{ .boolean = c.in_test });
             try scratch.put(arena, "enclosing", .{ .string = c.enclosing });
             try scratch.put(arena, "text", .{ .string = c.text });
             try keep_row(arena, rows, scratch, gate, copy);
@@ -2605,6 +2691,9 @@ fn scan_entity(
         }
 
         if (src.data.len == 0) {
+            if (src.source_limit and entity != .files) {
+                try unread.append(arena, src.path);
+            }
             files_scanned += 1;
             continue;
         }
@@ -3058,6 +3147,7 @@ fn append_symbol_rows(
         try r.put(arena, "path", .{ .string = s.path });
         try r.put(arena, "line", .{ .int = s.line });
         try r.put(arena, "end_line", .{ .int = s.end_line });
+        try r.put(arena, "lines", .{ .int = @max(@as(i64, 1), s.end_line - s.line + 1) });
         try r.put(arena, "name", .{ .string = s.name });
         try r.put(arena, "kind", .{ .string = @tagName(s.kind) });
         try r.put(arena, "enclosing", .{ .string = s.enclosing });
@@ -3082,10 +3172,15 @@ fn append_fallback_rows(
             data,
             name_filter,
         )) |c| {
+            const parts = split_callee_parts(c.callee);
             var r: Row = .empty;
             try r.put(arena, "path", .{ .string = c.path });
             try r.put(arena, "line", .{ .int = c.line });
             try r.put(arena, "callee", .{ .string = c.callee });
+            try r.put(arena, "receiver", .{ .string = parts.receiver });
+            try r.put(arena, "leaf", .{ .string = parts.leaf });
+            try r.put(arena, "resolved_callee", .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee });
+            try r.put(arena, "in_test", .{ .boolean = c.in_test });
             try r.put(arena, "enclosing", .{ .string = c.enclosing });
             try r.put(arena, "text", .{ .string = c.text });
             try rows.append(arena, r);
@@ -4699,17 +4794,27 @@ fn render_outcome(
         };
     }
 
-    const full_body_text = try render_outcome_body(arena, outcome);
     const limits = active_limits();
 
     // Compute any inline-cap row shrink BEFORE persisting in Scout.store so stored `next_offset`
     // matches the `next=` cursor printed in `.text` and `continue=qid` never skips or restarts.
     // On `structured=true` calls (Lua `files{}` / `symbols{}` / `db{}`), keep all requested
-    // `outcome.page_rows` in `effective` (`details_json` `.rows` and `continue=qid` cursor) and
-    // apply `inline_cap` only to `text_outcome` so Lua pipelines with explicit `limit` are not
-    // chopped to ~9-20 KiB of TOON text.
+    // `outcome.page_rows` in `effective` (`details_json` `.rows`) and apply `text_limit` /
+    // `inline_cap` only to `text_outcome` so Lua pipelines work on full data without bloating `.text`.
     var effective = outcome;
     var text_outcome = outcome;
+    if (outcome.text_limit) |tl| {
+        text_outcome.limit = tl;
+        if (outcome.page_rows.len > tl) {
+            text_outcome.page_rows = outcome.page_rows[0..tl];
+            text_outcome.more = outcome.offset + tl < outcome.total or outcome.next_file_index != null;
+            text_outcome.next_offset = if (outcome.offset + tl < outcome.total)
+                outcome.offset + tl
+            else
+                null;
+        }
+    }
+    const full_body_text = try render_outcome_body(arena, text_outcome);
     var body_text = full_body_text;
     var shrunk_cap: ?usize = null;
     if (limits.inline_bytes) |inline_cap| {
@@ -4721,20 +4826,21 @@ fn render_outcome(
             body_text,
             null,
         );
-        if (probe_text.len > inline_cap and outcome.page_rows.len > 1) {
+        if (probe_text.len > inline_cap and text_outcome.page_rows.len > 1) {
+            const text_base = text_outcome;
             var lo: usize = 1;
-            var hi: usize = outcome.page_rows.len - 1;
-            var best_outcome = outcome;
-            best_outcome.page_rows = outcome.page_rows[0..1];
+            var hi: usize = text_base.page_rows.len - 1;
+            var best_outcome = text_base;
+            best_outcome.page_rows = text_base.page_rows[0..1];
             best_outcome.more = true;
-            best_outcome.next_offset = outcome.offset + 1;
+            best_outcome.next_offset = text_base.offset + 1;
             var best_body = try render_outcome_body(arena, best_outcome);
             while (lo <= hi) {
                 const mid = lo + (hi - lo) / 2;
-                var candidate = outcome;
-                candidate.page_rows = outcome.page_rows[0..mid];
+                var candidate = text_base;
+                candidate.page_rows = text_base.page_rows[0..mid];
                 candidate.more = true;
-                candidate.next_offset = outcome.offset + mid;
+                candidate.next_offset = text_base.offset + mid;
                 const cand_body = try render_outcome_body(arena, candidate);
                 const cand_text = try format_rendered_text(
                     arena,
@@ -4761,31 +4867,35 @@ fn render_outcome(
             shrunk_cap = inline_cap;
             const has_explicit_limit = outcome.request == .object and
                 outcome.request.object.get("limit") != null;
-            if (!structured or !has_explicit_limit) effective = best_outcome;
+            if (!structured or (!has_explicit_limit and outcome.text_limit == null)) {
+                effective = best_outcome;
+            }
         }
     }
 
     // Persist in Scout.store so caller gets a `qid` handle for recall/refinement/continue/clone.
+    // When `text_limit` decouples Lua `.rows` from `.text`, store `text_outcome` so model-driven
+    // `continue=qid` resumes right after the rows printed in `.text`.
     var qid: []const u8 = "";
-    const payload_json = try encode_store_payload(arena, effective);
+    const store_outcome = if (outcome.text_limit != null) text_outcome else effective;
+    const payload_json = try encode_store_payload(arena, store_outcome);
     if (scout.store) |store| {
-        const scope = if (effective.roots.len > 0)
-            try std.mem.join(arena, ", ", effective.roots)
+        const scope = if (store_outcome.roots.len > 0)
+            try std.mem.join(arena, ", ", store_outcome.roots)
         else
-            effective.entity_name;
-        const files = try collect_record_files(arena, effective.all_rows);
+            store_outcome.entity_name;
+        const files = try collect_record_files(arena, store_outcome.all_rows);
         if (try store.put(arena, .{
             .session = scout.session,
             .scope = scope,
             .text = full_body_text,
             .request_json = payload_json,
-            .roots = effective.roots,
+            .roots = store_outcome.roots,
             .files = files,
         }, scout.now_ms())) |short| {
             qid = short;
         }
     }
-
     var rendered_text = try format_rendered_text(arena, text_outcome, qid, body_text, shrunk_cap);
     if (limits.inline_bytes) |inline_cap| {
         if (rendered_text.len > inline_cap) {
@@ -5056,10 +5166,18 @@ fn encode_outcome_json(
         o.more,
     }) catch return error.OutOfMemory;
     if (o.totals_rows) |tr| {
-        w.print(",\"totals\":{{\"rows\":{d},\"files\":{d}}}", .{
-            tr,
-            o.totals_files orelse 0,
-        }) catch return error.OutOfMemory;
+        if (o.group_by.len > 0) {
+            w.print(",\"totals\":{{\"rows\":{d},\"files\":{d},\"groups\":{d}}}", .{
+                tr,
+                o.totals_files orelse 0,
+                o.total,
+            }) catch return error.OutOfMemory;
+        } else {
+            w.print(",\"totals\":{{\"rows\":{d},\"files\":{d}}}", .{
+                tr,
+                o.totals_files orelse 0,
+            }) catch return error.OutOfMemory;
+        }
     }
     if (o.partial) |reason| {
         w.print(",\"partial_reason\":\"{t}\"", .{reason}) catch return error.OutOfMemory;
@@ -5274,10 +5392,7 @@ fn write_single_line(w: *std.Io.Writer, text: []const u8) Allocator.Error!void {
 pub fn entity_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
         .files => &FILES_COLUMNS,
-        .symbols => &.{
-            "path", "line",      "end_line",  "name",
-            "kind", "enclosing", "signature", "text",
-        },
+        .symbols => &SYMBOLS_COLUMNS,
         .calls => &CALLS_COLUMNS,
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
         .comments => &.{ "path", "line", "text", "enclosing", "kind" },
@@ -5291,10 +5406,14 @@ pub fn entity_columns(entity: RepoEntity) []const []const u8 {
     };
 }
 
+const SYMBOLS_COLUMNS = [_][]const u8{
+    "path", "line", "end_line", "name", "kind", "enclosing", "signature", "text", "lines",
+};
+
 /// `leaf` and `receiver` are derived on demand from `callee` so default `from="calls"` columns
 /// stay compact while `where={leaf=...}`, `group="leaf"`, and `select` can query them directly.
 const CALLS_COLUMNS = [_][]const u8{
-    "path", "line", "callee", "enclosing", "text", "leaf", "receiver",
+    "path", "line", "callee", "enclosing", "text", "leaf", "receiver", "resolved_callee", "in_test",
 };
 
 /// `target` and `name` are last: `target` is computed only when named, and `name` (basename of
@@ -5308,7 +5427,8 @@ const FILES_COLUMNS = [_][]const u8{
 fn default_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
         .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 2],
-        .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 2],
+        .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 4],
+        .symbols => SYMBOLS_COLUMNS[0 .. SYMBOLS_COLUMNS.len - 1],
         else => entity_columns(entity),
     };
 }
@@ -5802,7 +5922,7 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
     }
 
     // Flat tabular TOON: `[N]{col1,col2}:`
-    const drop_files_ext = is_files_entity and !o.explicit_select;
+    const drop_files_ext = is_files_entity and !o.explicit_select and o.group_by.len == 0;
     const drop_zero_frecency = is_files_entity and !o.explicit_select and
         has_column_named(o.columns, "frecency") and
         all_rows_zero_int_col(o.page_rows, "frecency");

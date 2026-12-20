@@ -67,6 +67,8 @@ pub const WhereOp = enum {
     lt,
     le,
     lte,
+    null,
+    between,
     pub const ALL_NAMES: []const []const u8 = enum_names(WhereOp);
 };
 
@@ -138,6 +140,8 @@ pub const Bounds = struct {
 const JSON_DEPTH_MAX: u32 = 32;
 const CSV_COLS_MAX: usize = 256;
 pub const REDACTED_VALUE: []const u8 = "[REDACTED]";
+/// Maximum rows returned to Lua scripts when `_rows_limit` decouples Lua from `.text`.
+pub const LUA_ROWS_MAX: u32 = 4096;
 
 pub const QueryRequest = struct {
     table: FileTable,
@@ -149,6 +153,7 @@ pub const QueryRequest = struct {
     agg: ?JsonValue = null,
     order: []const []const u8 = &.{},
     limit: ?u32 = null,
+    text_limit: ?u32 = null,
     offset: u32 = 0,
     grouped_output: ?bool = null,
 };
@@ -178,6 +183,7 @@ pub const PipelineSpec = struct {
     agg: ?JsonValue = null,
     order: []const []const u8 = &.{},
     limit: ?u32 = null,
+    text_limit: ?u32 = null,
     offset: u32 = 0,
     grouped_output: bool = false,
     raw_tail_col: ?[]const u8 = null,
@@ -224,8 +230,12 @@ pub const QueryResult = struct {
     columns: []const []const u8 = &.{},
     total: usize = 0,
     shown: usize = 0,
+    text_shown: usize = 0,
     files_scanned: usize = 0,
     truncated: bool = false,
+    totals_rows: usize = 0,
+    totals_files: usize = 0,
+    scan_truncated: bool = false,
     failed: bool = false,
     error_text: []const u8 = "",
     /// A fault that the caller fixes in the model's own query for the Next step.
@@ -280,10 +290,25 @@ pub fn execute_json(
     const select = try parse_string_array(arena, obj.get("select"));
     const group = try parse_column_array(arena, obj.get("group"));
     const order = try parse_column_array(arena, obj.get("order"));
-    const limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
+    const explicit_limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
         .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
         else => null,
     } else null;
+    const lua_rows_limit: ?u32 = if (explicit_limit == null) blk: {
+        const rv = obj.get("_rows_limit") orelse break :blk null;
+        if (rv == .integer and rv.integer > 0) {
+            break :blk @intCast(@min(rv.integer, LUA_ROWS_MAX));
+        }
+        break :blk null;
+    } else null;
+    const text_limit: ?u32 = if (lua_rows_limit != null)
+        @min(bounds.effective_default_limit(), bounds.max_limit)
+    else
+        null;
+    const limit: ?u32 = if (lua_rows_limit) |lr|
+        @max(lr, text_limit.?)
+    else
+        explicit_limit;
     const offset: u32 = if (obj.get("offset")) |v| switch (v) {
         .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
         else => 0,
@@ -303,6 +328,7 @@ pub fn execute_json(
         .agg = obj.get("agg"),
         .order = order,
         .limit = limit,
+        .text_limit = text_limit,
         .offset = offset,
         .grouped_output = grouped_output,
     }, bounds);
@@ -470,6 +496,7 @@ pub fn execute(
             .agg = req.agg,
             .order = req.order,
             .limit = req.limit,
+            .text_limit = req.text_limit,
             .offset = req.offset,
             .grouped_output = grouped_out,
             .raw_tail_col = raw_tail,
@@ -2139,6 +2166,14 @@ pub fn run_pipeline(
     var working: []Row = filtered.items;
     var active_cols: []const []const u8 = default_columns;
 
+    const pre_group_rows = working.len;
+    var pre_group_files_seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (working) |row| {
+        if (row.get("path")) |pv| if (pv == .string and pv.string.len > 0) {
+            try pre_group_files_seen.put(arena, pv.string, {});
+        };
+    }
+    const pre_group_files = pre_group_files_seen.count();
     if (pipe.group.len > 0 or pipe.agg != null) {
         const grouped = apply_group_agg(
             arena,
@@ -2169,7 +2204,11 @@ pub fn run_pipeline(
 
     const total = working.len;
     const req_limit = pipe.limit orelse bounds.effective_default_limit();
-    const capped_limit = @min(req_limit, bounds.max_limit);
+    const effective_max = if (pipe.text_limit != null)
+        @max(bounds.max_limit, LUA_ROWS_MAX)
+    else
+        bounds.max_limit;
+    const capped_limit = @min(req_limit, effective_max);
     const start = @min(@as(usize, pipe.offset), total);
     const end = @min(start + capped_limit, total);
     const page = working[start..end];
@@ -2192,15 +2231,20 @@ pub fn run_pipeline(
     const grouped_out = pipe.grouped_output and
         pipe.group.len == 0 and
         contains_col(active_cols, "path");
+    const text_cap = pipe.text_limit orelse capped_limit;
+    const text_rows = if (projected.items.len > text_cap)
+        projected.items[0..text_cap]
+    else
+        projected.items;
     const rendered = try render_toon_bounded(
         arena,
         table_label,
-        projected.items,
+        text_rows,
         active_cols,
         total,
-        capped_limit,
+        text_cap,
         files_scanned,
-        scan_truncated or end < total,
+        scan_truncated,
         grouped_out,
         pipe.raw_tail_col,
         .{
@@ -2210,6 +2254,10 @@ pub fn run_pipeline(
         },
     );
 
+    const lua_truncated = if (pipe.text_limit != null)
+        scan_truncated or end < total
+    else
+        scan_truncated or end < total or rendered.trimmed;
     return .{
         .text = rendered.text,
         .rows = projected.items,
@@ -2217,8 +2265,12 @@ pub fn run_pipeline(
         .columns = active_cols,
         .total = total,
         .shown = projected.items.len,
+        .text_shown = text_rows.len,
         .files_scanned = files_scanned,
-        .truncated = scan_truncated or end < total or rendered.trimmed,
+        .truncated = lua_truncated,
+        .totals_rows = pre_group_rows,
+        .totals_files = pre_group_files,
+        .scan_truncated = scan_truncated,
     };
 }
 
@@ -2454,6 +2506,32 @@ fn eval_pred(cell: CellValue, pred: JsonValue) WhereError!bool {
     }
 }
 
+const StrMatchKind = enum { contains, icontains, prefix, suffix, like };
+
+fn match_str_one(s: []const u8, needle: []const u8, kind: StrMatchKind) bool {
+    return switch (kind) {
+        .contains => std.mem.find(u8, s, needle) != null,
+        .icontains => std.ascii.findIgnoreCase(s, needle) != null,
+        .prefix => std.mem.startsWith(u8, s, needle),
+        .suffix => std.mem.endsWith(u8, s, needle),
+        .like => like_match(needle, s),
+    };
+}
+
+fn match_str_or_array(cell: CellValue, val: JsonValue, kind: StrMatchKind) bool {
+    const s = cell_as_str(cell) orelse return false;
+    if (val == .string) return match_str_one(s, val.string, kind);
+    if (val == .array) {
+        for (val.array.items) |item| {
+            if (item == .string and item.string.len > 0 and match_str_one(s, item.string, kind)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
     return switch (op) {
         .eq => cell_equals_json(cell, val),
@@ -2466,65 +2544,16 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
             !eval_in(cell, val.array.items)
         else
             !cell_equals_json(cell, val),
-        .contains => blk: {
-            if (val != .string) break :blk false;
-            const s = cell_as_str(cell) orelse break :blk false;
-            break :blk std.mem.find(u8, s, val.string) != null;
-        },
-        .not_contains => blk: {
-            if (val != .string) break :blk true;
-            const s = cell_as_str(cell) orelse break :blk true;
-            break :blk std.mem.find(u8, s, val.string) == null;
-        },
-        .icontains => blk: {
-            const s = cell_as_str(cell) orelse break :blk false;
-            if (val == .string) break :blk std.ascii.findIgnoreCase(s, val.string) != null;
-            if (val == .array) {
-                for (val.array.items) |item| {
-                    if (item == .string and item.string.len > 0 and
-                        std.ascii.findIgnoreCase(s, item.string) != null)
-                    {
-                        break :blk true;
-                    }
-                }
-            }
-            break :blk false;
-        },
-        .not_icontains => blk: {
-            if (val != .string) break :blk true;
-            const s = cell_as_str(cell) orelse break :blk true;
-            break :blk std.ascii.findIgnoreCase(s, val.string) == null;
-        },
-        .starts_with, .prefix => blk: {
-            if (val != .string) break :blk false;
-            const s = cell_as_str(cell) orelse break :blk false;
-            break :blk std.mem.startsWith(u8, s, val.string);
-        },
-        .not_starts_with, .not_prefix => blk: {
-            if (val != .string) break :blk true;
-            const s = cell_as_str(cell) orelse break :blk true;
-            break :blk !std.mem.startsWith(u8, s, val.string);
-        },
-        .ends_with, .suffix => blk: {
-            if (val != .string) break :blk false;
-            const s = cell_as_str(cell) orelse break :blk false;
-            break :blk std.mem.endsWith(u8, s, val.string);
-        },
-        .not_ends_with, .not_suffix => blk: {
-            if (val != .string) break :blk true;
-            const s = cell_as_str(cell) orelse break :blk true;
-            break :blk !std.mem.endsWith(u8, s, val.string);
-        },
-        .like => blk: {
-            if (val != .string) break :blk false;
-            const s = cell_as_str(cell) orelse break :blk false;
-            break :blk like_match(val.string, s);
-        },
-        .not_like => blk: {
-            if (val != .string) break :blk true;
-            const s = cell_as_str(cell) orelse break :blk true;
-            break :blk !like_match(val.string, s);
-        },
+        .contains => match_str_or_array(cell, val, .contains),
+        .not_contains => !match_str_or_array(cell, val, .contains),
+        .icontains => match_str_or_array(cell, val, .icontains),
+        .not_icontains => !match_str_or_array(cell, val, .icontains),
+        .starts_with, .prefix => match_str_or_array(cell, val, .prefix),
+        .not_starts_with, .not_prefix => !match_str_or_array(cell, val, .prefix),
+        .ends_with, .suffix => match_str_or_array(cell, val, .suffix),
+        .not_ends_with, .not_suffix => !match_str_or_array(cell, val, .suffix),
+        .like => match_str_or_array(cell, val, .like),
+        .not_like => !match_str_or_array(cell, val, .like),
         .gt => (compare_cell_json(cell, val) orelse return false) == .gt,
         .ge, .gte => blk: {
             const ord = compare_cell_json(cell, val) orelse break :blk false;
@@ -2534,6 +2563,17 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
         .le, .lte => blk: {
             const ord = compare_cell_json(cell, val) orelse break :blk false;
             break :blk ord == .lt or ord == .eq;
+        },
+        .null => blk: {
+            const is_null = cell == .null or (cell == .string and cell.string.len == 0);
+            const want_null = if (val == .bool) val.bool else true;
+            break :blk is_null == want_null;
+        },
+        .between => blk: {
+            if (val != .array or val.array.items.len != 2) break :blk false;
+            const lo = compare_cell_json(cell, val.array.items[0]) orelse break :blk false;
+            const hi = compare_cell_json(cell, val.array.items[1]) orelse break :blk false;
+            break :blk (lo == .gt or lo == .eq) and (hi == .lt or hi == .eq);
         },
     };
 }
@@ -3421,4 +3461,37 @@ test "file_query: ge, gte, le, lte, one_of, any_of operator parity" {
     try arr.append(std.testing.allocator, .{ .integer = 10 });
     try std.testing.expect(eval_op(cell, .one_of, .{ .array = arr }));
     try std.testing.expect(eval_op(cell, .any_of, .{ .array = arr }));
+}
+
+test "file_query: _rows_limit decouples Lua rows from compact text cap" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var rows: std.ArrayList(Row) = .empty;
+    for (0..80) |i| {
+        var r: Row = .empty;
+        try r.put(arena, "id", .{ .int = @intCast(i + 1) });
+        try rows.append(arena, r);
+    }
+    const res = try run_pipeline(
+        arena,
+        rows.items,
+        &.{"id"},
+        "items",
+        1,
+        false,
+        .{
+            .limit = 4096,
+            .text_limit = 10,
+        },
+        .{ .default_limit = 10, .max_limit = 64, .inline_bytes_max = 8192 },
+    );
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 80), res.rows.len);
+    try testing.expectEqual(@as(usize, 80), res.shown);
+    try testing.expectEqual(@as(usize, 10), res.text_shown);
+    try testing.expect(!res.truncated);
+    try testing.expect(std.mem.find(u8, res.text, "shown: 10 of 80") != null);
 }

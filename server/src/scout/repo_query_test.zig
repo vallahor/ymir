@@ -3346,3 +3346,48 @@ test "repo_query: grouped query emits totals.rows and totals.files across all ma
     try std.testing.expectEqual(@as(i64, 3), totals.get("rows").?.integer);
     try std.testing.expectEqual(@as(i64, 2), totals.get("files").?.integer);
 }
+
+test "repo_query: _rows_limit decouples Lua rows from text cap while keeping continue cursor on text" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    var src: std.Io.Writer.Allocating = .init(arena);
+    const w = &src.writer;
+    for (0..50) |i| {
+        try w.print("pub fn fn_{d:0>2}() void {{}}\n", .{i});
+    }
+    try TestFixture.write_file(fx.tmp.dir, "pkg/many.zig", src.written());
+
+    // Compact tier caps default display rows to 30 and inline_bytes to 10 KiB.
+    const guard = context_budget.WindowGuard.enter(32_768);
+    defer guard.exit();
+
+    const r1 = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"pkg\",\"_rows_limit\":4096}",
+        true,
+    );
+    try std.testing.expect(!r1.failed);
+    try std.testing.expect(r1.text.len <= 10 * 1024);
+    try std.testing.expect(std.mem.find(u8, r1.text, "shown: 30 of 50") != null);
+
+    const p1 = try std.json.parseFromSliceLeaky(JsonValue, arena, r1.details_json, .{});
+    try std.testing.expectEqual(@as(usize, 50), p1.object.get("rows").?.array.items.len);
+    try std.testing.expectEqual(@as(i64, 50), p1.object.get("count").?.integer);
+    try std.testing.expect(!p1.object.get("more").?.bool);
+
+    // Model-driven continue=qid resumes at row 30 (matching `.text`), not 50.
+    const qid = p1.object.get("qid").?.string;
+    const cont_req = try std.fmt.allocPrint(arena, "{{\"continue\":{f}}}", .{std.json.fmt(qid, .{})});
+    const r2 = try run_repo_query(&fx.scout, arena, cont_req, true);
+    try std.testing.expect(!r2.failed);
+    const p2 = try std.json.parseFromSliceLeaky(JsonValue, arena, r2.details_json, .{});
+    const rows2 = p2.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 20), rows2.len);
+    try std.testing.expectEqualStrings("fn_30", rows2[0].object.get("name").?.string);
+}

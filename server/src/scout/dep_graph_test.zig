@@ -506,3 +506,108 @@ test "dep_graph: bash command callers via AST" {
     try testing.expectEqualStrings("bin/deploy.sh", res.rows[0].get("path").?.string);
     try testing.expectEqual(@as(i64, 3), res.rows[0].get("line").?.int);
 }
+
+test "dep_graph: imports emit module + totals, callers emit in_test, calls resolve Lua aliases" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/helper.zig",
+        .data = "pub fn work() void {}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/main.zig",
+        .data =
+        \\const std = @import("std");
+        \\const helper = @import("helper.zig");
+        \\pub fn run() void {
+        \\    helper.work();
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/main_test.zig",
+        .data =
+        \\const helper = @import("helper.zig");
+        \\test "helper" {
+        \\    helper.work();
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/init.lua",
+        .data =
+        \\local map = vim.keymap.set
+        \\local api = vim.api
+        \\map("n", "<leader>x", function()
+        \\  api.nvim_create_autocmd("BufEnter", {})
+        \\  buf:set_lines(0, 1)
+        \\end)
+        \\
+        ,
+    });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const imp_res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "src",
+        .group = &.{"module"},
+        .agg = null,
+        .limit = 1,
+    }, .{});
+    try testing.expect(!imp_res.failed);
+    try testing.expectEqual(@as(usize, 3), imp_res.totals_rows);
+    try testing.expectEqual(@as(usize, 2), imp_res.totals_files);
+    try testing.expect(!imp_res.scan_truncated);
+    try testing.expect(std.mem.find(u8, imp_res.text, "(truncated)") == null);
+
+    const callers_res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "src",
+        .callee = "work",
+    }, .{});
+    try testing.expect(!callers_res.failed);
+    try testing.expectEqual(@as(usize, 2), callers_res.totals_rows);
+    try testing.expectEqual(@as(usize, 2), callers_res.totals_files);
+    var saw_prod = false;
+    var saw_test = false;
+    for (callers_res.rows) |row| {
+        if (std.mem.eql(u8, row.get("path").?.string, "src/main.zig")) {
+            try testing.expect(!row.get("in_test").?.boolean);
+            saw_prod = true;
+        }
+        if (std.mem.eql(u8, row.get("path").?.string, "src/main_test.zig")) {
+            try testing.expect(row.get("in_test").?.boolean);
+            saw_test = true;
+        }
+    }
+    try testing.expect(saw_prod and saw_test);
+
+    const universal = @import("../syntax/universal.zig");
+    const parts = universal.split_callee_parts("buf:set_lines");
+    try testing.expectEqualStrings("buf", parts.receiver);
+    try testing.expectEqualStrings("set_lines", parts.leaf);
+
+    const lua_src =
+        \\local map = vim.keymap.set
+        \\local api = vim.api
+        \\local autocmd = api.nvim_create_autocmd
+        \\map("n", "a", "b")
+        \\autocmd("BufEnter", {})
+    ;
+    var parser: universal.ReusedParser = .{};
+    defer parser.deinit();
+    const tree = parser.parse(.lua, lua_src, null).?;
+    defer @import("../syntax/ts.zig").ts_tree_delete(tree);
+    const calls = try universal.extract_calls(arena, "src/init.lua", lua_src, tree, &.{});
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    try testing.expectEqualStrings("vim.keymap.set", calls[0].resolved_callee);
+    try testing.expectEqualStrings("vim.api.nvim_create_autocmd", calls[1].resolved_callee);
+}

@@ -221,7 +221,8 @@ pub const AstCache = struct {
                 return n + items.len * @sizeOf(universal.SymbolRow);
             },
             .calls => |items| {
-                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len;
+                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 7);
+                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len + c.resolved_callee.len;
                 return n + items.len * @sizeOf(universal.CallRow);
             },
             .imports => |items| {
@@ -276,9 +277,10 @@ pub const AstCache = struct {
                 return .{ .symbols = out };
             },
             .calls => |items| {
+                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 7);
                 const out = try dst.alloc(universal.CallRow, items.len);
                 var n: usize = 0;
-                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len;
+                for (items) |c| n += c.path.len + c.callee.len + c.enclosing.len + c.text.len + c.resolved_callee.len;
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
                 for (items, out) |c, *d| {
@@ -287,6 +289,7 @@ pub const AstCache = struct {
                     d.callee = take_str(slab, &at, c.callee);
                     d.enclosing = take_str(slab, &at, c.enclosing);
                     d.text = take_str(slab, &at, c.text);
+                    d.resolved_callee = take_str(slab, &at, c.resolved_callee);
                 }
                 if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.CallRow);
                 return .{ .calls = out };

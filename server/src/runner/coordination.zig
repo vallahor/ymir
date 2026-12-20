@@ -2985,6 +2985,7 @@ const VirtualArgKey = enum {
     to_line,
     window,
     tail,
+    _rows_limit,
     const ALL_NAMES: []const []const u8 = blk: {
         const fields = @typeInfo(VirtualArgKey).@"enum".field_names;
         var arr: [fields.len][]const u8 = undefined;
@@ -3326,6 +3327,16 @@ fn serialize_json_object(arena: Allocator, obj: std.json.ObjectMap) Allocator.Er
         return error.OutOfMemory;
     return out.written();
 }
+fn serialize_json_object_without(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    omit_key: []const u8,
+) Allocator.Error![]const u8 {
+    if (obj.get(omit_key) == null) return serialize_json_object(arena, obj);
+    var clean = try obj.clone(arena);
+    _ = clean.swapRemove(omit_key);
+    return serialize_json_object(arena, clean);
+}
 
 fn merge_virtual_refinement(
     arena: Allocator,
@@ -3381,6 +3392,8 @@ fn build_virtual_details_json(
     text: []const u8,
     rows: []const file_query.Row,
     total: usize,
+    totals_rows: usize,
+    totals_files: usize,
     more: bool,
     qid: []const u8,
 ) Allocator.Error![]const u8 {
@@ -3401,12 +3414,17 @@ fn build_virtual_details_json(
         }
         w.writeByte('}') catch return error.OutOfMemory;
     }
-    w.print("],\"count\":{d},\"total\":{d},\"more\":{s},\"qid\":{f}}}", .{
-        rows.len,
-        total,
-        if (more) "true" else "false",
-        std.json.fmt(qid, .{}),
-    }) catch return error.OutOfMemory;
+    w.print(
+        "],\"count\":{d},\"total\":{d},\"totals\":{{\"rows\":{d},\"files\":{d}}},\"more\":{s},\"qid\":{f}}}",
+        .{
+            rows.len,
+            total,
+            totals_rows,
+            totals_files,
+            if (more) "true" else "false",
+            std.json.fmt(qid, .{}),
+        },
+    ) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -3677,7 +3695,7 @@ fn empty_pipeline_result(
         )
     else
         try arena.print("0 paths in source handle {s}.\n", .{source_qid});
-    const details = try build_virtual_details_json(arena, note, &.{}, 0, false, "");
+    const details = try build_virtual_details_json(arena, note, &.{}, 0, 0, 0, false, "");
     return .{
         .text = note,
         .details_json = details,
@@ -4288,8 +4306,8 @@ fn run_virtual_query(
         if (coordination.query_state.virtual_handles.get(continuing_qid)) |vh| {
             break :blk try arena.dupe(u8, vh.spec_json);
         }
-        break :blk try serialize_json_object(arena, effective_obj);
-    } else try serialize_json_object(arena, effective_obj);
+        break :blk try serialize_json_object_without(arena, effective_obj, "_rows_limit");
+    } else try serialize_json_object_without(arena, effective_obj, "_rows_limit");
     const qid = if (continuing_qid.len > 0)
         continuing_qid
     else
@@ -4309,9 +4327,9 @@ fn run_virtual_query(
             budget.query_default_rows)
     else
         budget.query_default_rows;
-    const returned_count: u32 = @intCast(@min(qres.shown, std.math.maxInt(u32)));
+    const shown_for_page = if (qres.text_shown > 0) qres.text_shown else qres.shown;
+    const returned_count: u32 = @intCast(@min(shown_for_page, std.math.maxInt(u32)));
     const has_more = qres.truncated or (effective_offset + qres.shown < qres.total);
-
     const rendered_text = try ensure_virtual_inline_budget(
         arena,
         qres.text,
@@ -4325,6 +4343,8 @@ fn run_virtual_query(
         rendered_text,
         qres.rows,
         qres.total,
+        qres.totals_rows,
+        qres.totals_files,
         has_more,
         qid,
     );
@@ -4623,6 +4643,8 @@ fn join_target_rows(
             result.text,
             result.rows,
             result.total,
+            result.totals_rows,
+            result.totals_files,
             result.truncated,
             "",
         ),

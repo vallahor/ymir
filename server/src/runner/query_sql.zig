@@ -62,6 +62,7 @@ const ArgKey = enum {
     by,
     project,
     partial,
+    _rows_limit,
 };
 
 const LogicalKey = enum { any, not };
@@ -862,10 +863,10 @@ fn run_single(
             if (session.qids.get(continuing_qid)) |ce| {
                 saved_spec_json = try arena.dupe(u8, ce.spec_json);
             } else {
-                saved_spec_json = try serialize_object(arena, effective_obj);
+                saved_spec_json = try serialize_object_without(arena, effective_obj, "_rows_limit");
             }
         } else {
-            saved_spec_json = try serialize_object(arena, effective_obj);
+            saved_spec_json = try serialize_object_without(arena, effective_obj, "_rows_limit");
             assigned_qid = try session.save_qid(
                 saved_spec_json,
                 effective_offset,
@@ -1007,11 +1008,27 @@ fn run_single(
         }
     }
 
+    const lua_rows_limit: ?u32 = if (effective_obj.get("limit") == null and
+        effective_obj.get("count") == null)
+    blk: {
+        const rv = effective_obj.get("_rows_limit") orelse break :blk null;
+        if (rv == .integer and rv.integer > 0) {
+            break :blk @intCast(@min(rv.integer, db_read.ROWS_MAX));
+        }
+        break :blk null;
+    } else null;
+    const decoupled_text_limit: ?u32 = if (lua_rows_limit != null)
+        (if (is_ymir) @min(default_rows, 200) else default_rows)
+    else
+        null;
     var result = if (is_ymir) blk: {
         // Apply ContextBudget default row limit when caller omitted `limit` on Ymir query.
         if (effective_obj.get("limit") == null and effective_obj.get("count") == null) {
-            const ymir_default: u32 = @min(default_rows, 200);
-            try effective_obj.put(arena, "limit", .{ .integer = @intCast(ymir_default) });
+            const ymir_limit: u32 = if (lua_rows_limit) |lr|
+                @max(lr, @min(default_rows, 200))
+            else
+                @min(default_rows, 200);
+            try effective_obj.put(arena, "limit", .{ .integer = @intCast(ymir_limit) });
         }
         const args = object_to_query_args(effective_obj);
         var res = try Query.run_with_options(place, arena, args, .{
@@ -1081,6 +1098,7 @@ fn run_single(
             cross_head,
             budget.query_inline_bytes,
             budget.query_body_bytes_max,
+            decoupled_text_limit,
         )) |toon_text| {
             result.text = toon_text;
         }
@@ -1218,6 +1236,16 @@ fn serialize_object(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error![
     out.writer.print("{f}", .{std.json.fmt(Value{ .object = obj }, .{})}) catch
         return error.OutOfMemory;
     return out.written();
+}
+fn serialize_object_without(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    omit_key: []const u8,
+) Allocator.Error![]const u8 {
+    if (obj.get(omit_key) == null) return serialize_object(arena, obj);
+    var clean = try obj.clone(arena);
+    _ = clean.swapRemove(omit_key);
+    return serialize_object(arena, clean);
 }
 
 fn sorted_object_keys(
@@ -2518,7 +2546,14 @@ fn run_generic_db(
     } else "";
 
     const default_rows: i64 = @intCast(@min(active_budget().query_default_rows, db_read.ROWS_MAX));
-    const lim_val = obj.get("limit") orelse Value{ .integer = default_rows };
+    const lim_val = obj.get("limit") orelse blk: {
+        if (obj.get("_rows_limit")) |rv| {
+            if (rv == .integer and rv.integer > 0) {
+                break :blk Value{ .integer = @min(@max(rv.integer, default_rows), db_read.ROWS_MAX) };
+            }
+        }
+        break :blk Value{ .integer = default_rows };
+    };
     if (lim_val != .integer or lim_val.integer < 1 or lim_val.integer > db_read.ROWS_MAX) {
         return .{
             .failed = true,
@@ -3745,6 +3780,7 @@ fn render_sql_toon(
     cross_head: []const u8,
     inline_bytes_max: usize,
     body_bytes_max: usize,
+    text_limit: ?u32,
 ) Allocator.Error!?[]const u8 {
     const parsed = std.json.parseFromSliceLeaky(Value, arena, details_json, .{
         .allocate = .alloc_always,
@@ -3769,6 +3805,12 @@ fn render_sql_toon(
     }
 
     const count: usize = rows_val.array.items.len;
+    const shown_rows = if (text_limit) |tl|
+        rows_val.array.items[0..@min(count, tl)]
+    else
+        rows_val.array.items;
+    const shown_count: usize = shown_rows.len;
+    const text_cut = shown_count < count;
     const more = if (obj.get("more")) |mv| (mv == .bool and mv.bool) else false;
     const qid = if (obj.get("qid")) |qv| (if (qv == .string) qv.string else "") else "";
     const scope = if (obj.get("scope")) |sv| (if (sv == .string) sv.string else "") else "";
@@ -3794,15 +3836,22 @@ fn render_sql_toon(
     // shown: `shown: all`, `shown: none`, or `shown: S of S+ ...`
     if (count == 0) {
         w.writeAll("shown: none\n") catch return error.OutOfMemory;
-    } else if (!more) {
+    } else if (!more and !text_cut) {
         w.writeAll("shown: all\n") catch return error.OutOfMemory;
     } else if (qid.len > 0) {
-        w.print("shown: {d} of {d}+ (continue=\"{s}\")\n", .{ count, count, qid }) catch
-            return error.OutOfMemory;
+        w.print("shown: {d} of {d}{s} (continue=\"{s}\")\n", .{
+            shown_count,
+            count,
+            if (more) "+" else "",
+            qid,
+        }) catch return error.OutOfMemory;
     } else {
-        w.print("shown: {d} of {d}+\n", .{ count, count }) catch return error.OutOfMemory;
+        w.print("shown: {d} of {d}{s}\n", .{
+            shown_count,
+            count,
+            if (more) "+" else "",
+        }) catch return error.OutOfMemory;
     }
-
     if (count > 0 and cols.items.len > 0) {
         var has_path = false;
         var sub_cols: std.ArrayList([]const u8) = .empty;
@@ -3817,7 +3866,7 @@ fn render_sql_toon(
             // Grouped by "path"[n]{cols}: using samehdr + rawtail.
             const last_is_raw = is_raw_tail_col(sub_cols.items[sub_cols.items.len - 1]);
             var groups: std.array_hash_map.String(std.ArrayList(Value)) = .empty;
-            for (rows_val.array.items) |row_val| {
+            for (shown_rows) |row_val| {
                 if (row_val != .object) continue;
                 const pstr = json_str_field(row_val.object, "path");
                 const key = if (pstr.len > 0) pstr else "-";
@@ -3862,7 +3911,7 @@ fn render_sql_toon(
             }
         } else {
             const last_is_raw = is_raw_tail_col(cols.items[cols.items.len - 1]);
-            w.print("[{d}]{{", .{count}) catch return error.OutOfMemory;
+            w.print("[{d}]{{", .{shown_count}) catch return error.OutOfMemory;
             for (cols.items, 0..) |col, i| {
                 if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
                 w.writeAll(col) catch return error.OutOfMemory;
@@ -3871,7 +3920,7 @@ fn render_sql_toon(
                 }
             }
             w.writeAll("}:\n") catch return error.OutOfMemory;
-            for (rows_val.array.items) |row_val| {
+            for (shown_rows) |row_val| {
                 if (row_val != .object) continue;
                 w.writeAll("  ") catch return error.OutOfMemory;
                 for (cols.items, 0..) |col, i| {
@@ -3965,7 +4014,7 @@ test "query_sql: safe aliases, grouped TOON fx2 without col, and ContextBudget b
             "{{\"path\":\"src/b.zig\",\"line\":20,\"col\":2,\"message\":\"short\"}}]}}",
         .{long_msg},
     );
-    const toon = (try render_sql_toon(arena, "findings", details, "", 4096, 64)).?;
+    const toon = (try render_sql_toon(arena, "findings", details, "", 4096, 64, null)).?;
     try testing.expect(std.mem.find(u8, toon, "summary: findings (2 rows, qid=q9-zz)") != null);
     try testing.expect(std.mem.find(u8, toon, "shown: all") != null);
     try testing.expect(std.mem.find(u8, toon, "\"src/a.zig\"[1]{line,message:raw}:") != null);
@@ -3974,7 +4023,7 @@ test "query_sql: safe aliases, grouped TOON fx2 without col, and ContextBudget b
     try testing.expect(std.mem.find(u8, toon, "…") != null);
 
     // 4. Inline budget trims cleanly with continue="q9-zz".
-    const tight = (try render_sql_toon(arena, "findings", details, "", 160, 64)).?;
+    const tight = (try render_sql_toon(arena, "findings", details, "", 160, 64, null)).?;
     try testing.expect(tight.len <= 160);
     try testing.expect(std.mem.find(u8, tight, "continue=\"q9-zz\"") != null);
 
@@ -3982,9 +4031,14 @@ test "query_sql: safe aliases, grouped TOON fx2 without col, and ContextBudget b
     const dup_path_details =
         "{\"qid\":\"q9-dp\",\"more\":false,\"columns\":[\"path\",\"path\"]," ++
         "\"rows\":[{\"path\":\"src/a.zig\"}]}";
-    const dup_toon = (try render_sql_toon(arena, "files", dup_path_details, "", 4096, 64)).?;
+    const dup_toon = (try render_sql_toon(arena, "files", dup_path_details, "", 4096, 64, null)).?;
     try testing.expect(std.mem.find(u8, dup_toon, "[1]{path,path}:") != null);
     try testing.expect(std.mem.find(u8, dup_toon, "src/a.zig,src/a.zig") != null);
+    // 6. Decoupled text_limit renders compact .text while summary reflects full rows fetched.
+    const dec_toon = (try render_sql_toon(arena, "findings", details, "", 4096, 64, 1)).?;
+    try testing.expect(std.mem.find(u8, dec_toon, "summary: findings (2 rows, qid=q9-zz)") != null);
+    try testing.expect(std.mem.find(u8, dec_toon, "shown: 1 of 2 (continue=\"q9-zz\")") != null);
+    try testing.expect(std.mem.find(u8, dec_toon, "src/b.zig") == null);
 }
 
 test "query_sql: extract_sql_handle_paths normalizes checkout db and rejects session targets" {
