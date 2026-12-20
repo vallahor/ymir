@@ -2558,6 +2558,11 @@ fn branch_literal_prefix(
                     const r: i32 = @bitCast(b.nodes.items(.a)[child]);
                     if (!append_literal_cp(arena, &buf, r, unicode)) break;
                     if (buf.items.len >= 32) break;
+                } else if (buf.items.len == 0 and
+                    (ct == .word_boundary or ct == .anchor or ct == .lookaround))
+                {
+                    // Leading zero-width assertions consume 0 bytes before the literal prefix.
+                    continue;
                 } else {
                     if (buf.items.len == 0) {
                         return branch_literal_prefix(arena, b, child, unicode, depth + 1);
@@ -2587,27 +2592,58 @@ fn append_literal_cp(arena: Allocator, buf: *std.ArrayList(u8), r: i32, unicode:
 fn collect_alt_prefixes(
     arena: Allocator,
     b: *const Builder,
-    node: u32,
+    root: u32,
     unicode: bool,
     out: *std.ArrayList([]const u8),
-    depth: u32,
 ) Allocator.Error!bool {
-    if (node == NONE or depth > 32 or out.items.len >= prefilter.LITERALS_MAX) return false;
-    const x = b.nodes.get(node);
-    switch (x.tag) {
-        .group => return collect_alt_prefixes(arena, b, x.a, unicode, out, depth + 1),
-        .alternation => {
-            if (!try collect_alt_prefixes(arena, b, x.a, unicode, out, depth + 1)) return false;
-            return collect_alt_prefixes(arena, b, x.b, unicode, out, depth + 1);
-        },
-        else => {
-            if (out.items.len >= prefilter.LITERALS_MAX) return false;
-            const lit = try branch_literal_prefix(arena, b, node, unicode, 0);
-            if (lit.len == 0) return false;
-            try out.append(arena, lit);
-            return true;
-        },
+    if (root == NONE) return false;
+    var stack: std.ArrayList(u32) = .empty;
+    try stack.append(arena, root);
+    var steps: usize = 0;
+    // bounded: at most 4 * BIG_LITERALS_MAX AST nodes popped from the explicit stack
+    while (stack.items.len > 0) {
+        if (steps >= prefilter.BIG_LITERALS_MAX * 4) return false;
+        steps += 1;
+        const node = stack.pop().?;
+        if (node == NONE) return false;
+        const x = b.nodes.get(node);
+        switch (x.tag) {
+            .group => try stack.append(arena, x.a),
+            .concat => {
+                // Unwrap leading zero-width assertions (e.g. `\b(a|b)\b`, `(?<!fn )\b(a|b)\s*\(`)
+                // so the match still begins at the first byte of the alternation branch.
+                const items = list(b, node);
+                var first_consuming: u32 = NONE;
+                for (items) |child| {
+                    const ct = tag_of(b, child) orelse break;
+                    if (ct == .word_boundary or ct == .anchor or ct == .lookaround) continue;
+                    first_consuming = child;
+                    break;
+                }
+                if (first_consuming == NONE) return false;
+                const ft = tag_of(b, first_consuming) orelse return false;
+                if (ft == .alternation or ft == .group) {
+                    try stack.append(arena, first_consuming);
+                } else {
+                    if (out.items.len >= prefilter.BIG_LITERALS_MAX) return false;
+                    const lit = try branch_literal_prefix(arena, b, first_consuming, unicode, 0);
+                    if (lit.len == 0) return false;
+                    try out.append(arena, lit);
+                }
+            },
+            .alternation => {
+                try stack.append(arena, x.b);
+                try stack.append(arena, x.a);
+            },
+            else => {
+                if (out.items.len >= prefilter.BIG_LITERALS_MAX) return false;
+                const lit = try branch_literal_prefix(arena, b, node, unicode, 0);
+                if (lit.len == 0) return false;
+                try out.append(arena, lit);
+            },
+        }
     }
+    return out.items.len >= 2;
 }
 
 fn multi_literal_of(
@@ -2624,11 +2660,11 @@ fn multi_literal_of(
         p.code[5] != @backingInt(Opcode.wildcard) or
         p.code[6] != @backingInt(Opcode.jump)) return .{};
     if (std.mem.readInt(u16, p.code[3..5], ENDIAN) != 5) return .{};
-    if (std.mem.readInt(u16, p.code[7..9], ENDIAN) != 0) return .{};
+    if (p.facts.prefix.len > 0) return .{};
     var lits: std.ArrayList([]const u8) = .empty;
-    if (!try collect_alt_prefixes(arena, b, tree, unicode, &lits, 0)) return .{};
+    if (!try collect_alt_prefixes(arena, b, tree, unicode, &lits)) return .{};
     if (lits.items.len < 2) return .{};
-    return prefilter.MultiLiteral.init(lits.items, false);
+    return prefilter.MultiLiteral.init_alloc(arena, lits.items, false);
 }
 
 /// The literal and skip facts of a compiled program (Facts).
@@ -5241,5 +5277,40 @@ test "pike: no_capture, OnePass, BitState, MultiLiteral prefilter, and Unicode \
         const r_plain = try run_plain(gpa, &m_mae, &p_mae, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, true);
         try testing.expect(r_fast.matched);
         try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
+    }
+}
+test "pike: MultiLiteral activates on 50-branch wrapped word-boundary and lookbehind alternations" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var body: std.ArrayList(u8) = .empty;
+    for (0..50) |i| {
+        if (i > 0) try body.append(arena, '|');
+        const ch: u8 = 'a' + @as(u8, @intCast(i % 26));
+        try body.print(arena, "{c}_probe_fn_{d:0>2}", .{ ch, i });
+    }
+    const pat_wb = try std.fmt.allocPrint(arena, "\\b({s})\\b", .{body.items});
+    const pat_lb = try std.fmt.allocPrint(arena, "(?<!fn )\\b(?<nm>{s})\\s*\\(", .{body.items});
+
+    for ([_][]const u8{ pat_wb, pat_lb }) |pat| {
+        const p = try create(arena, pat, .{});
+        try testing.expect(p.facts.multi.enabled);
+        try testing.expectEqual(@as(usize, 1), p.facts.multi.big.len);
+        var m = try Machine.init(gpa, &p, 1 << 20);
+        defer m.deinit(gpa);
+        const subjects = [_][]const u8{
+            "fn x_probe_fn_49(x: u32) void {}",
+            "const y = x_probe_fn_49(42);",
+            "unrelated_prefix_x_probe_fn_49_suffix(1)",
+            "no match at all in this long filler line 0123456789",
+        };
+        for (subjects) |s| {
+            const r_fast = try run(gpa, &m, &p, s, 0, true);
+            const r_plain = try run_plain(gpa, &m, &p, s, 0, true);
+            try testing.expectEqual(r_plain.matched, r_fast.matched);
+            if (r_plain.matched) try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
+        }
     }
 }

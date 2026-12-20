@@ -51,7 +51,7 @@ pub const DEFAULT_MAX_FILES: u32 = 250;
 /// Maximum context lines before/after each content hit.
 pub const CONTEXT_MAX: u32 = 20;
 /// Maximum patterns in a single `grep{patterns={...}}` call.
-pub const PATTERNS_MAX: usize = 32;
+pub const PATTERNS_MAX: usize = 256;
 /// Maximum paths in a single `grep{paths={...}}` call.
 pub const PATHS_MAX: usize = 512;
 /// Maximum file size scanned during content grep (4 MiB).
@@ -3329,20 +3329,141 @@ fn required_literal_of(pattern: []const u8) []const u8 {
     return best;
 }
 
-/// Extracts required literals for each top-level alternation branch when `pattern` has no
-/// single shared required literal (e.g. `fn foo\(|fn bar\(` -> `{"fn foo", "fn bar"}`).
-/// Soundness invariant: every line matching `pattern` MUST contain at least one returned slice.
-fn required_alternatives_of(
-    pattern: []const u8,
-    out: *[regex.prefilter.LITERALS_MAX][]const u8,
-) usize {
-    if (std.mem.find(u8, pattern, "(?") != null) return 0;
-    var count: usize = 0;
+/// True when `pattern` contains an inline flag group (e.g. `(?i)`, `(?x)`, `(?-i)`) that could
+/// invalidate case-sensitive or whitespace literal assumptions. Non-capturing `(?:...)`, named
+/// `(?<name>...)` / `(?P<name>...)`, and lookarounds `(?=...)` / `(?!...)` / `(?<=...)` / `(?<!...)`
+/// are allowed.
+fn has_inline_flag_group(pattern: []const u8) bool {
+    var in_class = false;
+    var i: usize = 0;
+    while (i < pattern.len) {
+        const b = pattern[i];
+        if (in_class) {
+            if (b == '\\' and i + 1 < pattern.len) {
+                i += 2;
+            } else {
+                if (b == ']') in_class = false;
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '\\' and i + 1 < pattern.len) {
+            i += 2;
+            continue;
+        }
+        if (b == '[') {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if (b == '(' and i + 2 < pattern.len and pattern[i + 1] == '?') {
+            const c = pattern[i + 2];
+            if (c != ':' and c != '<' and c != '=' and c != '!' and c != 'P') return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// True when the token starting at `pos` makes the immediately preceding group optional (0 matches).
+fn next_is_optional_quantifier(pattern: []const u8, pos: usize) bool {
+    if (pos >= pattern.len) return false;
+    const b = pattern[pos];
+    if (b == '?' or b == '*') return true;
+    if (b == '{') {
+        var j = pos + 1;
+        if (j < pattern.len and pattern[j] == '+') j += 1;
+        if (j < pattern.len and (pattern[j] == '0' or pattern[j] == ',')) return true;
+    }
+    return false;
+}
+
+/// Splits `expr` on top-level `|` (depth 0, outside `[...]`) and extracts `required_literal_of`
+/// from every branch. Returns empty slice unless there are 2..`BIG_LITERALS_MAX` branches and every
+/// branch has a non-empty required literal.
+fn split_top_level_alt_literals(
+    arena: Allocator,
+    expr: []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
     var start: usize = 0;
     var paren_depth: u32 = 0;
     var in_class = false;
     var i: usize = 0;
     var saw_bar = false;
+    while (i < expr.len) {
+        const b = expr[i];
+        if (in_class) {
+            if (b == '\\' and i + 1 < expr.len) {
+                i += 2;
+            } else if (b == '[' and i + 2 < expr.len and expr[i + 1] == ':') {
+                if (std.mem.find(u8, expr[i + 2 ..], ":]")) |rel| {
+                    i += 2 + rel + 2;
+                } else i += 1;
+            } else {
+                if (b == ']') in_class = false;
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '\\' and i + 1 < expr.len) {
+            i += 2;
+            continue;
+        }
+        if (b == '[') {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if (b == '(') {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (b == ')') {
+            if (paren_depth == 0) return &.{};
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (b == '|' and paren_depth == 0) {
+            saw_bar = true;
+            if (out.items.len >= regex.prefilter.BIG_LITERALS_MAX) return &.{};
+            const lit = required_literal_of(expr[start..i]);
+            if (lit.len == 0) return &.{};
+            try out.append(arena, lit);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (!saw_bar or paren_depth != 0 or in_class) return &.{};
+    if (out.items.len >= regex.prefilter.BIG_LITERALS_MAX) return &.{};
+    const last_lit = required_literal_of(expr[start..]);
+    if (last_lit.len == 0) return &.{};
+    try out.append(arena, last_lit);
+    return if (out.items.len >= 2) out.items else &.{};
+}
+
+/// Extracts required literals for either a top-level alternation (`fn foo\(|fn bar\(`) or a
+/// required non-lookaround alternation group inside a concat (e.g. `\b(foo|bar|baz)\b`,
+/// `(?<!fn )\b(?<nm>foo|bar)\s*\(`).
+/// Soundness invariant: every line matching `pattern` MUST contain at least one returned slice.
+fn required_alternatives_of(
+    arena: Allocator,
+    pattern: []const u8,
+) Allocator.Error![]const []const u8 {
+    if (has_inline_flag_group(pattern)) return &.{};
+    const top = try split_top_level_alt_literals(arena, pattern);
+    if (top.len >= 2) return top;
+
+    // No top-level `|`: inspect required top-level groups `(...)`, `(?:...)`, `(?<name>...)`, `(?P<name>...)`.
+    var best: []const []const u8 = &.{};
+    var best_min_len: usize = 0;
+    var in_class = false;
+    var paren_depth: u32 = 0;
+    var group_body_start: usize = 0;
+    var group_valid = false;
+    var i: usize = 0;
     while (i < pattern.len) {
         const b = pattern[i];
         if (in_class) {
@@ -3367,47 +3488,79 @@ fn required_alternatives_of(
             i += 1;
             continue;
         }
+        if (b == '|' and paren_depth == 0) {
+            // Top-level alternation exists (and failed top-level extraction), so no single group is required.
+            return &.{};
+        }
         if (b == '(') {
+            if (paren_depth == 0) {
+                group_valid = false;
+                if (i + 1 < pattern.len and pattern[i + 1] == '?') {
+                    if (i + 2 < pattern.len and pattern[i + 2] == ':') {
+                        group_valid = true;
+                        group_body_start = i + 3;
+                        paren_depth = 1;
+                        i += 3;
+                        continue;
+                    } else if (i + 2 < pattern.len and pattern[i + 2] == '<' and
+                        (i + 3 >= pattern.len or (pattern[i + 3] != '=' and pattern[i + 3] != '!')))
+                    {
+                        if (std.mem.findScalarPos(u8, pattern, i + 3, '>')) |gt| {
+                            group_valid = true;
+                            group_body_start = gt + 1;
+                            paren_depth = 1;
+                            i = gt + 1;
+                            continue;
+                        }
+                    } else if (i + 3 < pattern.len and pattern[i + 2] == 'P' and pattern[i + 3] == '<') {
+                        if (std.mem.findScalarPos(u8, pattern, i + 4, '>')) |gt| {
+                            group_valid = true;
+                            group_body_start = gt + 1;
+                            paren_depth = 1;
+                            i = gt + 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    group_valid = true;
+                    group_body_start = i + 1;
+                }
+            }
             paren_depth += 1;
             i += 1;
             continue;
         }
         if (b == ')') {
-            if (paren_depth == 0) return 0;
+            if (paren_depth == 0) return &.{};
             paren_depth -= 1;
+            if (paren_depth == 0 and group_valid and !next_is_optional_quantifier(pattern, i + 1)) {
+                const cand = try split_top_level_alt_literals(arena, pattern[group_body_start..i]);
+                if (cand.len >= 2) {
+                    var min_len: usize = std.math.maxInt(usize);
+                    for (cand) |lit| min_len = @min(min_len, lit.len);
+                    if (best.len == 0 or min_len > best_min_len) {
+                        best = cand;
+                        best_min_len = min_len;
+                    }
+                }
+            }
             i += 1;
             continue;
         }
-        if (b == '|' and paren_depth == 0) {
-            saw_bar = true;
-            if (count >= out.len) return 0;
-            const lit = required_literal_of(pattern[start..i]);
-            if (lit.len == 0) return 0;
-            out[count] = lit;
-            count += 1;
-            start = i + 1;
-        }
         i += 1;
     }
-    if (!saw_bar or paren_depth != 0 or in_class) return 0;
-    if (count >= out.len) return 0;
-    const last_lit = required_literal_of(pattern[start..]);
-    if (last_lit.len == 0) return 0;
-    out[count] = last_lit;
-    count += 1;
-    return if (count >= 2) count else 0;
+    return best;
 }
 
-fn regex_matcher(pattern: []const u8) Matcher {
+fn regex_matcher(arena: Allocator, pattern: []const u8) Allocator.Error!Matcher {
     const pre = required_literal_of(pattern);
     if (pre.len > 0) return .{ .regex = .{ .pattern = pattern, .prefilter = pre } };
-    var alts: [regex.prefilter.LITERALS_MAX][]const u8 = undefined;
-    const n = required_alternatives_of(pattern, &alts);
-    if (n >= 2) {
+    const alts = try required_alternatives_of(arena, pattern);
+    if (alts.len >= 2) {
         return .{ .regex = .{
             .pattern = pattern,
-            .alt_exact = regex.prefilter.MultiLiteral.init(alts[0..n], false),
-            .alt_ci = regex.prefilter.MultiLiteral.init(alts[0..n], true),
+            .alt_exact = try regex.prefilter.MultiLiteral.init_alloc(arena, alts, false),
+            .alt_ci = try regex.prefilter.MultiLiteral.init_alloc(arena, alts, true),
         } };
     }
     return .{ .regex = .{ .pattern = pattern } };
@@ -3432,16 +3585,16 @@ fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.
     var index: usize = 0;
     while (index < pattern.len) : (index += 1) {
         const byte = pattern[index];
-        if (!std.ascii.isPrint(byte)) return regex_matcher(pattern);
+        if (!std.ascii.isPrint(byte)) return try regex_matcher(arena, pattern);
         switch (byte) {
             '|' => {
-                if (current.items.len == 0) return regex_matcher(pattern);
-                if (alternatives.items.len + 1 >= LITERALS_MAX) return regex_matcher(pattern);
+                if (current.items.len == 0) return try regex_matcher(arena, pattern);
+                if (alternatives.items.len + 1 >= LITERALS_MAX) return try regex_matcher(arena, pattern);
                 try alternatives.append(arena, current.items);
                 current = .empty;
             },
             '\\' => {
-                if (index + 1 == pattern.len) return regex_matcher(pattern);
+                if (index + 1 == pattern.len) return try regex_matcher(arena, pattern);
                 const next = pattern[index + 1];
                 if (next == 't') {
                     try current.append(arena, '\t');
@@ -3450,17 +3603,18 @@ fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.
                 }
                 const punctuation = std.ascii.isPrint(next) and next != ' ' and
                     !std.ascii.isAlphanumeric(next);
-                if (!punctuation) return regex_matcher(pattern);
+                if (!punctuation) return try regex_matcher(arena, pattern);
                 try current.append(arena, next);
                 index += 1;
             },
-            '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$' => return regex_matcher(
+            '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$' => return try regex_matcher(
+                arena,
                 pattern,
             ),
             else => try current.append(arena, byte),
         }
     }
-    if (current.items.len == 0) return regex_matcher(pattern);
+    if (current.items.len == 0) return try regex_matcher(arena, pattern);
     try alternatives.append(arena, current.items);
     if (alternatives.items.len == 1) return .{ .literal = alternatives.items[0] };
     return .{ .literals = alternatives.items };
@@ -3647,6 +3801,8 @@ fn match_line_rich(
             if (r.prefilter.len > 0 and find_literal(line_text, r.prefilter, ignore_case) == null) {
                 return;
             }
+            const alt = if (ignore_case) &r.alt_ci else &r.alt_exact;
+            if (alt.enabled and !alt.contains_any(line_text)) return;
             break :blk r.pattern;
         },
     };
@@ -5091,7 +5247,7 @@ test "unified_grep: word-boundary fast path and regex prefilter" {
     try testing.expectEqualStrings("", required_literal_of("\\p{L}+"));
     try testing.expectEqualStrings("", required_literal_of("\\P{Nd}+"));
     try testing.expectEqualStrings("", required_literal_of("\\pL+"));
-    const alt_m = regex_matcher("fn foo\\(|struct Bar\\b|const Baz\\s*=");
+    const alt_m = try regex_matcher(arena, "fn foo\\(|struct Bar\\b|const Baz\\s*=");
     try testing.expect(alt_m == .regex);
     try testing.expectEqualStrings("", alt_m.regex.prefilter);
     try testing.expect(alt_m.regex.alt_exact.enabled);
@@ -5106,6 +5262,36 @@ test "unified_grep: word-boundary fast path and regex prefilter" {
     });
     try testing.expectEqual(@as(u32, 1), re_res.total);
     try testing.expectEqual(@as(u32, 4), re_res.rows.content[0].line);
+}
+test "unified_grep: wrapped and large multi-literal alternations activate BigMulti prefilter soundly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var body: std.ArrayList(u8) = .empty;
+    for (0..48) |i| {
+        if (i > 0) try body.append(arena, '|');
+        try body.print(arena, "fn_target_{d:0>2}", .{i});
+    }
+    const wb_pat = try std.fmt.allocPrint(arena, "\\b({s})\\b", .{body.items});
+    const wb_m = try regex_matcher(arena, wb_pat);
+    try testing.expect(wb_m == .regex);
+    try testing.expect(wb_m.regex.alt_exact.enabled and wb_m.regex.alt_exact.big.len == 1);
+    try testing.expect(wb_m.may_match("call fn_target_47(x)", false));
+    try testing.expect(!wb_m.may_match("totally unrelated code line", false));
+
+    const lb_pat = try std.fmt.allocPrint(arena, "(?<!fn )\\b(?<nm>{s})\\s*\\(", .{body.items});
+    const lb_m = try regex_matcher(arena, lb_pat);
+    try testing.expect(lb_m == .regex);
+    try testing.expect(lb_m.regex.alt_exact.enabled);
+    try testing.expect(lb_m.may_match("res = fn_target_00()", false));
+    try testing.expect(!lb_m.may_match("nothing matching here", false));
+
+    // Optional group and inline flag group stay conservative (no unsound prefilter).
+    const opt_m = try regex_matcher(arena, "(foo|bar)?baz_opt?");
+    try testing.expect(!opt_m.regex.alt_exact.enabled);
+    const ci_flag_m = try regex_matcher(arena, "(?i)\\b(alpha|beta)\\b");
+    try testing.expect(!ci_flag_m.regex.alt_exact.enabled);
 }
 
 test "unified_grep: implicit invalid regex falls back to literal; explicit regex=true errors" {
@@ -5300,11 +5486,12 @@ test "unified_grep: patterns over cap report limit and limit over cap clamps" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // 35 patterns (> PATTERNS_MAX = 32) returns InvalidRequest with actionable detail.
+    // PATTERNS_MAX + 3 patterns returns InvalidRequest with actionable detail.
+    const over_cap = PATTERNS_MAX + 3;
     var many_buf: std.ArrayList(u8) = .empty;
     defer many_buf.deinit(testing.allocator);
     try many_buf.appendSlice(testing.allocator, "{\"patterns\":[");
-    for (0..35) |i| {
+    for (0..over_cap) |i| {
         if (i > 0) try many_buf.append(testing.allocator, ',');
         try many_buf.print(testing.allocator, "\"p{d}\"", .{i});
     }
@@ -5316,8 +5503,12 @@ test "unified_grep: patterns over cap report limit and limit over cap clamps" {
         std.mem.find(u8, patterns_err, "Error: invalid grep request arguments.") != null,
     );
     try testing.expect(std.mem.find(u8, patterns_err, "patterns") != null);
-    try testing.expect(std.mem.find(u8, patterns_err, "32") != null);
-    try testing.expect(std.mem.find(u8, patterns_err, "35") != null);
+    var max_str_buf: [16]u8 = undefined;
+    const max_str = std.fmt.bufPrint(&max_str_buf, "{d}", .{PATTERNS_MAX}) catch unreachable;
+    var over_str_buf: [16]u8 = undefined;
+    const over_str = std.fmt.bufPrint(&over_str_buf, "{d}", .{over_cap}) catch unreachable;
+    try testing.expect(std.mem.find(u8, patterns_err, max_str) != null);
+    try testing.expect(std.mem.find(u8, patterns_err, over_str) != null);
 
     // limit=5000 and max=5000 (> MAX_RESULTS_CAP = 2000) clamp cleanly to MAX_RESULTS_CAP.
     const clamped_limit = try parse_request_json(arena, "{\"pattern\":\"x\",\"limit\":5000}");
@@ -5453,16 +5644,16 @@ test "unified_grep: the fff prefilter drops only indexed text files with no hit"
         false,
     )).?;
     try testing.expectEqual(@as(usize, 2), alternatives.len);
-    const required = (try prefilter_literals(arena, regex_matcher("ne+dle"), false)).?;
+    const required = (try prefilter_literals(arena, try regex_matcher(arena, "ne+dle"), false)).?;
     try testing.expectEqualStrings("dle", required[0]);
     // No provable literal, ignored case, a line break or a one-byte literal: no prefilter.
-    try testing.expect((try prefilter_literals(arena, regex_matcher(".*"), false)) == null);
-    try testing.expect((try prefilter_literals(arena, regex_matcher("a|b+"), false)) == null);
+    try testing.expect((try prefilter_literals(arena, try regex_matcher(arena, ".*"), false)) == null);
+    try testing.expect((try prefilter_literals(arena, try regex_matcher(arena, "a|b+"), false)) == null);
     const folded = (try prefilter_literals(arena, .{ .literal = "NeEdle" }, true)).?;
     try testing.expectEqualStrings("needle", folded[0]);
     const accented: Matcher = .{ .literal = "n\xc3\xa9edle" };
     try testing.expect((try prefilter_literals(arena, accented, true)) == null);
-    try testing.expect((try prefilter_literals(arena, regex_matcher("ne+dle"), true)) == null);
+    try testing.expect((try prefilter_literals(arena, try regex_matcher(arena, "ne+dle"), true)) == null);
     try testing.expect((try prefilter_literals(arena, .{ .literal = "a\nb" }, false)) == null);
     try testing.expect((try prefilter_literals(arena, .{ .literal = "a" }, false)) == null);
 }

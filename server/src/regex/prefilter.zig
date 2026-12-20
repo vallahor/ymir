@@ -15,6 +15,7 @@ pub const RANGES_MAX = 4;
 pub const BYTES_MAX = 16;
 pub const SKIP_BYTES_MAX = 192;
 pub const LITERALS_MAX = 16;
+pub const BIG_LITERALS_MAX = 512;
 
 /// Compiled first-byte prefilter over an arbitrary subset of `0..255`.
 /// Selects the fastest exact strategy at compile time: single scalar, 1..4 SIMD ranges,
@@ -190,9 +191,152 @@ fn fill_bytes(set: std.StaticBitSet(256), out: *[BYTES_MAX]u8) u8 {
     return @intCast(n);
 }
 
-/// SIMD multi-literal prefilter for up to `LITERALS_MAX` non-empty needles (exact or ASCII
-/// case-insensitive). Uses a SIMD `ByteSet` on all candidate first bytes plus a per-byte bitmask
-/// to verify only the needles that start with the matched byte.
+/// 2-byte bloom + CSR bucket prefilter for 17..`BIG_LITERALS_MAX` needles.
+pub const BigMulti = struct {
+    ignore_case: bool,
+    use_pair: bool,
+    min_len: usize,
+    first_set: ByteSet,
+    pair_bits: [64]u64,
+    bucket_start: [257]u16,
+    needles: []const []const u8,
+
+    inline fn norm(b: u8, ignore_case: bool) u8 {
+        return if (ignore_case) std.ascii.toLower(b) else b;
+    }
+
+    inline fn pair_hash(b0: u8, b1: u8, ignore_case: bool) u12 {
+        const x: u16 = norm(b0, ignore_case);
+        const y: u16 = norm(b1, ignore_case);
+        return @truncate((x *% 131) ^ (y *% 17) ^ (x >> 3));
+    }
+
+    pub fn init(
+        arena: std.mem.Allocator,
+        literals: []const []const u8,
+        ignore_case: bool,
+    ) std.mem.Allocator.Error!?[]const BigMulti {
+        if (literals.len == 0 or literals.len > BIG_LITERALS_MAX) return null;
+        var min_len: usize = std.math.maxInt(usize);
+        for (literals) |lit| {
+            if (lit.len == 0) return null;
+            if (lit.len < min_len) min_len = lit.len;
+        }
+        const use_pair = min_len >= 2;
+        var counts: [256]u16 = @splat(0);
+        var pair_bits: [64]u64 = @splat(0);
+        var first_bits: std.StaticBitSet(256) = .empty;
+        for (literals) |lit| {
+            const b0 = lit[0];
+            if (ignore_case) {
+                first_bits.set(std.ascii.toLower(b0));
+                first_bits.set(std.ascii.toUpper(b0));
+            } else {
+                first_bits.set(b0);
+            }
+            if (use_pair) {
+                const h = pair_hash(lit[0], lit[1], ignore_case);
+                pair_bits[h >> 6] |= @as(u64, 1) << @as(u6, @truncate(h));
+                counts[h & 255] += 1;
+            } else {
+                counts[norm(b0, ignore_case)] += 1;
+            }
+        }
+        var bucket_start: [257]u16 = undefined;
+        var total: u16 = 0;
+        for (0..256) |b| {
+            bucket_start[b] = total;
+            total += counts[b];
+        }
+        bucket_start[256] = total;
+        const ordered = try arena.alloc([]const u8, literals.len);
+        var write_pos: [256]u16 = bucket_start[0..256].*;
+        for (literals) |lit| {
+            const bucket: usize = if (use_pair)
+                pair_hash(lit[0], lit[1], ignore_case) & 255
+            else
+                norm(lit[0], ignore_case);
+            ordered[write_pos[bucket]] = lit;
+            write_pos[bucket] += 1;
+        }
+        const out = try arena.alloc(BigMulti, 1);
+        out[0] = .{
+            .ignore_case = ignore_case,
+            .use_pair = use_pair,
+            .min_len = min_len,
+            .first_set = ByteSet.init(first_bits, SKIP_BYTES_MAX),
+            .pair_bits = pair_bits,
+            .bucket_start = bucket_start,
+            .needles = ordered,
+        };
+        return out;
+    }
+
+    pub fn find(bm: *const BigMulti, hay: []const u8, from: usize) ?usize {
+        if (hay.len < bm.min_len) return null;
+        const limit = hay.len - bm.min_len + 1;
+        if (from >= limit) return null;
+        if (!bm.use_pair) {
+            if (bm.first_set.on) {
+                var i = from;
+                // bounded: i advances strictly each iteration
+                while (bm.first_set.find(hay[0..limit], i)) |at| {
+                    if (bm.match_bucket(hay, at, norm(hay[at], bm.ignore_case))) return at;
+                    i = at + 1;
+                }
+                return null;
+            }
+            for (from..limit) |at| {
+                if (bm.match_bucket(hay, at, norm(hay[at], bm.ignore_case))) return at;
+            }
+            return null;
+        }
+        if (bm.first_set.on and bm.first_set.count <= BYTES_MAX) {
+            var i = from;
+            // bounded: i advances strictly each iteration
+            while (bm.first_set.find(hay[0..limit], i)) |at| {
+                const h = pair_hash(hay[at], hay[at + 1], bm.ignore_case);
+                if (((bm.pair_bits[h >> 6] >> @as(u6, @truncate(h))) & 1) != 0) {
+                    if (bm.match_bucket(hay, at, h & 255)) return at;
+                }
+                i = at + 1;
+            }
+            return null;
+        }
+        if (bm.ignore_case) {
+            for (from..limit) |at| {
+                const h = pair_hash(hay[at], hay[at + 1], true);
+                if (((bm.pair_bits[h >> 6] >> @as(u6, @truncate(h))) & 1) == 0) continue;
+                if (bm.match_bucket(hay, at, h & 255)) return at;
+            }
+        } else {
+            for (from..limit) |at| {
+                const h = pair_hash(hay[at], hay[at + 1], false);
+                if (((bm.pair_bits[h >> 6] >> @as(u6, @truncate(h))) & 1) == 0) continue;
+                if (bm.match_bucket(hay, at, h & 255)) return at;
+            }
+        }
+        return null;
+    }
+
+    inline fn match_bucket(bm: *const BigMulti, hay: []const u8, at: usize, bucket: usize) bool {
+        const start = bm.bucket_start[bucket];
+        const end = bm.bucket_start[bucket + 1];
+        for (bm.needles[start..end]) |needle| {
+            if (at + needle.len <= hay.len) {
+                const matched = if (bm.ignore_case)
+                    std.ascii.eqlIgnoreCase(hay[at .. at + needle.len], needle)
+                else
+                    std.mem.eql(u8, hay[at .. at + needle.len], needle);
+                if (matched) return true;
+            }
+        }
+        return false;
+    }
+};
+
+/// SIMD multi-literal prefilter for up to `LITERALS_MAX` inline needles (zero alloc) or up to
+/// `BIG_LITERALS_MAX` needles via `init_alloc` (2-byte bloom + CSR buckets).
 pub const MultiLiteral = struct {
     enabled: bool = false,
     ignore_case: bool = false,
@@ -201,8 +345,9 @@ pub const MultiLiteral = struct {
     needles: [LITERALS_MAX][]const u8 = @splat(""),
     first_set: ByteSet = .{},
     by_first: [256]u16 = @splat(0),
+    big: []const BigMulti = &.{},
 
-    /// Builds a `MultiLiteral` over `literals`. Caller retains ownership of the slice bytes.
+    /// Builds a zero-alloc `MultiLiteral` for up to `LITERALS_MAX` needles.
     pub fn init(literals: []const []const u8, ignore_case: bool) MultiLiteral {
         if (literals.len == 0 or literals.len > LITERALS_MAX) return .{};
         var ml: MultiLiteral = .{
@@ -235,9 +380,27 @@ pub const MultiLiteral = struct {
         return ml;
     }
 
+    /// Builds a `MultiLiteral` for up to `BIG_LITERALS_MAX` needles (inline for `<= LITERALS_MAX`).
+    pub fn init_alloc(
+        arena: std.mem.Allocator,
+        literals: []const []const u8,
+        ignore_case: bool,
+    ) std.mem.Allocator.Error!MultiLiteral {
+        if (literals.len == 0 or literals.len > BIG_LITERALS_MAX) return .{};
+        if (literals.len <= LITERALS_MAX) return init(literals, ignore_case);
+        const bm = (try BigMulti.init(arena, literals, ignore_case)) orelse return .{};
+        return .{
+            .enabled = true,
+            .ignore_case = ignore_case,
+            .min_len = bm[0].min_len,
+            .big = bm,
+        };
+    }
+
     /// Returns the leftmost index `>= from` in `hay` where any needle matches, or `null`.
     pub fn find(ml: *const MultiLiteral, hay: []const u8, from: usize) ?usize {
         if (!ml.enabled or hay.len < ml.min_len) return null;
+        if (ml.big.len == 1) return ml.big[0].find(hay, from);
         const limit = hay.len - ml.min_len + 1;
         if (from >= limit) return null;
         var i = from;
@@ -322,4 +485,51 @@ test "prefilter: MultiLiteral finds leftmost needle in exact and ignore-case mod
     try testing.expectEqual(@as(?usize, 29), ml_ci.find(s2, 20));
     try testing.expect(ml_ci.contains_any(s2));
     try testing.expect(!ml_ci.contains_any("no matches anywhere here at all 1234567890"));
+}
+test "prefilter: BigMulti matches scalar reference across 64 needles on seeded random input" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var needles: [64][]const u8 = undefined;
+    for (0..64) |i| {
+        needles[i] = try std.fmt.allocPrint(arena, "sym_{c}_{d:0>2}", .{ @as(u8, 'a' + @as(u8, @intCast(i % 26))), i });
+    }
+    const ml_exact = try MultiLiteral.init_alloc(arena, &needles, false);
+    const ml_ci = try MultiLiteral.init_alloc(arena, &needles, true);
+    try testing.expect(ml_exact.enabled and ml_exact.big.len == 1);
+    try testing.expect(ml_ci.enabled and ml_ci.big.len == 1);
+
+    var prng: std.Random.DefaultPrng = .init(0x51a7_cafe);
+    const rng = prng.random();
+    var hay_buf: std.ArrayList(u8) = .empty;
+    for (0..400) |_| try hay_buf.append(arena, 'a' + rng.intRangeLessThan(u8, 0, 26));
+    try hay_buf.appendSlice(arena, " SYM_Z_51 and sym_a_00 tail");
+    const hay = hay_buf.items;
+
+    for ([_]struct { ml: MultiLiteral, ic: bool }{
+        .{ .ml = ml_exact, .ic = false },
+        .{ .ml = ml_ci, .ic = true },
+    }) |case| {
+        var from: usize = 0;
+        while (from <= hay.len) : (from += 1) {
+            var expected: ?usize = null;
+            for (from..hay.len) |pos| {
+                for (&needles) |n| {
+                    if (pos + n.len <= hay.len) {
+                        const hit = if (case.ic)
+                            std.ascii.eqlIgnoreCase(hay[pos .. pos + n.len], n)
+                        else
+                            std.mem.eql(u8, hay[pos .. pos + n.len], n);
+                        if (hit) {
+                            expected = pos;
+                            break;
+                        }
+                    }
+                }
+                if (expected != null) break;
+            }
+            try testing.expectEqual(expected, case.ml.find(hay, from));
+        }
+    }
 }
