@@ -3049,6 +3049,8 @@ const LITERALS_MAX: u32 = 16;
 const RegexMatcher = struct {
     pattern: []const u8,
     prefilter: []const u8 = "",
+    alt_exact: regex.prefilter.MultiLiteral = .{},
+    alt_ci: regex.prefilter.MultiLiteral = .{},
 };
 
 /// How a content search matches a line: literal, word-bounded literal, alternatives, or regex.
@@ -3084,8 +3086,12 @@ const Matcher = union(enum) {
                 }
                 return false;
             },
-            .regex => |r| return r.prefilter.len == 0 or
-                find_literal(bytes, r.prefilter, ignore_case) != null,
+            .regex => |r| {
+                if (r.prefilter.len > 0) return find_literal(bytes, r.prefilter, ignore_case) != null;
+                const alt = if (ignore_case) &r.alt_ci else &r.alt_exact;
+                if (alt.enabled) return alt.contains_any(bytes);
+                return true;
+            },
         }
     }
 };
@@ -3238,14 +3244,18 @@ fn required_literal_of(pattern: []const u8) []const u8 {
             run_len = 0;
             if (i + 1 < pattern.len) {
                 const next = pattern[i + 1];
-                if (next == 'x' or next == 'u') {
+                if (next == 'x' or next == 'u' or next == 'p' or next == 'P') {
                     if (i + 2 < pattern.len and pattern[i + 2] == '{') {
                         if (std.mem.findScalarPos(u8, pattern, i + 3, '}')) |close| {
                             i = close + 1;
                             continue;
                         }
                     } else {
-                        const width: usize = if (next == 'x') 4 else 6;
+                        const width: usize = switch (next) {
+                            'x' => 4,
+                            'u' => 6,
+                            else => 3, // \pL / \PL single-letter property
+                        };
                         i = @min(i + width, pattern.len);
                         continue;
                     }
@@ -3319,10 +3329,89 @@ fn required_literal_of(pattern: []const u8) []const u8 {
     return best;
 }
 
-fn regex_matcher(pattern: []const u8) Matcher {
-    return .{ .regex = .{ .pattern = pattern, .prefilter = required_literal_of(pattern) } };
+/// Extracts required literals for each top-level alternation branch when `pattern` has no
+/// single shared required literal (e.g. `fn foo\(|fn bar\(` -> `{"fn foo", "fn bar"}`).
+/// Soundness invariant: every line matching `pattern` MUST contain at least one returned slice.
+fn required_alternatives_of(
+    pattern: []const u8,
+    out: *[regex.prefilter.LITERALS_MAX][]const u8,
+) usize {
+    if (std.mem.find(u8, pattern, "(?") != null) return 0;
+    var count: usize = 0;
+    var start: usize = 0;
+    var paren_depth: u32 = 0;
+    var in_class = false;
+    var i: usize = 0;
+    var saw_bar = false;
+    while (i < pattern.len) {
+        const b = pattern[i];
+        if (in_class) {
+            if (b == '\\' and i + 1 < pattern.len) {
+                i += 2;
+            } else if (b == '[' and i + 2 < pattern.len and pattern[i + 1] == ':') {
+                if (std.mem.find(u8, pattern[i + 2 ..], ":]")) |rel| {
+                    i += 2 + rel + 2;
+                } else i += 1;
+            } else {
+                if (b == ']') in_class = false;
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '\\' and i + 1 < pattern.len) {
+            i += 2;
+            continue;
+        }
+        if (b == '[') {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if (b == '(') {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (b == ')') {
+            if (paren_depth == 0) return 0;
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (b == '|' and paren_depth == 0) {
+            saw_bar = true;
+            if (count >= out.len) return 0;
+            const lit = required_literal_of(pattern[start..i]);
+            if (lit.len == 0) return 0;
+            out[count] = lit;
+            count += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (!saw_bar or paren_depth != 0 or in_class) return 0;
+    if (count >= out.len) return 0;
+    const last_lit = required_literal_of(pattern[start..]);
+    if (last_lit.len == 0) return 0;
+    out[count] = last_lit;
+    count += 1;
+    return if (count >= 2) count else 0;
 }
 
+fn regex_matcher(pattern: []const u8) Matcher {
+    const pre = required_literal_of(pattern);
+    if (pre.len > 0) return .{ .regex = .{ .pattern = pattern, .prefilter = pre } };
+    var alts: [regex.prefilter.LITERALS_MAX][]const u8 = undefined;
+    const n = required_alternatives_of(pattern, &alts);
+    if (n >= 2) {
+        return .{ .regex = .{
+            .pattern = pattern,
+            .alt_exact = regex.prefilter.MultiLiteral.init(alts[0..n], false),
+            .alt_ci = regex.prefilter.MultiLiteral.init(alts[0..n], true),
+        } };
+    }
+    return .{ .regex = .{ .pattern = pattern } };
+}
 fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.Error!Matcher {
     if (!use_regex) return .{ .literal = pattern };
     if (pattern.len > 4 and std.mem.startsWith(u8, pattern, "\\b") and
@@ -4999,6 +5088,16 @@ test "unified_grep: word-boundary fast path and regex prefilter" {
     try testing.expectEqualStrings("", required_literal_of("\\u{41}"));
     try testing.expectEqualStrings("fo", required_literal_of("foo{,3}"));
     try testing.expectEqualStrings("fo", required_literal_of("foo{+0,3}"));
+    try testing.expectEqualStrings("", required_literal_of("\\p{L}+"));
+    try testing.expectEqualStrings("", required_literal_of("\\P{Nd}+"));
+    try testing.expectEqualStrings("", required_literal_of("\\pL+"));
+    const alt_m = regex_matcher("fn foo\\(|struct Bar\\b|const Baz\\s*=");
+    try testing.expect(alt_m == .regex);
+    try testing.expectEqualStrings("", alt_m.regex.prefilter);
+    try testing.expect(alt_m.regex.alt_exact.enabled);
+    try testing.expect(alt_m.may_match("pub struct Bar { x: u32 }", false));
+    try testing.expect(!alt_m.may_match("unrelated line without any branch", false));
+    try testing.expect(alt_m.may_match("CONST BAZ = 1", true));
     try testing.expect(!pattern_has_capture_group("[]()]"));
     try testing.expect(pattern_has_capture_group("[[:alpha:]](a)"));
     const re_res = try execute(arena, &ctx, .{

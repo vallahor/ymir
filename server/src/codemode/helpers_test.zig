@@ -7433,3 +7433,53 @@ test "codemode helpers: wait_for job falls back to read_file for own spill in is
     try testing.expect(!blocked_res.failed);
     try testing.expectEqualStrings("false|true", blocked_res.text);
 }
+
+test "codemode regex payload features: unicode props, lookbehind, inline flags, (?x), dotall, re.*" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+
+    const res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\local words = re.find_all(
+        \\  "hello café naïve αλφα world 123 résumé",
+        \\  [=r[(?<word>[\p{L}\p{N}_]*(?=\P{ASCII})\p{L}[\p{L}\p{N}_]*)]=r]
+        \\):map("word")
+        \\-- 2. Variable-length lookbehind + mid-pattern (?i)...(?-i) + (?!REDACTED)
+        \\local kvs = re.find_all(
+        \\  "API_TOKEN=abc123 Secret=REDACTED my_secret=xyz9",
+        \\  [=r[(?<=\b\w{0,8})(?i)(?<key>token|secret)(?-i)=(?!REDACTED)(?<val>\S+)]=r]
+        \\):map(function(m) return m.key .. ":" .. m.val end)
+        \\-- 3. re.match multiple returns + re.gsub %2, %1 (2 return values)
+        \\local maj, min, pat = re.match("v12.34.56-beta", [=r[^v(\d+)\.(\d+)\.(\d+)]=r])
+        \\local swapped, n = re.gsub("swap(a, b) swap(x, y)", [=r[\bswap\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*\)]=r], "swap(%2, %1)")
+        \\-- 4. :where{col={match=...}} POSIX [[:xdigit:]] + re.* default dotall vs (?-s)
+        \\local rows = { {path="src/ab12.zig"}, {path="src/main.zig"}, {path="src/f00d_ok.zig"} }
+        \\local hex = rows:where{path={match=[=r[(?:^|[/_.-])[[:xdigit:]]{2,4}(?:[/_.-]|$)]=r]}}:map("path")
+        \\local c_on = re.find_all("a\nb", [=r[a.b]=r])
+        \\local c_off = re.find_all("a\nb", [=r[(?-s)a.b]=r])
+        \\local block = re.find_all("x /* one\ntwo */ y /* three */", [=r[(?s)/\*.*?\*/]=r])
+        \\-- 5. (?x) with # comments + named groups + literal contains
+        \\local dates = re.find_all("d1=2026-12-20 d2=2025-01-05", [=r[(?x)
+        \\  (?<y>\d{4}) - # year
+        \\  (?<m>\d{2}) - # month
+        \\  (?<d>\d{2})   # day
+        \\]=r]):map(function(d) return d.y .. "/" .. d.m .. "/" .. d.d end)
+        \\local lit = ("foo [a-z] bar"):contains("[a-z]")
+        \\return words:join(",") .. "|" .. kvs:join(",") .. "|" .. maj .. "." .. min .. "." .. pat .. "|" ..
+        \\  swapped .. "#" .. n .. "|" .. hex:join(",") .. "|" .. #c_on .. ":" .. #c_off .. ":" .. #block .. "|" ..
+        \\  dates:join(",") .. "|" .. lit
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("regex payload test err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings(
+        "café,naïve,αλφα,résumé|TOKEN:abc123,secret:xyz9|12.34.56|swap(b, a) swap(y, x)#2|src/ab12.zig,src/f00d_ok.zig|1:0:2|2026/12/20,2025/01/05|true",
+        res.text,
+    );
+}

@@ -10,7 +10,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const match = @import("match.zig");
 const pike = @import("pike.zig");
-
+pub const prefilter = pike.prefilter;
 pub const PATTERN_MAX = 4096; // REGEX_PATTERN_MAX
 pub const DEPTH_MAX = 64; // REGEX_DEPTH_MAX: group nesting
 pub const RUN_CELLS = 32 << 20; // REGEX_RUN_CELLS
@@ -110,6 +110,7 @@ pub const Matcher = struct {
         var flags: pike.Flags = .{
             .hash_comments = options.hash_comments,
             .dotall = options.dotall,
+            .no_capture = true,
         };
         var multiline = false;
         split.apply(&flags, &multiline);

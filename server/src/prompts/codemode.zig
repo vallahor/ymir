@@ -463,7 +463,7 @@ const GREP_LINE =
     "- grep{pattern, path?, glob?, regex?=true, extract?, multiline?, kinds?={\"code\"|\"comment\"|" ++
     "\"string\"}, context?, body?} -> #ref:Collection of {path,line,col?,text,match,cap1?,captures?,end_line?,<named>?}: " ++
     "text/regex/strings/comments/logs (use symbols{} for code). pattern=\"re\"|{\"a\",\"b\"} (RE2+lookaround+(?<k>...)->row.k, never Lua %w; " ++
-    "regex=false literal); extract=true (all matches/line); multiline=true (auto on (?s)/\\n); " ++
+    "regex=false literal); extract=true (1 row/match, sets row.match+row.<k>); multiline=true (auto on (?s)/\\n); " ++
     "body=true returns enclosing defs with N#tag.\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
@@ -483,13 +483,21 @@ pub const VERIFY_RECIPE_CHECK =
     "- Verify: check{paths={p}} (or e:check()) in the same script after editing\n";
 pub const VERIFY_RECIPE_TESTS =
     "- Verify: 1 tests{packages=...} call in the same script as the final edit (if ok=true, stop)\n";
-/// Lua & pattern notes of both cores (full regex syntax lives in help{load="regex"}).
+/// Lua & regex notes of both cores (syntax + re.* contract inline; extra recipes in help{load="regex"}).
 const LUA_LINE =
     "Lua: ?-fields or absent cols can be nil -> (r.exit or \"-\"); text/rows/items/lines are never nil. " ++
     "skill{load=\"name\"} -> str. s:trim/replace/starts_with/ends_with/contains; json.encode(v), json.decode(s) (wrap in try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
-    "Patterns (RE2 in grep{}, :where{match=}, re.*; never Lua %w): re.match(s,pat)->str|c1,c2|nil (multiple returns, NOT a table); " ++
-    "re.find(s,pat)->s,e,c1,...|nil; re.find_all(s,pat)->list (0 groups: match, 1 group: cap1, >=2/named: table); " ++
-    "re.gsub(s,pat,repl) (full regex: help{load=\"regex\"}).\n";
+    "Regex (linear-time RE2+extensions; unanchored search in grep{}, symbols{match=}, :where{col={match=...}}, bulk regex edit, re.*; write in [=r[...]=r], never Lua %w):\n" ++
+    "  Syntax: \\d \\D \\w \\W \\s \\S \\b \\B (ASCII; . = 1 UTF-8 cp, or 1 byte in b mode; in re.* . matches \\n by default -- use (?-s) or [^\\n], grep{} defaults . != \\n) \\A \\z \\xHH \\u{H+} [[:alpha:]]..[[:xdigit:]] [[:^...:]] " ++
+    "\\p{...}/\\P{...}/\\pL (also in [...]/[^...]; no [a&&b], use lookahead e.g. (?=\\P{ASCII})\\p{L}; cats L/Lu/Ll/N/Nd/P/S/Z/M/C, props White_Space/Hex_Digit/ASCII/Any, scripts Latin/Greek/Cyrillic/Arabic/Hebrew/Devanagari/Han/Hiragana/Katakana/Hangul/Common/Inherited, optional gc=/sc=); " ++
+    "(?:...) (?<k>...) (?P<k>...) (?=...) (?!...) (?<=...) (?<!...) (variable-length lookbehind OK) *? +? ?? {n,m} {n,m}?; " ++
+    "flags (?i)(?m)(?s)(?x) inline (group-scoped; (?-i) resets) or (?i:...); leading (?b)=byte mode; re.* also takes flags=\"imsxb\" (grep/bulk-edit use inline flags; in x, whitespace & # comments ignored outside [...], escape \\ /\\#). " ++
+    "Limits (throws): no backrefs (\\1..\\9); max 9 capture groups (named count).\n" ++
+    "  re.*: re.match(s,pat,init?,flags?)->str|c1,c2|nil (unanchored search; multiple returns, NOT a table; ^ anchors to string start); " ++
+    "re.find(s,pat,init?,flags?)->s,e,c1,...|nil (1-based inclusive byte offsets); " ++
+    "re.find_all(s,pat,flags?)->list (0 groups: match str, 1 unnamed: cap1 str, >=2/named: table {[1..N], <k>=...}, nil if unmatched); " ++
+    "re.gsub(s,pat,repl,n?,flags?)->str,count (2 values: wrap (re.gsub(...)) in tables; repl: %0-%9/%% str, table, or fn; bulk regex edit uses $1..$9/$$); " ++
+    "re.gmatch(s,pat,flags?)->iter (recipes: help{load=\"regex\"}; string.* uses Lua % patterns; literal: s:contains(sub), s:find(sub,1,true), s:replace(a,b), grep{regex=false}).\n";
 /// The query sources shared by both cores (all return #ref:Collection).
 const CORE_QUERY =
     "- files{path?, glob?, depth?} -> #ref:Collection of {path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs).\n" ++
@@ -584,9 +592,7 @@ pub const DIRECT_CORE_EDIT =
     "- edit: positional OR bulk (never mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written}:\n" ++
     "  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, " ++
     "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; seen=true uses plain int lines).\n" ++
-    "  bulk: edit{path|glob|qid, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1/$2 captures) | " ++
-    "steps={{find,with,regex?,kinds?}|{insert,after?|before?,last?,unless?}|{delete}} " ++
-    "(or chain r:edit{...} / refs:rename(\"new\", {max_files=30})).\n" ++
+    "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags) | " ++
     "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(argv list; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++

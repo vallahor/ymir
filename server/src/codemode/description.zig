@@ -885,14 +885,16 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "- Collection query: return { big = files{") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Waits (never poll;") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "re.find_all(s,pat)->list") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "re.find_all(s,pat,flags?)->list") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":or_else(fb|fn)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "json=true -> {path,data,json,content,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":rename(new,") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":slice(first, last)") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":agg(group?=") != null);
     try testing.expect(std.mem.find(u8, main_desc, ", workflow") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat)->str|c1,c2|nil") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat,init?,flags?)->str|c1,c2|nil") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "\\p{...}/\\P{...}/\\pL") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "variable-length lookbehind OK") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":each") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":reduce") != null);
     try testing.expect(std.mem.find(u8, main_desc, "store(k,v)/load(k)") != null);

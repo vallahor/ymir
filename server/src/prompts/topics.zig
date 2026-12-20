@@ -794,20 +794,23 @@ pub fn card(topic: Topic) Card {
         .regex => .{
             .topic = .regex,
             .title = "Regex (re.*) vs Lua % patterns",
-            .summary = "RE2-like regex (+ lookaround, (?s), named groups, POSIX, hex), re.*, and Lua % patterns.",
+            .summary = "RE2-like regex (+ lookaround, Unicode \\p{...}, named groups, POSIX, hex), re.*, and Lua % patterns.",
             .body =
-            \\Regex (RE2-like + extensions, write in [=[...]=] or [=tag[...]=tag]):
-            \\  Used by: grep{}, filter({match=...}), and re.*.
-            \\  Syntax: \d \w \s \b \B \A \z \xHH \u{H+} [[:alpha:]]..[[:xdigit:]]
-            \\    (?:...) (?<name>...) (?P<name>...) (?i:...) (?-i:...) (?=...) (?!...) (?<=...) (?<!...)
-            \\    *? +? ?? {n,m}; # is literal (comment only with x flag in re.*).
-            \\  Flags: leading (?i)(?m)(?s)(?x)(?ims)(?-s) or flags="imsx" (b=bytes); scoped (?i:...).
-            \\  Unsupported (throws): backrefs (\1..\9); max 9 capture groups.
+            \\Regex (linear-time RE2 + extensions; unanchored search; write in [=[...]=] or [=r[...]=r]):
+            \\  Used by: grep{}, symbols{match=...}, :where{col={match=...}}, edit{regex=true}, and re.*.
+            \\  Syntax: \d \D \w \W \s \S \b \B (ASCII; . = 1 UTF-8 cp, or 1 byte in b mode; in re.* . matches \n by default -- use (?-s) or [^\n], grep{} defaults . != \n) \A \z \xHH \u{H+} [[:alpha:]]..[[:xdigit:]] [[:^...:]]
+            \\    \p{...} \P{...} \pL \PL (also inside [...]/[^...]; no [a&&b], use lookahead e.g. (?=\P{ASCII})\p{L}):
+            \\    cats L/Lu/Ll/Lt/Lm/Lo/LC/N/Nd/Nl/No/P/S/Z/M/C, props White_Space/Hex_Digit/ASCII_Hex_Digit/ASCII/Any,
+            \\    scripts Latin/Greek/Cyrillic/Arabic/Hebrew/Devanagari/Han/Hiragana/Katakana/Hangul/Common/Inherited (optional gc=/sc=/Script=).
+            \\    (?:...) (?<name>...) (?P<name>...) (?i:...) (?-i:...) (?=...) (?!...) (?<=...) (?<!...) (variable-length lookbehind OK)
+            \\    *? +? ?? {n,m} {n,m}?; # is literal unless x flag (in x, whitespace & # comments ignored outside [...]; escape \ / \#).
+            \\  Flags: (?i)(?m)(?s)(?x) inline (group-scoped; (?-i) resets) or (?i:...); leading (?b)=byte mode; re.* also takes flags="imsxb" (grep/edit use inline flags).
+            \\  Unsupported (throws): backrefs (\1..\9); max 9 capture groups (named groups count).
             \\re.* functions:
-            \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive; ^ anchors to string start, not init)
-            \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil (^ anchors to string start, not init)
-            \\  - re.find_all(s, pat, flags?) -> list (0 groups: match; 1 unnamed: cap1; >=2 or named: table)
-            \\  - re.gsub(s, pat, repl, n?, flags?) -> str, count (repl: %0-%9 str, table, or fn)
+            \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive byte offsets; unanchored; ^ anchors to string start)
+            \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil (unanchored search; multiple returns, NOT a table; ^ anchors to string start)
+            \\  - re.find_all(s, pat, flags?) -> list (0 groups: match str; 1 unnamed: cap1 str; >=2 or named: table {[1..N], <name>=...}, nil if unmatched)
+            \\  - re.gsub(s, pat, repl, n?, flags?) -> str, count (2 values: wrap (re.gsub(...)) in tables; repl: %0-%9/%% str, table, or fn; edit{regex=true} uses $1..$9/$$)
             \\  - re.gmatch(s, pat, flags?) -> iterator
             \\Lua % patterns (NOT regex):
             \\  Used by: string.find/match/gmatch/gsub and count(str, pat).

@@ -333,16 +333,17 @@ fn append_structured_regex(
     depth: u32,
 ) Allocator.Error!void {
     const atoms = [_][]const u8{
-        "a",     "b",        "c",           "A",            "1",
-        "\n",    " ",
+        "a",          "b",         "c",           "A",            "1",
+        "\n",         " ",
         "é",
-        "k",     "\u{212A}", "s",           "\u{017F}",     ".",
-        "^",     "$",        "\\A",         "\\z",          "\\b",
-        "\\B",   "\\d",      "\\w",         "\\s",          "\\D",
-        "\\W",   "\\S",      "\\x41",       "\\u{00e9}",    "\\xff",
-        "[a-c]", "[^a]",     "[[:digit:]]", "[[:^alpha:]]", ".*$",
-        ".+$",   "(?i)",     "(?-i)",       "(?m)",         "(?-m)",
-        "(?s)",  "(?-s)",
+        "k",          "\u{212A}",  "s",           "\u{017F}",     ".",
+        "^",          "$",         "\\A",         "\\z",          "\\b",
+        "\\B",        "\\d",       "\\w",         "\\s",          "\\D",
+        "\\W",        "\\S",       "\\x41",       "\\u{00e9}",    "\\xff",
+        "[a-c]",      "[^a]",      "[[:digit:]]", "[[:^alpha:]]", ".*$",
+        ".+$",        "(?i)",      "(?-i)",       "(?m)",         "(?-m)",
+        "(?s)",       "(?-s)",     "\\p{L}",      "\\P{Nd}",      "\\p{Greek}",
+        "\\p{ASCII}", "[\\p{L}_]", "foo",         "bar",          "baz",
     };
     const quants = [_][]const u8{
         "", "", "", "*", "+", "?", "*?", "+?", "??", "{1,2}", "{0,2}?", "{2}", "{1,}",
@@ -397,10 +398,13 @@ fn fuzz_regex_structured_one(_: void, smith: *Smith) anyerror!void {
     if (pattern.len == 0 or pattern.len > PATTERN_MAX) return;
 
     const subj_pieces = [_][]const u8{
-        "a", "b",        "c", "A",        "B",    "1",    " ", "\n", "ab", "abc", "axc",
+        "a",   "b",        "c",   "A",        "B",    "1",    " ", "\n", "ab", "abc", "axc",
+        "foo", "bar",      "baz",
         "é",
         "É",
-        "k", "\u{212A}", "s", "\u{017F}", "\xff", "\x80",
+        "α",
+        "漢",
+        "k",   "\u{212A}", "s",   "\u{017F}", "\xff", "\x80",
     };
     var txt_list: std.ArrayList(u8) = .empty;
     defer txt_list.deinit(gpa);
@@ -455,7 +459,33 @@ fn fuzz_regex_structured_one(_: void, smith: *Smith) anyerror!void {
         if (r_raw.matched) {
             try testing.expectEqualSlices(i64, &r_raw.saved, &r_fast.saved);
         }
+        if (pos == 0) {
+            if (prog_opt.one_pass) |*op| {
+                if (pike.onepass.run(op, prog_opt.no_capture, text)) |r_op| {
+                    try testing.expectEqual(r_plain.matched, r_op.matched);
+                    if (r_plain.matched) {
+                        try testing.expectEqualSlices(i64, &r_plain.saved, &r_op.saved);
+                    }
+                }
+            }
+        }
     }
+    // Also verify no_capture program agrees on match boolean at pos = 0.
+    var arena_nc: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_nc.deinit();
+    var nc_flags = flags;
+    nc_flags.no_capture = true;
+    if (pike.create(arena_nc.allocator(), pattern, nc_flags)) |prog_nc| {
+        if (pike.Machine.init(gpa, &prog_nc, run_budget)) |m_nc_val| {
+            var m_nc = m_nc_val;
+            defer m_nc.deinit(gpa);
+            if (pike.run(gpa, &m_nc, &prog_nc, text, 0, flags.unicode)) |r_nc| {
+                if (pike.run_plain(gpa, &m_plain, &prog_opt, text, 0, flags.unicode)) |r_p0| {
+                    try testing.expectEqual(r_p0.matched, r_nc.matched);
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    } else |_| {}
 }
 
 fn fuzz_combined_one(_: void, smith: *Smith) anyerror!void {

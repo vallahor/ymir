@@ -344,14 +344,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "the field. lesson{id=N, ...} updates the fields given; lesson{id=N, verified=true} " ++
         "stamps HEAD." },
 
-    .{ "re", "re.find(s, re, init?, flags?) -> start, end, captures... | nil; re.match -> " ++
-        "captures | nil; re.find_all(s, re, flags?) -> list (string per match/1st group, or " ++
-        "table of groups when >=2 or named (?<k>...)); re.gmatch(s, re, flags?) -> iterator; " ++
-        "re.gsub(s, re, repl, n?, flags?) -> string, count (repl: string with %0-%9, table or " ++
-        "function). Regex: \\d \\w \\s \\b \\B \\A \\z \\xHH \\u{H+} [[:alpha:]] . [a-z] (...) " ++
-        "(?:...) (?<k>...) (?P<k>...) (?i:...) (?=...) (?!...) (?<=...) (?<!...) * + ? {n,m} " ++
-        "*? | ^ $; no backreferences; at most 9 groups. flags: i, m, s (dotall), x, b. " ++
-        "string.find/match/gmatch/gsub: Lua patterns." },
+    .{ "re", "re.find(s, re, init?, flags?) -> start, end, captures... | nil (byte offsets); re.match -> " ++
+        "match | captures | nil (unanchored); re.find_all(s, re, flags?) -> list (string per match/1st group, or " ++
+        "table {[1..N], <k>=...} when >=2 or named (?<k>...)); re.gmatch(s, re, flags?) -> iterator; " ++
+        "re.gsub(s, re, repl, n?, flags?) -> string, count (repl: %0-%9/%% str, table or fn). " ++
+        "Regex (linear-time): \\d \\D \\w \\W \\s \\S \\b \\B (ASCII) \\A \\z \\xHH \\u{H+} [[:alpha:]]..[[:xdigit:]] [[:^...:]] " ++
+        "\\p{...}/\\P{...}/\\pL (also in [...]); (?:...) (?<k>...) (?P<k>...) (?i:...) (?=...) (?!...) (?<=...) (?<!...) " ++
+        "(variable-length lookbehind OK) * + ? *? +? ?? {n,m} {n,m}? | ^ $; no backrefs; max 9 groups (named count). " ++
+        "flags: i, m, s (dotall: default ON in re.*, OFF in grep{}), x, b (leading/flags= byte mode). " ++
+        "string.find/match/gmatch/gsub: Lua % patterns." },
     .{ "fmt", "fmt(format, ...) -> string; string.format is the same: %s %d %i %f %g %e %x %X %o " ++
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
     .{ "where", "where(list|str, pred:table|string|function) -> Collection|list: filters items (or lines) matching {k=v|op}, bare {op=v}, truthy \"key\", or fn(item, i); pushes down on files/symbols/grep/db. Pure; nil gives {}." },

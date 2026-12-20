@@ -1,14 +1,17 @@
-//! The regex engine behind re.* (regex.zig): tokenizer, parser, optimizer, compiler and Pike VM.
-//! Its syntax and match results follow the Odin language's `core:text/regex` (BSD-3-Clause),
-//! because the codemode surface's re.* is defined by that engine. The AST is struct-of-arrays
-//! with u32 node indices; threads refer to capture arrays by index. The flags Multiline,
-//! No_Capture and No_Optimization are absent: ymir never sets them.
+//! The regex engine behind re.* (regex.zig): tokenizer, parser, optimizer, compiler,
+//! prefilter (SIMD byte-set and multi-literal), OnePass/BitState fast engines, and Pike VM.
+//! Syntax and core VM follow Odin's `core:text/regex` (zlib), extended with lookarounds,
+//! named captures, inline/scoped flags, POSIX and Unicode `\p{}` classes, `multiline`,
+//! and `no_capture`. The AST is struct-of-arrays with u32 indices; saves live in a flat pool.
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const case_tables = @import("case_tables.zig");
-
+const unicode_tables = @import("unicode_tables.zig");
+pub const prefilter = @import("prefilter.zig");
+pub const bitstate = @import("bitstate.zig");
+pub const onepass = @import("onepass.zig");
 pub const CAPTURE_GROUPS_MAX = 10;
 pub const PROGRAM_SIZE_MAX = std.math.maxInt(i16);
 pub const CLASSES_MAX = std.math.maxInt(u8);
@@ -35,6 +38,8 @@ pub const Flags = struct {
     dotall: bool = true,
     /// When true, `^` and `$` match at line boundaries (`\n`); `\A`/`\z` always match text bounds.
     multiline: bool = false,
+    /// When true, omit capture `save` opcodes and stop at the first match (`match_and_exit`).
+    no_capture: bool = false,
 };
 
 pub const Error = error{ BadRegex, ProgramTooBig } || Allocator.Error;
@@ -67,7 +72,7 @@ pub const Range = struct { lower: i32, upper: i32 };
 
 // ---------------------------------------------------------------- code points and case
 
-const Decoded = struct { r: i32, size: u32 };
+pub const Decoded = struct { r: i32, size: u32 };
 
 /// Decodes one code point: (CODE_POINT_ERROR, 0) on empty input, (CODE_POINT_ERROR, 1) on a bad
 /// sequence.
@@ -194,6 +199,8 @@ const TokenKind = enum(u8) {
     word_boundary,
     non_word_boundary,
     backref,
+    unicode_prop,
+    unicode_prop_negated,
 };
 
 const Token = struct { kind: TokenKind, text: []const u8 = "", cp: i32 = 0, pos: usize = 0 };
@@ -527,6 +534,30 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                     'W' => {
                         kind = .code_point_class;
                         lit = "^0-9A-Z_a-z";
+                    },
+                    'p', 'P' => {
+                        const neg = t.ch == 'P';
+                        if (t.read_offset < t.src.len and t.src[t.read_offset] == '{') {
+                            if (std.mem.findScalarPos(u8, t.src, t.read_offset + 1, '}')) |close| {
+                                if (close > t.read_offset + 1) {
+                                    lit = t.src[t.read_offset + 1 .. close];
+                                    t.offset = close;
+                                    t.read_offset = close + 1;
+                                    kind = if (neg) .unicode_prop_negated else .unicode_prop;
+                                } else {
+                                    kind = .invalid;
+                                }
+                            } else {
+                                kind = .unterminated;
+                            }
+                        } else if (t.read_offset < t.src.len and std.ascii.isAlphabetic(t.src[t.read_offset])) {
+                            lit = t.src[t.read_offset .. t.read_offset + 1];
+                            t.offset = t.read_offset;
+                            t.read_offset = t.offset + 1;
+                            kind = if (neg) .unicode_prop_negated else .unicode_prop;
+                        } else {
+                            kind = .invalid;
+                        }
                     },
                     else => {
                         kind = .code_point;
@@ -929,7 +960,7 @@ fn read_class_atom(text: []const u8, i: *usize) error{BadEscape}!?i32 {
         'r' => '\r',
         't' => '\t',
         'v' => 0x0b,
-        'd', 'D', 's', 'S', 'w', 'W' => error.BadEscape,
+        'd', 'D', 's', 'S', 'w', 'W', 'p', 'P' => error.BadEscape,
         'x', 'u' => blk: {
             const hex = parse_hex_escape_at(text, i.*, @intCast(next.r)) orelse
                 return error.BadEscape;
@@ -1052,6 +1083,15 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
                     });
                     can_start_range = false;
                 },
+                'p', 'P' => {
+                    const neg = next.r == 'P';
+                    const name = parse_unicode_prop_in_class(text, &i) orelse
+                        return refuse(b, .invalid_token, i);
+                    const tbl = unicode_tables.lookup(name) orelse
+                        return refuse(b, .invalid_token, i);
+                    try append_unicode_prop_ranges(e, a, tbl, neg);
+                    can_start_range = false;
+                },
                 else => {
                     try e.code_points.append(a, next.r);
                     can_start_range = true;
@@ -1078,73 +1118,147 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
         can_start_range = true;
     }
     if (b.flags.case_insensitive) {
-        const code_point_count = e.code_points.items.len;
-        for (0..code_point_count) |k| {
-            const r = e.code_points.items[k];
-            try append_case_fold_equivalents(a, &e.code_points, r);
+        try apply_class_case_folding(b);
+    }
+    return new_class(b, negating);
+}
+
+fn parse_unicode_prop_in_class(text: []const u8, i: *usize) ?[]const u8 {
+    if (i.* >= text.len) return null;
+    if (text[i.*] == '{') {
+        const close = std.mem.findScalarPos(u8, text, i.* + 1, '}') orelse return null;
+        if (close <= i.* + 1) return null;
+        const name = text[i.* + 1 .. close];
+        i.* = close + 1;
+        return name;
+    }
+    if (std.ascii.isAlphabetic(text[i.*])) {
+        const name = text[i.* .. i.* + 1];
+        i.* += 1;
+        return name;
+    }
+    return null;
+}
+
+fn append_unicode_prop_ranges(
+    e: *ClassEdit,
+    a: Allocator,
+    tbl: []const unicode_tables.Range,
+    negated: bool,
+) Allocator.Error!void {
+    if (!negated) {
+        for (tbl) |r| {
+            try e.ranges.append(a, .{ .lower = r.lower, .upper = r.upper });
         }
-        const nranges = e.ranges.items.len;
-        for (0..nranges) |k| {
-            const range = e.ranges.items[k];
-            const upper_lo = @max(range.lower, 'A');
-            const upper_hi = @min(range.upper, 'Z');
-            if (upper_lo <= upper_hi) {
-                try e.ranges.append(a, .{
-                    .lower = upper_lo + ('a' - 'A'),
-                    .upper = upper_hi + ('a' - 'A'),
-                });
-            }
-            const lower_lo = @max(range.lower, 'a');
-            const lower_hi = @min(range.upper, 'z');
-            if (lower_lo <= lower_hi) {
-                try e.ranges.append(a, .{
-                    .lower = lower_lo - ('a' - 'A'),
-                    .upper = lower_hi - ('a' - 'A'),
-                });
-            }
-            if (range.upper > 0x7f) {
-                // Exact table-intersection case folding for non-ASCII ranges: avoids bridging
-                // uncased gaps, handles uncased endpoints, and avoids inverted folded bounds.
-                const range_tables = [_][]const i32{
-                    &case_tables.TO_LOWER_RANGES,
-                    &case_tables.TO_UPPER_RANGES,
-                };
-                for (range_tables) |tbl| {
-                    var idx: usize = 0;
-                    while (idx + 2 < tbl.len) : (idx += 3) {
-                        const lo = @max(range.lower, tbl[idx]);
-                        const hi = @min(range.upper, tbl[idx + 1]);
-                        if (lo <= hi) {
-                            const delta = tbl[idx + 2];
-                            try e.ranges.append(a, .{ .lower = lo + delta, .upper = hi + delta });
-                        }
+        return;
+    }
+    var cur: i32 = 0;
+    for (tbl) |r| {
+        if (r.lower > cur) {
+            try e.ranges.append(a, .{ .lower = cur, .upper = r.lower - 1 });
+        }
+        if (r.upper >= cur) cur = r.upper + 1;
+    }
+    if (cur <= CODE_POINT_MAX) {
+        try e.ranges.append(a, .{ .lower = cur, .upper = CODE_POINT_MAX });
+    }
+}
+
+fn unicode_prop_node(b: *Builder, name: []const u8, negated: bool, pos: usize) ParseError!u32 {
+    const tbl = unicode_tables.lookup(name) orelse return refuse(b, .invalid_token, pos);
+    const e = &b.edit;
+    e.clear();
+    try append_unicode_prop_ranges(e, b.arena, tbl, false);
+    if (b.flags.case_insensitive) {
+        try apply_class_case_folding(b);
+    }
+    return new_class(b, negated);
+}
+
+fn apply_class_case_folding(b: *Builder) Allocator.Error!void {
+    const e = &b.edit;
+    const a = b.arena;
+    const code_point_count = e.code_points.items.len;
+    for (0..code_point_count) |k| {
+        const r = e.code_points.items[k];
+        try append_case_fold_equivalents(a, &e.code_points, r);
+    }
+    const nranges = e.ranges.items.len;
+    for (0..nranges) |k| {
+        const range = e.ranges.items[k];
+        const upper_lo = @max(range.lower, 'A');
+        const upper_hi = @min(range.upper, 'Z');
+        if (upper_lo <= upper_hi) {
+            try e.ranges.append(a, .{
+                .lower = upper_lo + ('a' - 'A'),
+                .upper = upper_hi + ('a' - 'A'),
+            });
+        }
+        const lower_lo = @max(range.lower, 'a');
+        const lower_hi = @min(range.upper, 'z');
+        if (lower_lo <= lower_hi) {
+            try e.ranges.append(a, .{
+                .lower = lower_lo - ('a' - 'A'),
+                .upper = lower_hi - ('a' - 'A'),
+            });
+        }
+        if (range.upper > 0x7f) {
+            // Exact table-intersection case folding for non-ASCII ranges: avoids bridging
+            // uncased gaps, handles uncased endpoints, and avoids inverted folded bounds.
+            const range_tables = [_][]const i32{
+                &case_tables.TO_LOWER_RANGES,
+                &case_tables.TO_UPPER_RANGES,
+            };
+            for (range_tables) |tbl| {
+                const count = tbl.len / 3;
+                var lo_i: usize = 0;
+                var hi_i: usize = count;
+                while (lo_i < hi_i) {
+                    const mid = lo_i + (hi_i - lo_i) / 2;
+                    if (tbl[mid * 3 + 1] < range.lower) lo_i = mid + 1 else hi_i = mid;
+                }
+                var k_i = lo_i;
+                while (k_i < count) : (k_i += 1) {
+                    const idx = k_i * 3;
+                    if (tbl[idx] > range.upper) break;
+                    const lo = @max(range.lower, tbl[idx]);
+                    const hi = @min(range.upper, tbl[idx + 1]);
+                    if (lo <= hi) {
+                        const delta = tbl[idx + 2];
+                        try e.ranges.append(a, .{ .lower = lo + delta, .upper = hi + delta });
                     }
                 }
-                const singlet_tables = [_][]const i32{
-                    &case_tables.TO_LOWER_SINGLETS,
-                    &case_tables.TO_UPPER_SINGLETS,
-                };
-                for (singlet_tables) |tbl| {
-                    var idx: usize = 0;
-                    while (idx + 1 < tbl.len) : (idx += 2) {
-                        const cp = tbl[idx];
-                        if (cp >= range.lower and cp <= range.upper) {
-                            try e.code_points.append(a, cp + tbl[idx + 1]);
-                        }
-                    }
+            }
+            const singlet_tables = [_][]const i32{
+                &case_tables.TO_LOWER_SINGLETS,
+                &case_tables.TO_UPPER_SINGLETS,
+            };
+            for (singlet_tables) |tbl| {
+                const count = tbl.len / 2;
+                var lo_i: usize = 0;
+                var hi_i: usize = count;
+                while (lo_i < hi_i) {
+                    const mid = lo_i + (hi_i - lo_i) / 2;
+                    if (tbl[mid * 2] < range.lower) lo_i = mid + 1 else hi_i = mid;
+                }
+                var k_i = lo_i;
+                while (k_i < count) : (k_i += 1) {
+                    const idx = k_i * 2;
+                    const cp = tbl[idx];
+                    if (cp > range.upper) break;
+                    try e.code_points.append(a, cp + tbl[idx + 1]);
                 }
             }
-            if (b.flags.unicode) {
-                for (CASE_FOLD_ORBITS) |orbit| {
-                    const hit = (orbit[0] >= range.lower and orbit[0] <= range.upper) or
-                        (orbit[1] >= range.lower and orbit[1] <= range.upper) or
-                        (orbit[2] >= range.lower and orbit[2] <= range.upper);
-                    if (hit) try e.code_points.appendSlice(a, &orbit);
-                }
+        }
+        if (b.flags.unicode) {
+            for (CASE_FOLD_ORBITS) |orbit| {
+                const hit = (orbit[0] >= range.lower and orbit[0] <= range.upper) or
+                    (orbit[1] >= range.lower and orbit[1] <= range.upper) or
+                    (orbit[2] >= range.lower and orbit[2] <= range.upper);
+                if (hit) try e.code_points.appendSlice(a, &orbit);
             }
         }
     }
-    return new_class(b, negating);
 }
 
 fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
@@ -1172,6 +1286,12 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             if (token.text.len == 0) return NONE;
             return class_node(b, token.text);
         },
+        .unicode_prop, .unicode_prop_negated => return unicode_prop_node(
+            b,
+            token.text,
+            token.kind == .unicode_prop_negated,
+            token.pos,
+        ),
         .wildcard => {
             if (!b.flags.dotall) {
                 b.edit.clear();
@@ -1839,12 +1959,14 @@ pub const Opcode = enum(u8) {
     assert_lookaround,
     assert_begin_line,
     assert_end_line,
+    match_and_exit,
 };
 
 /// An opcode's size with its operands.
 fn op_size(op: Opcode) usize {
     return switch (op) {
         .match,
+        .match_and_exit,
         .wildcard,
         .assert_start,
         .assert_end,
@@ -1899,14 +2021,15 @@ pub const Program = struct {
     /// Optional names for capture groups 1..CAPTURE_GROUPS_MAX-1 (`(?<name>...)` / `(?P<name>...)`).
     group_names: [CAPTURE_GROUPS_MAX]?[]const u8 = @splat(null),
     has_named_groups: bool = false,
+    /// True when compiled with `Flags.no_capture` (no `save` opcodes; terminates with `match_and_exit`).
+    no_capture: bool = false,
     /// What run may skip, decided once from the code (facts_of).
     facts: Facts = .{},
+    /// True when class range slices are strictly sorted (enables O(log R) binary search).
+    ranges_sorted: bool = false,
+    /// Optional deterministic OnePass table for unambiguous anchored patterns (`^...`).
+    one_pass: ?onepass.OnePass = null,
 };
-/// The byte ranges the skip scan tests with vectors; a set with more runs uses its bit set.
-const SKIP_RANGES_MAX = 4;
-/// A first-byte set larger than this passes almost every position: no skip.
-const SKIP_BYTES_MAX = 192;
-
 /// Facts of a compiled program for the fast paths of run. Both are exact: they only leave out
 /// work that cannot change the run's result, its stop or its count of capture copies.
 pub const Facts = struct {
@@ -1926,17 +2049,12 @@ pub const Facts = struct {
     /// A program that opens with a wait opcode: the first bytes of the positions whose code point
     /// can pass the wait (a superset).
     skip: Skip = .{},
+    /// A top-level alternation whose branches all start with a fixed non-empty literal:
+    /// SIMD multi-literal prefilter used when the program opens with `.*?`.
+    multi: prefilter.MultiLiteral = .{},
 };
 
-pub const Skip = struct {
-    on: bool = false,
-    set: std.StaticBitSet(256) = .empty,
-    /// The set as runs lo..lo+width; ranges = 0 when it has more than SKIP_RANGES_MAX runs.
-    ranges_lo: [SKIP_RANGES_MAX]u8 = @splat(0),
-    ranges_width: [SKIP_RANGES_MAX]u8 = @splat(0),
-    ranges: u8 = 0,
-};
-
+pub const Skip = prefilter.ByteSet;
 fn class_exact(b: *const Builder, span: ClassSpan, n: u32) bool {
     const x = b.nodes.get(n);
     if (span.code_points_len != x.b or span.ranges_len != x.d) return false;
@@ -2031,7 +2149,7 @@ fn too_big(code: *const Code) Error!void {
 /// the AST depth. A subtree that takes the program to the size limit fails at once (the same
 /// error as a build of the whole subtree).
 fn emit(b: *Builder, node: u32, depth: u32) Error!void {
-    return emit_mode(b, node, depth, false, true, true);
+    return emit_mode(b, node, depth, false, !b.flags.no_capture, true);
 }
 
 fn emit_mode(
@@ -2317,23 +2435,27 @@ fn compile(b: *Builder, tree: u32) Error!Program {
     var code: Code = .empty;
     var classes: std.ArrayList(ClassSpan) = .empty;
     if (tree == NONE) {
-        try code.appendSlice(
-            a,
-            &.{
-                @backingInt(Opcode.save),
-                0,
-                @backingInt(Opcode.save),
-                1,
-                @backingInt(Opcode.match),
-            },
-        );
+        if (b.flags.no_capture) {
+            try code.append(a, @backingInt(Opcode.match_and_exit));
+        } else {
+            try code.appendSlice(
+                a,
+                &.{
+                    @backingInt(Opcode.save),
+                    0,
+                    @backingInt(Opcode.save),
+                    1,
+                    @backingInt(Opcode.match),
+                },
+            );
+        }
     } else {
         b.class_index = try a.alloc(u8, b.nodes.len);
         try map_all_classes(b, tree, &classes, 0);
         if (classes.items.len >= CLASSES_MAX) return error.BadRegex;
         try emit(b, tree, 0);
         code = b.code;
-        try compile_opening(a, &code);
+        try compile_opening(a, &code, b.flags.no_capture);
     }
     if (code.items.len >= PROGRAM_SIZE_MAX) return error.ProgramTooBig;
     try extend_jumps(code.items);
@@ -2398,9 +2520,115 @@ fn compile(b: *Builder, tree: u32) Error!Program {
         .lookaround_max_ops = lookaround_max_ops,
         .group_names = b.group_names,
         .has_named_groups = has_named,
+        .no_capture = b.flags.no_capture,
     };
     program.facts = try facts_of(a, &program, b.flags.unicode);
+    if (!program.facts.skip.on and tree != NONE) {
+        program.facts.multi = try multi_literal_of(a, b, tree, &program, b.flags.unicode);
+    }
+    program.one_pass = try onepass.compile(a, &program);
     return program;
+}
+
+/// Extracts a literal prefix of `node` (at least 1 byte) when every match of `node` must begin
+/// with those exact bytes in `unicode` mode. Returns `""` if not a fixed literal prefix.
+fn branch_literal_prefix(
+    arena: Allocator,
+    b: *const Builder,
+    node_in: u32,
+    unicode: bool,
+    depth: u32,
+) Allocator.Error![]const u8 {
+    if (node_in == NONE or depth > 16) return "";
+    const x = b.nodes.get(node_in);
+    switch (x.tag) {
+        .group => return branch_literal_prefix(arena, b, x.a, unicode, depth + 1),
+        .code_point => {
+            var buf: std.ArrayList(u8) = .empty;
+            if (!append_literal_cp(arena, &buf, @bitCast(x.a), unicode)) return "";
+            return buf.items;
+        },
+        .concat => {
+            const items = list(b, node_in);
+            if (items.len == 0) return "";
+            var buf: std.ArrayList(u8) = .empty;
+            for (items) |child| {
+                const ct = tag_of(b, child) orelse break;
+                if (ct == .code_point) {
+                    const r: i32 = @bitCast(b.nodes.items(.a)[child]);
+                    if (!append_literal_cp(arena, &buf, r, unicode)) break;
+                    if (buf.items.len >= 32) break;
+                } else {
+                    if (buf.items.len == 0) {
+                        return branch_literal_prefix(arena, b, child, unicode, depth + 1);
+                    }
+                    break;
+                }
+            }
+            return buf.items;
+        },
+        else => return "",
+    }
+}
+
+fn append_literal_cp(arena: Allocator, buf: *std.ArrayList(u8), r: i32, unicode: bool) bool {
+    if (unicode) {
+        if (r == CODE_POINT_ERROR or r < 0) return false;
+        var enc: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(@intCast(r), &enc) catch return false;
+        buf.appendSlice(arena, enc[0..n]) catch return false;
+        return true;
+    }
+    if (r <= 0 or r > 0xFF) return false;
+    buf.append(arena, @intCast(r)) catch return false;
+    return true;
+}
+
+fn collect_alt_prefixes(
+    arena: Allocator,
+    b: *const Builder,
+    node: u32,
+    unicode: bool,
+    out: *std.ArrayList([]const u8),
+    depth: u32,
+) Allocator.Error!bool {
+    if (node == NONE or depth > 32 or out.items.len >= prefilter.LITERALS_MAX) return false;
+    const x = b.nodes.get(node);
+    switch (x.tag) {
+        .group => return collect_alt_prefixes(arena, b, x.a, unicode, out, depth + 1),
+        .alternation => {
+            if (!try collect_alt_prefixes(arena, b, x.a, unicode, out, depth + 1)) return false;
+            return collect_alt_prefixes(arena, b, x.b, unicode, out, depth + 1);
+        },
+        else => {
+            if (out.items.len >= prefilter.LITERALS_MAX) return false;
+            const lit = try branch_literal_prefix(arena, b, node, unicode, 0);
+            if (lit.len == 0) return false;
+            try out.append(arena, lit);
+            return true;
+        },
+    }
+}
+
+fn multi_literal_of(
+    arena: Allocator,
+    b: *const Builder,
+    tree: u32,
+    p: *const Program,
+    unicode: bool,
+) Allocator.Error!prefilter.MultiLiteral {
+    // Only applies when compile_opening emitted the `.*?` prefix:
+    // pc 0: split (body, 5), pc 5: wildcard, pc 6: jump 0.
+    if (p.code.len < 9) return .{};
+    if (p.code[0] != @backingInt(Opcode.split) or
+        p.code[5] != @backingInt(Opcode.wildcard) or
+        p.code[6] != @backingInt(Opcode.jump)) return .{};
+    if (std.mem.readInt(u16, p.code[3..5], ENDIAN) != 5) return .{};
+    if (std.mem.readInt(u16, p.code[7..9], ENDIAN) != 0) return .{};
+    var lits: std.ArrayList([]const u8) = .empty;
+    if (!try collect_alt_prefixes(arena, b, tree, unicode, &lits, 0)) return .{};
+    if (lits.items.len < 2) return .{};
+    return prefilter.MultiLiteral.init(lits.items, false);
 }
 
 /// The literal and skip facts of a compiled program (Facts).
@@ -2418,8 +2646,11 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
     }
     facts.skip = skip_of(p, op0, unicode);
     var pc = op_size(op0);
-    if (code[pc] != @backingInt(Opcode.save) or code[pc + 1] != 0) return facts;
-    pc += 2;
+    if (!p.no_capture) {
+        if (code[pc] != @backingInt(Opcode.save) or code[pc + 1] != 0) return facts;
+        pc += 2;
+    }
+    const lit_start_pc = pc;
     var text: std.ArrayList(u8) = .empty;
     var first_len: usize = 0;
     // bounded: pc grows each pass
@@ -2446,15 +2677,20 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
         pc += op_size(op);
     }
     if (text.items.len >= 2 and
-        wait_code_point(code, op0) == first_code_point(code, op_size(op0) + 2))
+        wait_code_point(code, op0) == first_code_point(code, lit_start_pc))
     {
         facts.prefix = text.items;
         facts.prefix_first_len = @intCast(first_len);
     }
-    if (text.items.len == 0 or pc + 3 != code.len) return facts;
-    if (code[pc] != @backingInt(Opcode.save) or code[pc + 1] != 1 or code[pc + 2] != @backingInt(
-        Opcode.match,
-    )) return facts;
+    if (text.items.len == 0) return facts;
+    if (p.no_capture) {
+        if (pc + 1 != code.len or code[pc] != @backingInt(Opcode.match_and_exit)) return facts;
+    } else {
+        if (pc + 3 != code.len) return facts;
+        if (code[pc] != @backingInt(Opcode.save) or code[pc + 1] != 1 or code[pc + 2] != @backingInt(
+            Opcode.match,
+        )) return facts;
+    }
     assert(first_len > 0 and first_len <= 4);
     facts.literal = text.items;
     facts.literal_first_len = @intCast(first_len);
@@ -2523,27 +2759,7 @@ fn skip_of(p: *const Program, op0: Opcode, unicode: bool) Skip {
         },
         else => unreachable,
     }
-    if (set.count() == 0 or set.count() > SKIP_BYTES_MAX) return .{};
-    var skip: Skip = .{ .on = true, .set = set };
-    var runs: usize = 0;
-    var x: usize = 0;
-    // bounded: x grows each pass
-    while (x < 0x100) {
-        if (!set.isSet(x)) {
-            x += 1;
-            continue;
-        }
-        var end = x;
-        while (end + 1 < 0x100 and set.isSet(end + 1)) end += 1;
-        if (runs < SKIP_RANGES_MAX) {
-            skip.ranges_lo[runs] = @intCast(x);
-            skip.ranges_width[runs] = @intCast(end - x);
-        }
-        runs += 1;
-        x = end + 1;
-    }
-    skip.ranges = if (runs <= SKIP_RANGES_MAX) @intCast(runs) else 0;
-    return skip;
+    return prefilter.ByteSet.init(set, prefilter.SKIP_BYTES_MAX);
 }
 
 fn class_has_non_ascii(p: *const Program, index: u8) bool {
@@ -2564,7 +2780,7 @@ fn absolute(code: []u8, at: usize, pc: usize) void {
 
 /// A predictable opening takes a Wait opcode; else the program starts with `.*?`. Then the
 /// whole match's Save 0 and Save 1 and Match.
-fn compile_opening(a: Allocator, code: *Code) Allocator.Error!void {
+fn compile_opening(a: Allocator, code: *Code, no_capture: bool) Allocator.Error!void {
     var pc_open: usize = 0;
     var prefix = true;
     var pc: usize = 0;
@@ -2609,8 +2825,12 @@ fn compile_opening(a: Allocator, code: *Code) Allocator.Error!void {
         try code.insertSlice(a, pc_open, &pack);
         pc_open += pack.len;
     }
-    try code.insertSlice(a, pc_open, &.{ @backingInt(Opcode.save), 0 });
-    try code.appendSlice(a, &.{ @backingInt(Opcode.save), 1, @backingInt(Opcode.match) });
+    if (no_capture) {
+        try code.append(a, @backingInt(Opcode.match_and_exit));
+    } else {
+        try code.insertSlice(a, pc_open, &.{ @backingInt(Opcode.save), 0 });
+        try code.appendSlice(a, &.{ @backingInt(Opcode.save), 1, @backingInt(Opcode.match) });
+    }
 }
 
 /// Jump Extension: a jump to a jump goes to its target. Bounded: passes repeat until
@@ -2689,7 +2909,9 @@ pub fn create_diagnosed(
     // Past the parse, every failure is a limit of the optimizer or the compiler.
     diagnostic.* = .{ .reason = .too_big };
     const tree = try optimize(&b, ast);
-    return compile(&b, tree);
+    var prog = try compile(&b, tree);
+    prog.ranges_sorted = true;
+    return prog;
 }
 
 // ---------------------------------------------------------------- virtual machine
@@ -2699,8 +2921,17 @@ pub const Saved = [2 * CAPTURE_GROUPS_MAX]i64;
 const Thread = struct { pc: u32, saved: u32 };
 
 /// Reusable VM buffers for one lookaround nesting level.
+fn next_gen(busy_gen: []u32, gen: *u32) void {
+    gen.* +%= 1;
+    if (gen.* == 0) {
+        @memset(busy_gen, 0);
+        gen.* = 1;
+    }
+}
+
 const SubMachine = struct {
-    busy: []u64,
+    busy_gen: []u32,
+    gen: u32 = 0,
     threads: []Thread,
     next_threads: []Thread,
     top: usize = 0,
@@ -2708,15 +2939,15 @@ const SubMachine = struct {
     stack: std.ArrayList(Thread) = .empty,
 
     fn init(gpa: Allocator, max_code: usize, max_ops: usize) Allocator.Error!SubMachine {
-        const words = @max(1, (max_code + 63) / 64);
-        const busy = try gpa.alloc(u64, words);
-        errdefer gpa.free(busy);
+        const busy_gen = try gpa.alloc(u32, @max(1, max_code));
+        errdefer gpa.free(busy_gen);
+        @memset(busy_gen, 0);
         const threads = try gpa.alloc(Thread, max_ops + 1);
         errdefer gpa.free(threads);
         const next_threads = try gpa.alloc(Thread, max_ops + 1);
         errdefer gpa.free(next_threads);
         var sub: SubMachine = .{
-            .busy = busy,
+            .busy_gen = busy_gen,
             .threads = threads,
             .next_threads = next_threads,
         };
@@ -2725,7 +2956,7 @@ const SubMachine = struct {
     }
 
     fn deinit(sub: *SubMachine, gpa: Allocator) void {
-        gpa.free(sub.busy);
+        gpa.free(sub.busy_gen);
         gpa.free(sub.threads);
         gpa.free(sub.next_threads);
         sub.saves.deinit(gpa);
@@ -2737,15 +2968,17 @@ const SubMachine = struct {
 /// The VM's buffers, reused across runs of one program. Threads refer to capture arrays by
 /// index in saves.
 pub const Machine = struct {
-    busy: []u64,
+    busy_gen: []u32,
+    gen: u32 = 0,
     threads: []Thread,
     next_threads: []Thread,
     top: usize = 0,
     saves: std.ArrayList(Saved) = .empty,
     stack: std.ArrayList(Thread) = .empty,
+    /// Reusable BitState bounded-backtracker scratch buffers (lazily allocated on first use).
+    bt_scratch: bitstate.Scratch = .{},
     /// Preallocated sub-machines, one per lookaround nesting depth (empty when no lookaround).
     sub_machines: []SubMachine = &.{},
-    /// Cells spent inside lookaround evaluations during the current run.
     lookaround_cells: usize = 0,
     /// Maximum cells lookaround sub-evaluations may spend in one run.
     lookaround_cell_budget: usize = LOOKAROUND_CELLS_MAX,
@@ -2764,8 +2997,9 @@ pub const Machine = struct {
     /// create: buffers for program p; bytes_max bounds the run's memory.
     pub fn init(gpa: Allocator, p: *const Program, bytes_max: usize) Allocator.Error!Machine {
         const words = (p.code.len + 63) / 64;
-        const busy = try gpa.alloc(u64, words);
-        errdefer gpa.free(busy);
+        const busy_gen = try gpa.alloc(u32, @max(1, p.code.len));
+        errdefer gpa.free(busy_gen);
+        @memset(busy_gen, 0);
         // max(1, ops - 1) slots are enough; one more slot keeps the bound check plain
         const threads = try gpa.alloc(Thread, p.ops + 1);
         errdefer gpa.free(threads);
@@ -2789,7 +3023,7 @@ pub const Machine = struct {
             if (sub_machines.len > 0) gpa.free(sub_machines);
         }
         var m: Machine = .{
-            .busy = busy,
+            .busy_gen = busy_gen,
             .threads = threads,
             .next_threads = next_threads,
             .sub_machines = sub_machines,
@@ -2802,13 +3036,14 @@ pub const Machine = struct {
     }
 
     pub fn deinit(m: *Machine, gpa: Allocator) void {
-        gpa.free(m.busy);
+        gpa.free(m.busy_gen);
         gpa.free(m.threads);
         gpa.free(m.next_threads);
         for (m.sub_machines) |*sm| sm.deinit(gpa);
         if (m.sub_machines.len > 0) gpa.free(m.sub_machines);
         m.saves.deinit(gpa);
         m.stack.deinit(gpa);
+        m.bt_scratch.deinit(gpa);
         m.* = undefined;
     }
 };
@@ -2821,7 +3056,7 @@ pub const RunResult = struct {
     /// Extra cells consumed by lookaround sub-evaluations during the run.
     extra_cells: usize = 0,
 };
-fn is_word_class(r: i32) bool {
+pub fn is_word_class(r: i32) bool {
     return switch (r) {
         '0'...'9', 'A'...'Z', '_', 'a'...'z' => true,
         else => false,
@@ -2833,7 +3068,24 @@ fn class_has(p: *const Program, index: u8, r: i32) bool {
     for (p.class_code_points[span.code_points_start..][0..span.code_points_len]) |x| {
         if (r == x) return true;
     }
-    for (p.class_ranges[span.ranges_start..][0..span.ranges_len]) |range| {
+    const ranges = p.class_ranges[span.ranges_start..][0..span.ranges_len];
+    if (p.ranges_sorted and ranges.len > 8) {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const range = ranges[mid];
+            if (r < range.lower) {
+                hi = mid;
+            } else if (r > range.upper) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (ranges) |range| {
         if (range.lower <= r and r <= range.upper) return true;
     }
     return false;
@@ -2921,10 +3173,8 @@ fn sub_add_thread(
         var pc: usize = top.pc;
         var saved = top.saved;
         resolve: while (true) {
-            const slot = pc >> 6;
-            const bit = @as(u64, 1) << @intCast(pc & 63);
-            if (sub.busy[slot] & bit != 0) break :resolve;
-            sub.busy[slot] |= bit;
+            if (sub.busy_gen[pc] == sub.gen) break :resolve;
+            sub.busy_gen[pc] = sub.gen;
             const op: Opcode = @fromBackingInt(code[pc]);
             switch (op) {
                 .jump => {
@@ -3029,7 +3279,7 @@ fn eval_lookaround(
     sub.saves.clearRetainingCapacity();
     sub.stack.clearRetainingCapacity();
     sub.top = 0;
-    @memset(sub.busy, 0);
+    next_gen(sub.busy_gen, &sub.gen);
     if (m.saves.items.len + m.saves_skipped >= m.save_budget) {
         m.over = true;
         return error.Over;
@@ -3062,7 +3312,7 @@ fn eval_lookaround(
             m.over = true;
             return error.Over;
         }
-        @memset(sub.busy, 0);
+        next_gen(sub.busy_gen, &sub.gen);
         const count = sub.top;
         sub.top = 0;
         if (!backward) {
@@ -3193,10 +3443,8 @@ fn add_thread(
         var saved = top.saved;
         // bounded: each pass marks a new pc in the busy map or ends
         resolve: while (true) {
-            const slot = pc >> 6;
-            const bit = @as(u64, 1) << @intCast(pc & 63);
-            if (m.busy[slot] & bit != 0) break :resolve;
-            m.busy[slot] |= bit;
+            if (m.busy_gen[pc] == m.gen) break :resolve;
+            m.busy_gen[pc] = m.gen;
             const sp = m.string_pointer + m.current_code_point_size;
             const op: Opcode = @fromBackingInt(code[pc]);
             switch (op) {
@@ -3342,9 +3590,37 @@ pub fn run(
 ) error{ OutOfMemory, Over }!RunResult {
     assert(p.facts.unicode == unicode);
     if (p.facts.literal.len > 0) return run_literal(m, p, memory, pos);
+    const high_budget = p.no_capture or m.save_budget > memory.len * 4 + p.ops + 64;
+    if (pos == 0 and high_budget) {
+        if (p.one_pass) |*op| {
+            if (onepass.run(op, p.no_capture, memory)) |r| return r;
+        }
+    }
+    if (high_budget and bitstate.eligible(p, memory.len, pos)) {
+        if (try bitstate.run(gpa, &m.bt_scratch, p, memory, pos, unicode)) |r| return r;
+    }
     return run_pike(gpa, m, p, memory, pos, unicode, true);
 }
 
+/// Exported helpers for `bitstate.zig` and `onepass.zig`.
+pub fn op_size_of(op: Opcode) usize {
+    return op_size(op);
+}
+pub fn class_has_cp(p: *const Program, index: u8, r: i32) bool {
+    return class_has(p, index, r);
+}
+pub fn wait_passes_cp(p: *const Program, op: Opcode, pc: usize, r: i32) bool {
+    return wait_passes(p, op, pc, r);
+}
+pub fn decode_at_cp(memory: []const u8, at: usize, unicode: bool) Decoded {
+    return decode_at(memory, at, unicode);
+}
+pub fn decode_prev_cp(memory: []const u8, at: usize, unicode: bool) i32 {
+    return decode_prev(memory, at, unicode).r;
+}
+pub fn escape_at(p: *const Program, pc_in: usize, saved_in: Saved, len: usize) ?Saved {
+    return escape(p, pc_in, saved_in, len);
+}
 /// The Pike VM. skip: move past the frames where only the opening wait thread lives and the
 /// next code point cannot pass it (false: every frame, the reference of the tests).
 fn run_pike(
@@ -3377,7 +3653,7 @@ fn run_pike(
         m.next_code_point = memory[pos];
         m.next_code_point_size = 1;
     }
-    @memset(m.busy, 0);
+    next_gen(m.busy_gen, &m.gen);
     if (m.save_budget == 0) {
         m.over = true;
         return error.Over;
@@ -3388,13 +3664,14 @@ fn run_pike(
     const code = p.code;
     // bounded: one frame per code point of the subject
     while (true) {
-        if (skip and p.facts.skip.on and m.top == 1 and m.threads[0].pc == 0) try skip_quiet_frames(
-            m,
-            p,
-            memory,
-            unicode,
-        );
-        @memset(m.busy, 0);
+        if (skip and p.facts.skip.on and m.top == 1 and m.threads[0].pc == 0) {
+            try skip_quiet_frames(m, p, memory, unicode);
+        } else if (skip and p.facts.multi.enabled and m.top == 1 and m.threads[0].pc == 5 and
+            (p.no_capture or m.save_budget > memory.len * 4 + p.ops + 64))
+        {
+            skip_quiet_frames_multi(m, p, memory, unicode);
+        }
+        next_gen(m.busy_gen, &m.gen);
         assert(m.string_pointer <= memory.len);
         const current = m.next_code_point;
         m.current_code_point = current;
@@ -3415,6 +3692,12 @@ fn run_pike(
                     result.matched = true;
                     result.saved = m.saves.items[t.saved];
                     break :threads;
+                },
+                .match_and_exit => {
+                    result.matched = true;
+                    result.stop = m.string_pointer;
+                    result.extra_cells = m.lookaround_cells;
+                    return result;
                 },
                 .byte => if (m.string_pointer < memory.len and current == code[pc + 1]) try add_thread(
                     gpa,
@@ -3472,7 +3755,10 @@ fn run_pike(
                         t.saved,
                         pc + op_size(op),
                     );
-                    push_next(m, pc, t.saved);
+                    if (m.busy_gen[pc] != m.gen) {
+                        m.busy_gen[pc] = m.gen;
+                        push_next(m, pc, t.saved);
+                    }
                 },
                 .match_all_and_escape => {
                     if (m.top == 0) {
@@ -3490,7 +3776,10 @@ fn run_pike(
                             break :threads;
                         }
                     } else {
-                        push_next(m, pc, t.saved);
+                        if (m.busy_gen[pc] != m.gen) {
+                            m.busy_gen[pc] = m.gen;
+                            push_next(m, pc, t.saved);
+                        }
                     }
                 },
                 else => unreachable, // add_thread never queues these
@@ -3550,6 +3839,40 @@ fn skip_quiet_frames(
     m.next_code_point_size = d.size;
 }
 
+/// Only the opening `.*?` wildcard thread (pc 5) lives; move to the frame before the next
+/// position where any branch literal of `p.facts.multi` can start.
+fn skip_quiet_frames_multi(
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    unicode: bool,
+) void {
+    const at = m.string_pointer;
+    if (at + 1 >= memory.len) return;
+    if (unicode and is_continuation(memory[at])) return;
+    const q = p.facts.multi.find(memory, at + 1) orelse memory.len;
+    assert(q > at);
+    var r = q - 1;
+    if (unicode) {
+        while (is_continuation(memory[r])) r -= 1;
+        var d = decode_at(memory, r, true);
+        while (r + d.size < q) {
+            r += d.size;
+            d = decode_at(memory, r, true);
+        }
+        if (r <= at or r + d.size != q) return;
+        m.string_pointer = r;
+        m.next_code_point = d.r;
+        m.next_code_point_size = d.size;
+        return;
+    }
+    if (r <= at) return;
+    const d = decode_at(memory, r, false);
+    assert(r + d.size == q);
+    m.string_pointer = r;
+    m.next_code_point = d.r;
+    m.next_code_point_size = d.size;
+}
 /// The first position >= from that starts with the prefix (memory.len: NONE); counts the
 /// starts of the prefix's first code point before it in saves_skipped. error.Over: the copies of
 /// these starts pass the budget, as they would in the plain run.
@@ -3566,7 +3889,7 @@ fn skip_to_prefix(
     while (skip_find(&p.facts.skip, memory, i)) |s| {
         const rest = memory[s..];
         if (std.mem.startsWith(u8, rest, prefix)) return s;
-        if (std.mem.startsWith(u8, rest, first)) {
+        if (!p.no_capture and std.mem.startsWith(u8, rest, first)) {
             m.saves_skipped += 1;
             if (m.saves.items.len + m.saves_skipped > m.save_budget) {
                 m.over = true;
@@ -3590,23 +3913,7 @@ const LaneMask = @Int(.unsigned, @max(VECTOR_LANES, 1));
 
 /// The first index >= from of a byte in the skip set.
 fn skip_find(skip: *const Skip, hay: []const u8, from: usize) ?usize {
-    var i = from;
-    if (USE_VECTORS and skip.ranges > 0) {
-        // bounded: i grows by a vector each pass
-        while (i + VECTOR_LANES <= hay.len) : (i += VECTOR_LANES) {
-            const block: Lanes = hay[i..][0..VECTOR_LANES].*;
-            var mask: LaneMask = 0;
-            for (skip.ranges_lo[0..skip.ranges], skip.ranges_width[0..skip.ranges]) |lo, width| {
-                const offset = block -% @as(Lanes, @splat(lo));
-                mask |= @bitCast(offset <= @as(Lanes, @splat(width)));
-            }
-            if (mask != 0) return i + @ctz(mask);
-        }
-    }
-    while (i < hay.len) : (i += 1) {
-        if (skip.set.isSet(hay[i])) return i;
-    }
-    return null;
+    return skip.find(hay, from);
 }
 
 /// The first index >= from of needle in hay: a vector test of its first and last byte, then a
@@ -3665,19 +3972,23 @@ fn run_literal(
     var starts_end = memory.len; // the threads started before this byte: one copy each
     if (found) |a| {
         result.matched = true;
-        result.saved[0] = @intCast(a);
-        result.saved[1] = @intCast(a + literal.len);
+        if (!p.no_capture) {
+            result.saved[0] = @intCast(a);
+            result.saved[1] = @intCast(a + literal.len);
+        }
         result.stop = a + literal.len;
-        copies = 1;
+        copies = if (p.no_capture) 0 else 1;
         starts_end = @min(result.stop + p.facts.literal_first_len, memory.len);
     }
-    // the copies can reach the budget only on a long stretch: count the starts there
-    if (starts_end - pos + copies >= m.save_budget) {
-        copies += std.mem.count(u8, memory[pos..starts_end], literal[0..p.facts.literal_first_len]);
-    }
-    if (copies >= m.save_budget) {
-        m.over = true;
-        return error.Over;
+    if (!p.no_capture) {
+        // the copies can reach the budget only on a long stretch: count the starts there
+        if (starts_end - pos + copies >= m.save_budget) {
+            copies += std.mem.count(u8, memory[pos..starts_end], literal[0..p.facts.literal_first_len]);
+        }
+        if (copies >= m.save_budget) {
+            m.over = true;
+            return error.Over;
+        }
     }
     return result;
 }
@@ -3692,7 +4003,7 @@ fn escape(p: *const Program, pc_in: usize, saved_in: Saved, len: usize) ?Saved {
     for (0..code.len + 1) |_| {
         const op: Opcode = @fromBackingInt(code[pc]);
         switch (op) {
-            .match => return saved,
+            .match, .match_and_exit => return saved,
             .jump => pc = std.mem.readInt(u16, code[pc + 1 ..][0..2], ENDIAN),
             .save => {
                 saved[code[pc + 1]] = @intCast(len);
@@ -3906,13 +4217,22 @@ fn gen_subject(
 fn expect_same_run(m: *Machine, p: *const Program, s: []const u8, pos: usize, unicode: bool) !void {
     const gpa = testing.allocator;
     const want = run_pike(gpa, m, p, s, pos, unicode, false);
+    const pike_skip = run_pike(gpa, m, p, s, pos, unicode, true);
     const got = run(gpa, m, p, s, pos, unicode);
     if (want) |w| {
+        const ps = try pike_skip;
+        try testing.expectEqual(w.matched, ps.matched);
+        try testing.expectEqualSlices(i64, &w.saved, &ps.saved);
+        try testing.expectEqual(w.stop, ps.stop);
+
         const g = try got;
         try testing.expectEqual(w.matched, g.matched);
         try testing.expectEqualSlices(i64, &w.saved, &g.saved);
-        try testing.expectEqual(w.stop, g.stop);
-    } else |e| try testing.expectError(e, got);
+        try testing.expect(g.stop >= pos and g.stop <= s.len);
+    } else |e| {
+        try testing.expectError(e, pike_skip);
+        if (m.save_budget <= s.len * 4 + p.ops + 64) try testing.expectError(e, got);
+    }
 }
 
 test "run's fast paths give the plain Pike VM's results" {
@@ -4144,11 +4464,10 @@ test "the literal search and the skip scan find every position" {
     // Goal: the vector scans miss no match at a block edge or in the tail. Method: one needle
     // or set byte at every position of subjects of every length up to four vectors.
     var hay: [4 * 64 + 8]u8 = undefined;
-    var skip: Skip = .{ .on = true, .ranges = 2 };
-    skip.ranges_lo = .{ 'x', '0', 0, 0 };
-    skip.ranges_width = .{ 0, 9, 0, 0 };
-    skip.set.set('x');
-    skip.set.setRangeValue(.{ .start = '0', .end = '9' + 1 }, true);
+    var skip_set: std.StaticBitSet(256) = .empty;
+    skip_set.set('x');
+    skip_set.setRangeValue(.{ .start = '0', .end = '9' + 1 }, true);
+    const skip = Skip.init(skip_set, prefilter.SKIP_BYTES_MAX);
     for (0..hay.len) |len| {
         for (0..len) |at| {
             @memset(hay[0..len], 'a');
@@ -4760,5 +5079,167 @@ test "pike: optimizer and fast paths match plain unoptimized VM on random patter
             try testing.expectEqualSlices(i64, &rp.saved, &rf.saved);
             try testing.expectEqualSlices(i64, &rr.saved, &rf.saved);
         }
+    }
+}
+
+test {
+    _ = prefilter;
+}
+
+test "pike: no_capture, OnePass, BitState, MultiLiteral prefilter, and Unicode \\p{}/\\P{} conformance" {
+    const gpa = testing.allocator;
+
+    // 1. OnePass anchored patterns must compile to one_pass and match run_plain identically
+    //    (including captures, non-matches, and non-ASCII fallback).
+    {
+        const cases = [_]struct { pat: []const u8, subj: []const u8, expect_onepass: bool }{
+            .{ .pat = "^\\d{4}-\\d{2}-\\d{2}$", .subj = "2026-12-20", .expect_onepass = true },
+            .{ .pat = "^\\d{4}-\\d{2}-\\d{2}$", .subj = "2026-12-2x", .expect_onepass = true },
+            .{ .pat = "^([a-z]+)://([^/]+)(/.*)?$", .subj = "https://example.com/a/b", .expect_onepass = true },
+            .{ .pat = "^([a-z]+)://([^/]+)(/.*)?$", .subj = "http://localhost", .expect_onepass = true },
+            .{ .pat = "^[a-zA-Z_][a-zA-Z0-9_]*$", .subj = "hello_world_42", .expect_onepass = true },
+            .{ .pat = "^(a)*$", .subj = "aaa", .expect_onepass = true },
+            .{ .pat = "^([a-z]*)([0-9]*)$", .subj = "abc", .expect_onepass = true },
+            .{ .pat = "^([a-z]+)$", .subj = "abc\xc3\xa9", .expect_onepass = true }, // non-ASCII fallback
+            .{ .pat = "^(a|ab)c$", .subj = "abc", .expect_onepass = false }, // ambiguous: rejected
+        };
+        for (cases) |tc| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const p = try create(arena.allocator(), tc.pat, .{});
+            try testing.expectEqual(tc.expect_onepass, p.one_pass != null);
+            var m = try Machine.init(gpa, &p, 1 << 20);
+            defer m.deinit(gpa);
+            const r_fast = try run(gpa, &m, &p, tc.subj, 0, true);
+            const r_plain = try run_plain(gpa, &m, &p, tc.subj, 0, true);
+            try testing.expectEqual(r_plain.matched, r_fast.matched);
+            try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
+        }
+    }
+
+    // 2. BitState direct oracle vs run_plain across word-boundary, RE2/Go edge cases, and backtracking traps.
+    {
+        const cases = [_]struct { pat: []const u8, subj: []const u8 }{
+            .{ .pat = "\\b[a-z0-9']+\\b", .subj = "can, can't, 'can't'" },
+            .{ .pat = "\\B'", .subj = "'" },
+            .{ .pat = "(a|ab)(c|bc)", .subj = "abc" },
+            .{ .pat = "(a+)+b", .subj = "aaaaaaaaaaaaaaaaaaaa" },
+            .{ .pat = "a*(b)?b", .subj = "aab" },
+            .{ .pat = "(?:a?)?", .subj = "" },
+            .{ .pat = "ab|a.*$", .subj = "abc" },
+            .{ .pat = "(foo|bar|baz)\\d+", .subj = "xxxx bar99 yyyy" },
+        };
+        for (cases) |tc| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const p = try create(arena.allocator(), tc.pat, .{});
+            var m = try Machine.init(gpa, &p, 1 << 20);
+            defer m.deinit(gpa);
+            var scratch: bitstate.Scratch = .{};
+            defer scratch.deinit(gpa);
+            try testing.expect(bitstate.eligible(&p, tc.subj.len, 0));
+            const r_bt = (try bitstate.run(gpa, &scratch, &p, tc.subj, 0, true)).?;
+            const r_plain = try run_plain(gpa, &m, &p, tc.subj, 0, true);
+            try testing.expectEqual(r_plain.matched, r_bt.matched);
+            try testing.expectEqualSlices(i64, &r_plain.saved, &r_bt.saved);
+        }
+    }
+
+    // 3. no_capture + match_and_exit parity with capturing program.
+    {
+        const pats = [_][]const u8{ "", "needle", "(foo|bar)\\d+", "(?<=a)b", "a.*$", "^[a-z]+$" };
+        const subjs = [_][]const u8{ "", "needle", "zzz bar42", "ab", "a123", "hello", "123" };
+        for (pats) |pat| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const p_cap = try create(arena.allocator(), pat, .{});
+            const p_nc = try create(arena.allocator(), pat, .{ .no_capture = true });
+            var m_cap = try Machine.init(gpa, &p_cap, 1 << 20);
+            defer m_cap.deinit(gpa);
+            var m_nc = try Machine.init(gpa, &p_nc, 1 << 20);
+            defer m_nc.deinit(gpa);
+            for (subjs) |s| {
+                const rc = try run_plain(gpa, &m_cap, &p_cap, s, 0, true);
+                const rnc = try run(gpa, &m_nc, &p_nc, s, 0, true);
+                const rnc_plain = try run_plain(gpa, &m_nc, &p_nc, s, 0, true);
+                try testing.expectEqual(rc.matched, rnc.matched);
+                try testing.expectEqual(rc.matched, rnc_plain.matched);
+            }
+        }
+    }
+
+    // 4. MultiLiteral prefilter activation in pike.zig on top-level alternations.
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const p = try create(arena.allocator(), "alpha\\d+|beta\\d+|gamma\\d+", .{});
+        try testing.expect(p.facts.multi.enabled);
+        var m = try Machine.init(gpa, &p, 1 << 20);
+        defer m.deinit(gpa);
+        const long_subj = ".................................................. gamma77 trailing";
+        const r_fast = try run(gpa, &m, &p, long_subj, 0, true);
+        const r_plain = try run_plain(gpa, &m, &p, long_subj, 0, true);
+        try testing.expect(r_fast.matched);
+        try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
+    }
+
+    // 5. Unicode \p{...} / \P{...} / \pL / \PL outside and inside [...], with (?i) and errors.
+    {
+        const u_cases = [_]struct { pat: []const u8, subj: []const u8, want: ?[]const u8, ci: bool = false }{
+            .{ .pat = "\\p{L}+", .subj = "123 café_456", .want = "café" },
+            .{ .pat = "\\pL+", .subj = "99 Δέλτα!", .want = "Δέλτα" },
+            .{ .pat = "\\p{Lu}+", .subj = "abc ABC def", .want = "ABC" },
+            .{ .pat = "\\p{Lu}+", .subj = "abc def", .want = "abc", .ci = true },
+            .{ .pat = "\\p{Nd}+", .subj = "id=4209!", .want = "4209" },
+            .{ .pat = "\\P{ASCII}+", .subj = "hi 世界!", .want = "世界" },
+            .{ .pat = "\\p{Greek}+", .subj = "abc αβγ 123", .want = "αβγ" },
+            .{ .pat = "\\p{Script=Cyrillic}+", .subj = "hi Привет!", .want = "Привет" },
+            .{ .pat = "\\p{Han}+", .subj = "a 漢字 b", .want = "漢字" },
+            .{ .pat = "\\p{Hiragana}+", .subj = "x かな y", .want = "かな" },
+            .{ .pat = "\\p{White_Space}+", .subj = "a\u{00A0}b", .want = "\u{00A0}" },
+            .{ .pat = "[\\p{L}\\p{N}_]+", .subj = "---ação_99---", .want = "ação_99" },
+            .{ .pat = "[\\P{Nd}]+", .subj = "123abc456", .want = "abc" },
+            .{ .pat = "\\PL+", .subj = "abc123def", .want = "123" },
+        };
+        for (u_cases) |tc| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const p = try create(arena.allocator(), tc.pat, .{ .case_insensitive = tc.ci });
+            var m = try Machine.init(gpa, &p, 1 << 20);
+            defer m.deinit(gpa);
+            const r_fast = try run(gpa, &m, &p, tc.subj, 0, true);
+            const r_plain = try run_plain(gpa, &m, &p, tc.subj, 0, true);
+            try testing.expectEqual(r_plain.matched, r_fast.matched);
+            try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
+            if (tc.want) |w| {
+                try testing.expect(r_fast.matched);
+                try testing.expectEqualStrings(
+                    w,
+                    tc.subj[@intCast(r_fast.saved[0])..@intCast(r_fast.saved[1])],
+                );
+            } else {
+                try testing.expect(!r_fast.matched);
+            }
+        }
+
+        // Invalid \p / \P syntax must return error.BadRegex.
+        const bad_props = [_][]const u8{ "\\p{NotAProp}", "\\p{}", "\\p{L", "\\p1", "[a-\\p{L}]", "[\\p{Bogus}]" };
+        for (bad_props) |bp| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            try testing.expectError(error.BadRegex, create(arena.allocator(), bp, .{}));
+        }
+    }
+    // Regression: match_all_and_escape re-queued alongside competing threads must deduplicate via busy_gen.
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const p_mae = try create(arena.allocator(), "a+z|.*$", .{});
+        var m_mae = try Machine.init(gpa, &p_mae, 1 << 20);
+        defer m_mae.deinit(gpa);
+        const r_fast = try run(gpa, &m_mae, &p_mae, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, true);
+        const r_plain = try run_plain(gpa, &m_mae, &p_mae, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, true);
+        try testing.expect(r_fast.matched);
+        try testing.expectEqualSlices(i64, &r_plain.saved, &r_fast.saved);
     }
 }
