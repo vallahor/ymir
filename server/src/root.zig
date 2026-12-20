@@ -151,6 +151,7 @@ pub const agent = struct {
 };
 /// Pure-data model-facing prompts, descriptions, and guide prose.
 pub const prompts = @import("prompts/root.zig");
+pub const codemode_description = @import("codemode/description.zig");
 
 /// The host: client connections, routing to the session runners, fan-out and subscribe reads.
 pub const host = struct {

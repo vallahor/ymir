@@ -462,6 +462,16 @@ pub fn build(b: *std.Build) void {
     codemode_bench.has_side_effects = true;
     b.step("codemode_bench", "Time the codemode chunks against BASE_BIN (BASE_BIN [REPS] after --)")
         .dependOn(&codemode_bench.step);
+    // `zig build codemode_eval -- ...`: reusable cross-project codemode validation & prompt stats.
+    const codemode_eval_mod = tool_module(b, "codemode_eval");
+    codemode_eval_mod.addImport("ymir_server", server);
+    const codemode_eval_exe = b.addExecutable(.{ .name = "codemode_eval", .root_module = codemode_eval_mod });
+    const codemode_eval = b.addRunArtifact(codemode_eval_exe);
+    codemode_eval.setCwd(b.path("."));
+    codemode_eval.addPassthruArgs();
+    codemode_eval.has_side_effects = true;
+    b.step("codemode_eval", "Run reusable cross-project codemode eval & prompt payload stats")
+        .dependOn(&codemode_eval.step);
     // `zig build hostlink_probe -- BIN [CASE...]`: real turns of BIN's native agent through its
     // session host, with a fake provider and a private root under /tmp.
     const hostlink_probe = b.addRunArtifact(tool_exe(b, "hostlink_probe"));
