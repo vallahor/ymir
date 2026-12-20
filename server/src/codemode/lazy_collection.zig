@@ -505,6 +505,9 @@ pub const Store = struct {
         defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         if (decoded.kind != .table) return null;
+        if (cbs.note_partial) |np| {
+            try np(ev, decoded.u.t, source_spec.helper, true);
+        }
         const rows_v = value.raw_get_str(&ev.o, decoded.u.t, "rows");
         if (rows_v.kind != .table) return null;
         return rows_v.u.t;
@@ -1654,9 +1657,14 @@ fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId) bool {
         if (expr[expr.len - 1] != ')') return false;
         const op_s = std.mem.trim(u8, expr[0..open_p], " \t");
         const col_s = std.mem.trim(u8, expr[open_p + 1 .. expr.len - 1], " \t");
-        if (col_s.len == 0 or std.mem.findScalar(u8, col_s, '.') != null) return false;
-        const PushAgg = enum { count, count_distinct, sum, avg, min, max };
-        if (std.meta.stringToEnum(PushAgg, op_s) == null) return false;
+        const PushAgg = enum { count, count_if, count_distinct, sum, avg, min, max, first };
+        const push_op = std.meta.stringToEnum(PushAgg, op_s) orelse return false;
+        if (push_op == .count_if) {
+            const parsed = data_helpers.parse_count_if_expr(col_s) orelse return false;
+            if (parsed.field.len == 0 or std.mem.findScalar(u8, parsed.field, '.') != null) return false;
+        } else {
+            if (col_s.len == 0 or std.mem.findScalar(u8, col_s, '.') != null) return false;
+        }
         count += 1;
     }
     return count > 0;

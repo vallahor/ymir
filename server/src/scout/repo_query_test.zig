@@ -3481,3 +3481,30 @@ test "repo_query: batch ScanCache reuses globbed/broader walks and AstCache serv
     const got = (try store.ast_cache.get_copy(std.testing.io, arena, key)).?;
     try std.testing.expect(!got.complete);
 }
+test "repo_query: agg supports count_if (including negated methods and unquoted enum) and first" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "ui/ymui/titan/button.zig", "pub fn draw() void { div(); }\n");
+    try TestFixture.write_file(fx.tmp.dir, "ui/app/view.zig", "pub fn render() void { div(); label(); }\n");
+    try TestFixture.write_file(fx.tmp.dir, "ui/gui/main.zig", "pub fn main() void { div(); }\n");
+
+    const req =
+        \\{"from":"calls","path":"ui","glob":"*.zig","where":{"in_test":false},"group":"leaf","agg":{"calls":"count","ext":"count_if(!path:starts_with('ui/ymui/titan/'))","intl":"count_if(path:starts_with('ui/ymui/titan/'))","is_div":"count_if(leaf==div)","sample_path":"first(path)"},"order":"-calls"}
+    ;
+    const r = try run_repo_query(&fx.scout, arena, req, true);
+    try std.testing.expect(!r.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("div", rows[0].object.get("leaf").?.string);
+    try std.testing.expectEqual(@as(i64, 3), rows[0].object.get("calls").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), rows[0].object.get("ext").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), rows[0].object.get("intl").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), rows[0].object.get("is_div").?.integer);
+    try std.testing.expect(rows[0].object.get("sample_path").?.string.len > 0);
+}

@@ -73,11 +73,13 @@ pub const WhereOp = enum {
 
 pub const AggOp = enum {
     count,
+    count_if,
     count_distinct,
     sum,
     avg,
     min,
     max,
+    first,
 
     pub const ALL_NAMES: []const []const u8 = enum_names(AggOp);
 };
@@ -4549,13 +4551,150 @@ fn collect_pruned_files_sources(
 // Grouping & Aggregation (`group` + `agg`)
 // ---------------------------------------------------------------------------
 
+const CountIfPred = union(enum) {
+    truthy,
+    falsy,
+    eq_str: []const u8,
+    ne_str: []const u8,
+    eq_int: i64,
+    ne_int: i64,
+    eq_bool: bool,
+    ne_bool: bool,
+    starts_with: []const u8,
+    not_starts_with: []const u8,
+    ends_with: []const u8,
+    not_ends_with: []const u8,
+    contains: []const u8,
+    not_contains: []const u8,
+};
+
 const AggSpec = struct {
     alias: []const u8,
     op: AggOp,
     field: []const u8,
+    count_if_pred: CountIfPred = .truthy,
 };
 
-fn parse_agg_expr_str(raw: []const u8) ?struct { op: AggOp, field: []const u8 } {
+fn unquote_agg_lit(raw: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, raw, " \t");
+    if (t.len >= 2 and ((t[0] == '\'' and t[t.len - 1] == '\'') or (t[0] == '"' and t[t.len - 1] == '"'))) {
+        return t[1 .. t.len - 1];
+    }
+    return null;
+}
+
+fn is_valid_agg_field(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn is_bare_ident(s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
+    const inner = std.mem.trim(u8, raw_inner, " \t");
+    if (inner.len == 0) return null;
+    if (is_valid_agg_field(inner)) return .{ .field = inner, .pred = .truthy };
+
+    var negated = false;
+    var body = inner;
+    if (body[0] == '!') {
+        negated = true;
+        body = std.mem.trim(u8, body[1..], " \t");
+        if (body.len == 0) return null;
+        if (is_valid_agg_field(body)) return .{ .field = body, .pred = .falsy };
+    }
+
+    if (std.mem.findScalar(u8, body, ':')) |colon| {
+        const col = std.mem.trim(u8, body[0..colon], " \t");
+        if (!is_valid_agg_field(col)) return null;
+        const rest = std.mem.trim(u8, body[colon + 1 ..], " \t");
+        const lp = std.mem.findScalar(u8, rest, '(') orelse return null;
+        if (rest[rest.len - 1] != ')') return null;
+        const mname = std.mem.trim(u8, rest[0..lp], " \t");
+        const lit = unquote_agg_lit(rest[lp + 1 .. rest.len - 1]) orelse return null;
+        if (std.mem.eql(u8, mname, "starts_with")) {
+            return .{ .field = col, .pred = if (negated) .{ .not_starts_with = lit } else .{ .starts_with = lit } };
+        }
+        if (std.mem.eql(u8, mname, "ends_with")) {
+            return .{ .field = col, .pred = if (negated) .{ .not_ends_with = lit } else .{ .ends_with = lit } };
+        }
+        if (std.mem.eql(u8, mname, "contains")) {
+            return .{ .field = col, .pred = if (negated) .{ .not_contains = lit } else .{ .contains = lit } };
+        }
+        return null;
+    }
+
+    if (negated) return null;
+
+    const op_info: ?struct { pos: usize, neg: bool } = if (std.mem.find(u8, body, "==")) |p|
+        .{ .pos = p, .neg = false }
+    else if (std.mem.find(u8, body, "!=")) |p|
+        .{ .pos = p, .neg = true }
+    else if (std.mem.find(u8, body, "~=")) |p|
+        .{ .pos = p, .neg = true }
+    else
+        null;
+    const oi = op_info orelse return null;
+    const col = std.mem.trim(u8, body[0..oi.pos], " \t");
+    if (!is_valid_agg_field(col)) return null;
+    const rhs = std.mem.trim(u8, body[oi.pos + 2 ..], " \t");
+    if (unquote_agg_lit(rhs)) |s| {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_str = s } else .{ .eq_str = s } };
+    }
+    if (std.mem.eql(u8, rhs, "true")) {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_bool = true } else .{ .eq_bool = true } };
+    }
+    if (std.mem.eql(u8, rhs, "false")) {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_bool = false } else .{ .eq_bool = false } };
+    }
+    if (std.fmt.parseInt(i64, rhs, 10)) |n| {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_int = n } else .{ .eq_int = n } };
+    } else |_| {}
+    if (is_bare_ident(rhs)) {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_str = rhs } else .{ .eq_str = rhs } };
+    }
+    return null;
+}
+
+fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
+    const truthy = switch (c) {
+        .null => false,
+        .boolean => |b| b,
+        .int, .float, .string => true,
+    };
+    return switch (pred) {
+        .truthy => truthy,
+        .falsy => !truthy,
+        .eq_str => |s| c == .string and std.mem.eql(u8, c.string, s),
+        .ne_str => |s| c != .string or !std.mem.eql(u8, c.string, s),
+        .eq_int => |n| c == .int and c.int == n,
+        .ne_int => |n| c != .int or c.int != n,
+        .eq_bool => |b| c == .boolean and c.boolean == b,
+        .ne_bool => |b| c != .boolean or c.boolean != b,
+        .starts_with => |p| c == .string and std.mem.startsWith(u8, c.string, p),
+        .not_starts_with => |p| c != .string or !std.mem.startsWith(u8, c.string, p),
+        .ends_with => |s| c == .string and std.mem.endsWith(u8, c.string, s),
+        .not_ends_with => |s| c != .string or !std.mem.endsWith(u8, c.string, s),
+        .contains => |sub| c == .string and std.mem.find(u8, c.string, sub) != null,
+        .not_contains => |sub| c != .string or std.mem.find(u8, c.string, sub) == null,
+    };
+}
+
+fn parse_agg_expr_str(raw: []const u8) ?struct {
+    op: AggOp,
+    field: []const u8,
+    count_if_pred: CountIfPred = .truthy,
+} {
     const s = std.mem.trim(u8, raw, " \t");
     if (std.meta.stringToEnum(AggOp, s)) |op| {
         if (op != .count) return null;
@@ -4566,6 +4705,10 @@ fn parse_agg_expr_str(raw: []const u8) ?struct { op: AggOp, field: []const u8 } 
     const fname = std.mem.trim(u8, s[0..open], " \t");
     const op = std.meta.stringToEnum(AggOp, fname) orelse return null;
     const field = std.mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+    if (op == .count_if) {
+        const ci = parse_count_if_expr(field) orelse return null;
+        return .{ .op = .count_if, .field = ci.field, .count_if_pred = ci.pred };
+    }
     const is_star = field.len == 0 or std.mem.eql(u8, field, "*");
     if (op != .count and is_star) return null;
     return .{ .op = op, .field = if (field.len == 0) "*" else field };
@@ -4582,7 +4725,12 @@ fn append_shorthand_agg_spec(
             "count"
         else
             try std.fmt.allocPrint(arena, "{s}_{s}", .{ @tagName(parsed.op), parsed.field });
-        try specs.append(arena, .{ .alias = alias, .op = parsed.op, .field = parsed.field });
+        try specs.append(arena, .{
+            .alias = alias,
+            .op = parsed.op,
+            .field = parsed.field,
+            .count_if_pred = parsed.count_if_pred,
+        });
     } else {
         const sugg = try ast_query.did_you_mean(arena, raw, AggOp.ALL_NAMES, 3);
         try append_unique_issue(arena, issues, .unknown_agg, raw, sugg);
@@ -4627,19 +4775,33 @@ fn apply_group_agg(
                                     .alias = alias,
                                     .op = parsed.op,
                                     .field = parsed.field,
+                                    .count_if_pred = parsed.count_if_pred,
                                 });
                             } else if (std.meta.stringToEnum(AggOp, alias)) |op| {
                                 const trimmed = std.mem.trim(u8, s, " \t");
-                                const is_star = trimmed.len == 0 or
-                                    std.mem.eql(u8, trimmed, "*");
-                                if (op != .count and is_star) {
-                                    try append_unique_issue(arena, issues, .unknown_agg, s, &.{});
+                                if (op == .count_if) {
+                                    if (parse_count_if_expr(trimmed)) |ci| {
+                                        try specs.append(arena, .{
+                                            .alias = alias,
+                                            .op = .count_if,
+                                            .field = ci.field,
+                                            .count_if_pred = ci.pred,
+                                        });
+                                    } else {
+                                        try append_unique_issue(arena, issues, .unknown_agg, s, &.{});
+                                    }
                                 } else {
-                                    try specs.append(arena, .{
-                                        .alias = alias,
-                                        .op = op,
-                                        .field = if (trimmed.len == 0) "*" else trimmed,
-                                    });
+                                    const is_star = trimmed.len == 0 or
+                                        std.mem.eql(u8, trimmed, "*");
+                                    if (op != .count and is_star) {
+                                        try append_unique_issue(arena, issues, .unknown_agg, s, &.{});
+                                    } else {
+                                        try specs.append(arena, .{
+                                            .alias = alias,
+                                            .op = op,
+                                            .field = if (trimmed.len == 0) "*" else trimmed,
+                                        });
+                                    }
                                 }
                             } else {
                                 const sugg = try ast_query.did_you_mean(
@@ -4685,23 +4847,42 @@ fn apply_group_agg(
                                     switch (ae.value_ptr.*) {
                                         .string => |s| {
                                             const trimmed = std.mem.trim(u8, s, " \t");
-                                            const is_star = trimmed.len == 0 or
-                                                std.mem.eql(u8, trimmed, "*");
-                                            if (op != .count and is_star) {
-                                                try append_unique_issue(
-                                                    arena,
-                                                    issues,
-                                                    .unknown_agg,
-                                                    s,
-                                                    &.{},
-                                                );
+                                            if (op == .count_if) {
+                                                if (parse_count_if_expr(trimmed)) |ci| {
+                                                    try specs.append(arena, .{
+                                                        .alias = alias,
+                                                        .op = .count_if,
+                                                        .field = ci.field,
+                                                        .count_if_pred = ci.pred,
+                                                    });
+                                                } else {
+                                                    try append_unique_issue(
+                                                        arena,
+                                                        issues,
+                                                        .unknown_agg,
+                                                        s,
+                                                        &.{},
+                                                    );
+                                                }
                                             } else {
-                                                const fld = if (trimmed.len == 0) "*" else trimmed;
-                                                try specs.append(arena, .{
-                                                    .alias = alias,
-                                                    .op = op,
-                                                    .field = fld,
-                                                });
+                                                const is_star = trimmed.len == 0 or
+                                                    std.mem.eql(u8, trimmed, "*");
+                                                if (op != .count and is_star) {
+                                                    try append_unique_issue(
+                                                        arena,
+                                                        issues,
+                                                        .unknown_agg,
+                                                        s,
+                                                        &.{},
+                                                    );
+                                                } else {
+                                                    const fld = if (trimmed.len == 0) "*" else trimmed;
+                                                    try specs.append(arena, .{
+                                                        .alias = alias,
+                                                        .op = op,
+                                                        .field = fld,
+                                                    });
+                                                }
                                             }
                                         },
                                         .bool => |flag| {
@@ -4826,6 +5007,14 @@ fn compute_agg(
             }
             return .{ .int = n };
         },
+        .count_if => {
+            var n: i64 = 0;
+            for (members) |m| {
+                const c = row_cell(m, spec.field);
+                if (eval_count_if_cell(c, spec.count_if_pred)) n += 1;
+            }
+            return .{ .int = n };
+        },
         .count_distinct => {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (members) |m| {
@@ -4885,6 +5074,13 @@ fn compute_agg(
                 if (best == null or compare_cells(c, best.?) == .gt) best = c;
             }
             return best orelse .null;
+        },
+        .first => {
+            for (members) |m| {
+                const c = row_cell(m, spec.field);
+                if (c != .null) return c;
+            }
+            return .null;
         },
     }
 }

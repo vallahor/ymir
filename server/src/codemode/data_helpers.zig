@@ -70,14 +70,14 @@ comptime {
 const PATTERN_MAGIC = "^$()%.[]*+-?";
 
 /// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
-/// `keys`, `values`, `split`, and `union` are globals rather than list methods.
+/// `keys`, `values`, and `split` are globals rather than list methods.
 pub const METHOD_NAMES = [_][]const u8{
     "where",     "filter",  "reject",    "select",    "map",       "flat_map", "each",     "reduce",
     "partition", "or_else", "count",     "count_by",  "top",       "uniq",     "group_by", "sort_by",
     "take",      "drop",    "slice",     "sum",       "stats",     "first",    "last",     "min_by",
     "max_by",    "any",     "every",     "none",      "reverse",   "compact",  "chunk",    "zip",
     "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by", "contains", "agg",
-    "entries",   "join",
+    "union",     "entries", "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -2448,7 +2448,9 @@ fn lib_index_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .index_by);
     const selector = try selector_arg(ev, args, 1, .index_by, false);
-    const val_selector: ?Selector = if (arg(args, 2).kind != .nil)
+    const raw_val_arg = arg(args, 2);
+    const const_val: ?Value = if (raw_val_arg.kind == .bool) raw_val_arg else null;
+    const val_selector: ?Selector = if (raw_val_arg.kind != .nil and const_val == null)
         try selector_arg(ev, args, 2, .index_by, false)
     else
         null;
@@ -2462,7 +2464,7 @@ fn lib_index_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         if (item.kind == .nil) continue;
         const raw = try select(ev, selector, item, i);
         const key = (try stringify_group_key(ev, raw, "index_by", i)) orelse continue;
-        const val = if (val_selector) |vs| try select(ev, vs, item, i) else item;
+        const val = if (const_val) |cv| cv else if (val_selector) |vs| try select(ev, vs, item, i) else item;
         try value.raw_set(&ev.o, ev.arena, out, key, val);
     }
     return lib.ret1(ev, value.table_value(out));
@@ -2633,7 +2635,7 @@ fn lib_contains(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 const AggOp = enum { count, count_if, count_distinct, sum, avg, min, max, first };
 
-const CountIfPred = union(enum) {
+pub const CountIfPred = union(enum) {
     truthy,
     falsy,
     eq_str: []const u8,
@@ -2643,8 +2645,11 @@ const CountIfPred = union(enum) {
     eq_bool: bool,
     ne_bool: bool,
     starts_with: []const u8,
+    not_starts_with: []const u8,
     ends_with: []const u8,
+    not_ends_with: []const u8,
     contains: []const u8,
+    not_contains: []const u8,
 };
 
 const AggCol = struct {
@@ -2670,43 +2675,65 @@ fn is_valid_agg_field(s: []const u8) bool {
     return true;
 }
 
-fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
+fn is_bare_ident(s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
     const inner = std.mem.trim(u8, raw_inner, " \t");
     if (inner.len == 0) return null;
     if (is_valid_agg_field(inner)) return .{ .field = inner, .pred = .truthy };
-    if (inner[0] == '!') {
-        const neg_col = std.mem.trim(u8, inner[1..], " \t");
-        if (is_valid_agg_field(neg_col)) return .{ .field = neg_col, .pred = .falsy };
+
+    var negated = false;
+    var body = inner;
+    if (body[0] == '!') {
+        negated = true;
+        body = std.mem.trim(u8, body[1..], " \t");
+        if (body.len == 0) return null;
+        if (is_valid_agg_field(body)) return .{ .field = body, .pred = .falsy };
     }
 
-    // Method predicates: col:starts_with('p'), col:ends_with('s'), col:contains('x')
-    if (std.mem.findScalar(u8, inner, ':')) |colon| {
-        const col = std.mem.trim(u8, inner[0..colon], " \t");
+    // Method predicates: [!]col:starts_with('p'), [!]col:ends_with('s'), [!]col:contains('x')
+    if (std.mem.findScalar(u8, body, ':')) |colon| {
+        const col = std.mem.trim(u8, body[0..colon], " \t");
         if (!is_valid_agg_field(col)) return null;
-        const rest = std.mem.trim(u8, inner[colon + 1 ..], " \t");
+        const rest = std.mem.trim(u8, body[colon + 1 ..], " \t");
         const lp = std.mem.findScalar(u8, rest, '(') orelse return null;
         if (rest[rest.len - 1] != ')') return null;
         const mname = std.mem.trim(u8, rest[0..lp], " \t");
         const lit = unquote_agg_lit(rest[lp + 1 .. rest.len - 1]) orelse return null;
-        if (std.mem.eql(u8, mname, "starts_with")) return .{ .field = col, .pred = .{ .starts_with = lit } };
-        if (std.mem.eql(u8, mname, "ends_with")) return .{ .field = col, .pred = .{ .ends_with = lit } };
-        if (std.mem.eql(u8, mname, "contains")) return .{ .field = col, .pred = .{ .contains = lit } };
+        if (std.mem.eql(u8, mname, "starts_with")) {
+            return .{ .field = col, .pred = if (negated) .{ .not_starts_with = lit } else .{ .starts_with = lit } };
+        }
+        if (std.mem.eql(u8, mname, "ends_with")) {
+            return .{ .field = col, .pred = if (negated) .{ .not_ends_with = lit } else .{ .ends_with = lit } };
+        }
+        if (std.mem.eql(u8, mname, "contains")) {
+            return .{ .field = col, .pred = if (negated) .{ .not_contains = lit } else .{ .contains = lit } };
+        }
         return null;
     }
 
+    if (negated) return null;
+
     // Comparison predicates: col == lit | col != lit | col ~= lit
-    const op_info: ?struct { pos: usize, neg: bool } = if (std.mem.find(u8, inner, "==")) |p|
+    const op_info: ?struct { pos: usize, neg: bool } = if (std.mem.find(u8, body, "==")) |p|
         .{ .pos = p, .neg = false }
-    else if (std.mem.find(u8, inner, "!=")) |p|
+    else if (std.mem.find(u8, body, "!=")) |p|
         .{ .pos = p, .neg = true }
-    else if (std.mem.find(u8, inner, "~=")) |p|
+    else if (std.mem.find(u8, body, "~=")) |p|
         .{ .pos = p, .neg = true }
     else
         null;
     const oi = op_info orelse return null;
-    const col = std.mem.trim(u8, inner[0..oi.pos], " \t");
+    const col = std.mem.trim(u8, body[0..oi.pos], " \t");
     if (!is_valid_agg_field(col)) return null;
-    const rhs = std.mem.trim(u8, inner[oi.pos + 2 ..], " \t");
+    const rhs = std.mem.trim(u8, body[oi.pos + 2 ..], " \t");
     if (unquote_agg_lit(rhs)) |s| {
         return .{ .field = col, .pred = if (oi.neg) .{ .ne_str = s } else .{ .eq_str = s } };
     }
@@ -2719,6 +2746,9 @@ fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred:
     if (std.fmt.parseInt(i64, rhs, 10)) |n| {
         return .{ .field = col, .pred = if (oi.neg) .{ .ne_int = n } else .{ .eq_int = n } };
     } else |_| {}
+    if (is_bare_ident(rhs)) {
+        return .{ .field = col, .pred = if (oi.neg) .{ .ne_str = rhs } else .{ .eq_str = rhs } };
+    }
     return null;
 }
 
@@ -2733,11 +2763,13 @@ fn eval_count_if_pred(ev: *const Eval, v: Value, pred: CountIfPred) bool {
         .eq_bool => |b| v.kind == .bool and v.u.b == b,
         .ne_bool => |b| v.kind != .bool or v.u.b != b,
         .starts_with => |p| v.kind == .string and std.mem.startsWith(u8, value.as_str(&ev.o, v), p),
+        .not_starts_with => |p| v.kind != .string or !std.mem.startsWith(u8, value.as_str(&ev.o, v), p),
         .ends_with => |s| v.kind == .string and std.mem.endsWith(u8, value.as_str(&ev.o, v), s),
+        .not_ends_with => |s| v.kind != .string or !std.mem.endsWith(u8, value.as_str(&ev.o, v), s),
         .contains => |sub| v.kind == .string and fast_contains(value.as_str(&ev.o, v), sub),
+        .not_contains => |sub| v.kind != .string or !fast_contains(value.as_str(&ev.o, v), sub),
     };
 }
-
 fn parse_agg_spec_expr(raw: []const u8) ?struct { op: AggOp, field: []const u8, count_if_pred: CountIfPred = .truthy } {
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (std.mem.eql(u8, trimmed, "count") or std.mem.eql(u8, trimmed, "count(*)")) {
@@ -2989,8 +3021,11 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             .eq_str => |s| .{ .eq_str = try ev.arena.dupe(u8, s) },
             .ne_str => |s| .{ .ne_str = try ev.arena.dupe(u8, s) },
             .starts_with => |s| .{ .starts_with = try ev.arena.dupe(u8, s) },
+            .not_starts_with => |s| .{ .not_starts_with = try ev.arena.dupe(u8, s) },
             .ends_with => |s| .{ .ends_with = try ev.arena.dupe(u8, s) },
+            .not_ends_with => |s| .{ .not_ends_with = try ev.arena.dupe(u8, s) },
             .contains => |s| .{ .contains = try ev.arena.dupe(u8, s) },
+            .not_contains => |s| .{ .not_contains = try ev.arena.dupe(u8, s) },
             else => |other| other,
         };
         try cols.append(ev.arena, .{
@@ -4523,6 +4558,26 @@ test "data helpers: agg count_if supports ==, !=, starts_with, ends_with, contai
         \\print(ia.tot, ia.ok_n, ia.s, ia.non_s, ia.rel, ia.up)
     ,
         "3 2 1 2 2 1\n",
+    );
+}
+test "data helpers: count_if negated methods, unquoted enum RHS, :union method, and index_by bool" {
+    try expect_output(
+        \\local rows = {
+        \\  {p = "ui/ymui/titan/a.zig", role = "def"},
+        \\  {p = "ui/app/b.zig", role = "call"},
+        \\  {p = "ui/gui/c.txt", role = "call"},
+        \\}
+        \\local a = rows:agg({
+        \\  ext = "count_if(!p:starts_with('ui/ymui/titan/'))",
+        \\  non_zig = "count_if(!p:ends_with('.zig'))",
+        \\  no_gui = "count_if(!p:contains('/gui/'))",
+        \\  calls = "count_if(role==call)",
+        \\}):first()
+        \\local merged = ({"a","b"}):union({"b","c"}):join(",")
+        \\local set = rows:index_by("p", true)
+        \\print(a.ext, a.non_zig, a.no_gui, a.calls, merged, set["ui/app/b.zig"])
+    ,
+        "2 1 2 2 a,b,b,c true\n",
     );
 }
 test "data helpers: where supports like and not_like on tables and string lists" {

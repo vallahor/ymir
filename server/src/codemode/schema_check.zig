@@ -592,14 +592,14 @@ const Checker = struct {
             if (check_col.len > 1 and check_col[0] == '!') {
                 check_col = std.mem.trim(u8, check_col[1..], " \t");
             }
-            if (std.mem.findScalar(u8, col_name, ':')) |p| {
-                check_col = std.mem.trim(u8, col_name[0..p], " \t");
-            } else if (std.mem.find(u8, col_name, "==")) |p| {
-                check_col = std.mem.trim(u8, col_name[0..p], " \t");
-            } else if (std.mem.find(u8, col_name, "!=")) |p| {
-                check_col = std.mem.trim(u8, col_name[0..p], " \t");
-            } else if (std.mem.find(u8, col_name, "~=")) |p| {
-                check_col = std.mem.trim(u8, col_name[0..p], " \t");
+            if (std.mem.findScalar(u8, check_col, ':')) |p| {
+                check_col = std.mem.trim(u8, check_col[0..p], " \t");
+            } else if (std.mem.find(u8, check_col, "==")) |p| {
+                check_col = std.mem.trim(u8, check_col[0..p], " \t");
+            } else if (std.mem.find(u8, check_col, "!=")) |p| {
+                check_col = std.mem.trim(u8, check_col[0..p], " \t");
+            } else if (std.mem.find(u8, check_col, "~=")) |p| {
+                check_col = std.mem.trim(u8, check_col[0..p], " \t");
             }
         }
         if (check_col.len > 0 and !std.mem.eql(u8, check_col, "*") and do_report) {

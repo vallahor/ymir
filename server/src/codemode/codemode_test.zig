@@ -15237,3 +15237,71 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
     try expect_has(r.result.text, "p1: ui/a.zig");
     try expect_has(r.result.text, "p2: tools/b.zig");
 }
+test "codemode lazy: count_if pushdown, schema_check !method, OptionalField, and store high cardinality" {
+    const Coord = struct {
+        calls: u32 = 0,
+        last_args: [4096]u8 = undefined,
+        last_len: usize = 0,
+
+        fn call(
+            ctx: *anyopaque,
+            a: std.mem.Allocator,
+            helper: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            _ = helper;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const n = @min(args_json.len, self.last_args.len);
+            @memcpy(self.last_args[0..n], args_json[0..n]);
+            self.last_len = n;
+            const details =
+                \\{"from":"calls","count":1,"total":1,"more":false,"rows":[{"resolved_callee":"titan.elements.div","calls":3,"ext_calls":2}]}
+            ;
+            return .{
+                .text = "summary: calls (1 rows)\n",
+                .details_json = try a.dupe(u8, details),
+            };
+        }
+    };
+    var coord: Coord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = Coord.call };
+
+    // 1. count_if(!path:starts_with(...)) passes schema_check and pushes down to server agg.
+    try r.go(
+        \\local res = symbols{kind="calls", path="ui", glob="*.zig,!*_test.zig"}
+        \\  :where{in_test=false}
+        \\  :agg("resolved_callee", {
+        \\    calls="count",
+        \\    ext_calls="count_if(!path:starts_with('ui/ymui/titan/'))",
+        \\  }, "-calls")
+        \\  :take(5)
+        \\return { nf = res.next_file == nil, off = res.offset == nil, n = #res, c = res[1].ext_calls }
+    , o);
+    errdefer std.debug.print("count_if push res: {s}\nargs: {s}\n", .{ r.result.text, coord.last_args[0..coord.last_len] });
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), coord.calls);
+    try expect_has(coord.last_args[0..coord.last_len], "count_if(!path:starts_with('ui/ymui/titan/'))");
+    try expect_has(r.result.text, "nf: true");
+    try expect_has(r.result.text, "off: true");
+    try expect_has(r.result.text, "c: 2");
+
+    // 2. store() + load() supports >16,384 items without hitting JSON cardinality limit.
+    try r.go(
+        \\local xs = {}
+        \\for i = 1, 20000 do xs[i] = i end
+        \\store("big_list", xs)
+        \\local ys = load("big_list")
+        \\return { n = #ys, last = ys[20000] }
+    , o);
+    errdefer std.debug.print("big store res: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "n: 20000");
+    try expect_has(r.result.text, "last: 20000");
+}
