@@ -1164,6 +1164,8 @@ fn is_pushable_where_op(name: []const u8) bool {
         ends_with,
         not_suffix,
         not_ends_with,
+        like,
+        not_like,
     };
     return std.meta.stringToEnum(PushOp, name) != null;
 }

@@ -14854,3 +14854,162 @@ test "codemode grep/symbols: custom select grep and regex conformance end-to-end
     try expect_has(r.text, "=== rbracket ===\n]");
     try expect_has(r.text, "=== ml ===\nfoo\nbar");
 }
+
+test "codemode e2e: comprehensive regex suite (re.*, grep, edit, where match)" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "sample.zig",
+        .data =
+        \\// TODO(alice): keep #tag literal
+        \\pub const MAX_ITEMS = 42;
+        \\pub fn add(a: i32, b: i32) i32 {
+        \\    const label = "café_99";
+        \\    _ = label;
+        \\    return a + b;
+        \\}
+        \\pub fn sub(a: i32, b: i32) i32 {
+        \\    return a - b;
+        \\}
+        \\
+        ,
+    });
+
+    // 1. re.* full surface: find, match, find_all (0/1/2/named, UTF-8 + byte), gsub, gmatch,
+    //    scoped flags, negated POSIX classes, case-insensitive mixed ranges, lookarounds, errors.
+    const re_res = try tree.run(
+        \\local gm = {}
+        \\for k, v in re.gmatch("a=1 b=2", [=[(?<k>\w+)=(?<v>\d+)]=]) do
+        \\  gm[#gm + 1] = k .. ":" .. v
+        \\end
+        \\local fa_named_b = re.find_all("foo bar", [=[(?<w>\w+)]=], "b")
+        \\local sub_str, sub_n = re.gsub("a=1 b=2", [=[(\w+)=(\d+)]=], "%2:%1")
+        \\local sub_fn = re.gsub("a=1 b=2", [=[(\w+)=(\d+)]=], function(k, v) return v .. "/" .. k end)
+        \\local sub_tbl = re.gsub("x y", [=[(\w+)]=], { x = "X" })
+        \\local sub_emp = re.gsub("ab", "", "-")
+        \\local bad_ref = try(re.find("aa", [=[(a)\1]=]))
+        \\local bad_rng = try(re.find("m", "[z-a]"))
+        \\return {
+        \\  scoped_x = re.match("ab", "(?x: a b )"),
+        \\  scoped_nx = re.match("a b", "(?x)a(?-x: )b"),
+        \\  scoped_xc = re.match("ab", "(?x:a # note\nb)"),
+        \\  neg_posix = re.match("ab12cd", "[[:^alpha:]]+"),
+        \\  ci_mixed = re.match("_", "(?i)[A-z]") .. (re.match("a", "(?i)[0-Z]") or "") .. (re.match("A", "(?i)[_-z]") or ""),
+        \\  no_borrow = (re.find("5", "[0a-z-9]") == nil) and (re.find("b", [=[[a\d-z]]=]) == nil),
+        \\  lookbehind = re.match("café123", [=[(?<=café)\d+]=]),
+        \\  lookahead = re.match("foobar", [=[foo(?=bar)]=]),
+        \\  named_byte = fa_named_b[1].w .. "," .. fa_named_b[2].w,
+        \\  gm = gm:join(","),
+        \\  sub_str = sub_str .. "#" .. sub_n,
+        \\  sub_fn = sub_fn,
+        \\  sub_tbl = sub_tbl,
+        \\  sub_emp = sub_emp,
+        \\  bad_ref_ok = bad_ref.ok,
+        \\  bad_rng_ok = bad_rng.ok,
+        \\}
+    );
+    try testing.expect(!re_res.is_error);
+    try expect_has(re_res.text, "scoped_x: ab");
+    try expect_has(re_res.text, "scoped_nx: a b");
+    try expect_has(re_res.text, "scoped_xc: ab");
+    try expect_has(re_res.text, "neg_posix: \"12\"");
+    try expect_has(re_res.text, "ci_mixed: _aA");
+    try expect_has(re_res.text, "no_borrow: true");
+    try expect_has(re_res.text, "lookbehind: \"123\"");
+    try expect_has(re_res.text, "lookahead: foo");
+    try expect_has(re_res.text, "named_byte: \"foo,bar\"");
+    try expect_has(re_res.text, "gm: \"a:1,b:2\"");
+    try expect_has(re_res.text, "sub_str: \"1:a 2:b#2\"");
+    try expect_has(re_res.text, "sub_fn: 1/a 2/b");
+    try expect_has(re_res.text, "sub_tbl: X y");
+    try expect_has(re_res.text, "sub_emp: \"-a-b-\"");
+    try expect_has(re_res.text, "bad_ref_ok: false");
+    try expect_has(re_res.text, "bad_rng_ok: false");
+
+    // 2. grep{}: named captures, lookahead, multiline, extract, literal #, kinds, pattern list,
+    //    plus edit{regex=true, dry=true} capture replacement ($1/$2).
+    const ge_res = try tree.run(
+        \\local g_named = grep{path="sample.zig", pattern=[=[(?<tag>TODO)\((?<who>[a-z]+)\)]=]}
+        \\local g_look = grep{path="sample.zig", pattern=[=[pub fn (?=add|sub)]=]}
+        \\local g_hash = grep{path="sample.zig", pattern=[=[#tag]=]}
+        \\local g_multi = grep{path="sample.zig", pattern=[=[(?s)pub fn add.*?return a \+ b;]=]}
+        \\local g_ext = grep{path="sample.zig", pattern=[=[[a-z]+]=], extract=true}:where{line=2}
+        \\local g_cmt = grep{path="sample.zig", pattern="literal", kinds={"comment"}}
+        \\local g_arr = grep{path="sample.zig", pattern={"MAX_ITEMS", "café_99"}, regex=false}
+        \\local e_dry = edit{path="sample.zig", find=[=[pub const (MAX_ITEMS) = (\d+);]=], with=[=[pub const $1: u32 = $2;]=], regex=true, dry=true}
+        \\return {
+        \\  who = g_named.rows[1].who,
+        \\  look_n = g_look.count,
+        \\  hash_n = g_hash.count,
+        \\  multi_end = g_multi.rows[1].end_line,
+        \\  ext_n = g_ext:count(),
+        \\  cmt_n = g_cmt.count,
+        \\  arr_n = g_arr.count,
+        \\  edit_n = e_dry.edits_applied,
+        \\}
+    );
+    try testing.expect(!ge_res.is_error);
+    try expect_has(ge_res.text, "who: alice");
+    try expect_has(ge_res.text, "look_n: 2");
+    try expect_has(ge_res.text, "hash_n: 1");
+    try expect_has(ge_res.text, "multi_end: 6");
+    try expect_has(ge_res.text, "cmt_n: 1");
+    try expect_has(ge_res.text, "arr_n: 2");
+    try expect_has(ge_res.text, "edit_n: 1");
+}
+
+test "codemode e2e: try() on lazy grep post-steps, like/not_like, and relational joins" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "a_one.zig",
+        .data = "pub fn alpha() void {}\npub fn beta() void { alpha(); }\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "b_two.zig",
+        .data = "pub fn gamma() void {}\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "notes.txt",
+        .data = "pub fn doc_only() void {}\n",
+    });
+
+    const res = try tree.run(
+        \\local agg_ok = try(grep{pattern=[=[pub fn (?<fn_name>\w+)]=]}:agg("path", {
+        \\  tot = "count",
+        \\  zig = "count_if(path:ends_with('.zig'))",
+        \\}, "-tot"))
+        \\local map_ok = try(grep{pattern=[=[pub fn (?<fn_name>\w+)]=]}:where{path = {like = "%_%.zig"}}:sort_by("fn_name"):map("fn_name"))
+        \\local not_like_n = grep{pattern="pub fn"}:where{path = {not_like = "%.zig"}}:count()
+        \\local all_fns = grep{pattern=[=[pub fn (?<name>\w+)]=]}:where{path = {like = "%.zig"}}
+        \\local called = grep{pattern=[=[(?<callee>\w+)\(\);]=]}:where{path = {like = "%.zig"}}
+        \\local unused_n = all_fns:anti_join(called, "name", "callee"):count()
+        \\local used_n = all_fns:semi_join(called, "name", "callee"):count()
+        \\return {
+        \\  agg_n = #agg_ok,
+        \\  agg_top = agg_ok[1].tot,
+        \\  agg_top_zig = agg_ok[1].zig,
+        \\  map_n = #map_ok,
+        \\  map_1 = map_ok[1],
+        \\  not_like_n = not_like_n,
+        \\  unused_n = unused_n,
+        \\  used_n = used_n,
+        \\}
+    );
+    errdefer std.debug.print("res: {s}\n", .{res.text});
+    try testing.expect(!res.is_error);
+    try expect_has(res.text, "agg_n: 3");
+    try expect_has(res.text, "agg_top: 2");
+    try expect_has(res.text, "agg_top_zig: 2");
+    try expect_has(res.text, "map_n: 3");
+    try expect_has(res.text, "map_1: alpha");
+    try expect_has(res.text, "not_like_n: 1");
+    try expect_has(res.text, "unused_n: 2");
+    try expect_has(res.text, "used_n: 1");
+}

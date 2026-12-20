@@ -2163,14 +2163,25 @@ const NO_STOP: u32 = std.math.maxInt(u32);
 fn run_try_body(
     ev: *Eval,
     f: ir.Fn,
+    a: u32,
     start: u32,
     chunk: bool,
     leave: u32,
     lazy_mark: u32,
-) Error!?[]const Value {
+) Error!Value {
     const end = try run_ir(ev, f, start, chunk, leave);
-    if (ev.lazy_created > lazy_mark) try force_all_lazy(ev);
-    return end;
+    // an expression has no return and no end of the instructions before its `try_leave`
+    assert(end == null);
+    const open = f.b[leave] & ir.ARGS_OPEN != 0;
+    const v = if (!open) regs_of(ev)[a + 1] else if (ev.open.len > 0) ev.open[0] else NIL;
+    if (ev.lazy_created > lazy_mark) {
+        if (ev.on_force_values) |force_vals| {
+            try force_vals(ev, &.{v});
+        } else {
+            try force_all_lazy(ev);
+        }
+    }
+    return v;
 }
 
 /// `try(expr)` (ir.zig `try_enter` at R[a]): the expression's instructions from `start` to the
@@ -2194,7 +2205,7 @@ fn try_region(ev: *Eval, f: ir.Fn, a: u32, start: u32, leave: u32, chunk: bool) 
     ev.depth += 1;
     ev.protected += 1;
     const lazy_mark = ev.lazy_created;
-    const end = run_try_body(ev, f, start, chunk, leave, lazy_mark) catch |e| {
+    const v = run_try_body(ev, f, a, start, chunk, leave, lazy_mark) catch |e| {
         ev.protected -= 1;
         ev.depth -= 1;
         // the engine's own limits are not Lua errors
@@ -2215,11 +2226,7 @@ fn try_region(ev: *Eval, f: ir.Fn, a: u32, start: u32, leave: u32, chunk: bool) 
     };
     ev.protected -= 1;
     ev.depth -= 1;
-    // an expression has no return and no end of the instructions before its `try_leave`
-    assert(end == null);
     try check_stop(ev, 0);
-    const open = f.b[leave] & ir.ARGS_OPEN != 0;
-    const v = if (!open) regs_of(ev)[a + 1] else if (ev.open.len > 0) ev.open[0] else NIL;
     return try_value(ev, v);
 }
 

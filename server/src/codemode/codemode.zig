@@ -3377,6 +3377,7 @@ const OptionalField = enum {
     behind,
     blame,
     branch,
+    by_file,
     cached_tests,
     changed,
     changed_paths,
@@ -3441,6 +3442,7 @@ const OptionalField = enum {
     parts,
     path,
     paths,
+    passed_names,
     phase,
     pid,
     plan,
@@ -3481,12 +3483,14 @@ const OptionalField = enum {
     tail,
     text,
     total,
+    totals,
     truncated,
     uncounted,
     upstream,
     values,
     verdict,
     verdict_by,
+    written,
 };
 /// The most keys of a result that the error of a field it does not have names.
 const RESULT_KEYS_MAX = 64;

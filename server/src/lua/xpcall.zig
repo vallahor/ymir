@@ -44,11 +44,12 @@ pub fn lib_xpcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
     const fv = args[0];
     const target = try meta.call_target(ev, fv, args[2..]);
     const tbase = ev.cs.tbc.items.len;
+    const lazy_mark = ev.lazy_created;
     ev.protected += 1;
     try ev.msgh.append(ev.arena, .{ .h = h, .level = ev.protected });
     var e = NIL;
     var r: ?[]const Value = null;
-    if (call(ev, target, fv)) |x| {
+    if (xpcall_body(ev, target, fv, lazy_mark)) |x| {
         r = x;
     } else |x| {
         if (x != error.LuaError) return x;
@@ -76,6 +77,25 @@ pub fn lib_xpcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
     if (m.done and same_value(e, m.src)) return lib.ret2(ev, value.FALSE, m.out);
     const v = try msgh_call(ev, h, e);
     return lib.ret2(ev, value.FALSE, v);
+}
+
+fn xpcall_body(
+    ev: *Eval,
+    target: ?meta.Target,
+    fv: Value,
+    lazy_mark: u32,
+) Error![]const Value {
+    const vals = try call(ev, target, fv);
+    if (ev.lazy_created > lazy_mark) {
+        const saved = try ev.arena.dupe(Value, vals);
+        if (ev.on_force_values) |force_vals| {
+            try force_vals(ev, saved);
+        } else {
+            try eval.force_all_lazy(ev);
+        }
+        return saved;
+    }
+    return vals;
 }
 
 fn call(ev: *Eval, target: ?meta.Target, fv: Value) Error![]const Value {

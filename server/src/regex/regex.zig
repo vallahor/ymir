@@ -437,20 +437,44 @@ pub fn extract_group_names(
     if (!std.unicode.utf8ValidateSlice(split.pattern)) flags.unicode = false;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const prog = try compile_program(arena_state.allocator(), split.pattern, flags);
+    const arena = arena_state.allocator();
+    var compiled = split.pattern;
+    if (!flags.unicode) {
+        var bytes: std.ArrayList(u8) = .empty;
+        for (split.pattern) |byte| {
+            var buffer: [4]u8 = undefined;
+            const size = std.unicode.utf8Encode(byte, &buffer) catch unreachable;
+            try bytes.appendSlice(arena, buffer[0..size]);
+        }
+        compiled = bytes.items;
+    }
+    var diag: pike.Diagnostic = .{};
+    const prog = pike.create_diagnosed(arena, compiled, flags, &diag) catch |err| switch (err) {
+        error.BadRegex => return if (diag.reason == .backreference) error.Backreference else error.BadRegex,
+        error.ProgramTooBig => return error.ProgramTooBig,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     var out: GroupNames = @splat(null);
-    if (prog.has_named_groups and flags.unicode) {
+    if (prog.has_named_groups) {
         const base_off = @intFromPtr(split.pattern.ptr) - @intFromPtr(pattern_in.ptr);
         for (prog.group_names, 0..) |nm_opt, idx| {
             if (nm_opt) |nm| {
-                const rel = @intFromPtr(nm.ptr) - @intFromPtr(split.pattern.ptr);
-                out[idx] = pattern_in[base_off + rel ..][0..nm.len];
+                const rel = @intFromPtr(nm.ptr) - @intFromPtr(compiled.ptr);
+                const src_rel: usize = if (flags.unicode) rel else blk: {
+                    var src_i: usize = 0;
+                    var enc_i: usize = 0;
+                    while (src_i < split.pattern.len and enc_i < rel) : (src_i += 1) {
+                        enc_i += if (split.pattern[src_i] < 0x80) 1 else 2;
+                    }
+                    break :blk src_i;
+                };
+                out[idx] = pattern_in[base_off + src_rel ..][0..nm.len];
             }
         }
     }
     return .{
         .names = out,
-        .has_named = prog.has_named_groups and flags.unicode,
+        .has_named = prog.has_named_groups,
         .groups = prog.save_top / 2 + 1,
     };
 }
@@ -461,17 +485,35 @@ fn apply_flag_text(
     multiline: *bool,
 ) error{UnknownFlag}!void {
     var neg = false;
+    var saw_flag = false;
     for (flag_text) |c| switch (c) {
-        '-' => neg = true,
-        'i' => flags.case_insensitive = !neg,
-        'x' => flags.ignore_whitespace = !neg,
-        's' => flags.dotall = !neg,
-        'b' => if (!neg) {
-            flags.unicode = false;
+        '-' => {
+            if (neg) return error.UnknownFlag;
+            neg = true;
         },
-        'm' => multiline.* = !neg,
+        'i' => {
+            flags.case_insensitive = !neg;
+            saw_flag = true;
+        },
+        'x' => {
+            flags.ignore_whitespace = !neg;
+            saw_flag = true;
+        },
+        's' => {
+            flags.dotall = !neg;
+            saw_flag = true;
+        },
+        'b' => {
+            if (!neg) flags.unicode = false;
+            saw_flag = true;
+        },
+        'm' => {
+            multiline.* = !neg;
+            saw_flag = true;
+        },
         else => return error.UnknownFlag,
     };
+    if (neg and !saw_flag) return error.UnknownFlag;
 }
 
 /// `exec_cached` with explicit engine options (e.g. `.hash_comments = false` for grep/filter).
@@ -722,4 +764,32 @@ test "exec reports matches, groups and errors" {
     try testing.expect(meta.has_named);
     try testing.expectEqualStrings("tag", meta.names[1].?);
     try testing.expectEqualStrings("owner", meta.names[2].?);
+}
+
+test "regex: named captures work in byte mode and invalid flags fail" {
+    const gpa = testing.allocator;
+    const meta_byte = try extract_group_names(
+        gpa,
+        "(?<prefix>caf\xc3\xa9)(?P<num>\\d+)",
+        "b",
+        .{},
+    );
+    try testing.expect(meta_byte.has_named);
+    try testing.expectEqualStrings("prefix", meta_byte.names[1].?);
+    try testing.expectEqualStrings("num", meta_byte.names[2].?);
+
+    var out: std.ArrayList(i64) = .empty;
+    defer out.deinit(gpa);
+    try testing.expectError(
+        error.UnknownFlag,
+        exec(gpa, "abc", "a", "-", 0, 1, &out, false, INTS_MAX, -1),
+    );
+    try testing.expectError(
+        error.UnknownFlag,
+        exec(gpa, "abc", "a", "--i", 0, 1, &out, false, INTS_MAX, -1),
+    );
+    try testing.expectError(
+        error.BadRegex,
+        exec(gpa, "abc", "[z-a]", "", 0, 1, &out, false, INTS_MAX, -1),
+    );
 }

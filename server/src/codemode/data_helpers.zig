@@ -662,6 +662,8 @@ pub const FilterOp = enum {
     ends_with,
     not_suffix,
     not_ends_with,
+    like,
+    not_like,
     match,
     ne,
     lt,
@@ -680,7 +682,7 @@ pub const FilterOp = enum {
 
 const FILTER_OP_LIST =
     "contains, not_contains, icontains, not_icontains, prefix, starts_with, not_prefix, " ++
-    "not_starts_with, suffix, ends_with, not_suffix, not_ends_with, match, " ++
+    "not_starts_with, suffix, ends_with, not_suffix, not_ends_with, like, not_like, match, " ++
     "ne, lt, le, lte, gt, ge, gte, between, null, in, one_of, any_of, not_in";
 
 fn is_op_table(ev: *Eval, t: TableId) Error!bool {
@@ -771,6 +773,8 @@ pub const CompiledOp = union(enum) {
     not_prefix: []const Value,
     suffix: []const Value,
     not_suffix: []const Value,
+    like: []const Value,
+    not_like: []const Value,
     match: MatchOp,
     ne: Value,
     lt: Value,
@@ -884,6 +888,8 @@ fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
             .not_prefix, .not_starts_with => .{ .not_prefix = try compile_str_or_list(ev, entry.v, raw_name) },
             .suffix, .ends_with => .{ .suffix = try compile_str_or_list(ev, entry.v, raw_name) },
             .not_suffix, .not_ends_with => .{ .not_suffix = try compile_str_or_list(ev, entry.v, raw_name) },
+            .like => .{ .like = try compile_str_or_list(ev, entry.v, raw_name) },
+            .not_like => .{ .not_like = try compile_str_or_list(ev, entry.v, raw_name) },
             .match => .{ .match = .{ .pat = entry.v } },
             .ne => .{ .ne = entry.v },
             .lt => .{ .lt = entry.v },
@@ -1027,11 +1033,36 @@ inline fn fast_icontains(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+fn sql_like(pattern: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+    while (ti < text.len) {
+        if (pi < pattern.len and (pattern[pi] == '_' or pattern[pi] == text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (pi < pattern.len and pattern[pi] == '%') {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.len and pattern[pi] == '%') pi += 1;
+    return pi == pattern.len;
+}
+
 inline fn any_str_op(
     ev: *const Eval,
     s: []const u8,
     needles: []const Value,
-    comptime mode: enum { contains, icontains, prefix, suffix },
+    comptime mode: enum { contains, icontains, prefix, suffix, like },
 ) bool {
     for (needles) |v| {
         if (v.kind != .string) continue;
@@ -1041,6 +1072,7 @@ inline fn any_str_op(
             .icontains => fast_icontains(s, n),
             .prefix => std.mem.startsWith(u8, s, n),
             .suffix => std.mem.endsWith(u8, s, n),
+            .like => sql_like(n, s),
         };
         if (hit) return true;
     }
@@ -1058,6 +1090,8 @@ fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
             .not_prefix => |vs| got.kind != .string or !any_str_op(ev, value.as_str(&ev.o, got), vs, .prefix),
             .suffix => |vs| got.kind == .string and any_str_op(ev, value.as_str(&ev.o, got), vs, .suffix),
             .not_suffix => |vs| got.kind != .string or !any_str_op(ev, value.as_str(&ev.o, got), vs, .suffix),
+            .like => |vs| got.kind == .string and any_str_op(ev, value.as_str(&ev.o, got), vs, .like),
+            .not_like => |vs| got.kind != .string or !any_str_op(ev, value.as_str(&ev.o, got), vs, .like),
             .match => |*m| blk: {
                 if (m.pat.kind != .string) {
                     return eval.throw_at_caller(ev, "filter: {match = ...} expects a string regex");
@@ -1106,6 +1140,8 @@ pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) E
             .not_prefix => |vs| !any_str_op(ev, line, vs, .prefix),
             .suffix => |vs| any_str_op(ev, line, vs, .suffix),
             .not_suffix => |vs| !any_str_op(ev, line, vs, .suffix),
+            .like => |vs| any_str_op(ev, line, vs, .like),
+            .not_like => |vs| !any_str_op(ev, line, vs, .like),
             .match => |*m| try eval_compiled_regex(ev, line, m),
             .ne => |v| !(v.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, v))),
             .lt => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) == .lt,
@@ -4457,6 +4493,25 @@ test "data helpers: agg count_if supports ==, !=, starts_with, ends_with, contai
         \\print(ia.tot, ia.ok_n, ia.s, ia.non_s, ia.rel, ia.up)
     ,
         "3 2 1 2 2 1\n",
+    );
+}
+test "data helpers: where supports like and not_like on tables and string lists" {
+    try expect_output(
+        \\local rows = {
+        \\  {name = "alpha_1.zig"},
+        \\  {name = "beta_22.zig"},
+        \\  {name = "gamma.txt"},
+        \\}
+        \\print(rows:where({name = {like = "%_?.zig"}}):count())
+        \\print(rows:where({name = {like = "%__.zig"}}):count())
+        \\print(rows:where({name = {like = "alpha_1.zig"}}):count())
+        \\print(rows:where({name = {like = {"alpha%", "gamma%"}}}):count())
+        \\print(rows:where({name = {not_like = "%.zig"}}):count())
+        \\local names = {"src/foo_a.zig", "src/bar_ab.zig", "docs/readme.md"}
+        \\print(names:where({like = "src/%_.zig"}):count())
+        \\print(names:where({not_like = "docs/%"}):count())
+    ,
+        "0\n2\n1\n2\n1\n2\n2\n",
     );
 }
 test {

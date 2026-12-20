@@ -167,6 +167,7 @@ const Tokenizer = struct {
     /// makes the next token invalid, not the one before it.
     advance_pending: bool = false,
     paren_depth: i32 = 0,
+    comment_paren_base: i32 = 0,
 };
 
 /// A NUL, a bad UTF-8 sequence or a BOM past the start: the scan gives an invalid token.
@@ -526,7 +527,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                         else => {},
                     }
                 }
-                if (t.hash_comments and t.ch == '#' and t.paren_depth == 0) {
+                if (t.hash_comments and t.ch == '#' and t.paren_depth == t.comment_paren_base) {
                     try scan_comment(t);
                     continue;
                 }
@@ -778,24 +779,7 @@ fn alternate_side(b: *Builder) ParseError!u32 {
     };
 }
 
-fn append_posix_class(e: *ClassEdit, a: Allocator, name: []const u8) Allocator.Error!bool {
-    const PosixKind = enum {
-        alnum,
-        alpha,
-        ascii,
-        blank,
-        cntrl,
-        digit,
-        graph,
-        lower,
-        print,
-        punct,
-        space,
-        upper,
-        word,
-        xdigit,
-    };
-    const kind = std.meta.stringToEnum(PosixKind, name) orelse return false;
+fn append_posix_positive(e: *ClassEdit, a: Allocator, kind: PosixKind) Allocator.Error!void {
     switch (kind) {
         .digit => try e.ranges.append(a, .{ .lower = '0', .upper = '9' }),
         .lower => try e.ranges.append(a, .{ .lower = 'a', .upper = 'z' }),
@@ -838,6 +822,49 @@ fn append_posix_class(e: *ClassEdit, a: Allocator, name: []const u8) Allocator.E
             .{ .lower = '{', .upper = '~' },
         }),
     }
+}
+
+const PosixKind = enum {
+    alnum,
+    alpha,
+    ascii,
+    blank,
+    cntrl,
+    digit,
+    graph,
+    lower,
+    print,
+    punct,
+    space,
+    upper,
+    word,
+    xdigit,
+};
+
+fn append_posix_class(e: *ClassEdit, a: Allocator, name: []const u8) Allocator.Error!bool {
+    const negated = name.len > 0 and name[0] == '^';
+    const base_name = if (negated) name[1..] else name;
+    const kind = std.meta.stringToEnum(PosixKind, base_name) orelse return false;
+    if (!negated) {
+        try append_posix_positive(e, a, kind);
+        return true;
+    }
+    var tmp: ClassEdit = .{};
+    try append_posix_positive(&tmp, a, kind);
+    for (tmp.code_points.items) |cp| {
+        try tmp.ranges.append(a, .{ .lower = cp, .upper = cp });
+    }
+    sort_ranges(tmp.ranges.items);
+    var cur: i32 = 0;
+    for (tmp.ranges.items) |r| {
+        if (r.lower > cur) {
+            try e.ranges.append(a, .{ .lower = cur, .upper = r.lower - 1 });
+        }
+        if (r.upper >= cur) cur = r.upper + 1;
+    }
+    if (cur <= CODE_POINT_MAX) {
+        try e.ranges.append(a, .{ .lower = cur, .upper = CODE_POINT_MAX });
+    }
     return true;
 }
 
@@ -871,6 +898,7 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
     const e = &b.edit;
     e.clear();
     var negating = false;
+    var can_start_range = false;
     const a = b.arena;
     var i: usize = 0;
     while (i < text.len) {
@@ -888,6 +916,7 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
                     return refuse(b, .invalid_token, i);
                 }
                 i += 2 + rel + 2;
+                can_start_range = false;
                 continue;
             }
         }
@@ -897,20 +926,45 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
             assert(next.size > 0); // the tokenizer passes whole escapes
             i += next.size;
             switch (next.r) {
-                'a' => try e.code_points.append(a, 0x07),
-                'f' => try e.code_points.append(a, 0x0c),
-                'n' => try e.code_points.append(a, '\n'),
-                'r' => try e.code_points.append(a, '\r'),
-                't' => try e.code_points.append(a, '\t'),
-                'v' => try e.code_points.append(a, 0x0b),
+                'a' => {
+                    try e.code_points.append(a, 0x07);
+                    can_start_range = true;
+                },
+                'f' => {
+                    try e.code_points.append(a, 0x0c);
+                    can_start_range = true;
+                },
+                'n' => {
+                    try e.code_points.append(a, '\n');
+                    can_start_range = true;
+                },
+                'r' => {
+                    try e.code_points.append(a, '\r');
+                    can_start_range = true;
+                },
+                't' => {
+                    try e.code_points.append(a, '\t');
+                    can_start_range = true;
+                },
+                'v' => {
+                    try e.code_points.append(a, 0x0b);
+                    can_start_range = true;
+                },
                 'x', 'u' => {
                     const hex = parse_hex_escape_at(text, i, @intCast(next.r)) orelse
                         return refuse(b, .invalid_token, i);
                     i = hex.next;
                     try e.code_points.append(a, hex.cp);
+                    can_start_range = true;
                 },
-                'd' => try e.ranges.append(a, .{ .lower = '0', .upper = '9' }),
-                's' => try e.code_points.appendSlice(a, &.{ '\t', '\n', 0x0c, '\r', ' ' }),
+                'd' => {
+                    try e.ranges.append(a, .{ .lower = '0', .upper = '9' });
+                    can_start_range = false;
+                },
+                's' => {
+                    try e.code_points.appendSlice(a, &.{ '\t', '\n', 0x0c, '\r', ' ' });
+                    can_start_range = false;
+                },
                 'w' => {
                     try e.ranges.appendSlice(
                         a,
@@ -918,14 +972,18 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
                     );
                     try e.code_points.append(a, '_');
                     try e.ranges.append(a, .{ .lower = 'a', .upper = 'z' });
+                    can_start_range = false;
                 },
-                'D' => try e.ranges.appendSlice(
-                    a,
-                    &.{
-                        .{ .lower = 0, .upper = '0' - 1 },
-                        .{ .lower = '9' + 1, .upper = CODE_POINT_MAX },
-                    },
-                ),
+                'D' => {
+                    try e.ranges.appendSlice(
+                        a,
+                        &.{
+                            .{ .lower = 0, .upper = '0' - 1 },
+                            .{ .lower = '9' + 1, .upper = CODE_POINT_MAX },
+                        },
+                    );
+                    can_start_range = false;
+                },
                 'S' => {
                     try e.ranges.append(a, .{ .lower = 0, .upper = '\t' - 1 });
                     try e.code_points.append(a, 0x0b);
@@ -936,27 +994,37 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
                             .{ .lower = ' ' + 1, .upper = CODE_POINT_MAX },
                         },
                     );
+                    can_start_range = false;
                 },
-                'W' => try e.ranges.appendSlice(a, &.{
-                    .{ .lower = 0, .upper = '0' - 1 },
-                    .{ .lower = '9' + 1, .upper = 'A' - 1 },
-                    .{ .lower = 'Z' + 1, .upper = '_' - 1 },
-                    .{ .lower = '_' + 1, .upper = 'a' - 1 },
-                    .{ .lower = 'z' + 1, .upper = CODE_POINT_MAX },
-                }),
-                else => try e.code_points.append(a, next.r),
+                'W' => {
+                    try e.ranges.appendSlice(a, &.{
+                        .{ .lower = 0, .upper = '0' - 1 },
+                        .{ .lower = '9' + 1, .upper = 'A' - 1 },
+                        .{ .lower = 'Z' + 1, .upper = '_' - 1 },
+                        .{ .lower = '_' + 1, .upper = 'a' - 1 },
+                        .{ .lower = 'z' + 1, .upper = CODE_POINT_MAX },
+                    });
+                    can_start_range = false;
+                },
+                else => {
+                    try e.code_points.append(a, next.r);
+                    can_start_range = true;
+                },
             }
             continue;
         }
-        if (d.r == '-' and e.code_points.items.len > 0 and i < text.len) {
+        if (d.r == '-' and can_start_range and i < text.len) {
             const upper = read_class_atom(text, &i) catch return refuse(b, .invalid_token, i);
             if (upper) |hi| {
                 const last = e.code_points.pop().?;
+                if (last > hi) return refuse(b, .invalid_token, i);
                 try e.ranges.append(a, .{ .lower = last, .upper = hi });
+                can_start_range = false;
                 continue;
             }
         }
         try e.code_points.append(a, d.r);
+        can_start_range = true;
     }
     if (b.flags.case_insensitive) {
         const code_point_count = e.code_points.items.len;
@@ -969,13 +1037,31 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
         const nranges = e.ranges.items.len;
         for (0..nranges) |k| {
             const range = e.ranges.items[k];
-            const min_lower = to_lower(range.lower);
-            const max_lower = to_lower(range.upper);
-            const min_upper = to_upper(range.lower);
-            const max_upper = to_upper(range.upper);
-            if (min_lower != min_upper and max_lower != max_upper) {
-                e.ranges.items[k] = .{ .lower = min_lower, .upper = max_lower };
-                try e.ranges.append(a, .{ .lower = min_upper, .upper = max_upper });
+            const upper_lo = @max(range.lower, 'A');
+            const upper_hi = @min(range.upper, 'Z');
+            if (upper_lo <= upper_hi) {
+                try e.ranges.append(a, .{
+                    .lower = upper_lo + ('a' - 'A'),
+                    .upper = upper_hi + ('a' - 'A'),
+                });
+            }
+            const lower_lo = @max(range.lower, 'a');
+            const lower_hi = @min(range.upper, 'z');
+            if (lower_lo <= lower_hi) {
+                try e.ranges.append(a, .{
+                    .lower = lower_lo - ('a' - 'A'),
+                    .upper = lower_hi - ('a' - 'A'),
+                });
+            }
+            if (range.upper > 0x7f) {
+                const min_lower = to_lower(range.lower);
+                const max_lower = to_lower(range.upper);
+                const min_upper = to_upper(range.lower);
+                const max_upper = to_upper(range.upper);
+                if (min_lower != min_upper and max_lower != max_upper) {
+                    try e.ranges.append(a, .{ .lower = min_lower, .upper = max_lower });
+                    try e.ranges.append(a, .{ .lower = min_upper, .upper = max_upper });
+                }
             }
         }
     }
@@ -1036,24 +1122,7 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             try expect(b, .close_paren);
             return add(b, .{ .tag = .group, .a = inner, .b = 0 });
         },
-        .open_paren_flags => {
-            const prev_flags = b.flags;
-            var neg = false;
-            for (token.text) |c| switch (c) {
-                '-' => neg = true,
-                'i' => b.flags.case_insensitive = !neg,
-                's' => b.flags.dotall = !neg,
-                'm' => b.flags.multiline = !neg,
-                'x' => b.flags.ignore_whitespace = !neg,
-                else => unreachable,
-            };
-            b.t.ignore_whitespace = b.flags.ignore_whitespace;
-            const inner = try parse_expression(b, 0);
-            b.flags = prev_flags;
-            b.t.ignore_whitespace = prev_flags.ignore_whitespace;
-            try expect(b, .close_paren);
-            return add(b, .{ .tag = .group, .a = inner, .b = 0 });
-        },
+        .open_paren_flags => unreachable,
         .backref => return refuse(b, .backreference, token.pos),
         .open_paren_lookahead,
         .open_paren_neg_lookahead,
@@ -1186,10 +1255,44 @@ fn left_denotation(b: *Builder, token: Token, left: u32) ParseError!u32 {
 }
 
 /// Recursion: bounded by the pattern length (each level takes at least one token).
+fn parse_scoped_flags(b: *Builder, token: Token) ParseError!u32 {
+    const prev_flags = b.flags;
+    const prev_iw = b.t.ignore_whitespace;
+    const prev_hc = b.t.hash_comments;
+    const prev_cpb = b.t.comment_paren_base;
+    var neg = false;
+    for (token.text) |c| switch (c) {
+        '-' => neg = true,
+        'i' => b.flags.case_insensitive = !neg,
+        's' => b.flags.dotall = !neg,
+        'm' => b.flags.multiline = !neg,
+        'x' => {
+            b.flags.ignore_whitespace = !neg;
+            b.flags.hash_comments = !neg;
+            if (!neg) b.t.comment_paren_base = b.t.paren_depth;
+        },
+        else => unreachable,
+    };
+    b.t.ignore_whitespace = b.flags.ignore_whitespace;
+    b.t.hash_comments = b.flags.hash_comments;
+    try advance(b);
+    const inner = try parse_expression(b, 0);
+    b.flags = prev_flags;
+    b.t.ignore_whitespace = prev_iw;
+    b.t.hash_comments = prev_hc;
+    b.t.comment_paren_base = prev_cpb;
+    try expect(b, .close_paren);
+    return add(b, .{ .tag = .group, .a = inner, .b = 0 });
+}
+
 fn parse_expression(b: *Builder, rbp: u8) ParseError!u32 {
     var token = b.cur;
-    try advance(b);
-    var left = try null_denotation(b, token);
+    var left = if (token.kind == .open_paren_flags)
+        try parse_scoped_flags(b, token)
+    else blk: {
+        try advance(b);
+        break :blk try null_denotation(b, token);
+    };
     token = b.cur;
     // bounded: each pass takes a token
     while (rbp < binding_power(token.kind)) {
@@ -4151,4 +4254,69 @@ test "regex conformance: greedy/lazy bounded repeats, negated class union, leadi
             try testing.expectEqual(c.end, r.saved[1]);
         }
     }
+}
+
+test "regex conformance: scoped x flags, class ranges, ci ranges, and negated POSIX classes" {
+    const Case = struct {
+        pattern: []const u8,
+        subject: []const u8,
+        flags: Flags = .{},
+        matched: bool = true,
+        start: i64 = 0,
+        end: i64 = 0,
+    };
+    const cases = [_]Case{
+        // Scoped (?x:...) and (?-x:...) handle leading/trailing spaces and # comments.
+        .{ .pattern = "(?x: a b )", .subject = "ab", .start = 0, .end = 2 },
+        .{ .pattern = "a(?-x: )b", .subject = "a b", .flags = .{ .ignore_whitespace = true }, .start = 0, .end = 3 },
+        .{ .pattern = "(?x:a # comment\nb)", .subject = "ab", .flags = .{ .hash_comments = false }, .start = 0, .end = 2 },
+        .{ .pattern = "(?x:a # comment\nb)c", .subject = "abc", .flags = .{ .hash_comments = false }, .start = 0, .end = 3 },
+        .{ .pattern = "(?m:^bar$)", .subject = "foo\nbar\nbaz", .start = 4, .end = 7 },
+        .{ .pattern = "(?-m:^bar$)", .subject = "foo\nbar\nbaz", .flags = .{ .multiline = true }, .matched = false },
+        .{ .pattern = "(?-s:a.b)", .subject = "a\nb", .flags = .{ .dotall = true }, .matched = false },
+        .{ .pattern = "(?s:a.b)", .subject = "a\nb", .flags = .{ .dotall = false }, .start = 0, .end = 3 },
+        // Hyphen after a completed range or shorthand must be literal, never borrowing an earlier atom.
+        .{ .pattern = "[0a-z-9]", .subject = "5", .matched = false },
+        .{ .pattern = "[0a-z-9]", .subject = "-", .start = 0, .end = 1 },
+        .{ .pattern = "[0a-z-9]", .subject = "9", .start = 0, .end = 1 },
+        .{ .pattern = "[a\\d-z]", .subject = "b", .matched = false },
+        .{ .pattern = "[a\\d-z]", .subject = "-", .start = 0, .end = 1 },
+        .{ .pattern = "[a\\d-z]", .subject = "z", .start = 0, .end = 1 },
+        // Case-insensitive mixed ranges preserve punctuation and fold embedded ASCII letters.
+        .{ .pattern = "[A-z]", .subject = "_", .flags = .{ .case_insensitive = true }, .start = 0, .end = 1 },
+        .{ .pattern = "[0-Z]", .subject = "a", .flags = .{ .case_insensitive = true }, .start = 0, .end = 1 },
+        .{ .pattern = "[0-Z]", .subject = "z", .flags = .{ .case_insensitive = true }, .start = 0, .end = 1 },
+        .{ .pattern = "[_-z]", .subject = "A", .flags = .{ .case_insensitive = true }, .start = 0, .end = 1 },
+        .{ .pattern = "[_-z]", .subject = "Z", .flags = .{ .case_insensitive = true }, .start = 0, .end = 1 },
+        // Negated POSIX classes [[:^...:]].
+        .{ .pattern = "[[:^alpha:]]+", .subject = "ab12_cd", .start = 2, .end = 5 },
+        .{ .pattern = "[[:^digit:]]+", .subject = "123abc456", .start = 3, .end = 6 },
+        .{ .pattern = "[[:^space:]]+", .subject = " \tfoo bar", .start = 2, .end = 5 },
+        .{ .pattern = "[[:^xdigit:]]", .subject = "09afAFg", .start = 6, .end = 7 },
+        .{ .pattern = "[^[:^alpha:]]+", .subject = "123AbC456", .start = 3, .end = 6 },
+        // UTF-8 Latin-1 and multibyte case-folding & anchors.
+        .{ .pattern = "café", .subject = "olá café!", .start = 5, .end = 10 },
+        .{ .pattern = "café", .subject = "CAFÉ", .flags = .{ .case_insensitive = true }, .start = 0, .end = 5 },
+        .{ .pattern = "\\Afoo", .subject = "x\nfoo", .flags = .{ .multiline = true }, .matched = false },
+        .{ .pattern = "bar\\z", .subject = "bar\nx", .flags = .{ .multiline = true }, .matched = false },
+    };
+    for (cases) |c| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const prog = try create(arena.allocator(), c.pattern, c.flags);
+        var m = try Machine.init(testing.allocator, &prog, 1 << 20);
+        defer m.deinit(testing.allocator);
+        const r = try run(testing.allocator, &m, &prog, c.subject, 0, c.flags.unicode);
+        try testing.expectEqual(c.matched, r.matched);
+        if (c.matched) {
+            try testing.expectEqual(c.start, r.saved[0]);
+            try testing.expectEqual(c.end, r.saved[1]);
+        }
+    }
+    // Inverted class ranges fail compilation cleanly.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.BadRegex, create(arena.allocator(), "[z-a]", .{}));
+    try testing.expectError(error.BadRegex, create(arena.allocator(), "[9-0]", .{}));
+    try testing.expectError(error.BadRegex, create(arena.allocator(), "[[:^bogus:]]", .{}));
 }

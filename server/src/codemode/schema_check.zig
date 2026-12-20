@@ -734,6 +734,8 @@ const Checker = struct {
                         .ends_with,
                         .not_suffix,
                         .not_ends_with,
+                        .like,
+                        .not_like,
                         .match,
                         => if (col.ty == .int or col.ty == .bool) {
                             const msg = try self.arena.print(

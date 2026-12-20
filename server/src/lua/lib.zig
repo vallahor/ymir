@@ -532,8 +532,9 @@ fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const nframes = ev.cs.frames.len;
     const depth = ev.depth;
     const tbase = ev.cs.tbc.items.len;
+    const lazy_mark = ev.lazy_created;
     ev.protected += 1;
-    const r = eval.call_function(ev, target.f, target.args) catch |e| {
+    const r = pcall_body(ev, target, lazy_mark) catch |e| {
         ev.protected -= 1;
         // the engine's own limits are not Lua errors
         if (e != error.LuaError or ev.unsupported) return e;
@@ -556,6 +557,20 @@ fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     @memmove(out[1..], r);
     out[0] = value.TRUE;
     return out;
+}
+
+fn pcall_body(ev: *Eval, target: meta.Target, lazy_mark: u32) Error![]const Value {
+    const r = try eval.call_function(ev, target.f, target.args);
+    if (ev.lazy_created > lazy_mark) {
+        const saved = try ev.arena.dupe(Value, r);
+        if (ev.on_force_values) |force_vals| {
+            try force_vals(ev, saved);
+        } else {
+            try eval.force_all_lazy(ev);
+        }
+        return saved;
+    }
+    return r;
 }
 
 /// The global `try`. A call site `try(expr)` does not call it: it runs the expression as a
