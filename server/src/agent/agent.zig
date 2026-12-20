@@ -5204,7 +5204,10 @@ fn nested_approval(
 /// threads while the turn thread waits for the batch.
 fn budget_inputs(native: *Native) ?context_budget.BudgetInputs {
     return switch (native.config.budget_policy) {
-        .tier => null,
+        .tier => if (native.config.window > 0) .{
+            .context_window = native.config.window,
+            .policy = .tier,
+        } else null,
         .dynamic_headroom => .{
             .context_window = native.config.window,
             .fold_at = native.fold_at.load(.acquire),

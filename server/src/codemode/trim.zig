@@ -531,6 +531,320 @@ fn valid_utf8(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
+/// Maximum `=== key ===` top-level sections recognized for fair-share cutting.
+pub const MAX_SECTIONS: usize = 64;
+const SECTION_PREFIX = "=== ";
+const SECTION_SUFFIX = " ===";
+
+/// Byte span of one `=== key ===` section inside a codemode table return.
+pub const SectionSpan = struct {
+    name: []const u8,
+    start: usize,
+    end: usize,
+};
+
+/// Result of fair-share section cutting across multiple `=== key ===` blocks.
+pub const SectionCut = struct {
+    text: []const u8,
+    kept_bytes: usize,
+    dropped_keys: []const u8,
+};
+
+fn parse_section_header(line: []const u8) ?[]const u8 {
+    if (line.len <= SECTION_PREFIX.len + SECTION_SUFFIX.len) return null;
+    if (!std.mem.startsWith(u8, line, SECTION_PREFIX)) return null;
+    if (!std.mem.endsWith(u8, line, SECTION_SUFFIX)) return null;
+    const name = line[SECTION_PREFIX.len .. line.len - SECTION_SUFFIX.len];
+    if (name.len == 0) return null;
+    return name;
+}
+
+fn parse_toon_section_header(line: []const u8) ?[]const u8 {
+    if (line.len < 2) return null;
+    if (line[0] == ' ' or line[0] == '\t' or line[0] == '-' or line[0] == '#' or line[0] == '.') {
+        return null;
+    }
+    var name: []const u8 = "";
+    var i: usize = 0;
+    if (line[0] == '"') {
+        i = 1;
+        while (i < line.len and line[i] != '"') : (i += 1) {
+            if (line[i] == '\\' and i + 1 < line.len) i += 1;
+        }
+        if (i >= line.len or i <= 1) return null;
+        name = line[1..i];
+        i += 1;
+    } else if (std.ascii.isAlphabetic(line[0]) or line[0] == '_') {
+        i = 1;
+        while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_' or line[i] == '-' or line[i] == '.')) : (i += 1) {}
+        name = line[0..i];
+    } else {
+        return null;
+    }
+    if (i < line.len and line[i] == '[') {
+        const close_b = std.mem.findScalarPos(u8, line, i + 1, ']') orelse return null;
+        i = close_b + 1;
+        if (i < line.len and line[i] == '{') {
+            const close_c = std.mem.findScalarPos(u8, line, i + 1, '}') orelse return null;
+            i = close_c + 1;
+        }
+    }
+    if (i >= line.len or line[i] != ':') return null;
+    return name;
+}
+
+fn is_non_table_toon_head(name: []const u8) bool {
+    return std.mem.eql(u8, name, "summary") or
+        std.mem.eql(u8, name, "shown") or
+        std.mem.eql(u8, name, "path") or
+        std.mem.eql(u8, name, "lines") or
+        std.mem.eql(u8, name, "hint") or
+        std.mem.eql(u8, name, "note") or
+        std.mem.eql(u8, name, "fallback");
+}
+
+fn collect_toon_sections(body: []const u8, out: *[MAX_SECTIONS]SectionSpan) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.findScalarPos(u8, body, pos, '\n') orelse body.len;
+        const line = body[pos..nl];
+        if (line.len > 0 and line[0] != ' ' and line[0] != '\t') {
+            const name = parse_toon_section_header(line) orelse return 0;
+            if (count == 0 and is_non_table_toon_head(name)) return 0;
+            if (count > 0) out[count - 1].end = pos;
+            if (count == MAX_SECTIONS) return 0;
+            out[count] = .{ .name = name, .start = pos, .end = body.len };
+            count += 1;
+        }
+        pos = if (nl < body.len) nl + 1 else body.len;
+    }
+    return if (count >= 2) count else 0;
+}
+
+/// Splits a codemode multi-key table output (`=== key ===\n...` or top-level TOON `key:\n...`)
+/// into bounded section spans. Returns `0` when fewer than 2 top-level sections exist.
+pub fn collect_sections(body: []const u8, out: *[MAX_SECTIONS]SectionSpan) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.findScalarPos(u8, body, pos, '\n') orelse body.len;
+        const line = body[pos..nl];
+        if (parse_section_header(line)) |name| {
+            if (count > 0) out[count - 1].end = pos;
+            if (count == MAX_SECTIONS) return 0;
+            out[count] = .{ .name = name, .start = pos, .end = body.len };
+            count += 1;
+        }
+        pos = if (nl < body.len) nl + 1 else body.len;
+    }
+    if (count >= 2) return count;
+    return collect_toon_sections(body, out);
+}
+
+/// Allocates `room` bytes fairly across `=== key ===` sections: small sections stay whole and
+/// oversized sections share the remaining room equally instead of letting one big key starve
+/// small summary/aggregate keys.
+pub fn cut_sections_fairly(
+    arena: Allocator,
+    body: []const u8,
+    sections: []const SectionSpan,
+    room: usize,
+) Allocator.Error!SectionCut {
+    assert(sections.len >= 2);
+    assert(sections.len <= MAX_SECTIONS);
+    if (room == 0) {
+        return .{ .text = "", .kept_bytes = 0, .dropped_keys = "" };
+    }
+
+    var fits: [MAX_SECTIONS]bool = @splat(false);
+    var rem_room: usize = room;
+    var rem_count: usize = sections.len;
+    var settled = false;
+    while (!settled and rem_count > 0) {
+        settled = true;
+        const share = rem_room / rem_count;
+        for (sections, 0..) |sec, i| {
+            if (fits[i]) continue;
+            const sec_len = sec.end - sec.start;
+            if (sec_len <= share) {
+                fits[i] = true;
+                rem_room -= sec_len;
+                rem_count -= 1;
+                settled = false;
+            }
+        }
+    }
+
+    const big_share: usize = if (rem_count > 0) rem_room / rem_count else 0;
+    var out: std.ArrayList(u8) = .empty;
+    var dropped: std.ArrayList(u8) = .empty;
+    var kept_bytes: usize = 0;
+
+    for (sections, 0..) |sec, i| {
+        const raw = body[sec.start..sec.end];
+        if (fits[i]) {
+            if (out.items.len + raw.len <= room) {
+                try out.appendSlice(arena, raw);
+                kept_bytes += raw.len;
+                continue;
+            }
+        }
+        const avail = room -| out.items.len;
+        const budget = @min(big_share, avail);
+        const nl = std.mem.findScalar(u8, raw, '\n') orelse raw.len;
+        const header_len = if (nl < raw.len) nl + 1 else raw.len;
+        var marker_buf: [64]u8 = undefined;
+        const max_marker = std.fmt.bufPrint(
+            &marker_buf,
+            "\n... [{s} cut: {d}/{d} B]\n",
+            .{ sec.name, raw.len, raw.len },
+        ) catch "\n... [cut]\n";
+        if (budget <= header_len + max_marker.len) {
+            if (dropped.items.len > 0) try dropped.appendSlice(arena, ", ");
+            try dropped.appendSlice(arena, sec.name);
+            continue;
+        }
+        const body_room = budget - max_marker.len;
+        const prefix = line_prefix(raw, body_room);
+        const kept_sec = if (prefix.len >= header_len) prefix else raw[0..header_len];
+        const marker = std.fmt.bufPrint(
+            &marker_buf,
+            "\n... [{s} cut: {d}/{d} B]\n",
+            .{ sec.name, kept_sec.len, raw.len },
+        ) catch "\n... [cut]\n";
+        if (out.items.len + kept_sec.len + marker.len > room) {
+            if (dropped.items.len > 0) try dropped.appendSlice(arena, ", ");
+            try dropped.appendSlice(arena, sec.name);
+            continue;
+        }
+        try out.appendSlice(arena, kept_sec);
+        try out.appendSlice(arena, marker);
+        kept_bytes += kept_sec.len;
+    }
+
+    return .{
+        .text = out.items,
+        .kept_bytes = kept_bytes,
+        .dropped_keys = dropped.items,
+    };
+}
+
+/// Fits a multi-key codemode table (`=== key ===`) into `budget` (`bytes` and `lines`) while
+/// preserving small summary/aggregate keys whole. Returns null when `text` has fewer than 2
+/// sections or does not fit the line bound so callers fall back to `cap.cap_text`.
+pub fn fit_sections(
+    arena: Allocator,
+    text: []const u8,
+    budget: Budget,
+    spill_path: []const u8,
+) Allocator.Error!?[]const u8 {
+    var sections_buf: [MAX_SECTIONS]SectionSpan = undefined;
+    const count = collect_sections(text, &sections_buf);
+    if (count < 2) return null;
+
+    var max_dropped_len: usize = "; dropped keys: ".len;
+    for (sections_buf[0..count], 0..) |sec, i| {
+        if (i > 0) max_dropped_len += 2;
+        max_dropped_len += sec.name.len;
+    }
+    max_dropped_len = @min(max_dropped_len, budget.bytes / 4);
+
+    const base_notice = if (spill_path.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [truncated: kept 0 of {d} B; full output: read{{path=\"{s}\"}}]\n",
+            .{ text.len, spill_path },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [truncated: kept 0 of {d} B]\n",
+            .{text.len},
+        );
+    const digits_max: usize = @intCast(std.fmt.count("{d}", .{text.len}));
+    const reserve = base_notice.len + digits_max + max_dropped_len;
+    if (budget.bytes <= reserve) return null;
+    const room = budget.bytes - reserve;
+
+    const sec_cut = try cut_sections_fairly(arena, text, sections_buf[0..count], room);
+    if (sec_cut.text.len == 0) return null;
+    const dropped_room = max_dropped_len -| "; dropped keys: ".len;
+    const dropped = if (sec_cut.dropped_keys.len > dropped_room)
+        sec_cut.dropped_keys[0..char_floor(sec_cut.dropped_keys, dropped_room)]
+    else
+        sec_cut.dropped_keys;
+    const dropped_clause = if (dropped.len > 0)
+        try std.fmt.allocPrint(arena, "; dropped keys: {s}", .{dropped})
+    else
+        "";
+    const notice = if (spill_path.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [truncated: kept {d} of {d} B{s}; full output: read{{path=\"{s}\"}}]\n",
+            .{ sec_cut.kept_bytes, text.len, dropped_clause, spill_path },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [truncated: kept {d} of {d} B{s}]\n",
+            .{ sec_cut.kept_bytes, text.len, dropped_clause },
+        );
+    const combined = try std.mem.concat(arena, u8, &.{ sec_cut.text, notice });
+    if (combined.len > budget.bytes) return null;
+    if (budget.lines > 0 and std.mem.countScalar(u8, combined, '\n') + 1 > budget.lines) {
+        return null;
+    }
+    return combined;
+}
 comptime {
     _ = context_budget;
+}
+
+test "trim: fit_sections preserves small summary keys while cutting oversized sections" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var big: std.Io.Writer.Allocating = .init(arena);
+    try big.writer.writeAll("=== top ===\n1,vim.keymap.set,155\n2,vim.api.nvim_create_autocmd,61\n=== dump ===\n");
+    for (0..120) |i| {
+        try big.writer.print("line-{d}: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", .{i});
+    }
+    const fitted = (try fit_sections(
+        arena,
+        big.written(),
+        .{ .bytes = 900, .lines = 80 },
+        "/tmp/spill.txt",
+    )).?;
+    try testing.expect(fitted.len <= 900);
+    try testing.expect(std.mem.find(u8, fitted, "=== top ===\n1,vim.keymap.set,155\n2,vim.api.nvim_create_autocmd,61\n") != null);
+    try testing.expect(std.mem.find(u8, fitted, "[dump cut:") != null);
+    try testing.expect(std.mem.find(u8, fitted, "/tmp/spill.txt") != null);
+}
+
+test "trim: fit_sections protects trailing small TOON keys from earlier oversized key" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var big: std.Io.Writer.Allocating = .init(arena);
+    try big.writer.writeAll("aliases[120]{file,name,target}:\n");
+    for (0..120) |i| {
+        try big.writer.print("  lua/a.lua,alias_{d},vim.api.nvim_some_long_function_name\n", .{i});
+    }
+    try big.writer.writeAll("files_total: 42\ntop[2]{fn,calls}:\n  vim.keymap.set,155\n  vim.api.nvim_create_autocmd,61\n");
+
+    const fitted = (try fit_sections(
+        arena,
+        big.written(),
+        .{ .bytes = 900, .lines = 80 },
+        "/tmp/spill.txt",
+    )).?;
+    try testing.expect(fitted.len <= 900);
+    try testing.expect(std.mem.find(u8, fitted, "files_total: 42\n") != null);
+    try testing.expect(std.mem.find(u8, fitted, "vim.keymap.set,155") != null);
+    try testing.expect(std.mem.find(u8, fitted, "[aliases cut:") != null);
 }

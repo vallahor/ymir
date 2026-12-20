@@ -1051,139 +1051,8 @@ fn effective_max_response_bytes(self: *McpServer, kind: context_budget.PayloadKi
     return 0;
 }
 
-const MAX_SECTIONS: usize = 32;
-const SECTION_PREFIX = "=== ";
-const SECTION_SUFFIX = " ===";
-
-const SectionSpan = struct {
-    name: []const u8,
-    start: usize,
-    end: usize,
-};
-
-fn parse_section_header(line: []const u8) ?[]const u8 {
-    if (line.len <= SECTION_PREFIX.len + SECTION_SUFFIX.len) return null;
-    if (!std.mem.startsWith(u8, line, SECTION_PREFIX)) return null;
-    if (!std.mem.endsWith(u8, line, SECTION_SUFFIX)) return null;
-    const name = line[SECTION_PREFIX.len .. line.len - SECTION_SUFFIX.len];
-    if (name.len == 0) return null;
-    return name;
-}
-
-/// Splits a codemode multi-key table output (`=== key ===\n...`) into bounded section spans.
-/// Returns `0` when fewer than 2 top-level sections exist so callers keep normal prefix cutting.
-fn collect_sections(body: []const u8, out: *[MAX_SECTIONS]SectionSpan) usize {
-    var count: usize = 0;
-    var pos: usize = 0;
-    while (pos < body.len) {
-        const nl = std.mem.findScalarPos(u8, body, pos, '\n') orelse body.len;
-        const line = body[pos..nl];
-        if (parse_section_header(line)) |name| {
-            if (count > 0) out[count - 1].end = pos;
-            if (count == MAX_SECTIONS) return 0;
-            out[count] = .{ .name = name, .start = pos, .end = body.len };
-            count += 1;
-        }
-        pos = if (nl < body.len) nl + 1 else body.len;
-    }
-    return if (count >= 2) count else 0;
-}
-
-const SectionCut = struct {
-    text: []const u8,
-    kept_bytes: usize,
-    dropped_keys: []const u8,
-};
-
-/// Allocates `room` bytes fairly across `=== key ===` sections: small sections stay whole and
-/// oversized sections share the remaining room equally instead of letting the first key starve
-/// later keys.
-fn cut_sections_fairly(
-    arena: Allocator,
-    body: []const u8,
-    sections: []const SectionSpan,
-    room: usize,
-) Allocator.Error!SectionCut {
-    assert(sections.len >= 2);
-    assert(sections.len <= MAX_SECTIONS);
-    if (room == 0) {
-        return .{ .text = "", .kept_bytes = 0, .dropped_keys = "" };
-    }
-
-    var fits: [MAX_SECTIONS]bool = @splat(false);
-    var rem_room: usize = room;
-    var rem_count: usize = sections.len;
-
-    // Water-filling pass: keep any section that fits within the current equal share.
-    var settled = false;
-    while (!settled and rem_count > 0) {
-        settled = true;
-        const share = rem_room / rem_count;
-        for (sections, 0..) |sec, i| {
-            if (fits[i]) continue;
-            const sec_len = sec.end - sec.start;
-            if (sec_len <= share) {
-                fits[i] = true;
-                rem_room -= sec_len;
-                rem_count -= 1;
-                settled = false;
-            }
-        }
-    }
-
-    const big_share: usize = if (rem_count > 0) rem_room / rem_count else 0;
-    var out: std.ArrayList(u8) = .empty;
-    var dropped: std.ArrayList(u8) = .empty;
-    var kept_bytes: usize = 0;
-
-    for (sections, 0..) |sec, i| {
-        const raw = body[sec.start..sec.end];
-        if (fits[i]) {
-            if (out.items.len + raw.len <= room) {
-                try out.appendSlice(arena, raw);
-                kept_bytes += raw.len;
-                continue;
-            }
-        }
-        const avail = room -| out.items.len;
-        const budget = @min(big_share, avail);
-        const nl = std.mem.findScalar(u8, raw, '\n') orelse raw.len;
-        const header_len = if (nl < raw.len) nl + 1 else raw.len;
-        var marker_buf: [64]u8 = undefined;
-        const max_marker = std.fmt.bufPrint(
-            &marker_buf,
-            "\n... [{s} cut: {d}/{d} B]\n",
-            .{ sec.name, raw.len, raw.len },
-        ) catch "\n... [cut]\n";
-        if (budget <= header_len + max_marker.len) {
-            if (dropped.items.len > 0) try dropped.appendSlice(arena, ", ");
-            try dropped.appendSlice(arena, sec.name);
-            continue;
-        }
-        const body_room = budget - max_marker.len;
-        const prefix = trim.line_prefix(raw, body_room);
-        const kept_sec = if (prefix.len >= header_len) prefix else raw[0..header_len];
-        const marker = std.fmt.bufPrint(
-            &marker_buf,
-            "\n... [{s} cut: {d}/{d} B]\n",
-            .{ sec.name, kept_sec.len, raw.len },
-        ) catch "\n... [cut]\n";
-        if (out.items.len + kept_sec.len + marker.len > room) {
-            if (dropped.items.len > 0) try dropped.appendSlice(arena, ", ");
-            try dropped.appendSlice(arena, sec.name);
-            continue;
-        }
-        try out.appendSlice(arena, kept_sec);
-        try out.appendSlice(arena, marker);
-        kept_bytes += kept_sec.len;
-    }
-
-    return .{
-        .text = out.items,
-        .kept_bytes = kept_bytes,
-        .dropped_keys = dropped.items,
-    };
-}
+const MAX_SECTIONS = trim.MAX_SECTIONS;
+const SectionSpan = trim.SectionSpan;
 
 fn format_spill_notice(
     arena: Allocator,
@@ -1238,7 +1107,7 @@ fn apply_response_cap_and_envelope(
 
     var sections_buf: [MAX_SECTIONS]SectionSpan = undefined;
     const section_count = if (payload_kind == .code)
-        collect_sections(body, &sections_buf)
+        trim.collect_sections(body, &sections_buf)
     else
         0;
 
@@ -1264,7 +1133,7 @@ fn apply_response_cap_and_envelope(
     const cut: trim.HeadTail = switch (payload_kind) {
         .code => code: {
             if (section_count >= 2) {
-                const sec_cut = try cut_sections_fairly(
+                const sec_cut = try trim.cut_sections_fairly(
                     arena,
                     body,
                     sections_buf[0..section_count],

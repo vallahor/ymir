@@ -1064,15 +1064,18 @@ pub fn fit_shown(
     secrets: ?*secret_mask.Known,
     spill_path: []const u8,
 ) Allocator.Error!Shown {
+    const budget: trim.Budget = .{ .bytes = cap.CAP, .lines = cap.OUT_LINES };
     if (trim.maybe_json(text)) {
         const masked = try secret_mask.mask_json(arena, text, secrets);
-        const budget: trim.Budget = .{ .bytes = cap.CAP, .lines = cap.OUT_LINES };
         if (try trim.fit_json(arena, masked.text, budget, spill_path)) |trimmed| switch (trimmed) {
             .whole => |whole| if (!cap.over(.of_text(whole), cap.CAP, cap.OUT_LINES)) {
                 return .{ .text = whole, .complete = true };
             },
             .cut => |cut| return .{ .text = cut.json, .complete = false },
         };
+    }
+    if (try trim.fit_sections(arena, text, budget, spill_path)) |sectioned| {
+        return .{ .text = sectioned, .complete = false };
     }
     return .{ .text = try cap.cap_text(arena, text, spill_path), .complete = false };
 }
