@@ -317,36 +317,16 @@ fn show_sections(ev: *Eval, t: TableId) Error!?[]const u8 {
             text;
     }
 
-    var emitted: [SECTIONS_MAX]bool = @splat(false);
-    var joined: std.ArrayList(u8) = .empty;
-    var wrote_any = false;
-    for (sections[0..count], 0..) |section, index| {
-        if (emitted[index]) continue;
-        emitted[index] = true;
-        if (wrote_any) try joined.appendSlice(ev.arena, "\n\n");
-        wrote_any = true;
-        const body = rendered[index];
-        if (!list) {
-            try joined.appendSlice(ev.arena, "=== ");
-            try joined.appendSlice(ev.arena, section.key);
-            var dup_count: usize = 0;
-            if (is_collapsible_section(body)) {
-                for (index + 1..count) |j| {
-                    if (emitted[j]) continue;
-                    if (std.mem.eql(u8, rendered[j], body)) {
-                        emitted[j] = true;
-                        dup_count += 1;
-                        try joined.appendSlice(ev.arena, ", ");
-                        try joined.appendSlice(ev.arena, sections[j].key);
-                    }
-                }
-            }
-            if (dup_count > 0) try joined.appendSlice(ev.arena, " (identical)");
-            try joined.appendSlice(ev.arena, " ===\n");
+    if (list) {
+        var joined: std.ArrayList(u8) = .empty;
+        for (rendered[0..count], 0..) |body, index| {
+            if (index > 0) try joined.appendSlice(ev.arena, "\n\n");
+            try joined.appendSlice(ev.arena, body);
         }
-        try joined.appendSlice(ev.arena, body);
+        return joined.items;
     }
-    return joined.items;
+    var changed = false;
+    return try emit_named_sections(ev.arena, sections[0..count], rendered[0..count], &changed);
 }
 
 /// Multi-line bodies of meaningful size collapse when two keys in the same turn map are identical.
@@ -354,9 +334,24 @@ fn is_collapsible_section(text: []const u8) bool {
     return text.len >= 40 and std.mem.findScalar(u8, text, '\n') != null;
 }
 
-/// Collapses a plain named map (`show_encoded`) only when 2+ keys render to the exact same
-/// multi-line table body, emitting `=== k1, k2 (identical) ===` once instead of duplicating rows.
-/// Returns null when there are no collapsible duplicates so normal TOON output stays unchanged.
+const MERGE_GROUP_MAX: usize = 4;
+const MERGE_ROWS_MAX: usize = 512;
+const MERGE_OVERLAP_MIN_ROWS: usize = 2;
+
+const ToonTable = struct {
+    delim: u8,
+    cols: []const u8,
+    rows: []const []const u8,
+};
+
+const MergedRow = struct {
+    mask: u4,
+    row: []const u8,
+};
+
+/// Collapses a plain named map (`show_encoded`) when 2+ keys render to identical multi-line bodies
+/// or share enough identical rows under the same TOON schema to merge with a leading `in` column.
+/// Returns null when nothing collapses or merges so normal TOON output stays unchanged.
 fn show_collapsed_map(ev: *Eval, t: TableId) Error!?[]const u8 {
     if (ev.o.tables.items(.meta)[@backingInt(t)] != .none) return null;
     var sections: [SECTIONS_MAX]Section = undefined;
@@ -389,47 +384,365 @@ fn show_collapsed_map(ev: *Eval, t: TableId) Error!?[]const u8 {
         rendered[index] = text;
     }
 
-    var has_dup = false;
-    for (0..count) |i| {
-        if (!is_collapsible_section(rendered[i])) continue;
-        for (i + 1..count) |j| {
-            if (std.mem.eql(u8, rendered[j], rendered[i])) {
-                has_dup = true;
-                break;
-            }
-        }
-        if (has_dup) break;
+    var changed = false;
+    const merged = try emit_named_sections(ev.arena, sections[0..count], rendered[0..count], &changed);
+    return if (changed) merged else null;
+}
+
+/// Emits `=== key ===` sections, collapsing identical multi-line bodies and merging overlapping
+/// same-schema TOON tables into one unified table with a leading `in` column.
+fn emit_named_sections(
+    arena: Allocator,
+    sections: []const Section,
+    rendered: []const []const u8,
+    changed: *bool,
+) Allocator.Error![]const u8 {
+    assert(sections.len == rendered.len);
+    assert(sections.len <= SECTIONS_MAX);
+    var parsed: [SECTIONS_MAX]?ToonTable = @splat(null);
+    for (rendered, 0..) |body, i| {
+        parsed[i] = try parse_toon_table(arena, body);
     }
-    if (!has_dup) return null;
 
     var emitted: [SECTIONS_MAX]bool = @splat(false);
     var joined: std.ArrayList(u8) = .empty;
     var wrote_any = false;
-    for (sections[0..count], 0..) |section, index| {
+    for (sections, 0..) |section, index| {
         if (emitted[index]) continue;
         emitted[index] = true;
-        if (wrote_any) try joined.appendSlice(ev.arena, "\n\n");
+        if (wrote_any) try joined.appendSlice(arena, "\n\n");
         wrote_any = true;
         const body = rendered[index];
-        try joined.appendSlice(ev.arena, "=== ");
-        try joined.appendSlice(ev.arena, section.key);
+
+        var dup_indices: [SECTIONS_MAX]usize = undefined;
         var dup_count: usize = 0;
         if (is_collapsible_section(body)) {
-            for (index + 1..count) |j| {
+            for (index + 1..sections.len) |j| {
                 if (emitted[j]) continue;
                 if (std.mem.eql(u8, rendered[j], body)) {
                     emitted[j] = true;
+                    dup_indices[dup_count] = j;
                     dup_count += 1;
-                    try joined.appendSlice(ev.arena, ", ");
-                    try joined.appendSlice(ev.arena, sections[j].key);
                 }
             }
         }
-        if (dup_count > 0) try joined.appendSlice(ev.arena, " (identical)");
-        try joined.appendSlice(ev.arena, " ===\n");
-        try joined.appendSlice(ev.arena, body);
+        if (dup_count > 0) {
+            changed.* = true;
+            try joined.appendSlice(arena, "=== ");
+            try joined.appendSlice(arena, section.key);
+            for (dup_indices[0..dup_count]) |j| {
+                try joined.appendSlice(arena, ", ");
+                try joined.appendSlice(arena, sections[j].key);
+            }
+            try joined.appendSlice(arena, " (identical) ===\n");
+            try joined.appendSlice(arena, body);
+            continue;
+        }
+
+        if (try try_merge_toon_group(
+            arena,
+            sections,
+            rendered,
+            parsed[0..sections.len],
+            &emitted,
+            index,
+        )) |merged_section| {
+            changed.* = true;
+            try joined.appendSlice(arena, merged_section);
+            continue;
+        }
+
+        try joined.appendSlice(arena, "=== ");
+        try joined.appendSlice(arena, section.key);
+        try joined.appendSlice(arena, " ===\n");
+        try joined.appendSlice(arena, body);
     }
     return joined.items;
+}
+
+/// Parses a standalone TOON tabular array (`[N]{cols}:\n  row1\n  ...`) with unique rows.
+/// Returns null for non-tabular text, tables with duplicate rows, or tables past `MERGE_ROWS_MAX`.
+fn parse_toon_table(arena: Allocator, text: []const u8) Allocator.Error!?ToonTable {
+    const nl = std.mem.findScalar(u8, text, '\n') orelse return null;
+    const header = text[0..nl];
+    if (header.len < 6 or header[0] != '[' or !std.mem.endsWith(u8, header, "}:")) return null;
+    const mid = std.mem.find(u8, header, "]{") orelse return null;
+    if (mid <= 1) return null;
+
+    var count_part = header[1..mid];
+    var delim: u8 = ',';
+    const last_b = count_part[count_part.len - 1];
+    if (last_b == '\t' or last_b == '|') {
+        delim = last_b;
+        count_part = count_part[0 .. count_part.len - 1];
+    }
+    const row_count = std.fmt.parseInt(usize, count_part, 10) catch return null;
+    if (row_count < MERGE_OVERLAP_MIN_ROWS or row_count > MERGE_ROWS_MAX) return null;
+
+    const cols = header[mid + 2 .. header.len - 2];
+    if (cols.len == 0 or std.mem.findAny(u8, cols, "{}\r\n") != null) return null;
+
+    var rows: std.ArrayList([]const u8) = .empty;
+    try rows.ensureTotalCapacity(arena, row_count);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var rest = text[nl + 1 ..];
+    while (true) {
+        const next_nl = std.mem.findScalar(u8, rest, '\n');
+        const line = if (next_nl) |pos| rest[0..pos] else rest;
+        if (line.len < 3 or line[0] != ' ' or line[1] != ' ' or line[2] == ' ') return null;
+        const payload = line[2..];
+        const gop = try seen.getOrPut(arena, payload);
+        if (gop.found_existing) return null;
+        if (rows.items.len >= row_count) return null;
+        rows.appendAssumeCapacity(payload);
+        if (next_nl) |pos| {
+            rest = rest[pos + 1 ..];
+        } else break;
+    }
+    if (rows.items.len != row_count) return null;
+    return .{ .delim = delim, .cols = cols, .rows = rows.items };
+}
+
+fn is_mergeable_key(key: []const u8, delim: u8) bool {
+    if (key.len == 0 or std.mem.eql(u8, key, "=")) return false;
+    if (std.mem.findScalar(u8, key, delim) != null) return false;
+    return std.mem.findAny(u8, key, "+\r\n\"[]:") == null;
+}
+
+fn pick_in_column(cols: []const u8, delim: u8) ?[]const u8 {
+    const candidates = [_][]const u8{ "in", "_in", "_src" };
+    for (candidates) |cand| {
+        if (!cols_contain(cols, delim, cand)) return cand;
+    }
+    return null;
+}
+
+fn cols_contain(cols: []const u8, delim: u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, cols, delim);
+    while (it.next()) |col| {
+        if (std.mem.eql(u8, col, name)) return true;
+    }
+    return false;
+}
+
+/// Checks whether two same-schema tables share >= 50% of the smaller table (>= 2 rows) and keep
+/// every shared row in the exact same relative order.
+fn tables_compatible(arena: Allocator, a: ToonTable, b: ToonTable) Allocator.Error!bool {
+    if (a.delim != b.delim or !std.mem.eql(u8, a.cols, b.cols)) return false;
+    var pos_b: std.StringHashMapUnmanaged(usize) = .empty;
+    try pos_b.ensureTotalCapacity(arena, @intCast(b.rows.len));
+    for (b.rows, 0..) |row, i| pos_b.putAssumeCapacity(row, i);
+
+    var shared: usize = 0;
+    var last_b: ?usize = null;
+    for (a.rows) |row| {
+        if (pos_b.get(row)) |idx_b| {
+            if (last_b) |prev| {
+                if (idx_b <= prev) return false;
+            }
+            last_b = idx_b;
+            shared += 1;
+        }
+    }
+    const smaller = @min(a.rows.len, b.rows.len);
+    return shared >= MERGE_OVERLAP_MIN_ROWS and shared * 2 >= smaller;
+}
+
+/// Attempts to merge `sections[first_index]` with up to `MERGE_GROUP_MAX - 1` later compatible
+/// sections into one Format-F TOON table. Marks merged peers in `emitted` only on byte savings.
+fn try_merge_toon_group(
+    arena: Allocator,
+    sections: []const Section,
+    rendered: []const []const u8,
+    parsed: []const ?ToonTable,
+    emitted: *[SECTIONS_MAX]bool,
+    first_index: usize,
+) Allocator.Error!?[]const u8 {
+    const base = parsed[first_index] orelse return null;
+    if (!is_mergeable_key(sections[first_index].key, base.delim)) return null;
+    const in_col = pick_in_column(base.cols, base.delim) orelse return null;
+
+    var group: [MERGE_GROUP_MAX]usize = undefined;
+    group[0] = first_index;
+    var group_len: usize = 1;
+
+    for (first_index + 1..sections.len) |j| {
+        if (group_len == MERGE_GROUP_MAX) break;
+        if (emitted[j]) continue;
+        const cand = parsed[j] orelse continue;
+        if (!is_mergeable_key(sections[j].key, base.delim)) continue;
+        var all_ok = true;
+        for (group[0..group_len]) |g_idx| {
+            if (std.mem.eql(u8, rendered[g_idx], rendered[j]) or
+                !try tables_compatible(arena, parsed[g_idx].?, cand))
+            {
+                all_ok = false;
+                break;
+            }
+        }
+        if (all_ok) {
+            group[group_len] = j;
+            group_len += 1;
+        }
+    }
+    if (group_len < 2) return null;
+
+    const merged_rows = (try merge_ordered_rows(arena, parsed, group[0..group_len])) orelse return null;
+    const merged_section = try format_merged_section(
+        arena,
+        sections,
+        group[0..group_len],
+        base.delim,
+        base.cols,
+        in_col,
+        merged_rows,
+    );
+
+    var separate_len: usize = (group_len - 1) * 2;
+    for (group[0..group_len]) |idx| {
+        separate_len += "=== ".len + sections[idx].key.len + " ===\n".len + rendered[idx].len;
+    }
+    if (merged_section.len >= separate_len) return null;
+
+    for (group[1..group_len]) |idx| emitted[idx] = true;
+    return merged_section;
+}
+
+/// Interleaves 2..4 order-consistent tables into one ordered row list tagged by membership bitmask.
+/// Returns null if a transitive ordering cycle exists across 3+ tables.
+fn merge_ordered_rows(
+    arena: Allocator,
+    parsed: []const ?ToonTable,
+    group: []const usize,
+) Allocator.Error!?[]const MergedRow {
+    assert(group.len >= 2 and group.len <= MERGE_GROUP_MAX);
+    var membership: std.StringHashMapUnmanaged(u4) = .empty;
+    var total_rows: usize = 0;
+    for (group, 0..) |idx, g| {
+        const bit: u4 = @as(u4, 1) << @intCast(g);
+        for (parsed[idx].?.rows) |row| {
+            const gop = try membership.getOrPut(arena, row);
+            gop.value_ptr.* = if (gop.found_existing) (gop.value_ptr.* | bit) else bit;
+            total_rows += 1;
+        }
+    }
+
+    var cursors: [MERGE_GROUP_MAX]usize = @splat(0);
+    var merged: std.ArrayList(MergedRow) = .empty;
+    try merged.ensureTotalCapacity(arena, total_rows);
+    var steps: usize = 0;
+    while (steps < total_rows) : (steps += 1) {
+        var any_left = false;
+        var picked: ?[]const u8 = null;
+        for (group, 0..) |idx, g| {
+            const rows = parsed[idx].?.rows;
+            if (cursors[g] >= rows.len) continue;
+            any_left = true;
+            const cand = rows[cursors[g]];
+            const mask = membership.get(cand).?;
+            var ready = true;
+            for (group, 0..) |other_idx, h| {
+                const bit: u4 = @as(u4, 1) << @intCast(h);
+                if ((mask & bit) == 0) continue;
+                const other_rows = parsed[other_idx].?.rows;
+                if (cursors[h] >= other_rows.len or !std.mem.eql(u8, other_rows[cursors[h]], cand)) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (ready) {
+                picked = cand;
+                break;
+            }
+        }
+        if (!any_left) break;
+        const row = picked orelse return null;
+        const mask = membership.get(row).?;
+        for (0..group.len) |h| {
+            const bit: u4 = @as(u4, 1) << @intCast(h);
+            if ((mask & bit) != 0) cursors[h] += 1;
+        }
+        merged.appendAssumeCapacity(.{ .mask = mask, .row = row });
+    }
+    return merged.items;
+}
+
+fn format_merged_section(
+    arena: Allocator,
+    sections: []const Section,
+    group: []const usize,
+    delim: u8,
+    cols: []const u8,
+    in_col: []const u8,
+    merged_rows: []const MergedRow,
+) Allocator.Error![]const u8 {
+    assert(group.len >= 2 and group.len <= MERGE_GROUP_MAX);
+    const all_mask: u4 = @intCast((@as(usize, 1) << @intCast(group.len)) - 1);
+    var counts: [16]usize = @splat(0);
+    for (merged_rows) |mr| counts[mr.mask] += 1;
+
+    var buf: std.ArrayList(u8) = .empty;
+    var num_buf: [32]u8 = undefined;
+    try buf.appendSlice(arena, "=== ");
+    for (group, 0..) |idx, g| {
+        if (g > 0) try buf.appendSlice(arena, ", ");
+        try buf.appendSlice(arena, sections[idx].key);
+    }
+    try buf.appendSlice(arena, " (");
+    var wrote_stat = false;
+    if (counts[all_mask] > 0) {
+        try buf.appendSlice(arena, std.fmt.bufPrint(&num_buf, "{d}", .{counts[all_mask]}) catch unreachable);
+        try buf.appendSlice(arena, if (group.len == 2) " = both" else " = all");
+        wrote_stat = true;
+    }
+    var pop: u4 = @intCast(group.len - 1);
+    while (pop >= 1) : (pop -= 1) {
+        for (1..16) |m_usize| {
+            const m: u4 = @intCast(m_usize);
+            if (m == all_mask or @popCount(m) != pop or counts[m] == 0) continue;
+            if (wrote_stat) try buf.appendSlice(arena, ", ");
+            try buf.appendSlice(arena, std.fmt.bufPrint(&num_buf, "{d} ", .{counts[m]}) catch unreachable);
+            try append_mask_label(arena, &buf, sections, group, m);
+            wrote_stat = true;
+        }
+    }
+    try buf.appendSlice(arena, ") ===\n[");
+    try buf.appendSlice(arena, std.fmt.bufPrint(&num_buf, "{d}", .{merged_rows.len}) catch unreachable);
+    if (delim != ',') try buf.append(arena, delim);
+    try buf.appendSlice(arena, "]{");
+    try buf.appendSlice(arena, in_col);
+    try buf.append(arena, delim);
+    try buf.appendSlice(arena, cols);
+    try buf.appendSlice(arena, "}:");
+
+    for (merged_rows) |mr| {
+        try buf.appendSlice(arena, "\n  ");
+        if (mr.mask == all_mask) {
+            try buf.append(arena, '=');
+        } else {
+            try append_mask_label(arena, &buf, sections, group, mr.mask);
+        }
+        try buf.append(arena, delim);
+        try buf.appendSlice(arena, mr.row);
+    }
+    return buf.items;
+}
+
+fn append_mask_label(
+    arena: Allocator,
+    buf: *std.ArrayList(u8),
+    sections: []const Section,
+    group: []const usize,
+    mask: u4,
+) Allocator.Error!void {
+    var first = true;
+    for (group, 0..) |idx, g| {
+        const bit: u4 = @as(u4, 1) << @intCast(g);
+        if ((mask & bit) == 0) continue;
+        if (!first) try buf.append(arena, '+');
+        try buf.appendSlice(arena, sections[idx].key);
+        first = false;
+    }
 }
 
 /// The text of a table that is the value of one section: a text-like table by its text, any
@@ -731,4 +1044,161 @@ test "show: collapses identical multiline sections and duplicate multiline table
     const plain_out = try show(&ev, plain_dup, &buf);
     try std.testing.expect(std.mem.find(u8, plain_out, "=== titan_ext, titan_resolved (identical) ===\n") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, plain_out, "titan.elements.div"));
+}
+
+fn test_call_row(ev: *Eval, calls: i64, files: i64, callee: []const u8) Error!Value {
+    return test_object(ev, &.{
+        .{ "calls", value.int_value(calls) },
+        .{ "files", value.int_value(files) },
+        .{ "resolved_callee", try value.str_copy(&ev.o, ev.arena, callee) },
+    });
+}
+
+test "show: merges overlapping same-schema TOON tables into Format F" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    const w = &sink.writer;
+    var writers: WriterHost = .{ .text = w, .console = w, .err = w };
+    var ev: Eval = undefined;
+    try ev.init(arena_state.allocator(), writers.host());
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+
+    const r_div = try test_call_row(&ev, 746, 64, "titan.elements.div");
+    const r_open = try test_call_row(&ev, 525, 63, "titan.elements.open");
+    const r_lbl = try test_call_row(&ev, 375, 53, "titan.label");
+    const r_btn = try test_call_row(&ev, 116, 21, "titan.Button.draw");
+    const r_kit = try test_call_row(&ev, 43, 19, "ui/ymui/titan/controls/kit_button.draw");
+    const r_tog = try test_call_row(&ev, 33, 10, "titan.Toggle.draw");
+    const r_ico = try test_call_row(&ev, 15, 10, "titan.IconButton.button");
+
+    const calls_all = try test_list(&ev, &.{ r_div, r_open, r_lbl, r_btn, r_kit, r_tog });
+    const calls_ext = try test_list(&ev, &.{ r_div, r_open, r_lbl, r_btn, r_tog, r_ico });
+    const map = try test_object(&ev, &.{
+        .{ "calls_all", calls_all },
+        .{ "calls_ext", calls_ext },
+        .{ "total", value.int_value(6) },
+    });
+
+    const shown = try show(&ev, map, &buf);
+    try std.testing.expect(
+        std.mem.find(u8, shown, "=== calls_all, calls_ext (5 = both, 1 calls_all, 1 calls_ext) ===\n") != null,
+    );
+    try std.testing.expect(std.mem.find(u8, shown, "[7]{in,calls,files,resolved_callee}:\n") != null);
+    try std.testing.expect(std.mem.find(u8, shown, "\n  =,746,64,titan.elements.div\n") != null);
+    try std.testing.expect(
+        std.mem.find(u8, shown, "\n  calls_all,43,19,ui/ymui/titan/controls/kit_button.draw\n") != null,
+    );
+    try std.testing.expect(
+        std.mem.find(u8, shown, "\n  calls_ext,15,10,titan.IconButton.button") != null,
+    );
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "titan.elements.div"));
+}
+
+test "show: merges 3 overlapping tables with inline value divergence and avoids `in` collision" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    const w = &sink.writer;
+    var writers: WriterHost = .{ .text = w, .console = w, .err = w };
+    var ev: Eval = undefined;
+    try ev.init(arena_state.allocator(), writers.host());
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+
+    const r1 = try test_call_row(&ev, 746, 64, "titan.elements.div");
+    const r2 = try test_call_row(&ev, 525, 63, "titan.elements.open");
+    const r3 = try test_call_row(&ev, 375, 53, "titan.label");
+    const r4 = try test_call_row(&ev, 242, 43, "titan.elements.text");
+    const r_btn_all = try test_call_row(&ev, 120, 22, "titan.Button.draw");
+    const r_btn_prod = try test_call_row(&ev, 116, 21, "titan.Button.draw");
+    const r_wide = try test_call_row(&ev, 116, 31, "titan.Button.wide");
+
+    const t_all = try test_list(&ev, &.{ r1, r2, r3, r4, r_btn_all, r_wide });
+    const t_ext = try test_list(&ev, &.{ r1, r2, r3, r4, r_btn_all, r_wide });
+    // Modify t_ext slightly so it is not collapsed as identical with t_all.
+    const r_ext_only = try test_call_row(&ev, 15, 10, "titan.IconButton.button");
+    const t_ext2 = try test_list(&ev, &.{ r1, r2, r3, r4, r_btn_all, r_wide, r_ext_only });
+    const t_prod = try test_list(&ev, &.{ r1, r2, r3, r4, r_btn_prod, r_wide });
+    _ = t_ext;
+
+    const map = try test_object(&ev, &.{
+        .{ "calls_all", t_all },
+        .{ "calls_ext", t_ext2 },
+        .{ "calls_prod", t_prod },
+    });
+    const shown = try show(&ev, map, &buf);
+    try std.testing.expect(
+        std.mem.find(
+            u8,
+            shown,
+            "=== calls_all, calls_ext, calls_prod (5 = all, 1 calls_all+calls_ext, 1 calls_ext, 1 calls_prod) ===\n",
+        ) != null,
+    );
+    try std.testing.expect(
+        std.mem.find(
+            u8,
+            shown,
+            "\n  calls_all+calls_ext,120,22,titan.Button.draw\n  calls_prod,116,21,titan.Button.draw\n",
+        ) != null,
+    );
+
+    // Collision on existing column named `in` falls back to `_in`.
+    const c1 = try test_object(&ev, &.{
+        .{ "in", try value.str_copy(&ev.o, ev.arena, "src/a.zig") },
+        .{ "name", try value.str_copy(&ev.o, ev.arena, "alpha_long_symbol_name") },
+    });
+    const c2 = try test_object(&ev, &.{
+        .{ "in", try value.str_copy(&ev.o, ev.arena, "src/b.zig") },
+        .{ "name", try value.str_copy(&ev.o, ev.arena, "beta_long_symbol_name") },
+    });
+    const c3 = try test_object(&ev, &.{
+        .{ "in", try value.str_copy(&ev.o, ev.arena, "src/c.zig") },
+        .{ "name", try value.str_copy(&ev.o, ev.arena, "gamma_long_symbol_name") },
+    });
+    const c4 = try test_object(&ev, &.{
+        .{ "in", try value.str_copy(&ev.o, ev.arena, "src/d.zig") },
+        .{ "name", try value.str_copy(&ev.o, ev.arena, "delta_long_symbol_name") },
+    });
+    const col_map = try test_object(&ev, &.{
+        .{ "a", try test_list(&ev, &.{ c1, c2, c3 }) },
+        .{ "b", try test_list(&ev, &.{ c1, c2, c4 }) },
+    });
+    const col_shown = try show(&ev, col_map, &buf);
+    try std.testing.expect(std.mem.find(u8, col_shown, "[4]{_in,in,name}:\n") != null);
+}
+
+test "show: refuses table merge on divergent order or low overlap" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    const w = &sink.writer;
+    var writers: WriterHost = .{ .text = w, .console = w, .err = w };
+    var ev: Eval = undefined;
+    try ev.init(arena_state.allocator(), writers.host());
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+
+    const r1 = try test_call_row(&ev, 746, 64, "titan.elements.div");
+    const r2 = try test_call_row(&ev, 525, 63, "titan.elements.open");
+    const r3 = try test_call_row(&ev, 375, 53, "titan.label");
+    const r4 = try test_call_row(&ev, 242, 43, "titan.elements.text");
+    const r5 = try test_call_row(&ev, 116, 21, "titan.Button.draw");
+    const r6 = try test_call_row(&ev, 116, 31, "titan.Button.wide");
+
+    // Divergent order of shared rows (r1, r2 vs r2, r1) must stay separate.
+    const ord_map = try test_object(&ev, &.{
+        .{ "by_calls", try test_list(&ev, &.{ r1, r2, r3, r4 }) },
+        .{ "by_files", try test_list(&ev, &.{ r2, r1, r3, r4 }) },
+    });
+    const ord_shown = try show(&ev, ord_map, &buf);
+    try std.testing.expect(std.mem.find(u8, ord_shown, "= both") == null);
+    try std.testing.expect(std.mem.find(u8, ord_shown, "by_calls[4]{calls,files,resolved_callee}:") != null);
+
+    // Low overlap (1 of 4 = 25% < 50%) must stay separate.
+    const low_map = try test_object(&ev, &.{
+        .{ "first", try test_list(&ev, &.{ r1, r2, r3, r4 }) },
+        .{ "second", try test_list(&ev, &.{ r1, r5, r6, try test_call_row(&ev, 15, 5, "titan.spacer") }) },
+    });
+    const low_shown = try show(&ev, low_map, &buf);
+    try std.testing.expect(std.mem.find(u8, low_shown, "= both") == null);
+    try std.testing.expect(std.mem.find(u8, low_shown, "first[4]{calls,files,resolved_callee}:") != null);
 }

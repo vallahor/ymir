@@ -33,10 +33,12 @@ Two exceptions and two related rules:
 - **git log is plain TOON:** `commits[N]{hash,subject}:` (`codemode/git_report.zig:render`).
 - **Printed Lua values** (`text(v)`, `print`, the returned value) go through `lua/host.zig:show`. A named map holding
   a tool result or multiline string renders as `=== key ===` raw sections (`lua/host.zig:show_sections`), collapsing
-  identical multiline sections under one `=== key_a, key_b (identical) ===` header (`lua/host.zig:show_collapsed_map`
-  does the same when a plain named map contains duplicate multiline tables). Other plain tables render as TOON 4.4
-  (`lua/toon.zig:show_value`, wrapping long primitive arrays and using optional-field tables for row lists), falling
-  back to compact JSON only for empty objects (`{}`). A scalar prints as itself.
+  identical multiline sections under one `=== key_a, key_b (identical) ===` header and merging 2–4 overlapping
+  same-schema TOON tables (≥50% shared rows in consistent relative order, strict byte savings) into one table with a
+  leading `in` column (`=` for all merged tables, key names for exclusive/partial rows; `lua/host.zig:emit_named_sections`,
+  `lua/host.zig:show_collapsed_map`). Other plain tables render as TOON 4.4 (`lua/toon.zig:show_value`, wrapping long
+  primitive arrays and using optional-field tables for row lists), falling back to compact JSON only for empty objects
+  (`{}`). A scalar prints as itself.
 - **Codemode scan footer & per-key cuts:** pushed-down lazy queries (`:agg`, `:count`, `:anti_join`, `:semi_join`) append a 1-line `scan: <kind> [path="..."] complete (N files, M rows)` footer (`codemode/codemode.zig:lazy_note_partial`, `report`), and partial/truncated scans scope their `note: partial scan:` / `note: truncated input:` line by kind and path. When a multi-key response exceeds the byte budget, `codemode/trim.zig:cut_sections_fairly` keeps small keys and trailing `scan:`/`note:` footers whole and reports `; cut keys: ... (other keys complete)` in the spill notice (`backend/mcp_server.zig:format_spill_notice`, `codemode/trim.zig:fit_sections`).
 - **`{structured=true}` returns data, not text.** "The structured result of a call keeps every field; scripts read
   that, not this text" (`harness/model_text.zig`, file header). A script must read fields, not parse the text.
