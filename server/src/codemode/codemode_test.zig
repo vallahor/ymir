@@ -423,7 +423,7 @@ test "codemode parity replay: structured grep keeps the rows before the script c
         \\local function show(label, path, limit)
         \\  local m = grep({pattern='hit',path=path},{structured=true})
         \\  local items = limit and m.items:take(limit) or m.items
-        \\  text(label .. ' ' .. #items .. ' ' .. tostring(m.truncated) .. ' '
+        \\  text(label .. ' ' .. #items .. ' ' .. m.truncated .. ' '
         \\    .. items[#items].line)
         \\end
         \\show('bytes', 'wide.txt')

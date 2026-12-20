@@ -82,6 +82,7 @@ const ALLOWED_EMBED_LUA_FILES = [_][]const u8{
 const ALLOWED_DIRECT_PROCESS_FILES = [_][]const u8{
     "tools/backend_conformance.zig",
     "tools/bench_arm.zig",
+    "tools/codemode_eval.zig",
     "tools/compile_shaders.zig",
     "tools/diff_lint.zig",
     "tools/gate/common.zig",

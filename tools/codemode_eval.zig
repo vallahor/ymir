@@ -2,11 +2,11 @@
 //!
 //!   zig build codemode_eval -- --list
 //!   zig build codemode_eval -- --prompt-stats [--dump-prompt PATH]
-//!   zig build codemode_eval -- --suite probe|ymir|10tei|odin|all
+//!   zig build codemode_eval -- --suite probe|ymir|10tei|ols|natural|all
 //!       [--task ID] [--model SPEC] [--thinking LEVEL] [--bin PATH] [--out DIR]
 //!
 //! Persists the canonical cross-project validation tasks across Ymir (Zig), ../10tei (Elixir /
-//! Svelte / Go), ../odin/ols (Odin), and read-only prompt-eval questionnaires so regressions and
+//! Svelte / Go), external OLS repo, and read-only prompt-eval questionnaires so regressions and
 //! API friction can be re-tested across models on demand.
 const std = @import("std");
 const Io = std.Io;
@@ -259,12 +259,12 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_buf: [4096]u8 = undefined;
     var stdout_file = Io.File.stdout().writer(io, &stdout_buf);
     const out = &stdout_file.interface;
-    defer out.flush() catch {};
+    defer out.flush() catch |e| std.debug.print("stdout flush: {t}\n", .{e});
 
     var stderr_buf: [2048]u8 = undefined;
     var stderr_file = Io.File.stderr().writer(io, &stderr_buf);
     const err = &stderr_file.interface;
-    defer err.flush() catch {};
+    defer err.flush() catch |e| std.debug.print("stderr flush: {t}\n", .{e});
 
     var do_list = false;
     var do_stats = false;
