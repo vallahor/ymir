@@ -2829,7 +2829,7 @@ fn miss_hint(
         }
     }
     const missing_lower = try std.ascii.allocLowerString(arena, missing);
-    const HintTableAlias = enum { transcript, messages, backlog, requests };
+    const HintTableAlias = enum { transcript, messages, backlog, requests, sessions, session };
     if (kind == .table) if (std.meta.stringToEnum(HintTableAlias, missing_lower)) |alias| {
         switch (alias) {
             .transcript => try text.writeAll(
@@ -2850,6 +2850,10 @@ fn miss_hint(
             .requests => try text.writeAll(
                 "\nnote: requests is not a readable SQL table here; use " ++
                     "db{from=\"requests\", where={state=\"open\"}}.",
+            ),
+            .sessions, .session => try text.writeAll(
+                "\nnote: no SQL table \"sessions\" exists here; use " ++
+                    "db{from=\"sessions\"} (no target=).",
             ),
         }
     };

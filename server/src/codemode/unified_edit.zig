@@ -213,6 +213,7 @@ const TreeErrorSummary = struct {
     count: u32 = 0,
     first_line: u32 = 0,
     first_col: u32 = 0,
+    first_end_line: u32 = 0,
     near_line: u32 = 0,
     near_col: u32 = 0,
 };
@@ -226,6 +227,7 @@ fn count_tree_errors(tree: *const ts.Tree, focus_first: u32, focus_last: u32) Tr
     defer ts.ts_tree_cursor_delete(&cursor);
 
     var visited: usize = 0;
+    var error_depth: usize = 0;
     var descending = true;
     while (visited < SYNTAX_NODES_MAX) : (visited += 1) {
         if (descending) {
@@ -233,17 +235,30 @@ fn count_tree_errors(tree: *const ts.Tree, focus_first: u32, focus_last: u32) Tr
             if (!ts.ts_node_has_error(node)) {
                 descending = false;
             } else if (ts.ts_node_is_error(node) or ts.ts_node_is_missing(node)) {
-                summary.count += 1;
                 const pt = ts.ts_node_start_point(node);
+                const end_pt = ts.ts_node_end_point(node);
                 const line = pt.row + 1;
                 const col = pt.column + 1;
-                if (summary.first_line == 0) {
-                    summary.first_line = line;
-                    summary.first_col = col;
+                const end_line = end_pt.row + 1;
+                if (error_depth == 0) {
+                    summary.count += 1;
+                    if (summary.first_line == 0) {
+                        summary.first_line = line;
+                        summary.first_col = col;
+                        summary.first_end_line = end_line;
+                    }
                 }
                 if (summary.near_line == 0 and line + 2 >= focus_first and line <= focus_last + 3) {
                     summary.near_line = line;
                     summary.near_col = col;
+                }
+                if (ts.ts_node_is_error(node) and
+                    line + 2 < focus_first and
+                    end_line >= focus_first and
+                    ts.ts_tree_cursor_goto_first_child(&cursor))
+                {
+                    error_depth += 1;
+                    continue;
                 }
                 descending = false;
             } else if (ts.ts_tree_cursor_goto_first_child(&cursor)) {
@@ -254,7 +269,11 @@ fn count_tree_errors(tree: *const ts.Tree, focus_first: u32, focus_last: u32) Tr
         }
         if (ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
             descending = true;
-        } else if (!ts.ts_tree_cursor_goto_parent(&cursor)) {
+        } else if (ts.ts_tree_cursor_goto_parent(&cursor)) {
+            if (error_depth > 0 and ts.ts_node_is_error(ts.ts_tree_cursor_current_node(&cursor))) {
+                error_depth -= 1;
+            }
+        } else {
             break;
         }
     }
@@ -285,8 +304,20 @@ pub fn check_syntax_regression(
     } else .{};
 
     if (after_err.count <= before_err.count) return .ok;
-    const err_line = if (after_err.near_line != 0) after_err.near_line else after_err.first_line;
-    const err_col = if (after_err.near_line != 0) after_err.near_col else after_err.first_col;
+    const spans_focus = after_err.first_line + 2 < focus_first and
+        after_err.first_end_line >= focus_first;
+    const err_line = if (after_err.near_line != 0)
+        after_err.near_line
+    else if (spans_focus)
+        focus_first
+    else
+        after_err.first_line;
+    const err_col = if (after_err.near_line != 0)
+        after_err.near_col
+    else if (spans_focus)
+        1
+    else
+        after_err.first_col;
     return .{ .introduced_error = .{
         .line = if (err_line > 0) err_line else focus_first,
         .column = if (err_col > 0) err_col else 1,

@@ -253,7 +253,7 @@ pub fn card(topic: Topic) Card {
             \\  - agent_message(n, at, data, ctx_window) -- data JSON ({role, content:[...], isError})
             \\  - item(id, seq, kind, data) -- tool_call/agent_message/reasoning/user_message
             \\  - event(seq, type, turn, item, author, at, data) | provider_request
-            \\  - inbox | meta | policy_event | queue | setting
+            \\  - inbox | meta | queue | setting (current session only) | policy_event (current session only)
             \\transcript{} (simplest message reader; NOT a SQL table):
             \\  transcript{id?="session", last?, limit?=50, grep?, role?="user"|"assistant"|"toolResult",
             \\             tool?} -> {items={{n,at,role,tool?,is_error,text}}, more, text}

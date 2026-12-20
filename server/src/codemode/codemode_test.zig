@@ -12146,6 +12146,12 @@ test "codemode http: r.json auto-parse and truncation hint on cut body" {
         \\assert(cut.text:find("max_response_bytes up to 4194304", 1, true))
         \\local ok, err = pcall(json.decode, cut.body)
         \\assert(not ok and tostring(err):find("truncated JSON", 1, true))
+        \\local fail_any = http.get{url="https://api.example.com/v1/data", vault_secret="tok", expect="any"}
+        \\assert(fail_any.ok == false and fail_any.body == nil and fail_any.status == nil)
+        \\assert(fail_any.json == nil and fail_any.headers == nil)
+        \\assert((fail_any.body and fail_any.body:sub(1, 20)) == nil)
+        \\local fail_try = try(http.get{url="https://api.example.com/v1/data", vault_secret="tok"})
+        \\assert(fail_try.ok == false and fail_try.body == nil and fail_try.status == nil)
         \\return "http-json-ok"
     , .{
         .stop = &stop,
@@ -12397,6 +12403,25 @@ test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax and
         \\edit{path="guard.zig", line=1, replace="const std = @import(", force=true}
     );
     try testing.expect(!forced.is_error);
+    // 4. Unbalanced brace deep in a file focuses the refusal snippet on the edited lines,
+    // not line 1 where the enclosing tree-sitter ERROR node starts.
+    var deep_buf: std.ArrayList(u8) = .empty;
+    defer deep_buf.deinit(arena);
+    try deep_buf.appendSlice(arena, "const std = @import(\"std\");\n");
+    for (0..40) |idx| {
+        try deep_buf.print(arena, "fn pad_{d}() u32 {{ return {d}; }}\n", .{ idx, idx });
+    }
+    try deep_buf.appendSlice(arena, "fn target() u32 {\n    const v: u32 = 1;\n    return v;\n}\n");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "deep_guard.zig", .data = deep_buf.items });
+    const deep_rd = try tree.run("text(read{path='deep_guard.zig', lines={40, 46}})");
+    try testing.expect(!deep_rd.is_error);
+    const deep_broken = try tree.run(
+        \\edit{path="deep_guard.zig", lines={42, 45}, replace="fn target() u32 {\n    const v: u32 = 1;\n    return v;"}
+    );
+    try testing.expect(deep_broken.is_error);
+    try expect_has(deep_broken.text, "would introduce a syntax error");
+    try testing.expect(std.mem.find(u8, deep_broken.text, "at line 1:") == null);
+    try testing.expect(std.mem.find(u8, deep_broken.text, "fn target()") != null);
 }
 
 test "codemode: if r.ok condition handles missed failure without premature abort" {

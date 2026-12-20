@@ -3380,6 +3380,7 @@ const OptionalField = enum {
     before,
     behind,
     blame,
+    body,
     branch,
     by_file,
     cached_tests,
@@ -14952,8 +14953,9 @@ fn prepare_single_file_edit(
                             info.after_errors,
                         },
                     );
-                    const focus_a = @min(min_first, info.line);
-                    const focus_b = @max(max_last, info.line);
+                    const near_edit = info.line + 20 >= min_first and info.line <= max_last + 20;
+                    const focus_a = if (near_edit) @min(min_first, info.line) else min_first;
+                    const focus_b = if (near_edit) @max(max_last, info.line) else max_last;
                     return eval.throw_at_caller(
                         ev,
                         try format_pos_refusal(
