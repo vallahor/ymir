@@ -36,6 +36,8 @@ pub const Verb = enum {
     handoff,
     decide,
     workflow,
+    msg,
+    cancel,
 };
 
 pub const State = enum {

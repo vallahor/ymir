@@ -301,6 +301,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
         .cleaner = &project.cleaner,
         .project_root = root,
+        .home = h.config.home,
         .state_root = h.config.state_root,
         .probe = .{ .context = project, .cpu_fn = tool_cpu },
         .io = h.io,

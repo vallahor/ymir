@@ -1876,10 +1876,20 @@ pub const SkillInfo = struct {
     pub const omit_empty = .{ "description", "path" };
 };
 
+/// One discoverable workflow from `.ymir/workflows/`, `~/.ymir/workflows/`, or bundled Tier-3.
+pub const WorkflowInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    when: []const u8 = "",
+    tier: []const u8 = "",
+    pub const omit_empty = .{ "description", "when", "tier" };
+};
+
 pub const CommandsListResult = struct {
     commands: []const CommandInfo = &.{},
     skills: []const SkillInfo = &.{},
-    pub const omit_empty = .{ "commands", "skills" };
+    workflows: []const WorkflowInfo = &.{},
+    pub const omit_empty = .{ "commands", "skills", "workflows" };
 };
 
 pub const SkillsSetParams = struct {

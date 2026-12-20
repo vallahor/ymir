@@ -7,6 +7,8 @@ pub const bundled = @import("bundled.zig");
 pub const project_workflows = @import("project_workflows.zig");
 pub const zon_workflow = @import("zon_workflow.zig");
 pub const return_format = @import("return_format.zig");
+pub const specializations = @import("specializations.zig");
+pub const prompt_chips = @import("prompt_chips.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
 pub const WorkflowAction = enum { run, start, @"resume", patch, catalog };
@@ -18,6 +20,8 @@ test {
     _ = project_workflows;
     _ = zon_workflow;
     _ = return_format;
+    _ = specializations;
+    _ = prompt_chips;
     _ = @import("workflow_test.zig");
     _ = @import("cleanup_test.zig");
 }

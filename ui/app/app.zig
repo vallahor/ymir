@@ -7288,7 +7288,7 @@ pub const App = struct {
                 part.len = @intCast(value.len);
                 edit.caret = part.len;
                 // A `$` token goes and the skill opens the text (src/trigger/trigger.odin:194).
-                if (app.menu.trigger == .skill) {
+                if (app.menu.trigger == .skill or app.menu.trigger == .workflow) {
                     const prompt = app.composer.text();
                     const caret = app.composer.caret;
                     edit = slash_menu_file.skill_edit(prompt, app.menu.start, caret, value);

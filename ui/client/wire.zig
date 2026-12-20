@@ -714,9 +714,17 @@ pub const SkillInfo = struct {
     on: bool = false,
 };
 
+pub const WorkflowInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    when: []const u8 = "",
+    tier: []const u8 = "",
+};
+
 pub const CommandsListResult = struct {
     commands: []const CommandInfo = &.{},
     skills: []const SkillInfo = &.{},
+    workflows: []const WorkflowInfo = &.{},
 };
 
 pub const ModelInfo = struct {

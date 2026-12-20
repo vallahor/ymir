@@ -946,6 +946,7 @@ pub const CommandPopup = struct {
         builtin,
         server,
         skill,
+        workflow,
         /// A value after a command name, such as `/mode ask`.
         argument,
         /// A path of `x-ymir/files/find`, after `@`.
@@ -1354,6 +1355,19 @@ pub const CommandPopup = struct {
                 .skill_on = sk.on,
             });
         }
+        for (listed.workflows) |wf| {
+            if (popup.total_count() >= ENTRIES_MAX) break;
+            const raw = std.mem.trim(u8, wf.name, " \t");
+            if (raw.len == 0) continue;
+            const name = try std.fmt.allocPrint(a, "/workflow:{s}", .{raw});
+            if (popup.contains_name(name)) continue;
+            const desc = if (wf.description.len > 0) wf.description else wf.when;
+            try popup.remote.append(gpa, .{
+                .name = name,
+                .description = try a.dupe(u8, desc),
+                .source = .workflow,
+            });
+        }
         if (popup.open) try popup.rebuild_matches(popup.query());
     }
 
@@ -1383,20 +1397,23 @@ pub const CommandPopup = struct {
     /// `@` mention that ends the text. The third value is where the listed word starts.
     fn listing_of(editor_text: []const u8) ?struct { Listing, []const u8, u32 } {
         if (editor_text.len == 0) return null;
+        const last_start: u32 = if (std.mem.findLastAny(u8, editor_text, " \t\r\n")) |space|
+            @intCast(space + 1)
+        else
+            0;
+        const last_word = editor_text[last_start..];
+        if (std.mem.startsWith(u8, last_word, "/workflow:")) {
+            return .{ .commands, last_word[1..], last_start };
+        }
         if (editor_text[0] != '/') {
-            const start: u32 = if (std.mem.findLastAny(u8, editor_text, " \t\r\n")) |space|
-                @intCast(space + 1)
-            else
-                0;
-            const word = editor_text[start..];
-            if (word.len == 0 or word[0] != '@') return null;
-            const mention = word[1..];
+            if (last_word.len == 0 or last_word[0] != '@') return null;
+            const mention = last_word[1..];
             if (!is_safe_mention_query(mention)) return null;
-            const listing: Listing = if (std.mem.findScalar(u8, word, ':') != null)
+            const listing: Listing = if (std.mem.findScalar(u8, last_word, ':') != null)
                 .symbols
             else
                 .files;
-            return .{ listing, mention, start };
+            return .{ listing, mention, last_start };
         }
         const end = std.mem.findAny(u8, editor_text, " \t\r\n") orelse
             return .{ .commands, editor_text[1..], 0 };
@@ -1533,7 +1550,7 @@ pub const CommandPopup = struct {
     pub fn fuzzy_score(entry: *const Entry, q: []const u8) ?i32 {
         if (q.len == 0) return 0;
         switch (entry.source) {
-            .builtin, .server, .skill => {},
+            .builtin, .server, .skill, .workflow => {},
             // A value matches by its start: `/mode a` lists `ask` and `auto`.
             .argument => {
                 const value = entry.name[std.mem.findScalar(u8, entry.name, ' ').? + 1 ..];
@@ -5224,4 +5241,26 @@ test "tui popup: SettingsOverlay tabs, deny_caps round-trip, and provider key ed
     const key_act = ov.handle_key(.{ .code = .enter }, 10, false);
     try testing.expectEqual(@as(u8, 0), key_act.set_provider_key.provider_index);
     try testing.expectEqualStrings("sk-test-secret", key_act.set_provider_key.key.slice());
+}
+
+test "tui command popup: /workflow: lists catalog workflows and supports mid-prompt multi-chip completion" {
+    var cmd = CommandPopup.init(testing.allocator);
+    defer cmd.deinit();
+    try cmd.set_remote(.{
+        .workflows = &.{
+            .{ .name = "adversarial", .description = "Red-team/blue-team hardening" },
+            .{ .name = "review_panel", .description = "Parallel 3-lens review" },
+        },
+    });
+    try cmd.sync_editor("/workflow:adv");
+    try testing.expect(cmd.open);
+    try testing.expectEqual(@as(u32, 0), cmd.mention_start);
+    try testing.expectEqualStrings("/workflow:adversarial", cmd.selected_entry().?.name);
+    try testing.expectEqual(CommandPopup.Source.workflow, cmd.selected_entry().?.source);
+
+    // Mid-prompt second /workflow: chip opens at its own start offset.
+    try cmd.sync_editor("/workflow:adversarial /workflow:rev");
+    try testing.expect(cmd.open);
+    try testing.expectEqual(@as(u32, 22), cmd.mention_start);
+    try testing.expectEqualStrings("/workflow:review_panel", cmd.selected_entry().?.name);
 }

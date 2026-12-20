@@ -2035,7 +2035,45 @@ pub const ChipKind = enum(u8) {
     text,
     subagent,
     symbol,
+    workflow,
 };
+
+pub const WORKFLOW_CHIP_PREFIX = "/workflow:";
+pub const WORKFLOW_NAME_BYTES_MAX: usize = 64;
+
+/// Returns the workflow name when `tok` is a `/workflow:<name>` chip token.
+pub fn workflow_chip_name(tok: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, tok, WORKFLOW_CHIP_PREFIX)) return null;
+    const name = tok[WORKFLOW_CHIP_PREFIX.len..];
+    if (name.len == 0 or name.len > WORKFLOW_NAME_BYTES_MAX) return null;
+    if (!std.ascii.isAlphanumeric(name[0])) return null;
+    for (name[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+    }
+    return name;
+}
+
+fn match_workflow_chip_at(text: []const u8, at: u32) ?u32 {
+    if (at > 0 and !is_space(code_point_before(text, at))) return null;
+    if (!std.mem.startsWith(u8, text[at..], WORKFLOW_CHIP_PREFIX)) return null;
+    const name_start: usize = @as(usize, at) + WORKFLOW_CHIP_PREFIX.len;
+    var name_end = name_start;
+    while (name_end < text.len and (name_end - name_start) < WORKFLOW_NAME_BYTES_MAX) {
+        const c = text[name_end];
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') break;
+        name_end += 1;
+    }
+    if (name_end == name_start) return null;
+    if (!std.ascii.isAlphanumeric(text[name_start])) return null;
+    if (name_end < text.len) {
+        const after = text[name_end];
+        const ok_after = std.ascii.isWhitespace(after) or
+            after == ',' or after == '.' or after == ';' or after == ':' or
+            after == '!' or after == '?' or after == ')' or after == ']';
+        if (!ok_after) return null;
+    }
+    return @intCast(name_end);
+}
 
 /// Path query prefix/rest split for `@../`, `@~/`, `@/`, `@~`, `@..`
 /// (reference: src/gui/app_mention.odin:384-410).
@@ -2342,6 +2380,17 @@ pub fn scan_inline_chips(
             continue;
         }
         if (fence == 0) {
+            if (match_workflow_chip_at(text, at)) |end| {
+                if (out.items.len < INLINE_CHIPS_MAX) {
+                    try out.append(gpa, .{
+                        .range = .{ .start = at, .end = end },
+                        .kind = .workflow,
+                        .from_mention = false,
+                    });
+                }
+                at = end;
+                continue;
+            }
             if (match_subagent_ref_at(text, at, subagents)) |end| {
                 if (out.items.len < INLINE_CHIPS_MAX) {
                     try out.append(gpa, .{
@@ -2499,6 +2548,14 @@ pub fn next_inline_chip(
             continue;
         }
         if (fence == 0) {
+            if (match_workflow_chip_at(text, at)) |end| {
+                const editing = if (caret) |c| c > at and c < end else false;
+                if (at >= from and !editing) {
+                    return .{ .range = .{ .start = at, .end = end }, .kind = .workflow };
+                }
+                at = end;
+                continue;
+            }
             if (match_subagent_ref_at(text, at, subagents)) |end| {
                 const editing = if (caret) |c| c > at and c < end else false;
                 if (at >= from and !editing) {
@@ -2909,7 +2966,7 @@ pub const Tokens = struct {
                 .diff => "diff",
                 .file => "file",
                 .paste => "paste",
-                .text, .image, .subagent, .symbol => if (std.mem.startsWith(u8, body, ">"))
+                .text, .image, .subagent, .symbol, .workflow => if (std.mem.startsWith(u8, body, ">"))
                     "quote"
                 else if (path.len > 0)
                     "file"
@@ -3478,6 +3535,20 @@ test "mention: Menu lists matching subagents, skips path queries, and formats su
     // Filesystem path queries (`@../`) exclude subagents.
     _ = menu.follow("@../", 4);
     try testing.expectEqual(@as(usize, 0), menu.rows(&rows_buf).len);
+}
+
+test "mention: multiple /workflow: chips scan outside code spans and fences" {
+    const gpa = testing.allocator;
+    var chips: std.ArrayList(CachedInlineChip) = .empty;
+    defer chips.deinit(gpa);
+    const subagents: SubagentRoster = .{};
+    const prompt = "/workflow:adversarial /workflow:review_panel check `/workflow:skip` and fix";
+    try scan_inline_chips(gpa, &chips, prompt, &state.TRIGGERS_DEFAULT, &subagents);
+    try testing.expectEqual(@as(usize, 2), chips.items.len);
+    try testing.expectEqual(ChipKind.workflow, chips.items[0].kind);
+    try testing.expectEqualStrings("/workflow:adversarial", prompt[chips.items[0].range.start..chips.items[0].range.end]);
+    try testing.expectEqual(ChipKind.workflow, chips.items[1].kind);
+    try testing.expectEqualStrings("/workflow:review_panel", prompt[chips.items[1].range.start..chips.items[1].range.end]);
 }
 
 test {

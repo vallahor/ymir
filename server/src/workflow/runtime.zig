@@ -23,6 +23,7 @@ const lua_parser = @import("../lua/parser.zig");
 const lua_value = @import("../lua/value.zig");
 const data_helpers = @import("../codemode/data_helpers.zig");
 const journal = @import("journal.zig");
+const specializations = @import("specializations.zig");
 const planner_steps_max = @import("../subagent/planner.zig").PLAN_STEPS_MAX;
 
 const Eval = lua_eval.Eval;
@@ -65,6 +66,11 @@ pub const ChildSpec = struct {
     group: []const u8 = "",
     /// Execution target: empty or `"local"` runs locally; any other value names a remote host.
     target: []const u8 = "",
+    specialization: []const u8 = "",
+    instructions: []const u8 = "",
+    prompt_mode: specializations.PromptMode = .append,
+    commands: []const []const u8 = &.{},
+    skills: []const []const u8 = &.{},
 };
 /// Child workflow spec for `Callbacks.start_workflow` or `Callbacks.dispatch_remote`.
 pub const WorkflowChildSpec = struct {
@@ -228,6 +234,7 @@ pub const Wait = struct {
     kind: run_module.WaitKind,
     arg: []u8,
     until_ms: i64 = 0,
+    any_child: bool = false,
 };
 
 pub const Result = union(enum) {
@@ -512,11 +519,23 @@ const Runtime = struct {
         arg: []const u8,
         until_ms: i64,
     ) LuaError {
+        return rt.trigger_suspend_ex(ev, kind, arg, until_ms, false);
+    }
+
+    fn trigger_suspend_ex(
+        rt: *Runtime,
+        ev: *Eval,
+        kind: run_module.WaitKind,
+        arg: []const u8,
+        until_ms: i64,
+        any_child: bool,
+    ) LuaError {
         if (rt.suspend_wait) |old| rt.gpa.free(old.arg);
         rt.suspend_wait = .{
             .kind = kind,
             .arg = try rt.gpa.dupe(u8, arg),
             .until_ms = until_ms,
+            .any_child = any_child,
         };
         ev.stopped = true;
         return lua_eval.throw(ev, "workflow suspended");
@@ -790,6 +809,36 @@ fn field_str(ev: *Eval, t: lua_value.TableId, key: []const u8) []const u8 {
     const v = lua_value.raw_get_str(&ev.o, t, key);
     return if (v.kind == .string) lua_value.as_str(&ev.o, v) else "";
 }
+fn opt_field_str_list(
+    ev: *Eval,
+    tbl: lua_value.TableId,
+    key: []const u8,
+    fn_name: []const u8,
+    max_items: usize,
+) LuaError![]const []const u8 {
+    const v = lua_value.raw_get_str(&ev.o, tbl, key);
+    if (v.kind == .nil) return &.{};
+    if (v.kind != .table) {
+        const msg = try ev.arena.print("{s}: {s} must be a list of strings", .{ fn_name, key });
+        return lua_eval.throw(ev, msg);
+    }
+    var items: std.ArrayList([]const u8) = .empty;
+    var idx: i64 = 1;
+    while (idx <= @as(i64, @intCast(max_items + 1))) : (idx += 1) {
+        const item = lua_value.raw_get(&ev.o, v.u.t, lua_value.int_value(idx));
+        if (item.kind == .nil) break;
+        if (items.items.len >= max_items) {
+            const msg = try ev.arena.print("{s}: {s} exceeds limit of {d}", .{ fn_name, key, max_items });
+            return lua_eval.throw(ev, msg);
+        }
+        if (item.kind != .string) {
+            const msg = try ev.arena.print("{s}: {s} entries must be strings", .{ fn_name, key });
+            return lua_eval.throw(ev, msg);
+        }
+        try items.append(ev.arena, lua_value.as_str(&ev.o, item));
+    }
+    return items.items;
+}
 
 fn opt_field_str(
     ev: *Eval,
@@ -929,6 +978,18 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
     const stage_index = rt.stage_index;
 
     const step_safe = field_bool(ev, tbl, "safe_to_repeat");
+    const spec_name = try opt_field_str(ev, tbl, "specialization", fn_name);
+    const spec_instructions = try opt_field_str(ev, tbl, "instructions", fn_name);
+    const spec_mode_str = try opt_field_str(ev, tbl, "prompt_mode", fn_name);
+    const spec_mode = specializations.PromptMode.parse(spec_mode_str) catch {
+        const msg = try ev.arena.print(
+            "{s}: unknown prompt_mode '{s}' (valid: append, replace)",
+            .{ fn_name, spec_mode_str },
+        );
+        return lua_eval.throw(ev, msg);
+    };
+    const spec_commands = try opt_field_str_list(ev, tbl, "commands", fn_name, specializations.COMMANDS_MAX);
+    const spec_skills = try opt_field_str_list(ev, tbl, "skills", fn_name, specializations.SKILLS_MAX);
     const inline_val = lua_value.raw_get_str(&ev.o, tbl, "inline");
     const force_subagent = inline_val.kind == .bool and !inline_val.u.b;
     const is_inline = rt.is_inline_mode() and !force_subagent;
@@ -1046,6 +1107,11 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         .worktree = start_worktree(ev, tbl, kind),
         .group = field_str(ev, tbl, "group"),
         .target = target,
+        .specialization = spec_name,
+        .instructions = spec_instructions,
+        .prompt_mode = spec_mode,
+        .commands = spec_commands,
+        .skills = spec_skills,
     };
     const is_remote = Runtime.is_remote_target(target);
     const start_call = if (is_remote) blk: {
@@ -1288,12 +1354,17 @@ fn binding_workflow_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
     return lua_lib.ret1(ev, try decode_json_value(ev, result_json));
 }
 
+const WaitMode = enum {
+    all,
+    any,
+};
+
 fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Value {
     const rt = get_rt(ev);
     const input_json = try encode_input(ev, args);
     const step_choice = try rt.next_step(ev, .wait, input_json);
 
-    const ref: journal.StepRef = switch (step_choice) {
+    const ref: journal.StepRef, const created_ms: i64 = switch (step_choice) {
         .existing => |step| switch (step.state) {
             .done, .failed => {
                 const res = try decode_json_value(ev, step.result orelse "{}");
@@ -1301,16 +1372,39 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
             },
             .pending, .running => blk: {
                 if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
-                break :blk .{ .run = rt.opts.owner, .n = step.n };
+                break :blk .{ .{ .run = rt.opts.owner, .n = step.n }, step.created };
             },
         },
-        .created => |r| r,
+        .created => |r| .{ r, rt.opts.now_ms },
     };
 
-    // Collect requested run ids from `runs` (or `ids`), or empty for all children.
+    // Collect requested run ids from `runs` (or `ids`), optional `mode` ("all"|"any"),
+    // and optional `timeout_ms` (BEAM receive-after semantics).
     var wanted: std.ArrayList([]const u8) = .empty;
+    var has_runs_arg = false;
+    var mode: WaitMode = .all;
+    var timeout_ms: ?i64 = null;
     if (args.len > 0 and args[0].kind == .table) {
         const tbl = args[0].u.t;
+        const mode_val = lua_value.raw_get_str(&ev.o, tbl, "mode");
+        if (mode_val.kind != .nil) {
+            if (mode_val.kind != .string) {
+                return lua_eval.throw(ev, "wait: mode must be 'all' or 'any'");
+            }
+            mode = std.meta.stringToEnum(WaitMode, lua_value.as_str(&ev.o, mode_val)) orelse {
+                return lua_eval.throw(ev, "wait: unknown mode (valid: all, any)");
+            };
+        }
+        const to_val = lua_value.raw_get_str(&ev.o, tbl, "timeout_ms");
+        if (to_val.kind != .nil) {
+            const parsed = lua_eval.to_integer_strict(&ev.o, to_val) orelse {
+                return lua_eval.throw(ev, "wait: timeout_ms must be an integer");
+            };
+            if (parsed < 0) {
+                return lua_eval.throw(ev, "wait: timeout_ms must be non-negative");
+            }
+            timeout_ms = parsed;
+        }
         const list_val = blk: {
             const r_val = lua_value.raw_get_str(&ev.o, tbl, "runs");
             if (r_val.kind == .table) break :blk r_val;
@@ -1319,6 +1413,7 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
             break :blk NIL;
         };
         if (list_val.kind == .table) {
+            has_runs_arg = true;
             var idx: i64 = 1;
             while (idx <= RUNS_ARG_MAX) : (idx += 1) {
                 const item = lua_value.raw_get(&ev.o, list_val.u.t, lua_value.int_value(idx));
@@ -1331,8 +1426,12 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
         }
     }
 
+    const until_ms: i64 = if (timeout_ms) |t| created_ms +| t else 0;
+    const timed_out = timeout_ms != null and rt.opts.now_ms >= until_ms;
+
     var statuses: std.ArrayList(ChildStatus) = .empty;
-    if (wanted.items.len > 0) {
+    var pending: std.ArrayList([]const u8) = .empty;
+    if (has_runs_arg) {
         for (wanted.items) |id| {
             const st = rt.opts.callbacks.lookup_child(
                 rt.opts.callbacks.ctx,
@@ -1343,11 +1442,12 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
             };
             if (st) |status| {
                 if (status.state.live()) {
-                    return rt.trigger_suspend(ev, .subagent, id, 0);
+                    try pending.append(ev.arena, id);
+                } else {
+                    try statuses.append(ev.arena, status);
                 }
-                try statuses.append(ev.arena, status);
             } else if (rt.has_remote_child(id)) {
-                return rt.trigger_suspend(ev, .subagent, id, 0);
+                try pending.append(ev.arena, id);
             } else {
                 const msg = try ev.arena.print("wait: {s} is not a child of this workflow", .{id});
                 const err_json = try std.json.Stringify.valueAlloc(
@@ -1369,13 +1469,45 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
         };
         for (all) |status| {
             if (status.state.live()) {
-                return rt.trigger_suspend(ev, .children, "", 0);
+                try pending.append(ev.arena, status.id);
+            } else {
+                try statuses.append(ev.arena, status);
             }
-            try statuses.append(ev.arena, status);
+        }
+        for (rt.remote_children.items) |rid| {
+            var seen = false;
+            for (statuses.items) |st| {
+                if (std.mem.eql(u8, st.id, rid)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                for (pending.items) |pid| {
+                    if (std.mem.eql(u8, pid, rid)) {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            if (!seen) try pending.append(ev.arena, rid);
         }
     }
 
-    // All waited runs are terminal: serialize typed result, end journal row, and return.
+    const should_suspend = switch (mode) {
+        .all => pending.items.len > 0 and !timed_out,
+        .any => pending.items.len > 0 and statuses.items.len == 0 and !timed_out,
+    };
+    if (should_suspend) {
+        if (mode == .any) {
+            return rt.trigger_suspend_ex(ev, .children, "", until_ms, true);
+        }
+        if (has_runs_arg) {
+            return rt.trigger_suspend_ex(ev, .subagent, pending.items[0], until_ms, false);
+        }
+        return rt.trigger_suspend_ex(ev, .children, "", until_ms, false);
+    }
+
     const JsonRun = struct {
         id: []const u8,
         state: []const u8,
@@ -1421,7 +1553,15 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
             .answer = try bound_answer(ev.arena, st.answer),
         };
     }
-    const result_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .runs = out_runs }, .{});
+    const ready_run: ?JsonRun = if (mode == .any and out_runs.len > 0) out_runs[0] else null;
+    const is_timed_out = timed_out and pending.items.len > 0 and
+        (mode == .all or out_runs.len == 0);
+    const result_json = try std.json.Stringify.valueAlloc(ev.arena, .{
+        .runs = out_runs,
+        .ready = ready_run,
+        .pending = pending.items,
+        .timed_out = is_timed_out,
+    }, .{ .emit_null_optional_fields = false });
     journal.journal_end(rt.opts.db, ref, .{ .done = result_json }, rt.opts.now_ms) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
     };
@@ -1453,7 +1593,7 @@ fn binding_sleep(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Val
         .created => |r| .{ r, rt.opts.now_ms },
     };
 
-    const until_ms = created_ms + @max(ms, 0);
+    const until_ms = created_ms +| @max(ms, 0);
     if (ms > 0 and rt.opts.now_ms < until_ms) {
         return rt.trigger_suspend(ev, .timer, "", until_ms);
     }

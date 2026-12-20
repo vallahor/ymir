@@ -1462,7 +1462,9 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
                 }) catch "Skill updated";
                 app.set_notice(msg);
             }
-        } else if (app.command_popup.is_remote_command(parts.name)) {
+        } else if (std.mem.startsWith(u8, trimmed, "/workflow:") or
+            app.command_popup.is_remote_command(parts.name))
+        {
             if (app.session_len == 0) try app.create(client, arena);
             const started = try client.call(arena, .@"turn/start", .{
                 .session = app.session(),
@@ -2416,7 +2418,7 @@ pub fn input(
                     }
                     // A mention stays in the prompt; a command that needs its argument waits
                     // for it in the editor.
-                    if (source == .file or source == .symbol) return .stay;
+                    if (source == .file or source == .symbol or source == .workflow) return .stay;
                     if (argument == .required) return .stay;
                     return app.submit(client, arena, .steer);
                 }
@@ -2544,6 +2546,13 @@ fn complete_command(
             const before = app.editor.text()[0..app.command_popup.mention_start];
             const mention = try std.mem.concat(arena, u8, &.{ before, "@", entry.name, " " });
             if (!app.editor.replace(mention)) app.set_notice("The prompt is too long");
+            app.command_popup.close();
+            return app.command_popup.sync_editor(app.editor.text());
+        },
+        .workflow => {
+            const before = app.editor.text()[0..app.command_popup.mention_start];
+            const inserted = try std.mem.concat(arena, u8, &.{ before, entry.name, " " });
+            if (!app.editor.replace(inserted)) app.set_notice("The prompt is too long");
             app.command_popup.close();
             return app.command_popup.sync_editor(app.editor.text());
         },

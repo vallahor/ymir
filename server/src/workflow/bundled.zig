@@ -18,12 +18,17 @@ pub const Entry = struct {
 };
 
 pub const ENTRIES = [_]Entry{
+    .{ .name = "adversarial", .source = ADVERSARIAL_ZON },
+    .{ .name = "debate", .source = DEBATE_ZON },
     .{ .name = "design", .source = DESIGN_ZON },
     .{ .name = "docs", .source = DOCS_ZON },
     .{ .name = "fanout", .source = FANOUT_ZON },
     .{ .name = "investigate", .source = INVESTIGATE_ZON },
     .{ .name = "issue_factory", .source = ISSUE_FACTORY_ZON },
+    .{ .name = "judge", .source = JUDGE_ZON },
     .{ .name = "lane", .source = LANE_ZON },
+    .{ .name = "pipeline", .source = PIPELINE_ZON },
+    .{ .name = "race", .source = RACE_ZON },
     .{ .name = "review", .source = REVIEW_ZON },
     .{ .name = "review_panel", .source = REVIEW_PANEL_ZON },
     .{ .name = "solo", .source = SOLO_ZON },
@@ -367,6 +372,280 @@ const ISSUE_FACTORY_ZON =
     \\            .max_iterations = 32,
     \\            .workflow = "lane",
     \\            .args = "{ task = ctx.item }",
+    \\            .on_ok = "done",
+    \\            .on_fail = "block",
+    \\        },
+    \\    },
+    \\}
+;
+const JUDGE_ZON =
+    \\.{
+    \\    .name = "judge",
+    \\    .description = "Implement in worktree, verify with check, and score against an independent LLM-as-a-Judge evaluator with bounded rework",
+    \\    .when = "High-assurance feature or bugfix needing strict independent scoring and anti-shortcut evaluation before merge",
+    \\    .tags = .{ "judge", "scorer", "eval", "quality", "code" },
+    \\    .inputs = .{
+    \\        .{ .name = "task", .description = "Scoped task brief and explicit acceptance criteria", .required = true },
+    \\    },
+    \\    .max_revisions = 2,
+    \\    .entry = "implement",
+    \\    .stages = .{
+    \\        .{
+    \\            .id = "implement",
+    \\            .kind = .agent,
+    \\            .role = .code,
+    \\            .worktree = true,
+    \\            .task = "Implement completely and cleanly: {task}\n\nJudge rework feedback (if any):\n{feedback}",
+    \\            .on_ok = "verify",
+    \\            .on_fail = "block",
+    \\        },
+    \\        .{
+    \\            .id = "verify",
+    \\            .kind = .check,
+    \\            .of = "implement",
+    \\            .on_ok = "score",
+    \\            .on_fail = "implement",
+    \\        },
+    \\        .{
+    \\            .id = "score",
+    \\            .kind = .agent,
+    \\            .role = .eval,
+    \\            .of = "implement",
+    \\            .effort = .high,
+    \\            .instructions = "Act as a strict scorer. Derive at least one independent check directly from the user task before inspecting implementation. Reject happy-path stubs, weakened assertions, or zero-match test filters.",
+    \\            .task = "Score and evaluate implementation against all acceptance criteria for: {task}",
+    \\            .on_ok = "done",
+    \\            .on_fail = "implement",
+    \\        },
+    \\    },
+    \\}
+;
+
+const ADVERSARIAL_ZON =
+    \\.{
+    \\    .name = "adversarial",
+    \\    .description = "Red-Team / Blue-Team hardening: implement, attack for bugs/security/races, patch concrete exploits, check, and judge",
+    \\    .when = "Security-sensitive, concurrent, parser, or high-risk changes needing adversarial red-team/blue-team hardening",
+    \\    .tags = .{ "adversarial", "red-team", "security", "hardening", "judge" },
+    \\    .inputs = .{
+    \\        .{ .name = "task", .description = "Feature or hardening scope to implement and red-team", .required = true },
+    \\    },
+    \\    .max_revisions = 2,
+    \\    .entry = "build",
+    \\    .stages = .{
+    \\        .{
+    \\            .id = "build",
+    \\            .kind = .agent,
+    \\            .role = .code,
+    \\            .worktree = true,
+    \\            .task = "Build cleanly with strict bounds and invariants: {task}\n\nPrevious feedback:\n{feedback}",
+    \\            .on_ok = "red_team",
+    \\            .on_fail = "block",
+    \\        },
+    \\        .{
+    \\            .id = "red_team",
+    \\            .kind = .agent,
+    \\            .role = .review,
+    \\            .of = "build",
+    \\            .effort = .high,
+    \\            .instructions = "RED TEAM: Actively try to break the implementation. Hunt injection, boundary overflows, race conditions, lost wakeups, memory leaks, symlink escapes, and silent fallbacks. Report concrete exploit/repro scenarios with path:line.",
+    \\            .task = "Red-team audit and attempt to break implementation for: {task}",
+    \\            .on_ok = "verify",
+    \\            .on_fail = "blue_team",
+    \\        },
+    \\        .{
+    \\            .id = "blue_team",
+    \\            .kind = .agent,
+    \\            .role = .fix,
+    \\            .of = "build",
+    \\            .worktree = true,
+    \\            .instructions = "BLUE TEAM: Write failing regression tests for every valid red-team finding first, then patch all root causes cleanly.",
+    \\            .task = "Patch all red-team findings for: {task}\n\nRed-team findings:\n{stage.red_team}",
+    \\            .on_ok = "verify",
+    \\            .on_fail = "block",
+    \\        },
+    \\        .{
+    \\            .id = "verify",
+    \\            .kind = .check,
+    \\            .on_ok = "judge",
+    \\            .on_fail = "blue_team",
+    \\        },
+    \\        .{
+    \\            .id = "judge",
+    \\            .kind = .agent,
+    \\            .role = .eval,
+    \\            .of = "build",
+    \\            .effort = .high,
+    \\            .task = "Verify every red-team finding is fixed with regression tests and all acceptance criteria pass for: {task}\n\nRed-team report:\n{stage.red_team}",
+    \\            .on_ok = "done",
+    \\            .on_fail = "blue_team",
+    \\        },
+    \\    },
+    \\}
+;
+
+const DEBATE_ZON =
+    \\.{
+    \\    .name = "debate",
+    \\    .description = "Multi-perspective parallel actor debate (proposer, critic, simplifier) followed by judge synthesis and optional approval gate",
+    \\    .when = "Architectural trade-offs, RFCs, or contentious technical decisions where parallel opposing viewpoints improve quality",
+    \\    .tags = .{ "debate", "parallel", "judge", "architecture", "design" },
+    \\    .inputs = .{
+    \\        .{ .name = "task", .description = "Decision or architectural problem to debate", .required = true },
+    \\    },
+    \\    .max_revisions = 1,
+    \\    .entry = "perspectives",
+    \\    .stages = .{
+    \\        .{
+    \\            .id = "perspectives",
+    \\            .kind = .parallel,
+    \\            .policy = .all_ok,
+    \\            .branches = .{
+    \\                .{
+    \\                    .id = "proposer",
+    \\                    .role = .design,
+    \\                    .instructions = "Argue for the strongest, most capable architecture with concrete data layout, invariants, and extensibility.",
+    \\                    .task = "Propose the best full design for: {task}",
+    \\                },
+    \\                .{
+    \\                    .id = "critic",
+    \\                    .role = .investigate,
+    \\                    .instructions = "Play devil's advocate: expose failure modes, hidden coupling, migration risks, performance cliffs, and complexity traps.",
+    \\                    .task = "Critically stress-test risks and failure modes for: {task}",
+    \\                },
+    \\                .{
+    \\                    .id = "simplifier",
+    \\                    .role = .investigate,
+    \\                    .instructions = "Argue for the smallest, simplest surgical change that solves 95% of the problem with minimum surface area.",
+    \\                    .task = "Find the minimal surgical alternative for: {task}",
+    \\                },
+    \\            },
+    \\            .on_ok = "synthesize",
+    \\            .on_fail = "block",
+    \\        },
+    \\        .{
+    \\            .id = "synthesize",
+    \\            .kind = .agent,
+    \\            .role = .design,
+    \\            .effort = .high,
+    \\            .instructions = "Act as impartial synthesis judge. Weigh all three arguments, explicitly adopt or reject each trade-off with reasons, and output one concrete implementation plan.",
+    \\            .task = "Synthesize the debate into a concrete decision for: {task}\n\nDebate arguments:\n{stage.perspectives}",
+    \\            .on_ok = "approve",
+    \\            .on_fail = "block",
+    \\        },
+    \\        .{
+    \\            .id = "approve",
+    \\            .kind = .gate,
+    \\            .question = "Approve synthesized decision?\n\n{stage.synthesize}",
+    \\            .options = .{ "approve", "revise", "abort" },
+    \\            .approve = "approve",
+    \\            .on_ok = "done",
+    \\            .on_fail = "block",
+    \\        },
+    \\    },
+    \\}
+;
+
+const RACE_ZON =
+    \\.{
+    \\    .name = "race",
+    \\    .description = "Speculative parallel BEAM race: run two approaches concurrently, take first passing winner and cancel loser, then verify and review",
+    \\    .when = "Uncertain fixes or optimizations where racing two independent strategies concurrently reduces latency and risk",
+    \\    .tags = .{ "race", "parallel", "beam", "speculative", "fast" },
+    \\    .inputs = .{
+    \\        .{ .name = "task", .description = "Problem to solve via parallel speculative race", .required = true },
+    \\    },
+    \\    .max_revisions = 1,
+    \\    .entry = "contest",
+    \\    .stages = .{
+    \\        .{
+    \\            .id = "contest",
+    \\            .kind = .parallel,
+    \\            .policy = .any_ok,
+    \\            .cancel_losers = true,
+    \\            .branches = .{
+    \\                .{
+    \\                    .id = "minimal",
+    \\                    .role = .code,
+    \\                    .worktree = true,
+    \\                    .instructions = "Strategy A: take the smallest localized surgical change.",
+    \\                    .task = "Solve with minimal localized change: {task}",
+    \\                },
+    \\                .{
+    \\                    .id = "structural",
+    \\                    .role = .code,
+    \\                    .worktree = true,
+    \\                    .instructions = "Strategy B: solve cleanly at the root abstraction/type level.",
+    \\                    .task = "Solve at root abstraction level: {task}",
+    \\                },
+    \\            },
+    \\            .on_ok = "verify",
+    \\            .on_fail = "block",
+    \\        },
+    \\        .{
+    \\            .id = "verify",
+    \\            .kind = .check,
+    \\            .on_ok = "review",
+    \\            .on_fail = "block",
+    \\        },
+    \\        .{
+    \\            .id = "review",
+    \\            .kind = .agent,
+    \\            .role = .review,
+    \\            .task = "Review winning race solution for: {task}\n\nWinner summary:\n{stage.contest}",
+    \\            .on_ok = "done",
+    \\            .on_fail = "block",
+    \\        },
+    \\    },
+    \\}
+;
+
+const PIPELINE_ZON =
+    \\.{
+    \\    .name = "pipeline",
+    \\    .description = "Composable multi-workflow pipeline: run a sequence of workflows forwarding outputs from each stage to the next",
+    \\    .when = "Composing two or more workflows sequentially (e.g. from multiple /workflow: chips in one prompt)",
+    \\    .tags = .{ "pipeline", "compose", "meta", "chain" },
+    \\    .inputs = .{
+    \\        .{ .name = "task", .description = "Overall task goal passed across pipeline stages", .required = true },
+    \\        .{ .name = "workflows", .description = "Ordered list of workflow names to run sequentially", .required = true },
+    \\    },
+    \\    .max_revisions = 0,
+    \\    .entry = "run_chain",
+    \\    .stages = .{
+    \\        .{
+    \\            .id = "run_chain",
+    \\            .kind = .script,
+    \\            .script =
+    \\                \\local list = args.workflows
+    \\                \\if type(list) == "string" then
+    \\                \\  local parsed = {}
+    \\                \\  for w in list:gmatch("[^,%s]+") do parsed[#parsed + 1] = w end
+    \\                \\  list = parsed
+    \\                \\end
+    \\                \\if type(list) ~= "table" or #list == 0 then
+    \\                \\  return { ok = false, error = "pipeline: workflows must be a non-empty list of workflow names" }
+    \\                \\end
+    \\                \\local prev_out = ""
+    \\                \\local stage_runs = {}
+    \\                \\for i = 1, #list do
+    \\                \\  local wf_name = list[i]
+    \\                \\  local step_task = args.task or ""
+    \\                \\  if prev_out ~= "" then
+    \\                \\    step_task = step_task .. "\n\nPrevious pipeline stage (" .. list[i - 1] .. ") output:\n" .. prev_out
+    \\                \\  end
+    \\                \\  local s = workflow.start{ name = wf_name, args = { task = step_task } }
+    \\                \\  stage_runs[wf_name] = s.run
+    \\                \\  local w = wait{ runs = { s.run } }
+    \\                \\  local r = (w and w.runs and w.runs[1]) or {}
+    \\                \\  local txt = _run_text(r)
+    \\                \\  if not _run_ok(r, "workflow") then
+    \\                \\    return { ok = false, error = "pipeline stage " .. wf_name .. " failed: " .. txt, runs = stage_runs }
+    \\                \\  end
+    \\                \\  prev_out = txt
+    \\                \\end
+    \\                \\return { ok = true, summary = prev_out, runs = stage_runs }
+    \\            ,
     \\            .on_ok = "done",
     \\            .on_fail = "block",
     \\        },

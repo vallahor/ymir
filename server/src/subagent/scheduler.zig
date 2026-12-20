@@ -41,6 +41,7 @@ const project_workflows = @import("../workflow/project_workflows.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const workflow_cleanup = @import("../workflow/cleanup.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
+const workflow_specializations = @import("../workflow/specializations.zig");
 const handoff_module = @import("handoff.zig");
 const Coordinator = @import("tools.zig");
 const requests_module = @import("requests.zig");
@@ -278,6 +279,8 @@ pub const Options = struct {
     cleaner: ?*cleanup_module.Cleaner = null,
     /// The project root folder; empty when unknown.
     project_root: []const u8 = "",
+    /// The user's home folder for Tier-2 `~/.ymir/workflows/` and specialization resolution.
+    home: []const u8 = "",
     /// The folder of planner.db, for the plan progress of an end notice; empty: none.
     state_root: []const u8 = "",
     /// The process probe of the long running checks. Null: no check runs and no long running
@@ -3655,6 +3658,48 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     }
                 }
             }
+            {
+                const io = self.scheduler.options.io orelse
+                    std.Io.Threaded.global_single_threaded.io();
+                const has_stage_override = effective_spec.specialization.len > 0 or
+                    effective_spec.instructions.len > 0 or
+                    effective_spec.commands.len > 0 or
+                    effective_spec.skills.len > 0;
+                const spec_res = workflow_specializations.resolve(
+                    arena,
+                    io,
+                    self.cwd,
+                    self.home,
+                    effective_spec.kind,
+                    .{
+                        .specialization = effective_spec.specialization,
+                        .instructions = effective_spec.instructions,
+                        .prompt_mode = effective_spec.prompt_mode,
+                        .commands = effective_spec.commands,
+                        .skills = effective_spec.skills,
+                    },
+                ) catch |err| return map_err(err);
+                switch (spec_res) {
+                    .refused => |why| return .{ .refused = why },
+                    .ok => |resolved| {
+                        if (effective_spec.model.len == 0 and resolved.model.len > 0) {
+                            effective_spec.model = resolved.model;
+                        }
+                        if (effective_spec.effort == null and resolved.effort != null) {
+                            effective_spec.effort = resolved.effort;
+                        }
+                        if ((has_stage_override or resolved.prompt_block.len > 0) and
+                            !workflow_specializations.has_block(effective_spec.task))
+                        {
+                            effective_spec.task = try std.fmt.allocPrint(
+                                arena,
+                                "{s}\n\n{s}",
+                                .{ resolved.prompt_block, effective_spec.task },
+                            );
+                        }
+                    },
+                }
+            }
             const child_args = try normalize_child_args(arena, effective_spec);
             self.pending_base_branch = effective_spec.base_branch;
             defer self.pending_base_branch = "";
@@ -3752,11 +3797,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 if (parsed == .object) obj = parsed.object;
             }
             if (spec.task.len > 0) {
-                const has_task = if (obj.get("task")) |v|
-                    v == .string and v.string.len > 0
-                else
-                    false;
-                if (!has_task) try obj.put(arena, "task", .{ .string = spec.task });
+                try obj.put(arena, "task", .{ .string = spec.task });
             }
             if (spec.handoff.len > 0) {
                 const current_task: []const u8 = if (obj.get("task")) |v| switch (v) {
@@ -3804,6 +3845,11 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             _ = obj.swapRemove("base_branch");
             _ = obj.swapRemove("from");
             _ = obj.swapRemove("target");
+            _ = obj.swapRemove("specialization");
+            _ = obj.swapRemove("instructions");
+            _ = obj.swapRemove("prompt_mode");
+            _ = obj.swapRemove("commands");
+            _ = obj.swapRemove("skills");
             const has_query = if (obj.get("query")) |v| v != .null else false;
             const has_query_skip = if (obj.get("query_skip")) |v|
                 v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0
@@ -4065,6 +4111,46 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                             arena,
                             "workflow.start: nested workflow \"{s}\" not found",
                             .{spec.name},
+                        );
+                        return .{ .refused = msg };
+                    },
+                    .refused => |ref| return .{ .refused = ref.detail },
+                }
+            } else if (wf_code.len == 0 and spec.path.len > 0) {
+                const io = self.scheduler.options.io orelse
+                    std.Io.Threaded.global_single_threaded.io();
+                const rel = std.mem.trimStart(u8, spec.path, "./");
+                const prefix = project_workflows.WORKFLOWS_REL_DIR ++ "/";
+                if (!std.mem.startsWith(u8, rel, prefix)) {
+                    return .{
+                        .refused = "workflow.start: nested path must live inside .ymir/workflows/",
+                    };
+                }
+                const file_part = rel[prefix.len..];
+                const stem = if (std.mem.endsWith(u8, file_part, ".zon"))
+                    file_part[0 .. file_part.len - 4]
+                else if (std.mem.endsWith(u8, file_part, ".lua"))
+                    file_part[0 .. file_part.len - 4]
+                else
+                    return .{
+                        .refused = "workflow.start: nested path must end with .zon or .lua",
+                    };
+                const res = project_workflows.load_project_workflow(
+                    arena,
+                    io,
+                    self.cwd,
+                    stem,
+                ) catch |err| return map_err(err);
+                switch (res) {
+                    .ok => |loaded| {
+                        wf_code = loaded.code;
+                        wf_path = loaded.path;
+                    },
+                    .not_found => {
+                        const msg = try std.fmt.allocPrint(
+                            arena,
+                            "workflow.start: nested workflow path \"{s}\" not found",
+                            .{spec.path},
                         );
                         return .{ .refused = msg };
                     },
@@ -4425,6 +4511,179 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         }
     }.call;
 
+    const verb_msg = struct {
+        const MsgOk = struct {
+            ok: bool = true,
+            id: i64,
+            to: []const u8,
+        };
+        const MsgErr = struct {
+            ok: bool = false,
+            @"error": []const u8,
+        };
+
+        fn call(
+            raw: ?*anyopaque,
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            const self: *Ctx = @ptrCast(@alignCast(raw.?));
+            const parsed = std.json.parseFromSlice(
+                std.json.Value,
+                arena,
+                input_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const out = try std.json.Stringify.valueAlloc(
+                        arena,
+                        MsgErr{ .@"error" = "msg: invalid arguments" },
+                        .{},
+                    );
+                    return .{ .done = out };
+                },
+            };
+            const obj = if (parsed.value == .object) parsed.value.object else {
+                const out = try std.json.Stringify.valueAlloc(
+                    arena,
+                    MsgErr{ .@"error" = "msg: table argument required" },
+                    .{},
+                );
+                return .{ .done = out };
+            };
+            const to = if (obj.get("to")) |v| (if (v == .string) v.string else "") else "";
+            const text = if (obj.get("text")) |v| (if (v == .string) v.string else "") else "";
+            if (to.len == 0 or text.len == 0) {
+                const out = try std.json.Stringify.valueAlloc(
+                    arena,
+                    MsgErr{ .@"error" = "msg: to and text are required" },
+                    .{},
+                );
+                return .{ .done = out };
+            }
+            const target_idx = self.scheduler.actor.find(to);
+            const allowed = if (target_idx) |ci| blk: {
+                const target = self.scheduler.actor.get(ci);
+                break :blk std.mem.eql(u8, target.parent, self.owner) or
+                    std.mem.eql(u8, target.id, self.parent);
+            } else std.mem.eql(u8, to, self.parent);
+            if (!allowed) {
+                const out = try std.json.Stringify.valueAlloc(
+                    arena,
+                    MsgErr{ .@"error" = "msg: target must be a child or parent of this workflow" },
+                    .{},
+                );
+                return .{ .done = out };
+            }
+            const now_ms = self.scheduler.clock.wall_ms();
+            const mail_id = db_module.mail_send(self.scheduler.db, .{
+                .event_kind = .steer,
+                .sender = self.owner,
+                .recipient = to,
+                .text = text,
+            }, now_ms) catch |err| return Ctx.map_err(err);
+            if (target_idx) |ci| {
+                self.scheduler.send(.{ .mail = .{ .run = ci, .sender = self.owner } }) catch |err| {
+                    std.log.warn("workflow msg wake for {s} failed: {t}", .{ to, err });
+                };
+            }
+            const out = try std.json.Stringify.valueAlloc(
+                arena,
+                MsgOk{ .id = mail_id, .to = to },
+                .{},
+            );
+            return .{ .done = out };
+        }
+    }.call;
+
+    const verb_cancel = struct {
+        const CancelOk = struct {
+            ok: bool = true,
+            run: []const u8,
+            state: []const u8,
+        };
+        const CancelErr = struct {
+            ok: bool = false,
+            @"error": []const u8,
+        };
+
+        fn call(
+            raw: ?*anyopaque,
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            const self: *Ctx = @ptrCast(@alignCast(raw.?));
+            const parsed = std.json.parseFromSlice(
+                std.json.Value,
+                arena,
+                input_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const out = try std.json.Stringify.valueAlloc(
+                        arena,
+                        CancelErr{ .@"error" = "cancel: invalid arguments" },
+                        .{},
+                    );
+                    return .{ .done = out };
+                },
+            };
+            const obj = if (parsed.value == .object) parsed.value.object else {
+                const out = try std.json.Stringify.valueAlloc(
+                    arena,
+                    CancelErr{ .@"error" = "cancel: table argument required" },
+                    .{},
+                );
+                return .{ .done = out };
+            };
+            const run_id = blk: {
+                if (obj.get("run")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+                if (obj.get("id")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+                break :blk "";
+            };
+            const reason = if (obj.get("reason")) |v| (if (v == .string) v.string else "") else "";
+            if (run_id.len == 0) {
+                const out = try std.json.Stringify.valueAlloc(
+                    arena,
+                    CancelErr{ .@"error" = "cancel: run id is required" },
+                    .{},
+                );
+                return .{ .done = out };
+            }
+            const ci = self.scheduler.actor.find(run_id) orelse {
+                const out = try std.json.Stringify.valueAlloc(
+                    arena,
+                    CancelErr{ .@"error" = "cancel: child run not found" },
+                    .{},
+                );
+                return .{ .done = out };
+            };
+            const child = self.scheduler.actor.get(ci);
+            if (!std.mem.eql(u8, child.parent, self.owner)) {
+                const out = try std.json.Stringify.valueAlloc(
+                    arena,
+                    CancelErr{ .@"error" = "cancel: run is not a child of this workflow" },
+                    .{},
+                );
+                return .{ .done = out };
+            }
+            if (child.state.live()) {
+                self.scheduler.send(.{ .cancel = .{ .run = ci, .reason = reason } }) catch |err| {
+                    std.log.warn("workflow cancel for {s} failed: {t}", .{ run_id, err });
+                };
+            }
+            const state_name = @tagName(self.scheduler.actor.get(ci).state);
+            const out = try std.json.Stringify.valueAlloc(
+                arena,
+                CancelOk{ .run = run_id, .state = state_name },
+                .{},
+            );
+            return .{ .done = out };
+        }
+    }.call;
+
     var ctx: Ctx = .{
         .scheduler = scheduler,
         .owner = owner,
@@ -4435,7 +4694,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .skills = skills,
         .model = model,
         .plan_id = plan_id,
-        .home = "",
+        .home = scheduler.options.home,
     };
     var meta_arena: std.heap.ArenaAllocator = .init(gpa);
     defer meta_arena.deinit();
@@ -4477,6 +4736,20 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .call = verb_inspect_tree,
             .ctx = &ctx,
             .safe_to_repeat = true,
+        },
+        .{
+            .verb = .msg,
+            .name = "msg",
+            .call = verb_msg,
+            .ctx = &ctx,
+            .side_effect_kind = .mail_sent,
+        },
+        .{
+            .verb = .cancel,
+            .name = "cancel",
+            .call = verb_cancel,
+            .ctx = &ctx,
+            .side_effect_kind = .external_verb,
         },
     };
     const has_remote_hook = scheduler.options.workflow_hooks != null and
@@ -4584,7 +4857,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     const end: actor_module.TurnEnd = switch (outcome) {
         .done => |text| .{ .done = text },
         .failed => |err_text| .{ .failed = .{ .cause = .other, .@"error" = err_text } },
-        .wait => |w| .{ .wait = .{ .kind = w.kind, .arg = w.arg, .until_ms = w.until_ms } },
+        .wait => |w| .{ .wait = .{ .kind = w.kind, .arg = w.arg, .until_ms = w.until_ms, .any_child = w.any_child } },
         .stage => unreachable,
     };
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
@@ -4615,10 +4888,15 @@ fn fail_inline_stage(
 
 /// Wakes any recovered/adopted sleeping workflow whose waited condition already happened.
 fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
+    const now_ms = scheduler.clock.wall_ms();
     for (scheduler.actor.entries.items, 0..) |entry, i| {
         const run = &entry.run;
         if (run.role != .workflow or run.state != .sleeping) continue;
         const idx: u32 = @intCast(i);
+        if (run.wait_kind != .paused and run.wait_kind != .limit and run.wait_until > 0 and now_ms >= run.wait_until) {
+            try scheduler.actor.wake(idx, .time, effects);
+            continue;
+        }
         switch (run.wait_kind) {
             .subagent => {
                 const live = if (scheduler.actor.find(run.wait_arg)) |other|
@@ -4634,6 +4912,16 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
             .children => {
                 if (scheduler.actor.live_children(idx) == 0) {
                     try scheduler.actor.wake(idx, .children_ended, effects);
+                } else if (run.wait_any_child) {
+                    for (scheduler.actor.entries.items) |child_entry| {
+                        const c = &child_entry.run;
+                        if (std.mem.eql(u8, c.parent, run.id) and c.state.terminal()) {
+                            const cid_copy = try scheduler.gpa.dupe(u8, c.id);
+                            defer scheduler.gpa.free(cid_copy);
+                            try scheduler.actor.wake(idx, .{ .subagent_ended = cid_copy }, effects);
+                            break;
+                        }
+                    }
                 }
             },
             .reply => {

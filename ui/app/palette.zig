@@ -70,6 +70,8 @@ pub const OWN_ROWS = 3;
 pub const ROWS_MAX = ENTRIES_MAX + OWN_ROWS + schema_file.ENTRIES_MAX;
 /// The prefix of a skill's name in the top rows and in the composer.
 pub const SKILL_PREFIX = "skill:";
+/// The prefix of a workflow's name in the top rows and in the composer.
+pub const WORKFLOW_PREFIX = "workflow:";
 /// The prefix of the commands of the front ends' own protocol: no row.
 const INTERNAL_PREFIX = "ymir-";
 pub const BREADCRUMB_BYTES_MAX = 16 + schema_file.KEY_BYTES_MAX;
@@ -100,7 +102,7 @@ const SESSION_SCAN_MAX = 200;
 /// The filter line of the themes when it is empty.
 pub const THEME_PLACEHOLDER = "Select Theme...";
 
-pub const EntryKind = enum(u8) { command, skill, model };
+pub const EntryKind = enum(u8) { command, skill, workflow, model };
 
 pub const Span = struct {
     start: u32 = 0,
@@ -745,6 +747,15 @@ pub const Palette = struct {
             try palette.add(gpa, .skill, name, skill.description);
             if (palette.entries.items.len > before) palette.entries.items[before].on = skill.on;
         }
+        for (commands.workflows) |wf| {
+            const trimmed = std.mem.trim(u8, wf.name, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            var name_buffer: [TEXT_BYTES_MAX]u8 = undefined;
+            const name = std.mem.print(&name_buffer, WORKFLOW_PREFIX ++ "{s}", .{trimmed}) catch
+                markdown.clip_utf8(trimmed, TEXT_BYTES_MAX);
+            const detail = if (wf.description.len > 0) wf.description else wf.when;
+            try palette.add(gpa, .workflow, name, detail);
+        }
         for (models.models) |model| {
             var name_buffer: [TEXT_BYTES_MAX]u8 = undefined;
             const name = std.mem.print(&name_buffer, "{s}/{s}", .{ model.provider, model.id }) catch
@@ -933,6 +944,35 @@ pub const Palette = struct {
                 .label = label,
                 .detail = palette.text(entry.detail),
                 .marked = entry.on,
+                .action = .{ .insert = @intCast(index) },
+            };
+            count += 1;
+        }
+        return ranked(buffer, count, query);
+    }
+    /// The rows of the workflow trigger menu (`/workflow:...` at start or mid-prompt).
+    pub fn workflow_trigger_rows(
+        palette: *const Palette,
+        needle: []const u8,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
+        const query = if (std.mem.startsWith(u8, needle, WORKFLOW_PREFIX))
+            needle[WORKFLOW_PREFIX.len..]
+        else
+            needle;
+        var count: usize = 0;
+        for (palette.entries.items, 0..) |entry, index| {
+            if (entry.kind != .workflow) continue;
+            if (count == ROWS_MAX) break;
+            const full = palette.text(entry.name);
+            const label = if (std.mem.startsWith(u8, full, WORKFLOW_PREFIX))
+                full[WORKFLOW_PREFIX.len..]
+            else
+                full;
+            if (label.len == 0) continue;
+            buffer[count] = .{
+                .label = label,
+                .detail = palette.text(entry.detail),
                 .action = .{ .insert = @intCast(index) },
             };
             count += 1;

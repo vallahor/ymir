@@ -2819,14 +2819,34 @@ fn begin_prompt(
         if (runner.backend == .ymir) break :ledger try runner.ledger_block(arena);
         break :ledger "";
     } else "";
-    // The model sees the restart ledger and shell lines first; the user item keeps user text.
+    // The model sees the restart ledger, shell lines, and workflow chip directives first;
+    // the user item keeps clean user text.
     defer runner.command_context.clearRetainingCapacity();
-    const model_prefix = if (restart_ledger.len > 0 and runner.command_context.items.len > 0)
-        try std.mem.concat(arena, u8, &.{ restart_ledger, "\n\n", runner.command_context.items })
-    else if (restart_ledger.len > 0)
-        try std.mem.concat(arena, u8, &.{ restart_ledger, "\n\n" })
-    else
-        runner.command_context.items;
+    const wf_chips = @import("../workflow/prompt_chips.zig");
+    const wf_directive = try wf_chips.build_directive(
+        arena,
+        runner.io,
+        runner.work,
+        runner.home,
+        input.text,
+    );
+    var prefix_parts: std.ArrayList([]const u8) = .empty;
+    if (restart_ledger.len > 0) try prefix_parts.append(arena, restart_ledger);
+    if (runner.command_context.items.len > 0) try prefix_parts.append(arena, runner.command_context.items);
+    if (wf_directive.len > 0) try prefix_parts.append(arena, wf_directive);
+    const model_prefix = if (prefix_parts.items.len == 0)
+        ""
+    else blk: {
+        var pb: std.Io.Writer.Allocating = .init(arena);
+        for (prefix_parts.items, 0..) |part, pi| {
+            if (pi > 0) try pb.writer.writeAll("\n\n");
+            try pb.writer.writeAll(part);
+        }
+        if (restart_ledger.len > 0 or wf_directive.len > 0) {
+            try pb.writer.writeAll("\n\n");
+        }
+        break :blk pb.written();
+    };
     if (try runner.agent.submit(user, .prompt, model_prefix)) |accepted| {
         assert(accepted);
         return;
@@ -10319,9 +10339,24 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     } };
     const skills = try skills_module.list(arena, runner.io, runner.work, runner.home);
     if (runner.skills) |context| context.mark_loaded(skills);
+    const project_workflows = @import("../workflow/project_workflows.zig");
+    const wf_entries = try project_workflows.list_catalog(arena, runner.io, runner.work, runner.home);
+    const workflows = try arena.alloc(protocol.WorkflowInfo, wf_entries.len);
+    for (wf_entries, workflows) |entry, *out_wf| {
+        out_wf.* = .{
+            .name = entry.name,
+            .description = entry.description,
+            .when = entry.when,
+            .tier = @tagName(entry.tier),
+        };
+    }
     try runner.reply(
         message.id,
-        protocol.CommandsListResult{ .commands = &commands, .skills = skills },
+        protocol.CommandsListResult{
+            .commands = &commands,
+            .skills = skills,
+            .workflows = workflows,
+        },
     );
 }
 

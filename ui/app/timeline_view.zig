@@ -9912,6 +9912,14 @@ fn bubble_text_images(
             .context => |record| {
                 const advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label);
                 const look: Images.ChipLook = switch (record.kind) {
+                    .workflow => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .icon = .layers_2,
+                        .file_icon = null,
+                    },
                     .quote, .subagent => .{
                         .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,

@@ -44,7 +44,7 @@ pub const Choice = union(enum) {
 
 /// What opened the menu: `/` at the start of the text (commands and skills), or a `$`
 /// token / mid-prompt `/` token at the caret (skills only).
-pub const Trigger = enum(u8) { slash, skill };
+pub const Trigger = enum(u8) { slash, skill, workflow };
 
 pub const SlashMenu = struct {
     /// Settings > Composer triggers: the symbols of the commands and the skills.
@@ -76,8 +76,13 @@ pub const SlashMenu = struct {
         var trigger: Trigger = .slash;
         var start: u32 = 0;
         const triggers = &menu.triggers;
+        const wf_or_null = workflow_token(text, caret, triggers);
         const token_or_null = skill_token(text, caret, triggers);
-        const typed = slash_word(text, triggers) orelse if (token_or_null) |token| typed: {
+        const typed = if (wf_or_null) |wft| typed: {
+            trigger = .workflow;
+            start = wft.start;
+            break :typed wft.query;
+        } else slash_word(text, triggers) orelse if (token_or_null) |token| typed: {
             trigger = .skill;
             start = token.start;
             break :typed token.query;
@@ -312,6 +317,9 @@ pub const SlashMenu = struct {
             const match_word = if (menu.trigger == .skill and
                 std.mem.startsWith(u8, typed_word, palette_file.SKILL_PREFIX))
                 typed_word[palette_file.SKILL_PREFIX.len..]
+            else if (menu.trigger == .workflow and
+                std.mem.startsWith(u8, typed_word, palette_file.WORKFLOW_PREFIX))
+                typed_word[palette_file.WORKFLOW_PREFIX.len..]
             else
                 typed_word;
             try palette_file.draw_matched(ctx, name, match_word, .text, role);
@@ -377,8 +385,12 @@ const Guess = struct {
         };
         const end: u32 = @intCast(text.len);
         const triggers = &menu.triggers;
+        const wf_or_null = workflow_token(text, end, triggers);
         const token_or_null = skill_token(text, end, triggers);
-        const typed = slash_word(text, triggers) orelse if (token_or_null) |token| typed: {
+        const typed = if (wf_or_null) |wft| typed: {
+            guess.trigger = .workflow;
+            break :typed wft.query;
+        } else slash_word(text, triggers) orelse if (token_or_null) |token| typed: {
             guess.trigger = .skill;
             break :typed token.query;
         } else if (menu.active and menu.start < text.len) typed: {
@@ -465,6 +477,7 @@ fn trigger_rows(
     return switch (trigger) {
         .slash => palette.slash_rows(word, buffer),
         .skill => palette.skill_trigger_rows(word, buffer),
+        .workflow => palette.workflow_trigger_rows(word, buffer),
     };
 }
 
@@ -509,6 +522,24 @@ pub fn skill_token(text: []const u8, caret: u32, triggers: *const state.TriggerT
     if (!allowed) return null;
     if (query.len > FILTER_BYTES_MAX) return null;
     if (query.len > 0 and std.ascii.isDigit(query[0])) return null;
+    if (!name_bytes(query)) return null;
+    return .{ .start = start, .query = query };
+}
+/// A `/workflow:...` token at column 0 or after whitespace/newline, allowing multiple workflow
+/// chips in the same prompt.
+pub fn workflow_token(text: []const u8, caret: u32, triggers: *const state.TriggerTable) ?SkillToken {
+    if (caret > text.len) return null;
+    var start = caret;
+    while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) {
+        if (caret - start == SKILL_SCAN_MAX) return null;
+        start -= 1;
+    }
+    if (start == caret) return null;
+    const first = first_code_point(text[start..caret]) orelse return null;
+    if (action_of(triggers, first.code_point) != .commands) return null;
+    const query = text[start + first.width .. caret];
+    if (!std.mem.startsWith(u8, query, palette_file.WORKFLOW_PREFIX)) return null;
+    if (query.len > FILTER_BYTES_MAX) return null;
     if (!name_bytes(query)) return null;
     return .{ .start = start, .query = query };
 }
@@ -816,4 +847,19 @@ test "slash menu: a query change resets selection but keeps dismissal until the 
     try testing.expect(menu.follow("/com x", 6));
     try testing.expect(!menu.dismissed);
     try testing.expect(!menu.active);
+}
+
+test "slash menu: /workflow: triggers at start and mid-prompt for multi-chip composition" {
+    const leading = workflow_token("/workflow:adv", 13, TRIGGERS_DEFAULT).?;
+    try testing.expectEqual(@as(u32, 0), leading.start);
+    try testing.expectEqualStrings("workflow:adv", leading.query);
+
+    const second = workflow_token("/workflow:adversarial /workflow:rev", 35, TRIGGERS_DEFAULT).?;
+    try testing.expectEqual(@as(u32, 22), second.start);
+    try testing.expectEqualStrings("workflow:rev", second.query);
+
+    var menu: SlashMenu = .{};
+    try testing.expect(menu.follow("/workflow:adversarial /workflow:rev", 35));
+    try testing.expectEqual(Trigger.workflow, menu.trigger);
+    try testing.expectEqual(@as(u32, 22), menu.start);
 }

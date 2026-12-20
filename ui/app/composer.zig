@@ -1075,6 +1075,9 @@ pub const Composer = struct {
             }
             return natural;
         }
+        if (mention_file.workflow_chip_name(token)) |wf_name| {
+            return inline_chip_advance(ctx, role, wf_name);
+        }
         if (mention_file.subagent_chip_id(token, &composer.triggers)) |wid| {
             if (composer.subagents.find(wid)) |entry| {
                 return inline_chip_advance(ctx, role, entry.title());
@@ -1138,6 +1141,13 @@ pub const Composer = struct {
                     .icon = .message_square,
                     .file_icon = null,
                 },
+                .workflow => .{
+                    .pitch = pitch,
+                    .advance = advance,
+                    .ink = .accent,
+                    .icon = .layers_2,
+                    .file_icon = null,
+                },
                 .symbol => .{
                     .pitch = pitch,
                     .advance = advance,
@@ -1181,6 +1191,25 @@ pub const Composer = struct {
             return true;
         }
         const st = composer.chip_state(id);
+        if (mention_file.workflow_chip_name(chip)) |wf_name| {
+            composer.record_chip_target(id, start, @intCast(chip.len), .workflow);
+            try Images.draw_chip(ctx, id, wf_name, .{
+                .pitch = pitch,
+                .advance = inline_chip_advance(ctx, kind.role, wf_name),
+                .ink = .accent,
+                .tag = "workflow_mention_chip",
+                .icon = .layers_2,
+                .file_icon = null,
+                .hovered = st.hovered,
+                .pressed = st.pressed,
+                .ring = st.ring,
+            });
+            var tip_buf: [mention_file.WORKFLOW_NAME_BYTES_MAX + 32]u8 = undefined;
+            if (std.mem.print(&tip_buf, "Workflow · /workflow:{s}", .{wf_name})) |tip| {
+                try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
+            } else |_| {}
+            return true;
+        }
         if (mention_file.subagent_chip_id(chip, &composer.triggers)) |wid| {
             if (composer.subagents.find(wid)) |entry| {
                 composer.record_chip_target(id, start, @intCast(chip.len), .subagent);
@@ -2115,6 +2144,7 @@ pub const Composer = struct {
                     composer.subagents.find(wid) != null
                 else
                     false,
+                .workflow => mention_file.workflow_chip_name(tok) != null,
                 else => false,
             };
             if (!valid) continue;
