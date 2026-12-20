@@ -1068,25 +1068,21 @@ fn format_spill_notice(
     kept_bytes: usize,
     total_bytes: usize,
     spill_path: []const u8,
-    dropped_keys: []const u8,
+    keys_clause: []const u8,
 ) Allocator.Error![]const u8 {
     const remaining = total_bytes -| kept_bytes;
-    const dropped_clause = if (dropped_keys.len > 0)
-        try std.fmt.allocPrint(arena, "; dropped keys: {s}", .{dropped_keys})
-    else
-        "";
     return if (spill_path.len > 0)
         std.fmt.allocPrint(
             arena,
             "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining){s}; " ++
                 "full output saved to {s}]\n",
-            .{ kept_bytes, total_bytes, remaining, dropped_clause, spill_path },
+            .{ kept_bytes, total_bytes, remaining, keys_clause, spill_path },
         )
     else
         std.fmt.allocPrint(
             arena,
             "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining){s}]\n",
-            .{ kept_bytes, total_bytes, remaining, dropped_clause },
+            .{ kept_bytes, total_bytes, remaining, keys_clause },
         );
 }
 
@@ -1120,25 +1116,25 @@ fn apply_response_cap_and_envelope(
     else
         0;
 
-    // Reserve worst-case dropped-keys length when multiple sections exist so the final notice fits.
-    var max_dropped_len: usize = 0;
+    // Reserve worst-case keys-clause length when multiple sections exist so the notice fits.
+    var max_keys_len: usize = 0;
     if (section_count >= 2) {
-        max_dropped_len = "; dropped keys: ".len;
+        max_keys_len = trim.SECTION_KEYS_OVERHEAD;
         for (sections_buf[0..section_count], 0..) |sec, i| {
-            if (i > 0) max_dropped_len += 2;
-            max_dropped_len += sec.name.len;
+            if (i > 0) max_keys_len += 2;
+            max_keys_len += sec.name.len;
         }
-        max_dropped_len = @min(max_dropped_len, cap / 4);
+        max_keys_len = @min(max_keys_len, cap / 4);
     }
 
     // Measure the worst-case notice length first: kept and remaining each have at most the
     // digits of body.len (the notice with kept 0 has one kept digit).
     const zero_notice = try format_spill_notice(arena, 0, body.len, spill_path, "");
     const digits_max: usize = @intCast(std.fmt.count("{d}", .{body.len}));
-    const max_overhead = zero_notice.len + digits_max - 1 + max_dropped_len + env_slice.len;
+    const max_overhead = zero_notice.len + digits_max - 1 + max_keys_len + env_slice.len;
     const room = if (cap > max_overhead) cap - max_overhead else 0;
 
-    var dropped_keys: []const u8 = "";
+    var keys_clause: []const u8 = "";
     const cut: trim.HeadTail = switch (payload_kind) {
         .code => code: {
             if (section_count >= 2) {
@@ -1149,9 +1145,12 @@ fn apply_response_cap_and_envelope(
                     room,
                 );
                 if (sec_cut.text.len > 0) {
-                    dropped_keys = utf8_prefix(
+                    keys_clause = try trim.format_section_keys_clause(
+                        arena,
+                        sec_cut.cut_keys,
                         sec_cut.dropped_keys,
-                        max_dropped_len -| "; dropped keys: ".len,
+                        sec_cut.complete_count,
+                        max_keys_len,
                     );
                     break :code .{ .text = sec_cut.text, .kept_bytes = sec_cut.kept_bytes };
                 }
@@ -1164,7 +1163,7 @@ fn apply_response_cap_and_envelope(
             break :raw .{ .text = prefix, .kept_bytes = prefix.len };
         },
     };
-    const notice = try format_spill_notice(arena, cut.kept_bytes, body.len, spill_path, dropped_keys);
+    const notice = try format_spill_notice(arena, cut.kept_bytes, body.len, spill_path, keys_clause);
     assert(room == 0 or cut.text.len + notice.len + env_slice.len <= cap);
     return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ cut.text, notice, env_slice });
 }
@@ -2909,6 +2908,7 @@ test "backend_mcp: multi-section code response allocates cap fairly across keys"
     try std.testing.expect(std.mem.find(u8, capped, "=== big_alpha ===\n") != null);
     try std.testing.expect(std.mem.find(u8, capped, "=== big_beta ===\n") != null);
     try std.testing.expect(std.mem.find(u8, capped, "truncated for ACP") != null);
+    try std.testing.expect(std.mem.find(u8, capped, "; cut keys: big_alpha, big_beta (other keys complete)") != null);
 }
 
 test "backend_mcp: mcp_server force_stop stops active run, handles idle, and enforces auth" {

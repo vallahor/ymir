@@ -72,8 +72,10 @@ pub const GrepExecFn = *const fn (
 pub const NotePartialFn = *const fn (
     ev: *Eval,
     tbl: TableId,
+    fields: TableId,
     helper: helpers.Helper,
     has_post: bool,
+    is_raw_source: bool,
 ) LuaFailure!void;
 
 pub const Callbacks = struct {
@@ -506,7 +508,7 @@ pub const Store = struct {
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         if (decoded.kind != .table) return null;
         if (cbs.note_partial) |np| {
-            try np(ev, decoded.u.t, source_spec.helper, true);
+            try np(ev, decoded.u.t, fields, source_spec.helper, true, false);
         }
         const rows_v = value.raw_get_str(&ev.o, decoded.u.t, "rows");
         if (rows_v.kind != .table) return null;
@@ -678,8 +680,9 @@ pub const Store = struct {
             }
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
-                if (target.adapt != .raw_source or has_post) {
-                    try note_fn(ev, decoded.u.t, target.source.helper, has_post);
+                const is_raw = target.adapt == .raw_source;
+                if (!is_raw or has_post) {
+                    try note_fn(ev, decoded.u.t, target.source.fields_table, target.source.helper, has_post, is_raw);
                 }
             }
         }

@@ -15219,7 +15219,7 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
     , o);
     errdefer std.debug.print("partial_agg res: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
-    try expect_has(r.result.text, "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, more=true)");
+    try expect_has(r.result.text, "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, more=true; calls)");
 
     // 3. :all() advances via _start_file when page 1 has next_file (no offset duplication).
     coord.mode = .next_file_all;
@@ -15258,7 +15258,7 @@ test "codemode lazy: count_if pushdown, schema_check !method, OptionalField, and
             @memcpy(self.last_args[0..n], args_json[0..n]);
             self.last_len = n;
             const details =
-                \\{"from":"calls","count":1,"total":1,"more":false,"rows":[{"resolved_callee":"titan.elements.div","calls":3,"ext_calls":2}]}
+                \\{"from":"calls","count":1,"total":1,"files_scanned":7,"totals":{"rows":3,"files":2},"more":false,"rows":[{"resolved_callee":"titan.elements.div","calls":3,"ext_calls":2}]}
             ;
             return .{
                 .text = "summary: calls (1 rows)\n",
@@ -15291,6 +15291,7 @@ test "codemode lazy: count_if pushdown, schema_check !method, OptionalField, and
     try expect_has(r.result.text, "nf: true");
     try expect_has(r.result.text, "off: true");
     try expect_has(r.result.text, "c: 2");
+    try expect_has(r.result.text, "scan: calls path=\"ui\" complete (7 files, 3 rows)");
 
     // 2. store() + load() supports >16,384 items without hitting JSON cardinality limit.
     try r.go(

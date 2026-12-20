@@ -547,8 +547,67 @@ pub const SectionSpan = struct {
 pub const SectionCut = struct {
     text: []const u8,
     kept_bytes: usize,
-    dropped_keys: []const u8,
+    cut_keys: []const u8 = "",
+    dropped_keys: []const u8 = "",
+    complete_count: usize = 0,
 };
+
+pub const SECTION_KEYS_OVERHEAD: usize =
+    "; cut keys: ".len + " (other keys complete)".len + "; dropped keys: ".len;
+
+/// Formats a compact per-key truncation clause (`; cut keys: ...; dropped keys: ...`) bounded to
+/// `max_bytes` so callers can tell which keys were cut while confirming all other keys are intact.
+pub fn format_section_keys_clause(
+    arena: Allocator,
+    cut_keys: []const u8,
+    dropped_keys: []const u8,
+    complete_count: usize,
+    max_bytes: usize,
+) Allocator.Error![]const u8 {
+    if (max_bytes == 0 or (cut_keys.len == 0 and dropped_keys.len == 0)) return "";
+    var out: std.ArrayList(u8) = .empty;
+    if (cut_keys.len > 0) {
+        const prefix = "; cut keys: ";
+        if (prefix.len < max_bytes) {
+            const suffix = if (dropped_keys.len == 0 and complete_count > 0)
+                " (other keys complete)"
+            else
+                "";
+            const reserve = prefix.len + suffix.len;
+            if (reserve < max_bytes) {
+                const avail = max_bytes - reserve;
+                const slice = if (cut_keys.len > avail)
+                    cut_keys[0..char_floor(cut_keys, avail)]
+                else
+                    cut_keys;
+                try out.appendSlice(arena, prefix);
+                try out.appendSlice(arena, slice);
+                try out.appendSlice(arena, suffix);
+            } else {
+                const avail = max_bytes - prefix.len;
+                const slice = if (cut_keys.len > avail)
+                    cut_keys[0..char_floor(cut_keys, avail)]
+                else
+                    cut_keys;
+                try out.appendSlice(arena, prefix);
+                try out.appendSlice(arena, slice);
+            }
+        }
+    }
+    if (dropped_keys.len > 0) {
+        const prefix = "; dropped keys: ";
+        if (out.items.len + prefix.len < max_bytes) {
+            const avail = max_bytes - out.items.len - prefix.len;
+            const slice = if (dropped_keys.len > avail)
+                dropped_keys[0..char_floor(dropped_keys, avail)]
+            else
+                dropped_keys;
+            try out.appendSlice(arena, prefix);
+            try out.appendSlice(arena, slice);
+        }
+    }
+    return out.items;
+}
 
 fn parse_section_header(line: []const u8) ?[]const u8 {
     if (line.len <= SECTION_PREFIX.len + SECTION_SUFFIX.len) return null;
@@ -630,7 +689,13 @@ pub fn collect_sections(body: []const u8, out: *[MAX_SECTIONS]SectionSpan) usize
     while (pos < body.len) {
         const nl = std.mem.findScalarPos(u8, body, pos, '\n') orelse body.len;
         const line = body[pos..nl];
-        if (parse_section_header(line)) |name| {
+        const name_opt: ?[]const u8 = parse_section_header(line) orelse blk: {
+            if (count == 0) break :blk null;
+            if (std.mem.startsWith(u8, line, "scan: ")) break :blk "scan";
+            if (std.mem.startsWith(u8, line, "note: ")) break :blk "note";
+            break :blk null;
+        };
+        if (name_opt) |name| {
             if (count > 0) out[count - 1].end = pos;
             if (count == MAX_SECTIONS) return 0;
             out[count] = .{ .name = name, .start = pos, .end = body.len };
@@ -678,8 +743,10 @@ pub fn cut_sections_fairly(
 
     const big_share: usize = if (rem_count > 0) rem_room / rem_count else 0;
     var out: std.ArrayList(u8) = .empty;
+    var cut_list: std.ArrayList(u8) = .empty;
     var dropped: std.ArrayList(u8) = .empty;
     var kept_bytes: usize = 0;
+    var complete_count: usize = 0;
 
     for (sections, 0..) |sec, i| {
         const raw = body[sec.start..sec.end];
@@ -687,6 +754,7 @@ pub fn cut_sections_fairly(
             if (out.items.len + raw.len <= room) {
                 try out.appendSlice(arena, raw);
                 kept_bytes += raw.len;
+                complete_count += 1;
                 continue;
             }
         }
@@ -721,12 +789,16 @@ pub fn cut_sections_fairly(
         try out.appendSlice(arena, kept_sec);
         try out.appendSlice(arena, marker);
         kept_bytes += kept_sec.len;
+        if (cut_list.items.len > 0) try cut_list.appendSlice(arena, ", ");
+        try cut_list.appendSlice(arena, sec.name);
     }
 
     return .{
         .text = out.items,
         .kept_bytes = kept_bytes,
+        .cut_keys = cut_list.items,
         .dropped_keys = dropped.items,
+        .complete_count = complete_count,
     };
 }
 
@@ -743,12 +815,12 @@ pub fn fit_sections(
     const count = collect_sections(text, &sections_buf);
     if (count < 2) return null;
 
-    var max_dropped_len: usize = "; dropped keys: ".len;
+    var max_keys_len: usize = SECTION_KEYS_OVERHEAD;
     for (sections_buf[0..count], 0..) |sec, i| {
-        if (i > 0) max_dropped_len += 2;
-        max_dropped_len += sec.name.len;
+        if (i > 0) max_keys_len += 2;
+        max_keys_len += sec.name.len;
     }
-    max_dropped_len = @min(max_dropped_len, budget.bytes / 4);
+    max_keys_len = @min(max_keys_len, budget.bytes / 4);
 
     const base_notice = if (spill_path.len > 0)
         try std.fmt.allocPrint(
@@ -763,32 +835,30 @@ pub fn fit_sections(
             .{text.len},
         );
     const digits_max: usize = @intCast(std.fmt.count("{d}", .{text.len}));
-    const reserve = base_notice.len + digits_max + max_dropped_len;
+    const reserve = base_notice.len + digits_max + max_keys_len;
     if (budget.bytes <= reserve) return null;
     const room = budget.bytes - reserve;
 
     const sec_cut = try cut_sections_fairly(arena, text, sections_buf[0..count], room);
     if (sec_cut.text.len == 0) return null;
-    const dropped_room = max_dropped_len -| "; dropped keys: ".len;
-    const dropped = if (sec_cut.dropped_keys.len > dropped_room)
-        sec_cut.dropped_keys[0..char_floor(sec_cut.dropped_keys, dropped_room)]
-    else
-        sec_cut.dropped_keys;
-    const dropped_clause = if (dropped.len > 0)
-        try std.fmt.allocPrint(arena, "; dropped keys: {s}", .{dropped})
-    else
-        "";
+    const keys_clause = try format_section_keys_clause(
+        arena,
+        sec_cut.cut_keys,
+        sec_cut.dropped_keys,
+        sec_cut.complete_count,
+        max_keys_len,
+    );
     const notice = if (spill_path.len > 0)
         try std.fmt.allocPrint(
             arena,
             "\n... [truncated: kept {d} of {d} B{s}; full output: read{{path=\"{s}\"}}]\n",
-            .{ sec_cut.kept_bytes, text.len, dropped_clause, spill_path },
+            .{ sec_cut.kept_bytes, text.len, keys_clause, spill_path },
         )
     else
         try std.fmt.allocPrint(
             arena,
             "\n... [truncated: kept {d} of {d} B{s}]\n",
-            .{ sec_cut.kept_bytes, text.len, dropped_clause },
+            .{ sec_cut.kept_bytes, text.len, keys_clause },
         );
     const combined = try std.mem.concat(arena, u8, &.{ sec_cut.text, notice });
     if (combined.len > budget.bytes) return null;
@@ -847,4 +917,29 @@ test "trim: fit_sections protects trailing small TOON keys from earlier oversize
     try testing.expect(std.mem.find(u8, fitted, "files_total: 42\n") != null);
     try testing.expect(std.mem.find(u8, fitted, "vim.keymap.set,155") != null);
     try testing.expect(std.mem.find(u8, fitted, "[aliases cut:") != null);
+}
+
+test "trim: fit_sections names cut keys and preserves trailing scan footer" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var big: std.Io.Writer.Allocating = .init(arena);
+    try big.writer.writeAll("=== ranking ===\n1,mod.div,746\n2,mod.open,525\n=== dump ===\n");
+    for (0..120) |i| {
+        try big.writer.print("file-{d:0>3}.zig,123\n", .{i});
+    }
+    try big.writer.writeAll("\nscan: calls path=\"src\" complete (510 files, 3814 rows)\n");
+
+    const fitted = (try fit_sections(
+        arena,
+        big.written(),
+        .{ .bytes = 900, .lines = 80 },
+        "/tmp/spill.txt",
+    )).?;
+    try testing.expect(fitted.len <= 900);
+    try testing.expect(std.mem.find(u8, fitted, "=== ranking ===\n1,mod.div,746\n2,mod.open,525\n") != null);
+    try testing.expect(std.mem.find(u8, fitted, "scan: calls path=\"src\" complete (510 files, 3814 rows)") != null);
+    try testing.expect(std.mem.find(u8, fitted, "; cut keys: dump (other keys complete)") != null);
 }

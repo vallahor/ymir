@@ -928,6 +928,8 @@ const Runner = struct {
     /// tracked so whole-set Lua helpers (`:map`, `:filter`, `:each`, `:agg`, etc.) emit a footer note.
     truncated_tables: std.ArrayList(TruncatedTable) = .empty,
     truncated_notes: std.ArrayList([]const u8) = .empty,
+    /// Compact complete-scan summaries for pushed-down lazy queries (`:agg`, `:count`, `:anti_join`).
+    scan_notes: std.ArrayList([]const u8) = .empty,
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
@@ -3713,31 +3715,75 @@ fn lazy_enrich_tabular(
         try attach_symbol_line_tags(ev, runner, tbl, text, symbols_context);
     }
 }
+fn format_lazy_scope(ev: *Eval, runner: *Runner, fields: TableId, helper: helpers.Helper) LuaFailure![]const u8 {
+    const from_v = value.raw_get_str(&ev.o, fields, "from");
+    const kind_name: []const u8 = if (helper == .symbols and from_v.kind == .string) blk: {
+        const raw = value.as_str(&ev.o, from_v);
+        break :blk if (std.mem.eql(u8, raw, "symbols")) "defs" else raw;
+    } else @tagName(helper);
+    const path_v = value.raw_get_str(&ev.o, fields, "path");
+    const path_str: []const u8 = if (path_v.kind == .string) value.as_str(&ev.o, path_v) else "";
+    if (path_str.len > 0 and !std.mem.eql(u8, path_str, ".")) {
+        return try runner.arena.print("{s} path=\"{s}\"", .{ kind_name, path_str });
+    }
+    return kind_name;
+}
+
 fn lazy_note_partial(
     ev: *Eval,
     tbl: TableId,
+    fields: TableId,
     helper: helpers.Helper,
     has_post: bool,
+    is_raw_source: bool,
 ) LuaFailure!void {
     const runner = runner_of(ev);
     const partial_v = value.raw_get_str(&ev.o, tbl, "partial");
     const is_partial = partial_v.kind == .bool and partial_v.u.b;
     const more_v = value.raw_get_str(&ev.o, tbl, "more");
     const is_more = more_v.kind == .bool and more_v.u.b;
-    if (!is_partial and !(is_more and has_post)) return;
+    const scope = try format_lazy_scope(ev, runner, fields, helper);
+    if (!is_partial and !(is_more and has_post)) {
+        if (!is_raw_source) {
+            const scanned_v = value.raw_get_str(&ev.o, tbl, "files_scanned");
+            if (scanned_v.kind == .int and scanned_v.u.i > 0) {
+                var matched_rows: ?i64 = null;
+                const totals_v = value.raw_get_str(&ev.o, tbl, "totals");
+                if (totals_v.kind == .table) {
+                    const tr = value.raw_get_str(&ev.o, totals_v.u.t, "rows");
+                    if (tr.kind == .int) matched_rows = tr.u.i;
+                }
+                if (matched_rows == null) {
+                    const tv = value.raw_get_str(&ev.o, tbl, "total");
+                    if (tv.kind == .int) matched_rows = tv.u.i;
+                }
+                const note = if (matched_rows) |mr|
+                    try runner.arena.print("{s} complete ({d} files, {d} rows)", .{ scope, scanned_v.u.i, mr })
+                else
+                    try runner.arena.print("{s} complete ({d} files)", .{ scope, scanned_v.u.i });
+                for (runner.scan_notes.items) |existing| {
+                    if (std.mem.eql(u8, existing, note)) return;
+                }
+                if (runner.scan_notes.items.len < TRUNCATED_NOTES_MAX) {
+                    try runner.scan_notes.append(runner.arena, note);
+                }
+            }
+        }
+        return;
+    }
     const msg = if (is_partial) blk: {
         const reason_v = value.raw_get_str(&ev.o, tbl, "partial_reason");
         const reason = if (reason_v.kind == .string) value.as_str(&ev.o, reason_v) else "limit";
         const scanned_v = value.raw_get_str(&ev.o, tbl, "files_scanned");
         if (scanned_v.kind == .int and scanned_v.u.i > 0) {
             break :blk try runner.arena.print(
-                "note: partial scan: {s} stopped early ({s}; {d} files scanned, more=true) -- narrow path/glob or refine filters",
-                .{ @tagName(helper), reason, scanned_v.u.i },
+                "note: partial scan: {s} stopped early ({s}; {d} files scanned, more=true; {s}) -- narrow path/glob or refine filters",
+                .{ @tagName(helper), reason, scanned_v.u.i, scope },
             );
         }
         break :blk try runner.arena.print(
-            "note: partial scan: {s} stopped early ({s}, more=true) -- narrow path/glob or refine filters",
-            .{ @tagName(helper), reason },
+            "note: partial scan: {s} stopped early ({s}, more=true; {s}) -- narrow path/glob or refine filters",
+            .{ @tagName(helper), reason, scope },
         );
     } else blk: {
         const count_v = value.raw_get_str(&ev.o, tbl, "count");
@@ -3745,13 +3791,13 @@ fn lazy_note_partial(
         const got: i64 = if (count_v.kind == .int) count_v.u.i else 0;
         if (total_v.kind == .int and total_v.u.i > got) {
             break :blk try runner.arena.print(
-                "note: truncated input: {s} returned {d} of {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
-                .{ @tagName(helper), got, total_v.u.i },
+                "note: truncated input: {s} ({s}) returned {d} of {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
+                .{ @tagName(helper), scope, got, total_v.u.i },
             );
         }
         break :blk try runner.arena.print(
-            "note: truncated input: {s} returned {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
-            .{ @tagName(helper), got },
+            "note: truncated input: {s} ({s}) returned {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
+            .{ @tagName(helper), scope, got },
         );
     };
     for (runner.truncated_notes.items) |existing| {
@@ -11107,6 +11153,15 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         if (runner.soft_nil_count > shown_total) {
             const extra = runner.soft_nil_count - shown_total;
             try footer.print(arena, "\n... and {d} more soft-nil method calls", .{extra});
+        }
+        try part(&w, arena, "", footer.items);
+    }
+    if (runner.scan_notes.items.len > 0) {
+        var footer: std.ArrayList(u8) = .empty;
+        try footer.appendSlice(arena, "scan: ");
+        for (runner.scan_notes.items, 0..) |note, i| {
+            if (i > 0) try footer.appendSlice(arena, "; ");
+            try footer.appendSlice(arena, note);
         }
         try part(&w, arena, "", footer.items);
     }
