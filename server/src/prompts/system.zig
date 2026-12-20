@@ -14,19 +14,22 @@ const INTRO =
     "- Discover unknown repo paths, DB schemas, tool flags, or workflow names before using " ++
     "them (files{}, db{schema=true}, signature(), workflow.catalog{}).\n";
 const GUARD_EDIT =
-    "- Edit directly with seen=true when lines are already in context or fresh from " ++
-    "check{}/lint/compiler output; keep diffs surgical.\n" ++
-    "- Stop reading once you can name the exact target and fix: act (edit, delegate, answer) " ++
-    "or call ask_user{} early instead of scanning more adjacent files.\n" ++
-    "- On code changes only (skip for docs/copy), verify at the end after the last edit " ++
-    "with check{} and narrow tests{}.\n";
+    "- Turn 1 discovery (1 parallel call): batch named <=800L files + grep{body=true}/" ++
+    "symbols{body=true} for named handlers/types + *_test.* listing -- never spend turn 1 on " ++
+    "files{} alone.\n" ++
+    "- Turn 2 (at most): batch ALL remaining context (1 existing test file + missing type/helper/" ++
+    "ref idioms) in 1 call, then start editing immediately. Keep discovery turns fast.\n" ++
+    "- Edit directly with seen=true when lines are already in context; keep diffs surgical and " ++
+    "append focused tests to existing *_test.* files instead of creating new test files.\n" ++
+    "- Edit + verify in 1-2 crisp calls (source edits + check{}, then test edits + narrow " ++
+    "tests{packages=...}, or 1 call when small); stop as soon as tests pass.\n";
 const GUARD_READ =
     "- Batch reads and cite exact paths and line numbers.\n";
 const GUARD_COMMON =
     "- Verify before claiming done; report checks run and what was not checked.\n" ++
     "- Never leak secrets/local paths or run destructive git/fs ops without approval.\n" ++
-    "- Resolve safe choices yourself; call ask_user{} only for costly ambiguities. Reply " ++
-    "concisely in the user's language with normal spacing.";
+    "- Resolve safe choices yourself; call ask_user{} only for costly ambiguities. Reply in 2-4 " ++
+    "crisp one-line bullets in the user's language with normal spacing.";
 /// Roles that edit: main, orchestrator and subagent.
 pub const PROMPT_HEAD = INTRO ++ GUARD_EDIT ++ GUARD_COMMON;
 /// Reviewer, eval, oracle and summarize: no edit.

@@ -200,9 +200,8 @@ pub const COMPOSITE_TEXT = std.enums.EnumArray(Composite, []const u8).init(.{
     .c4 = "If you have candidate fixes for the same lines: one call tries each with the test " ++
         "that failed and keeps the first that passes; revert(m) puts the file back after a " ++
         "failed try, so if none passes, the file is as it is now.",
-    .c7 = "The check passed after the last edit, so it does not run again. One call: the tests " ++
-        "the request names, then the packages of the changed files only after those pass. " ++
-        "After the last pass, answer.",
+    .c7 = "The check passed after the last edit, so it does not run again. Run tests{packages=...} " ++
+        "once; if ok=true, stop and answer concisely.",
     .c9 = "If the new test reproduces a bug that is not fixed yet: one call sees it fail, " ++
         "applies the fix and sees it pass. With expect=\"fail\", a pass before the fix stops " ++
         "the script before the edit.",

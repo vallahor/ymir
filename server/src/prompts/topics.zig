@@ -588,6 +588,8 @@ pub fn card(topic: Topic) Card {
             \\  map(xs, key_or_fn) -> list (a nil result is left out)
             \\  flat_map(xs, key_or_fn?) -> list: each inner list is spliced in; nil, {} and a
             \\    try(...) failure table add nothing
+            \\  each(xs, fn) -> xs: runs fn(item, i) for side effects and returns the receiver
+            \\  reduce(xs, init, fn) -> acc: folds acc = fn(acc, item, i) across items (empty/nil -> init)
             \\  partition(xs, pred?) -> {ok=list, err=list}: without pred, splits try(...) failure tables
             \\    (item.ok == false) into err and rest into ok; with pred, splits matches into ok and
             \\    non-matches into err
@@ -600,23 +602,21 @@ pub fn card(topic: Topic) Card {
             \\    An empty list does not throw: it gives items={} and total=0.
             \\    On unknown rows, check keys(xs[1]) or db{from=..., schema=true} first, or use
             \\    map(xs, fn) for optional fields.
-            \\  sort_by(xs, key_or_fn?, "asc"|"desc"?) -> list (default "asc";
-            \\    nil keys sort last; stable)
+            \\  sort_by(xs, key_or_fn?, "asc"|"desc"?) -> list (default "asc"; leading "-" on string
+            \\    key is desc even with 2nd arg; nil keys sort last; stable)
             \\  take(xs, n) -> the first n | take(xs, -n) -> the last n |
             \\    take(xs, n, offset) -> n items from item offset (1-based)
             \\  slice(read|list|str, first, last?) -> 1-based inclusive lines joined by "\n"
-            \\    (respects read{}.first; clamps to valid bounds; disjoint -> "")
-            \\  count(xs) -> integer | count(xs, pred) -> the number of matches | count(nil) -> 0
-            \\    count(str, pat) counts a Lua pattern
-            \\    count(str, s, true) counts the literal text s
-            \\    (on a plain list a string pred is a field test: count(r.rows, "error"))
+            \\    (respects read{}.first; clamps to bounds; disjoint range -> "")
+            \\  count(xs, pred?) -> number | count(str|result, pat, plain?) -> matches
+            \\  count_by(xs, key_or_fn?, top?) -> list of {key, count}, desc
             \\  top(xs, key_or_fn?, n?=15) | top(xs, n?=15) -> list of {key, count}, desc (alias count_by)
             \\  contains(xs|str, val) -> boolean (list: exact element; string: substring)
-            \\  agg(xs, group_k?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"})
-            \\    -> list of {[group_k]=key, ...} rows (nil group_k -> 1 summary row)
+            \\  agg(xs, group_k?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)
+            \\    -> list of {[group_k]=key, ...} rows (ungrouped :agg(spec) -> 1-row list; count_if counts truthy f; optional order="-col")
             \\  union(a, b, ...) -> flat spliced list (auto-unwraps tool results, skips nil/{}/try-fail)
             \\  group_by(xs, key_or_fn) -> {[key]=list} (chain with :entries() -> {{key,value}})
-            \\  index_by(xs, key_or_fn) -> {[key]=item} (the last item wins)
+            \\  index_by(xs, key_or_fn, val_or_fn?) -> {[key]=item|val} (the last item wins)
             \\  uniq(xs, key_or_fn?) -> list: the first item of each key, in input order (an item
             \\    with a nil key is left out)
             \\  sum(xs, key_or_fn?) -> number (empty -> 0)

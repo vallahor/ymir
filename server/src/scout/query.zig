@@ -357,10 +357,25 @@ pub fn parse_roots_with_max(
         .failure = "path and paths are mutually exclusive",
     };
     var raw: std.ArrayList([]const u8) = .empty;
-    if (one) |p| {
-        try raw.append(arena, string_of(p) orelse return .{ .failure = "path must be a string" });
-    } else {
-        const list = many.?;
+    const list_opt: ?JsonValue = if (one) |p| blk: {
+        if (p == .array) break :blk p;
+        const s = string_of(p) orelse return .{ .failure = "path must be a string" };
+        if (std.mem.findScalar(u8, s, ',') != null) {
+            var it = std.mem.splitScalar(u8, s, ',');
+            while (it.next()) |seg| {
+                const trimmed = std.mem.trim(u8, seg, " \t");
+                if (trimmed.len == 0) continue;
+                try raw.append(arena, trimmed);
+            }
+            if (raw.items.len == 0 or raw.items.len > max_roots) {
+                return .{ .failure = "paths must contain 1..4 roots" };
+            }
+            break :blk null;
+        }
+        try raw.append(arena, s);
+        break :blk null;
+    } else many;
+    if (list_opt) |list| {
         if (list != .array or list.array.items.len == 0 or
             list.array.items.len > max_roots)
         {

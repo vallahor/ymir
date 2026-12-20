@@ -1559,11 +1559,9 @@ fn execute_single(
 
     // 2. Group & Aggregate (`group` / `agg`)
     var working_rows: []Row = filtered.items;
-    var totals_rows: ?usize = null;
-    var totals_files: ?usize = null;
+    const totals_rows: ?usize = filtered.items.len;
+    const totals_files: ?usize = (try collect_record_files(arena, filtered.items)).len;
     if (is_aggregate) {
-        totals_rows = filtered.items.len;
-        totals_files = (try collect_record_files(arena, filtered.items)).len;
         working_rows = try apply_group_agg(
             arena,
             working_rows,
@@ -1572,7 +1570,6 @@ fn execute_single(
             &issues,
         );
     }
-
     // 3. Post-aggregation `having`
     if (obj.get("having")) |having_val| {
         var after_having: std.ArrayList(Row) = .empty;

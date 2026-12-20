@@ -724,6 +724,12 @@ fn tool_problems(
             else
                 null)) |want|
         {
+            const accepts_list = if (bare_kind) |bk| switch (bk) {
+                .read, .edit => std.mem.eql(u8, field.key, "path"),
+                .grep => std.mem.eql(u8, field.key, "path") or std.mem.eql(u8, field.key, "pattern"),
+                else => false,
+            } else false;
+            if (accepts_list and got == .table) continue;
             if (!wrong_type(want, got)) continue;
             const article = switch (want) {
                 .integer, .array, .object => "an",
@@ -813,6 +819,15 @@ pub const BareGrepField = enum {
     paths,
     pattern,
     patterns,
+    extract,
+    multiline,
+    kinds,
+    where,
+    select,
+    group,
+    agg,
+    order,
+    offset,
 };
 
 /// Returns the legacy required field satisfied by a bare unified target field, if any.
@@ -1365,7 +1380,8 @@ test "codemode static check: bare globals validate required fields, types, and o
     );
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: edit: path is required; fields: path, lines, line, last, " ++
-            "replace, before, after, edits, seen, glob, paths, qid, find, with, steps, dry",
+            "replace, before, after, edits, seen, glob, paths, qid, find, with, regex, kinds, " ++
+            "steps, max_files, expect, dry",
         (try check_bare_source(arena, &parser, "edit{lines={1, 2}, replace='b'}")).?,
     );
     try testing.expectEqual(
@@ -1806,4 +1822,25 @@ test "codemode static check: run{job=..., wait=true} accepts boolean or number w
     const bad = (try check(arena, &parser.ast, &specs)) orelse
         return error.TestUnexpectedResult;
     try testing.expect(std.mem.find(u8, bad, "wait must be") != null);
+}
+test "codemode static check: bare read, grep, and edit accept table list for path and grep pattern" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    const ok_calls = [_][]const u8{
+        "read{path={'a.zig', 'b.zig'}, lines={1, 20}}",
+        "grep{pattern='foo', path={'src/a', 'src/b'}, kinds={'code'}}",
+        "grep{pattern={'foo', 'bar'}, path={'src/a', 'src/b'}, group='path', agg={n='count'}}",
+        "edit{path={'a.zig', 'b.zig'}, find='old', with='new'}",
+    };
+    for (ok_calls) |call| {
+        try testing.expectEqual(
+            @as(?[]const u8, null),
+            try check_bare_source(arena, &parser, call),
+        );
+    }
 }

@@ -242,7 +242,7 @@ const SHELL_CUTS = checked_cuts(&.{
 const WRITE_CUTS = checked_cuts(&.{
     .{
         .op = .replace,
-        .needle = " Minimize turns: 1 call per known edit, <=2 for multi-file.",
+        .needle = " Minimize turns & thinking: batch all named files + target symbols + test list in turn 1, then apply all edits + check/tests in 1 call; keep final answer concise (<=6 lines).",
         .sources = &.{prompts.DIRECT_INTRO},
     },
 });
@@ -625,14 +625,14 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "help{db=\"session\"") != null);
         try testing.expect(std.mem.find(u8, desc, "help{db=...") != null);
         try testing.expect(std.mem.find(u8, desc, "contract(\"name\")") != null);
-        try testing.expect(std.mem.find(u8, desc, "Minimize turns: 1 call per known edit") != null);
+        try testing.expect(std.mem.find(u8, desc, "Minimize turns & thinking:") != null);
         try testing.expect(
             std.mem.find(u8, desc, "never ++/+, never tostring()") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
         try testing.expect(std.mem.find(u8, desc, "Shared QueryOpts (files, symbols, db") != null);
         try testing.expect(
-            std.mem.find(u8, desc, "group/agg scans 50k hits and adds r.totals={rows,files}") != null,
+            std.mem.find(u8, desc, "r.totals={rows,files} always present (pre-group when grouped; group/agg scans 50k hits)") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "no .stdout -- use .text/.tail") != null);
         try testing.expect(std.mem.find(u8, desc, "accepts lines={a,b}/tail=N") != null);
@@ -654,7 +654,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(
             u8,
             desc,
-            "r:all(max_pages?=8) -> drain pages into combined list",
+            "r:all(max_pages?=8) -> plain row list (keep r.totals on r before :all())",
         ) != null);
     }
     for ([_][]const u8{ direct_sub, direct_oracle }) |desc| {
@@ -917,6 +917,10 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, ":slice(first, last)") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":agg(group_k?,") != null);
     try testing.expect(std.mem.find(u8, main_desc, ", workflow") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat,init?,flags?)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":each(fn)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":reduce(init, fn)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "store(k,v)/load(k)") != null);
     // Guard against regressions found in the codemode audits.
     try testing.expect(std.mem.find(u8, main_desc, "json|jsonl:{data") == null);
     try testing.expect(std.mem.find(u8, main_desc, "jsonl=true -> {rows,items,text}") != null);
@@ -1013,7 +1017,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         ":pick({\"a\",\"b\"}) (strict)",
         "string.* and count(s,pat) use Lua % patterns",
         ":uniq(k?) | :sum(k_or_fn?)",
-        ":group_by(k) | :index_by(k) | :stats(k?)",
+        ":group_by(k) | :index_by(k, val_k_or_fn?) | :stats(k?)",
         ":agg(group_k?,",
         "ok iff exit == 0 (no throw)",
         "(>45s bg jobs & run{job=J, wait?=seconds|true, kill?}: help{load=\"waits\"})",
@@ -1146,7 +1150,7 @@ test "codemode description: dynamic check and tests projection respects capabili
     });
     try testing.expect(std.mem.find(u8, both, "- check{paths?} -> {ok,report,text,items}") != null);
     try testing.expect(std.mem.find(u8, both, "- tests{packages?, names?, seconds?} -> ") != null);
-    try testing.expect(std.mem.find(u8, both, "- Verify (prefer over run{}):") != null);
+    try testing.expect(std.mem.find(u8, both, "- Edit + verify + test in 1 call (prefer over run{}):") != null);
     try testing.expect(has_balanced_delimiters(both));
     try testing.expect(!has_forbidden_lua_tostring(both));
     // Verify zero frequency markers (MUST/CRITICAL) on any check/tests line.

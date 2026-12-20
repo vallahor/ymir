@@ -61,6 +61,10 @@ pub fn hint_for(
         return "re.find_all with >=2 capture groups returns a list of caps[] tables (not " ++
             "strings); index m[1], m[2] directly instead of calling re.find(m, ...)";
     }
+    if (has(msg, "attempt to index a number value") and has(code, "re.find(")) {
+        return "re.find(s, pat) returns start, end, cap1, ... (byte positions first); use " ++
+            "re.match(s, pat) to get captures directly";
+    }
     if (has(msg, "table index is nil")) {
         return "table index is nil -- guard computed keys (e.g. from :match() / re.find()) " ++
             "before indexing";
@@ -3305,4 +3309,10 @@ test "codemode hint: OOM, re.find table-arg, and cross-call qid hints" {
         "attempt to index a nil value (global 'refs')",
     );
     try testing.expect(std.mem.find(u8, h_qid, "literal qid string") != null);
+    const h_refind = try hint(
+        arena,
+        "local k, v = re.find(s, 'a=(b)'); return v:starts_with('b')",
+        "attempt to index a number value (local 'v')",
+    );
+    try testing.expect(std.mem.find(u8, h_refind, "re.match(s, pat)") != null);
 }

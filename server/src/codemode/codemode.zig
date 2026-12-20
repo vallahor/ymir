@@ -14891,21 +14891,47 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
     } else if (given.kind != .table) {
         return eval.throw_at_caller(ev, "grep: expected a table of options or a pattern string");
     }
-    // Singular-or-list pattern normalization: grep{pattern={"a","b"}} -> grep{patterns={"a","b"}}.
+    // Singular-or-list normalization: pattern={...}->patterns, path={...}|"a,b"->paths.
     if (fields_val.kind == .table) {
-        const p_v = value.raw_get_str(&ev.o, fields_val.u.t, "pattern");
-        const ps_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
-        if (p_v.kind == .table and ps_v.kind == .nil) {
+        const pat_v = value.raw_get_str(&ev.o, fields_val.u.t, "pattern");
+        const pats_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
+        const norm_pat = pat_v.kind == .table and pats_v.kind == .nil;
+        const path_v = value.raw_get_str(&ev.o, fields_val.u.t, "path");
+        const paths_v = value.raw_get_str(&ev.o, fields_val.u.t, "paths");
+        const comma_path = path_v.kind == .string and paths_v.kind == .nil and
+            std.mem.findScalar(u8, value.as_str(&ev.o, path_v), ',') != null;
+        const norm_path = (path_v.kind == .table and paths_v.kind == .nil) or comma_path;
+        if (norm_pat or norm_path) {
             const cloned = try value.new_table(&ev.o, ev.arena, 0, .object);
             var k = NIL;
             while (value.table_next(&ev.o, fields_val.u.t, k)) |entry| {
                 if (entry.k.kind == .nil) break;
                 k = entry.k;
-                if (entry.k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, entry.k), "pattern")) {
-                    try set_val(ev, cloned, "patterns", entry.v);
-                } else {
-                    try value.raw_set(&ev.o, ev.arena, cloned, entry.k, entry.v);
+                if (entry.k.kind == .string) {
+                    const ks = value.as_str(&ev.o, entry.k);
+                    if (norm_pat and std.mem.eql(u8, ks, "pattern")) {
+                        try set_val(ev, cloned, "patterns", entry.v);
+                        continue;
+                    }
+                    if (norm_path and std.mem.eql(u8, ks, "path")) {
+                        if (comma_path) {
+                            const split_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                            var it = std.mem.splitScalar(u8, value.as_str(&ev.o, entry.v), ',');
+                            var idx: usize = 0;
+                            while (it.next()) |seg| {
+                                const trimmed = std.mem.trim(u8, seg, " \t");
+                                if (trimmed.len == 0) continue;
+                                idx += 1;
+                                try set_idx_str(ev, split_tbl, idx, trimmed);
+                            }
+                            try set_val(ev, cloned, "paths", value.table_value(split_tbl));
+                        } else {
+                            try set_val(ev, cloned, "paths", entry.v);
+                        }
+                        continue;
+                    }
                 }
+                try value.raw_set(&ev.o, ev.arena, cloned, entry.k, entry.v);
             }
             fields_val = value.table_value(cloned);
         }
@@ -15429,9 +15455,8 @@ fn apply_grep_query_opts(
     }
     const post_where_len = value.raw_len(&ev.o, current);
 
-    // 1b. GROUP + AGG: aggregate matching rows on server before ordering/limiting.
-    const grouped = group_v.kind != .nil or agg_v.kind != .nil;
-    if (grouped) {
+    // Always compute pre-group totals {rows, files} so r.totals is always present on grep{}.
+    {
         var seen_files: std.StringHashMapUnmanaged(void) = .empty;
         var fi: i64 = 1;
         while (fi <= post_where_len) : (fi += 1) {
@@ -15447,9 +15472,13 @@ fn apply_grep_query_opts(
         try set_val(ev, totals_tbl, "rows", value.int_value(post_where_len));
         try set_val(ev, totals_tbl, "files", value.int_value(@intCast(seen_files.count())));
         try set_val(ev, tbl, "totals", value.table_value(totals_tbl));
-        current = try apply_grep_group_agg(ev, current, group_v, agg_v);
     }
 
+    // 1b. GROUP + AGG: aggregate matching rows on server before ordering/limiting.
+    const grouped = group_v.kind != .nil or agg_v.kind != .nil;
+    if (grouped) {
+        current = try apply_grep_group_agg(ev, current, group_v, agg_v);
+    }
     // 2. ORDER: "col", "-col", "c1,-c2", or {"c1", "-c2"} (multi-key stable sort).
     if (order_v.kind != .nil) {
         var specs: std.ArrayList(GrepOrderSpec) = .empty;
@@ -15874,6 +15903,10 @@ fn grep_result_to_lua(
     try set_val(ev, out, "total", value.int_value(@intCast(res.total)));
     try set_val(ev, out, "truncated", value.bool_value(res.truncated));
     try set_str(ev, out, "text", res.text);
+    const totals_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_val(ev, totals_tbl, "rows", value.int_value(@intCast(res.total)));
+    try set_val(ev, totals_tbl, "files", value.int_value(@intCast(res.unique_paths.len)));
+    try set_val(ev, out, "totals", value.table_value(totals_tbl));
 
     const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     for (res.unique_paths, 0..) |path, idx| {

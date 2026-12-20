@@ -46,17 +46,17 @@ pub const KEYS_MAX: u32 = 256;
 pub const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "filter",   "map",      "flat_map", "partition", "or_else", "count",  "count_by", "top",
-    "uniq",     "group_by", "sort_by",  "take",      "slice",   "sum",    "stats",    "first",
-    "index_by", "contains", "agg",      "union",     "keys",    "values", "entries",  "split",
-    "join",
+    "filter",   "map",   "flat_map", "each",     "reduce",  "partition", "or_else", "count",
+    "count_by", "top",   "uniq",     "group_by", "sort_by", "take",      "slice",   "sum",
+    "stats",    "first", "index_by", "contains", "agg",     "union",     "keys",    "values",
+    "entries",  "split", "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
-    lib_filter, lib_map,     lib_flat_map, lib_partition, lib_or_else, lib_count, lib_count_by,
-    lib_top,    lib_uniq,    lib_group_by, lib_sort_by,   lib_take,    lib_slice, lib_sum,
-    lib_stats,  lib_first,   lib_index_by, lib_contains,  lib_agg,     lib_union, lib_keys,
-    lib_values, lib_entries, lib_split,    lib_join,
+    lib_filter, lib_map,      lib_flat_map, lib_each,    lib_reduce,   lib_partition, lib_or_else,
+    lib_count,  lib_count_by, lib_top,      lib_uniq,    lib_group_by, lib_sort_by,   lib_take,
+    lib_slice,  lib_sum,      lib_stats,    lib_first,   lib_index_by, lib_contains,  lib_agg,
+    lib_union,  lib_keys,     lib_values,   lib_entries, lib_split,    lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -68,9 +68,9 @@ const PATTERN_MAGIC = "^$()%.[]*+-?";
 /// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
 /// `keys`, `values`, `split`, and `union` are globals rather than list methods.
 pub const METHOD_NAMES = [_][]const u8{
-    "filter",   "map",      "flat_map", "partition", "or_else", "count", "count_by", "top",
-    "uniq",     "group_by", "sort_by",  "take",      "slice",   "sum",   "stats",    "first",
-    "index_by", "contains", "agg",      "entries",   "join",
+    "filter",   "map",   "flat_map", "each",     "reduce",  "partition", "or_else", "count",
+    "count_by", "top",   "uniq",     "group_by", "sort_by", "take",      "slice",   "sum",
+    "stats",    "first", "index_by", "contains", "agg",     "entries",   "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -120,6 +120,8 @@ const NilDataMethod = enum {
     filter,
     map,
     flat_map,
+    each,
+    reduce,
     partition,
     count,
     count_by,
@@ -141,7 +143,8 @@ const NilDataMethod = enum {
     fn fallback_desc(self: NilDataMethod) []const u8 {
         return switch (self) {
             .count, .sum => "0",
-            .first => "nil",
+            .first, .each => "nil",
+            .reduce => "init",
             .join, .slice => "\"\"",
             .partition => "{ok={},err={}}",
             .stats => "{count=0,sum=0}",
@@ -263,6 +266,8 @@ pub const Helper = enum {
     filter,
     map,
     flat_map,
+    each,
+    reduce,
     partition,
     or_else,
     count,
@@ -291,6 +296,8 @@ pub const Helper = enum {
             .filter => "filter(list|str, {k=v|op}|op|\"key\"|fn)",
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn?)",
+            .each => "each(list, fn)",
+            .reduce => "reduce(list, init, fn)",
             .partition => "partition(list, pred?)",
             .or_else => "or_else(val, fallback_or_fn)",
             .count => "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?)",
@@ -304,9 +311,9 @@ pub const Helper = enum {
             .sum => "sum(list, \"key\"|fn?)",
             .stats => "stats(list, \"key\"|fn?)",
             .first => "first(list, {k=v|op}|op|\"key\"|fn?)",
-            .index_by => "index_by(list, \"key\"|fn)",
+            .index_by => "index_by(list, \"key\"|fn, \"val\"|fn?)",
             .contains => "contains(list|str, val)",
-            .agg => "agg(list, group_key_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"})",
+            .agg => "agg(list, group_key_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?)",
             .@"union" => "union(list1, list2, ...)",
             .keys => "keys(tbl)",
             .values => "values(tbl)",
@@ -1698,7 +1705,7 @@ fn lib_sort_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const list = try list_arg(ev, args, 0, .sort_by);
     var desc_shorthand = false;
     var key_args = [2]Value{ arg(args, 0), arg(args, 1) };
-    if (arg(args, 2).kind == .nil and key_args[1].kind == .string) {
+    if (key_args[1].kind == .string) {
         const raw = value.as_str(&ev.o, key_args[1]);
         if (raw.len > 1 and raw[0] == '-') {
             key_args[1] = try value.str_copy(&ev.o, ev.arena, raw[1..]);
@@ -1707,7 +1714,10 @@ fn lib_sort_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     }
     const sel_slice: []const Value = if (desc_shorthand) &key_args else args;
     const selector = try selector_arg(ev, sel_slice, 1, .sort_by, true);
-    const desc = desc_shorthand or try order_arg(ev, args, 2);
+    const desc = if (arg(args, 2).kind != .nil)
+        try order_arg(ev, args, 2)
+    else
+        desc_shorthand;
     const l = list orelse return ret_out(ev, try new_out(ev));
     var entries: std.ArrayList(Entry) = .empty;
     try entries.ensureTotalCapacity(ev.arena, @intCast(l.n));
@@ -2118,23 +2128,69 @@ fn lib_first(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     }
     return lib.ret1(ev, NIL);
 }
-/// index_by(list, key_or_fn): lookup object `{[key] = item}` (last item wins on duplicate keys;
-/// nil/NaN keys are skipped).
+/// each(list, fn): calls `fn(item, i)` for each non-nil item and returns the receiver.
+fn lib_each(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .each);
+    const func_v = arg(args, 1);
+    if (func_v.kind != .function) return usage_error(ev, args, 1, .each, "a function");
+    const l = list orelse return lib.ret1(ev, arg(args, 0));
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        if (item.kind == .nil) continue;
+        _ = try eval.call_value(ev, func_v, &.{ item, value.int_value(i) });
+    }
+    return lib.ret1(ev, arg(args, 0));
+}
+
+/// reduce(list, init, fn): folds `acc = fn(acc, item, i)` across non-nil items; nil/empty returns `init`.
+fn lib_reduce(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .reduce);
+    var acc = arg(args, 1);
+    const func_v = arg(args, 2);
+    if (func_v.kind != .function) return usage_error(ev, args, 2, .reduce, "a function");
+    const l = list orelse return lib.ret1(ev, acc);
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        if (item.kind == .nil) continue;
+        const res = try eval.call_value(ev, func_v, &.{ acc, item, value.int_value(i) });
+        acc = lib.arg(res, 0);
+    }
+    return lib.ret1(ev, acc);
+}
+
+/// index_by(list, key_or_fn, val_or_fn?): lookup object `{[key] = item|val}` (last wins on duplicate
+/// keys; nil/NaN keys are skipped).
 fn lib_index_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .index_by);
     const selector = try selector_arg(ev, args, 1, .index_by, false);
+    const val_selector: ?Selector = if (arg(args, 2).kind != .nil)
+        try selector_arg(ev, args, 2, .index_by, false)
+    else
+        null;
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     const l = list orelse return lib.ret1(ev, value.table_value(out));
+    const has_mt = meta.table_mt(ev, l.t) != .none;
     var i: i64 = 1;
     while (i <= l.n) : (i += 1) {
         try eval.tick(ev, 0);
-        const item = try table_meta.tget(ev, l.t, i);
+        const item = try fast_get(ev, l.t, has_mt, i);
         if (item.kind == .nil) continue;
         const raw = try select(ev, selector, item, i);
         const key = (try stringify_group_key(ev, raw, "index_by", i)) orelse continue;
-        try value.raw_set(&ev.o, ev.arena, out, key, item);
+        const val = if (val_selector) |vs| try select(ev, vs, item, i) else item;
+        try value.raw_set(&ev.o, ev.arena, out, key, val);
     }
     return lib.ret1(ev, value.table_value(out));
 }
@@ -2430,9 +2486,25 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .agg);
-    const group_v = arg(args, 1);
-    const spec_v = arg(args, 2);
-    if (spec_v.kind != .table) return usage_error(ev, args, 2, .agg, "an aggregation spec table");
+    const ungrouped_shorthand = arg(args, 1).kind == .table;
+    const group_v = if (ungrouped_shorthand) NIL else arg(args, 1);
+    const spec_idx: usize = if (ungrouped_shorthand) 1 else 2;
+    const order_idx: usize = if (ungrouped_shorthand) 2 else 3;
+    const spec_v = arg(args, spec_idx);
+    const order_v = arg(args, order_idx);
+    if (spec_v.kind != .table) return usage_error(ev, args, spec_idx, .agg, "an aggregation spec table");
+    var order_col: ?[]const u8 = null;
+    var order_desc = false;
+    if (order_v.kind != .nil) {
+        if (order_v.kind != .string) return usage_error(ev, args, order_idx, .agg, "an order column string like \"-calls\"");
+        const raw_ord = value.as_str(&ev.o, order_v);
+        if (raw_ord.len > 1 and raw_ord[0] == '-') {
+            order_col = raw_ord[1..];
+            order_desc = true;
+        } else if (raw_ord.len > 0) {
+            order_col = raw_ord;
+        }
+    }
 
     const group_col_name: ?[]const u8 = switch (group_v.kind) {
         .nil => null,
@@ -2444,7 +2516,6 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         null
     else
         try selector_arg(ev, args, 1, .agg, false);
-
     var cols: std.ArrayList(AggCol) = .empty;
     var sk = NIL;
     while (true) {
@@ -2530,6 +2601,21 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             try value.raw_set_str(&ev.o, ev.arena, row, col.out_name, b.states[ci].finish(col.op));
         }
         try push(ev, &out, "agg", value.table_value(row));
+    }
+    if (order_col) |ocol| {
+        if (out.n > 1) {
+            var entries: std.ArrayList(Entry) = .empty;
+            try entries.ensureTotalCapacity(ev.arena, @intCast(out.n));
+            const arr = ev.o.tables.items(.arr)[@backingInt(out.t)].items;
+            for (arr) |row_v| {
+                const kv = if (row_v.kind == .table) value.raw_get_str(&ev.o, row_v.u.t, ocol) else NIL;
+                entries.appendAssumeCapacity(.{ .key = kv, .item = row_v, .class = key_class(kv) });
+            }
+            std.sort.block(Entry, entries.items, Order{ .o = &ev.o, .desc = order_desc }, entry_less);
+            var sorted = try new_out_cap(ev, entries.items.len);
+            for (entries.items) |entry| try push(ev, &sorted, "agg", entry.item);
+            return ret_out(ev, sorted);
+        }
     }
     return ret_out(ev, out);
 }
@@ -3375,6 +3461,33 @@ test "data helpers: top, slice, contains, agg, and union" {
         \\print(u:join(","))
     ,
         "b\nc\nd\na\nb\n\nx=3,y=2\ntrue false\nread:2/1/1,grep:1/0/0\n1,2,3,4\n",
+    );
+}
+test "data helpers: each, reduce, index_by value, sort_by -col with order, and agg shorthand" {
+    try expect_output(
+        \\local rows = {
+        \\  {k = "a", v = 2, ok = true},
+        \\  {k = "b", v = 10, ok = false},
+        \\  {k = "a", v = 3, ok = true},
+        \\  {k = "c", v = 1, ok = true},
+        \\}
+        \\local seen = {}
+        \\local ret = rows:each(function(r) seen[#seen + 1] = r.k end)
+        \\print(#ret, table.concat(seen, ","))
+        \\local sum_a = rows:reduce(0, function(acc, r) return acc + (r.k == "a" and r.v or 0) end)
+        \\print(sum_a)
+        \\local m = rows:index_by("k", "v")
+        \\print(m.a, m.b, m.c)
+        \\local s1 = rows:agg("k", {tot = "sum(v)", n = "count"}, "-tot")
+        \\print(s1:map(function(x) return x.k .. "=" .. x.tot end):join(","))
+        \\local s2 = s1:sort_by("-tot", "desc")
+        \\print(s2:map("k"):join(","))
+        \\local s3 = s1:sort_by("-tot", "asc")
+        \\print(s3:map("k"):join(","))
+        \\local u = rows:agg({n = "count", ok_n = "count_if(ok)", tot = "sum(v)"}):first()
+        \\print(u.n, u.ok_n, u.tot)
+    ,
+        "4 a,b,a,c\n5\n3 10 1\nb=10,a=5,c=1\nb,a,c\nc,a,b\n4 3 16\n",
     );
 }
 test {
