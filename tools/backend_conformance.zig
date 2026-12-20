@@ -916,7 +916,7 @@ const Probe = struct {
             "acp",                            "--gemini-dir",
             rel_home,                         "--agent",
             "ymir",                           "--disable-telemetry",
-            "--dangerously-skip-permissions",
+            "--dangerously-skip-permissions", "--include-default-customizations=false",
         } });
         const t0: Io.Timestamp = .now(c.io, .awake);
         const err_path = try c.join(&.{ dir, "stderr.txt" });

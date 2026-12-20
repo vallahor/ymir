@@ -196,6 +196,7 @@ pub const ANTIGRAVITY: Descriptor = .{
             "ymir",
             "--disable-telemetry",
             "--dangerously-skip-permissions",
+            "--include-default-customizations=false",
         } },
         .{ .tokens = &.{ "--app-data-dir", "{app_data_dir}" }, .optional = true },
     },
@@ -877,6 +878,7 @@ test "backend_products: antigravity argv expansion with folder_rel_home" {
         "ymir",
         "--disable-telemetry",
         "--dangerously-skip-permissions",
+        "--include-default-customizations=false",
     };
     try testing.expectEqual(want1.len, argv1.len);
     for (want1, argv1) |w, g| try testing.expectEqualStrings(w, g);
