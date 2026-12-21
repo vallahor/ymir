@@ -570,10 +570,10 @@ pub const DIRECT_INTRO =
     "end with `return { k = v, ... }` (nil omitted; text()/print() return nil). Each call is " ++
     "a full program: combine parallel queries, relational pushdown " ++
     "(:where/:reject/:agg/:join_by/:anti_join), and Lua 5.4 to compute the exact answer in 1 " ++
-    "call, then stop as soon as output satisfies the request. Never return raw " ++
-    "multi-hundred-row files{} listings or >100L read{} dumps alongside summary tables -- " ++
-    "use :count(), :take(N), symbols{kind=\"defs\"}, or filtered lines so nothing hits " ++
-    "truncation; narrow path/glob when the target area is known.\n" ++
+    "call; once you have the data needed, act immediately (answer or edit) without extra " ++
+    "discovery. Never return raw multi-hundred-row files{} listings or >100L read{} dumps " ++
+    "alongside summary tables -- use :count(), :take(N), symbols{kind=\"defs\"}, or filtered " ++
+    "lines so nothing hits truncation; narrow path/glob when the target area is known.\n" ++
     "VM: (a) `:` calls Collection/string helpers as methods on any list, string, tool result, " ++
     "or nil local/field/call (parenthesize literals: ({\"a\",\"b\"}):map(f); nil data/" ++
     "pure-string methods return safe empties with write-taint; :or_else(fb) works on any " ++
