@@ -634,7 +634,9 @@ const DIRECT_SHAPE =
     ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
     ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
     "  Joins O(N+M) (rk?=lk; join_by/left_join return flat merged rows, left wins on collision; " ++
-    "left_join keeps unmatched left rows; semi/anti omit lk,rk for scalar lists; inline RHS for full scan): " ++
+    "left_join keeps unmatched left rows; semi/anti omit lk,rk for scalar lists, inline RHS for full scan, " ++
+    "& push down before :agg/:count; compose filter/semi_join -> :agg -> :left_join in 1 call " ++
+    "so re-exports/methods/builders & defining paths return together): " ++
     ":join_by(ys, lk, rk?)->list | :left_join(ys, lk, rk?)->list | " ++
     ":semi_join(ys, lk?, rk?)->list | :anti_join(ys, lk?, rk?)->list\n" ++
     "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; use lazy " ++
@@ -644,8 +646,9 @@ const DIRECT_SHAPE =
     "  More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
     ":entries()->{{key,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n" ++
     "  FP tricks (0 loops; help{load=\"data\"} & help{load=\"regex\"}): " ++
-    "tokenize/scan via re.find_all(s, [=r[(?<a>...)|(?<b>...)]=r]):reduce(init, fn) " ++
-    "(mutate & return acc, O(N)); unescape via (re.gsub(s, [=r[\\(.)]=r], esc)); " ++
+    "tokenize/scan via re.find_all(s, [=r[(?<a>...)|(?<b>...)]=r]):reduce(init, fn(s,t,i)) " ++
+    "(mutate & return s, O(N); match compound calls in regex or carry s.skip/s.bad in :reduce, " ++
+    "never while); unescape via (re.gsub(s, [=r[\\(.)]=r], esc)); " ++
     "lookup via :index_by(k); windows xs:zip(xs:drop(1)); batches :chunk(n).\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++
@@ -653,8 +656,8 @@ const RECIPE_READS =
     "callers = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2}, " ++
     "tests = files{path=\"src\", glob=\"*_test.*\"}:select{\"path\",\"lines\"} }\n";
 const RECIPE_QUERY =
-    "- Collection query: return { big = files{path=\"src\", glob=\"*.zig\"}:where{lines={gt=300}}:select{\"path\",\"lines\"}:sort_by(\"-lines\"):take(10), " ++
-    "top = symbols{kind=\"calls\", path=\"ui\", glob=\"*.zig,!*_test.zig\"}:agg(\"resolved_callee\", {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):take(20) }\n";
+    "- Collection query: return { big = files{path=\"src\"}:where{lines={gt=300}}:select{\"path\",\"lines\"}:sort_by(\"-lines\"):take(10), " ++
+    "top = symbols{kind=\"calls\", path=\"src\"}:where{in_test=false}:semi_join(symbols{kind=\"defs\", path=\"src/mod\"}:where{kind=\"fn\"}, \"leaf\", \"name\"):agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):take(20):left_join(symbols{kind=\"defs\", path=\"src/mod\"}:where{kind=\"fn\"}:agg(\"name\", {def_path=\"first(path)\"}), \"leaf\", \"name\") }\n";
 
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =

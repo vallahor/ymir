@@ -3539,3 +3539,67 @@ test "repo_query: streaming distinct count on refs where kind!=definition matche
     try std.testing.expect(totals.get("rows").?.integer >= 1);
     try std.testing.expect(totals.get("files").?.integer >= 1);
 }
+
+test "repo_query: CompiledWhere one_of and not_in string sets handle non-empty and empty arrays with streaming agg" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "pkg/app.zig",
+        "pub fn run() void { hot(); hot(); warm(); other(); }\n",
+    );
+
+    const r_in = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"calls","path":"pkg","where":{"leaf":{"one_of":["hot","warm"]}},"group":"leaf","agg":{"c":"count"},"order":"-c"}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_in.failed);
+    const p_in = try std.json.parseFromSliceLeaky(JsonValue, arena, r_in.details_json, .{});
+    const rows_in = p_in.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows_in.len);
+    try std.testing.expectEqualStrings("hot", rows_in[0].object.get("leaf").?.string);
+    try std.testing.expectEqual(@as(i64, 2), rows_in[0].object.get("c").?.integer);
+
+    const r_not = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"calls","path":"pkg","where":{"leaf":{"not_in":["hot","warm"]}},"group":"leaf","agg":{"c":"count"}}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_not.failed);
+    const p_not = try std.json.parseFromSliceLeaky(JsonValue, arena, r_not.details_json, .{});
+    const rows_not = p_not.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), rows_not.len);
+    try std.testing.expectEqualStrings("other", rows_not[0].object.get("leaf").?.string);
+
+    const r_empty_in = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"calls","path":"pkg","where":{"leaf":{"one_of":[]}},"agg":{"c":"count"}}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_empty_in.failed);
+    const p_ei = try std.json.parseFromSliceLeaky(JsonValue, arena, r_empty_in.details_json, .{});
+    try std.testing.expectEqual(@as(i64, 0), p_ei.object.get("rows").?.array.items[0].object.get("c").?.integer);
+
+    const r_empty_not = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"calls","path":"pkg","where":{"leaf":{"not_in":[]}},"agg":{"c":"count"}}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_empty_not.failed);
+    const p_en = try std.json.parseFromSliceLeaky(JsonValue, arena, r_empty_not.details_json, .{});
+    try std.testing.expectEqual(@as(i64, 4), p_en.object.get("rows").?.array.items[0].object.get("c").?.integer);
+}

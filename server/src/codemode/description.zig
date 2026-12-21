@@ -860,7 +860,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
     const main_desc = try build(arena, .{ .form = .main });
     // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
-    try testing.expect(main_desc.len >= 6_000 and main_desc.len <= 14_000);
+    try testing.expect(main_desc.len >= 6_000 and main_desc.len <= 16_000);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
@@ -1140,6 +1140,8 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, "always {}, never nil") != null);
     try testing.expect(std.mem.find(u8, both, "tbl/fn gets cap1..") != null);
     try testing.expect(std.mem.find(u8, both, "FP tricks (0 loops; help{load=\"data\"}") != null);
+    try testing.expect(std.mem.find(u8, both, "s.skip/s.bad in :reduce") != null);
+    try testing.expect(std.mem.find(u8, both, "push down before :agg/:count") != null);
     try testing.expect(std.mem.find(u8, both, "NEVER bind a large Collection to local") != null);
     try testing.expect(std.mem.find(u8, both, "left wins on collision") != null);
     try testing.expect(std.mem.find(u8, both, "batch same-file edits in edits={}") != null);

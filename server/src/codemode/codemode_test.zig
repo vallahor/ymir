@@ -16171,3 +16171,118 @@ test "codemode fs_utils/fs_ops round2: symlink escape, contracts, diff, tar, sha
         try expect_has(r.text, "true|1|1|true|1|true|true");
     }
 }
+
+test "codemode: LHS semi_join/anti_join pushdown before agg/count and explicit take suppresses false truncated note" {
+    const PushCoord = struct {
+        calls: u32 = 0,
+        last_buf: [4096]u8 = undefined,
+        last_len: usize = 0,
+        return_more: bool = false,
+
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            helper: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            _ = helper;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            const n = @min(args_json.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], args_json[0..n]);
+            self.last_len = n;
+            if (std.mem.find(u8, args_json, "\"_n\":\"count\"") != null) {
+                if (std.mem.find(u8, args_json, "\"from\":\"calls\"") != null) {
+                    return .{
+                        .text = "summary: distinct calls (1 row)\n",
+                        .details_json = try a.dupe(u8, "{\"rows\":[{\"leaf\":\"hot\",\"_n\":2}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":3}"),
+                    };
+                }
+                return .{
+                    .text = "summary: distinct defs (2 rows)\n",
+                    .details_json = try a.dupe(u8, "{\"rows\":[{\"name\":\"hot\",\"_n\":1},{\"name\":\"warm\",\"_n\":1}],\"count\":2,\"total\":2,\"more\":false,\"files_scanned\":2}"),
+                };
+            }
+            if (std.mem.find(u8, args_json, "\"c\":\"count\"") != null) {
+                return .{
+                    .text = "summary: count (1 row)\n",
+                    .details_json = try a.dupe(u8, "{\"rows\":[{\"c\":3}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":2}"),
+                };
+            }
+            if (self.return_more) {
+                return .{
+                    .text = "summary: calls (2 rows)\n",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"rows\":[{\"resolved_callee\":\"m.hot\",\"leaf\":\"hot\",\"calls\":5},{\"resolved_callee\":\"m.warm\",\"leaf\":\"warm\",\"calls\":2}],\"count\":2,\"total\":50,\"more\":true,\"files_scanned\":10}",
+                    ),
+                };
+            }
+            return .{
+                .text = "summary: calls (2 rows)\n",
+                .details_json = try a.dupe(
+                    u8,
+                    "{\"rows\":[{\"resolved_callee\":\"m.hot\",\"leaf\":\"hot\",\"calls\":5},{\"resolved_callee\":\"m.warm\",\"leaf\":\"warm\",\"calls\":2}],\"count\":2,\"total\":2,\"more\":false,\"files_scanned\":10}",
+                ),
+            };
+        }
+
+        fn last(self: *const @This()) []const u8 {
+            return self.last_buf[0..self.last_len];
+        }
+    };
+
+    var coord: PushCoord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = PushCoord.call };
+
+    // 1. LHS semi_join(defs) pushes `one_of` into calls `where` BEFORE `:agg` + `:take(2)`,
+    //    and explicit `:take(2)` before `:left_join` suppresses false `note: truncated input:`.
+    coord.return_more = true;
+    try r.go(
+        \\return {
+        \\  top = symbols{kind = "calls", path = "src"}:where{in_test = false}
+        \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
+        \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
+        \\    :take(2)
+        \\    :left_join({{name = "hot", def_path = "src/mod/core.zig"}}, "leaf", "name"),
+        \\}
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"one_of\":[\"hot\",\"warm\"]") != null);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"group\":[\"resolved_callee\",\"leaf\"]") != null);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"limit\":2") != null);
+    try expect_has(r.result.text, "src/mod/core.zig");
+    try testing.expect(std.mem.find(u8, r.result.text, "note: truncated input:") == null);
+
+    // 2. Without explicit `:take(N)`, `more=true` before `:left_join` STILL warns.
+    coord.calls = 0;
+    coord.return_more = true;
+    try r.go(
+        \\return {
+        \\  top = symbols{kind = "calls", path = "src"}
+        \\    :left_join({{name = "hot", def_path = "src/mod/core.zig"}}, "leaf", "name"),
+        \\}
+    , o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "note: truncated input:");
+
+    // 3. LHS anti_join(calls) pushes `not_in` into defs `where` BEFORE `:count()`.
+    coord.calls = 0;
+    coord.return_more = false;
+    try r.go(
+        \\return symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}
+        \\  :anti_join(symbols{kind = "calls", path = "src"}, "name", "leaf")
+        \\  :count()
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"not_in\":[\"hot\"]") != null);
+    try testing.expect(std.mem.find(u8, coord.last(), "\"c\":\"count\"") != null);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "3\n"));
+    try expect_has(r.result.text, "scan: calls path=\"src\" complete");
+}

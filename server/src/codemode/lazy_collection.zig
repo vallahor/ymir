@@ -39,6 +39,7 @@ pub const MAX_CHAIN_DEPTH: u32 = 32;
 pub const MAX_BATCH_SIZE: usize = 16;
 const WALK_DEPTH_MAX: u32 = 32;
 pub const LUA_AGG_ROWS_MAX: i64 = 65_536;
+const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 8_192;
 
 pub const ExecResult = struct {
     text: []const u8,
@@ -193,6 +194,7 @@ const CompiledTarget = struct {
     grep_limit: ?u32 = null,
     wrap_grep_collection: bool = false,
     wrap_sql_collection: bool = false,
+    explicit_limit: bool = false,
 };
 
 pub const Store = struct {
@@ -469,6 +471,16 @@ pub const Store = struct {
         target: TableId,
         key: []const u8,
     ) LuaFailure!?TableId {
+        return self.materialize_distinct_keys_inner(ev, target, key, null);
+    }
+
+    fn materialize_distinct_keys_inner(
+        self: *Store,
+        ev: *Eval,
+        target: TableId,
+        key: []const u8,
+        complete_out: ?*bool,
+    ) LuaFailure!?TableId {
         if (key.len == 0 or std.mem.findScalar(u8, key, '.') != null) return null;
         const plan_id = ev.o.tables.items(.lazy_plan)[@backingInt(target)];
         if (plan_id == 0) return null;
@@ -538,12 +550,122 @@ pub const Store = struct {
         defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         if (decoded.kind != .table) return null;
+        if (complete_out) |co| {
+            const p_v = value.raw_get_str(&ev.o, decoded.u.t, "partial");
+            const m_v = value.raw_get_str(&ev.o, decoded.u.t, "more");
+            const is_p = p_v.kind == .bool and p_v.u.b;
+            const is_m = m_v.kind == .bool and m_v.u.b;
+            co.* = !is_p and !is_m;
+        }
         if (cbs.note_partial) |np| {
             try np(ev, decoded.u.t, fields, source_spec.helper, true, false);
         }
         const rows_v = value.raw_get_str(&ev.o, decoded.u.t, "rows");
         if (rows_v.kind != .table) return null;
         return rows_v.u.t;
+    }
+
+    /// Push down `:semi_join(rhs, lk, rk?)` / `:anti_join(rhs, lk, rk?)` on a lazy
+    /// `repo_query` LHS into `where.{ [lk] = { one_of|not_in = keys } }` before `:agg`/`:count`.
+    fn try_push_semi_anti_join(
+        self: *Store,
+        ev: *Eval,
+        fields: TableId,
+        args: []const Value,
+        is_anti: bool,
+    ) LuaFailure!bool {
+        if (args.len < 2) return false;
+        const rhs_v = args[0];
+        if (rhs_v.kind != .table) return false;
+        const lk_v = args[1];
+        if (lk_v.kind != .string) return false;
+        const lk = value.as_str(&ev.o, lk_v);
+        if (lk.len == 0 or std.mem.findScalar(u8, lk, '.') != null) return false;
+
+        const has_explicit_rk = args.len >= 3 and args[2].kind != .nil;
+        const rk: []const u8 = if (has_explicit_rk) blk: {
+            if (args[2].kind != .string) return false;
+            const s = value.as_str(&ev.o, args[2]);
+            if (s.len == 0 or std.mem.findScalar(u8, s, '.') != null) return false;
+            break :blk s;
+        } else lk;
+
+        // Collect distinct string keys from RHS (bounded).
+        var seen: std.hash_map.String(void) = .empty;
+        var keys: std.ArrayList(Value) = .empty;
+
+        if (eval.is_lazy_table(ev, rhs_v.u.t)) {
+            var rhs_complete = false;
+            const rows_t = try self.materialize_distinct_keys_inner(ev, rhs_v.u.t, rk, &rhs_complete) orelse return false;
+            if (!rhs_complete) return false;
+            const n = value.raw_len(&ev.o, rows_t);
+            if (n > @as(i64, @intCast(SEMI_JOIN_PUSHDOWN_KEYS_MAX))) return false;
+            var ri: i64 = 1;
+            while (ri <= n) : (ri += 1) {
+                const row = value.raw_get(&ev.o, rows_t, value.int_value(ri));
+                if (row.kind != .table) return false;
+                const kv = value.raw_get_str(&ev.o, row.u.t, rk);
+                if (kv.kind == .nil) continue;
+                if (kv.kind != .string) return false;
+                const ks = value.as_str(&ev.o, kv);
+                if (!seen.contains(ks)) {
+                    if (keys.items.len >= SEMI_JOIN_PUSHDOWN_KEYS_MAX) return false;
+                    try seen.put(ev.arena, ks, {});
+                    try keys.append(ev.arena, kv);
+                }
+            }
+        } else {
+            const rows_v = value.raw_get_str(&ev.o, rhs_v.u.t, "rows");
+            const list_t = if (rows_v.kind == .table) rows_v.u.t else rhs_v.u.t;
+            const n = value.raw_len(&ev.o, list_t);
+            if (n > @as(i64, @intCast(SEMI_JOIN_PUSHDOWN_KEYS_MAX))) return false;
+            var ri: i64 = 1;
+            while (ri <= n) : (ri += 1) {
+                const item = value.raw_get(&ev.o, list_t, value.int_value(ri));
+                const kv = if (item.kind == .table)
+                    value.raw_get_str(&ev.o, item.u.t, rk)
+                else if (!has_explicit_rk)
+                    item
+                else
+                    return false;
+                if (kv.kind == .nil) continue;
+                if (kv.kind != .string) return false;
+                const ks = value.as_str(&ev.o, kv);
+                if (!seen.contains(ks)) {
+                    if (keys.items.len >= SEMI_JOIN_PUSHDOWN_KEYS_MAX) return false;
+                    try seen.put(ev.arena, ks, {});
+                    try keys.append(ev.arena, kv);
+                }
+            }
+        }
+
+        const existing_v = value.raw_get_str(&ev.o, fields, "where");
+        const where_t: TableId = if (existing_v.kind == .table)
+            existing_v.u.t
+        else if (existing_v.kind == .nil) blk: {
+            const nt = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try value.raw_set_str(&ev.o, ev.arena, fields, "where", value.table_value(nt));
+            break :blk nt;
+        } else return false;
+
+        const op_name: []const u8 = if (is_anti) "not_in" else "one_of";
+        const arr_t = try value.new_table(&ev.o, ev.arena, @intCast(keys.items.len), .array);
+        for (keys.items, 1..) |kv, idx| {
+            try value.raw_set(&ev.o, ev.arena, arr_t, value.int_value(@intCast(idx)), kv);
+        }
+        const op_tbl = try value.new_table(&ev.o, ev.arena, 1, .object);
+        try value.raw_set_str(&ev.o, ev.arena, op_tbl, op_name, value.table_value(arr_t));
+
+        const cur = value.raw_get(&ev.o, where_t, lk_v);
+        if (cur.kind == .nil) {
+            try value.raw_set(&ev.o, ev.arena, where_t, lk_v, value.table_value(op_tbl));
+            return true;
+        }
+        if (cur.kind == .table and value.raw_get_str(&ev.o, cur.u.t, op_name).kind == .nil) {
+            try value.raw_set_str(&ev.o, ev.arena, cur.u.t, op_name, value.table_value(arr_t));
+            return true;
+        }
+        return false;
     }
 
     fn exec_batch_chunk(
@@ -713,7 +835,8 @@ pub const Store = struct {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
                 if (!is_raw or has_post) {
-                    try note_fn(ev, decoded.u.t, target.source.fields_table, target.source.helper, has_post, is_raw);
+                    const warn_more = has_post and !target.explicit_limit;
+                    try note_fn(ev, decoded.u.t, target.source.fields_table, target.source.helper, warn_more, is_raw);
                 }
             }
         }
@@ -904,6 +1027,13 @@ pub const Store = struct {
                 .reject => {
                     if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
                         if (try try_push_where_table(ev, fields, step.args[0], true)) {
+                            ok = true;
+                        }
+                    }
+                },
+                .semi_join, .anti_join => {
+                    if (!has_limit and !has_agg and !has_select and !source_spec.is_grep and !source_spec.is_sql) {
+                        if (try self.try_push_semi_anti_join(ev, fields, step.args, step.method == .anti_join)) {
                             ok = true;
                         }
                     }
@@ -1108,6 +1238,7 @@ pub const Store = struct {
             .post_steps = steps[pushed..],
             .sink = rem_sink,
             .batchable = source_spec.is_repo_batchable,
+            .explicit_limit = explicit_limit,
         };
     }
 };

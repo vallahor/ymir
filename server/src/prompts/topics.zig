@@ -741,6 +741,15 @@ pub fn card(topic: Topic) Card {
             \\    return s
             \\  end)
             \\
+            \\  -- Token lookahead/skip/abort in :reduce (or match compound calls in re.find_all)
+            \\  local st = toks:reduce({ out = {}, skip = 0, bad = false }, function(s, t, i)
+            \\    if s.bad then return s end
+            \\    if s.skip > 0 then s.skip = s.skip - 1; return s end
+            \\    if t.fn and toks[i + 1] then s.out[#s.out + 1] = toks[i + 1].arg; s.skip = 1
+            \\    elseif t.val then s.out[#s.out + 1] = t.val else s.bad = true end
+            \\    return s
+            \\  end)
+            \\
             \\  -- Merge overlapping {a, b} ranges or collapse consecutive runs
             \\  local merged = ranges:sort_by("a"):reduce({}, function(acc, r)
             \\    local last = acc[#acc]
@@ -758,6 +767,13 @@ pub fn card(topic: Topic) Card {
             \\  return { unused = symbols{kind = "defs", path = p}:where{enclosing = "", kind = {ne = "test"}}
             \\    :anti_join(symbols{kind = "refs", path = "src"}:where{kind = {ne = "definition"}}, "name") }
             \\  local out = rows:where{ok = true}:pipe(normalize):pipe(summarize, 5)
+            \\
+            \\  -- Filter by target defs (captures re-exports/methods/builders), agg, & enrich in 1 call
+            \\  return { top = symbols{kind = "calls", path = "src"}:where{in_test = false}
+            \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
+            \\    :agg({"resolved_callee", "leaf"}, {calls = "count", files = "count_distinct(path)"}, "-calls")
+            \\    :take(20)
+            \\    :left_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}:agg("name", {def_path = "first(path)"}), "leaf", "name") }
             \\
             ,
         },

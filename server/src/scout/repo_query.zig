@@ -3449,6 +3449,8 @@ const CompiledWhere = struct {
         not_icontains,
         is_null,
         not_null,
+        in_str_set,
+        not_in_str_set,
     };
 
     const Clause = struct {
@@ -3457,13 +3459,14 @@ const CompiledWhere = struct {
         str: []const u8 = "",
         int: i64 = 0,
         boolean: bool = false,
+        str_set: ?*const std.hash_map.String(void) = null,
     };
 
     clauses: [MAX_CLAUSES]Clause = undefined,
     len: u8 = 0,
     needs_callee_parts: bool = false,
 
-    fn compile(entity: RepoEntity, where_val: ?JsonValue) ?CompiledWhere {
+    fn compile(arena: Allocator, entity: RepoEntity, where_val: ?JsonValue) Allocator.Error!?CompiledWhere {
         var out: CompiledWhere = .{};
         const wv = where_val orelse return out;
         if (wv != .object) return null;
@@ -3525,6 +3528,25 @@ const CompiledWhere = struct {
                                 const want_null = if (arg == .bool) arg.bool else true;
                                 break :blk .{ .slot = slot, .op = if (want_null) .is_null else .not_null };
                             },
+                            .in, .one_of, .any_of, .not_in => blk: {
+                                if (arg != .array) return null;
+                                for (arg.array.items) |item| {
+                                    if (item != .string) return null;
+                                }
+                                const set_ptr = try arena.create(std.hash_map.String(void));
+                                set_ptr.* = .empty;
+                                if (arg.array.items.len > 0) {
+                                    try set_ptr.ensureTotalCapacity(arena, @intCast(arg.array.items.len));
+                                    for (arg.array.items) |item| {
+                                        set_ptr.putAssumeCapacity(item.string, {});
+                                    }
+                                }
+                                break :blk .{
+                                    .slot = slot,
+                                    .op = if (wop == .not_in) .not_in_str_set else .in_str_set,
+                                    .str_set = set_ptr,
+                                };
+                            },
                             else => return null,
                         };
                         out.clauses[out.len] = clause;
@@ -3561,6 +3583,8 @@ const CompiledWhere = struct {
                 .not_icontains => c != .string or !contains_ci(c.string, cl.str),
                 .is_null => c == .null or (c == .string and c.string.len == 0),
                 .not_null => c != .null and (c != .string or c.string.len > 0),
+                .in_str_set => c == .string and cl.str_set.?.contains(c.string),
+                .not_in_str_set => c != .string or !cl.str_set.?.contains(c.string),
             };
             if (!ok) return false;
         }
@@ -4380,7 +4404,7 @@ fn scan_entity(
     const is_aggregate_query = obj.get("group") != null or obj.get("agg") != null;
     var gate: RowGate = .{
         .where = where_prefilter,
-        .compiled_where = CompiledWhere.compile(entity, where_prefilter),
+        .compiled_where = try CompiledWhere.compile(arena, entity, where_prefilter),
         .drop_immediately = is_aggregate_query,
         .stream_distinct = if (stream_distinct_opt != null) &stream_distinct_opt.? else null,
     };
@@ -5767,7 +5791,7 @@ fn extract_where_literals(
                     }
                 }
                 if (ops.get("one_of") orelse ops.get("in") orelse ops.get("any_of")) |lv| {
-                    if (lv == .array and lv.array.items.len > 0) {
+                    if (lv == .array and lv.array.items.len > 0 and lv.array.items.len <= 32) {
                         var group: std.ArrayList([]const u8) = .empty;
                         var valid = true;
                         for (lv.array.items) |item| {
@@ -5816,7 +5840,7 @@ fn extract_exact_column_filter(
                 }
             }
             const list_v = ops.get("one_of") orelse ops.get("in") orelse return &.{};
-            if (list_v != .array or list_v.array.items.len == 0) return &.{};
+            if (list_v != .array or list_v.array.items.len == 0 or list_v.array.items.len > 64) return &.{};
             var list: std.ArrayList([]const u8) = .empty;
             for (list_v.array.items) |item| {
                 if (item != .string or item.string.len == 0) return &.{};
