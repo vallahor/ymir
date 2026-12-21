@@ -697,6 +697,8 @@ child_shutdown: bool = false,
 turn_active: bool = false,
 turn_terminal_emitted: bool = false,
 turn_saw_output: bool = false,
+/// The driver already continued this prompt after a dropped connection.
+transport_continued: bool = false,
 runner_message_open: bool = false,
 /// Monotonic deadline (ns) for an in-flight ACP browser sign-in wait.
 auth_wait_deadline_ns: ?u64 = null,
@@ -1310,6 +1312,7 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
         self.turn_terminal_emitted = false;
         self.turn_saw_output = false;
         self.turn_usage_reported = false;
+        self.transport_continued = false;
         self.recorded_in_turn_calls = 0;
         self.read_only_streak = 0;
         self.pending_read_streak_nudge = 0;
@@ -2325,6 +2328,15 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                                         "Antigravity turn ended silently ({s})",
                                         .{agy_abort_reason_label(reason)},
                                     ) catch "Antigravity turn ended silently";
+                                    if (reason == .transport_error and
+                                        self.turn_saw_output and
+                                        !self.transport_continued and
+                                        !self.stop_flag.load(.acquire))
+                                    {
+                                        try self.continue_after_drop_locked();
+                                        emitted = true;
+                                        continue;
+                                    }
                                     if (!self.turn_saw_output) {
                                         try self.push_failure_locked(msg);
                                         emitted = true;
@@ -2368,7 +2380,29 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
     }
     return emitted;
 }
-
+/// Asks the same session to go on after a dropped connection cut a turn that had output. One time
+/// per prompt: a second drop ends the turn with the warning.
+fn continue_after_drop_locked(self: *BackendDriver) Allocator.Error!void {
+    self.transport_continued = true;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    errdefer arena_state.deinit();
+    const note = try arena_state.allocator().dupe(u8, TRANSPORT_CONTINUE_NOTE);
+    var blocks_arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer blocks_arena.deinit();
+    const blocks = try input_to_blocks(blocks_arena.allocator(), .{
+        .text = TRANSPORT_CONTINUE_PROMPT,
+    });
+    try self.outputs.ensureUnusedCapacity(self.gpa, 1);
+    self.prompt_seq += 1;
+    var id_buf: [32]u8 = undefined;
+    const pid = std.fmt.bufPrint(&id_buf, "p-{d}", .{self.prompt_seq}) catch "p";
+    try self.session.prompt(pid, blocks);
+    self.turn_active = true;
+    self.outputs.appendAssumeCapacity(.{
+        .arena = arena_state,
+        .output = .{ .note = .{ .level = .warning, .text = note } },
+    });
+}
 fn valid_reported_cost(cost: f64) ?f64 {
     if (std.math.isFinite(cost) and cost > 0) return cost;
     return null;
@@ -4009,6 +4043,10 @@ fn record_tool_result_log_locked(
 }
 
 const AGY_LOG_TAIL_BYTES: usize = 4096;
+const TRANSPORT_CONTINUE_NOTE = "Antigravity turn cut by a network transport error; " ++
+    "continuing it once";
+const TRANSPORT_CONTINUE_PROMPT = "The connection dropped in the middle of your last turn. " ++
+    "Continue from where you stopped; do not repeat work that is done.";
 const AGY_LOG_DIAG_MAX_BYTES: usize = 240;
 
 fn agy_abort_reason_label(reason: backend.agy_db.AbortReason) []const u8 {
@@ -4242,11 +4280,13 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
     const testing = std.testing;
     const sqlite = @import("../store/sqlite.zig");
     const StubChild = struct {
-        dummy: u8 = 0,
+        prompts: u32 = 0,
         fn start(_: *anyopaque, _: Session.ChildStartOptions) Session.ChildStartResult {
             return .ok;
         }
-        fn write_line(_: *anyopaque, _: []const u8) bool {
+        fn write_line(ctx: *anyopaque, line: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, line, "\"session/prompt\"") != null) self.prompts += 1;
             return true;
         }
         fn stop(_: *anyopaque) void {}
@@ -4268,6 +4308,7 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
         expect_failure: bool,
         expect_warning_note: bool,
         expect_reason: ?[]const u8,
+        expect_prompts: u32 = 1,
     };
     const cases = [_]Case{
         // 1. Verified plannerFinal -> .done (no warning, no failure).
@@ -4308,6 +4349,21 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
             .expect_warning_note = false,
             .expect_reason = "network transport error (retryable)",
         },
+        // 2c. Transport drop after partial output -> the turn continues one time; a second drop
+        // ends it with the warning.
+        .{
+            .sid = "sid-transport-partial",
+            .db_sql =
+            \\CREATE TABLE steps (id INTEGER PRIMARY KEY, step_type INTEGER, data BLOB);
+            \\INSERT INTO steps (step_type, data)
+            \\VALUES (17, CAST('API error: stream reading error: unexpected EOF' AS BLOB));
+            ,
+            .send_text = true,
+            .expect_failure = false,
+            .expect_warning_note = true,
+            .expect_reason = "network transport error",
+            .expect_prompts = 2,
+        },
         // 3. Silent planner_aborted with partial output -> warning .note + .done.
         .{
             .sid = "sid-aborted-partial",
@@ -4332,6 +4388,7 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
     };
 
     for (cases) |tc| {
+        stub.prompts = 0;
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
 
@@ -4393,7 +4450,18 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
         try drv.feed_line(
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}",
         );
-
+        if (tc.expect_prompts == 2) {
+            try testing.expectEqual(2, stub.prompts);
+            try testing.expect(drv.turn_active);
+            try drv.feed_line(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+                    "\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+                    "\"content\":{\"type\":\"text\",\"text\":\"more\"}}}}",
+            );
+            try drv.feed_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}",
+            );
+        }
         var saw_done = false;
         var saw_failure = false;
         var saw_warning_note = false;
@@ -4426,6 +4494,7 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
             try testing.expect(saw_done);
         }
         try testing.expectEqual(tc.expect_warning_note, saw_warning_note);
+        try testing.expectEqual(tc.expect_prompts, stub.prompts);
     }
 }
 
