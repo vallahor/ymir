@@ -3839,11 +3839,11 @@ fn lazy_exec_grep(
 fn table_method(ev: *Eval, tbl: TableId, k: Value) LuaFailure!Value {
     if (k.kind != .string) return NIL;
     const name = value.as_str(&ev.o, k);
+    if (lazy_store_of(ev)) |store| {
+        const lm = try store.lookup_lazy_method(ev, tbl, name);
+        if (lm.kind != .nil) return lm;
+    }
     if (eval.is_lazy_table(ev, tbl)) {
-        if (lazy_store_of(ev)) |store| {
-            const lm = try store.lookup_lazy_method(ev, tbl, name);
-            if (lm.kind != .nil) return lm;
-        }
         try eval.force_if_lazy(ev, tbl);
     }
     const fn_val = list_method(ev, name) orelse return NIL;
@@ -15981,6 +15981,7 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
         path,
         glob,
         regex,
+        icase,
         extract,
         multiline,
         kinds,

@@ -877,7 +877,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "- Collection query: return { big = files{") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "- ORM query (shared lazy defs + dir agg):") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Waits (never poll;") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
     try testing.expect(std.mem.find(u8, main_desc, "re.find_all(s,pat,flags?)->list") != null);
@@ -981,7 +981,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         ":agg(group?=",
         "ok iff exit==0, no throw",
         "jobs: help{load=\"waits\"}",
-        "{path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?}",
+        "{path,dir,name,mtime,lang?,lines?,bytes?,ext?,kind?,depth?}",
         "[\"in\"]={...}",
         "`return { k = v, ... }` (nil omitted",
         "Lua 5.4 over bare Ymir globals",
@@ -1045,7 +1045,7 @@ test "codemode description: error forms, result states and the cuts of their rec
             });
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
-            try testing.expect(std.mem.find(u8, desc, "- Collection query:") != null);
+            try testing.expect(std.mem.find(u8, desc, "- ORM query (shared lazy defs + dir agg):") != null);
         }
     }
 
@@ -1143,10 +1143,13 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, "collect_distinct(line)") != null);
     try testing.expect(std.mem.find(u8, both, "icase=true case-insensitive") != null);
     try testing.expect(std.mem.find(u8, both, "push down before :agg/:count") != null);
-    try testing.expect(std.mem.find(u8, both, "NEVER bind a large Collection to local") != null);
+    try testing.expect(std.mem.find(u8, both, "Lazy & reusable:") != null);
+    try testing.expect(std.mem.find(u8, both, ":where_any{") != null);
+    try testing.expect(std.mem.find(u8, both, ":extend{") != null);
+    try testing.expect(std.mem.find(u8, both, "within=\"7d\"") != null);
     try testing.expect(std.mem.find(u8, both, "left wins on collision") != null);
     try testing.expect(std.mem.find(u8, both, "batch same-file edits in edits={}") != null);
-    try testing.expect(std.mem.find(u8, both, "keep lazy Collections inline in return {...}") != null);
+    try testing.expect(std.mem.find(u8, both, "shared scan & source cache") != null);
     try testing.expect(std.mem.find(u8, both, ":slice(first, last?)->str (lines, not list; :sub for chars)") != null);
     try testing.expect(std.mem.find(u8, both, "use .rows[1] or :first(), never xs[1]") != null);
     try testing.expect(std.mem.find(u8, both, "no extract/lookaround/(?<k>)") != null);

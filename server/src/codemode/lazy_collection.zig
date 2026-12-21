@@ -22,6 +22,7 @@ const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
 const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
+const os_date = @import("../lua/support/os_date.zig");
 const helpers = @import("helpers.zig");
 const data_helpers = @import("data_helpers.zig");
 const unified_grep = @import("unified_grep.zig");
@@ -94,10 +95,12 @@ pub const PlanState = enum(u8) {
 
 pub const ChainMethod = enum {
     where,
+    where_any,
     filter,
     reject,
     select,
     pick,
+    extend,
     map,
     flat_map,
     sort_by,
@@ -120,6 +123,8 @@ pub const ChainMethod = enum {
     left_join,
     semi_join,
     anti_join,
+    concat,
+    @"union",
     enumerate,
 };
 
@@ -183,6 +188,7 @@ const SinkSpec = struct {
 
 const CompiledTarget = struct {
     plan_id: u32, // 1-based; 0 for ephemeral sink target
+    root_id: u32 = 0, // 1-based PlanId of root source
     target_table: TableId, // .none for ephemeral sink target
     source: SourceSpec,
     args_json: []const u8,
@@ -203,11 +209,22 @@ pub const Store = struct {
         rows_t: TableId,
         complete: bool,
     };
+    const CachedGrep = struct {
+        val: Value,
+        agg_scan: bool,
+    };
+    const CachedExec = struct {
+        decoded: Value,
+        text: []const u8,
+    };
 
     plans: std.ArrayList(Plan) = .empty,
     chain_fns: [std.enums.values(ChainMethod).len]Value = @splat(NIL),
     sink_fns: [std.enums.values(SinkMethod).len]Value = @splat(NIL),
     distinct_key_cache: std.hash_map.String(CachedDistinct) = .empty,
+    grep_source_cache: std.hash_map.Auto(u32, CachedGrep) = .empty,
+    sql_result_cache: std.hash_map.String(CachedExec) = .empty,
+    partial_plans: std.hash_map.Auto(TableId, u32) = .empty,
     callbacks: ?Callbacks = null,
     pub fn can_add(self: *const Store) bool {
         return self.plans.items.len < MAX_PLANS;
@@ -313,11 +330,13 @@ pub const Store = struct {
     }
 
     pub fn lookup_lazy_method(self: *Store, ev: *Eval, tbl: TableId, name: []const u8) LuaFailure!Value {
-        const plan_id = ev.o.tables.items(.lazy_plan)[@backingInt(tbl)];
-        if (plan_id == 0) return NIL;
-        const plan = self.get(plan_id) orelse return NIL;
-        if (plan.state != .pending) return NIL;
-
+        var plan_id = ev.o.tables.items(.lazy_plan)[@backingInt(tbl)];
+        if (plan_id == 0) {
+            plan_id = self.partial_plans.get(tbl) orelse return NIL;
+        } else {
+            const plan = self.get(plan_id) orelse return NIL;
+            if (plan.state != .pending) return NIL;
+        }
         if (std.meta.stringToEnum(ChainMethod, name)) |cm| {
             if (!self.can_add()) return NIL;
             const idx = @backingInt(cm);
@@ -425,7 +444,7 @@ pub const Store = struct {
         if (p.state != .pending) return;
         try added.put(ev.arena, pid, {});
 
-        // Collect pending lazy RHS plans of `:left_join` / `:join_by` BEFORE this LHS plan
+        // Collect pending lazy RHS plans of joins and set combinators BEFORE this LHS plan
         // so they execute in the same shared batch and are materialized before `run_post_step`.
         var cur_id = pid;
         var steps_walked: u32 = 0;
@@ -434,9 +453,13 @@ pub const Store = struct {
             switch (cur.kind) {
                 .source => break,
                 .chain => |ch| {
-                    if ((ch.method == .left_join or ch.method == .join_by) and
-                        ch.args.len >= 1 and ch.args[0].kind == .table)
-                    {
+                    const has_rhs_table = ch.args.len >= 1 and ch.args[0].kind == .table;
+                    const collect_rhs = switch (ch.method) {
+                        .left_join, .join_by, .concat, .@"union" => has_rhs_table,
+                        .semi_join, .anti_join => has_rhs_table and !self.is_pushable_distinct_rhs(ev, ch.args[0].u.t),
+                        else => false,
+                    };
+                    if (collect_rhs) {
                         const rhs_pid = ev.o.tables.items(.lazy_plan)[@backingInt(ch.args[0].u.t)];
                         if (rhs_pid != 0) {
                             try self.append_plan_with_join_deps(ev, rhs_pid, depth + 1, added, out);
@@ -447,6 +470,28 @@ pub const Store = struct {
             }
         }
         try out.append(ev.arena, pid);
+    }
+
+    fn is_pushable_distinct_rhs(self: *Store, ev: *const Eval, rhs_tbl: TableId) bool {
+        const rhs_pid = ev.o.tables.items(.lazy_plan)[@backingInt(rhs_tbl)];
+        if (rhs_pid == 0) return false;
+        var cur_id = rhs_pid;
+        var hops: u32 = 0;
+        while (hops < MAX_CHAIN_DEPTH) : (hops += 1) {
+            const p = self.get(cur_id) orelse return false;
+            if (p.state != .pending) return false;
+            switch (p.kind) {
+                .source => |s| return !s.is_grep and !s.is_sql and (s.helper == .files or s.helper == .symbols) and !s.had_explicit_limit,
+                .chain => |c| {
+                    switch (c.method) {
+                        .where, .filter, .reject, .select, .sort_by => {},
+                        else => return false,
+                    }
+                    cur_id = c.parent_id;
+                },
+            }
+        }
+        return false;
     }
 
     fn materialize_plan_ids(
@@ -512,6 +557,30 @@ pub const Store = struct {
             }
         } else if (batch_indices.items.len == 1) {
             try self.exec_single_target(ev, cbs, &targets.items[batch_indices.items[0]]);
+        }
+
+        // If multiple targets share a grep root_id (e.g. `local g = grep{}; g:where{}; g:agg{}`),
+        // promote the shared grep scan to full (`grep_agg_scan = true`) so the first execution
+        // populates `grep_source_cache` with complete rows for every branch.
+        if (single_indices.items.len >= 2) {
+            var root_counts: std.hash_map.Auto(u32, u32) = .empty;
+            var root_needs_agg: std.hash_map.Auto(u32, bool) = .empty;
+            for (single_indices.items) |idx| {
+                const t = &targets.items[idx];
+                if (!t.source.is_grep or t.root_id == 0) continue;
+                const gop = try root_counts.getOrPut(ev.arena, t.root_id);
+                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+                if (t.grep_agg_scan) try root_needs_agg.put(ev.arena, t.root_id, true);
+            }
+            for (single_indices.items) |idx| {
+                const t = &targets.items[idx];
+                if (!t.source.is_grep or t.root_id == 0) continue;
+                const cnt = root_counts.get(t.root_id) orelse 0;
+                if (cnt >= 2 or (root_needs_agg.get(t.root_id) orelse false)) {
+                    t.grep_agg_scan = true;
+                    t.grep_limit = null;
+                }
+            }
         }
 
         for (single_indices.items) |idx| {
@@ -753,6 +822,11 @@ pub const Store = struct {
                 try value.raw_set(&ev.o, ev.arena, out, e.k, e.v);
             }
         }
+        const si = @backingInt(src.u.t);
+        const oi = @backingInt(out);
+        ev.o.tables.items(.meta)[oi] = ev.o.tables.items(.meta)[si];
+        ev.o.tables.items(.result)[oi] = ev.o.tables.items(.result)[si];
+        ev.o.tables.items(.text_key)[oi] = ev.o.tables.items(.text_key)[si];
         return value.table_value(out);
     }
 
@@ -859,12 +933,36 @@ pub const Store = struct {
     ) LuaFailure!void {
         if (target.source.is_grep) {
             const grep_fn = cbs.exec_grep orelse return eval.throw(ev, "grep: executor unavailable");
+            if (target.root_id != 0 and target.grep_limit == null) {
+                if (self.grep_source_cache.get(target.root_id)) |cached| {
+                    if (cached.agg_scan or !target.grep_agg_scan) {
+                        const copy = try clone_decoded_result(ev, cached.val);
+                        try self.finish_grep_target(ev, target, copy);
+                        return;
+                    }
+                }
+            }
             const grep_val = grep_fn(ev, target.source.fields_table, target.grep_agg_scan, target.grep_limit) catch |err| {
                 self.mark_done(ev, target.plan_id, target.target_table);
                 return err;
             };
+            if (target.root_id != 0 and target.grep_limit == null) {
+                const keep = try clone_decoded_result(ev, grep_val);
+                try self.grep_source_cache.put(ev.arena, target.root_id, .{
+                    .val = keep,
+                    .agg_scan = target.grep_agg_scan,
+                });
+            }
             try self.finish_grep_target(ev, target, grep_val);
             return;
+        }
+        const is_db = target.source.is_sql or target.source.helper == .db;
+        if (is_db and target.args_json.len > 0) {
+            if (self.sql_result_cache.get(target.args_json)) |cached| {
+                const copy = try clone_decoded_result(ev, cached.decoded);
+                try self.finish_target(ev, cbs, target, copy, cached.text);
+                return;
+            }
         }
         const res = try cbs.exec(ev, target.source.helper, target.args_json);
         if (res.failed) {
@@ -877,6 +975,13 @@ pub const Store = struct {
             defer ev.json_text_max_mib = prev_mib;
             break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
+        if (is_db and target.args_json.len > 0) {
+            const keep = try clone_decoded_result(ev, decoded);
+            try self.sql_result_cache.put(ev.arena, target.args_json, .{
+                .decoded = keep,
+                .text = res.text,
+            });
+        }
         try self.finish_target(ev, cbs, target, decoded, res.text);
     }
 
@@ -922,7 +1027,11 @@ pub const Store = struct {
             return;
         }
         if (cur.kind == .table) {
+            const is_more = value.truthy(value.raw_get_str(&ev.o, cur.u.t, "more"));
             swap_table_into(ev, target.target_table, cur.u.t);
+            if (is_more and target.plan_id != 0) {
+                try self.partial_plans.put(ev.arena, target.target_table, target.plan_id);
+            }
         } else {
             ev.o.tables.items(.lazy_plan)[@backingInt(target.target_table)] = 0;
         }
@@ -1022,7 +1131,11 @@ pub const Store = struct {
         // Swap materialized result into the lazy TableId in-place.
         if (target.target_table != .none) {
             if (cur.kind == .table) {
+                const is_more = value.truthy(value.raw_get_str(&ev.o, cur.u.t, "more"));
                 swap_table_into(ev, target.target_table, cur.u.t);
+                if (is_more and target.plan_id != 0) {
+                    try self.partial_plans.put(ev.arena, target.target_table, target.plan_id);
+                }
             } else {
                 ev.o.tables.items(.lazy_plan)[@backingInt(target.target_table)] = 0;
             }
@@ -1075,7 +1188,27 @@ pub const Store = struct {
                     else => all_refining = false,
                 }
                 switch (step.method) {
-                    .agg, .top, .count_by, .where, .filter, .reject, .sort_by, .drop, .group_by, .uniq => {
+                    .agg,
+                    .top,
+                    .count_by,
+                    .where,
+                    .where_any,
+                    .filter,
+                    .reject,
+                    .extend,
+                    .map,
+                    .flat_map,
+                    .sort_by,
+                    .drop,
+                    .group_by,
+                    .uniq,
+                    .join_by,
+                    .left_join,
+                    .semi_join,
+                    .anti_join,
+                    .concat,
+                    .@"union",
+                    => {
                         grep_agg_scan = true;
                     },
                     else => {},
@@ -1099,8 +1232,10 @@ pub const Store = struct {
                 p.table_id
             else
                 .none;
+            const root_id_val: u32 = if (self.get(plan_id)) |p| p.root_id else 0;
             return .{
                 .plan_id = if (sink != null) 0 else plan_id,
+                .root_id = root_id_val,
                 .target_table = target_tbl,
                 .source = source_spec,
                 .args_json = "",
@@ -1238,7 +1373,8 @@ pub const Store = struct {
                 },
                 .agg => {
                     if (!has_limit and !has_agg and step.args.len >= 1) {
-                        if (try try_push_agg(ev, fields, step.args)) {
+                        const is_db_src = source_spec.is_sql or source_spec.helper == .db;
+                        if (try try_push_agg(ev, fields, step.args, is_db_src)) {
                             try value.raw_set_str(&ev.o, ev.arena, fields, "select", NIL);
                             has_agg = true;
                             adapt = .agg_rows;
@@ -1348,9 +1484,14 @@ pub const Store = struct {
             }
         }
 
+        const has_lua_post = (pushed < steps.len) or (rem_sink != null);
+        const is_db_src = source_spec.is_sql or source_spec.helper == .db;
         if (!explicit_limit) {
-            const row_cap: i64 = if (has_agg) LUA_AGG_ROWS_MAX else unified_grep.LUA_DEFAULT_ROWS;
+            const row_cap: i64 = if (has_agg or has_lua_post) LUA_AGG_ROWS_MAX else unified_grep.LUA_DEFAULT_ROWS;
             try value.raw_set_str(&ev.o, ev.arena, fields, "_rows_limit", value.int_value(row_cap));
+            if (is_db_src and has_lua_post and value.raw_get_str(&ev.o, fields, "limit").kind == .nil) {
+                try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(LUA_AGG_ROWS_MAX));
+            }
         }
 
         if (source_spec.helper == .symbols) {
@@ -1366,9 +1507,11 @@ pub const Store = struct {
             p.table_id
         else
             .none;
+        const root_id_val: u32 = if (self.get(plan_id)) |p| p.root_id else 0;
 
         return .{
             .plan_id = if (sink != null) 0 else plan_id,
+            .root_id = root_id_val,
             .target_table = target_tbl,
             .source = source_spec,
             .args_json = encoded,
@@ -1386,13 +1529,16 @@ fn lua_lazy_chain(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     const store: *Store = @ptrCast(@alignCast(ev.o.natives.items(.state)[ni].?));
     const method: ChainMethod = @fromBackingInt(@intCast(@as(usize, @intCast(ev.o.natives.items(.vals)[ni][0].u.i))));
     const recv = lib.arg(args, 0);
-    if (recv.kind != .table or !eval.is_lazy_table(ev, recv.u.t) or !store.can_add()) {
+    const parent_id: u32 = if (recv.kind == .table) blk: {
+        const direct = ev.o.tables.items(.lazy_plan)[@backingInt(recv.u.t)];
+        break :blk if (direct != 0) direct else (store.partial_plans.get(recv.u.t) orelse 0);
+    } else 0;
+    if (parent_id == 0 or !store.can_add()) {
         // Fallback to eager helper if called on non-lazy table.
         const eager = value.raw_get_str(&ev.o, ev.globals, @tagName(method));
         if (eager.kind == .function) return eval.call_value(ev, eager, args);
         return lib.ret1(ev, NIL);
     }
-    const parent_id = ev.o.tables.items(.lazy_plan)[@backingInt(recv.u.t)];
     const parent = store.get(parent_id) orelse return lib.ret1(ev, NIL);
     const root_id = parent.root_id;
     parent.out_degree += 1;
@@ -1422,12 +1568,15 @@ fn lua_lazy_sink(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const store: *Store = @ptrCast(@alignCast(ev.o.natives.items(.state)[ni].?));
     const method: SinkMethod = @fromBackingInt(@intCast(@as(usize, @intCast(ev.o.natives.items(.vals)[ni][0].u.i))));
     const recv = lib.arg(args, 0);
-    if (recv.kind != .table or !eval.is_lazy_table(ev, recv.u.t)) {
+    const parent_id: u32 = if (recv.kind == .table) blk: {
+        const direct = ev.o.tables.items(.lazy_plan)[@backingInt(recv.u.t)];
+        break :blk if (direct != 0) direct else (store.partial_plans.get(recv.u.t) orelse 0);
+    } else 0;
+    if (parent_id == 0) {
         const eager = value.raw_get_str(&ev.o, ev.globals, @tagName(method));
         if (eager.kind == .function) return eval.call_value(ev, eager, args);
         return lib.ret1(ev, NIL);
     }
-    const parent_id = ev.o.tables.items(.lazy_plan)[@backingInt(recv.u.t)];
     _ = store.get(parent_id) orelse return lib.ret1(ev, NIL);
     const rest = if (args.len > 1) try ev.arena.dupe(Value, args[1..]) else &.{};
 
@@ -1518,6 +1667,7 @@ fn is_pushable_where_op(name: []const u8) bool {
         ge,
         gte,
         between,
+        within,
         null,
         in,
         one_of,
@@ -1731,6 +1881,12 @@ fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool)
                 const op_name = value.as_str(&ev.o, oe.k);
                 if (std.mem.eql(u8, op_name, "ne")) {
                     try value.raw_set(&ev.o, ev.arena, norm_t, e.k, oe.v);
+                } else if (std.mem.eql(u8, op_name, "within")) {
+                    if (oe.v.kind != .string) return false;
+                    const secs = data_helpers.parse_within_seconds(value.as_str(&ev.o, oe.v)) orelse return false;
+                    const op_tbl = try value.new_table(&ev.o, ev.arena, 1, .object);
+                    try value.raw_set_str(&ev.o, ev.arena, op_tbl, "lt", value.int_value(os_date.now() - secs));
+                    try value.raw_set(&ev.o, ev.arena, norm_t, e.k, value.table_value(op_tbl));
                 } else {
                     const neg_name = negated_where_op(op_name) orelse return false;
                     const op_tbl = try value.new_table(&ev.o, ev.arena, 1, .object);
@@ -1750,7 +1906,24 @@ fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool)
         } else {
             const copy_v = if (e.v.kind == .table) blk: {
                 const sub = try value.new_table(&ev.o, ev.arena, 0, .none);
-                try deep_copy_into(ev, sub, e.v.u.t, 0);
+                var ok_k = NIL;
+                for (0..32) |_| {
+                    const oe = value.table_next(&ev.o, e.v.u.t, ok_k) orelse break;
+                    if (oe.k.kind == .nil) break;
+                    ok_k = oe.k;
+                    if (oe.k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, oe.k), "within")) {
+                        if (oe.v.kind != .string) return false;
+                        const secs = data_helpers.parse_within_seconds(value.as_str(&ev.o, oe.v)) orelse return false;
+                        try value.raw_set_str(&ev.o, ev.arena, sub, "ge", value.int_value(os_date.now() - secs));
+                    } else {
+                        const ov = if (oe.v.kind == .table) blk2: {
+                            const sub2 = try value.new_table(&ev.o, ev.arena, 0, .none);
+                            try deep_copy_into(ev, sub2, oe.v.u.t, 0);
+                            break :blk2 value.table_value(sub2);
+                        } else oe.v;
+                        try value.raw_set(&ev.o, ev.arena, sub, oe.k, ov);
+                    }
+                }
                 break :blk value.table_value(sub);
             } else e.v;
             try value.raw_set(&ev.o, ev.arena, norm_t, e.k, copy_v);
@@ -2046,7 +2219,7 @@ fn wrap_sql_rows_as_collection(
     return value.table_value(out);
 }
 
-fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId) bool {
+fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId, is_sql: bool) bool {
     var count: usize = 0;
     var k = NIL;
     for (0..32) |_| {
@@ -2065,6 +2238,12 @@ fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId) bool {
         const col_s = std.mem.trim(u8, expr[open_p + 1 .. expr.len - 1], " \t");
         const PushAgg = enum { count, count_if, count_distinct, sum, avg, min, max, first };
         const push_op = std.meta.stringToEnum(PushAgg, op_s) orelse return false;
+        if (is_sql) {
+            switch (push_op) {
+                .count, .sum, .avg, .min, .max => {},
+                .count_if, .count_distinct, .first => return false,
+            }
+        }
         if (push_op == .count_if) {
             const parsed = data_helpers.parse_count_if_expr(col_s) orelse return false;
             if (parsed.field.len == 0 or std.mem.findScalar(u8, parsed.field, '.') != null) return false;
@@ -2076,7 +2255,7 @@ fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId) bool {
     return count > 0;
 }
 
-fn try_push_agg(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!bool {
+fn try_push_agg(ev: *Eval, fields: TableId, args: []const Value, is_sql: bool) LuaFailure!bool {
     const a0 = if (args.len > 0) args[0] else NIL;
     const a1 = if (args.len > 1) args[1] else NIL;
     const multi_group = a0.kind == .table and a1.kind == .table;
@@ -2086,8 +2265,7 @@ fn try_push_agg(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!bool
     const order_v = if (ungrouped) a1 else (if (args.len > 2) args[2] else NIL);
 
     if (spec_v.kind != .table) return false;
-    if (!is_pushable_agg_spec(ev, spec_v.u.t)) return false;
-
+    if (!is_pushable_agg_spec(ev, spec_v.u.t, is_sql)) return false;
     if (group_v.kind == .string) {
         const gs = value.as_str(&ev.o, group_v);
         if (gs.len == 0 or std.mem.findScalar(u8, gs, '.') != null) return false;

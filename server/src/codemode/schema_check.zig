@@ -68,6 +68,25 @@ const FILES_COLS = [_]ColDef{
     .{ .name = "depth", .ty = .int },
     .{ .name = "target", .ty = .str },
     .{ .name = "name", .ty = .str },
+    .{ .name = "dir", .ty = .str },
+};
+
+const PROCS_COLS = [_]ColDef{
+    .{ .name = "pid", .ty = .int },
+    .{ .name = "ppid", .ty = .int },
+    .{ .name = "pgid", .ty = .int },
+    .{ .name = "state", .ty = .str },
+    .{ .name = "etime", .ty = .str },
+    .{ .name = "name", .ty = .str },
+    .{ .name = "cmd", .ty = .str },
+    .{ .name = "job", .ty = .str },
+    .{ .name = "owned", .ty = .bool },
+    .{ .name = "rss_kb", .ty = .int },
+};
+
+const ENUMERATE_COLS = [_]ColDef{
+    .{ .name = "index", .ty = .int },
+    .{ .name = "value", .ty = .any },
 };
 
 const DEFS_COLS = [_]ColDef{
@@ -279,6 +298,18 @@ const Checker = struct {
             } else {
                 base = .{ .closed = &GREP_COLS };
             }
+        } else if (std.mem.eql(u8, name, "procs")) {
+            base = .{ .closed = &PROCS_COLS };
+        } else if (std.mem.eql(u8, name, "db")) {
+            if (arg0 != 0) {
+                if (self.table_field(arg0, "from")) |fv| {
+                    if (self.literal_str(fv)) |fs| {
+                        if (std.mem.eql(u8, fs, "procs")) {
+                            base = .{ .closed = &PROCS_COLS };
+                        } else return .unknown;
+                    } else return .unknown;
+                } else return .unknown;
+            } else return .unknown;
         } else {
             return .unknown;
         }
@@ -351,6 +382,11 @@ const Checker = struct {
             reverse,
             compact,
             entries,
+            enumerate,
+            where_any,
+            extend,
+            concat,
+            @"union",
             join_by,
             left_join,
             semi_join,
@@ -367,6 +403,76 @@ const Checker = struct {
                     .where, .filter, .reject => recv_schema,
                     else => .unknown,
                 };
+            },
+            .where_any => {
+                if (args.len >= 1 and do_report) {
+                    const pcur = self.strip_paren(args[0]);
+                    if (pcur != 0 and self.tree.full(pcur).kind == .table) {
+                        const pvals = self.tree.span_ids(self.tree.full(pcur).list);
+                        for (pvals) |pv| {
+                            try self.check_predicate(recv_schema, pv, mname, node.line);
+                        }
+                    }
+                }
+                return recv_schema;
+            },
+            .extend => {
+                if (args.len == 0) return recv_schema;
+                const ecur = self.strip_paren(args[0]);
+                if (ecur == 0) return recv_schema;
+                const en = self.tree.full(ecur);
+                if (en.kind != .table) return .unknown;
+                const base_cols = switch (recv_schema) {
+                    .closed, .open => |c| c,
+                    else => return .unknown,
+                };
+                var out: std.ArrayList(ColDef) = .empty;
+                try out.appendSlice(self.arena, base_cols);
+                const vals = self.tree.span_ids(en.list);
+                const keys = self.tree.span_ids(en.list2);
+                for (vals, keys) |vid, kid| {
+                    if (kid == 0) continue;
+                    const cname = self.literal_str(kid) orelse continue;
+                    const vn = self.tree.full(self.strip_paren(vid));
+                    const cty: ColType = switch (vn.kind) {
+                        .string => .str,
+                        .int, .float => .int,
+                        .true, .false => .bool,
+                        else => .any,
+                    };
+                    var replaced = false;
+                    for (out.items) |*existing| {
+                        if (std.mem.eql(u8, existing.name, cname)) {
+                            existing.ty = cty;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced and out.items.len < COLS_MAX) {
+                        try out.append(self.arena, .{ .name = cname, .ty = cty });
+                    }
+                }
+                return switch (recv_schema) {
+                    .closed => .{ .closed = out.items },
+                    .open => .{ .open = out.items },
+                    else => .unknown,
+                };
+            },
+            .concat, .@"union" => {
+                if (args.len == 0) return recv_schema;
+                const rhs_schema = try self.infer(args[0], depth + 1);
+                if (recv_schema == .unknown) return rhs_schema;
+                if (rhs_schema == .unknown) return recv_schema;
+                const lc = recv_schema.closed_cols() orelse return recv_schema;
+                const rc = rhs_schema.closed_cols() orelse return recv_schema;
+                var merged: std.ArrayList(ColDef) = .empty;
+                try merged.appendSlice(self.arena, lc);
+                for (rc) |c| {
+                    if (recv_schema.find_col(c.name) == null and merged.items.len < COLS_MAX) {
+                        try merged.append(self.arena, c);
+                    }
+                }
+                return .{ .closed = merged.items };
             },
             .sort_by => {
                 if (args.len >= 1 and do_report) {
@@ -479,6 +585,7 @@ const Checker = struct {
             },
             .take, .drop, .reverse, .compact => return recv_schema,
             .entries => return .{ .closed = &ENTRIES_COLS },
+            .enumerate => return .{ .closed = &ENUMERATE_COLS },
             .join_by, .left_join, .semi_join, .anti_join => {
                 if (args.len < 2) return .unknown;
                 const rhs_schema = try self.infer(args[0], depth + 1);
@@ -518,7 +625,8 @@ const Checker = struct {
     ) Allocator.Error!RowSchema {
         var out: std.ArrayList(ColDef) = .empty;
         if (grp_id != 0) {
-            const gn = self.tree.full(self.strip_paren(grp_id));
+            const gcur = self.strip_paren(grp_id);
+            const gn = self.tree.full(gcur);
             if (gn.kind == .function) {
                 try out.append(self.arena, .{ .name = "key", .ty = .any });
             } else if (try self.literal_str_list(grp_id)) |gcols| {
@@ -529,6 +637,15 @@ const Checker = struct {
                         base.find_col(gc);
                     try out.append(self.arena, .{ .name = gc, .ty = if (cdef) |c| c.ty else .any });
                 }
+            } else if (gn.kind == .table) {
+                // Support `{alias = fn}` named function group.
+                const gkeys = self.tree.span_ids(gn.list2);
+                const gvals = self.tree.span_ids(gn.list);
+                if (gkeys.len == 1 and gvals.len == 1 and gkeys[0] != 0) {
+                    if (self.literal_str(gkeys[0])) |alias| {
+                        try out.append(self.arena, .{ .name = alias, .ty = .any });
+                    } else return .unknown;
+                } else return .unknown;
             } else if (gn.kind != .nil) {
                 return .unknown;
             }
@@ -576,38 +693,37 @@ const Checker = struct {
         if (trimmed[trimmed.len - 1] != ')') return .any;
         const op_name = std.mem.trim(u8, trimmed[0..open_p], " \t");
         const col_name = std.mem.trim(u8, trimmed[open_p + 1 .. trimmed.len - 1], " \t");
-        const AggFn = enum { count, count_if, count_distinct, sum, avg, min, max, first };
+        const AggFn = enum { count, count_if, count_distinct, sum, avg, min, max, first, collect, collect_distinct };
         const agg_fn = std.meta.stringToEnum(AggFn, op_name) orelse {
             if (do_report) {
                 const msg = try self.arena.print(
-                    "agg: unknown function \"{s}\" in \"{s}\" (valid: count, count_if, count_distinct, sum, avg, min, max, first)",
+                    "agg: unknown function \"{s}\" in \"{s}\" (valid: count, count_if, count_distinct, sum, avg, min, max, first, collect, collect_distinct)",
                     .{ op_name, trimmed },
                 );
                 try self.report(line, msg);
             }
             return .any;
         };
-        var check_col = col_name;
         if (agg_fn == .count_if) {
-            if (check_col.len > 1 and check_col[0] == '!') {
-                check_col = std.mem.trim(u8, check_col[1..], " \t");
+            if (data_helpers.parse_count_if_compound(col_name)) |ci| {
+                if (do_report) {
+                    for (ci.clauses[0..ci.len]) |cl| {
+                        for (cl.atoms[0..cl.len]) |at| {
+                            if (at.field.len > 0) {
+                                _ = try self.check_col_exists(base, at.field, "agg", line);
+                            }
+                        }
+                    }
+                }
             }
-            if (std.mem.findScalar(u8, check_col, ':')) |p| {
-                check_col = std.mem.trim(u8, check_col[0..p], " \t");
-            } else if (std.mem.find(u8, check_col, "==")) |p| {
-                check_col = std.mem.trim(u8, check_col[0..p], " \t");
-            } else if (std.mem.find(u8, check_col, "!=")) |p| {
-                check_col = std.mem.trim(u8, check_col[0..p], " \t");
-            } else if (std.mem.find(u8, check_col, "~=")) |p| {
-                check_col = std.mem.trim(u8, check_col[0..p], " \t");
-            }
+            return .int;
         }
-        if (check_col.len > 0 and !std.mem.eql(u8, check_col, "*") and do_report) {
-            if (try self.check_col_exists(base, check_col, "agg", line)) |cdef| {
+        if (col_name.len > 0 and !std.mem.eql(u8, col_name, "*") and do_report) {
+            if (try self.check_col_exists(base, col_name, "agg", line)) |cdef| {
                 if ((agg_fn == .sum or agg_fn == .avg) and (cdef.ty == .str or cdef.ty == .bool)) {
                     const msg = try self.arena.print(
                         "agg: {s}({s}) requires a numeric column, but \"{s}\" has type {t}",
-                        .{ op_name, check_col, check_col, cdef.ty },
+                        .{ op_name, col_name, col_name, cdef.ty },
                     );
                     try self.report(line, msg);
                 }
@@ -616,6 +732,7 @@ const Checker = struct {
         return switch (agg_fn) {
             .count, .count_if, .count_distinct, .sum, .avg => .int,
             .min, .max, .first => if (base.find_col(col_name)) |c| c.ty else .any,
+            .collect, .collect_distinct => .any,
         };
     }
 
@@ -757,6 +874,24 @@ const Checker = struct {
                                     .{ method, col.name, op_name },
                                 );
                                 try self.report(line, msg);
+                            }
+                        },
+                        .within => {
+                            if (col.ty == .bool or col.ty == .str) {
+                                const msg = try self.arena.print(
+                                    "{s}: \"within\" requires a numeric epoch column, not {t} column \"{s}\"",
+                                    .{ method, col.ty, col.name },
+                                );
+                                try self.report(line, msg);
+                            } else if (ov.kind == .string) {
+                                const dur = self.tree.str_text(@intCast(ov.v));
+                                if (data_helpers.parse_within_seconds(dur) == null) {
+                                    const msg = try self.arena.print(
+                                        "{s}: invalid within duration \"{s}\" (use e.g. \"30m\", \"24h\", \"7d\", \"2w\")",
+                                        .{ method, dur },
+                                    );
+                                    try self.report(line, msg);
+                                }
                             }
                         },
                         else => {},

@@ -3603,3 +3603,49 @@ test "repo_query: CompiledWhere one_of and not_in string sets handle non-empty a
     const p_en = try std.json.parseFromSliceLeaky(JsonValue, arena, r_empty_not.details_json, .{});
     try std.testing.expectEqual(@as(i64, 4), p_en.object.get("rows").?.array.items[0].object.get("c").?.integer);
 }
+
+test "repo_query: files dir column and numeric count_if comparisons" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "root.zig", "pub fn r() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "pkg/a.zig", "pub fn a() void {}\n// 2\n// 3\n// 4\n// 5\n");
+    try TestFixture.write_file(fx.tmp.dir, "pkg/b.zig", "pub fn b() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "pkg/sub/c.zig", "pub fn c() void {}\n// 2\n// 3\n");
+    const r = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"files","path":"pkg","group":"dir","agg":{"files":"count","big":"count_if(lines >= 3)","total_lines":"sum(lines)"},"order":"-total_lines"}
+    ,
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("pkg", rows[0].object.get("dir").?.string);
+    try std.testing.expectEqual(@as(i64, 2), rows[0].object.get("files").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), rows[0].object.get("big").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), rows[0].object.get("total_lines").?.integer);
+
+    const r_root = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"files","where":{"dir":""},"select":["path","dir","name"]}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_root.failed);
+    const pr = try std.json.parseFromSliceLeaky(JsonValue, arena, r_root.details_json, .{});
+    const rrows = pr.object.get("rows").?.array.items;
+    var found_root = false;
+    for (rrows) |rw| {
+        try std.testing.expectEqualStrings("", rw.object.get("dir").?.string);
+        if (std.mem.eql(u8, rw.object.get("name").?.string, "root.zig")) found_root = true;
+    }
+    try std.testing.expect(found_root);
+}

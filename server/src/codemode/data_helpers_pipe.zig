@@ -465,7 +465,7 @@ pub fn exec_pipe(
     } else {
         if (ev.on_table_method == null) return null;
         if (base.kind == .table) {
-            if (eval.is_lazy_table(ev, base.u.t)) return null;
+            if (eval.is_lazy_table(ev, base.u.t) or value.truthy(value.raw_get_str(&ev.o, base.u.t, "more"))) return null;
             if (meta.table_mt(ev, base.u.t) != .none) return null;
             const raw = value.raw_get_str(&ev.o, base.u.t, @tagName(stages[0].stage));
             if (raw.kind != .nil and

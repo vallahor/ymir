@@ -16369,3 +16369,145 @@ test "codemode: lazy left_join RHS batches and deduplicates identical queries pl
     try testing.expectEqual(@as(usize, 3), coord.batch_queries_seen);
     try expect_has(r.result.text, "src/mod/core.zig");
 }
+
+test "codemode ORM: db agg count_if fallback, sql cache, partial_plans reuse, and lazy grep branching" {
+    const Coord = struct {
+        sql_calls: usize = 0,
+        files_calls: usize = 0,
+        saw_limit_cap: bool = false,
+        saw_ge_from_within: bool = false,
+
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            helper: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (helper == .db or std.mem.find(u8, args_json, "\"from\":\"runs\"") != null) {
+                self.sql_calls += 1;
+                if (std.mem.find(u8, args_json, "\"limit\":65536") != null) self.saw_limit_cap = true;
+                if (std.mem.find(u8, args_json, "\"c\":\"count\"") != null) {
+                    return .{
+                        .text = "ok",
+                        .details_json = try a.dupe(u8, "{\"rows\":[{\"c\":3}],\"count\":1,\"total\":1,\"more\":false}"),
+                        .failed = false,
+                    };
+                }
+                return .{
+                    .text = "ok",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"rows\":[{\"model\":\"m1\",\"state\":\"done\"},{\"model\":\"m1\",\"state\":\"failed\"},{\"model\":\"m1\",\"state\":\"done\"},{\"model\":\"m2\",\"state\":\"done\"}],\"count\":4,\"total\":4,\"more\":false}",
+                    ),
+                    .failed = false,
+                };
+            }
+            self.files_calls += 1;
+            if (std.mem.find(u8, args_json, "\"ge\":") != null) self.saw_ge_from_within = true;
+            if (std.mem.find(u8, args_json, "\"c\":\"count\"") != null) {
+                return .{
+                    .text = "ok",
+                    .details_json = try a.dupe(u8, "{\"rows\":[{\"c\":10}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":10}"),
+                    .failed = false,
+                };
+            }
+            return .{
+                .text = "ok",
+                .details_json = try a.dupe(
+                    u8,
+                    "{\"rows\":[{\"path\":\"docs/a.md\",\"dir\":\"docs\",\"name\":\"a.md\",\"mtime\":2000000000,\"lines\":80}],\"count\":1,\"total\":10,\"more\":true,\"files_scanned\":10}",
+                ),
+                .failed = false,
+            };
+        }
+    };
+
+    var coord: Coord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = Coord.call };
+    try r.go(
+        \\local runs = db{from = "runs"}
+        \\local stats = runs:agg("model", {
+        \\  total = "count",
+        \\  done = "count_if(state == 'done')",
+        \\  failed = "count_if(state == 'failed')",
+        \\}, "-total"):where{total = {ge = 2}}:extend{rate = function(x) return x.done / x.total end}
+        \\local done_only = runs:where{state = "done"}:count()
+        \\local f = files{path = "docs", glob = "*.md"}
+        \\local page_n = f.count
+        \\local full_cnt = f:where{mtime = {within = "7d"}}:count()
+        \\return {
+        \\  m1_total = stats[1].total,
+        \\  m1_done = stats[1].done,
+        \\  m1_failed = stats[1].failed,
+        \\  done_only = done_only,
+        \\  page_n = page_n,
+        \\  full_cnt = full_cnt,
+        \\}
+    , o);
+    errdefer std.debug.print("res: {s}\nfiles_calls={d} sql_calls={d}\n", .{ r.result.text, coord.files_calls, coord.sql_calls });
+    try testing.expect(!r.result.failed);
+    try testing.expect(coord.saw_limit_cap);
+    try testing.expect(coord.saw_ge_from_within);
+    try expect_has(r.result.text, "m1_total: 3");
+    try expect_has(r.result.text, "m1_done: 2");
+    try expect_has(r.result.text, "m1_failed: 1");
+    try expect_has(r.result.text, "done_only: 3");
+    try expect_has(r.result.text, "page_n: 1");
+    try expect_has(r.result.text, "full_cnt: 10");
+}
+
+test "codemode ORM e2e: shared lazy grep branching, icase literal, extend, where_any, and concat" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "a.md",
+        .data = "## 2026-12-01 Alpha\nLAZY token here\n## 2026-12-15 Beta\nlazy again\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "b.md",
+        .data = "## 2026-11-20 Gamma\nLazy in b\n",
+    });
+
+    const res = try tree.run(
+        \\local g = grep{
+        \\  path = {"a.md", "b.md"},
+        \\  pattern = [=r[^## (?<date>\d{4}-\d{2}-\d{2})\s+(?<title>.+)]=r],
+        \\  extract = true,
+        \\}
+        \\local recent = g:sort_by("-date"):take(2):select{"date", "title", "path"}
+        \\local months = g:agg({mo = function(r) return r.date:sub(1, 7) end}, {n = "count"}, "-mo")
+        \\local hits = grep{path = {"a.md", "b.md"}, pattern = {"lazy"}, regex = false, icase = true, extract = true}
+        \\  :extend{term = function(r) return r.match:lower() end}
+        \\local a_hits = hits:where{path = "a.md"}:extend{rank = 1}
+        \\local b_hits = hits:where{path = "b.md"}:extend{rank = 2}
+        \\local combined = a_hits:concat(b_hits):sort_by{"rank", "line"}
+        \\return {
+        \\  top_date = recent.rows[1].date,
+        \\  top_title = recent.rows[1].title,
+        \\  mo1 = months[1].mo,
+        \\  mo1_n = months[1].n,
+        \\  comb_n = #combined,
+        \\  comb_first_rank = combined[1].rank,
+        \\  comb_last_rank = combined[#combined].rank,
+        \\}
+    );
+    errdefer std.debug.print("res: {s}\n", .{res.text});
+    try testing.expect(!res.is_error);
+    try expect_has(res.text, "top_date: 2026-12-15");
+    try expect_has(res.text, "top_title: Beta");
+    try expect_has(res.text, "mo1: 2026-12");
+    try expect_has(res.text, "mo1_n: 2");
+    try expect_has(res.text, "comb_n: 3");
+    try expect_has(res.text, "comb_first_rank: 1");
+    try expect_has(res.text, "comb_last_rank: 2");
+}

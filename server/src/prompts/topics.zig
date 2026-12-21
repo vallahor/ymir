@@ -630,6 +630,8 @@ pub fn card(topic: Topic) Card {
             \\  first(xs, pred?) -> 1 item | nil
             \\  last(xs, pred?) -> 1 item | nil | min_by(xs, k_or_fn) -> item|nil | max_by(xs, k_or_fn) -> item|nil
             \\  any(xs, pred?) -> bool | every(xs, pred) -> bool | none(xs, pred?) -> bool (short-circuit)
+            \\  where_any(xs, {pred1, pred2, ...}) -> list (OR across #ref:where predicate tables, null-safe)
+            \\  extend(xs|row, {col=val|fn, ...}|fn) -> list|row (immutable shallow copy adding/updating cols)
             \\  map(xs, key_or_fn) -> list (a nil result is left out)
             \\  flat_map(xs, key_or_fn?) -> list: each inner list is spliced in; nil, {} and a
             \\    try(...) failure table add nothing
@@ -663,8 +665,8 @@ pub fn card(topic: Topic) Card {
             \\  count_by(xs, key_or_fn?, top?) -> list of {key, count}, desc
             \\  top(xs, key_or_fn?, n?=15) | top(xs, n?=15) -> list of {key, count}, desc (alias count_by)
             \\  contains(xs|str, val) -> boolean (list: exact element; string: substring)
-            \\  agg(xs, group?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f)"|"collect_distinct(f)"}, order?)
-            \\    -> list of grouped rows (group: "col"|{"c1","c2"}|fn; ungrouped :agg(spec) -> 1-row list; count_if counts truthy f; optional order="-col")
+            \\  agg(xs, group?, {col="count"|"count_if(expr)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f)"|"collect_distinct(f)"}, order?)
+            \\    -> list of grouped rows (uniform across files/symbols/grep/db/lists; group: "col"|{"c1","c2"}|fn|{alias=fn}; ungrouped :agg(spec) -> 1-row list; count_if supports ==/!=/</<=/>/>=, :starts_with/:ends_with/:contains, and `and`/`or`; optional order="-col")
             \\  enumerate(xs|read|str, start?) -> list of {index, value} (1-based, or starting at read{}.first)
             \\  union(a, b, ...) -> flat spliced list (auto-unwraps tool results, skips nil/{}/try-fail)
             \\  group_by(xs, key_or_fn) -> {[key]=list} (chain with :entries() -> {{key,value}})

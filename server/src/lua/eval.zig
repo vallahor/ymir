@@ -2025,12 +2025,17 @@ fn lookup_method(ev: *Eval, obj: Value, name_idx: u32, site: Site) Error!Value {
             if (m.kind != .nil) return m;
         }
     }
-    if (obj.kind == .table and is_lazy_table(ev, obj.u.t)) {
-        if (ev.on_table_method) |on_method| {
-            const m = try on_method(ev, obj.u.t, value.str_value(k.s));
-            if (m.kind != .nil) return m;
+    if (obj.kind == .table) {
+        const is_lazy = is_lazy_table(ev, obj.u.t);
+        if (is_lazy or (ev.o.tables.items(.meta)[@backingInt(obj.u.t)] == .text and
+            value.truthy(value.raw_get_str(&ev.o, obj.u.t, "more"))))
+        {
+            if (ev.on_table_method) |on_method| {
+                const m = try on_method(ev, obj.u.t, value.str_value(k.s));
+                if (m.kind != .nil) return m;
+            }
+            if (is_lazy) try force_if_lazy(ev, obj.u.t);
         }
-        try force_if_lazy(ev, obj.u.t);
     }
     var v = try index_key(ev, obj, k, site);
     if (obj.kind == .table) {

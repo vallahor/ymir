@@ -541,16 +541,16 @@ const LUA_LINE =
     "literal: s:contains, s:find(sub,1,true), s:replace, grep{regex=false}).\n";
 /// The query sources shared by both cores (all return #ref:Collection).
 const CORE_QUERY =
-    "- files{path?, glob?, depth?} -> #ref:Collection of {path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs).\n" ++
+    "- files{path?, glob?, depth?} -> #ref:Collection of {path,dir,name,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs; ext has no dot e.g. \"zig\"; mtime=unix epoch secs).\n" ++
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection: " ++
     "DEFAULT for code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text + d.body; context=0..10.\n" ++
-    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method; includes kind=\"test\")\n" ++
+    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method; includes kind=\"test\"; NO in_test -- exclude tests via glob=\"!*_test.zig\")\n" ++
     "  calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} " ++
     "(direct call sites; resolved_callee expands per-file imports and chained local aliases " ++
     "like const a=m.sub; a.fn()->m.sub.fn; bare=unresolved; in_test covers test blocks and " ++
     "test/spec/fixture/bench paths)\n" ++
     "  callers:{path,line,enclosing,callee,in_test,snippet}\n" ++
-    "  refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; unused defs: chain inline symbols{kind=\"defs\",...}:where{enclosing=\"\",kind={ne=\"test\"}}:anti_join(symbols{kind=\"refs\",...}:where{kind={ne=\"definition\"}},\"name\"))\n" ++
+    "  refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; unused defs: defs:where{enclosing=\"\",kind={ne=\"test\"}}:anti_join(symbols{kind=\"refs\",...}:where{kind={ne=\"definition\"}},\"name\"))\n" ++
     "  imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|repo_db, from?, sql?, args?, of?, schema?} -> #ref:Collection " ++
     "(from= sessions|runs|reports|handoffs|plans|backlog|lessons|commits|procs takes NO target=; args={...} binds ?; inspect via help{db=...} or schema=true).\n";
@@ -595,46 +595,43 @@ pub const DIRECT_INTRO =
 
 /// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
-    "Collection (#ref:Collection -- NEVER write for/ipairs/pairs loops over Collections, " ++
+    "Collection (#ref:Collection -- declarative ORM over files/AST/grep/db/procs/lists; NEVER write for/ipairs/pairs loops over Collections, " ++
     "loop-built out[#out+1]=... [acc[#acc+1]=x inside :reduce is fine], " ++
     "or while char/token scanners):\n" ++
-    "  files{}, symbols{}, grep{}, db{} return Collection " ++
+    "  files{}, symbols{}, grep{}, db{} return lazy immutable Collection " ++
     "{rows,count,total,totals,more,qid,text} " ++
     "(grep also has paths; totals={rows,files,groups?} across all matches). " ++
     "All methods also work on plain lists, read{}, and strings " ++
     "(auto-unwrapping .rows/.items/.lines/.entries).\n" ++
-    "  Lazy pushdown & shared scan: files{}, symbols{}, grep{}, db{} push down " ++
-    "query/agg/sink ops " ++
-    "& batch files/symbols into 1 scan (static schema-checked; " ++
-    "keep lazy Collections inline in return {...} -- " ++
-    "NEVER bind a large Collection to local before :agg/:count/:semi_join/:anti_join; " ++
-    "local caps at 1 page; " ++
-    "inline pushdown scans full scope independently of sibling :take() -- " ++
-    "trust the `scan:` complete footer and never re-run a complete scan).\n" ++
-    "  #ref:where -- :where(pred)->list | :reject(pred)->list: " ++
+    "  Lazy & reusable: bind `local base = files{}|symbols{}|grep{}|db{}` and branch " ++
+    "`base:where{...}` / `base:agg(...)` / joins freely -- shared scan & source cache " ++
+    "push down ops and run each source once across all branches without truncating to 1 page " ++
+    "(static schema-checked; trust the `scan:` complete footer and never re-run a complete scan).\n" ++
+    "  #ref:where -- :where(pred)->list | :reject(pred)->list | :where_any{pred1, pred2, ...}->list (OR, null-safe): " ++
     "pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
     "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
-    "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|match " ++
-    "(prefix/suffix/contains take str or list; one_of is Lua-safe for [\"in\"]={...}).\n" ++
+    "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match " ++
+    "(prefix/suffix/contains/icontains take str or list; one_of is Lua-safe for [\"in\"]={...}; within matches unix epoch cols like mtime).\n" ++
     "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i); lazy chains on Collection keep {rows,...} -- use .rows[1] or :first(), never xs[1]):\n" ++
-    "    :select{\"a\",\"b\"}->list | " ++
+    "    :select{\"a\",\"b\"}->list | :extend{col=val|fn(r,i), ...}->list|row (immutable shallow copy; or :extend(fn->patch)) | " ++
     ":sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?)->list | " ++
     ":take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
-    "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn, {col=\"count\"|" ++
-    "\"count_if(f|!f|f=='v'|f!='v'|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|" ++
+    "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|" ++
+    "\"count_if(expr)\"|" ++
     "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f)\"|\"collect_distinct(f)\"}, order?=\"-col\") " ++
-    "-> list (ungrouped -> 1-row list; no &&/|| in count_if)\n" ++
+    "-> list (uniform across files/symbols/grep/db/lists; ungrouped nil -> 1-row list; fn group -> col `key` or `{alias=fn}` -> `alias`; " ++
+    "count_if supports f, !f, ==/!=/</<=/>/>=, :starts_with/:ends_with/:contains, and `and`/`or`; collect* skip nil)\n" ++
     "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
-    ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list\n" ++
+    ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list | :concat(ys)->list (UNION ALL)\n" ++
     "    :group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
     ":slice(first, last?)->str (lines, not list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
     "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
     ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
     ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
     "  Joins O(N+M) (rk?=lk; join_by/left_join return flat merged rows, left wins on collision; " ++
-    "left_join keeps unmatched left rows; semi/anti omit lk,rk for scalar lists, inline RHS for full scan, " ++
-    "& push down before :agg/:count; compose filter/semi_join -> :agg -> :left_join in 1 call " ++
-    "so re-exports/methods/builders & defining paths return together): " ++
+    "left_join keeps unmatched left rows; semi/anti omit lk,rk for scalar lists " ++
+    "& push down before :agg/:count; compose shared `local defs` + semi_join -> :agg -> :left_join in 1 call " ++
+    "so spellings & defining paths return together): " ++
     ":join_by(ys, lk, rk?)->list | :left_join(ys, lk, rk?)->list | " ++
     ":semi_join(ys, lk?, rk?)->list | :anti_join(ys, lk?, rk?)->list\n" ++
     "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; use lazy " ++
@@ -644,19 +641,21 @@ const DIRECT_SHAPE =
     "  More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
     ":entries()->{{key,value}}/:enumerate(start?)->{{index,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n" ++
     "  Query patterns (0 loops; stateful :reduce/tokenizers & regex tricks: help{load=\"data\"} & help{load=\"regex\"}): " ++
-    "term hits across files via grep{path={a,b}, pattern=terms, regex=false, icase=true, extract=true}" ++
-    ":agg(function(r) return r.match:lower() end, {lines=\"collect_distinct(line)\"}); " ++
-    "indexed lines via read{path=f}:enumerate():where{index={ge=N}, value={icontains=s}}; " ++
-    "lookup via :index_by(k); batches :chunk(n).\n";
+    "dossier UNION ALL via `local md = files{path=\"docs\", glob=\"*.md\"}; md:where{dir=\"docs/arch\"}:extend{rank=1}:concat(md:where{mtime={within=\"7d\"}}:extend{rank=2}):sort_by{\"rank\",\"-mtime\"}`; " ++
+    "virtual table via `local g = grep{path=..., pattern=[=r[^## (?<date>\\d{4}-\\d{2}-\\d{2})\\s+(?<title>.+)]=r], extract=true}; {recent=g:sort_by(\"-date\"):take(10), by_mo=g:agg({mo=function(r) return r.date:sub(1,7) end}, {n=\"count\"}, \"-mo\")}`; " ++
+    "term hits via `grep{path={a,b}, pattern=terms, regex=false, icase=true, extract=true}:extend{t=function(r) return r.match:lower() end}:agg(\"t\", {lines=\"collect_distinct(line)\"})`; " ++
+    "indexed lines via `read{path=f}:enumerate():where{index={ge=N}, value={icontains=s}}`; unpivot 1-row agg via `:first():entries()`.\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++
     "defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
     "callers = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2}, " ++
     "tests = files{path=\"src\", glob=\"*_test.*\"}:select{\"path\",\"lines\"} }\n";
 const RECIPE_QUERY =
-    "- Collection query: return { big = files{path=\"src\"}:where{lines={gt=300}}:select{\"path\",\"lines\"}:sort_by(\"-lines\"):take(10), " ++
-    "top = symbols{kind=\"calls\", path=\"src\"}:where{in_test=false}:semi_join(symbols{kind=\"defs\", path=\"src/mod\"}:where{kind=\"fn\"}, \"leaf\", \"name\"):agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):take(20):left_join(symbols{kind=\"defs\", path=\"src/mod\"}:where{kind=\"fn\"}:agg(\"name\", {def_path=\"first(path)\"}), \"leaf\", \"name\") }\n";
-
+    "- ORM query (shared lazy defs + dir agg): `local defs = symbols{kind=\"defs\", path=\"src/mod\", glob=\"!*_test.zig\"}:where{kind=\"fn\"}; " ++
+    "return { dirs = files{path=\"src\"}:agg(\"dir\", {files=\"count\", lines=\"sum(lines)\"}, \"-lines\"):take(10), " ++
+    "top = symbols{kind=\"calls\", path=\"src\"}:where{in_test=false}:semi_join(defs, \"leaf\", \"name\")" ++
+    ":agg(\"leaf\", {calls=\"count\", files=\"count_distinct(path)\", spellings=\"collect_distinct(resolved_callee)\"}, \"-calls\"):take(20)" ++
+    ":left_join(defs:agg(\"name\", {def_path=\"first(path)\"}), \"leaf\", \"name\") }`\n";
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =
     "\n" ++

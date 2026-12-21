@@ -588,6 +588,10 @@ pub fn build(b: *std.Build) void {
     query_db_bench_mod.addOptions("build_options", options);
     query_db_bench_mod.addImport("ymir_plugin_h", plugin_header);
     query_db_bench_mod.addImport("sqlite", sqlite);
+    query_db_bench_mod.addImport("ymir_version", version_module);
+    query_db_bench_mod.addImport("state_paths", state_paths);
+    query_db_bench_mod.addImport("safe_root", safe_root);
+    query_db_bench_mod.addImport("state_db", state_db);
     link_tree_sitter(b, &.{query_db_bench_mod}, target);
     const query_db_bench = b.addExecutable(.{
         .name = "query-db-bench",

@@ -167,7 +167,7 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
-        \\  where=true, filter=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
+        \\  where=true, where_any=true, filter=true, extend=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
         \\  or_else=true, count=true, count_by=true, top=true, uniq=true, group_by=true,
         \\  sort_by=true, take=true, slice=true, contains=true, agg=true, union=true, concat=true, sum=true,
         \\  stats=true, first=true, index_by=true, keys=true, values=true, entries=true, enumerate=true,

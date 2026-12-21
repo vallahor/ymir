@@ -6276,6 +6276,10 @@ const CountIfPred = union(enum) {
     ne_str: []const u8,
     eq_int: i64,
     ne_int: i64,
+    lt_int: i64,
+    le_int: i64,
+    gt_int: i64,
+    ge_int: i64,
     eq_bool: bool,
     ne_bool: bool,
     starts_with: []const u8,
@@ -6354,34 +6358,58 @@ fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred:
 
     if (negated) return null;
 
-    const op_info: ?struct { pos: usize, neg: bool } = if (std.mem.find(u8, body, "==")) |p|
-        .{ .pos = p, .neg = false }
+    const CmpOp = enum { eq, ne, ge, le, gt, lt };
+    const op_info: ?struct { pos: usize, len: usize, op: CmpOp } = if (std.mem.find(u8, body, "==")) |p|
+        .{ .pos = p, .len = 2, .op = .eq }
     else if (std.mem.find(u8, body, "!=")) |p|
-        .{ .pos = p, .neg = true }
+        .{ .pos = p, .len = 2, .op = .ne }
     else if (std.mem.find(u8, body, "~=")) |p|
-        .{ .pos = p, .neg = true }
+        .{ .pos = p, .len = 2, .op = .ne }
+    else if (std.mem.find(u8, body, ">=")) |p|
+        .{ .pos = p, .len = 2, .op = .ge }
+    else if (std.mem.find(u8, body, "<=")) |p|
+        .{ .pos = p, .len = 2, .op = .le }
+    else if (std.mem.findScalar(u8, body, '>')) |p|
+        .{ .pos = p, .len = 1, .op = .gt }
+    else if (std.mem.findScalar(u8, body, '<')) |p|
+        .{ .pos = p, .len = 1, .op = .lt }
     else
         null;
     const oi = op_info orelse return null;
     const col = std.mem.trim(u8, body[0..oi.pos], " \t");
     if (!is_valid_agg_field(col)) return null;
-    const rhs = std.mem.trim(u8, body[oi.pos + 2 ..], " \t");
-    if (unquote_agg_lit(rhs)) |s| {
-        return .{ .field = col, .pred = if (oi.neg) .{ .ne_str = s } else .{ .eq_str = s } };
+    const rhs = std.mem.trim(u8, body[oi.pos + oi.len ..], " \t");
+    switch (oi.op) {
+        .ge, .le, .gt, .lt => {
+            const n = std.fmt.parseInt(i64, rhs, 10) catch return null;
+            return .{ .field = col, .pred = switch (oi.op) {
+                .ge => .{ .ge_int = n },
+                .le => .{ .le_int = n },
+                .gt => .{ .gt_int = n },
+                .lt => .{ .lt_int = n },
+                else => unreachable,
+            } };
+        },
+        .eq, .ne => {
+            const neg = oi.op == .ne;
+            if (unquote_agg_lit(rhs)) |s| {
+                return .{ .field = col, .pred = if (neg) .{ .ne_str = s } else .{ .eq_str = s } };
+            }
+            if (std.mem.eql(u8, rhs, "true")) {
+                return .{ .field = col, .pred = if (neg) .{ .ne_bool = true } else .{ .eq_bool = true } };
+            }
+            if (std.mem.eql(u8, rhs, "false")) {
+                return .{ .field = col, .pred = if (neg) .{ .ne_bool = false } else .{ .eq_bool = false } };
+            }
+            if (std.fmt.parseInt(i64, rhs, 10)) |n| {
+                return .{ .field = col, .pred = if (neg) .{ .ne_int = n } else .{ .eq_int = n } };
+            } else |_| {}
+            if (is_bare_ident(rhs)) {
+                return .{ .field = col, .pred = if (neg) .{ .ne_str = rhs } else .{ .eq_str = rhs } };
+            }
+            return null;
+        },
     }
-    if (std.mem.eql(u8, rhs, "true")) {
-        return .{ .field = col, .pred = if (oi.neg) .{ .ne_bool = true } else .{ .eq_bool = true } };
-    }
-    if (std.mem.eql(u8, rhs, "false")) {
-        return .{ .field = col, .pred = if (oi.neg) .{ .ne_bool = false } else .{ .eq_bool = false } };
-    }
-    if (std.fmt.parseInt(i64, rhs, 10)) |n| {
-        return .{ .field = col, .pred = if (oi.neg) .{ .ne_int = n } else .{ .eq_int = n } };
-    } else |_| {}
-    if (is_bare_ident(rhs)) {
-        return .{ .field = col, .pred = if (oi.neg) .{ .ne_str = rhs } else .{ .eq_str = rhs } };
-    }
-    return null;
 }
 
 fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
@@ -6397,6 +6425,26 @@ fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
         .ne_str => |s| c != .string or !std.mem.eql(u8, c.string, s),
         .eq_int => |n| c == .int and c.int == n,
         .ne_int => |n| c != .int or c.int != n,
+        .lt_int => |n| switch (c) {
+            .int => |v| v < n,
+            .float => |v| v < @as(f64, @floatFromInt(n)),
+            else => false,
+        },
+        .le_int => |n| switch (c) {
+            .int => |v| v <= n,
+            .float => |v| v <= @as(f64, @floatFromInt(n)),
+            else => false,
+        },
+        .gt_int => |n| switch (c) {
+            .int => |v| v > n,
+            .float => |v| v > @as(f64, @floatFromInt(n)),
+            else => false,
+        },
+        .ge_int => |n| switch (c) {
+            .int => |v| v >= n,
+            .float => |v| v >= @as(f64, @floatFromInt(n)),
+            else => false,
+        },
         .eq_bool => |b| c == .boolean and c.boolean == b,
         .ne_bool => |b| c != .boolean or c.boolean != b,
         .starts_with => |p| c == .string and std.mem.startsWith(u8, c.string, p),
@@ -7663,17 +7711,18 @@ const CALLS_COLUMNS = [_][]const u8{
     "path", "line", "callee", "enclosing", "text", "leaf", "receiver", "resolved_callee", "in_test",
 };
 
-/// `target` and `name` are last: `target` is computed only when named, and `name` (basename of
-/// `path`) is derived on demand so default `from="files"` columns stay compact.
+/// `target`, `name`, and `dir` are last: `target` is computed only when named, and `name`
+/// (basename) / `dir` (parent directory) are derived on demand so default `from="files"` columns
+/// stay compact.
 const FILES_COLUMNS = [_][]const u8{
     "path",  "lang", "bytes",   "lines",     "ext",   "frecency",
     "mtime", "kind", "ignored", "tree_size", "depth", "target",
-    "name",
+    "name",  "dir",
 };
 /// The columns a query with no rows and no `select` shows; derived trailing cols are omitted.
 fn default_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
-        .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 2],
+        .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 3],
         .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 4],
         .symbols => SYMBOLS_COLUMNS[0 .. SYMBOLS_COLUMNS.len - 1],
         else => entity_columns(entity),
@@ -7686,6 +7735,12 @@ fn file_basename(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     if (trimmed.len == 0) return path;
     return std.fs.path.basename(trimmed);
+}
+
+fn file_dir(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return "";
+    return std.fs.path.dirname(trimmed) orelse "";
 }
 
 fn row_cell(row: Row, key: []const u8) CellValue {
@@ -7702,6 +7757,11 @@ fn row_cell(row: Row, key: []const u8) CellValue {
     if (std.mem.eql(u8, key, "name")) {
         if (row.get("path")) |pv| if (pv == .string) {
             return .{ .string = file_basename(pv.string) };
+        };
+    }
+    if (std.mem.eql(u8, key, "dir")) {
+        if (row.get("path")) |pv| if (pv == .string) {
+            return .{ .string = file_dir(pv.string) };
         };
     }
     return .null;

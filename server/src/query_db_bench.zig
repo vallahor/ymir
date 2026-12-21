@@ -13,6 +13,10 @@ const Store = @import("scout/store.zig");
 const tree_module = @import("scout/tree.zig");
 const TreeFinder = @import("syntax/tree_finder.zig");
 const sqlite = @import("store/sqlite.zig");
+const codemode = @import("codemode/codemode.zig");
+const codemode_helpers = @import("codemode/helpers.zig");
+const codemode_catalog = @import("codemode/catalog.zig");
+const agent_tools = @import("agent/tools.zig");
 
 const Case = struct {
     name: []const u8,
@@ -264,19 +268,230 @@ fn bench_sqlite_snapshot(io: Io, gpa: Allocator, out: *std.Io.Writer, label: []c
     }
 }
 
+const OrmCase = struct {
+    name: []const u8,
+    script: []const u8,
+};
+
+const ORM_CASES = [_]OrmCase{
+    .{
+        .name = "r3_t1_dirs_summary",
+        .script =
+        \\local f = files{path="server/src"}
+        \\local kb = function(r) return r.bytes // 1024 end
+        \\return {
+        \\  top = f:agg("dir", {files="count", lines="sum(lines)", bytes="sum(bytes)"}, "-lines"):take(10):extend{kb=kb}:select{"dir","files","lines","kb"},
+        \\  summary = f:agg(nil, {files="count", zig="count_if(name:ends_with('.zig'))", tests="count_if(name:ends_with('_test.zig'))", bytes="sum(bytes)", newest="max(mtime)"}):extend{kb=kb}:select{"files","zig","tests","kb","newest"}
+        \\}
+        ,
+    },
+    .{
+        .name = "r3_t2_ymui_ranking",
+        .script =
+        \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
+        \\return {
+        \\  top = symbols{kind="calls", path="ui"}:where{in_test=false}:semi_join(defs, "leaf", "name")
+        \\    :agg("leaf", {calls="count", files="count_distinct(path)", spellings="collect_distinct(resolved_callee)"}, "-calls"):take(15)
+        \\    :left_join(defs:agg("name", {def_path="first(path)"}), "leaf", "name"),
+        \\  unused = defs:where{enclosing=""}:anti_join(symbols{kind="refs", path="ui"}:where{kind={ne="definition"}}, "name"):count()
+        \\}
+        ,
+    },
+    .{
+        .name = "r3_t3_grep_overlap",
+        .script =
+        \\local cm, sys = "server/src/prompts/codemode.zig", "server/src/prompts/system.zig"
+        \\local needles = {"Collection", "lazy", "where", "agg", "join", "edit", "read", "grep", "symbols", "plan", "workflow", "check"}
+        \\return {
+        \\  terms = grep{path={cm, sys}, pattern=needles, regex=false, icase=true, extract=true}
+        \\    :where_any{{path=sys}, {line={ge=482}}}
+        \\    :extend{t=function(r) return r.match:lower() end, cm_line=function(r) return r.path == cm and r.line or nil end, sys_line=function(r) return r.path == sys and r.line or nil end}
+        \\    :agg("t", {total="count", cm="count_if(path=='server/src/prompts/codemode.zig')", sys="count_if(path=='server/src/prompts/system.zig')", cm_lines="collect_distinct(cm_line)", sys_lines="collect_distinct(sys_line)"}, "-total")
+        \\    :where(function(r) return r.cm >= 2 or (r.cm >= 1 and r.sys >= 1) end)
+        \\}
+        ,
+    },
+    .{
+        .name = "r3_t4_md_virtual_tbl",
+        .script =
+        \\local g = grep{path="docs/lessons/decisions", glob="*.md", pattern=[=r[^## (?<date>\d{4}-\d{2}-\d{2})\s+(?<title>.+)]=r], extract=true}
+        \\return {
+        \\  recent = g:sort_by("-date"):take(10):select{"date","title","path"},
+        \\  by_month = g:agg({mo=function(r) return r.date:sub(1,7) end}, {n="count"}, "-mo")
+        \\}
+        ,
+    },
+    .{
+        .name = "r3_t6_dossier_opus",
+        .script =
+        \\local md = files{path="docs", glob="*.md"}
+        \\return {
+        \\  list = md:where{dir="docs/architecture"}:extend{rank=1}
+        \\    :concat(md:where{dir="docs/lessons/decisions", mtime={within="7d"}}:extend{rank=2})
+        \\    :concat(md:where{mtime={within="30d"}, lines={ge=50}}:extend{rank=3})
+        \\    :sort_by{"rank","-mtime"}:uniq("path"):take(20):select{"rank","path","lines","mtime"}
+        \\}
+        ,
+    },
+    .{
+        .name = "r3_t6_dossier_sonnet",
+        .script =
+        \\local md = files{path="docs", glob="*.md"}
+        \\local p1 = md:where{path={prefix="docs/architecture/"}}:extend{pri=1}
+        \\local p2 = md:where{dir="docs/lessons/decisions", mtime={within="7d"}}:extend{pri=2}
+        \\local p3 = md:where{mtime={within="30d"}, lines={ge=50}}:anti_join(p1:concat(p2), "path"):extend{pri=3}
+        \\return p1:concat(p2):concat(p3):sort_by{"pri","-mtime"}:take(20):select{"path","pri","mtime"}
+        ,
+    },
+};
+
+const EmptyCatalog = struct {
+    const TOOLS = [_]codemode_catalog.Tool{
+        .{ .name = "grep", .description = "search files", .schema_json = "{}", .effect = .read },
+    };
+    const VTABLE: codemode_catalog.Catalog.VTable = .{
+        .list = list,
+        .start = start,
+        .wait = wait_fn,
+    };
+    fn list(_: *anyopaque) []const codemode_catalog.Tool {
+        return &TOOLS;
+    }
+    fn start(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: codemode_catalog.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) codemode_catalog.StartError!codemode_catalog.CallId {
+        return @fromBackingInt(@intCast(1));
+    }
+    fn wait_fn(_: *anyopaque, _: codemode_catalog.CallId, _: Allocator) error{OutOfMemory}!codemode_catalog.Result {
+        return .{ .text = "unavailable", .failed = true };
+    }
+    fn catalog() codemode_catalog.Catalog {
+        const S = struct {
+            var dummy: u8 = 0;
+        };
+        return .{ .context = @ptrCast(&S.dummy), .vtable = &VTABLE };
+    }
+};
+fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
+    var dir = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = dir };
+    var tf: TreeFinder = .{ .io = io };
+    defer tf.deinit();
+    var store = Store.init(gpa, "ob".*);
+    defer store.deinit();
+    const real_root = try dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(real_root);
+    store.root = real_root;
+    var t = disk.tree();
+    t.checkout = real_root;
+    var scout: Scout = .{
+        .io = io,
+        .tree = t,
+        .finder = tf.finder(),
+        .store = &store,
+        .session = "bench-orm",
+        .bounds = .{
+            .parses_max = 4096,
+            .file_bytes_max = 2 * 1024 * 1024,
+            .source_bytes_max = 64 * 1024 * 1024,
+        },
+    };
+
+    const Coord = struct {
+        scout: *Scout,
+        calls: usize = 0,
+        fn call(
+            ctx: *anyopaque,
+            arena: Allocator,
+            _: codemode_helpers.Helper,
+            args_json: []const u8,
+            stop: *const std.atomic.Value(bool),
+            deadline_ms: ?i64,
+        ) Allocator.Error!codemode_catalog.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const res = try repo_query.run_repo_query_with_options(self.scout, arena, args_json, true, .{
+                .stop = stop,
+                .deadline_ms = deadline_ms,
+            });
+            return .{ .text = res.text, .details_json = res.details_json, .failed = res.failed };
+        }
+    };
+
+    var coord: Coord = .{ .scout = &scout };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+
+    try out.print("\n=== ORM E2E STRESS SUITE (ReleaseFast, real ymir repo) ===\n", .{});
+    try out.print("{s:<24} {s:>9} {s:>9} {s:>7} {s:>8} {s:>7}\n", .{
+        "case", "cold_ms", "warm_ms", "calls", "text_B", "status",
+    });
+
+    for (ORM_CASES) |c| {
+        _ = arena_state.reset(.retain_capacity);
+        coord.calls = 0;
+        const t0 = Io.Timestamp.now(io, .awake);
+        const r0 = try codemode.run(gpa, arena_state.allocator(), EmptyCatalog.catalog(), c.script, .{
+            .stop = &stop,
+            .io = io,
+            .root = real_root,
+            .coordination = .{ .context = &coord, .call = Coord.call },
+        });
+        const cold = elapsed_ms(io, t0);
+        const cold_calls = coord.calls;
+
+        var warm_sum: f64 = 0;
+        var warm_reps: u32 = 0;
+        var failed = r0.failed;
+        while (warm_reps < reps) : (warm_reps += 1) {
+            _ = arena_state.reset(.retain_capacity);
+            const tw = Io.Timestamp.now(io, .awake);
+            const rw = try codemode.run(gpa, arena_state.allocator(), EmptyCatalog.catalog(), c.script, .{
+                .stop = &stop,
+                .io = io,
+                .root = real_root,
+                .coordination = .{ .context = &coord, .call = Coord.call },
+            });
+            if (rw.failed) failed = true;
+            warm_sum += elapsed_ms(io, tw);
+        }
+        const warm = if (reps > 0) warm_sum / @as(f64, @floatFromInt(reps)) else cold;
+        try out.print("{s:<24} {d:>9.2} {d:>9.2} {d:>7} {d:>8} {s:>7}\n", .{
+            c.name, cold, warm, cold_calls, r0.text.len, if (failed) "FAIL" else "ok",
+        });
+        if (r0.failed) {
+            const clip = r0.text[0..@min(r0.text.len, 600)];
+            try out.print("  ERR: {s}\n", .{clip});
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const reps: u32 = if (args.len > 1) std.fmt.parseInt(u32, args[1], 10) catch 2 else 2;
     const only_db = args.len > 2 and std.mem.eql(u8, args[2], "--db-only");
+    const only_orm = args.len > 2 and std.mem.eql(u8, args[2], "--orm-only");
 
     var stdout_buf: [8192]u8 = undefined;
     var stdout_file = Io.File.stdout().writer(io, &stdout_buf);
     const out = &stdout_file.interface;
     defer out.flush() catch {};
 
+    if (only_orm) {
+        try bench_orm_scripts(io, gpa, out, reps);
+        return 0;
+    }
+
     if (!only_db) {
+        try bench_orm_scripts(io, gpa, out, reps);
         try run_suite(io, gpa, out, "YMIR REPO", ".", &REPO_CASES, reps);
         if (init.environ_map.get("HOME")) |home| {
             const nvim_dir = try std.fs.path.join(init.arena.allocator(), &.{ home, ".config", "nvim" });
@@ -285,7 +500,6 @@ pub fn main(init: std.process.Init) !u8 {
             } else |_| {}
         }
     }
-
     const db_arg_idx: usize = if (only_db) 3 else 2;
     if (args.len > db_arg_idx) {
         try bench_sqlite_session(io, gpa, out, args[db_arg_idx]);

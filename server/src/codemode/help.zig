@@ -454,6 +454,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "byte order, then any other key. keys(nil) is {}." },
     .{ "values", "values(t:table) -> list: the values of t in deterministic keys(t) order. " ++
         "values(nil) is {}." },
+    .{ "where_any", "where_any(list, {pred1, pred2, ...}) / xs:where_any{...} -> list: keeps items " ++
+        "matching ANY predicate in the list (OR, null-safe). Pure; nil gives {}." },
+    .{ "extend", "extend(list|row, {col=val|fn, ...}|fn) / xs:extend{...} -> list|row: immutable " ++
+        "shallow copy adding/updating derived or constant columns on each row (or a single row)." },
     .{ "entries", "entries(t:table) / t:entries() -> list: {{key, value}, ...} in deterministic " ++
         "keys(t) order (bridges group_by maps into :map/:sort_by chains). entries(nil) is {}." },
     .{ "enumerate", "enumerate(xs:list|read|string, start?:integer (1)) / xs:enumerate(start?) -> " ++

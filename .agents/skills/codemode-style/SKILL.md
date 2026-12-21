@@ -192,7 +192,7 @@ local names = symbols{kind="refs", path="server/src/agent", name="GUIDE_HINT_MAX
   :uniq()
 return read{path="server/src/agent/guide.zig", symbols=names}
 ```
-For multi-file case-insensitive literal matrices or indexed line filtering, prefer `grep{regex=false, icase=true, extract=true}:agg(..., {lines="collect_distinct(line)"})` or `read{path=f}:enumerate():where{index={ge=N}, value={icontains=s}}` instead of manual line-scanning loops.
+Bind `local base = files{}|symbols{}|grep{}|db{}` and branch `base:where{...}` / `base:agg(...)` / joins freely — shared scan & source cache run each source once without truncating to 1 page. Prefer ORM query chains (`files{}` `dir`/`name`/`within="7d"`, `:where_any{...}`, immutable `:extend{...}`, `:concat(...)`, unified `:agg` with `count_if(a and b)`, `{alias=fn}`, `collect_distinct(col)`, `grep{regex=false, icase=true, extract=true}`, and `read{path=f}:enumerate()`) over manual loops.
 
 ## Shape and bound output
 
