@@ -531,6 +531,183 @@ Once prompt/ergonomics fine-tuning stabilizes with diminishing returns, branch i
 
 ---
 
+## Payload de-bloat & thinking-latency fine-tuning playbook (Plan P1179)
+
+When the codemode tool description grows too large or models spend excessive thinking tokens
+deciding which syntax/alias to emit, run this repeatable **10-loop probe + adversarial hardening +
+live benchmark** procedure. Every step preserves the priority order **CORRECTNESS > SPEED > TOKENS**
+(lessons 409, 426) and closed-world `->{...}` contracts.
+
+### Phase 1: Baseline capture and section-by-section audit
+
+1. Measure the baseline payload across all role projections:
+   ```sh
+   zig build codemode_eval -- --prompt-stats
+   ```
+2. Dump the rendered baseline description to a scratch file (e.g. `/tmp/cm_baseline.txt`) and
+   profile bytes by section in `server/src/prompts/codemode.zig` and
+   `server/src/codemode/description.zig`.
+3. Run a baseline `codemode_eval` snapshot before any edits so before/after deltas are comparable:
+   ```sh
+   zig build codemode_eval -- --suite natural \
+     --model claude-subscription/claude-sonnet-5-5 --thinking medium \
+     --out /tmp/cm_eval_before_sonnet
+   ```
+4. Target the four primary sources of bloat and thinking hesitation:
+   - **Duplicate aliases** (e.g. teaching both `:where` and `:filter`, `:order_by` and `:sort_by`,
+     `:limit` and `:take`, `:distinct` and `:uniq`) — every synonym forces the model to spend
+     thinking tokens picking one. Teach **one canonical verb** per operation.
+   - **Repeated prose & meta-rules** scattered across header, recipes, and tool descriptions —
+     consolidate each rule into a single authoritative line.
+   - **Verbose parameter prose** where compact closed-world signatures (`arg?`, `a|b`, `->{...}`)
+     already carry the full contract.
+   - **Over-long recipes** — keep 3–4 short, canonical copy-and-adapt patterns covering parallel
+     reads, unified ORM ranking, positional/batch edits, and check+tests.
+
+### Phase 2: 10-loop alternating questionnaire + blind codegen probes
+
+Alternate **diagnostic questionnaires (`Q`)** (3 models at `medium`: `claude-sonnet-5-5`,
+`claude-opus-5-5`, `antigravity/gemini-4-neon`) with **blind codegen stress probes (`P`)**
+(4 models: `sonnet-5-5` `low` + `med`, `opus-5-5` `med`, `gemini-4-neon` `med`). Never include
+`gemini-4-carbon` (lesson 427). Launch each loop as a single read-only fan-out workflow with
+explicit guardrails (*pure read-only, no repo/DB access, ignore open backlog/plan items*).
+
+Recommended 10-loop cadence (actual Plan P1179 run):
+
+| Loop | Type | Target candidate | Focus / Goal |
+|---|---|---|---|
+| 1 (`Q1`) | Questionnaire | `baseline` (18,431 B) | Rank top bloat sections & top thinking-friction points |
+| 2 (`Q2`) | Questionnaire | `baseline` (18,431 B) | Line-by-line cut/keep/merge votes -> draft `v1` (12,544 B) |
+| 3 (`Q3`) | Questionnaire | `v1` (12,544 B) | Audit `v1` for lost contracts, ambiguity, and remaining drag |
+| 4 (`P1`) | Blind codegen | `v1` (12,544 B) | 5 trap/ORM/edit tasks -> catch silent contract loss -> `v2` (11,790 B) |
+| 5 (`Q5`) | Questionnaire | `v2` (11,790 B) | Hunt second-order bloat & wording ambiguity in `v2` |
+| 6 (`P2`) | Blind codegen | `v2` (11,790 B) | Fresh multi-step tasks -> tighten cuts -> `v3` (11,493 B) |
+| 7 (`Q7`) | Questionnaire | `v3` (11,493 B) | Check for over-compression or missing return-shape keys |
+| 8 (`P3`) | Blind codegen | `v3` (11,493 B) | High-trap suite -> restore critical micro-contracts (+33 B) -> `v4` (11,526 B) |
+| 9 (`Q9`) | Questionnaire | `v4` (11,526 B) | Confirm Pareto frontier (no further safe cuts without risk) |
+| 10 (`P4`) | Blind codegen | `v4` (11,526 B) | Final blind bake-off across all 4 models (**20/20 pass**, 0 regressions) |
+
+Rules for iterating candidates (`v1` -> `v4`):
+- **Restore immediately** any micro-contract that causes even 1 model in a `P` round to guess a
+  return key, drop a tagged raw string `[=tag[...]=tag]`, or write a manual `for` loop.
+- **Stop trimming** once `Q` + `P` converge on the Pareto frontier (typically ~11.4–11.9 KB for
+  `main + check + tests`), where further cuts increase thinking uncertainty.
+
+### Phase 3: Adversarial hardening (`/workflow:adversarial`)
+
+Read-only prompt probes cannot see server-side switches or lint rules. Always launch
+`workflow.start{name="adversarial", args={task="..."}}` to implement and attack the candidate:
+
+1. **Build** applies the prompt refactor to `server/src/prompts/codemode.zig`, updates comptime
+   `checked_cuts` and tests in `server/src/codemode/description.zig`, and syncs
+   `.agents/skills/codemode-style/SKILL.md`.
+2. **Red-Team** audits the full diff against the Zig runtime, static checker, and lint rules.
+   In Plan P1179, Red-Team (`yw_703695936803e8ba`) caught 3 critical blockers that read-only
+   probes could never detect:
+   - **Canonical ORM switch parity (`server/src/codemode/lazy_collection.zig`):** removing legacy
+     aliases (`:sort_by/:take/:drop/:uniq/:join_by/:concat`) from the prompt exposed 6 switches
+     that still checked only legacy names (`is_batchable_agg_leaf`, `materialize_distinct_keys_inner`,
+     `post_truncated`, `grep` `all_refining`, `grep_agg_scan`, `grep_limit`, `sql` `all_refining`),
+     which would cause silent 1-page truncation, broken `Collection` return shapes, and disabled
+     shared-scan batching on `:agg():limit(N)`.
+   - **Static schema checker parity (`server/src/codemode/schema_check.zig`):** `.order_by`,
+     `.distinct`, and `.union_all` were routed to no-op arms instead of validating column names
+     like `.sort_by`, `.uniq`, and `.concat`.
+   - **Line-length lint (`tools/diff_lint.zig`):** 66 added prompt/test lines exceeded
+     `LINE_BYTES_MAX = 100` (must wrap every added `.zig` line to `<= 100 B` with 0 rendered byte
+     change).
+3. **Patch + regression tests:** fix every Red-Team blocker and add a focused regression test in
+   `server/src/codemode/codemode_test.zig` covering the newly exposed runtime/checker paths.
+4. **Independent diff review:** run `workflow.start{name="review", args={task="..."}}` against
+   the committed diff (`<base>..HEAD`) and resolve any blockers before pushing.
+
+### Phase 4: Verification & live benchmark gate (exact commands)
+
+Run the full verification ladder once after the final edit:
+
+```sh
+# 1. Format & compile check
+zig fmt --check server/src/prompts/codemode.zig server/src/codemode/description.zig \
+  server/src/codemode/lazy_collection.zig server/src/codemode/schema_check.zig \
+  server/src/codemode/codemode_test.zig
+zig build check -Dui=none
+
+# 2. Payload size verification
+zig build codemode_eval -- --prompt-stats
+
+# 3. Focused server unit & contract suites (0 memory leaks)
+for f in "codemode description:" "contract parity" "agent prompt" \
+         "codemode lazy" "codemode ORM"; do
+  zig build test_server_unit -Dfixtures=false -Dfilter="$f"
+done
+
+# 4. Diff lint (0 fail, 0 review)
+zig build diff_lint -Dbase=<base_commit>
+
+# 5. ReleaseFast build + ORM stress benchmark
+zig build -Dui=none -Doptimize=ReleaseFast
+zig build bench_query_db -Doptimize=ReleaseFast -- 2 --orm-only
+
+# 6. Live codemode_eval suites
+zig build codemode_eval -- --suite ymir \
+  --model claude-subscription/claude-sonnet-5-5 --thinking low \
+  --out /tmp/cm_eval_after_ymir
+zig build codemode_eval -- --suite natural \
+  --model claude-subscription/claude-sonnet-5-5 --thinking medium \
+  --out /tmp/cm_eval_after_sonnet
+```
+
+Finally, run the **self-contained Ymir Zig replay benchmark** (`--suite replay`, no private repo
+required). Each task checks out a real historical Ymir commit in a disposable `git worktree`,
+gives the candidate `ReleaseFast` binary an issue description in `--mode full`, overlays only the
+canonical regression test file(s) from the fix commit, and grades via `zig build test_server_unit`:
+
+| Task ID | Base -> Fix | Subsystem & Codemode Leverage |
+|---|---|---|
+| `replay-regex-groups32` | `85e068130` -> `358672f14` | 11 files across `regex/`, `lua/`, `codemode/`: cross-subsystem limit + error switch discovery |
+| `replay-repo-query-pushdown` | `66510e436` -> `fa2e2cbb1` | Real session regression (`s_04266199106b7409`): `where.any` + `collect_distinct` pushdown |
+| `replay-file-query-regex` | `fa2e2cbb1` -> `fb415e59f` | Multi-file `match`/`not_match` regex pushdown + `file_query`/`query_next` parity |
+| `replay-orm-switch-parity` | `0c6ed9bf6` -> `47f5d6812` | Adversarial Red-Team audit: 6 `lazy_collection.zig` switches + `schema_check.zig` |
+
+```sh
+# 7. Verify all 4 replay graders reproduce the bug on base commits (0 LLM tokens)
+zig build codemode_eval -- --suite replay --verify-graders --out /tmp/cm_replay_verify
+
+# 8. Build isolated ReleaseFast arm (never overwrite a running binary) and run 3-repeat replay
+zig build bench_arm -- /tmp/ymir-eval-arm
+zig build codemode_eval -- --suite replay --repeats 3 \
+  --bin /tmp/ymir-eval-arm/bin/ymir-server \
+  --model claude-subscription/claude-opus-5-5 --thinking high \
+  --out /tmp/cm_replay_after
+```
+
+Compare mean `wall_s`, `turns`, `tokens`, `cost_usd`, and `pass/total` across repeats against the
+prior baseline commit. External private-repo peer harnesses (if available locally) are optional
+secondary cross-checks and never required to reproduce this benchmark.
+
+### Plan P1179 results snapshot (commit `47f5d6812`, base `0c6ed9bf6`)
+
+- **Payload size (`--prompt-stats`):**
+  - `main (bare)`: **17,813 B -> 11,428 B** (**-35.8%**)
+  - `main + check + tests`: **18,431 B -> 11,929 B** (**-35.3%**)
+  - `subagent (report)`: **17,353 B -> 11,386 B** (**-34.4%**)
+  - `oracle (read-only)`: **15,611 B -> 10,339 B** (**-33.8%**)
+- **Verification:** `zig fmt --check` PASS, `zig build check -Dui=none` PASS, **44/44** targeted
+  unit/contract/ORM tests PASS, `diff_lint` **0 fail / 0 review** (480 lines), independent review
+  (`yw_604138b24b5be7d2`) **Approved**.
+- **ORM stress & evals:** `bench_query_db` ReleaseFast **10/10 `ok`** (0 `PARTIAL`);
+  `codemode_eval --suite ymir` **5/5** in 49.9 s (1 turn/task); `--suite natural` **2/2**
+  (`natural-ymir-top-calls` -19.1% tokens; `natural-ymir-deadcode` 12 true dead fns vs 273 false
+  positives before); `--suite replay --verify-graders` **4/4** `parent_pass=false (test failed)`.
+- **Local peer cross-check (`claude-subscription/claude-opus-5-5` `high`, `ReleaseFast`):**
+  compared against prior `peer-format-f-v1` mean (`90.7s wall`, `8.3 calls`, `8,362 out`, `$0.487`,
+  `70.2s provider_s`, 3/3 pass), `peer-debloat-v1` completed `r1` (`76s`, `7 calls`, `6,849 out`,
+  `$0.425`, `59.4s provider_s`) and `r2` (`98s`, `9 calls`, `9,102 out`, `$0.505`, `79.7s
+  provider_s`) — 2-run mean **`87.0s wall`, `8.0 calls`, `7,976 out`, `$0.465`, `69.6s provider_s`,
+  2/2 `task_pass=true`** (`r3` was interrupted by session fold).
+
+---
+
 ## Operational pitfalls to avoid
 
 - **Project backlog bleed:** Subagents inherit open project `backlog` items in context. Always
@@ -554,3 +731,12 @@ Once prompt/ergonomics fine-tuning stabilizes with diminishing returns, branch i
   land in code, always run `zig build check`, affected `-Dfilter` server tests (0 memory leaks),
   `zig build diff_lint` (0 path leaks / 0 fail), an independent Fable 5.2 `high` review, and an
   end-to-end bench to verify real runtime behavior.
+- **Verify runtime & static-checker parity whenever pruning prompt aliases:** When collapsing
+  synonymous verbs in `server/src/prompts/codemode.zig` to one canonical verb (e.g. keeping
+  `:order_by`/`:limit`/`:distinct`/`:union_all` and dropping `:sort_by`/`:take`/`:uniq`/`:concat`),
+  audit every `switch` in `server/src/codemode/lazy_collection.zig` and
+  `server/src/codemode/schema_check.zig` so canonical verbs get identical pushdown, batching,
+  return-shape wrapping, and column validation.
+- **Respect `LINE_BYTES_MAX = 100` in prompt literals:** `tools/diff_lint.zig` hard-fails added
+  `.zig` lines > 100 bytes; wrap long Zig string literals across lines using `++` or `\\` so the
+  rendered payload is identical while keeping `diff_lint` at 0 fail.

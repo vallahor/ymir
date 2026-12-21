@@ -2,8 +2,9 @@
 //!
 //!   zig build codemode_eval -- --list
 //!   zig build codemode_eval -- --prompt-stats [--dump-prompt PATH]
-//!   zig build codemode_eval -- --suite probe|ymir|natural|all
-//!       [--task ID] [--dir PATH] [--model SPEC] [--thinking LEVEL] [--bin PATH] [--out DIR]
+//!   zig build codemode_eval -- --suite probe|ymir|natural|replay|all
+//!       [--task ID] [--dir PATH] [--model SPEC] [--thinking LEVEL] [--bin PATH]
+//!       [--out DIR] [--repeats N] [--verify-graders]
 //!
 //! Stores portable validation tasks that run inside this checkout (`.`), plus `--dir PATH`
 //! to target any other local repository on demand.
@@ -16,6 +17,18 @@ const Suite = enum {
     probe,
     ymir,
     natural,
+    replay,
+};
+
+const REPEATS_MAX: u32 = 10;
+
+const ReplayTask = struct {
+    id: []const u8,
+    base_commit: []const u8,
+    fix_commit: []const u8,
+    grader_paths: []const []const u8,
+    grade_filters: []const []const u8,
+    prompt: []const u8,
 };
 
 const Task = struct {
@@ -134,18 +147,94 @@ const TASKS = [_]Task{
     },
 };
 
+const REPLAY_TASKS = [_]ReplayTask{
+    .{
+        .id = "replay-regex-groups32",
+        .base_commit = "85e068130",
+        .fix_commit = "358672f14",
+        .grader_paths = &.{"server/src/codemode/codemode_test.zig"},
+        .grade_filters = &.{"comprehensive regex suite"},
+        .prompt =
+        \\Raise the native regex engine capture-group limit from 16 to 32 and fail cleanly
+        \\with an explicit TooManyGroups error whenever a pattern defines more than 32
+        \\capture groups instead of silently truncating them. Update the regex parser/VM,
+        \\Lua regex bridge, codemode grep/read callers, and any help/prompt text mentioning
+        \\the old 16-group cap. Verify with `zig build check -Dui=none` and
+        \\`zig build test_server_unit -Dfixtures=false -Dfilter="comprehensive regex suite"`.
+        ,
+    },
+    .{
+        .id = "replay-repo-query-pushdown",
+        .base_commit = "66510e436",
+        .fix_commit = "fa2e2cbb1",
+        .grader_paths = &.{
+            "server/src/scout/repo_query_test.zig",
+            "server/src/codemode/codemode_test.zig",
+        },
+        .grade_filters = &.{
+            "repo_query collect, collect_distinct, and where.any with agg",
+            "where_any and collect_distinct push down to repo_query",
+        },
+        .prompt =
+        \\Fix a pushdown regression where `:where_any{...}` and `collect(...)` /
+        \\`collect_distinct(...)` aggregations on `files{}` or `symbols{}` fall back out of
+        \\`repo_query` and hit raw 4096-row truncation. Add `collect` and `collect_distinct`
+        \\aggregation support (returning string lists) to `repo_query.zig` and push down
+        \\`:where_any{...}` (including `within` normalization and semi/anti-join RHS) in
+        \\`lazy_collection.zig` (and any needed scout/coordination glue) with zero leaks.
+        \\Verify with `zig build check -Dui=none` and targeted `test_server_unit` runs.
+        ,
+    },
+    .{
+        .id = "replay-file-query-regex",
+        .base_commit = "fa2e2cbb1",
+        .fix_commit = "fb415e59f",
+        .grader_paths = &.{"server/src/scout/repo_query_test.zig"},
+        .grade_filters = &.{"repo_query match and not_match regex operators"},
+        .prompt =
+        \\Add `match` and `not_match` regex operator pushdown to `repo_query.zig`
+        \\(`CompiledWhere` and expression evaluation, compiling regexes once per predicate)
+        \\and wire them through `lazy_collection.zig` so `:where{col={match=...}}` does not
+        \\fall back to Lua and hit `scan_rows_max`. Also bring `file_query.zig` and
+        \\`query_next.zig` to parity for `where.any`/`where.not`, `match`/`not_match`, and
+        \\full `AggOp` support (`count_if`, `avg`, `first`, `collect`, `collect_distinct`).
+        \\Verify with `zig build check -Dui=none` and targeted `test_server_unit` runs.
+        ,
+    },
+    .{
+        .id = "replay-orm-switch-parity",
+        .base_commit = "0c6ed9bf6",
+        .fix_commit = "47f5d6812",
+        .grader_paths = &.{"server/src/codemode/codemode_test.zig"},
+        .grade_filters = &.{"codemode ORM canonical verbs"},
+        .prompt =
+        \\Audit and fix canonical ORM verb parity in `server/src/codemode/lazy_collection.zig`
+        \\and `server/src/codemode/schema_check.zig`. Canonical verbs (`:order_by`, `:limit`,
+        \\`:offset`, `:distinct`, `:inner_join`, `:union_all`, `:having`, `:pluck`, `:top_per`,
+        \\`:window`, `:extract`, `:rename`) are missing from multiple switch tables in
+        \\`lazy_collection.zig` (breaking `Collection` return shape on `grep{}:limit(N)` and
+        \\shared batched scans for `:agg(...):limit(N)`) and from static column validation in
+        \\`schema_check.zig` (`:order_by` and `:distinct` silently skip unknown-column checks).
+        \\Fix every missing switch arm and verify with `zig build check -Dui=none` and
+        \\`zig build test_server_unit -Dfixtures=false -Dfilter="codemode ORM"`.
+        ,
+    },
+};
+
 const USAGE =
     \\usage: zig build codemode_eval -- [OPTIONS]
     \\  --list                     List all stored suites and tasks
     \\  --prompt-stats             Print exact byte & token estimates of built codemode prompts
     \\  --dump-prompt PATH         Write main (+check+tests) codemode description to PATH
-    \\  --suite NAME               Run suite: probe | ymir | natural | all
+    \\  --suite NAME               Run suite: probe | ymir | natural | replay | all
     \\  --task ID                  Run a single task ID
     \\  --dir PATH                 Override target directory for selected tasks (default: .)
     \\  --model SPEC               Model spec (default: claude-subscription/claude-sonnet-5-5)
     \\  --thinking LEVEL           Thinking effort: low|medium|high (default: low)
     \\  --bin PATH                 Path to ymir-server binary (default: ./zig-out/bin/ymir-server)
     \\  --out DIR                  Output dir for logs (default: .ymir/local/runs/codemode-eval)
+    \\  --repeats N                Repeat each replay task N times (1..10, default: 1)
+    \\  --verify-graders           Verify replay grader tests fail on base commits (no LLM calls)
     \\
 ;
 
@@ -184,6 +273,319 @@ fn dir_exists(io: Io, path: []const u8) bool {
     return true;
 }
 
+const EvalMetrics = struct {
+    turns: u32 = 0,
+    tokens: u64 = 0,
+    cost_usd: f64 = 0,
+    is_error: bool = false,
+};
+
+fn parse_eval_metrics(arena: std.mem.Allocator, raw: []const u8) EvalMetrics {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .{ .is_error = true };
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed, .{}) catch {
+        return .{ .is_error = true };
+    };
+    if (parsed.value != .object) return .{ .is_error = true };
+    const obj = parsed.value.object;
+    var m: EvalMetrics = .{};
+    if (obj.get("turns")) |v| if (v == .integer and v.integer >= 0) {
+        m.turns = @intCast(v.integer);
+    };
+    if (obj.get("tokens")) |v| if (v == .integer and v.integer >= 0) {
+        m.tokens = @intCast(v.integer);
+    };
+    if (obj.get("cost")) |v| switch (v) {
+        .float => |f| m.cost_usd = f,
+        .integer => |n| m.cost_usd = @floatFromInt(n),
+        else => {},
+    };
+    if (obj.get("is_error")) |v| if (v == .bool) {
+        m.is_error = v.bool;
+    };
+    return m;
+}
+
+fn exited_zero(term: std.process.Child.Term) bool {
+    return switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+fn remove_worktree(arena: std.mem.Allocator, io: Io, wt_dir: []const u8) void {
+    const rm = std.process.run(arena, io, .{
+        .argv = &.{ "git", "worktree", "remove", "--force", wt_dir },
+        .stdout_limit = .limited(64 << 10),
+        .stderr_limit = .limited(64 << 10),
+    }) catch |e| {
+        std.debug.print("worktree remove spawn failed ({s}): {t}\n", .{ wt_dir, e });
+        return;
+    };
+    if (!exited_zero(rm.term)) {
+        Io.Dir.cwd().deleteTree(io, wt_dir) catch |e| {
+            std.debug.print("worktree deleteTree failed ({s}): {t}\n", .{ wt_dir, e });
+        };
+        _ = std.process.run(arena, io, .{
+            .argv = &.{ "git", "worktree", "prune" },
+            .stdout_limit = .limited(16 << 10),
+            .stderr_limit = .limited(16 << 10),
+        }) catch return;
+    }
+}
+
+fn add_worktree(
+    arena: std.mem.Allocator,
+    io: Io,
+    wt_dir: []const u8,
+    commit: []const u8,
+) !bool {
+    if (dir_exists(io, wt_dir)) remove_worktree(arena, io, wt_dir);
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ "git", "worktree", "add", "--detach", wt_dir, commit },
+        .stdout_limit = .limited(256 << 10),
+        .stderr_limit = .limited(256 << 10),
+    });
+    return exited_zero(res.term);
+}
+
+const GradeOutcome = enum {
+    pass,
+    test_failed,
+    build_failed,
+};
+
+fn grade_replay_worktree(
+    arena: std.mem.Allocator,
+    io: Io,
+    wt_dir: []const u8,
+    cache_dir: []const u8,
+    task: ReplayTask,
+    log_path: []const u8,
+) !GradeOutcome {
+    var log_buf: std.ArrayList(u8) = .empty;
+    var co_argv: std.ArrayList([]const u8) = .empty;
+    try co_argv.appendSlice(arena, &.{ "git", "-C", wt_dir, "checkout", task.fix_commit, "--" });
+    try co_argv.appendSlice(arena, task.grader_paths);
+    const co = try std.process.run(arena, io, .{
+        .argv = co_argv.items,
+        .stdout_limit = .limited(256 << 10),
+        .stderr_limit = .limited(256 << 10),
+    });
+    if (!exited_zero(co.term)) {
+        try log_buf.appendSlice(arena, "git checkout grader paths failed:\n");
+        try log_buf.appendSlice(arena, co.stderr);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = log_buf.items });
+        return .build_failed;
+    }
+
+    var all_ok = true;
+    var saw_test_fail = false;
+    var saw_build_fail = false;
+    for (task.grade_filters) |flt| {
+        const flt_arg = try std.fmt.allocPrint(arena, "-Dfilter={s}", .{flt});
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{
+                "zig",
+                "build",
+                "test_server_unit",
+                "-Dfixtures=false",
+                "--cache-dir",
+                cache_dir,
+                flt_arg,
+            },
+            .cwd = .{ .path = wt_dir },
+            .stdout_limit = .limited(4 << 20),
+            .stderr_limit = .limited(4 << 20),
+        });
+        const ok = exited_zero(res.term);
+        if (!ok) {
+            all_ok = false;
+            const is_test_fail = std.mem.find(u8, res.stderr, "FAIL (") != null or
+                std.mem.find(u8, res.stdout, "FAIL (") != null or
+                std.mem.find(u8, res.stderr, "failed.") != null;
+            if (is_test_fail) saw_test_fail = true else saw_build_fail = true;
+        }
+        const hdr = try std.fmt.allocPrint(
+            arena,
+            "=== filter: {s} ({s}) ===\n",
+            .{ flt, if (ok) "PASS" else "FAIL" },
+        );
+        try log_buf.appendSlice(arena, hdr);
+        try log_buf.appendSlice(arena, res.stdout);
+        try log_buf.appendSlice(arena, res.stderr);
+        try log_buf.append(arena, '\n');
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = log_buf.items });
+    if (all_ok) return .pass;
+    if (saw_build_fail and !saw_test_fail) return .build_failed;
+    return .test_failed;
+}
+
+fn run_replay_suite(
+    arena: std.mem.Allocator,
+    io: Io,
+    out: *Io.Writer,
+    suite_arg: ?[]const u8,
+    task_arg: ?[]const u8,
+    model: []const u8,
+    thinking: []const u8,
+    bin_path: []const u8,
+    out_dir: []const u8,
+    repeats: u32,
+    verify_graders: bool,
+) !struct { ran: u32, passed: u32 } {
+    var ran: u32 = 0;
+    var passed: u32 = 0;
+    const repo_cwd = try std.process.currentPathAlloc(io, arena);
+    const cache_dir = try std.fmt.allocPrint(arena, "{s}/.zig-cache", .{repo_cwd});
+    const wt_root = try std.fmt.allocPrint(arena, "{s}/worktrees", .{out_dir});
+    try Io.Dir.cwd().createDirPath(io, wt_root);
+
+    for (REPLAY_TASKS) |rt| {
+        if (task_arg) |tid| {
+            if (!std.mem.eql(u8, rt.id, tid)) continue;
+        } else if (suite_arg) |sa| {
+            if (!std.mem.eql(u8, sa, "replay")) continue;
+        } else continue;
+
+        if (verify_graders) {
+            ran += 1;
+            const wt_dir = try std.fmt.allocPrint(arena, "{s}/{s}-parent", .{ wt_root, rt.id });
+            try out.print("VERIFY {s} base={s} fix={s} ... ", .{
+                rt.id, rt.base_commit, rt.fix_commit,
+            });
+            try out.flush();
+            if (!try add_worktree(arena, io, wt_dir, rt.base_commit)) {
+                try out.print("FAIL (worktree add failed)\n", .{});
+                continue;
+            }
+            defer remove_worktree(arena, io, wt_dir);
+            const log_path = try std.fmt.allocPrint(arena, "{s}/{s}-parent.grade.log", .{
+                out_dir, rt.id,
+            });
+            const outcome = try grade_replay_worktree(arena, io, wt_dir, cache_dir, rt, log_path);
+            if (outcome == .test_failed) {
+                passed += 1;
+                try out.print("OK parent_pass=false (test failed) -> {s}\n", .{log_path});
+            } else {
+                try out.print("FAIL ({t}) -> {s}\n", .{ outcome, log_path });
+            }
+            continue;
+        }
+
+        var sum_wall_ms: i64 = 0;
+        var sum_turns: u64 = 0;
+        var sum_tokens: u64 = 0;
+        var sum_cost: f64 = 0;
+        var task_passes: u32 = 0;
+        var rep: u32 = 1;
+        while (rep <= repeats) : (rep += 1) {
+            ran += 1;
+            const wt_dir = try std.fmt.allocPrint(arena, "{s}/{s}-r{d}", .{ wt_root, rt.id, rep });
+            try out.print("REPLAY {s} r{d}/{d} base={s} model={s} thinking={s} ... ", .{
+                rt.id, rep, repeats, rt.base_commit, model, thinking,
+            });
+            try out.flush();
+            if (!try add_worktree(arena, io, wt_dir, rt.base_commit)) {
+                try out.print("FAIL (worktree add failed)\n", .{});
+                continue;
+            }
+            defer remove_worktree(arena, io, wt_dir);
+
+            const t0 = Io.Timestamp.now(io, .awake);
+            const res = try std.process.run(arena, io, .{
+                .argv = &.{
+                    bin_path,
+                    "-p",
+                    rt.prompt,
+                    "--dir",
+                    wt_dir,
+                    "--model",
+                    model,
+                    "--thinking",
+                    thinking,
+                    "--mode",
+                    "full",
+                    "--output-format",
+                    "json",
+                    "--no-session",
+                },
+                .stdout_limit = .limited(4 << 20),
+                .stderr_limit = .limited(512 << 10),
+            });
+            const wall_ms: i64 = @intCast(
+                @divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms),
+            );
+            const raw_out = if (res.stdout.len > 0) res.stdout else res.stderr;
+            const json_path = try std.fmt.allocPrint(arena, "{s}/{s}-r{d}.json", .{
+                out_dir, rt.id, rep,
+            });
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = json_path, .data = raw_out });
+
+            const diff_stat = try std.process.run(arena, io, .{
+                .argv = &.{ "git", "-C", wt_dir, "diff", "--shortstat" },
+                .stdout_limit = .limited(16 << 10),
+                .stderr_limit = .limited(16 << 10),
+            });
+            const diff_line = std.mem.trim(u8, diff_stat.stdout, " \t\r\n");
+
+            const grade_path = try std.fmt.allocPrint(arena, "{s}/{s}-r{d}.grade.log", .{
+                out_dir, rt.id, rep,
+            });
+            const agent_ok = exited_zero(res.term);
+            const task_pass = agent_ok and
+                (try grade_replay_worktree(arena, io, wt_dir, cache_dir, rt, grade_path)) == .pass;
+            if (task_pass) {
+                passed += 1;
+                task_passes += 1;
+            }
+            const m = parse_eval_metrics(arena, res.stdout);
+            sum_wall_ms += wall_ms;
+            sum_turns += m.turns;
+            sum_tokens += m.tokens;
+            sum_cost += m.cost_usd;
+
+            try out.print(
+                "{s} wall={d:.1}s turns={d} tok={d} cost=${d:.3} diff=\"{s}\" -> {s}\n",
+                .{
+                    if (task_pass) "PASS" else "FAIL",
+                    @as(f64, @floatFromInt(wall_ms)) / 1000.0,
+                    m.turns,
+                    m.tokens,
+                    m.cost_usd,
+                    if (diff_line.len > 0) diff_line else "no changes",
+                    grade_path,
+                },
+            );
+        }
+        if (repeats > 1) {
+            const rf: f64 = @floatFromInt(repeats);
+            try out.print(
+                "MEAN   {s} pass={d}/{d} wall={d:.1}s turns={d:.1} tok={d:.0} cost=${d:.3}\n",
+                .{
+                    rt.id,
+                    task_passes,
+                    repeats,
+                    (@as(f64, @floatFromInt(sum_wall_ms)) / 1000.0) / rf,
+                    @as(f64, @floatFromInt(sum_turns)) / rf,
+                    @as(f64, @floatFromInt(sum_tokens)) / rf,
+                    sum_cost / rf,
+                },
+            );
+        }
+    }
+    return .{ .ran = ran, .passed = passed };
+}
+
+fn is_replay_selected(suite_arg: ?[]const u8, task_arg: ?[]const u8) bool {
+    if (task_arg) |tid| {
+        for (REPLAY_TASKS) |rt| if (std.mem.eql(u8, rt.id, tid)) return true;
+    }
+    if (suite_arg) |sa| if (std.mem.eql(u8, sa, "replay")) return true;
+    return false;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -209,7 +611,8 @@ pub fn main(init: std.process.Init) !u8 {
     var thinking: []const u8 = "low";
     var bin_path: []const u8 = "./zig-out/bin/ymir-server";
     var out_dir: []const u8 = ".ymir/local/runs/codemode-eval";
-
+    var repeats: u32 = 1;
+    var verify_graders = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -245,6 +648,19 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
             i += 1;
             out_dir = args[i];
+        } else if (std.mem.eql(u8, a, "--repeats") and i + 1 < args.len) {
+            i += 1;
+            const n = std.fmt.parseInt(u32, args[i], 10) catch {
+                try err.print("invalid --repeats: {s}\n", .{args[i]});
+                return 2;
+            };
+            if (n == 0 or n > REPEATS_MAX) {
+                try err.print("--repeats must be 1..{d}\n", .{REPEATS_MAX});
+                return 2;
+            }
+            repeats = n;
+        } else if (std.mem.eql(u8, a, "--verify-graders")) {
+            verify_graders = true;
         } else {
             try err.print("unknown argument: {s}\n{s}", .{ a, USAGE });
             return 2;
@@ -261,22 +677,49 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (do_list) {
-        try out.print("Saved codemode eval tasks ({d}):\n", .{TASKS.len});
+        try out.print("Saved codemode eval tasks ({d} read-only/dry, {d} replay):\n", .{
+            TASKS.len, REPLAY_TASKS.len,
+        });
         for (TASKS) |t| {
             const dir_path = dir_override orelse t.dir;
             const avail = if (dir_exists(io, dir_path)) "ok" else "missing";
-            try out.print("  [{s:<7}] {s:<22} dir={s:<10} ({s}) mode={s}\n", .{
+            try out.print("  [{s:<7}] {s:<26} dir={s:<10} ({s}) mode={s}\n", .{
                 @tagName(t.suite), t.id, dir_path, avail, t.mode,
             });
         }
+        for (REPLAY_TASKS) |rt| {
+            try out.print("  [replay ] {s:<26} base={s} fix={s} filters={d}\n", .{
+                rt.id, rt.base_commit, rt.fix_commit, rt.grade_filters.len,
+            });
+        }
     }
-
     if (suite_arg == null and task_arg == null) return 0;
 
     try Io.Dir.cwd().createDirPath(io, out_dir);
     var ran: u32 = 0;
     var passed: u32 = 0;
     var skipped: u32 = 0;
+    if (is_replay_selected(suite_arg, task_arg)) {
+        const rr = try run_replay_suite(
+            arena,
+            io,
+            out,
+            suite_arg,
+            task_arg,
+            model,
+            thinking,
+            bin_path,
+            out_dir,
+            repeats,
+            verify_graders,
+        );
+        ran += rr.ran;
+        passed += rr.passed;
+        if (suite_arg != null and std.mem.eql(u8, suite_arg.?, "replay")) {
+            try out.print("Summary: {d}/{d} passed, {d} skipped\n", .{ passed, ran, skipped });
+            return if (passed == ran) 0 else 1;
+        }
+    }
 
     for (TASKS) |t| {
         if (task_arg) |tid| {
