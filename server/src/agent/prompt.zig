@@ -897,6 +897,12 @@ test "agent prompt: the head omits language_style and keeps the MUST and ONLY ru
         try testing.expect(std.mem.find(u8, head, "Lua 5.4 for data transforms") != null);
         try testing.expect(std.mem.find(u8, head, "Lua 5.4 for loops") == null);
         try testing.expect(std.mem.find(u8, head, "Discover unknown repo paths") != null);
+        try testing.expect(
+            std.mem.find(u8, head, "auditing local aliases already expanded") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, head, "manually merging minor re-export splits") != null,
+        );
         try testing.expect(std.mem.find(u8, head, "silent breaks") == null);
         try testing.expect(std.mem.find(u8, head, "Locate unknown paths") == null);
     }

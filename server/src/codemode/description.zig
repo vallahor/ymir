@@ -899,6 +899,12 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "select?, group?, agg?, order?, limit?") == null);
     try testing.expect(std.mem.find(u8, main_desc, "Shared QueryOpts") == null);
     try testing.expect(std.mem.find(u8, main_desc, "-> #ref:Collection") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "compute the exact answer in 1 call") != null);
+    try testing.expect(
+        std.mem.find(u8, main_desc, "Never return raw multi-hundred-row files{}") != null,
+    );
+    try testing.expect(std.mem.find(u8, main_desc, "never re-run a complete scan") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "in_test covers test blocks") != null);
     try testing.expect(std.mem.find(
         u8,
         main_desc,

@@ -546,7 +546,10 @@ const CORE_QUERY =
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection: " ++
     "DEFAULT for code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text + d.body; context=0..10.\n" ++
     "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method; includes kind=\"test\")\n" ++
-    "  calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} (resolved_callee expands imports & chained local aliases; bare=unresolved; in_test covers tests/specs/fixtures/benches)\n" ++
+    "  calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} " ++
+    "(direct call sites; resolved_callee expands per-file imports and chained local aliases " ++
+    "like const a=m.sub; a.fn()->m.sub.fn; bare=unresolved; in_test covers test blocks and " ++
+    "test/spec/fixture/bench paths)\n" ++
     "  callers:{path,line,enclosing,callee,in_test,snippet}\n" ++
     "  refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; unused defs: chain inline symbols{kind=\"defs\",...}:where{enclosing=\"\",kind={ne=\"test\"}}:anti_join(symbols{kind=\"refs\",...}:where{kind={ne=\"definition\"}},\"name\"))\n" ++
     "  imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
@@ -582,8 +585,11 @@ pub const DIRECT_INTRO =
     "Flow: terse 1-stmt/line Lua, no comments; fresh VM per call (store(k,v)/load(k) persists); " ++
     "no shell for reads/fs/git; consecutive read{}, grep{}, files{}, symbols{} run in parallel " ++
     "& effects run in order; end with `return { k = v, ... }` (nil omitted; text()/print() " ++
-    "return nil); avoid raw multi-hundred-row files{} or >100L read{} dumps alongside summaries " ++
-    "(use :count(), :take(N), symbols{kind=\"defs\"}, or filtered lines); stop when answered.\n" ++
+    "return nil). Each call is a full program: combine parallel queries, relational pushdown, " ++
+    "and Lua 5.4 to compute the exact answer in 1 call, then stop as soon as output satisfies " ++
+    "the request. Never return raw multi-hundred-row files{} listings or >100L read{} dumps " ++
+    "alongside summary tables -- use :count(), :take(N), symbols{kind=\"defs\"}, or filtered " ++
+    "lines so nothing hits truncation.\n" ++
     "Errors: throws stop immediately (applied writes stay; resume{run=\"rN\", ...}). " ++
     "Failed run/git stops before next effect unless you pass expect=\"any\" or read " ++
     "r.ok/r.exit/r.tail (expect=\"fail\"/dry: help{load=\"expect\"}). " ++
@@ -604,7 +610,8 @@ const DIRECT_SHAPE =
     "query/agg/sink ops " ++
     "& batch files/symbols into 1 scan in `return {...}` (static schema-checked; " ++
     "NEVER bind a large Collection to local before :agg/:count/:semi_join/:anti_join; " ++
-    "inline pushdown scans full scope independently of sibling :take() -- trust `scan:` complete footer).\n" ++
+    "inline pushdown scans full scope independently of sibling :take() -- " ++
+    "trust the `scan:` complete footer and never re-run a complete scan).\n" ++
     "  #ref:where -- :where(pred)->list | :reject(pred)->list: " ++
     "pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
     "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
