@@ -95,6 +95,7 @@ const BuiltinPrice = struct {
 
 /// Built-in cache-write USD per million tokens (src/spend/spend.odin:56).
 const BUILTIN_PRICES = [_]BuiltinPrice{
+    .{ .prefix = "claude-opus-5-6", .cache_write = 5.0 },
     .{ .prefix = "claude-opus-5-5", .cache_write = 5.0 },
     .{ .prefix = "claude-opus-4-1", .cache_write = 18.75 },
     .{ .prefix = "claude-opus-4-2025", .cache_write = 18.75 },

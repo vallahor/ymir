@@ -61,7 +61,7 @@ test "state subagents: profiles, scopes and fallbacks" {
         "",
     );
     defer gpa.free(json);
-    try testing.expectEqualStrings("{\"subagent\":{\"model\":\"anthropic/claude-opus-5-5\"}," ++
+    try testing.expectEqualStrings("{\"subagent\":{\"model\":\"anthropic/claude-opus-5-6\"}," ++
         "\"scout\":{\"model\":\"openai-codex/gpt-6-luna\"}," ++
         "\"researcher\":{\"model\":\"anthropic/claude-sonnet-5-5\"}," ++
         "\"reviewer\":{\"model\":\"openai-codex/gpt-6-astra\"}," ++

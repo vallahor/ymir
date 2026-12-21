@@ -261,6 +261,7 @@ pub const WINDOW_DEFAULT: u32 = 200_000;
 /// The published models of the built-in providers. `model/list` shows them when the key is
 /// set. Not an entitlement check: the provider checks access at the first request.
 pub const CATALOG = [_]Listed{
+    listed("anthropic", "claude-opus-5-6", "Claude Opus 5.6", 1_000_000),
     listed("anthropic", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
     listed("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
     listed("anthropic", "claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),

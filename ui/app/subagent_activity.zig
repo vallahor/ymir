@@ -1367,6 +1367,7 @@ pub const ModelEntry = struct {
 
 /// Built-in fallback windows for known models when no live catalog lists them.
 const BUILTIN_WINDOWS = [_]ModelEntry{
+    .{ .provider = "anthropic", .id = "claude-opus-5-6", .ctx_window = 1_000_000 },
     .{ .provider = "anthropic", .id = "claude-opus-5-5", .ctx_window = 200_000 },
     .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .ctx_window = 200_000 },
     .{ .provider = "anthropic", .id = "claude-haiku-5-5", .ctx_window = 200_000 },

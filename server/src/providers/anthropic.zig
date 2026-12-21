@@ -61,6 +61,7 @@ pub fn current(model: []const u8) bool {
 /// The model accepts `speed: "fast"` on the Messages API.
 pub fn supports_fast(model: []const u8) bool {
     const supported = [_][]const u8{
+        "claude-opus-5-6",
         "claude-opus-5-5",
         "claude-fable-5-2",
         "claude-mythos-5-2",
@@ -72,6 +73,7 @@ pub fn supports_fast(model: []const u8) bool {
 /// The model requires the `fast-mode-2026-02-01` beta header alongside `speed: "fast"`.
 pub fn fast_needs_beta(model: []const u8) bool {
     return std.mem.startsWith(u8, model, "claude-opus-5") and
+        !std.mem.startsWith(u8, model, "claude-opus-5-6") and
         !std.mem.startsWith(u8, model, "claude-opus-5-5");
 }
 
@@ -86,6 +88,7 @@ pub fn supports_mid_system(model: []const u8) bool {
     const supported = [_][]const u8{
         "claude-fable-5",
         "claude-mythos-5",
+        "claude-opus-5-6",
         "claude-opus-5-5",
         "claude-opus-5",
         "claude-opus-4-8",
@@ -124,6 +127,7 @@ pub fn supports_compaction(model: []const u8) bool {
         "claude-fable-5",
         "claude-mythos-5",
         "claude-mythos-preview",
+        "claude-opus-5-6",
         "claude-opus-5-5",
         "claude-opus-5",
         "claude-sonnet-5-5",

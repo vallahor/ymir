@@ -223,7 +223,7 @@ fn route_of(model: []const u8, fallback: []const u8) Route {
 /// The four starting profiles: Claude writes, ChatGPT explores and reviews, and each role falls
 /// back to the other account near a limit.
 pub fn defaults(subagents: *Subagents) Allocator.Error!void {
-    const OPUS = "anthropic/claude-opus-5-5";
+    const OPUS = "anthropic/claude-opus-5-6";
     const SONNET = "anthropic/claude-sonnet-5-5";
     const HAIKU = "anthropic/claude-haiku-5-5";
     const FABLE = "anthropic/claude-fable-5-1";

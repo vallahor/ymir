@@ -190,6 +190,7 @@ pub const Provider = enum(u8) {
 pub const ModelFamily = enum(u8) {
     unrecorded,
     other,
+    claude_opus_5_6,
     claude_opus_5_5,
     claude_opus_5,
     claude_opus_4_8,
@@ -254,6 +255,7 @@ pub const ModelFamily = enum(u8) {
     const Prefix = struct { prefix: []const u8, family: ModelFamily };
     // Ordered most-specific prefix first.
     const PREFIXES = [_]Prefix{
+        .{ .prefix = "claude-opus-5-6", .family = .claude_opus_5_6 },
         .{ .prefix = "claude-opus-5-5", .family = .claude_opus_5_5 },
         .{ .prefix = "claude-opus-5", .family = .claude_opus_5 },
         .{ .prefix = "claude-opus-4-8", .family = .claude_opus_4_8 },
@@ -362,6 +364,7 @@ pub const ModelFamily = enum(u8) {
                 .efforts = .initMany(&.{ .low, .medium, .high }),
                 .default_effort = .high,
             },
+            .claude_opus_5_6,
             .claude_opus_5_5,
             .claude_opus_5,
             .claude_opus_4_8,
@@ -990,6 +993,12 @@ test "providers types: canonical model id comparison normalizes dots, hyphens, c
     const custom_dash = Producer.from_parts("local", "qwen-3-5-coder");
     try testing.expectEqual(@as(?bool, true), custom_dot.matches_target(custom_dash));
     try testing.expectEqual(ModelFamily.claude_opus_5_5, ModelFamily.parse("claude-opus-5.5"));
+    try testing.expectEqual(ModelFamily.claude_opus_5_6, ModelFamily.parse("claude-opus-5-6"));
+    try testing.expectEqual(ModelFamily.claude_opus_5_6, ModelFamily.parse("claude-opus-5.6"));
+    const opus56_policy = ModelFamily.claude_opus_5_6.reasoning_policy();
+    try testing.expectEqual(ReasoningRequirement.optional, opus56_policy.requirement);
+    try testing.expectEqual(Effort.high, opus56_policy.default_effort);
+    try testing.expect(opus56_policy.supports_effort(.xhigh));
     try testing.expectEqual(
         ModelFamily.claude_sonnet_4_5,
         ModelFamily.parse("anthropic/claude-sonnet-4.5"),
