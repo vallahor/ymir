@@ -496,7 +496,7 @@ const GREP_LINE =
     "\"string\"}, context?, body?} -> #ref:Collection of {path,line,col?,text,match,cap1?,captures?,end_line?,<named>?}: " ++
     "text/regex/strings/comments/logs (use symbols{} for code). pattern=\"re\"|{\"a\",\"b\"} (RE2+lookaround+(?<k>...)->row.k; " ++
     "regex=false literal); extract=true (1 row/match, sets row.match+row.<k>); multiline=true (auto on (?s)/\\n); " ++
-    "body=true returns enclosing defs with N#tag.\n";
+    "body=true returns enclosing defs with N#tag (no extract/lookaround/(?<k>)).\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,state,text,tail,ms,job?} (no .stdout -- use .text/.tail; ok iff exit==0, no throw; " ++
@@ -545,11 +545,11 @@ const CORE_QUERY =
     "- files{path?, glob?, depth?} -> #ref:Collection of {path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs).\n" ++
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection: " ++
     "DEFAULT for code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text + d.body; context=0..10.\n" ++
-    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method; includes kind=\"test\") | " ++
-    "calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} (resolved_callee expands imports & chained local aliases; bare=unresolved; in_test covers tests/specs/fixtures/benches) | " ++
-    "callers:{path,line,enclosing,callee,in_test,snippet} | " ++
-    "refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; unused defs: chain inline defs:where{enclosing=\"\",kind={ne=\"test\"}}:anti_join(refs:where{kind={ne=\"definition\"}},\"name\")) | " ++
-    "imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
+    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method; includes kind=\"test\")\n" ++
+    "  calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} (resolved_callee expands imports & chained local aliases; bare=unresolved; in_test covers tests/specs/fixtures/benches)\n" ++
+    "  callers:{path,line,enclosing,callee,in_test,snippet}\n" ++
+    "  refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; unused defs: chain inline symbols{kind=\"defs\",...}:where{enclosing=\"\",kind={ne=\"test\"}}:anti_join(symbols{kind=\"refs\",...}:where{kind={ne=\"definition\"}},\"name\"))\n" ++
+    "  imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|repo_db, from?, sql?, args?, of?, schema?} -> #ref:Collection " ++
     "(from= sessions|runs|reports|handoffs|plans|backlog|lessons|commits|procs takes NO target=; args={...} binds ?; inspect via help{db=...} or schema=true).\n";
 /// The 3 waits and run management calls for roles that delegate.
@@ -565,7 +565,7 @@ pub const DIRECT_INTRO =
     "Traps: never try() run/git (pass expect=\"any\" or read r.ok/r.exit/r.tail); " ++
     "re.match/re.gsub return multiple values; read{lines={{a,b}}}->entries " ++
     "(no top-level .lines) " ++
-    "& read{lines={a,b}}.lines is 1-based from first; :slice->str (not list); " ++
+    "& read{lines={a,b}}.lines is 1-based from first; :slice->lines str (not list; use :sub for chars); " ++
     "keep lazy Collections inline in return {...} (local caps at 1 page); " ++
     "Closed world: only listed args, a|b enums, and discovered paths/cols/tables exist.\n" ++
     "VM:\n" ++
@@ -603,15 +603,14 @@ const DIRECT_SHAPE =
     "  Lazy pushdown & shared scan: files{}, symbols{}, grep{}, db{} push down " ++
     "query/agg/sink ops " ++
     "& batch files/symbols into 1 scan in `return {...}` (static schema-checked; " ++
-    "keep lazy queries inline -- NEVER bind a large Collection to local before " ++
-    ":agg/:count/:semi_join/:anti_join or it caps at 1 page; inline pushdown scans full scope " ++
-    "independently of sibling :take() -- trust `scan:` complete footer).\n" ++
+    "NEVER bind a large Collection to local before :agg/:count/:semi_join/:anti_join; " ++
+    "inline pushdown scans full scope independently of sibling :take() -- trust `scan:` complete footer).\n" ++
     "  #ref:where -- :where(pred)->list | :reject(pred)->list: " ++
     "pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
     "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
     "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|match " ++
     "(prefix/suffix/contains take str or list; one_of is Lua-safe for [\"in\"]={...}).\n" ++
-    "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i)):\n" ++
+    "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i); lazy chains on Collection keep {rows,...} -- use .rows[1] or :first(), never xs[1]):\n" ++
     "    :select{\"a\",\"b\"}->list | " ++
     ":sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?)->list | " ++
     ":take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
@@ -622,7 +621,7 @@ const DIRECT_SHAPE =
     "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
     ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list\n" ++
     "    :group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
-    ":slice(first, last?)->str | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
+    ":slice(first, last?)->str (lines; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
     "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
     ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
     ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
@@ -678,7 +677,7 @@ pub const DIRECT_CORE_EDIT =
     CORE_QUERY ++
     "- edit: positional OR bulk (never mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written}:\n" ++
     "  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, " ++
-    "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; seen=true uses plain int lines).\n" ++
+    "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; before|after take line= only; seen=true uses plain int lines).\n" ++
     "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags).\n" ++
     "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
     "- Filesystem ops (no shell; sandbox/policy; argv or named keys; help{load=\"fs\"}): " ++
@@ -729,7 +728,7 @@ pub const DIRECT_JIT =
 pub const DIRECT_DELEGATE_MAIN =
     "\n" ++
     "Delegation (via workflows; start returns .run immediately; child end = mail):\n" ++
-    "Discover: workflow.catalog{match?, tag?, tier?:\"project\"|\"user\"|\"bundled\"} -> {workflows,count,text} " ++
+    "Discover: workflow.catalog{match?, tag?, tier?=\"project\"|\"user\"|\"bundled\"} -> {workflows,count,text} " ++
     "(bundled: " ++ BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"}).\n" ++
     "Run: workflow.start{name|path|code, args?} -> {run,text} (e.g. name=\"lane\", args={task=\"...\"}; lane=code+check+review, solo=code+check, tdd=red-green-review, issue_factory=issues->lane).\n" ++
     "Plan (<=8 steps): plan{title=\"...\", steps={...}} | plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} | " ++
@@ -744,7 +743,7 @@ pub const DIRECT_MAIN_RESTRICTED =
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\n" ++
     "Delegation: discover workflows via workflow.catalog{match?, tag?, " ++
-    "tier?:\"project\"|\"user\"|\"bundled\"} and run via workflow.run{name|path|code, args?} " ++
+    "tier?=\"project\"|\"user\"|\"bundled\"} and run via workflow.run{name|path|code, args?} " ++
     "-> {run,text} (e.g. workflow.run{name=\"lane\", args={task=\"...\"}}; bundled .zon: " ++
     BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"} | " ++
     "skill{load=\"workflow-authoring\"}). " ++

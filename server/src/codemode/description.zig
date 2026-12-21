@@ -206,7 +206,6 @@ const Cut = struct {
 };
 
 const CORE_PIECES = [_][]const u8{ prompts.DIRECT_CORE_EDIT, prompts.DIRECT_CORE_RO };
-const PATTERN_PIECES = [_][]const u8{ prompts.DIRECT_PATTERNS_EDIT, prompts.DIRECT_PATTERNS_RO };
 
 /// `list`, after the compiler found each needle in each of its sources.
 fn checked_cuts(comptime list: []const Cut) []const Cut {
@@ -865,7 +864,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "workflow.catalog{match?, tag?, tier?:\"project\"|\"user\"|\"bundled\"}",
+        "workflow.catalog{match?, tag?, tier?=\"project\"|\"user\"|\"bundled\"}",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
@@ -1139,4 +1138,7 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, "left wins on collision") != null);
     try testing.expect(std.mem.find(u8, both, "batch same-file edits in edits={}") != null);
     try testing.expect(std.mem.find(u8, both, "keep lazy Collections inline in return {...}") != null);
+    try testing.expect(std.mem.find(u8, both, ":slice(first, last?)->str (lines; :sub for chars)") != null);
+    try testing.expect(std.mem.find(u8, both, "use .rows[1] or :first(), never xs[1]") != null);
+    try testing.expect(std.mem.find(u8, both, "no extract/lookaround/(?<k>)") != null);
 }
