@@ -742,9 +742,10 @@ pub fn card(topic: Topic) Card {
             \\  local gaps = nums:zip(nums:drop(1)):map(function(p) return p[2] - p[1] end)
             \\  local chunks = paths:chunk(10):map(function(b) return read{path = b} end)
             \\
-            \\  -- Dict transform (no `pairs`), set diff/intersection, and pipeline composition
+            \\  -- Dict transform (no `pairs`), inline full-scope anti_join (never local RHS), and pipe
             \\  local top_kv = tbl:entries():where{value = {gt = 0}}:sort_by("-value"):take(10)
-            \\  local unused = defs:anti_join(refs:where{kind = {ne = "definition"}}, "name")
+            \\  return { unused = symbols{kind = "defs", path = p}:where{enclosing = "", kind = {ne = "test"}}
+            \\    :anti_join(symbols{kind = "refs", path = "src"}:where{kind = {ne = "definition"}}, "name") }
             \\  local out = rows:where{ok = true}:pipe(normalize):pipe(summarize, 5)
             \\
             ,

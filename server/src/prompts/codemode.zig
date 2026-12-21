@@ -482,6 +482,7 @@ pub const WORKFLOW_GUIDE =
 const READ_SHAPES =
     "- read{path, lines?={a,b}|{{a,b},{c,d}}, tail?, json?|jsonl?} -> table (.text has N#tag):\n" ++
     "  path=\"a\" -> {path,content,text,lines,total,first,last} (whole <=800L/48KiB; " ++
+    ">800L use lines={a,b} or symbols{body=true}; " ++
     "lines={a,b} -> .lines is 1-based str array from first; " ++
     "lines={{a,b},...} -> {entries={{first,last,content,lines,text}},text,total} " ++
     "with no top-level .lines; tail<=2000).\n" ++
@@ -493,7 +494,7 @@ const READ_SHAPES =
 const GREP_LINE =
     "- grep{pattern, path?, glob?, regex?=true, extract?, multiline?, kinds?={\"code\"|\"comment\"|" ++
     "\"string\"}, context?, body?} -> #ref:Collection of {path,line,col?,text,match,cap1?,captures?,end_line?,<named>?}: " ++
-    "text/regex/strings/comments/logs (use symbols{} for code). pattern=\"re\"|{\"a\",\"b\"} (RE2+lookaround+(?<k>...)->row.k, never Lua %w; " ++
+    "text/regex/strings/comments/logs (use symbols{} for code). pattern=\"re\"|{\"a\",\"b\"} (RE2+lookaround+(?<k>...)->row.k; " ++
     "regex=false literal); extract=true (1 row/match, sets row.match+row.<k>); multiline=true (auto on (?s)/\\n); " ++
     "body=true returns enclosing defs with N#tag.\n";
 const RUN_LINE =
@@ -544,13 +545,13 @@ const CORE_QUERY =
     "- files{path?, glob?, depth?} -> #ref:Collection of {path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs).\n" ++
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection: " ++
     "DEFAULT for code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text + d.body; context=0..10.\n" ++
-    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method) | " ++
-    "calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} (direct call sites; resolved_callee expands per-file imports and chained local aliases like const a=m.sub; a.fn()->m.sub.fn; in_test covers test blocks and test/spec/fixture/bench paths) | " ++
+    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method; includes kind=\"test\") | " ++
+    "calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} (resolved_callee expands imports & chained local aliases; bare=unresolved; in_test covers tests/specs/fixtures/benches) | " ++
     "callers:{path,line,enclosing,callee,in_test,snippet} | " ++
-    "refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; for unused symbols anti-join defs against refs:where{kind={ne=\"definition\"}} so callbacks/fn values count as used) | " ++
+    "refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; unused defs: chain inline defs:where{enclosing=\"\",kind={ne=\"test\"}}:anti_join(refs:where{kind={ne=\"definition\"}},\"name\")) | " ++
     "imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|repo_db, from?, sql?, args?, of?, schema?} -> #ref:Collection " ++
-    "(from= sessions|runs|reports|handoffs|plans|backlog|lessons|commits|procs takes NO target=; inspect via help{db=...} or schema=true).\n";
+    "(from= sessions|runs|reports|handoffs|plans|backlog|lessons|commits|procs takes NO target=; args={...} binds ?; inspect via help{db=...} or schema=true).\n";
 /// The 3 waits and run management calls for roles that delegate.
 fn wait_forms(comptime starter: []const u8) []const u8 {
     return "Waits (never poll; help{load=\"waits\"}): wait{mail=true, seconds?=30} | workflow.wait{ids={...}} (" ++
@@ -565,6 +566,7 @@ pub const DIRECT_INTRO =
     "re.match/re.gsub return multiple values; read{lines={{a,b}}}->entries " ++
     "(no top-level .lines) " ++
     "& read{lines={a,b}}.lines is 1-based from first; :slice->str (not list); " ++
+    "keep lazy Collections inline in return {...} (local caps at 1 page); " ++
     "Closed world: only listed args, a|b enums, and discovered paths/cols/tables exist.\n" ++
     "VM:\n" ++
     "  (a) `:` calls Collection/string helpers as methods on any list, string, tool result, or " ++
@@ -601,8 +603,9 @@ const DIRECT_SHAPE =
     "  Lazy pushdown & shared scan: files{}, symbols{}, grep{}, db{} push down " ++
     "query/agg/sink ops " ++
     "& batch files/symbols into 1 scan in `return {...}` (static schema-checked; " ++
-    ":agg/:count/:semi_join/:anti_join scan full scope independently of sibling :take() -- " ++
-    "trust `scan:` complete footer).\n" ++
+    "keep lazy queries inline -- NEVER bind a large Collection to local before " ++
+    ":agg/:count/:semi_join/:anti_join or it caps at 1 page; inline pushdown scans full scope " ++
+    "independently of sibling :take() -- trust `scan:` complete footer).\n" ++
     "  #ref:where -- :where(pred)->list | :reject(pred)->list: " ++
     "pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
     "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
@@ -613,9 +616,9 @@ const DIRECT_SHAPE =
     ":sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?)->list | " ++
     ":take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
     "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn, {col=\"count\"|" ++
-    "\"count_if(f|!f|f==v|f!=v|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|" ++
-    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?) " ++
-    "-> list (ungrouped -> 1-row list)\n" ++
+    "\"count_if(f|!f|f=='v'|f!='v'|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|" ++
+    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?=\"-col\") " ++
+    "-> list (ungrouped -> 1-row list; no &&/|| in count_if)\n" ++
     "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
     ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list\n" ++
     "    :group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
@@ -623,7 +626,9 @@ const DIRECT_SHAPE =
     "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
     ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
     ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
-    "  Joins O(N+M): :join_by(ys, lk, rk?)->list | :left_join(ys, lk, rk?)->list | " ++
+    "  Joins O(N+M) (rk?=lk; join_by/left_join return flat merged rows, left wins on collision; " ++
+    "left_join keeps unmatched left rows; semi/anti omit lk,rk for scalar lists; inline RHS for full scan): " ++
+    ":join_by(ys, lk, rk?)->list | :left_join(ys, lk, rk?)->list | " ++
     ":semi_join(ys, lk?, rk?)->list | :anti_join(ys, lk?, rk?)->list\n" ++
     "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; use lazy " ++
     ":where/:agg/:count instead) | :read(opts?) | :edit(opts) | " ++
@@ -634,8 +639,7 @@ const DIRECT_SHAPE =
     "  FP tricks (0 loops; help{load=\"data\"} & help{load=\"regex\"}): " ++
     "tokenize/scan via re.find_all(s, [=r[(?<a>...)|(?<b>...)]=r]):reduce(init, fn) " ++
     "(mutate & return acc, O(N)); unescape via (re.gsub(s, [=r[\\(.)]=r], esc)); " ++
-    "lookup via :index_by(k); windows xs:zip(xs:drop(1)); map->list tbl:entries(); " ++
-    "batches :chunk(n).\n";
+    "lookup via :index_by(k); windows xs:zip(xs:drop(1)); batches :chunk(n).\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++
     "defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
@@ -651,7 +655,7 @@ pub const DIRECT_PATTERNS_EDIT =
     "Recipes (1 call each):\n" ++
     RECIPE_READS ++
     RECIPE_QUERY ++
-    "- Edit/insert (fresh lines/\"N#tag\" from read/symbols/grep; insert via line+before|after): " ++
+    "- Edit/insert (fresh lines/\"N#tag\" from read/symbols/grep; batch same-file edits in edits={}; insert via line+before|after): " ++
     "edit{path=p, edits={{line=\"a#tag\", replace=[=e[...]=e]}, " ++
     "{lines={\"b#tag\",\"c#tag\"}, replace=[=e[...]=e]}, " ++
     "{line=\"d#tag\", after=[=e[...]=e]}}}\n" ++
@@ -689,9 +693,8 @@ pub const DIRECT_CORE_EDIT =
     "  which{\"zig\",...} -> {ok,found,path?,paths,entries,count,error?,text} | " ++
     "diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=} -> " ++
     "{ok,changed,equal,binary,added,removed,patch,text} |\n" ++
-    "  tar{\"-tzf\"|\"-xf\"|\"-czf\",...} -> {ok,mode,gzip?,entries?={{path,kind,size,mode}}," ++
-    "count,total_bytes?,dry,text} | unzip{\"-l\"|\"-d\",...} -> " ++
-    "{ok,mode,entries={{path,kind,size,is_dir,...}},count,total_bytes,dry,text} " ++
+    "  tar{\"-tzf\"|\"-xf\"|\"-czf\",...} | unzip{\"-l\"|\"-d\",...} -> " ++
+    "{ok,mode,gzip?,entries?={{path,kind,size,mode?,is_dir?}},count,total_bytes?,dry,text} " ++
     "(verdicts in ok/found/changed/failed without throwing; only usage/IO/policy throws).\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(argv list; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++

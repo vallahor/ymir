@@ -1135,4 +1135,8 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, "always {}, never nil") != null);
     try testing.expect(std.mem.find(u8, both, "tbl/fn gets cap1..") != null);
     try testing.expect(std.mem.find(u8, both, "FP tricks (0 loops; help{load=\"data\"}") != null);
+    try testing.expect(std.mem.find(u8, both, "NEVER bind a large Collection to local") != null);
+    try testing.expect(std.mem.find(u8, both, "left wins on collision") != null);
+    try testing.expect(std.mem.find(u8, both, "batch same-file edits in edits={}") != null);
+    try testing.expect(std.mem.find(u8, both, "keep lazy Collections inline in return {...}") != null);
 }

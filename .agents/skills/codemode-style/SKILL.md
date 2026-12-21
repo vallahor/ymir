@@ -603,6 +603,8 @@ local batches = paths:chunk(10):map(function(b) return read{path = b} end)
 
 -- 4. Dict filter/sort (no pairs), set algebra (no nested loops), and pipeline composition
 local top_kv = tbl:entries():where{value = {gt = 0}}:sort_by("-value"):take(10)
-local unused = defs:anti_join(refs:where{kind = {ne = "definition"}}, "name")
+-- Chain inline in return {...} (never local RHS) so anti_join pushes down full scope:
+return { unused = symbols{kind = "defs", path = p}:where{enclosing = "", kind = {ne = "test"}}
+  :anti_join(symbols{kind = "refs", path = "src"}:where{kind = {ne = "definition"}}, "name") }
 local result = rows:where{ok = true}:pipe(normalize):pipe(summarize, 5)
 ```
