@@ -5952,7 +5952,7 @@ test "workflow wait: plain-text child without done{} preserves text, cause, and 
     try testing.expect(std.mem.indexOf(u8, out, runtime.NO_REPORT_DIAG_WITH_TEXT) != null);
 }
 
-test "workflow fuzz: zon_workflow parser/compiler handles random bytes, keywords, template injection, and random graphs" {
+test "workflow fuzz: zon_workflow parser handles random bytes, keywords, templates, and graphs" {
     const gpa = testing.allocator;
     const LuaParser = @import("../lua/parser.zig");
 
@@ -5966,7 +5966,8 @@ test "workflow fuzz: zon_workflow parser/compiler handles random bytes, keywords
         \\        .{ .name = "local", .default = "x" },
         \\    },
         \\    .stages = .{
-        \\        .{ .id = "s1", .kind = .agent, .role = .code, .task = "Use {input.end} {input.in} {task}" },
+        \\        .{ .id = "s1", .kind = .agent, .role = .code,
+        \\           .task = "Use {input.end} {input.in} {task}" },
         \\    },
         \\}
     ;
@@ -5980,7 +5981,7 @@ test "workflow fuzz: zon_workflow parser/compiler handles random bytes, keywords
         try testing.expect(try parser.parse(kw_res.ok, .{ .chunk = "=kw.zon" }));
     }
 
-    // 2. Fuzz arbitrary mutated byte sequences (including NULs and truncated prefixes): never panic or leak.
+    // 2. Fuzz arbitrary mutated bytes (including NULs and truncations): never panic or leak.
     var prng = std.Random.DefaultPrng.init(0xC0DE_F022_2026_1220);
     const rand = prng.random();
     var buf: [512]u8 = undefined;
@@ -6023,8 +6024,10 @@ test "workflow sync: template single-pass avoids double expansion and eval/neste
         \\.{
         \\    .name = "tpl_safe",
         \\    .stages = .{
-        \\        .{ .id = "s1", .kind = .agent, .role = .code, .worktree = false, .task = "Do: {task}", .on_ok = "s2" },
-        \\        .{ .id = "s2", .kind = .agent, .role = .eval, .of = "s1", .task = "Check: {task} | prev={prev}" },
+        \\        .{ .id = "s1", .kind = .agent, .role = .code, .worktree = false,
+        \\           .task = "Do: {task}", .on_ok = "s2" },
+        \\        .{ .id = "s2", .kind = .agent, .role = .eval, .of = "s1",
+        \\           .task = "Check: {task} | prev={prev}" },
         \\    },
         \\}
     ;
@@ -6039,24 +6042,40 @@ test "workflow sync: template single-pass avoids double expansion and eval/neste
     // Stage 1 child finishes cleanly.
     const c1_id = rig.runners.spawned.items[0];
     const c1_idx = s.actor.find(c1_id).?;
-    try testing.expect(std.mem.find(u8, s.actor.get(c1_idx).task, "literal {prev} and {feedback}") != null);
+    try testing.expect(
+        std.mem.find(u8, s.actor.get(c1_idx).task, "literal {prev} and {feedback}") != null,
+    );
     try s.send(.{ .report = .{ .run = c1_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = c1_idx, .end = .{ .done = "SECRET_PREV_OUTPUT" } } });
 
     // Stage 2 (eval) receives literal "{prev}" in task untouched, AND returns issues/fail.
     const c2_id = rig.runners.spawned.items[1];
     const c2_idx = s.actor.find(c2_id).?;
-    try testing.expect(std.mem.find(u8, s.actor.get(c2_idx).task, "Check: literal {prev} and {feedback} | prev=SECRET_PREV_OUTPUT") != null);
-    try subagents_db.result_put(rig.t.db, c2_id, 10_200, "{\"summary\":\"eval failed criterion 1\",\"verdict\":\"fail\"}");
+    try testing.expect(std.mem.find(
+        u8,
+        s.actor.get(c2_idx).task,
+        "Check: literal {prev} and {feedback} | prev=SECRET_PREV_OUTPUT",
+    ) != null);
+    try subagents_db.result_put(
+        rig.t.db,
+        c2_id,
+        10_200,
+        "{\"summary\":\"eval failed criterion 1\",\"verdict\":\"fail\"}",
+    );
     try s.send(.{ .report = .{ .run = c2_idx, .status = .issues } });
-    try s.send(.{ .turn_ended = .{ .run = c2_idx, .end = .{ .done = "eval failed criterion 1" } } });
+    try s.send(.{ .turn_ended = .{
+        .run = c2_idx,
+        .end = .{ .done = "eval failed criterion 1" },
+    } });
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     // Because eval returned verdict=fail, workflow must finish blocked (ok=false)!
     try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"ok\":false") != null);
-    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"status\":\"blocked\"") != null);
+    try testing.expect(
+        std.mem.find(u8, s.actor.get(wf_idx).result, "\"status\":\"blocked\"") != null,
+    );
 }
 
-test "workflow loop: until_expr sees updated ctx.prev/ctx.last_ok and succeeds after initial failure" {
+test "workflow loop: until_expr sees updated ctx.prev/ctx.last_ok after initial failure" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -6081,7 +6100,11 @@ test "workflow loop: until_expr sees updated ctx.prev/ctx.last_ok and succeeds a
         \\    },
         \\}
     ;
-    var compiled = try zon_workflow.parse_and_compile(testing.allocator, loop_zon, "ralph_test.zon");
+    var compiled = try zon_workflow.parse_and_compile(
+        testing.allocator,
+        loop_zon,
+        "ralph_test.zon",
+    );
     defer compiled.deinit(testing.allocator);
     try testing.expect(compiled == .ok);
 
@@ -6095,7 +6118,9 @@ test "workflow loop: until_expr sees updated ctx.prev/ctx.last_ok and succeeds a
     // Iteration 2 sees "prev=iter1_err" and succeeds (pass) -> until_expr breaks immediately!
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
     const c2_idx = s.actor.find(rig.runners.spawned.items[1]).?;
-    try testing.expect(std.mem.find(u8, s.actor.get(c2_idx).task, "Iter 2: prev=iter1_err") != null);
+    try testing.expect(
+        std.mem.find(u8, s.actor.get(c2_idx).task, "Iter 2: prev=iter1_err") != null,
+    );
     try s.send(.{ .report = .{ .run = c2_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = c2_idx, .end = .{ .done = "iter2_green" } } });
 
@@ -6105,13 +6130,13 @@ test "workflow loop: until_expr sees updated ctx.prev/ctx.last_ok and succeeds a
     try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"ok\":true") != null);
 }
 
-test "workflow sync: BEAM wait mode=any, cancel losers, empty runs, timeout_ms, msg, and sleep saturation" {
+test "workflow sync: BEAM wait any, cancel losers, empty runs, timeout, msg, sleep cap" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(6);
     defer s.deinit();
 
-    // 1. Empty runs={} returns immediately; mode="any" wakes on first child and cancels loser; msg steers child.
+    // 1. Empty runs={} returns at once; mode="any" wakes on 1st child, cancels loser, msgs child.
     const code =
         \\local empty = wait{ runs = {} }
         \\assert(#empty.runs == 0 and empty.timed_out == false)
@@ -6156,7 +6181,7 @@ test "workflow sync: BEAM wait mode=any, cancel losers, empty runs, timeout_ms, 
     const wf2_idx = try s.start(wf2);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf2_idx).state);
 
-    // Advance clock past timeout and tick scheduler -> workflow wakes with timed_out=true and cancels x!
+    // Advance clock past timeout and tick scheduler -> wakes with timed_out=true and cancels x.
     rig.fake_clock.wall += 600;
     try s.send(.tick);
     try testing.expectEqual(run_module.State.done, s.actor.get(wf2_idx).state);
@@ -6174,7 +6199,11 @@ test "workflow stress: PRNG multi-actor interleaving of parallel children, cance
         defer s.deinit();
 
         var wf_id_buf: [19]u8 = undefined;
-        const wf_id = std.fmt.bufPrint(&wf_id_buf, "yw_00000000000017{d:0>2}", .{trial}) catch unreachable;
+        const wf_id = std.fmt.bufPrint(
+            &wf_id_buf,
+            "yw_00000000000017{d:0>2}",
+            .{trial},
+        ) catch unreachable;
         const mode_any = (trial % 2 == 1);
         const code = if (mode_any)
             \\local c1 = subagent.code{ task = "t1", worktree = false }

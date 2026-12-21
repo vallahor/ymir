@@ -301,18 +301,22 @@ pub const NATIVE_WORKFLOW_NAMES = BUNDLED_WORKFLOW_NAMES;
 
 /// Common `args` keys accepted by bundled `.zon` workflows.
 pub const NATIVE_ARGS_COMMON =
-    "task:string, query?:table, query_skip?:string, slices?:string[], issues?:string[], workflows?:string[]";
+    "task:string, query?:table, query_skip?:string, slices?:string[], " ++
+    "issues?:string[], workflows?:string[]";
 
 /// One summary line for each bundled `.zon` workflow: "\n  NAME: summary".
 pub const NATIVE_WORKFLOW_ARGS =
-    "\n  adversarial: red-team/blue-team hardening (build -> red_team -> blue_team -> check -> judge)." ++
-    "\n  debate: parallel multi-perspective debate (proposer/critic/simplifier) -> judge synthesis + gate." ++
+    "\n  adversarial: red-team/blue-team hardening " ++
+    "(build -> red_team -> blue_team -> check -> judge)." ++
+    "\n  debate: parallel multi-perspective debate " ++
+    "(proposer/critic/simplifier) -> judge synthesis + gate." ++
     "\n  design: architecture design exploration + human approval gate." ++
     "\n  docs: documentation author stage in an isolated worktree." ++
     "\n  fanout: loop slices through nested lane workflows + final review." ++
     "\n  investigate: read-only root-cause investigation." ++
     "\n  issue_factory: bounded loop processing args.issues via nested lane workflows." ++
-    "\n  judge: isolated code -> check -> independent LLM-as-a-Judge eval scorer + bounded rework." ++
+    "\n  judge: isolated code -> check -> independent LLM-as-a-Judge " ++
+    "eval scorer + bounded rework." ++
     "\n  lane: isolated code -> check -> independent review + bounded rework." ++
     "\n  pipeline: compose args.workflows sequentially, forwarding outputs between stages." ++
     "\n  race: speculative parallel BEAM race (any_ok + cancel_losers) -> check -> review." ++
@@ -328,9 +332,11 @@ pub const HIERARCHY =
     ".ymir/workflows/ > ~/.ymir/workflows/ > bundled defaults.\n" ++
     "  - Execution: workflow.start{name|path|code, args?} (main, async; end comes as mail) " ++
     "or workflow.run{name|path|code, args?, inline?} (durable journaled replay).\n" ++
-    "  - Actor sync: wait{runs, mode?=\"all\"|\"any\", timeout_ms?}, msg{to, text}, cancel{run, reason?}.\n" ++
+    "  - Actor sync: wait{runs, mode?=\"all\"|\"any\", timeout_ms?}, " ++
+    "msg{to, text}, cancel{run, reason?}.\n" ++
     "  - Specializations: .ymir/specializations/<name>.zon > ~/.ymir/specializations/<name>.zon " ++
-    "(mode=.append|.replace, prompt, commands, skills, model, effort) + stage agent_defaults/instructions/commands/skills.\n" ++
+    "(mode=.append|.replace, prompt, commands, skills, model, effort) + " ++
+    "stage agent_defaults/instructions/commands/skills.\n" ++
     "  - Management: workflow.wait{ids}, .status{id?}, .cancel{id}, .handoff{id}, .list{}, " ++
     ".cleanup{}, .resume{ref}, .patch{run, code}.\n" ++
     "  - Agents inside workflows report completion via done{}.\n";

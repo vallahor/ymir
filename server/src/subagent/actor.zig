@@ -157,7 +157,12 @@ pub const TurnEnd = union(enum) {
     /// `progress`: a step limit came after commits or file changes in the turn.
     failed: struct { cause: EndCause, @"error": []const u8 = "", progress: bool = false },
     /// The turn ended in a wait: the process ends, the run sleeps.
-    wait: struct { kind: WaitKind, arg: []const u8 = "", until_ms: i64 = 0, any_child: bool = false },
+    wait: struct {
+        kind: WaitKind,
+        arg: []const u8 = "",
+        until_ms: i64 = 0,
+        any_child: bool = false,
+    },
 };
 
 /// The end of a worktree preparation: the tree, or the text of why there is none (it
@@ -1121,7 +1126,9 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             run.wait_until = w.until_ms;
             try out.add(.{ .persist = index });
             // A wait for something that already happened ends at once.
-            if (w.kind != .paused and w.kind != .limit and w.until_ms > 0 and w.until_ms <= now_ms) {
+            if (w.kind != .paused and w.kind != .limit and
+                w.until_ms > 0 and w.until_ms <= now_ms)
+            {
                 try actor.wake(index, .time, out);
             } else if (w.kind == .children and actor.live_children(index) == 0) {
                 try actor.wake(index, .children_ended, out);

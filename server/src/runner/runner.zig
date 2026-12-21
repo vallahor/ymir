@@ -2832,7 +2832,9 @@ fn begin_prompt(
     );
     var prefix_parts: std.ArrayList([]const u8) = .empty;
     if (restart_ledger.len > 0) try prefix_parts.append(arena, restart_ledger);
-    if (runner.command_context.items.len > 0) try prefix_parts.append(arena, runner.command_context.items);
+    if (runner.command_context.items.len > 0) {
+        try prefix_parts.append(arena, runner.command_context.items);
+    }
     if (wf_directive.len > 0) try prefix_parts.append(arena, wf_directive);
     const model_prefix = if (prefix_parts.items.len == 0)
         ""
@@ -10340,7 +10342,12 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const skills = try skills_module.list(arena, runner.io, runner.work, runner.home);
     if (runner.skills) |context| context.mark_loaded(skills);
     const project_workflows = @import("../workflow/project_workflows.zig");
-    const wf_entries = try project_workflows.list_catalog(arena, runner.io, runner.work, runner.home);
+    const wf_entries = try project_workflows.list_catalog(
+        arena,
+        runner.io,
+        runner.work,
+        runner.home,
+    );
     const workflows = try arena.alloc(protocol.WorkflowInfo, wf_entries.len);
     for (wf_entries, workflows) |entry, *out_wf| {
         out_wf.* = .{

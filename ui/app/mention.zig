@@ -2966,7 +2966,11 @@ pub const Tokens = struct {
                 .diff => "diff",
                 .file => "file",
                 .paste => "paste",
-                .text, .image, .subagent, .symbol, .workflow => if (std.mem.startsWith(u8, body, ">"))
+                .text, .image, .subagent, .symbol, .workflow => if (std.mem.startsWith(
+                    u8,
+                    body,
+                    ">",
+                ))
                     "quote"
                 else if (path.len > 0)
                     "file"
@@ -3546,9 +3550,11 @@ test "mention: multiple /workflow: chips scan outside code spans and fences" {
     try scan_inline_chips(gpa, &chips, prompt, &state.TRIGGERS_DEFAULT, &subagents);
     try testing.expectEqual(@as(usize, 2), chips.items.len);
     try testing.expectEqual(ChipKind.workflow, chips.items[0].kind);
-    try testing.expectEqualStrings("/workflow:adversarial", prompt[chips.items[0].range.start..chips.items[0].range.end]);
+    const r0 = chips.items[0].range;
+    try testing.expectEqualStrings("/workflow:adversarial", prompt[r0.start..r0.end]);
     try testing.expectEqual(ChipKind.workflow, chips.items[1].kind);
-    try testing.expectEqualStrings("/workflow:review_panel", prompt[chips.items[1].range.start..chips.items[1].range.end]);
+    const r1 = chips.items[1].range;
+    try testing.expectEqualStrings("/workflow:review_panel", prompt[r1.start..r1.end]);
 }
 
 test {

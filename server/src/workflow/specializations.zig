@@ -75,32 +75,32 @@ pub fn default_prompt(kind: TaskKind) []const u8 {
         .code => "Implement the scoped change with minimal, surgical edits. " ++
             "Read callers, invariants, and existing tests before modifying code. " ++
             "Run the project check and affected tests before finishing; leave no stubs, " ++
-            "dead code, or unverified claims. Report concrete file paths and check results in done{}.",
+            "dead code, or unverified claims. Report file paths and check results in done{}.",
         .fix => "Follow strict red-green debugging: reproduce the failure with a failing test " ++
             "or targeted check first, isolate the root cause rather than masking symptoms, " ++
             "apply the smallest safe fix, guard edge cases, and prove the fix passes at HEAD.",
         .review => "Perform an independent, adversarial diff review. Do not rubber-stamp. " ++
             "Audit correctness, invariants, fail-closed error handling, security/confinement " ++
             "boundaries, resource leaks, concurrency/sync races, and test adequacy. " ++
-            "Cite exact path:line evidence for every blocker and emit verdict=\"approve\" or \"changes\".",
+            "Cite path:line evidence for blockers and emit verdict=\"approve\" or \"changes\".",
         .eval => "Act as an independent judge and scorer. Derive verification checks directly " ++
-            "from the acceptance criteria and re-run commands yourself instead of trusting claims. " ++
-            "Catch happy-path stubs, silent fallbacks, weakened assertions, and zero-match test " ++
-            "filters. Emit one verdict per criterion with command or path:line evidence, concrete " ++
+            "from acceptance criteria and re-run commands yourself instead of trusting claims. " ++
+            "Catch happy-path stubs, silent fallbacks, weakened assertions, and zero-match " ++
+            "test filters. Emit one verdict per criterion with command or path:line evidence, " ++
             "rework hints for every failure, and verdict=\"pass\" or \"fail\".",
         .investigate => "Perform read-only root-cause investigation without modifying files. " ++
             "Trace execution paths end to end, actively test and falsify hypotheses against " ++
             "code and runtime logs, cite exact path:line evidence, and list open questions.",
         .design => "Produce a concrete, implementation-ready design. Define data layout, " ++
-            "ownership, invariants, failure modes, concurrency boundaries, rejected alternatives, " ++
+            "ownership, invariants, failure modes, concurrency bounds, rejected alternatives, " ++
             "and verifiable vertical slices with explicit acceptance criteria.",
-        .docs => "Verify every file path, command, flag, symbol name, and behavior against the " ++
-            "actual codebase before writing. Keep documentation crisp, accurate, and synchronized " ++
+        .docs => "Verify every file path, command, flag, symbol name, and behavior against " ++
+            "the actual codebase before writing. Keep docs crisp, accurate, and synchronized " ++
             "with generated indexes or doc checks.",
-        .integrate => "Integrate branches carefully while preserving every slice's invariants and " ++
-            "tests. Resolve conflicts intentionally without dropping assertions or error checks, " ++
+        .integrate => "Integrate branches carefully while preserving each slice's invariants " ++
+            "and tests. Resolve conflicts without dropping assertions or error checks, " ++
             "and run full verification, formatting, and lint checks before delivering.",
-        .summarize => "Condense the provided facts strictly and accurately without editing files " ++
+        .summarize => "Condense the provided facts strictly and accurately without editing " ++
             "or speculating. Cite exact item IDs or run IDs for every claim.",
     };
 }
@@ -219,7 +219,11 @@ fn load_from_root(
     const base_real = base_real_buf[0..base_real_len];
 
     var target_real_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const target_real_len = base_dir.realPathFile(io, file_name, &target_real_buf) catch |err| switch (err) {
+    const target_real_len = base_dir.realPathFile(
+        io,
+        file_name,
+        &target_real_buf,
+    ) catch |err| switch (err) {
         error.FileNotFound => return .not_found,
         else => return .{ .refused = try std.fmt.allocPrint(
             arena,
@@ -308,7 +312,8 @@ pub fn resolve(
     if (override.specialization.len > 0 and file_spec == null and !is_builtin_kind) {
         return .{ .refused = try std.fmt.allocPrint(
             arena,
-            "specialization \"{s}\" not found in .ymir/specializations/ or ~/.ymir/specializations/",
+            "specialization \"{s}\" not found in " ++
+                ".ymir/specializations/ or ~/.ymir/specializations/",
             .{spec_name},
         ) };
     }

@@ -384,7 +384,11 @@ fn parse_spec(
     display_path: []const u8,
 ) error{OutOfMemory}!ParseSpecResult {
     if (std.mem.findScalar(u8, source, 0) != null) {
-        return .{ .invalid = try std.fmt.allocPrint(gpa, "{s}: NUL byte in .zon source", .{display_path}) };
+        return .{ .invalid = try std.fmt.allocPrint(
+            gpa,
+            "{s}: NUL byte in .zon source",
+            .{display_path},
+        ) };
     }
     const source_z = try arena.dupeSentinel(u8, source, 0);
     var diag: std.zon.parse.Diagnostics = undefined;
@@ -968,7 +972,8 @@ fn compile_spec(
             "local function _run_ok(r, mode)\n" ++
             "  if not r or r.state ~= \"done\" then return false end\n" ++
             "  if r.status == \"blocked\" or r.status == \"issues\" then return false end\n" ++
-            "  if r.verdict == \"changes\" or r.verdict == \"fail\" or r.verdict == \"reject\" then return false end\n" ++
+            "  if r.verdict == \"changes\" or r.verdict == \"fail\" or " ++
+            "r.verdict == \"reject\" then return false end\n" ++
             "  if mode == \"review\" then\n" ++
             "    return r.verdict == \"approve\" or (r.verdict == \"\" and r.status == \"pass\")\n" ++
             "  elseif mode == \"eval\" then\n" ++
@@ -994,7 +999,7 @@ fn compile_spec(
         try out.appendSlice(gpa, "local cb = {}\n");
     }
 
-    // Apply declared input defaults and enforce required inputs (bracket-indexed for Lua keyword safety).
+    // Apply declared input defaults and enforce required inputs (bracket-indexed for Lua safety).
     try out.appendSlice(gpa, "args = args or {}\n");
     for (spec.inputs) |inp| {
         if (inp.default) |def_val| {
@@ -1302,7 +1307,10 @@ fn emit_agent_opts(
     } else if (defaults.instructions != null and inst_opt != null) {
         try out.appendSlice(gpa, ", instructions = _tpl(");
         try append_lua_string(gpa, out, defaults.instructions.?);
-        try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index) .. \"\\n\\n\" .. _tpl(");
+        try out.appendSlice(
+            gpa,
+            ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index) .. \"\\n\\n\" .. _tpl(",
+        );
         try append_lua_string(gpa, out, inst_opt.?);
         try out.appendSlice(gpa, ", _task, _prev, _feedback, _outputs, ctx.item, ctx.index)");
     }
@@ -1403,7 +1411,11 @@ fn emit_agent_stage(
     try out.appendSlice(gpa, "    local _stage_ok = (not (_w and _w.timed_out)) and _run_ok(_r, ");
     try append_lua_string(gpa, out, run_ok_mode_for_role(role));
     try out.appendSlice(gpa, ")\n");
-    try out.appendSlice(gpa, "    if not _stage_ok then _feedback = (_w and _w.timed_out and \"stage timed out\") or _txt end\n");
+    try out.appendSlice(
+        gpa,
+        "    if not _stage_ok then _feedback = " ++
+            "(_w and _w.timed_out and \"stage timed out\") or _txt end\n",
+    );
     try emit_transition(gpa, out, stage, "_r");
 }
 
@@ -1452,8 +1464,15 @@ fn emit_workflow_stage(
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, "] = _txt\n");
     try out.appendSlice(gpa, "    _prev = _txt\n");
-    try out.appendSlice(gpa, "    local _stage_ok = (not (_w and _w.timed_out)) and _run_ok(_r, \"workflow\")\n");
-    try out.appendSlice(gpa, "    if not _stage_ok then _feedback = (_w and _w.timed_out and \"workflow stage timed out\") or _txt end\n");
+    try out.appendSlice(
+        gpa,
+        "    local _stage_ok = (not (_w and _w.timed_out)) and _run_ok(_r, \"workflow\")\n",
+    );
+    try out.appendSlice(
+        gpa,
+        "    if not _stage_ok then _feedback = " ++
+            "(_w and _w.timed_out and \"workflow stage timed out\") or _txt end\n",
+    );
     try emit_transition(gpa, out, stage, "_r");
 }
 
@@ -1609,7 +1628,8 @@ fn emit_parallel_stage(
             gpa,
             "    if _w and _w.pending and cancel then\n" ++
                 "      for _pi = 1, #_w.pending do\n" ++
-                "        cancel{ run = _w.pending[_pi], reason = \"parallel stage completed\" }\n" ++
+                "        cancel{ run = _w.pending[_pi], " ++
+                "reason = \"parallel stage completed\" }\n" ++
                 "      end\n" ++
                 "    end\n",
         );
@@ -1639,7 +1659,8 @@ fn emit_parallel_stage(
             "        _any_ok = true\n" ++
             "      else\n" ++
             "        _all_ok = false\n" ++
-            "        _fails[#_fails + 1] = _m.id .. \": \" .. (_txt ~= \"\" and _txt or \"pending/failed\")\n" ++
+            "        _fails[#_fails + 1] = _m.id .. \": \" .. " ++
+            "(_txt ~= \"\" and _txt or \"pending/failed\")\n" ++
             "      end\n" ++
             "    end\n" ++
             "    local _joined = table.concat(_parts, \"\\n\")\n",
@@ -1741,7 +1762,10 @@ fn emit_loop_stage(
         if (stage.until_expr) |un_src| {
             try out.appendSlice(gpa, "      if ");
             try emit_callback_call(gpa, out, un_src, "ctx, args, cb", "ctx, args, cb");
-            try out.appendSlice(gpa, " then\n        _until_met = true\n        break\n      end\n");
+            try out.appendSlice(
+                gpa,
+                " then\n        _until_met = true\n        break\n      end\n",
+            );
         }
         try out.appendSlice(gpa, "    end\n");
     }
@@ -1783,7 +1807,8 @@ fn emit_loop_body(
         } else {
             try out.appendSlice(
                 gpa,
-                "{ task = (type(ctx.item) == \"string\" and ctx.item) or _task, item = ctx.item, prev = _prev }",
+                "{ task = (type(ctx.item) == \"string\" and ctx.item) or _task, " ++
+                    "item = ctx.item, prev = _prev }",
             );
         }
         try out.appendSlice(gpa, "\n      local _ls = workflow.start{ name = ");
@@ -1844,7 +1869,8 @@ fn emit_loop_body(
         try out.appendSlice(
             gpa,
             "\n      local _ltxt = _str(_lr)\n" ++
-                "      local _iter_ok = not (_lr == false or (type(_lr) == \"table\" and _lr.ok == false))\n",
+                "      local _iter_ok = not (_lr == false or " ++
+                "(type(_lr) == \"table\" and _lr.ok == false))\n",
         );
     }
     try out.appendSlice(
@@ -1863,7 +1889,13 @@ fn emit_loop_body(
     );
     if (stage.validate) |val_src| {
         try out.appendSlice(gpa, "      do\n        local _vok = ");
-        try emit_callback_call(gpa, out, val_src, "res, ok, ctx, args, cb", "_lr, _iter_ok, ctx, args, cb");
+        try emit_callback_call(
+            gpa,
+            out,
+            val_src,
+            "res, ok, ctx, args, cb",
+            "_lr, _iter_ok, ctx, args, cb",
+        );
         try out.appendSlice(
             gpa,
             "\n        if type(_vok) == \"boolean\" then\n" ++

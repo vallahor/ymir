@@ -828,7 +828,10 @@ fn opt_field_str_list(
         const item = lua_value.raw_get(&ev.o, v.u.t, lua_value.int_value(idx));
         if (item.kind == .nil) break;
         if (items.items.len >= max_items) {
-            const msg = try ev.arena.print("{s}: {s} exceeds limit of {d}", .{ fn_name, key, max_items });
+            const msg = try ev.arena.print(
+                "{s}: {s} exceeds limit of {d}",
+                .{ fn_name, key, max_items },
+            );
             return lua_eval.throw(ev, msg);
         }
         if (item.kind != .string) {
@@ -988,8 +991,20 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         );
         return lua_eval.throw(ev, msg);
     };
-    const spec_commands = try opt_field_str_list(ev, tbl, "commands", fn_name, specializations.COMMANDS_MAX);
-    const spec_skills = try opt_field_str_list(ev, tbl, "skills", fn_name, specializations.SKILLS_MAX);
+    const spec_commands = try opt_field_str_list(
+        ev,
+        tbl,
+        "commands",
+        fn_name,
+        specializations.COMMANDS_MAX,
+    );
+    const spec_skills = try opt_field_str_list(
+        ev,
+        tbl,
+        "skills",
+        fn_name,
+        specializations.SKILLS_MAX,
+    );
     const inline_val = lua_value.raw_get_str(&ev.o, tbl, "inline");
     const force_subagent = inline_val.kind == .bool and !inline_val.u.b;
     const is_inline = rt.is_inline_mode() and !force_subagent;

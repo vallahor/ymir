@@ -5243,7 +5243,7 @@ test "tui popup: SettingsOverlay tabs, deny_caps round-trip, and provider key ed
     try testing.expectEqualStrings("sk-test-secret", key_act.set_provider_key.key.slice());
 }
 
-test "tui command popup: /workflow: lists catalog workflows and supports mid-prompt multi-chip completion" {
+test "tui command popup: /workflow: lists catalog workflows and multi-chip completion" {
     var cmd = CommandPopup.init(testing.allocator);
     defer cmd.deinit();
     try cmd.set_remote(.{

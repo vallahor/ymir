@@ -527,7 +527,11 @@ pub fn skill_token(text: []const u8, caret: u32, triggers: *const state.TriggerT
 }
 /// A `/workflow:...` token at column 0 or after whitespace/newline, allowing multiple workflow
 /// chips in the same prompt.
-pub fn workflow_token(text: []const u8, caret: u32, triggers: *const state.TriggerTable) ?SkillToken {
+pub fn workflow_token(
+    text: []const u8,
+    caret: u32,
+    triggers: *const state.TriggerTable,
+) ?SkillToken {
     if (caret > text.len) return null;
     var start = caret;
     while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) {

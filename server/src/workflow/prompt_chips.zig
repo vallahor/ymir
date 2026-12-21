@@ -71,7 +71,10 @@ pub fn parse_names(arena: Allocator, text: []const u8) Allocator.Error![]const [
             continue;
         }
 
-        const boundary = i == 0 or std.ascii.isWhitespace(text[i - 1]) or text[i - 1] == '(' or text[i - 1] == '[';
+        const boundary = i == 0 or
+            std.ascii.isWhitespace(text[i - 1]) or
+            text[i - 1] == '(' or
+            text[i - 1] == '[';
         if (boundary and std.mem.startsWith(u8, text[i..], WORKFLOW_CHIP_PREFIX)) {
             const name_start = i + WORKFLOW_CHIP_PREFIX.len;
             var name_end = name_start;
@@ -98,7 +101,8 @@ fn is_name_byte(c: u8) bool {
 }
 
 fn is_trailing_punct(c: u8) bool {
-    return c == ',' or c == '.' or c == ';' or c == ':' or c == '!' or c == '?' or c == ')' or c == ']';
+    return c == ',' or c == '.' or c == ';' or c == ':' or
+        c == '!' or c == '?' or c == ')' or c == ']';
 }
 
 fn contains_name(items: []const []const u8, needle: []const u8) bool {
@@ -133,11 +137,17 @@ pub fn build_directive(
     const w = &out.writer;
     w.writeAll("<workflow_directive>\n") catch return error.OutOfMemory;
     if (names.len == 1) {
-        w.writeAll("The user attached 1 workflow chip to this prompt. Launch it via workflow.start{} instead of doing the delegated work inline:\n") catch
+        w.writeAll(
+            "The user attached 1 workflow chip to this prompt. " ++
+                "Launch it via workflow.start{} instead of doing the delegated work inline:\n",
+        ) catch
             return error.OutOfMemory;
     } else {
         w.print(
-            "The user attached {d} workflow chips to this prompt. Combine them in order (sequentially via workflow.start{{name=\"pipeline\", args={{workflows={{...}}, task=\"...\"}}}} when chained, or concurrently via workflow.start{{}} + workflow.wait{{ids={{...}}}} when independent):\n",
+            "The user attached {d} workflow chips to this prompt. Combine them in order " ++
+                "(sequentially via workflow.start{{name=\"pipeline\", args={{workflows={{...}}, " ++
+                "task=\"...\"}}}} when chained, or concurrently via workflow.start{{}} + " ++
+                "workflow.wait{{ids={{...}}}} when independent):\n",
             .{names.len},
         ) catch return error.OutOfMemory;
     }
@@ -159,16 +169,24 @@ pub fn build_directive(
             w.writeAll("\n") catch return error.OutOfMemory;
         } else {
             try unknown_names.append(arena, name);
-            w.print("- /workflow:{s} [UNKNOWN — not found in project, user, or bundled catalog]\n", .{name}) catch
+            w.print(
+                "- /workflow:{s} [UNKNOWN — not found in project, user, or bundled catalog]\n",
+                .{name},
+            ) catch
                 return error.OutOfMemory;
         }
     }
 
     if (resolved_names.items.len == 1) {
-        w.print("Launch call: workflow.start{{name=\"{s}\", args={{task=\"...\"}}}}\n", .{resolved_names.items[0]}) catch
+        w.print(
+            "Launch call: workflow.start{{name=\"{s}\", args={{task=\"...\"}}}}\n",
+            .{resolved_names.items[0]},
+        ) catch
             return error.OutOfMemory;
     } else if (resolved_names.items.len > 1) {
-        w.writeAll("Sequential pipeline call: workflow.start{name=\"pipeline\", args={workflows={") catch
+        w.writeAll(
+            "Sequential pipeline call: workflow.start{name=\"pipeline\", args={workflows={",
+        ) catch
             return error.OutOfMemory;
         for (resolved_names.items, 0..) |rn, idx| {
             if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
@@ -236,7 +254,13 @@ test "prompt_chips: builds directive for single, multi-workflow composition, and
     try testing.expect(std.mem.find(u8, single, "<workflow_directive>") != null);
     try testing.expect(std.mem.find(u8, single, "workflow.start{name=\"judge\"") != null);
 
-    const multi = try build_directive(arena, io, "", "", "/workflow:adversarial /workflow:review_panel harden parser");
+    const multi = try build_directive(
+        arena,
+        io,
+        "",
+        "",
+        "/workflow:adversarial /workflow:review_panel harden parser",
+    );
     try testing.expect(std.mem.find(u8, multi, "2 workflow chips") != null);
     try testing.expect(std.mem.find(u8, multi, "name=\"pipeline\"") != null);
     try testing.expect(std.mem.find(u8, multi, "\"adversarial\", \"review_panel\"") != null);

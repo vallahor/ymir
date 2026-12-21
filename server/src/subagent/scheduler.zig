@@ -4857,7 +4857,12 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     const end: actor_module.TurnEnd = switch (outcome) {
         .done => |text| .{ .done = text },
         .failed => |err_text| .{ .failed = .{ .cause = .other, .@"error" = err_text } },
-        .wait => |w| .{ .wait = .{ .kind = w.kind, .arg = w.arg, .until_ms = w.until_ms, .any_child = w.any_child } },
+        .wait => |w| .{ .wait = .{
+            .kind = w.kind,
+            .arg = w.arg,
+            .until_ms = w.until_ms,
+            .any_child = w.any_child,
+        } },
         .stage => unreachable,
     };
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
@@ -4893,7 +4898,9 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
         const run = &entry.run;
         if (run.role != .workflow or run.state != .sleeping) continue;
         const idx: u32 = @intCast(i);
-        if (run.wait_kind != .paused and run.wait_kind != .limit and run.wait_until > 0 and now_ms >= run.wait_until) {
+        if (run.wait_kind != .paused and run.wait_kind != .limit and
+            run.wait_until > 0 and now_ms >= run.wait_until)
+        {
             try scheduler.actor.wake(idx, .time, effects);
             continue;
         }
