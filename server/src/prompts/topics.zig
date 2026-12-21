@@ -282,8 +282,14 @@ pub fn card(topic: Topic) Card {
             \\or "messages" SQL table; use agent_message/item in SQL or call transcript{}):
             \\  - agent_message(n, at, data, ctx_window) -- data JSON ({role, content:[...], isError})
             \\  - item(id, seq, kind, data) -- tool_call/agent_message/reasoning/user_message
-            \\  - event(seq, type, turn, item, author, at, data) | provider_request
-            \\  - inbox | meta | queue | setting (current session only) | policy_event (current session only)
+            \\  - event(seq, type, turn, item, author, at, data)
+            \\  - provider_request(n, kind, request_start_ms, request_end_ms, first_token_ms)
+            \\  - meta(k, id, parent, fork_seq, fork_item, created, title)
+            \\  - inbox(id, at, sender, text, urgent, call, reply_to, read, hops, chain)
+            \\  - queue(id, pos, mode, author, text, images, at)
+            \\  - setting(key, value, author, at) (current session only)
+            \\  - policy_event(id, at, run, call_id, tool, action, decision, rule, layer, answer,
+            \\    answered_by, answered_at, note) (current session only)
             \\transcript{} (simplest message reader; NOT a SQL table):
             \\  transcript{id?="session", last?, limit?=50, grep?, role?="user"|"assistant"|"toolResult",
             \\             tool?} -> {items={{n,at,role,tool?,is_error,text}}, more, text}
@@ -371,8 +377,13 @@ pub fn card(topic: Topic) Card {
             .summary = "ymir.db tables, scoping, and optimized cost/token aggregation recipes.",
             .body =
             \\Strict tables of db="ymir" (CLOSED WORLD; singular table names):
-            \\  - usage_ledger | ask_log | model_price | queue | kv
-            \\  - ALWAYS check db{target="ymir", schema=true} before using unfamiliar columns.
+            \\  - usage_ledger(id, ts_ms, project_id, project_path, session_id, root_session_id,
+            \\    run_id, provider, model, rate_model, kind, speed, model_calls, input_tokens,
+            \\    cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens,
+            \\    reasoning_tokens, reported_cost_usd, dedupe_key)
+            \\  - ask_log(at, cwd, session, key, question, answer) | kv(key, value, at)
+            \\  - model_price(provider, model, kind, source_url, currency, unit, fetched_at, state,
+            \\    snapshot) | queue(session, pos, text, at)
             \\Scope:
             \\  - queue, ask_log, and usage_ledger are scoped to YOUR OWN session tree by default; pass
             \\    of="<session_id>" to inspect another session's ledger.

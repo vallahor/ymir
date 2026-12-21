@@ -1475,6 +1475,19 @@ const DENIED_COLUMNS: []const []const u8 = &.{
     "token",      "secret", "password", "passwd",      "key_hash", "api_key", "apikey",
     "credential", "oauth",  "cookie",   "private_key",
 };
+/// LLM usage/latency telemetry columns that contain "token" but never hold credentials.
+const ALLOWED_TELEMETRY_COLUMNS: []const []const u8 = &.{
+    "first_token_ms",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "cache_write_1h_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+};
 
 fn listed(name: []const u8, names: []const []const u8) bool {
     for (names) |candidate| if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
@@ -1505,6 +1518,7 @@ pub fn readable_table(policy: Policy, name: []const u8) bool {
 }
 
 pub fn readable_column(name: []const u8) bool {
+    if (listed(name, ALLOWED_TELEMETRY_COLUMNS)) return true;
     for (DENIED_COLUMNS) |part| {
         if (std.ascii.findIgnoreCase(name, part) != null) return false;
     }
@@ -2748,15 +2762,19 @@ fn hint_columns(
     target: Target,
     table: []const u8,
 ) Error![]const []const u8 {
-    const columns = try names_of(names, arena, table);
-    if (target == .project and std.mem.eql(u8, table, "mail")) {
-        // The model's miss hint lists the public mail columns only. Stored event
-        // metadata starts at kind; SQL can still name those columns explicitly.
-        for (columns, 0..) |column, index| {
-            if (std.mem.eql(u8, column, "kind")) return columns[0..index];
+    const raw = try names_of(names, arena, table);
+    var readable: std.ArrayList([]const u8) = .empty;
+    for (raw) |column| {
+        if (target == .project and std.mem.eql(u8, table, "mail") and
+            std.mem.eql(u8, column, "kind"))
+        {
+            // The model's miss hint lists the public mail columns only. Stored event
+            // metadata starts at kind; SQL can still name those columns explicitly.
+            break;
         }
+        if (readable_column(column)) try readable.append(arena, column);
     }
-    return columns;
+    return readable.items;
 }
 
 /// The names a failed query needs, after its message: for an unknown table the tables, for
@@ -4791,8 +4809,10 @@ test "peer: S1-9 credentials stay unreadable on cross db and session_settings hi
         try conn.exec(
             \\CREATE TABLE vault(secret TEXT);
             \\INSERT INTO vault VALUES ('top-secret-vault');
-            \\CREATE TABLE provider_request(n INTEGER, input_tokens INTEGER, model TEXT);
-            \\INSERT INTO provider_request VALUES (1, 99, 'm/1');
+            \\CREATE TABLE provider_request(
+            \\  n INTEGER, auth_token TEXT, first_token_ms INTEGER, model TEXT
+            \\);
+            \\INSERT INTO provider_request VALUES (1, 'secret-auth-tok', 99, 'm/1');
             \\CREATE TABLE policy_event(id INTEGER PRIMARY KEY, rule TEXT, action TEXT);
             \\INSERT INTO policy_event VALUES (1, 's_two-secret-rule', 'bash');
             \\INSERT INTO setting VALUES
@@ -4831,13 +4851,39 @@ test "peer: S1-9 credentials stay unreadable on cross db and session_settings hi
         place,
         testing.io,
         arena,
-        "{\"name\":\"s_two\",\"sql\":\"SELECT input_tokens FROM provider_request\"}",
+        "{\"name\":\"s_two\",\"sql\":\"SELECT auth_token FROM provider_request\"}",
         &stop,
         null,
         .{},
     );
     try testing.expect(col.failed);
     try testing.expectEqualStrings(auth_refusal, col.text);
+    try testing.expect(std.mem.find(u8, col.text, "secret-auth-tok") == null);
+
+    const metric = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_two\",\"sql\":\"SELECT first_token_ms FROM provider_request\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!metric.failed);
+    try testing.expect(std.mem.find(u8, metric.text, "99") != null);
+
+    const miss = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_two\",\"sql\":\"SELECT bogus FROM provider_request\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(miss.failed);
+    try testing.expect(std.mem.find(u8, miss.text, "first_token_ms") != null);
+    try testing.expect(std.mem.find(u8, miss.text, "auth_token") == null);
 
     const setting_refusal = "db: setting is not readable here " ++
         "(another session's private table); query other tables or use db{}";
@@ -5620,8 +5666,11 @@ test "db read: strict default db names and table lists stay in sync with prompts
             try testing.expect(std.mem.find(u8, db_card, table_name) != null);
         }
     }
-    // The cores point to help{db=...} and help{load="db"} for DB tables and optimized SQL.
-    for ([_][]const u8{ direct_core, direct_ro }) |core| {
+    // The cores + JIT footer point to help{db=...} and help{load="db"} for DB tables and SQL.
+    for ([_][]const u8{
+        direct_core ++ prompts_codemode.DIRECT_JIT,
+        direct_ro ++ prompts_codemode.DIRECT_JIT,
+    }) |core| {
         try testing.expect(std.mem.find(u8, core, "help{load=\"db\"}") != null);
         try testing.expect(std.mem.find(u8, core, "help{db=\"session\"") != null);
     }

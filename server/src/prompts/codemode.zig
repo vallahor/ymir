@@ -565,35 +565,36 @@ fn wait_forms(comptime starter: []const u8) []const u8 {
 /// Crisp mental-model header: VM extensions, Flow, Errors, and Closed-World rules.
 pub const DIRECT_INTRO =
     "Lua 5.4 over bare Ymir globals (no require/os.execute/io.popen).\n" ++
-    "Traps: never try() run/git (pass expect=\"any\" or read r.ok/r.exit/r.tail); " ++
-    "re.match/re.gsub return multiple values; read{lines={{a,b}}}->entries " ++
-    "(no top-level .lines) " ++
-    "& read{lines={a,b}}.lines is 1-based from first; :slice->lines str (not list; use :sub for chars); " ++
-    "keep lazy Collections inline in return {...} (local caps at 1 page); " ++
-    "Closed world: only listed args, a|b enums, and discovered paths/cols/tables exist.\n" ++
-    "VM:\n" ++
-    "  (a) `:` calls Collection/string helpers as methods on any list, string, tool result, or " ++
-    "nil local/field/call (parenthesize literals: ({\"a\",\"b\"}):map(f); nil data/pure-string " ++
-    "methods return safe empties with write-taint; :or_else(fb) works on any value).\n" ++
-    "  (b) try(expr) (1 expr): ok -> val (+ok=true if table); " ++
-    "err -> {ok=false,text,error,rows={},items={},lines={}} " ++
-    "(test r.ok == false; for primitives like json.decode use try(expr):or_else(fb)).\n" ++
-    "  (c) `..` joins str/num/bool (never ++/+, never tostring(); nil fails).\n" ++
-    "  (d) Raw strings: ALWAYS use tagged [=tag[...]=tag] (1-letter role tag absent from body: " ++
-    "[=r[...]=r] regex, [=e[...]=e] edit, [=s[...]=s] text; no \\ escapes, 1st \\n dropped; " ++
-    "close with both ] brackets: {replace=[=e[...]=e]}; table keys: {[([=k[...]=k])]=v}).\n" ++
     "Flow: terse 1-stmt/line Lua, no comments; fresh VM per call (store(k,v)/load(k) persists); " ++
-    "no shell for reads/fs/git; consecutive read{}, grep{}, files{}, symbols{} run in parallel " ++
-    "& effects run in order; end with `return { k = v, ... }` (nil omitted; text()/print() " ++
-    "return nil). Each call is a full program: combine parallel queries, relational pushdown, " ++
-    "and Lua 5.4 to compute the exact answer in 1 call, then stop as soon as output satisfies " ++
-    "the request. Never return raw multi-hundred-row files{} listings or >100L read{} dumps " ++
-    "alongside summary tables -- use :count(), :take(N), symbols{kind=\"defs\"}, or filtered " ++
-    "lines so nothing hits truncation.\n" ++
+    "consecutive read{}, grep{}, files{}, symbols{} run in parallel & effects run in order; " ++
+    "end with `return { k = v, ... }` (nil omitted; text()/print() return nil). Each call is " ++
+    "a full program: combine parallel queries, relational pushdown " ++
+    "(:where/:reject/:agg/:join_by/:anti_join), and Lua 5.4 to compute the exact answer in 1 " ++
+    "call, then stop as soon as output satisfies the request. Never return raw " ++
+    "multi-hundred-row files{} listings or >100L read{} dumps alongside summary tables -- " ++
+    "use :count(), :take(N), symbols{kind=\"defs\"}, or filtered lines so nothing hits " ++
+    "truncation; keep final answer concise (<=6 lines).\n" ++
+    "VM: (a) `:` calls Collection/string helpers as methods on any list, string, tool result, " ++
+    "or nil local/field/call (parenthesize literals: ({\"a\",\"b\"}):map(f); nil data/" ++
+    "pure-string methods return safe empties with write-taint; :or_else(fb) works on any " ++
+    "value). " ++
+    "(b) try(expr) (1 expr): ok -> val (+ok=true if table); " ++
+    "err -> {ok=false,text,error,rows={},items={},lines={}} " ++
+    "(test r.ok == false; for primitives like json.decode use try(expr):or_else(fb)). " ++
+    "(c) `..` joins str/num/bool (never ++/+, never tostring(); nil fails). " ++
+    "(d) Raw strings: ALWAYS use tagged [=tag[...]=tag] (1-letter role tag absent from body: " ++
+    "[=r[...]=r] regex, [=e[...]=e] edit, [=s[...]=s] text; no \\ escapes, 1st \\n dropped; " ++
+    "close with both ]; table keys: {[([=k[...]=k])]=v}).\n" ++
+    "Traps: never try() run/git; re.match/re.gsub return multiple values; " ++
+    "read{lines={{a,b}}}->entries " ++
+    "(no top-level .lines) & read{lines={a,b}}.lines is 1-based from first; " ++
+    ":slice->lines str (not list; use :sub for chars); keep lazy Collections inline in " ++
+    "return {...} (local caps at 1 page).\n" ++
     "Errors: throws stop immediately (applied writes stay; resume{run=\"rN\", ...}). " ++
     "Failed run/git stops before next effect unless you pass expect=\"any\" or read " ++
     "r.ok/r.exit/r.tail (expect=\"fail\"/dry: help{load=\"expect\"}). " ++
     "retry{attempts=N, fn=fn, delay_ms?=0}; pcall(f, x).\n" ++
+    "Closed world: only listed args, a|b enums, and discovered paths/cols/tables exist. " ++
     "Sig: a? optional, a?=v default, a|b pick 1, {{...}} list, ->{a,b?}.";
 
 /// Centralized Collection + #ref:where reference.
@@ -728,7 +729,7 @@ pub const DIRECT_JIT =
     "\n" ++
     "More: stat{path}, disk_free{path?}, db{from=\"procs\"} (details: signature(\"name\")).\n" ++
     "On-demand help{} -> string: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | " ++
-    "help{load=\"fs\"} | help{load=\"http\"} | " ++
+    "help{load=\"db\"} | help{load=\"fs\"} | help{load=\"http\"} | " ++
     "help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\"). " ++
     "Topics: db, db_session, db_project, db_planner, db_ymir, data, regex, expect, plan, waits, " ++
     "git, fs, lessons, workflow, http.";
