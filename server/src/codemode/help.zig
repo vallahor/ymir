@@ -30,6 +30,9 @@ pub fn classify_name(name: []const u8) ?NameTarget {
         cp,
         mkdir,
         rm,
+        chmod,
+        ln,
+        touch,
         git,
         subagent,
         workflow,
@@ -39,7 +42,7 @@ pub fn classify_name(name: []const u8) ?NameTarget {
     return switch (std.meta.stringToEnum(Root, root) orelse return null) {
         .http => .{ .capability = .http },
         .run, .procs => .{ .capability = .shell },
-        .edit, .write, .mv, .cp, .mkdir, .rm => .{ .capability = .write },
+        .edit, .write, .mv, .cp, .mkdir, .rm, .chmod, .ln, .touch => .{ .capability = .write },
         .git => .{ .capability = .git },
         .subagent, .workflow => .{ .capability = .subagent },
         .mcp => .{ .capability = .mcp },
@@ -618,30 +621,87 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "disk_free", "disk_free{path?:string (the workspace root)} -> {path, " ++
         "free_bytes:integer, total_bytes:integer, text}: the space of the path's volume " ++
         "under the list policy; raises where statvfs is not available." },
-    .{ "mv", "mv{\"src\", \"dst\"} | mv{args={\"-f\"|\"-n\", \"src...\", \"dst\"}, dir?:string, " ++
-        "dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> {ok, op, paths, " ++
-        "count, dry, text, error?}: cross-platform move/rename via Zig stdlib under write " ++
-        "policy and sandbox on all descendants (flags: -f/--force, -n/--no-clobber, -v/--verbose, " ++
-        "-T/--no-target-directory; -- stops flags; policy/flag/root errors throw, operational " ++
-        "errors honor expect=\"any\")." },
-    .{ "cp", "cp{\"-r\", \"src\", \"dst\"} | cp{args={\"-r\"|\"-a\"|\"-n\", \"src...\", \"dst\"}, " ++
-        "dir?:string, dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> " ++
-        "{ok, op, paths, count, dry, text, error?}: cross-platform copy via Zig stdlib under " ++
-        "read/write policy and sandbox on all descendants; -r preserves nested symlinks for " ++
-        "sandbox safety (flags: -r/-R/--recursive, -a/--archive, -f/--force, -n/--no-clobber, " ++
-        "-P/--no-dereference, -p/--preserve [compat], -v/--verbose, -T/--no-target-directory; " ++
-        "-- stops flags; policy/flag errors throw, operational errors honor expect=\"any\")." },
-    .{ "mkdir", "mkdir{\"-p\", \"a/b\"} | mkdir{args={\"-p\", \"dir...\"}, dir?:string, " ++
-        "dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> {ok, op, paths, " ++
-        "count, dry, text, error?}: cross-platform directory creation via Zig stdlib under " ++
-        "write policy and sandbox; with -p existing dirs are a no-op with count=0 (flags: " ++
-        "-p/--parents, -v/--verbose; -- stops flags)." },
-    .{ "rm", "rm{\"-rf\", \"path\"} | rm{args={\"-r\"|\"-f\"|\"-d\", \"path...\"}, dir?:string, " ++
-        "dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> {ok, op, paths, " ++
-        "count, dry, text, error?}: cross-platform file/dir removal via Zig stdlib under " ++
-        "write policy and sandbox on all descendants; refuses root/home/workspace paths and " ++
-        "never follows symlinks (flags: -r/-R/--recursive, -f/--force, -d/--dir, -v/--verbose; " ++
-        "-- stops flags)." },
+    .{ "mv", "mv{\"src\", \"dst\"} | " ++
+        "mv{src=, dst=, force?, no_clobber?, dir?, dry?, expect?} -> " ++
+        "{ok, op, paths, count, dry, text, error?}: cross-platform move/rename " ++
+        "via Zig stdlib under write policy and sandbox on all descendants " ++
+        "(flags: -f/--force, -n/--no-clobber, -v/--verbose, " ++
+        "-T/--no-target-directory; -- stops flags)." },
+    .{ "cp", "cp{\"-r\", \"src\", \"dst\"} | " ++
+        "cp{src=, dst=, recursive?, archive?, force?, no_clobber?, " ++
+        "dir?, dry?, expect?} -> {ok, op, paths, count, dry, text, error?}: " ++
+        "cross-platform copy via Zig stdlib under read/write policy and " ++
+        "sandbox on all descendants; -r preserves nested symlinks " ++
+        "(flags: -r/-R/--recursive, -a/--archive, -f/--force, " ++
+        "-n/--no-clobber, -P/--no-dereference, -p/--preserve, -v/--verbose, " ++
+        "-T/--no-target-directory)." },
+    .{ "mkdir", "mkdir{\"-p\", \"a/b\"} | " ++
+        "mkdir{path|paths=, parents?, dir?, dry?, expect?} -> " ++
+        "{ok, op, paths, count, dry, text, error?}: cross-platform directory " ++
+        "creation via Zig stdlib under write policy and sandbox; with -p " ++
+        "existing dirs are a no-op with count=0." },
+    .{ "rm", "rm{\"-rf\", \"path\"} | " ++
+        "rm{path|paths=, recursive?, force?, dir?, dry?, expect?} -> " ++
+        "{ok, op, paths, count, dry, text, error?}: cross-platform file/dir " ++
+        "removal via Zig stdlib under write policy and sandbox; refuses " ++
+        "root/home/workspace paths and never follows symlinks." },
+    .{ "chmod", "chmod{\"+x\", \"script.sh\"} | " ++
+        "chmod{mode=\"0755\", path|paths=, recursive?, dir?, dry?, expect?} " ++
+        "-> {ok, op, paths, count, dry, text, error?}: cross-platform " ++
+        "permission updates via Zig stdlib under write policy " ++
+        "(octal string \"0755\" or symbolic +x/-w/u+rw,go-w; " ++
+        "flags: -R/--recursive, -v/--verbose)." },
+    .{ "ln", "ln{\"-s\", \"target\", \"link\"} | " ++
+        "ln{target=, link=, symbolic=true, force?, dir?, dry?, expect?} -> " ++
+        "{ok, op, paths, count, dry, text, error?}: cross-platform symlink " ++
+        "(-s; target is relative to link's directory) or hard link via Zig " ++
+        "stdlib under policy and sandbox." },
+    .{ "touch", "touch{\"a\", \"b\"} | " ++
+        "touch{path|paths=, no_create?, dir?, dry?, expect?} -> " ++
+        "{ok, op, paths, count, dry, text, error?}: create empty files or " ++
+        "update timestamps without truncating content via Zig stdlib under " ++
+        "write policy (flags: -c/--no-create, -v/--verbose)." },
+    .{ "du", "du{\"-d\", 1, \"--exclude\", \".git\", \".\"} | " ++
+        "du{path|paths=, depth?, summarize?, human?, all?, exclude?, dir?, " ++
+        "expect?} -> {ok, op, total_bytes, human, entries={{path, bytes, " ++
+        "files, dirs, depth, is_dir, human}}, count, truncated, text, " ++
+        "error?}: streaming cross-platform disk usage without following " ++
+        "symlinks (chain :where/:map/:take on .entries)." },
+    .{ "sha256", "sha256{\"file1\", \"file2\"} | " ++
+        "sha256{\"-c\", \"checksums.txt\"} | sha256{text=\"...\", check?} | " ++
+        "sha256{path|paths=, check?=\"<64-hex>\"|bool|path} -> " ++
+        "{ok, op, mode?, hash?, hashes?, entries={{path, hash?, expected?, " ++
+        "bytes?, ok?}}, count, failed?, error?, text}: streaming SHA-256 " ++
+        "digest and checksum verification (-c / check= returns ok=false, " ++
+        "failed=N without throwing on mismatch)." },
+    .{ "which", "which{\"zig\", \"rg\"} | which{cmd|cmds=, all?, dir?} -> " ++
+        "{ok, found, op, path?, paths, entries={{name, found, path?, " ++
+        "paths}}, count, error?, text}: cross-platform PATH executable " ++
+        "lookup (read-only; returns ok=false, error=\"not found: ...\" " ++
+        "without throwing)." },
+    .{ "diff", "diff{\"-u\", \"a\", \"b\"} | " ++
+        "diff{\"-U\", 3, \"-w\", \"a\", \"b\"} | diff{a|a_text=, " ++
+        "b|b_text|text=, context?, brief?, ignore_space?, ignore_all_space?, " ++
+        "ignore_case?} -> {ok, op, changed, equal, binary, added, removed, " ++
+        "patch, text, error?}: cross-platform unified diff on files or " ++
+        "strings (flags: -u/--unified, -U N, -q/--brief, -w, -b, -i; " ++
+        "never throws on differences)." },
+    .{ "tar", "tar{\"-tzf\", \"a.tgz\"} | " ++
+        "tar{\"-xf\", \"a.tgz\", \"-C\", \"out\"} | " ++
+        "tar{\"-czf\", \"out.tgz\", \"src\"} | tar{file=, " ++
+        "list|extract|create=, path|paths?, dest?, strip?, gzip?, keep_old?, " ++
+        "verbose?} -> {ok, op, mode, gzip?, entries?={{path, kind, size, " ++
+        "mode, link_name?}}, count, total_bytes?, dry, text, error?}: " ++
+        "cross-platform tar/tar.gz list, extract, and create (auto-gzip on " ++
+        ".tgz/.tar.gz, '.' source, dest=-C, entry filters) with " ++
+        "zip-slip/symlink blocking." },
+    .{ "unzip", "unzip{\"-l\"|\"-v\"|\"--list\", \"a.zip\"} | " ++
+        "unzip{\"a.zip\", \"-d\", \"out\"} | unzip{file=, list?, extract?, " ++
+        "dest?, overwrite?, never_overwrite?, quiet?, path|paths?} -> " ++
+        "{ok, op, mode, entries={{path, kind, size, compressed_size, " ++
+        "is_dir}}, count, total_bytes, dry, text, error?}: cross-platform " ++
+        "zip list and extract with entry filters and " ++
+        "zip-slip/symlink/bomb blocking." },
     .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
         "or scalar), decoded to Lua before the code runs; nil without one." },
     .{ "read", "read{paths={...}} reads every file in one call (400 lines each); " ++
@@ -1507,25 +1567,122 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "mv", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .fields = &.{
+                "args", "dir", "dry",   "expect",     "always",
+                "src",  "dst", "force", "no_clobber", "verbose",
+            },
             .required = &.{},
         },
     } } },
     .{ "cp", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .fields = &.{
+                "args",     "dir",       "dry",   "expect",     "always",  "src",
+                "dst",      "recursive", "force", "no_clobber", "archive", "preserve",
+                "no_deref", "verbose",
+            },
             .required = &.{},
         },
     } } },
     .{ "mkdir", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .fields = &.{
+                "args", "dir",   "dry",     "expect",  "always",
+                "path", "paths", "parents", "verbose",
+            },
             .required = &.{},
         },
     } } },
     .{ "rm", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .fields = &.{
+                "args", "dir",   "dry",       "expect", "always",
+                "path", "paths", "recursive", "force",  "verbose",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "chmod", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args", "dir",  "dry",   "expect",    "always",
+                "mode", "path", "paths", "recursive", "verbose",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "ln", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args",    "dir",  "dry",      "expect", "always",
+                "target",  "link", "symbolic", "force",  "no_deref",
+                "verbose",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "touch", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args", "dir",   "dry",       "expect",  "always",
+                "path", "paths", "no_create", "verbose",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "du", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args", "dir",     "dry",   "expect",    "always",
+                "path", "paths",   "depth", "summarize", "human",
+                "all",  "exclude",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "sha256", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args", "dir",   "dry",   "expect", "always",
+                "path", "paths", "check", "text",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "which", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "args", "dir", "dry", "expect", "always", "cmd", "cmds", "all" },
+            .required = &.{},
+        },
+    } } },
+    .{ "diff", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args",    "dir",   "dry",          "expect",           "always",
+                "a",       "b",     "a_text",       "b_text",           "text",
+                "context", "brief", "ignore_space", "ignore_all_space", "ignore_case",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "tar", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args",  "dir",     "dry",      "expect",  "always", "file",
+                "list",  "extract", "create",   "path",    "paths",  "dest",
+                "strip", "gzip",    "keep_old", "verbose",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "unzip", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "args",   "dir",       "dry",             "expect",
+                "always", "file",      "list",            "extract",
+                "dest",   "overwrite", "never_overwrite", "quiet",
+                "path",   "paths",
+            },
             .required = &.{},
         },
     } } },
@@ -1911,6 +2068,63 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "rm",
         "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
             "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "chmod",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
+            "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "ln",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
+            "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "touch",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
+            "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "du",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"]," ++
+            "\"required\":[\"ok\",\"op\",\"total_bytes\"," ++
+            "\"human\",\"entries\",\"count\",\"truncated\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "sha256",
+        "[{\"mode\":\"data\"," ++
+            "\"optional\":[\"hash\",\"hashes\",\"mode\",\"failed\",\"error\"]," ++
+            "\"required\":[\"ok\",\"op\",\"entries\",\"count\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "which",
+        "[{\"mode\":\"data\",\"optional\":[\"path\",\"error\"]," ++
+            "\"required\":[\"ok\",\"found\",\"op\"," ++
+            "\"paths\",\"entries\",\"count\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "diff",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"]," ++
+            "\"required\":[\"ok\",\"op\",\"changed\",\"equal\",\"binary\"," ++
+            "\"added\",\"removed\",\"patch\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "tar",
+        "[{\"mode\":\"data\"," ++
+            "\"optional\":[\"gzip\",\"entries\",\"total_bytes\",\"error\"]," ++
+            "\"required\":[\"ok\",\"op\",\"mode\",\"count\",\"dry\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "unzip",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"]," ++
+            "\"required\":[\"ok\",\"op\",\"mode\"," ++
+            "\"entries\",\"count\",\"total_bytes\",\"dry\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
     },
 });
 

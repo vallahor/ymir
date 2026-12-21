@@ -128,7 +128,8 @@ pub const codemode = struct {
             "r.ok/r.exit/r.state/r.tail or pass expect=\"any\" when a non-zero exit is " ++
             "handled by the script.",
         .no_io_os_require = "io, os and require do not exist: use read{}, write{}, " ++
-            "mv{}, cp{}, mkdir{}, rm{} or run{}.",
+            "mv{}, cp{}, mkdir{}, rm{}, chmod{}, ln{}, touch{}, du{}, sha256{}, which{}, " ++
+            "diff{}, tar{}, unzip{} or run{}.",
         .read_structured_default = "read{} returns a structured table " ++
             "{path, first, last, total, lines, text} (or {items} for symbol/outline/region); " ++
             "use r.text or text(r) for text output, and r.lines (list of strings, not " ++
@@ -217,7 +218,21 @@ pub const codemode = struct {
     });
 
     /// Global function hint families for other-language names.
-    pub const OtherGlobalHint = enum { append, len, join, split, move, copy, delete, mkdir_p };
+    pub const OtherGlobalHint = enum {
+        append,
+        len,
+        join,
+        split,
+        move,
+        copy,
+        delete,
+        mkdir_p,
+        symlink,
+        hash,
+        where,
+        untar,
+        zip,
+    };
 
     pub const OTHER_GLOBAL_HINT = std.enums.EnumArray(OtherGlobalHint, []const u8).init(.{
         .append = "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
@@ -228,6 +243,15 @@ pub const codemode = struct {
         .copy = "Use cp{\"-r\", \"src\", \"dst\"} (or cp{args={...}, dir?, dry?}); help{load=\"fs\"}.",
         .delete = "Use rm{\"-rf\", \"path\"} (or rm{\"-d\", \"dir\"} for empty dirs); help{load=\"fs\"}.",
         .mkdir_p = "Use mkdir{\"-p\", \"a/b\"} (or mkdir{args={...}, dir?, dry?}); help{load=\"fs\"}.",
+        .symlink = "Use ln{\"-s\", \"target\", \"link\"} (or ln{\"-sf\", ...}); help{load=\"fs\"}.",
+        .hash = "Use sha256{\"file1\", \"file2\"} " ++
+            "(or sha256{text=\"...\"}, sha256{\"-c\", \"sums.txt\"}); help{load=\"fs\"}.",
+        .where = "Use which{\"zig\", \"rg\", \"git\"} " ++
+            "(or which{\"-a\", \"cmd\"}); help{load=\"fs\"}.",
+        .untar = "Use tar{\"-xf\", \"a.tar.gz\", \"-C\", \"out\"} " ++
+            "(or tar{\"-tzf\", ...}); help{load=\"fs\"}.",
+        .zip = "Use unzip{\"-l\", \"a.zip\"} or unzip{\"a.zip\", \"-d\", \"out\"} " ++
+            "(or tar{\"-cf\", \"out.tar\", \"src\"}); help{load=\"fs\"}.",
     });
     pub const OPEN_BRACKET_FMT =
         "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++

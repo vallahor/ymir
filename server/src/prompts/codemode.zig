@@ -371,6 +371,15 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "cp", "local r = cp{\"-r\", \"src/a\", \"src/b\"}; text(r.text)" },
     .{ "mkdir", "local r = mkdir{\"-p\", \"tmp/out\"}; text(r.text)" },
     .{ "rm", "local r = rm{\"-rf\", \"tmp/out\"}; text(r.text)" },
+    .{ "chmod", "local r = chmod{\"+x\", \"scripts/run.sh\"}; text(r.text)" },
+    .{ "ln", "local r = ln{\"-s\", \"src/a.zig\", \"link.zig\"}; text(r.text)" },
+    .{ "touch", "local r = touch{\"tmp/a\", \"tmp/b\"}; text(r.text)" },
+    .{ "du", "local r = du{\"-d\", \"1\", \".\"}; text(r.text)" },
+    .{ "sha256", "local r = sha256{\"zig-out/bin/ymir\"}; text(r.text)" },
+    .{ "which", "local w = which{\"zig\", \"rg\", \"git\"}; text(w.text)" },
+    .{ "diff", "local d = diff{\"-u\", \"a.txt\", \"b.txt\"}; text(d.patch)" },
+    .{ "tar", "local r = tar{\"-tzf\", \"release.tar.gz\"}; text(r.text)" },
+    .{ "unzip", "local r = unzip{\"-l\", \"bundle.zip\"}; text(r.text)" },
     .{
         "run",
         "local r = run{cmd={\"zig\",\"build\",\"check\"}, timeout=120, expect=\"any\"}; return {exit=r.exit, tail=r.tail}",
@@ -593,8 +602,10 @@ pub const DIRECT_PATTERNS_EDIT =
     RECIPE_QUERY ++
     "- Edit/insert (fresh lines/\"N#tag\" from read/symbols/grep; insert via line+before|after): " ++
     "edit{path=p, edits={{line=\"a#tag\", replace=[=[...]=]}, {lines={\"b#tag\",\"c#tag\"}, replace=[=[...]=]}, {line=\"d#tag\", after=[=[...]=]}}}\n" ++
-    "- Filesystem ops (cross-platform, no shell): " ++
-    "mkdir{\"-p\",\"a/b\"}; mv{\"old\",\"a/b/new\"}; cp{\"-r\",\"src\",\"dst\"}; rm{\"-rf\",\"tmp\"}\n" ++
+    "- Filesystem & archive ops (no shell; argv or named keys; " ++
+    "chain :where/:map/:sort_by on .entries): " ++
+    "mkdir{\"-p\",\"a/b\"}; chmod{mode=\"+x\",path=\"s.sh\"}; " ++
+    "du{\"-d\",1,\".\"}:take(5); diff{a_text=s1,b_text=s2}\n" ++
     DIRECT_SHAPE;
 
 /// The recipes of a read-only role.
@@ -618,8 +629,26 @@ pub const DIRECT_CORE_EDIT =
     "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags).\n" ++
     "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
     "- Filesystem ops (no shell; Zig stdlib under sandbox/policy; help{load=\"fs\"}): " ++
-    "mv{\"a\",\"b\"} | cp{\"-r\",\"a\",\"b\"} | mkdir{\"-p\",\"a/b\"} | rm{\"-rf\",\"a\"} " ++
-    "(argv or args={...}, dir?, dry?, expect?) -> {ok,op,paths,count,dry,text,error?}.\n" ++
+    "mv{\"a\",\"b\"} | cp{\"-r\",\"a\",\"b\"} | mkdir{\"-p\",\"a/b\"} | rm{\"-rf\",\"a\"} | " ++
+    "chmod{\"+x\",\"f\"} | ln{\"-s\",\"t\",\"l\"} | touch{\"a\",\"b\"} " ++
+    "(argv or named keys like src/dst, mode/path, target/link/symbolic, dir?, dry?, expect?) " ++
+    "-> {ok,op,paths,count,dry,text,error?}.\n" ++
+    "- Utilities & archives (no shell; Zig stdlib; help{load=\"fs\"}; " ++
+    "Collection methods auto-unwrap .entries): " ++
+    "du{\"-s\"|\"-d\",1,\"--exclude\",p,...} -> " ++
+    "{ok,total_bytes,human,entries={{path,bytes,files,dirs,depth,is_dir,human}}," ++
+    "count,truncated,text} | " ++
+    "sha256{\"f\"...}|sha256{\"-c\",\"sums\"}|sha256{text=\"...\",check?} -> " ++
+    "{ok,hash?,hashes?,entries,count,failed?,error?,text} | " ++
+    "which{\"zig\",...} -> {ok,found,path?,paths,entries,count,error?,text} | " ++
+    "diff{\"-u\"|\"-U\",3|\"-q\"|\"-w\"|\"-b\"|\"-i\",\"a\",\"b\"}|" ++
+    "diff{a_text=,b_text=} -> {ok,changed,equal,binary,added,removed,patch,text} | " ++
+    "tar{\"-tzf\"|\"-xf\"|\"-czf\",...} -> " ++
+    "{ok,mode,gzip?,entries?={{path,kind,size,mode}},count,total_bytes?,dry,text} | " ++
+    "unzip{\"-l\"|\"-d\",...} -> " ++
+    "{ok,mode,entries={{path,kind,size,compressed_size,is_dir}}," ++
+    "count,total_bytes,dry,text} " ++
+    "(verdicts in ok/found/changed/failed without throwing; only usage/IO/policy throws).\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(argv list; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++
     RUN_LINE ++
@@ -632,6 +661,12 @@ pub const DIRECT_CORE_RO =
     CORE_QUERY ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(log/diff/show; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++
+    "- Read utilities (no shell; Zig stdlib; help{load=\"fs\"}; " ++
+    "Collection methods auto-unwrap .entries): " ++
+    "du{\"-d\",1,\".\"} | sha256{\"f\"} | which{\"zig\"} | " ++
+    "diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=} | " ++
+    "tar{\"-tzf\",\"a.tgz\"} | unzip{\"-l\",\"a.zip\"} " ++
+    "(tar -x/-c & unzip extract are write-gated).\n" ++
     RUN_LINE ++
     LUA_LINE ++
     "\n" ++

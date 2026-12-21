@@ -15660,3 +15660,504 @@ test "codemode ergonomics: reduce(fn, init), list:concat, slice:join, and safe l
     try expect_has(final_body, "fn alpha_v2() {");
     try expect_has(final_body, "fn beta_v2() {}");
 }
+
+fn write_stored_zip(
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    entry_name: []const u8,
+    body: []const u8,
+) !void {
+    const crc = std.hash.Crc32.hash(body);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = testing.allocator;
+
+    // Local file header (30 bytes + name + body)
+    try out.appendSlice(a, "PK\x03\x04");
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 20))); // version
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // flags
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // store
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // mtime
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // mdate
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, crc)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(body.len))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(body.len))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(entry_name.len))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // extra len
+    try out.appendSlice(a, entry_name);
+    try out.appendSlice(a, body);
+
+    const cd_offset: u32 = @intCast(out.items.len);
+    // Central directory header (46 bytes + name)
+    try out.appendSlice(a, "PK\x01\x02");
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 20)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 20)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, crc)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(body.len))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(body.len))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(entry_name.len))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // extra
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // comment
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // disk
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0))); // int attr
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, 0))); // ext attr
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, 0))); // local offset
+    try out.appendSlice(a, entry_name);
+
+    const cd_size: u32 = @intCast(out.items.len - cd_offset);
+    // End of central directory (22 bytes)
+    try out.appendSlice(a, "PK\x05\x06");
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 1)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 1)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, cd_size)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, cd_offset)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, 0)));
+
+    try dir.writeFile(io, .{ .sub_path = sub_path, .data = out.items });
+}
+
+test "codemode fs_ops: chmod, ln, and touch flags, modes, symlinks, and guards" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    // 1. touch creates files in batch, -c skips missing, and existing content is never truncated.
+    {
+        const r = try tree.run(
+            "write{path='keep.txt', content='preserve me'}; " ++
+                "local t1 = touch{'a.txt', 'b.txt', 'keep.txt'}; " ++
+                "local t2 = touch{'-c', 'never_created.txt'}; " ++
+                "local s_a = stat{path='a.txt'}; local s_nc = stat{path='never_created.txt'}; " ++
+                "local body = read{path='keep.txt'}.content; " ++
+                "text(t1.ok..'|'..t1.count..'|'..t2.count..'|'.." ++
+                "s_a.is_file..'|'..s_nc.exists..'|'..body)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|3|0|true|false|preserve me");
+    }
+
+    // 2. chmod +x, -x, 0755, -R, dry=true, and invalid mode rejection.
+    {
+        const r = try tree.run(
+            "write{path='run.sh', content='#!/bin/sh\\necho ok\\n'}; " ++
+                "local c1 = chmod{'+x', 'run.sh'}; " ++
+                "local c2 = chmod{'-x', 'run.sh'}; " ++
+                "local c3 = chmod{'0755', 'run.sh'}; " ++
+                "local ok_bad = pcall(chmod, {'bogus', 'run.sh'}); " ++
+                "text(c1.ok..'|'..c2.ok..'|'..c3.ok..'|'..ok_bad)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|true|false");
+        if (comptime std.Io.File.Permissions.has_executable_bit) {
+            const st = try tree.tmp.dir.statFile(testing.io, "run.sh", .{});
+            const perm_bits: u16 = @intCast(st.permissions.toMode() & 0o777);
+            try testing.expectEqual(@as(u16, 0o755), perm_bits);
+        }
+    }
+
+    // 3. ln -s creates symlink, ln -sf replaces it, hard link works, escaping symlink is blocked.
+    {
+        const r = try tree.run(
+            "write{path='orig.txt', content='one'}; " ++
+                "write{path='two.txt', content='two'}; " ++
+                "local l1 = ln{'-s', 'orig.txt', 'sym.txt'}; " ++
+                "local l_dup = ln{args={'-s', 'two.txt', 'sym.txt'}, expect='any'}; " ++
+                "local l_rep = ln{'-sf', 'two.txt', 'sym.txt'}; " ++
+                "local l_hard = ln{'orig.txt', 'hard.txt'}; " ++
+                "local s_sym = stat{path='sym.txt'}; " ++
+                "local c_sym = read{path='sym.txt'}.content; " ++
+                "local c_hard = read{path='hard.txt'}.content; " ++
+                "text(l1.ok..'|'..l_dup.ok..'|'..l_rep.ok..'|'.." ++
+                "l_hard.ok..'|'..s_sym.kind..'|'..c_sym..'|'..c_hard)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|false|true|true|symlink|two|one");
+    }
+}
+
+test "codemode fs_utils: du, sha256, which, diff, tar, unzip, and zip-slip guards" {
+    _ = @import("fs_utils.zig");
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    // 1. du computes exact byte totals and respects -s and -d 1.
+    {
+        const r = try tree.run(
+            "mkdir{'-p', 'd1/sub', 'd2'}; " ++
+                "write{path='d1/a.bin', content='12345'}; " ++
+                "write{path='d1/sub/b.bin', content='1234567890'}; " ++
+                "write{path='d2/c.bin', content='abc'}; " ++
+                "local s = du{'-s', 'd1', 'd2'}; " ++
+                "local d = du{'-d', '1', '.'}; " ++
+                "text(s.ok..'|'..s.total_bytes..'|'..s.count..'|'..d.ok)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|18|2|true");
+    }
+
+    // 2. sha256 hashes files, hashes text=, and verifies -c checksum files.
+    {
+        const r = try tree.run(
+            "write{path='hello.txt', content='hello'}; " ++
+                "local h_file = sha256{'hello.txt'}; " ++
+                "local h_text = sha256{text='hello'}; " ++
+                "write{path='sums.txt', content=h_file.hash .. '  hello.txt\\n'}; " ++
+                "local chk_ok = sha256{'-c', 'sums.txt'}; " ++
+                "write{path='bad_sums.txt', content=string.rep('0', 64) .. '  hello.txt\\n'}; " ++
+                "local chk_bad = sha256{args={'-c', 'bad_sums.txt'}, expect='any'}; " ++
+                "text((h_file.hash == h_text.hash)..'|'.." ++
+                "#h_file.hash..'|'..chk_ok.ok..'|'..chk_bad.ok)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|64|true|false");
+    }
+
+    // 3. which finds existing executable without throwing on missing command.
+    {
+        const r = try tree.run(
+            "local missing = which{'definitely_nonexistent_ymir_binary_xyz_999'}; " ++
+                "local ok_abs = which{'" ++
+                (if (@import("builtin").os.tag == .windows) "cmd.exe" else "/bin/sh") ++
+                "'}; " ++
+                "text(missing.found..'|'..missing.count..'|'..ok_abs.found)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "false|0|true");
+    }
+
+    // 4. diff computes unified patch, brief mode, equal check, and binary detection.
+    {
+        const r = try tree.run(
+            "write{path='old.txt', content='line1\\nold\\nline3\\n'}; " ++
+                "write{path='new.txt', content='line1\\nnew\\nline3\\n'}; " ++
+                "local d_eq = diff{'old.txt', 'old.txt'}; " ++
+                "local d_u = diff{'-u', 'old.txt', 'new.txt'}; " ++
+                "local d_q = diff{'-q', 'old.txt', 'new.txt'}; " ++
+                "text(d_eq.equal..'|'..d_u.changed..'|'..d_u.added..'|'.." ++
+                "d_u.removed..'|'..d_u.patch:contains('+new')..'|'.." ++
+                "d_q.text:contains('differ'))",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|1|1|true|true");
+    }
+
+    // 5. tar -cf, -tf, -xf -C, --strip-components=1 round-trip.
+    {
+        const r = try tree.run(
+            "mkdir{'-p', 'pkg/sub'}; " ++
+                "write{path='pkg/sub/file.txt', content='tar-payload'}; " ++
+                "local tc = tar{'-cf', 'out.tar', 'pkg'}; " ++
+                "local tl = tar{'-tf', 'out.tar'}; " ++
+                "local tx = tar{'-xf', 'out.tar', '-C', 'extracted', '--strip-components=1'}; " ++
+                "local got = read{path='extracted/sub/file.txt'}.content; " ++
+                "text(tc.ok..'|'..tl.ok..'|'..(tl.count >= 2)..'|'..tx.ok..'|'..got)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|true|true|tar-payload");
+    }
+
+    // 6. unzip -l, extract -d, -n skip, -o overwrite, and zip-slip rejection.
+    try write_stored_zip(testing.io, tree.tmp.dir, "good.zip", "nested/hello.txt", "zip-payload");
+    try write_stored_zip(testing.io, tree.tmp.dir, "evil.zip", "../escape.txt", "pwned");
+    {
+        const r = try tree.run(
+            "local ul = unzip{'-l', 'good.zip'}; " ++
+                "local ux = unzip{'good.zip', '-d', 'zout'}; " ++
+                "local got = read{path='zout/nested/hello.txt'}.content; " ++
+                "write{path='zout/nested/hello.txt', content='modified'}; " ++
+                "local un = unzip{'-n', 'good.zip', '-d', 'zout'}; " ++
+                "local kept = read{path='zout/nested/hello.txt'}.content; " ++
+                "local uo = unzip{'-o', 'good.zip', '-d', 'zout'}; " ++
+                "local restored = read{path='zout/nested/hello.txt'}.content; " ++
+                "local ok_evil = pcall(unzip, {'evil.zip', '-d', 'zout'}); " ++
+                "text(ul.count..'|'..ux.ok..'|'..got..'|'..un.ok..'|'.." ++
+                "kept..'|'..uo.ok..'|'..restored..'|'..ok_evil)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "1|true|zip-payload|true|modified|true|zip-payload|false");
+    }
+}
+
+test "codemode fs_utils/fs_ops ergonomics: chaining, named fields, ints, tar -czf, diff" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    // 1. Collection chaining (:where/:map) and .. auto-unwrap via
+    // helpers.text_result + du int -d & --exclude.
+    {
+        const r = try tree.run(
+            "mkdir{path='chain/big', parents=true}; " ++
+                "mkdir{path='chain/small', parents=true}; " ++
+                "write{path='chain/big/a.bin', content=string.rep('x', 200)}; " ++
+                "write{path='chain/small/b.bin', content='hi'}; " ++
+                "local big_dirs = du{'-d', 1, 'chain'}" ++
+                ":where{is_dir=true, depth=1, bytes={gt=50}}:map('path'); " ++
+                "local ex = du{path='chain', depth=1, exclude='big'}; " ++
+                "local c_named = chmod{mode='+x', path='chain/small/b.bin'}; " ++
+                "local concat_ok = (#('prefix:' .. c_named) > 7); " ++
+                "text((big_dirs[1] or '')..'|'..ex.total_bytes..'|'..c_named.ok..'|'..concat_ok)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "chain/big|2|true|true");
+    }
+
+    // 2. Named fields (ln, touch, mv, cp, rm), chmod -r safety guard, and Lua octal-int hint.
+    {
+        const r = try tree.run(
+            "touch{paths={'n1.txt', 'n2.txt'}}; " ++
+                "cp{src='n1.txt', dst='n1_copy.txt'}; " ++
+                "mv{src='n1_copy.txt', dst='n1_moved.txt'}; " ++
+                "local sym = ln{target='n1_moved.txt', link='n1_link.txt', " ++
+                "symbolic=true, force=true}; " ++
+                "local bad_r = try(chmod{'-r', '0755', 'n1.txt'}); " ++
+                "local bad_int = try(chmod{0755, 'n1.txt'}); " ++
+                "local ok_rm = rm{path='n2.txt'}; " ++
+                "text(sym.ok..'|'..(bad_r.ok == false)..'|'.." ++
+                "bad_r.error:contains('-R')..'|'..(bad_int.ok == false)..'|'.." ++
+                "bad_int.error:contains('0755')..'|'..ok_rm.ok)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|true|true|true|true");
+    }
+
+    // 3. Unified verdict semantics: sha256 -c mismatch & which missing return
+    // ok=false without throwing; sha256 hashes map & text check.
+    {
+        const r = try tree.run(
+            "write{path='v.txt', content='verify-me'}; " ++
+                "local h = sha256{path='v.txt'}; " ++
+                "local manifest_ok = h.hashes['v.txt'] .. '  v.txt\\n'; " ++
+                "local manifest_bad = string.rep('0', 64) .. '  v.txt\\n'; " ++
+                "local c_ok = sha256{text=manifest_ok, check=true}; " ++
+                "local c_bad = sha256{text=manifest_bad, check=true}; " ++
+                "local w_miss = which{cmd='definitely_missing_ymir_cmd_777'}; " ++
+                "text((h.hashes['v.txt'] == h.hash)..'|'..c_ok.ok..'|'.." ++
+                "c_bad.ok..'|'..c_bad.failed..'|'..(c_bad.error ~= nil)..'|'.." ++
+                "w_miss.ok..'|'..(w_miss.error ~= nil))",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|false|1|true|false|true");
+    }
+
+    // 4. diff: a_text/b_text, file vs text=, -U1 / context=1, -w / -b / -i.
+    {
+        const r = try tree.run(
+            "local a = 'L1\\nL2\\nL3\\nL4\\nOLD\\nL6\\nL7\\nL8\\nL9\\n'; " ++
+                "local b = 'L1\\nL2\\nL3\\nL4\\nNEW\\nL6\\nL7\\nL8\\nL9\\n'; " ++
+                "local d1 = diff{a_text=a, b_text=b, context=1}; " ++
+                "local d3 = diff{a_text=a, b_text=b, context=3}; " ++
+                "local dw = diff{a_text='foo   bar\\n', b_text='foobar\\n', " ++
+                "ignore_all_space=true}; " ++
+                "local db = diff{a_text='foo   bar\\n', b_text='foo bar\\n', " ++
+                "ignore_space=true}; " ++
+                "local di = diff{a_text='Hello\\n', b_text='hello\\n', ignore_case=true}; " ++
+                "write{path='f_diff.txt', content='alpha\\nbeta\\n'}; " ++
+                "local df = diff{'f_diff.txt', text='alpha\\ngamma\\n'}; " ++
+                "text((#d1.patch < #d3.patch)..'|'..d1.patch:contains('L4')..'|'.." ++
+                "(not d1.patch:contains('L2'))..'|'..dw.equal..'|'.." ++
+                "db.equal..'|'..di.equal..'|'..df.changed)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|true|true|true|true|true");
+    }
+
+    // 5. tar -czf on '.', BSD dashless 'tzf', Collection chaining on .entries,
+    // and entry filter on -xf.
+    {
+        const r = try tree.run(
+            "mkdir{'-p', 'arc_src/sub'}; " ++
+                "write{path='arc_src/keep.txt', content='keep-val'}; " ++
+                "write{path='arc_src/sub/other.txt', content='other-val'}; " ++
+                "local tc = tar{'-czf', 'bundle.tar.gz', '-C', 'arc_src', '.'}; " ++
+                "local tl = tar{'tzf', 'bundle.tar.gz'}; " ++
+                "local only_keep = tl:where{kind='file', path='keep.txt'}:count(); " ++
+                "local tx = tar{'-xzf', 'bundle.tar.gz', '-C', 'arc_out', 'keep.txt'}; " ++
+                "local has_keep = stat{path='arc_out/keep.txt'}.exists; " ++
+                "local has_other = stat{path='arc_out/sub/other.txt'}.exists; " ++
+                "local miss = try(tar{'-xf', 'bundle.tar.gz', 'nope.txt'}); " ++
+                "text(tc.ok..'|'..tc.gzip..'|'..(tc.count >= 2)..'|'.." ++
+                "tl.gzip..'|'..only_keep..'|'..tx.count..'|'..has_keep..'|'.." ++
+                "has_other..'|'..(miss.ok == false))",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|true|true|1|1|true|false|true");
+    }
+
+    // 6. unzip --list, kind='file', Collection chaining, entry filter, and unmatched filter hint.
+    try write_stored_zip(testing.io, tree.tmp.dir, "ergo.zip", "dir/a.txt", "alpha");
+    {
+        const r = try tree.run(
+            "local ul = unzip{'--list', 'ergo.zip'}; " ++
+                "local kinds = ul:where{kind='file'}:map('path'); " ++
+                "local bad_pos = try(unzip{'ergo.zip', 'wrong_dest_arg'}); " ++
+                "local ux = unzip{file='ergo.zip', dest='z_named', paths={'dir/a.txt'}}; " ++
+                "local body = read{path='z_named/dir/a.txt'}.content; " ++
+                "text(ul.count..'|'..(kinds[1] or '')..'|'.." ++
+                "(bad_pos.ok == false)..'|'..bad_pos.error:contains('-d')..'|'.." ++
+                "ux.count..'|'..body)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "1|dir/a.txt|true|true|1|alpha");
+    }
+}
+
+test "codemode fs_utils/fs_ops round2: symlink escape, contracts, diff, tar, sha256" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    // 1. Missing dst in mv/cp named form throws instead of clobbering last src;
+    // fs_ops int coercion & flag+named mixing.
+    {
+        const r = try tree.run(
+            "write{path='a.txt', content='A'}; write{path='b.txt', content='B'}; " ++
+                "local bad_mv = try(mv{src={'a.txt', 'b.txt'}}); " ++
+                "local bad_cp = try(cp{src={'a.txt', 'b.txt'}}); " ++
+                "local b_after = read{path='b.txt'}.content; " ++
+                "local m_mix = mkdir{'-p', path='mix_dir/sub'}; " ++
+                "local m_int = mkdir{'-p', 'num_dir', 42}; " ++
+                "local du_mix = du{'-s', path='mix_dir'}; " ++
+                "text((bad_mv.ok == false)..'|'..(bad_cp.ok == false)..'|'.." ++
+                "b_after..'|'..m_mix.ok..'|'..m_int.ok..'|'.." ++
+                "stat{path='42'}.is_dir..'|'..du_mix.ok)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|B|true|true|true|true");
+    }
+
+    // 2. finish_err under expect='any' populates all required RETURNS fields across fs_utils.
+    {
+        const r = try tree.run(
+            "local e_du = du{path='no_such_dir_xyz', expect='any'}; " ++
+                "local e_sha = sha256{path='no_such_file_xyz', expect='any'}; " ++
+                "local e_wh = which{expect='any'}; " ++
+                "local e_df = diff{'no_a', 'no_b', expect='any'}; " ++
+                "local e_tar = tar{'-tf', 'no_such.tar', expect='any'}; " ++
+                "local e_uz = unzip{'-l', 'no_such.zip', expect='any'}; " ++
+                "local ok_du = (e_du.ok == false and e_du.count == 0 and " ++
+                "e_du.total_bytes == 0 and e_du.human == '0 B' and " ++
+                "e_du.truncated == false and #e_du.entries == 0); " ++
+                "local ok_sha = (e_sha.ok == false and e_sha.count == 0 and " ++
+                "#e_sha.entries == 0); " ++
+                "local ok_wh = (e_wh.ok == false and e_wh.found == false and " ++
+                "e_wh.count == 0 and #e_wh.paths == 0 and #e_wh.entries == 0); " ++
+                "local ok_df = (e_df.ok == false and e_df.changed == false and " ++
+                "e_df.equal == true and e_df.binary == false and e_df.added == 0 and " ++
+                "e_df.removed == 0 and e_df.patch == ''); " ++
+                "local ok_tar = (e_tar.ok == false and e_tar.mode == 'list' and " ++
+                "e_tar.count == 0 and e_tar.dry == false and #e_tar.entries == 0); " ++
+                "local ok_uz = (e_uz.ok == false and e_uz.mode == 'list' and " ++
+                "e_uz.count == 0 and e_uz.total_bytes == 0 and e_uz.dry == false and " ++
+                "#e_uz.entries == 0); " ++
+                "text(ok_du..'|'..ok_sha..'|'..ok_wh..'|'..ok_df..'|'..ok_tar..'|'..ok_uz)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|true|true|true|true");
+    }
+
+    // 3. diff -i/-w displays ORIGINAL lines, counts ++/-- lines accurately,
+    // handles trailing-newline diff, --unified N, and flag+named mixing.
+    {
+        const r = try tree.run(
+            "local di = diff{'-i', a_text='Keep Case\\nOld Line\\n', " ++
+                "b_text='keep case\\nNew Line\\n'}; " ++
+                "local d_cnt = diff{a_text='-- lua comment\\nkeep\\n', " ++
+                "b_text='++inc\\nkeep\\n'}; " ++
+                "local d_nl = diff{a_text='same', b_text='same\\n'}; " ++
+                "local d_u = diff{'--unified', 1, " ++
+                "a_text='1\\n2\\n3\\nOLD\\n5\\n6\\n7\\n', " ++
+                "b_text='1\\n2\\n3\\nNEW\\n5\\n6\\n7\\n'}; " ++
+                "write{path='df_a.txt', content='alpha\\n'}; " ++
+                "local d_mix = diff{'df_a.txt', b_text='beta\\n'}; " ++
+                "text(di.patch:contains('Old Line')..'|'.." ++
+                "di.patch:contains('New Line')..'|'.." ++
+                "(not di.patch:contains('old line'))..'|'..d_cnt.added..'|'.." ++
+                "d_cnt.removed..'|'..d_nl.changed..'|'.." ++
+                "d_nl.patch:contains('No newline')..'|'.." ++
+                "(not d_u.patch:contains(' 1'))..'|'..d_mix.changed)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|true|1|1|true|true|true|true");
+    }
+
+    // 4. sha256 check=<64-hex> on file & text, and malformed lines in -c
+    // counted as failed without throwing.
+    {
+        const r = try tree.run(
+            "write{path='s.txt', content='hello'}; " ++
+                "local h = sha256{'s.txt'}.hash; " ++
+                "local ok_f = sha256{path='s.txt', check=h}; " ++
+                "local bad_f = sha256{path='s.txt', check=string.rep('0', 64)}; " ++
+                "local ok_t = sha256{text='hello', check=h}; " ++
+                "local mal = sha256{text='not-a-valid-line\\n' .. h .. " ++
+                "'  s.txt\\n', check=true}; " ++
+                "text(ok_f.ok..'|'..bad_f.ok..'|'..bad_f.failed..'|'.." ++
+                "ok_t.ok..'|'..mal.ok..'|'..mal.failed..'|'..mal.count)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|false|1|true|false|1|2");
+    }
+
+    // 5. tar: auto-gzip by .tgz extension, BSD 'tfz' (f before z), flag+named
+    // file=, conflict rejection, and symlink-component escape blocked.
+    try write_stored_zip(testing.io, tree.tmp.dir, "sym_esc.zip", "dir/pwn.txt", "evil");
+    {
+        const r = try tree.run(
+            "mkdir{'-p', 'tsrc/dir', 'outside', 'tdest', 'zdest'}; " ++
+                "write{path='tsrc/dir/ok.txt', content='safe'}; " ++
+                "local tc = tar{file='auto.tgz', create=true, path='dir', dest='tsrc'}; " ++
+                "local tl_bsd = tar{'tfz', 'auto.tgz'}; " ++
+                "local tl_mix = tar{'-tzf', file='auto.tgz'}; " ++
+                "local bad_mode = try(tar{file='auto.tgz', list=true, extract=true}); " ++
+                "local uz_ex = unzip{file='sym_esc.zip', extract=true, dest='z_ok'}; " ++
+                "local bad_uz = try(unzip{file='sym_esc.zip', list=true, extract=true}); " ++
+                "ln{'-s', '../outside', 'tdest/dir'}; " ++
+                "ln{'-s', '../outside', 'zdest/dir'}; " ++
+                "local esc_tar = try(tar{'-xzf', 'auto.tgz', '-C', 'tdest'}); " ++
+                "local esc_zip = try(unzip{'sym_esc.zip', '-d', 'zdest'}); " ++
+                "local escaped_any = stat{path='outside/ok.txt'}.exists or " ++
+                "stat{path='outside/pwn.txt'}.exists; " ++
+                "text(tc.gzip..'|'..tl_bsd.gzip..'|'..tl_mix.count..'|'.." ++
+                "(bad_mode.ok == false)..'|'..uz_ex.count..'|'.." ++
+                "(bad_uz.ok == false)..'|'..(esc_tar.ok == false)..'|'.." ++
+                "(esc_zip.ok == false)..'|'..escaped_any)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|true|2|true|1|true|true|true|false");
+    }
+
+    // 6. Round 3 edge cases: diff -w/-b on >=2 lines ending in whitespace-only
+    // line without trailing newline,
+    //    and tar -x mid-path '..' symlink escape (l -> ., e -> l/../outside) blocked.
+    {
+        var tar_file = try tree.tmp.dir.createFile(testing.io, "chain_sym.tar", .{});
+        defer tar_file.close(testing.io);
+        var wbuf: [4096]u8 = undefined;
+        var fw = tar_file.writer(testing.io, &wbuf);
+        var tw: std.tar.Writer = .{ .underlying_writer = &fw.interface };
+        try tw.writeLink("l", ".", .{});
+        try tw.writeLink("e", "l/../outside", .{});
+        try tw.finishPedantically();
+        try fw.interface.flush();
+
+        const r = try tree.run(
+            "local dw = diff{'-w', a_text='foo\\n   ', b_text='bar\\n   '}; " ++
+                "local db = diff{'-b', a_text='foo\\n   ', b_text='bar\\n   '}; " ++
+                "local esc = try(tar{'-xf', 'chain_sym.tar', '-C', 'sym_out'}); " ++
+                "text(dw.changed..'|'..dw.added..'|'..dw.removed..'|'.." ++
+                "(not dw.patch:contains('exceeds'))..'|'..db.added..'|'.." ++
+                "(esc.ok == false)..'|'..esc.error:contains('non-canonical symlink'))",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "true|1|1|true|1|true|true");
+    }
+}

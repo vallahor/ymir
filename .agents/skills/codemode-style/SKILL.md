@@ -4,7 +4,7 @@ description: >-
   Style guide for codemode scripts: parallel batched reads, composable grep{}/files{}/symbols{}/db{} piped via qid,
   whole definitions by symbol name, chained data helpers (:filter/:map/:count_by/:pick) with zero
   manual loops, try(expr) for independent fallible ops, positional line/#tag edits with check{} in
-  the same call, native mv{}/cp{}/mkdir{}/rm{} for filesystem ops, return {k=v} sections, and no shell for reads, file ops, git, or waits.
+  the same call, native mv{}/cp{}/mkdir{}/rm{}/chmod{}/ln{}/touch{}/du{}/sha256{}/which{}/diff{}/tar{}/unzip{} for filesystem/util/archive ops, return {k=v} sections, and no shell for reads, file ops, archives, hashes, git, or waits.
 ---
 
 # Codemode style

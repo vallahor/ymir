@@ -4394,7 +4394,11 @@ fn access_check(
 
 /// The in-process path check for a helper outside this file (`stat{}`): throws the refusal.
 pub fn access_guard(ev: *Eval, op: capability.Op, path: []const u8) LuaFailure!void {
-    const line = try access_line(runner_of(ev), ev.arena, op, path);
+    const runner = runner_of(ev);
+    if (op == .write and runner.options.disabled_caps.contains(.write)) {
+        return eval.throw(ev, try help.refusal_message(ev.arena, "a file write", .write));
+    }
+    const line = try access_line(runner, ev.arena, op, path);
     if (line.len > 0) return eval.throw(ev, line);
 }
 
@@ -17900,6 +17904,9 @@ fn install_disabled_capability_stubs(ev: *Eval, disabled_caps: CapabilitySet) Lu
         try set_disabled_fn(ev, "cp", .write);
         try set_disabled_fn(ev, "mkdir", .write);
         try set_disabled_fn(ev, "rm", .write);
+        try set_disabled_fn(ev, "chmod", .write);
+        try set_disabled_fn(ev, "ln", .write);
+        try set_disabled_fn(ev, "touch", .write);
     }
     if (disabled_caps.contains(.git)) {
         try set_disabled_namespace(ev, "git", .git);

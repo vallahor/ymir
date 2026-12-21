@@ -31,6 +31,7 @@ const red_green_mod = @import("../subagent/red_green.zig");
 const git_ops = @import("../git/ops.zig");
 const subagent_query = @import("../subagent/query.zig");
 const fs_ops = @import("fs_ops.zig");
+const fs_utils = @import("fs_utils.zig");
 const os_tag = @import("builtin").os.tag;
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -865,6 +866,15 @@ pub fn setup(
         .{ "cp", lua_cp },
         .{ "mkdir", lua_mkdir },
         .{ "rm", lua_rm },
+        .{ "chmod", lua_chmod },
+        .{ "ln", lua_ln },
+        .{ "touch", lua_touch },
+        .{ "du", lua_du },
+        .{ "sha256", lua_sha256 },
+        .{ "which", lua_which },
+        .{ "diff", lua_diff },
+        .{ "tar", lua_tar },
+        .{ "unzip", lua_unzip },
     };
     for (facts) |entry| {
         const f = try lib.builtin(ev, entry[0], entry[1]);
@@ -7660,6 +7670,51 @@ fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const line = try ev.arena.print("{s}: {s}, {d} bytes", .{ raw, kind, info.size });
     try put_text(ev, out, "text", line);
     return lib.ret1(ev, text_result(ev, out));
+}
+
+fn lua_chmod(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_ops.run_lua(ev, .chmod, args, c.root, c.home_env, c.io);
+}
+
+fn lua_ln(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_ops.run_lua(ev, .ln, args, c.root, c.home_env, c.io);
+}
+
+fn lua_touch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_ops.run_lua(ev, .touch, args, c.root, c.home_env, c.io);
+}
+
+fn lua_du(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_utils.run_lua(ev, .du, args, c.root, c.path_env, c.home_env, c.io);
+}
+
+fn lua_sha256(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_utils.run_lua(ev, .sha256, args, c.root, c.path_env, c.home_env, c.io);
+}
+
+fn lua_which(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_utils.run_lua(ev, .which, args, c.root, c.path_env, c.home_env, c.io);
+}
+
+fn lua_diff(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_utils.run_lua(ev, .diff, args, c.root, c.path_env, c.home_env, c.io);
+}
+
+fn lua_tar(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_utils.run_lua(ev, .tar, args, c.root, c.path_env, c.home_env, c.io);
+}
+
+fn lua_unzip(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_utils.run_lua(ev, .unzip, args, c.root, c.path_env, c.home_env, c.io);
 }
 
 fn lua_mv(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {

@@ -47,17 +47,97 @@ pub const Patch = struct {
     /// The search stopped at EDITS_MAX or COMPARES_MAX: the lines between the common head and
     /// tail go out as one removed and added block.
     coarse: bool,
+    added: u32 = 0,
+    removed: u32 = 0,
 };
 
 /// The patch from `old` to `new`; "" when no line differs; null when a side has more than
 /// LINES_MAX lines.
 pub fn patch(arena: Allocator, old: []const u8, new: []const u8) error{OutOfMemory}!?Patch {
-    const a = (try split_lines(arena, old)) orelse return null;
-    const b = (try split_lines(arena, new)) orelse return null;
-    const made = try script(arena, a, b, COMPARES_MAX);
-    return .{ .text = try render(arena, a, b, made.ops), .coarse = made.coarse };
+    return patch_with_context(arena, old, new, CONTEXT);
 }
 
+/// The patch from `old` to `new` with a configurable number of unchanged `context` lines around
+/// each change; "" when no line differs; null when a side has more than LINES_MAX lines.
+pub fn patch_with_context(
+    arena: Allocator,
+    old: []const u8,
+    new: []const u8,
+    context: u32,
+) error{OutOfMemory}!?Patch {
+    return patch_with_compare(arena, old, new, old, new, context);
+}
+
+/// Computes the edit script on `old_compare`/`new_compare` (which must have the same line counts
+/// as `old_display`/`new_display`) and renders unified hunks using the original display lines.
+pub fn patch_with_compare(
+    arena: Allocator,
+    old_display: []const u8,
+    new_display: []const u8,
+    old_compare: []const u8,
+    new_compare: []const u8,
+    context: u32,
+) error{OutOfMemory}!?Patch {
+    const a_disp = (try split_lines(arena, old_display)) orelse return null;
+    const b_disp = (try split_lines(arena, new_display)) orelse return null;
+    const a_had_nl = old_display.len > 0 and old_display[old_display.len - 1] == '\n';
+    const b_had_nl = new_display.len > 0 and new_display[new_display.len - 1] == '\n';
+    const a_cmp = (try split_lines_matching(
+        arena,
+        old_compare,
+        a_disp.len,
+        a_had_nl,
+    )) orelse return null;
+    const b_cmp = (try split_lines_matching(
+        arena,
+        new_compare,
+        b_disp.len,
+        b_had_nl,
+    )) orelse return null;
+    assert(a_disp.len == a_cmp.len);
+    assert(b_disp.len == b_cmp.len);
+    const made = try script(arena, a_cmp, b_cmp, COMPARES_MAX);
+    var added: u32 = 0;
+    var removed: u32 = 0;
+    for (made.ops) |op| {
+        switch (op.kind) {
+            .insert => added += 1,
+            .delete => removed += 1,
+            .equal => {},
+        }
+    }
+    const clamped: usize = @min(context, LINES_MAX);
+    return .{
+        .text = try render(arena, a_disp, b_disp, made.ops, clamped),
+        .coarse = made.coarse,
+        .added = added,
+        .removed = removed,
+    };
+}
+
+fn split_lines_matching(
+    arena: Allocator,
+    text: []const u8,
+    expected_len: usize,
+    had_trailing_nl: bool,
+) error{OutOfMemory}!?[]const []const u8 {
+    if (expected_len == 0) return &.{};
+    if (text.len == 0) {
+        if (expected_len == 1) return &.{""};
+        return null;
+    }
+    const body = if (had_trailing_nl and text[text.len - 1] == '\n')
+        text[0 .. text.len - 1]
+    else
+        text;
+    const count = std.mem.countScalar(u8, body, '\n') + 1;
+    if (count > LINES_MAX or count != expected_len) return null;
+    const lines = try arena.alloc([]const u8, count);
+    var it = std.mem.splitScalar(u8, body, '\n');
+    for (lines) |*line| line.* = it.next().?;
+    assert(it.next() == null);
+    return lines;
+}
 /// The lines of `text` without their line ends; a last line end makes no empty line. Null:
 /// more than LINES_MAX lines.
 fn split_lines(arena: Allocator, text: []const u8) error{OutOfMemory}!?[]const []const u8 {
@@ -208,6 +288,7 @@ fn render(
     a: []const []const u8,
     b: []const []const u8,
     ops: []const Op,
+    context: usize,
 ) error{OutOfMemory}![]const u8 {
     // The old and new line before each op: the hunk headers read them.
     const a_at = try arena.alloc(u32, ops.len + 1);
@@ -223,15 +304,15 @@ fn render(
     var shown: u32 = 0;
     var index: usize = 0;
     while (next_change(ops, index)) |change| {
-        // A hunk: from CONTEXT lines before the change to CONTEXT lines after the last change
-        // whose gap to the next is at most 2 * CONTEXT equal lines.
-        const start = change -| CONTEXT;
+        // A hunk: from `context` lines before the change to `context` lines after the last change
+        // whose gap to the next is at most 2 * context equal lines.
+        const start = change -| context;
         var end = change + 1;
         while (next_change(ops, end)) |following| {
-            if (following - end > 2 * CONTEXT) break;
+            if (following - end > context *| 2) break;
             end = following + 1;
         }
-        end = @min(end + CONTEXT, ops.len);
+        end = @min(end +| context, ops.len);
         body.clearRetainingCapacity();
         var cut_at: ?usize = null;
         for (ops[start..end], start..) |op, at| {
@@ -269,7 +350,7 @@ fn render(
             try header(arena, &out, old_lines, new_lines, body.items);
         }
         if (cut_at) |at| {
-            try out.print(arena, CUT_MARK, .{lines_left(ops, at, end)});
+            try out.print(arena, CUT_MARK, .{lines_left(ops, at, end, context)});
             break;
         }
         index = end;
@@ -331,17 +412,17 @@ fn header(
 }
 
 /// The patch lines from op `at` to the end of its hunk `end` and in the hunks after it.
-fn lines_left(ops: []const Op, at: usize, end: usize) usize {
+fn lines_left(ops: []const Op, at: usize, end: usize, context: usize) usize {
     var count = end - at;
     var index = end;
     while (next_change(ops, index)) |change| {
-        const start = @max(change -| CONTEXT, index);
+        const start = @max(change -| context, index);
         var stop = change + 1;
         while (next_change(ops, stop)) |following| {
-            if (following - stop > 2 * CONTEXT) break;
+            if (following - stop > context *| 2) break;
             stop = following + 1;
         }
-        stop = @min(stop + CONTEXT, ops.len);
+        stop = @min(stop +| context, ops.len);
         count += stop - start;
         index = stop;
     }

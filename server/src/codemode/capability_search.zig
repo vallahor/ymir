@@ -517,6 +517,95 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{"path"},
     },
     .{
+        .name = "chmod",
+        .kind = .builtin,
+        .summary = "Change file or directory permissions " ++
+            "(octal or symbolic like +x) via Zig stdlib.",
+        .signature = "chmod{\"+x\", \"script.sh\"} | " ++
+            "chmod{args={\"-R\", \"0755\", \"dir\"}, dir?, dry?, expect?}",
+        .example = "local r = chmod{\"+x\", \"scripts/run.sh\"}; text(r.text)",
+        .tags = &.{ "chmod", "permissions", "mode", "executable", "octal", "fs", "filesystem" },
+        .args = &.{ "args", "dir", "dry", "expect" },
+    },
+    .{
+        .name = "ln",
+        .kind = .builtin,
+        .summary = "Create symbolic (-s) or hard links via Zig stdlib under policy and sandbox.",
+        .signature = "ln{\"-s\", \"target\", \"link\"} | " ++
+            "ln{args={\"-sf\", \"target\", \"link\"}, dir?, dry?, expect?}",
+        .example = "local r = ln{\"-s\", \"src/a.zig\", \"link.zig\"}; text(r.text)",
+        .tags = &.{ "ln", "symlink", "link", "hardlink", "fs", "filesystem" },
+        .args = &.{ "args", "dir", "dry", "expect" },
+    },
+    .{
+        .name = "touch",
+        .kind = .builtin,
+        .summary = "Create empty files or update timestamps without truncating content.",
+        .signature = "touch{\"a\", \"b\"} | touch{args={\"-c\", \"path...\"}, dir?, dry?, expect?}",
+        .example = "local r = touch{\"tmp/stamp\"}; text(r.text)",
+        .tags = &.{ "touch", "mtime", "timestamp", "create", "empty", "fs", "filesystem" },
+        .args = &.{ "args", "dir", "dry", "expect" },
+    },
+    .{
+        .name = "du",
+        .kind = .builtin,
+        .summary = "Compute streaming disk usage per directory (-s, -d N, -h, -a) via Zig stdlib.",
+        .signature = "du{\"-s\", \".zig-cache\", \"zig-out\"} | du{\"-d\", \"1\", \".\"}",
+        .example = "local r = du{\"-d\", \"1\", \".\"}; text(r.text)",
+        .tags = &.{ "du", "disk", "usage", "size", "bytes", "space", "fs", "filesystem" },
+        .args = &.{ "args", "dir", "expect" },
+    },
+    .{
+        .name = "sha256",
+        .kind = .builtin,
+        .summary = "Compute or verify (-c) streaming SHA-256 digests of files or strings.",
+        .signature = "sha256{\"file1\", \"file2\"} | " ++
+            "sha256{\"-c\", \"sums.txt\"} | sha256{text=\"...\"}",
+        .example = "local r = sha256{\"zig-out/bin/ymir\"}; text(r.text)",
+        .tags = &.{ "sha256", "hash", "checksum", "digest", "shasum", "sha256sum", "verify" },
+        .args = &.{ "args", "dir", "text", "expect" },
+    },
+    .{
+        .name = "which",
+        .kind = .builtin,
+        .summary = "Find executables on PATH cross-platform without spawning a shell.",
+        .signature = "which{\"zig\", \"rg\", \"git\"} | which{\"-a\", \"zig\"}",
+        .example = "local w = which{\"zig\", \"git\"}; text(w.text)",
+        .tags = &.{ "which", "where", "command", "path", "binary", "executable", "tool" },
+        .args = &.{ "args", "expect" },
+    },
+    .{
+        .name = "diff",
+        .kind = .builtin,
+        .summary = "Compute unified diff (-u) or brief status (-q) between any two readable files.",
+        .signature = "diff{\"-u\", \"a.txt\", \"b.txt\"} | diff{\"-q\", \"a\", \"b\"}",
+        .example = "local d = diff{\"-u\", \"old.txt\", \"new.txt\"}; text(d.patch)",
+        .tags = &.{ "diff", "compare", "patch", "unified", "files", "fs" },
+        .args = &.{ "args", "dir", "expect" },
+    },
+    .{
+        .name = "tar",
+        .kind = .builtin,
+        .summary = "List (-t), extract (-x), or create (-c) " ++
+            ".tar/.tar.gz archives with zip-slip protection.",
+        .signature = "tar{\"-tzf\", \"a.tar.gz\"} | " ++
+            "tar{\"-xf\", \"a.tar.gz\", \"-C\", \"out\"} | " ++
+            "tar{\"-cf\", \"out.tar\", \"src\"}",
+        .example = "local r = tar{\"-tzf\", \"release.tar.gz\"}; text(r.text)",
+        .tags = &.{ "tar", "tgz", "gzip", "archive", "extract", "untar", "fs" },
+        .args = &.{ "args", "dir", "dry", "expect" },
+    },
+    .{
+        .name = "unzip",
+        .kind = .builtin,
+        .summary = "List (-l) or extract (-d/-o/-n) .zip archives " ++
+            "with zip-slip and zip-bomb protection.",
+        .signature = "unzip{\"-l\", \"a.zip\"} | unzip{\"a.zip\", \"-d\", \"out\"}",
+        .example = "local r = unzip{\"-l\", \"bundle.zip\"}; text(r.text)",
+        .tags = &.{ "unzip", "zip", "archive", "extract", "fs" },
+        .args = &.{ "args", "dir", "dry", "expect" },
+    },
+    .{
         .name = "mv",
         .kind = .builtin,
         .summary = "Move or rename files and directories via Zig stdlib under policy and sandbox.",

@@ -143,6 +143,20 @@ const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "rename", .fs },
     .{ "stat", .fs },
     .{ "disk_free", .fs },
+    .{ "chmod", .fs },
+    .{ "ln", .fs },
+    .{ "symlink", .fs },
+    .{ "touch", .fs },
+    .{ "du", .fs },
+    .{ "sha256", .fs },
+    .{ "hash", .fs },
+    .{ "checksum", .fs },
+    .{ "which", .fs },
+    .{ "diff", .fs },
+    .{ "tar", .fs },
+    .{ "unzip", .fs },
+    .{ "zip", .fs },
+    .{ "archive", .fs },
     .{ "expect", .expect },
     .{ "errors", .expect },
     .{ "lessons", .lessons },
@@ -853,34 +867,74 @@ pub fn card(topic: Topic) Card {
         },
         .fs => .{
             .topic = .fs,
-            .title = "Filesystem ops & metadata (mv{}, cp{}, mkdir{}, rm{}, stat{}, disk_free{})",
-            .summary = "Cross-platform Zig stdlib file/dir move, copy, mkdir, remove, stat, " ++
-                "and disk space under policy/sandbox (no shell).",
+            .title = "Filesystem ops, utilities & archives " ++
+                "(mv/cp/mkdir/rm/chmod/ln/touch/du/sha256/which/diff/tar/unzip)",
+            .summary = "Cross-platform Zig stdlib file/dir ops, disk usage, SHA-256, " ++
+                "PATH lookup, unified file diff, tar/zip archives, stat, and disk_free " ++
+                "under policy/sandbox (no shell).",
             .body =
-            \\Signatures (git-style argv or args={...}; opts: dir?, dry?, expect?="ok"|"any"|"fail"):
-            \\  mv{"src", "dst"} | mv{args={"-f"|"-n"|"-v"|"-T", "src...", "dst"}, dir?, dry?, expect?}
-            \\  cp{"-r", "src", "dst"} | cp{args={"-r"|"-a"|"-n"|"-f"|"-P"|"-v"|"-T", "src...", "dst"}, ...}
-            \\  mkdir{"-p", "a/b"} | mkdir{args={"-p"|"-v", "dir..."}, dir?, dry?, expect?}
-            \\  rm{"-rf", "path"} | rm{args={"-r"|"-f"|"-d"|"-v", "path..."}, dir?, dry?, expect?}
+            \\Signatures (argv strings/ints, args={...}, or named keys;
+            \\  opts: dir?, dry?, expect?="ok"|"any"|"fail"):
+            \\  mv{"src", "dst"} | mv{src=, dst=, force?, no_clobber?, dir?, dry?, expect?}
+            \\  cp{"-r", "src", "dst"} | cp{src=, dst=, recursive?, archive?, force?,
+            \\    no_clobber?, ...}
+            \\  mkdir{"-p", "a/b"} | mkdir{path|paths=, parents?, dir?, dry?, expect?}
+            \\  rm{"-rf", "path"} | rm{path|paths=, recursive?, force?, dir?, dry?, expect?}
+            \\  chmod{"+x", "script.sh"} | chmod{"-R", "0755", "dir"} |
+            \\    chmod{mode="+x", path|paths=, recursive?} (octal "0755" or symbolic; -R)
+            \\  ln{"-s", "target", "link"} | ln{target=, link=, symbolic=true, force?}
+            \\    (symlink target is relative to link's directory)
+            \\  touch{"a", "b"} | touch{"-c", "a"} | touch{path|paths=, no_create?}
+            \\    (create empty or update mtime without truncating)
+            \\  du{"-s", ".zig-cache"} | du{"-d", 1, "--exclude", ".git", "."} |
+            \\    du{path|paths=, depth?, summarize?, human?, all?, exclude?}
+            \\  sha256{"f1", "f2"} | sha256{"-c", "sums.txt"} | sha256{text="...", check?} |
+            \\    sha256{path|paths=, check?="<64-hex>"|bool|path}
+            \\  which{"zig", "rg", "git"} | which{"-a", "zig"} | which{cmd|cmds=, all?, dir?}
+            \\  diff{"-u", "a.txt", "b.txt"} | diff{"-U", 1, "-w", "a", "b"} |
+            \\    diff{a|a_text=, b|b_text|text=, context?, brief?, ignore_space?,
+            \\    ignore_all_space?, ignore_case?}
+            \\  tar{"-tzf", "a.tgz"} | tar{"-xf", "a.tgz", "-C", "out", "sub/"} |
+            \\    tar{"-czf", "out.tgz", "."} | tar{file=, list|extract|create=, path|paths?,
+            \\    dest?, strip?, gzip?, keep_old?} (auto-gzip on .tgz/.tar.gz; dest=-C)
+            \\  unzip{"-l"|"-v"|"--list", "a.zip"} | unzip{"a.zip", "-d", "out", "src/*"} |
+            \\    unzip{file=, list?, extract?, dest?, overwrite?, never_overwrite?, quiet?,
+            \\    path|paths?}
             \\  stat{path} -> {path, exists, kind?="file"|"dir"|"symlink"|"other", size?, mtime?, text}
             \\  disk_free{path?} -> {path, free_bytes, total_bytes, text}
-            \\Return shape (mv/cp/mkdir/rm):
-            \\  {ok:bool, op:"mv"|"cp"|"mkdir"|"rm", paths:string[], count:int, dry:bool, text:string, error?:string}
-            \\Flags & behavior:
-            \\  - Combined short flags work (-rf, -rp, -nv); use "--" before paths starting with "-".
+            \\Return shapes (string ops / .. on .text; utilities/archives auto-unwrap .entries
+            \\  for :where/:map/:sort_by/:take):
+            \\  mv/cp/mkdir/rm/chmod/ln/touch: {ok, op, paths, count, dry, text, error?}
+            \\    (chain Collection ops on r.paths)
+            \\  du: {ok, op, total_bytes, human, entries={{path, bytes, files, dirs, depth,
+            \\    is_dir, human}}, count, truncated, text}
+            \\  sha256: {ok, op, mode?, hash?, hashes?, entries={{path, hash?, expected?,
+            \\    bytes?, ok?}}, count, failed?, error?, text}
+            \\  which: {ok, found, op, path?, paths, entries={{name, found, path?, paths}},
+            \\    count, error?, text}
+            \\  diff: {ok, op, changed, equal, binary, added, removed, patch, text}
+            \\  tar: {ok, op, mode="list"|"extract"|"create", gzip?, entries?={{path, kind,
+            \\    size, mode, link_name?}}, count, total_bytes?, dry, text}
+            \\  unzip: {ok, op, mode="list"|"extract", entries={{path, kind, size,
+            \\    compressed_size, is_dir}}, count, total_bytes, dry, text}
+            \\Error semantics & safety:
+            \\  - Verdicts stay in fields without throwing: which (ok=false, found=false,
+            \\    error="not found: ..."), diff (ok=true, changed=true), sha256 -c
+            \\    (ok=false, failed=N, error="..."). Only bad usage, IO, or policy throws.
             \\  - Cross-platform (Linux/macOS/Windows) via Zig stdlib; never spawns a shell.
-            \\  - Every source, destination, and recursive descendant is checked against sandbox and
-            \\    PolicyGate (.env*, .git/, @secrets, @ymir_state stay locked).
-            \\  - dry=true previews actions without touching disk; expect="any" returns {ok=false, error=...}
-            \\    instead of stopping the script.
-            \\  - Symlinks are removed without dereferencing; rm{"-d", "dir"} removes empty directories.
-            \\  - For tracked git renames staged immediately in the git index, git{"mv", a, b} also works.
+            \\  - Every path, recursive descendant, and archive entry is checked against
+            \\    sandbox and PolicyGate (.write required for tar -x/-c & unzip extract).
+            \\  - tar{} and unzip{} block path traversal (.., absolute/drive paths, escaping
+            \\    symlinks) and cap entries/bytes; extra operands filter entries.
+            \\  - dry=true previews mutations without touching disk; expect="any" catches
+            \\    operational IO errors as {ok=false, error=...}.
             \\Recipes:
-            \\  mkdir{"-p", "server/src/new_pkg"}
-            \\  mv{"server/src/old.zig", "server/src/new_pkg/new.zig"}
-            \\  cp{"-r", "fixtures/base", "fixtures/case2"}
-            \\  local preview = rm{args={"-rf", "tmp/out"}, dry=true}
-            \\  return { preview = preview.text, free = disk_free{}.free_bytes }
+            \\  write{path="scripts/run.sh", content="#!/bin/sh\necho hi\n"}
+            \\  chmod{mode="+x", path="scripts/run.sh"}
+            \\  local big = du{"-d", 1, "--exclude", ".git", "."}:where{bytes={gt=1024}}:take(5)
+            \\  local d = diff{a_text=old_s, b_text=new_s, context=2}
+            \\  local z = tar{"-czf", "dist.tar.gz", "src"}
+            \\  return { big = big, changed = d.changed, archive = z.text }
             ,
         },
     };

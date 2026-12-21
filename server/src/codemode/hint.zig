@@ -21,14 +21,15 @@ pub const HELPERS = [_][]const u8{
 
 /// Additional bare globals checked for close typos without altering the recorded HELPERS list.
 const EXTRA_HELPERS = [_][]const u8{
-    "stat",   "disk_free", "read",       "edit",     "write",    "mv",
-    "cp",     "mkdir",     "rm",         "grep",     "run",      "http",
-    "help",   "subagent",  "agent",      "workflow", "msg",      "wait",
-    "done",   "changes",   "lessons",    "lesson",   "disk",     "remove",
-    "pick",   "skill",     "continue",   "resume",   "ask_user", "backlog",
-    "branch", "request",   "commitment", "plan",     "contract", "filter",
-    "map",    "flat_map",  "count",      "uniq",     "group_by", "sort_by",
-    "keys",   "entries",
+    "stat",     "disk_free", "read",    "edit",   "write",    "mv",
+    "cp",       "mkdir",     "rm",      "chmod",  "ln",       "touch",
+    "du",       "sha256",    "which",   "diff",   "tar",      "unzip",
+    "grep",     "run",       "http",    "help",   "subagent", "agent",
+    "workflow", "msg",       "wait",    "done",   "changes",  "lessons",
+    "lesson",   "disk",      "remove",  "pick",   "skill",    "continue",
+    "resume",   "ask_user",  "backlog", "branch", "request",  "commitment",
+    "plan",     "contract",  "filter",  "map",    "flat_map", "count",
+    "uniq",     "group_by",  "sort_by", "keys",   "entries",
 };
 /// The longest name the edit distance compares; a longer one is near no name.
 const NAME_MAX = 64;
@@ -679,6 +680,13 @@ const OtherGlobal = enum {
     rmdir,
     makedirs,
     mkdirp,
+    symlink,
+    hash,
+    shasum,
+    sha256sum,
+    where,
+    untar,
+    zip,
 };
 
 /// A called global that is nil: a tool called without `tools.`, a function of another language,
@@ -708,6 +716,11 @@ fn unknown_global_hint(
         .copy => prompts.OTHER_GLOBAL_HINT.get(.copy),
         .delete, .del, .unlink, .rmdir => prompts.OTHER_GLOBAL_HINT.get(.delete),
         .makedirs, .mkdirp => prompts.OTHER_GLOBAL_HINT.get(.mkdir_p),
+        .symlink => prompts.OTHER_GLOBAL_HINT.get(.symlink),
+        .hash, .shasum, .sha256sum => prompts.OTHER_GLOBAL_HINT.get(.hash),
+        .where => prompts.OTHER_GLOBAL_HINT.get(.where),
+        .untar => prompts.OTHER_GLOBAL_HINT.get(.untar),
+        .zip => prompts.OTHER_GLOBAL_HINT.get(.zip),
     };
     var near: std.ArrayList(u8) = .empty;
     var count: u32 = 0;
@@ -1789,7 +1802,8 @@ test "codemode hint: the facts line of bash text read as a path" {
 
 test "codemode hint: io, os and require" {
     const want = "io, os and require do not exist: use read{}, write{}, " ++
-        "mv{}, cp{}, mkdir{}, rm{} or run{}.";
+        "mv{}, cp{}, mkdir{}, rm{}, chmod{}, ln{}, touch{}, du{}, sha256{}, which{}, " ++
+        "diff{}, tar{}, unzip{} or run{}.";
     inline for (.{ "io", "os", "require" }) |name| {
         try expect_hint("", "attempt to index a nil value (global '" ++ name ++ "')", &.{}, want);
     }
