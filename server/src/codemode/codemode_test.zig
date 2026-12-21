@@ -16588,3 +16588,105 @@ test "codemode ORM: where_any and collect_distinct push down to repo_query" {
     try expect_has(r.result.text, "top_leaf: div");
     try expect_has(r.result.text, "top_sp: titan.elements.div");
 }
+test "codemode ORM canonical verbs: grep limit Collection, agg limit batch, and schema_check" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "a.md",
+        .data = "tok one\ntok two\ntok three\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "b.md",
+        .data = "tok four\n",
+    });
+
+    const res = try tree.run(
+        \\local g = grep{path = {"a.md", "b.md"}, pattern = "tok", regex = false}
+        \\local lim = g:limit(2)
+        \\local ord = g:order_by("-line"):limit(2)
+        \\local paths = g:distinct("path")
+        \\return {
+        \\  lim_is_coll = lim.rows ~= nil,
+        \\  lim_n = lim.count,
+        \\  ord_is_coll = ord.rows ~= nil,
+        \\  ord_first_line = ord.rows[1].line,
+        \\  dist_n = #paths,
+        \\}
+    );
+    errdefer std.debug.print("res: {s}\n", .{res.text});
+    try testing.expect(!res.is_error);
+    try expect_has(res.text, "lim_is_coll: true");
+    try expect_has(res.text, "lim_n: 2");
+    try expect_has(res.text, "ord_is_coll: true");
+    try expect_has(res.text, "ord_first_line: 3");
+    try expect_has(res.text, "dist_n: 2");
+
+    // Canonical :agg(...):limit(N) must share 1 batched scan via is_batchable_agg_leaf.
+    const BatchCoord = struct {
+        batch_calls: usize = 0,
+        single_calls: usize = 0,
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.find(u8, args_json, "\"queries\":[") != null) {
+                self.batch_calls += 1;
+                return .{
+                    .text = "=== q1 ===\nsummary: q1\n=== q2 ===\nsummary: q2\n",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"queries\":[" ++
+                            "{\"rows\":[{\"leaf\":\"a\",\"n\":3}],\"count\":1,\"total\":1," ++
+                            "\"more\":false}," ++
+                            "{\"rows\":[{\"dir\":\"src\",\"n\":4}],\"count\":1,\"total\":1," ++
+                            "\"more\":false}]}",
+                    ),
+                    .failed = false,
+                };
+            }
+            self.single_calls += 1;
+            return .{
+                .text = "ok",
+                .details_json = try a.dupe(u8, "{\"rows\":[],\"count\":0,\"total\":0}"),
+                .failed = false,
+            };
+        }
+    };
+    var bc: BatchCoord = .{};
+    var r_batch: Run = .init();
+    defer r_batch.deinit();
+    r_batch.fake.tools = &Fake.WIDE;
+    var ob = r_batch.opts();
+    ob.coordination = .{ .context = &bc, .call = BatchCoord.call };
+    try r_batch.go(
+        \\local calls = symbols{kind = "calls", path = "src"}
+        \\local a = calls:agg("leaf", {n = "count"}, "-n"):limit(5)
+        \\local b = calls:agg("dir", {n = "count"}, "-n"):limit(5)
+        \\return {a_n = #a, b_n = #b}
+    , ob);
+    try testing.expect(!r_batch.result.failed);
+    try testing.expectEqual(@as(usize, 1), bc.batch_calls);
+    try testing.expectEqual(@as(usize, 0), bc.single_calls);
+
+    // schema_check must validate column typos on canonical :order_by and :distinct.
+    for ([_][]const u8{
+        "return files{path = \"src\"}:order_by(\"bogus_col\")",
+        "return files{path = \"src\"}:order_by({\"-bogus_col\"})",
+        "return files{path = \"src\"}:distinct(\"bogus_col\")",
+    }) |bad_src| {
+        var r_sc: Run = .init();
+        defer r_sc.deinit();
+        r_sc.fake.tools = &Fake.WIDE;
+        try r_sc.go(bad_src, r_sc.opts());
+        try testing.expect(r_sc.result.failed);
+        try expect_has(r_sc.result.text, "bogus_col");
+    }
+}

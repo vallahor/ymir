@@ -386,7 +386,7 @@ pub const Store = struct {
         const is_agg = switch (cand.kind) {
             .chain => |ch| switch (ch.method) {
                 .agg, .top, .count_by => true,
-                .take => blk: {
+                .take, .limit => blk: {
                     const parent = self.get(ch.parent_id) orelse break :blk false;
                     break :blk switch (parent.kind) {
                         .chain => |pch| pch.method == .agg or pch.method == .top or pch.method == .count_by,
@@ -664,9 +664,13 @@ pub const Store = struct {
         }
         for (steps) |step| {
             const pushed_ok = switch (step.method) {
-                .where, .filter => step.args.len >= 1 and try try_push_where_table(ev, fields, step.args[0], false),
-                .reject => step.args.len >= 1 and try try_push_where_table(ev, fields, step.args[0], true),
-                .select, .sort_by => true,
+                .where, .filter, .having => step.args.len >= 1 and
+                    try try_push_where_rich(self, ev, fields, step.args[0], true, false),
+                .reject => step.args.len >= 1 and
+                    try try_push_where_table(ev, fields, step.args[0], true),
+                .where_any => step.args.len >= 1 and
+                    try try_push_where_any(ev, fields, step.args[0]),
+                .select, .sort_by, .order_by, .pluck => true,
                 else => false,
             };
             if (!pushed_ok) return null;
@@ -1042,7 +1046,7 @@ pub const Store = struct {
                 break :blk if (rv.kind == .table) value.raw_len(&ev.o, rv.u.t) else value.raw_len(&ev.o, cur.u.t);
             } else 0;
             cur = try run_post_step(ev, cur, @tagName(step.method), step.args);
-            if (step.method == .take and cur.kind == .table) {
+            if ((step.method == .take or step.method == .limit) and cur.kind == .table) {
                 const after_len = value.raw_len(&ev.o, cur.u.t);
                 if (after_len < before_len) post_truncated = true;
             }
@@ -1215,7 +1219,8 @@ pub const Store = struct {
             var all_refining = true;
             for (steps) |step| {
                 switch (step.method) {
-                    .where, .filter, .reject, .select, .sort_by, .take, .drop => {},
+                    .where, .where_any, .having, .filter, .reject, .select => {},
+                    .sort_by, .order_by, .take, .limit, .drop, .offset => {},
                     else => all_refining = false,
                 }
                 switch (step.method) {
@@ -1224,20 +1229,33 @@ pub const Store = struct {
                     .count_by,
                     .where,
                     .where_any,
+                    .having,
                     .filter,
                     .reject,
                     .extend,
+                    .rename,
+                    .pluck,
                     .map,
                     .flat_map,
                     .sort_by,
+                    .order_by,
                     .drop,
+                    .offset,
                     .group_by,
                     .uniq,
+                    .distinct,
+                    .top_per,
+                    .window,
+                    .extract,
                     .join_by,
+                    .inner_join,
                     .left_join,
                     .semi_join,
+                    .intersect,
                     .anti_join,
+                    .except,
                     .concat,
+                    .union_all,
                     .@"union",
                     => {
                         grep_agg_scan = true;
@@ -1249,7 +1267,8 @@ pub const Store = struct {
                 all_refining = false;
                 grep_agg_scan = true;
             }
-            if (steps.len == 1 and steps[0].method == .take and sink == null and
+            if (steps.len == 1 and (steps[0].method == .take or steps[0].method == .limit) and
+                sink == null and
                 steps[0].args.len == 1 and steps[0].args[0].kind == .int and
                 steps[0].args[0].u.i > 0 and steps[0].args[0].u.i <= unified_grep.MAX_RESULTS_CAP)
             {
@@ -1283,7 +1302,8 @@ pub const Store = struct {
             var all_refining = sink == null;
             for (steps) |step| {
                 switch (step.method) {
-                    .where, .filter, .reject, .select, .sort_by, .take, .drop => {},
+                    .where, .where_any, .having, .filter, .reject, .select => {},
+                    .sort_by, .order_by, .take, .limit, .drop, .offset => {},
                     else => all_refining = false,
                 }
             }

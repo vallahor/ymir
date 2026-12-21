@@ -503,7 +503,7 @@ const Checker = struct {
                     else => .unknown,
                 };
             },
-            .concat, .@"union" => {
+            .concat, .union_all, .@"union" => {
                 if (args.len == 0) return recv_schema;
                 const rhs_schema = try self.infer(args[0], depth + 1);
                 if (recv_schema == .unknown) return rhs_schema;
@@ -519,22 +519,33 @@ const Checker = struct {
                 }
                 return .{ .closed = merged.items };
             },
-            .sort_by => {
+            .sort_by, .order_by => {
                 if (args.len >= 1 and do_report) {
                     if (self.literal_str(args[0])) |raw| {
                         const col = if (raw.len > 1 and raw[0] == '-') raw[1..] else raw;
                         _ = try self.check_col_exists(recv_schema, col, mname, node.line);
+                    } else if (self.tree.full(args[0]).kind == .table) {
+                        const tn = self.tree.full(args[0]);
+                        const tvals = self.tree.span_ids(tn.list);
+                        const tkeys = self.tree.span_ids(tn.list2);
+                        for (tvals, tkeys) |vid, kid| {
+                            if (kid != 0) continue;
+                            if (self.literal_str(vid)) |raw| {
+                                const col = if (raw.len > 1 and raw[0] == '-') raw[1..] else raw;
+                                _ = try self.check_col_exists(recv_schema, col, mname, node.line);
+                            }
+                        }
                     }
                 }
                 return recv_schema;
             },
-            .group_by, .uniq, .min_by, .max_by => {
+            .group_by, .uniq, .distinct, .min_by, .max_by => {
                 if (args.len >= 1 and do_report) {
                     if (self.literal_str(args[0])) |col| {
                         _ = try self.check_col_exists(recv_schema, col, mname, node.line);
                     }
                 }
-                return if (hm == .uniq) recv_schema else .unknown;
+                return if (hm == .uniq or hm == .distinct) recv_schema else .unknown;
             },
             .sum, .stats => {
                 if (args.len >= 1 and do_report) {
@@ -628,7 +639,7 @@ const Checker = struct {
                 }
                 return out_schema;
             },
-            .take, .limit, .drop, .offset, .reverse, .compact, .top_per, .distinct, .order_by, .union_all => return recv_schema,
+            .take, .limit, .drop, .offset, .reverse, .compact, .top_per => return recv_schema,
             .rename, .window, .extract, .parse_files => return .unknown,
             .sections => return .{ .closed = &SECTIONS_COLS },
             .entries => return .{ .closed = &ENTRIES_COLS },

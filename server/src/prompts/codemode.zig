@@ -478,302 +478,293 @@ pub const WORKFLOW_GUIDE =
     \\return w.runs[1].result .. "; " .. w.runs[2].result
     ;
 
-/// The read{} line of both cores: 1 line per mode with exact result fields.
+/// The read{} line of the query block: 1 line per mode with exact result fields.
 const READ_SHAPES =
-    "- read{path, lines?={a,b}|{{a,b},{c,d}}, tail?, json?|jsonl?} -> table (.text has N#tag):\n" ++
-    "  path=\"a\" -> {path,content,text,lines,total,first,last} (whole <=800L/48KiB; " ++
-    ">800L use lines={a,b} or symbols{body=true}; " ++
-    "lines={a,b} -> .lines is 1-based str array from first; " ++
-    "lines={{a,b},...} -> {entries={{first,last,content,lines,text}},text,total} " ++
-    "with no top-level .lines; tail<=2000).\n" ++
-    "  path={\"a\",\"b\"} (or r:read(opts?)) -> " ++
-    "{items={{path,content,text,total,first,last}},paths,text} (<=400L/file).\n" ++
-    "  json=true -> {path,data,json,content,text}; " ++
-    "jsonl=true -> {rows,items,content,text}.\n";
-/// The grep{} line of both cores.
+    "- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} " ++
+    "(.text has N#tag; .content/.lines raw; .lines/.entries/.items are plain lists: #, [i], : " ++
+    "ok):\n" ++
+    "  path=\"a\" -> {path,content,text,lines,total,first,last} " ++
+    "(<=800L/48KiB else lines=/symbols{body=true}; with lines={a,b}, .lines[1] is line a)\n" ++
+    "  lines={{a,b},..} -> {entries={{first,last,content,lines,text}},text,total} " ++
+    "(NO top-level .lines)\n" ++
+    "  path={\"a\",\"b\"} or r:read(opts?) -> " ++
+    "{items={{path,content,text,total,first,last}},paths,text} (<=400L/file)\n" ++
+    "  json=true -> {path,data,json,content,text} | " ++
+    "jsonl=true -> {rows,items,content,text}\n";
+/// The grep{} line of the query block.
 const GREP_LINE =
-    "- grep{pattern, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={\"code\"|\"comment\"|" ++
-    "\"string\"}, context?, body?} -> #ref:Collection of {path,line,col?,text,match,cap1?,captures?,end_line?,<named>?}: " ++
-    "text/regex/strings/comments/logs (use symbols{} for code). pattern=\"re\"|{\"a\",\"b\"} (RE2+lookaround+(?<k>...)->row.k; " ++
-    "regex=false literal; icase=true case-insensitive); extract=true (1 row/match, sets row.match+row.<k>); multiline=true (auto on (?s)/\\n); " ++
-    "body=true returns enclosing defs with N#tag (no extract/lookaround/(?<k>)).\n";
+    "- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, " ++
+    "multiline?, " ++
+    "kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?} -> " ++
+    "#ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,in_test,<named>?} " ++
+    "(+ .paths). " ++
+    "(?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); " ++
+    "multiline auto on (?s)/\\n; body=true: enclosing defs with N#tag (no " ++
+    "extract/lookaround/named).\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
-    "{ok,exit,state,text,tail,ms,job?} (no .stdout -- use .text/.tail; ok iff exit==0, no throw; " ++
+    "{ok,exit,state,text,tail,ms,job?} (NO .stdout--use .text/.tail; ok iff exit==0, no throw; " ++
     "prefer timeout=N over background=true; jobs: help{load=\"waits\"}).\n";
 /// Core-tool signature lines injected dynamically when the project has checkers / test runners.
 pub const CHECK_TOOL_LINE =
-    "- check{paths?} -> {ok,report,text,items}: fast compiler/type/lint diagnostics (no throw; " ++
-    "prefer over run{} while editing; omit paths for uncommitted changes).\n";
+    "- check{paths?} -> {ok,report,text,items} (fast lint/typecheck; no throw; " ++
+    "prefer over run{}; omit paths=uncommitted).\n";
 pub const TESTS_TOOL_LINE =
-    "- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit}: " ++
-    "structured test runner (packages= build/test step or pkg names; no throw; " ++
-    "ok=true on packages means all tests ran -- do not re-run with names=).\n";
+    "- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit} " ++
+    "(no throw; ok=true on packages means all ran--don't re-run w/ names=).\n";
 pub const VERIFY_RECIPE_BOTH =
-    "- Edit + verify in 1 call: `local c = check{paths={...}}; if not c.ok then return {check=c} end; " ++
-    "local t = tests{packages={...}}; return {check_ok=true, tests={ok=t.ok, passed=t.passed, failed=t.failed, failures=t.failures}}`\n";
+    "- Edit + verify in 1 call: `local c = check{paths={...}}; if not c.ok then return " ++
+    "{check=c} end; " ++
+    "local t = tests{packages={...}}; return {check_ok=true, tests={ok=t.ok, passed=t.passed, " ++
+    "failed=t.failed, failures=t.failures}}`\n";
 pub const VERIFY_RECIPE_CHECK =
     "- Verify: check{paths={p}} (or e:check()) in the same script after editing\n";
 pub const VERIFY_RECIPE_TESTS =
-    "- Verify: 1 tests{packages=...} call in the same script as the final edit (if ok=true, stop)\n";
-/// Lua & regex notes of both cores (syntax + re.* contract inline; extra recipes in help{load="regex"}).
+    "- Verify: 1 tests{packages=...} call in the same script as the final edit (if ok=true, " ++
+    "stop)\n";
+/// Lua & regex notes of both cores (syntax + re.* contract inline; extra in help{load="regex"}).
 const LUA_LINE =
-    "Lua: ?-fields or absent cols can be nil -> (r.exit or \"-\"); " ++
-    "text/rows/items/lines are never nil. skill{load=\"name\"} -> str.\n" ++
-    "  Strings/JSON: s:trim/replace/starts_with/ends_with/contains; " ++
-    "s:re_find_all(pat,flags?)->list | s:re_gsub(pat,repl,n?,flags?)->str (1 return value, chainable!) | " ++
-    "s:re_match(pat) | re.unescape(s) (decodes \\n \\r \\t \\\\ \\\" \\' \\xHH \\u{H+}); " ++
-    "json.encode(v), json.decode(s) (wrap in try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
-    "Regex (linear-time RE2+ext; unanchored in grep{}, symbols{match=}, " ++
-    ":where{col={match=...}}, :extract, bulk regex edit, re.*; write in [=r[...]=r], never Lua %w):\n" ++
-    "  Syntax: \\d \\w \\s \\b \\A \\z \\xHH \\u{H+}, " ++
-    "(?:...) (?<k>...) (?=...) (?!...) (?<=...) (?<!...) (variable-length lookbehind OK), " ++
-    "*? +? ?? {n,m}. In re.* `.` matches \\n by default (use (?-s) or [^\\n]); " ++
-    "grep{} defaults `. != \\n`. Inline (?i)(?m)(?s)(?x) or re.* flags=\"imsxb\"; " ++
-    "\\p{...}/\\P{...}/\\pL, POSIX, (?x) details: help{load=\"regex\"}.\n" ++
-    "  Limits (throws): no backrefs (\\1..\\9); max 32 capture groups (named count).\n" ++
-    "  re.*: re.match(s,pat,init?,flags?)->str|c1,c2|nil (multiple returns, NOT a table; " ++
-    "^ anchors to start);\n" ++
-    "    re.find(s,pat,init?,flags?)->s,e,c1,...|nil (1-based inclusive byte offsets);\n" ++
-    "    re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp: match str; 1 unnamed: cap1; " ++
-    ">=2/named: {[1..N],<k>=...}, unmatched group is nil);\n" ++
-    "    re.gsub(s,pat,repl,n?,flags?)->str,count (2 values: wrap (re.gsub(...)) in tables, or use 1-value s:re_gsub(...); " ++
-    "repl %0-%9/%%|tbl|fn [tbl/fn gets cap1.. or match if 0 grp; nil keeps match]);\n" ++
-    "    re.gmatch(s,pat,flags?)->iter (prefer re.find_all; string.* uses Lua % patterns; " ++
-    "literal: s:contains, s:find(sub,1,true), s:replace, grep{regex=false}).\n";
+    "\nLua & Regex: skill{load=\"name\"}->str; json.encode(v), " ++
+    "try(json.decode(s)):or_else(fb), json.array{}; s:trim/replace/starts_with/ends_with/contain" ++
+    "s.\n" ++
+    "Regex (linear RE2+lookaround [variable-length lookbehind OK] in grep{}, symbols{match=}, " ++
+    ":where{col={match=...}}, :extract, bulk regex edit, re.*; write in [=r[..]=r], NEVER Lua " ++
+    "%w; " ++
+    "throws on backrefs \\1 or >32 groups; `.` matches \\n in re.* [use (?-s) or [^\\n]] but " ++
+    "NOT in grep{}; " ++
+    "flags (?i)(?m)(?s)(?x) or flags=\"imsxb\"; help{load=\"regex\"}):\n" ++
+    "  s:re_X(...) == re.X(s,...) EXCEPT s:re_gsub->str (1-val, chainable!). " ++
+    "re.unescape(s) decodes \\n\\r\\t\\\\\"' \\xHH \\u{H+}.\n" ++
+    "  re.match(s,pat,init?,flags?)->str|c1,c2|nil (multi-return, ^ anchors) | " ++
+    "re.find(s,pat,init?,flags?)->s,e,c1..|nil (1-based bytes) | " ++
+    "re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp->str; 1 grp->cap1; " ++
+    ">=2/named->{[1..N],<k>=...}) | " ++
+    "re.gsub(s,pat,repl,n?,flags?)->str,count (2-val: wrap (re.gsub(...)) in tables; " ++
+    "repl %0-%9/%%|tbl|fn [tbl/fn gets cap1..]).";
 /// The query sources shared by both cores (all return #ref:Collection).
 const CORE_QUERY =
-    "- files{path?, glob?, depth?} -> #ref:Collection of {path,dir,name,ext,lang,lines,bytes,mtime(epoch),kind,depth,in_test} " ++
-    "(files only; depth= adds dirs; ext has no dot e.g. \"zig\"; in_test covers *_test.*, /testing/, /testdata/, /fixtures/, /bench/).\n" ++
-    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection: " ++
-    "DEFAULT for code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text + d.body; context=0..10.\n" ++
-    "  defs:{path,dir,line,end_line,lines,name,kind(fn|struct|enum|const|var|test; fn includes methods),enclosing,pub,in_test} (top-level enclosing=\"\")\n" ++
-    "  calls:{path,dir,line,resolved_callee,resolved_path,callee,receiver,leaf(->defs.name),is_external,in_test,enclosing,text} " ++
-    "(resolved_callee expands per-file imports & chained local aliases like const a=m.sub; a.fn()->m.sub.fn; " ++
-    "is_external=true for std/builtin/c/sdl/external libs; resolved_path=imported repo path or \"\" for local/method receivers like ctx.refresh; " ++
-    "in_test covers test blocks and test/spec/fixture/bench paths)\n" ++
-    "  callers:{path,dir,line,enclosing,callee,in_test,text} (snippet alias also present)\n" ++
-    "  refs:{path,dir,line,name,enclosing,kind(definition|call|use),in_test,text}\n" ++
-    "  imports:{path,dir,line,target,alias,kind,resolved_path,resolved_dir,module,is_external,in_test}.\n" ++
-    "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|repo_db, from?, sql?, args?, of?, schema?} -> #ref:Collection " ++
-    "(full ORM :where/:where_any/:agg/:having/:order_by/:limit parity; NEVER pass target= with from=; args={...} binds ?; " ++
-    "runs/reports/handoffs scope to current session tree by default -- pass of=sid from db{from=\"sessions\"} for another session, e.g. db{from=\"runs\", of=sid}; inspect via help{db=...} or schema=true):\n" ++
-    "  sessions: {id,title,project,status,created(epoch),updated(epoch),locked} | " ++
-    "runs: {id,name,state(running|done|failed|cancelled|died),cause,parent,orchestrator,created(epoch),ended(epoch),plan,step,task,model,agent,role,kind,strategy,turns,retries,cost,error,branch,answer}\n" ++
-    "  reports: {run(->runs.id),at(epoch),status(pass|issues|blocked),summary} | " ++
-    "handoffs: {run(->runs.id),status(pass|issues|blocked),summary,body,issues,not_checked,created(epoch)}\n" ++
-    "  plans: {id,title,summary,state(open|done),session,cwd,created(epoch),updated(epoch)} | " ++
-    "backlog: {id,kind(task|question),text,state(open|done|blocked),run,rank,session,decision,answer,created(epoch),updated(epoch)}\n" ++
-    "  lessons: {id,topic,title,symptom,cause,fix,body,paths,text,created(epoch),updated(epoch),verified_commit}\n" ++
-    "  commits: {hash,short_hash,author,email,date(epoch),subject,files_count,insertions,deletions} | " ++
-    "procs: {pid,ppid,pgid,state(ps R|S|I|T|Z),etime,name,cmd,job,owned,rss_kb}.\n";
-/// The 3 waits and run management calls for roles that delegate.
-fn wait_forms(comptime starter: []const u8) []const u8 {
-    return "Waits (never poll; help{load=\"waits\"}): wait{mail=true, seconds?=30} | workflow.wait{ids={...}} (" ++
-        starter ++ " .run IDs) | wait_for{job=J}.\n" ++
-        "Manage: workflow.status/cancel/handoff/list/cleanup/resume/patch (help{load=\"workflow\"}).";
-}
+    "- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines," ++
+    "bytes,mtime(epoch),kind,depth,in_test} " ++
+    "(depth= adds dirs; in_test: *_test.*,/testing|testdata|fixtures|bench/).\n" ++
+    "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, " ++
+    "match?, body?, context?, lang?} -> " ++
+    "#ref:Collection (AST+fallback, skips comments/strings; name=\"fn\"|{\"fn\",\"Type\"}; " ++
+    "match=\"a|b\"; " ++
+    "body=true adds N#tag .text + raw d.body; context=0..10).\n" ++
+    "  All kinds have {path,dir,line,in_test} plus:\n" ++
+    "  defs: end_line,lines,name,kind(fn|struct|enum|const|var|test; fn=methods)," ++
+    "enclosing(top=\"\"),pub(bool)\n" ++
+    "  calls: resolved_callee(imports+local aliases),resolved_path(imported path or \"\" for " ++
+    "local/method--don't prefix-filter)," ++
+    "callee,receiver,leaf(->defs.name),is_external(std/builtin/ext),enclosing,text\n" ++
+    "  callers: enclosing,callee,text | refs: name,enclosing,kind(definition|call|use),text\n" ++
+    "  imports: target,alias,kind,resolved_path,resolved_dir,module,is_external\n" ++
+    "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, sql?, " ++
+    "args?, of?, schema?} -> " ++
+    "#ref:Collection (full ORM pushdown; NEVER pass target= with from=; args={...} binds ?; " ++
+    "runs/reports/handoffs scope to current session tree--pass of=sid for another; " ++
+    "timestamps=epoch; full cols: schema=true):\n" ++
+    "  runs{id,name,state(running|done|failed|cancelled|died),cause,parent,created,ended,task," ++
+    "model,agent,role,kind,turns,cost,error,branch,answer}\n" ++
+    "  reports{run,at,status(pass|issues|blocked),summary} | handoffs{run,status,summary,body," ++
+    "issues,not_checked,created}\n" ++
+    "  backlog{id,kind(task|question),text,state(open|done|blocked),run,rank,session,decision," ++
+    "answer,created,updated}\n" ++
+    "  lessons{id,topic,title,symptom,cause,fix,body,paths,text,verified_commit} | " ++
+    "commits{hash,short_hash,author,date,subject,files_count,insertions,deletions}\n" ++
+    "  sessions|plans|procs (cols: schema=true).\n";
 
-/// Crisp mental-model header: VM extensions, Flow, Errors, and Closed-World rules.
+/// Crisp mental-model header: Flow, Rules & Traps, Errors, and Closed-World rules.
 pub const DIRECT_INTRO =
-    "Lua 5.4 over bare Ymir globals (no require/os.execute/io.popen).\n" ++
-    "Flow: terse 1-stmt/line Lua, no comments; fresh VM per call (store(k,v)/load(k) persists); " ++
-    "consecutive read{}, grep{}, files{}, symbols{} run in parallel & effects run in order; " ++
-    "end with `return { k = v, ... }` (nil omitted; text()/print() return nil). Each call is " ++
-    "a full program: combine parallel queries, relational pushdown " ++
-    "(:where/:reject/:agg/:join_by/:anti_join), and Lua 5.4 to compute the exact answer in 1 " ++
-    "call; once you have the data needed, act immediately (answer or edit) without extra " ++
-    "discovery. Never return raw multi-hundred-row files{} listings or >100L read{} dumps " ++
-    "alongside summary tables -- use :count(), :take(N), symbols{kind=\"defs\"}, or filtered " ++
-    "lines so nothing hits truncation; narrow path/glob when the target area is known.\n" ++
-    "VM: (a) `:` calls Collection/string helpers as methods on any list, string, tool result, " ++
-    "or nil local/field/call (parenthesize literals: ({\"a\",\"b\"}):map(f); nil data/" ++
-    "pure-string methods return safe empties with write-taint; :or_else(fb) works on any " ++
-    "value). " ++
-    "(b) try(expr) (1 expr): ok -> val (+ok=true if table); " ++
-    "err -> {ok=false,text,error,rows={},items={},lines={}} " ++
-    "(test r.ok == false; primitives: try(expr):or_else(fb)). " ++
-    "(c) `..` joins str/num/bool (never ++/+, never tostring(); nil fails). " ++
-    "(d) Raw strings: ALWAYS use tagged [=tag[...]=tag] for regex, backslashes, and multi-line text " ++
-    "(1-letter role tag absent from body: [=r[...]=r] regex, [=e[...]=e] edit, [=s[...]=s] text; " ++
-    "no \\ escapes, 1st \\n dropped; close with both ], e.g. {replace=[=e[...]=e]}; " ++
-    "never [[...]] or [=[...]=]; table keys: {[([=k[...]=k])]=v}).\n" ++
-    "Traps: never try() run/git calls.\n" ++
-    "Errors: throws stop immediately (applied writes stay; resume{run=\"rN\", ...}). " ++
-    "Failed run/git stops before next effect unless you pass expect=\"any\" or read " ++
-    "r.ok/r.exit/r.tail (expect=\"fail\"/dry: help{load=\"expect\"}). " ++
+    "Lua 5.4 over bare Ymir globals (no require/os.execute/io.popen); fresh VM/call (store(k," ++
+    "v)/load(k) persists).\n" ++
+    "Flow: 1-stmt/line, no comments; consecutive read/grep/files/symbols run parallel, effects " ++
+    "in order; " ++
+    "end `return {k=v}` (nil omitted; text()/print()->nil). Compute exact answers in 1 call " ++
+    "(ORM pushdown+Lua), " ++
+    "then act. Cap output (:count()/:limit(20)/narrow path/glob; no >100-row/L raw dumps beside " ++
+    "summaries).\n" ++
+    "Rules & Traps:\n" ++
+    "- `:` methods work on any list, string, tool result, or nil (nil->safe write-tainted empty;" ++
+    " " ++
+    "parenthesize literals: ({\"a\",\"b\"}):map(f); :or_else(fb|fn) handles nil & error " ++
+    "tables).\n" ++
+    "- try(expr) (1 expr, lazy special form): ok->val (+ok=true if table); " ++
+    "err->{ok=false,text,error,rows={},items={},lines={}} (test r.ok == false; " ++
+    "try(e):or_else(fb)). NEVER try() run/git calls.\n" ++
+    "- `..` joins str/num/bool (never ++/+, never tostring(); nil fails).\n" ++
+    "- Raw strings: ALWAYS tagged [=x[...]=x] for regex/\\/multi-line ([=r[..]=r] regex, " ++
+    "[=e[..]=e] edit; " ++
+    "x=any letter whose closing ]=x] is absent from body, pick another letter on clash; no \\ " ++
+    "escapes, 1st \\n dropped, " ++
+    "close both ]; keys {[([=k[..]=k])]=v}; NEVER [[..]]/[=[..]=]).\n" ++
+    "- Throws stop immediately (applied writes stay; resume{run=\"rN\"}). " ++
+    "Failed run/git halts next effect unless pass expect=\"any\" or check r.ok/r.exit/r.tail " ++
+    "first (help{load=\"expect\"}). " ++
     "retry{attempts=N, fn=fn, delay_ms?=0}; pcall(f, x).\n" ++
-    "Closed world: only listed args, a|b enums, and discovered paths/cols/tables exist. " ++
-    "Sig: a? optional, a?=v default, a|b pick 1, {{...}} list, ->{a,b?}.";
+    "- Closed world: only listed args/enums and discovered paths/cols/tables exist. " ++
+    "Sig: a? opt, a?=v default, a|b pick 1, {{..}} list, ->{a,b?} return. " ++
+    "?-fields/absent cols may be nil (r.exit or \"-\"); text/rows/items/lines never nil.";
 
 /// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
-    "Collection (#ref:Collection -- Drizzle/Kysely-style declarative immutable lazy ORM over files/AST/grep/db/procs/commits/read/lists; " ++
-    "NEVER write for/ipairs/pairs over Collections/lists, loop-built out[#out+1]=... " ++
-    "[acc[#acc+1]=x inside :reduce is fine], or while char/token scanners -- " ++
-    "compose ORM chains + FP helpers + s:re_gsub/s:re_find_all/re.unescape):\n" ++
-    "  files{}, symbols{}, grep{}, db{} return lazy immutable Collection " ++
-    "{rows,count,total,totals,more,qid,text} " ++
-    "(grep also has paths, dir, in_test; totals={rows,files,groups?}). " ++
-    "All methods also work on plain lists, read{}, and strings (auto-unwrapping .rows/.items/.lines/.entries).\n" ++
-    "  Lazy & reusable: bind `local base = files{}|symbols{}|grep{}|db{}` and branch " ++
-    "`base:where{...}` / `base:agg(...)` / joins freely -- shared scan & source cache push down ops " ++
-    "and run each source ONCE without truncating to 1 page " ++
-    "(static schema-checked; trust `scan:` complete footers and never re-run a complete scan).\n" ++
-    "  SQL / Drizzle / Kysely -> Collection ORM Rosetta Stone:\n" ++
-    "    WHERE (AND/OR/NOT)  -> :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :where_any{p1,p2,...} | :reject{...}\n" ++
-    "      #ref:where ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
-    "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match|not_match " ++
-    "(prefix/suffix/contains/icontains accept str or list; within matches (epoch) cols).\n" ++
-    "    WHERE col IN/NOT IN -> :where{leaf={one_of=defs:pluck(\"name\")}} | :where{name={not_in=live:pluck(\"leaf\")}} " ++
-    "(lazy :pluck() inside one_of/not_in compiles automatically to server-side semi_join/anti_join pushdown!)\n" ++
-    "    SELECT / AS / ADD   -> :select{\"a\", alias=\"col\", calc=fn(r,i)} | :rename{old=\"new\"} | :extend{col=val|fn(r,i)} | :pluck(\"col\")->list\n" ++
-    "    GROUP BY + AGG      -> :agg(group?=\"c\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|" ++
-    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-col\") " ++
-    "(nil group -> 1-row; count_if: f, !f, ==/!=/</<=/>/>=, 'str' or \"str\", :starts_with/:ends_with/:contains, and/or; " ++
-    "collect* skip nil & \"\", pass N e.g. collect_distinct(path,3) to cap samples; scalar lists render inline in compact CSV `[a;b;c]`).\n" ++
-    "    HAVING/ORDER/PAGE   -> :having(pred) | :order_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?) (:sort_by) | :offset(k) (:drop) | :limit(n) (:take) | :distinct(k?) (:uniq)\n" ++
-    "    TOP-N / WINDOW      -> :top_per(group=\"c\"|{\"c1\",\"c2\"}, order=\"-c\"|{\"c1\",\"-c2\"}, n) (exact n rows/group) | " ++
-    ":window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}\n" ++
-    "    INNER / LEFT JOIN   -> :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) (:join_by) | :left_join(rhs, {on=..., prefix?, select?, drop_rk?}) " ++
-    "(on: \"col\" | {\"a\",\"b\"} | {left_col=\"right_col\"}; drop_rk defaults true when lk~=rk; legacy positional (rhs, lk, rk) also works; unmatched=null).\n" ++
-    "    SEMI/ANTI/UNION     -> :semi_join(rhs, lk?, rk?) (:intersect) | :anti_join(rhs, lk?, rk?) (:except) | :union_all(rhs) (:concat) | :union(rhs) (semi/anti push down before :agg/:count)\n" ++
-    "    dirsql --on-file    -> files{...}:parse_files(fn(content, f)->rows|row|nil | {json=true|jsonl=true}) (batched, skips binary, no 400L cap, auto-attaches path/dir) | " ++
-    "files{...}:sections(pat?)->{path,dir,index,line,end_line,header,body,lines,bytes} (default pat: markdown headings)\n" ++
-    "    Regex column extract-> xs:extract(col, pat, {keep?}?) (merges named (?<k>...) captures into rows; drops non-matches unless keep=true)\n" ++
-    "  Query/shape helpers (lazy chains keep {rows,...} -- use .rows[1] or :first(), never xs[1]):\n" ++
-    "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list | :flat_map(k?)->list | " ++
-    ":group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
-    ":slice(first, last?)->str (lines, not list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
-    "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
-    ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
-    ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
-    "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; prefer lazy :where/:agg/:count) | " ++
-    ":read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check()\n" ++
-    "  More (:each/:partition/:compact/:reverse/:chunk/:zip/:stats/:entries/:enumerate/:pipe, keys/values/union) & string/regex recipes: help{load=\"data\"} & help{load=\"regex\"}.\n" ++
-    "  1-Turn Anti-Bloat Discipline:\n" ++
-    "    - Pick ONE grain per question -> return 1-2 keys, <=20-25 rows via :limit(N), NO raw dumps alongside aggregates.\n" ++
-    "    - Filter relationally (`in_test=false`, `is_external=false`, `one_of=defs:pluck(\"name\")`, `resolved_path`) -- NEVER write 5+ item hardcoded blacklists.\n" ++
-    "    - Before static-scraping computed runtime metrics/sizes (e.g. prompt KB), check `tools/`/`build.zig` in parallel in Turn 1 (or combine ORM + FP + s:re_gsub/re.unescape cleanly).\n" ++
-    "  Patterns (0 loops): UNION ALL `local md=files{path=\"docs\",glob=\"*.md\"}; md:where{dir=\"docs/a\"}:extend{r=1}:union_all(md:where{mtime={within=\"7d\"}}:extend{r=2}):order_by{\"r\",\"-mtime\"}`; " ++
-    "dirsql sections `files{path=\"docs\",glob=\"*.md\"}:sections():where{body={icontains={\"deprecated\",\"legacy\"}}}:top_per(\"path\",\"-lines\",2):select{\"path\",\"line\",\"header\",\"lines\"}`; " ++
-    "extract+agg `grep{path=\"src\",kinds={\"comment\"},pattern=[=r[(?<tag>TODO|FIXME)]=r],extract=true}:where{in_test=false}:agg({\"tag\",\"dir\"},{n=\"count\",samples=\"collect_distinct(path,3)\"},\"-n\")`; " ++
-    "decode strings via `s:re_gsub([=r[\\\\(.)]=r], map_or_fn)` or `re.unescape(s)` (never while char scanners); unpivot via `:first():entries()`.\n";
-const RECIPE_READS =
-    "- Parallel discover: return { a = read{path=\"f\"}, " ++
-    "defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
-    "callers = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2}, " ++
-    "tests = files{path=\"src\", glob=\"*_test.*\"}:select{\"path\",\"lines\"} }\n";
+    "\nCollection (#ref:Collection -- lazy immutable ORM over files/symbols/grep/db/read/lists; " ++
+    "NEVER for/ipairs/pairs, out[#out+1]= loops [acc[#acc+1]=x inside :reduce OK], or while " ++
+    "char/token scanners -- compose ORM+FP+re):\n" ++
+    "  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; " ++
+    "lazy chains use .rows[1]/:first(), NEVER xs[1]; ->list results index normally). " ++
+    "Bind & branch `local base = files{}|symbols{}|grep{}|db{}`: cached 1x pushdown scan (trust " ++
+    "`scan:` complete footers; never re-run).\n" ++
+    "  Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :where(fn(r))\n" ++
+    "    #ref:where ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|" ++
+    "not_prefix|" ++
+    "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|" ++
+    "\"30m\"|match|not_match " ++
+    "(prefix/suffix/contains/icontains accept str or any-of list; within=epoch).\n" ++
+    "    IN/NOT IN subquery: leaf={one_of=defs:pluck(\"name\")} | name={not_in=live:pluck(\"leaf" ++
+    "\")} (server-side semi/anti join pushdown).\n" ++
+    "  Shape: :select{\"a\", alias=\"col\", calc=fn(r,i)} | :rename{old=\"new\"} | " ++
+    ":extend{col=val|fn(r,i)} | :pluck(\"col\")->list\n" ++
+    "  Agg: :agg(group?=\"c\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|" ++
+    "\"count_distinct(f)\"|" ++
+    "\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|" ++
+    "\"collect_distinct(f,N?)\"}, order?=\"-col\") " ++
+    "(nil group->1 row; count_if: f,!f,==/!=/</<=/>/>=,'s',:starts_with/:ends_with/:contains," ++
+    "and/or; " ++
+    "collect*(f,N?) skips nil/\"\" & renders inline [a;b;c]).\n" ++
+    "  Order: :having(pred) | :order_by(\"-col\"|\"col\"|{\"a\",\"-b\"}) (\"-\"=desc) | " ++
+    ":offset(k) | :limit(n) | " ++
+    ":distinct(k?) | :top_per(group, \"-col\", n) | :window{partition?, order?, limit?, " ++
+    "row_number?, rank?, pct?, running_sum?}\n" ++
+    "  Join: :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) | :left_join(rhs, same) " ++
+    "(on: \"col\"|{\"a\",\"b\"}|{l=\"r\"}; drop_rk defaults true when l~=r; unmatched=nil) | " ++
+    ":union_all(rhs) | :union(rhs)\n" ++
+    "  Files/Regex: files{...}:parse_files({json=true}|{jsonl=true}|fn(content,f)->row|rows|" ++
+    "nil) " ++
+    "(batched, skips binary, no 400L cap, adds path/dir) | " ++
+    "files{...}:sections(pat?)->{path,dir,index,line,end_line,header,body,lines,bytes} " ++
+    "(default: markdown headings) | " ++
+    "xs:extract(col, pat, {keep?}?) (merges named (?<k>...) captures; drops non-matches unless " ++
+    "keep=true)\n" ++
+    "  Helpers: :map(k|fn)->list | :flat_map(k|fn?)->list | :group_by(k)->map | :index_by(k," ++
+    "val?)->map | " ++
+    ":contains(v)->bool | :slice(first,last?)->str (lines, NOT list; :sub for chars) | " ++
+    ":split(sep?)->list | :join(sep?)->str | :entries()\n" ++
+    "  Sinks: :count(pred?)|:sum(k?)->num | :first(pred?)|:last(pred?)|:min_by(k)|" ++
+    ":max_by(k)->row? | " ++
+    ":any(pred?)|:every(pred)|:none(pred?)->bool | :reduce(init, fn(acc,x,i))->acc\n" ++
+    "  Pipes (0-hit no-op): :next() | :all(max_pages?=32) | :read(opts?) | :edit(opts) | " ++
+    ":rename(new, {dry?,max_files?,expect?})->edit | e:check() (More: help{load=\"data\"}).";
+
+/// Adjacent query tools + Collection reference shared by all roles.
+pub const DIRECT_QUERY =
+    "\n\nQuery tools (scope: path?=\".\"|\"f\"|{\"a\",\"b\"}, glob?=\"*.zig,!*_test.zig\"; " ++
+    "chain #ref:Collection methods; Pick: code->symbols{} | text/comments->grep{} | " ++
+    "many files/>400L/JSON->files{}:parse_files | few files->read{}):\n" ++
+    READ_SHAPES ++
+    GREP_LINE ++
+    CORE_QUERY ++
+    DIRECT_SHAPE;
+
 const RECIPE_QUERY =
-    "- ORM query (1-turn unified ranking, zero blacklist): `local defs = symbols{kind=\"defs\", path=\"src/mod\"}:where{in_test=false, kind=\"fn\"}; " ++
-    "return { top = symbols{kind=\"calls\"}:where{in_test=false, is_external=false, leaf={one_of=defs:pluck(\"name\")}}" ++
-    ":agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\", ext=\"count_if(!path:starts_with('src/mod/'))\"}, \"-calls\"):limit(20)" ++
-    ":left_join(defs:agg(\"name\", {path=\"first(path)\", line=\"first(line)\"}), {on={leaf=\"name\"}, prefix=\"def_\"}) }`\n";
+    "- ORM rank (0 blacklists): local defs = symbols{kind=\"defs\", path=\"src/mod\"}:where{in_t" ++
+    "est=false, kind=\"fn\"}; " ++
+    "return { top = symbols{kind=\"calls\"}:where{in_test=false, is_external=false, " ++
+    "leaf={one_of=defs:pluck(\"name\")}}" ++
+    ":agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\", " ++
+    "ext=\"count_if(!path:starts_with('src/mod/'))\"}, \"-calls\"):limit(20)" ++
+    ":left_join(defs:agg(\"name\", {path=\"first(path)\", line=\"first(line)\"}), " ++
+    "{on={leaf=\"name\"}, prefix=\"def_\"}) }\n";
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =
-    "\n" ++
-    "Recipes (1 call each):\n" ++
-    RECIPE_READS ++
+    "\n\nRecipes (1 call each):\n" ++
     RECIPE_QUERY ++
-    "- Edit/insert (fresh lines/\"N#tag\" from read/symbols/grep; batch same-file edits in edits={}; insert via line+before|after): " ++
+    "- Edit (fresh \"N#tag\" from read/grep/symbols{body=true}; batch in edits={}; insert via " ++
+    "line+before|after): " ++
     "edit{path=p, edits={{line=\"a#tag\", replace=[=e[...]=e]}, " ++
     "{lines={\"b#tag\",\"c#tag\"}, replace=[=e[...]=e]}, " ++
-    "{line=\"d#tag\", after=[=e[...]=e]}}}\n" ++
-    DIRECT_SHAPE;
+    "{line=\"d#tag\", after=[=e[...]=e]}}}\n";
 
 /// The recipes of a read-only role.
 pub const DIRECT_PATTERNS_RO =
-    "\n" ++
-    "Recipes (1 call each):\n" ++
-    RECIPE_READS ++
+    "\n\nRecipes (1 call each):\n" ++
     RECIPE_QUERY ++
     "- Batch diff: return { hits = grep{pattern=\"sym\", path=\"src\"}, " ++
-    "diff = git{staged=true, hunks=true} }\n" ++
-    DIRECT_SHAPE;
+    "diff = git{staged=true, hunks=true} }\n";
+
 pub const DIRECT_CORE_EDIT =
-    "\n" ++
-    "Core tools (scope: path?=\".\"|\"file\"|{\"a\",\"b\"}, glob?=\"*.zig,!*_test.zig\"; chain #ref:Collection methods instead of query params):\n" ++
-    READ_SHAPES ++
-    GREP_LINE ++
-    CORE_QUERY ++
-    "- edit: positional OR bulk (never mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written}:\n" ++
-    "  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, " ++
-    "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; before|after take line= only; seen=true uses plain int lines).\n" ++
-    "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures, not %1; inline flags).\n" ++
-    "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
-    "- Filesystem ops (no shell; sandbox/policy; argv or named keys; help{load=\"fs\"}): " ++
-    "mv|cp|mkdir|rm|chmod|ln|touch (e.g. mkdir{\"-p\",\"a/b\"}, chmod{mode=\"+x\",path=\"f\"}, " ++
-    "ln{target=,link=,symbolic=true}; opts dir?, dry?, expect?) -> " ++
-    "{ok,op,paths,count,dry,text,error?}.\n" ++
-    "- Utilities & archives (no shell; flags/details: help{load=\"fs\"}):\n" ++
-    "  du{\"-d\",1,\".\"} -> {ok,total_bytes,human,entries={{path,bytes,depth,is_dir,...}}," ++
-    "count,truncated,text} | sha256{\"f\"...}|sha256{\"-c\",\"sums\"}|sha256{text=,check?} -> " ++
-    "{ok,hash?,hashes?,entries,count,failed?,error?,text} |\n" ++
-    "  which{\"zig\",...} -> {ok,found,path?,paths,entries,count,error?,text} | " ++
-    "diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=} -> " ++
-    "{ok,changed,equal,binary,added,removed,patch,text} |\n" ++
-    "  tar{\"-tzf\"|\"-xf\"|\"-czf\",...} | unzip{\"-l\"|\"-d\",...} -> " ++
-    "{ok,mode,gzip?,entries?={{path,kind,size,mode?,is_dir?}},count,total_bytes?,dry,text} " ++
-    "(verdicts in ok/found/changed/failed without throwing; only usage/IO/policy throws).\n" ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
-    "(argv list; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++
+    "\nEdit, FS & Exec tools:\n" ++
+    "- edit (positional OR bulk, NEVER mix) -> {ok,text,files_changed,edits_applied," ++
+    "changed_paths,by_file?,written}:\n" ++
+    "  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|" ++
+    "before|after, " ++
+    "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank; before/after take line= " ++
+    "only; seen=true uses plain int lines).\n" ++
+    "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, " ++
+    "dry?} ($1..$9/$$ captures, NOT %1).\n" ++
+    "- write{path, content} -> string receipt (NOT table); write{path, append=\"text\"}.\n" ++
+    "- FS & Utils (no shell; argv or named keys; verdicts in ok/found/changed/failed never " ++
+    "throw--only usage/IO/policy throws; flags/fields: help{load=\"fs\"}):\n" ++
+    "  mv|cp|mkdir|rm|chmod|ln|touch ->{ok,op,paths,count,dry,text,error?} | stat{path} | " ++
+    "disk_free{path?}\n" ++
+    "  du|sha256|which{...}(found,path?)|diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=}(changed," ++
+    "patch)|tar|unzip ->{ok,text,...}.\n" ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} " ++
+    "(string ops on .stdout; help{load=\"git\"}).\n" ++
     RUN_LINE ++
     LUA_LINE;
+
 pub const DIRECT_CORE_RO =
-    "\n" ++
-    "Core read tools (scope: path?=\".\"|\"file\"|{\"a\",\"b\"}, glob?=\"*.zig,!*_test.zig\"; chain #ref:Collection methods instead of query params):\n" ++
-    READ_SHAPES ++
-    GREP_LINE ++
-    CORE_QUERY ++
-    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
-    "(log/diff/show; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++
-    "- Read utilities (no shell; Zig stdlib; help{load=\"fs\"}): " ++
-    "du{\"-d\",1,\".\"} | sha256{\"f\"} | which{\"zig\"} | " ++
-    "diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=} | " ++
-    "tar{\"-tzf\",\"a.tgz\"} | unzip{\"-l\",\"a.zip\"} " ++
-    "(tar -x/-c & unzip extract are write-gated).\n" ++
+    "\nRead FS & Exec tools:\n" ++
+    "- Read FS & Utils (no shell; argv or named keys; verdicts in ok/found/changed/failed never " ++
+    "throw; flags/fields: help{load=\"fs\"}): " ++
+    "stat{path} | disk_free{path?} | du|sha256|which{...}(found,path?)|diff{\"-u\",\"a\",\"b\"}|" ++
+    "diff{a_text=,b_text=}(changed,patch)|" ++
+    "tar{\"-tzf\",...}|unzip{\"-l\",...} (extract/create write-gated).\n" ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} " ++
+    "(log/diff/show; string ops on .stdout; help{load=\"git\"}).\n" ++
     RUN_LINE ++
     LUA_LINE ++
-    "\n" ++
-    "Read-only role: edits, writes, and git writes are refused (including shell/io/os); report the needed change.";
+    "\nRead-only role: edits, writes, and git writes are refused (including shell/io/os); " ++
+    "report the needed change.";
+
 pub const DIRECT_JIT =
-    "\n" ++
-    "More: stat{path}, disk_free{path?}, db{from=\"procs\"} (details: signature(\"name\")).\n" ++
-    "On-demand help{} -> string: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | " ++
-    "help{load=\"http\"} | " ++
-    "help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\"). " ++
-    "Topics: db, db_session, db_project, db_planner, db_ymir, data, regex, expect, plan, waits, " ++
-    "git, fs, lessons, workflow, http.";
+    "\n\nHelp: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | " ++
+    "help{load=topic} (data|regex|expect|plan|waits|git|fs|lessons|workflow|http) | " ++
+    "help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\").";
+
 pub const DIRECT_DELEGATE_MAIN =
-    "\n" ++
-    "Delegation (via workflows; start returns .run immediately; child end = mail):\n" ++
-    "Discover: workflow.catalog{match?, tag?, tier?=\"project\"|\"user\"|\"bundled\"} -> {workflows,count,text} " ++
-    "(bundled: " ++ BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"}).\n" ++
-    "Run: workflow.start{name|path|code, args?} -> {run,text} (e.g. name=\"lane\", args={task=\"...\"}; lane=code+check+review, solo=code+check, tdd=red-green-review, issue_factory=issues->lane).\n" ++
-    "Plan (<=8 steps): plan{title=\"...\", steps={...}} | plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} | " ++
-    "plan{action=\"list\"|\"get\"|\"check\", id=N} (help{load=\"plan\"}).\n" ++
-    "Ask: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}} -> str. Msg: msg{to, text} -> {resumed?,text}.\n" ++
-    wait_forms("workflow.start");
+    "\nDelegation (async workflows; child end=mail; NEVER poll): " ++
+    "workflow.catalog{match?,tag?,tier?=\"project\"|\"user\"|\"bundled\"}->{workflows,count," ++
+    "text} | " ++
+    "workflow.start{name|path|code,args?}->{run,text} (e.g. name=\"lane\",args={task=\"...\"}) |" ++
+    " " ++
+    "workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} " ++
+    "(help{load=\"workflow\"}).\n" ++
+    "plan{title,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|" ++
+    "\"blocked\"} | " ++
+    "plan{action=\"list\"|\"get\"|\"check\",id=N} (help{load=\"plan\"}) | " ++
+    "ask_user{questions={{question,options}}}->str | msg{to,text}->{resumed?,text} | " ++
+    "wait{mail=true,seconds?=30} | wait_for{job=J}.";
+
 pub const DIRECT_MAIN_RESTRICTED =
-    "\n" ++
-    "Coordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}} -> string " ++
-    "(signature(\"ask_user\")); local m = wait{mail=true, seconds?=30} -> {woke,text,why?}.";
+    "\nCoordination: ask_user{questions={{question,options}}}->str (signature(\"ask_user\")); " ++
+    "local m = wait{mail=true,seconds?=30}->{woke,text,why?}.";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
-    "\n" ++
-    "Delegation: discover workflows via workflow.catalog{match?, tag?, " ++
-    "tier?=\"project\"|\"user\"|\"bundled\"} and run via workflow.run{name|path|code, args?} " ++
-    "-> {run,text} (e.g. workflow.run{name=\"lane\", args={task=\"...\"}}; bundled .zon: " ++
-    BUNDLED_WORKFLOW_NAMES ++ "; help{load=\"workflow\"} | " ++
-    "skill{load=\"workflow-authoring\"}). " ++
-    "Msg: msg{to?=parent, text} -> {resumed?,text}.\n" ++
-    wait_forms("workflow.run") ++ "\n" ++
+    "\nDelegation (async workflows; child end=mail; NEVER poll): " ++
+    "workflow.catalog{match?,tag?,tier?=\"project\"|\"user\"|\"bundled\"}->{workflows,count," ++
+    "text} | " ++
+    "workflow.run{name|path|code,args?}->{run,text} (e.g. name=\"lane\",args={task=\"...\"}) | " ++
+    "workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} " ++
+    "(help{load=\"workflow\"} | skill{load=\"workflow-authoring\"}).\n" ++
+    "msg{to?=parent,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.\n" ++
     done_guidance(.orchestrator);
+
 /// The tail of a subagent or an oracle: only the calls that report back to its caller.
 pub const DIRECT_SUBAGENT =
-    "\n" ++
-    "Session: msg{to?=parent, text} -> {resumed?,text} | " ++
-    "local m = wait{mail=true, seconds?=30} -> {woke,text,why?} | " ++
-    "wait_for{job=J, seconds?=120} (help{load=\"waits\"}).";
+    "\nSession: msg{to?=parent,text}->{resumed?,text} | " ++
+    "local m = wait{mail=true,seconds?=30}->{woke,text,why?} | " ++
+    "wait_for{job=J,seconds?=120} (help{load=\"waits\"}).";
 pub const DIRECT_SUBAGENT_REPORT = DIRECT_SUBAGENT ++ "\n" ++ done_guidance(.generic);
 pub const DIRECT_ORACLE = DIRECT_SUBAGENT;

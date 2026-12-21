@@ -137,10 +137,10 @@ return {
 ```
 
 Key Collection & `symbols{}` rules that prevent silent 0-row queries and OOMs:
-- All query sources (`files{}`, `symbols{}`, `grep{}`, `db{}`) take ONLY source params and return a `Collection`; chain `:where{}`, `:reject{}`, `:select{}`, `:sort_by()`, `:take()`, `:drop()`, `:agg()`, `:top()`, `:count()` (lazy-pushed down on `files`/`symbols`/`grep`/`db` and shared-scan batched in `return {...}`).
+- All query sources (`files{}`, `symbols{}`, `grep{}`, `db{}`) take ONLY source params and return a `Collection`; prefer canonical ORM verbs `:where{}` (with `any={{...}}`, `not_={...}`, or `:where(fn(r))`), `:select{}`, `:rename{}`, `:extend{}`, `:pluck()`, `:agg()`, `:having()`, `:order_by()`, `:offset()`, `:limit()`, `:distinct()`, `:top_per()`, `:window{}`, `:inner_join()`, `:left_join()`, `:union_all()`, `:union()`, `:count()` (legacy aliases like `:sort_by`/`:take`/`:drop`/`:uniq`/`:reject`/`:join_by` still work at runtime and are documented in `help{load="data"}`).
 - Prefer `not_suffix` / `not_prefix` / `not_contains` / `not_like` in `:where{}` over negative lookaround `^(?!...)` when filtering prefixes/suffixes.
-- For structured text/API extraction & aggregation over code/comments, use `grep{pattern=..., kinds={"code"}, glob="*.zig,!*_test.zig", multiline=true}` with named captures `(?<k>...)` and chain `:agg(...)` / `:top(...)` (automatically scans up to 50k hits).
-- Prefer `:agg(group?, {col="count"|"count_if(f|f=='v'|f!='v'|f:starts_with('p')|f:ends_with('s')|f:contains('x'))"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)` or `:top(k?, n?=15)` over manual `:group_by():entries():map()` boilerplate; `:sort_by("-col")` or `:sort_by({"path", "line"})` sorts single or multi-key.
+- For structured text/API extraction & aggregation over code/comments, use `grep{pattern=..., kinds={"code"}, glob="*.zig,!*_test.zig", multiline=true}` with named captures `(?<k>...)` and chain `:agg(...)` (automatically scans up to 50k hits).
+- Prefer `:agg(group?, {col="count"|"count_if(f|f=='v'|f!='v'|f:starts_with('p')|f:ends_with('s')|f:contains('x'))"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)` over manual `:group_by():entries():map()` boilerplate; `:order_by("-col")` or `:order_by({"path", "-line"})` sorts single or multi-key.
 - Chain result pipes directly: `r:next()`, `r:all(max_pages?=32)` (drains `files`/`symbols`/`db` and `grep`), `r:read(opts?)`, `r:edit(opts)` (scopes bulk/steps ONLY to matched files), `symbols{kind="refs", name="old"}:rename("new", {max_files=30})`, and `e:check()`.
 - Use `r:slice(first, last)` (respects `read{}.first`, clamps bounds) and `symbols{body=true}` (`d.body` raw source) instead of `r.lines:take(end-start+1, start):join("\n")`.
 - Combine multiple results cleanly with `union(a, b, ...)`; check exact list membership with `xs:contains(val)` (and trust a passing `tests{packages=...}` run without re-running `names=`).
@@ -623,11 +623,11 @@ server-side pushdown and shared-scan caching:
   `:where{name = {not_in = live:pluck("leaf")}}` compile automatically to server-side
   `semi_join`/`anti_join` pushdown.
 - **Named join options:** `:left_join(rhs, {on = {leaf = "name"}, prefix = "def_", select = {"path", "line"}})`
-  (and `:inner_join`/`:join_by`) drops duplicate right join keys by default when `lk ~= rk`.
-- **SQL aliases & windowing:** `:having`, `:order_by`, `:limit`, `:offset`, `:distinct`, `:pluck`,
-  `:rename{old="new"}`, `:select{"a", alias="col", calc=fn}`, `:union_all`, `:intersect`, `:except`,
-  `:top_per(group, order, n)`, `:window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}`.
-- **Dirsql `--on-file` & regex extraction:** `files{...}:sections(pat?)`, `files{...}:parse_files(fn | {json=true|jsonl=true})`,
+  (and `:inner_join`) drops duplicate right join keys by default when `lk ~= rk`.
+- **Canonical SQL verbs & windowing:** `:where` (table with `any`/`not_` or `fn(r)`), `:having`, `:order_by`, `:limit`, `:offset`, `:distinct`, `:pluck`,
+  `:rename{old="new"}`, `:select{"a", alias="col", calc=fn}`, `:union_all`, `:union`,
+  `:top_per(group, "-col", n)`, `:window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}`.
+- **Dirsql `--on-file` & regex extraction:** `files{...}:sections(pat?)`, `files{...}:parse_files({json=true}|{jsonl=true}|fn)`,
   `xs:extract(col, pat, {keep?}?)`, chainable 1-value `s:re_gsub(pat, repl)`, `s:re_find_all(pat)`, and `re.unescape(s)`.
 - **Compact tabular output:** bounded `collect_distinct(path, 3)` renders inline `[a;b;c]` inside
   1-line CSV rows instead of exploding into multi-line YAML.
