@@ -115,7 +115,7 @@ pub const codemode = struct {
             "in a regex).",
         .long_brackets_for_code = "text that holds quotes, backslashes " ++
             "or several lines (code for replace, before, after or content) goes in long " ++
-            "brackets, not in quotes: replace=[=[...]=] keeps it as it is, with real line " ++
+            "brackets, not in quotes: replace=[=e[...]=e] keeps it as it is, with real line " ++
             "breaks and no escapes.",
         .shell_unquoted_format = "the shell split an unquoted format string: quote it, as in " ++
             "--format='%h %s' (| ; & and spaces end a word).",

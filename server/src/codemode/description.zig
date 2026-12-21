@@ -238,13 +238,8 @@ const SHELL_CUTS = checked_cuts(&.{
         .sources = &.{prompts.DIRECT_JIT},
     },
 });
-const WRITE_CUTS = checked_cuts(&.{
-    .{
-        .op = .replace,
-        .needle = " Batch all named files + target symbols + test list in turn 1, then apply all edits + check/tests in 1 call; keep final answer concise (<=6 lines).",
-        .sources = &.{prompts.DIRECT_INTRO},
-    },
-});
+// DIRECT_INTRO is capability-agnostic; allows_edit() selects RO patterns/core when .write is off.
+const WRITE_CUTS = checked_cuts(&.{});
 const HTTP_CUTS = checked_cuts(&.{
     .{ .op = .replace, .needle = " | help{load=\"http\"}", .sources = &.{prompts.DIRECT_JIT} },
     .{ .op = .replace, .needle = ", http", .sources = &.{prompts.DIRECT_JIT} },
@@ -601,7 +596,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
                 std.mem.find(u8, desc, "regex=false literal") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "expect?=\"ok\"|\"any\"") != null);
-        try testing.expect(std.mem.find(u8, desc, ":select({\"a\",\"b\"})") != null);
+        try testing.expect(std.mem.find(u8, desc, ":select{\"a\",\"b\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "Closed world:") != null);
         try testing.expect(std.mem.find(u8, desc, "`:` calls Collection/string helpers") != null);
         try testing.expect(std.mem.find(
@@ -619,7 +614,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "help{db=\"session\"") != null);
         try testing.expect(std.mem.find(u8, desc, "help{db=...") != null);
         try testing.expect(std.mem.find(u8, desc, "contract(\"name\")") != null);
-        try testing.expect(std.mem.find(u8, desc, "Batch all named files") != null);
+        try testing.expect(std.mem.find(u8, desc, "Traps: never try() run/git") != null);
         try testing.expect(
             std.mem.find(u8, desc, "never ++/+, never tostring()") != null,
         );
@@ -657,7 +652,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             "argv list; opts: dir, expect=\"any\"",
         ) != null);
         try testing.expect(std.mem.find(u8, desc, "reports: help{load=\"git\"}") != null);
-        try testing.expect(std.mem.find(u8, desc, "replace=[=[...]=]") != null);
+        try testing.expect(std.mem.find(u8, desc, "replace=[=e[...]=e]") != null);
     }
     try testing.expect(std.mem.find(u8, direct_main, "workflow.catalog{") != null);
     try testing.expect(std.mem.find(u8, direct_main, "Waits (never poll;") != null);
@@ -851,7 +846,9 @@ test "codemode description: structural integrity guards against prompt truncatio
         const desc = try build(arena, opts);
         try testing.expect(has_balanced_delimiters(desc));
         try testing.expect(!has_forbidden_lua_tostring(desc));
-        // Edit recipes teach standard Lua [=[...]=] without deep stacked = brackets.
+        // Edit recipes must teach tagged [=e[...]=e], never legacy [=[...]=].
+        try testing.expect(std.mem.find(u8, desc, "replace=[=[") == null);
+        try testing.expect(std.mem.find(u8, desc, "before|after=[=[") == null);
         try testing.expect(std.mem.find(u8, desc, "[===[") == null);
         // Top rules block retains its stop rule opening.
         try testing.expect(std.mem.find(
@@ -876,7 +873,7 @@ test "codemode description: structural integrity guards against prompt truncatio
         "workflow.start{name|path|code, args?}",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "cwd?, timeout?") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "never stack 3+ =") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "ALWAYS use tagged [=tag[...]=tag]") != null);
     try testing.expect(std.mem.find(u8, main_desc, "48KiB") != null);
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
@@ -888,7 +885,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, ":or_else(fb|fn)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "json=true -> {path,data,json,content,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":rename(new,") != null);
-    try testing.expect(std.mem.find(u8, main_desc, ":slice(first, last)") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":slice(first, last?)->str") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":agg(group?=") != null);
     try testing.expect(std.mem.find(u8, main_desc, ", workflow") != null);
     try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat,init?,flags?)->str|c1,c2|nil") != null);
@@ -940,7 +937,7 @@ test "codemode description: structural integrity guards against prompt truncatio
         for ([_][]const u8{ "text(read{", "text(check{", "text(tests{", "text(grep{" }) |call| {
             try testing.expect(std.mem.find(u8, desc, call) == null);
         }
-        try testing.expect(std.mem.find(u8, desc, ":select({\"a\",\"b\"})") != null);
+        try testing.expect(std.mem.find(u8, desc, ":select{\"a\",\"b\"}") != null);
         try testing.expect(std.mem.find(u8, desc, ":next() | :all(max_pages?=32)") != null);
     }
     try testing.expect(std.mem.find(u8, main_desc, "max_files?, expect?, dry?") != null);
@@ -975,7 +972,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         "auto-unwrapping .rows/.items/.lines/.entries",
         "#ref:Collection",
         "#ref:where",
-        ":select({\"a\",\"b\"})",
+        ":select{\"a\",\"b\"}",
         ":agg(group?=",
         "ok iff exit==0, no throw",
         "jobs: help{load=\"waits\"}",
@@ -1129,6 +1126,13 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(
         u8,
         both,
-        "More (:each/:reduce/:partition/:compact/:reverse/:chunk/:zip/:stats/:entries/:pipe, keys/values/union) & string methods: help{load=\"data\"}.",
+        "More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
+            ":entries()->{{key,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.",
     ) != null);
+    try testing.expect(std.mem.find(u8, both, ":reduce(init, fn(acc,x,i))->acc") != null);
+    try testing.expect(std.mem.find(u8, both, "while char/token scanners") != null);
+    try testing.expect(std.mem.find(u8, both, "acc[#acc+1]=x inside :reduce is fine") != null);
+    try testing.expect(std.mem.find(u8, both, "always {}, never nil") != null);
+    try testing.expect(std.mem.find(u8, both, "tbl/fn gets cap1..") != null);
+    try testing.expect(std.mem.find(u8, both, "FP tricks (0 loops; help{load=\"data\"}") != null);
 }

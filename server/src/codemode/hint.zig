@@ -1764,7 +1764,7 @@ test "codemode hint: code pasted into a quoted string" {
         "[string \"codemode\"]:1: unfinished string near '\"a\\nb'",
         &.{},
         "text that holds quotes, backslashes or several lines (code for replace, before, " ++
-            "after or content) goes in long brackets, not in quotes: replace=[=[...]=] keeps " ++
+            "after or content) goes in long brackets, not in quotes: replace=[=e[...]=e] keeps " ++
             "it as it is, with real line breaks and no escapes.",
     );
 }

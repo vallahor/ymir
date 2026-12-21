@@ -292,23 +292,23 @@ pub fn card(topic: Topic) Card {
             \\  json_extract() + json_each() + substr().
             \\Optimized recipes:
             \\  -- 1) Tool errors from agent_message (1 query, zero overflow):
-            \\  return db{target="session", sql=[=[
+            \\  return db{target="session", sql=[=sql[
             \\    SELECT m.n, substr(json_extract(c.value, '$.text'), 1, 300) AS err
             \\    FROM agent_message m, json_each(m.data, '$.content') c
             \\    WHERE octet_length(m.data) < 500000
             \\      AND json_extract(m.data, '$.role') = 'toolResult'
             \\      AND json_extract(m.data, '$.isError') = 1
             \\    ORDER BY m.n DESC LIMIT 20
-            \\  ]=]}
+            \\  ]=sql]}
             \\  -- 2) Recent codemode tool_call scripts/errors from item:
-            \\  return db{target="<run_id>", sql=[=[
+            \\  return db{target="<run_id>", sql=[=sql[
             \\    SELECT seq, json_extract(data, '$.status') AS st,
             \\           substr(json_extract(data, '$.data.args.code'), 1, 200) AS code
             \\    FROM item
             \\    WHERE kind = 'tool_call' AND octet_length(data) < 500000
             \\      AND json_extract(data, '$.data.tool') = 'codemode'
             \\    ORDER BY seq DESC LIMIT 15
-            \\  ]=]}
+            \\  ]=sql]}
             \\  -- 3) Quick transcript slice (no SQL needed):
             \\  return { errs = transcript{id="session", role="toolResult", grep="[script error]", last=15} }
             ,
@@ -386,11 +386,11 @@ pub fn card(topic: Topic) Card {
             \\  -- 2) Aggregate token usage by model in SQL:
             \\  return db{
             \\    target = "ymir",
-            \\    sql = [=[
+            \\    sql = [=sql[
             \\      SELECT model, COUNT(*) AS calls,
             \\             SUM(input_tokens) AS inp, SUM(output_tokens) AS outp
             \\      FROM usage_ledger GROUP BY model ORDER BY calls DESC LIMIT 20
-            \\    ]=],
+            \\    ]=sql],
             \\  }
             ,
         },
@@ -623,7 +623,8 @@ pub fn card(topic: Topic) Card {
             \\  flat_map(xs, key_or_fn?) -> list: each inner list is spliced in; nil, {} and a
             \\    try(...) failure table add nothing
             \\  each(xs, fn) -> xs: runs fn(item, i) for side effects and returns the receiver
-            \\  reduce(xs, init, fn) -> acc: folds acc = fn(acc, item, i) across items (empty/nil -> init)
+            \\  reduce(xs, init, fn) | reduce(xs, fn, init) -> acc: folds acc = fn(acc, item, i)
+            \\    across items (mutate & return acc for O(N); empty/nil -> init)
             \\  partition(xs, pred?) -> {ok=list, err=list}: without pred, splits try(...) failure tables
             \\    (item.ok == false) into err and rest into ok; with pred, splits matches into ok and
             \\    non-matches into err
@@ -719,6 +720,32 @@ pub fn card(topic: Topic) Card {
             \\  local r = read{path="log.jsonl", jsonl=true}
             \\  return { cols = keys(r.rows[1]), top = count_by(r, "kind", 15),
             \\    last = take(r, -5) }
+            \\
+            \\Functional algorithms (zero for/while loops):
+            \\  -- Stateful line parser / section collector (:reduce; always return acc)
+            \\  local st = ls:reduce({ cur = nil, defs = {} }, function(s, line)
+            \\    local name = re.match(line, [=r[const\s+([A-Z0-9_]+)\s*=]=r])
+            \\    if name then s.cur = name; s.defs[name] = {} end
+            \\    if s.cur then s.defs[s.cur][#s.defs[s.cur] + 1] = line end
+            \\    return s
+            \\  end)
+            \\
+            \\  -- Merge overlapping {a, b} ranges or collapse consecutive runs
+            \\  local merged = ranges:sort_by("a"):reduce({}, function(acc, r)
+            \\    local last = acc[#acc]
+            \\    if last and r.a <= last.b then last.b = math.max(last.b, r.b)
+            \\    else acc[#acc + 1] = { a = r.a, b = r.b } end
+            \\    return acc
+            \\  end)
+            \\
+            \\  -- Pairwise deltas / sliding window (no `for i = 1, #xs - 1`) & chunked batches
+            \\  local gaps = nums:zip(nums:drop(1)):map(function(p) return p[2] - p[1] end)
+            \\  local chunks = paths:chunk(10):map(function(b) return read{path = b} end)
+            \\
+            \\  -- Dict transform (no `pairs`), set diff/intersection, and pipeline composition
+            \\  local top_kv = tbl:entries():where{value = {gt = 0}}:sort_by("-value"):take(10)
+            \\  local unused = defs:anti_join(refs:where{kind = {ne = "definition"}}, "name")
+            \\  local out = rows:where{ok = true}:pipe(normalize):pipe(summarize, 5)
             \\
             ,
         },
@@ -826,7 +853,7 @@ pub fn card(topic: Topic) Card {
             .title = "Regex (re.*) vs Lua % patterns",
             .summary = "RE2-like regex (+ lookaround, Unicode \\p{...}, named groups, POSIX, hex), re.*, and Lua % patterns.",
             .body =
-            \\Regex (linear-time RE2 + extensions; unanchored search; write in [=[...]=] or [=r[...]=r]):
+            \\Regex (linear-time RE2 + extensions; unanchored search; write in [=r[...]=r]):
             \\  Used by: grep{}, symbols{match=...}, :where{col={match=...}}, edit{regex=true}, and re.*.
             \\  Syntax: \d \D \w \W \s \S \b \B (ASCII; . = 1 UTF-8 cp, or 1 byte in b mode; in re.* . matches \n by default -- use (?-s) or [^\n], grep{} defaults . != \n) \A \z \xHH \u{H+} [[:alpha:]]..[[:xdigit:]] [[:^...:]]
             \\    \p{...} \P{...} \pL \PL (also inside [...]/[^...]; no [a&&b], use lookahead e.g. (?=\P{ASCII})\p{L}):
@@ -839,15 +866,15 @@ pub fn card(topic: Topic) Card {
             \\re.* functions:
             \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive byte offsets; unanchored; ^ anchors to string start)
             \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil (unanchored search; multiple returns, NOT a table; ^ anchors to string start)
-            \\  - re.find_all(s, pat, flags?) -> list (0 groups: match str; 1 unnamed: cap1 str; >=2 or named: table {[1..N], <name>=...}, nil if unmatched)
-            \\  - re.gsub(s, pat, repl, n?, flags?) -> str, count (2 values: wrap (re.gsub(...)) in tables; repl: %0-%9/%% str, table, or fn; edit{regex=true} uses $1..$9/$$)
+            \\  - re.find_all(s, pat, flags?) -> list (always {}, never nil; 0 groups: match str; 1 unnamed: cap1 str; >=2 or named: table {[1..N], <name>=...}, unmatched group is nil)
+            \\  - re.gsub(s, pat, repl, n?, flags?) -> str, count (2 values: wrap (re.gsub(...)) in tables; repl: %0-%9/%% str, table, or fn [tbl/fn gets cap1.. or full match if 0 groups; nil keeps match]; edit{regex=true} uses $1..$9/$$)
             \\  - re.gmatch(s, pat, flags?) -> iterator
             \\Lua % patterns (NOT regex):
             \\  Used by: string.find/match/gmatch/gsub and count(str, pat).
             \\  Literal search: s:find("x", 1, true), count(s, "\n", true), s:replace(old, new).
             \\Recipes:
-            \\  local ids = re.find_all(r.text, [=[yw_([0-9a-f]+)]=])
-            \\  local cleaned = re.gsub(line, [=[(?i)\b(warn|error):\s*]=], "")
+            \\  local ids = re.find_all(r.text, [=r[yw_([0-9a-f]+)]=r])
+            \\  local cleaned = re.gsub(line, [=r[(?i)\b(warn|error):\s*]=r], "")
             \\  return { ids = ids:uniq(), cleaned = cleaned }
             \\Extract/parse code blocks (no char loops; prefer symbols{} + ls:take(...) over (?m)):
             \\  -- Guard >800 lines / >48 KiB (no io.open):
@@ -857,12 +884,25 @@ pub fn card(topic: Topic) Card {
             \\  return symbols{path = p, kind = "defs"}:map(function(d)
             \\    local body = ls:take(d.end_line - d.line + 1, d.line):join("\n")
             \\    -- Strip comments (use (?m)^\s*//[^\n]* when strings hold URLs):
-            \\    local clean = re.gsub(body, [=[//[^\n]*]=], "")
-            \\    local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(function(s)
+            \\    local clean = re.gsub(body, [=r[//[^\n]*]=r], "")
+            \\    local vals = re.find_all(clean, [=r["(?:\\.|[^"\\])*"]=r]):map(function(s)
             \\      return try(json.decode(s)):or_else(s)
             \\    end)
             \\    return { name = d.name, vals = vals }
             \\  end)
+            \\
+            \\Single-pass tokenizer & unescaper (replaces while/pos/sub char scanners):
+            \\  -- Named alternation extracts all token kinds in order; re.gsub unescapes in 1 call
+            \\  local esc = { n = "\n", t = "\t", r = "\r", ['"'] = '"', ['\\'] = '\\' }
+            \\  local parts = re.find_all(rhs,
+            \\    [=r["(?<str>(?:\\.|[^"\\])*)"|\b(?<ref>[A-Z][A-Z0-9_]{2,})\b]=r]):map(function(m)
+            \\    if m.str then
+            \\      return { kind = "str",
+            \\        val = (re.gsub(m.str, [=r[\\(.)]=r], function(c) return esc[c] or c end)) }
+            \\    end
+            \\    return { kind = "ref", val = m.ref }
+            \\  end)
+            \\  -- Chain :reduce(init, fn) on parts to fold/evaluate/accumulate into state
             ,
         },
         .fs => .{

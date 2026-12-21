@@ -5,7 +5,7 @@ const std = @import("std");
 const INTRO =
     "Understand the goal, use codemode's full query/compute power to finish in minimal turns, " ++
     "and make only minimal surgical changes.\n" ++
-    "MUST: use the codemode built-ins below (read/search/symbols/db/fs/util/archive/git/http) " ++
+    "MUST: use codemode built-ins below (read/search/symbols/db/fs/util/archive/git/http) " ++
     "and Lua 5.4 for data transforms, parsing, and timing (run{}.ms) instead of shelling out. " ++
     "run{} is ONLY for builds, tests, and project scripts: never shell out for reads, " ++
     "searches, listings, file/fs ops, hashes, diffs, archives, git, or HTTP (no sh -c, " ++

@@ -98,7 +98,7 @@ local refs = symbols{kind="refs", name="old_helper", path="server/src", glob="*.
 return {
   edited = edit{
     qid = refs.qid,
-    find = [=[\bold_helper\b]=],
+    find = [=r[\bold_helper\b]=r],
     with = "new_helper",
     regex = true,
     kinds = {"code"},
@@ -200,9 +200,9 @@ return read{path="server/src/agent/guide.zig", symbols=names}
 Method-call `:` dispatches data helpers directly on lists, strings, and tool results (with callable
 fields winning and no list metatable; non-callable data fields like `q.count` or `r.first` fall back
 to the helper so `q:count()` and `q:count(pred)` work; wrap table literals in parens:
-`({"a","b"}):map(f)`). For multi-line/raw strings, use standard Lua `[=[...]=]` (or `[==[...]==]`
-if the body contains `]=]`; never stack 3+ `=`; named tags `[=tag[...]=tag]` also work), and
-always close with BOTH `]` brackets (`{replace=[=[...]=]}`, never `{replace=[=[...]=}`).
+`({"a","b"}):map(f)`). For multi-line/raw strings, ALWAYS use tagged `[=tag[...]=tag]` (pick a tag
+absent from the body, e.g. `[=e[...]=e]`, `[=r[...]=r]`, `[=edit[...]=edit]`), and always close
+with BOTH `]` brackets (`{replace=[=e[...]=e]}`, never `{replace=[=e[...]=e}`).
 Prefer `return {k = v}` over `text(...)` and manual string conversion (`..` joins strings, numbers, and booleans directly — Lesson 414).
 
 Wrong (dumps 139 raw grep rows or builds text manually with loops):
@@ -253,11 +253,11 @@ return {
 
 ## Edit and verify
 
-### CM7. Edit by positional `lines`/`line` + `#tag` with raw `[=[...]=]` brackets
+### CM7. Edit by positional `lines`/`line` + `#tag` with tagged `[=tag[...]=tag]` brackets
 
 Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Use standard Lua
-raw brackets `[=[...]=]` (or `[==[...]==]` if the body contains `]=]`; never stack 3+ `=`;
-`[=tag[...]=tag]` also works), and close with both `]` brackets. Use `line=N, before|after=[=[...]=]` for pure
+tagged raw brackets `[=tag[...]=tag]` (pick a tag absent from the body, e.g. `[=e[...]=e]`,
+`[=edit[...]=edit]`), and close with both `]` brackets. Use `line=N, before|after=[=e[...]=e]` for pure
 insertions, and `lines={a,b}, replace=...` for replacements. Formatters (`zig fmt`) and `run{}` commands that touch a file invalidate prior `read{}` snapshots (`write{content=...}` and `write{append=...}` keep read-state authorized for written/appended lines, and `check{}`/`tests{}` failure snippets authorize their rendered line windows): re-read or pass `seen=true` (positional only, plain int `lines={a,b}` without fake `#00` tags, never with `steps`) when lines come from other compiler/lint/diff output.
 
 ```lua
@@ -394,8 +394,8 @@ local r = read{path = p}
 local ls = r.last < r.total and git{"show", "HEAD:" .. p}.stdout:split("\n") or r.lines
 return symbols{path = p, kind = "defs"}:map(function(d)
   local body = ls:take(d.end_line - d.line + 1, d.line):join("\n")
-  local clean = re.gsub(body, [=[(?m)^\s*//[^\n]*]=], "")
-  local vals = re.find_all(clean, [=["(?:\\.|[^"\\])*"]=]):map(function(s)
+  local clean = re.gsub(body, [=r[(?m)^\s*//[^\n]*]=r], "")
+  local vals = re.find_all(clean, [=r["(?:\\.|[^"\\])*"]=r]):map(function(s)
     return try(json.decode(s)):or_else(s)
   end)
   return {name = d.name, vals = vals}
@@ -549,4 +549,60 @@ return {fmt = fmt, big = big, plan = plan}
 -- 2-line run{} -> git{"commit"} short-circuit (default expect="ok" stops on non-zero exit)
 local r = run{cmd = {"zig", "build", "test_server_unit", "-Dfixtures=false", "-Dfilter=codemode description"}, timeout = 300}
 return {tests = r, commit = git{"commit", "-am", "Fix X"}}
+```
+
+### CM23. Functional algorithms & zero-loop parsing (`re.find_all`, `:reduce`, `:zip`, `:entries`, `:anti_join`)
+
+Never write `while pos <= #s` character scanners, `for i = 1, #xs - 1` window loops, or `for k, v in pairs(tbl)` dict loops. Express parsing, state machines, interval merging, and graph building functionally:
+
+Wrong (40-line nested `while` + `sub` char scanner with escape `if/elseif` chain):
+
+```lua
+local pos = 1
+while pos <= #rhs do
+  local s = rhs:find('"', pos, true)
+  local id_s, id_e, id_m = re.find(rhs, [[\b([A-Z][A-Z0-9_]{2,})\b]], pos)
+  -- ... manual char-by-char escape loop with buf[#buf + 1] ...
+end
+```
+
+Right (single-pass named-alternation `re.find_all` + `:map` + `re.gsub` lookup; chain `:reduce` to fold):
+
+```lua
+local esc = { n = "\n", t = "\t", r = "\r", ['"'] = '"', ['\\'] = '\\' }
+local parts = re.find_all(rhs, [=r["(?<str>(?:\\.|[^"\\])*)"|\b(?<ref>[A-Z][A-Z0-9_]{2,})\b]=r])
+  :map(function(m)
+    if m.str then
+      return { kind = "str", val = (re.gsub(m.str, [=r[\\(.)]=r], function(c) return esc[c] or c end)) }
+    end
+    return { kind = "ref", val = m.ref }
+  end)
+```
+
+Core functional algorithms (all O(N) / O(N log N), zero manual loops; `acc[#acc+1]=x` inside `:reduce` is fine; `re.find_all` always returns `{}` never `nil`, with unmatched named groups `nil`; `re.gsub` `tbl`/`fn` receives `cap1..` or full match if 0 groups, and `nil` keeps match):
+
+```lua
+-- 1. Stateful line parser / accumulator (:reduce — mutate & return acc for O(N))
+local st = lines:reduce({ cur = nil, defs = {} }, function(s, line)
+  local name = re.match(line, [=r[const\s+([A-Z0-9_]+)\s*=]=r])
+  if name then s.cur = name; s.defs[name] = {} end
+  if s.cur then s.defs[s.cur][#s.defs[s.cur] + 1] = line end
+  return s
+end)
+
+-- 2. Merge overlapping intervals / collapse consecutive runs
+local merged = ranges:sort_by("a"):reduce({}, function(acc, r)
+  local last = acc[#acc]
+  if last and r.a <= last.b then last.b = math.max(last.b, r.b) else acc[#acc + 1] = { a = r.a, b = r.b } end
+  return acc
+end)
+
+-- 3. Pairwise deltas / sliding window & chunked batching
+local gaps = nums:zip(nums:drop(1)):map(function(p) return p[2] - p[1] end)
+local batches = paths:chunk(10):map(function(b) return read{path = b} end)
+
+-- 4. Dict filter/sort (no pairs), set algebra (no nested loops), and pipeline composition
+local top_kv = tbl:entries():where{value = {gt = 0}}:sort_by("-value"):take(10)
+local unused = defs:anti_join(refs:where{kind = {ne = "definition"}}, "name")
+local result = rows:where{ok = true}:pipe(normalize):pipe(summarize, 5)
 ```

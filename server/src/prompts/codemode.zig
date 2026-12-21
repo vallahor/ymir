@@ -401,7 +401,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "lines",
         "return read{path=\"run.log\"}.lines:flat_map(function(l, i) if l:contains(\"ERR\") then return i .. \":\" .. l end end)",
     },
-    .{ "re", "local m = re.match(line, [=[fn (\\w+)]=]); if m then print(m) end" },
+    .{ "re", "local m = re.match(line, [=r[fn (\\w+)]=r]); if m then print(m) end" },
     .{
         "db",
         "text(db{target=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})",
@@ -481,10 +481,14 @@ pub const WORKFLOW_GUIDE =
 /// The read{} line of both cores: 1 line per mode with exact result fields.
 const READ_SHAPES =
     "- read{path, lines?={a,b}|{{a,b},{c,d}}, tail?, json?|jsonl?} -> table (.text has N#tag):\n" ++
-    "  path=\"a\" -> {path,content,text,lines,total,first,last} (whole <=800L/48KiB; lines={{a,b},...} -> " ++
-    "{entries={{first,last,content,lines,text}},text,total} with no top-level .lines; tail<=2000).\n" ++
-    "  path={\"a\",\"b\"} (or r:read(opts?)) -> {items={{path,content,text,total,first,last}},paths,text} (<=400L/file).\n" ++
-    "  json=true -> {path,data,json,content,text}; jsonl=true -> {rows,items,content,text}.\n";
+    "  path=\"a\" -> {path,content,text,lines,total,first,last} (whole <=800L/48KiB; " ++
+    "lines={a,b} -> .lines is 1-based str array from first; " ++
+    "lines={{a,b},...} -> {entries={{first,last,content,lines,text}},text,total} " ++
+    "with no top-level .lines; tail<=2000).\n" ++
+    "  path={\"a\",\"b\"} (or r:read(opts?)) -> " ++
+    "{items={{path,content,text,total,first,last}},paths,text} (<=400L/file).\n" ++
+    "  json=true -> {path,data,json,content,text}; " ++
+    "jsonl=true -> {rows,items,content,text}.\n";
 /// The grep{} line of both cores.
 const GREP_LINE =
     "- grep{pattern, path?, glob?, regex?=true, extract?, multiline?, kinds?={\"code\"|\"comment\"|" ++
@@ -502,7 +506,8 @@ pub const CHECK_TOOL_LINE =
     "prefer over run{} while editing; omit paths for uncommitted changes).\n";
 pub const TESTS_TOOL_LINE =
     "- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit}: " ++
-    "structured test runner (no throw; ok=true on packages means all tests ran -- do not re-run with names=).\n";
+    "structured test runner (packages= build/test step or pkg names; no throw; " ++
+    "ok=true on packages means all tests ran -- do not re-run with names=).\n";
 pub const VERIFY_RECIPE_BOTH =
     "- Edit + verify in 1 call: `local c = check{paths={...}}; if not c.ok then return {check=c} end; " ++
     "local t = tests{packages={...}}; return {check_ok=true, tests={ok=t.ok, passed=t.passed, failed=t.failed, failures=t.failures}}`\n";
@@ -512,19 +517,28 @@ pub const VERIFY_RECIPE_TESTS =
     "- Verify: 1 tests{packages=...} call in the same script as the final edit (if ok=true, stop)\n";
 /// Lua & regex notes of both cores (syntax + re.* contract inline; extra recipes in help{load="regex"}).
 const LUA_LINE =
-    "Lua: ?-fields or absent cols can be nil -> (r.exit or \"-\"); text/rows/items/lines are never nil. " ++
-    "skill{load=\"name\"} -> str. s:trim/replace/starts_with/ends_with/contains; json.encode(v), json.decode(s) (wrap in try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
-    "Regex (linear-time RE2+extensions; unanchored search in grep{}, symbols{match=}, :where{col={match=...}}, bulk regex edit, re.*; write in [=r[...]=r], never Lua %w):\n" ++
-    "  Syntax: \\d \\D \\w \\W \\s \\S \\b \\B (ASCII; . = 1 UTF-8 cp, or 1 byte in b mode; in re.* . matches \\n by default -- use (?-s) or [^\\n], grep{} defaults . != \\n) \\A \\z \\xHH \\u{H+} [[:alpha:]]..[[:xdigit:]] [[:^...:]] " ++
-    "\\p{...}/\\P{...}/\\pL (also in [...]/[^...]; no [a&&b], use lookahead e.g. (?=\\P{ASCII})\\p{L}; cats L/Lu/Ll/N/Nd/P/S/Z/M/C, props White_Space/Hex_Digit/ASCII/Any, scripts Latin/Greek/Cyrillic/Arabic/Hebrew/Devanagari/Han/Hiragana/Katakana/Hangul/Common/Inherited, optional gc=/sc=); " ++
-    "(?:...) (?<k>...) (?P<k>...) (?=...) (?!...) (?<=...) (?<!...) (variable-length lookbehind OK) *? +? ?? {n,m} {n,m}?; " ++
-    "flags (?i)(?m)(?s)(?x) inline (group-scoped; (?-i) resets) or (?i:...); leading (?b)=byte mode; re.* also takes flags=\"imsxb\" (grep/bulk-edit use inline flags; in x, whitespace & # comments ignored outside [...], escape \\ /\\#). " ++
-    "Limits (throws): no backrefs (\\1..\\9); max 9 capture groups (named count).\n" ++
-    "  re.*: re.match(s,pat,init?,flags?)->str|c1,c2|nil (unanchored search; multiple returns, NOT a table; ^ anchors to string start); " ++
-    "re.find(s,pat,init?,flags?)->s,e,c1,...|nil (1-based inclusive byte offsets); " ++
-    "re.find_all(s,pat,flags?)->list (0 groups: match str, 1 unnamed: cap1 str, >=2/named: table {[1..N], <k>=...}, nil if unmatched); " ++
-    "re.gsub(s,pat,repl,n?,flags?)->str,count (2 values: wrap (re.gsub(...)) in tables; repl: %0-%9/%% str, table, or fn; bulk regex edit uses $1..$9/$$); " ++
-    "re.gmatch(s,pat,flags?)->iter (recipes: help{load=\"regex\"}; string.* uses Lua % patterns; literal: s:contains(sub), s:find(sub,1,true), s:replace(a,b), grep{regex=false}).\n";
+    "Lua: ?-fields or absent cols can be nil -> (r.exit or \"-\"); " ++
+    "text/rows/items/lines are never nil. skill{load=\"name\"} -> str.\n" ++
+    "  Strings/JSON: s:trim/replace/starts_with/ends_with/contains; " ++
+    "json.encode(v), json.decode(s) (wrap in try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
+    "Regex (linear-time RE2+ext; unanchored in grep{}, symbols{match=}, " ++
+    ":where{col={match=...}}, bulk regex edit, re.*; write in [=r[...]=r], never Lua %w):\n" ++
+    "  Syntax: \\d \\w \\s \\b \\A \\z \\xHH \\u{H+}, " ++
+    "(?:...) (?<k>...) (?=...) (?!...) (?<=...) (?<!...) (variable-length lookbehind OK), " ++
+    "*? +? ?? {n,m}. In re.* `.` matches \\n by default (use (?-s) or [^\\n]); " ++
+    "grep{} defaults `. != \\n`. Inline (?i)(?m)(?s)(?x) or re.* flags=\"imsxb\"; " ++
+    "\\p{...}/\\P{...}/\\pL, POSIX, (?x) details: help{load=\"regex\"}.\n" ++
+    "  Limits (throws): no backrefs (\\1..\\9); max 9 capture groups (named count).\n" ++
+    "  re.*: re.match(s,pat,init?,flags?)->str|c1,c2|nil (multiple returns, NOT a table; " ++
+    "^ anchors to start);\n" ++
+    "    re.find(s,pat,init?,flags?)->s,e,c1,...|nil (1-based inclusive byte offsets);\n" ++
+    "    re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp: match str; 1 unnamed: cap1; " ++
+    ">=2/named: {[1..N],<k>=...}, unmatched group is nil);\n" ++
+    "    re.gsub(s,pat,repl,n?,flags?)->str,count (2 values: wrap (re.gsub(...)) in tables; " ++
+    "repl %0-%9/%%|tbl|fn [tbl/fn gets cap1.. or match if 0 grp; nil keeps match]; " ++
+    "bulk edit uses $1..$9/$$);\n" ++
+    "    re.gmatch(s,pat,flags?)->iter (prefer re.find_all; string.* uses Lua % patterns; " ++
+    "literal: s:contains, s:find(sub,1,true), s:replace, grep{regex=false}).\n";
 /// The query sources shared by both cores (all return #ref:Collection).
 const CORE_QUERY =
     "- files{path?, glob?, depth?} -> #ref:Collection of {path,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs).\n" ++
@@ -547,44 +561,81 @@ fn wait_forms(comptime starter: []const u8) []const u8 {
 /// Crisp mental-model header: VM extensions, Flow, Errors, and Closed-World rules.
 pub const DIRECT_INTRO =
     "Lua 5.4 over bare Ymir globals (no require/os.execute/io.popen).\n" ++
-    "VM: (a) `:` calls Collection/string helpers as methods on any list, string, tool result, or nil " ++
-    "local/field/call (parenthesize literals: ({\"a\",\"b\"}):map(f); nil data/pure-string methods return " ++
-    "safe empties with write-taint; :or_else(fb) works on any value). " ++
-    "(b) try(expr) (1 expr): ok -> val (+ok=true if table); err -> {ok=false,text,error,rows={},items={},lines={}} " ++
-    "(test r.ok == false; for primitives like json.decode use try(expr):or_else(fb)). " ++
-    "(c) `..` joins str/num/bool (never ++/+, never tostring(); nil fails). " ++
-    "(d) Raw strings: [=[...]=] (or [==[...]==] if body has ]=]; never stack 3+ =; [=tag[...]=tag] also works; no \\ escapes, 1st \\n dropped; close with both ]).\n" ++
-    "Flow: terse 1-stmt/line Lua, no comments; fresh VM per call (store(k,v)/load(k) persists across turns). " ++
-    "Consecutive read{}, grep{}, files{}, symbols{} run in parallel; effects run in order. " ++
-    "End with `return { k = v, ... }` (nil omitted; text()/print() return nil). " ++
-    "Each call is a full program: combine parallel queries, relational pushdown (:where/:reject/:agg/:join_by/:anti_join), and Lua 5.4 to compute the exact answer in 1 call, then stop as soon as output satisfies the request. " ++
-    "Never return raw multi-hundred-row files{} listings or >100L read{} bodies alongside summary tables -- use :count(), :take(N), symbols{kind=\"defs\"}, or filtered read{path=f}.lines so nothing hits truncation." ++
-    " Batch all named files + target symbols + test list in turn 1, then apply all edits + check/tests in 1 call; keep final answer concise (<=6 lines).\n" ++
+    "Traps: never try() run/git (pass expect=\"any\" or read r.ok/r.exit/r.tail); " ++
+    "re.match/re.gsub return multiple values; read{lines={{a,b}}}->entries " ++
+    "(no top-level .lines) " ++
+    "& read{lines={a,b}}.lines is 1-based from first; :slice->str (not list); " ++
+    "Closed world: only listed args, a|b enums, and discovered paths/cols/tables exist.\n" ++
+    "VM:\n" ++
+    "  (a) `:` calls Collection/string helpers as methods on any list, string, tool result, or " ++
+    "nil local/field/call (parenthesize literals: ({\"a\",\"b\"}):map(f); nil data/pure-string " ++
+    "methods return safe empties with write-taint; :or_else(fb) works on any value).\n" ++
+    "  (b) try(expr) (1 expr): ok -> val (+ok=true if table); " ++
+    "err -> {ok=false,text,error,rows={},items={},lines={}} " ++
+    "(test r.ok == false; for primitives like json.decode use try(expr):or_else(fb)).\n" ++
+    "  (c) `..` joins str/num/bool (never ++/+, never tostring(); nil fails).\n" ++
+    "  (d) Raw strings: ALWAYS use tagged [=tag[...]=tag] (1-letter role tag absent from body: " ++
+    "[=r[...]=r] regex, [=e[...]=e] edit, [=s[...]=s] text; no \\ escapes, 1st \\n dropped; " ++
+    "close with both ] brackets: {replace=[=e[...]=e]}; table keys: {[([=k[...]=k])]=v}).\n" ++
+    "Flow: terse 1-stmt/line Lua, no comments; fresh VM per call (store(k,v)/load(k) persists); " ++
+    "no shell for reads/fs/git; consecutive read{}, grep{}, files{}, symbols{} run in parallel " ++
+    "& effects run in order; end with `return { k = v, ... }` (nil omitted; text()/print() " ++
+    "return nil); avoid raw multi-hundred-row files{} or >100L read{} dumps alongside summaries " ++
+    "(use :count(), :take(N), symbols{kind=\"defs\"}, or filtered lines); stop when answered.\n" ++
     "Errors: throws stop immediately (applied writes stay; resume{run=\"rN\", ...}). " ++
-    "Failed run/git stops before next effect unless you pass expect=\"any\" or read r.ok/r.exit/r.tail " ++
-    "(never try() run/git; expect=\"fail\"/dry: help{load=\"expect\"}). retry{attempts=N, fn=fn, delay_ms?=0}; pcall(f, x).\n" ++
-    "Closed world: only listed args, a|b enums, and discovered paths/cols/tables exist (else throws). " ++
+    "Failed run/git stops before next effect unless you pass expect=\"any\" or read " ++
+    "r.ok/r.exit/r.tail (expect=\"fail\"/dry: help{load=\"expect\"}). " ++
+    "retry{attempts=N, fn=fn, delay_ms?=0}; pcall(f, x).\n" ++
     "Sig: a? optional, a?=v default, a|b pick 1, {{...}} list, ->{a,b?}.";
 
-/// Centralized Collection + #ref:where reference (replaces Shared QueryOpts, Data helpers, and Result Pipes).
+/// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
-    "Collection (#ref:Collection -- NEVER write for/ipairs/pairs/gmatch loops or out[#out+1]=...):\n" ++
-    "  files{}, symbols{}, grep{}, db{} return Collection {rows,count,total,totals,more,qid,text} (grep also has paths; " ++
-    "totals={rows,files,groups?} across all matches). All methods also work on plain lists, read{}, and strings (auto-unwrapping .rows/.items/.lines/.entries).\n" ++
-    "  Lazy pushdown & shared scan: files{}, symbols{}, grep{}, db{} push down :where/:reject/:select/:sort_by/:take/:drop/:agg/:top/:count/:sum/:first/:any/:none/:min_by/:max_by " ++
-    "& batch files/symbols into 1 scan in `return {...}` (static schema-checked; pushed-down :agg/:count/:semi_join/:anti_join scan the full scope independently of sibling :take() calls -- trust the `scan:` complete footer and never re-run a complete scan).\n" ++
-    "  #ref:where -- :where(pred) | :reject(pred): pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
-    "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|match " ++
+    "Collection (#ref:Collection -- NEVER write for/ipairs/pairs loops over Collections, " ++
+    "loop-built out[#out+1]=... [acc[#acc+1]=x inside :reduce is fine], " ++
+    "or while char/token scanners):\n" ++
+    "  files{}, symbols{}, grep{}, db{} return Collection " ++
+    "{rows,count,total,totals,more,qid,text} " ++
+    "(grep also has paths; totals={rows,files,groups?} across all matches). " ++
+    "All methods also work on plain lists, read{}, and strings " ++
+    "(auto-unwrapping .rows/.items/.lines/.entries).\n" ++
+    "  Lazy pushdown & shared scan: files{}, symbols{}, grep{}, db{} push down " ++
+    "query/agg/sink ops " ++
+    "& batch files/symbols into 1 scan in `return {...}` (static schema-checked; " ++
+    ":agg/:count/:semi_join/:anti_join scan full scope independently of sibling :take() -- " ++
+    "trust `scan:` complete footer).\n" ++
+    "  #ref:where -- :where(pred)->list | :reject(pred)->list: " ++
+    "pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
+    "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
+    "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|match " ++
     "(prefix/suffix/contains take str or list; one_of is Lua-safe for [\"in\"]={...}).\n" ++
     "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i)):\n" ++
-    "    :select({\"a\",\"b\"}) | :sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?) | :take(n|-n, start?) | :drop(n|-n)\n" ++
-    "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn, {col=\"count\"|\"count_if(f|!f|f==v|f!=v|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?) -> list (ungrouped -> 1-row list)\n" ++
-    "    :top(k?, n?=15) -> {{key,count}} desc | :map(k) (skips nil) | :flat_map(k?) (splices, skips nil/{}/try-fail) | :uniq(k?)\n" ++
-    "    :group_by(k) | :index_by(k, val?) | :contains(v) | :slice(first, last) | :split(sep?) | :join(sep?) | :or_else(fb|fn)\n" ++
-    "  Sinks: :count(pred?) | :sum(k?) | :first(pred?) | :last(pred?) | :min_by(k) | :max_by(k) | :any(pred?) | :every(pred) | :none(pred?)\n" ++
-    "  Joins O(N+M): :join_by(ys, lk, rk?) | :left_join(ys, lk, rk?) | :semi_join(ys, lk?, rk?) | :anti_join(ys, lk?, rk?)\n" ++
-    "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; use lazy :where/:agg/:count instead) | :read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit (AST-safe on symbols refs) | e:check() (checks changed_paths)\n" ++
-    "  More (:each/:reduce/:partition/:compact/:reverse/:chunk/:zip/:stats/:entries/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n";
+    "    :select{\"a\",\"b\"}->list | " ++
+    ":sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?)->list | " ++
+    ":take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
+    "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn, {col=\"count\"|" ++
+    "\"count_if(f|!f|f==v|f!=v|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|" ++
+    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?) " ++
+    "-> list (ungrouped -> 1-row list)\n" ++
+    "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
+    ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list\n" ++
+    "    :group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
+    ":slice(first, last?)->str | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
+    "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
+    ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
+    ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
+    "  Joins O(N+M): :join_by(ys, lk, rk?)->list | :left_join(ys, lk, rk?)->list | " ++
+    ":semi_join(ys, lk?, rk?)->list | :anti_join(ys, lk?, rk?)->list\n" ++
+    "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; use lazy " ++
+    ":where/:agg/:count instead) | :read(opts?) | :edit(opts) | " ++
+    ":rename(new, {dry?,max_files?,expect?})->edit (AST-safe on symbols refs) | " ++
+    "e:check() (checks changed_paths)\n" ++
+    "  More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
+    ":entries()->{{key,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n" ++
+    "  FP tricks (0 loops; help{load=\"data\"} & help{load=\"regex\"}): " ++
+    "tokenize/scan via re.find_all(s, [=r[(?<a>...)|(?<b>...)]=r]):reduce(init, fn) " ++
+    "(mutate & return acc, O(N)); unescape via (re.gsub(s, [=r[\\(.)]=r], esc)); " ++
+    "lookup via :index_by(k); windows xs:zip(xs:drop(1)); map->list tbl:entries(); " ++
+    "batches :chunk(n).\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++
     "defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
@@ -601,11 +652,9 @@ pub const DIRECT_PATTERNS_EDIT =
     RECIPE_READS ++
     RECIPE_QUERY ++
     "- Edit/insert (fresh lines/\"N#tag\" from read/symbols/grep; insert via line+before|after): " ++
-    "edit{path=p, edits={{line=\"a#tag\", replace=[=[...]=]}, {lines={\"b#tag\",\"c#tag\"}, replace=[=[...]=]}, {line=\"d#tag\", after=[=[...]=]}}}\n" ++
-    "- Filesystem & archive ops (no shell; argv or named keys; " ++
-    "chain :where/:map/:sort_by on .entries): " ++
-    "mkdir{\"-p\",\"a/b\"}; chmod{mode=\"+x\",path=\"s.sh\"}; " ++
-    "du{\"-d\",1,\".\"}:take(5); diff{a_text=s1,b_text=s2}\n" ++
+    "edit{path=p, edits={{line=\"a#tag\", replace=[=e[...]=e]}, " ++
+    "{lines={\"b#tag\",\"c#tag\"}, replace=[=e[...]=e]}, " ++
+    "{line=\"d#tag\", after=[=e[...]=e]}}}\n" ++
     DIRECT_SHAPE;
 
 /// The recipes of a read-only role.
@@ -628,26 +677,21 @@ pub const DIRECT_CORE_EDIT =
     "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; seen=true uses plain int lines).\n" ++
     "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags).\n" ++
     "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
-    "- Filesystem ops (no shell; Zig stdlib under sandbox/policy; help{load=\"fs\"}): " ++
-    "mv{\"a\",\"b\"} | cp{\"-r\",\"a\",\"b\"} | mkdir{\"-p\",\"a/b\"} | rm{\"-rf\",\"a\"} | " ++
-    "chmod{\"+x\",\"f\"} | ln{\"-s\",\"t\",\"l\"} | touch{\"a\",\"b\"} " ++
-    "(argv or named keys like src/dst, mode/path, target/link/symbolic, dir?, dry?, expect?) " ++
-    "-> {ok,op,paths,count,dry,text,error?}.\n" ++
-    "- Utilities & archives (no shell; Zig stdlib; help{load=\"fs\"}; " ++
-    "Collection methods auto-unwrap .entries): " ++
-    "du{\"-s\"|\"-d\",1,\"--exclude\",p,...} -> " ++
-    "{ok,total_bytes,human,entries={{path,bytes,files,dirs,depth,is_dir,human}}," ++
-    "count,truncated,text} | " ++
-    "sha256{\"f\"...}|sha256{\"-c\",\"sums\"}|sha256{text=\"...\",check?} -> " ++
-    "{ok,hash?,hashes?,entries,count,failed?,error?,text} | " ++
-    "which{\"zig\",...} -> {ok,found,path?,paths,entries,count,error?,text} | " ++
-    "diff{\"-u\"|\"-U\",3|\"-q\"|\"-w\"|\"-b\"|\"-i\",\"a\",\"b\"}|" ++
-    "diff{a_text=,b_text=} -> {ok,changed,equal,binary,added,removed,patch,text} | " ++
-    "tar{\"-tzf\"|\"-xf\"|\"-czf\",...} -> " ++
-    "{ok,mode,gzip?,entries?={{path,kind,size,mode}},count,total_bytes?,dry,text} | " ++
-    "unzip{\"-l\"|\"-d\",...} -> " ++
-    "{ok,mode,entries={{path,kind,size,compressed_size,is_dir}}," ++
-    "count,total_bytes,dry,text} " ++
+    "- Filesystem ops (no shell; sandbox/policy; argv or named keys; help{load=\"fs\"}): " ++
+    "mv|cp|mkdir|rm|chmod|ln|touch (e.g. mkdir{\"-p\",\"a/b\"}, chmod{mode=\"+x\",path=\"f\"}, " ++
+    "ln{target=,link=,symbolic=true}; opts dir?, dry?, expect?) -> " ++
+    "{ok,op,paths,count,dry,text,error?}.\n" ++
+    "- Utilities & archives (no shell; auto-unwrap .entries; " ++
+    "flags/details: help{load=\"fs\"}):\n" ++
+    "  du{\"-d\",1,\".\"} -> {ok,total_bytes,human,entries={{path,bytes,depth,is_dir,...}}," ++
+    "count,truncated,text} | sha256{\"f\"...}|sha256{\"-c\",\"sums\"}|sha256{text=,check?} -> " ++
+    "{ok,hash?,hashes?,entries,count,failed?,error?,text} |\n" ++
+    "  which{\"zig\",...} -> {ok,found,path?,paths,entries,count,error?,text} | " ++
+    "diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=} -> " ++
+    "{ok,changed,equal,binary,added,removed,patch,text} |\n" ++
+    "  tar{\"-tzf\"|\"-xf\"|\"-czf\",...} -> {ok,mode,gzip?,entries?={{path,kind,size,mode}}," ++
+    "count,total_bytes?,dry,text} | unzip{\"-l\"|\"-d\",...} -> " ++
+    "{ok,mode,entries={{path,kind,size,is_dir,...}},count,total_bytes,dry,text} " ++
     "(verdicts in ok/found/changed/failed without throwing; only usage/IO/policy throws).\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(argv list; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++

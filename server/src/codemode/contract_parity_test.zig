@@ -647,7 +647,7 @@ test "contract parity 7: zero stale removed-syntax hints in helpers, hints, and 
             try testing.expect(std.mem.find(u8, t, bad) == null);
         }
     }
-    try testing.expect(std.mem.find(u8, h_str, "replace=[=[...]=]") != null);
+    try testing.expect(std.mem.find(u8, h_str, "replace=[=e[...]=e]") != null);
     try testing.expect(std.mem.find(u8, sc_stat, "names=true") == null);
 }
 
