@@ -84,7 +84,7 @@ const BAD_PERCENT = "invalid use of '%' in replacement string (%% is a %)";
 
 const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d " ++
     "\\w \\s \\b \\A \\z \\xHH \\u{H+}, [[:alpha:]], (?:...), (?<name>...), (?i:...), " ++
-    "(?=...) (?!...) (?<=...) (?<!...), (?i)(?m)(?s), *? +?; no backreferences; at most 9 groups";
+    "(?=...) (?!...) (?<=...) (?<!...), (?i)(?m)(?s), *? +?; no backreferences; at most 32 groups";
 /// The maximum raw bytes of a failing pattern included in a formatted error message.
 pub const PATTERN_SNIPPET_MAX: usize = 80;
 
@@ -92,6 +92,7 @@ fn includes_pattern(err: Error) bool {
     return switch (err) {
         error.BadRegex,
         error.Backreference,
+        error.TooManyGroups,
         error.NestTooDeep,
         error.ProgramTooBig,
         error.PatternTooLong,
@@ -159,6 +160,8 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
             "line), s (dotall: . matches \\n), x (ignore spaces) and b (bytes)",
         error.Backreference => "backreferences (\\1..\\9) are not supported by the linear-time " ++
             "regex engine",
+        error.TooManyGroups => "too many capture groups (max 32; named groups count): " ++
+            "use (?:...) for non-capturing groups",
         error.NestTooDeep => "pattern nests groups too deep (64)",
         error.ProgramTooBig => "pattern too large once compiled (repeat counts multiply it)",
         error.BadRegex => BAD_REGEX_TEXT,
@@ -787,6 +790,17 @@ test "describe_with_pattern includes bounded pattern snippet on bad regex errors
         "^\\s*foo(bar :: proc",
     );
     try testing.expect(std.mem.startsWith(u8, short, "\"^\\\\s*foo(bar :: proc\": bad regex: "));
+    const too_many = try describe_with_pattern(
+        arena,
+        error.TooManyGroups,
+        .{},
+        "(a)(b)(c)",
+    );
+    try testing.expectEqualStrings(
+        "\"(a)(b)(c)\": too many capture groups (max 32; named groups count): " ++
+            "use (?:...) for non-capturing groups",
+        too_many,
+    );
 
     // Long pattern is bounded to PATTERN_SNIPPET_MAX bytes with trailing ellipsis.
     var long_pat: [101]u8 = undefined;

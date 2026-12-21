@@ -529,7 +529,7 @@ const LUA_LINE =
     "*? +? ?? {n,m}. In re.* `.` matches \\n by default (use (?-s) or [^\\n]); " ++
     "grep{} defaults `. != \\n`. Inline (?i)(?m)(?s)(?x) or re.* flags=\"imsxb\"; " ++
     "\\p{...}/\\P{...}/\\pL, POSIX, (?x) details: help{load=\"regex\"}.\n" ++
-    "  Limits (throws): no backrefs (\\1..\\9); max 9 capture groups (named count).\n" ++
+    "  Limits (throws): no backrefs (\\1..\\9); max 32 capture groups (named count).\n" ++
     "  re.*: re.match(s,pat,init?,flags?)->str|c1,c2|nil (multiple returns, NOT a table; " ++
     "^ anchors to start);\n" ++
     "    re.find(s,pat,init?,flags?)->s,e,c1,...|nil (1-based inclusive byte offsets);\n" ++

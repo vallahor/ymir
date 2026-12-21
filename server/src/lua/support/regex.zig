@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const call = @import("../../regex/call.zig");
 const match = @import("../../regex/match.zig");
+const pike = @import("../../regex/pike.zig");
 const text = @import("text.zig");
 
 pub const ArgKind = enum(u8) { nil, bool, int, float, string, array, other };
@@ -28,6 +29,9 @@ pub const PatternResult = struct {
     n: u32 = 0,
     v: [match.CAPTURES_MAX + 2]PatternOut = @splat(.nil),
 };
+comptime {
+    assert(pike.CAPTURE_GROUPS_MAX - 1 <= match.CAPTURES_MAX);
+}
 
 pub const PatternOp = enum(u8) { re_find, re_match, string_find, string_match };
 

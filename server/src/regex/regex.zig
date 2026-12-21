@@ -30,6 +30,7 @@ pub const ExecError = error{
     Backreference,
     NestTooDeep,
     ProgramTooBig,
+    TooManyGroups,
     BadRegex,
     SubjectTooLarge,
     MemoryLimit,
@@ -459,7 +460,11 @@ pub fn extract_group_names(
     }
     var diag: pike.Diagnostic = .{};
     const prog = pike.create_diagnosed(arena, compiled, flags, &diag) catch |err| switch (err) {
-        error.BadRegex => return if (diag.reason == .backreference) error.Backreference else error.BadRegex,
+        error.BadRegex => return switch (diag.reason) {
+            .backreference => error.Backreference,
+            .too_many_capture_groups => error.TooManyGroups,
+            else => error.BadRegex,
+        },
         error.ProgramTooBig => return error.ProgramTooBig,
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -609,10 +614,11 @@ fn compile_program(
     }
     var diag: pike.Diagnostic = .{};
     return pike.create_diagnosed(arena, compiled, flags, &diag) catch |err| switch (err) {
-        error.BadRegex => if (diag.reason == .backreference)
-            error.Backreference
-        else
-            error.BadRegex,
+        error.BadRegex => switch (diag.reason) {
+            .backreference => error.Backreference,
+            .too_many_capture_groups => error.TooManyGroups,
+            else => error.BadRegex,
+        },
         error.ProgramTooBig => error.ProgramTooBig,
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -764,6 +770,40 @@ test "exec reports matches, groups and errors" {
     try testing.expectError(
         error.BadRegex,
         exec(gpa, "x", "(", "", 0, 1, &out, false, INTS_MAX, -1),
+    );
+    // Up to 32 user capture groups succeed; 33 fails with TooManyGroups.
+    out.clearRetainingCapacity();
+    const groups32 = try exec(
+        gpa,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)" ++
+            "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)" ++
+            "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)",
+        "",
+        0,
+        1,
+        &out,
+        false,
+        INTS_MAX,
+        -1,
+    );
+    try testing.expectEqual(@as(usize, 33), groups32);
+    try testing.expectError(
+        error.TooManyGroups,
+        exec(
+            gpa,
+            "x",
+            "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)" ++
+                "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)" ++
+                "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)",
+            "",
+            0,
+            1,
+            &out,
+            false,
+            INTS_MAX,
+            -1,
+        ),
     );
 
     // Combined leading inline flags `(?i)(?m)`, `(?s)`, `(?-s)`, scoped `(?i:...)`, hex/unicode,

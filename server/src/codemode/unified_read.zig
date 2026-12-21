@@ -3008,6 +3008,7 @@ fn tail_line_matches(
         error.PatternTooLong,
         error.UnknownFlag,
         error.Backreference,
+        error.TooManyGroups,
         error.NestTooDeep,
         error.ProgramTooBig,
         error.BadRegex,

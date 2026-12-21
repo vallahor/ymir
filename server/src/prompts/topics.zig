@@ -874,7 +874,7 @@ pub fn card(topic: Topic) Card {
             \\    (?:...) (?<name>...) (?P<name>...) (?i:...) (?-i:...) (?=...) (?!...) (?<=...) (?<!...) (variable-length lookbehind OK)
             \\    *? +? ?? {n,m} {n,m}?; # is literal unless x flag (in x, whitespace & # comments ignored outside [...]; escape \ / \#).
             \\  Flags: (?i)(?m)(?s)(?x) inline (group-scoped; (?-i) resets) or (?i:...); leading (?b)=byte mode; re.* also takes flags="imsxb" (grep/edit use inline flags).
-            \\  Unsupported (throws): backrefs (\1..\9); max 9 capture groups (named groups count).
+            \\  Unsupported (throws): backrefs (\1..\9); max 32 capture groups (named groups count).
             \\re.* functions:
             \\  - re.find(s, pat, init?, flags?) -> start, end, caps... | nil (1-based inclusive byte offsets; unanchored; ^ anchors to string start)
             \\  - re.match(s, pat, init?, flags?) -> match | caps... | nil (unanchored search; multiple returns, NOT a table; ^ anchors to string start)

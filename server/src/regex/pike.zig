@@ -12,7 +12,7 @@ const unicode_tables = @import("unicode_tables.zig");
 pub const prefilter = @import("prefilter.zig");
 pub const bitstate = @import("bitstate.zig");
 pub const onepass = @import("onepass.zig");
-pub const CAPTURE_GROUPS_MAX = 10;
+pub const CAPTURE_GROUPS_MAX = 33;
 pub const PROGRAM_SIZE_MAX = std.math.maxInt(i16);
 pub const CLASSES_MAX = std.math.maxInt(u8);
 pub const LOOKAROUNDS_MAX = 64;
@@ -4092,9 +4092,11 @@ test "bad patterns fail to compile with the reason and the byte where the parse 
         .{ .pattern = "*a", .reason = .invalid_token, .at = 0 },
         .{ .pattern = "a\xff", .reason = .invalid_unicode, .at = 1 },
         .{
-            .pattern = "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)",
+            .pattern = "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)" ++
+                "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)" ++
+                "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)",
             .reason = .too_many_capture_groups,
-            .at = 27,
+            .at = 3 * 32,
         },
     }) |case| {
         var diagnostic: Diagnostic = .{};

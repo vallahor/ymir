@@ -368,7 +368,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "re.gsub(s, re, repl, n?, flags?) -> string, count (repl: %0-%9/%% str, table or fn). " ++
         "Regex (linear-time): \\d \\D \\w \\W \\s \\S \\b \\B (ASCII) \\A \\z \\xHH \\u{H+} [[:alpha:]]..[[:xdigit:]] [[:^...:]] " ++
         "\\p{...}/\\P{...}/\\pL (also in [...]); (?:...) (?<k>...) (?P<k>...) (?i:...) (?=...) (?!...) (?<=...) (?<!...) " ++
-        "(variable-length lookbehind OK) * + ? *? +? ?? {n,m} {n,m}? | ^ $; no backrefs; max 9 groups (named count). " ++
+        "(variable-length lookbehind OK) * + ? *? +? ?? {n,m} {n,m}? | ^ $; no backrefs; max 32 groups (named count). " ++
         "flags: i, m, s (dotall: default ON in re.*, OFF in grep{}), x, b (leading/flags= byte mode). " ++
         "string.find/match/gmatch/gsub: Lua % patterns." },
     .{ "fmt", "fmt(format, ...) -> string; string.format is the same: %s %d %i %f %g %e %x %X %o " ++

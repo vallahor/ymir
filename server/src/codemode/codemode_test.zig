@@ -14928,6 +14928,10 @@ test "codemode e2e: comprehensive regex suite (re.*, grep, edit, where match)" {
         \\local sub_emp = re.gsub("ab", "", "-")
         \\local bad_ref = try(re.find("aa", [=[(a)\1]=]))
         \\local bad_rng = try(re.find("m", "[z-a]"))
+        \\local tok_re = [=r[(?<cmt>//[^\n]*)|"(?<str>(?:\\.|[^"\\])*)"|(?<kw>\b(?:pub|const|fn)\b)|(?<semi>;)|(?<eq>=)|(?<lp>\()|(?<rp>\))|(?<pp>\+\+)|(?<lb>\{)|(?<rb>\})|(?<id>[A-Za-z_]\w*)|(?<num>\d+)]=r]
+        \\local toks = re.find_all("pub const x = \"hi\" ++ 1; // c\n", tok_re)
+        \\local too_many = try(re.find("a", string.rep("(a)", 33)))
+        \\local tok_tags = toks:map(function(t) return t.kw or t.id or t.eq or t.str or t.pp or t.num or t.semi or t.cmt end):join("|")
         \\return {
         \\  scoped_x = re.match("ab", "(?x: a b )"),
         \\  scoped_nx = re.match("a b", "(?x)a(?-x: )b"),
@@ -14945,6 +14949,9 @@ test "codemode e2e: comprehensive regex suite (re.*, grep, edit, where match)" {
         \\  sub_emp = sub_emp,
         \\  bad_ref_ok = bad_ref.ok,
         \\  bad_rng_ok = bad_rng.ok,
+        \\  tok_tags = tok_tags,
+        \\  too_many_ok = too_many.ok,
+        \\  too_many_err = too_many.error,
         \\}
     );
     try testing.expect(!re_res.is_error);
@@ -14964,6 +14971,9 @@ test "codemode e2e: comprehensive regex suite (re.*, grep, edit, where match)" {
     try expect_has(re_res.text, "sub_emp: \"-a-b-\"");
     try expect_has(re_res.text, "bad_ref_ok: false");
     try expect_has(re_res.text, "bad_rng_ok: false");
+    try expect_has(re_res.text, "tok_tags: pub|const|x|=|hi|++|1|;|// c");
+    try expect_has(re_res.text, "too_many_ok: false");
+    try expect_has(re_res.text, "too many capture groups (max 32");
 
     // 2. grep{}: named captures, lookahead, multiline, extract, literal #, kinds, pattern list,
     //    plus edit{regex=true, dry=true} capture replacement ($1/$2).
