@@ -1146,7 +1146,7 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, "left wins on collision") != null);
     try testing.expect(std.mem.find(u8, both, "batch same-file edits in edits={}") != null);
     try testing.expect(std.mem.find(u8, both, "keep lazy Collections inline in return {...}") != null);
-    try testing.expect(std.mem.find(u8, both, ":slice(first, last?)->str (lines; :sub for chars)") != null);
+    try testing.expect(std.mem.find(u8, both, ":slice(first, last?)->str (lines, not list; :sub for chars)") != null);
     try testing.expect(std.mem.find(u8, both, "use .rows[1] or :first(), never xs[1]") != null);
     try testing.expect(std.mem.find(u8, both, "no extract/lookaround/(?<k>)") != null);
 }

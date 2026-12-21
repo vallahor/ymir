@@ -536,8 +536,7 @@ const LUA_LINE =
     "    re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp: match str; 1 unnamed: cap1; " ++
     ">=2/named: {[1..N],<k>=...}, unmatched group is nil);\n" ++
     "    re.gsub(s,pat,repl,n?,flags?)->str,count (2 values: wrap (re.gsub(...)) in tables; " ++
-    "repl %0-%9/%%|tbl|fn [tbl/fn gets cap1.. or match if 0 grp; nil keeps match]; " ++
-    "bulk edit uses $1..$9/$$);\n" ++
+    "repl %0-%9/%%|tbl|fn [tbl/fn gets cap1.. or match if 0 grp; nil keeps match]);\n" ++
     "    re.gmatch(s,pat,flags?)->iter (prefer re.find_all; string.* uses Lua % patterns; " ++
     "literal: s:contains, s:find(sub,1,true), s:replace, grep{regex=false}).\n";
 /// The query sources shared by both cores (all return #ref:Collection).
@@ -580,16 +579,13 @@ pub const DIRECT_INTRO =
     "value). " ++
     "(b) try(expr) (1 expr): ok -> val (+ok=true if table); " ++
     "err -> {ok=false,text,error,rows={},items={},lines={}} " ++
-    "(test r.ok == false; for primitives like json.decode use try(expr):or_else(fb)). " ++
+    "(test r.ok == false; primitives: try(expr):or_else(fb)). " ++
     "(c) `..` joins str/num/bool (never ++/+, never tostring(); nil fails). " ++
-    "(d) Raw strings: ALWAYS use tagged [=tag[...]=tag] (1-letter role tag absent from body: " ++
-    "[=r[...]=r] regex, [=e[...]=e] edit, [=s[...]=s] text; no \\ escapes, 1st \\n dropped; " ++
-    "close with both ]; table keys: {[([=k[...]=k])]=v}).\n" ++
-    "Traps: never try() run/git; re.match/re.gsub return multiple values; " ++
-    "read{lines={{a,b}}}->entries " ++
-    "(no top-level .lines) & read{lines={a,b}}.lines is 1-based from first; " ++
-    ":slice->lines str (not list; use :sub for chars); keep lazy Collections inline in " ++
-    "return {...} (local caps at 1 page).\n" ++
+    "(d) Raw strings: ALWAYS use tagged [=tag[...]=tag] for regex, backslashes, and multi-line text " ++
+    "(1-letter role tag absent from body: [=r[...]=r] regex, [=e[...]=e] edit, [=s[...]=s] text; " ++
+    "no \\ escapes, 1st \\n dropped; close with both ], e.g. {replace=[=e[...]=e]}; " ++
+    "never [[...]] or [=[...]=]; table keys: {[([=k[...]=k])]=v}).\n" ++
+    "Traps: never try() run/git calls.\n" ++
     "Errors: throws stop immediately (applied writes stay; resume{run=\"rN\", ...}). " ++
     "Failed run/git stops before next effect unless you pass expect=\"any\" or read " ++
     "r.ok/r.exit/r.tail (expect=\"fail\"/dry: help{load=\"expect\"}). " ++
@@ -609,8 +605,10 @@ const DIRECT_SHAPE =
     "(auto-unwrapping .rows/.items/.lines/.entries).\n" ++
     "  Lazy pushdown & shared scan: files{}, symbols{}, grep{}, db{} push down " ++
     "query/agg/sink ops " ++
-    "& batch files/symbols into 1 scan in `return {...}` (static schema-checked; " ++
+    "& batch files/symbols into 1 scan (static schema-checked; " ++
+    "keep lazy Collections inline in return {...} -- " ++
     "NEVER bind a large Collection to local before :agg/:count/:semi_join/:anti_join; " ++
+    "local caps at 1 page; " ++
     "inline pushdown scans full scope independently of sibling :take() -- " ++
     "trust the `scan:` complete footer and never re-run a complete scan).\n" ++
     "  #ref:where -- :where(pred)->list | :reject(pred)->list: " ++
@@ -629,7 +627,7 @@ const DIRECT_SHAPE =
     "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
     ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list\n" ++
     "    :group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
-    ":slice(first, last?)->str (lines; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
+    ":slice(first, last?)->str (lines, not list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
     "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
     ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
     ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
@@ -689,14 +687,13 @@ pub const DIRECT_CORE_EDIT =
     "- edit: positional OR bulk (never mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written}:\n" ++
     "  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, " ++
     "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; before|after take line= only; seen=true uses plain int lines).\n" ++
-    "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags).\n" ++
+    "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures, not %1; inline flags).\n" ++
     "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
     "- Filesystem ops (no shell; sandbox/policy; argv or named keys; help{load=\"fs\"}): " ++
     "mv|cp|mkdir|rm|chmod|ln|touch (e.g. mkdir{\"-p\",\"a/b\"}, chmod{mode=\"+x\",path=\"f\"}, " ++
     "ln{target=,link=,symbolic=true}; opts dir?, dry?, expect?) -> " ++
     "{ok,op,paths,count,dry,text,error?}.\n" ++
-    "- Utilities & archives (no shell; auto-unwrap .entries; " ++
-    "flags/details: help{load=\"fs\"}):\n" ++
+    "- Utilities & archives (no shell; flags/details: help{load=\"fs\"}):\n" ++
     "  du{\"-d\",1,\".\"} -> {ok,total_bytes,human,entries={{path,bytes,depth,is_dir,...}}," ++
     "count,truncated,text} | sha256{\"f\"...}|sha256{\"-c\",\"sums\"}|sha256{text=,check?} -> " ++
     "{ok,hash?,hashes?,entries,count,failed?,error?,text} |\n" ++
@@ -718,8 +715,7 @@ pub const DIRECT_CORE_RO =
     CORE_QUERY ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(log/diff/show; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++
-    "- Read utilities (no shell; Zig stdlib; help{load=\"fs\"}; " ++
-    "Collection methods auto-unwrap .entries): " ++
+    "- Read utilities (no shell; Zig stdlib; help{load=\"fs\"}): " ++
     "du{\"-d\",1,\".\"} | sha256{\"f\"} | which{\"zig\"} | " ++
     "diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=} | " ++
     "tar{\"-tzf\",\"a.tgz\"} | unzip{\"-l\",\"a.zip\"} " ++
@@ -732,7 +728,7 @@ pub const DIRECT_JIT =
     "\n" ++
     "More: stat{path}, disk_free{path?}, db{from=\"procs\"} (details: signature(\"name\")).\n" ++
     "On-demand help{} -> string: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | " ++
-    "help{load=\"db\"} | help{load=\"fs\"} | help{load=\"http\"} | " ++
+    "help{load=\"http\"} | " ++
     "help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\"). " ++
     "Topics: db, db_session, db_project, db_planner, db_ymir, data, regex, expect, plan, waits, " ++
     "git, fs, lessons, workflow, http.";
