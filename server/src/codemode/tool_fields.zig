@@ -70,7 +70,7 @@ const Refuses = enum { plan, read, edit };
 
 /// The field names shown on a `grep{}` field refusal.
 pub const GREP_FIELDS_TEXT =
-    "pattern, path, glob, regex, extract, multiline, kinds, context, body";
+    "pattern, path, glob, regex, extract, multiline, kinds, context, body, binary";
 /// The field names shown on a `read{}` field refusal (unified + catalog fields, primary first).
 pub const READ_FIELDS_TEXT =
     "path, lines, paths, qid, json, jsonl, tail, outline, symbol, symbols";

@@ -495,12 +495,13 @@ const READ_SHAPES =
 const GREP_LINE =
     "- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, " ++
     "multiline?, " ++
-    "kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?} -> " ++
+    "kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?, binary?} -> " ++
     "#ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,in_test,<named>?} " ++
     "(+ .paths). " ++
     "(?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); " ++
     "multiline auto on (?s)/\\n; body=true: enclosing defs with N#tag (no " ++
-    "extract/lookaround/named).\n";
+    "extract/lookaround/named); skips binary and >4 MiB files; binary=true searches them " ++
+    "(1 excerpt/match).\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,state,text,tail,ms,job?} (NO .stdout--use .text/.tail; ok iff exit==0, no throw; " ++

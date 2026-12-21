@@ -7012,6 +7012,43 @@ test "codemode stage2a: bare read, write, grep, qid chaining, and unified edit w
     try testing.expect(disk.claims.items.len >= 2);
 }
 
+test "codemode grep: a skipped file shows in plain and chained calls, and binary=true reads it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.bin", .data = "\x00\x01 needle one\x00" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "plain\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try codemode.run(gpa, arena_state.allocator(), disk.catalog(),
+        \\local note = "skipped: 1 binary (binary=true searches them)"
+        \\local g = grep{pattern="needle"}
+        \\assert(g.count == 0 and g.skipped.binary == 1, "plain skipped")
+        \\assert(g.text:find(note, 1, true), "plain note: " .. g.text)
+        \\local c = grep{pattern="needle"}:where{path={suffix=".bin"}}:select{"path", "line"}
+        \\assert(c.count == 0 and c.text:find(note, 1, true), "chained note: " .. c.text)
+        \\local ok, err = pcall(function() return grep{pattern="needle", path="app.bin"}.count end)
+        \\assert(not ok and err:find("binary=true", 1, true), "direct error")
+        \\local b = grep{pattern="needle \\w+", path="app.bin", binary=true}
+        \\assert(b.count == 1 and b.rows[1].match == "needle one", "binary row")
+        \\assert(b.skipped == nil, "nothing skipped")
+        \\local bad, why = pcall(function()
+        \\  return grep{pattern="needle", binary=true, body=true}.count
+        \\end)
+        \\assert(not bad and why:find("takes no body", 1, true), "body refused")
+        \\return "all good"
+    , .{ .stop = &stop, .io = io, .root = root });
+    errdefer std.debug.print("grep skip err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "all good") != null);
+}
+
 test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback, and PolicyGate" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -7917,8 +7954,8 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
             .text = "[script error]\n[string \"codemode\"]:1:6: grep: unknown field pth (did " ++
                 "you mean path?); unknown field zz; fields: pattern, path, glob, regex, " ++
-                "extract, multiline, kinds, context, body\nno code ran: the argument check " ++
-                "before the run found 1 problem",
+                "extract, multiline, kinds, context, body, binary\n" ++
+                "no code ran: the argument check before the run found 1 problem",
         },
         .{
             .code = "text(stat{pth='a.txt'})",

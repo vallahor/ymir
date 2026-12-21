@@ -3595,6 +3595,7 @@ const OptionalField = enum {
     signature,
     since,
     size,
+    skipped,
     source,
     spill,
     stack,
@@ -16864,6 +16865,7 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
         kinds,
         context,
         body,
+        binary,
         expect,
         always,
     };
@@ -16881,7 +16883,8 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
             ));
         }
         return eval.throw_at_caller(ev, try ev.arena.print(
-            "grep{{}}: unknown field '{s}' (valid: pattern, path?, glob?, regex?, extract?, multiline?, kinds?, context?, body?)",
+            "grep{{}}: unknown field '{s}' (valid: pattern, path?, glob?, " ++
+                "regex?, extract?, multiline?, kinds?, context?, body?, binary?)",
             .{ks},
         ));
     }
@@ -16902,7 +16905,12 @@ fn exec_grep_normalized(
     const patterns_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
     const body_v = value.raw_get_str(&ev.o, fields_val.u.t, "body");
     var native_text: ?[]const u8 = null;
-    if (args.len > 1 or has_native_grep_options(ev, fields_val.u.t)) {
+    const is_binary = value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "binary"));
+    if (is_binary and value.truthy(body_v)) return eval.throw_at_caller(
+        ev,
+        "grep: binary=true gives a short excerpt for each match and takes no body. Remove body.",
+    );
+    if (!is_binary and (args.len > 1 or has_native_grep_options(ev, fields_val.u.t))) {
         const grep_fn = if (runner.helper_tools) |ht|
             value.raw_get_str(&ev.o, ht, "grep")
         else
@@ -17104,7 +17112,8 @@ fn execute_unified_grep(
                 .structured = false,
             });
         }
-        if (res.mode == .content) {
+        // A row of a binary file is an excerpt, not a line that an edit can name.
+        if (res.mode == .content and !req.binary) {
             try record_shown_from_text(
                 runner,
                 scratch_arena.allocator(),
@@ -17154,6 +17163,14 @@ fn grep_result_to_lua(
     try set_val(ev, out, "more", value.bool_value(res.rows_truncated));
     try set_val(ev, out, "total", value.int_value(@intCast(res.total)));
     try set_val(ev, out, "truncated", value.bool_value(res.rows_truncated));
+    if (res.skipped.total() > 0) {
+        const skipped = try value.new_table(&ev.o, ev.arena, 0, .object);
+        inline for (comptime std.enums.values(unified_grep.SkipReason)) |reason| {
+            const name = @tagName(reason);
+            try set_val(ev, skipped, name, value.int_value(@field(res.skipped, name)));
+        }
+        try set_val(ev, out, "skipped", value.table_value(skipped));
+    }
     try set_str(ev, out, "text", res.text);
     const totals_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_val(ev, totals_tbl, "rows", value.int_value(@intCast(res.total)));

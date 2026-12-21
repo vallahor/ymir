@@ -1153,6 +1153,10 @@ pub const Store = struct {
             value.raw_get_str(&ev.o, grep_val.u.t, "qid")
         else
             NIL;
+        const orig_skipped: Value = if (grep_val.kind == .table)
+            value.raw_get_str(&ev.o, grep_val.u.t, "skipped")
+        else
+            NIL;
         var post_truncated = false;
         for (target.post_steps) |step| {
             const before_len: i64 = if (cur.kind == .table) blk: {
@@ -1171,7 +1175,14 @@ pub const Store = struct {
             cur.kind == .table and !value.is_soft_error(&ev.o, cur))
         {
             const eff_more = if (post_truncated) value.bool_value(true) else orig_more;
-            cur = try wrap_rows_as_collection(ev, cur.u.t, orig_totals, eff_more, orig_qid);
+            cur = try wrap_rows_as_collection(
+                ev,
+                cur.u.t,
+                orig_totals,
+                eff_more,
+                orig_qid,
+                orig_skipped,
+            );
         }
         if (target.target_table == .none) {
             target.sink_result = cur;
@@ -2454,6 +2465,7 @@ fn wrap_rows_as_collection(
     orig_totals: Value,
     orig_more: Value,
     orig_qid: Value,
+    orig_skipped: Value,
 ) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     const n = value.raw_len(&ev.o, rows_tbl);
@@ -2541,6 +2553,15 @@ fn wrap_rows_as_collection(
             }
             w.writeByte('\n') catch return error.OutOfMemory;
         }
+    }
+    if (orig_skipped.kind == .table) {
+        try value.raw_set_str(&ev.o, ev.arena, out, "skipped", orig_skipped);
+        var skipped: unified_grep.SkipCounts = .{};
+        inline for (comptime std.enums.values(unified_grep.SkipReason)) |reason| {
+            const count = value.raw_get_str(&ev.o, orig_skipped.u.t, @tagName(reason));
+            if (count.kind == .int) @field(skipped, @tagName(reason)) = @intCast(count.u.i);
+        }
+        w.writeAll(try unified_grep.skip_note(ev.arena, skipped)) catch return error.OutOfMemory;
     }
     try value.raw_set_str(&ev.o, ev.arena, out, "text", try value.str_copy(&ev.o, ev.arena, txt.written()));
     ev.o.tables.items(.meta)[@backingInt(out)] = .text;

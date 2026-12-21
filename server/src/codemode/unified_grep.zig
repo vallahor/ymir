@@ -58,6 +58,25 @@ pub const PATHS_MAX: usize = 512;
 pub const FILE_BYTES_MAX: usize = 4 << 20;
 /// Maximum bytes probed for binary NUL detection.
 pub const BINARY_PROBE_BYTES: usize = 8192;
+/// Bytes a search of a binary or large file holds at a time.
+const BINARY_WINDOW_BYTES: usize = 1 << 20;
+/// Bytes that the next window searches again of a run longer than a window: a match that starts
+/// there and ends past the window.
+const BINARY_CARRY_BYTES: usize = BINARY_WINDOW_BYTES / 16;
+/// Bytes before and after a match that can decide it (`\b`, a lookbehind, a lookahead) when a
+/// run is searched in parts.
+const BINARY_CONTEXT_BYTES: usize = 4096;
+/// The smallest part of a run that one pass of the matcher reads.
+const BINARY_PART_BYTES_MIN: usize = 16 << 10;
+/// Most matches of one pass over a run; the next pass goes on after them. With every capture
+/// group they stay under `regex.INTS_MAX`.
+const BINARY_PASS_MATCHES: usize = 512;
+comptime {
+    assert(BINARY_PASS_MATCHES * 2 * 33 <= regex.INTS_MAX);
+    assert(BINARY_PART_BYTES_MIN > 2 * BINARY_CONTEXT_BYTES);
+}
+/// Most bytes of one match in a binary or large file that a row holds.
+const BINARY_MATCH_BYTES_MAX: usize = 4096;
 /// Maximum directories visited during a single walk.
 pub const WALK_DIRS_MAX: u32 = 16_384;
 /// Maximum candidate files visited during a single walk.
@@ -136,6 +155,7 @@ const RequestField = enum {
     extract,
     multiline,
     kinds,
+    binary,
     exclude,
     expect,
     always,
@@ -178,6 +198,10 @@ pub const GrepError = Allocator.Error || error{
     Canceled,
     Timeout,
     IoError,
+    /// The path is a file that the search leaves out: binary, or over FILE_BYTES_MAX.
+    SkippedFile,
+    /// The pattern needs too much work even on the smallest part of a long run of text.
+    RegexTooLarge,
 };
 
 /// Typed request for unified `grep{}` (content search, file finding and listing).
@@ -201,6 +225,8 @@ pub const GrepRequest = struct {
     extract: bool = false,
     multiline: ?bool = null,
     kinds: KindMask = .{},
+    /// Also search binary files and files over FILE_BYTES_MAX, one excerpt for each match.
+    binary: bool = false,
     exclude: []const []const u8 = &.{},
     /// Optional internal cap override (used by `group`/`agg`/Lua working set to scan past `MAX_RESULTS_CAP`).
     scan_max: ?u32 = null,
@@ -229,6 +255,8 @@ pub const GrepContext = struct {
     /// Per-file read check (policy rules, `.env*`, the sandbox hide list, the home secret
     /// floor); null: every candidate is read (policy and sandbox both off).
     allows_read: ?ReadGate = null,
+    /// Set by `execute` for its own scans.
+    skips: ?*SkipLog = null,
 };
 
 /// The read check of one absolute candidate path; false skips the file.
@@ -242,6 +270,71 @@ pub const ReadGate = struct {
 
     pub fn allows(gate: ReadGate, arena: Allocator, path: []const u8) Allocator.Error!bool {
         return gate.allows_fn(gate.context, arena, path);
+    }
+};
+
+/// Why a content search left out a file that it may read.
+pub const SkipReason = enum {
+    binary,
+    too_large,
+
+    pub fn label(reason: SkipReason) []const u8 {
+        comptime assert(FILE_BYTES_MAX == 4 << 20);
+        return switch (reason) {
+            .binary => "binary",
+            .too_large => "over 4 MiB",
+        };
+    }
+};
+
+/// The number of files a content search left out, for each reason.
+pub const SkipCounts = struct {
+    binary: u32 = 0,
+    too_large: u32 = 0,
+
+    pub fn total(counts: SkipCounts) u32 {
+        return counts.binary + counts.too_large;
+    }
+};
+
+/// The files one call left out, each once. The scan workers add to it at the same time. Only
+/// candidates that passed `allows_read` come here, so it names no denied file.
+const SkipLog = struct {
+    gpa: Allocator,
+    mutex: Io.Mutex = .init,
+    files: std.hash_map.String(SkipReason) = .empty,
+
+    fn deinit(log: *SkipLog) void {
+        log.files.deinit(log.gpa);
+    }
+
+    /// `path` must live as long as the log.
+    fn add(log: *SkipLog, io: Io, path: []const u8, reason: SkipReason) Allocator.Error!void {
+        log.mutex.lockUncancelable(io);
+        defer log.mutex.unlock(io);
+        try log.files.put(log.gpa, path, reason);
+    }
+
+    fn counts(log: *const SkipLog) SkipCounts {
+        var out: SkipCounts = .{};
+        var reasons = log.files.valueIterator();
+        while (reasons.next()) |reason| switch (reason.*) {
+            .binary => out.binary += 1,
+            .too_large => out.too_large += 1,
+        };
+        return out;
+    }
+
+    fn sorted_paths(log: *const SkipLog, arena: Allocator) Allocator.Error![]const []const u8 {
+        const out = try arena.alloc([]const u8, log.files.count());
+        var paths = log.files.keyIterator();
+        for (out) |*path| path.* = paths.next().?.*;
+        std.mem.sortUnstable([]const u8, out, {}, path_less);
+        return out;
+    }
+
+    fn path_less(_: void, a: []const u8, b: []const u8) bool {
+        return std.mem.order(u8, a, b) == .lt;
     }
 };
 
@@ -354,6 +447,8 @@ pub const GrepResult = struct {
     groups: []const PatternGroup = &.{},
     group_names: regex.GroupNames = @splat(null),
     has_named_groups: bool = false,
+    /// The files with no search: they may hold matches.
+    skipped: SkipCounts = .{},
     /// Registers `unique_paths` and summary text into `VirtualHandleStore` as `qid`.
     pub fn register_handle(
         self: *const GrepResult,
@@ -632,6 +727,10 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                 if (v != .bool) return fail_type(.multiline, .boolean);
                 req.multiline = v.bool;
             },
+            .binary => {
+                if (v != .bool) return fail_type(.binary, .boolean);
+                req.binary = v.bool;
+            },
             .kinds => {
                 var mask: KindMask = .{ .code = false, .comment = false, .string = false };
                 if (v == .string) {
@@ -767,7 +866,9 @@ const LastErrorDetail = struct {
 
     fn take(self: *LastErrorDetail, err: GrepError, target: []const u8) ?[]const u8 {
         if (!self.valid or self.err != err) return null;
-        if (err != error.InvalidRequest and err != error.InvalidRegex) {
+        if (err != error.InvalidRequest and err != error.InvalidRegex and
+            err != error.SkippedFile and err != error.RegexTooLarge)
+        {
             const tlen = @min(target.len, self.target_buf.len);
             if (self.target_len != tlen) return null;
             if (!std.mem.eql(u8, self.target_buf[0..tlen], target[0..tlen])) return null;
@@ -909,18 +1010,82 @@ pub fn format_error(
                 "Next step: verify permissions and retry on a narrower path=.",
             .{target_path},
         ),
+        error.SkippedFile => std.fmt.allocPrint(
+            arena,
+            "Error: grep{{}} did not search {s}: the file is {s}.\n" ++
+                "Next step: add binary=true to search it; each match gives a short excerpt.",
+            .{ target_path, last_error_detail.take(err, target_path) orelse "binary" },
+        ),
+        error.RegexTooLarge => std.fmt.allocPrint(
+            arena,
+            "Error: the pattern is too large to search the long text in {s}.\n" ++
+                "Next step: use a shorter pattern, or patterns={{...}} for the alternatives.",
+            .{last_error_detail.take(err, target_path) orelse target_path},
+        ),
         error.OutOfMemory => error.OutOfMemory,
     };
+}
+
+/// Refuses the options a search of binary files cannot obey: they need the lines of a text.
+fn check_binary_request(req: GrepRequest) GrepError!void {
+    const multiline = if (req.patterns.len > 0) for (req.patterns) |pattern| {
+        if (resolve_multiline(req, pattern)) break true;
+    } else false else if (req.pattern) |pattern| resolve_multiline(req, pattern) else false;
+    const other: RequestField = if (multiline)
+        .multiline
+    else if (req.lines != null)
+        .lines
+    else if (req.context > 0)
+        .context
+    else if (!req.kinds.is_all())
+        .kinds
+    else
+        return;
+    return fail_invalid(.{ .mutually_exclusive = .{ .a = .binary, .b = other } });
+}
+
+/// The file that the request names as its only path, when it is the only candidate.
+fn direct_file(req: GrepRequest, candidates: []const CandidateFile) ?[]const u8 {
+    const raw_path = if (req.paths.len == 1) req.paths[0] else req.path;
+    if (candidates.len != 1 or req.paths.len > 1) return null;
+    const path = candidates[0].rel_path;
+    return if (std.mem.eql(u8, path, normalize_base_path(raw_path))) path else null;
+}
+
+/// The line that counts the files a search left out.
+pub fn skip_note(arena: Allocator, skipped: SkipCounts) Allocator.Error![]const u8 {
+    assert(skipped.total() > 0);
+    const comma = if (skipped.binary > 0 and skipped.too_large > 0) ", " else "";
+    const binary = if (skipped.binary > 0)
+        try arena.print("{d} {s}", .{ skipped.binary, SkipReason.binary.label() })
+    else
+        "";
+    const too_large = if (skipped.too_large > 0)
+        try arena.print("{d} {s}", .{ skipped.too_large, SkipReason.too_large.label() })
+    else
+        "";
+    return std.mem.concat(arena, u8, &.{
+        "skipped: ",
+        binary,
+        comma,
+        too_large,
+        " (binary=true searches them)\n",
+    });
 }
 
 /// Executes a unified `grep{}` request over `ctx` using in-process search (zero subprocesses).
 pub fn execute(
     arena: Allocator,
-    ctx: *const GrepContext,
+    given_ctx: *const GrepContext,
     req: GrepRequest,
 ) GrepError!GrepResult {
-    assert(ctx.root_path.len > 0);
+    assert(given_ctx.root_path.len > 0);
     last_error_detail.clear();
+    var skips: SkipLog = .{ .gpa = given_ctx.scratch_gpa orelse arena };
+    defer skips.deinit();
+    var scan_ctx = given_ctx.*;
+    scan_ctx.skips = &skips;
+    const ctx: *const GrepContext = &scan_ctx;
     try check_limits(ctx);
     if (req.patterns.len > 0) {
         if (req.pattern) |p| if (p.len > 0) return fail_invalid(.{ .mutually_exclusive = .{
@@ -958,6 +1123,7 @@ pub fn execute(
     }
     const mode = req.resolve_mode();
     if (req.count and mode == .files) return fail_invalid(.count_without_pattern);
+    if (req.binary) try check_binary_request(req);
 
     var root_dir = Io.Dir.openDirAbsolute(ctx.io, ctx.root_path, .{}) catch {
         return error.IoError;
@@ -1061,6 +1227,20 @@ pub fn execute(
                     text_max_rows,
                     out_budget,
                 );
+                if (effective_req.binary) try add_binary_matches(
+                    arena,
+                    scratch_gpa,
+                    ctx,
+                    root_dir,
+                    pattern,
+                    matcher,
+                    ignore_case,
+                    &regex_cache,
+                    max_rows,
+                    text_max_rows,
+                    out_budget,
+                    &res,
+                );
                 if (effective_req.regex) {
                     const ic_flag: []const u8 = if (ignore_case) "i" else "";
                     if (regex.extract_group_names(
@@ -1078,7 +1258,7 @@ pub fn execute(
             .count => count: {
                 const pattern = effective_req.pattern.?;
                 const matcher = try matcher_of(arena, pattern, effective_req.regex);
-                break :count try run_count_mode(
+                var res = try run_count_mode(
                     arena,
                     scratch_gpa,
                     ctx,
@@ -1092,6 +1272,21 @@ pub fn execute(
                     text_max_rows,
                     out_budget,
                 );
+                if (effective_req.binary) try add_binary_matches(
+                    arena,
+                    scratch_gpa,
+                    ctx,
+                    root_dir,
+                    pattern,
+                    matcher,
+                    ignore_case,
+                    &regex_cache,
+                    max_rows,
+                    text_max_rows,
+                    out_budget,
+                    &res,
+                );
+                break :count res;
             },
         };
     };
@@ -1127,22 +1322,31 @@ pub fn execute(
         }
     }
     if (regex_fallback) {
-        if (result.total == 0) {
-            if (regex.pattern_mistake_hint(fallback_pattern)) |hint| {
-                result.text = try std.mem.concat(arena, u8, &.{
-                    "note: invalid regex, searched literally\nhint: ",
-                    hint,
-                    "; or pass regex=false with unescaped text\n",
-                    result.text,
-                });
-                return result;
-            }
-        }
-        result.text = try std.mem.concat(
+        const hint = if (result.total == 0) regex.pattern_mistake_hint(fallback_pattern) else null;
+        result.text = if (hint) |given| try std.mem.concat(arena, u8, &.{
+            "note: invalid regex, searched literally\nhint: ",
+            given,
+            "; or pass regex=false with unescaped text\n",
+            result.text,
+        }) else try std.mem.concat(
             arena,
             u8,
             &.{ "note: invalid regex, searched literally\n", result.text },
         );
+    }
+    const skipped = skips.counts();
+    if (skipped.total() > 0 and !effective_req.binary) {
+        if (direct_file(effective_req, candidates)) |path| {
+            const reason: SkipReason = if (skipped.binary > 0) .binary else .too_large;
+            last_error_detail.set(error.SkippedFile, path, reason.label());
+            return error.SkippedFile;
+        }
+        result.skipped = skipped;
+        result.text = try std.mem.concat(arena, u8, &.{
+            std.mem.trimEnd(u8, result.text, "\n"),
+            "\n",
+            try skip_note(arena, skipped),
+        });
     }
     return result;
 }
@@ -1261,7 +1465,7 @@ fn run_multi_pattern(
         sub_req.patterns = &.{};
         const matcher = try matcher_of(arena, pat, req.regex);
         const narrowed = try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ic);
-        const sub = switch (mode) {
+        var sub = switch (mode) {
             .content => try run_content_mode(
                 arena,
                 scratch_gpa,
@@ -1292,6 +1496,20 @@ fn run_multi_pattern(
             ),
             .files => unreachable,
         };
+        if (req.binary) try add_binary_matches(
+            arena,
+            scratch_gpa,
+            ctx,
+            root_dir,
+            pat,
+            matcher,
+            ic,
+            regex_cache,
+            max_rows,
+            text_max_rows,
+            per_budget,
+            &sub,
+        );
         const group_text = if (sub.total == 0)
             try std.fmt.allocPrint(
                 arena,
@@ -1773,7 +1991,7 @@ fn narrow_candidates(
     var text_files: std.hash_map.String(FffCopy) = .empty;
     try text_files.ensureTotalCapacity(arena, @intCast(indexed.len));
     for (indexed) |file| {
-        if (!file.is_binary) text_files.putAssumeCapacity(
+        if (!file.is_binary and file.size <= FILE_BYTES_MAX) text_files.putAssumeCapacity(
             file.relative_path,
             .{ .size = file.size, .modified_s = file.modified },
         );
@@ -2105,7 +2323,7 @@ fn scan_content_shard_inner(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
@@ -2460,7 +2678,7 @@ fn run_content_mode(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
@@ -2736,7 +2954,7 @@ fn scan_count_shard_inner(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
@@ -2941,7 +3159,7 @@ fn run_count_mode(
     for (candidates) |cand| {
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
@@ -3021,31 +3239,448 @@ fn run_count_mode(
     };
 }
 
-fn read_text(
+/// Opens the regular file at `rel_path` for a search; null when it does not open or the read
+/// gate closes it. The gate checks the path of the open file, not the name: the name can lead
+/// to another file than the one the gate saw, through a `..` behind a link or a link that
+/// changed since.
+fn open_allowed(
     arena: Allocator,
-    io: Io,
+    ctx: *const GrepContext,
     root_dir: Io.Dir,
     rel_path: []const u8,
-) (Allocator.Error || error{ Canceled, IoError })!?[]const u8 {
-    var file = confine.open_regular_path(io, root_dir, rel_path) catch |err| switch (err) {
+) (Allocator.Error || error{Canceled})!?Io.File {
+    const file = confine.open_regular_path(ctx.io, root_dir, rel_path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return null,
     };
+    var allowed = false;
+    defer if (!allowed) file.close(ctx.io);
+    const gate = ctx.allows_read orelse {
+        allowed = true;
+        return file;
+    };
+    var real_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const real_len = file.realPath(ctx.io, &real_buffer) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    const real = real_buffer[0..real_len];
+    // The gate passed this very path when it filtered the candidates.
+    allowed = is_joined_path(real, ctx.root_path, rel_path) or try gate.allows(arena, real);
+    return if (allowed) file else null;
+}
+
+/// Whether `path` is `root` and `rel_path` with one separator between them.
+fn is_joined_path(path: []const u8, root: []const u8, rel_path: []const u8) bool {
+    return path.len == root.len + 1 + rel_path.len and
+        std.mem.startsWith(u8, path, root) and
+        std.fs.path.isSep(path[root.len]) and
+        std.mem.endsWith(u8, path, rel_path);
+}
+
+/// The text of the file at `rel_path`, or null when the search leaves it out. A binary file and
+/// a file over FILE_BYTES_MAX go to `ctx.skips` with the reason.
+fn read_text(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    rel_path: []const u8,
+) (Allocator.Error || error{ Canceled, IoError })!?[]const u8 {
+    const io = ctx.io;
+    var file = try open_allowed(arena, ctx, root_dir, rel_path) orelse return null;
     defer file.close(io);
 
     const st = file.stat(io) catch return null;
-    if (st.size > FILE_BYTES_MAX) return null;
+    if (st.size > FILE_BYTES_MAX) return skip_file(ctx, rel_path, .too_large);
 
     var reader_buf: [8192]u8 = undefined;
     var reader = file.reader(io, &reader_buf);
     const bytes = reader.interface.allocRemaining(arena, .limited(FILE_BYTES_MAX)) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return skip_file(ctx, rel_path, .too_large),
             else => return null,
         };
     const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
-    if (std.mem.findScalar(u8, probe, 0) != null) return null;
+    if (std.mem.findScalar(u8, probe, 0) != null) return skip_file(ctx, rel_path, .binary);
     return bytes;
+}
+
+fn skip_file(
+    ctx: *const GrepContext,
+    path: []const u8,
+    reason: SkipReason,
+) Allocator.Error!?[]const u8 {
+    if (ctx.skips) |skips| try skips.add(ctx.io, path, reason);
+    return null;
+}
+
+/// Adds to `result` the matches in the files the text scan left out, one row for each match,
+/// and renders the text again.
+fn add_binary_matches(
+    arena: Allocator,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    pattern: []const u8,
+    matcher: Matcher,
+    ignore_case: bool,
+    regex_cache: *regex.Cache,
+    max_rows: u32,
+    text_max_rows: u32,
+    out_budget: usize,
+    result: *GrepResult,
+) GrepError!void {
+    const files = try ctx.skips.?.sorted_paths(arena);
+    if (files.len == 0) return;
+    const window = try scratch_gpa.alloc(u8, BINARY_WINDOW_BYTES);
+    defer scratch_gpa.free(window);
+    var match_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer match_arena_state.deinit();
+
+    var content: std.ArrayList(ContentRow) = .empty;
+    var counts: std.ArrayList(CountRow) = .empty;
+    switch (result.rows) {
+        .content => |items| try content.appendSlice(arena, items),
+        .count => |items| try counts.appendSlice(arena, items),
+        .files => unreachable,
+    }
+    var unique: std.ArrayList([]const u8) = .empty;
+    try unique.appendSlice(arena, result.unique_paths);
+    var dropped = result.rows_truncated;
+    for (files) |path| {
+        var scan: BinaryScan = .{
+            .arena = arena,
+            .match_arena = &match_arena_state,
+            .path = path,
+            .matcher = matcher,
+            .ignore_case = ignore_case,
+            .regex_cache = regex_cache,
+            .rows = if (result.mode == .content) &content else null,
+            .max_rows = max_rows,
+        };
+        try scan.run(ctx, root_dir, window);
+        if (scan.hits == 0) continue;
+        result.total +|= scan.hits;
+        try unique.append(arena, path);
+        if (result.mode == .count) {
+            if (counts.items.len < max_rows) {
+                try counts.append(arena, .{ .path = path, .count = scan.hits });
+            } else dropped = true;
+        }
+    }
+    result.unique_paths = unique.items;
+    result.truncated = false;
+    switch (result.mode) {
+        .content => {
+            result.rows = .{ .content = content.items };
+            result.rows_truncated = dropped or content.items.len < result.total;
+            result.text = try format_content_text(
+                arena,
+                pattern,
+                content.items[0..@min(content.items.len, @as(usize, text_max_rows))],
+                result.total,
+                unique.items.len,
+                0,
+                out_budget,
+                &result.truncated,
+            );
+        },
+        .count => {
+            result.rows = .{ .count = counts.items };
+            result.rows_truncated = dropped;
+            result.text = try format_count_text(
+                arena,
+                counts.items[0..@min(counts.items.len, @as(usize, text_max_rows))],
+                result.total,
+                unique.items.len,
+                out_budget,
+                &result.truncated,
+            );
+        },
+        .files => unreachable,
+    }
+    result.truncated = result.truncated or result.rows_truncated;
+}
+
+/// The search of one binary or large file, a window at a time. The unit of a match is a run of
+/// valid UTF-8 with no control byte, as `strings` shows it.
+const BinaryScan = struct {
+    arena: Allocator,
+    /// Holds the matches of one run; reset after each run.
+    match_arena: *std.heap.ArenaAllocator,
+    path: []const u8,
+    matcher: Matcher,
+    ignore_case: bool,
+    regex_cache: *regex.Cache,
+    /// Null counts only.
+    rows: ?*std.ArrayList(ContentRow),
+    max_rows: u32,
+    hits: u32 = 0,
+    /// The line of window byte `line_at`: one more than the newlines before it.
+    line: u32 = 1,
+    line_at: usize = 0,
+    /// Most bytes of a run that one pass of the matcher reads. A pattern too large for a pass
+    /// halves it.
+    part_max: usize = BINARY_WINDOW_BYTES,
+    /// The last match reached the end of its part: a match that goes on there is the same one.
+    filled: bool = false,
+
+    /// Where the search goes on: the next window starts at `keep`, and its matches at `from`.
+    /// The bytes between are the context of `\b` and of a lookbehind.
+    const Resume = struct { keep: usize, from: usize };
+
+    fn run(
+        scan: *BinaryScan,
+        ctx: *const GrepContext,
+        root_dir: Io.Dir,
+        window: []u8,
+    ) GrepError!void {
+        assert(window.len > 2 * BINARY_CARRY_BYTES);
+        // A file that closed or went away since the text scan is left out, as there.
+        var file = try open_allowed(
+            scan.match_arena.allocator(),
+            ctx,
+            root_dir,
+            scan.path,
+        ) orelse return;
+        defer file.close(ctx.io);
+        var reader_buf: [8192]u8 = undefined;
+        var reader = file.reader(ctx.io, &reader_buf);
+        var held: usize = 0;
+        var from: usize = 0;
+        while (true) {
+            try check_limits(ctx);
+            const got = reader.interface.readSliceShort(window[held..]) catch {
+                if (reader.err) |err| if (err == error.Canceled) return error.Canceled;
+                return error.IoError;
+            };
+            const bytes = window[0 .. held + got];
+            const at_end = bytes.len < window.len;
+            const next = try scan.scan_window(ctx, bytes, from, at_end);
+            if (at_end) return;
+            assert(next.keep <= next.from);
+            assert(next.keep > 0 or next.from > from);
+            scan.count_lines(bytes, next.keep);
+            scan.line_at -= next.keep;
+            from = next.from - next.keep;
+            held = bytes.len - next.keep;
+            std.mem.copyForwards(u8, window[0..held], bytes[next.keep..]);
+        }
+    }
+
+    /// Finds the matches that start at or after `from`. A run that the end of the window cuts
+    /// goes to the next window; only a run longer than a window is searched in parts.
+    fn scan_window(
+        scan: *BinaryScan,
+        ctx: *const GrepContext,
+        bytes: []const u8,
+        from: usize,
+        at_end: bool,
+    ) GrepError!Resume {
+        if (!scan.matcher.may_match(bytes, scan.ignore_case)) {
+            scan.filled = false;
+            const tail = tail_start(bytes);
+            if (at_end or tail > from) return .{ .keep = tail, .from = tail };
+            const carry = align_start(bytes, bytes.len - BINARY_CARRY_BYTES, bytes.len);
+            return resume_in_run(bytes, tail, @max(from, carry));
+        }
+        var pos: usize = 0;
+        while (next_text_run(bytes, pos)) |text_run| {
+            pos = text_run.end;
+            // The end can also cut a character of up to 4 bytes.
+            const cut = !at_end and text_run.end + 4 > bytes.len;
+            if (cut and text_run.start > from) {
+                return .{ .keep = text_run.start, .from = text_run.start };
+            }
+            const first = @max(text_run.start, from);
+            const next = try scan.scan_run(ctx, bytes, text_run, first, cut);
+            if (cut) return resume_in_run(bytes, text_run.start, next);
+        }
+        const tail = bytes.len - @min(bytes.len, 3);
+        return .{ .keep = tail, .from = tail };
+    }
+
+    fn resume_in_run(bytes: []const u8, run_start: usize, from: usize) Resume {
+        const keep = @max(run_start, from -| BINARY_CONTEXT_BYTES);
+        return .{ .keep = align_start(bytes, keep, from), .from = from };
+    }
+
+    /// Adds the matches of the run from `first` on. Gives the end of the run, or for a run that
+    /// the window cuts (`cut`) where the next window must search on.
+    fn scan_run(
+        scan: *BinaryScan,
+        ctx: *const GrepContext,
+        bytes: []const u8,
+        text_run: TextRun,
+        first: usize,
+        cut: bool,
+    ) GrepError!usize {
+        const run_bytes = bytes[0..text_run.end];
+        var from = first;
+        while (from < text_run.end) {
+            try check_limits(ctx);
+            defer _ = scan.match_arena.reset(.retain_capacity);
+            const part_end = align_end(run_bytes, @min(run_bytes.len, from + scan.part_max), from);
+            const last = part_end == text_run.end and !cut;
+            var matches: std.ArrayList(LineMatch) = .empty;
+            match_from(
+                scan.match_arena.allocator(),
+                bytes[text_run.start..part_end],
+                from - text_run.start,
+                scan.matcher,
+                scan.ignore_case,
+                scan.regex_cache,
+                BINARY_PASS_MATCHES,
+                &matches,
+            ) catch |err| switch (err) {
+                error.MatchLimit => {
+                    if (scan.part_max <= BINARY_PART_BYTES_MIN) {
+                        last_error_detail.set(error.RegexTooLarge, scan.path, scan.path);
+                        return error.RegexTooLarge;
+                    }
+                    scan.part_max /= 2;
+                    continue;
+                },
+                else => |other| return other,
+            };
+            const goes_on = scan.filled;
+            scan.filled = false;
+            var next = from;
+            const unsettled: ?usize = for (matches.items) |found| {
+                const start = text_run.start + found.col - 1;
+                const end = start + found.match.len;
+                // More text can change a match near the end of a part: the next part finds it.
+                if (!last and start > from and end + BINARY_CONTEXT_BYTES > part_end) break start;
+                next = end;
+                if (found.match.len == 0) continue;
+                if (!last and end == part_end) scan.filled = true;
+                if (!(goes_on and start == from)) try scan.add(bytes, text_run, start, found);
+            } else null;
+            if (unsettled) |start| {
+                next = start;
+            } else if (matches.items.len == BINARY_PASS_MATCHES) {
+                assert(next > from);
+                from = next;
+                continue;
+            } else {
+                if (last) return text_run.end;
+                const carry = align_start(run_bytes, part_end -| scan.part_max / 16, part_end);
+                next = @max(next, carry);
+            }
+            if (part_end == text_run.end) return next;
+            assert(next > from);
+            from = next;
+        }
+        return from;
+    }
+
+    fn add(
+        scan: *BinaryScan,
+        bytes: []const u8,
+        text_run: TextRun,
+        start: usize,
+        found: LineMatch,
+    ) GrepError!void {
+        scan.hits +|= 1;
+        const rows = scan.rows orelse return;
+        if (rows.items.len >= scan.max_rows) return;
+        scan.count_lines(bytes, start);
+        const match = clip_match(found.match);
+        const spare = LINE_PREVIEW_BYTES_MAX -| match.len;
+        const left = align_start(bytes, @max(text_run.start, start -| spare / 2), start);
+        const match_end = start + match.len;
+        const run_bytes = bytes[0..text_run.end];
+        const wanted = @min(text_run.end, match_end + spare / 2);
+        const right = align_end(run_bytes, wanted, match_end);
+        const text = try scan.arena.dupe(u8, bytes[left..right]);
+        const captures = try scan.arena.alloc(?[]const u8, found.captures.len);
+        for (found.captures, captures) |capture, *out| {
+            const given = clip_match(capture orelse {
+                out.* = null;
+                continue;
+            });
+            // A capture inside the excerpt shares its bytes.
+            const given_at = @intFromPtr(given.ptr) - @intFromPtr(bytes.ptr);
+            out.* = if (given_at >= left and given_at + given.len <= right)
+                text[given_at - left ..][0..given.len]
+            else
+                try scan.arena.dupe(u8, given);
+        }
+        const at = start - left;
+        try rows.append(scan.arena, .{
+            .path = scan.path,
+            .line = scan.line,
+            .col = @intCast(at + 1),
+            .text = text,
+            .match = text[at..][0..match.len],
+            .captures = captures,
+            .role = .ref,
+        });
+    }
+
+    fn count_lines(scan: *BinaryScan, bytes: []const u8, to: usize) void {
+        if (to <= scan.line_at) return;
+        scan.line +|= @intCast(std.mem.countScalar(u8, bytes[scan.line_at..to], '\n'));
+        scan.line_at = to;
+    }
+};
+
+/// A run of text in a window: `end` is past its last byte.
+const TextRun = struct { start: usize, end: usize };
+
+/// The first run of valid UTF-8 with no control byte but tab, at or after `from`.
+fn next_text_run(bytes: []const u8, from: usize) ?TextRun {
+    var pos = from;
+    while (pos < bytes.len and text_step(bytes, pos) == 0) pos += 1;
+    if (pos == bytes.len) return null;
+    const start = pos;
+    while (pos < bytes.len) {
+        const step = text_step(bytes, pos);
+        if (step == 0) break;
+        pos += step;
+    }
+    return .{ .start = start, .end = pos };
+}
+
+/// The bytes of the text character at `pos`; 0 for a control byte or a byte that is not UTF-8.
+fn text_step(bytes: []const u8, pos: usize) usize {
+    const byte = bytes[pos];
+    if (byte < 0x80) return if (is_control(byte)) 0 else 1;
+    const len = std.unicode.utf8ByteSequenceLength(byte) catch return 0;
+    if (pos + len > bytes.len) return 0;
+    return if (std.unicode.utf8ValidateSlice(bytes[pos..][0..len])) len else 0;
+}
+
+fn is_control(byte: u8) bool {
+    return (byte < 0x20 and byte != '\t') or byte == 0x7f;
+}
+
+/// Where the text that the end of `bytes` may cut starts: past the last control byte.
+fn tail_start(bytes: []const u8) usize {
+    var pos = bytes.len;
+    while (pos > 0 and !is_control(bytes[pos - 1])) pos -= 1;
+    return pos;
+}
+
+/// `pos` moved forward, at most to `max`, off the middle of a UTF-8 character.
+fn align_start(bytes: []const u8, pos: usize, max: usize) usize {
+    var at = pos;
+    while (at < max and at - pos < 3 and bytes[at] & 0xC0 == 0x80) at += 1;
+    return at;
+}
+
+/// `pos` moved back, at most to `min`, off the middle of a UTF-8 character.
+fn align_end(bytes: []const u8, pos: usize, min: usize) usize {
+    var at = pos;
+    while (at > min and at < bytes.len and bytes[at] & 0xC0 == 0x80) at -= 1;
+    return at;
+}
+
+/// The first BINARY_MATCH_BYTES_MAX bytes of a match, at a character boundary.
+fn clip_match(match: []const u8) []const u8 {
+    if (match.len <= BINARY_MATCH_BYTES_MAX) return match;
+    return match[0..align_end(match, BINARY_MATCH_BYTES_MAX, 0)];
 }
 
 /// The most alternatives a regex may have to match as literals.
@@ -3750,37 +4385,56 @@ fn match_line_rich(
     all_matches: bool,
     out: *std.ArrayList(LineMatch),
 ) GrepError!void {
+    const matches_max: usize = if (all_matches) LINE_MATCHES_MAX else 1;
+    match_from(arena, line_text, 0, matcher, ignore_case, cache, matches_max, out) catch |err|
+        switch (err) {
+            error.MatchLimit => return,
+            else => |other| return other,
+        };
+}
+
+/// Adds the matches of `matcher` that start at or after `from`; the text before is context for
+/// `\b` and a lookbehind. MatchLimit: the regex engine stopped at one of its limits.
+fn match_from(
+    arena: Allocator,
+    line_text: []const u8,
+    from: usize,
+    matcher: Matcher,
+    ignore_case: bool,
+    cache: *regex.Cache,
+    matches_max: usize,
+    out: *std.ArrayList(LineMatch),
+) (GrepError || error{MatchLimit})!void {
+    assert(from <= line_text.len);
     const pattern: []const u8 = switch (matcher) {
         .literal => |literal| {
-            var pos: usize = 0;
-            while (pos <= line_text.len and out.items.len < LINE_MATCHES_MAX) {
+            var pos: usize = from;
+            while (pos <= line_text.len and out.items.len < matches_max) {
                 const rel = find_literal(line_text[pos..], literal, ignore_case) orelse break;
                 const at = pos + rel;
                 try out.append(arena, .{
                     .col = @intCast(at + 1),
                     .match = line_text[at .. at + literal.len],
                 });
-                if (!all_matches) break;
                 pos = at + @max(literal.len, 1);
             }
             return;
         },
         .word => |literal| {
-            var pos: usize = 0;
-            while (pos <= line_text.len and out.items.len < LINE_MATCHES_MAX) {
+            var pos: usize = from;
+            while (pos <= line_text.len and out.items.len < matches_max) {
                 const at = find_word(line_text, pos, literal, ignore_case) orelse break;
                 try out.append(arena, .{
                     .col = @intCast(at + 1),
                     .match = line_text[at .. at + literal.len],
                 });
-                if (!all_matches) break;
                 pos = at + @max(literal.len, 1);
             }
             return;
         },
         .literals => |literals| {
-            var pos: usize = 0;
-            while (pos <= line_text.len and out.items.len < LINE_MATCHES_MAX) {
+            var pos: usize = from;
+            while (pos <= line_text.len and out.items.len < matches_max) {
                 var best: ?usize = null;
                 var best_len: usize = 0;
                 for (literals) |literal| {
@@ -3797,7 +4451,6 @@ fn match_line_rich(
                     .col = @intCast(at + 1),
                     .match = line_text[at .. at + best_len],
                 });
-                if (!all_matches) break;
                 pos = at + @max(best_len, 1);
             }
             return;
@@ -3813,14 +4466,13 @@ fn match_line_rich(
     };
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
-    const max_m: usize = if (all_matches) LINE_MATCHES_MAX else 1;
     const groups = regex.exec_cached_options(
         arena,
         line_text,
         pattern,
         if (ignore_case) "i" else "",
-        0,
-        max_m,
+        @intCast(from),
+        matches_max,
         &offsets,
         false,
         regex.INTS_MAX,
@@ -3837,7 +4489,7 @@ fn match_line_rich(
         error.ProgramTooBig,
         error.BadRegex,
         => return error.InvalidRegex,
-        else => return,
+        else => return error.MatchLimit,
     };
     if (groups == 0 or offsets.items.len < 2 * groups) return;
     const stride = 2 * groups;
@@ -3928,7 +4580,7 @@ fn run_multiline_mode(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
@@ -5139,6 +5791,257 @@ test "unified_grep: the read gate hides denied folders, .env and hide trees from
     );
     try testing.expectEqual(@as(u32, 0), env.total);
 }
+
+test "unified_grep: a skipped file is an error by itself and a count in a folder" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.write("src/a.txt", "needle\n");
+    try fixture.write("src/app.bin", "\x00\x01needle\x00");
+    const large = try arena.alloc(u8, FILE_BYTES_MAX + 1);
+    @memset(large, '\n');
+    @memcpy(large[large.len - 6 ..], "needle");
+    try fixture.write("src/large.txt", large);
+    const ctx = fixture.ctx();
+
+    const Direct = struct { path: []const u8, reason: []const u8 };
+    for ([_]Direct{
+        .{ .path = "src/app.bin", .reason = "binary" },
+        .{ .path = "src/large.txt", .reason = "over 4 MiB" },
+    }) |case| {
+        const request: GrepRequest = .{ .pattern = "needle", .path = case.path };
+        try testing.expectError(error.SkippedFile, execute(arena, &ctx, request));
+        const shown = try format_error(arena, error.SkippedFile, case.path);
+        try testing.expect(std.mem.find(u8, shown, case.path) != null);
+        try testing.expect(std.mem.find(u8, shown, case.reason) != null);
+        try testing.expect(std.mem.find(u8, shown, "binary=true") != null);
+    }
+
+    for ([_][]const u8{
+        "{\"pattern\":\"needle\"}",
+        "{\"pattern\":\"needle\",\"count\":true}",
+        "{\"patterns\":[\"needle\",\"other\"]}",
+        "{\"pattern\":\"needle\",\"multiline\":true}",
+    }) |json| {
+        const found = try execute(arena, &ctx, try parse_request_json(arena, json));
+        try testing.expectEqual(@as(u32, 1), found.total);
+        try testing.expectEqual(@as(u32, 1), found.skipped.binary);
+        try testing.expectEqual(@as(u32, 1), found.skipped.too_large);
+        try testing.expect(std.mem.endsWith(
+            u8,
+            found.text,
+            "\nskipped: 1 binary, 1 over 4 MiB (binary=true searches them)\n",
+        ));
+    }
+    const text_only = try execute(arena, &ctx, .{ .pattern = "needle", .path = "src/a.txt" });
+    try testing.expect(std.mem.find(u8, text_only.text, "skipped") == null);
+}
+
+test "unified_grep: binary=true gives an excerpt for each match of binary and large files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.write("a.txt", "needle-1 text\n");
+    try fixture.write("app.bin", "\x00\n\x02caf\xc3\xa9 needle-2 needle-3\xff\xfe\x00tail");
+    const ctx = fixture.ctx();
+
+    const found = try execute(arena, &ctx, .{ .pattern = "needle-(\\d)", .binary = true });
+    const rows = found.rows.content;
+    try testing.expectEqual(@as(u32, 3), found.total);
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expectEqual(@as(u32, 0), found.skipped.total());
+    try testing.expectEqualStrings("a.txt", rows[0].path);
+    for (rows[1..], [_][]const u8{ "needle-2", "needle-3" }) |row, match| {
+        try testing.expectEqualStrings("app.bin", row.path);
+        try testing.expectEqual(@as(u32, 2), row.line);
+        try testing.expectEqualStrings("caf\xc3\xa9 needle-2 needle-3", row.text);
+        try testing.expectEqualStrings(match, row.match);
+        try testing.expectEqualStrings(match, row.text[row.col - 1 ..][0..match.len]);
+        try testing.expectEqualStrings(match[7..], row.captures[0].?);
+    }
+    try testing.expect(std.mem.find(u8, found.text, "app.bin") != null);
+
+    const counted = try execute(arena, &ctx, .{
+        .pattern = "needle",
+        .count = true,
+        .binary = true,
+        .path = "app.bin",
+    });
+    try testing.expectEqual(@as(u32, 2), counted.total);
+    const several = try execute(
+        arena,
+        &ctx,
+        try parse_request_json(arena, "{\"patterns\":[\"needle-2\",\"tail\"],\"binary\":true}"),
+    );
+    try testing.expectEqual(@as(u32, 2), several.total);
+
+    for ([_][]const u8{
+        "{\"pattern\":\"x\",\"binary\":true,\"context\":1}",
+        "{\"pattern\":\"x\",\"binary\":true,\"multiline\":true}",
+        "{\"pattern\":\"x\",\"binary\":true,\"kinds\":[\"code\"]}",
+    }) |json| {
+        const request = try parse_request_json(arena, json);
+        try testing.expectError(error.InvalidRequest, execute(arena, &ctx, request));
+    }
+}
+
+test "unified_grep: binary=true finds each match once across windows and in long runs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const ctx = fixture.ctx();
+    const window = BINARY_WINDOW_BYTES;
+    // Around each cut: the end of the window, and the carry a window reads again.
+    const places = [_]usize{
+        10,
+        window - BINARY_CARRY_BYTES - 5,
+        window - BINARY_CARRY_BYTES + 5,
+        window - 5,
+        window + 5,
+        2 * window - BINARY_CARRY_BYTES - 5,
+        3 * window,
+    };
+    // A file of short runs, then a file that is one run longer than a window.
+    for ([_]u8{ 0, 'x' }) |filler| {
+        const bytes = try arena.alloc(u8, 3 * window + 100);
+        @memset(bytes, filler);
+        bytes[0] = 0;
+        for (places) |at| @memcpy(bytes[at..][0..9], "needle-77");
+        try fixture.write("app.bin", bytes);
+        for ([_][]const u8{ "needle-77", "ne+dle-[0-9]{2}" }) |pattern| {
+            const found = try execute(arena, &ctx, .{
+                .pattern = pattern,
+                .path = "app.bin",
+                .binary = true,
+            });
+            try testing.expectEqual(@as(u32, places.len), found.total);
+            for (found.rows.content) |row| {
+                try testing.expectEqualStrings("needle-77", row.match);
+                try testing.expect(row.text.len <= LINE_PREVIEW_BYTES_MAX);
+            }
+        }
+    }
+    // A match keeps its context and its length across the cuts.
+    const Cut = struct { filler: u8, at: usize, put: []const u8, pattern: []const u8, total: u32 };
+    const long_run = try arena.alloc(u8, 70_000);
+    @memset(long_run, 'q');
+    const k_run: [60]u8 = @splat('k');
+    for ([_]Cut{
+        .{ .filler = 'x', .at = window - 3, .put = "foobar", .pattern = "(?<=foo)bar", .total = 1 },
+        .{ .filler = 'x', .at = window - 3, .put = "foobar", .pattern = "\\bbar", .total = 0 },
+        .{ .filler = 'x', .at = window - 3, .put = "foo bar", .pattern = "\\bbar", .total = 1 },
+        .{ .filler = 'x', .at = window - 3, .put = "foobar", .pattern = "foo(?!bar)", .total = 0 },
+        .{ .filler = 'x', .at = 10, .put = "", .pattern = "x+", .total = 1 },
+        .{ .filler = 0, .at = window - 1000, .put = long_run, .pattern = "q+", .total = 1 },
+        // Too large for one pass over a window: the parts get smaller.
+        .{ .filler = 'x', .at = window - 3, .put = &k_run, .pattern = "k{60}", .total = 1 },
+    }) |case| {
+        errdefer std.debug.print("pattern: {s}\n", .{case.pattern});
+        const bytes = try arena.alloc(u8, 2 * window + 100);
+        @memset(bytes, case.filler);
+        bytes[0] = 0;
+        @memcpy(bytes[case.at..][0..case.put.len], case.put);
+        try fixture.write("app.bin", bytes);
+        const found = try execute(arena, &ctx, .{
+            .pattern = case.pattern,
+            .path = "app.bin",
+            .binary = true,
+        });
+        try testing.expectEqual(case.total, found.total);
+    }
+    const foos = try arena.alloc(u8, 1 + 4 * 1023 + 6);
+    foos[0] = 0;
+    for (0..1023) |n| @memcpy(foos[1 + 4 * n ..][0..4], "foo ");
+    @memcpy(foos[foos.len - 6 ..], "foofoo");
+    try fixture.write("app.bin", foos);
+    const words = try execute(arena, &ctx, .{
+        .pattern = "\\bfoo",
+        .path = "app.bin",
+        .binary = true,
+    });
+    try testing.expectEqual(@as(u32, 1024), words.total);
+    // More matches in one run than one pass of the line search returns.
+    const dense = try arena.alloc(u8, 1 + 3 * (2 * LINE_MATCHES_MAX + 1));
+    dense[0] = 0;
+    for (0..(dense.len - 1) / 3) |n| @memcpy(dense[1 + 3 * n ..][0..3], "ab.");
+    try fixture.write("app.bin", dense);
+    const found = try execute(arena, &ctx, .{ .pattern = "ab", .path = "app.bin", .binary = true });
+    try testing.expectEqual(@as(u32, 2 * LINE_MATCHES_MAX + 1), found.total);
+}
+
+test "unified_grep: skip counts, errors and binary=true show no denied, hidden or secret file" {
+    const capability = @import("capability.zig");
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const closed = [_][]const u8{
+        "secrets/key.bin",
+        "private/note.bin",
+        "Library/Keychains/login.keychain-db",
+        "Library/Application Support/Google/Chrome/Default/Login Data",
+        ".config/chromium/Default/Cookies",
+    };
+    for (closed) |path| try fixture.write(path, "\x00TOKEN=1\x00");
+    try fixture.write("src/app.bin", "\x00TOKEN=2\x00");
+    try fixture.tmp.dir.symLink(io, "../Library/Keychains/login.keychain-db", "src/link.bin", .{});
+
+    const DenyDirs = struct {
+        fn allows(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error!bool {
+            return std.mem.find(u8, path, "/secrets/") == null;
+        }
+    };
+    const Gate = struct {
+        fn allows(
+            context: *const anyopaque,
+            scratch: Allocator,
+            path: []const u8,
+        ) Allocator.Error!bool {
+            const read_filter: *const capability.ReadFilter = @ptrCast(@alignCast(context));
+            return read_filter.allows(scratch, path);
+        }
+    };
+    var deny_context: u8 = 0;
+    const hide_tree = try std.fs.path.join(arena, &.{ fixture.root_path, "private" });
+    const filter: capability.ReadFilter = try .init(arena, .{
+        .cwd = fixture.root_path,
+        .home = fixture.root_path,
+        .io = io,
+        .sandbox = .{ .hide = &.{.{ .path = hide_tree, .tree = true }} },
+        .on = true,
+    }, .{ .context = &deny_context, .allows_fn = DenyDirs.allows });
+    var gated = fixture.ctx();
+    gated.allows_read = .{ .context = &filter, .allows_fn = Gate.allows };
+
+    const folder = try execute(arena, &gated, .{ .pattern = "TOKEN" });
+    try testing.expectEqual(SkipCounts{ .binary = 1 }, folder.skipped);
+    const searched = try execute(arena, &gated, .{ .pattern = "TOKEN", .binary = true });
+    try testing.expectEqual(@as(u32, 1), searched.total);
+    try testing.expectEqualStrings("src/app.bin", searched.unique_paths[0]);
+    // A closed file by its own path answers as an empty search, not as a skipped file.
+    for (closed ++ [_][]const u8{"src/link.bin"}) |path| for ([_]bool{ false, true }) |binary| {
+        const direct = try execute(
+            arena,
+            &gated,
+            .{ .pattern = "TOKEN", .path = path, .binary = binary },
+        );
+        try testing.expectEqual(@as(u32, 0), direct.total);
+        try testing.expectEqual(@as(u32, 0), direct.skipped.total());
+        try testing.expect(std.mem.find(u8, direct.text, "skipped") == null);
+    };
+}
 test "unified_grep: the read gate skips links to .env or a hidden tree and `..` to a denied path" {
     const capability = @import("capability.zig");
     const io = testing.io;
@@ -5153,6 +6056,9 @@ test "unified_grep: the read gate skips links to .env or a hidden tree and `..` 
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.txt", .data = "TOKEN=4\n" });
     try tmp.dir.symLink(io, ".env", "innocent.txt", .{});
     try tmp.dir.symLink(io, "private", "view", .{ .is_directory = true });
+    // `src/deep/../key.txt` is `src/key.txt` by name, and `secrets/key.txt` by the link.
+    try tmp.dir.createDirPath(io, "secrets/sub");
+    try tmp.dir.symLink(io, "../secrets/sub", "src/deep", .{ .is_directory = true });
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -5197,7 +6103,10 @@ test "unified_grep: the read gate skips links to .env or a hidden tree and `..` 
     try testing.expectEqual(@as(usize, 1), kept.unique_paths.len);
     try testing.expectEqualStrings("src/a.txt", kept.unique_paths[0]);
     // A direct path through a link or a `..` finds nothing either.
-    const direct = [_][]const u8{ "innocent.txt", "view/note.txt", "src/../secrets/key.txt" };
+    const direct = [_][]const u8{
+        "innocent.txt",        "view/note.txt", "src/../secrets/key.txt",
+        "src/deep/../key.txt", "src/deep/..",
+    };
     for (direct) |path| {
         errdefer std.debug.print("found through: {s}\n", .{path});
         const json = try std.json.Stringify.valueAlloc(
@@ -5207,6 +6116,59 @@ test "unified_grep: the read gate skips links to .env or a hidden tree and `..` 
         );
         const res = try execute(arena, &gated, try parse_request_json(arena, json));
         try testing.expectEqual(@as(u32, 0), res.total);
+    }
+}
+
+test "unified_grep: a file that turns into a link after the read gate stays closed" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.write("secrets/key.txt", "TOKEN=1\n");
+    try fixture.write("secrets/key.bin", "\x00TOKEN=2\x00");
+    // The gate passes the file by its name, and then the file changes.
+    const Swap = struct {
+        dir: Io.Dir,
+        target: []const u8,
+        fn allows(
+            context: *const anyopaque,
+            _: Allocator,
+            path: []const u8,
+        ) Allocator.Error!bool {
+            const swap: *const @This() = @ptrCast(@alignCast(context));
+            if (std.mem.endsWith(u8, path, "/open.bin")) {
+                swap.dir.deleteFile(testing.io, "open.bin") catch return false;
+                swap.dir.symLink(testing.io, swap.target, "open.bin", .{}) catch return false;
+            }
+            return std.mem.find(u8, path, "/secrets/") == null;
+        }
+    };
+    var root = try Io.Dir.cwd().openDir(io, fixture.root_path, .{});
+    defer root.close(io);
+    for ([_][]const u8{ "secrets/key.txt", "secrets/key.bin" }) |target| {
+        root.deleteFile(io, "open.bin") catch |err|
+            try testing.expectEqual(error.FileNotFound, err);
+        try fixture.write("open.bin", "\x00nothing\x00");
+        const swap: Swap = .{ .dir = root, .target = target };
+        var gated = fixture.ctx();
+        gated.allows_read = .{ .context = &swap, .allows_fn = Swap.allows };
+        const found = try execute(arena, &gated, .{
+            .pattern = "TOKEN",
+            .path = "open.bin",
+            .binary = true,
+        });
+        try testing.expectEqual(@as(u32, 0), found.total);
+        // The swap took place: without the gate the same search finds the text.
+        const plain = fixture.ctx();
+        const open = try execute(arena, &plain, .{
+            .pattern = "TOKEN",
+            .path = "open.bin",
+            .binary = true,
+        });
+        try testing.expectEqual(@as(u32, 1), open.total);
     }
 }
 
