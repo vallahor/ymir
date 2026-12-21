@@ -600,7 +600,9 @@ test "recover: a 400 that names prompt_cache_key refuses the cache key, before s
 
 test "recover: a scan finds a refusal word cut between chunks, as on the whole body" {
     const body = "{\"error\":{\"message\":\"Unsupported parameter.\"," ++
-        "\"param\":\"prompt_cache_key\",\"other\":\"tools[0].STRICT\"}}";
+        "\"param\":\"prompt_cache_key\",\"other\":\"tools[0].STRICT\"," ++
+        "\"more\":\"service_tier thinking.display tool_addition context_management " ++
+        "compact-2026-09-04\"}}";
     try testing.expectEqual(Features.full, named_features(body));
     // Every cut in two, and one byte a chunk.
     for (0..body.len + 1) |cut| {
