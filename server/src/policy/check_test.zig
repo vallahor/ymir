@@ -1516,16 +1516,7 @@ test "coordination actions: each tool and helper gives the actions of its effect
             .args = "{\"ids\":[\"yw_a\"]}",
             .actions = "git worktree.remove;git branch.delete;",
         },
-        .{
-            .tool = "agent",
-            .args = "{\"action\":\"oracle\",\"question\":\"q\",\"model\":\"p/opus\"}",
-            .actions = "spawn consultant model=p/opus worktree=no;",
-        },
-        .{
-            .tool = "agent",
-            .args = "{\"action\":\"oracle\",\"question\":\"q\"}",
-            .actions = "spawn consultant model=main-model worktree=no;",
-        },
+        .{ .tool = "agent", .args = "{\"action\":\"status\",\"model\":\"p/opus\"}", .actions = "" },
         .{
             .tool = "msg",
             .args = "{\"action\":\"send\",\"to\":\"orchestrator\",\"text\":\"x\"}",
@@ -1541,7 +1532,7 @@ test "coordination actions: each tool and helper gives the actions of its effect
         .{
             .tool = "plan",
             .args = "{\"action\":\"create\",\"title\":\"t\"}",
-            .actions = "",
+            .actions = "plan create;",
         },
         .{
             .tool = "plan",
@@ -1584,7 +1575,7 @@ test "coordination actions: each tool and helper gives the actions of its effect
             .args = "{\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
                 "\"model\":\"m3\"," ++
                 "\"worktree\":false},{\"title\":\"b\"}]}",
-            .actions = "",
+            .actions = "plan create;",
         },
         .{ .tool = "plan", .args = "{\"step\":2}", .actions = "plan step;" },
         .{ .tool = "plan", .args = "{}", .actions = "" },

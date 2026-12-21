@@ -401,6 +401,7 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent_cancel", "subagent_cancel" },
     .{ "subagent_handoff", "subagent_handoff" },
     .{ "subagent_cleanup", "subagent_cleanup" },
+    .{ "plan", "plan" },
     .{ "msg", "msg" },
     .{ "agent", "agent" },
     .{ "done", "done" },

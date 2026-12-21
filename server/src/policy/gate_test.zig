@@ -1408,11 +1408,7 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
                 "\"model\":\"p/opus\",\"worktree\":false}",
             .text = opus,
         },
-        .{
-            .tool = "agent",
-            .args = "{\"action\":\"oracle\",\"question\":\"q\",\"model\":\"p/opus\"}",
-            .text = opus,
-        },
+        .{ .tool = "agent", .args = "{\"action\":\"status\",\"model\":\"p/opus\"}", .text = "" },
         .{
             .tool = "subagent_cancel",
             .args = "{\"id\":\"yw_keep\"}",
