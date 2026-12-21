@@ -109,6 +109,7 @@ pub fn run_lua(
     home_env: []const u8,
     io_opt: ?std.Io,
 ) LuaFailure![]const Value {
+    if (op == .tar or op == .unzip) try eval.check_tainted_args(ev, args);
     const raw = try parse_raw_call(ev, op, args);
     const io = io_opt orelse return finish_err(
         ev,
@@ -2555,6 +2556,7 @@ fn exec_tar(
     else
         ends_with_gzip_ext(arch_path);
 
+    if (mode != .list and !raw.dry) try codemode.refuse_mutating_after_read_error(ev);
     return switch (mode) {
         .none => unreachable,
         .list => exec_tar_read(
@@ -3352,6 +3354,7 @@ fn exec_unzip(
     const base_dir = try fs_ops.resolve_base_dir(ev, root, home_env, raw.dir);
     const arch_resolved = try fs_ops.resolve_and_guard(ev, io, base_dir, home_env, arch_raw, .read);
 
+    if (!list_only and !raw.dry) try codemode.refuse_mutating_after_read_error(ev);
     const dest_dir = if (!list_only) blk: {
         const d_res = try fs_ops.resolve_and_guard(ev, io, base_dir, home_env, dest_raw, .write);
         if (!raw.dry) {

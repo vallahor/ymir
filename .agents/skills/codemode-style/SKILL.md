@@ -239,6 +239,10 @@ Use `:partition(pred?) -> {ok, err}` to split `try()` failures (`ok == false` in
 matches in one pass, `:or_else(val|fn)` on any value (table, nil, primitive) to recover `nil`/`ok == false` lazily, and
 `retry{attempts=N, fn=..., delay_ms?=0}` for flaky calls; `:` data helpers and pure string methods on nil locals/fields/calls return safe empties (with a footer note and write-taint guard; undefined globals still throw); `:pick({...})` supports both `p[1]` and
 `p.items[1]` and chains with any helper. Prefer terse 1-statement-per-line Lua (short locals `r`/`g`/`s`, no comments).
+- Compact FP NO->DO (never `for`/`ipairs`/`pairs`/`while` loops):
+  `for/ipairs` -> `xs:where(p):map(f)` | line/diff scan -> `s:re_find_all([=r[(?m-s)^.*p.*$]=r])`
+  or `:reduce(a,fn)` | count/map -> `:agg()` / `:entries()` | multi-file IO -> `read{path=ps}` /
+  `grep{path=ps}`.
 `git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}` (run string ops on `.stdout`, e.g. `g.stdout:split("\n")`, not `g:split`); `run{}` returns `{ok, exit, state, text, tail, ms, job?}` (no `.stdout`; prefer `timeout=N` over `background=true`; `ok = true` only when `exit == 0`); `read{path=p, lines={{a,b},{c,d}}}` returns `{mode, entries={{first,last,content,lines,text}}, text, total}` (no top-level `.lines`), `read{path=p, tail=N}` (without `match=`) refreshes read state, `read{qid=g.qid}` on a 0-hit handle returns empty `items={}`, and `paths`/`qid` cannot combine with `lines=`; `wait{mail=true}` returns a table `{woke, text, why?}`.
 ```lua
 return {
@@ -321,6 +325,10 @@ return {tests = tests{names = {"<narrow filter>"}}}
   test `r.ok == false` (never `not r.ok`).
 - Never wrap `run`, `git`, `check`, or `tests` in `try()` — pass `expect="any"` so `exit`, `tail`,
   `ms`, and `ok` stay intact. Check `r.exit == 0` for `run`/`git` and `r.ok` for `check`/`tests`.
+- If an unguarded read fails while >= 1 sibling read succeeds, codemode returns a Line 1 TOON
+  `issues[N]{line,tool,arg,error:raw}:` banner plus the healthy sibling keys (failed keys render as
+  `error: <compact msg>` and propagate through joins/`one_of`/`not_in`; `:none()`/`:every()` return
+  `false`). Any unguarded failed read blocks later mutating calls; wrap expected misses in `try()`.
 
 ```lua
 local a = run{cmd = {"zig", "fmt", "--check", p}, expect = "any"}

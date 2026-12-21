@@ -158,6 +158,8 @@ pub const SOFT_NIL_NOTES_MAX: usize = 8;
 
 /// High-bit tag in `Value.taint_err` distinguishing soft-nil string results from soft-concat.
 pub const TAINT_NIL_MASK: u16 = 0x8000;
+/// Bit tag in `Value.taint_err` distinguishing soft-failed read results.
+pub const TAINT_READ_ERR_MASK: u16 = 0x4000;
 
 /// One soft-nil method (`nil:helper()` outside pcall) diagnostic recorded on `Eval`.
 pub const SoftNilNote = struct {
@@ -246,6 +248,10 @@ pub const Eval = struct {
     soft_nil_notes: std.ArrayList(SoftNilNote) = .empty,
     /// Optional embedder hook called for each soft-nil method coercion.
     on_soft_nil: ?*const fn (ev: *Eval, note: SoftNilNote) Error!void = null,
+    /// Number of unguarded soft-failed read results created in this run.
+    soft_read_count: u32 = 0,
+    /// True when an eager top-level read failed softly and `return` may still emit partial data.
+    soft_read_recovered: bool = false,
     watch: TableId = .none,
     on_watch: ?*const fn (ev: *Eval, key: Value) void = null,
     /// s[k] for a string while the string library is its __index: called when the library has
@@ -1295,6 +1301,7 @@ pub fn find_taint(o: *const value.Objects, v: Value, depth: u8) u16 {
         .table => {
             const ti = @backingInt(v.u.t);
             const s = o.tables.slice();
+            if (s.items(.soft_error)[ti]) return TAINT_READ_ERR_MASK | 1;
             for (s.items(.arr)[ti].items) |item| {
                 const err_n = find_taint(o, item, depth + 1);
                 if (err_n != 0) return err_n;
@@ -1316,10 +1323,14 @@ pub fn find_taint(o: *const value.Objects, v: Value, depth: u8) u16 {
 /// Refuses an effectful call if any Lua argument (including nested table keys/values)
 /// contains a string tainted by a soft-concat (`[err#N]`).
 pub fn check_tainted_args(ev: *Eval, args: []const Value) Error!void {
-    if (ev.soft_concat_count == 0 and ev.soft_nil_count == 0) return;
+    if (ev.soft_concat_count == 0 and ev.soft_nil_count == 0 and ev.soft_read_count == 0) return;
     for (args) |a| {
         const err_n = find_taint(&ev.o, a, 0);
         if (err_n != 0) {
+            if ((err_n & TAINT_READ_ERR_MASK) != 0) {
+                return throw(ev, "refused: argument contains soft-failed read result; " ++
+                    "fix the read error or guard with try() before mutating");
+            }
             if ((err_n & TAINT_NIL_MASK) != 0) {
                 const n = err_n & ~TAINT_NIL_MASK;
                 return throw(ev, try ev.arena.print(
@@ -1655,6 +1666,30 @@ fn unbind_skipped(ev: *Eval, s: NodeId) Error!void {
         try set_local(ev, eval_ast.var_of(c, v), NIL, true);
     }
 }
+/// Binds the locals declared or assigned by the current top-level statement to `val`
+/// (used when an eager read fails softly so a later `return` sees the soft-error stub).
+pub fn bind_stmt_locals(ev: *Eval, val: Value) Error!void {
+    if (ev.code == .none or ev.cs.frames.len == 0) return;
+    const c = ev.cur();
+    const stmts = eval_ast.kids(c, eval_ast.field(c, c.tree.body, .list));
+    if (ev.stmt_index >= stmts.len) return;
+    const s = stmts[ev.stmt_index];
+    switch (c.nodes.items(.kind)[s]) {
+        .local_decl => {
+            for (eval_ast.kids(c, eval_ast.field(c, s, .vars))) |v| {
+                try set_local(ev, eval_ast.var_of(c, v), val, true);
+            }
+        },
+        .assign => {
+            for (eval_ast.kids(c, eval_ast.field(c, s, .list2))) |lhs| {
+                if (c.nodes.items(.kind)[lhs] == .local) {
+                    try set_local(ev, eval_ast.var_of(c, lhs), val, false);
+                }
+            }
+        },
+        else => {},
+    }
+}
 
 const ChunkError = struct { value: Value, note: origin.Note };
 
@@ -1688,6 +1723,9 @@ fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
 fn finish_chunk(ev: *Eval, ret: []const Value) Error![]const Value {
     if (ev.chunk_error) |original| {
         ev.chunk_error = null;
+        if (ret.len > 0 and ev.soft_read_recovered) {
+            return close.tbc_end(ev, ret, false);
+        }
         ev.err = original.value;
         ev.note = original.note;
         return close.tbc_end(ev, &.{}, true);

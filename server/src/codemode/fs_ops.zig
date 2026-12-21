@@ -128,7 +128,10 @@ pub fn run_lua(
     home_env: []const u8,
     io_opt: ?std.Io,
 ) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
+    try eval.check_tainted_args(ev, args);
     const parsed = try parse_call(ev, op, args);
+    if (!parsed.dry) try codemode.refuse_mutating_after_read_error(ev);
     const io = io_opt orelse return finish_error(
         ev,
         op,

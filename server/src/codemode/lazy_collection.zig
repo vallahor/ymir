@@ -79,12 +79,20 @@ pub const NotePartialFn = *const fn (
     has_post: bool,
     is_raw_source: bool,
 ) LuaFailure!void;
+pub const SoftErrorFn = *const fn (
+    ev: *Eval,
+    root_id: u32,
+    tool_name: []const u8,
+    args_json: []const u8,
+    err_msg: []const u8,
+) LuaFailure!bool;
 
 pub const Callbacks = struct {
     exec: ExecuteFn,
     enrich: EnrichFn,
     exec_grep: ?GrepExecFn = null,
     note_partial: ?NotePartialFn = null,
+    on_soft_error: ?SoftErrorFn = null,
 };
 
 pub const PlanState = enum(u8) {
@@ -239,6 +247,7 @@ pub const Store = struct {
     grep_source_cache: std.hash_map.Auto(u32, CachedGrep) = .empty,
     sql_result_cache: std.hash_map.String(CachedExec) = .empty,
     partial_plans: std.hash_map.Auto(TableId, u32) = .empty,
+    failed_roots: std.hash_map.Auto(u32, []const u8) = .empty,
     callbacks: ?Callbacks = null,
     pub fn can_add(self: *const Store) bool {
         return self.plans.items.len < MAX_PLANS;
@@ -728,6 +737,7 @@ pub const Store = struct {
         if (args.len < 2) return false;
         const rhs_v = args[0];
         if (rhs_v.kind != .table) return false;
+        if (value.is_soft_error(&ev.o, rhs_v)) return false;
         var lk_v = args[1];
         var rk_v: Value = if (args.len >= 3) args[2] else NIL;
         // Support Drizzle/Kysely named options `{on="col"}` or `{on={lk="rk"}}` or `{lk="rk"}`.
@@ -896,6 +906,27 @@ pub const Store = struct {
             const u_tidx = unique_targets.items[0];
             const res = try cbs.exec(ev, all_targets[u_tidx].source.helper, all_targets[u_tidx].args_json);
             if (res.failed) {
+                if (ev.protected == 0) {
+                    if (cbs.on_soft_error) |on_se| {
+                        const u_t = &all_targets[u_tidx];
+                        if (try on_se(
+                            ev,
+                            u_t.root_id,
+                            @tagName(u_t.source.helper),
+                            u_t.args_json,
+                            res.text,
+                        )) {
+                            for (chunk) |tidx| {
+                                const ct = &all_targets[tidx];
+                                if (ct.root_id != 0) {
+                                    try self.failed_roots.put(ev.arena, ct.root_id, res.text);
+                                }
+                                try self.fail_target_soft(ev, ct, res.text);
+                            }
+                            return;
+                        }
+                    }
+                }
                 for (chunk) |tidx| {
                     self.mark_done(ev, all_targets[tidx].plan_id, all_targets[tidx].target_table);
                 }
@@ -966,6 +997,12 @@ pub const Store = struct {
         cbs: Callbacks,
         target: *CompiledTarget,
     ) LuaFailure!void {
+        if (target.root_id != 0) {
+            if (self.failed_roots.get(target.root_id)) |cached_err| {
+                try self.fail_target_soft(ev, target, cached_err);
+                return;
+            }
+        }
         if (target.source.is_grep) {
             const grep_fn = cbs.exec_grep orelse return eval.throw(ev, "grep: executor unavailable");
             if (target.root_id != 0 and target.grep_limit == null) {
@@ -977,7 +1014,44 @@ pub const Store = struct {
                     }
                 }
             }
-            const grep_val = grep_fn(ev, target.source.fields_table, target.grep_agg_scan, target.grep_limit) catch |err| {
+            const grep_val = grep_fn(
+                ev,
+                target.source.fields_table,
+                target.grep_agg_scan,
+                target.grep_limit,
+            ) catch |err| {
+                if (err == error.LuaError and !ev.unsupported and ev.protected == 0 and
+                    ev.err.kind == .string)
+                {
+                    if (cbs.on_soft_error) |on_se| {
+                        const saved_err = ev.err;
+                        const msg = value.as_str(&ev.o, saved_err);
+                        ev.err = NIL;
+                        const grep_arg: []const u8 = blk: {
+                            const pv = value.raw_get_str(
+                                &ev.o,
+                                target.source.fields_table,
+                                "path",
+                            );
+                            if (pv.kind == .string) break :blk value.as_str(&ev.o, pv);
+                            const patv = value.raw_get_str(
+                                &ev.o,
+                                target.source.fields_table,
+                                "pattern",
+                            );
+                            if (patv.kind == .string) break :blk value.as_str(&ev.o, patv);
+                            break :blk "";
+                        };
+                        if (try on_se(ev, target.root_id, "grep", grep_arg, msg)) {
+                            if (target.root_id != 0) {
+                                try self.failed_roots.put(ev.arena, target.root_id, msg);
+                            }
+                            try self.fail_target_soft(ev, target, msg);
+                            return;
+                        }
+                        ev.err = saved_err;
+                    }
+                }
                 self.mark_done(ev, target.plan_id, target.target_table);
                 return err;
             };
@@ -1001,6 +1075,23 @@ pub const Store = struct {
         }
         const res = try cbs.exec(ev, target.source.helper, target.args_json);
         if (res.failed) {
+            if (ev.protected == 0) {
+                if (cbs.on_soft_error) |on_se| {
+                    if (try on_se(
+                        ev,
+                        target.root_id,
+                        @tagName(target.source.helper),
+                        target.args_json,
+                        res.text,
+                    )) {
+                        if (target.root_id != 0) {
+                            try self.failed_roots.put(ev.arena, target.root_id, res.text);
+                        }
+                        try self.fail_target_soft(ev, target, res.text);
+                        return;
+                    }
+                }
+            }
             self.mark_done(ev, target.plan_id, target.target_table);
             return eval.throw(ev, res.text);
         }
@@ -1018,6 +1109,29 @@ pub const Store = struct {
             });
         }
         try self.finish_target(ev, cbs, target, decoded, res.text);
+    }
+    fn fail_target_soft(
+        self: *Store,
+        ev: *Eval,
+        target: *CompiledTarget,
+        err_msg: []const u8,
+    ) LuaFailure!void {
+        if (target.target_table == .none) {
+            target.sink_result = if (target.sink) |s| switch (s.method) {
+                .count, .sum => value.int_value(0),
+                .any, .none => value.FALSE,
+                .first, .min_by, .max_by => NIL,
+            } else switch (target.adapt) {
+                .scalar_count, .scalar_sum => value.int_value(0),
+                .any_bool, .none_bool => value.FALSE,
+                .first_row => NIL,
+                else => try data_helpers.make_soft_error_table(ev, err_msg),
+            };
+            return;
+        }
+        _ = try data_helpers.populate_soft_error_table(ev, target.target_table, err_msg);
+        if (ev.lazy_pending > 0) ev.lazy_pending -= 1;
+        if (self.get(target.plan_id)) |p| p.state = .materialized;
     }
 
     fn finish_grep_target(
@@ -1053,7 +1167,9 @@ pub const Store = struct {
         }
         if (target.sink) |s| {
             cur = try run_post_step(ev, cur, @tagName(s.method), s.args);
-        } else if (target.wrap_grep_collection and target.post_steps.len > 0 and cur.kind == .table) {
+        } else if (target.wrap_grep_collection and target.post_steps.len > 0 and
+            cur.kind == .table and !value.is_soft_error(&ev.o, cur))
+        {
             const eff_more = if (post_truncated) value.bool_value(true) else orig_more;
             cur = try wrap_rows_as_collection(ev, cur.u.t, orig_totals, eff_more, orig_qid);
         }
@@ -1149,7 +1265,9 @@ pub const Store = struct {
         }
         if (target.sink) |s| {
             cur = try run_post_step(ev, cur, @tagName(s.method), s.args);
-        } else if (target.wrap_sql_collection and cur.kind == .table) {
+        } else if (target.wrap_sql_collection and cur.kind == .table and
+            !value.is_soft_error(&ev.o, cur))
+        {
             cur = try wrap_sql_rows_as_collection(
                 ev,
                 cur.u.t,
@@ -1314,8 +1432,10 @@ pub const Store = struct {
                 p.table_id
             else
                 .none;
+            const root_id_val: u32 = if (self.get(plan_id)) |p| p.root_id else 0;
             return .{
                 .plan_id = if (sink != null) 0 else plan_id,
+                .root_id = root_id_val,
                 .target_table = target_tbl,
                 .source = source_spec,
                 .args_json = encoded,
@@ -1703,6 +1823,9 @@ fn clone_fields_table(ev: *Eval, fields: Value) LuaFailure!TableId {
 fn deep_copy_into(ev: *Eval, dst: TableId, src: TableId, depth: u32) LuaFailure!void {
     if (depth >= 8) return;
     try eval.force_if_lazy(ev, src);
+    if (value.is_soft_error_table(&ev.o, src)) {
+        ev.o.tables.items(.soft_error)[@backingInt(dst)] = true;
+    }
     var k = NIL;
     for (0..256) |_| {
         const e = value.table_next(&ev.o, src, k) orelse break;
@@ -1879,6 +2002,7 @@ fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?Ta
         const col = value.as_str(&ev.o, e.k);
         if (col.len == 0 or std.mem.findScalar(u8, col, '.') != null) return null;
         if (std.mem.eql(u8, col, "any") or std.mem.eql(u8, col, "not")) return null;
+        if (e.v.kind == .table and value.is_soft_error(&ev.o, e.v)) return null;
         if (negate) {
             // Only push single-column negation (De Morgan on multi-column would be OR).
             if (clause_count > 0) return null;
@@ -1896,6 +2020,7 @@ fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?Ta
                         const ok_ne = std.mem.eql(u8, op_name, "ne") and
                             (oe.v.kind == .string or oe.v.kind == .int or oe.v.kind == .bool);
                         if (!ok_ne and negated_where_op(op_name) == null) return null;
+                        if (oe.v.kind == .table and value.is_soft_error(&ev.o, oe.v)) return null;
                         op_count += 1;
                         if (op_count > 1) return null;
                     }
@@ -1915,6 +2040,7 @@ fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?Ta
                         ok_k = oe.k;
                         if (oe.k.kind != .string) return null;
                         if (!is_pushable_where_op(value.as_str(&ev.o, oe.k))) return null;
+                        if (oe.v.kind == .table and value.is_soft_error(&ev.o, oe.v)) return null;
                         ok_ops += 1;
                     }
                     if (ok_ops == 0) return null;
@@ -1950,6 +2076,7 @@ fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?Ta
                     const copy_v = if (oe.v.kind == .table) blk: {
                         const sub = try value.new_table(&ev.o, ev.arena, 0, .none);
                         try deep_copy_into(ev, sub, oe.v.u.t, 0);
+                        if (value.is_soft_error(&ev.o, oe.v)) return null;
                         break :blk value.table_value(sub);
                     } else oe.v;
                     try value.raw_set_str(&ev.o, ev.arena, op_tbl, neg_name, copy_v);
@@ -1976,6 +2103,7 @@ fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?Ta
                         const ov = if (oe.v.kind == .table) blk2: {
                             const sub2 = try value.new_table(&ev.o, ev.arena, 0, .none);
                             try deep_copy_into(ev, sub2, oe.v.u.t, 0);
+                            if (value.is_soft_error(&ev.o, oe.v)) return null;
                             break :blk2 value.table_value(sub2);
                         } else oe.v;
                         try value.raw_set(&ev.o, ev.arena, sub, oe.k, ov);
@@ -2067,6 +2195,7 @@ fn try_push_where_rich(
                 const oe = value.table_next(&ev.o, e.v.u.t, ok_k) orelse break;
                 if (oe.k.kind == .nil) break;
                 ok_k = oe.k;
+                if (oe.v.kind == .table and value.is_soft_error(&ev.o, oe.v)) return false;
                 if (oe.k.kind == .string and oe.v.kind == .table and eval.is_lazy_table(ev, oe.v.u.t)) {
                     has_special = true;
                     break;
@@ -2696,6 +2825,7 @@ fn swap_table_into(ev: *Eval, dst: TableId, src: TableId) void {
     ev.o.tables.items(.index)[di] = ev.o.tables.items(.index)[si];
     ev.o.tables.items(.meta)[di] = ev.o.tables.items(.meta)[si];
     ev.o.tables.items(.result)[di] = ev.o.tables.items(.result)[si];
+    ev.o.tables.items(.soft_error)[di] = ev.o.tables.items(.soft_error)[si];
     ev.o.tables.items(.mt)[di] = ev.o.tables.items(.mt)[si];
     ev.o.tables.items(.text_key)[di] = ev.o.tables.items(.text_key)[si];
     ev.o.tables.items(.handle)[di] = ev.o.tables.items(.handle)[si];
@@ -2706,6 +2836,7 @@ fn swap_table_into(ev: *Eval, dst: TableId, src: TableId) void {
     ev.o.tables.items(.vals)[si] = .empty;
     ev.o.tables.items(.index)[si] = .empty;
     ev.o.tables.items(.lazy_plan)[si] = 0;
+    ev.o.tables.items(.soft_error)[si] = false;
 }
 
 fn split_batch_texts(arena: Allocator, full_text: []const u8, count: usize) Allocator.Error![][]const u8 {

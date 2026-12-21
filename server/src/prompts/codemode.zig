@@ -592,6 +592,8 @@ pub const DIRECT_INTRO =
     "- try(expr) (1 expr, lazy special form): ok->val (+ok=true if table); " ++
     "err->{ok=false,text,error,rows={},items={},lines={}} (test r.ok == false; " ++
     "try(e):or_else(fb)). NEVER try() run/git calls.\n" ++
+    "- Partial read fail w/ ok siblings: top issues[N] + ok keys " ++
+    "(failed=error:...; blocks writes).\n" ++
     "- `..` joins str/num/bool (never ++/+, never tostring(); nil fails).\n" ++
     "- Raw strings: ALWAYS tagged [=x[...]=x] for regex/\\/multi-line ([=r[..]=r] regex, " ++
     "[=e[..]=e] edit; " ++
@@ -609,8 +611,8 @@ pub const DIRECT_INTRO =
 /// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
     "\nCollection (#ref:Collection -- lazy immutable ORM over files/symbols/grep/db/read/lists; " ++
-    "NEVER for/ipairs/pairs, out[#out+1]= loops [acc[#acc+1]=x inside :reduce OK], or while " ++
-    "char/token scanners -- compose ORM+FP+re):\n" ++
+    "NEVER for/ipairs/pairs/while char/token scanners (acc[#acc+1]=x inside :reduce OK) -- " ++
+    "compose ORM+FP+re):\n" ++
     "  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; " ++
     "lazy chains use .rows[1]/:first(), NEVER xs[1]; ->list results index normally). " ++
     "Bind & branch `local base = files{}|symbols{}|grep{}|db{}`: cached 1x pushdown scan (trust " ++
@@ -674,7 +676,10 @@ const RECIPE_QUERY =
     ":agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\", " ++
     "ext=\"count_if(!path:starts_with('src/mod/'))\"}, \"-calls\"):limit(20)" ++
     ":left_join(defs:agg(\"name\", {path=\"first(path)\", line=\"first(line)\"}), " ++
-    "{on={leaf=\"name\"}, prefix=\"def_\"}) }\n";
+    "{on={leaf=\"name\"}, prefix=\"def_\"}) }\n" ++
+    "- NO->DO: for/ipairs->xs:where(p):map(f) | " ++
+    "scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | " ++
+    "count/map->:agg()/:entries() | io->path=ps\n";
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =
     "\n\nRecipes (1 call each):\n" ++
@@ -743,7 +748,7 @@ pub const DIRECT_DELEGATE_MAIN =
     "(help{load=\"workflow\"}).\n" ++
     "plan{title,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|" ++
     "\"blocked\"} | " ++
-    "plan{action=\"list\"|\"get\"|\"check\",id=N} (help{load=\"plan\"}) | " ++
+    "plan{action=\"list\"|\"show\"|\"drop\",id=N} (help{load=\"plan\"}) | " ++
     "ask_user{questions={{question,options}}}->str | msg{to,text}->{resumed?,text} | " ++
     "wait{mail=true,seconds?=30} | wait_for{job=J}.";
 

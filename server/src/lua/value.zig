@@ -170,6 +170,8 @@ pub const Table = struct {
     meta: Meta = .none,
     /// A table in a helper's text-like result: tostring and .. give it as text() shows it.
     result: bool = false,
+    /// Soft-failed read stub table: propagates through relational ops and write-taints effects.
+    soft_error: bool = false,
     /// Set by setmetatable (meta.zig); the engine's own metatables are the meta tag.
     mt: TableId = .none,
     /// Meta.text: the field that holds the text ("text").
@@ -179,6 +181,13 @@ pub const Table = struct {
     /// Pending lazy collection plan ID (1-based; 0 = materialized/normal table). Fits in tail pad.
     lazy_plan: u32 = 0,
 };
+pub fn is_soft_error(o: *const Objects, v: Value) bool {
+    return v.kind == .table and o.tables.items(.soft_error)[@backingInt(v.u.t)];
+}
+
+pub fn is_soft_error_table(o: *const Objects, t: TableId) bool {
+    return t != .none and o.tables.items(.soft_error)[@backingInt(t)];
+}
 
 /// The evaluator state (eval.zig).
 pub const Eval = @import("eval.zig").Eval;

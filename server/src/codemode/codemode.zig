@@ -838,6 +838,11 @@ const Runner = struct {
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
     kept_read_error: ?KeptReadError = null,
+    read_issues: std.ArrayList(ReadIssue) = .empty,
+    read_error_tainted: bool = false,
+    first_read_issue_tool: []const u8 = "",
+    first_read_issue_err: []const u8 = "",
+    read_ok_count: u32 = 0,
     /// The script ran to its end and its only errors are of reads: no statement was skipped
     /// for a value of a failed read, no call with an effect was refused, and no other error or
     /// limit ended it.
@@ -1040,6 +1045,112 @@ const KeptReadError = struct {
         for (statement.writes) |binding| try kept.tainted.put(arena, binding, {});
     }
 };
+/// One unguarded recoverable read failure recorded for the top-level TOON `issues[N]` banner.
+const ReadIssue = struct {
+    line: u32,
+    tool: []const u8,
+    arg: []const u8,
+    error_text: []const u8,
+    root_key: u64 = 0,
+};
+
+fn sanitize_issue_arg(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len == 0) return "";
+    const capped = data_helpers.truncate_utf8(raw, 80);
+    const out = try arena.dupe(u8, capped);
+    for (out) |*ch| {
+        if (ch.* == ',' or ch.* == '\n' or ch.* == '\r' or ch.* == '\t') ch.* = ' ';
+    }
+    return out;
+}
+
+fn extract_issue_arg(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
+    if (args_json.len == 0) return "";
+    if (args_json[0] != '{') return sanitize_issue_arg(arena, args_json);
+    const keys = [_][]const u8{
+        "\"path\":\"",
+        "\"from\":\"",
+        "\"pattern\":\"",
+        "\"action\":\"",
+        "\"url\":\"",
+        "\"sql\":\"",
+        "\"name\":\"",
+    };
+    for (keys) |needle| {
+        const at = std.mem.find(u8, args_json, needle) orelse continue;
+        const start = at + needle.len;
+        var end = start;
+        while (end < args_json.len) : (end += 1) {
+            if (args_json[end] == '\\' and end + 1 < args_json.len) {
+                end += 1;
+                continue;
+            }
+            if (args_json[end] == '"') break;
+        }
+        return sanitize_issue_arg(arena, args_json[start..end]);
+    }
+    return "";
+}
+
+fn record_read_issue(
+    runner: *Runner,
+    line: u32,
+    tool: []const u8,
+    arg: []const u8,
+    raw_err: []const u8,
+    root_key: u64,
+) Allocator.Error!void {
+    runner.read_error_tainted = true;
+    if (runner.first_read_issue_err.len == 0) {
+        runner.first_read_issue_tool = try runner.arena.dupe(u8, tool);
+        runner.first_read_issue_err = try runner.arena.dupe(u8, raw_err);
+    }
+    const clean_arg = try sanitize_issue_arg(runner.arena, arg);
+    for (runner.read_issues.items) |existing| {
+        if (root_key != 0 and existing.root_key == root_key) return;
+        if (existing.line == line and std.mem.eql(u8, existing.tool, tool) and
+            std.mem.eql(u8, existing.arg, clean_arg)) return;
+    }
+    const compact = try data_helpers.compact_error_text(runner.arena, raw_err);
+    try runner.read_issues.append(runner.arena, .{
+        .line = if (line > 0) line else 1,
+        .tool = try runner.arena.dupe(u8, tool),
+        .arg = clean_arg,
+        .error_text = compact,
+        .root_key = root_key,
+    });
+}
+
+fn has_ok_read(runner: *const Runner) bool {
+    if (runner.read_ok_count > 0) return true;
+    for (runner.calls.items) |call| {
+        if (call.read and !call.failed) return true;
+    }
+    return false;
+}
+
+fn lazy_on_soft_error(
+    ev: *Eval,
+    root_id: u32,
+    tool_name: []const u8,
+    args_json: []const u8,
+    err_msg: []const u8,
+) LuaFailure!bool {
+    const runner = runner_of(ev);
+    if (host_stop(runner) or ev.unsupported or ev.protected > 0 or runner.gate_err.len > 0) {
+        return false;
+    }
+    const line: u32 = if (ev.cs.line > 0)
+        @intCast(ev.cs.line)
+    else if (ev.stmt_line > 0)
+        @intCast(ev.stmt_line)
+    else
+        1;
+    const shown = catalog_module.shown_name(tool_name);
+    const arg = try extract_issue_arg(runner.arena, args_json);
+    try record_read_issue(runner, line, shown, arg, err_msg, root_id);
+    return true;
+}
 
 /// The navigation lines one run shows.
 const NAV_LINES_MAX: usize = 4;
@@ -2969,6 +3080,7 @@ pub fn git_op_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
 pub fn before_git_effect(ev: *Eval, action_name: []const u8) LuaFailure!u32 {
     const runner = runner_of(ev);
     try drain_handles(runner, runner.handles.len);
+    try eval.force_all_lazy(ev);
     try refuse_after_read_error(ev, runner);
     try check_call_stop(ev, runner);
     if (runner.observed >= runner.options.calls_max) {
@@ -3288,6 +3400,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         .enrich = lazy_enrich_tabular,
         .exec_grep = lazy_exec_grep,
         .note_partial = lazy_note_partial,
+        .on_soft_error = lazy_on_soft_error,
     } };
     ev.lazy_store = lazy_store;
     ev.on_force_lazy = lazy_force_table;
@@ -3688,6 +3801,7 @@ fn lazy_exec_coord(
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
     const res = try call_coordination(ev, runner, coord, helper, args_json);
+    if (!res.failed) runner.read_ok_count +|= 1;
     runner.last_details = try runner.arena.dupe(u8, res.details_json);
     try eval.check_stop(ev, 0);
     return .{
@@ -4076,6 +4190,7 @@ fn pipe_fetch_next(ev: *Eval, tbl: TableId) LuaFailure!Value {
 fn lua_pipe_next(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const self_v = lib.arg(args, 0);
     if (self_v.kind != .table) return lib.ret1(ev, try pipe_empty_query(ev));
+    if (value.is_soft_error(&ev.o, self_v)) return lib.ret1(ev, self_v);
     return lib.ret1(ev, try pipe_fetch_next(ev, self_v.u.t));
 }
 
@@ -4083,6 +4198,7 @@ fn lua_pipe_next(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
 fn lua_pipe_all(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const self_v = lib.arg(args, 0);
     if (self_v.kind != .table) return lib.ret1(ev, try pipe_empty_query(ev));
+    if (value.is_soft_error(&ev.o, self_v)) return lib.ret1(ev, self_v);
     const max_v = lib.arg(args, 1);
     const max_pages: u32 = switch (max_v.kind) {
         .nil => 32,
@@ -4166,6 +4282,7 @@ fn lua_pipe_all(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Va
 /// r:read(opts?): reads files matched by r.qid (safe no-op on 0-hit results).
 fn lua_pipe_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const self_v = lib.arg(args, 0);
+    if (value.is_soft_error(&ev.o, self_v)) return lib.ret1(ev, self_v);
     if (self_v.kind != .table or pipe_is_empty_result(ev, self_v.u.t)) {
         return lib.ret1(ev, try pipe_empty_read(ev));
     }
@@ -4235,6 +4352,7 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
     const self_v = lib.arg(args, 0);
     const spec_v = lib.arg(args, 1);
     const out_t = try value.new_table(&ev.o, ev.arena, 0, .array);
+    if (value.is_soft_error(&ev.o, self_v)) return lib.ret1(ev, self_v);
     if (self_v.kind != .table) return lib.ret1(ev, value.table_value(out_t));
 
     const Mode = enum { callback, json_mode, jsonl_mode };
@@ -4376,6 +4494,7 @@ fn lua_pipe_sections(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]con
     const self_v = lib.arg(args, 0);
     const pat_v = lib.arg(args, 1);
     const out_t = try value.new_table(&ev.o, ev.arena, 0, .array);
+    if (value.is_soft_error(&ev.o, self_v)) return lib.ret1(ev, self_v);
     if (self_v.kind != .table) return lib.ret1(ev, value.table_value(out_t));
 
     const pat: []const u8 = if (pat_v.kind == .string and value.as_str(&ev.o, pat_v).len > 0)
@@ -4486,6 +4605,8 @@ fn lua_pipe_sections(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]con
 /// r:edit(opts): runs bulk edit{qid=r.qid, ...} scoped only to files matched by r (safe no-op on 0 hits).
 fn lua_pipe_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     try eval.force_all_lazy(ev);
+    try refuse_after_read_error(ev, runner_of(ev));
+    try eval.check_tainted_args(ev, args);
     const self_v = lib.arg(args, 0);
     const opts_v = lib.arg(args, 1);
     if (opts_v.kind != .table) return eval.throw_at_caller(ev, "r:edit(opts): expected an edit options table");
@@ -4532,9 +4653,12 @@ fn escape_regex_ident(arena: Allocator, s: []const u8) Allocator.Error![]const u
 fn lua_pipe_rename(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const new_v = lib.arg(args, 1);
     if (new_v.kind == .table) {
+        if (args.len > 0 and value.is_soft_error(&ev.o, args[0])) return lib.ret1(ev, args[0]);
         return data_helpers.lib_rename_pub(ev, args, f);
     }
     try eval.force_all_lazy(ev);
+    try refuse_after_read_error(ev, runner_of(ev));
+    try eval.check_tainted_args(ev, args);
     const self_v = lib.arg(args, 0);
     if (new_v.kind != .string or value.as_str(&ev.o, new_v).len == 0) {
         return eval.throw_at_caller(ev, "r:rename(new_name|{old=\"new\"}, opts?): expected identifier string or rename map");
@@ -4691,6 +4815,7 @@ fn access_check(
 /// The in-process path check for a helper outside this file (`stat{}`): throws the refusal.
 pub fn access_guard(ev: *Eval, op: capability.Op, path: []const u8) LuaFailure!void {
     const runner = runner_of(ev);
+    if (op == .write) try refuse_mutating_after_read_error(ev);
     if (op == .write and runner.options.disabled_caps.contains(.write)) {
         return eval.throw(ev, try help.refusal_message(ev.arena, "a file write", .write));
     }
@@ -5245,7 +5370,10 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     var index: ?u32 = null;
     const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
     if (traced) {
-        try refuse_after_read_error(ev, runner);
+        if (helper != .check) {
+            try eval.force_all_lazy(ev);
+            try refuse_after_read_error(ev, runner);
+        }
         if (runner.trace) |*t| index = try t.entry_start(runner.arena, at_of(ev), helper.?);
     }
     // Every helper's own calls are inner: only an edit, write, bash or MCP call of a helper
@@ -5537,12 +5665,19 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         const statement = &runner.statements[k];
         if (statement.effect == .write or !statement.bindings_complete)
             return refuse_after_read_error(ev, runner);
-        for (statement.reads) |binding| {
-            if (kept.tainted.contains(binding)) {
-                try kept.taint(runner.arena, statement);
-                if (kept.after == .reads) kept.after = .skipped;
-                ev.skip_stmt = true;
-                return;
+        const is_ret = std.mem.eql(u8, statement.head, "return") or
+            (std.mem.startsWith(u8, statement.head, "return") and
+                statement.head.len > 6 and
+                (statement.head[6] == ' ' or statement.head[6] == '{' or
+                    statement.head[6] == '('));
+        if (!is_ret) {
+            for (statement.reads) |binding| {
+                if (kept.tainted.contains(binding)) {
+                    try kept.taint(runner.arena, statement);
+                    if (kept.after == .reads) kept.after = .skipped;
+                    ev.skip_stmt = true;
+                    return;
+                }
             }
         }
         try kept.ran.put(runner.arena, k, {});
@@ -5578,13 +5713,33 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
         const statement = &runner.statements[ev.stmt_index];
         if (statement.bindings_complete and statement.effect != .write) {
             const read_error = try failed_read(ev, runner, statement);
-            if (runner.kept_read_error) |*kept| {
-                if (read_error == null) kept.after = .stopped;
-            } else runner.kept_read_error = read_error;
-            if (runner.kept_read_error) |*kept| {
-                try kept.taint(runner.arena, statement);
-                runner.miss = .{};
-                return true;
+            if (read_error) |re| {
+                if (runner.kept_read_error == null) runner.kept_read_error = re;
+                if (runner.kept_read_error) |*kept| {
+                    const tool_shown = if (re.name.len > 0)
+                        catalog_module.shown_name(re.name)
+                    else
+                        "read";
+                    const call_arg: []const u8 = if (re.call > 0 and
+                        re.call <= runner.calls.items.len)
+                        runner.calls.items[re.call - 1].what
+                    else
+                        "";
+                    try record_read_issue(
+                        runner,
+                        @intCast(statement.line),
+                        tool_shown,
+                        call_arg,
+                        re.message,
+                        0,
+                    );
+                    const stub = try data_helpers.make_soft_error_table(ev, re.message);
+                    try eval.bind_stmt_locals(ev, stub);
+                    ev.soft_read_recovered = true;
+                    try kept.taint(runner.arena, statement);
+                    runner.miss = .{};
+                    return true;
+                }
             }
         }
     }
@@ -5640,10 +5795,61 @@ fn failed_read(
 
 /// Check again at dispatch: a name or a metamethod can resolve to a call with effects.
 fn refuse_after_read_error(ev: *Eval, runner: *Runner) LuaFailure!void {
-    const kept = if (runner.kept_read_error) |*kept| kept else return;
-    kept.after = .stopped;
-    ev.unsupported = true;
-    return eval.throw(ev, kept.message);
+    if (runner.kept_read_error) |*kept| {
+        kept.after = .stopped;
+        ev.unsupported = true;
+        return eval.throw(ev, kept.message);
+    }
+    if (runner.read_error_tainted) {
+        ev.unsupported = true;
+        const msg = if (runner.first_read_issue_err.len > 0)
+            try ev.arena.print(
+                "refused: mutating call blocked after unguarded failed read ({s}); " ++
+                    "fix the read or guard it with try()",
+                .{try data_helpers.compact_error_text(ev.arena, runner.first_read_issue_err)},
+            )
+        else
+            "refused: mutating call blocked after unguarded failed read; " ++
+                "fix the read or guard it with try()";
+        return eval.throw(ev, msg);
+    }
+}
+/// Public entry point for helper modules (e.g. workflow.*) to refuse mutating calls after an
+/// unguarded failed read.
+pub fn refuse_mutating_after_read_error(ev: *Eval) LuaFailure!void {
+    try eval.force_all_lazy(ev);
+    if (ev.lib_ctx == null) return;
+    try refuse_after_read_error(ev, runner_of(ev));
+}
+
+fn is_mutating_coord(ev: *Eval, helper: helpers.Helper, fields: Value) bool {
+    if (helper == .plan) {
+        if (fields.kind != .table) return true;
+        const act = value.raw_get_str(&ev.o, fields.u.t, "action");
+        if (act.kind == .string) {
+            const s = value.as_str(&ev.o, act);
+            if (std.mem.eql(u8, s, "list") or std.mem.eql(u8, s, "show")) return false;
+        }
+        return true;
+    }
+    if (helper == .backlog) {
+        if (fields.kind != .table) return false;
+        const write_keys = [_][]const u8{
+            "add", "done", "blocked", "delete", "edit", "rank", "decision", "answer", "state",
+        };
+        for (write_keys) |wk| {
+            if (value.raw_get_str(&ev.o, fields.u.t, wk).kind != .nil) return true;
+        }
+        const act = value.raw_get_str(&ev.o, fields.u.t, "action");
+        if (act.kind == .string) {
+            const s = value.as_str(&ev.o, act);
+            if (std.mem.eql(u8, s, "list") or std.mem.eql(u8, s, "show") or
+                std.mem.eql(u8, s, "get")) return false;
+            return true;
+        }
+        return false;
+    }
+    return true;
 }
 
 /// Keep the first error and admit only later cleanup statements. A stream may not have
@@ -5819,6 +6025,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const tool = runner.tools[index];
     if (tool.effect != .read) try eval.check_tainted_args(ev, args);
     if (tool.effect != .read) try eval.force_all_lazy(ev);
+    if (tool.effect != .read) try refuse_after_read_error(ev, runner);
     try eval.force_values_lazy(ev, args);
     const given = lib.arg(args, 0);
     const read = try call_fields(ev, tool.name, args, runner.helper_call);
@@ -7763,6 +7970,7 @@ fn lua_agent_status(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
 }
 
 fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    try refuse_mutating_after_read_error(ev);
     try eval.check_tainted_args(ev, args);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const verb: subagent_module.Verb = @fromBackingInt(@intCast(vals[0].u.i));
@@ -7832,6 +8040,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     else
         try helpers.coordination_fields_noted(ev, helper, lib.arg(args, 0));
     const fields = noted.value;
+    if (!is_read_helper and is_mutating_coord(ev, helper, fields)) {
+        try refuse_after_read_error(ev, runner);
+    }
     if (helper == .plan and fields.kind == .table) {
         const id = value.raw_get_str(&ev.o, fields.u.t, "id");
         const plan = value.raw_get_str(&ev.o, fields.u.t, "plan");
@@ -10892,6 +11103,11 @@ fn always_after(stmts: []const failure_module.Stmt, k: u32) bool {
 fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
     if (runner.kept_read_error) |kept| {
         if (end == .stopped) return end;
+        if (end == .done and kept.after != .stopped and runner.returned.len > 0 and
+            has_ok_read(runner) and runner.read_issues.items.len > 0)
+        {
+            return .done;
+        }
         // The chunk that reaches its end fails with its first kept error; a limit has its own.
         runner.read_miss = end == .failed and kept.after == .reads and
             std.mem.eql(u8, runner.err, kept.message);
@@ -10900,6 +11116,17 @@ fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
         runner.err = kept.message;
         runner.returned = "";
         return .failed;
+    }
+    if (runner.read_issues.items.len > 0) {
+        if (end == .stopped or end == .failed) return end;
+        if (end == .done and has_ok_read(runner)) return .done;
+        if (end == .done) {
+            runner.failed_tool = runner.first_read_issue_tool;
+            runner.failed_err = runner.first_read_issue_err;
+            runner.err = runner.first_read_issue_err;
+            runner.returned = "";
+            return .failed;
+        }
     }
     if (runner.gate_err.len == 0) return end;
     switch (end) {
@@ -11429,6 +11656,22 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
     const has_explicit_output =
         texts.len > 0 or console.len > 0 or runner.returned.len > 0;
+    if (end == .done and runner.read_issues.items.len > 0) {
+        var hdr: std.ArrayList(u8) = .empty;
+        try hdr.print(
+            arena,
+            "issues[{d}]{{line,tool,arg,error:raw}}:",
+            .{runner.read_issues.items.len},
+        );
+        for (runner.read_issues.items) |iss| {
+            try hdr.print(
+                arena,
+                "\n  {d},{s},{s},{s}",
+                .{ iss.line, iss.tool, iss.arg, iss.error_text },
+            );
+        }
+        try part(&w, arena, "", hdr.items);
+    }
     try part(&w, arena, "", texts);
     try part(&w, arena, "console", console);
     try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
@@ -13256,10 +13499,12 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"));
                 if (track_dedup and !is_full) {
                     if (try try_dedup_delegated_read(ev, runner, fields_val.u.t)) |dedup_val| {
+                        runner.read_ok_count +|= 1;
                         return ret_recorded(ev, runner, dedup_val);
                     }
                     if (is_bare_default_read(ev, fields_val.u.t)) {
                         if (try try_default_capped_read(ev, runner, fields_val.u.t)) |capped_val| {
+                            runner.read_ok_count +|= 1;
                             return ret_recorded(ev, runner, capped_val);
                         }
                     }
@@ -15484,10 +15729,14 @@ fn append_edit_notes(
 }
 
 fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.force_all_lazy(ev);
     try eval.check_tainted_args(ev, args);
     const fields = lib.arg(args, 0);
     if (fields.kind != .table) return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE);
     const runner = runner_of(ev);
+    if (!value.truthy(value.raw_get_str(&ev.o, fields.u.t, "dry"))) {
+        try refuse_after_read_error(ev, runner);
+    }
     if (is_single_file_edit(ev, fields.u.t)) {
         if (runner.helper_tools) |ht| {
             const edit_fn = value.raw_get_str(&ev.o, ht, "edit");
@@ -16777,6 +17026,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     try eval.force_all_lazy(ev);
     try eval.check_tainted_args(ev, args);
     const runner = runner_of(ev);
+    try refuse_after_read_error(ev, runner);
     const given = lib.arg(args, 0);
     var cmd_opt: ?[]const u8 = null;
     var argv_opt: ?[]const []const u8 = null;
@@ -17837,6 +18087,13 @@ fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     }
     const method_str = if (method_v.kind == .string) value.as_str(&ev.o, method_v) else "GET";
     const url_str = value.as_str(&ev.o, url_v);
+    if (!std.ascii.eqlIgnoreCase(method_str, "GET") and
+        !std.ascii.eqlIgnoreCase(method_str, "HEAD") and
+        !std.ascii.eqlIgnoreCase(method_str, "OPTIONS"))
+    {
+        try eval.force_all_lazy(ev);
+        try refuse_after_read_error(ev, runner);
+    }
 
     const headers_v = value.raw_get_str(&ev.o, tbl, "headers");
     const headers: []const http_egress.KeyValue = if (headers_v.kind == .table)

@@ -458,6 +458,10 @@ pub fn exec_pipe(
     assert(stages.len >= 2 and stages.len <= ir.PIPE_STAGES_MAX);
     try eval.check_stop(ev, 0);
 
+    if (value.is_soft_error(&ev.o, base)) return null;
+    for (all_args) |a| {
+        if (value.is_soft_error(&ev.o, a)) return null;
+    }
     // 1. Verify runtime bindings are intact (no user override or raw field shadowing).
     const methods = dh.list_methods(ev) orelse return null;
     if (first_is_global) {

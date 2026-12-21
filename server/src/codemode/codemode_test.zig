@@ -8932,11 +8932,11 @@ test "codemode read: a script that fails rolls back the read dedup of its reads"
         .sub_path = "seen.zig",
         .data = "const one = 1;\nconst two = 2;\nconst three = 3;\n",
     });
-    // The read of the missing file stops the script: the model never gets seen.zig.
+    // A script that aborts before returning drops seen.zig and rolls back its dedup entry.
     const failed = try tree.run(
         \\local a = read{path="seen.zig"}
-        \\local b = read{path="missing.md"}
-        \\return {a = a, b = b}
+        \\local x = nil
+        \\return {a = a, b = x.missing}
     );
     try testing.expect(failed.is_error);
     const retry = try tree.run("text(read{path='seen.zig'})");
@@ -16689,4 +16689,255 @@ test "codemode ORM canonical verbs: grep limit Collection, agg limit batch, and 
         try testing.expect(r_sc.result.failed);
         try expect_has(r_sc.result.text, "bogus_col");
     }
+}
+
+test "codemode partial-success read recovery: issues banner, relational safety, taint, and try" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha line\nbeta line\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "pub fn keep() void {}\n" });
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    // 1. Exact repro: failed lazy grep + ok lazy grep + ok read -> is_error=false,
+    //    Line 1 issues[1], healthy sibling sections intact, failed key renders `error: ...`.
+    const repro = try run_session_cm(arena, tools, &stop,
+        \\local fmt_json = grep{pattern="fmt_json", path="server/src/main"}
+        \\local main_files = grep{pattern="keep", path="."}:limit(10)
+        \\local peer_tail = read{path="a.txt"}
+        \\return {fmt_json = fmt_json, main_files = main_files, peer_tail = peer_tail}
+    );
+    try testing.expect(!repro.is_error);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        repro.text,
+        "issues[1]{line,tool,arg,error:raw}:\n",
+    ));
+    try expect_has(repro.text, ",grep,server/src/main,");
+    try expect_has(repro.text, "=== fmt_json ===\nerror: ");
+    try expect_has(repro.text, "=== main_files ===");
+    try expect_has(repro.text, "=== peer_tail ===");
+    try expect_has(repro.text, "alpha line");
+
+    // 2. All-failed single query still returns is_error=true (100% backward compatibility).
+    const all_fail = try run_session_cm(arena, tools, &stop,
+        \\return grep{pattern="fmt_json", path="server/src/main"}
+    );
+    try testing.expect(all_fail.is_error);
+    try testing.expect(std.mem.find(u8, all_fail.text, "issues[") == null);
+
+    const all_fail_read = try run_session_cm(arena, tools, &stop,
+        \\local a = read{path="no_such_file.txt"}
+        \\return a
+    );
+    try testing.expect(all_fail_read.is_error);
+    try testing.expect(std.mem.find(u8, all_fail_read.text, "issues[") == null);
+
+    // 3. Relational safety: not_in=bad:pluck("path") and ok:inner_join(bad) propagate soft-error
+    //    (NEVER evaluating not_in={} which would falsely mark all defs as dead code!).
+    const rel = try run_session_cm(arena, tools, &stop,
+        \\local bad = grep{pattern="x", path="no_such_dir"}
+        \\local ok_f = grep{pattern="keep", path="."}
+        \\local dead = ok_f:where{path = {not_in = bad:pluck("path")}}
+        \\local joined = ok_f:inner_join(bad, "path")
+        \\return {dead = dead, joined = joined, ok_n = ok_f:count()}
+    );
+    try testing.expect(!rel.is_error);
+    try testing.expect(std.mem.startsWith(u8, rel.text, "issues[1]{line,tool,arg,error:raw}:\n"));
+    try expect_has(rel.text, "=== dead ===\nerror: ");
+    try expect_has(rel.text, "=== joined ===\nerror: ");
+    try testing.expect(std.mem.find(u8, rel.text, "=== dead ===\nb.zig") == null);
+    const sinks = try run_session_cm(arena, tools, &stop,
+        \\local ok_r = read{path="a.txt"}
+        \\local bad = grep{pattern="x", path="no_such_dir"}
+        \\local b_forced = bad:limit(5)
+        \\return {
+        \\  ok = ok_r.lines[1],
+        \\  n_none = b_forced:none(),
+        \\  n_every = b_forced:every(function() return true end),
+        \\  n_any = b_forced:any(),
+        \\  n_cnt = b_forced:count(),
+        \\  n_sum = b_forced:sum("line"),
+        \\  n_first = b_forced:first() == nil,
+        \\  n_last = b_forced:last() == nil,
+        \\}
+    );
+    try testing.expect(!sinks.is_error);
+    try expect_has(sinks.text, "n_none: false");
+    try expect_has(sinks.text, "n_every: false");
+    try expect_has(sinks.text, "n_any: false");
+    try expect_has(sinks.text, "n_cnt: 0");
+    try expect_has(sinks.text, "n_sum: 0");
+    try expect_has(sinks.text, "n_first: true");
+    try expect_has(sinks.text, "n_last: true");
+
+    // 5. try() isolation: suppresses issues[] and allows subsequent write/edit!
+    const guarded = try run_session_cm(arena, tools, &stop,
+        \\local m = try(read{path="missing_guarded.txt"})
+        \\local g = try(grep{pattern="x", path="missing_dir"})
+        \\write{path="guarded_ok.txt", content="safe\n"}
+        \\return {m_ok = m.ok, g_ok = g.ok}
+    );
+    try testing.expect(!guarded.is_error);
+    try testing.expect(std.mem.find(u8, guarded.text, "issues[") == null);
+    try expect_has(guarded.text, "m_ok: false");
+    try expect_has(guarded.text, "g_ok: false");
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        "safe\n",
+        try tmp.dir.readFile(io, "guarded_ok.txt", &buf),
+    );
+
+    // 6. Unguarded failed read BLOCKS subsequent write, edit, and g:edit!
+    const blk_write = try run_session_cm(arena, tools, &stop,
+        \\local ok = read{path="a.txt"}
+        \\local bad = grep{pattern="x", path="no_such_dir"}
+        \\local _ = bad:count()
+        \\write{path="must_not_exist.txt", content="nope\n"}
+        \\return ok
+    );
+    try testing.expect(blk_write.is_error);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "must_not_exist.txt", .{}));
+
+    const blk_pipe_edit = try run_session_cm(arena, tools, &stop,
+        \\local bad = grep{pattern="alpha", path="no_such_dir"}
+        \\bad:edit{find="alpha", with="omega"}
+    );
+    try testing.expect(blk_pipe_edit.is_error);
+
+    const blk_eager = try run_session_cm(arena, tools, &stop,
+        \\local a = read{path="missing_eager.txt"}
+        \\write{path="must_not_exist2.txt", content="nope\n"}
+        \\return a
+    );
+    try testing.expect(blk_eager.is_error);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "must_not_exist2.txt", .{}));
+
+    // Fresh session so path_miss_guard doesn't trip across independent subtests.
+    var harness2: FileHarness = undefined;
+    var session2: SessionCatalog = undefined;
+    var mcp_set2: McpSet = undefined;
+    try file_catalog(&harness2, &session2, &mcp_set2, arena, root, &clock, null);
+    defer harness2.deinit();
+    defer session2.deinit();
+    const tools2 = session2.tools();
+
+    // 7. Branched failed lazy source g:limit(5) + g:pluck("path") deduplicates to issues[1].
+    const branched = try run_session_cm(arena, tools2, &stop,
+        \\local ok = read{path="a.txt"}
+        \\local g = grep{pattern="alpha", path="no_such_dir"}
+        \\return {lim = g:limit(5), paths = g:pluck("path"), ok = ok}
+    );
+    try testing.expect(!branched.is_error);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        branched.text,
+        "issues[1]{line,tool,arg,error:raw}:\n",
+    ));
+    try expect_has(branched.text, "=== lim ===\nerror: ");
+    try expect_has(branched.text, "=== paths ===\nerror: ");
+    try expect_has(branched.text, "=== ok ===");
+
+    // 8. Eager failed read{missing} + OK read{ok} + return {a=a.text, b=b.text} -> b + issues[1].
+    const eager = try run_session_cm(arena, tools2, &stop,
+        \\local a = read{path="missing_eager_ret.txt"}
+        \\local b = read{path="b.zig"}
+        \\return {a = a.text, b = b.text}
+    );
+    try testing.expect(!eager.is_error);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        eager.text,
+        "issues[1]{line,tool,arg,error:raw}:\n",
+    ));
+    try expect_has(eager.text, "=== a ===\nerror: ");
+    try expect_has(eager.text, "=== b ===");
+    try expect_has(eager.text, "pub fn keep()");
+    // 9. Red-Team regressions: pure lazy siblings, pushed scalar sinks, reject/not_in,
+    //    TOON arg sanitization, and pure Lua error after a failed read.
+    const lazy_only = try run_session_cm(arena, tools2, &stop,
+        \\local bad = grep{pattern="alpha", path="no_such_dir"}
+        \\local ok = grep{pattern="alpha", path="a.txt"}
+        \\return {bad = bad, ok = ok}
+    );
+    try testing.expect(!lazy_only.is_error);
+    try expect_has(lazy_only.text, "issues[1]{line,tool,arg,error:raw}:\n");
+    try expect_has(lazy_only.text, "=== bad ===\nerror: ");
+    try expect_has(lazy_only.text, "=== ok ===");
+
+    const rej = try run_session_cm(arena, tools2, &stop,
+        \\local ok = grep{pattern="alpha", path="a.txt"}
+        \\local bad = grep{pattern="alpha", path="no_such_dir"}
+        \\return {r = ok:reject{path={one_of=bad:pluck("path")}}, ok = ok}
+    );
+    try testing.expect(!rej.is_error);
+    try expect_has(rej.text, "=== r ===\nerror: ");
+
+    const inj = try run_session_cm(arena, tools2, &stop,
+        \\local a = read{path="bad,comma\ninjected"}
+        \\local b = read{path="a.txt"}
+        \\return {a = a, b = b}
+    );
+    try testing.expect(!inj.is_error);
+    try expect_has(inj.text, "issues[1]{line,tool,arg,error:raw}:\n");
+    try testing.expect(std.mem.find(u8, inj.text, "\ninjected,") == null);
+
+    const pure_lua_after = try run_session_cm(arena, tools2, &stop,
+        \\local a = read{path="missing_before_lua_err.txt"}
+        \\local x = nil
+        \\return {a = a, y = x.boom}
+    );
+    try testing.expect(pure_lua_after.is_error);
+    // 10. Independent review regressions: bulk edit{} + fs_ops after pending lazy fail,
+    // Fresh session so path_miss_guard doesn't trip after the prior subtests.
+    var harness3: FileHarness = undefined;
+    var session3: SessionCatalog = undefined;
+    var mcp_set3: McpSet = undefined;
+    try file_catalog(&harness3, &session3, &mcp_set3, arena, root, &clock, null);
+    defer harness3.deinit();
+    defer session3.deinit();
+    const tools3 = session3.tools();
+    const wrap_prop = try run_session_cm(arena, tools3, &stop,
+        \\local bad = grep{pattern="alpha", path="no_such_dir_wrap"}
+        \\local ok = read{path="a.txt"}
+        \\return {
+        \\  k = keys(bad),
+        \\  v = values(bad),
+        \\  sp = split(bad, "\n"),
+        \\  rd = bad:reduce(true, function(a, _) return a end),
+        \\  ok = ok,
+        \\}
+    );
+    try testing.expect(!wrap_prop.is_error);
+    try expect_has(wrap_prop.text, "=== k ===\nerror: ");
+    try expect_has(wrap_prop.text, "=== v ===\nerror: ");
+    try expect_has(wrap_prop.text, "=== sp ===\nerror: ");
+    try expect_has(wrap_prop.text, "=== rd ===\nerror: ");
+
+    const blk_bulk = try run_session_cm(arena, tools3, &stop,
+        \\local bad = grep{pattern="alpha", path="no_such_dir_bulk"}
+        \\edit{glob="*.txt", find="alpha", with="omega"}
+        \\return bad
+    );
+    try testing.expect(blk_bulk.is_error);
+
+    const blk_fs = try run_session_cm(arena, tools3, &stop,
+        \\local bad = grep{pattern="alpha", path="no_such_dir_fs"}
+        \\touch{"tainted_touch.txt"}
+        \\return bad
+    );
+    try testing.expect(blk_fs.is_error);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "tainted_touch.txt", .{}));
 }

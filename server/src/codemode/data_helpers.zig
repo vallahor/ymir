@@ -57,18 +57,209 @@ pub const HELPER_NAMES = [_][]const u8{
     "concat",   "union_all", "keys",     "values",     "entries",   "enumerate", "split",     "join",
 };
 
-pub const BUILTINS = [_]value.Builtin{
-    lib_where,    lib_where_any, lib_having,   lib_filter,     lib_reject,    lib_select,    lib_rename,    lib_extend,
-    lib_pluck,    lib_map,       lib_flat_map, lib_each,       lib_reduce,    lib_partition, lib_or_else,   lib_count,
-    lib_count_by, lib_top,       lib_uniq,     lib_distinct,   lib_group_by,  lib_sort_by,   lib_order_by,  lib_take,
-    lib_limit,    lib_drop,      lib_offset,   lib_slice,      lib_sum,       lib_stats,     lib_first,     lib_last,
-    lib_min_by,   lib_max_by,    lib_any,      lib_every,      lib_none,      lib_reverse,   lib_compact,   lib_chunk,
-    lib_zip,      lib_pipe,      lib_join_by,  lib_inner_join, lib_left_join, lib_semi_join, lib_intersect, lib_anti_join,
-    lib_except,   lib_index_by,  lib_contains, lib_agg,        lib_top_per,   lib_window,    lib_extract,   lib_union,
-    lib_concat,   lib_union_all, lib_keys,     lib_values,     lib_entries,   lib_enumerate, lib_split,     lib_join,
+const RAW_BUILTINS = [_]value.Builtin{
+    lib_where,   lib_where_any,  lib_having,    lib_filter,    lib_reject,    lib_select,
+    lib_rename,  lib_extend,     lib_pluck,     lib_map,       lib_flat_map,  lib_each,
+    lib_reduce,  lib_partition,  lib_or_else,   lib_count,     lib_count_by,  lib_top,
+    lib_uniq,    lib_distinct,   lib_group_by,  lib_sort_by,   lib_order_by,  lib_take,
+    lib_limit,   lib_drop,       lib_offset,    lib_slice,     lib_sum,       lib_stats,
+    lib_first,   lib_last,       lib_min_by,    lib_max_by,    lib_any,       lib_every,
+    lib_none,    lib_reverse,    lib_compact,   lib_chunk,     lib_zip,       lib_pipe,
+    lib_join_by, lib_inner_join, lib_left_join, lib_semi_join, lib_intersect, lib_anti_join,
+    lib_except,  lib_index_by,   lib_contains,  lib_agg,       lib_top_per,   lib_window,
+    lib_extract, lib_union,      lib_concat,    lib_union_all, lib_keys,      lib_values,
+    lib_entries, lib_enumerate,  lib_split,     lib_join,
 };
+
+pub const BUILTINS: [HELPER_NAMES.len]value.Builtin = blk: {
+    var out: [HELPER_NAMES.len]value.Builtin = undefined;
+    for (0..HELPER_NAMES.len) |i| {
+        out[i] = soft_wrap(@fromBackingInt(@intCast(i)), RAW_BUILTINS[i]);
+    }
+    break :blk out;
+};
+
 comptime {
-    assert(HELPER_NAMES.len == BUILTINS.len);
+    assert(HELPER_NAMES.len == RAW_BUILTINS.len);
+}
+
+/// Compacts a multiline error message into a single line (<= 180 B), preserving a short hint.
+pub fn compact_error_text(
+    arena: std.mem.Allocator,
+    raw: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    var head: []const u8 = "";
+    var hint: []const u8 = "";
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (head.len == 0) {
+            head = trimmed;
+            continue;
+        }
+        if (hint.len == 0 and (std.mem.startsWith(u8, trimmed, "Next step:") or
+            std.mem.startsWith(u8, trimmed, "hint:")))
+        {
+            hint = trimmed;
+            break;
+        }
+    }
+    if (head.len == 0) return "read failed";
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, head);
+    if (hint.len > 0 and buf.items.len + 2 + hint.len <= 180) {
+        try buf.appendSlice(arena, "; ");
+        try buf.appendSlice(arena, hint);
+    }
+    for (buf.items) |*ch| {
+        if (ch.* == '\n' or ch.* == '\r' or ch.* == '\t') ch.* = ' ';
+    }
+    if (buf.items.len > 180) {
+        buf.items.len = truncate_utf8(buf.items, 177).len;
+        try buf.appendSlice(arena, "...");
+    }
+    return buf.items;
+}
+
+/// Returns a prefix of `s` of at most `max_bytes` bytes that ends on a UTF-8 codepoint boundary.
+pub fn truncate_utf8(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var n = max_bytes;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
+
+/// Populates `tbl` in-place as a write-tainted soft-error sentinel table matching `try()` shape.
+pub fn populate_soft_error_table(ev: *Eval, tbl: TableId, raw_msg: []const u8) Error!Value {
+    const ti = @backingInt(tbl);
+    ev.o.tables.items(.arr)[ti] = .empty;
+    ev.o.tables.items(.keys)[ti] = .empty;
+    ev.o.tables.items(.vals)[ti] = .empty;
+    ev.o.tables.items(.index)[ti] = .empty;
+    ev.o.tables.items(.lazy_plan)[ti] = 0;
+    ev.o.tables.items(.soft_error)[ti] = true;
+    ev.soft_read_count +|= 1;
+
+    const compact = try compact_error_text(ev.arena, raw_msg);
+    const text_bytes = try std.fmt.allocPrint(ev.arena, "error: {s}", .{compact});
+    const taint: u16 = eval.TAINT_READ_ERR_MASK | 1;
+    var err_val = try value.str_copy(&ev.o, ev.arena, raw_msg);
+    err_val.taint_err = taint;
+    var text_val = try value.str_copy(&ev.o, ev.arena, text_bytes);
+    text_val.taint_err = taint;
+
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "ok", value.FALSE);
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "error", err_val);
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "text", text_val);
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "content",
+        value.tainted_str_value(.empty, taint),
+    );
+    for ([_][]const u8{ "rows", "items", "lines" }) |key| {
+        const empty_list = try value.new_table(&ev.o, ev.arena, 0, .array);
+        try value.raw_set_str(&ev.o, ev.arena, tbl, key, value.table_value(empty_list));
+    }
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "count", value.int_value(0));
+
+    const tk = try value.str_copy(&ev.o, ev.arena, "text");
+    ev.o.tables.items(.meta)[ti] = .text;
+    ev.o.tables.items(.result)[ti] = true;
+    ev.o.tables.items(.text_key)[ti] = .{ .id = tk.u.s, .n = tk.n };
+    return value.table_value(tbl);
+}
+
+/// Allocates a new write-tainted soft-error sentinel table.
+pub fn make_soft_error_table(ev: *Eval, raw_msg: []const u8) Error!Value {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    return populate_soft_error_table(ev, tbl, raw_msg);
+}
+
+/// Checks a `:where`/`:filter`/`:having` predicate table for soft-error subquery RHS values
+/// (e.g. `not_in=bad:pluck("leaf")` or `one_of=bad`) so they propagate instead of acting as `{}`.
+pub fn find_soft_error_in_pred(ev: *Eval, v: Value, depth: u8) Error!?Value {
+    if (depth > 8 or v.kind != .table) return null;
+    try eval.force_value_lazy(ev, v);
+    if (value.is_soft_error(&ev.o, v)) return v;
+    var k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, v.u.t, k) orelse break;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (e.v.kind == .table) {
+            if (try find_soft_error_in_pred(ev, e.v, depth + 1)) |se| return se;
+        }
+    }
+    return null;
+}
+
+fn soft_wrap(comptime h: Helper, comptime inner: value.Builtin) value.Builtin {
+    return struct {
+        fn call(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+            switch (h) {
+                .or_else, .pipe => {
+                    return inner(ev, args, f);
+                },
+                else => {},
+            }
+            if (args.len > 0) {
+                try eval.force_value_lazy(ev, args[0]);
+                if (value.is_soft_error(&ev.o, args[0])) {
+                    return switch (h) {
+                        .count, .sum => lib.ret1(ev, value.int_value(0)),
+                        .any, .every, .none, .contains => lib.ret1(ev, value.FALSE),
+                        .first, .last, .min_by, .max_by => lib.ret1(ev, NIL),
+                        .join => lib.ret1(
+                            ev,
+                            value.tainted_str_value(.empty, eval.TAINT_READ_ERR_MASK | 1),
+                        ),
+                        else => lib.ret1(ev, args[0]),
+                    };
+                }
+            }
+            switch (h) {
+                .join_by,
+                .inner_join,
+                .left_join,
+                .@"union",
+                .concat,
+                .union_all,
+                .zip,
+                => {
+                    if (args.len >= 2) {
+                        try eval.force_value_lazy(ev, args[1]);
+                        if (value.is_soft_error(&ev.o, args[1])) return lib.ret1(ev, args[1]);
+                    }
+                },
+                .semi_join,
+                .intersect,
+                .anti_join,
+                .except,
+                => {
+                    if (args.len >= 2 and value.is_soft_error(&ev.o, args[1])) {
+                        return lib.ret1(ev, args[1]);
+                    }
+                    const res = try inner(ev, args, f);
+                    if (args.len >= 2 and value.is_soft_error(&ev.o, args[1])) {
+                        return lib.ret1(ev, args[1]);
+                    }
+                    return res;
+                },
+                .where, .where_any, .having, .filter, .reject => {
+                    if (args.len >= 2 and args[1].kind == .table) {
+                        if (try find_soft_error_in_pred(ev, args[1], 0)) |se| {
+                            return lib.ret1(ev, se);
+                        }
+                    }
+                },
+                else => {},
+            }
+            return inner(ev, args, f);
+        }
+    }.call;
 }
 
 /// The characters that make a Lua pattern more than a literal text.

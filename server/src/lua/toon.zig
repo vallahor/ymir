@@ -56,7 +56,9 @@ const Place = enum { field, root, item };
 const Kind = enum { primitive, array, object };
 
 fn kind(ev: *const Eval, item: Value) Kind {
-    if (item.kind != .table or item.u.t == ev.json_null) return .primitive;
+    if (item.kind != .table or item.u.t == ev.json_null or value.is_soft_error(&ev.o, item)) {
+        return .primitive;
+    }
     return if (json.is_object(&ev.o, item.u.t)) .object else .array;
 }
 
@@ -515,6 +517,12 @@ fn write_value(ev: *Eval, out: *Out, v: Value, opts: Options, root: bool) Error!
         .float => try write_float(ev.arena, out, v.u.f),
         .string => return write_string(ev, out, value.as_str(&ev.o, v), opts.delimiter, root),
         .table => {
+            if (value.is_soft_error(&ev.o, v)) {
+                const txt = value.raw_get_str(&ev.o, v.u.t, "text");
+                if (txt.kind == .string) {
+                    return write_string(ev, out, value.as_str(&ev.o, txt), opts.delimiter, root);
+                }
+            }
             if (opts.inline_scalar_lists and is_inline_scalar_list(ev, v)) {
                 return write_inline_scalar_list(ev, out, v.u.t, opts);
             }

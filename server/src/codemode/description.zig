@@ -655,7 +655,17 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "plan{action=\"list\"|\"get\"|\"check\",id=N}",
+        "plan{action=\"list\"|\"show\"|\"drop\",id=N}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "- NO->DO: for/ipairs->xs:where(p):map(f)",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "- Partial read fail w/ ok siblings:",
     ) != null);
     try testing.expect(std.mem.find(
         u8,

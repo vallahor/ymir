@@ -228,6 +228,10 @@ fn lib_log(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_text(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     if (args.len < 2) {
+        if (args.len == 1) {
+            try eval.force_value_lazy(ev, args[0]);
+            if (value.is_soft_error(&ev.o, args[0])) return &.{};
+        }
         try show_line(ev, args, .text);
         return &.{};
     }

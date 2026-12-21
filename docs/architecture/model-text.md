@@ -233,6 +233,17 @@ A script error gives `[script error]`, the position `[string "codemode"]:N: mess
 and a `hint:` line. A field error names the valid fields and a `Next step:` line. A syntax error gives
 `[syntax error: no code ran]`. Golden cases: `syntax_error`, `script_error`, `unknown_global`, `tool_error`,
 `tool_error_caught`, `bash_secret`, `big_output`.
+When a read-only batch has >= 1 successful sibling read and >= 1 unguarded recoverable read
+failure (partial success), the run succeeds (`is_error = false`) with a Line 1 TOON banner:
+
+```text
+issues[1]{line,tool,arg,error:raw}:
+  1,grep,server/src/main,Error: path not found: server/src/main
+```
+
+Failed keys render explicitly as `error: <compact msg>` (never bare `[]`, `""`, or `0`). When 0
+reads succeed, the run keeps `[tool error: ...]` (`is_error = true`). Unguarded failed reads
+write-taint the run and refuse subsequent mutating calls unless guarded with `try(...)`.
 
 ### The trace of effects
 

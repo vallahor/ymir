@@ -989,6 +989,7 @@ fn lua_workflow_action(
     f: FuncId,
     action: WorkflowAction,
 ) LuaFailure![]const Value {
+    if (action != .catalog) try codemode.refuse_mutating_after_read_error(ev);
     try eval.check_tainted_args(ev, args);
     const context: *Context = @ptrCast(@alignCast(
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))].?,
