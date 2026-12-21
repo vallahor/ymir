@@ -39,13 +39,17 @@ pub const Options = struct {
     /// TOON tabular array over the union of keys (`null` for missing cells) when the union is
     /// small and at least one key is present on every row.
     allow_optional_fields: bool = false,
+    /// When true, short arrays of primitives inside tabular rows stay inline as `[a;b;c]`
+    /// (capped at 6 shown items with `+N`) instead of dropping the whole table to multi-line YAML.
+    inline_scalar_lists: bool = false,
 };
 
-/// Display options for `host.show`: TOON 4.4 with line wrapping on long primitive arrays and
-/// optional-field tabular layout for Lua row lists where `nil` omits keys.
+/// Display options for `host.show`: TOON 4.4 with line wrapping on long primitive arrays,
+/// optional-field tabular layout for Lua row lists where `nil` omits keys, and inline scalar lists.
 pub const SHOW_OPTIONS: Options = .{
     .wrap_array_bytes = 120,
     .allow_optional_fields = true,
+    .inline_scalar_lists = true,
 };
 
 const Place = enum { field, root, item };
@@ -141,7 +145,7 @@ fn write_object(
 ) Error!bool {
     if (level > host.TOON_DEPTH_MAX) return false;
     if (count(ev, table) >= 2) {
-        if (uniform_template(ev, table)) |template| {
+        if (uniform_template(ev, table, options.inline_scalar_lists)) |template| {
             const row = if (place == .root) level + 1 else level;
             return write_tabular(ev, out, table, template, options, true, row);
         }
@@ -217,7 +221,7 @@ fn write_array(
         }
     }
     if (place != .item) {
-        if (uniform_template(ev, table)) |template| {
+        if (uniform_template(ev, table, options.inline_scalar_lists)) |template| {
             return write_tabular(ev, out, table, template, options, false, level);
         }
         if (options.allow_optional_fields) {
@@ -306,7 +310,8 @@ fn write_optional_tabular(
         var row_fields: usize = 0;
         var fields: json.Entries = .{};
         while (fields.next(&ev.o, entry.v.u.t)) |field| {
-            if (kind(ev, field.v) != .primitive) return null;
+            if (kind(ev, field.v) != .primitive and
+                !(options.inline_scalar_lists and is_inline_scalar_list(ev, field.v))) return null;
             row_fields += 1;
             const name = value.as_str(&ev.o, field.k);
             const found: ?usize = for (cols[0..col_count], 0..) |existing, i| {
@@ -353,18 +358,65 @@ fn write_optional_tabular(
     }
     return true;
 }
-fn uniform_template(ev: *const Eval, table: TableId) ?TableId {
+const INLINE_SCALAR_LIST_SCAN_MAX: u32 = 64;
+const INLINE_SCALAR_LIST_SHOW_MAX: u32 = 6;
+
+fn is_inline_scalar_list(ev: *const Eval, v: Value) bool {
+    if (kind(ev, v) != .array) return false;
+    const len = value.raw_len(&ev.o, v.u.t);
+    if (len < 0 or len > INLINE_SCALAR_LIST_SCAN_MAX) return false;
+    var entries: json.Entries = .{};
+    while (entries.next(&ev.o, v.u.t)) |e| {
+        if (kind(ev, e.v) != .primitive) return false;
+        if (e.v.kind == .string) {
+            const s = value.as_str(&ev.o, e.v);
+            if (s.len > 120) return false;
+            for (s) |ch| if (ch < 0x20) return false;
+        }
+    }
+    return true;
+}
+
+fn write_inline_scalar_list(ev: *Eval, out: *Out, t: TableId, opts: Options) Error!bool {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.append(ev.arena, '[');
+    var entries: json.Entries = .{};
+    var total: u32 = 0;
+    var shown: u32 = 0;
+    var num_buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    while (entries.next(&ev.o, t)) |e| {
+        total += 1;
+        if (shown < INLINE_SCALAR_LIST_SHOW_MAX) {
+            if (shown > 0) try buf.append(ev.arena, ';');
+            switch (e.v.kind) {
+                .bool => try buf.appendSlice(ev.arena, if (e.v.u.b) "true" else "false"),
+                .int => try buf.appendSlice(ev.arena, value.int_text(&num_buf, e.v.u.i)),
+                .float => try buf.appendSlice(ev.arena, value.fmt_float(&num_buf, e.v.u.f)),
+                .string => try buf.appendSlice(ev.arena, value.as_str(&ev.o, e.v)),
+                else => try buf.appendSlice(ev.arena, "null"),
+            }
+            shown += 1;
+        }
+    }
+    if (total > shown) {
+        try buf.print(ev.arena, ";+{d}", .{total - shown});
+    }
+    try buf.append(ev.arena, ']');
+    return write_string(ev, out, buf.items, opts.delimiter, false);
+}
+
+fn uniform_template(ev: *const Eval, table: TableId, allow_inline_lists: bool) ?TableId {
     var entries: json.Entries = .{};
     const first = entries.next(&ev.o, table) orelse return null;
     var entry = first;
     while (true) {
-        if (!same_shape(ev, first.v, entry.v, 0)) return null;
+        if (!same_shape(ev, first.v, entry.v, 0, allow_inline_lists)) return null;
         entry = entries.next(&ev.o, table) orelse break;
     }
     return first.v.u.t;
 }
 
-fn same_shape(ev: *const Eval, template: Value, row: Value, depth: u32) bool {
+fn same_shape(ev: *const Eval, template: Value, row: Value, depth: u32, allow_inline_lists: bool) bool {
     if (depth > host.TOON_DEPTH_MAX) return false;
     if (kind(ev, template) != .object or kind(ev, row) != .object) return false;
     const length = count(ev, template.u.t);
@@ -374,8 +426,11 @@ fn same_shape(ev: *const Eval, template: Value, row: Value, depth: u32) bool {
         const cell = value.raw_get(&ev.o, row.u.t, field.k);
         if (cell.kind == .nil) return false;
         switch (kind(ev, field.v)) {
-            .array => return false,
-            .object => if (!same_shape(ev, field.v, cell, depth + 1)) return false,
+            .array => {
+                if (!allow_inline_lists) return false;
+                if (!is_inline_scalar_list(ev, field.v) or !is_inline_scalar_list(ev, cell)) return false;
+            },
+            .object => if (!same_shape(ev, field.v, cell, depth + 1, allow_inline_lists)) return false,
             .primitive => if (kind(ev, cell) != .primitive) return false,
         }
     }
@@ -459,7 +514,13 @@ fn write_value(ev: *Eval, out: *Out, v: Value, opts: Options, root: bool) Error!
         .int => try out.print(ev.arena, "{d}", .{v.u.i}),
         .float => try write_float(ev.arena, out, v.u.f),
         .string => return write_string(ev, out, value.as_str(&ev.o, v), opts.delimiter, root),
-        .nil, .function, .table, .thread, .pending => try out.appendSlice(ev.arena, "null"),
+        .table => {
+            if (opts.inline_scalar_lists and is_inline_scalar_list(ev, v)) {
+                return write_inline_scalar_list(ev, out, v.u.t, opts);
+            }
+            try out.appendSlice(ev.arena, "null");
+        },
+        .nil, .function, .thread, .pending => try out.appendSlice(ev.arena, "null"),
     }
     return true;
 }
@@ -1202,3 +1263,35 @@ const PropertyRandom = struct {
         return if (result >= high) std.math.nextAfter(f64, high, -high) else result;
     }
 };
+
+test "toon: SHOW_OPTIONS renders inline scalar lists inside compact tabular rows" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ev: Eval = undefined;
+    var sink: std.Io.Writer.Allocating = .init(arena);
+    var w: host.WriterHost = .{ .text = &sink.writer, .console = &sink.writer, .err = &sink.writer };
+    try ev.init(arena, w.host());
+
+    const rows = try value.new_table(&ev.o, arena, 2, .array);
+    for (0..2) |idx| {
+        const row = try value.new_table(&ev.o, arena, 2, .object);
+        try value.raw_set_str(&ev.o, arena, row, "leaf", try value.str_copy(&ev.o, arena, if (idx == 0) "hex" else "div"));
+        const files = try value.new_table(&ev.o, arena, 2, .array);
+        try value.raw_set(&ev.o, arena, files, value.int_value(1), try value.str_copy(&ev.o, arena, "ui/a.zig"));
+        try value.raw_set(&ev.o, arena, files, value.int_value(2), try value.str_copy(&ev.o, arena, "ui/b.zig"));
+        try value.raw_set_str(&ev.o, arena, row, "files", value.table_value(files));
+        try value.raw_set(&ev.o, arena, rows, value.int_value(@intCast(idx + 1)), value.table_value(row));
+    }
+
+    const compact = (try encode(&ev, value.table_value(rows), SHOW_OPTIONS)).?;
+    try testing.expectEqualStrings(
+        "[2]{files,leaf}:\n  \"[ui/a.zig;ui/b.zig]\",hex\n  \"[ui/a.zig;ui/b.zig]\",div",
+        compact,
+    );
+    // Strict TOON 4.4 default stays unchanged (inline_scalar_lists = false).
+    const strict = (try encode(&ev, value.table_value(rows), .{})).?;
+    try testing.expect(std.mem.find(u8, strict, "- files[2]:") != null);
+}

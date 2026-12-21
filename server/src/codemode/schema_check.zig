@@ -69,6 +69,7 @@ const FILES_COLS = [_]ColDef{
     .{ .name = "target", .ty = .str },
     .{ .name = "name", .ty = .str },
     .{ .name = "dir", .ty = .str },
+    .{ .name = "in_test", .ty = .bool },
 };
 
 const PROCS_COLS = [_]ColDef{
@@ -100,6 +101,9 @@ const DEFS_COLS = [_]ColDef{
     .{ .name = "text", .ty = .str },
     .{ .name = "body", .ty = .str },
     .{ .name = "lines", .ty = .int },
+    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "dir", .ty = .str },
+    .{ .name = "pub", .ty = .bool },
 };
 
 const CALLS_COLS = [_]ColDef{
@@ -112,6 +116,9 @@ const CALLS_COLS = [_]ColDef{
     .{ .name = "receiver", .ty = .str },
     .{ .name = "resolved_callee", .ty = .str },
     .{ .name = "in_test", .ty = .bool },
+    .{ .name = "dir", .ty = .str },
+    .{ .name = "is_external", .ty = .bool },
+    .{ .name = "resolved_path", .ty = .str },
 };
 
 const REFS_COLS = [_]ColDef{
@@ -121,6 +128,8 @@ const REFS_COLS = [_]ColDef{
     .{ .name = "enclosing", .ty = .str },
     .{ .name = "kind", .ty = .str },
     .{ .name = "text", .ty = .str },
+    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "dir", .ty = .str },
 };
 
 const IMPORTS_COLS = [_]ColDef{
@@ -131,6 +140,10 @@ const IMPORTS_COLS = [_]ColDef{
     .{ .name = "kind", .ty = .str },
     .{ .name = "resolved_path", .ty = .str },
     .{ .name = "module", .ty = .str },
+    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "dir", .ty = .str },
+    .{ .name = "resolved_dir", .ty = .str },
+    .{ .name = "is_external", .ty = .bool },
 };
 
 const CALLERS_COLS = [_]ColDef{
@@ -140,6 +153,8 @@ const CALLERS_COLS = [_]ColDef{
     .{ .name = "callee", .ty = .str },
     .{ .name = "in_test", .ty = .bool },
     .{ .name = "snippet", .ty = .str },
+    .{ .name = "text", .ty = .str },
+    .{ .name = "dir", .ty = .str },
 };
 
 const GREP_COLS = [_]ColDef{
@@ -153,6 +168,20 @@ const GREP_COLS = [_]ColDef{
     .{ .name = "end_line", .ty = .int },
     .{ .name = "enclosing", .ty = .str },
     .{ .name = "body", .ty = .str },
+    .{ .name = "dir", .ty = .str },
+    .{ .name = "in_test", .ty = .bool },
+};
+
+const SECTIONS_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "dir", .ty = .str },
+    .{ .name = "index", .ty = .int },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "end_line", .ty = .int },
+    .{ .name = "header", .ty = .str },
+    .{ .name = "body", .ty = .str },
+    .{ .name = "lines", .ty = .int },
+    .{ .name = "bytes", .ty = .int },
 };
 
 const TOP_COLS = [_]ColDef{
@@ -363,9 +392,12 @@ const Checker = struct {
             any,
             every,
             none,
+            having,
             sort_by,
+            order_by,
             group_by,
             uniq,
+            distinct,
             sum,
             stats,
             top,
@@ -373,12 +405,16 @@ const Checker = struct {
             min_by,
             max_by,
             select,
+            rename,
             pick,
+            pluck,
             map,
             index_by,
             agg,
             take,
+            limit,
             drop,
+            offset,
             reverse,
             compact,
             entries,
@@ -386,21 +422,30 @@ const Checker = struct {
             where_any,
             extend,
             concat,
+            union_all,
             @"union",
             join_by,
+            inner_join,
             left_join,
             semi_join,
+            intersect,
             anti_join,
+            except,
+            top_per,
+            window,
+            extract,
+            sections,
+            parse_files,
         };
         const hm = std.meta.stringToEnum(HelperMethod, mname) orelse return .unknown;
 
         switch (hm) {
-            .where, .filter, .reject, .partition, .first, .last, .count, .any, .every, .none => {
+            .where, .having, .filter, .reject, .partition, .first, .last, .count, .any, .every, .none => {
                 if (args.len >= 1 and do_report) {
                     try self.check_predicate(recv_schema, args[0], mname, node.line);
                 }
                 return switch (hm) {
-                    .where, .filter, .reject => recv_schema,
+                    .where, .having, .filter, .reject => recv_schema,
                     else => .unknown,
                 };
             },
@@ -536,7 +581,7 @@ const Checker = struct {
                 }
                 return self.project_schema(recv_schema, picked.items);
             },
-            .map => {
+            .map, .pluck => {
                 if (args.len >= 1) {
                     if (self.literal_str(args[0])) |col| {
                         if (do_report) {
@@ -583,10 +628,12 @@ const Checker = struct {
                 }
                 return out_schema;
             },
-            .take, .drop, .reverse, .compact => return recv_schema,
+            .take, .limit, .drop, .offset, .reverse, .compact, .top_per, .distinct, .order_by, .union_all => return recv_schema,
+            .rename, .window, .extract, .parse_files => return .unknown,
+            .sections => return .{ .closed = &SECTIONS_COLS },
             .entries => return .{ .closed = &ENTRIES_COLS },
             .enumerate => return .{ .closed = &ENUMERATE_COLS },
-            .join_by, .left_join, .semi_join, .anti_join => {
+            .join_by, .inner_join, .left_join, .semi_join, .intersect, .anti_join, .except => {
                 if (args.len < 2) return .unknown;
                 const rhs_schema = try self.infer(args[0], depth + 1);
                 if (args.len >= 2 and do_report) {
@@ -600,7 +647,10 @@ const Checker = struct {
                         }
                     }
                 }
-                if (hm == .semi_join or hm == .anti_join) return recv_schema;
+                if (hm == .semi_join or hm == .intersect or hm == .anti_join or hm == .except) return recv_schema;
+                if (self.literal_str(args[1]) == null or (args.len >= 3 and self.literal_str(args[2]) == null) or args.len >= 4) {
+                    return .unknown;
+                }
                 const lc = recv_schema.closed_cols() orelse return .unknown;
                 const rc = rhs_schema.closed_cols() orelse return .unknown;
                 var merged: std.ArrayList(ColDef) = .empty;
@@ -718,12 +768,18 @@ const Checker = struct {
             }
             return .int;
         }
-        if (col_name.len > 0 and !std.mem.eql(u8, col_name, "*") and do_report) {
-            if (try self.check_col_exists(base, col_name, "agg", line)) |cdef| {
+        const base_col_name = if ((agg_fn == .collect or agg_fn == .collect_distinct)) blk: {
+            if (std.mem.findScalar(u8, col_name, ',')) |cm| {
+                break :blk std.mem.trim(u8, col_name[0..cm], " \t");
+            }
+            break :blk col_name;
+        } else col_name;
+        if (base_col_name.len > 0 and !std.mem.eql(u8, base_col_name, "*") and do_report) {
+            if (try self.check_col_exists(base, base_col_name, "agg", line)) |cdef| {
                 if ((agg_fn == .sum or agg_fn == .avg) and (cdef.ty == .str or cdef.ty == .bool)) {
                     const msg = try self.arena.print(
                         "agg: {s}({s}) requires a numeric column, but \"{s}\" has type {t}",
-                        .{ op_name, col_name, col_name, cdef.ty },
+                        .{ op_name, base_col_name, base_col_name, cdef.ty },
                     );
                     try self.report(line, msg);
                 }
@@ -731,7 +787,7 @@ const Checker = struct {
         }
         return switch (agg_fn) {
             .count, .count_if, .count_distinct, .sum, .avg => .int,
-            .min, .max, .first => if (base.find_col(col_name)) |c| c.ty else .any,
+            .min, .max, .first => if (base.find_col(base_col_name)) |c| c.ty else .any,
             .collect, .collect_distinct => .any,
         };
     }
@@ -777,7 +833,8 @@ const Checker = struct {
         for (vals, keys) |vid, kid| {
             if (kid == 0) continue;
             const col = self.literal_str(kid) orelse continue;
-            // Dotted keys ("a.b") skip strict check on nested fields.
+            if (std.mem.eql(u8, col, "any") or std.mem.eql(u8, col, "not_") or
+                std.mem.eql(u8, col, "none") or std.mem.eql(u8, col, "not")) continue;
             if (std.mem.findScalar(u8, col, '.') != null) continue;
             const cdef = (try self.check_col_exists(schema, col, method, line)) orelse continue;
             try self.check_col_predicate_val(cdef, vid, method, line);

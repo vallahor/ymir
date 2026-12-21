@@ -2857,6 +2857,7 @@ const AggSpec = struct {
     op: AggOp,
     field: []const u8,
     count_if_pred: repo_query.CountIfPred = .truthy,
+    collect_limit: u32 = 0, // 0 = unlimited
 };
 
 const GroupResult = struct {
@@ -2868,6 +2869,7 @@ fn parse_file_agg_str(raw: []const u8) ?struct {
     op: AggOp,
     field: []const u8,
     count_if_pred: repo_query.CountIfPred = .truthy,
+    collect_limit: u32 = 0,
 } {
     const s = std.mem.trim(u8, raw, " \t");
     if (std.meta.stringToEnum(AggOp, s)) |op| {
@@ -2882,6 +2884,15 @@ fn parse_file_agg_str(raw: []const u8) ?struct {
     if (op == .count_if) {
         const ci = repo_query.parse_count_if_expr(field) orelse return null;
         return .{ .op = .count_if, .field = ci.field, .count_if_pred = ci.pred };
+    }
+    if (op == .collect or op == .collect_distinct) {
+        if (std.mem.findScalar(u8, field, ',')) |comma| {
+            const col = std.mem.trim(u8, field[0..comma], " \t");
+            const lim_s = std.mem.trim(u8, field[comma + 1 ..], " \t");
+            if (col.len == 0 or std.mem.eql(u8, col, "*")) return null;
+            const lim = std.fmt.parseInt(u32, lim_s, 10) catch return null;
+            return .{ .op = op, .field = col, .collect_limit = lim };
+        }
     }
     const is_star = field.len == 0 or std.mem.eql(u8, field, "*");
     if (op != .count and is_star) return null;
@@ -2903,6 +2914,7 @@ fn append_file_shorthand_agg(
         .op = parsed.op,
         .field = parsed.field,
         .count_if_pred = parsed.count_if_pred,
+        .collect_limit = parsed.collect_limit,
     });
 }
 
@@ -2958,6 +2970,7 @@ fn apply_group_agg(
                                 .op = parsed.op,
                                 .field = parsed.field,
                                 .count_if_pred = parsed.count_if_pred,
+                                .collect_limit = parsed.collect_limit,
                             });
                         } else if (std.meta.stringToEnum(AggOp, k)) |op| {
                             // Form 1: { "count": "*" } or { "sum": "depth" }
@@ -3141,7 +3154,8 @@ fn compute_agg(
             var items: std.ArrayList(CellValue) = .empty;
             for (members) |m| {
                 const c = m.get(spec.field) orelse continue;
-                if (c == .null) continue;
+                if (c == .null or (c == .string and c.string.len == 0)) continue;
+                if (spec.collect_limit > 0 and items.items.len >= spec.collect_limit) break;
                 try items.append(arena, c);
             }
             break :blk .{ .list = items.items };
@@ -3151,10 +3165,12 @@ fn compute_agg(
             var seen: std.hash_map.String(void) = .empty;
             for (members) |m| {
                 const c = m.get(spec.field) orelse continue;
-                if (c == .null) continue;
+                if (c == .null or (c == .string and c.string.len == 0)) continue;
                 const txt = try std.fmt.allocPrint(arena, "{s}:{s}", .{ @tagName(c), try c.format_text(arena) });
                 const gop = try seen.getOrPut(arena, txt);
-                if (!gop.found_existing) try items.append(arena, c);
+                if (!gop.found_existing and (spec.collect_limit == 0 or items.items.len < spec.collect_limit)) {
+                    try items.append(arena, c);
+                }
             }
             break :blk .{ .list = items.items };
         },

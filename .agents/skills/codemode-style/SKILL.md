@@ -609,3 +609,28 @@ return { unused = symbols{kind = "defs", path = p}:where{enclosing = "", kind = 
   :anti_join(symbols{kind = "refs", path = "src"}:where{kind = {ne = "definition"}}, "name") }
 local result = rows:where{ok = true}:pipe(normalize):pipe(summarize, 5)
 ```
+
+## Drizzle/Kysely-Style Fluent Collection ORM
+
+Every queryable source (`files{}`, `symbols{}`, `grep{}`, `db{}`, `read{}`, lists) returns a lazy,
+immutable `Collection` that maps SQL/Drizzle/Kysely clauses directly to fluent `:` methods with
+server-side pushdown and shared-scan caching:
+
+- **Uniform columns:** `in_test` and `dir` exist on `files`, `defs`, `calls`, `callers`, `refs`,
+  `imports`, and `grep`; `defs.pub`, `calls.is_external`, `calls.resolved_path`, `imports.is_external`,
+  `imports.resolved_dir` eliminate hardcoded prefix blacklists.
+- **Subquery predicates (`IN` / `NOT IN`):** `:where{leaf = {one_of = defs:pluck("name")}}` and
+  `:where{name = {not_in = live:pluck("leaf")}}` compile automatically to server-side
+  `semi_join`/`anti_join` pushdown.
+- **Named join options:** `:left_join(rhs, {on = {leaf = "name"}, prefix = "def_", select = {"path", "line"}})`
+  (and `:inner_join`/`:join_by`) drops duplicate right join keys by default when `lk ~= rk`.
+- **SQL aliases & windowing:** `:having`, `:order_by`, `:limit`, `:offset`, `:distinct`, `:pluck`,
+  `:rename{old="new"}`, `:select{"a", alias="col", calc=fn}`, `:union_all`, `:intersect`, `:except`,
+  `:top_per(group, order, n)`, `:window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}`.
+- **Dirsql `--on-file` & regex extraction:** `files{...}:sections(pat?)`, `files{...}:parse_files(fn | {json=true|jsonl=true})`,
+  `xs:extract(col, pat, {keep?}?)`, chainable 1-value `s:re_gsub(pat, repl)`, `s:re_find_all(pat)`, and `re.unescape(s)`.
+- **Compact tabular output:** bounded `collect_distinct(path, 3)` renders inline `[a;b;c]` inside
+  1-line CSV rows instead of exploding into multi-line YAML.
+- **1-Turn Anti-Bloat Discipline:** pick ONE grain, return 1–2 keys (`<=20–25` rows via `:limit`),
+  filter relationally instead of writing 5+ item blacklists, and check `tools/`/`build.zig` in
+  parallel before static-scraping computed runtime metrics.

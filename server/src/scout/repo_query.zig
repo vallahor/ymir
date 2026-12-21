@@ -311,7 +311,7 @@ fn next_step_for_entity(arena: Allocator, from_name: []const u8) Allocator.Error
 
 const DEFAULT_SCOUT_PARSES_MAX: u32 = (scout_query.Bounds{}).parses_max;
 const REPO_PARSES_MAX: u32 = 512;
-const FULL_PARSES_MAX: u32 = 2048;
+const FULL_PARSES_MAX: u32 = 4096;
 
 fn effective_repo_parses_max(scout: *const Scout, obj: std.json.ObjectMap) u32 {
     const configured = scout.effective_bounds().parses_max;
@@ -763,9 +763,17 @@ const WalkPathFilterCtx = struct {
     lang_filter: []const u8,
     where_val: ?JsonValue,
 
+    fn excludes_tests(self: WalkPathFilterCtx) bool {
+        const wv = self.where_val orelse return false;
+        if (wv != .object) return false;
+        const itv = wv.object.get("in_test") orelse return false;
+        return itv == .bool and !itv.bool;
+    }
+
     fn active(self: WalkPathFilterCtx) bool {
         if (self.entity == .files) return false;
         if (self.glob_pat.len > 0 or self.lang_filter.len > 0) return true;
+        if (self.excludes_tests()) return true;
         if (self.where_val) |wv| {
             if (wv == .object and wv.object.get("path") != null) return true;
         }
@@ -782,6 +790,16 @@ const WalkPathFilterCtx = struct {
 
     fn allow_dir_cb(raw: *const anyopaque, path: []const u8) bool {
         const self: *const WalkPathFilterCtx = @ptrCast(@alignCast(raw));
+        if (self.excludes_tests()) {
+            const base = file_basename(path);
+            if (std.mem.eql(u8, base, "testing") or std.mem.eql(u8, base, "testdata") or
+                std.mem.eql(u8, base, "fixtures") or std.mem.eql(u8, base, "fixture") or
+                std.mem.eql(u8, base, "bench") or std.mem.eql(u8, base, "__tests__") or
+                std.mem.eql(u8, base, "tests") or std.mem.eql(u8, base, "test"))
+            {
+                return false;
+            }
+        }
         const wv = self.where_val orelse return true;
         if (wv != .object) return true;
         const pv = wv.object.get("path") orelse return true;
@@ -817,6 +835,7 @@ const WalkPathFilterCtx = struct {
 
     fn allow_file_cb(raw: *const anyopaque, path: []const u8) bool {
         const self: *const WalkPathFilterCtx = @ptrCast(@alignCast(raw));
+        if (self.excludes_tests() and is_test_path(path)) return false;
         if (self.glob_pat.len > 0 and !glob_match(self.glob_pat, path)) return false;
         if (!path_passes_where(self.where_val, path)) return false;
         if (self.lang_filter.len > 0) {
@@ -6389,6 +6408,7 @@ const AggSpec = struct {
     op: AggOp,
     field: []const u8,
     count_if_pred: CountIfPred = .truthy,
+    collect_limit: u32 = 0, // 0 = unlimited
 };
 
 fn unquote_agg_lit(raw: []const u8) ?[]const u8 {
@@ -6555,6 +6575,7 @@ fn parse_agg_expr_str(raw: []const u8) ?struct {
     op: AggOp,
     field: []const u8,
     count_if_pred: CountIfPred = .truthy,
+    collect_limit: u32 = 0,
 } {
     const s = std.mem.trim(u8, raw, " \t");
     if (std.meta.stringToEnum(AggOp, s)) |op| {
@@ -6569,6 +6590,15 @@ fn parse_agg_expr_str(raw: []const u8) ?struct {
     if (op == .count_if) {
         const ci = parse_count_if_expr(field) orelse return null;
         return .{ .op = .count_if, .field = ci.field, .count_if_pred = ci.pred };
+    }
+    if (op == .collect or op == .collect_distinct) {
+        if (std.mem.findScalar(u8, field, ',')) |comma| {
+            const col = std.mem.trim(u8, field[0..comma], " \t");
+            const lim_s = std.mem.trim(u8, field[comma + 1 ..], " \t");
+            if (col.len == 0 or std.mem.eql(u8, col, "*")) return null;
+            const lim = std.fmt.parseInt(u32, lim_s, 10) catch return null;
+            return .{ .op = op, .field = col, .collect_limit = lim };
+        }
     }
     const is_star = field.len == 0 or std.mem.eql(u8, field, "*");
     if (op != .count and is_star) return null;
@@ -6591,6 +6621,7 @@ fn append_shorthand_agg_spec(
             .op = parsed.op,
             .field = parsed.field,
             .count_if_pred = parsed.count_if_pred,
+            .collect_limit = parsed.collect_limit,
         });
     } else {
         const sugg = try ast_query.did_you_mean(arena, raw, AggOp.ALL_NAMES, 3);
@@ -6637,6 +6668,7 @@ fn apply_group_agg(
                                     .op = parsed.op,
                                     .field = parsed.field,
                                     .count_if_pred = parsed.count_if_pred,
+                                    .collect_limit = parsed.collect_limit,
                                 });
                             } else if (std.meta.stringToEnum(AggOp, alias)) |op| {
                                 const trimmed = std.mem.trim(u8, s, " \t");
@@ -6947,7 +6979,8 @@ fn compute_agg(
             var items: std.ArrayList(CellValue) = .empty;
             for (members) |m| {
                 const c = row_cell(m, spec.field);
-                if (c == .null) continue;
+                if (c == .null or (c == .string and c.string.len == 0)) continue;
+                if (spec.collect_limit > 0 and items.items.len >= spec.collect_limit) break;
                 try items.append(arena, c);
             }
             return .{ .list = items.items };
@@ -6958,13 +6991,15 @@ fn compute_agg(
             var key_buf: std.ArrayList(u8) = .empty;
             for (members) |m| {
                 const c = row_cell(m, spec.field);
-                if (c == .null) continue;
+                if (c == .null or (c == .string and c.string.len == 0)) continue;
                 key_buf.clearRetainingCapacity();
                 try StreamDistinct.encode_cell_into(&key_buf, arena, c);
                 const gop = try seen.getOrPut(arena, key_buf.items);
                 if (!gop.found_existing) {
                     gop.key_ptr.* = try arena.dupe(u8, key_buf.items);
-                    try items.append(arena, c);
+                    if (spec.collect_limit == 0 or items.items.len < spec.collect_limit) {
+                        try items.append(arena, c);
+                    }
                 }
             }
             return .{ .list = items.items };
@@ -7844,7 +7879,7 @@ pub fn entity_columns(entity: RepoEntity) []const []const u8 {
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
         .comments => &.{ "path", "line", "text", "enclosing", "kind" },
         .imports => &.{ "path", "line", "target", "alias", "text" },
-        .refs => &.{ "path", "line", "name", "enclosing", "kind", "text" },
+        .refs => &.{ "path", "line", "name", "enclosing", "kind", "text", "in_test", "dir" },
         .headings => &.{ "path", "line", "level", "text", "parent" },
         .code_blocks => &.{ "path", "line", "end_line", "lang", "text", "heading" },
         .links => &.{ "path", "line", "text", "target", "heading" },
@@ -7854,34 +7889,90 @@ pub fn entity_columns(entity: RepoEntity) []const []const u8 {
 }
 
 const SYMBOLS_COLUMNS = [_][]const u8{
-    "path", "line", "end_line", "name", "kind", "enclosing", "signature", "text", "lines",
+    "path",    "line", "end_line", "name", "kind", "enclosing", "signature", "text", "lines",
+    "in_test", "dir",  "pub",
 };
 
-/// `leaf` and `receiver` are derived on demand from `callee` so default `from="calls"` columns
-/// stay compact while `where={leaf=...}`, `group="leaf"`, and `select` can query them directly.
+/// `leaf`, `receiver`, `dir`, `is_external`, `resolved_path` are derived on demand so default
+/// `from="calls"` columns stay compact while `where`/`group`/`select` can query them directly.
 const CALLS_COLUMNS = [_][]const u8{
-    "path", "line", "callee", "enclosing", "text", "leaf", "receiver", "resolved_callee", "in_test",
+    "path", "line",        "callee",        "enclosing", "text", "leaf", "receiver", "resolved_callee", "in_test",
+    "dir",  "is_external", "resolved_path",
 };
 
-/// `target`, `name`, and `dir` are last: `target` is computed only when named, and `name`
-/// (basename) / `dir` (parent directory) are derived on demand so default `from="files"` columns
-/// stay compact.
+/// `target`, `name`, `dir`, and `in_test` are trailing derived columns so default `from="files"`
+/// columns stay compact.
 const FILES_COLUMNS = [_][]const u8{
     "path",  "lang", "bytes",   "lines",     "ext",   "frecency",
     "mtime", "kind", "ignored", "tree_size", "depth", "target",
-    "name",  "dir",
+    "name",  "dir",  "in_test",
 };
 /// The columns a query with no rows and no `select` shows; derived trailing cols are omitted.
 fn default_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
-        .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 3],
-        .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 4],
-        .symbols => SYMBOLS_COLUMNS[0 .. SYMBOLS_COLUMNS.len - 1],
+        .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 4],
+        .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 7],
+        .symbols => SYMBOLS_COLUMNS[0 .. SYMBOLS_COLUMNS.len - 4],
+        .refs => &.{ "path", "line", "name", "enclosing", "kind", "text" },
         else => entity_columns(entity),
     };
 }
 
 const split_callee_parts = universal.split_callee_parts;
+
+pub fn is_test_path(path: []const u8) bool {
+    const base = file_basename(path);
+    if (std.mem.endsWith(u8, base, "_test.zig") or
+        std.mem.endsWith(u8, base, "_test.go") or
+        std.mem.endsWith(u8, base, "_test.rs") or
+        std.mem.endsWith(u8, base, "_test.py") or
+        std.mem.endsWith(u8, base, "_test.ts") or
+        std.mem.endsWith(u8, base, "_test.js") or
+        std.mem.endsWith(u8, base, ".test.ts") or
+        std.mem.endsWith(u8, base, ".test.js") or
+        std.mem.endsWith(u8, base, ".spec.ts") or
+        std.mem.endsWith(u8, base, ".spec.js") or
+        std.mem.endsWith(u8, base, "_bench.zig") or
+        std.mem.eql(u8, base, "testing.zig") or
+        std.mem.startsWith(u8, base, "test_"))
+    {
+        return true;
+    }
+    if (std.mem.startsWith(u8, path, "test/") or
+        std.mem.startsWith(u8, path, "tests/") or
+        std.mem.find(u8, path, "/test/") != null or
+        std.mem.find(u8, path, "/tests/") != null or
+        std.mem.find(u8, path, "/testing/") != null or
+        std.mem.find(u8, path, "/testdata/") != null or
+        std.mem.find(u8, path, "/fixtures/") != null or
+        std.mem.find(u8, path, "/fixture/") != null or
+        std.mem.find(u8, path, "/bench/") != null or
+        std.mem.find(u8, path, "/__tests__/") != null)
+    {
+        return true;
+    }
+    return false;
+}
+
+pub fn is_external_callee(resolved: []const u8) bool {
+    const prefixes = [_][]const u8{
+        "std.",      "builtin.", "c.",     "sdl.", "vk.",   "gl.",  "posix.", "os.",   "zig.",
+        "root.std.", "core.",    "alloc.", "fmt.", "math.", "mem.", "heap.",  "meta.", "debug.",
+        "testing.",
+    };
+    for (prefixes) |p| {
+        if (std.mem.startsWith(u8, resolved, p)) return true;
+    }
+    return false;
+}
+
+fn extract_resolved_path(resolved: []const u8) []const u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, resolved, '/') orelse return "";
+    if (std.mem.findScalarPos(u8, resolved, slash, '.')) |dot| {
+        return resolved[0..dot];
+    }
+    return resolved;
+}
 
 fn file_basename(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
@@ -7889,7 +7980,7 @@ fn file_basename(path: []const u8) []const u8 {
     return std.fs.path.basename(trimmed);
 }
 
-fn file_dir(path: []const u8) []const u8 {
+pub fn file_dir(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     if (trimmed.len == 0) return "";
     return std.fs.path.dirname(trimmed) orelse "";
@@ -7905,6 +7996,40 @@ fn row_cell(row: Row, key: []const u8) CellValue {
             const parts = split_callee_parts(cv.string);
             return .{ .string = if (key[0] == 'l') parts.leaf else parts.receiver };
         };
+    }
+    if (std.mem.eql(u8, key, "is_external")) {
+        const rc = row.get("resolved_callee") orelse row.get("callee") orelse return .{ .boolean = false };
+        if (rc == .string) return .{ .boolean = is_external_callee(rc.string) };
+        return .{ .boolean = false };
+    }
+    if (std.mem.eql(u8, key, "resolved_path")) {
+        if (row.get("resolved_callee")) |rc| if (rc == .string) {
+            return .{ .string = extract_resolved_path(rc.string) };
+        };
+        return .{ .string = "" };
+    }
+    if (std.mem.eql(u8, key, "pub")) {
+        if (row.get("signature")) |sv| if (sv == .string) {
+            const tr = std.mem.trimStart(u8, sv.string, " \t");
+            const is_p = std.mem.startsWith(u8, tr, "pub ") or
+                std.mem.startsWith(u8, tr, "export ") or
+                std.mem.startsWith(u8, tr, "public ");
+            return .{ .boolean = is_p };
+        };
+        if (row.get("text")) |tv| if (tv == .string) {
+            const tr = std.mem.trimStart(u8, tv.string, " \t");
+            const is_p = std.mem.startsWith(u8, tr, "pub ") or
+                std.mem.startsWith(u8, tr, "export ") or
+                std.mem.startsWith(u8, tr, "public ");
+            return .{ .boolean = is_p };
+        };
+        return .{ .boolean = false };
+    }
+    if (std.mem.eql(u8, key, "in_test")) {
+        if (row.get("path")) |pv| if (pv == .string) {
+            return .{ .boolean = is_test_path(pv.string) };
+        };
+        return .{ .boolean = false };
     }
     if (std.mem.eql(u8, key, "name")) {
         if (row.get("path")) |pv| if (pv == .string) {

@@ -588,14 +588,14 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "check{") == null);
         try testing.expect(std.mem.find(u8, desc, "tests{") == null);
         try testing.expect(std.mem.find(u8, desc, "depth= adds dirs") != null);
-        try testing.expect(std.mem.find(u8, desc, "#ref:where -- :where(pred)") != null);
+        try testing.expect(std.mem.find(u8, desc, "#ref:where ops:") != null);
         try testing.expect(std.mem.find(u8, desc, "whole <=800L/48KiB") != null);
         try testing.expect(
             std.mem.find(u8, desc, "regex?=true") != null and
                 std.mem.find(u8, desc, "regex=false literal") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "expect?=\"ok\"|\"any\"") != null);
-        try testing.expect(std.mem.find(u8, desc, ":select{\"a\",\"b\"}") != null);
+        try testing.expect(std.mem.find(u8, desc, ":select{\"a\", alias=\"col\"") != null);
         try testing.expect(std.mem.find(u8, desc, "Closed world:") != null);
         try testing.expect(std.mem.find(u8, desc, "`:` calls Collection/string helpers") != null);
         try testing.expect(std.mem.find(
@@ -860,7 +860,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     // Main and orchestrator delegation blocks keep their non-polling and wait contracts intact.
     const main_desc = try build(arena, .{ .form = .main });
     // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
-    try testing.expect(main_desc.len >= 6_000 and main_desc.len <= 16_000);
+    try testing.expect(main_desc.len >= 6_000 and main_desc.len <= 24_000);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
@@ -877,7 +877,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "- ORM query (shared lazy defs + dir agg):") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "- ORM query (1-turn unified ranking, zero blacklist):") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Waits (never poll;") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
     try testing.expect(std.mem.find(u8, main_desc, "re.find_all(s,pat,flags?)->list") != null);
@@ -942,14 +942,14 @@ test "codemode description: structural integrity guards against prompt truncatio
         for ([_][]const u8{ "text(read{", "text(check{", "text(tests{", "text(grep{" }) |call| {
             try testing.expect(std.mem.find(u8, desc, call) == null);
         }
-        try testing.expect(std.mem.find(u8, desc, ":select{\"a\",\"b\"}") != null);
+        try testing.expect(std.mem.find(u8, desc, ":select{\"a\", alias=\"col\"") != null);
         try testing.expect(std.mem.find(u8, desc, ":next() | :all(max_pages?=32)") != null);
     }
     try testing.expect(std.mem.find(u8, main_desc, "max_files?, expect?, dry?") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":rename(new,") != null);
     try testing.expect(std.mem.find(u8, main_desc, "entries={{first,last,content,lines,text}}") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":rename(new,") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "callers:{path,line,enclosing,callee,in_test,snippet}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "callers:{path,dir,line,enclosing,callee,in_test,text}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "path?, glob?, name?, match?, body?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "body=true adds N#tag .text + d.body") != null);
 }
@@ -977,12 +977,12 @@ test "codemode description: error forms, result states and the cuts of their rec
         "auto-unwrapping .rows/.items/.lines/.entries",
         "#ref:Collection",
         "#ref:where",
-        ":select{\"a\",\"b\"}",
+        ":select{\"a\", alias=\"col\"",
         ":agg(group?=",
         "ok iff exit==0, no throw",
         "jobs: help{load=\"waits\"}",
-        "{path,dir,name,mtime,lang?,lines?,bytes?,ext?,kind?,depth?}",
-        "[\"in\"]={...}",
+        "{path,dir,name,ext,lang,lines,bytes,mtime(epoch),kind,depth,in_test}",
+        "one_of=defs:pluck(\"name\")",
         "`return { k = v, ... }` (nil omitted",
         "Lua 5.4 over bare Ymir globals",
         "close with both ]",
@@ -1045,7 +1045,7 @@ test "codemode description: error forms, result states and the cuts of their rec
             });
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
-            try testing.expect(std.mem.find(u8, desc, "- ORM query (shared lazy defs + dir agg):") != null);
+            try testing.expect(std.mem.find(u8, desc, "- ORM query (1-turn unified ranking, zero blacklist):") != null);
         }
     }
 
@@ -1139,14 +1139,17 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, "always {}, never nil") != null);
     try testing.expect(std.mem.find(u8, both, "tbl/fn gets cap1..") != null);
     try testing.expect(std.mem.find(u8, both, "Patterns (0 loops):") != null);
-    try testing.expect(std.mem.find(u8, both, "re.gsub/re.find_all") != null);
+    try testing.expect(std.mem.find(u8, both, "s:re_gsub/s:re_find_all/re.unescape") != null);
     try testing.expect(std.mem.find(u8, both, "icase=true case-insensitive") != null);
     try testing.expect(std.mem.find(u8, both, "push down before :agg/:count") != null);
     try testing.expect(std.mem.find(u8, both, "Lazy & reusable:") != null);
     try testing.expect(std.mem.find(u8, both, ":where_any{") != null);
     try testing.expect(std.mem.find(u8, both, ":extend{") != null);
     try testing.expect(std.mem.find(u8, both, "within=\"7d\"") != null);
-    try testing.expect(std.mem.find(u8, both, "left wins") != null);
+    try testing.expect(std.mem.find(u8, both, ":top_per(") != null);
+    try testing.expect(std.mem.find(u8, both, ":parse_files(") != null);
+    try testing.expect(std.mem.find(u8, both, ":sections(") != null);
+    try testing.expect(std.mem.find(u8, both, ":extract(") != null);
     try testing.expect(std.mem.find(u8, both, "batch same-file edits in edits={}") != null);
     try testing.expect(std.mem.find(u8, both, "shared scan & source cache") != null);
     try testing.expect(std.mem.find(u8, both, ":slice(first, last?)->str (lines, not list; :sub for chars)") != null);

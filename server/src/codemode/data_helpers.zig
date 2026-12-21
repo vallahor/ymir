@@ -47,23 +47,25 @@ pub const KEYS_MAX: u32 = 256;
 pub const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "where",    "where_any", "filter",    "reject",  "select",    "extend",    "map",       "flat_map",
-    "each",     "reduce",    "partition", "or_else", "count",     "count_by",  "top",       "uniq",
-    "group_by", "sort_by",   "take",      "drop",    "slice",     "sum",       "stats",     "first",
-    "last",     "min_by",    "max_by",    "any",     "every",     "none",      "reverse",   "compact",
-    "chunk",    "zip",       "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by",
-    "contains", "agg",       "union",     "concat",  "keys",      "values",    "entries",   "enumerate",
-    "split",    "join",
+    "where",    "where_any", "having",   "filter",     "reject",    "select",    "rename",    "extend",
+    "pluck",    "map",       "flat_map", "each",       "reduce",    "partition", "or_else",   "count",
+    "count_by", "top",       "uniq",     "distinct",   "group_by",  "sort_by",   "order_by",  "take",
+    "limit",    "drop",      "offset",   "slice",      "sum",       "stats",     "first",     "last",
+    "min_by",   "max_by",    "any",      "every",      "none",      "reverse",   "compact",   "chunk",
+    "zip",      "pipe",      "join_by",  "inner_join", "left_join", "semi_join", "intersect", "anti_join",
+    "except",   "index_by",  "contains", "agg",        "top_per",   "window",    "extract",   "union",
+    "concat",   "union_all", "keys",     "values",     "entries",   "enumerate", "split",     "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
-    lib_where,    lib_where_any, lib_filter,    lib_reject,  lib_select,    lib_extend,    lib_map,       lib_flat_map,
-    lib_each,     lib_reduce,    lib_partition, lib_or_else, lib_count,     lib_count_by,  lib_top,       lib_uniq,
-    lib_group_by, lib_sort_by,   lib_take,      lib_drop,    lib_slice,     lib_sum,       lib_stats,     lib_first,
-    lib_last,     lib_min_by,    lib_max_by,    lib_any,     lib_every,     lib_none,      lib_reverse,   lib_compact,
-    lib_chunk,    lib_zip,       lib_pipe,      lib_join_by, lib_left_join, lib_semi_join, lib_anti_join, lib_index_by,
-    lib_contains, lib_agg,       lib_union,     lib_concat,  lib_keys,      lib_values,    lib_entries,   lib_enumerate,
-    lib_split,    lib_join,
+    lib_where,    lib_where_any, lib_having,   lib_filter,     lib_reject,    lib_select,    lib_rename,    lib_extend,
+    lib_pluck,    lib_map,       lib_flat_map, lib_each,       lib_reduce,    lib_partition, lib_or_else,   lib_count,
+    lib_count_by, lib_top,       lib_uniq,     lib_distinct,   lib_group_by,  lib_sort_by,   lib_order_by,  lib_take,
+    lib_limit,    lib_drop,      lib_offset,   lib_slice,      lib_sum,       lib_stats,     lib_first,     lib_last,
+    lib_min_by,   lib_max_by,    lib_any,      lib_every,      lib_none,      lib_reverse,   lib_compact,   lib_chunk,
+    lib_zip,      lib_pipe,      lib_join_by,  lib_inner_join, lib_left_join, lib_semi_join, lib_intersect, lib_anti_join,
+    lib_except,   lib_index_by,  lib_contains, lib_agg,        lib_top_per,   lib_window,    lib_extract,   lib_union,
+    lib_concat,   lib_union_all, lib_keys,     lib_values,     lib_entries,   lib_enumerate, lib_split,     lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -75,12 +77,14 @@ const PATTERN_MAGIC = "^$()%.[]*+-?";
 /// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
 /// `keys`, `values`, and `split` are globals rather than list methods.
 pub const METHOD_NAMES = [_][]const u8{
-    "where",    "where_any", "filter",    "reject",  "select",    "extend",    "map",       "flat_map",
-    "each",     "reduce",    "partition", "or_else", "count",     "count_by",  "top",       "uniq",
-    "group_by", "sort_by",   "take",      "drop",    "slice",     "sum",       "stats",     "first",
-    "last",     "min_by",    "max_by",    "any",     "every",     "none",      "reverse",   "compact",
-    "chunk",    "zip",       "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by",
-    "contains", "agg",       "union",     "concat",  "entries",   "enumerate", "join",
+    "where",    "where_any", "having",   "filter",     "reject",    "select",    "rename",    "extend",
+    "pluck",    "map",       "flat_map", "each",       "reduce",    "partition", "or_else",   "count",
+    "count_by", "top",       "uniq",     "distinct",   "group_by",  "sort_by",   "order_by",  "take",
+    "limit",    "drop",      "offset",   "slice",      "sum",       "stats",     "first",     "last",
+    "min_by",   "max_by",    "any",      "every",      "none",      "reverse",   "compact",   "chunk",
+    "zip",      "pipe",      "join_by",  "inner_join", "left_join", "semi_join", "intersect", "anti_join",
+    "except",   "index_by",  "contains", "agg",        "top_per",   "window",    "extract",   "union",
+    "concat",   "union_all", "entries",  "enumerate",  "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -128,7 +132,12 @@ pub fn table_method(ev: *Eval, t: TableId, k: Value) Error!Value {
 
 const NilDataMethod = enum {
     where,
+    where_any,
+    having,
     select,
+    rename,
+    extend,
+    pluck,
     filter,
     reject,
     map,
@@ -140,10 +149,14 @@ const NilDataMethod = enum {
     count_by,
     top,
     uniq,
+    distinct,
     group_by,
     sort_by,
+    order_by,
     take,
+    limit,
     drop,
+    offset,
     slice,
     sum,
     stats,
@@ -160,16 +173,23 @@ const NilDataMethod = enum {
     zip,
     pipe,
     join_by,
+    inner_join,
     left_join,
     semi_join,
+    intersect,
     anti_join,
+    except,
     index_by,
     agg,
+    top_per,
+    window,
+    extract,
+    union_all,
+    concat,
     enumerate,
     join,
     split,
     pick,
-
     fn fallback_desc(self: NilDataMethod) []const u8 {
         return switch (self) {
             .count, .sum => "0",
@@ -297,10 +317,13 @@ pub fn nil_method(ev: *Eval, k: Value, site: eval.Site) Error!Value {
 pub const Helper = enum {
     where,
     where_any,
+    having,
     filter,
     reject,
     select,
+    rename,
     extend,
+    pluck,
     map,
     flat_map,
     each,
@@ -311,10 +334,14 @@ pub const Helper = enum {
     count_by,
     top,
     uniq,
+    distinct,
     group_by,
     sort_by,
+    order_by,
     take,
+    limit,
     drop,
+    offset,
     slice,
     sum,
     stats,
@@ -331,14 +358,21 @@ pub const Helper = enum {
     zip,
     pipe,
     join_by,
+    inner_join,
     left_join,
     semi_join,
+    intersect,
     anti_join,
+    except,
     index_by,
     contains,
     agg,
+    top_per,
+    window,
+    extract,
     @"union",
     concat,
+    union_all,
     keys,
     values,
     entries,
@@ -348,12 +382,14 @@ pub const Helper = enum {
 
     pub fn usage(helper: Helper) []const u8 {
         return switch (helper) {
-            .where => "where(list|str, {k=v|op}|op|\"key\"|fn)",
+            .where, .having => "where(list|str, {k=v|op}|op|\"key\"|fn)",
             .where_any => "where_any(list, {pred1, pred2, ...})",
             .filter => "filter(list|str, {k=v|op}|op|\"key\"|fn)",
             .reject => "reject(list|str, {k=v|op}|op|\"key\"|fn)",
-            .select => "select(list, {\"col\", ...})",
+            .select => "select(list, {\"col\", alias=\"col\"|fn, ...})",
+            .rename => "rename(list|row, {old=\"new\", ...})",
             .extend => "extend(list|row, {col=val|fn, ...}|fn)",
+            .pluck => "pluck(list, \"col\")",
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn?)",
             .each => "each(list, fn)",
@@ -363,11 +399,11 @@ pub const Helper = enum {
             .count => "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?)",
             .count_by => "count_by(list, \"key\"|fn?, top?)",
             .top => "top(list, \"key\"|fn?, n?) | top(list, n?)",
-            .uniq => "uniq(list, \"key\"|fn?)",
+            .uniq, .distinct => "uniq(list, \"key\"|fn?)",
             .group_by => "group_by(list, \"key\"|fn?)",
-            .sort_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
-            .take => "take(list|str, n, offset?)",
-            .drop => "drop(list|str, n)",
+            .sort_by, .order_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
+            .take, .limit => "take(list|str, n, offset?)",
+            .drop, .offset => "drop(list|str, n)",
             .slice => "slice(read|list|str, first, last?)",
             .sum => "sum(list, \"key\"|fn?)",
             .stats => "stats(list, \"key\"|fn?)",
@@ -383,15 +419,18 @@ pub const Helper = enum {
             .chunk => "chunk(list, size)",
             .zip => "zip(list1, list2)",
             .pipe => "pipe(val, fn, ...)",
-            .join_by => "join_by(left, right, left_key, right_key?)",
-            .left_join => "left_join(left, right, left_key, right_key?)",
-            .semi_join => "semi_join(left, right, left_key, right_key?)",
-            .anti_join => "anti_join(left, right, left_key, right_key?)",
+            .join_by, .inner_join => "join_by(left, right, key|{on=,prefix?,select?,drop_rk?}, right_key?, opts?)",
+            .left_join => "left_join(left, right, key|{on=,prefix?,select?,drop_rk?}, right_key?, opts?)",
+            .semi_join, .intersect => "semi_join(left, right, key|{on=}?, right_key?)",
+            .anti_join, .except => "anti_join(left, right, key|{on=}?, right_key?)",
             .index_by => "index_by(list, \"key\"|fn, \"val\"|fn?)",
             .contains => "contains(list|str, val)",
-            .agg => "agg(list, group_k_or_list_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f)\"|\"collect_distinct(f)\"}, order?)",
+            .agg => "agg(list, group?, {col=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?)",
+            .top_per => "top_per(list, group, order, n)",
+            .window => "window(list, {partition?, order?, limit?, row_number?, rank?, pct?, running_sum?})",
+            .extract => "extract(list, \"col\", pattern, {keep?}?)",
             .@"union" => "union(list1, list2, ...)",
-            .concat => "concat(list1, list2, ...)",
+            .concat, .union_all => "concat(list1, list2, ...)",
             .keys => "keys(tbl)",
             .values => "values(tbl)",
             .entries => "entries(tbl)",
@@ -832,11 +871,15 @@ const CompiledClause = struct {
     check: union(enum) {
         equal: Value,
         ops: []CompiledOp,
+        any_preds: []CompiledPredicate,
+        not_pred: *CompiledPredicate,
     },
 
     fn deinit(self: *CompiledClause) void {
         switch (self.check) {
             .ops => |ops| for (ops) |*op| op.deinit(),
+            .any_preds => |preds| for (preds) |*p| p.deinit(),
+            .not_pred => |np| np.deinit(),
             .equal => {},
         }
     }
@@ -873,13 +916,14 @@ fn compile_list_op(ev: *Eval, v: Value, op_name: []const u8) Error![]const Value
         const msg = try ev.arena.print("filter: {{{s} = {{...}}}} expects a list", .{op_name});
         return eval.throw_at_caller(ev, msg);
     }
-    const list_n = try table_meta.tlen(ev, v.u.t);
+    const src_t = try unwrap_result(ev, v.u.t);
+    const list_n = try table_meta.tlen(ev, src_t);
     if (list_n > ITEMS_MAX) return too_many(ev, "filter", list_n);
     const count: usize = if (list_n > 0) @intCast(list_n) else 0;
     const elems = try ev.arena.alloc(Value, count);
     var j: i64 = 1;
     while (j <= list_n) : (j += 1) {
-        elems[@intCast(j - 1)] = try table_meta.tget(ev, v.u.t, j);
+        elems[@intCast(j - 1)] = try table_meta.tget(ev, src_t, j);
     }
     return elems;
 }
@@ -974,6 +1018,54 @@ pub fn compile_predicate(ev: *Eval, predicate: Predicate) Error!CompiledPredicat
                 if (entry.k.kind == .nil) {
                     done = true;
                     break;
+                }
+                const key_str: ?[]const u8 = if (entry.k.kind == .string) value.as_str(&ev.o, entry.k) else null;
+                if (key_str) |ks| {
+                    if (std.mem.eql(u8, ks, "any") and entry.v.kind == .table) {
+                        const an = try table_meta.tlen(ev, entry.v.u.t);
+                        if (an > 0) {
+                            if (an > 64) return eval.throw_at_caller(ev, "where: any={...} takes at most 64 predicates");
+                            var sub_preds = try ev.arena.alloc(CompiledPredicate, @intCast(an));
+                            var built: usize = 0;
+                            errdefer for (sub_preds[0..built]) |*sp| sp.deinit();
+                            var ai: i64 = 1;
+                            while (ai <= an) : (ai += 1) {
+                                const pv = try table_meta.tget(ev, entry.v.u.t, ai);
+                                const raw_p: Predicate = switch (pv.kind) {
+                                    .table => .{ .pattern = pv.u.t },
+                                    .function => .{ .func = pv },
+                                    .string => .{ .key = try key_of(ev, .where, pv) },
+                                    else => return eval.throw_at_caller(ev, "where: any={...} expects a list of predicate tables/functions"),
+                                };
+                                sub_preds[built] = try compile_predicate(ev, raw_p);
+                                built += 1;
+                            }
+                            try clauses.append(ev.arena, .{
+                                .key_val = entry.k,
+                                .key = null,
+                                .check = .{ .any_preds = sub_preds },
+                            });
+                            key = entry.k;
+                            continue;
+                        }
+                    }
+                    if ((std.mem.eql(u8, ks, "not_") or std.mem.eql(u8, ks, "none") or std.mem.eql(u8, ks, "not")) and
+                        (entry.v.kind == .table or entry.v.kind == .function))
+                    {
+                        const raw_p: Predicate = if (entry.v.kind == .table)
+                            .{ .pattern = entry.v.u.t }
+                        else
+                            .{ .func = entry.v };
+                        const sub = try ev.arena.create(CompiledPredicate);
+                        sub.* = try compile_predicate(ev, raw_p);
+                        try clauses.append(ev.arena, .{
+                            .key_val = entry.k,
+                            .key = null,
+                            .check = .{ .not_pred = sub },
+                        });
+                        key = entry.k;
+                        continue;
+                    }
                 }
                 const parsed_key: ?Key = if (entry.k.kind == .string)
                     try key_of(ev, .filter, entry.k)
@@ -1230,6 +1322,24 @@ pub fn matches_compiled(
                 return false;
             }
             for (cp.clauses) |*clause| {
+                switch (clause.check) {
+                    .any_preds => |preds| {
+                        var hit = false;
+                        for (preds) |*sp| {
+                            if (try matches_compiled(ev, sp, item, index)) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if (!hit) return false;
+                        continue;
+                    },
+                    .not_pred => |np| {
+                        if (try matches_compiled(ev, np, item, index)) return false;
+                        continue;
+                    },
+                    else => {},
+                }
                 const got = if (clause.key) |k|
                     try field(ev, item, k)
                 else
@@ -1237,6 +1347,7 @@ pub fn matches_compiled(
                 switch (clause.check) {
                     .ops => |ops| if (!try eval_compiled_ops(ev, got, ops)) return false,
                     .equal => |want| if (!value.raw_equal(&ev.o, got, want)) return false,
+                    .any_preds, .not_pred => unreachable,
                 }
             }
             return true;
@@ -1415,22 +1526,58 @@ fn filter_impl(ev: *Eval, args: []const Value, helper: Helper) Error![]const Val
     return ret_out(ev, out);
 }
 
+fn lib_having(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    return lib_where(ev, args, f);
+}
+
 fn lib_select(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const name = "select";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .select);
     const cols_v = arg(args, 1);
-    if (cols_v.kind != .table) return usage_error(ev, args, 1, .select, "a list of column names");
+    if (cols_v.kind != .table) return usage_error(ev, args, 1, .select, "a list/map of columns");
     const col_n = try table_meta.tlen(ev, cols_v.u.t);
-    if (col_n <= 0) return usage_error(ev, args, 1, .select, "a non-empty list of column names");
     if (col_n > 256) return usage_error(ev, args, 1, .select, "at most 256 column names");
-    const cols = try ev.arena.alloc(Key, @intCast(col_n));
+    const SelectEntry = struct {
+        out_name: Value,
+        src: union(enum) { col: Key, func: Value },
+    };
+    var entries: std.ArrayList(SelectEntry) = .empty;
     for (0..@intCast(col_n)) |ci| {
         const cv = value.raw_get(&ev.o, cols_v.u.t, value.int_value(@intCast(ci + 1)));
         if (cv.kind != .string) return usage_error(ev, args, 1, .select, "string column names");
-        cols[ci] = try key_of(ev, .select, cv);
+        const k = try key_of(ev, .select, cv);
+        try entries.append(ev.arena, .{ .out_name = k.whole, .src = .{ .col = k } });
     }
+    var aliases: std.ArrayList(SelectEntry) = .empty;
+    var hk = NIL;
+    for (0..257) |_| {
+        const e = value.table_next(&ev.o, cols_v.u.t, hk) orelse break;
+        if (e.k.kind == .nil) break;
+        hk = e.k;
+        if (e.k.kind == .int) continue;
+        if (e.k.kind != .string) return usage_error(ev, args, 1, .select, "string alias keys");
+        if (e.v.kind == .string) {
+            try aliases.append(ev.arena, .{ .out_name = e.k, .src = .{ .col = try key_of(ev, .select, e.v) } });
+        } else if (e.v.kind == .function) {
+            try aliases.append(ev.arena, .{ .out_name = e.k, .src = .{ .func = e.v } });
+        } else {
+            return usage_error(ev, args, 1, .select, "string column name or fn(r,i) for alias");
+        }
+    }
+    if (aliases.items.len > 1) {
+        const Cmp = struct {
+            o: *const value.Objects,
+            fn less(ctx: @This(), a: SelectEntry, b: SelectEntry) bool {
+                return std.mem.order(u8, value.as_str(ctx.o, a.out_name), value.as_str(ctx.o, b.out_name)) == .lt;
+            }
+        };
+        std.mem.sort(SelectEntry, aliases.items, Cmp{ .o = &ev.o }, Cmp.less);
+    }
+    try entries.appendSlice(ev.arena, aliases.items);
+    if (entries.items.len == 0) return usage_error(ev, args, 1, .select, "a non-empty list/map of columns");
+
     var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     if (l.n == 0) return ret_out(ev, out);
@@ -1440,12 +1587,73 @@ fn lib_select(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try eval.tick(ev, 0);
         const item = try fast_get(ev, l.t, has_mt, i);
         if (item.kind != .table) continue;
-        const proj = try value.new_table(&ev.o, ev.arena, @intCast(cols.len), .object);
-        for (cols) |col| {
-            const v = try field(ev, item, col);
-            if (v.kind != .nil) try value.raw_set(&ev.o, ev.arena, proj, col.whole, v);
+        const proj = try value.new_table(&ev.o, ev.arena, @intCast(entries.items.len), .object);
+        for (entries.items) |ent| {
+            const v = switch (ent.src) {
+                .col => |ck| try field(ev, item, ck),
+                .func => |fn_v| try call_item(ev, fn_v, item, i),
+            };
+            if (v.kind != .nil) try value.raw_set(&ev.o, ev.arena, proj, ent.out_name, v);
         }
         try push(ev, &out, name, value.table_value(proj));
+    }
+    return ret_out(ev, out);
+}
+
+pub fn lib_rename_pub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    return lib_rename(ev, args, f);
+}
+
+fn lib_rename(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const map_v = arg(args, 1);
+    if (map_v.kind != .table) return usage_error(ev, args, 1, .rename, "{old=\"new\", ...}");
+    const list = try list_arg(ev, args, 0, .rename);
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    if (l.n == 0) return ret_out(ev, out);
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        if (item.kind != .table) {
+            try push(ev, &out, "rename", item);
+            continue;
+        }
+        const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+        var k = NIL;
+        for (0..KEYS_MAX + 1) |_| {
+            const e = value.table_next(&ev.o, item.u.t, k) orelse break;
+            if (e.k.kind == .nil) break;
+            k = e.k;
+            const mapped = value.raw_get(&ev.o, map_v.u.t, e.k);
+            const target_k = if (mapped.kind == .string) mapped else e.k;
+            try value.raw_set(&ev.o, ev.arena, copy, target_k, e.v);
+        }
+        try push(ev, &out, "rename", value.table_value(copy));
+    }
+    return ret_out(ev, out);
+}
+
+fn lib_pluck(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .pluck);
+    const col_v = arg(args, 1);
+    if (col_v.kind != .string) return usage_error(ev, args, 1, .pluck, "a column name string");
+    const key = try key_of(ev, .pluck, col_v);
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    if (l.n == 0) return ret_out(ev, out);
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        const v = try field(ev, item, key);
+        if (v.kind != .nil) try push(ev, &out, "pluck", v);
     }
     return ret_out(ev, out);
 }
@@ -2739,6 +2947,7 @@ const AggCol = struct {
     op: AggOp,
     key: ?Key,
     count_if_expr: CompiledCountIf = .{},
+    collect_limit: u32 = 0, // 0 = unlimited
 };
 fn unquote_agg_lit(raw: []const u8) ?[]const u8 {
     const t = std.mem.trim(u8, raw, " \t");
@@ -2957,6 +3166,7 @@ fn parse_agg_spec_expr(raw: []const u8) ?struct {
     op: AggOp,
     field: []const u8,
     count_if_compound: CountIfCompound = .{},
+    collect_limit: u32 = 0,
 } {
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (std.mem.eql(u8, trimmed, "count") or std.mem.eql(u8, trimmed, "count(*)")) {
@@ -2970,6 +3180,15 @@ fn parse_agg_spec_expr(raw: []const u8) ?struct {
     if (op == .count_if) {
         const ci = parse_count_if_compound(col_field) orelse return null;
         return .{ .op = .count_if, .field = "", .count_if_compound = ci };
+    }
+    if (op == .collect or op == .collect_distinct) {
+        if (std.mem.findScalar(u8, col_field, ',')) |comma| {
+            const fname = std.mem.trim(u8, col_field[0..comma], " \t");
+            const lim_str = std.mem.trim(u8, col_field[comma + 1 ..], " \t");
+            if (!is_valid_agg_field(fname)) return null;
+            const lim = std.fmt.parseInt(u32, lim_str, 10) catch return null;
+            return .{ .op = op, .field = fname, .collect_limit = lim };
+        }
     }
     if (op != .count and !is_valid_agg_field(col_field)) return null;
     return .{ .op = op, .field = col_field };
@@ -3078,17 +3297,26 @@ const AggState = struct {
             },
             .collect => {
                 const v = try field(ev, item, col.key.?);
-                if (v.kind != .nil and self.collected.items.len < ITEMS_MAX) {
-                    try self.collected.append(ev.arena, v);
+                const non_empty = v.kind != .nil and !(v.kind == .string and value.as_str(&ev.o, v).len == 0);
+                if (non_empty) {
+                    const cap: usize = if (col.collect_limit > 0) col.collect_limit else @intCast(ITEMS_MAX);
+                    if (self.collected.items.len < cap) {
+                        try self.collected.append(ev.arena, v);
+                    }
+                    self.count += 1;
                 }
             },
             .collect_distinct => {
                 const v = try field(ev, item, col.key.?);
+                if (v.kind == .string and value.as_str(&ev.o, v).len == 0) return;
                 if (try stringify_group_key(ev, v, "agg", idx)) |k| {
                     const ks = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
-                    if (!self.distinct.contains(ks) and self.collected.items.len < ITEMS_MAX) {
+                    if (!self.distinct.contains(ks)) {
                         try self.distinct.put(ev.arena, ks, {});
-                        try self.collected.append(ev.arena, v);
+                        const cap: usize = if (col.collect_limit > 0) col.collect_limit else @intCast(ITEMS_MAX);
+                        if (self.collected.items.len < cap) {
+                            try self.collected.append(ev.arena, v);
+                        }
                     }
                 }
             },
@@ -3270,6 +3498,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             .op = parsed.op,
             .key = col_key,
             .count_if_expr = compiled_ci,
+            .collect_limit = parsed.collect_limit,
         });
     }
     if (cols.items.len == 0) {
@@ -3901,7 +4130,19 @@ fn join_key_bytes(ev: *Eval, raw: Value, buf: *[value.NUMBER_TEXT_MAX]u8) ?[]con
     };
 }
 
-fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value) Error!Value {
+const JoinOpts = struct {
+    prefix: []const u8 = "",
+    select_cols: ?[]const []const u8 = null,
+    drop_rk: bool = true,
+    drop_rkeys: []const []const u8 = &.{},
+};
+
+fn is_in_list(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| if (std.mem.eql(u8, item, needle)) return true;
+    return false;
+}
+
+fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value, opts: JoinOpts) Error!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     if (left_item.kind == .table) {
         var k = NIL;
@@ -3917,35 +4158,217 @@ fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value) Error!Value 
         for (0..KEYS_MAX + 1) |_| {
             const e = value.table_next(&ev.o, right_item.u.t, k) orelse break;
             if (e.k.kind == .nil) break;
-            if (value.raw_get(&ev.o, out, e.k).kind == .nil) {
+            k = e.k;
+            if (e.k.kind == .string) {
+                const kname = value.as_str(&ev.o, e.k);
+                if (opts.select_cols) |sc| {
+                    if (!is_in_list(sc, kname)) continue;
+                } else if (opts.drop_rk and is_in_list(opts.drop_rkeys, kname)) {
+                    continue;
+                }
+                const out_k = if (opts.prefix.len > 0)
+                    try value.str_copy(&ev.o, ev.arena, try std.fmt.allocPrint(ev.arena, "{s}{s}", .{ opts.prefix, kname }))
+                else
+                    e.k;
+                if (value.raw_get(&ev.o, out, out_k).kind == .nil) {
+                    try value.raw_set(&ev.o, ev.arena, out, out_k, e.v);
+                }
+            } else if (opts.select_cols == null and value.raw_get(&ev.o, out, e.k).kind == .nil) {
                 try value.raw_set(&ev.o, ev.arena, out, e.k, e.v);
             }
-            k = e.k;
         }
     }
     return value.table_value(out);
+}
+
+fn parse_join_opts_tbl(ev: *Eval, t: TableId, opts: *JoinOpts) Error!void {
+    var k = NIL;
+    for (0..32) |_| {
+        const e = value.table_next(&ev.o, t, k) orelse break;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (e.k.kind != .string) continue;
+        const name = value.as_str(&ev.o, e.k);
+        if (std.mem.eql(u8, name, "prefix") and e.v.kind == .string) {
+            opts.prefix = value.as_str(&ev.o, e.v);
+        } else if (std.mem.eql(u8, name, "drop_rk") and e.v.kind == .bool) {
+            opts.drop_rk = e.v.u.b;
+        } else if (std.mem.eql(u8, name, "select") and e.v.kind == .table) {
+            const sn = try table_meta.tlen(ev, e.v.u.t);
+            if (sn > 0 and sn <= 64) {
+                var cols = try ev.arena.alloc([]const u8, @intCast(sn));
+                var si: i64 = 1;
+                while (si <= sn) : (si += 1) {
+                    const sv = try table_meta.tget(ev, e.v.u.t, si);
+                    if (sv.kind != .string) return eval.throw_at_caller(ev, "join: select={...} expects string column names");
+                    cols[@intCast(si - 1)] = value.as_str(&ev.o, sv);
+                }
+                opts.select_cols = cols;
+            }
+        } else if (!std.mem.eql(u8, name, "on")) {
+            const msg = try ev.arena.print("join: unknown option \"{s}\" (valid: on, prefix, select, drop_rk)", .{name});
+            return eval.throw_at_caller(ev, msg);
+        }
+    }
+}
+
+fn build_composite_join_key(
+    ev: *Eval,
+    sels: []const Selector,
+    item: Value,
+    idx: i64,
+    out_buf: *std.Io.Writer.Allocating,
+    num_buf: *[value.NUMBER_TEXT_MAX]u8,
+) Error!?[]const u8 {
+    if (sels.len == 1) {
+        const raw = try select(ev, sels[0], item, idx);
+        return join_key_bytes(ev, raw, num_buf);
+    }
+    out_buf.clearRetainingCapacity();
+    for (sels, 0..) |sel, si| {
+        if (si > 0) try out_buf.writer.writeByte(0x1f);
+        const raw = try select(ev, sel, item, idx);
+        const piece = join_key_bytes(ev, raw, num_buf) orelse return null;
+        try out_buf.writer.writeAll(piece);
+    }
+    return out_buf.written();
 }
 
 fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode) Error![]const Value {
     try eval.check_stop(ev, 0);
     const left = (try list_arg(ev, args, 0, helper)) orelse return ret_out(ev, try new_out(ev));
     const is_set_mode = mode == .semi or mode == .anti;
-    const has_left_key = arg(args, 2).kind != .nil;
-    const left_sel: ?Selector = if (has_left_key or !is_set_mode)
-        try selector_arg(ev, args, 2, helper, false)
-    else
-        null;
-    const has_right_key = arg(args, 3).kind != .nil;
-    const right_sel: ?Selector = if (has_right_key)
-        try selector_arg(ev, args, 3, helper, false)
-    else
-        left_sel;
+
+    var l_sels: std.ArrayList(Selector) = .empty;
+    var r_sels: std.ArrayList(Selector) = .empty;
+    var drop_rkeys: std.ArrayList([]const u8) = .empty;
+    var opts: JoinOpts = .{};
+    var has_right_key = false;
+
+    const a2 = arg(args, 2);
+    const a3 = arg(args, 3);
+    const a4 = arg(args, 4);
+
+    if (a2.kind == .table) {
+        const on_v = value.raw_get_str(&ev.o, a2.u.t, "on");
+        if (on_v.kind != .nil) {
+            // Drizzle/Kysely named options form: join(rhs, {on=..., prefix?, select?, drop_rk?})
+            try parse_join_opts_tbl(ev, a2.u.t, &opts);
+            if (on_v.kind == .string) {
+                const s = try selector_arg(ev, &.{ arg(args, 0), on_v }, 1, helper, false);
+                try l_sels.append(ev.arena, s);
+                try r_sels.append(ev.arena, s);
+            } else if (on_v.kind == .table) {
+                const on_len = try table_meta.tlen(ev, on_v.u.t);
+                if (on_len > 0) {
+                    var i: i64 = 1;
+                    while (i <= on_len) : (i += 1) {
+                        const kv = try table_meta.tget(ev, on_v.u.t, i);
+                        const s = try selector_arg(ev, &.{ arg(args, 0), kv }, 1, helper, false);
+                        try l_sels.append(ev.arena, s);
+                        try r_sels.append(ev.arena, s);
+                    }
+                } else {
+                    var mk = NIL;
+                    for (0..17) |_| {
+                        const me = value.table_next(&ev.o, on_v.u.t, mk) orelse break;
+                        if (me.k.kind == .nil) break;
+                        mk = me.k;
+                        const ls = try selector_arg(ev, &.{ arg(args, 0), me.k }, 1, helper, false);
+                        const rs = try selector_arg(ev, &.{ arg(args, 1), me.v }, 1, helper, false);
+                        try l_sels.append(ev.arena, ls);
+                        try r_sels.append(ev.arena, rs);
+                        has_right_key = true;
+                        if (me.k.kind == .string and me.v.kind == .string and
+                            !std.mem.eql(u8, value.as_str(&ev.o, me.k), value.as_str(&ev.o, me.v)))
+                        {
+                            try drop_rkeys.append(ev.arena, value.as_str(&ev.o, me.v));
+                        }
+                    }
+                }
+            } else {
+                return usage_error(ev, args, 2, helper, "{on=\"col\"|{\"a\",\"b\"}|{lk=\"rk\"}}");
+            }
+        } else {
+            const tlen = try table_meta.tlen(ev, a2.u.t);
+            if (tlen > 0) {
+                // Array of left keys: {"a","b"}
+                var i: i64 = 1;
+                while (i <= tlen) : (i += 1) {
+                    const kv = try table_meta.tget(ev, a2.u.t, i);
+                    try l_sels.append(ev.arena, try selector_arg(ev, &.{ arg(args, 0), kv }, 1, helper, false));
+                }
+                if (a3.kind == .table and (try table_meta.tlen(ev, a3.u.t)) > 0) {
+                    const rlen = try table_meta.tlen(ev, a3.u.t);
+                    if (rlen != tlen) return eval.throw_at_caller(ev, "join: left and right key lists must have equal length");
+                    var j: i64 = 1;
+                    while (j <= rlen) : (j += 1) {
+                        const rkv = try table_meta.tget(ev, a3.u.t, j);
+                        const lkv = try table_meta.tget(ev, a2.u.t, j);
+                        try r_sels.append(ev.arena, try selector_arg(ev, &.{ arg(args, 1), rkv }, 1, helper, false));
+                        if (lkv.kind == .string and rkv.kind == .string and
+                            !std.mem.eql(u8, value.as_str(&ev.o, lkv), value.as_str(&ev.o, rkv)))
+                        {
+                            try drop_rkeys.append(ev.arena, value.as_str(&ev.o, rkv));
+                        }
+                    }
+                    has_right_key = true;
+                    if (a4.kind == .table) try parse_join_opts_tbl(ev, a4.u.t, &opts);
+                } else {
+                    try r_sels.appendSlice(ev.arena, l_sels.items);
+                    if (a3.kind == .table) try parse_join_opts_tbl(ev, a3.u.t, &opts);
+                }
+            } else {
+                // Map form: {left_col="right_col"}
+                var mk = NIL;
+                for (0..17) |_| {
+                    const me = value.table_next(&ev.o, a2.u.t, mk) orelse break;
+                    if (me.k.kind == .nil) break;
+                    mk = me.k;
+                    try l_sels.append(ev.arena, try selector_arg(ev, &.{ arg(args, 0), me.k }, 1, helper, false));
+                    try r_sels.append(ev.arena, try selector_arg(ev, &.{ arg(args, 1), me.v }, 1, helper, false));
+                    has_right_key = true;
+                    if (me.k.kind == .string and me.v.kind == .string and
+                        !std.mem.eql(u8, value.as_str(&ev.o, me.k), value.as_str(&ev.o, me.v)))
+                    {
+                        try drop_rkeys.append(ev.arena, value.as_str(&ev.o, me.v));
+                    }
+                }
+                if (a3.kind == .table) try parse_join_opts_tbl(ev, a3.u.t, &opts) else if (a4.kind == .table) try parse_join_opts_tbl(ev, a4.u.t, &opts);
+            }
+        }
+    } else {
+        const has_left_key = a2.kind != .nil;
+        if (has_left_key or !is_set_mode) {
+            const ls = try selector_arg(ev, args, 2, helper, false);
+            try l_sels.append(ev.arena, ls);
+            if (a3.kind == .table) {
+                try r_sels.append(ev.arena, ls);
+                try parse_join_opts_tbl(ev, a3.u.t, &opts);
+            } else if (a3.kind != .nil) {
+                has_right_key = true;
+                try r_sels.append(ev.arena, try selector_arg(ev, args, 3, helper, false));
+                if (a2.kind == .string and a3.kind == .string and
+                    !std.mem.eql(u8, value.as_str(&ev.o, a2), value.as_str(&ev.o, a3)))
+                {
+                    try drop_rkeys.append(ev.arena, value.as_str(&ev.o, a3));
+                }
+                if (a4.kind == .table) try parse_join_opts_tbl(ev, a4.u.t, &opts);
+            } else {
+                try r_sels.append(ev.arena, ls);
+            }
+        }
+    }
+    opts.drop_rkeys = drop_rkeys.items;
+
     var right_opt: ?List = null;
-    if (is_set_mode and arg(args, 1).kind == .table and eval.is_lazy_table(ev, arg(args, 1).u.t)) {
+    if (is_set_mode and r_sels.items.len == 1 and arg(args, 1).kind == .table and eval.is_lazy_table(ev, arg(args, 1).u.t)) {
         if (ev.on_lazy_distinct_keys) |dk_fn| {
-            const rk_val = if (has_right_key) arg(args, 3) else arg(args, 2);
-            if (rk_val.kind == .string) {
-                const rk_str = value.as_str(&ev.o, rk_val);
+            const rk_str_opt: ?[]const u8 = switch (r_sels.items[0]) {
+                .key => |k| value.as_str(&ev.o, k.whole),
+                else => null,
+            };
+            if (rk_str_opt) |rk_str| {
                 if (try dk_fn(ev, arg(args, 1).u.t, rk_str)) |dt| {
                     right_opt = .{ .t = dt, .n = value.raw_len(&ev.o, dt) };
                 }
@@ -3975,17 +4398,18 @@ fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode
     const r_mt = meta.table_mt(ev, right.t) != .none;
     var index: std.hash_map.String(std.ArrayList(Value)) = .empty;
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    var comp_buf: std.Io.Writer.Allocating = .init(ev.arena);
 
     var ri: i64 = 1;
     while (ri <= right.n) : (ri += 1) {
         try eval.tick(ev, 0);
         const r_item = try fast_get(ev, right.t, r_mt, ri);
-        const r_raw = if (right_sel == null or (is_set_mode and r_item.kind != .table and !has_right_key))
-            r_item
+        const k_slice = if (r_sels.items.len == 0 or (is_set_mode and r_item.kind != .table and !has_right_key))
+            join_key_bytes(ev, r_item, &buf)
         else
-            try select(ev, right_sel.?, r_item, ri);
-        const k_slice = join_key_bytes(ev, r_raw, &buf) orelse continue;
-        const owned_k = try ev.arena.dupe(u8, k_slice);
+            try build_composite_join_key(ev, r_sels.items, r_item, ri, &comp_buf, &buf);
+        const ks = k_slice orelse continue;
+        const owned_k = try ev.arena.dupe(u8, ks);
         const gop = try index.getOrPut(ev.arena, owned_k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         if (mode == .inner or mode == .left) {
@@ -3997,23 +4421,22 @@ fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode
     while (li <= left.n) : (li += 1) {
         try eval.tick(ev, 0);
         const l_item = try fast_get(ev, left.t, l_mt, li);
-        const l_raw = if (left_sel == null or (is_set_mode and l_item.kind != .table))
-            l_item
+        const k_slice = if (l_sels.items.len == 0 or (is_set_mode and l_item.kind != .table))
+            join_key_bytes(ev, l_item, &buf)
         else
-            try select(ev, left_sel.?, l_item, li);
-        const k_slice = join_key_bytes(ev, l_raw, &buf);
+            try build_composite_join_key(ev, l_sels.items, l_item, li, &comp_buf, &buf);
         const matched = if (k_slice) |ks| index.get(ks) else null;
         switch (mode) {
             .semi => if (matched != null) try push(ev, &out, @tagName(helper), l_item),
             .anti => if (matched == null) try push(ev, &out, @tagName(helper), l_item),
             .inner => if (matched) |matches| {
                 for (matches.items) |r_item| {
-                    try push(ev, &out, @tagName(helper), try merge_row_tables(ev, l_item, r_item));
+                    try push(ev, &out, @tagName(helper), try merge_row_tables(ev, l_item, r_item, opts));
                 }
             },
             .left => if (matched) |matches| {
                 for (matches.items) |r_item| {
-                    try push(ev, &out, @tagName(helper), try merge_row_tables(ev, l_item, r_item));
+                    try push(ev, &out, @tagName(helper), try merge_row_tables(ev, l_item, r_item, opts));
                 }
             } else {
                 try push(ev, &out, @tagName(helper), l_item);
@@ -4028,6 +4451,11 @@ fn lib_join_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return exec_hash_join(ev, args, .join_by, .inner);
 }
 
+fn lib_inner_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return exec_hash_join(ev, args, .inner_join, .inner);
+}
+
 fn lib_left_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     return exec_hash_join(ev, args, .left_join, .left);
@@ -4038,9 +4466,381 @@ fn lib_semi_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     return exec_hash_join(ev, args, .semi_join, .semi);
 }
 
+fn lib_intersect(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return exec_hash_join(ev, args, .intersect, .semi);
+}
+
 fn lib_anti_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     return exec_hash_join(ev, args, .anti_join, .anti);
+}
+
+fn lib_except(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return exec_hash_join(ev, args, .except, .anti);
+}
+
+fn lib_distinct(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    return lib_uniq(ev, args, f);
+}
+
+fn lib_order_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    return lib_sort_by(ev, args, f);
+}
+
+fn lib_limit(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    return lib_take(ev, args, f);
+}
+
+fn lib_offset(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    return lib_drop(ev, args, f);
+}
+
+fn lib_union_all(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    return lib_concat(ev, args, f);
+}
+
+const WinOrderSpec = struct { sel: Selector, desc: bool };
+
+fn parse_win_order(ev: *Eval, v: Value, helper: Helper) Error![]WinOrderSpec {
+    var specs: std.ArrayList(WinOrderSpec) = .empty;
+    if (v.kind == .nil) return specs.items;
+    if (v.kind == .string) {
+        const raw = value.as_str(&ev.o, v);
+        var desc = false;
+        var col = raw;
+        if (raw.len > 1 and raw[0] == '-') {
+            desc = true;
+            col = raw[1..];
+        } else if (raw.len > 1 and raw[0] == '+') {
+            col = raw[1..];
+        }
+        const cv = try value.str_copy(&ev.o, ev.arena, col);
+        try specs.append(ev.arena, .{ .sel = try selector_arg(ev, &.{ NIL, cv }, 1, helper, false), .desc = desc });
+        return specs.items;
+    }
+    if (v.kind == .function) {
+        try specs.append(ev.arena, .{ .sel = .{ .func = v }, .desc = false });
+        return specs.items;
+    }
+    if (v.kind == .table) {
+        const n = try table_meta.tlen(ev, v.u.t);
+        if (n <= 0 or n > 16) return eval.throw_at_caller(ev, "window: order table expects 1..16 keys");
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const ov = try table_meta.tget(ev, v.u.t, i);
+            const sub = try parse_win_order(ev, ov, helper);
+            try specs.appendSlice(ev.arena, sub);
+        }
+        return specs.items;
+    }
+    return eval.throw_at_caller(ev, "window: order expects \"-col\", {\"-a\",\"b\"}, or fn");
+}
+
+fn exec_window(
+    ev: *Eval,
+    list_opt: ?List,
+    part_v: Value,
+    order_v: Value,
+    limit_n: ?i64,
+    rn_col: ?[]const u8,
+    rank_col: ?[]const u8,
+    pct_col: ?[]const u8,
+    rsum_src: ?[]const u8,
+    rsum_col: ?[]const u8,
+    helper: Helper,
+) Error![]const Value {
+    var out = try new_out(ev);
+    const l = list_opt orelse return ret_out(ev, out);
+    if (l.n == 0) return ret_out(ev, out);
+    const order_specs = try parse_win_order(ev, order_v, helper);
+    var part_sels: std.ArrayList(Selector) = .empty;
+    if (part_v.kind == .string or part_v.kind == .function) {
+        try part_sels.append(ev.arena, try selector_arg(ev, &.{ NIL, part_v }, 1, helper, false));
+    } else if (part_v.kind == .table) {
+        const pn = try table_meta.tlen(ev, part_v.u.t);
+        var pi: i64 = 1;
+        while (pi <= pn and pi <= 16) : (pi += 1) {
+            const pv = try table_meta.tget(ev, part_v.u.t, pi);
+            try part_sels.append(ev.arena, try selector_arg(ev, &.{ NIL, pv }, 1, helper, false));
+        }
+    }
+    const rsum_key: ?Key = if (rsum_src) |rs| try key_of(ev, helper, try value.str_copy(&ev.o, ev.arena, rs)) else null;
+
+    const WinItem = struct {
+        item: Value,
+        keys: []const Entry,
+    };
+    const PartBucket = struct {
+        items: std.ArrayList(WinItem) = .empty,
+    };
+    var buckets: std.ArrayList(PartBucket) = .empty;
+    var index: std.hash_map.String(usize) = .empty;
+    var comp_buf: std.Io.Writer.Allocating = .init(ev.arena);
+    var num_buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        if (item.kind == .nil) continue;
+        const pkey: []const u8 = if (part_sels.items.len == 0)
+            ""
+        else blk: {
+            comp_buf.clearRetainingCapacity();
+            for (part_sels.items, 0..) |ps, psi| {
+                if (psi > 0) try comp_buf.writer.writeByte(0x1f);
+                const raw = try select(ev, ps, item, i);
+                const piece = join_key_bytes(ev, raw, &num_buf) orelse "\x00nil";
+                try comp_buf.writer.writeAll(piece);
+            }
+            break :blk comp_buf.written();
+        };
+        const b_idx = if (index.get(pkey)) |existing| existing else blk: {
+            const ni = buckets.items.len;
+            try buckets.append(ev.arena, .{});
+            try index.put(ev.arena, try ev.arena.dupe(u8, pkey), ni);
+            break :blk ni;
+        };
+        const kslice = try ev.arena.alloc(Entry, order_specs.len);
+        for (order_specs, 0..) |sp, si| {
+            const kv = try select(ev, sp.sel, item, i);
+            kslice[si] = .{ .key = kv, .item = NIL, .class = key_class(kv) };
+        }
+        try buckets.items[b_idx].items.append(ev.arena, .{ .item = item, .keys = kslice });
+    }
+
+    const WinSort = struct {
+        o: *const value.Objects,
+        specs: []const WinOrderSpec,
+        fn less(ctx: @This(), a: WinItem, b: WinItem) bool {
+            for (ctx.specs, 0..) |sp, si| {
+                const ord: Order = .{ .o = ctx.o, .desc = sp.desc };
+                if (entry_less(ord, a.keys[si], b.keys[si])) return true;
+                if (entry_less(ord, b.keys[si], a.keys[si])) return false;
+            }
+            return false;
+        }
+        fn eq(ctx: @This(), a: WinItem, b: WinItem) bool {
+            for (ctx.specs, 0..) |sp, si| {
+                const ord: Order = .{ .o = ctx.o, .desc = sp.desc };
+                if (entry_less(ord, a.keys[si], b.keys[si]) or entry_less(ord, b.keys[si], a.keys[si])) return false;
+            }
+            return true;
+        }
+    };
+    const wsort: WinSort = .{ .o = &ev.o, .specs = order_specs };
+    const need_copy = rn_col != null or rank_col != null or pct_col != null or rsum_col != null;
+
+    for (buckets.items) |*b| {
+        if (order_specs.len > 0) {
+            std.mem.sort(WinItem, b.items.items, wsort, WinSort.less);
+        }
+        var part_total: f64 = 0;
+        if (pct_col != null and order_specs.len > 0) {
+            for (b.items.items) |wi| {
+                if (agg_num(wi.keys[0].key)) |nv| part_total += nv;
+            }
+        }
+        var running: f64 = 0;
+        var cur_rank: i64 = 1;
+        const max_rows: usize = if (limit_n) |ln| @min(b.items.items.len, if (ln > 0) @as(usize, @intCast(ln)) else 0) else b.items.items.len;
+        for (b.items.items[0..max_rows], 0..) |wi, idx| {
+            try eval.tick(ev, 0);
+            if (idx > 0 and order_specs.len > 0 and !wsort.eq(b.items.items[idx - 1], wi)) {
+                cur_rank = @intCast(idx + 1);
+            }
+            if (!need_copy or wi.item.kind != .table) {
+                try push(ev, &out, @tagName(helper), wi.item);
+                continue;
+            }
+            const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+            var ck = NIL;
+            for (0..KEYS_MAX + 1) |_| {
+                const e = value.table_next(&ev.o, wi.item.u.t, ck) orelse break;
+                if (e.k.kind == .nil) break;
+                ck = e.k;
+                try value.raw_set(&ev.o, ev.arena, copy, e.k, e.v);
+            }
+            if (rn_col) |c| try value.raw_set_str(&ev.o, ev.arena, copy, c, value.int_value(@intCast(idx + 1)));
+            if (rank_col) |c| try value.raw_set_str(&ev.o, ev.arena, copy, c, value.int_value(cur_rank));
+            if (pct_col) |c| {
+                const pct_v: f64 = if (part_total > 0 and order_specs.len > 0) blk: {
+                    const num = agg_num(wi.keys[0].key) orelse 0;
+                    break :blk @round(num * 1000.0 / part_total) / 10.0;
+                } else 0;
+                try value.raw_set_str(&ev.o, ev.arena, copy, c, value.float_value(pct_v));
+            }
+            if (rsum_col) |c| {
+                if (rsum_key) |rk| {
+                    if (agg_num(try field(ev, wi.item, rk))) |nv| running += nv;
+                }
+                try value.raw_set_str(&ev.o, ev.arena, copy, c, value.float_value(running));
+            }
+            try push(ev, &out, @tagName(helper), value.table_value(copy));
+        }
+    }
+    return ret_out(ev, out);
+}
+
+fn lib_top_per(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .top_per);
+    const part_v = arg(args, 1);
+    const order_v = arg(args, 2);
+    const n_v = arg(args, 3);
+    if (part_v.kind == .nil) return usage_error(ev, args, 1, .top_per, "group column(s)");
+    if (order_v.kind == .nil) return usage_error(ev, args, 2, .top_per, "order spec (e.g. \"-lines\")");
+    if (n_v.kind != .int) return usage_error(ev, args, 3, .top_per, "an integer limit N");
+    return exec_window(ev, list, part_v, order_v, n_v.u.i, null, null, null, null, null, .top_per);
+}
+
+fn lib_window(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .window);
+    const spec_v = arg(args, 1);
+    if (spec_v.kind != .table) return usage_error(ev, args, 1, .window, "{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}");
+    const part_v = value.raw_get_str(&ev.o, spec_v.u.t, "partition");
+    const order_v = value.raw_get_str(&ev.o, spec_v.u.t, "order");
+    const lim_v = value.raw_get_str(&ev.o, spec_v.u.t, "limit");
+    const lim_n: ?i64 = if (lim_v.kind == .int) lim_v.u.i else null;
+    const rn_v = value.raw_get_str(&ev.o, spec_v.u.t, "row_number");
+    const rank_v = value.raw_get_str(&ev.o, spec_v.u.t, "rank");
+    const pct_v = value.raw_get_str(&ev.o, spec_v.u.t, "pct");
+    const rs_v = value.raw_get_str(&ev.o, spec_v.u.t, "running_sum");
+    var rsum_src: ?[]const u8 = null;
+    var rsum_col: ?[]const u8 = null;
+    if (rs_v.kind == .string) {
+        rsum_src = value.as_str(&ev.o, rs_v);
+        rsum_col = try std.fmt.allocPrint(ev.arena, "running_{s}", .{rsum_src.?});
+    } else if (rs_v.kind == .table) {
+        const cv = value.raw_get_str(&ev.o, rs_v.u.t, "col");
+        const av = value.raw_get_str(&ev.o, rs_v.u.t, "as");
+        if (cv.kind == .string) {
+            rsum_src = value.as_str(&ev.o, cv);
+            rsum_col = if (av.kind == .string) value.as_str(&ev.o, av) else rsum_src;
+        }
+    }
+    return exec_window(
+        ev,
+        list,
+        part_v,
+        order_v,
+        lim_n,
+        if (rn_v.kind == .string) value.as_str(&ev.o, rn_v) else null,
+        if (rank_v.kind == .string) value.as_str(&ev.o, rank_v) else null,
+        if (pct_v.kind == .string) value.as_str(&ev.o, pct_v) else null,
+        rsum_src,
+        rsum_col,
+        .window,
+    );
+}
+
+fn lib_extract(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .extract);
+    const col_v = arg(args, 1);
+    const pat_v = arg(args, 2);
+    const opts_v = arg(args, 3);
+    if (col_v.kind != .string) return usage_error(ev, args, 1, .extract, "column name string");
+    if (pat_v.kind != .string) return usage_error(ev, args, 2, .extract, "regex pattern string");
+    var keep = false;
+    if (opts_v.kind == .table) {
+        const kv = value.raw_get_str(&ev.o, opts_v.u.t, "keep");
+        if (kv.kind == .bool) keep = kv.u.b;
+    }
+    const key = try key_of(ev, .extract, col_v);
+    const pat = value.as_str(&ev.o, pat_v);
+    var matcher = regex.Matcher.compile(ev.arena, pat, .{ .hash_comments = false }) catch |err| {
+        return regex_compile_error(ev, pat, err);
+    };
+    defer matcher.deinit();
+    var cache = regex.Cache.init(ev.arena);
+    defer cache.deinit();
+    const names = matcher.group_names();
+
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    if (l.n == 0) return ret_out(ev, out);
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var cap_buf: std.ArrayList(i64) = .empty;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        if (item.kind != .table) continue;
+        const fv = try field(ev, item, key);
+        if (fv.kind != .string) {
+            if (keep) try push(ev, &out, "extract", item);
+            continue;
+        }
+        const subj = value.as_str(&ev.o, fv);
+        cap_buf.clearRetainingCapacity();
+        const groups = regex.exec_cached_options(
+            ev.arena,
+            subj,
+            pat,
+            "",
+            0,
+            1,
+            &cap_buf,
+            false,
+            128,
+            -1,
+            &cache,
+            .{ .hash_comments = false, .dotall = false },
+        ) catch |err| return regex_compile_error(ev, pat, err);
+        if (cap_buf.items.len < 2 or cap_buf.items[0] < 0) {
+            if (keep) try push(ev, &out, "extract", item);
+            continue;
+        }
+        const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+        var ck = NIL;
+        for (0..KEYS_MAX + 1) |_| {
+            const e = value.table_next(&ev.o, item.u.t, ck) orelse break;
+            if (e.k.kind == .nil) break;
+            ck = e.k;
+            try value.raw_set(&ev.o, ev.arena, copy, e.k, e.v);
+        }
+        var wrote_named = false;
+        for (1..groups) |gi| {
+            const gname_opt = if (gi < names.len) names[gi] else null;
+            const gname = gname_opt orelse continue;
+            const s_off = cap_buf.items[gi * 2];
+            const e_off = cap_buf.items[gi * 2 + 1];
+            if (s_off >= 0 and e_off >= s_off and @as(usize, @intCast(e_off)) <= subj.len) {
+                try value.raw_set_str(
+                    &ev.o,
+                    ev.arena,
+                    copy,
+                    gname,
+                    try value.str_copy(&ev.o, ev.arena, subj[@intCast(s_off)..@intCast(e_off)]),
+                );
+                wrote_named = true;
+            }
+        }
+        if (!wrote_named) {
+            const gi: usize = if (groups > 1 and cap_buf.items[2] >= 0) 1 else 0;
+            const s_off = cap_buf.items[gi * 2];
+            const e_off = cap_buf.items[gi * 2 + 1];
+            if (s_off >= 0 and e_off >= s_off and @as(usize, @intCast(e_off)) <= subj.len) {
+                try value.raw_set_str(
+                    &ev.o,
+                    ev.arena,
+                    copy,
+                    "match",
+                    try value.str_copy(&ev.o, ev.arena, subj[@intCast(s_off)..@intCast(e_off)]),
+                );
+            }
+        }
+        try push(ev, &out, "extract", value.table_value(copy));
+    }
+    return ret_out(ev, out);
 }
 
 // ---- tests
@@ -5070,6 +5870,46 @@ test "data helpers: where_any, extend (list and single row), within, named agg g
     );
     defer testing.allocator.free(script);
     try expect_output(script, "3\n2\n1 78 true\next own\n4 1 3 292\na 2\n");
+}
+
+test "data helpers: Drizzle/Kysely ORM suite (named joins, select alias, pluck, top_per, window, extract, nested where, bounded collect, string regex)" {
+    try expect_output(
+        \\local defs = {
+        \\  { path = "ui/ymui/a.zig", name = "hex", line = 10, lines = 20 },
+        \\  { path = "ui/ymui/b.zig", name = "div", line = 40, lines = 50 },
+        \\  { path = "ui/ymui/b.zig", name = "span", line = 90, lines = 15 },
+        \\}
+        \\local calls = {
+        \\  { path = "ui/app/x.zig", leaf = "hex", n = 5 },
+        \\  { path = "ui/app/y.zig", leaf = "hex", n = 3 },
+        \\  { path = "ui/app/z.zig", leaf = "hex", n = 1 },
+        \\  { path = "ui/app/x.zig", leaf = "div", n = 4 },
+        \\  { path = "ui/app/x.zig", leaf = "other", n = 2 },
+        \\}
+        \\local names = defs:pluck("name")
+        \\local top = calls
+        \\  :where{leaf = {one_of = names}, any = {{n = {ge = 3}}, {path = {contains = "z.zig"}}}, not_ = {path = {contains = "nope"}}}
+        \\  :agg("leaf", {total = "sum(n)", files = "collect_distinct(path, 2)"}, "-total")
+        \\  :having{total = {ge = 4}}
+        \\  :left_join(defs, {on = {leaf = "name"}, prefix = "def_", select = {"path", "line"}})
+        \\  :order_by{"-total", "leaf"}
+        \\  :limit(5)
+        \\print(#top, top[1].leaf, top[1].total, #top[1].files, top[1].def_path, top[1].def_line, top[1].name == nil)
+        \\local sel = defs:select{"name", loc = "path", dbl = function(r) return r.lines * 2 end}:order_by("-dbl")
+        \\print(sel[1].name, sel[1].loc, sel[1].dbl)
+        \\local ren = defs:rename{name = "fn_name"}:limit(1)
+        \\print(ren[1].fn_name, ren[1].name == nil)
+        \\local tp = defs:top_per("path", "-lines", 1):order_by("-lines")
+        \\print(#tp, tp[1].name, tp[2].name)
+        \\local win = defs:window{partition = "path", order = "-lines", row_number = "rn", rank = "rk"}:where{path = "ui/ymui/b.zig"}
+        \\print(win[1].name, win[1].rn, win[2].name, win[2].rn)
+        \\local ext = defs:extract("path", [=r[^ui/(?<pkg>[^/]+)/(?<file>[^/]+)$]=r])
+        \\print(#ext, ext[1].pkg, ext[1].file)
+        \\local s = "a\\nb\\t\\\"c\\\""
+        \\print(#re.unescape(s), ("foo-12 bar-34"):re_gsub([=r[\d+]=r], "X"))
+    ,
+        "2 hex 9 2 ui/ymui/a.zig 10 true\ndiv ui/ymui/b.zig 100\nhex true\n2 div hex\ndiv 1 span 2\n3 ymui a.zig\n7 foo-X bar-X\n",
+    );
 }
 test {
     _ = pipe;

@@ -167,14 +167,14 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
-        \\  where=true, where_any=true, filter=true, extend=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
-        \\  or_else=true, count=true, count_by=true, top=true, uniq=true, group_by=true,
-        \\  sort_by=true, take=true, slice=true, contains=true, agg=true, union=true, concat=true, sum=true,
+        \\  where=true, where_any=true, having=true, filter=true, rename=true, extend=true, pluck=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
+        \\  or_else=true, count=true, count_by=true, top=true, uniq=true, distinct=true, group_by=true,
+        \\  sort_by=true, order_by=true, take=true, limit=true, slice=true, contains=true, agg=true, top_per=true, window=true, extract=true, union=true, concat=true, union_all=true, sum=true,
         \\  stats=true, first=true, index_by=true, keys=true, values=true, entries=true, enumerate=true,
         \\  split=true, join=true,
-        \\  reject=true, drop=true, last=true, min_by=true, max_by=true, any=true,
+        \\  reject=true, drop=true, offset=true, last=true, min_by=true, max_by=true, any=true,
         \\  every=true, none=true, reverse=true, compact=true, chunk=true, zip=true,
-        \\  pipe=true, join_by=true, left_join=true, semi_join=true, anti_join=true,
+        \\  pipe=true, join_by=true, inner_join=true, left_join=true, semi_join=true, intersect=true, anti_join=true, except=true,
         \\} 
         \\local namespaces = { "git", "agent", "workflow" }
         \\local checked = 0

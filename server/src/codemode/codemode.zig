@@ -36,6 +36,7 @@ const capability = @import("capability.zig");
 const lua_load = @import("../lua/load.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
+const regex_mod = @import("../regex/regex.zig");
 const policy_layers = @import("../policy/layers.zig");
 const help = @import("help.zig");
 const surface = @import("surface.zig");
@@ -3872,6 +3873,8 @@ fn register_result_pipes(ev: *Eval, methods: TableId) LuaFailure!void {
         .{ "edit", lua_pipe_edit },
         .{ "rename", lua_pipe_rename },
         .{ "check", lua_pipe_check },
+        .{ "parse_files", lua_pipe_parse_files },
+        .{ "sections", lua_pipe_sections },
     };
     for (entries) |entry| {
         const f = try lib.builtin(ev, entry[0], entry[1]);
@@ -4191,6 +4194,295 @@ fn lua_pipe_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     return eval.call_value(ev, read_fn, &.{value.table_value(call_tbl)});
 }
 
+fn is_safe_rel_path(p: []const u8) bool {
+    if (p.len == 0 or p[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn path_dir_name(p: []const u8) struct { dir: []const u8, name: []const u8 } {
+    if (std.mem.lastIndexOfScalar(u8, p, '/')) |slash| {
+        return .{ .dir = p[0..slash], .name = p[slash + 1 ..] };
+    }
+    return .{ .dir = ".", .name = p };
+}
+
+fn looks_binary_bytes(buf: []const u8) bool {
+    const probe = buf[0..@min(buf.len, 1024)];
+    return std.mem.findScalar(u8, probe, 0) != null;
+}
+
+fn attach_file_meta(ev: *Eval, row_t: TableId, path: []const u8, dir: []const u8, name: []const u8) LuaFailure!void {
+    if (value.raw_get_str(&ev.o, row_t, "path").kind == .nil) {
+        try set_str(ev, row_t, "path", path);
+    }
+    if (value.raw_get_str(&ev.o, row_t, "dir").kind == .nil) {
+        try set_str(ev, row_t, "dir", dir);
+    }
+    if (value.raw_get_str(&ev.o, row_t, "name").kind == .nil) {
+        try set_str(ev, row_t, "name", name);
+    }
+}
+
+/// files{...}:parse_files(fn(content, file_row) -> rows|row|nil | {json=true|jsonl=true}):
+/// Dirsql-style `--on-file` virtual table builder. Reads workspace files directly with bounded
+/// memory (2 MiB/file, 16 MiB total, skipping binary), auto-attaching `path`/`dir`/`name`.
+fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_stop(ev, 0);
+    const self_v = lib.arg(args, 0);
+    const spec_v = lib.arg(args, 1);
+    const out_t = try value.new_table(&ev.o, ev.arena, 0, .array);
+    if (self_v.kind != .table) return lib.ret1(ev, value.table_value(out_t));
+
+    const Mode = enum { callback, json_mode, jsonl_mode };
+    var mode: Mode = .callback;
+    var max_file_bytes: usize = 2 * 1024 * 1024;
+    if (spec_v.kind == .function) {
+        mode = .callback;
+    } else if (spec_v.kind == .table) {
+        if (value.truthy(value.raw_get_str(&ev.o, spec_v.u.t, "jsonl"))) {
+            mode = .jsonl_mode;
+        } else if (value.truthy(value.raw_get_str(&ev.o, spec_v.u.t, "json"))) {
+            mode = .json_mode;
+        } else {
+            return eval.throw_at_caller(ev, "parse_files(fn | {json=true|jsonl=true}): expected function or {json=true|jsonl=true}");
+        }
+        const mb = value.raw_get_str(&ev.o, spec_v.u.t, "max_bytes");
+        if (mb.kind == .int and mb.u.i > 0 and mb.u.i <= 8 * 1024 * 1024) {
+            max_file_bytes = @intCast(mb.u.i);
+        }
+    } else {
+        return eval.throw_at_caller(ev, "parse_files(fn | {json=true|jsonl=true}): expected function or options table");
+    }
+
+    const runner = runner_of(ev);
+    const io = runner.options.io orelse return eval.throw_at_caller(ev, "parse_files: io unavailable");
+    const root_path = if (runner.options.root.len > 0) runner.options.root else ".";
+    var root_dir = std.Io.Dir.cwd().openDir(io, root_path, .{}) catch {
+        return eval.throw_at_caller(ev, "parse_files: failed to open workspace root");
+    };
+    defer root_dir.close(io);
+    const list_t = try data_helpers.unwrap_result(ev, self_v.u.t);
+    const n = value.raw_len(&ev.o, list_t);
+    const TOTAL_BUDGET: usize = 16 * 1024 * 1024;
+    var total_read: usize = 0;
+    var out_n: i64 = 0;
+
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = value.raw_get(&ev.o, list_t, value.int_value(i));
+        const path_s: []const u8 = if (item.kind == .string)
+            value.as_str(&ev.o, item)
+        else if (item.kind == .table) blk: {
+            const pv = value.raw_get_str(&ev.o, item.u.t, "path");
+            if (pv.kind != .string) continue;
+            break :blk value.as_str(&ev.o, pv);
+        } else continue;
+        if (!is_safe_rel_path(path_s)) continue;
+        if (total_read >= TOTAL_BUDGET) break;
+        const limit_now = @min(max_file_bytes, TOTAL_BUDGET - total_read);
+        const content = root_dir.readFileAlloc(io, path_s, ev.arena, .limited(limit_now)) catch continue;
+        total_read += content.len;
+        if (looks_binary_bytes(content)) continue;
+        const pm = path_dir_name(path_s);
+
+        switch (mode) {
+            .callback => {
+                const content_v = try value.str_copy(&ev.o, ev.arena, content);
+                const ret = try eval.call_value(ev, spec_v, &.{ content_v, item });
+                if (ret.len == 0 or ret[0].kind == .nil) continue;
+                const rv = ret[0];
+                if (rv.kind == .table) {
+                    const rlen = value.raw_len(&ev.o, rv.u.t);
+                    if (rlen > 0) {
+                        var j: i64 = 1;
+                        while (j <= rlen) : (j += 1) {
+                            const elem = value.raw_get(&ev.o, rv.u.t, value.int_value(j));
+                            if (elem.kind == .nil) continue;
+                            if (elem.kind == .table) try attach_file_meta(ev, elem.u.t, path_s, pm.dir, pm.name);
+                            out_n += 1;
+                            if (out_n > data_helpers.ITEMS_MAX) break;
+                            try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), elem);
+                        }
+                    } else if (value.table_next(&ev.o, rv.u.t, NIL) != null) {
+                        try attach_file_meta(ev, rv.u.t, path_s, pm.dir, pm.name);
+                        out_n += 1;
+                        if (out_n <= data_helpers.ITEMS_MAX) {
+                            try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), rv);
+                        }
+                    }
+                } else {
+                    out_n += 1;
+                    if (out_n <= data_helpers.ITEMS_MAX) {
+                        try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), rv);
+                    }
+                }
+            },
+            .json_mode => {
+                const dec = json.decode(ev, try value.str_copy(&ev.o, ev.arena, content)) catch continue;
+                if (dec.kind == .table) {
+                    const rlen = value.raw_len(&ev.o, dec.u.t);
+                    if (rlen > 0) {
+                        var j: i64 = 1;
+                        while (j <= rlen) : (j += 1) {
+                            const elem = value.raw_get(&ev.o, dec.u.t, value.int_value(j));
+                            if (elem.kind == .table) try attach_file_meta(ev, elem.u.t, path_s, pm.dir, pm.name);
+                            out_n += 1;
+                            if (out_n > data_helpers.ITEMS_MAX) break;
+                            try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), elem);
+                        }
+                    } else {
+                        try attach_file_meta(ev, dec.u.t, path_s, pm.dir, pm.name);
+                        out_n += 1;
+                        if (out_n <= data_helpers.ITEMS_MAX) {
+                            try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), dec);
+                        }
+                    }
+                }
+            },
+            .jsonl_mode => {
+                var lit = std.mem.splitScalar(u8, content, '\n');
+                var lno: i64 = 0;
+                while (lit.next()) |raw_line| {
+                    lno += 1;
+                    const line = std.mem.trim(u8, raw_line, " \t\r");
+                    if (line.len == 0) continue;
+                    const dec = json.decode(ev, try value.str_copy(&ev.o, ev.arena, line)) catch continue;
+                    if (dec.kind == .table) {
+                        try attach_file_meta(ev, dec.u.t, path_s, pm.dir, pm.name);
+                        if (value.raw_get_str(&ev.o, dec.u.t, "line").kind == .nil) {
+                            try set_val(ev, dec.u.t, "line", value.int_value(lno));
+                        }
+                    }
+                    out_n += 1;
+                    if (out_n > data_helpers.ITEMS_MAX) break;
+                    try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), dec);
+                }
+            },
+        }
+    }
+    return lib.ret1(ev, value.table_value(out_t));
+}
+
+/// files{...}:sections(pat?): splits each file by heading/delimiter regex (default markdown
+/// `^#{1,6}\s+(.+)`), returning `{path, dir, index, line, end_line, header, body, lines, bytes}`.
+/// Files with no matching header emit 1 whole-file row (`index=1, header="", line=1`).
+fn lua_pipe_sections(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_stop(ev, 0);
+    const self_v = lib.arg(args, 0);
+    const pat_v = lib.arg(args, 1);
+    const out_t = try value.new_table(&ev.o, ev.arena, 0, .array);
+    if (self_v.kind != .table) return lib.ret1(ev, value.table_value(out_t));
+
+    const pat: []const u8 = if (pat_v.kind == .string and value.as_str(&ev.o, pat_v).len > 0)
+        value.as_str(&ev.o, pat_v)
+    else if (pat_v.kind == .nil)
+        "^#{1,6}\\s+(.+)"
+    else
+        return eval.throw_at_caller(ev, "sections(pat?): expected optional regex string");
+
+    var matcher = regex_mod.Matcher.compile(ev.arena, pat, .{ .hash_comments = false }) catch {
+        return eval.throw_at_caller(ev, "sections: invalid regex pattern");
+    };
+    defer matcher.deinit();
+
+    const runner = runner_of(ev);
+    const io = runner.options.io orelse return eval.throw_at_caller(ev, "sections: io unavailable");
+    const root_path = if (runner.options.root.len > 0) runner.options.root else ".";
+    var root_dir = std.Io.Dir.cwd().openDir(io, root_path, .{}) catch {
+        return eval.throw_at_caller(ev, "sections: failed to open workspace root");
+    };
+    defer root_dir.close(io);
+    const list_t = try data_helpers.unwrap_result(ev, self_v.u.t);
+    const n = value.raw_len(&ev.o, list_t);
+    const TOTAL_BUDGET: usize = 16 * 1024 * 1024;
+    var total_read: usize = 0;
+    var out_n: i64 = 0;
+
+    const SecStart = struct { line: i64, off: usize, header: []const u8 };
+    var starts: std.ArrayList(SecStart) = .empty;
+
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = value.raw_get(&ev.o, list_t, value.int_value(i));
+        const path_s: []const u8 = if (item.kind == .string)
+            value.as_str(&ev.o, item)
+        else if (item.kind == .table) blk: {
+            const pv = value.raw_get_str(&ev.o, item.u.t, "path");
+            if (pv.kind != .string) continue;
+            break :blk value.as_str(&ev.o, pv);
+        } else continue;
+        if (!is_safe_rel_path(path_s)) continue;
+        if (total_read >= TOTAL_BUDGET) break;
+        const limit_now = @min(@as(usize, 2 * 1024 * 1024), TOTAL_BUDGET - total_read);
+        const content = root_dir.readFileAlloc(io, path_s, ev.arena, .limited(limit_now)) catch continue;
+        total_read += content.len;
+        if (looks_binary_bytes(content)) continue;
+        const pm = path_dir_name(path_s);
+
+        starts.clearRetainingCapacity();
+        var off: usize = 0;
+        var lno: i64 = 0;
+        while (off <= content.len) {
+            lno += 1;
+            const nl = std.mem.findScalarPos(u8, content, off, '\n') orelse content.len;
+            const raw_line = content[off..nl];
+            const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+                raw_line[0 .. raw_line.len - 1]
+            else
+                raw_line;
+            if (matcher.is_match(line) catch false) {
+                try starts.append(ev.arena, .{ .line = lno, .off = off, .header = line });
+            }
+            if (nl >= content.len) break;
+            off = nl + 1;
+        }
+        const total_lines = lno;
+        if (starts.items.len == 0) {
+            const row_t = try value.new_table(&ev.o, ev.arena, 9, .object);
+            try set_str(ev, row_t, "path", path_s);
+            try set_str(ev, row_t, "dir", pm.dir);
+            try set_val(ev, row_t, "index", value.int_value(1));
+            try set_val(ev, row_t, "line", value.int_value(1));
+            try set_val(ev, row_t, "end_line", value.int_value(total_lines));
+            try set_str(ev, row_t, "header", "");
+            try set_str(ev, row_t, "body", content);
+            try set_val(ev, row_t, "lines", value.int_value(total_lines));
+            try set_val(ev, row_t, "bytes", value.int_value(@intCast(content.len)));
+            out_n += 1;
+            if (out_n <= data_helpers.ITEMS_MAX) {
+                try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), value.table_value(row_t));
+            }
+            continue;
+        }
+        for (starts.items, 0..) |st, si| {
+            const end_off: usize = if (si + 1 < starts.items.len) starts.items[si + 1].off else content.len;
+            const end_line: i64 = if (si + 1 < starts.items.len) starts.items[si + 1].line - 1 else total_lines;
+            const sec_body = std.mem.trimEnd(u8, content[st.off..end_off], "\r\n");
+            const sec_lines: i64 = @max(1, end_line - st.line + 1);
+            const row_t = try value.new_table(&ev.o, ev.arena, 9, .object);
+            try set_str(ev, row_t, "path", path_s);
+            try set_str(ev, row_t, "dir", pm.dir);
+            try set_val(ev, row_t, "index", value.int_value(@intCast(si + 1)));
+            try set_val(ev, row_t, "line", value.int_value(st.line));
+            try set_val(ev, row_t, "end_line", value.int_value(end_line));
+            try set_str(ev, row_t, "header", st.header);
+            try set_str(ev, row_t, "body", sec_body);
+            try set_val(ev, row_t, "lines", value.int_value(sec_lines));
+            try set_val(ev, row_t, "bytes", value.int_value(@intCast(sec_body.len)));
+            out_n += 1;
+            if (out_n > data_helpers.ITEMS_MAX) break;
+            try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), value.table_value(row_t));
+        }
+    }
+    return lib.ret1(ev, value.table_value(out_t));
+}
+
 /// r:edit(opts): runs bulk edit{qid=r.qid, ...} scoped only to files matched by r (safe no-op on 0 hits).
 fn lua_pipe_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     try eval.force_all_lazy(ev);
@@ -4235,13 +4527,17 @@ fn escape_regex_ident(arena: Allocator, s: []const u8) Allocator.Error![]const u
     return out.items;
 }
 
-/// r:rename(new_name, opts?): AST-safe code-only identifier rename over symbols{kind="refs"} result.
-fn lua_pipe_rename(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+/// r:rename(new_name, opts?) -> AST-safe code-only identifier rename over symbols{kind="refs"} result.
+/// r:rename({old="new", ...}) -> ORM column rename over any Collection/list.
+fn lua_pipe_rename(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const new_v = lib.arg(args, 1);
+    if (new_v.kind == .table) {
+        return data_helpers.lib_rename_pub(ev, args, f);
+    }
     try eval.force_all_lazy(ev);
     const self_v = lib.arg(args, 0);
-    const new_v = lib.arg(args, 1);
     if (new_v.kind != .string or value.as_str(&ev.o, new_v).len == 0) {
-        return eval.throw_at_caller(ev, "r:rename(new_name, opts?): new_name must be a non-empty string");
+        return eval.throw_at_caller(ev, "r:rename(new_name|{old=\"new\"}, opts?): expected identifier string or rename map");
     }
     const new_name = value.as_str(&ev.o, new_v);
     {
@@ -16364,6 +16660,8 @@ fn grep_rows_to_lua(
         .content => |items| for (items, 0..) |row, idx| {
             const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
             try set_str(ev, rt, "path", row.path);
+            try set_str(ev, rt, "dir", @import("../scout/repo_query.zig").file_dir(row.path));
+            try set_val(ev, rt, "in_test", value.bool_value(@import("../scout/repo_query.zig").is_test_path(row.path)));
             try set_val(ev, rt, "line", value.int_value(@intCast(row.line)));
             if (row.end_line > 0 and row.end_line != row.line) {
                 try set_val(ev, rt, "end_line", value.int_value(@intCast(row.end_line)));

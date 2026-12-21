@@ -662,21 +662,22 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "filter",
         .kind = .builtin,
-        .summary = "Data helpers (lazy pushdown & shared scan on files{}/symbols{}) that shape rows without loops: " ++
-            "where, where_any, filter, reject, select, extend, map, flat_map, each, reduce, partition, or_else, count, count_by, top, uniq, group_by, " ++
-            "sort_by, take, drop, slice, sum, stats, first, last, min_by, max_by, any, every, none, reverse, compact, " ++
-            "chunk, zip, pipe, join_by, left_join, semi_join, anti_join, index_by, agg, union, concat, keys, values, entries, enumerate, split, join.",
-        .signature = "where/where_any/filter/reject | select/extend | map/flat_map | sort_by | take/drop | first/last | min_by/max_by | " ++
-            "any/every/none | agg(group?, spec, order?) | top/count_by | join_by/left_join/semi_join/anti_join(rhs, lk?, rk?) | " ++
-            "reverse | compact | chunk(n) | zip(rhs) | pipe(fn, ...) | partition | or_else | reduce | each | uniq | group_by | index_by | sum | stats | union | concat | keys | values | entries | enumerate | split | join",
-        .example = "return files{path=\"src\"}:where{ext=\"zig\"}:agg(\"dir\", {n=\"count\", bytes=\"sum(bytes)\"}, \"-bytes\")",
+        .summary = "Data helpers (Drizzle/Kysely-style lazy ORM with pushdown & shared scan on files{}/symbols{}/grep{}/db{}): " ++
+            "where, where_any, having, filter, reject, select, rename, extend, pluck, map, flat_map, each, reduce, partition, or_else, count, count_by, top, uniq, distinct, group_by, " ++
+            "sort_by, order_by, take, limit, drop, offset, slice, sum, stats, first, last, min_by, max_by, any, every, none, reverse, compact, " ++
+            "chunk, zip, pipe, join_by, inner_join, left_join, semi_join, intersect, anti_join, except, index_by, agg, top_per, window, extract, union, concat, union_all, parse_files, sections, keys, values, entries, enumerate, split, join.",
+        .signature = "where/where_any/having/filter/reject | select/rename/extend/pluck | map/flat_map | sort_by/order_by | take/limit/drop/offset | first/last | min_by/max_by | " ++
+            "any/every/none | agg(group?, spec, order?) | top_per/window | extract | top/count_by | join_by/inner_join/left_join/semi_join/intersect/anti_join/except(rhs, {on=,prefix?,select?,drop_rk?}|lk?, rk?) | " ++
+            "parse_files/sections | reverse | compact | chunk(n) | zip(rhs) | pipe(fn, ...) | partition | or_else | reduce | each | uniq/distinct | group_by | index_by | sum | stats | union | concat/union_all | keys | values | entries | enumerate | split | join",
+        .example = "return files{path=\"src\"}:where{ext=\"zig\", in_test=false}:agg(\"dir\", {n=\"count\", bytes=\"sum(bytes)\"}, \"-bytes\")",
         .tags = &.{
-            "where",     "where_any", "filter",  "reject",  "extend",   "map",   "flat_map", "partition", "or_else",   "count",     "count_by",
-            "uniq",      "group_by",  "sort_by", "take",    "drop",     "sum",   "stats",    "first",     "last",      "min_by",    "max_by",
-            "any",       "every",     "none",    "reverse", "compact",  "chunk", "zip",      "pipe",      "join_by",   "left_join", "semi_join",
-            "anti_join", "agg",       "union",   "concat",  "index_by", "keys",  "values",   "entries",   "enumerate", "split",     "join",
-            "data",      "rows",      "shape",   "dedup",   "sort",     "group", "rank",     "top",       "lazy",      "pipeline",  "toon",
-            "table",     "either",    "errors",  "recover", "fallback",
+            "where",  "where_any", "having",     "filter",    "reject",    "rename",    "extend",    "pluck",     "map",     "flat_map", "partition",   "or_else",
+            "count",  "count_by",  "uniq",       "distinct",  "group_by",  "sort_by",   "order_by",  "take",      "limit",   "drop",     "offset",      "sum",
+            "stats",  "first",     "last",       "min_by",    "max_by",    "any",       "every",     "none",      "reverse", "compact",  "chunk",       "zip",
+            "pipe",   "join_by",   "inner_join", "left_join", "semi_join", "intersect", "anti_join", "except",    "agg",     "top_per",  "window",      "extract",
+            "union",  "concat",    "union_all",  "index_by",  "keys",      "values",    "entries",   "enumerate", "split",   "join",     "parse_files", "sections",
+            "data",   "rows",      "shape",      "dedup",     "sort",      "group",     "rank",      "top",       "lazy",    "pipeline", "toon",        "table",
+            "either", "errors",    "recover",    "fallback",
         },
     },
     .{

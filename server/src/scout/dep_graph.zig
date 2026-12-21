@@ -37,8 +37,8 @@ pub const GraphTable = enum {
 /// The columns of each graph table, for `where`, `select` and `schema=true`.
 pub fn table_columns(table: GraphTable) []const []const u8 {
     return switch (table) {
-        .imports => &.{ "path", "line", "target", "alias", "kind", "resolved_path", "module" },
-        .callers => &.{ "path", "line", "enclosing", "callee", "in_test", "snippet" },
+        .imports => &.{ "path", "line", "target", "alias", "kind", "resolved_path", "module", "in_test", "dir", "resolved_dir", "is_external" },
+        .callers => &.{ "path", "line", "enclosing", "callee", "in_test", "snippet", "text", "dir" },
     };
 }
 
@@ -284,6 +284,10 @@ pub fn execute(
                     try row.put(arena, "kind", .{ .string = @tagName(imp.kind) });
                     try row.put(arena, "resolved_path", .{ .string = resolved });
                     try row.put(arena, "module", .{ .string = module_name });
+                    try row.put(arena, "in_test", .{ .boolean = @import("repo_query.zig").is_test_path(file.path) });
+                    try row.put(arena, "dir", .{ .string = @import("repo_query.zig").file_dir(file.path) });
+                    try row.put(arena, "resolved_dir", .{ .string = if (resolved.len > 0) @import("repo_query.zig").file_dir(resolved) else "" });
+                    try row.put(arena, "is_external", .{ .boolean = resolved.len == 0 });
                     if (file_query.matches_where_precheck(row, req.where)) {
                         try raw_rows.append(arena, row);
                     }
@@ -354,8 +358,10 @@ pub fn execute(
                     try row.put(arena, "line", .{ .int = @intCast(call.line) });
                     try row.put(arena, "enclosing", .{ .string = enclosing_copy });
                     try row.put(arena, "callee", .{ .string = callee_copy });
-                    try row.put(arena, "in_test", .{ .boolean = call.in_test });
+                    try row.put(arena, "in_test", .{ .boolean = call.in_test or @import("repo_query.zig").is_test_path(file.path) });
                     try row.put(arena, "snippet", .{ .string = snippet_copy });
+                    try row.put(arena, "text", .{ .string = snippet_copy });
+                    try row.put(arena, "dir", .{ .string = @import("repo_query.zig").file_dir(file.path) });
                     if (file_query.matches_where_precheck(row, req.where)) {
                         try raw_rows.append(arena, row);
                         added_from_file += 1;

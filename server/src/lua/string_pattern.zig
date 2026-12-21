@@ -457,6 +457,110 @@ pub fn lib_re_gsub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
     return re_wrap(ev, "re.gsub: ", .gsub, .regex, try text_args(ev, args));
 }
 
+pub fn lib_re_gsub1(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const vals = try re_wrap(ev, "string.re_gsub: ", .gsub, .regex, try text_args(ev, args));
+    return lib.ret1(ev, if (vals.len > 0) vals[0] else NIL);
+}
+
+fn hex_val(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Decodes common C/Zig/Lua backslash escapes (`\n \r \t \\ \" \' \xHH \u{H+}`).
+pub fn lib_re_unescape(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const v = try as_text(ev, lib.arg(args, 0));
+    if (v.kind == .nil) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ""));
+    if (v.kind != .string) return registry_fail(ev, ev.builtin_lua, "re.unescape: expected string");
+    const src = value.as_str(&ev.o, v);
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(ev.arena, src.len);
+    var i: usize = 0;
+    while (i < src.len) {
+        if (src[i] != '\\' or i + 1 >= src.len) {
+            out.appendAssumeCapacity(src[i]);
+            i += 1;
+            continue;
+        }
+        const next = src[i + 1];
+        switch (next) {
+            'n' => {
+                out.appendAssumeCapacity('\n');
+                i += 2;
+            },
+            'r' => {
+                out.appendAssumeCapacity('\r');
+                i += 2;
+            },
+            't' => {
+                out.appendAssumeCapacity('\t');
+                i += 2;
+            },
+            '\\' => {
+                out.appendAssumeCapacity('\\');
+                i += 2;
+            },
+            '"' => {
+                out.appendAssumeCapacity('"');
+                i += 2;
+            },
+            '\'' => {
+                out.appendAssumeCapacity('\'');
+                i += 2;
+            },
+            '0' => {
+                out.appendAssumeCapacity(0);
+                i += 2;
+            },
+            'x' => {
+                if (i + 3 < src.len) {
+                    if (hex_val(src[i + 2])) |hi| if (hex_val(src[i + 3])) |lo| {
+                        out.appendAssumeCapacity((hi << 4) | lo);
+                        i += 4;
+                        continue;
+                    };
+                }
+                out.appendAssumeCapacity(src[i]);
+                i += 1;
+            },
+            'u' => {
+                if (i + 3 < src.len and src[i + 2] == '{') {
+                    var j: usize = i + 3;
+                    var cp: u32 = 0;
+                    var digits: usize = 0;
+                    while (j < src.len and src[j] != '}' and digits < 6) : (j += 1) {
+                        const d = hex_val(src[j]) orelse break;
+                        cp = (cp << 4) | d;
+                        digits += 1;
+                    }
+                    if (digits > 0 and j < src.len and src[j] == '}' and cp <= 0x10FFFF) {
+                        var ubuf: [4]u8 = undefined;
+                        if (std.unicode.utf8Encode(@intCast(cp), &ubuf)) |ulen| {
+                            try out.appendSlice(ev.arena, ubuf[0..ulen]);
+                            i = j + 1;
+                            continue;
+                        } else |_| {}
+                    }
+                }
+                out.appendAssumeCapacity(src[i]);
+                i += 1;
+            },
+            else => {
+                out.appendAssumeCapacity(src[i]);
+                i += 1;
+            },
+        }
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
+}
+
 /// args with the first as its text.
 fn text_args(ev: *Eval, args: []const Value) Error![]const Value {
     if (args.len == 0) return args;

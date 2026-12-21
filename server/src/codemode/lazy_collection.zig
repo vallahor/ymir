@@ -40,7 +40,7 @@ pub const MAX_CHAIN_DEPTH: u32 = 32;
 pub const MAX_BATCH_SIZE: usize = 16;
 const WALK_DEPTH_MAX: u32 = 32;
 pub const LUA_AGG_ROWS_MAX: i64 = 65_536;
-const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 8_192;
+const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 16_384;
 
 pub const ExecResult = struct {
     text: []const u8,
@@ -96,20 +96,26 @@ pub const PlanState = enum(u8) {
 pub const ChainMethod = enum {
     where,
     where_any,
+    having,
     filter,
     reject,
     select,
-    pick,
+    rename,
     extend,
+    pluck,
     map,
     flat_map,
     sort_by,
+    order_by,
     take,
+    limit,
     drop,
+    offset,
     agg,
     top,
     count_by,
     uniq,
+    distinct,
     group_by,
     index_by,
     partition,
@@ -120,12 +126,20 @@ pub const ChainMethod = enum {
     slice,
     stats,
     join_by,
+    inner_join,
     left_join,
     semi_join,
+    intersect,
     anti_join,
+    except,
+    top_per,
+    window,
+    extract,
     concat,
+    union_all,
     @"union",
     enumerate,
+    pick,
 };
 
 pub const SinkMethod = enum {
@@ -455,8 +469,8 @@ pub const Store = struct {
                 .chain => |ch| {
                     const has_rhs_table = ch.args.len >= 1 and ch.args[0].kind == .table;
                     const collect_rhs = switch (ch.method) {
-                        .left_join, .join_by, .concat, .@"union" => has_rhs_table,
-                        .semi_join, .anti_join => has_rhs_table and !self.is_pushable_distinct_rhs(ev, ch.args[0].u.t),
+                        .left_join, .join_by, .inner_join, .concat, .union_all, .@"union" => has_rhs_table,
+                        .semi_join, .intersect, .anti_join, .except => has_rhs_table and !self.is_pushable_distinct_rhs(ev, ch.args[0].u.t),
                         else => false,
                     };
                     if (collect_rhs) {
@@ -484,7 +498,7 @@ pub const Store = struct {
                 .source => |s| return !s.is_grep and !s.is_sql and (s.helper == .files or s.helper == .symbols) and !s.had_explicit_limit,
                 .chain => |c| {
                     switch (c.method) {
-                        .where, .where_any, .filter, .reject, .select, .sort_by => {},
+                        .where, .where_any, .having, .filter, .reject, .select, .sort_by, .order_by, .pluck => {},
                         else => return false,
                     }
                     cur_id = c.parent_id;
@@ -710,15 +724,32 @@ pub const Store = struct {
         if (args.len < 2) return false;
         const rhs_v = args[0];
         if (rhs_v.kind != .table) return false;
-        const lk_v = args[1];
+        var lk_v = args[1];
+        var rk_v: Value = if (args.len >= 3) args[2] else NIL;
+        // Support Drizzle/Kysely named options `{on="col"}` or `{on={lk="rk"}}` or `{lk="rk"}`.
+        if (lk_v.kind == .table) {
+            const on_v = value.raw_get_str(&ev.o, lk_v.u.t, "on");
+            const key_src = if (on_v.kind != .nil) on_v else lk_v;
+            if (key_src.kind == .string) {
+                lk_v = key_src;
+                rk_v = key_src;
+            } else if (key_src.kind == .table and value.raw_len(&ev.o, key_src.u.t) == 0) {
+                const first_e = value.table_next(&ev.o, key_src.u.t, NIL) orelse return false;
+                if (first_e.k.kind != .string or first_e.v.kind != .string) return false;
+                // Only push single-key join maps here; multi-key maps fall back to Lua hash join.
+                if (value.table_next(&ev.o, key_src.u.t, first_e.k) != null) return false;
+                lk_v = first_e.k;
+                rk_v = first_e.v;
+            } else return false;
+        }
         if (lk_v.kind != .string) return false;
         const lk = value.as_str(&ev.o, lk_v);
         if (lk.len == 0 or std.mem.findScalar(u8, lk, '.') != null) return false;
 
-        const has_explicit_rk = args.len >= 3 and args[2].kind != .nil;
+        const has_explicit_rk = rk_v.kind != .nil;
         const rk: []const u8 = if (has_explicit_rk) blk: {
-            if (args[2].kind != .string) return false;
-            const s = value.as_str(&ev.o, args[2]);
+            if (rk_v.kind != .string) return false;
+            const s = value.as_str(&ev.o, rk_v);
             if (s.len == 0 or std.mem.findScalar(u8, s, '.') != null) return false;
             break :blk s;
         } else lk;
@@ -1290,9 +1321,10 @@ pub const Store = struct {
             const is_last = (i + 1 == steps.len) and (sink == null);
             var ok = false;
             switch (step.method) {
-                .where, .filter => {
+                .where, .filter, .having => {
                     if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
-                        if (try try_push_where_table(ev, fields, step.args[0], false)) {
+                        const is_db_src = source_spec.is_sql or source_spec.helper == .db;
+                        if (try try_push_where_rich(self, ev, fields, step.args[0], !is_db_src, !source_spec.is_grep and !is_db_src)) {
                             ok = true;
                         }
                     }
@@ -1311,9 +1343,10 @@ pub const Store = struct {
                         }
                     }
                 },
-                .semi_join, .anti_join => {
+                .semi_join, .intersect, .anti_join, .except => {
                     if (!has_limit and !has_agg and !has_select and !source_spec.is_grep and !source_spec.is_sql) {
-                        if (try self.try_push_semi_anti_join(ev, fields, step.args, step.method == .anti_join)) {
+                        const is_anti = step.method == .anti_join or step.method == .except;
+                        if (try self.try_push_semi_anti_join(ev, fields, step.args, is_anti)) {
                             ok = true;
                         }
                     }
@@ -1326,21 +1359,21 @@ pub const Store = struct {
                         }
                     }
                 },
-                .sort_by => {
+                .sort_by, .order_by => {
                     if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
                         if (try try_push_sort(ev, fields, step.args)) {
                             ok = true;
                         }
                     }
                 },
-                .drop => {
+                .drop, .offset => {
                     if (!has_limit and step.args.len >= 1 and step.args[0].kind == .int and step.args[0].u.i >= 0) {
                         try value.raw_set_str(&ev.o, ev.arena, fields, "offset", step.args[0]);
                         has_limit = true;
                         ok = true;
                     }
                 },
-                .take => {
+                .take, .limit => {
                     if (step.args.len >= 1 and step.args[0].kind == .int and step.args[0].u.i > 0) {
                         const existing_lim = value.raw_get_str(&ev.o, fields, "limit");
                         const extra_off: i64 = if (step.args.len >= 2 and step.args[1].kind == .int and step.args[1].u.i > 1)
@@ -1358,7 +1391,7 @@ pub const Store = struct {
                         }
                     }
                 },
-                .map => {
+                .map, .pluck => {
                     if (is_last and !has_select and !has_agg and step.args.len >= 1 and step.args[0].kind == .string) {
                         const col = value.as_str(&ev.o, step.args[0]);
                         if (col.len > 0 and std.mem.findScalar(u8, col, '.') == null) {
@@ -1497,7 +1530,7 @@ pub const Store = struct {
             const row_cap: i64 = if (has_agg or has_lua_post) LUA_AGG_ROWS_MAX else unified_grep.LUA_DEFAULT_ROWS;
             try value.raw_set_str(&ev.o, ev.arena, fields, "_rows_limit", value.int_value(row_cap));
             if (is_db_src and has_lua_post and value.raw_get_str(&ev.o, fields, "limit").kind == .nil) {
-                try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(LUA_AGG_ROWS_MAX));
+                try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(@min(LUA_AGG_ROWS_MAX, 2000)));
             }
         }
 
@@ -1978,6 +2011,146 @@ fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool)
     return true;
 }
 
+/// Rich `:where{...}` pushdown supporting:
+/// - Normal column/op clauses
+/// - Subquery predicates `{ col = { one_of = lazy_defs:pluck("name") } }` / `{ not_in = ... }`
+///   (compiles automatically to server-side semi_join / anti_join pushdown!)
+/// - Inline `any = { pred1, pred2, ... }` and `not_`/`none`/`not` = pred.
+fn try_push_where_rich(
+    self: *Store,
+    ev: *Eval,
+    fields: TableId,
+    pred_v: Value,
+    allow_any: bool,
+    allow_subquery: bool,
+) LuaFailure!bool {
+    if (pred_v.kind != .table) return false;
+    const pred_t = pred_v.u.t;
+    // Fast path: plain predicate without special keys or lazy subquery tables.
+    var has_special = false;
+    var k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, pred_t, k) orelse return false;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        if (e.k.kind != .string) return false;
+        const col = value.as_str(&ev.o, e.k);
+        if (std.mem.eql(u8, col, "any") or std.mem.eql(u8, col, "not_") or
+            std.mem.eql(u8, col, "none") or std.mem.eql(u8, col, "not"))
+        {
+            has_special = true;
+            break;
+        }
+        if (e.v.kind == .table) {
+            var ok_k = NIL;
+            for (0..16) |_| {
+                const oe = value.table_next(&ev.o, e.v.u.t, ok_k) orelse break;
+                if (oe.k.kind == .nil) break;
+                ok_k = oe.k;
+                if (oe.k.kind == .string and oe.v.kind == .table and eval.is_lazy_table(ev, oe.v.u.t)) {
+                    has_special = true;
+                    break;
+                }
+            }
+            if (has_special) break;
+        }
+    }
+    if (!has_special) {
+        return try_push_where_table(ev, fields, pred_v, false);
+    }
+
+    // Split into plain clauses, `any`, `not_`/`none`, and lazy `one_of`/`not_in` subqueries.
+    const plain_t = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var plain_n: usize = 0;
+    var any_val: Value = NIL;
+    var not_val: Value = NIL;
+    const Subq = struct { col: Value, rhs: TableId, rk: []const u8, is_anti: bool };
+    var subqs: std.ArrayList(Subq) = .empty;
+
+    k = NIL;
+    for (0..64) |_| {
+        const e = value.table_next(&ev.o, pred_t, k) orelse return false;
+        if (e.k.kind == .nil) break;
+        k = e.k;
+        const col = value.as_str(&ev.o, e.k);
+        if (std.mem.eql(u8, col, "any")) {
+            if (!allow_any or any_val.kind != .nil) return false;
+            any_val = e.v;
+            continue;
+        }
+        if (std.mem.eql(u8, col, "not_") or std.mem.eql(u8, col, "none") or std.mem.eql(u8, col, "not")) {
+            if (not_val.kind != .nil) return false;
+            not_val = e.v;
+            continue;
+        }
+        if (e.v.kind == .table) {
+            var sub_ops: ?TableId = null;
+            var ok_k = NIL;
+            var had_lazy = false;
+            for (0..16) |_| {
+                const oe = value.table_next(&ev.o, e.v.u.t, ok_k) orelse return false;
+                if (oe.k.kind == .nil) break;
+                ok_k = oe.k;
+                if (oe.k.kind != .string) return false;
+                const opn = value.as_str(&ev.o, oe.k);
+                const is_one_of = std.mem.eql(u8, opn, "one_of") or std.mem.eql(u8, opn, "in") or std.mem.eql(u8, opn, "any_of");
+                const is_not_in = std.mem.eql(u8, opn, "not_in");
+                if ((is_one_of or is_not_in) and oe.v.kind == .table and eval.is_lazy_table(ev, oe.v.u.t)) {
+                    if (!allow_subquery) return false;
+                    // Expect lazy `:pluck("col")` or `:map("col")` chain!
+                    const rpid = ev.o.tables.items(.lazy_plan)[@backingInt(oe.v.u.t)];
+                    const rplan = self.get(rpid) orelse return false;
+                    switch (rplan.kind) {
+                        .chain => |ch| {
+                            if ((ch.method == .pluck or ch.method == .map) and ch.args.len >= 1 and ch.args[0].kind == .string) {
+                                const parent_p = self.get(ch.parent_id) orelse return false;
+                                try subqs.append(ev.arena, .{
+                                    .col = e.k,
+                                    .rhs = parent_p.table_id,
+                                    .rk = value.as_str(&ev.o, ch.args[0]),
+                                    .is_anti = is_not_in,
+                                });
+                                had_lazy = true;
+                                continue;
+                            }
+                            return false;
+                        },
+                        else => return false,
+                    }
+                }
+                if (sub_ops == null) sub_ops = try value.new_table(&ev.o, ev.arena, 1, .object);
+                try value.raw_set(&ev.o, ev.arena, sub_ops.?, oe.k, oe.v);
+            }
+            if (had_lazy) {
+                if (sub_ops) |so| {
+                    try value.raw_set(&ev.o, ev.arena, plain_t, e.k, value.table_value(so));
+                    plain_n += 1;
+                }
+                continue;
+            }
+        }
+        try value.raw_set(&ev.o, ev.arena, plain_t, e.k, e.v);
+        plain_n += 1;
+    }
+
+    // Validate/push all pieces (if any piece fails, leave fields unchanged by working cleanly).
+    if (plain_n > 0) {
+        if (!try try_push_where_table(ev, fields, value.table_value(plain_t), false)) return false;
+    }
+    if (any_val.kind != .nil) {
+        if (!try try_push_where_any(ev, fields, any_val)) return false;
+    }
+    if (not_val.kind != .nil) {
+        if (!try try_push_where_table(ev, fields, not_val, true)) return false;
+    }
+    for (subqs.items) |sq| {
+        const rk_v = try value.str_copy(&ev.o, ev.arena, sq.rk);
+        const sj_args = [_]Value{ value.table_value(sq.rhs), sq.col, rk_v };
+        if (!try self.try_push_semi_anti_join(ev, fields, &sj_args, sq.is_anti)) return false;
+    }
+    return true;
+}
+
 fn try_push_where_any(ev: *Eval, fields: TableId, list_v: Value) LuaFailure!bool {
     if (list_v.kind != .table) return false;
     const n = value.raw_len(&ev.o, list_v.u.t);
@@ -2100,6 +2273,14 @@ fn try_push_select(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!b
     if (args.len == 0 or args[0].kind != .table) return false;
     const n = value.raw_len(&ev.o, args[0].u.t);
     if (n <= 0 or n > 32) return false;
+    // Reject hash aliases (`file="name"`, `kb=fn`) from pushdown so Lua `lib_select` handles them.
+    var hk = NIL;
+    for (0..64) |_| {
+        const he = value.table_next(&ev.o, args[0].u.t, hk) orelse break;
+        if (he.k.kind == .nil) break;
+        hk = he.k;
+        if (he.k.kind != .int) return false;
+    }
     var cols: std.ArrayList(Value) = .empty;
     var i: i64 = 1;
     while (i <= n) : (i += 1) {
@@ -2296,6 +2477,13 @@ fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId, is_sql: bool) bool {
         if (push_op == .count_if) {
             const parsed = data_helpers.parse_count_if_expr(col_s) orelse return false;
             if (parsed.field.len == 0 or std.mem.findScalar(u8, parsed.field, '.') != null) return false;
+        } else if (push_op == .collect or push_op == .collect_distinct) {
+            const base_col = if (std.mem.findScalar(u8, col_s, ',')) |cm| blk: {
+                const lim_s = std.mem.trim(u8, col_s[cm + 1 ..], " \t");
+                _ = std.fmt.parseInt(u32, lim_s, 10) catch return false;
+                break :blk std.mem.trim(u8, col_s[0..cm], " \t");
+            } else col_s;
+            if (base_col.len == 0 or std.mem.findScalar(u8, base_col, '.') != null) return false;
         } else {
             if (col_s.len == 0 or std.mem.findScalar(u8, col_s, '.') != null) return false;
         }

@@ -16388,7 +16388,7 @@ test "codemode ORM: db agg count_if fallback, sql cache, partial_plans reuse, an
             const self: *@This() = @ptrCast(@alignCast(context));
             if (helper == .db or std.mem.find(u8, args_json, "\"from\":\"runs\"") != null) {
                 self.sql_calls += 1;
-                if (std.mem.find(u8, args_json, "\"limit\":65536") != null) self.saw_limit_cap = true;
+                if (std.mem.find(u8, args_json, "\"limit\":2000") != null) self.saw_limit_cap = true;
                 if (std.mem.find(u8, args_json, "\"c\":\"count\"") != null) {
                     return .{
                         .text = "ok",

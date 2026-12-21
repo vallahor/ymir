@@ -30,6 +30,10 @@ pub fn setup(ev: *Eval) Error!void {
     try lib.set_fn(ev, s, "contains", string_pattern.lib_contains);
     try lib.set_fn(ev, s, "find", lib_string_find);
     try lib.set_fn(ev, s, "match", lib_string_match);
+    try lib.set_fn(ev, s, "re_find_all", string_pattern.lib_re_find_all);
+    try lib.set_fn(ev, s, "re_gsub", string_pattern.lib_re_gsub1);
+    try lib.set_fn(ev, s, "re_find", lib_re_find);
+    try lib.set_fn(ev, s, "re_match", lib_re_match);
     const re = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "re", value.table_value(re));
     try lib.set_fn(ev, re, "gmatch", string_pattern.lib_re_gmatch);
@@ -37,6 +41,7 @@ pub fn setup(ev: *Eval) Error!void {
     try lib.set_fn(ev, re, "gsub", string_pattern.lib_re_gsub);
     try lib.set_fn(ev, re, "find", lib_re_find);
     try lib.set_fn(ev, re, "match", lib_re_match);
+    try lib.set_fn(ev, re, "unescape", string_pattern.lib_re_unescape);
 }
 
 fn lib_string_find(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {

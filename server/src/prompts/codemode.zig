@@ -521,9 +521,11 @@ const LUA_LINE =
     "Lua: ?-fields or absent cols can be nil -> (r.exit or \"-\"); " ++
     "text/rows/items/lines are never nil. skill{load=\"name\"} -> str.\n" ++
     "  Strings/JSON: s:trim/replace/starts_with/ends_with/contains; " ++
+    "s:re_find_all(pat,flags?)->list | s:re_gsub(pat,repl,n?,flags?)->str (1 return value, chainable!) | " ++
+    "s:re_match(pat) | re.unescape(s) (decodes \\n \\r \\t \\\\ \\\" \\' \\xHH \\u{H+}); " ++
     "json.encode(v), json.decode(s) (wrap in try(json.decode(s)):or_else(fb)), json.array{}.\n" ++
     "Regex (linear-time RE2+ext; unanchored in grep{}, symbols{match=}, " ++
-    ":where{col={match=...}}, bulk regex edit, re.*; write in [=r[...]=r], never Lua %w):\n" ++
+    ":where{col={match=...}}, :extract, bulk regex edit, re.*; write in [=r[...]=r], never Lua %w):\n" ++
     "  Syntax: \\d \\w \\s \\b \\A \\z \\xHH \\u{H+}, " ++
     "(?:...) (?<k>...) (?=...) (?!...) (?<=...) (?<!...) (variable-length lookbehind OK), " ++
     "*? +? ?? {n,m}. In re.* `.` matches \\n by default (use (?-s) or [^\\n]); " ++
@@ -535,25 +537,36 @@ const LUA_LINE =
     "    re.find(s,pat,init?,flags?)->s,e,c1,...|nil (1-based inclusive byte offsets);\n" ++
     "    re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp: match str; 1 unnamed: cap1; " ++
     ">=2/named: {[1..N],<k>=...}, unmatched group is nil);\n" ++
-    "    re.gsub(s,pat,repl,n?,flags?)->str,count (2 values: wrap (re.gsub(...)) in tables; " ++
+    "    re.gsub(s,pat,repl,n?,flags?)->str,count (2 values: wrap (re.gsub(...)) in tables, or use 1-value s:re_gsub(...); " ++
     "repl %0-%9/%%|tbl|fn [tbl/fn gets cap1.. or match if 0 grp; nil keeps match]);\n" ++
     "    re.gmatch(s,pat,flags?)->iter (prefer re.find_all; string.* uses Lua % patterns; " ++
     "literal: s:contains, s:find(sub,1,true), s:replace, grep{regex=false}).\n";
 /// The query sources shared by both cores (all return #ref:Collection).
 const CORE_QUERY =
-    "- files{path?, glob?, depth?} -> #ref:Collection of {path,dir,name,mtime,lang?,lines?,bytes?,ext?,kind?,depth?} (files only; depth= adds dirs; ext has no dot e.g. \"zig\"; mtime=unix epoch secs).\n" ++
+    "- files{path?, glob?, depth?} -> #ref:Collection of {path,dir,name,ext,lang,lines,bytes,mtime(epoch),kind,depth,in_test} " ++
+    "(files only; depth= adds dirs; ext has no dot e.g. \"zig\"; in_test covers *_test.*, /testing/, /testdata/, /fixtures/, /bench/).\n" ++
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection: " ++
     "DEFAULT for code queries (AST+fallback; skips comments/strings). name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text + d.body; context=0..10.\n" ++
-    "  defs:{path,line,end_line,lines,name,kind,enclosing} (top-level enclosing=\"\"; kind=\"fn\" matches fn+method; includes kind=\"test\"; NO in_test -- exclude tests via glob=\"!*_test.zig\")\n" ++
-    "  calls:{path,line,resolved_callee,callee,receiver,leaf,in_test,enclosing,text} " ++
-    "(direct call sites; resolved_callee expands per-file imports and chained local aliases " ++
-    "like const a=m.sub; a.fn()->m.sub.fn; bare=unresolved; in_test covers test blocks and " ++
-    "test/spec/fixture/bench paths)\n" ++
-    "  callers:{path,line,enclosing,callee,in_test,snippet}\n" ++
-    "  refs:{path,line,name,enclosing,kind,text} (kind=\"definition\"|\"call\"|\"use\"; unused defs: defs:where{enclosing=\"\",kind={ne=\"test\"}}:anti_join(symbols{kind=\"refs\",...}:where{kind={ne=\"definition\"}},\"name\"))\n" ++
-    "  imports:{path,line,target,alias,kind,resolved_path,module}.\n" ++
+    "  defs:{path,dir,line,end_line,lines,name,kind(fn|struct|enum|const|var|test; fn includes methods),enclosing,pub,in_test} (top-level enclosing=\"\")\n" ++
+    "  calls:{path,dir,line,resolved_callee,resolved_path,callee,receiver,leaf(->defs.name),is_external,in_test,enclosing,text} " ++
+    "(resolved_callee expands per-file imports & chained local aliases like const a=m.sub; a.fn()->m.sub.fn; " ++
+    "is_external=true for std/builtin/c/sdl/external libs; resolved_path=imported repo path or \"\" for local/method receivers like ctx.refresh; " ++
+    "in_test covers test blocks and test/spec/fixture/bench paths)\n" ++
+    "  callers:{path,dir,line,enclosing,callee,in_test,text} (snippet alias also present)\n" ++
+    "  refs:{path,dir,line,name,enclosing,kind(definition|call|use),in_test,text}\n" ++
+    "  imports:{path,dir,line,target,alias,kind,resolved_path,resolved_dir,module,is_external,in_test}.\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|repo_db, from?, sql?, args?, of?, schema?} -> #ref:Collection " ++
-    "(from= sessions|runs|reports|handoffs|plans|backlog|lessons|commits|procs takes NO target=; args={...} binds ?; inspect via help{db=...} or schema=true).\n";
+    "(full ORM :where/:where_any/:agg/:having/:order_by/:limit parity; NEVER pass target= with from=; args={...} binds ?; " ++
+    "runs/reports/handoffs scope to current session tree by default -- pass of=sid from db{from=\"sessions\"} for another session, e.g. db{from=\"runs\", of=sid}; inspect via help{db=...} or schema=true):\n" ++
+    "  sessions: {id,title,project,status,created(epoch),updated(epoch),locked} | " ++
+    "runs: {id,name,state(running|done|failed|cancelled|died),cause,parent,orchestrator,created(epoch),ended(epoch),plan,step,task,model,agent,role,kind,strategy,turns,retries,cost,error,branch,answer}\n" ++
+    "  reports: {run(->runs.id),at(epoch),status(pass|issues|blocked),summary} | " ++
+    "handoffs: {run(->runs.id),status(pass|issues|blocked),summary,body,issues,not_checked,created(epoch)}\n" ++
+    "  plans: {id,title,summary,state(open|done),session,cwd,created(epoch),updated(epoch)} | " ++
+    "backlog: {id,kind(task|question),text,state(open|done|blocked),run,rank,session,decision,answer,created(epoch),updated(epoch)}\n" ++
+    "  lessons: {id,topic,title,symptom,cause,fix,body,paths,text,created(epoch),updated(epoch),verified_commit}\n" ++
+    "  commits: {hash,short_hash,author,email,date(epoch),subject,files_count,insertions,deletions} | " ++
+    "procs: {pid,ppid,pgid,state(ps R|S|I|T|Z),etime,name,cmd,job,owned,rss_kb}.\n";
 /// The 3 waits and run management calls for roles that delegate.
 fn wait_forms(comptime starter: []const u8) []const u8 {
     return "Waits (never poll; help{load=\"waits\"}): wait{mail=true, seconds?=30} | workflow.wait{ids={...}} (" ++
@@ -595,57 +608,67 @@ pub const DIRECT_INTRO =
 
 /// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
-    "Collection (#ref:Collection -- declarative ORM over files/AST/grep/db/procs/lists; " ++
+    "Collection (#ref:Collection -- Drizzle/Kysely-style declarative immutable lazy ORM over files/AST/grep/db/procs/commits/read/lists; " ++
     "NEVER write for/ipairs/pairs over Collections/lists, loop-built out[#out+1]=... " ++
     "[acc[#acc+1]=x inside :reduce is fine], or while char/token scanners -- " ++
-    "use Collection methods and re.gsub/re.find_all for string decoding/tokenizing):\n" ++
+    "compose ORM chains + FP helpers + s:re_gsub/s:re_find_all/re.unescape):\n" ++
     "  files{}, symbols{}, grep{}, db{} return lazy immutable Collection " ++
     "{rows,count,total,totals,more,qid,text} " ++
-    "(grep also has paths; totals={rows,files,groups?}). " ++
+    "(grep also has paths, dir, in_test; totals={rows,files,groups?}). " ++
     "All methods also work on plain lists, read{}, and strings (auto-unwrapping .rows/.items/.lines/.entries).\n" ++
     "  Lazy & reusable: bind `local base = files{}|symbols{}|grep{}|db{}` and branch " ++
     "`base:where{...}` / `base:agg(...)` / joins freely -- shared scan & source cache push down ops " ++
-    "and run each source once without truncating to 1 page " ++
+    "and run each source ONCE without truncating to 1 page " ++
     "(static schema-checked; trust `scan:` complete footers and never re-run a complete scan).\n" ++
-    "  #ref:where -- :where(pred)->list | :reject(pred)->list | :where_any{p1,p2,...}->list (OR, null-safe): " ++
-    "pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
-    "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
-    "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match " ++
-    "(prefix/suffix/contains/icontains take str or list; one_of is Lua-safe for [\"in\"]={...}; within matches unix epoch cols).\n" ++
-    "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i); lazy chains keep {rows,...} -- use .rows[1] or :first(), never xs[1]):\n" ++
-    "    :select{\"a\",\"b\"}->list | :extend{col=val|fn(r,i)}->list|row (immutable copy; or :extend(fn->patch)) | " ++
-    ":sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?)->list | :take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
-    "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|" ++
-    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f)\"|\"collect_distinct(f)\"}, order?=\"-col\") " ++
-    "-> list (nil -> 1-row; count_if: f, !f, ==/!=/</<=/>/>=, :starts_with/:ends_with/:contains, and/or; collect* skip nil)\n" ++
-    "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
-    ":flat_map(k?)->list | :uniq(k?)->list | :concat(ys)->list (UNION ALL)\n" ++
-    "    :group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
-    ":slice(first, last?)->str (lines; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
-    "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
+    "  SQL / Drizzle / Kysely -> Collection ORM Rosetta Stone:\n" ++
+    "    WHERE (AND/OR/NOT)  -> :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :where_any{p1,p2,...} | :reject{...}\n" ++
+    "      #ref:where ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
+    "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match|not_match " ++
+    "(prefix/suffix/contains/icontains accept str or list; within matches (epoch) cols).\n" ++
+    "    WHERE col IN/NOT IN -> :where{leaf={one_of=defs:pluck(\"name\")}} | :where{name={not_in=live:pluck(\"leaf\")}} " ++
+    "(lazy :pluck() inside one_of/not_in compiles automatically to server-side semi_join/anti_join pushdown!)\n" ++
+    "    SELECT / AS / ADD   -> :select{\"a\", alias=\"col\", calc=fn(r,i)} | :rename{old=\"new\"} | :extend{col=val|fn(r,i)} | :pluck(\"col\")->list\n" ++
+    "    GROUP BY + AGG      -> :agg(group?=\"c\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|" ++
+    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-col\") " ++
+    "(nil group -> 1-row; count_if: f, !f, ==/!=/</<=/>/>=, 'str' or \"str\", :starts_with/:ends_with/:contains, and/or; " ++
+    "collect* skip nil & \"\", pass N e.g. collect_distinct(path,3) to cap samples; scalar lists render inline in compact CSV `[a;b;c]`).\n" ++
+    "    HAVING/ORDER/PAGE   -> :having(pred) | :order_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?) (:sort_by) | :offset(k) (:drop) | :limit(n) (:take) | :distinct(k?) (:uniq)\n" ++
+    "    TOP-N / WINDOW      -> :top_per(group=\"c\"|{\"c1\",\"c2\"}, order=\"-c\"|{\"c1\",\"-c2\"}, n) (exact n rows/group) | " ++
+    ":window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}\n" ++
+    "    INNER / LEFT JOIN   -> :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) (:join_by) | :left_join(rhs, {on=..., prefix?, select?, drop_rk?}) " ++
+    "(on: \"col\" | {\"a\",\"b\"} | {left_col=\"right_col\"}; drop_rk defaults true when lk~=rk; legacy positional (rhs, lk, rk) also works; unmatched=null).\n" ++
+    "    SEMI/ANTI/UNION     -> :semi_join(rhs, lk?, rk?) (:intersect) | :anti_join(rhs, lk?, rk?) (:except) | :union_all(rhs) (:concat) | :union(rhs) (semi/anti push down before :agg/:count)\n" ++
+    "    dirsql --on-file    -> files{...}:parse_files(fn(content, f)->rows|row|nil | {json=true|jsonl=true}) (batched, skips binary, no 400L cap, auto-attaches path/dir) | " ++
+    "files{...}:sections(pat?)->{path,dir,index,line,end_line,header,body,lines,bytes} (default pat: markdown headings)\n" ++
+    "    Regex column extract-> xs:extract(col, pat, {keep?}?) (merges named (?<k>...) captures into rows; drops non-matches unless keep=true)\n" ++
+    "  Query/shape helpers (lazy chains keep {rows,...} -- use .rows[1] or :first(), never xs[1]):\n" ++
+    "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list | :flat_map(k?)->list | " ++
+    ":group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
     ":slice(first, last?)->str (lines, not list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
+    "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
+    ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
     ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
-    "  Joins O(N+M) (rk?=lk; join_by/left_join merge flat, left wins; semi/anti omit lk,rk for scalar lists " ++
-    "& push down before :agg/:count; compose shared `local defs` + semi_join -> :agg -> :left_join in 1 call): " ++
-    ":join_by(ys, lk, rk?)->list | :left_join(ys, lk, rk?)->list | " ++
-    ":semi_join(ys, lk?, rk?)->list | :anti_join(ys, lk?, rk?)->list\n" ++
     "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; prefer lazy :where/:agg/:count) | " ++
     ":read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check()\n" ++
     "  More (:each/:partition/:compact/:reverse/:chunk/:zip/:stats/:entries/:enumerate/:pipe, keys/values/union) & string/regex recipes: help{load=\"data\"} & help{load=\"regex\"}.\n" ++
-    "  Patterns (0 loops): UNION ALL `local md=files{path=\"docs\",glob=\"*.md\"}; md:where{dir=\"docs/a\"}:extend{r=1}:concat(md:where{mtime={within=\"7d\"}}:extend{r=2}):sort_by{\"r\",\"-mtime\"}`; " ++
-    "extract table `grep{path=...,pattern=[=r[^## (?<d>\\d{4}-\\d{2}-\\d{2}) (?<t>.+)]=r],extract=true}:agg({mo=function(r) return r.d:sub(1,7) end},{n=\"count\"},\"-mo\")`; " ++
-    "decode/unescape strings via `(re.gsub(s, [=r[\\\\(.)]=r], map_or_fn))` (never while char scanners); unpivot via `:first():entries()`.\n";
+    "  1-Turn Anti-Bloat Discipline:\n" ++
+    "    - Pick ONE grain per question -> return 1-2 keys, <=20-25 rows via :limit(N), NO raw dumps alongside aggregates.\n" ++
+    "    - Filter relationally (`in_test=false`, `is_external=false`, `one_of=defs:pluck(\"name\")`, `resolved_path`) -- NEVER write 5+ item hardcoded blacklists.\n" ++
+    "    - Before static-scraping computed runtime metrics/sizes (e.g. prompt KB), check `tools/`/`build.zig` in parallel in Turn 1 (or combine ORM + FP + s:re_gsub/re.unescape cleanly).\n" ++
+    "  Patterns (0 loops): UNION ALL `local md=files{path=\"docs\",glob=\"*.md\"}; md:where{dir=\"docs/a\"}:extend{r=1}:union_all(md:where{mtime={within=\"7d\"}}:extend{r=2}):order_by{\"r\",\"-mtime\"}`; " ++
+    "dirsql sections `files{path=\"docs\",glob=\"*.md\"}:sections():where{body={icontains={\"deprecated\",\"legacy\"}}}:top_per(\"path\",\"-lines\",2):select{\"path\",\"line\",\"header\",\"lines\"}`; " ++
+    "extract+agg `grep{path=\"src\",kinds={\"comment\"},pattern=[=r[(?<tag>TODO|FIXME)]=r],extract=true}:where{in_test=false}:agg({\"tag\",\"dir\"},{n=\"count\",samples=\"collect_distinct(path,3)\"},\"-n\")`; " ++
+    "decode strings via `s:re_gsub([=r[\\\\(.)]=r], map_or_fn)` or `re.unescape(s)` (never while char scanners); unpivot via `:first():entries()`.\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++
     "defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++
     "callers = symbols{kind=\"callers\", name=\"fn_a\", path=\"src\", context=2}, " ++
     "tests = files{path=\"src\", glob=\"*_test.*\"}:select{\"path\",\"lines\"} }\n";
 const RECIPE_QUERY =
-    "- ORM query (shared lazy defs + dir agg): `local defs = symbols{kind=\"defs\", path=\"src/mod\", glob=\"!*_test.zig\"}:where{kind=\"fn\"}; " ++
-    "return { dirs = files{path=\"src\"}:agg(\"dir\", {files=\"count\", lines=\"sum(lines)\"}, \"-lines\"):take(10), " ++
-    "top = symbols{kind=\"calls\", path=\"src\"}:where{in_test=false}:semi_join(defs, \"leaf\", \"name\")" ++
-    ":agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):take(20)" ++
-    ":left_join(defs:agg(\"name\", {def_path=\"first(path)\"}), \"leaf\", \"name\") }`\n";
+    "- ORM query (1-turn unified ranking, zero blacklist): `local defs = symbols{kind=\"defs\", path=\"src/mod\"}:where{in_test=false, kind=\"fn\"}; " ++
+    "return { top = symbols{kind=\"calls\"}:where{in_test=false, is_external=false, leaf={one_of=defs:pluck(\"name\")}}" ++
+    ":agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\", ext=\"count_if(!path:starts_with('src/mod/'))\"}, \"-calls\"):limit(20)" ++
+    ":left_join(defs:agg(\"name\", {path=\"first(path)\", line=\"first(line)\"}), {on={leaf=\"name\"}, prefix=\"def_\"}) }`\n";
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =
     "\n" ++

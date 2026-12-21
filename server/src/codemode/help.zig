@@ -456,6 +456,22 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "values(nil) is {}." },
     .{ "where_any", "where_any(list, {pred1, pred2, ...}) / xs:where_any{...} -> list: keeps items " ++
         "matching ANY predicate in the list (OR, null-safe). Pure; nil gives {}." },
+    .{ "having", "having(list, pred) / xs:having{...} -> list: SQL alias of :where(pred), typically after :agg(...)." },
+    .{ "rename", "rename(list|row, {old=\"new\", ...}) / xs:rename{...} -> list: immutable copy renaming keys; on symbols refs with string new_name, runs AST-safe rename." },
+    .{ "pluck", "pluck(list, \"col\") / xs:pluck(\"col\") -> list: dense flat scalar list of non-nil values; pushes down inside :where{col={one_of=...}}." },
+    .{ "distinct", "distinct(list, key_or_fn?) / xs:distinct(k?) -> list: SQL alias of :uniq(k?)." },
+    .{ "order_by", "order_by(list, key_or_list?, dir?) / xs:order_by{\"col\",\"-col2\"} -> list: SQL alias of :sort_by." },
+    .{ "limit", "limit(list, n, offset?) / xs:limit(n) -> list: SQL alias of :take(n)." },
+    .{ "offset", "offset(list, n) / xs:offset(n) -> list: SQL alias of :drop(n)." },
+    .{ "inner_join", "inner_join(left, right, {on=,prefix?,select?,drop_rk?}|lk, rk?, opts?) -> list: SQL alias of :join_by." },
+    .{ "intersect", "intersect(left, right, {on=}|lk?, rk?) -> list: SQL alias of :semi_join." },
+    .{ "except", "except(left, right, {on=}|lk?, rk?) -> list: SQL alias of :anti_join." },
+    .{ "top_per", "top_per(list, group, order, n) / xs:top_per(\"dir\", \"-lines\", 3) -> list: exact top-N rows per partition." },
+    .{ "window", "window(list, {partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}) -> list: SQL window functions over partitions." },
+    .{ "extract", "extract(list, \"col\", pat, {keep?}?) -> list: merges RE2 named (?<k>...) captures into rows (drops non-matches unless keep=true)." },
+    .{ "union_all", "union_all(a, b, ...) / xs:union_all(ys) -> list: SQL alias of :concat (UNION ALL)." },
+    .{ "parse_files", "files{...}:parse_files(fn(content, f)->rows | {json=true|jsonl=true}) -> list: dirsql --on-file virtual table builder." },
+    .{ "sections", "files{...}:sections(pat?) -> list: splits files by heading/delimiter regex into {path,dir,index,line,end_line,header,body,lines,bytes}." },
     .{ "extend", "extend(list|row, {col=val|fn, ...}|fn) / xs:extend{...} -> list|row: immutable " ++
         "shallow copy adding/updating derived or constant columns on each row (or a single row)." },
     .{ "entries", "entries(t:table) / t:entries() -> list: {{key, value}, ...} in deterministic " ++
