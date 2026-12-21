@@ -626,6 +626,41 @@ pub const RefreshOptions = struct {
     timeout_ms: u32 = TIMEOUT_MS,
 };
 
+/// Opus versions that Claude Code runs by full id but may leave out of its `initialize` list: its
+/// `opus` alias names one version, which depends on the CLI version.
+const PINNED = [_]model_catalog.Entry{
+    .{
+        .id = "claude-opus-5-6",
+        .name = "Opus 5.6",
+        .window = 1_000_000,
+        .efforts = PINNED_EFFORTS,
+    },
+    .{
+        .id = "claude-opus-5-5",
+        .name = "Opus 5.5",
+        .window = 1_000_000,
+        .efforts = PINNED_EFFORTS,
+    },
+};
+const PINNED_EFFORTS: model_catalog.Efforts = .initMany(&.{ .low, .medium, .high, .xhigh, .max });
+
+/// `entries`, then each pinned version that no visible entry names or resolves to.
+fn with_pinned(
+    arena: Allocator,
+    entries: []const model_catalog.Entry,
+) Allocator.Error![]const model_catalog.Entry {
+    var out: std.ArrayList(model_catalog.Entry) = .empty;
+    try out.ensureTotalCapacityPrecise(arena, entries.len + PINNED.len);
+    out.appendSliceAssumeCapacity(entries);
+    for (PINNED) |pin| {
+        const shown = for (entries) |entry| {
+            if (std.mem.eql(u8, entry.id, pin.id)) break true;
+            if (!entry.hidden and std.mem.startsWith(u8, entry.resolved, pin.id)) break true;
+        } else false;
+        if (!shown and out.items.len < model_catalog.LISTED_MAX) out.appendAssumeCapacity(pin);
+    }
+    return out.items;
+}
 /// Refreshes the cache file of Claude Code when it is due (or now), under the route's lock. A
 /// failure keeps the last good rows and records why.
 pub fn refresh(
@@ -693,7 +728,7 @@ pub fn refresh(
                 .fetched_ms = options.now_ms,
                 .version = ready.version,
                 .key_tag = options.key_tag,
-                .entries = parsed.entries,
+                .entries = try with_pinned(arena, parsed.entries),
             };
             try write_logged(io, arena, options.dir, &list);
             return .refreshed;
@@ -1450,10 +1485,23 @@ test "claude catalog: tokenSource none with apiKeySource refreshes successfully"
     const stored = (try model_catalog.read(arena, io, cat_dir, ROUTE)) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?model_catalog.Failure, null), stored.list.failure);
-    try testing.expectEqual(@as(usize, 1), stored.list.entries.len);
+    try testing.expectEqual(@as(usize, 3), stored.list.entries.len);
     try testing.expectEqualStrings("console-model", stored.list.entries[0].id);
+    try testing.expectEqualStrings("claude-opus-5-6", stored.list.entries[1].id);
+    try testing.expectEqualStrings("claude-opus-5-5", stored.list.entries[2].id);
 }
 
+test "claude catalog: a pinned version that an alias resolves to is not listed twice" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const listed = [_]model_catalog.Entry{
+        .{ .id = "opus", .name = "Opus", .window = 1_000_000, .resolved = "claude-opus-5-5" },
+    };
+    const entries = try with_pinned(arena_state.allocator(), &listed);
+    try testing.expectEqual(@as(usize, 2), entries.len);
+    try testing.expectEqualStrings("opus", entries[0].id);
+    try testing.expectEqualStrings("claude-opus-5-6", entries[1].id);
+}
 test "claude catalog: seatbelt keeps hidden sibling project denied while atomic rename works" {
     if (builtin.os.tag != .macos) return;
     const io = testing.io;

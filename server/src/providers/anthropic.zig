@@ -58,10 +58,11 @@ pub fn current(model: []const u8) bool {
     const older = [_][]const u8{ "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5" };
     return adaptive(model) or has_prefix_in(model, &older);
 }
-/// The model accepts `speed: "fast"` on the Messages API.
+/// The model accepts `speed: "fast"` on the Claude API. Opus 5.6 has fast mode only on Google
+/// Cloud, so the request leaves it out here.
 pub fn supports_fast(model: []const u8) bool {
+    if (std.mem.startsWith(u8, model, "claude-opus-5-6")) return false;
     const supported = [_][]const u8{
-        "claude-opus-5-6",
         "claude-opus-5-5",
         "claude-fable-5-2",
         "claude-mythos-5-2",

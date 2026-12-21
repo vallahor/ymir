@@ -535,7 +535,8 @@ test "claude catalog: model/list shows claude-code/fable from the CLI" {
     try testing.expectEqual(1, try fake.run_count(arena));
 
     const rows = try driver.agent().models(arena);
-    try testing.expectEqual(2, rows.len);
+    try testing.expectEqual(3, rows.len);
+    try testing.expectEqualStrings("claude-opus-5-6", rows[2].id);
     try testing.expectEqualStrings("default", rows[0].id);
     try testing.expectEqualStrings("Default (recommended)", rows[0].name);
     try testing.expectEqual(1_000_000, rows[0].context_window);

@@ -3155,30 +3155,20 @@ test "providers golden: fast mode emits speed or service_tier, beta header, and 
     for (opus55_hdrs) |h| {
         try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
     }
-    // Opus 5.6 fast mode is GA: emits speed:"fast" with no beta header on API and subscription.
+    // Opus 5.6 has no fast mode on the Claude API: no speed field and no fast-mode beta header.
     const opus56_fast: Request = .{ .model = "claude-opus-5-6", .speed = .fast };
-    const opus56_body = try adapter.body_alloc(gpa, &opus56_fast, &anth);
-    defer gpa.free(opus56_body);
-    try testing.expect(std.mem.find(u8, opus56_body, "\"speed\":\"fast\"") != null);
-    const opus56_hdrs = try adapter.headers(
-        arena,
-        &hdr_buf,
-        &opus56_fast,
-        &anth,
-        .{ .secret = "k" },
-    );
-    for (opus56_hdrs) |h| {
-        try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
-    }
-    const opus56_cc_hdrs = try adapter.headers(
-        arena,
-        &hdr_buf,
-        &opus56_fast,
-        &cc,
-        .{ .secret = "tok" },
-    );
-    for (opus56_cc_hdrs) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+    for ([_]*const descriptor.Descriptor{ &anth, &cc }) |target| {
+        const body = try adapter.body_alloc(gpa, &opus56_fast, target);
+        defer gpa.free(body);
+        try testing.expect(std.mem.find(u8, body, "\"speed\"") == null);
+        const hdrs = try adapter.headers(
+            arena,
+            &hdr_buf,
+            &opus56_fast,
+            target,
+            .{ .secret = "k" },
+        );
+        for (hdrs) |h| {
             try testing.expect(std.mem.find(u8, h.value, anthropic.FAST_MODE_BETA) == null);
         }
     }
