@@ -133,8 +133,10 @@ pub fn deinit(store: *Store) void {
 /// Bounded, content-addressed, thread-safe cache of extracted AST entity rows per file.
 /// Owned by `Store` and freed on `Store.deinit()`; resets cleanly at its entry or byte cap.
 pub const AstCache = struct {
-    pub const ENTRIES_MAX: u32 = 8192;
-    pub const BYTES_MAX: usize = 96 * 1024 * 1024;
+    pub const ENTRIES_MAX: u32 = 16384;
+    pub const BYTES_MAX: usize = 256 * 1024 * 1024;
+    const GEN_ENTRIES_MAX: u32 = ENTRIES_MAX / 2;
+    const GEN_BYTES_MAX: usize = BYTES_MAX / 2;
 
     pub const Key = struct {
         entity: u8,
@@ -163,21 +165,42 @@ pub const AstCache = struct {
         complete: bool = true,
     };
 
+    const Gen = struct {
+        arena: std.heap.ArenaAllocator,
+        map: std.hash_map.Auto(Key, CachedEntry) = .empty,
+        stamp_map: std.hash_map.Auto(StampKey, CachedEntry) = .empty,
+        bytes_used: usize = 0,
+
+        fn init(gpa: Allocator) Gen {
+            return .{ .arena = .init(gpa) };
+        }
+
+        fn deinit(self: *Gen, gpa: Allocator) void {
+            self.map.deinit(gpa);
+            self.stamp_map.deinit(gpa);
+            self.arena.deinit();
+        }
+
+        fn reset(self: *Gen) void {
+            self.map.clearRetainingCapacity();
+            self.stamp_map.clearRetainingCapacity();
+            _ = self.arena.reset(.retain_capacity);
+            self.bytes_used = 0;
+        }
+    };
+
     gpa: Allocator,
     rwlock: std.Io.RwLock = .init,
-    arena: std.heap.ArenaAllocator,
-    map: std.hash_map.Auto(Key, CachedEntry) = .empty,
-    stamp_map: std.hash_map.Auto(StampKey, CachedEntry) = .empty,
-    bytes_used: usize = 0,
+    active: u1 = 0,
+    gens: [2]Gen,
 
     pub fn init(gpa: Allocator) AstCache {
-        return .{ .gpa = gpa, .arena = .init(gpa) };
+        return .{ .gpa = gpa, .gens = .{ .init(gpa), .init(gpa) } };
     }
 
     pub fn deinit(self: *AstCache) void {
-        self.map.deinit(self.gpa);
-        self.stamp_map.deinit(self.gpa);
-        self.arena.deinit();
+        self.gens[0].deinit(self.gpa);
+        self.gens[1].deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -223,11 +246,14 @@ pub const AstCache = struct {
             .stamp = stamp,
         };
     }
+    pub fn count(self: *const AstCache) usize {
+        return self.gens[0].map.count() + self.gens[1].map.count();
+    }
 
     pub fn has_stamps(self: *AstCache, io: std.Io) bool {
         self.rwlock.lockShared(io) catch return false;
         defer self.rwlock.unlockShared(io);
-        return self.stamp_map.count() > 0;
+        return self.gens[0].stamp_map.count() > 0 or self.gens[1].stamp_map.count() > 0;
     }
 
     pub fn get_copy(
@@ -239,7 +265,9 @@ pub const AstCache = struct {
         // Skipping cache lookup on cancellation is intentional; caller handles stop.
         self.rwlock.lockShared(io) catch return null;
         defer self.rwlock.unlockShared(io);
-        const hit = self.map.get(key) orelse return null;
+        const cur = self.active;
+        const hit = self.gens[cur].map.get(key) orelse
+            self.gens[1 - cur].map.get(key) orelse return null;
         return .{
             .entry = try clone_entry(dst_arena, hit.entry, null),
             .complete = hit.complete,
@@ -254,7 +282,9 @@ pub const AstCache = struct {
     ) Allocator.Error!?CachedEntry {
         self.rwlock.lockShared(io) catch return null;
         defer self.rwlock.unlockShared(io);
-        const hit = self.stamp_map.get(stamp_key) orelse return null;
+        const cur = self.active;
+        const hit = self.gens[cur].stamp_map.get(stamp_key) orelse
+            self.gens[1 - cur].stamp_map.get(stamp_key) orelse return null;
         return .{
             .entry = try clone_entry(dst_arena, hit.entry, null),
             .complete = hit.complete,
@@ -284,40 +314,43 @@ pub const AstCache = struct {
         complete: bool,
     ) Allocator.Error!void {
         const needed = entry_bytes(entry);
-        if (needed > BYTES_MAX / 4) return;
+        if (needed > GEN_BYTES_MAX / 2) return;
         // Fast path: avoid taking an exclusive lock when another worker already cached this key.
         {
             self.rwlock.lockShared(io) catch return;
             defer self.rwlock.unlockShared(io);
-            if (self.map.contains(key)) {
-                if (stamp_key == null or self.stamp_map.contains(stamp_key.?)) return;
+            const cur = self.active;
+            if (self.gens[cur].map.contains(key)) {
+                if (stamp_key == null or self.gens[cur].stamp_map.contains(stamp_key.?)) return;
             }
         }
         // Skipping cache insert on cancellation is intentional; caller handles stop.
         self.rwlock.lock(io) catch return;
         defer self.rwlock.unlock(io);
-        if (self.map.get(key)) |existing| {
+        var cur = self.active;
+        if (self.gens[cur].map.get(key)) |existing| {
             if (stamp_key) |sk| {
-                if (!self.stamp_map.contains(sk)) {
-                    try self.stamp_map.put(self.gpa, sk, existing);
+                if (!self.gens[cur].stamp_map.contains(sk)) {
+                    try self.gens[cur].stamp_map.put(self.gpa, sk, existing);
                 }
             }
             return;
         }
-        if (self.map.count() >= ENTRIES_MAX or self.bytes_used + needed > BYTES_MAX) {
-            self.map.clearRetainingCapacity();
-            self.stamp_map.clearRetainingCapacity();
-            _ = self.arena.reset(.retain_capacity);
-            self.bytes_used = 0;
+        if (self.gens[cur].map.count() >= GEN_ENTRIES_MAX or
+            self.gens[cur].bytes_used + needed > GEN_BYTES_MAX)
+        {
+            cur = 1 - cur;
+            self.active = cur;
+            self.gens[cur].reset();
         }
         var added_bytes: usize = 0;
-        const stored = try clone_entry(self.arena.allocator(), entry, &added_bytes);
+        const stored = try clone_entry(self.gens[cur].arena.allocator(), entry, &added_bytes);
         const cached: CachedEntry = .{ .entry = stored, .complete = complete };
-        try self.map.put(self.gpa, key, cached);
+        try self.gens[cur].map.put(self.gpa, key, cached);
         if (stamp_key) |sk| {
-            try self.stamp_map.put(self.gpa, sk, cached);
+            try self.gens[cur].stamp_map.put(self.gpa, sk, cached);
         }
-        self.bytes_used += added_bytes;
+        self.gens[cur].bytes_used += added_bytes;
     }
     fn path_bytes(first_path: []const u8, path: []const u8) usize {
         return if (std.mem.eql(u8, path, first_path)) 0 else path.len;
@@ -1175,4 +1208,30 @@ test "reference scout store: target bounds, eviction and unavailable retention" 
     const absent = try select_targets(null, arena, session, first, &.{first_target}, 0);
     try std.testing.expect(absent == .unavailable);
     try std.testing.expectEqualStrings("retention unavailable", absent.refusal_text());
+}
+test "AstCache: two-generation rotation keeps previous generation warm" {
+    var cache: AstCache = .init(std.testing.allocator);
+    defer cache.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const k1 = AstCache.make_key(.calls, "a.zig", "fn a() void {}");
+    const k2 = AstCache.make_key(.calls, "b.zig", "fn b() void {}");
+    const row = [_]universal.CallRow{.{
+        .path = "b.zig",
+        .line = 1,
+        .callee = "foo",
+        .enclosing = "b",
+        .text = "foo()",
+        .resolved_callee = "b.foo",
+        .in_test = false,
+    }};
+    try cache.put(std.testing.io, k1, .{ .calls = &row }, true);
+    // Simulate generation overflow in gen 0 so next put rotates to gen 1 without dropping gen 0.
+    cache.gens[0].bytes_used = AstCache.BYTES_MAX / 2;
+    try cache.put(std.testing.io, k2, .{ .calls = &row }, true);
+    try std.testing.expect((try cache.get_copy(std.testing.io, arena, k2)) != null);
+    try std.testing.expectEqual(@as(usize, 2), cache.count());
 }

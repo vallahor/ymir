@@ -363,6 +363,30 @@ fn resolve_import_module_name(arena: Allocator, file_path: []const u8, raw: []co
     if (segs.items.len == 0) return trimmed;
     return std.mem.join(arena, "/", segs.items);
 }
+fn file_module_name(arena: Allocator, file_path: []const u8) Allocator.Error![]const u8 {
+    var segs: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, file_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        try segs.append(arena, seg);
+    }
+    if (segs.items.len == 0) return "";
+    const last = segs.items[segs.items.len - 1];
+    if (std.mem.findScalarLast(u8, last, '.')) |dot| {
+        if (dot > 0) segs.items[segs.items.len - 1] = last[0..dot];
+    }
+    if (segs.items.len > 1) {
+        const stem = segs.items[segs.items.len - 1];
+        if (std.mem.eql(u8, stem, "root") or
+            std.mem.eql(u8, stem, "mod") or
+            std.mem.eql(u8, stem, "index") or
+            std.mem.eql(u8, stem, "__init__"))
+        {
+            _ = segs.pop();
+        }
+    }
+    return std.mem.join(arena, "/", segs.items);
+}
 
 fn extract_file_aliases(arena: Allocator, file_path: []const u8, source: []const u8) Allocator.Error!FileAliasMap {
     var map: FileAliasMap = .{};
@@ -794,6 +818,15 @@ pub fn extract_calls_filtered_status(
     var enc: EnclosingCursor = .init(defs);
     const path_in_test = is_test_path(path);
     const aliases = try extract_file_aliases(arena, path, source);
+    const file_mod = try file_module_name(arena, path);
+    var local_top_fns: std.hash_map.String(void) = .empty;
+    if (file_mod.len > 0 and defs.len > 0) {
+        for (defs) |d| {
+            if (d.parent.len == 0 and (d.kind == .function or d.kind == .method) and d.name.len > 0) {
+                try local_top_fns.put(arena, d.name, {});
+            }
+        }
+    }
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
@@ -805,7 +838,15 @@ pub fn extract_calls_filtered_status(
                 if (filter.matches(callee)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
                     const enc_info = enc.lookup_info(start_line);
-                    const resolved = try aliases.resolve(arena, callee);
+                    var resolved = try aliases.resolve(arena, callee);
+                    if (local_top_fns.count() > 0 and
+                        std.mem.eql(u8, resolved, callee) and
+                        find_first_member_sep(resolved) == null and
+                        std.mem.findScalar(u8, resolved, '/') == null and
+                        local_top_fns.contains(resolved))
+                    {
+                        resolved = try std.mem.concat(arena, u8, &.{ file_mod, ".", resolved });
+                    }
                     try rows.append(arena, .{
                         .path = path,
                         .line = start_line,
@@ -3800,4 +3841,31 @@ test "universal: zig_import_alias ignores call expressions around @import" {
     try testing.expectEqualStrings("titan", rows[0].alias);
     try testing.expectEqualStrings("markdown", rows[1].alias);
     try testing.expectEqualStrings("", rows[2].alias);
+}
+test "universal: extract_calls canonicalizes bare same-file top-level calls" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\pub fn hex(v: u32) u32 {
+        \\    return v;
+        \\}
+        \\pub fn palette() u32 {
+        \\    return hex(0xff);
+        \\}
+        \\
+    ;
+    const tree = parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{
+        .{ .name = "hex", .kind = .function, .first = 1, .last = 3 },
+        .{ .name = "palette", .kind = .function, .first = 4, .last = 6 },
+    };
+    const calls = try extract_calls(arena, "ui/ymui/themes.zig", src, tree, &defs);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("hex", calls[0].callee);
+    try testing.expectEqualStrings("ui/ymui/themes.hex", calls[0].resolved_callee);
 }

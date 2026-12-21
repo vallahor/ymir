@@ -3852,7 +3852,7 @@ fn table_method(ev: *Eval, tbl: TableId, k: Value) LuaFailure!Value {
 }
 /// The helpers a string takes as methods: s:filter(...), s:take(-3), s:count(p), s:split(",").
 const TEXT_METHODS = [_][]const u8{
-    "where", "filter", "reject", "map", "flat_map", "take", "drop", "slice", "count", "split", "join", "first", "last", "any", "every", "none",
+    "where", "filter", "reject", "map", "flat_map", "take", "drop", "slice", "count", "split", "join", "first", "last", "any", "every", "none", "enumerate",
 };
 
 /// The text helper `key` as a method of a string; null for any other name.
@@ -15515,7 +15515,7 @@ fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
 
 /// The request fields that the native search takes under another name, in another place or
 /// not at all.
-const NATIVE_GREP_CHANGED = [_][]const u8{ "regex", "case", "count", "ext", "depth", "max" };
+const NATIVE_GREP_CHANGED = [_][]const u8{ "regex", "case", "icase", "count", "ext", "depth", "max" };
 /// The fields for the native search. It has literal and ignoreCase, not regex and case:
 /// regex=false is literal=true, and case gives ignoreCase. It takes ext, depth and a true
 /// count as they are. The values are checked as on the other route. The script's table does
@@ -15562,7 +15562,7 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
         key = next.k;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    for ([_][]const u8{ "regex", "case", "max" }) |name| {
+    for ([_][]const u8{ "regex", "case", "icase", "max" }) |name| {
         try value.raw_set_str(&ev.o, ev.arena, copy, name, NIL);
     }
     if (value.raw_get_str(&ev.o, fields, "max").kind != .nil and
@@ -15574,7 +15574,9 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
     if (!request.regex or implicit_fallback) {
         try set_val(ev, copy, "literal", value.bool_value(true));
     }
-    if (value.raw_get_str(&ev.o, fields, "case").kind != .nil) {
+    if (value.raw_get_str(&ev.o, fields, "case").kind != .nil or
+        value.raw_get_str(&ev.o, fields, "icase").kind != .nil)
+    {
         const ignore_case = unified_grep.resolve_ignore_case(request.case, pat);
         try set_val(ev, copy, "ignoreCase", value.bool_value(ignore_case));
     }

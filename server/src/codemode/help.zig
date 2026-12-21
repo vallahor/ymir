@@ -456,6 +456,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "values(nil) is {}." },
     .{ "entries", "entries(t:table) / t:entries() -> list: {{key, value}, ...} in deterministic " ++
         "keys(t) order (bridges group_by maps into :map/:sort_by chains). entries(nil) is {}." },
+    .{ "enumerate", "enumerate(xs:list|read|string, start?:integer (1)) / xs:enumerate(start?) -> " ++
+        "list: {{index, value}, ...} (defaults to read{}.first on sliced read{} results; enumerate(nil) is {})." },
     .{ "split", "split(text:string, sep?:string (\"\\n\")) -> list: the parts of text between " ++
         "each literal sep; 2 separators in a row, or 1 at an end, give an empty part. An " ++
         "empty sep is an error." },
@@ -740,7 +742,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "(single find/with needs no steps; expect? is optional & top-level only -- omit or preview " ++
         "with dry=true; skips files >1 MiB); force=true accepts syntax-guard refusals." },
     .{ "grep", "grep{pattern:string|string[], path?:string|string[], glob?:string, " ++
-        "regex?:boolean, extract?:boolean, multiline?:boolean, kinds?:{\"code\"|\"comment\"|\"string\"}, " ++
+        "regex?:boolean, icase?:boolean, extract?:boolean, multiline?:boolean, kinds?:{\"code\"|\"comment\"|\"string\"}, " ++
         "context?:integer, body?:boolean} -> Collection ({rows, count, total, totals, more, qid, paths, text}): " ++
         "text/regex search with match/captures/named fields, multiline, kinds, and enclosing body=true. " ++
         "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...), :read(), :edit{} on the returned Collection." },

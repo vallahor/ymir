@@ -3461,7 +3461,7 @@ test "repo_query: batch ScanCache reuses globbed/broader walks and AstCache serv
 
     // 2. AstCache now holds complete unfiltered calls; a filtered leaf query reuses it cleanly.
     const store = fx.scout.store.?;
-    try std.testing.expect(store.ast_cache.map.count() >= 2);
+    try std.testing.expect(store.ast_cache.count() >= 2);
     const filtered_req =
         \\{"from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_contains":"/testing/"},"leaf":{"one_of":["div","label"]}},"group":"leaf","agg":{"calls":"count"},"order":"-calls"}
     ;

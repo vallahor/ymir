@@ -492,10 +492,10 @@ const READ_SHAPES =
     "jsonl=true -> {rows,items,content,text}.\n";
 /// The grep{} line of both cores.
 const GREP_LINE =
-    "- grep{pattern, path?, glob?, regex?=true, extract?, multiline?, kinds?={\"code\"|\"comment\"|" ++
+    "- grep{pattern, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={\"code\"|\"comment\"|" ++
     "\"string\"}, context?, body?} -> #ref:Collection of {path,line,col?,text,match,cap1?,captures?,end_line?,<named>?}: " ++
     "text/regex/strings/comments/logs (use symbols{} for code). pattern=\"re\"|{\"a\",\"b\"} (RE2+lookaround+(?<k>...)->row.k; " ++
-    "regex=false literal); extract=true (1 row/match, sets row.match+row.<k>); multiline=true (auto on (?s)/\\n); " ++
+    "regex=false literal; icase=true case-insensitive); extract=true (1 row/match, sets row.match+row.<k>); multiline=true (auto on (?s)/\\n); " ++
     "body=true returns enclosing defs with N#tag (no extract/lookaround/(?<k>)).\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
@@ -622,7 +622,7 @@ const DIRECT_SHAPE =
     ":take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
     "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn, {col=\"count\"|" ++
     "\"count_if(f|!f|f=='v'|f!='v'|f:starts_with('p')|f:ends_with('s')|f:contains('x'))\"|" ++
-    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?=\"-col\") " ++
+    "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f)\"|\"collect_distinct(f)\"}, order?=\"-col\") " ++
     "-> list (ungrouped -> 1-row list; no &&/|| in count_if)\n" ++
     "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
     ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list\n" ++
@@ -642,12 +642,12 @@ const DIRECT_SHAPE =
     ":rename(new, {dry?,max_files?,expect?})->edit (AST-safe on symbols refs) | " ++
     "e:check() (checks changed_paths)\n" ++
     "  More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
-    ":entries()->{{key,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n" ++
-    "  FP tricks (0 loops; help{load=\"data\"} & help{load=\"regex\"}): " ++
-    "tokenize/scan via re.find_all(s, [=r[(?<a>...)|(?<b>...)]=r]):reduce(init, fn(s,t,i)) " ++
-    "(mutate & return s, O(N); match compound calls in regex or carry s.skip/s.bad in :reduce, " ++
-    "never while); unescape via (re.gsub(s, [=r[\\(.)]=r], esc)); " ++
-    "lookup via :index_by(k); windows xs:zip(xs:drop(1)); batches :chunk(n).\n";
+    ":entries()->{{key,value}}/:enumerate(start?)->{{index,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n" ++
+    "  Query patterns (0 loops; stateful :reduce/tokenizers & regex tricks: help{load=\"data\"} & help{load=\"regex\"}): " ++
+    "term hits across files via grep{path={a,b}, pattern=terms, regex=false, icase=true, extract=true}" ++
+    ":agg(function(r) return r.match:lower() end, {lines=\"collect_distinct(line)\"}); " ++
+    "indexed lines via read{path=f}:enumerate():where{index={ge=N}, value={icontains=s}}; " ++
+    "lookup via :index_by(k); batches :chunk(n).\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++
     "defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++

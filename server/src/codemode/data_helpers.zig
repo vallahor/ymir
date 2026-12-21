@@ -46,21 +46,21 @@ pub const KEYS_MAX: u32 = 256;
 pub const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "where",     "filter",  "reject",    "select",    "map",       "flat_map", "each",     "reduce",
-    "partition", "or_else", "count",     "count_by",  "top",       "uniq",     "group_by", "sort_by",
-    "take",      "drop",    "slice",     "sum",       "stats",     "first",    "last",     "min_by",
-    "max_by",    "any",     "every",     "none",      "reverse",   "compact",  "chunk",    "zip",
-    "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by", "contains", "agg",
-    "union",     "concat",  "keys",      "values",    "entries",   "split",    "join",
+    "where",     "filter",  "reject",    "select",    "map",       "flat_map",  "each",     "reduce",
+    "partition", "or_else", "count",     "count_by",  "top",       "uniq",      "group_by", "sort_by",
+    "take",      "drop",    "slice",     "sum",       "stats",     "first",     "last",     "min_by",
+    "max_by",    "any",     "every",     "none",      "reverse",   "compact",   "chunk",    "zip",
+    "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by",  "contains", "agg",
+    "union",     "concat",  "keys",      "values",    "entries",   "enumerate", "split",    "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
-    lib_where,     lib_filter,  lib_reject,    lib_select,    lib_map,       lib_flat_map, lib_each,     lib_reduce,
-    lib_partition, lib_or_else, lib_count,     lib_count_by,  lib_top,       lib_uniq,     lib_group_by, lib_sort_by,
-    lib_take,      lib_drop,    lib_slice,     lib_sum,       lib_stats,     lib_first,    lib_last,     lib_min_by,
-    lib_max_by,    lib_any,     lib_every,     lib_none,      lib_reverse,   lib_compact,  lib_chunk,    lib_zip,
-    lib_pipe,      lib_join_by, lib_left_join, lib_semi_join, lib_anti_join, lib_index_by, lib_contains, lib_agg,
-    lib_union,     lib_concat,  lib_keys,      lib_values,    lib_entries,   lib_split,    lib_join,
+    lib_where,     lib_filter,  lib_reject,    lib_select,    lib_map,       lib_flat_map,  lib_each,     lib_reduce,
+    lib_partition, lib_or_else, lib_count,     lib_count_by,  lib_top,       lib_uniq,      lib_group_by, lib_sort_by,
+    lib_take,      lib_drop,    lib_slice,     lib_sum,       lib_stats,     lib_first,     lib_last,     lib_min_by,
+    lib_max_by,    lib_any,     lib_every,     lib_none,      lib_reverse,   lib_compact,   lib_chunk,    lib_zip,
+    lib_pipe,      lib_join_by, lib_left_join, lib_semi_join, lib_anti_join, lib_index_by,  lib_contains, lib_agg,
+    lib_union,     lib_concat,  lib_keys,      lib_values,    lib_entries,   lib_enumerate, lib_split,    lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -77,7 +77,7 @@ pub const METHOD_NAMES = [_][]const u8{
     "take",      "drop",    "slice",     "sum",       "stats",     "first",    "last",     "min_by",
     "max_by",    "any",     "every",     "none",      "reverse",   "compact",  "chunk",    "zip",
     "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by", "contains", "agg",
-    "union",     "concat",  "entries",   "join",
+    "union",     "concat",  "entries",   "enumerate", "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -162,6 +162,7 @@ const NilDataMethod = enum {
     anti_join,
     index_by,
     agg,
+    enumerate,
     join,
     split,
     pick,
@@ -336,6 +337,7 @@ pub const Helper = enum {
     keys,
     values,
     entries,
+    enumerate,
     split,
     join,
 
@@ -380,12 +382,13 @@ pub const Helper = enum {
             .anti_join => "anti_join(left, right, left_key, right_key?)",
             .index_by => "index_by(list, \"key\"|fn, \"val\"|fn?)",
             .contains => "contains(list|str, val)",
-            .agg => "agg(list, group_k_or_list_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?)",
+            .agg => "agg(list, group_k_or_list_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f)\"|\"collect_distinct(f)\"}, order?)",
             .@"union" => "union(list1, list2, ...)",
             .concat => "concat(list1, list2, ...)",
             .keys => "keys(tbl)",
             .values => "values(tbl)",
             .entries => "entries(tbl)",
+            .enumerate => "enumerate(list|read|str, start?)",
             .split => "split(str, sep?)",
             .join => "join(list, sep?)",
         };
@@ -2639,7 +2642,7 @@ fn lib_contains(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return lib.ret1(ev, value.bool_value(false));
 }
 
-const AggOp = enum { count, count_if, count_distinct, sum, avg, min, max, first };
+const AggOp = enum { count, count_if, count_distinct, sum, avg, min, max, first, collect, collect_distinct };
 
 pub const CountIfPred = union(enum) {
     truthy,
@@ -2815,6 +2818,7 @@ const AggState = struct {
     max_s: ?Value = null,
     first_v: ?Value = null,
     distinct: std.hash_map.String(void) = .empty,
+    collected: std.ArrayList(Value) = .empty,
 
     fn update(self: *AggState, ev: *Eval, col: AggCol, item: Value, idx: i64) Error!void {
         switch (col.op) {
@@ -2895,10 +2899,26 @@ const AggState = struct {
                     if (v.kind != .nil) self.first_v = v;
                 }
             },
+            .collect => {
+                const v = try field(ev, item, col.key.?);
+                if (v.kind != .nil and self.collected.items.len < ITEMS_MAX) {
+                    try self.collected.append(ev.arena, v);
+                }
+            },
+            .collect_distinct => {
+                const v = try field(ev, item, col.key.?);
+                if (try stringify_group_key(ev, v, "agg", idx)) |k| {
+                    const ks = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
+                    if (!self.distinct.contains(ks) and self.collected.items.len < ITEMS_MAX) {
+                        try self.distinct.put(ev.arena, ks, {});
+                        try self.collected.append(ev.arena, v);
+                    }
+                }
+            },
         }
     }
 
-    fn finish(self: *const AggState, op: AggOp) Value {
+    fn finish(self: *const AggState, ev: *Eval, op: AggOp) Error!Value {
         return switch (op) {
             .count, .count_if => value.int_value(self.count),
             .count_distinct => value.int_value(@intCast(self.distinct.count())),
@@ -2911,6 +2931,13 @@ const AggState = struct {
             .min => if (self.min_v) |m| value.float_value(m) else (self.min_s orelse NIL),
             .max => if (self.max_v) |m| value.float_value(m) else (self.max_s orelse NIL),
             .first => self.first_v orelse NIL,
+            .collect, .collect_distinct => blk: {
+                const arr = try value.new_table(&ev.o, ev.arena, @intCast(self.collected.items.len), .array);
+                for (self.collected.items, 1..) |v, idx| {
+                    try value.raw_set(&ev.o, ev.arena, arr, value.int_value(@intCast(idx)), v);
+                }
+                break :blk value.table_value(arr);
+            },
         };
     }
 };
@@ -3140,7 +3167,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             try value.raw_set_str(&ev.o, ev.arena, row, gname, b.key_val);
         }
         for (cols.items, 0..) |col, ci| {
-            try value.raw_set_str(&ev.o, ev.arena, row, col.out_name, b.states[ci].finish(col.op));
+            try value.raw_set_str(&ev.o, ev.arena, row, col.out_name, try b.states[ci].finish(ev, col.op));
         }
         try push(ev, &out, "agg", value.table_value(row));
     }
@@ -3189,6 +3216,39 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
+/// enumerate(list|read|str, start?): returns `{{index=i, value=v}, ...}` (1-based by default,
+/// or starting at `read.first` when given a sliced `read{}` result).
+fn lib_enumerate(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .enumerate);
+    var start: i64 = 1;
+    const start_v = arg(args, 1);
+    if (start_v.kind == .int) {
+        start = start_v.u.i;
+    } else if (start_v.kind != .nil) {
+        return usage_error(ev, args, 1, .enumerate, "an integer start index");
+    } else if (arg(args, 0).kind == .table) {
+        const t = arg(args, 0).u.t;
+        if (value.raw_get_str(&ev.o, t, "lines").kind == .table) {
+            const first_v = value.raw_get_str(&ev.o, t, "first");
+            if (first_v.kind == .int and first_v.u.i >= 1) start = first_v.u.i;
+        }
+    }
+    const l = list orelse return ret_out(ev, try new_out(ev));
+    var out = try new_out_cap(ev, @intCast(@max(l.n, 0)));
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        const row = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try value.raw_set_str(&ev.o, ev.arena, row, "index", value.int_value(start + i - 1));
+        try value.raw_set_str(&ev.o, ev.arena, row, "value", item);
+        try push(ev, &out, "enumerate", value.table_value(row));
+    }
+    return ret_out(ev, out);
+}
 /// union(a, b, ...): splices multiple lists or tool results (auto-unwrapping .rows/.items/.lines/.entries;
 /// skips nil, json.null, and try() failure tables `{ok=false}`).
 fn lib_union(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
@@ -4630,6 +4690,25 @@ test "data helpers: agg supports string min/max and preserves nil group keys" {
         \\print(mm.mn, mm.mx, #mg, sum_mg, #sg, sum_sg)
     ,
         "a.zig z.zig 3 3 2 3\n",
+    );
+}
+test "data helpers: agg collect/collect_distinct and enumerate on list and read slice" {
+    try expect_output(
+        \\local rows = {
+        \\  {term = "a", line = 10},
+        \\  {term = "a", line = 10},
+        \\  {term = "a", line = 25},
+        \\  {term = "b", line = 4},
+        \\}
+        \\local agg = rows:agg("term", {all = "collect(line)", uniq = "collect_distinct(line)"}, "term")
+        \\print(agg[1].term, agg[1].all:join(","), agg[1].uniq:join(","))
+        \\print(agg[2].term, agg[2].uniq:join(","))
+        \\local en = ({"alpha", "beta", "gamma"}):enumerate(480):where{index = {ge = 481}, value = {icontains = "a"}}
+        \\print(en[1].index, en[1].value, en[2].index, en[2].value)
+        \\local sl = enumerate("x\ny")
+        \\print(sl[1].index, sl[1].value, sl[2].index, sl[2].value)
+    ,
+        "a 10,10,25 10,25\nb 4\n481 beta 482 gamma\n1 x 2 y\n",
     );
 }
 test {

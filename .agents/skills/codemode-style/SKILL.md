@@ -192,6 +192,7 @@ local names = symbols{kind="refs", path="server/src/agent", name="GUIDE_HINT_MAX
   :uniq()
 return read{path="server/src/agent/guide.zig", symbols=names}
 ```
+For multi-file case-insensitive literal matrices or indexed line filtering, prefer `grep{regex=false, icase=true, extract=true}:agg(..., {lines="collect_distinct(line)"})` or `read{path=f}:enumerate():where{index={ge=N}, value={icontains=s}}` instead of manual line-scanning loops.
 
 ## Shape and bound output
 

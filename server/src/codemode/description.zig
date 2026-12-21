@@ -1132,15 +1132,16 @@ test "codemode description: dynamic check and tests projection respects capabili
         u8,
         both,
         "More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
-            ":entries()->{{key,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.",
+            ":entries()->{{key,value}}/:enumerate(start?)->{{index,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.",
     ) != null);
     try testing.expect(std.mem.find(u8, both, ":reduce(init, fn(acc,x,i))->acc") != null);
     try testing.expect(std.mem.find(u8, both, "while char/token scanners") != null);
     try testing.expect(std.mem.find(u8, both, "acc[#acc+1]=x inside :reduce is fine") != null);
     try testing.expect(std.mem.find(u8, both, "always {}, never nil") != null);
     try testing.expect(std.mem.find(u8, both, "tbl/fn gets cap1..") != null);
-    try testing.expect(std.mem.find(u8, both, "FP tricks (0 loops; help{load=\"data\"}") != null);
-    try testing.expect(std.mem.find(u8, both, "s.skip/s.bad in :reduce") != null);
+    try testing.expect(std.mem.find(u8, both, "Query patterns (0 loops;") != null);
+    try testing.expect(std.mem.find(u8, both, "collect_distinct(line)") != null);
+    try testing.expect(std.mem.find(u8, both, "icase=true case-insensitive") != null);
     try testing.expect(std.mem.find(u8, both, "push down before :agg/:count") != null);
     try testing.expect(std.mem.find(u8, both, "NEVER bind a large Collection to local") != null);
     try testing.expect(std.mem.find(u8, both, "left wins on collision") != null);

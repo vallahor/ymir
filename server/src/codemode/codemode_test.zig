@@ -16286,3 +16286,86 @@ test "codemode: LHS semi_join/anti_join pushdown before agg/count and explicit t
     try testing.expect(std.mem.startsWith(u8, r.result.text, "3\n"));
     try expect_has(r.result.text, "scan: calls path=\"src\" complete");
 }
+test "codemode: lazy left_join RHS batches and deduplicates identical queries plus semi_join distinct cache" {
+    const Coord = struct {
+        calls: usize = 0,
+        batch_queries_seen: usize = 0,
+
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            helper: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            _ = helper;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (std.mem.startsWith(u8, args_json, "{\"queries\":[")) {
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, args_json, .{}) catch unreachable;
+                const qs = parsed.object.get("queries").?.array.items;
+                self.batch_queries_seen = qs.len;
+                var details: std.Io.Writer.Allocating = .init(a);
+                var text_buf: std.Io.Writer.Allocating = .init(a);
+                details.writer.writeAll("{\"queries\":[") catch return error.OutOfMemory;
+                for (qs, 0..) |q, idx| {
+                    if (idx > 0) {
+                        details.writer.writeByte(',') catch return error.OutOfMemory;
+                        text_buf.writer.writeAll("\n--- query ---\n") catch return error.OutOfMemory;
+                    }
+                    const from_s = q.object.get("from").?.string;
+                    if (std.mem.eql(u8, from_s, "symbols")) {
+                        details.writer.writeAll(
+                            "{\"rows\":[{\"name\":\"hot\",\"def_path\":\"src/mod/core.zig\"}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":4}",
+                        ) catch return error.OutOfMemory;
+                    } else {
+                        details.writer.writeAll(
+                            "{\"rows\":[{\"resolved_callee\":\"m.hot\",\"leaf\":\"hot\",\"calls\":5}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":10}",
+                        ) catch return error.OutOfMemory;
+                    }
+                    text_buf.writer.writeAll("ok") catch return error.OutOfMemory;
+                }
+                details.writer.writeAll("]}") catch return error.OutOfMemory;
+                return .{ .text = text_buf.written(), .details_json = details.written(), .failed = false };
+            }
+            return .{
+                .text = "ok",
+                .details_json = try a.dupe(
+                    u8,
+                    "{\"rows\":[{\"name\":\"hot\",\"_n\":1}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":4}",
+                ),
+                .failed = false,
+            };
+        }
+    };
+
+    var coord: Coord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = Coord.call };
+
+    // Two queries with identical `:semi_join(defs)` AND identical `:left_join(defs)`:
+    // - `:semi_join` distinct-key lookup executes `defs` ONCE (cached on 2nd semi_join) -> 1 call.
+    // - Both `:left_join` RHS `defs` plans join the shared batch and dedup to 1 unique query alongside the 2 LHS calls -> 1 batch call with 3 unique queries.
+    try r.go(
+        \\return {
+        \\  a = symbols{kind = "calls", path = "src"}:where{in_test = false}
+        \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
+        \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
+        \\    :take(5)
+        \\    :left_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}:agg("name", {def_path = "first(path)"}), "leaf", "name"),
+        \\  b = symbols{kind = "calls", path = "src"}:where{in_test = false, path = {not_prefix = "src/mod/"}}
+        \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
+        \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
+        \\    :take(5)
+        \\    :left_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}:agg("name", {def_path = "first(path)"}), "leaf", "name"),
+        \\}
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 2), coord.calls);
+    try testing.expectEqual(@as(usize, 3), coord.batch_queries_seen);
+    try expect_has(r.result.text, "src/mod/core.zig");
+}

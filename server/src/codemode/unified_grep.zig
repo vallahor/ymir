@@ -126,6 +126,7 @@ const RequestField = enum {
     regex,
     literal,
     case,
+    icase,
     count,
     depth,
     max,
@@ -567,6 +568,10 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
             .case => {
                 if (v != .string) return error.InvalidEnum;
                 req.case = try CaseMode.parse(v.string);
+            },
+            .icase => {
+                if (v != .bool) return fail_type(.icase, .boolean);
+                req.case = if (v.bool) .insensitive else .sensitive;
             },
             .count => {
                 if (v != .bool) return fail_type(.count, .boolean);
@@ -6131,4 +6136,27 @@ test "unified_grep: text_max_rows caps rendered text while scan_max keeps full L
     try testing.expect(!res.rows_truncated);
     try testing.expect(res.truncated);
     try testing.expect(std.mem.find(u8, res.text, "shown: 5 of 25 matches") != null);
+}
+test "unified_grep: icase=true parses insensitive mode and matches literal multi-pattern" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try fx.write("doc.txt", "Alpha line\nBETA line\nother\n");
+    const parsed = try parse_request_json(
+        arena,
+        "{\"patterns\":[\"alpha\",\"beta\"],\"regex\":false,\"icase\":true,\"extract\":true}",
+    );
+    try testing.expectEqual(CaseMode.insensitive, parsed.case);
+    try testing.expect(!parsed.regex);
+    try testing.expect(parsed.extract);
+
+    const ctx = fx.ctx();
+    const res = try execute(arena, &ctx, parsed);
+    try testing.expectEqual(@as(u32, 2), res.total);
+    try testing.expectEqual(@as(usize, 2), res.rows.content.len);
 }

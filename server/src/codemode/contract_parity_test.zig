@@ -170,7 +170,7 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  where=true, filter=true, map=true, flat_map=true, each=true, reduce=true, partition=true,
         \\  or_else=true, count=true, count_by=true, top=true, uniq=true, group_by=true,
         \\  sort_by=true, take=true, slice=true, contains=true, agg=true, union=true, concat=true, sum=true,
-        \\  stats=true, first=true, index_by=true, keys=true, values=true, entries=true,
+        \\  stats=true, first=true, index_by=true, keys=true, values=true, entries=true, enumerate=true,
         \\  split=true, join=true,
         \\  reject=true, drop=true, last=true, min_by=true, max_by=true, any=true,
         \\  every=true, none=true, reverse=true, compact=true, chunk=true, zip=true,
@@ -502,7 +502,7 @@ test "contract parity 5: static_check matches unified read, edit, and grep REQUE
 
     // 5c. static_check.BareGrepField <-> public Collection-first grep fields.
     const grep_public = [_][]const u8{
-        "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
+        "pattern", "path", "glob", "regex", "icase", "extract", "multiline", "kinds", "context", "body",
     };
     inline for (@typeInfo(static_check.BareGrepField).@"enum".field_names) |name| {
         try testing.expect(has_field(&grep_public, name));

@@ -840,6 +840,7 @@ pub const BareGrepField = enum {
     path,
     glob,
     regex,
+    icase,
     extract,
     multiline,
     kinds,
@@ -847,7 +848,7 @@ pub const BareGrepField = enum {
     body,
 };
 const GREP_FIELD_NAMES = [_][]const u8{
-    "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
+    "pattern", "path", "glob", "regex", "icase", "extract", "multiline", "kinds", "context", "body",
 };
 
 /// Returns the legacy required field satisfied by a bare unified target field, if any.

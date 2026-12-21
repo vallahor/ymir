@@ -120,6 +120,7 @@ pub const ChainMethod = enum {
     left_join,
     semi_join,
     anti_join,
+    enumerate,
 };
 
 pub const SinkMethod = enum {
@@ -198,11 +199,16 @@ const CompiledTarget = struct {
 };
 
 pub const Store = struct {
+    const CachedDistinct = struct {
+        rows_t: TableId,
+        complete: bool,
+    };
+
     plans: std.ArrayList(Plan) = .empty,
     chain_fns: [std.enums.values(ChainMethod).len]Value = @splat(NIL),
     sink_fns: [std.enums.values(SinkMethod).len]Value = @splat(NIL),
+    distinct_key_cache: std.hash_map.String(CachedDistinct) = .empty,
     callbacks: ?Callbacks = null,
-
     pub fn can_add(self: *const Store) bool {
         return self.plans.items.len < MAX_PLANS;
     }
@@ -345,7 +351,17 @@ pub const Store = struct {
     fn is_batchable_agg_leaf(self: *Store, cand: *const Plan) bool {
         if (cand.state != .pending or cand.out_degree != 0) return false;
         const is_agg = switch (cand.kind) {
-            .chain => |ch| ch.method == .agg or ch.method == .top or ch.method == .count_by,
+            .chain => |ch| switch (ch.method) {
+                .agg, .top, .count_by => true,
+                .take => blk: {
+                    const parent = self.get(ch.parent_id) orelse break :blk false;
+                    break :blk switch (parent.kind) {
+                        .chain => |pch| pch.method == .agg or pch.method == .top or pch.method == .count_by,
+                        .source => false,
+                    };
+                },
+                else => false,
+            },
             .source => false,
         };
         if (!is_agg) return false;
@@ -396,6 +412,43 @@ pub const Store = struct {
         _ = try self.materialize_plan_ids(ev, ids.items, null);
     }
 
+    fn append_plan_with_join_deps(
+        self: *Store,
+        ev: *const Eval,
+        pid: u32,
+        depth: u32,
+        added: *std.hash_map.Auto(u32, void),
+        out: *std.ArrayList(u32),
+    ) Allocator.Error!void {
+        if (depth >= WALK_DEPTH_MAX or added.contains(pid)) return;
+        const p = self.get(pid) orelse return;
+        if (p.state != .pending) return;
+        try added.put(ev.arena, pid, {});
+
+        // Collect pending lazy RHS plans of `:left_join` / `:join_by` BEFORE this LHS plan
+        // so they execute in the same shared batch and are materialized before `run_post_step`.
+        var cur_id = pid;
+        var steps_walked: u32 = 0;
+        while (steps_walked < MAX_CHAIN_DEPTH) : (steps_walked += 1) {
+            const cur = self.get(cur_id) orelse break;
+            switch (cur.kind) {
+                .source => break,
+                .chain => |ch| {
+                    if ((ch.method == .left_join or ch.method == .join_by) and
+                        ch.args.len >= 1 and ch.args[0].kind == .table)
+                    {
+                        const rhs_pid = ev.o.tables.items(.lazy_plan)[@backingInt(ch.args[0].u.t)];
+                        if (rhs_pid != 0) {
+                            try self.append_plan_with_join_deps(ev, rhs_pid, depth + 1, added, out);
+                        }
+                    }
+                    cur_id = ch.parent_id;
+                },
+            }
+        }
+        try out.append(ev.arena, pid);
+    }
+
     fn materialize_plan_ids(
         self: *Store,
         ev: *Eval,
@@ -408,8 +461,14 @@ pub const Store = struct {
     ) LuaFailure!Value {
         const cbs = self.callbacks orelse return NIL;
 
-        var targets: std.ArrayList(CompiledTarget) = .empty;
+        var expanded: std.ArrayList(u32) = .empty;
+        var added: std.hash_map.Auto(u32, void) = .empty;
         for (plan_ids) |pid| {
+            try self.append_plan_with_join_deps(ev, pid, 0, &added, &expanded);
+        }
+
+        var targets: std.ArrayList(CompiledTarget) = .empty;
+        for (expanded.items) |pid| {
             const p = self.get(pid) orelse continue;
             if (p.state != .pending) continue;
             p.state = .forcing;
@@ -543,6 +602,10 @@ pub const Store = struct {
             }
         }
         const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
+        if (self.distinct_key_cache.get(encoded)) |hit| {
+            if (complete_out) |co| co.* = hit.complete;
+            return hit.rows_t;
+        }
         const res = try cbs.exec(ev, source_spec.helper, encoded);
         if (res.failed or res.details_json.len == 0) return null;
         const prev_mib = ev.json_text_max_mib;
@@ -550,18 +613,19 @@ pub const Store = struct {
         defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         if (decoded.kind != .table) return null;
-        if (complete_out) |co| {
-            const p_v = value.raw_get_str(&ev.o, decoded.u.t, "partial");
-            const m_v = value.raw_get_str(&ev.o, decoded.u.t, "more");
-            const is_p = p_v.kind == .bool and p_v.u.b;
-            const is_m = m_v.kind == .bool and m_v.u.b;
-            co.* = !is_p and !is_m;
-        }
+        const p_v = value.raw_get_str(&ev.o, decoded.u.t, "partial");
+        const m_v = value.raw_get_str(&ev.o, decoded.u.t, "more");
+        const is_complete = !(p_v.kind == .bool and p_v.u.b) and !(m_v.kind == .bool and m_v.u.b);
+        if (complete_out) |co| co.* = is_complete;
         if (cbs.note_partial) |np| {
             try np(ev, decoded.u.t, fields, source_spec.helper, true, false);
         }
         const rows_v = value.raw_get_str(&ev.o, decoded.u.t, "rows");
         if (rows_v.kind != .table) return null;
+        try self.distinct_key_cache.put(ev.arena, encoded, .{
+            .rows_t = rows_v.u.t,
+            .complete = is_complete,
+        });
         return rows_v.u.t;
     }
 
@@ -668,6 +732,30 @@ pub const Store = struct {
         return false;
     }
 
+    fn clone_decoded_result(ev: *Eval, src: Value) LuaFailure!Value {
+        if (src.kind != .table) return src;
+        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+        var k = NIL;
+        for (0..64) |_| {
+            const e = value.table_next(&ev.o, src.u.t, k) orelse break;
+            if (e.k.kind == .nil) break;
+            k = e.k;
+            if (e.k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, e.k), "rows") and e.v.kind == .table) {
+                const n = value.raw_len(&ev.o, e.v.u.t);
+                const rows_copy = try value.new_table(&ev.o, ev.arena, @intCast(@max(n, 0)), .array);
+                var ri: i64 = 1;
+                while (ri <= n) : (ri += 1) {
+                    const row = value.raw_get(&ev.o, e.v.u.t, value.int_value(ri));
+                    try value.raw_set(&ev.o, ev.arena, rows_copy, value.int_value(ri), row);
+                }
+                try value.raw_set(&ev.o, ev.arena, out, e.k, value.table_value(rows_copy));
+            } else {
+                try value.raw_set(&ev.o, ev.arena, out, e.k, e.v);
+            }
+        }
+        return value.table_value(out);
+    }
+
     fn exec_batch_chunk(
         self: *Store,
         ev: *Eval,
@@ -675,10 +763,52 @@ pub const Store = struct {
         all_targets: []CompiledTarget,
         chunk: []const usize,
     ) LuaFailure!void {
+        // Deduplicate identical compiled repo_query payloads within the same batch chunk.
+        var unique_targets: std.ArrayList(usize) = .empty;
+        var seen_json: std.hash_map.String(usize) = .empty;
+        const slot_of = try ev.arena.alloc(usize, chunk.len);
+        const slot_uses = try ev.arena.alloc(usize, chunk.len);
+        @memset(slot_uses, 0);
+        for (chunk, 0..) |tidx, ci| {
+            const aj = all_targets[tidx].args_json;
+            if (seen_json.get(aj)) |u_idx| {
+                slot_of[ci] = u_idx;
+                slot_uses[u_idx] += 1;
+            } else {
+                const u_idx = unique_targets.items.len;
+                try seen_json.put(ev.arena, aj, u_idx);
+                try unique_targets.append(ev.arena, tidx);
+                slot_of[ci] = u_idx;
+                slot_uses[u_idx] = 1;
+            }
+        }
+
+        if (unique_targets.items.len == 1) {
+            const u_tidx = unique_targets.items[0];
+            const res = try cbs.exec(ev, all_targets[u_tidx].source.helper, all_targets[u_tidx].args_json);
+            if (res.failed) {
+                for (chunk) |tidx| {
+                    self.mark_done(ev, all_targets[tidx].plan_id, all_targets[tidx].target_table);
+                }
+                return eval.throw(ev, res.text);
+            }
+            const decoded = if (res.details_json.len > 0) blk: {
+                const prev_mib = ev.json_text_max_mib;
+                ev.json_text_max_mib = @max(prev_mib, 8);
+                defer ev.json_text_max_mib = prev_mib;
+                break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
+            } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
+            for (chunk, 0..) |tidx, ci| {
+                const sub_val = if (ci + 1 < chunk.len) try clone_decoded_result(ev, decoded) else decoded;
+                try self.finish_target(ev, cbs, &all_targets[tidx], sub_val, res.text);
+            }
+            return;
+        }
+
         var json_buf: std.Io.Writer.Allocating = .init(ev.arena);
         const w = &json_buf.writer;
         w.writeAll("{\"queries\":[") catch return error.OutOfMemory;
-        for (chunk, 0..) |tidx, i| {
+        for (unique_targets.items, 0..) |tidx, i| {
             if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
             w.writeAll(all_targets[tidx].args_json) catch return error.OutOfMemory;
         }
@@ -700,16 +830,24 @@ pub const Store = struct {
             value.raw_get_str(&ev.o, decoded.u.t, "queries")
         else
             NIL;
-        if (q_arr.kind != .table or value.raw_len(&ev.o, q_arr.u.t) != @as(i64, @intCast(chunk.len))) {
+        if (q_arr.kind != .table or value.raw_len(&ev.o, q_arr.u.t) != @as(i64, @intCast(unique_targets.items.len))) {
             for (chunk) |tidx| {
                 try self.exec_single_target(ev, cbs, &all_targets[tidx]);
             }
             return;
         }
-        const texts = try split_batch_texts(ev.arena, batch_res.text, chunk.len);
-        for (chunk, 0..) |tidx, i| {
-            const sub_val = value.raw_get(&ev.o, q_arr.u.t, value.int_value(@intCast(i + 1)));
-            try self.finish_target(ev, cbs, &all_targets[tidx], sub_val, texts[i]);
+        const texts = try split_batch_texts(ev.arena, batch_res.text, unique_targets.items.len);
+        const used_so_far = try ev.arena.alloc(usize, unique_targets.items.len);
+        @memset(used_so_far, 0);
+        for (chunk, 0..) |tidx, ci| {
+            const u_idx = slot_of[ci];
+            used_so_far[u_idx] += 1;
+            const raw_val = value.raw_get(&ev.o, q_arr.u.t, value.int_value(@intCast(u_idx + 1)));
+            const sub_val = if (used_so_far[u_idx] < slot_uses[u_idx])
+                try clone_decoded_result(ev, raw_val)
+            else
+                raw_val;
+            try self.finish_target(ev, cbs, &all_targets[tidx], sub_val, texts[u_idx]);
         }
     }
 

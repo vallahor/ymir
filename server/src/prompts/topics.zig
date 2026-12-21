@@ -663,8 +663,9 @@ pub fn card(topic: Topic) Card {
             \\  count_by(xs, key_or_fn?, top?) -> list of {key, count}, desc
             \\  top(xs, key_or_fn?, n?=15) | top(xs, n?=15) -> list of {key, count}, desc (alias count_by)
             \\  contains(xs|str, val) -> boolean (list: exact element; string: substring)
-            \\  agg(xs, group?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"}, order?)
+            \\  agg(xs, group?, {col="count"|"count_if(f)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f)"|"collect_distinct(f)"}, order?)
             \\    -> list of grouped rows (group: "col"|{"c1","c2"}|fn; ungrouped :agg(spec) -> 1-row list; count_if counts truthy f; optional order="-col")
+            \\  enumerate(xs|read|str, start?) -> list of {index, value} (1-based, or starting at read{}.first)
             \\  union(a, b, ...) -> flat spliced list (auto-unwraps tool results, skips nil/{}/try-fail)
             \\  group_by(xs, key_or_fn) -> {[key]=list} (chain with :entries() -> {{key,value}})
             \\  index_by(xs, key_or_fn, val_or_fn?) -> {[key]=item|val} (the last item wins)
@@ -774,6 +775,11 @@ pub fn card(topic: Topic) Card {
             \\    :agg({"resolved_callee", "leaf"}, {calls = "count", files = "count_distinct(path)"}, "-calls")
             \\    :take(20)
             \\    :left_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}:agg("name", {def_path = "first(path)"}), "leaf", "name") }
+            \\
+            \\  -- Case-insensitive multi-term matrix across files & indexed line filtering (0 loops)
+            \\  local by_term = grep{path = {a, b}, pattern = terms, regex = false, icase = true, extract = true}
+            \\    :agg(function(r) return r.match:lower() end, {lines = "collect_distinct(line)", files = "collect_distinct(path)"})
+            \\  local direct = read{path = a}:enumerate():where{index = {ge = 482}, value = {icontains = "need"}}
             \\
             ,
         },

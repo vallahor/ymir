@@ -136,6 +136,7 @@ pub const GrepField = enum {
     ext,
     regex,
     case,
+    icase,
     count,
     depth,
     max,
@@ -163,7 +164,7 @@ pub const GrepField = enum {
     pub fn class(field: GrepField) FieldClass {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => .advertised,
-            .case, .count, .depth, .max, .limit, .context, .lines => .advertised,
+            .case, .icase, .count, .depth, .max, .limit, .context, .lines => .advertised,
             .extract, .multiline, .kinds, .exclude => .advertised,
             .expand, .body, .where, .select, .order, .group, .agg => .advertised,
             .literal => .alias,
@@ -178,7 +179,7 @@ pub const GrepField = enum {
         return switch (field) {
             .expand, .ignoreCase, .in, .list => true,
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => false,
-            .case, .count, .depth, .max, .limit, .context, .lines => false,
+            .case, .icase, .count, .depth, .max, .limit, .context, .lines => false,
             .extract, .multiline, .kinds, .exclude => false,
             .body, .where, .select, .order, .group, .agg, .literal, .expect, .always => false,
         };
@@ -188,7 +189,7 @@ pub const GrepField = enum {
     fn is_request(field: GrepField) bool {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => true,
-            .case, .count, .depth, .max, .limit, .context, .lines => true,
+            .case, .icase, .count, .depth, .max, .limit, .context, .lines => true,
             .extract, .multiline, .kinds, .exclude => true,
             .expand, .body, .where, .select, .order, .group, .agg => false,
             .literal, .ignoreCase, .in, .list, .expect, .always => false,
