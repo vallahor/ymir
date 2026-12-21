@@ -657,7 +657,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             "argv list; opts: dir, expect=\"any\"",
         ) != null);
         try testing.expect(std.mem.find(u8, desc, "reports: help{load=\"git\"}") != null);
-        try testing.expect(std.mem.find(u8, desc, "replace=[=e[...]=e]") != null);
+        try testing.expect(std.mem.find(u8, desc, "replace=[=[...]=]") != null);
     }
     try testing.expect(std.mem.find(u8, direct_main, "workflow.catalog{") != null);
     try testing.expect(std.mem.find(u8, direct_main, "Waits (never poll;") != null);
@@ -851,9 +851,8 @@ test "codemode description: structural integrity guards against prompt truncatio
         const desc = try build(arena, opts);
         try testing.expect(has_balanced_delimiters(desc));
         try testing.expect(!has_forbidden_lua_tostring(desc));
-        // Edit recipes must teach tagged [=edit[...]=edit], never legacy [=[...]=].
-        try testing.expect(std.mem.find(u8, desc, "replace=[=[") == null);
-        try testing.expect(std.mem.find(u8, desc, "before|after=[=[") == null);
+        // Edit recipes teach standard Lua [=[...]=] without deep stacked = brackets.
+        try testing.expect(std.mem.find(u8, desc, "[===[") == null);
         // Top rules block retains its stop rule opening.
         try testing.expect(std.mem.find(
             u8,
@@ -877,7 +876,7 @@ test "codemode description: structural integrity guards against prompt truncatio
         "workflow.start{name|path|code, args?}",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "cwd?, timeout?") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "prefer named tags") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "never stack 3+ =") != null);
     try testing.expect(std.mem.find(u8, main_desc, "48KiB") != null);
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);

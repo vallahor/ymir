@@ -3852,7 +3852,7 @@ fn table_method(ev: *Eval, tbl: TableId, k: Value) LuaFailure!Value {
 }
 /// The helpers a string takes as methods: s:filter(...), s:take(-3), s:count(p), s:split(",").
 const TEXT_METHODS = [_][]const u8{
-    "where", "filter", "reject", "map", "flat_map", "take", "drop", "slice", "count", "split", "first", "last", "any", "every", "none",
+    "where", "filter", "reject", "map", "flat_map", "take", "drop", "slice", "count", "split", "join", "first", "last", "any", "every", "none",
 };
 
 /// The text helper `key` as a method of a string; null for any other name.
@@ -7597,30 +7597,37 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     const had_explicit_limit = fields.kind == .table and
         value.raw_get_str(&ev.o, fields.u.t, "limit").kind != .nil;
-    const is_db_list = db_uses_query and !(fields.kind == .table and
+    const is_db_sql = db_uses_query and fields.kind == .table and
+        value.raw_get_str(&ev.o, fields.u.t, "sql").kind != .nil and
+        !value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema")) and
+        !value.truthy(value.raw_get_str(&ev.o, fields.u.t, "count"));
+    const is_db_list = db_uses_query and !is_db_sql and !(fields.kind == .table and
         (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema")) or
-            value.truthy(value.raw_get_str(&ev.o, fields.u.t, "count")) or
-            value.raw_get_str(&ev.o, fields.u.t, "sql").kind != .nil));
+            value.truthy(value.raw_get_str(&ev.o, fields.u.t, "count"))));
     const is_repo_list = ((helper == .files or helper == .symbols) and
         !(fields.kind == .table and value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema")))) or
         is_db_list;
-    if (!ev.call_discard and (helper == .files or helper == .symbols or is_db_list) and runner.options.coordination != null and
+    if (!ev.call_discard and (helper == .files or helper == .symbols or is_db_list or is_db_sql) and
+        runner.options.coordination != null and
         !(fields.kind == .table and (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema")) or
             value.raw_get_str(&ev.o, fields.u.t, "continue").kind != .nil)))
     {
         if (lazy_store_of(ev)) |store| {
             if (store.can_add()) {
                 const copy = if (fields.kind == .table) try args_value(ev, fields, 0) else NIL;
-                const lazy_val = try store.create_source(
-                    ev,
-                    helper,
-                    copy,
-                    symbols_body,
-                    symbols_offset,
-                    symbols_context,
-                    noted.note,
-                    had_explicit_limit,
-                );
+                const lazy_val = if (is_db_sql)
+                    try store.create_sql_source(ev, copy, noted.note)
+                else
+                    try store.create_source(
+                        ev,
+                        helper,
+                        copy,
+                        symbols_body,
+                        symbols_offset,
+                        symbols_context,
+                        noted.note,
+                        had_explicit_limit,
+                    );
                 return lib.ret1(ev, lazy_val);
             }
         }
@@ -13936,6 +13943,51 @@ fn find_nearby_tag_line(disk_lines: []const []const u8, around: u32, want: [2]u8
     return best;
 }
 
+fn find_unique_range_tag_shift(
+    disk_lines: []const []const u8,
+    first: u32,
+    last: u32,
+    first_want: [2]u8,
+    last_want: [2]u8,
+) ?i32 {
+    const total: i64 = @intCast(disk_lines.len);
+    if (total == 0 or last <= first) return null;
+    var found: ?i32 = null;
+    var delta: i32 = -20;
+    while (delta <= 20) : (delta += 1) {
+        if (delta == 0) continue;
+        const nf: i64 = @as(i64, first) + delta;
+        const nl: i64 = @as(i64, last) + delta;
+        if (nf < 1 or nl > total) continue;
+        const af = model_text.line_tag(disk_lines[@intCast(nf - 1)]);
+        if (!std.mem.eql(u8, &af, &first_want)) continue;
+        const al = model_text.line_tag(disk_lines[@intCast(nl - 1)]);
+        if (!std.mem.eql(u8, &al, &last_want)) continue;
+        if (found != null) return null;
+        found = delta;
+    }
+    return found;
+}
+
+fn find_unique_single_tag_line(disk_lines: []const []const u8, around: u32, want: [2]u8) ?u32 {
+    const total: u32 = @intCast(disk_lines.len);
+    if (total == 0) return null;
+    const lo: u32 = if (around > 12) around - 12 else 1;
+    const hi: u32 = @min(total, around + 12);
+    var found: ?u32 = null;
+    var ln = lo;
+    while (ln <= hi) : (ln += 1) {
+        if (ln == around) continue;
+        const actual = model_text.line_tag(disk_lines[ln - 1]);
+        if (!std.mem.eql(u8, &actual, &want)) continue;
+        if (found != null) return null;
+        found = ln;
+    }
+    const matched = found orelse return null;
+    if (std.mem.trim(u8, disk_lines[matched - 1], " \t\r").len < 8) return null;
+    return matched;
+}
+
 const SimEdit = struct {
     first: u32,
     last: u32,
@@ -14669,6 +14721,37 @@ fn prepare_single_file_edit(
         }
 
         // Verify optional hashline content tags (`N#xx`) against actual disk lines before writing.
+        if (first_tag != null or last_tag != null) {
+            const first_ok = if (first_tag) |wt|
+                std.mem.eql(u8, &model_text.line_tag(id.lines[eff_first - 1]), &wt)
+            else
+                true;
+            const last_ok = if (last_tag) |wt|
+                std.mem.eql(u8, &model_text.line_tag(id.lines[eff_last - 1]), &wt)
+            else
+                true;
+            if (!first_ok or !last_ok) {
+                if (eff_first != eff_last and first_tag != null and last_tag != null and
+                    !first_ok and !last_ok)
+                {
+                    if (find_unique_range_tag_shift(
+                        id.lines,
+                        eff_first,
+                        eff_last,
+                        first_tag.?,
+                        last_tag.?,
+                    )) |delta| {
+                        eff_first = @intCast(@as(i64, eff_first) + delta);
+                        eff_last = @intCast(@as(i64, eff_last) + delta);
+                    }
+                } else if (eff_first == eff_last and first_tag != null and !first_ok) {
+                    if (find_unique_single_tag_line(id.lines, eff_first, first_tag.?)) |new_ln| {
+                        eff_first = new_ln;
+                        eff_last = new_ln;
+                    }
+                }
+            }
+        }
         if (first_tag) |want| {
             const actual = model_text.line_tag(id.lines[eff_first - 1]);
             if (!std.mem.eql(u8, &actual, &want)) {

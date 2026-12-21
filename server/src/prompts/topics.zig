@@ -239,7 +239,7 @@ pub fn card(topic: Topic) Card {
             \\Limits & 4000-byte cell cap:
             \\  - limit: default 200, max 2000; credential columns are refused.
             \\  - Cells past 4000 bytes are cut (breaks json.decode!):
-            \\    * Entity mode: pass full=true (keeps up to 32768B/cell) or slice=N (1..4000).
+            \\    * Entity mode: cells past 4000B are truncated; query SQLite directly for full blobs.
             \\    * SQL mode: extract inside SQL with json_extract(col,'$.k'), json_each(...),
             \\      substr(col,1,300), or octet_length(col) so each row stays small in 1 query.
             \\Session-tree scope (BOTH SQLite & Entity modes):
@@ -313,12 +313,12 @@ pub fn card(topic: Topic) Card {
             \\Scope (BOTH entity & SQL): scoped to YOUR OWN session tree by default (0 rows if fresh).
             \\  Pass of=sid (from db{from="sessions"}) on entity mode or db{target="project", of=sid, sql=...}.
             \\Optimized recipes:
-            \\  -- 1) Full untruncated handoff (up to 32 KiB):
-            \\  return db{from="handoffs", where={run="<run_id>"}, full=true}
+            \\  -- 1) Handoff for a run:
+            \\  return db{from="handoffs"}:where{run="<run_id>"}
             \\  -- 2) Cross-session runs (guard empty rows with :first()):
-            \\  local ss = db{from="sessions", order="-updated", limit=5}
+            \\  local ss = db{from="sessions"}:sort_by("-updated"):take(5)
             \\  local sid = ss:first() and ss.rows[1].id
-            \\  return { sessions = ss, runs = sid and db{from="runs", of=sid, order="-created", limit=15} or nil }
+            \\  return { sessions = ss, runs = sid and db{from="runs", of=sid}:sort_by("-created"):take(15) or nil }
             \\  -- 3) Aggregate runs by state without reading data blobs:
             \\  return db{target="project", of=sid, sql="SELECT state, COUNT(*) AS n FROM run GROUP BY state ORDER BY n DESC"}
             ,
@@ -332,7 +332,7 @@ pub fn card(topic: Topic) Card {
             \\  - plan | step | criterion | decision | entry | link | plan_seq | run_verdict
             \\  - Table is "plan", NEVER "planner" or "plans".
             \\  - NO "backlog" or "requests" SQL table here: use entity mode
-            \\    db{from="backlog", where={state="open"}} and db{from="requests"}.
+            \\    db{from="backlog"}:where{state="open"} and db{from="requests"}.
             \\Scope:
             \\  - planner.db tables (and entities plans/steps/decisions/requests) are scoped to YOUR OWN
             \\    session tree by default; pass of="<session_id>" for another session.
@@ -340,8 +340,8 @@ pub fn card(topic: Topic) Card {
             \\Optimized recipes:
             \\  -- 1) Open backlog filtered by tag + open plans in 1 script:
             \\  return {
-            \\    backlog = db{from="backlog", where={state="open", text={contains="[ui]"}}, limit=30},
-            \\    plans = db{from="plans", order="-id", limit=10},
+            \\    backlog = db{from="backlog"}:where{state="open", text={contains="[ui]"}}:take(30),
+            \\    plans = db{from="plans"}:sort_by("-id"):take(10),
             \\  }
             \\
             \\  -- 2) Plan step summary in SQL (compact columns, no blob bloat):
@@ -366,7 +366,7 @@ pub fn card(topic: Topic) Card {
             \\  -- 1) Discover exact columns + inspect pricing table:
             \\  return {
             \\    schema = db{target="ymir", schema=true},
-            \\    prices = db{target="ymir", from="model_price", limit=30},
+            \\    prices = db{target="ymir", from="model_price"}:take(30),
             \\  }
             \\
             \\  -- 2) Aggregate token usage by model in SQL:
@@ -576,7 +576,7 @@ pub fn card(topic: Topic) Card {
             \\Limits & defaults:
             \\  - lessons limit: default 5, max 20; pass id=N, full=true for the full file.
             \\  - Check recorded decisions before picking defaults, backends, or wording.
-            \\  - Rows: db{from="lessons"|"backlog", where={state="open"}}.
+            \\  - Rows: db{from="lessons"|"backlog"}:where{state="open"}.
             \\Recipe:
             \\  return { lessons = lessons{about="http", limit=5} }
             ,
@@ -674,7 +674,7 @@ pub fn card(topic: Topic) Card {
             \\
             \\  return files{path="src", glob="**/*.zig"}:sum("bytes")
             \\
-            \\  return db{from="runs", limit=20}:filter({state="failed"}):first()
+            \\  return db{from="runs"}:where{state="failed"}:take(20):first()
             \\
             \\  return symbols{path="src/lua"}:filter({kind="fn"}):index_by("name")
             \\

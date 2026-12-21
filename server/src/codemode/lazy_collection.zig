@@ -141,6 +141,7 @@ const SourceSpec = struct {
     had_explicit_limit: bool = false,
     is_repo_batchable: bool = false,
     is_grep: bool = false,
+    is_sql: bool = false,
 };
 
 const ChainStep = struct {
@@ -191,6 +192,7 @@ const CompiledTarget = struct {
     grep_agg_scan: bool = false,
     grep_limit: ?u32 = null,
     wrap_grep_collection: bool = false,
+    wrap_sql_collection: bool = false,
 };
 
 pub const Store = struct {
@@ -238,6 +240,35 @@ pub const Store = struct {
                 .noted_note = noted_note,
                 .had_explicit_limit = had_explicit_limit,
                 .is_repo_batchable = batchable,
+            } },
+        });
+        ev.o.tables.items(.lazy_plan)[@backingInt(t)] = plan_id;
+        ev.lazy_created += 1;
+        ev.lazy_pending += 1;
+        return value.table_value(t);
+    }
+
+    pub fn create_sql_source(
+        self: *Store,
+        ev: *Eval,
+        fields: Value,
+        noted_note: []const u8,
+    ) LuaFailure!Value {
+        assert(self.can_add());
+        const snap = try clone_fields_table(ev, fields);
+        const t = try value.new_table(&ev.o, ev.arena, 0, .object);
+        const plan_id: u32 = @intCast(self.plans.items.len + 1);
+        try self.plans.append(ev.arena, .{
+            .table_id = t,
+            .state = .pending,
+            .out_degree = 0,
+            .root_id = plan_id,
+            .kind = .{ .source = .{
+                .helper = .db,
+                .fields_table = snap,
+                .noted_note = noted_note,
+                .is_repo_batchable = false,
+                .is_sql = true,
             } },
         });
         ev.o.tables.items(.lazy_plan)[@backingInt(t)] = plan_id;
@@ -461,7 +492,7 @@ pub const Store = struct {
                 },
             }
         };
-        if (source_spec.is_grep) return null;
+        if (source_spec.is_grep or source_spec.is_sql) return null;
         if (source_spec.helper != .files and source_spec.helper != .symbols) return null;
         if (source_spec.had_explicit_limit) return null;
 
@@ -687,6 +718,23 @@ pub const Store = struct {
             }
         }
 
+        const orig_columns: Value = if (decoded.kind == .table)
+            value.raw_get_str(&ev.o, decoded.u.t, "columns")
+        else
+            NIL;
+        const orig_more: Value = if (decoded.kind == .table)
+            value.raw_get_str(&ev.o, decoded.u.t, "more")
+        else
+            value.bool_value(false);
+        if (target.source.is_sql and decoded.kind == .table and
+            value.raw_get_str(&ev.o, decoded.u.t, "total").kind == .nil)
+        {
+            const cnt = value.raw_get_str(&ev.o, decoded.u.t, "count");
+            if (cnt.kind == .int) {
+                try value.raw_set_str(&ev.o, ev.arena, decoded.u.t, "total", cnt);
+            }
+        }
+
         // Adapt native result to the Lua value produced by the pushed-down stage.
         var cur: Value = try adapt_result(ev, decoded, target.adapt);
 
@@ -696,6 +744,14 @@ pub const Store = struct {
         }
         if (target.sink) |s| {
             cur = try run_post_step(ev, cur, @tagName(s.method), s.args);
+        } else if (target.wrap_sql_collection and cur.kind == .table) {
+            cur = try wrap_sql_rows_as_collection(
+                ev,
+                cur.u.t,
+                orig_columns,
+                orig_more,
+                target.post_steps,
+            );
         }
         if (target.target_table == .none) {
             target.sink_result = cur;
@@ -794,6 +850,33 @@ pub const Store = struct {
                 .grep_agg_scan = grep_agg_scan,
                 .grep_limit = grep_limit,
                 .wrap_grep_collection = all_refining,
+            };
+        }
+        if (source_spec.is_sql) {
+            var all_refining = sink == null;
+            for (steps) |step| {
+                switch (step.method) {
+                    .where, .filter, .reject, .select, .sort_by, .take, .drop => {},
+                    else => all_refining = false,
+                }
+            }
+            const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
+            const target_tbl: TableId = if (sink != null)
+                .none
+            else if (self.get(plan_id)) |p|
+                p.table_id
+            else
+                .none;
+            return .{
+                .plan_id = if (sink != null) 0 else plan_id,
+                .target_table = target_tbl,
+                .source = source_spec,
+                .args_json = encoded,
+                .adapt = .raw_source,
+                .post_steps = steps,
+                .sink = sink,
+                .batchable = false,
+                .wrap_sql_collection = all_refining and steps.len > 0,
             };
         }
 
@@ -1637,6 +1720,57 @@ fn wrap_rows_as_collection(
             }
             w.writeByte('\n') catch return error.OutOfMemory;
         }
+    }
+    try value.raw_set_str(&ev.o, ev.arena, out, "text", try value.str_copy(&ev.o, ev.arena, txt.written()));
+    ev.o.tables.items(.meta)[@backingInt(out)] = .text;
+    return value.table_value(out);
+}
+
+fn wrap_sql_rows_as_collection(
+    ev: *Eval,
+    rows_tbl: TableId,
+    orig_columns: Value,
+    orig_more: Value,
+    post_steps: []const ChainStep,
+) LuaFailure!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const n = value.raw_len(&ev.o, rows_tbl);
+    try value.raw_set_str(&ev.o, ev.arena, out, "rows", value.table_value(rows_tbl));
+    try value.raw_set_str(&ev.o, ev.arena, out, "count", value.int_value(n));
+    try value.raw_set_str(&ev.o, ev.arena, out, "total", value.int_value(n));
+    try value.raw_set_str(&ev.o, ev.arena, out, "more", orig_more);
+
+    var eff_cols: Value = orig_columns;
+    for (post_steps) |step| {
+        if (step.method == .select and step.args.len >= 1 and step.args[0].kind == .table) {
+            eff_cols = step.args[0];
+        }
+    }
+    if (eff_cols.kind == .table) {
+        try value.raw_set_str(&ev.o, ev.arena, out, "columns", eff_cols);
+    }
+
+    var txt: std.Io.Writer.Allocating = .init(ev.arena);
+    const w = &txt.writer;
+    w.print("summary: db ({d} rows)\n", .{n}) catch return error.OutOfMemory;
+    const show_max: i64 = @min(n, 50);
+    var si: i64 = 1;
+    while (si <= show_max) : (si += 1) {
+        const row = value.raw_get(&ev.o, rows_tbl, value.int_value(si));
+        if (row.kind != .table) continue;
+        w.writeAll("  ") catch return error.OutOfMemory;
+        var first_col = true;
+        var it: @import("../lua/json.zig").Entries = .{};
+        while (it.next(&ev.o, row.u.t)) |entry| {
+            if (entry.k.kind != .string) continue;
+            if (!first_col) w.writeAll(", ") catch return error.OutOfMemory;
+            first_col = false;
+            const k = value.as_str(&ev.o, entry.k);
+            var num_buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+            const vs = value.basic_tostring(&ev.o, &num_buf, entry.v);
+            w.print("{s}={s}", .{ k, vs }) catch return error.OutOfMemory;
+        }
+        w.writeByte('\n') catch return error.OutOfMemory;
     }
     try value.raw_set_str(&ev.o, ev.arena, out, "text", try value.str_copy(&ev.o, ev.arena, txt.written()));
     ev.o.tables.items(.meta)[@backingInt(out)] = .text;

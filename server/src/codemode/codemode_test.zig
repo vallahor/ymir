@@ -12617,6 +12617,17 @@ test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + d
     , o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("bolt|1|false", r.result.text);
+    // 5. db{target=..., sql=...} chained with Collection refining ops stays a Collection with columns.
+    try r.go(
+        \\local q = db{target='app.db', sql='SELECT id, label FROM widgets'}
+        \\local f = q:where{label = 'bolt'}:select{'label'}
+        \\assert(q.total == 2 and f.count == 1 and f.total == 1)
+        \\assert(f.columns[1] == 'label' and f.rows[1].label == 'bolt')
+        \\return f.rows[1].label .. "|" .. f.count .. "|" .. f.columns[1]
+    , o);
+    errdefer std.debug.print("sql collection err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("bolt|1|label", r.result.text);
 }
 
 test "codemode: bare control helpers auto-emit receipts without duplicating explicit text()" {
@@ -15557,4 +15568,95 @@ test "codemode fs_ops: symlink non-dereference, self-containment, gate descendan
     try expect_has(r.result.text, "b: false");
     try expect_has(r.result.text, "c: false");
     try expect_has(r.result.text, "d: false");
+}
+
+test "codemode ergonomics: reduce(fn, init), list:concat, slice:join, and safe line#tag realignment" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    // 1. reduce accepts both (init, fn) and (fn, init); list:concat joins in order; slice:join works.
+    const r_helpers = try tree.run(
+        \\local nums = {1, 2, 3, 4}
+        \\local sum_a = nums:reduce(0, function(acc, x) return acc + x end)
+        \\local sum_b = nums:reduce(function(acc, x) return acc + x end, 0)
+        \\local acc_tbl = ({"a", "b"}):reduce(function(acc, s) acc[#acc + 1] = s; return acc end, {})
+        \\local joined = ({"alpha", "beta"}):concat({"gamma"}):slice(1, 3):join(" | ")
+        \\return { sum_a = sum_a, sum_b = sum_b, acc_n = #acc_tbl, joined = joined }
+    );
+    errdefer std.debug.print("helpers err: {s}\n", .{r_helpers.text});
+    try testing.expect(!r_helpers.is_error);
+    try expect_has(r_helpers.text, "sum_a: 10");
+    try expect_has(r_helpers.text, "sum_b: 10");
+    try expect_has(r_helpers.text, "acc_n: 2");
+    try expect_has(r_helpers.text, "joined: alpha | beta | gamma");
+
+    // 2. edit line#tag auto-realigns rigid shifted ranges and unique non-trivial single lines,
+    //    while still rejecting short/ambiguous lines (blank/#c5, closing brace).
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "realign.txt",
+        .data =
+        \\header_line_one
+        \\fn alpha_unique_start() {
+        \\    return alpha_body_value;
+        \\}
+        \\
+        \\fn beta_unique_single() {}
+        \\
+        \\}
+        \\
+        ,
+    });
+    const rd = try tree.run("text(read{path='realign.txt'})");
+    try testing.expect(!rd.is_error);
+
+    const model_text = @import("../harness/model_text.zig");
+    const t_start = model_text.line_tag("fn alpha_unique_start() {");
+    const t_end = model_text.line_tag("    return alpha_body_value;");
+    const t_beta = model_text.line_tag("fn beta_unique_single() {}");
+    const t_brace = model_text.line_tag("}");
+
+    // Shift everything down by 2 lines via an edit at line 1.
+    const t_hdr = model_text.line_tag("header_line_one");
+    const shift_ed = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='realign.txt', line='1#{s}', after='inserted_a\\ninserted_b'}}",
+        .{&t_hdr},
+    ));
+    try testing.expect(!shift_ed.is_error);
+
+    // Rigid range edit using pre-shift lines 2..3 (now at 4..5) auto-realigns cleanly.
+    const range_ed = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='realign.txt', lines={{\"2#{s}\", \"3#{s}\"}}, replace='fn alpha_v2() {{\\n    return 2;'}}",
+        .{ &t_start, &t_end },
+    ));
+    errdefer std.debug.print("range_ed err: {s}\n", .{range_ed.text});
+    try testing.expect(!range_ed.is_error);
+
+    // Unique non-trivial single-line edit using pre-shift line 6 (now at 8) auto-realigns cleanly.
+    const single_ed = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='realign.txt', line='6#{s}', replace='fn beta_v2() {{}}'}}",
+        .{&t_beta},
+    ));
+    errdefer std.debug.print("single_ed err: {s}\n", .{single_ed.text});
+    try testing.expect(!single_ed.is_error);
+
+    // Ambiguous/short "}" line using stale line 4 must NOT auto-realign.
+    const bad_brace = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='realign.txt', line='4#{s}', replace='// bad'}}",
+        .{&t_brace},
+    ));
+    try testing.expect(bad_brace.is_error);
+    try expect_has(bad_brace.text, "tag mismatch");
+
+    const final_body = try tree.tmp.dir.readFileAlloc(io, "realign.txt", arena, .limited(4096));
+    try expect_has(final_body, "fn alpha_v2() {");
+    try expect_has(final_body, "fn beta_v2() {}");
 }

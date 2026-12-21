@@ -200,9 +200,9 @@ return read{path="server/src/agent/guide.zig", symbols=names}
 Method-call `:` dispatches data helpers directly on lists, strings, and tool results (with callable
 fields winning and no list metatable; non-callable data fields like `q.count` or `r.first` fall back
 to the helper so `q:count()` and `q:count(pred)` work; wrap table literals in parens:
-`({"a","b"}):map(f)`). For multi-line/raw strings, prefer named tags absent from the body
-(`[=e[...]=e]`, `[=wf[...]=wf]`) over stacked `=` (`[==[`, `[=====[`), and always close `[=tag[`
-with BOTH `]` brackets (`{replace=[=e[...]=e]}`, never `{replace=[=e[...]=e}`).
+`({"a","b"}):map(f)`). For multi-line/raw strings, use standard Lua `[=[...]=]` (or `[==[...]==]`
+if the body contains `]=]`; never stack 3+ `=`; named tags `[=tag[...]=tag]` also work), and
+always close with BOTH `]` brackets (`{replace=[=[...]=]}`, never `{replace=[=[...]=}`).
 Prefer `return {k = v}` over `text(...)` and manual string conversion (`..` joins strings, numbers, and booleans directly — Lesson 414).
 
 Wrong (dumps 139 raw grep rows or builds text manually with loops):
@@ -253,11 +253,11 @@ return {
 
 ## Edit and verify
 
-### CM7. Edit by positional `lines`/`line` + `#tag` with raw `[=tag[...]=tag]` brackets
+### CM7. Edit by positional `lines`/`line` + `#tag` with raw `[=[...]=]` brackets
 
-Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Prefer a
-named tag absent from the body (`[=edit[...]=edit]`, `[=e[...]=e]`) over stacked `=` (`[==[`,
-`[=====[`), and close with both `]` brackets. Use `line=N, before|after=[=edit[...]=edit]` for pure
+Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Use standard Lua
+raw brackets `[=[...]=]` (or `[==[...]==]` if the body contains `]=]`; never stack 3+ `=`;
+`[=tag[...]=tag]` also works), and close with both `]` brackets. Use `line=N, before|after=[=[...]=]` for pure
 insertions, and `lines={a,b}, replace=...` for replacements. Formatters (`zig fmt`) and `run{}` commands that touch a file invalidate prior `read{}` snapshots (`write{content=...}` and `write{append=...}` keep read-state authorized for written/appended lines, and `check{}`/`tests{}` failure snippets authorize their rendered line windows): re-read or pass `seen=true` (positional only, plain int `lines={a,b}` without fake `#00` tags, never with `steps`) when lines come from other compiler/lint/diff output.
 
 ```lua
@@ -506,9 +506,9 @@ return {saved = #saved, open_items = open_items, write_failed = failed}
 ### CM22. Everyday zero-loop idioms (argv, concat, short-circuit, homonym-safe rename, file filter)
 
 - **Build `argv` from a list (`table.unpack`):** `table.unpack(paths)` avoids manual `for` loops when passing a list of paths to `run{cmd=...}`. In Lua 5.4, `table.unpack` expands all elements **only** in the last table slot.
-- **Concat & dedupe lists:** `({list_a, list_b}):flat_map():uniq()` joins and deduplicates lists without `for`.
+- **Concat & dedupe lists:** `list_a:concat(list_b)` (or `:concat(list_b):uniq()`) joins lists in order without `for`.
 - **2-line `run{}` -> `git{"commit"}` short-circuit:** `run{}` defaults to `expect="ok"`, so a failed check/test run stops the script before `git{"commit", ...}` with no `if r.ok` branch needed. When `check{}` or `tests{}` appear in Core tools (configured or auto-detected zero-config from project markers + `PATH`), prefer them over `run{}` for diagnostics and parsed test failures.
-- **Zero-loop side effects, folding, and key-value maps:** use `:each(fn)` instead of abusing `:map` for side effects, `:reduce(init, fn)` for stateful accumulation/pairing, `:index_by(k, val_k_or_fn?)` for key-value maps, `:agg(spec)` (1-row list) or `:agg("col"|{"c1","c2"}, spec, "-col")` for aggregate+sort in one step, and `re.match(s, pat)` (returns multiple strings `str|c1,c2|nil`, NOT a table; `re.find_all` with 1 unnamed group returns `cap1` strings directly; `re.gsub` uses `%0-%9`, table, or fn).
+- **Zero-loop side effects, folding, and key-value maps:** use `:each(fn)` instead of abusing `:map` for side effects, `:reduce(init, fn)` (or `:reduce(fn, init)`) for stateful accumulation/pairing, `:index_by(k, val_k_or_fn?)` for key-value maps, `:agg(spec)` (1-row list) or `:agg("col"|{"c1","c2"}, spec, "-col")` for aggregate+sort in one step, and `re.match(s, pat)` (returns multiple strings `str|c1,c2|nil`, NOT a table; `re.find_all` with 1 unnamed group returns `cap1` strings directly; `re.gsub` uses `%0-%9`, table, or fn).
 - **Lazy pushdown & shared scan on `files{}`/`symbols{}`:** `files{}` and `symbols{}` return lazy collections that are statically row-schema checked before any I/O. Chain `:filter`/`:reject`/`:sort_by`/`:take`/`:drop`/`:pick`/`:map`/`:agg`/`:top`/`:count`/`:sum`/`:first`/`:any`/`:none`/`:min_by`/`:max_by` freely — the runtime pushes them down natively and merges multiple queries in `return {...}` into one shared disk/AST scan (with strict pre-mutation snapshotting before `edit{}`/`write{}`/`run{}`/`git{}`).
 - **Relational hash joins & FP combinators:** combine multi-source queries in O(N+M) without loops using `:join_by(rhs, lk, rk?)` (inner), `:left_join(rhs, lk, rk?)` (enrich), `:semi_join(rhs, lk?, rk?)` (exists / set intersection), `:anti_join(rhs, lk?, rk?)` (dead code / missing tests / set difference), plus `:reject`, `:any`, `:every`, `:none`, `:min_by`, `:max_by`, `:last`, `:drop`, `:reverse`, `:compact`, `:chunk`, `:zip`, and `:pipe(fn, ...)`. `:filter()` and `:reject()` share full operator parity with `where=` (`icontains`, `between`, `null`, list-OR on string ops).
 - **1-call edit + check + gated tests:** once discovery is done, batch all source + test edits, run `local c = check{paths={...}}`, and if `c.ok` immediately run `tests{packages={...}}` in the same script; stop as soon as tests pass.

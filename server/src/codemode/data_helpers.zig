@@ -51,7 +51,7 @@ pub const HELPER_NAMES = [_][]const u8{
     "take",      "drop",    "slice",     "sum",       "stats",     "first",    "last",     "min_by",
     "max_by",    "any",     "every",     "none",      "reverse",   "compact",  "chunk",    "zip",
     "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by", "contains", "agg",
-    "union",     "keys",    "values",    "entries",   "split",     "join",
+    "union",     "concat",  "keys",      "values",    "entries",   "split",    "join",
 };
 
 pub const BUILTINS = [_]value.Builtin{
@@ -60,7 +60,7 @@ pub const BUILTINS = [_]value.Builtin{
     lib_take,      lib_drop,    lib_slice,     lib_sum,       lib_stats,     lib_first,    lib_last,     lib_min_by,
     lib_max_by,    lib_any,     lib_every,     lib_none,      lib_reverse,   lib_compact,  lib_chunk,    lib_zip,
     lib_pipe,      lib_join_by, lib_left_join, lib_semi_join, lib_anti_join, lib_index_by, lib_contains, lib_agg,
-    lib_union,     lib_keys,    lib_values,    lib_entries,   lib_split,     lib_join,
+    lib_union,     lib_concat,  lib_keys,      lib_values,    lib_entries,   lib_split,    lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -77,7 +77,7 @@ pub const METHOD_NAMES = [_][]const u8{
     "take",      "drop",    "slice",     "sum",       "stats",     "first",    "last",     "min_by",
     "max_by",    "any",     "every",     "none",      "reverse",   "compact",  "chunk",    "zip",
     "pipe",      "join_by", "left_join", "semi_join", "anti_join", "index_by", "contains", "agg",
-    "union",     "entries", "join",
+    "union",     "concat",  "entries",   "join",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -332,6 +332,7 @@ pub const Helper = enum {
     contains,
     agg,
     @"union",
+    concat,
     keys,
     values,
     entries,
@@ -347,7 +348,7 @@ pub const Helper = enum {
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn?)",
             .each => "each(list, fn)",
-            .reduce => "reduce(list, init, fn)",
+            .reduce => "reduce(list, init, fn) | reduce(list, fn, init)",
             .partition => "partition(list, pred?)",
             .or_else => "or_else(val, fallback_or_fn)",
             .count => "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?)",
@@ -381,6 +382,7 @@ pub const Helper = enum {
             .contains => "contains(list|str, val)",
             .agg => "agg(list, group_k_or_list_or_fn?, {col=\"count\"|\"count_if(f)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, order?)",
             .@"union" => "union(list1, list2, ...)",
+            .concat => "concat(list1, list2, ...)",
             .keys => "keys(tbl)",
             .values => "values(tbl)",
             .entries => "entries(tbl)",
@@ -2420,13 +2422,17 @@ fn lib_each(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return lib.ret1(ev, arg(args, 0));
 }
 
-/// reduce(list, init, fn): folds `acc = fn(acc, item, i)` across non-nil items; nil/empty returns `init`.
+/// reduce(list, init, fn) or reduce(list, fn, init): folds `acc = fn(acc, item, i)` across non-nil
+/// items; nil/empty returns `init`.
 fn lib_reduce(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .reduce);
-    var acc = arg(args, 1);
-    const func_v = arg(args, 2);
+    const a1 = arg(args, 1);
+    const a2 = arg(args, 2);
+    const fn_first = a2.kind != .function and a1.kind == .function;
+    var acc = if (fn_first) a2 else a1;
+    const func_v = if (fn_first) a1 else a2;
     if (func_v.kind != .function) return usage_error(ev, args, 2, .reduce, "a function");
     const l = list orelse return lib.ret1(ev, acc);
     const has_mt = meta.table_mt(ev, l.t) != .none;
@@ -3187,6 +3193,15 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// skips nil, json.null, and try() failure tables `{ok=false}`).
 fn lib_union(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
+    return lib_concat_impl(ev, args, .@"union", "union");
+}
+
+fn lib_concat(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return lib_concat_impl(ev, args, .concat, "concat");
+}
+
+fn lib_concat_impl(ev: *Eval, args: []const Value, helper: Helper, op_name: []const u8) Error![]const Value {
     try eval.check_stop(ev, 0);
     var out = try new_out(ev);
     for (0..args.len) |ai| {
@@ -3198,14 +3213,14 @@ fn lib_union(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             const ok_v = value.raw_get_str(&ev.o, v.u.t, "ok");
             if (ok_v.kind == .bool and !ok_v.u.b) continue;
         }
-        const list = (try list_arg(ev, args, ai, .@"union")) orelse continue;
+        const list = (try list_arg(ev, args, ai, helper)) orelse continue;
         const has_mt = meta.table_mt(ev, list.t) != .none;
         var i: i64 = 1;
         while (i <= list.n) : (i += 1) {
             try eval.tick(ev, 0);
             const item = try fast_get(ev, list.t, has_mt, i);
             if (item.kind == .nil) continue;
-            try push(ev, &out, "union", item);
+            try push(ev, &out, op_name, item);
         }
     }
     return ret_out(ev, out);

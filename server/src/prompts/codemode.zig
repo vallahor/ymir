@@ -544,7 +544,7 @@ pub const DIRECT_INTRO =
     "(b) try(expr) (1 expr): ok -> val (+ok=true if table); err -> {ok=false,text,error,rows={},items={},lines={}} " ++
     "(test r.ok == false; for primitives like json.decode use try(expr):or_else(fb)). " ++
     "(c) `..` joins str/num/bool (never ++/+, never tostring(); nil fails). " ++
-    "(d) Raw strings: [=tag[...]=tag] (prefer named tags like [=e[...]=e]; no \\ escapes, 1st \\n dropped; close with both ]).\n" ++
+    "(d) Raw strings: [=[...]=] (or [==[...]==] if body has ]=]; never stack 3+ =; [=tag[...]=tag] also works; no \\ escapes, 1st \\n dropped; close with both ]).\n" ++
     "Flow: terse 1-stmt/line Lua, no comments; fresh VM per call (store(k,v)/load(k) persists across turns). " ++
     "Consecutive read{}, grep{}, files{}, symbols{} run in parallel; effects run in order. " ++
     "End with `return { k = v, ... }` (nil omitted; text()/print() return nil). " ++
@@ -592,7 +592,7 @@ pub const DIRECT_PATTERNS_EDIT =
     RECIPE_READS ++
     RECIPE_QUERY ++
     "- Edit/insert (fresh lines/\"N#tag\" from read/symbols/grep; insert via line+before|after): " ++
-    "edit{path=p, edits={{line=\"a#tag\", replace=[=e[...]=e]}, {lines={\"b#tag\",\"c#tag\"}, replace=[=e[...]=e]}, {line=\"d#tag\", after=[=e[...]=e]}}}\n" ++
+    "edit{path=p, edits={{line=\"a#tag\", replace=[=[...]=]}, {lines={\"b#tag\",\"c#tag\"}, replace=[=[...]=]}, {line=\"d#tag\", after=[=[...]=]}}}\n" ++
     "- Filesystem ops (cross-platform, no shell): " ++
     "mkdir{\"-p\",\"a/b\"}; mv{\"old\",\"a/b/new\"}; cp{\"-r\",\"src\",\"dst\"}; rm{\"-rf\",\"tmp\"}\n" ++
     DIRECT_SHAPE;

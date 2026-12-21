@@ -418,14 +418,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "literal substring check on a string. Pure; nil gives false." },
     .{ "each", "each(list, fn(item, i)) -> list: runs fn for side effects on each item and " ++
         "returns the original list/result unchanged. nil gives nil." },
-    .{ "reduce", "reduce(list, init, fn(acc, item, i) -> next_acc) -> acc: folds items into " ++
-        "one accumulated value without loops. Pure; nil/empty gives init." },
+    .{ "reduce", "reduce(list, init, fn(acc, item, i) -> next_acc) | reduce(list, fn, init) -> acc: " ++
+        "folds items into one accumulated value without loops. Pure; nil/empty gives init." },
     .{ "agg", "agg(list, group?:string|string[]|function, {col=\"count\"|\"count_if(f)\"|" ++
         "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, " ++
         "order?:string) -> list: grouped or 1-row ungrouped (:agg(spec)) aggregation; group " ++
         "accepts \"col\", {\"c1\",\"c2\"}, or fn(item, i); optional order=\"-col\" sorts." },
     .{ "union", "union(a, b, ...) -> list: flat spliced list across inputs (auto-unwraps tool " ++
         "results; skips nil, empty tables, and try() failures with ok == false)." },
+    .{ "concat", "concat(a, b, ...) -> list: concatenates lists/results in order (alias of union; " ++
+        "auto-unwraps tool results; skips nil, empty tables, and try() failures with ok == false)." },
     .{ "sum", "sum(list, key_or_fn?:string|function) -> number: sums numbers (or item[key], " ++
         "or fn(item, i)), skipping nil. Pure; nil/empty gives 0; tool results unwrap." },
     .{ "stats", "stats(list, key_or_fn?:string|function) -> {count, sum, min?, max?, avg?}: " ++

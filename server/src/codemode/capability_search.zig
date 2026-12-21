@@ -576,19 +576,19 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Data helpers (lazy pushdown & shared scan on files{}/symbols{}) that shape rows without loops: " ++
             "filter, reject, map, flat_map, each, reduce, partition, or_else, count, count_by, top, uniq, group_by, " ++
             "sort_by, take, drop, slice, sum, stats, first, last, min_by, max_by, any, every, none, reverse, compact, " ++
-            "chunk, zip, pipe, join_by, left_join, semi_join, anti_join, index_by, agg, union, keys, values, entries, split, join.",
+            "chunk, zip, pipe, join_by, left_join, semi_join, anti_join, index_by, agg, union, concat, keys, values, entries, split, join.",
         .signature = "filter/reject(list|str, pred) | map/flat_map | sort_by | take/drop | first/last | min_by/max_by | " ++
             "any/every/none | agg(group?, spec, order?) | top/count_by | join_by/left_join/semi_join/anti_join(rhs, lk?, rk?) | " ++
-            "reverse | compact | chunk(n) | zip(rhs) | pipe(fn, ...) | partition | or_else | reduce | each | uniq | group_by | index_by | sum | stats | union | keys | values | entries | split | join",
+            "reverse | compact | chunk(n) | zip(rhs) | pipe(fn, ...) | partition | or_else | reduce | each | uniq | group_by | index_by | sum | stats | union | concat | keys | values | entries | split | join",
         .example = "return files{path=\"src\"}:filter({ext=\"zig\"}):agg({n=\"count\", bytes=\"sum(bytes)\"})",
         .tags = &.{
-            "filter",   "reject",   "map",     "flat_map", "partition", "or_else",   "count",     "count_by",
-            "uniq",     "group_by", "sort_by", "take",     "drop",      "sum",       "stats",     "first",
-            "last",     "min_by",   "max_by",  "any",      "every",     "none",      "reverse",   "compact",
-            "chunk",    "zip",      "pipe",    "join_by",  "left_join", "semi_join", "anti_join", "agg",
-            "union",    "index_by", "keys",    "values",   "entries",   "split",     "join",      "data",
-            "rows",     "shape",    "dedup",   "sort",     "group",     "rank",      "top",       "lazy",
-            "pipeline", "toon",     "table",   "either",   "errors",    "recover",   "fallback",
+            "filter", "reject",   "map",      "flat_map", "partition", "or_else",   "count",     "count_by",
+            "uniq",   "group_by", "sort_by",  "take",     "drop",      "sum",       "stats",     "first",
+            "last",   "min_by",   "max_by",   "any",      "every",     "none",      "reverse",   "compact",
+            "chunk",  "zip",      "pipe",     "join_by",  "left_join", "semi_join", "anti_join", "agg",
+            "union",  "concat",   "index_by", "keys",     "values",    "entries",   "split",     "join",
+            "data",   "rows",     "shape",    "dedup",    "sort",      "group",     "rank",      "top",
+            "lazy",   "pipeline", "toon",     "table",    "either",    "errors",    "recover",   "fallback",
         },
     },
     .{

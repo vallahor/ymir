@@ -2088,8 +2088,8 @@ fn transcript_args(ev: *Eval, t: TableId) LuaFailure!void {
     try put(ev, t, key, if (number.kind == .float) num_value(number.u.f) else number);
 }
 
-const DB_NEEDS_SQL = "db: from, sql, schema=true, or continue is required; " ++
-    "fields: target, from, sql, args, where, select, order, limit, schema, continue";
+const DB_NEEDS_SQL = "db: from, sql, or schema=true is required; " ++
+    "fields: target, from, sql, args, of, schema (chain :where/:select/:sort_by/:take on the returned Collection)";
 
 /// db{"SELECT ..."} gives sql; query= and q= are sql, table= is from, params= is args,
 /// db=/path= map to name (or target when declarative query fields are present).
