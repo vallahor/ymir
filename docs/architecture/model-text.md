@@ -263,6 +263,28 @@ Statements with an effect that did not run add `not_run[k]{line,code:raw}:` and 
 A script whose calls all passed, changed no file or tree and had no effect gets no trace: the
 rows would only restate the script. A check alone that passes has none; its own report says ok.
 
+### Positional edit refusals and resume hints
+
+Renderers: `codemode/codemode.zig:format_tag_mismatch_refusal`,
+`codemode/codemode.zig:format_syntax_error_refusal`,
+`codemode/unified_edit.zig:format_edit_disk_window`,
+`codemode/unified_edit.zig:format_simulated_syntax_error`, and `codemode/resume.zig:stop_text`.
+
+- **Tag mismatch refusal:** prefixes each mismatch with `edit K:` (binding `resume{edit=K}`),
+  names the expected `#want` and disk `#actual` tags, nearby matching line if any, whether content
+  changed since last read, and `nothing written`. Emits a bounded disk window with fresh `N#tag`
+  (`EDIT_RECOVERY_LINES_MAX = 40`, `EDIT_RECOVERY_BYTES_MAX = 4096`; head+tail boundaries when
+  larger) without `"re-read with read{"` prose, and records all shown ranges in `ReadHistory`.
+  Omits raw-int `Retry: edit{...}` when a kept run (`resume{}`) is active.
+- **Syntax error refusal:** prefixes `edit K: positional edit would introduce a syntax error in
+  <path> at simulated line L:C (<MISSING "tok" | ERROR>, errors B -> A; nothing written; pass
+  force=true if intentional)`. Section 1 prints ~5 simulated lines WITHOUT `#tag` plus a
+  column-aligned `^ MISSING "<tok>"` / `^ ERROR` caret (noting disk line shift when earlier edits
+  moved lines). Section 2 prints `disk range` or `disk boundaries` with fresh `N#tag` and records
+  shown ranges in `ReadHistory`. Omits `Retry:` when `resume{}` is active.
+- **Resume stop hint:** emits `return resume{run="rN", edit=K, lines={"a#tag", "b#tag"},
+  replace=[=e[<fixed text>]=e]}` (or `return resume{run="rN", lines={a, b},
+  replace=[=e[<its fix>]=e]}`) using tagged raw strings `[=e[...]=e]`.
 ### git
 
 Renderer: `codemode/git_report.zig:render`. The status lines are plain lines; the log is plain TOON.

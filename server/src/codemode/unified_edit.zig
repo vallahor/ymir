@@ -26,6 +26,26 @@ const TREE_DEPTH_MAX: usize = 512;
 pub const RECOVERY_LINES_MAX: usize = 9;
 /// Maximum UTF-8 byte budget for disk-sourced edit recovery context.
 pub const RECOVERY_BYTES_MAX: usize = 2048;
+/// Maximum numbered source lines emitted in F1 edit refusal disk windows.
+pub const EDIT_RECOVERY_LINES_MAX: usize = 40;
+/// Maximum UTF-8 byte budget for F1 edit refusal disk windows.
+pub const EDIT_RECOVERY_BYTES_MAX: usize = 4096;
+
+pub const DiskLineSpan = struct {
+    first: u32 = 0,
+    last: u32 = 0,
+};
+
+/// Bounded numbered disk-sourced source lines (single window or head+tail boundaries) for F1 edit
+/// refusal recovery. Every emitted line carries a fresh `N#tag`.
+pub const EditDiskWindow = struct {
+    text: []const u8 = "",
+    ranges: [2]DiskLineSpan = .{ .{}, .{} },
+    range_count: usize = 0,
+    total: u32 = 0,
+    split_boundaries: bool = false,
+    truncated: bool = false,
+};
 
 /// Bounded numbered disk-sourced source lines for edit failure recovery.
 pub const DiskWindow = struct {
@@ -195,9 +215,17 @@ pub fn has_builtin_grammar(path: []const u8) bool {
     };
 }
 
+pub const SyntaxErrorKind = enum {
+    error_node,
+    missing_token,
+};
+
 pub const SyntaxErrorInfo = struct {
     line: u32,
     column: u32,
+    end_line: u32,
+    kind: SyntaxErrorKind = .error_node,
+    missing_token: []const u8 = "",
     before_errors: u32,
     after_errors: u32,
 };
@@ -214,8 +242,13 @@ const TreeErrorSummary = struct {
     first_line: u32 = 0,
     first_col: u32 = 0,
     first_end_line: u32 = 0,
+    first_kind: SyntaxErrorKind = .error_node,
+    first_missing_token: []const u8 = "",
     near_line: u32 = 0,
     near_col: u32 = 0,
+    near_end_line: u32 = 0,
+    near_kind: SyntaxErrorKind = .error_node,
+    near_missing_token: []const u8 = "",
 };
 
 fn count_tree_errors(tree: *const ts.Tree, focus_first: u32, focus_last: u32) TreeErrorSummary {
@@ -240,17 +273,28 @@ fn count_tree_errors(tree: *const ts.Tree, focus_first: u32, focus_last: u32) Tr
                 const line = pt.row + 1;
                 const col = pt.column + 1;
                 const end_line = end_pt.row + 1;
+                const is_missing = ts.ts_node_is_missing(node);
+                const kind: SyntaxErrorKind = if (is_missing) .missing_token else .error_node;
+                const tok: []const u8 = if (is_missing)
+                    std.mem.span(ts.ts_node_type(node))
+                else
+                    "";
                 if (error_depth == 0) {
                     summary.count += 1;
                     if (summary.first_line == 0) {
                         summary.first_line = line;
                         summary.first_col = col;
                         summary.first_end_line = end_line;
+                        summary.first_kind = kind;
+                        summary.first_missing_token = tok;
                     }
                 }
                 if (summary.near_line == 0 and line + 2 >= focus_first and line <= focus_last + 3) {
                     summary.near_line = line;
                     summary.near_col = col;
+                    summary.near_end_line = end_line;
+                    summary.near_kind = kind;
+                    summary.near_missing_token = tok;
                 }
                 if (ts.ts_node_is_error(node) and
                     line + 2 < focus_first and
@@ -306,21 +350,35 @@ pub fn check_syntax_regression(
     if (after_err.count <= before_err.count) return .ok;
     const spans_focus = after_err.first_line + 2 < focus_first and
         after_err.first_end_line >= focus_first;
-    const err_line = if (after_err.near_line != 0)
+    const use_near = after_err.near_line != 0;
+    const err_line = if (use_near)
         after_err.near_line
     else if (spans_focus)
         focus_first
     else
         after_err.first_line;
-    const err_col = if (after_err.near_line != 0)
+    const err_col = if (use_near)
         after_err.near_col
     else if (spans_focus)
         1
     else
         after_err.first_col;
+    const err_end_line = if (use_near)
+        after_err.near_end_line
+    else
+        after_err.first_end_line;
+    const err_kind = if (use_near) after_err.near_kind else after_err.first_kind;
+    const err_tok = if (use_near)
+        after_err.near_missing_token
+    else
+        after_err.first_missing_token;
+    const final_line = if (err_line > 0) err_line else focus_first;
     return .{ .introduced_error = .{
-        .line = if (err_line > 0) err_line else focus_first,
+        .line = final_line,
         .column = if (err_col > 0) err_col else 1,
+        .end_line = if (err_end_line >= final_line) err_end_line else final_line,
+        .kind = err_kind,
+        .missing_token = err_tok,
         .before_errors = before_err.count,
         .after_errors = after_err.count,
     } };
@@ -1297,6 +1355,233 @@ pub fn format_disk_context(
         try lines.append(arena, disk_content[start..end]);
     }
     return format_disk_lines(arena, path, lines.items, focus_first, focus_last);
+}
+/// Formats an F1 edit refusal disk window around `[focus_first, focus_last]` (1-based inclusive)
+/// with fresh `N#tag` on every line. Up to `EDIT_RECOVERY_LINES_MAX` (40) lines and
+/// `EDIT_RECOVERY_BYTES_MAX` (4096) bytes are shown in full; larger ranges emit head + tail
+/// boundaries so the closing boundary is never truncated.
+pub fn format_edit_disk_window(
+    arena: Allocator,
+    path: []const u8,
+    disk_lines: []const []const u8,
+    focus_first: u32,
+    focus_last: u32,
+) Allocator.Error!EditDiskWindow {
+    const total: u32 = @intCast(disk_lines.len);
+    if (total == 0) return .{ .total = 0 };
+
+    const clamped_first: u32 = @min(@max(focus_first, 1), total);
+    const clamped_last: u32 = @min(@max(focus_last, clamped_first), total);
+    const win_first: u32 = if (clamped_first > 2) clamped_first - 2 else 1;
+    const win_last: u32 = @min(total, clamped_last + 2);
+    const win_span: usize = @intCast(win_last - win_first + 1);
+
+    if (win_span <= EDIT_RECOVERY_LINES_MAX) {
+        var hdr_probe: std.Io.Writer.Allocating = .init(arena);
+        model_text.read(&hdr_probe.writer, path, win_first, total, &.{""}) catch
+            return error.OutOfMemory;
+        const probe_row_len = std.fmt.count("  {d}#00\t\n", .{win_first});
+        const header_overhead = hdr_probe.written().len -| probe_row_len + 16;
+
+        var raw_sum: usize = header_overhead;
+        var li: u32 = win_first;
+        while (li <= win_last) : (li += 1) {
+            const cleaned = std.mem.trimEnd(u8, disk_lines[li - 1], "\r");
+            raw_sum += std.fmt.count("  {d}#00\t\n", .{li}) + @min(cleaned.len, 240);
+        }
+        if (raw_sum <= EDIT_RECOVERY_BYTES_MAX) {
+            var bounded: [EDIT_RECOVERY_LINES_MAX][]const u8 = undefined;
+            var bounded_tags: [EDIT_RECOVERY_LINES_MAX][2]u8 = undefined;
+            var shown_count: usize = 0;
+            var used_body: usize = 0;
+            const body_budget = EDIT_RECOVERY_BYTES_MAX -| header_overhead;
+            var fit_all = true;
+
+            var cur: u32 = win_first;
+            while (cur <= win_last and shown_count < EDIT_RECOVERY_LINES_MAX) : (cur += 1) {
+                const raw_line = std.mem.trimEnd(u8, disk_lines[cur - 1], "\r");
+                const row_fixed = std.fmt.count("  {d}#00\t\n", .{cur});
+                if (used_body + row_fixed >= body_budget) {
+                    fit_all = false;
+                    break;
+                }
+                bounded_tags[shown_count] = model_text.line_tag(raw_line);
+                const avail = @min(body_budget - used_body - row_fixed, 240);
+                if (raw_line.len <= avail) {
+                    bounded[shown_count] = raw_line;
+                    used_body += row_fixed + raw_line.len;
+                } else {
+                    const cut_max = if (avail > 3) avail - 3 else avail;
+                    const cut = utf8_prefix_len(raw_line, cut_max);
+                    const clipped = if (avail > 3)
+                        try std.mem.concat(arena, u8, &.{ raw_line[0..cut], "..." })
+                    else
+                        raw_line[0..cut];
+                    bounded[shown_count] = clipped;
+                    used_body += row_fixed + clipped.len;
+                }
+                shown_count += 1;
+            }
+            if (fit_all and shown_count == win_span) {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                model_text.read_tagged(
+                    &out.writer,
+                    path,
+                    win_first,
+                    total,
+                    bounded[0..shown_count],
+                    bounded_tags[0..shown_count],
+                ) catch return error.OutOfMemory;
+                var res: EditDiskWindow = .{
+                    .text = out.written(),
+                    .total = total,
+                    .range_count = 1,
+                };
+                res.ranges[0] = .{ .first = win_first, .last = win_last };
+                return res;
+            }
+        }
+    }
+
+    // Large edit (>40 lines or >4096 bytes): emit head boundary + omitted count + tail boundary.
+    const head_first: u32 = if (clamped_first > 1) clamped_first - 1 else 1;
+    const head_last: u32 = @min(total, clamped_first + 2);
+    const tail_first_raw: u32 = if (clamped_last > 2) clamped_last - 2 else 1;
+    const tail_first: u32 = @max(head_last + 1, tail_first_raw);
+    const tail_last: u32 = @min(total, clamped_last + 1);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    const max_line_bytes: usize = 200;
+    try write_tagged_disk_slice(arena, w, disk_lines, head_first, head_last, max_line_bytes);
+    var res: EditDiskWindow = .{
+        .total = total,
+        .split_boundaries = true,
+        .truncated = true,
+    };
+    res.ranges[0] = .{ .first = head_first, .last = head_last };
+    res.range_count = 1;
+    if (tail_first <= tail_last) {
+        const omitted: u32 = tail_first - head_last - 1;
+        if (omitted > 0) {
+            w.print("  ... ({d} lines omitted) ...\n", .{omitted}) catch
+                return error.OutOfMemory;
+        }
+        try write_tagged_disk_slice(arena, w, disk_lines, tail_first, tail_last, max_line_bytes);
+        if (omitted == 0) {
+            res.ranges[0].last = tail_last;
+            res.split_boundaries = false;
+        } else {
+            res.ranges[1] = .{ .first = tail_first, .last = tail_last };
+            res.range_count = 2;
+        }
+    }
+    res.text = out.written();
+    return res;
+}
+
+fn write_tagged_disk_slice(
+    arena: Allocator,
+    w: *std.Io.Writer,
+    disk_lines: []const []const u8,
+    first: u32,
+    last: u32,
+    max_line_bytes: usize,
+) Allocator.Error!void {
+    _ = arena;
+    var ln = first;
+    while (ln <= last) : (ln += 1) {
+        const raw_line = std.mem.trimEnd(u8, disk_lines[ln - 1], "\r");
+        const tag = model_text.line_tag(raw_line);
+        if (raw_line.len <= max_line_bytes) {
+            w.print("  {d}#{s}\t{s}\n", .{ ln, &tag, raw_line }) catch return error.OutOfMemory;
+        } else {
+            const cut_max = if (max_line_bytes > 3) max_line_bytes - 3 else max_line_bytes;
+            const cut = utf8_prefix_len(raw_line, cut_max);
+            w.print("  {d}#{s}\t{s}...\n", .{ ln, &tag, raw_line[0..cut] }) catch
+                return error.OutOfMemory;
+        }
+    }
+}
+
+/// Formats ~5 simulated lines (`info.line - 2 .. info.line + 2`) WITHOUT `#tag` (so simulated
+/// line numbers are never confused with disk `N#tag`) plus a column-aligned caret under
+/// `info.line`.
+pub fn format_simulated_syntax_error(
+    arena: Allocator,
+    simulated: []const u8,
+    info: SyntaxErrorInfo,
+) Allocator.Error![]const u8 {
+    if (simulated.len == 0) return "";
+    var lines: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < simulated.len) : (i += 1) {
+        if (simulated[i] == '\n') {
+            var end = i;
+            if (end > start and simulated[end - 1] == '\r') end -= 1;
+            try lines.append(arena, simulated[start..end]);
+            start = i + 1;
+        }
+    }
+    if (start < simulated.len) {
+        var end = simulated.len;
+        if (end > start and simulated[end - 1] == '\r') end -= 1;
+        try lines.append(arena, simulated[start..end]);
+    }
+    const total: u32 = @intCast(lines.items.len);
+    if (total == 0) return "";
+
+    const err_line: u32 = @min(@max(info.line, 1), total);
+    const win_first: u32 = if (err_line > 2) err_line - 2 else 1;
+    const win_last: u32 = @min(total, err_line + 2);
+    const max_line_bytes: usize = 200;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var ln = win_first;
+    while (ln <= win_last) : (ln += 1) {
+        const raw_line = lines.items[ln - 1];
+        const clipped_len = if (raw_line.len <= max_line_bytes)
+            raw_line.len
+        else
+            utf8_prefix_len(raw_line, max_line_bytes - 3);
+        const clipped = raw_line[0..clipped_len];
+        if (raw_line.len <= max_line_bytes) {
+            w.print("  {d}\t{s}\n", .{ ln, clipped }) catch return error.OutOfMemory;
+        } else {
+            w.print("  {d}\t{s}...\n", .{ ln, clipped }) catch return error.OutOfMemory;
+        }
+        if (ln == err_line) {
+            const num_width = std.fmt.count("  {d}", .{ln});
+            var pad_i: usize = 0;
+            while (pad_i < num_width) : (pad_i += 1) {
+                w.writeByte(' ') catch return error.OutOfMemory;
+            }
+            w.writeByte('\t') catch return error.OutOfMemory;
+            const col_zero: usize = if (info.column > 0) info.column - 1 else 0;
+            const caret_off: usize = @min(col_zero, clipped.len);
+            var ci: usize = 0;
+            while (ci < caret_off) : (ci += 1) {
+                const ch: u8 = if (clipped[ci] == '\t') '\t' else ' ';
+                w.writeByte(ch) catch return error.OutOfMemory;
+            }
+            switch (info.kind) {
+                .missing_token => {
+                    if (info.missing_token.len > 0) {
+                        w.print("^ MISSING \"{s}\"\n", .{info.missing_token}) catch
+                            return error.OutOfMemory;
+                    } else {
+                        w.writeAll("^ MISSING\n") catch return error.OutOfMemory;
+                    }
+                },
+                .error_node => {
+                    w.writeAll("^ ERROR\n") catch return error.OutOfMemory;
+                },
+            }
+        }
+    }
+    return out.written();
 }
 
 // ---- Single-step multi-file replace execution

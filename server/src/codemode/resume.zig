@@ -1176,7 +1176,8 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
             try write_numbered_snippet(arena, &w, tree.source, a, stmt_lines);
             try w.print(
                 arena,
-                "\nresume{{run=\"r{d}\", edit={d}, lines={{a, b}}, replace=[[<fixed text>]]}}",
+                "\nreturn resume{{run=\"r{d}\", edit={d}, lines={{\"a#tag\", \"b#tag\"}}, " ++
+                    "replace=[=e[<fixed text>]=e]}}",
                 .{ id, edit_k },
             );
         } else {
@@ -1187,7 +1188,7 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
             try write_numbered_snippet(arena, &w, tree.source, a, stmt_lines);
             try w.print(
                 arena,
-                "\nresume{{run=\"r{d}\", lines={{{d}, {d}}}, replace=[[<its fix>]]}}",
+                "\nreturn resume{{run=\"r{d}\", lines={{{d}, {d}}}, replace=[=e[<its fix>]=e]}}",
                 .{ id, stmt_lines[0], stmt_lines[1] },
             );
         }

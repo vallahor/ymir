@@ -14488,52 +14488,8 @@ fn find_nearby_tag_line(disk_lines: []const []const u8, around: u32, want: [2]u8
     return best;
 }
 
-fn find_unique_range_tag_shift(
-    disk_lines: []const []const u8,
-    first: u32,
-    last: u32,
-    first_want: [2]u8,
-    last_want: [2]u8,
-) ?i32 {
-    const total: i64 = @intCast(disk_lines.len);
-    if (total == 0 or last <= first) return null;
-    var found: ?i32 = null;
-    var delta: i32 = -20;
-    while (delta <= 20) : (delta += 1) {
-        if (delta == 0) continue;
-        const nf: i64 = @as(i64, first) + delta;
-        const nl: i64 = @as(i64, last) + delta;
-        if (nf < 1 or nl > total) continue;
-        const af = model_text.line_tag(disk_lines[@intCast(nf - 1)]);
-        if (!std.mem.eql(u8, &af, &first_want)) continue;
-        const al = model_text.line_tag(disk_lines[@intCast(nl - 1)]);
-        if (!std.mem.eql(u8, &al, &last_want)) continue;
-        if (found != null) return null;
-        found = delta;
-    }
-    return found;
-}
-
-fn find_unique_single_tag_line(disk_lines: []const []const u8, around: u32, want: [2]u8) ?u32 {
-    const total: u32 = @intCast(disk_lines.len);
-    if (total == 0) return null;
-    const lo: u32 = if (around > 12) around - 12 else 1;
-    const hi: u32 = @min(total, around + 12);
-    var found: ?u32 = null;
-    var ln = lo;
-    while (ln <= hi) : (ln += 1) {
-        if (ln == around) continue;
-        const actual = model_text.line_tag(disk_lines[ln - 1]);
-        if (!std.mem.eql(u8, &actual, &want)) continue;
-        if (found != null) return null;
-        found = ln;
-    }
-    const matched = found orelse return null;
-    if (std.mem.trim(u8, disk_lines[matched - 1], " \t\r").len < 8) return null;
-    return matched;
-}
-
 const SimEdit = struct {
+    item_idx: usize = 1,
     first: u32,
     last: u32,
     op: PosEditOp,
@@ -14789,6 +14745,263 @@ fn format_pos_refusal_window(
     }
     return out.written();
 }
+fn record_edit_disk_window(
+    runner: *Runner,
+    id: unified_read.FileIdentity,
+    win: unified_edit.EditDiskWindow,
+) Allocator.Error!void {
+    if (win.range_count == 0) return;
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    var ranges: [2]unified_read.LineRange = undefined;
+    var count: usize = 0;
+    for (win.ranges[0..win.range_count]) |r| {
+        if (r.first > 0 and r.last >= r.first) {
+            ranges[count] = .{ .first = r.first, .last = r.last };
+            count += 1;
+        }
+    }
+    if (count == 0) return;
+    const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    try store.read_history.record_shown(
+        store_gpa,
+        id.canonical_path,
+        id.bytes,
+        id.mtime_ns,
+        @intCast(id.lines.len),
+        call_num,
+        ranges[0..count],
+    );
+}
+
+fn format_retry_edit_call(
+    arena: Allocator,
+    raw_path: []const u8,
+    retry_a: u32,
+    retry_b: u32,
+    op: PosEditOp,
+    op_text: []const u8,
+) Allocator.Error![]const u8 {
+    const op_name: []const u8 = @tagName(op);
+    const quoted = try format_lua_quoted(arena, op_text);
+    return switch (op) {
+        .replace => std.fmt.allocPrint(
+            arena,
+            "edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
+            .{ raw_path, retry_a, retry_b, op_name, quoted },
+        ),
+        .before => std.fmt.allocPrint(
+            arena,
+            "edit{{path=\"{s}\", line={d}, {s}={s}}}",
+            .{ raw_path, retry_a, op_name, quoted },
+        ),
+        .after => std.fmt.allocPrint(
+            arena,
+            "edit{{path=\"{s}\", line={d}, {s}={s}}}",
+            .{ raw_path, retry_b, op_name, quoted },
+        ),
+    };
+}
+
+fn format_tag_mismatch_refusal(
+    arena: Allocator,
+    runner: *Runner,
+    reason: []const u8,
+    raw_path: []const u8,
+    id: unified_read.FileIdentity,
+    req_first: u32,
+    req_last: u32,
+    win_first: u32,
+    win_last: u32,
+    op: PosEditOp,
+    op_text: []const u8,
+) Allocator.Error![]const u8 {
+    const total: u32 = @intCast(id.lines.len);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("{s}\n", .{reason}) catch return error.OutOfMemory;
+    const win = try unified_edit.format_edit_disk_window(
+        arena,
+        id.display_path,
+        id.lines,
+        win_first,
+        win_last,
+    );
+    if (win.text.len > 0) {
+        w.writeAll(win.text) catch return error.OutOfMemory;
+        try record_edit_disk_window(runner, id, win);
+    }
+    if (runner.options.kept == null) {
+        const clamped_first: u32 = if (total == 0) 0 else @min(@max(req_first, 1), total);
+        const clamped_last: u32 = if (total == 0) 0 else @min(@max(req_last, clamped_first), total);
+        const retry_a = if (clamped_first > 0) clamped_first else 1;
+        const retry_b = if (clamped_last >= retry_a) clamped_last else retry_a;
+        const retry_edit = try format_retry_edit_call(
+            arena,
+            raw_path,
+            retry_a,
+            retry_b,
+            op,
+            op_text,
+        );
+        w.print("Retry: {s}", .{retry_edit}) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+fn count_text_lines(bytes: []const u8) u32 {
+    if (bytes.len == 0) return 0;
+    var count: u32 = 1;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        if (bytes[i] == '\n' and i + 1 < bytes.len) count += 1;
+    }
+    return count;
+}
+
+fn format_syntax_error_refusal(
+    arena: Allocator,
+    runner: *Runner,
+    raw_path: []const u8,
+    id: unified_read.FileIdentity,
+    simulated: []const u8,
+    info: unified_edit.SyntaxErrorInfo,
+    edit_k: usize,
+    disk_first: u32,
+    disk_last: u32,
+    shift_delta: i64,
+    op: PosEditOp,
+    op_text: []const u8,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    const err_desc = switch (info.kind) {
+        .missing_token => if (info.missing_token.len > 0)
+            try std.fmt.allocPrint(arena, "MISSING \"{s}\"", .{info.missing_token})
+        else
+            "MISSING",
+        .error_node => "ERROR",
+    };
+    w.print(
+        "edit {d}: positional edit would introduce a syntax error in {s} at simulated line " ++
+            "{d}:{d} ({s}, errors {d} -> {d}; nothing written; pass force=true if intentional)\n",
+        .{
+            edit_k,
+            id.display_path,
+            info.line,
+            info.column,
+            err_desc,
+            info.before_errors,
+            info.after_errors,
+        },
+    ) catch return error.OutOfMemory;
+
+    const sim_total = count_text_lines(simulated);
+    const sim_snippet = try unified_edit.format_simulated_syntax_error(arena, simulated, info);
+    if (sim_snippet.len > 0 and sim_total > 0) {
+        const err_line = @min(@max(info.line, 1), sim_total);
+        const sim_a: u32 = if (err_line > 2) err_line - 2 else 1;
+        const sim_b: u32 = @min(sim_total, err_line + 2);
+        if (shift_delta != 0) {
+            const sign: u8 = if (shift_delta > 0) '+' else '-';
+            const abs_d: u64 = @abs(shift_delta);
+            w.print(
+                "syntax error in proposed edit (simulated lines {d}-{d}; edit {d} targets " ++
+                    "disk lines {d}-{d}, shifted {c}{d} by earlier edits):\n",
+                .{ sim_a, sim_b, edit_k, disk_first, disk_last, sign, abs_d },
+            ) catch return error.OutOfMemory;
+        } else {
+            w.print(
+                "syntax error in proposed edit (simulated lines {d}-{d}):\n",
+                .{ sim_a, sim_b },
+            ) catch return error.OutOfMemory;
+        }
+        w.writeAll(sim_snippet) catch return error.OutOfMemory;
+    }
+
+    const win = try unified_edit.format_edit_disk_window(
+        arena,
+        id.display_path,
+        id.lines,
+        disk_first,
+        disk_last,
+    );
+    if (win.text.len > 0) {
+        const label: []const u8 = if (win.split_boundaries) "disk boundaries" else "disk range";
+        w.print(
+            "{s} ({s}, lines {d}-{d}):\n",
+            .{ label, id.display_path, disk_first, disk_last },
+        ) catch return error.OutOfMemory;
+        w.writeAll(win.text) catch return error.OutOfMemory;
+        try record_edit_disk_window(runner, id, win);
+    }
+
+    if (runner.options.kept == null) {
+        const total: u32 = @intCast(id.lines.len);
+        const retry_a: u32 = if (total == 0) 1 else @min(@max(disk_first, 1), total);
+        const retry_b: u32 = if (total == 0) retry_a else @min(@max(disk_last, retry_a), total);
+        const retry_edit = try format_retry_edit_call(
+            arena,
+            raw_path,
+            retry_a,
+            retry_b,
+            op,
+            op_text,
+        );
+        w.print("Retry: {s}", .{retry_edit}) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+fn rewrite_pos_item_lines(
+    ev: *eval.Eval,
+    it: value.TableId,
+    eff_first: u32,
+    eff_last: u32,
+) Allocator.Error!void {
+    const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
+    try value.raw_set(&ev.o, ev.arena, arr, value.int_value(1), value.int_value(eff_first));
+    try value.raw_set(&ev.o, ev.arena, arr, value.int_value(2), value.int_value(eff_last));
+    try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
+    try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
+    try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
+}
+
+fn append_ws_recovery_notes(
+    scratch: Allocator,
+    notes: *std.ArrayList([]const u8),
+    disk_lines: []const []const u8,
+    eff_first: u32,
+    eff_last: u32,
+    first_tag: ?[2]u8,
+    last_tag: ?[2]u8,
+) Allocator.Error!void {
+    if (first_tag) |wt| {
+        const actual = model_text.line_tag(disk_lines[eff_first - 1]);
+        if (!std.mem.eql(u8, &actual, &wt)) {
+            try notes.append(scratch, try std.fmt.allocPrint(
+                scratch,
+                "line {d} tag #{s} -> #{s} (whitespace-only change on unchanged content)",
+                .{ eff_first, &wt, &actual },
+            ));
+        }
+    }
+    if (last_tag) |wt| {
+        if (eff_last != eff_first or first_tag == null) {
+            const actual = model_text.line_tag(disk_lines[eff_last - 1]);
+            if (!std.mem.eql(u8, &actual, &wt)) {
+                try notes.append(scratch, try std.fmt.allocPrint(
+                    scratch,
+                    "line {d} tag #{s} -> #{s} (whitespace-only change on unchanged content)",
+                    .{ eff_last, &wt, &actual },
+                ));
+            }
+        }
+    }
+}
 
 const PosItemSpan = struct {
     index: usize,
@@ -14936,8 +15149,6 @@ fn prepare_single_file_edit(
         op_text: []const u8,
     };
     var tag_mismatches: std.ArrayList(TagMismatch) = .empty;
-    var first_sim_op: PosEditOp = .replace;
-    var first_sim_text: []const u8 = "";
     for (item_tables.items, 1..) |it, item_idx| {
         if (it != tbl and lua_has_key(ev, it, "force")) {
             if (value.truthy(value.raw_get_str(&ev.o, it, "force"))) any_force = true;
@@ -15099,6 +15310,8 @@ fn prepare_single_file_edit(
         const direct_tags_match = has_any_tag and direct_in_bounds and direct_first_ok and direct_last_ok;
         const full_tags_match = direct_tags_match and first_tag != null and
             (first == last or last_tag != null);
+        var tag_recovered = false;
+        var tag_recovery: unified_read.TagRecovery = .unverified;
         if (item_seen == .none) {
             const res: unified_read.EditRangeResolution =
                 if (runner.options.session_store) |store| blk: {
@@ -15201,10 +15414,61 @@ fn prepare_single_file_edit(
                     );
                 },
                 .changed => {
+                    var need_changed_refusal = false;
                     if (full_tags_match) {
                         eff_first = first;
                         eff_last = last;
+                    } else if (first_tag != null or last_tag != null) {
+                        tag_recovery = if (runner.options.session_store) |store| blk: {
+                            store.mutex.lockUncancelable(io.?);
+                            defer store.mutex.unlock(io.?);
+                            break :blk store.read_history.verify_tag_recovery(
+                                id.canonical_path,
+                                id.lines,
+                                id.bytes,
+                                first,
+                                last,
+                                first_tag,
+                                last_tag,
+                            );
+                        } else .unverified;
+                        switch (tag_recovery) {
+                            .whitespace_only => {
+                                eff_first = first;
+                                eff_last = last;
+                                tag_recovered = true;
+                                try append_ws_recovery_notes(
+                                    scratch,
+                                    &notes,
+                                    id.lines,
+                                    eff_first,
+                                    eff_last,
+                                    first_tag,
+                                    last_tag,
+                                );
+                            },
+                            .relocated => |rel| {
+                                eff_first = rel.first;
+                                eff_last = rel.last;
+                                tag_recovered = true;
+                                try rewrite_pos_item_lines(ev, it, eff_first, eff_last);
+                                try notes.append(scratch, try std.fmt.allocPrint(
+                                    scratch,
+                                    "lines {d}-{d} relocated to {d}-{d} " ++
+                                        "(unchanged content from last read)",
+                                    .{ first, last, eff_first, eff_last },
+                                ));
+                            },
+                            .diverged, .unverified => {
+                                if (!direct_in_bounds or direct_tags_match) {
+                                    need_changed_refusal = true;
+                                }
+                            },
+                        }
                     } else {
+                        need_changed_refusal = true;
+                    }
+                    if (need_changed_refusal) {
                         const read_first: u32 = if (total == 0) 1 else @min(@max(first, 1), total);
                         const read_last: u32 = if (total == 0)
                             read_first
@@ -15266,7 +15530,7 @@ fn prepare_single_file_edit(
         }
 
         // Verify optional hashline content tags (`N#xx`) against actual disk lines before writing.
-        if (first_tag != null or last_tag != null) {
+        if ((first_tag != null or last_tag != null) and !tag_recovered) {
             const first_ok = if (first_tag) |wt|
                 std.mem.eql(u8, &model_text.line_tag(id.lines[eff_first - 1]), &wt)
             else
@@ -15276,90 +15540,59 @@ fn prepare_single_file_edit(
             else
                 true;
             if (!first_ok or !last_ok) {
-                if (eff_first != eff_last and first_tag != null and last_tag != null and
-                    !first_ok and !last_ok)
-                {
-                    if (find_unique_range_tag_shift(
+                tag_recovery = if (runner.options.session_store) |store| blk: {
+                    store.mutex.lockUncancelable(io.?);
+                    defer store.mutex.unlock(io.?);
+                    break :blk store.read_history.verify_tag_recovery(
+                        id.canonical_path,
                         id.lines,
+                        id.bytes,
                         eff_first,
                         eff_last,
-                        first_tag.?,
-                        last_tag.?,
-                    )) |delta| {
-                        eff_first = @intCast(@as(i64, eff_first) + delta);
-                        eff_last = @intCast(@as(i64, eff_last) + delta);
-                    }
-                } else if (eff_first == eff_last and first_tag != null and !first_ok) {
-                    if (find_unique_single_tag_line(id.lines, eff_first, first_tag.?)) |new_ln| {
-                        eff_first = new_ln;
-                        eff_last = new_ln;
-                    }
+                        first_tag,
+                        last_tag,
+                    );
+                } else .unverified;
+                switch (tag_recovery) {
+                    .whitespace_only => {
+                        tag_recovered = true;
+                        try append_ws_recovery_notes(
+                            scratch,
+                            &notes,
+                            id.lines,
+                            eff_first,
+                            eff_last,
+                            first_tag,
+                            last_tag,
+                        );
+                    },
+                    .relocated => |rel| {
+                        const orig_first = eff_first;
+                        const orig_last = eff_last;
+                        eff_first = rel.first;
+                        eff_last = rel.last;
+                        tag_recovered = true;
+                        try rewrite_pos_item_lines(ev, it, eff_first, eff_last);
+                        try notes.append(scratch, try std.fmt.allocPrint(
+                            scratch,
+                            "lines {d}-{d} relocated to {d}-{d} " ++
+                                "(unchanged content from last read)",
+                            .{ orig_first, orig_last, eff_first, eff_last },
+                        ));
+                    },
+                    .diverged, .unverified => {},
                 }
             }
         }
-        if (first_tag) |want| {
-            const actual = model_text.line_tag(id.lines[eff_first - 1]);
-            if (!std.mem.eql(u8, &actual, &want)) {
-                const nearby = find_nearby_tag_line(id.lines, eff_first, want);
-                const seen_note: []const u8 = if (item_seen != .none or
-                    std.mem.eql(u8, &want, "00"))
-                    "; with seen=true pass plain line ints (e.g. lines={a, b}), " ++
-                        "never fake #00 tags"
-                else
-                    "";
-                const reason = if (nearby) |n_ln|
-                    try std.fmt.allocPrint(
-                        ev.arena,
-                        "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s}; " ++
-                            "line {d} matches #{s}); re-read with read{{path=\"{s}\", " ++
-                            "lines={{{d}, {d}}}}} before editing{s}",
-                        .{
-                            eff_first,
-                            id.display_path,
-                            &want,
-                            &actual,
-                            n_ln,
-                            &want,
-                            raw_path,
-                            eff_first,
-                            eff_last,
-                            seen_note,
-                        },
-                    )
-                else
-                    try std.fmt.allocPrint(
-                        ev.arena,
-                        "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s}); " ++
-                            "re-read with read{{path=\"{s}\", lines={{{d}, {d}}}}} before " ++
-                            "editing{s}",
-                        .{
-                            eff_first,
-                            id.display_path,
-                            &want,
-                            &actual,
-                            raw_path,
-                            eff_first,
-                            eff_last,
-                            seen_note,
-                        },
-                    );
-                try tag_mismatches.append(scratch, .{
-                    .item_idx = item_idx,
-                    .eff_first = eff_first,
-                    .eff_last = eff_last,
-                    .win_first = eff_first,
-                    .win_last = eff_last,
-                    .reason = reason,
-                    .op = op,
-                    .op_text = op_text,
-                });
-            }
-        }
-        if (last_tag) |want| {
-            if (eff_last != eff_first or first_tag == null) {
-                const actual = model_text.line_tag(id.lines[eff_last - 1]);
+        const changed_note: []const u8 = if (tag_recovery == .diverged)
+            "; content changed since last read"
+        else
+            "";
+        if (!tag_recovered) {
+            if (first_tag) |want| {
+                const actual = model_text.line_tag(id.lines[eff_first - 1]);
                 if (!std.mem.eql(u8, &actual, &want)) {
-                    const nearby = find_nearby_tag_line(id.lines, eff_last, want);
+                    const nearby = find_nearby_tag_line(id.lines, eff_first, want);
                     const seen_note: []const u8 = if (item_seen != .none or
                         std.mem.eql(u8, &want, "00"))
                         "; with seen=true pass plain line ints (e.g. lines={a, b}), " ++
@@ -15369,45 +15602,41 @@ fn prepare_single_file_edit(
                     const reason = if (nearby) |n_ln|
                         try std.fmt.allocPrint(
                             ev.arena,
-                            "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has " ++
-                                "#{s}; line {d} matches #{s}); re-read with read{{path=\"{s}\", " ++
-                                "lines={{{d}, {d}}}}} before editing{s}",
+                            "edit {d}: line {d} tag mismatch in {s} (expected #{s}, disk has " ++
+                                "#{s}; line {d} matches #{s}{s}; nothing written){s}",
                             .{
-                                eff_last,
+                                item_idx,
+                                eff_first,
                                 id.display_path,
                                 &want,
                                 &actual,
                                 n_ln,
                                 &want,
-                                raw_path,
-                                eff_first,
-                                eff_last,
+                                changed_note,
                                 seen_note,
                             },
                         )
                     else
                         try std.fmt.allocPrint(
                             ev.arena,
-                            "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has " ++
-                                "#{s}); re-read with read{{path=\"{s}\", lines={{{d}, {d}}}}} " ++
-                                "before editing{s}",
+                            "edit {d}: line {d} tag mismatch in {s} (expected #{s}, disk has " ++
+                                "#{s}{s}; nothing written){s}",
                             .{
-                                eff_last,
+                                item_idx,
+                                eff_first,
                                 id.display_path,
                                 &want,
                                 &actual,
-                                raw_path,
-                                eff_first,
-                                eff_last,
+                                changed_note,
                                 seen_note,
                             },
                         );
                     const win_first = if (nearby) |n_ln|
-                        (if (n_ln < eff_last and eff_last - n_ln < 8) n_ln else eff_last)
+                        (if (n_ln < eff_first and eff_first - n_ln <= 8) n_ln else eff_first)
                     else
-                        eff_last;
+                        eff_first;
                     const win_last = if (nearby) |n_ln|
-                        (if (n_ln > eff_last and n_ln - eff_last < 8) n_ln else eff_last)
+                        (if (n_ln > eff_last and n_ln - eff_last <= 8) n_ln else eff_last)
                     else
                         eff_last;
                     try tag_mismatches.append(scratch, .{
@@ -15420,6 +15649,70 @@ fn prepare_single_file_edit(
                         .op = op,
                         .op_text = op_text,
                     });
+                }
+            }
+            if (last_tag) |want| {
+                if (eff_last != eff_first or first_tag == null) {
+                    const actual = model_text.line_tag(id.lines[eff_last - 1]);
+                    if (!std.mem.eql(u8, &actual, &want)) {
+                        const nearby = find_nearby_tag_line(id.lines, eff_last, want);
+                        const seen_note: []const u8 = if (item_seen != .none or
+                            std.mem.eql(u8, &want, "00"))
+                            "; with seen=true pass plain line ints (e.g. lines={a, b}), " ++
+                                "never fake #00 tags"
+                        else
+                            "";
+                        const reason = if (nearby) |n_ln|
+                            try std.fmt.allocPrint(
+                                ev.arena,
+                                "edit {d}: end line {d} tag mismatch in {s} (expected #{s}, " ++
+                                    "disk has #{s}; line {d} matches #{s}{s}; nothing written){s}",
+                                .{
+                                    item_idx,
+                                    eff_last,
+                                    id.display_path,
+                                    &want,
+                                    &actual,
+                                    n_ln,
+                                    &want,
+                                    changed_note,
+                                    seen_note,
+                                },
+                            )
+                        else
+                            try std.fmt.allocPrint(
+                                ev.arena,
+                                "edit {d}: end line {d} tag mismatch in {s} (expected #{s}, " ++
+                                    "disk has #{s}{s}; nothing written){s}",
+                                .{
+                                    item_idx,
+                                    eff_last,
+                                    id.display_path,
+                                    &want,
+                                    &actual,
+                                    changed_note,
+                                    seen_note,
+                                },
+                            );
+                        const win_first = if (nearby) |n_ln|
+                            (if (n_ln < eff_last and eff_last - n_ln <= 8) n_ln else eff_last)
+                        else
+                            eff_last;
+                        const win_last = if (nearby) |n_ln|
+                            (if (n_ln > eff_last and n_ln - eff_last <= 8) n_ln else eff_last)
+                        else
+                            eff_last;
+                        try tag_mismatches.append(scratch, .{
+                            .item_idx = item_idx,
+                            .eff_first = eff_first,
+                            .eff_last = eff_last,
+                            .win_first = win_first,
+                            .win_last = win_last,
+                            .reason = reason,
+                            .op = op,
+                            .op_text = op_text,
+                        });
+                    }
                 }
             }
         }
@@ -15458,11 +15751,8 @@ fn prepare_single_file_edit(
                 .new_count = if (op_text.len == 0) 1 else new_cnt,
             });
         }
-        if (sim_edits.items.len == 0) {
-            first_sim_op = op;
-            first_sim_text = op_text;
-        }
         try sim_edits.append(scratch, .{
+            .item_idx = item_idx,
             .first = eff_first,
             .last = eff_last,
             .op = op,
@@ -15480,7 +15770,7 @@ fn prepare_single_file_edit(
         if (prep.before_id) |id| {
             return eval.throw_at_caller(
                 ev,
-                try format_pos_refusal_window(
+                try format_tag_mismatch_refusal(
                     ev.arena,
                     runner,
                     tm.reason,
@@ -15500,23 +15790,21 @@ fn prepare_single_file_edit(
             var out: std.Io.Writer.Allocating = .init(ev.arena);
             const w = &out.writer;
             w.print(
-                "edit: {d} tag mismatches in {s} (fix all tags in one retry):\n",
+                "edit: {d} tag mismatches in {s} (nothing written; fix all tags in one retry):\n",
                 .{ tag_mismatches.items.len, id.display_path },
             ) catch return error.OutOfMemory;
             for (tag_mismatches.items) |tm| {
-                w.print("- edit {d}: {s}\n", .{ tm.item_idx, tm.reason }) catch
-                    return error.OutOfMemory;
-                const total_lines: u32 = @intCast(id.lines.len);
-                if (total_lines > 0) {
-                    const wf: u32 = if (tm.win_first > 2) tm.win_first - 2 else 1;
-                    const wl: u32 = @min(total_lines, tm.win_last + 2);
-                    var ln = wf;
-                    while (ln <= wl) : (ln += 1) {
-                        const raw_line = std.mem.trimEnd(u8, id.lines[ln - 1], "\r");
-                        const tag = model_text.line_tag(raw_line);
-                        w.print("  {d}#{s}\t{s}\n", .{ ln, &tag, raw_line }) catch
-                            return error.OutOfMemory;
-                    }
+                w.print("- {s}\n", .{tm.reason}) catch return error.OutOfMemory;
+                const win = try unified_edit.format_edit_disk_window(
+                    ev.arena,
+                    id.display_path,
+                    id.lines,
+                    tm.win_first,
+                    tm.win_last,
+                );
+                if (win.text.len > 0) {
+                    w.writeAll(win.text) catch return error.OutOfMemory;
+                    try record_edit_disk_window(runner, id, win);
                 }
             }
             return eval.throw_at_caller(ev, out.written());
@@ -15551,51 +15839,95 @@ fn prepare_single_file_edit(
     // errors (e.g. off-by-1 range swallowing an adjacent call or brace) before writing to disk.
     if (!any_force and sim_edits.items.len > 0 and unified_edit.has_builtin_grammar(raw_path)) {
         if (prep.before_id) |id| {
-            var min_first: u32 = std.math.maxInt(u32);
-            var max_last: u32 = 0;
-            for (sim_edits.items) |se| {
-                if (se.first < min_first) min_first = se.first;
-                if (se.last > max_last) max_last = se.last;
+            const SimSpanInfo = struct {
+                item_idx: usize,
+                disk_first: u32,
+                disk_last: u32,
+                sim_first: u32,
+                sim_last: u32,
+                shift_delta: i64,
+                op: PosEditOp,
+                text: []const u8,
+            };
+            const sorted_sim = try scratch.dupe(SimEdit, sim_edits.items);
+            std.mem.sort(SimEdit, sorted_sim, {}, sim_edit_asc);
+            var sim_spans: std.ArrayList(SimSpanInfo) = .empty;
+            var cum_delta: i64 = 0;
+            var sim_min_first: u32 = std.math.maxInt(u32);
+            var sim_max_last: u32 = 0;
+            for (sorted_sim) |ed| {
+                const old_lines: i64 = switch (ed.op) {
+                    .replace => @as(i64, ed.last) - @as(i64, ed.first) + 1,
+                    .before, .after => 0,
+                };
+                const raw_new = count_new_lines_str(ed.text);
+                const new_lines: i64 = switch (ed.op) {
+                    .replace => @intCast(raw_new),
+                    .before, .after => @intCast(if (ed.text.len == 0) 1 else raw_new),
+                };
+                const sim_first_i: i64 = switch (ed.op) {
+                    .replace, .before => @as(i64, ed.first) + cum_delta,
+                    .after => @as(i64, ed.last) + 1 + cum_delta,
+                };
+                const sf: u32 = if (sim_first_i >= 1) @intCast(sim_first_i) else 1;
+                const sl: u32 = if (new_lines > 0)
+                    sf + @as(u32, @intCast(new_lines)) - 1
+                else
+                    sf;
+                try sim_spans.append(scratch, .{
+                    .item_idx = ed.item_idx,
+                    .disk_first = ed.first,
+                    .disk_last = ed.last,
+                    .sim_first = sf,
+                    .sim_last = sl,
+                    .shift_delta = cum_delta,
+                    .op = ed.op,
+                    .text = ed.text,
+                });
+                if (sf < sim_min_first) sim_min_first = sf;
+                if (sl > sim_max_last) sim_max_last = sl;
+                cum_delta += new_lines - old_lines;
             }
+
             const simulated = try simulate_position_edits(scratch, id.bytes, sim_edits.items);
             switch (unified_edit.check_syntax_regression(
                 raw_path,
                 id.bytes,
                 simulated,
-                min_first,
-                max_last,
+                sim_min_first,
+                sim_max_last,
             )) {
                 .ok => {},
                 .introduced_error => |info| {
-                    const reason = try std.fmt.allocPrint(
-                        ev.arena,
-                        "edit: positional edit would introduce a syntax error in {s} at line " ++
-                            "{d}:{d} (syntax errors {d} -> {d}); check line boundaries below " ++
-                            "(use line=N, before=|after= for pure insertions, or pass " ++
-                            "force=true if intentional)",
-                        .{
-                            id.display_path,
-                            info.line,
-                            info.column,
-                            info.before_errors,
-                            info.after_errors,
-                        },
-                    );
-                    const near_edit = info.line + 20 >= min_first and info.line <= max_last + 20;
-                    const focus_a = if (near_edit) @min(min_first, info.line) else min_first;
-                    const focus_b = if (near_edit) @max(max_last, info.line) else max_last;
+                    var best = sim_spans.items[0];
+                    var best_dist: u32 = std.math.maxInt(u32);
+                    for (sim_spans.items) |sp| {
+                        const dist: u32 = if (info.line < sp.sim_first)
+                            sp.sim_first - info.line
+                        else if (info.line > sp.sim_last)
+                            info.line - sp.sim_last
+                        else
+                            0;
+                        if (dist < best_dist) {
+                            best_dist = dist;
+                            best = sp;
+                        }
+                    }
                     return eval.throw_at_caller(
                         ev,
-                        try format_pos_refusal(
+                        try format_syntax_error_refusal(
                             ev.arena,
                             runner,
-                            reason,
                             raw_path,
                             id,
-                            focus_a,
-                            focus_b,
-                            first_sim_op,
-                            first_sim_text,
+                            simulated,
+                            info,
+                            best.item_idx,
+                            best.disk_first,
+                            best.disk_last,
+                            best.shift_delta,
+                            best.op,
+                            best.text,
                         ),
                     );
                 },

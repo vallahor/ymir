@@ -4361,7 +4361,7 @@ test "codemode resume: a failed run is kept; its report names the statements and
     try expect_has(r.result.text, "\ns3 (line 3):\n  3\terror(\"boom\")");
     try expect_has(
         r.result.text,
-        "\nresume{run=\"r1\", lines={3, 3}, replace=[[<its fix>]]}",
+        "\nreturn resume{run=\"r1\", lines={3, 3}, replace=[=e[<its fix>]=e]}",
     );
 }
 
@@ -4392,7 +4392,7 @@ test "codemode resume: the report of a kept run names the statements not run by 
             "number, so s4 is not sent again. If the fix is elsewhere, send a whole script " ++
             "that does not repeat s1-s3. A script that only reads keeps the run; one with " ++
             "effects drops it.\ns4 (line 4):\n  4\terror(\"boom\")" ++
-            "\nresume{run=\"r1\", lines={4, 4}, replace=[[<its fix>]]}",
+            "\nreturn resume{run=\"r1\", lines={4, 4}, replace=[=e[<its fix>]=e]}",
     );
     try testing.expect(std.mem.find(u8, r.result.text, "code=[[error(\"boom\")]]") == null);
     try testing.expect(std.mem.find(u8, r.result.text, "statements:") == null);
@@ -8641,7 +8641,8 @@ test "codemode resume: edit=K patches the K-th edit item directly and hint shows
     try testing.expect(failed.is_error);
     try expect_has(
         failed.text,
-        "resume{run=\"r1\", edit=2, lines={a, b}, replace=[[<fixed text>]]}",
+        "return resume{run=\"r1\", edit=2, lines={\"a#tag\", \"b#tag\"}, " ++
+            "replace=[=e[<fixed text>]=e]}",
     );
     try expect_has(failed.text, "  4\t  {lines={9, 10}, replace=");
 
@@ -8668,7 +8669,8 @@ test "codemode resume: edit=K patches the K-th edit item directly and hint shows
     try testing.expect(failed2.is_error);
     try expect_has(
         failed2.text,
-        "resume{run=\"r2\", edit=1, lines={a, b}, replace=[[<fixed text>]]}",
+        "return resume{run=\"r2\", edit=1, lines={\"a#tag\", \"b#tag\"}, " ++
+            "replace=[=e[<fixed text>]=e]}",
     );
     const resumed2 = try tree.run("resume{run=\"r2\", edit=1, line=3}");
     try testing.expect(!resumed2.is_error);
@@ -9261,7 +9263,10 @@ test "codemode resume: positional lines and line patch kept script and print num
     try go_kept(&r, &slot, KEPT_SCRIPT);
     // Stop report prints numbered lines of the failed statement s3 (line 3).
     try expect_has(r.result.text, "  3\terror(\"boom\")\n");
-    try expect_has(r.result.text, "resume{run=\"r1\", lines={3, 3}, replace=[[<its fix>]]}");
+    try expect_has(
+        r.result.text,
+        "return resume{run=\"r1\", lines={3, 3}, replace=[=e[<its fix>]=e]}",
+    );
 
     // Replace line 3 via lines={3, 3}, replace=...
     try go_kept(
@@ -9648,7 +9653,7 @@ test "codemode edit: allows positional edit when changes occur after requested l
     // External change before or at the requested line still refuses with changed since last read.
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "tail.zig",
-        .data = "EXT1\nA2\nl3\nl4\nEXT5\nl6\n",
+        .data = "EXT1\nA2\nEXT3\nl4\nEXT5\nl6\n",
     });
     const ed_below = try tree.run("edit{path='tail.zig', lines={3, 4}, replace='B3\\nB4'}");
     try testing.expect(ed_below.is_error);
@@ -9677,7 +9682,7 @@ test "codemode edit: seen applies current lines across unread, changed, touched,
     // applies with seen="check".
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "seen.zig",
-        .data = "FMT1\nL2\nl3\nl4\nl5\nl6\n",
+        .data = "FMT1\nL2\nFMT3\nl4\nl5\nl6\n",
     });
     const r_refused = try tree.run("edit{path='seen.zig', lines={3, 4}, replace='X3\\nX4'}");
     try testing.expect(r_refused.is_error);
@@ -9771,7 +9776,7 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
     _ = try tree.run("text(read{path='refusal.zig', lines={1, 4}})");
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "refusal.zig",
-        .data = "FMT1\nr2\nr3\nr4\n",
+        .data = "FMT1\nFMT2\nr3\nr4\n",
     });
     const r_ch = try tree.run("edit{path='refusal.zig', lines={2, 3}, replace='X2\\nX3'}");
     try testing.expect(r_ch.is_error);
@@ -9783,7 +9788,7 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
     // 2. format_pos_refusal emits valid line=N syntax (not lines={a, b}) for after= and before=.
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "refusal.zig",
-        .data = "FMT2\nr2\nr3\nr4\n",
+        .data = "FMT2\nr2\nFMT3_r3\nr4\n",
     });
     const r_after = try tree.run("edit{path='refusal.zig', line=3, after='INSERTED'}");
     try testing.expect(r_after.is_error);
@@ -9796,7 +9801,7 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
 
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "refusal.zig",
-        .data = "FMT3\nr2\nr3\nINSERTED\nr4\n",
+        .data = "FMT3\nFMT3_r2\nFMT3_r3\nINSERTED\nr4\n",
     });
     const r_before = try tree.run("edit{path='refusal.zig', line=2, before='PRE'}");
     try testing.expect(r_before.is_error);
@@ -9807,7 +9812,7 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
     );
     try testing.expect(!r_before_retry.is_error);
     const after_ins = try tree.run("text(read{path='refusal.zig', whole=true})");
-    try testing.expectEqualStrings("FMT3\nPRE\nr2\nr3\nINSERTED\nr4\n", after_ins.text);
+    try testing.expectEqualStrings("FMT3\nPRE\nFMT3_r2\nFMT3_r3\nINSERTED\nr4\n", after_ins.text);
 
     // Out-of-bounds after= also emits line=<clamped> rather than lines={a, b}.
     const r_oob_after = try tree.run("edit{path='refusal.zig', line=99, after='TAIL'}");
@@ -9850,7 +9855,7 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
     // External modification after whole-file write{} still refuses with changed since last read.
     const w_ext = try tree.run("write{path='written.zig', content='k1\\nk2\\nk3\\n'}");
     try testing.expect(!w_ext.is_error);
-    try tree.tmp.dir.writeFile(io, .{ .sub_path = "written.zig", .data = "EXT1\nk2\nk3\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "written.zig", .data = "EXT1\nEXT2\nk3\n" });
     const e_ext = try tree.run("edit{path='written.zig', line=2, replace='K2'}");
     try testing.expect(e_ext.is_error);
     try expect_has(e_ext.text, "changed since last read");
@@ -12323,7 +12328,9 @@ test "codemode edit: post-fold stale tag mismatch prompts re-read and clears lea
     ));
     try testing.expect(bad.is_error);
     try expect_has(bad.text, "line 2 tag mismatch");
-    try expect_has(bad.text, "read{path=\"stale.txt\", lines={2, 2}}");
+    try expect_has(bad.text, "nothing written");
+    try expect_has(bad.text, "two");
+    try testing.expect(std.mem.find(u8, bad.text, "re-read with read{") == null);
 
     // Fold invalidated read_history, so a fresh read returns full content.
     tree.session.codemode.session_store.on_fold(io);
@@ -12382,7 +12389,7 @@ test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax and
     );
     try testing.expect(broken.is_error);
     try expect_has(broken.text, "would introduce a syntax error");
-    try expect_has(broken.text, "before=|after=");
+    try expect_has(broken.text, "nothing written");
     const unchanged = try tree.tmp.dir.readFileAlloc(io, "guard.zig", arena, .limited(4096));
     try testing.expectEqualStrings(src, unchanged);
 
@@ -16940,4 +16947,413 @@ test "codemode partial-success read recovery: issues banner, relational safety, 
     );
     try testing.expect(blk_fs.is_error);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "tainted_touch.txt", .{}));
+}
+
+test "codemode edit tag mismatch: context-verified whitespace and >20-line shift recovery" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const model_text = @import("../harness/model_text.zig");
+
+    // 1. Trailing-whitespace-only change at target lines auto-applies with receipt note.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "ws.zig",
+        .data = "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+    });
+    const rd1 = try tree.run("text(read{path='ws.zig'})");
+    try testing.expect(!rd1.is_error);
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "ws.zig",
+        .data = "const a = 1;\nconst b = 2;   \r\nconst c = 3;\n",
+    });
+    const tb = model_text.line_tag("const b = 2;");
+    const ws_ed = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "text(edit{{path='ws.zig', line='2#{s}', replace='const b = 20;'}})",
+        .{&tb},
+    ));
+    try testing.expect(!ws_ed.is_error);
+    try expect_has(ws_ed.text, "whitespace-only change on unchanged content");
+    const ws_disk = try tree.tmp.dir.readFileAlloc(io, "ws.zig", arena, .limited(4096));
+    try expect_has(ws_disk, "const b = 20;");
+
+    // 2. +35 line shift above target block relocates uniquely when full block matches context.
+    var orig_buf: std.ArrayList(u8) = .empty;
+    try orig_buf.appendSlice(arena, "const head = 0;\n");
+    try orig_buf.appendSlice(
+        arena,
+        "fn target_block() u32 {\n    const x = 42;\n    return x;\n}\n",
+    );
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "shift.zig", .data = orig_buf.items });
+    const rd2 = try tree.run("text(read{path='shift.zig'})");
+    try testing.expect(!rd2.is_error);
+
+    var shifted_buf: std.ArrayList(u8) = .empty;
+    for (0..35) |i| {
+        try shifted_buf.print(arena, "const pad_{d} = {d};\n", .{ i, i });
+    }
+    try shifted_buf.appendSlice(arena, orig_buf.items);
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "shift.zig", .data = shifted_buf.items });
+
+    const ts = model_text.line_tag("fn target_block() u32 {");
+    const te = model_text.line_tag("}");
+    const sh_ed = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "text(edit{{path='shift.zig', lines={{\"2#{s}\", \"5#{s}\"}}, " ++
+            "replace='fn target_block() u32 {{\\n    return 99;\\n}}'}})",
+        .{ &ts, &te },
+    ));
+    try testing.expect(!sh_ed.is_error);
+    try expect_has(sh_ed.text, "relocated to 37-40");
+    const sh_disk = try tree.tmp.dir.readFileAlloc(io, "shift.zig", arena, .limited(8192));
+    try expect_has(sh_disk, "return 99;");
+
+    // 3. External edit ABOVE target lines where target range is byte-identical applies cleanly.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "above.zig",
+        .data = "const top = 1;\nconst mid = 2;\nconst bot = 3;\n",
+    });
+    const rd3 = try tree.run("text(read{path='above.zig'})");
+    try testing.expect(!rd3.is_error);
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "above.zig",
+        .data = "const top = 999;\nconst mid = 2;\nconst bot = 3;\n",
+    });
+    const ab_ed = try tree.run(
+        "text(edit{path='above.zig', lines={2, 3}, replace='const mid = 20;\\nconst bot = 30;'})",
+    );
+    try testing.expect(!ab_ed.is_error);
+    const ab_disk = try tree.tmp.dir.readFileAlloc(io, "above.zig", arena, .limited(4096));
+    try expect_has(ab_disk, "const top = 999;\nconst mid = 20;\nconst bot = 30;\n");
+}
+
+test "codemode edit tag mismatch: red-team adversarial refusals write nothing and resume cleanly" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const model_text = @import("../harness/model_text.zig");
+
+    // 1. Wrong-file tag mix-up MUST refuse with zero disk writes.
+    const a_src = "const a1 = 1;\nconst a2 = 2;\nconst a3 = 3;\n";
+    const b_src = "const b1 = 10;\nconst b2 = 20;\nconst b3 = 30;\n";
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = a_src });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = b_src });
+    _ = try tree.run("text(read{path='a.zig'}); text(read{path='b.zig'})");
+    const tb1 = model_text.line_tag("const b1 = 10;");
+    const tb2 = model_text.line_tag("const b2 = 20;");
+    const mix = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='a.zig', lines={{\"1#{s}\", \"2#{s}\"}}, replace='HACK'}}",
+        .{ &tb1, &tb2 },
+    ));
+    try testing.expect(mix.is_error);
+    try expect_has(mix.text, "tag mismatch");
+    try expect_has(mix.text, "nothing written");
+    try testing.expect(std.mem.find(u8, mix.text, "re-read with read{") == null);
+    const a_after = try tree.tmp.dir.readFileAlloc(io, "a.zig", arena, .limited(4096));
+    try testing.expectEqualStrings(a_src, a_after);
+
+    // 2. >16-line typo in unchanged file MUST refuse with zero disk writes.
+    var big: std.ArrayList(u8) = .empty;
+    for (1..201) |i| {
+        try big.print(arena, "const line_{d} = {d};\n", .{ i, i });
+    }
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "typo.zig", .data = big.items });
+    _ = try tree.run("text(read{path='typo.zig', lines={1, 200}})");
+    const t10 = model_text.line_tag("const line_10 = 10;");
+    const t40 = model_text.line_tag("const line_40 = 40;");
+    const typo = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='typo.zig', lines={{\"10#{s}\", \"140#{s}\"}}, replace='HACK'}}",
+        .{ &t10, &t40 },
+    ));
+    try testing.expect(typo.is_error);
+    try expect_has(typo.text, "end line 140 tag mismatch");
+    try expect_has(typo.text, "nothing written");
+    const typo_after = try tree.tmp.dir.readFileAlloc(io, "typo.zig", arena, .limited(16384));
+    try testing.expectEqualStrings(big.items, typo_after);
+
+    // 3. Ambiguous shifted block (2 identical copies on disk) MUST refuse.
+    const dup_block = "fn dup() u32 {\n    return 7;\n}\n";
+    try tree.tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "dup.zig", .data = "const h = 0;\n" ++ dup_block },
+    );
+    _ = try tree.run("text(read{path='dup.zig'})");
+    const dup_disk = "const p1 = 1;\nconst p2 = 2;\n" ++ dup_block ++ dup_block;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "dup.zig", .data = dup_disk });
+    const td1 = model_text.line_tag("fn dup() u32 {");
+    const td3 = model_text.line_tag("}");
+    const amb = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='dup.zig', lines={{\"2#{s}\", \"4#{s}\"}}, " ++
+            "replace='fn dup() u32 {{ return 8; }}'}}",
+        .{ &td1, &td3 },
+    ));
+    try testing.expect(amb.is_error);
+    try expect_has(amb.text, "nothing written");
+    const dup_after = try tree.tmp.dir.readFileAlloc(io, "dup.zig", arena, .limited(4096));
+    try testing.expectEqualStrings(dup_disk, dup_after);
+
+    // 4. True content divergence refuses, shows fresh N#tag, and immediate return resume succeeds.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "div.zig",
+        .data = "const x = 1;\nconst y = 2;\nconst z = 3;\n",
+    });
+    _ = try tree.run("text(read{path='div.zig'})");
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "div.zig",
+        .data = "const x = 1;\nconst y = 222;\nconst z = 3;\n",
+    });
+    const ty_old = model_text.line_tag("const y = 2;");
+    const ty_new = model_text.line_tag("const y = 222;");
+    const div_fail = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "local tag = 'ok'\nedit{{path='div.zig', line='2#{s}', replace='const y = 999;'}}\n" ++
+            "text(tag){s}",
+        .{ &ty_old, PAD },
+    ));
+    try testing.expect(div_fail.is_error);
+    try expect_has(div_fail.text, "edit 1: line 2 tag mismatch");
+    try expect_has(div_fail.text, "content changed since last read");
+    try expect_has(div_fail.text, "nothing written");
+    try testing.expect(std.mem.find(u8, div_fail.text, "re-read with read{") == null);
+    try testing.expect(std.mem.find(u8, div_fail.text, "Retry: edit{") == null);
+    try expect_has(div_fail.text, "return resume{run=\"r1\", edit=1");
+
+    const div_res = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "return resume{{run=\"r1\", edit=1, line=\"2#{s}\", replace=[=e[const y = 999;]=e]}}",
+        .{&ty_new},
+    ));
+    try testing.expect(!div_res.is_error);
+    const div_after = try tree.tmp.dir.readFileAlloc(io, "div.zig", arena, .limited(4096));
+    try expect_has(div_after, "const y = 999;");
+}
+
+test "codemode edit syntax error: medium, large >40-line, and shifted multi-edit resume cleanly" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const model_text = @import("../harness/model_text.zig");
+
+    // 1. Medium edit (25 lines, off-by-1 swallowed `}`) shows caret, full disk range, and resumes.
+    var med: std.ArrayList(u8) = .empty;
+    try med.appendSlice(arena, "fn medium() u32 {\n");
+    for (1..24) |i| {
+        try med.print(arena, "    const v{d}: u32 = {d};\n", .{ i, i });
+    }
+    try med.appendSlice(arena, "    return v1;\n}\n");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "med_syn.zig", .data = med.items });
+    _ = try tree.run("text(read{path='med_syn.zig'})");
+
+    const med_fail = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='med_syn.zig', lines={{1, 26}}, replace=[=e[fn medium() u32 {{\n" ++
+            "    return 1;]=e]}}\ntext('done'){s}",
+        .{PAD},
+    ));
+    try testing.expect(med_fail.is_error);
+    try expect_has(med_fail.text, "edit 1: positional edit would introduce a syntax error");
+    try expect_has(med_fail.text, "^ ");
+    try expect_has(med_fail.text, "disk range (med_syn.zig, lines 1-26):");
+    const t26 = model_text.line_tag("}");
+    try expect_has(med_fail.text, try std.fmt.allocPrint(arena, "26#{s}", .{&t26}));
+    try testing.expect(std.mem.find(u8, med_fail.text, "Retry: text(read") == null);
+
+    const t1 = model_text.line_tag("fn medium() u32 {");
+    const med_res = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "return resume{{run=\"r1\", edit=1, lines={{\"1#{s}\", \"26#{s}\"}}, " ++
+            "replace=[=e[fn medium() u32 {{\n    return 1;\n}}]=e]}}",
+        .{ &t1, &t26 },
+    ));
+    try testing.expect(!med_res.is_error);
+    try expect_has(med_res.text, "done");
+
+    // 2. Large edit (>40 lines, 70 lines) emits simulated caret AND head+tail disk boundaries.
+    var big: std.ArrayList(u8) = .empty;
+    try big.appendSlice(arena, "fn large() u32 {\n");
+    for (1..69) |i| {
+        try big.print(arena, "    const b{d}: u32 = {d};\n", .{ i, i });
+    }
+    try big.appendSlice(arena, "    return b1;\n}\n");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "big_syn.zig", .data = big.items });
+    _ = try tree.run("text(read{path='big_syn.zig'})");
+
+    const big_fail = try tree.run(
+        "edit{path='big_syn.zig', lines={1, 71}, replace=[=e[fn large() u32 {\n    return 2;]=e]}",
+    );
+    try testing.expect(big_fail.is_error);
+    try expect_has(big_fail.text, "would introduce a syntax error");
+    try expect_has(big_fail.text, "^ ");
+    try expect_has(big_fail.text, "disk boundaries (big_syn.zig, lines 1-71):");
+    try expect_has(big_fail.text, "lines omitted");
+    const t71 = model_text.line_tag("}");
+    try expect_has(big_fail.text, try std.fmt.allocPrint(arena, "71#{s}", .{&t71}));
+
+    // 3. Multi-edit where edit 1 adds 10 lines shifting edit 2 by +10 reports `edit 2:` + shift.
+    const multi_src =
+        \\fn first() u32 {
+        \\    return 1;
+        \\}
+        \\fn second() u32 {
+        \\    return 2;
+        \\}
+        \\
+    ;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "multi_syn.zig", .data = multi_src });
+    _ = try tree.run("text(read{path='multi_syn.zig'})");
+
+    var ten_lines: std.ArrayList(u8) = .empty;
+    try ten_lines.appendSlice(arena, "fn first() u32 {\n");
+    for (1..11) |i| {
+        try ten_lines.print(arena, "    const p{d}: u32 = {d};\n", .{ i, i });
+    }
+    try ten_lines.appendSlice(arena, "    return p1;\n}");
+
+    const multi_fail = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='multi_syn.zig', edits={{\n" ++
+            "  {{lines={{1, 3}}, replace=[=e[{s}]=e]}},\n" ++
+            "  {{lines={{4, 6}}, replace=[=e[fn second() u32 {{\n    return 20;]=e]}},\n" ++
+            "}}}}\ntext('multi_ok'){s}",
+        .{ ten_lines.items, PAD },
+    ));
+    try testing.expect(multi_fail.is_error);
+    try expect_has(multi_fail.text, "edit 2: positional edit would introduce a syntax error");
+    try expect_has(multi_fail.text, "edit 2 targets disk lines 4-6, shifted +10 by earlier edits");
+    try expect_has(multi_fail.text, "return resume{run=\"r2\", edit=2");
+
+    const t4 = model_text.line_tag("fn second() u32 {");
+    const t6 = model_text.line_tag("}");
+    const multi_res = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "return resume{{run=\"r2\", edit=2, lines={{\"4#{s}\", \"6#{s}\"}}, " ++
+            "replace=[=e[fn second() u32 {{\n    return 20;\n}}]=e]}}",
+        .{ &t4, &t6 },
+    ));
+    try testing.expect(!multi_res.is_error);
+    try expect_has(multi_res.text, "multi_ok");
+}
+test "codemode edit: tag mismatch red-team regressions refuse without silent writes" {
+    var tree: GrepTree = undefined;
+    const model_text = @import("../harness/model_text.zig");
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Single-tagged range on .changed file where tagged line 1 matches but untagged lines
+    //    2-4 diverged MUST refuse with .changed and write nothing.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "rt_single_tag.zig",
+        .data = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+    });
+    _ = try tree.run("text(read{path='rt_single_tag.zig', lines={1, 4}})");
+    const diverged_disk = "const a = 1;\nconst b = 200;\nconst c = 300;\nconst d = 400;\n";
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "rt_single_tag.zig",
+        .data = diverged_disk,
+    });
+    const t1 = model_text.line_tag("const a = 1;");
+    const r1 = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='rt_single_tag.zig', lines={{\"1#{s}\", 4}}, replace='CLOBBER'}}",
+        .{&t1},
+    ));
+    try testing.expect(r1.is_error);
+    try expect_has(r1.text, "changed since last read");
+    const after1 = try tree.tmp.dir.readFileAlloc(
+        io,
+        "rt_single_tag.zig",
+        arena,
+        .limited(4096),
+    );
+    try testing.expectEqualStrings(diverged_disk, after1);
+
+    // 2. Stale pre-edit tag on an already-edited line MUST NOT fall through to stale_shown
+    //    and relocate onto another identical line within +/-64 lines.
+    const dup_src =
+        \\const k1 = 1;
+        \\const same_val = 42;
+        \\const k3 = 3;
+        \\const k4 = 4;
+        \\const same_val = 42;
+        \\const k6 = 6;
+        \\
+    ;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "rt_stale_reloc.zig", .data = dup_src });
+    _ = try tree.run("text(read{path='rt_stale_reloc.zig', lines={1, 6}})");
+    const t_same = model_text.line_tag("const same_val = 42;");
+    const ed_ok = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='rt_stale_reloc.zig', line=\"2#{s}\", replace='const edited_val = 99;'}}",
+        .{&t_same},
+    ));
+    try testing.expect(!ed_ok.is_error);
+    const r2 = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='rt_stale_reloc.zig', line=\"2#{s}\", replace='const bad_reloc = 0;'}}",
+        .{&t_same},
+    ));
+    try testing.expect(r2.is_error);
+    try expect_has(r2.text, "tag mismatch");
+    const after2 = try tree.tmp.dir.readFileAlloc(
+        io,
+        "rt_stale_reloc.zig",
+        arena,
+        .limited(4096),
+    );
+    try testing.expect(std.mem.find(u8, after2, "const bad_reloc = 0;") == null);
+    try testing.expect(std.mem.find(u8, after2, "const same_val = 42;") != null);
+
+    // 3. Trailing-whitespace change with a duplicate block nearby (nearby_conflict=true) MUST
+    //    refuse and NOT fall through to relocate onto the duplicate copy.
+    const ws_dup_src =
+        \\const h = 0;
+        \\const dup_a = 1;
+        \\const dup_b = 2;
+        \\const mid = 3;
+        \\const dup_a = 1;
+        \\const dup_b = 2;
+        \\
+    ;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "rt_ws_dup.zig", .data = ws_dup_src });
+    _ = try tree.run("text(read{path='rt_ws_dup.zig', lines={1, 6}})");
+    const ws_dup_disk =
+        \\const h = 0;
+        \\const dup_a = 1;  
+        \\const dup_b = 2;
+        \\const mid = 3;
+        \\const dup_a = 1;
+        \\const dup_b = 2;
+        \\
+    ;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "rt_ws_dup.zig", .data = ws_dup_disk });
+    const ta = model_text.line_tag("const dup_a = 1;");
+    const tb = model_text.line_tag("const dup_b = 2;");
+    const r3 = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='rt_ws_dup.zig', lines={{\"2#{s}\", \"3#{s}\"}}, replace='const z = 9;'}}",
+        .{ &ta, &tb },
+    ));
+    try testing.expect(r3.is_error);
+    try expect_has(r3.text, "tag mismatch");
+    const after3 = try tree.tmp.dir.readFileAlloc(io, "rt_ws_dup.zig", arena, .limited(4096));
+    try testing.expectEqualStrings(ws_dup_disk, after3);
 }

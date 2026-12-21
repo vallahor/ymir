@@ -527,3 +527,71 @@ test "unified_edit: disk recovery context bounds lines and bytes without showing
     try testing.expect(std.mem.find(u8, step_out.text, "STAGED_MUTATION") == null);
     try testing.expectEqual(@as(usize, 0), step_fake.written.items.len);
 }
+test "unified_edit: format_disk window and simulated syntax error helpers handle edge cases" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Medium range (<= 40 lines) emits complete disk window with fresh N#tag.
+    var med_lines: [25][]const u8 = undefined;
+    for (0..25) |idx| {
+        med_lines[idx] = try std.fmt.allocPrint(arena, "const v_{d} = {d};", .{ idx + 1, idx + 1 });
+    }
+    const med_win = try unified_edit.format_edit_disk_window(arena, "med.zig", &med_lines, 3, 23);
+    try testing.expect(!med_win.split_boundaries);
+    try testing.expectEqual(@as(usize, 1), med_win.range_count);
+    try testing.expectEqual(@as(u32, 1), med_win.ranges[0].first);
+    try testing.expectEqual(@as(u32, 25), med_win.ranges[0].last);
+    try testing.expect(std.mem.find(u8, med_win.text, "const v_1 = 1;") != null);
+    try testing.expect(std.mem.find(u8, med_win.text, "const v_25 = 25;") != null);
+
+    // 2. Large range (> 40 lines) emits head + tail boundaries with omitted count and N#tag.
+    var big_lines: [70][]const u8 = undefined;
+    for (0..70) |idx| {
+        big_lines[idx] = try std.fmt.allocPrint(arena, "line_{d}\r", .{idx + 1});
+    }
+    const big_win = try unified_edit.format_edit_disk_window(arena, "big.zig", &big_lines, 5, 65);
+    try testing.expect(big_win.split_boundaries);
+    try testing.expectEqual(@as(usize, 2), big_win.range_count);
+    try testing.expect(std.mem.find(u8, big_win.text, "lines omitted") != null);
+    const t65 = model_text.line_tag("line_65");
+    const exp_tail = try std.fmt.allocPrint(arena, "  65#{s}\tline_65\n", .{&t65});
+    try testing.expect(std.mem.find(u8, big_win.text, exp_tail) != null);
+    try testing.expect(std.mem.find(u8, big_win.text, "\r") == null);
+
+    // 3. format_simulated_syntax_error handles CRLF, long UTF-8/non-UTF-8 bytes, and column > len.
+    var long_buf: std.ArrayList(u8) = .empty;
+    for (0..120) |_| try long_buf.appendSlice(arena, "é");
+    try long_buf.appendSlice(arena, "\xff\xfe");
+    const long_utf8 = long_buf.items;
+    const sim_src = try std.fmt.allocPrint(
+        arena,
+        "fn a() void {{\r\n{s}\r\n    return;\r\n",
+        .{long_utf8},
+    );
+    const sim_out = try unified_edit.format_simulated_syntax_error(arena, sim_src, .{
+        .line = 2,
+        .column = 999,
+        .end_line = 2,
+        .kind = .missing_token,
+        .missing_token = "}",
+        .before_errors = 0,
+        .after_errors = 1,
+    });
+    try testing.expect(std.mem.find(u8, sim_out, "^ MISSING \"}\"") != null);
+    try testing.expect(std.mem.find(u8, sim_out, "#") == null);
+    try testing.expect(std.mem.find(u8, sim_out, "\r") == null);
+
+    // 4. check_syntax_regression captures missing_token kind and token text.
+    const before_zig = "fn ok() u32 {\n    return 1;\n}\n";
+    const after_zig = "fn ok() u32 {\n    return 1;\n";
+    switch (unified_edit.check_syntax_regression("t.zig", before_zig, after_zig, 1, 2)) {
+        .ok => return error.TestUnexpectedResult,
+        .introduced_error => |info| {
+            try testing.expectEqual(@as(u32, 0), info.before_errors);
+            try testing.expect(info.after_errors > 0);
+            try testing.expect(info.line >= 1);
+            try testing.expect(info.end_line >= info.line);
+        },
+    }
+}
