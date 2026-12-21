@@ -15370,3 +15370,191 @@ test "codemode read: transport cap keeps r.lines and r.content full while r.text
             "#e2.lines..'|'..r.truncated)",
     );
 }
+
+test "codemode fs_ops: mv, cp, mkdir, rm argv, flags, dry, expect, symlinks, and guards" {
+    _ = @import("fs_ops.zig");
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    // 1. mkdir -p creates nested folders; dry=true validates without creating.
+    try tree.expect_text(
+        "true|true|1|true|false",
+        "local d = mkdir{\"-p\", \"dry_only/sub\", dry=true}; " ++
+            "local r = mkdir{\"-p\", \"a/b/c\"}; " ++
+            "local s_dry = stat{path=\"dry_only\"}; local s_ok = stat{path=\"a/b/c\"}; " ++
+            "text(d.ok..'|'..d.dry..'|'..r.count..'|'..s_ok.is_dir..'|'..s_dry.exists)",
+    );
+
+    // 2. Write file, cp file, cp -r directory tree, cp -n no-clobber, mv file & dir.
+    {
+        const r = try tree.run(
+            "write{path=\"a/b/c/f.txt\", content=\"hello\"}; " ++
+                "local c1 = cp{\"a/b/c/f.txt\", \"a/b/c/copy.txt\"}; " ++
+                "assert(c1.ok and c1.op == \"cp\" and c1.count == 1); " ++
+                "write{path=\"a/b/c/target.txt\", content=\"keep\"}; " ++
+                "local c_nc = cp{\"-n\", \"a/b/c/f.txt\", \"a/b/c/target.txt\"}; " ++
+                "assert(c_nc.ok and c_nc.count == 0 and read{path=\"a/b/c/target.txt\"}.content == \"keep\"); " ++
+                "local c2 = cp{\"-r\", \"a/b\", \"copied_b\"}; " ++
+                "assert(c2.ok); " ++
+                "local m1 = mv{\"copied_b\", \"moved_b\"}; " ++
+                "assert(m1.ok and m1.op == \"mv\"); " ++
+                "local r1 = read{path=\"a/b/c/copy.txt\"}.content; " ++
+                "local r2 = read{path=\"moved_b/c/f.txt\"}.content; " ++
+                "local s_old = stat{path=\"copied_b\"}; local s_new = stat{path=\"moved_b/c/f.txt\"}; " ++
+                "text(r1..'|'..r2..'|'..m1.ok..'|'..s_old.exists..'|'..s_new.is_file)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "hello|hello|true|false|true");
+    }
+
+    // 3. Multi-source mv into directory, -- dash filename, dir= option, expect=any on error.
+    {
+        const r = try tree.run(
+            "mkdir{\"-p\", \"inbox\", \"sub\"}; " ++
+                "write{path=\"sub/one.txt\", content=\"1\"}; " ++
+                "write{path=\"sub/two.txt\", content=\"2\"}; " ++
+                "write{path=\"-dash.txt\", content=\"dash\"}; " ++
+                "local m = mv{args={\"one.txt\", \"two.txt\", \"../inbox\"}, dir=\"sub\"}; " ++
+                "local d_rm = rm{\"--\", \"-dash.txt\"}; " ++
+                "local bad = rm{args={\"does_not_exist.txt\"}, expect=\"any\"}; " ++
+                "local force_rm = rm{\"-f\", \"does_not_exist.txt\"}; " ++
+                "text(m.count..'|'..stat{path=\"inbox/one.txt\"}.is_file..'|'..d_rm.ok..'|'..bad.ok..'|'..force_rm.ok)",
+        );
+        try testing.expect(!r.is_error);
+        try expect_has(r.text, "2|true|true|false|true");
+    }
+
+    // 4. rm refuses workspace root & parent traversal even with -rf; rm -r removes tree safely.
+    try tree.expect_text(
+        "false|false|true|false",
+        "local ok_root = pcall(rm, {\"-rf\", \".\"}); " ++
+            "local ok_badflag = pcall(rm, {\"-z\", \"a\"}); " ++
+            "local r = rm{\"-rf\", \"a\", \"moved_b\", \"inbox\", \"sub\"}; " ++
+            "text(ok_root..'|'..ok_badflag..'|'..r.ok..'|'..stat{path=\"a\"}.exists)",
+    );
+}
+
+test "codemode fs_ops: symlink non-dereference, self-containment, gate descendants, case mv, and disabled write" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.createDirPath(testing.io, "keep_dir");
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "keep_dir/secret.txt", .data = "safe" });
+    try tree.tmp.dir.symLink(testing.io, "keep_dir", "link_to_keep", .{ .is_directory = true });
+    try tree.tmp.dir.symLink(testing.io, "keep_dir", "dir_link_mv", .{ .is_directory = true });
+
+    // 1. rm -rf on symlink deletes only link; mv file into link_to_dir moves inside target;
+    //    mkdir {"seq_a", "seq_a/sub"} works sequentially; mkdir -p on existing dir returns count=0;
+    //    case-only mv works on macOS/Windows; rm -d on non-empty dir gives helpful hint.
+    {
+        const res1 = try tree.run(
+            "local r = rm{\"-rf\", \"link_to_keep\"}; " ++
+                "local ok_self_cp = pcall(cp, {\"-r\", \"keep_dir\", \"keep_dir/sub\"}); " ++
+                "local ok_self_mv = pcall(mv, {\"keep_dir\", \"keep_dir/sub\"}); " ++
+                "local mk_seq = mkdir{\"seq_a\", \"seq_a/sub\"}; " ++
+                "local mk_noop = mkdir{\"-p\", \"seq_a/sub\"}; " ++
+                "write{path=\"seq_a/foo.txt\", content=\"hi\"}; " ++
+                "local cmv = mv{\"seq_a/foo.txt\", \"seq_a/Foo.txt\"}; " ++
+                "local into = mv{\"seq_a/Foo.txt\", \"dir_link_mv\"}; " ++
+                "local rmd = rm{args={\"-d\", \"keep_dir\"}, expect=\"any\"}; " ++
+                "text(r.ok..'|'..stat{path=\"link_to_keep\"}.exists..'|'.." ++
+                "stat{path=\"keep_dir/secret.txt\"}.is_file..'|'..ok_self_cp..'|'..ok_self_mv..'|'.." ++
+                "mk_seq.ok..'|'..mk_noop.count..'|'..cmv.ok..'|'.." ++
+                "stat{path=\"keep_dir/Foo.txt\"}.is_file..'|'..rmd.ok..'|'..(rmd.error:contains(\"use -r\")))",
+        );
+        try testing.expect(!res1.is_error);
+        try expect_has(res1.text, "true|false|true|false|false|true|0|true|true|false|true");
+    }
+
+    // 2. Active PolicyGate blocks .env inside cp -r / rm -rf / mv AND preserves leaf symlinks!
+    {
+        try tree.tmp.dir.createDirPath(testing.io, "gated_dir");
+        try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "gated_dir/.env", .data = "SECRET=1" });
+        try tree.tmp.dir.createDirPath(testing.io, "real_target");
+        try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "real_target/keep.txt", .data = "stay" });
+        try tree.tmp.dir.symLink(testing.io, "real_target", "gated_link", .{ .is_directory = true });
+
+        const FakeGate = struct {
+            io: std.Io,
+            fn check(
+                ctx: *anyopaque,
+                arena: std.mem.Allocator,
+                _: []const u8,
+                args_json: []const u8,
+                _: u32,
+            ) std.mem.Allocator.Error!codemode.GateCheck {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (std.mem.find(u8, args_json, ".env") != null) {
+                    return .{ .refused = "policy denied .env" };
+                }
+                // Simulate real PolicyGate returning symlink-followed resolved_path!
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch
+                    return .{};
+                if (parsed == .object) {
+                    if (parsed.object.get("path")) |pv| if (pv == .string) {
+                        const rp = std.Io.Dir.cwd().realPathFileAlloc(self.io, pv.string, arena) catch
+                            return .{};
+                        return .{ .resolved_path = rp };
+                    };
+                }
+                return .{};
+            }
+        };
+        var fg: FakeGate = .{ .io = testing.io };
+        var r: Run = .init();
+        defer r.deinit();
+        const root_dir = try tree.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(root_dir);
+        var o = r.opts();
+        o.root = root_dir;
+        o.io = testing.io;
+        o.gate = .{ .context = &fg, .check = FakeGate.check };
+
+        for ([_][]const u8{
+            "return cp{\"-r\", \"gated_dir\", \"stolen_dir\"}",
+            "return rm{\"-rf\", \"gated_dir\"}",
+            "return mv{\"gated_dir\", \"moved_gated\"}",
+        }) |denied_script| {
+            try r.go(denied_script, o);
+            try testing.expect(r.result.failed);
+            try expect_has(r.result.text, "policy denied .env");
+        }
+
+        // Gated rm -rf on a symlink deletes ONLY the link, never following gate's resolved_path!
+        try r.go(
+            \\local rm_link = rm{"-rf", "gated_link"}
+            \\return {
+            \\  ok = rm_link.ok,
+            \\  link_gone = not stat{path="gated_link"}.exists,
+            \\  target_safe = stat{path="real_target/keep.txt"}.is_file,
+            \\}
+        , o);
+        errdefer std.debug.print("gated rm_link err: {s}\n", .{r.result.text});
+        try testing.expect(!r.result.failed);
+        try expect_has(r.result.text, "ok: true");
+        try expect_has(r.result.text, "link_gone: true");
+        try expect_has(r.result.text, "target_safe: true");
+        const env_st = try tree.tmp.dir.statFile(testing.io, "gated_dir/.env", .{});
+        try testing.expectEqual(std.Io.File.Kind.file, env_st.kind);
+    }
+
+    // 3. Disabled write capability refuses mv, cp, mkdir, and rm cleanly.
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.disabled_caps.insert(.write);
+    try r.go(
+        \\local a = pcall(mv, {"a", "b"})
+        \\local b = pcall(cp, {"a", "b"})
+        \\local c = pcall(mkdir, {"-p", "a"})
+        \\local d = pcall(rm, {"-f", "a"})
+        \\return { a = a, b = b, c = c, d = d }
+    , o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "a: false");
+    try expect_has(r.result.text, "b: false");
+    try expect_has(r.result.text, "c: false");
+    try expect_has(r.result.text, "d: false");
+}

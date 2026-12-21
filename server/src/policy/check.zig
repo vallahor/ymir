@@ -211,6 +211,10 @@ const ToolClass = enum {
     /// `.resume` and `.patch` give it too). Each verb spawns a workflow run: a start or a run
     /// (an inline one too) spawns a new one, a resume or a patch runs one again (C18).
     workflow,
+    /// Native filesystem mutation helpers (`mv`, `cp`, `mkdir`, `rm`, `fs_write`):
+    /// enforce full file.write policy rules and locks without single-file `keep_handle`
+    /// directory/broken-symlink refusals.
+    fs_write,
 };
 
 /// The `action` words of the msg tool that send; the others read or answer.
@@ -274,6 +278,11 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "search", .read },
     .{ "write", .write },
     .{ "edit", .write },
+    .{ "fs_write", .fs_write },
+    .{ "mv", .fs_write },
+    .{ "cp", .fs_write },
+    .{ "mkdir", .fs_write },
+    .{ "rm", .fs_write },
     .{ "powershell", .powershell },
     .{ "bash", .bash },
     .{ "git", .git },
@@ -610,7 +619,7 @@ fn coordination_actions(
             _ = std.meta.stringToEnum(WorkflowVerb, word) orelse return;
             try append_spawn(arena, out, .workflow, try runs.caller_model(arena), false, false);
         },
-        .free, .read, .write, .bash, .powershell, .git, .git_op, .http => unreachable,
+        .free, .read, .write, .fs_write, .bash, .powershell, .git, .git_op, .http => unreachable,
     }
 }
 
@@ -819,8 +828,8 @@ pub fn actions_of_bound(
     const other_home = account.len != 0 and !std.mem.eql(u8, home, account);
     if (class) |known| switch (known) {
         .free => unreachable,
-        .read, .write => {
-            const kind: action.Kind = if (known == .write) .file_write else .file_read;
+        .read, .write, .fs_write => {
+            const kind: action.Kind = if (known == .read) .file_read else .file_write;
             const path = string_member(&document, "path") orelse ".";
             const lexical = try path_target(arena, policy, path);
             var target: []const u8 = "";
@@ -839,7 +848,9 @@ pub fn actions_of_bound(
                     .{ .keep_handle = keep_handle },
                 );
                 switch (resolved) {
-                    .unresolved_link => return .{ .refusal = UNRESOLVED_LINK_LOCK },
+                    .unresolved_link => if (known == .fs_write) {
+                        target = try resolver.resolve(arena, lexical);
+                    } else return .{ .refusal = UNRESOLVED_LINK_LOCK },
                     .cannot_bind => return .{ .refusal = CANNOT_BIND_LOCK },
                     .bad_path => return .{ .refusal = BAD_PATH_REFUSAL },
                     .path_too_deep => return .{ .refusal = PATH_TOO_DEEP_REFUSAL },

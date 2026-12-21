@@ -1515,7 +1515,11 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
     };
     if (should_suspend) {
         if (mode == .any) {
-            return rt.trigger_suspend_ex(ev, .children, "", until_ms, true);
+            const wait_arg = if (has_runs_arg)
+                try std.mem.join(ev.arena, ",", pending.items)
+            else
+                "";
+            return rt.trigger_suspend_ex(ev, .children, wait_arg, until_ms, true);
         }
         if (has_runs_arg) {
             return rt.trigger_suspend_ex(ev, .subagent, pending.items[0], until_ms, false);
@@ -1571,11 +1575,13 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
     const ready_run: ?JsonRun = if (mode == .any and out_runs.len > 0) out_runs[0] else null;
     const is_timed_out = timed_out and pending.items.len > 0 and
         (mode == .all or out_runs.len == 0);
+    const elapsed_ms: i64 = @max(@as(i64, 0), rt.opts.now_ms -| created_ms);
     const result_json = try std.json.Stringify.valueAlloc(ev.arena, .{
         .runs = out_runs,
         .ready = ready_run,
         .pending = pending.items,
         .timed_out = is_timed_out,
+        .elapsed_ms = elapsed_ms,
     }, .{ .emit_null_optional_fields = false });
     journal.journal_end(rt.opts.db, ref, .{ .done = result_json }, rt.opts.now_ms) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));

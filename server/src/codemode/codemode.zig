@@ -17813,6 +17813,10 @@ fn install_disabled_capability_stubs(ev: *Eval, disabled_caps: CapabilitySet) Lu
     if (disabled_caps.contains(.write)) {
         try set_disabled_fn(ev, "edit", .write);
         try set_disabled_fn(ev, "write", .write);
+        try set_disabled_fn(ev, "mv", .write);
+        try set_disabled_fn(ev, "cp", .write);
+        try set_disabled_fn(ev, "mkdir", .write);
+        try set_disabled_fn(ev, "rm", .write);
     }
     if (disabled_caps.contains(.git)) {
         try set_disabled_namespace(ev, "git", .git);

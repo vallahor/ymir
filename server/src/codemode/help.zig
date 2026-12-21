@@ -601,6 +601,30 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "disk_free", "disk_free{path?:string (the workspace root)} -> {path, " ++
         "free_bytes:integer, total_bytes:integer, text}: the space of the path's volume " ++
         "under the list policy; raises where statvfs is not available." },
+    .{ "mv", "mv{\"src\", \"dst\"} | mv{args={\"-f\"|\"-n\", \"src...\", \"dst\"}, dir?:string, " ++
+        "dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> {ok, op, paths, " ++
+        "count, dry, text, error?}: cross-platform move/rename via Zig stdlib under write " ++
+        "policy and sandbox on all descendants (flags: -f/--force, -n/--no-clobber, -v/--verbose, " ++
+        "-T/--no-target-directory; -- stops flags; policy/flag/root errors throw, operational " ++
+        "errors honor expect=\"any\")." },
+    .{ "cp", "cp{\"-r\", \"src\", \"dst\"} | cp{args={\"-r\"|\"-a\"|\"-n\", \"src...\", \"dst\"}, " ++
+        "dir?:string, dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> " ++
+        "{ok, op, paths, count, dry, text, error?}: cross-platform copy via Zig stdlib under " ++
+        "read/write policy and sandbox on all descendants; -r preserves nested symlinks for " ++
+        "sandbox safety (flags: -r/-R/--recursive, -a/--archive, -f/--force, -n/--no-clobber, " ++
+        "-P/--no-dereference, -p/--preserve [compat], -v/--verbose, -T/--no-target-directory; " ++
+        "-- stops flags; policy/flag errors throw, operational errors honor expect=\"any\")." },
+    .{ "mkdir", "mkdir{\"-p\", \"a/b\"} | mkdir{args={\"-p\", \"dir...\"}, dir?:string, " ++
+        "dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> {ok, op, paths, " ++
+        "count, dry, text, error?}: cross-platform directory creation via Zig stdlib under " ++
+        "write policy and sandbox; with -p existing dirs are a no-op with count=0 (flags: " ++
+        "-p/--parents, -v/--verbose; -- stops flags)." },
+    .{ "rm", "rm{\"-rf\", \"path\"} | rm{args={\"-r\"|\"-f\"|\"-d\", \"path...\"}, dir?:string, " ++
+        "dry?:boolean, expect?:\"ok\"|\"any\"|\"fail\", always?:boolean} -> {ok, op, paths, " ++
+        "count, dry, text, error?}: cross-platform file/dir removal via Zig stdlib under " ++
+        "write policy and sandbox on all descendants; refuses root/home/workspace paths and " ++
+        "never follows symlinks (flags: -r/-R/--recursive, -f/--force, -d/--dir, -v/--verbose; " ++
+        "-- stops flags)." },
     .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
         "or scalar), decoded to Lua before the code runs; nil without one." },
     .{ "read", "read{paths={...}} reads every file in one call (400 lines each); " ++
@@ -1464,6 +1488,30 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
+    .{ "mv", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .required = &.{},
+        },
+    } } },
+    .{ "cp", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .required = &.{},
+        },
+    } } },
+    .{ "mkdir", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .required = &.{},
+        },
+    } } },
+    .{ "rm", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "args", "dir", "dry", "expect", "always" },
+            .required = &.{},
+        },
+    } } },
 });
 
 // Return descriptions are JSON data so contract() can expose the same lists to Lua.
@@ -1826,6 +1874,26 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "disk_free",
         "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"path\",\"free_bytes\"," ++
             "\"total_bytes\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "mv",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
+            "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "cp",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
+            "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "mkdir",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
+            "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "rm",
+        "[{\"mode\":\"data\",\"optional\":[\"error\"],\"required\":[\"ok\",\"op\",\"paths\"," ++
+            "\"count\",\"dry\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
     },
 });
 

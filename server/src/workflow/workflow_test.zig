@@ -18,6 +18,7 @@ const journal = @import("journal.zig");
 const project_workflows = @import("project_workflows.zig");
 const runtime = @import("runtime.zig");
 const zon_workflow = @import("zon_workflow.zig");
+const bundled = @import("bundled.zig");
 
 const Run = run_module.Run;
 
@@ -6241,4 +6242,471 @@ test "workflow stress: PRNG multi-actor interleaving of parallel children, cance
             try testing.expectEqualStrings("all:3", s.actor.get(wf_idx).result);
         }
     }
+}
+
+test "workflow stress: race any_ok continues after fast failure, points _last_run to winner, no misattribution" {
+    const gpa = testing.allocator;
+    const race_src =
+        \\.{
+        \\  .name = "race_test",
+        \\  .description = "Race with fast failure on branch 1 and winner on branch 2",
+        \\  .when = "test",
+        \\  .entry = "contest",
+        \\  .stages = .{
+        \\    .{
+        \\      .id = "contest",
+        \\      .kind = .parallel,
+        \\      .policy = .any_ok,
+        \\      .cancel_losers = true,
+        \\      .branches = .{
+        \\        .{ .id = "minimal", .role = .code, .worktree = false, .task = "A: {task}" },
+        \\        .{ .id = "structural", .role = .code, .worktree = false, .task = "B: {task}" },
+        \\      },
+        \\      .on_ok = "review",
+        \\      .on_fail = "block",
+        \\    },
+        \\    .{
+        \\      .id = "review",
+        \\      .kind = .agent,
+        \\      .role = .review,
+        \\      .worktree = false,
+        \\      .task = "min=[{stage.minimal}] str=[{stage.structural}] last={prev}",
+        \\      .on_ok = "done",
+        \\      .on_fail = "block",
+        \\    },
+        \\  },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, race_src, "race_test");
+    defer compiled.deinit(gpa);
+    const lua_code = switch (compiled) {
+        .ok => |c| c,
+        .invalid => |msg| {
+            std.debug.print("compile failed: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    };
+
+    // Case 1: branch 1 fails fast -> branch 2 must NOT be canceled; branch 2 wins!
+    {
+        var rig = try Rig.init();
+        defer rig.deinit();
+        var s = rig.scheduler(6);
+        defer s.deinit();
+
+        const wf = try make_workflow("yw_0000000000001801", "session:s1", "race-fail-first", lua_code);
+        const wf_idx = try s.start(wf);
+        try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+        const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+        const b_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+
+        try s.send(.{ .turn_ended = .{
+            .run = a_idx,
+            .end = .{ .failed = .{ .cause = .other, .@"error" = "branch-A-boom" } },
+        } });
+        // Workflow must still be sleeping waiting on branch B, and B must still be live!
+        try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+        try testing.expect(s.actor.get(b_idx).state.live());
+
+        try s.send(.{ .report = .{ .run = b_idx, .status = .pass } });
+        try s.send(.{ .turn_ended = .{ .run = b_idx, .end = .{ .done = "WINNER_B_DATA" } } });
+
+        // Review stage launches next.
+        try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+        const rev_idx = s.actor.find(rig.runners.spawned.items[2]).?;
+        const rev_task = s.actor.get(rev_idx).task;
+        try testing.expect(std.mem.find(u8, rev_task, "min=[branch-A-boom]") != null);
+        try testing.expect(std.mem.find(u8, rev_task, "str=[WINNER_B_DATA]") != null);
+
+        try s.send(.{ .report = .{ .run = rev_idx, .status = .pass } });
+        try s.send(.{ .turn_ended = .{
+            .run = rev_idx,
+            .end = .{ .done = "{\"summary\":\"APPROVED\",\"result\":{\"verdict\":\"approve\"}}" },
+        } });
+        try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+        try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"ok\":true") != null);
+    }
+
+    // Case 2: branch 2 wins first while branch 1 is still live -> branch 1 canceled,
+    // branch 1 output MUST be empty (NOT duplicated with branch 2's output!).
+    {
+        var rig = try Rig.init();
+        defer rig.deinit();
+        var s = rig.scheduler(6);
+        defer s.deinit();
+
+        const wf = try make_workflow("yw_0000000000001802", "session:s1", "race-b-wins", lua_code);
+        const wf_idx = try s.start(wf);
+        try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+        const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+        const b_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+
+        try s.send(.{ .report = .{ .run = b_idx, .status = .pass } });
+        try s.send(.{ .turn_ended = .{ .run = b_idx, .end = .{ .done = "ONLY_B_PAYLOAD" } } });
+
+        try testing.expectEqual(run_module.State.cancelled, s.actor.get(a_idx).state);
+        try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+        const rev_idx = s.actor.find(rig.runners.spawned.items[2]).?;
+        const rev_task = s.actor.get(rev_idx).task;
+        try testing.expect(std.mem.find(u8, rev_task, "min=[]") != null);
+        try testing.expect(std.mem.find(u8, rev_task, "str=[ONLY_B_PAYLOAD]") != null);
+        try s.send(.{ .report = .{ .run = rev_idx, .status = .pass } });
+        try s.send(.{ .turn_ended = .{
+            .run = rev_idx,
+            .end = .{ .done = "{\"summary\":\"OK\",\"result\":{\"verdict\":\"approve\"}}" },
+        } });
+        try s.send(.{ .turn_ended = .{ .run = rev_idx, .end = .{ .done = "OK" } } });
+        try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    }
+}
+
+test "workflow stress: multi-stage wait any_child ignores terminal children from earlier stages" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(6);
+    defer s.deinit();
+
+    const code =
+        \\local s1 = subagent.code{ task = "stage 1", worktree = false }
+        \\local w1 = wait{ runs = { s1.run } }
+        \\local a = subagent.code{ task = "race A", worktree = false }
+        \\local b = subagent.code{ task = "race B", worktree = false }
+        \\local w2 = wait{ runs = { a.run, b.run }, mode = "any" }
+        \\for i = 1, #w2.pending do cancel{ run = w2.pending[i], reason = "done" } end
+        \\return w1.runs[1].result .. "|" .. w2.ready.result
+    ;
+    const wf = try make_workflow("yw_0000000000001803", "session:s1", "multi-stage-any", code);
+    const wf_idx = try s.start(wf);
+
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const s1_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .report = .{ .run = s1_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = s1_idx, .end = .{ .done = "S1_OK" } } });
+
+    // Now stage 2 launched A and B and suspended on wait{runs={a,b}, mode="any"}.
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    const a_id = rig.runners.spawned.items[1];
+    const b_id = rig.runners.spawned.items[2];
+    const wait_arg = s.actor.get(wf_idx).wait_arg;
+    try testing.expect(std.mem.find(u8, wait_arg, a_id) != null);
+    try testing.expect(std.mem.find(u8, wait_arg, b_id) != null);
+
+    // Ticking scheduler multiple times must NOT spin-wake workflow because s1 is terminal!
+    for (0..5) |_| {
+        rig.fake_clock.wall += 50;
+        try s.send(.tick);
+        try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    }
+
+    // Complete B -> workflow wakes, cancels A, and preserves both payloads.
+    const a_idx = s.actor.find(a_id).?;
+    const b_idx = s.actor.find(b_id).?;
+    try s.send(.{ .report = .{ .run = b_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = b_idx, .end = .{ .done = "B_WIN" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.State.cancelled, s.actor.get(a_idx).state);
+    try testing.expectEqualStrings("S1_OK|B_WIN", s.actor.get(wf_idx).result);
+}
+
+test "workflow stress: crash and reload from SQLite at every step preserves exact data" {
+    const gpa = testing.allocator;
+    const code =
+        \\local p1 = subagent.investigate{ task = "step1", worktree = false }
+        \\local w1 = wait{ runs = { p1.run } }
+        \\local p2 = subagent.code{ task = "step2:" .. w1.runs[1].result, worktree = false }
+        \\local p3 = subagent.code{ task = "step3:" .. w1.runs[1].result, worktree = false }
+        \\local m = msg{ to = p2.run, text = "steer-payload-π" }
+        \\assert(m.ok == true)
+        \\local w2 = wait{ runs = { p2.run, p3.run }, mode = "any" }
+        \\for i = 1, #w2.pending do cancel{ run = w2.pending[i], reason = "done" } end
+        \\return w1.runs[1].result .. "::" .. w2.ready.result
+    ;
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    // Run step 1 in scheduler instance #1, then simulate host crash!
+    const wf_id = "yw_0000000000001804";
+    var p1_id: []u8 = undefined;
+    {
+        var s1 = rig.scheduler(6);
+        defer s1.deinit();
+        const wf = try make_workflow(wf_id, "session:s1", "crash-replay", code);
+        _ = try s1.start(wf);
+        try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+        p1_id = try gpa.dupe(u8, rig.runners.spawned.items[0]);
+        // Complete p1 in DB directly as if child finished right across crash.
+        const p1_idx = s1.actor.find(p1_id).?;
+        try s1.send(.{ .report = .{ .run = p1_idx, .status = .pass } });
+        try s1.send(.{ .turn_ended = .{
+            .run = p1_idx,
+            .end = .{ .done = "DATA_1_{prev}_λ" },
+        } });
+        // Now p2 and p3 are spawned; workflow is sleeping on wait(any).
+        try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+    }
+    defer gpa.free(p1_id);
+
+    const p2_id = try gpa.dupe(u8, rig.runners.spawned.items[1]);
+    defer gpa.free(p2_id);
+    const p3_id = try gpa.dupe(u8, rig.runners.spawned.items[2]);
+    defer gpa.free(p3_id);
+    const spawns_before_crash = rig.runners.spawned.items.len;
+
+    // Reload a brand-new Scheduler from the SAME SQLite DB (simulating host restart).
+    var s2 = rig.scheduler(6);
+    defer s2.deinit();
+    _ = try s2.recover();
+    const wf_idx = s2.actor.find(wf_id) orelse return error.MissingRun;
+    const actors_before_resume = s2.actor.entries.items.len;
+    try s2.send(.{ .@"resume" = .{ .run = wf_idx, .text = "" } });
+    // Resuming restarts crashed children in place without creating duplicate actor runs or mail!
+    try testing.expectEqual(actors_before_resume, s2.actor.entries.items.len);
+    try testing.expect(spawns_before_crash == 3);
+    try testing.expectEqual(@as(u32, 1), try subagents_db.mail_unread(rig.t.db, p2_id));
+
+    // Also verify dry_run_workflow (used by workflow.patch) succeeds on a journal with msg+cancel!
+    var dry_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer dry_arena.deinit();
+    const dry_err = try s2.dry_run_workflow(dry_arena.allocator(), wf_id, code, "{}", .subagents);
+    try testing.expect(dry_err == null);
+
+    // Complete p3 after reload -> workflow completes with exact preserved payload!
+    const p3_idx = s2.actor.find(p3_id) orelse return error.MissingRun;
+    try s2.send(.{ .report = .{ .run = p3_idx, .status = .pass } });
+    try s2.send(.{ .turn_ended = .{ .run = p3_idx, .end = .{ .done = "DATA_3_\"quoted\"" } } });
+
+    try testing.expectEqual(run_module.State.done, s2.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "DATA_1_{prev}_λ::DATA_3_\"quoted\"",
+        s2.actor.get(wf_idx).result,
+    );
+}
+
+test "workflow stress: all 15 bundled .zon workflows execute end-to-end without losing payloads" {
+    const gpa = testing.allocator;
+    try testing.expect(bundled.ENTRIES.len >= 15);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd_path = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(cwd_path);
+    const wt_path = try std.fmt.allocPrint(gpa, "{s}/.ymir/worktrees/test", .{cwd_path});
+    defer gpa.free(wt_path);
+
+    for (bundled.ENTRIES, 0..) |entry, idx| {
+        var compiled = try zon_workflow.parse_and_compile(gpa, entry.source, entry.name);
+        defer compiled.deinit(gpa);
+        const lua_code = switch (compiled) {
+            .ok => |c| c,
+            .invalid => |msg| {
+                std.debug.print("bundled {s} compile failed: {s}\n", .{ entry.name, msg });
+                return error.TestUnexpectedResult;
+            },
+        };
+
+        var rig = try Rig.init();
+        defer rig.deinit();
+        var s = rig.scheduler(16);
+        defer s.deinit();
+
+        const CheckHook = struct {
+            var dummy: u8 = 0;
+            fn call(
+                _: *anyopaque,
+                _: std.mem.Allocator,
+                _: Scheduler.CheckTarget,
+            ) runtime.CallbackError!Scheduler.CheckResult {
+                return .passed;
+            }
+        };
+        const hooks: Scheduler.WorkflowHooks = .{
+            .ctx = &CheckHook.dummy,
+            .run_check = CheckHook.call,
+        };
+        s.options.workflow_hooks = hooks;
+
+        var wf_id_buf: [19]u8 = undefined;
+        const wf_id = std.fmt.bufPrint(
+            &wf_id_buf,
+            "yw_00000000000019{d:0>2}",
+            .{idx},
+        ) catch unreachable;
+        const args_json = if (std.mem.eql(u8, entry.name, "fanout"))
+            "{\"task\":\"ROOT_SENTINEL_{prev}\",\"slices\":[\"sliceA\",\"sliceB\"]}"
+        else if (std.mem.eql(u8, entry.name, "issue_factory"))
+            "{\"issues\":[\"issue1\",\"issue2\"]}"
+        else if (std.mem.eql(u8, entry.name, "pipeline"))
+            "{\"task\":\"ROOT_SENTINEL_{prev}\",\"workflows\":[\"investigate\",\"solo\",\"investigate\"]}"
+        else
+            "{\"task\":\"ROOT_SENTINEL_{prev}\"}";
+
+        var wf = try make_workflow(wf_id, "session:s1", entry.name, lua_code);
+        try wf.set(gpa, "cwd", cwd_path);
+        try wf.set(gpa, "workflow_args", args_json);
+        const wf_idx = try s.start(wf);
+
+        // Drive all spawned children and any pending decide gates until root finishes (bounded).
+        var drive_iters: u32 = 0;
+        while (s.actor.get(wf_idx).state.live() and drive_iters < 64) : (drive_iters += 1) {
+            var progressed = false;
+
+            // Answer any pending decide gate waiting on .reply for any live workflow.
+            for (s.actor.entries.items) |*ent| {
+                const r = &ent.run;
+                if (r.role == .workflow and r.state == .sleeping and r.wait_kind == .reply) {
+                    if (std.fmt.parseInt(i64, r.wait_arg, 10)) |call_id| {
+                        if (try subagents_db.answer_of(rig.t.db, call_id) == null) {
+                            _ = try subagents_db.mail_send(rig.t.db, .{
+                                .event_kind = .reply,
+                                .sender = "session:s1",
+                                .recipient = r.id,
+                                .text = "approve",
+                                .reply_to = call_id,
+                            }, rig.fake_clock.wall);
+                            try s.check_mail();
+                            progressed = true;
+                        }
+                    } else |_| {}
+                }
+            }
+
+            // Complete every live non-workflow child actor (prepping worktrees first).
+            var ci: usize = 0;
+            while (ci < s.actor.entries.items.len) : (ci += 1) {
+                const r = &s.actor.entries.items[ci].run;
+                if (r.role == .workflow or !r.state.live()) continue;
+                if (r.worktree and r.wt_path.len == 0) {
+                    try s.send(.{ .prepared = .{
+                        .run = @intCast(ci),
+                        .outcome = .{ .ready = .{ .path = wt_path, .branch = "ymir/test" } },
+                    } });
+                    progressed = true;
+                    continue;
+                }
+                if (r.state != .running) continue;
+                const payload = if (r.kind == .review or r.kind == .eval)
+                    try std.fmt.allocPrint(
+                        gpa,
+                        "{{\"summary\":\"OUT_{s}_{d}_{{feedback}}_ok\",\"result\":{{\"verdict\":\"approve\"}}}}",
+                        .{ entry.name, ci },
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        gpa,
+                        "OUT_{s}_{d}_{{feedback}}_ok",
+                        .{ entry.name, ci },
+                    );
+                defer gpa.free(payload);
+                try s.send(.{ .report = .{
+                    .run = @intCast(ci),
+                    .status = .pass,
+                } });
+                try s.send(.{ .turn_ended = .{
+                    .run = @intCast(ci),
+                    .end = .{ .done = payload },
+                } });
+                progressed = true;
+            }
+
+            if (!progressed) {
+                rig.fake_clock.wall += 50;
+                try s.send(.tick);
+            }
+        }
+
+        const final_run = s.actor.get(wf_idx);
+        if (final_run.state != .done) {
+            std.debug.print(
+                "bundled {s} did not finish: state={t} err={s} res={s}\n",
+                .{ entry.name, final_run.state, final_run.@"error", final_run.result },
+            );
+            return error.TestUnexpectedResult;
+        }
+        const persisted = (try subagents_db.result_get(rig.t.db, gpa, final_run)) orelse
+            final_run.result;
+        defer if (persisted.ptr != final_run.result.ptr) gpa.free(persisted);
+        try testing.expect(std.mem.find(u8, persisted, "\"ok\":true") != null);
+        // Verify sentinel payload survived without double-expansion of {feedback}.
+        try testing.expect(std.mem.find(u8, persisted, "{feedback}") != null);
+        if (std.mem.eql(u8, entry.name, "pipeline")) {
+            // Verify repeated workflow names kept all 3 ordered steps in persisted output!
+            try testing.expect(std.mem.find(u8, persisted, "\"steps\"") != null);
+            try testing.expect(std.mem.find(u8, persisted, "1_investigate") != null);
+            try testing.expect(std.mem.find(u8, persisted, "2_solo") != null);
+            try testing.expect(std.mem.find(u8, persisted, "3_investigate") != null);
+        }
+    }
+}
+
+test "workflow stress: any_ok preserves total timeout budget across failures and blocked writes blocked handoff" {
+    const gpa = testing.allocator;
+    const race_to_src =
+        \\.{
+        \\  .name = "race_timeout",
+        \\  .description = "Race with bounded total timeout across branch failures",
+        \\  .when = "test",
+        \\  .entry = "contest",
+        \\  .stages = .{
+        \\    .{
+        \\      .id = "contest",
+        \\      .kind = .parallel,
+        \\      .policy = .any_ok,
+        \\      .cancel_losers = true,
+        \\      .timeout_ms = 500,
+        \\      .branches = .{
+        \\        .{ .id = "fast_fail", .role = .code, .worktree = false, .task = "A" },
+        \\        .{ .id = "slow", .role = .code, .worktree = false, .task = "B" },
+        \\      },
+        \\      .on_ok = "done",
+        \\      .on_fail = "block",
+        \\    },
+        \\  },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, race_to_src, "race_timeout");
+    defer compiled.deinit(gpa);
+    const lua_code = switch (compiled) {
+        .ok => |c| c,
+        .invalid => |msg| {
+            std.debug.print("compile failed: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    };
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(6);
+    defer s.deinit();
+
+    const wf_id = "yw_0000000000001809";
+    const wf = try make_workflow(wf_id, "session:s1", "race-timeout", lua_code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    const b_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+
+    // Branch A fails at t + 300ms; remaining budget for branch B must be 200ms (NOT reset to 500ms!).
+    rig.fake_clock.wall += 300;
+    try s.send(.{ .turn_ended = .{
+        .run = a_idx,
+        .end = .{ .failed = .{ .cause = .other, .@"error" = "fast fail" } },
+    } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expect(s.actor.get(b_idx).state.live());
+
+    // Advancing 250ms (total 550ms > 500ms) must time out, cancel B, and end workflow as blocked!
+    rig.fake_clock.wall += 250;
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.State.cancelled, s.actor.get(b_idx).state);
+
+    // Persisted handoff for a blocked workflow must record .blocked (NOT .pass)!
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const ho = (try subagents_db.handoff_latest(rig.t.db, arena.allocator(), wf_id)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(run_module.Report.blocked, ho.status);
+    try testing.expect(std.mem.find(u8, ho.body, "\"status\":\"blocked\"") != null);
 }

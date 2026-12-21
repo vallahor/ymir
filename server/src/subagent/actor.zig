@@ -1645,6 +1645,17 @@ pub fn live_children(actor: *Actor, index: u32) u32 {
     return count;
 }
 
+/// Matches an `any_child` wait filter: empty `wait_arg` matches every child; a comma-separated
+/// list matches only children whose run id is in the list.
+pub fn wait_arg_matches(wait_arg: []const u8, id: []const u8) bool {
+    if (wait_arg.len == 0) return true;
+    var it = std.mem.splitScalar(u8, wait_arg, ',');
+    while (it.next()) |token| {
+        if (std.mem.eql(u8, token, id)) return true;
+    }
+    return false;
+}
+
 /// The parent hears the end: a parent that waits for this subagent, or for its children
 /// when none is live, wakes.
 fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
@@ -1657,16 +1668,18 @@ fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
         .queued => .{ entry.waking_from_wait, entry.waking_any_child },
         else => return,
     };
+    const any_matches = any_child and
+        (waiting.state != .sleeping or wait_arg_matches(waiting.wait_arg, run.id));
     const wakes = switch (wait_kind) {
         .subagent => waiting.state == .sleeping and std.mem.eql(u8, waiting.wait_arg, run.id),
-        .children => any_child or actor.live_children(parent) == 0,
+        .children => any_matches or actor.live_children(parent) == 0,
         .none, .message, .reply, .timer, .typed, .paused, .limit => false,
     };
     if (wakes) try actor.wake(
         parent,
         if (wait_kind == .subagent)
             .{ .subagent_ended = waiting.wait_arg }
-        else if (any_child and actor.live_children(parent) > 0)
+        else if (any_matches and actor.live_children(parent) > 0)
             .{ .subagent_ended = run.id }
         else
             .children_ended,

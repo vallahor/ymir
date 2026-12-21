@@ -448,20 +448,18 @@ return {
 }
 ```
 
-### CM19. Move or rename a file and update AST imports
-
-- Tracked file in a git repo: move with `git{"mv", old_path, new_path}`.
-- Non-git directory or untracked file: move with `run{cmd={"mv", old_path, new_path}}`.
-- Then rewrite import strings via `symbols{kind="imports"}` + `edit{qid=..., kinds={"string"}}` + `check{}`:
+### CM19. Move, copy, create, or remove files/dirs and update AST imports
+- Any file or directory move/copy/mkdir/rm: use native cross-platform `mv{"a", "b"}`, `cp{"-r", "a", "b"}`, `mkdir{"-p", "a/b"}`, `rm{"-rf", "a"}` (git-style argv or `{args={...}, dir?, dry?, expect?}`, executed via Zig stdlib under Ymir's sandbox/policy). For tracked git renames that must stage in git index immediately, `git{"mv", old_path, new_path}` also works.
 
 ```lua
-git{"mv", "server/src/old.zig", "server/src/new.zig"} -- or run{cmd={"mv", old_path, new_path}} if untracked/non-git
-local imps = symbols{kind = "imports", path = "server/src", where = {target = {contains = "old.zig"}}}
-if imps.rows[1] then
-  edit{qid = imps.qid, find = "old.zig", with = "new.zig", kinds = {"string"}}
+mkdir{"-p", "server/src/new_dir"}
+mv{"server/src/old.zig", "server/src/new_dir/new.zig"}
+local imps = symbols{kind = "imports", path = "server/src"}:where{target = {contains = "old.zig"}}
+if imps.count > 0 then
+  edit{qid = imps.qid, find = "old.zig", with = "new_dir/new.zig", kinds = {"string"}}
 end
 local touched = imps:uniq("path"):map("path")
-return {moved = "server/src/new.zig", check = check{paths = touched}}
+return {moved = "server/src/new_dir/new.zig", check = check{paths = touched}}
 ```
 
 ### CM20. Check+inspect on fail and batch JSON/JSONL audit

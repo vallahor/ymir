@@ -1808,6 +1808,17 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     const snapshot = facts.progress;
     var prose: []const u8 = if (answer.len != 0) answer else run.result;
     if (run.role == .workflow) {
+        if (run.state == .done and answer.len == 0) {
+            if (db_module.result_get(scheduler.db, progress_alloc, run) catch |err| blk: {
+                std.log.warn(
+                    "subagents: workflow result_get for {s} failed: {t}",
+                    .{ run.id, err },
+                );
+                break :blk null;
+            }) |full_res| {
+                if (full_res.len > 0) prose = full_res;
+            }
+        }
         const steps = workflow_journal.journal_load(
             scheduler.db,
             progress_alloc,
@@ -4854,6 +4865,39 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         },
     }
 
+    if (outcome == .done and outcome.done.len > 0) {
+        const wf_run = scheduler.actor.get(index);
+        const now_ms = @max(scheduler.clock.wall_ms(), wf_run.previous_ended_ms + 1);
+        const full_text = outcome.done;
+        db_module.result_put(scheduler.db, owner, now_ms, full_text) catch |err| {
+            std.log.warn("subagents: workflow result_put for {s} failed: {t}", .{ owner, err });
+        };
+        var body = full_text;
+        if (body.len > db_module.HANDOFF_BODY_BYTES_MAX) {
+            var cut = db_module.HANDOFF_BODY_BYTES_MAX;
+            while (cut > 0 and (body[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+            body = body[0..cut];
+        }
+        const handoff_status: run_module.Report = blk: {
+            if (std.mem.find(u8, full_text, "\"status\":\"blocked\"") != null) {
+                break :blk .blocked;
+            }
+            if (std.mem.find(u8, full_text, "\"ok\":false") != null) {
+                break :blk .issues;
+            }
+            break :blk .pass;
+        };
+        db_module.handoff_put(scheduler.db, .{
+            .run = owner,
+            .status = handoff_status,
+            .summary = run_module.Run.first_line(full_text),
+            .body = body,
+            .created_at = now_ms,
+        }) catch |err| {
+            std.log.warn("subagents: workflow handoff_put for {s} failed: {t}", .{ owner, err });
+        };
+    }
+
     const end: actor_module.TurnEnd = switch (outcome) {
         .done => |text| .{ .done = text },
         .failed => |err_text| .{ .failed = .{ .cause = .other, .@"error" = err_text } },
@@ -4920,13 +4964,38 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
                 if (scheduler.actor.live_children(idx) == 0) {
                     try scheduler.actor.wake(idx, .children_ended, effects);
                 } else if (run.wait_any_child) {
-                    for (scheduler.actor.entries.items) |child_entry| {
-                        const c = &child_entry.run;
-                        if (std.mem.eql(u8, c.parent, run.id) and c.state.terminal()) {
-                            const cid_copy = try scheduler.gpa.dupe(u8, c.id);
-                            defer scheduler.gpa.free(cid_copy);
-                            try scheduler.actor.wake(idx, .{ .subagent_ended = cid_copy }, effects);
-                            break;
+                    if (run.wait_arg.len > 0) {
+                        var it = std.mem.splitScalar(u8, run.wait_arg, ',');
+                        while (it.next()) |cid| {
+                            if (cid.len == 0) continue;
+                            const live = if (scheduler.actor.find(cid)) |other|
+                                scheduler.actor.get(other).state.live()
+                            else
+                                false;
+                            if (!live) {
+                                const cid_copy = try scheduler.gpa.dupe(u8, cid);
+                                defer scheduler.gpa.free(cid_copy);
+                                try scheduler.actor.wake(
+                                    idx,
+                                    .{ .subagent_ended = cid_copy },
+                                    effects,
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        for (scheduler.actor.entries.items) |child_entry| {
+                            const c = &child_entry.run;
+                            if (std.mem.eql(u8, c.parent, run.id) and c.state.terminal()) {
+                                const cid_copy = try scheduler.gpa.dupe(u8, c.id);
+                                defer scheduler.gpa.free(cid_copy);
+                                try scheduler.actor.wake(
+                                    idx,
+                                    .{ .subagent_ended = cid_copy },
+                                    effects,
+                                );
+                                break;
+                            }
                         }
                     }
                 }
@@ -5155,6 +5224,20 @@ pub fn dry_run_workflow(
             .call = DryReplayContext.no_handoff,
             .ctx = &ctx,
             .safe_to_repeat = true,
+        },
+        .{
+            .verb = .msg,
+            .name = "msg",
+            .call = DryReplayContext.no_handoff,
+            .ctx = &ctx,
+            .side_effect_kind = .mail_sent,
+        },
+        .{
+            .verb = .cancel,
+            .name = "cancel",
+            .call = DryReplayContext.no_handoff,
+            .ctx = &ctx,
+            .side_effect_kind = .external_verb,
         },
     };
     var dry = try workflow_runtime.dry_replay(gpa, .{

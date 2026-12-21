@@ -89,7 +89,7 @@ const HEAD_CALLS_POST =
     "with its code, leaks and cache notes. Fields (r.ok, r.passed, r.ran, r.cached, r.failed, " ++
     "r.failures, r.leaks, r.log) are for decisions in the script.\n" ++
     "  Call globals directly";
-pub const HEAD_CALLS = HEAD_CALLS_PRE ++ "edit{}, write{}, " ++ HEAD_CALLS_POST;
+pub const HEAD_CALLS = HEAD_CALLS_PRE ++ "edit{}, write{}, mv{}, cp{}, mkdir{}, rm{}, " ++ HEAD_CALLS_POST;
 /// The call-order clause of the head without the `order` piece.
 pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
     "only when the code uses it.";
@@ -367,6 +367,10 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
             "edit{path=\"src/a.zig\", find=\"old\", with=\"new\", kinds={\"code\"}}",
     },
     .{ "write", "write{path=\"notes.txt\", content=\"text\"}" },
+    .{ "mv", "local r = mv{\"src/old.zig\", \"src/new.zig\"}; text(r.text)" },
+    .{ "cp", "local r = cp{\"-r\", \"src/a\", \"src/b\"}; text(r.text)" },
+    .{ "mkdir", "local r = mkdir{\"-p\", \"tmp/out\"}; text(r.text)" },
+    .{ "rm", "local r = rm{\"-rf\", \"tmp/out\"}; text(r.text)" },
     .{
         "run",
         "local r = run{cmd={\"zig\",\"build\",\"check\"}, timeout=120, expect=\"any\"}; return {exit=r.exit, tail=r.tail}",
@@ -611,6 +615,8 @@ pub const DIRECT_CORE_EDIT =
     "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; seen=true uses plain int lines).\n" ++
     "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags) | " ++
     "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
+    "- mv{\"a\",\"b\"} | cp{\"-r\",\"a\",\"b\"} | mkdir{\"-p\",\"a/b\"} | rm{\"-rf\",\"a\"} " ++
+    "(argv or args={...}, dir?, dry?, expect?) -> {ok,op,paths,count,dry,text,error?} (stdlib under sandbox/policy).\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(argv list; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++
     RUN_LINE ++

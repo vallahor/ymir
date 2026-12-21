@@ -1391,7 +1391,9 @@ fn emit_agent_stage(
     if (stage.timeout_ms) |tms| {
         const wline = try std.fmt.allocPrint(
             gpa,
-            "    local _w = wait{{ runs = {{ _s.run }}, timeout_ms = {d} }}\n",
+            "    local _w = wait{{ runs = {{ _s.run }}, timeout_ms = {d} }}\n" ++
+                "    if _w and _w.timed_out and cancel then " ++
+                "cancel{{ run = _s.run, reason = \"stage timed out\" }} end\n",
             .{tms},
         );
         defer gpa.free(wline);
@@ -1447,7 +1449,9 @@ fn emit_workflow_stage(
     if (stage.timeout_ms) |tms| {
         const wline = try std.fmt.allocPrint(
             gpa,
-            "    local _w = wait{{ runs = {{ _s.run }}, timeout_ms = {d} }}\n",
+            "    local _w = wait{{ runs = {{ _s.run }}, timeout_ms = {d} }}\n" ++
+                "    if _w and _w.timed_out and cancel then " ++
+                "cancel{{ run = _s.run, reason = \"workflow stage timed out\" }} end\n",
             .{tms},
         );
         defer gpa.free(wline);
@@ -1491,7 +1495,7 @@ fn emit_check_stage(
     try out.appendSlice(
         gpa,
         "    local _c = check{ run = _chk_run }\n" ++
-            "    local _txt = (_c and _c.summary) or \"\"\n",
+            "    local _txt = (_c and (_c.summary or _c.error or _c.text)) or \"\"\n",
     );
     try out.appendSlice(gpa, "    _outputs[");
     try append_lua_string(gpa, out, stage.id);
@@ -1555,6 +1559,7 @@ fn emit_parallel_stage(
 ) error{OutOfMemory}!void {
     try out.appendSlice(gpa, "    local _pids = {}\n");
     try out.appendSlice(gpa, "    local _pmeta = {}\n");
+    try out.appendSlice(gpa, "    local _mode_by_run = {}\n");
     for (stage.branches) |br| {
         const br_target = br.target orelse eff_target;
         try out.appendSlice(gpa, "    do\n");
@@ -1606,57 +1611,135 @@ fn emit_parallel_stage(
         try out.appendSlice(gpa, "] = _s.run\n");
         try out.appendSlice(gpa, "      _last_run = _s.run\n");
         try out.appendSlice(gpa, "      _pids[#_pids + 1] = _s.run\n");
-        try out.appendSlice(gpa, "      _pmeta[#_pmeta + 1] = { id = ");
+        const mode_str = if (br.workflow != null) "workflow" else run_ok_mode_for_role(br.role.?);
+        try out.appendSlice(gpa, "      _mode_by_run[_s.run] = ");
+        try append_lua_string(gpa, out, mode_str);
+        try out.appendSlice(gpa, "\n      _pmeta[#_pmeta + 1] = { id = ");
         try append_lua_string(gpa, out, br.id);
         try out.appendSlice(gpa, ", run = _s.run, mode = ");
-        const mode_str = if (br.workflow != null) "workflow" else run_ok_mode_for_role(br.role.?);
         try append_lua_string(gpa, out, mode_str);
         try out.appendSlice(gpa, " }\n    end\n");
     }
-    try out.appendSlice(gpa, "    local _w = wait{ runs = _pids");
+    try out.appendSlice(
+        gpa,
+        "    local _by_id = {}\n" ++
+            "    local _has_ids = false\n" ++
+            "    local _winner = nil\n" ++
+            "    local _timed_out = false\n" ++
+            "    local _pending = {}\n" ++
+            "    local _w = nil\n",
+    );
     if (stage.policy == .any_ok) {
-        try out.appendSlice(gpa, ", mode = \"any\"");
+        if (stage.timeout_ms) |tms| {
+            const init_to = try std.fmt.allocPrint(gpa, "    local _rem_to = {d}\n", .{tms});
+            defer gpa.free(init_to);
+            try out.appendSlice(gpa, init_to);
+        }
+        try out.appendSlice(
+            gpa,
+            "    local _rem = _pids\n" ++
+                "    local _witer = 0\n" ++
+                "    while #_rem > 0 and _witer <= #_pids do\n" ++
+                "      _witer = _witer + 1\n" ++
+                "      _w = wait{ runs = _rem, mode = \"any\"",
+        );
+        if (stage.timeout_ms != null) {
+            try out.appendSlice(gpa, ", timeout_ms = _rem_to");
+        }
+        try out.appendSlice(
+            gpa,
+            " }\n" ++
+                "      if _w and _w.runs then\n" ++
+                "        for _ri = 1, #_w.runs do\n" ++
+                "          local _rr = _w.runs[_ri]\n" ++
+                "          if _rr and _rr.id then\n" ++
+                "            _has_ids = true\n" ++
+                "            _by_id[_rr.id] = _rr\n" ++
+                "            if not _winner and _run_ok(_rr, _mode_by_run[_rr.id]) then\n" ++
+                "              _winner = _rr.id\n" ++
+                "            end\n" ++
+                "          end\n" ++
+                "        end\n" ++
+                "      end\n" ++
+                "      _rem = (_w and _w.pending) or {}\n" ++
+                "      if _w and _w.timed_out then _timed_out = true break end\n" ++
+                "      if _winner then break end\n",
+        );
+        if (stage.timeout_ms != null) {
+            try out.appendSlice(
+                gpa,
+                "      _rem_to = _rem_to - ((_w and _w.elapsed_ms) or 0)\n" ++
+                    "      if _rem_to <= 0 and #_rem > 0 then _timed_out = true break end\n",
+            );
+        }
+        try out.appendSlice(
+            gpa,
+            "    end\n" ++
+                "    _pending = _rem\n",
+        );
+    } else {
+        try out.appendSlice(gpa, "    _w = wait{ runs = _pids");
+        if (stage.timeout_ms) |tms| {
+            const tfrag = try std.fmt.allocPrint(gpa, ", timeout_ms = {d}", .{tms});
+            defer gpa.free(tfrag);
+            try out.appendSlice(gpa, tfrag);
+        }
+        try out.appendSlice(
+            gpa,
+            " }\n" ++
+                "    if _w and _w.runs then\n" ++
+                "      for _ri = 1, #_w.runs do\n" ++
+                "        local _rr = _w.runs[_ri]\n" ++
+                "        if _rr and _rr.id then\n" ++
+                "          _has_ids = true\n" ++
+                "          _by_id[_rr.id] = _rr\n" ++
+                "        end\n" ++
+                "      end\n" ++
+                "    end\n" ++
+                "    _pending = (_w and _w.pending) or {}\n" ++
+                "    _timed_out = (_w and _w.timed_out) or false\n",
+        );
     }
-    if (stage.timeout_ms) |tms| {
-        const tfrag = try std.fmt.allocPrint(gpa, ", timeout_ms = {d}", .{tms});
-        defer gpa.free(tfrag);
-        try out.appendSlice(gpa, tfrag);
-    }
-    try out.appendSlice(gpa, " }\n");
     if (stage.cancel_losers) {
         try out.appendSlice(
             gpa,
-            "    if _w and _w.pending and cancel then\n" ++
-                "      for _pi = 1, #_w.pending do\n" ++
-                "        cancel{ run = _w.pending[_pi], " ++
+            "    if #_pending > 0 and cancel then\n" ++
+                "      for _pi = 1, #_pending do\n" ++
+                "        cancel{ run = _pending[_pi], " ++
                 "reason = \"parallel stage completed\" }\n" ++
+                "      end\n" ++
+                "    end\n",
+        );
+    } else if (stage.timeout_ms != null) {
+        try out.appendSlice(
+            gpa,
+            "    if _timed_out and #_pending > 0 and cancel then\n" ++
+                "      for _pi = 1, #_pending do\n" ++
+                "        cancel{ run = _pending[_pi], " ++
+                "reason = \"parallel stage timed out\" }\n" ++
                 "      end\n" ++
                 "    end\n",
         );
     }
     try out.appendSlice(
         gpa,
-        "    local _by_id = {}\n" ++
-            "    if _w and _w.runs then\n" ++
-            "      for _ri = 1, #_w.runs do\n" ++
-            "        local _rr = _w.runs[_ri]\n" ++
-            "        if _rr and _rr.id then _by_id[_rr.id] = _rr end\n" ++
-            "      end\n" ++
-            "    end\n" ++
-            "    local _all_ok = not (_w and _w.timed_out)\n" ++
+        "    if _winner then _last_run = _winner end\n" ++
+            "    local _all_ok = not _timed_out\n" ++
             "    local _any_ok = false\n" ++
             "    local _parts = {}\n" ++
             "    local _fails = {}\n" ++
             "    local _pres = {}\n" ++
             "    for _i = 1, #_pmeta do\n" ++
             "      local _m = _pmeta[_i]\n" ++
-            "      local _r = _by_id[_m.run] or (_w and _w.runs and _w.runs[_i]) or {}\n" ++
+            "      local _fb = (not _has_ids) and _w and _w.runs and _w.runs[_i]\n" ++
+            "      local _r = _by_id[_m.run] or _fb or {}\n" ++
             "      local _txt = _run_text(_r)\n" ++
             "      _outputs[_m.id] = _txt\n" ++
             "      _pres[_m.id] = _r\n" ++
             "      if _txt ~= \"\" then _parts[#_parts + 1] = _m.id .. \": \" .. _txt end\n" ++
             "      if _run_ok(_r, _m.mode) then\n" ++
             "        _any_ok = true\n" ++
+            "        if not _winner then _last_run = _m.run end\n" ++
             "      else\n" ++
             "        _all_ok = false\n" ++
             "        _fails[#_fails + 1] = _m.id .. \": \" .. " ++

@@ -652,6 +652,7 @@ const PIPELINE_ZON =
     \\                \\end
     \\                \\local prev_out = ""
     \\                \\local stage_runs = {}
+    \\                \\local steps = {}
     \\                \\for i = 1, #list do
     \\                \\  local wf_name = list[i]
     \\                \\  local step_task = args.task or ""
@@ -662,16 +663,21 @@ const PIPELINE_ZON =
     \\                \\  end
     \\                \\  local s = workflow.start{ name = wf_name, args = { task = step_task } }
     \\                \\  stage_runs[wf_name] = s.run
+    \\                \\  ctx.runs[wf_name] = s.run
+    \\                \\  ctx.runs[i .. "_" .. wf_name] = s.run
+    \\                \\  steps[#steps + 1] = { workflow = wf_name, run = s.run }
     \\                \\  local w = wait{ runs = { s.run } }
     \\                \\  local r = (w and w.runs and w.runs[1]) or {}
     \\                \\  local txt = _run_text(r)
     \\                \\  if not _run_ok(r, "workflow") then
     \\                \\    local err = "pipeline stage " .. wf_name .. " failed: " .. txt
-    \\                \\    return { ok = false, error = err, runs = stage_runs }
+    \\                \\    ctx.outputs.steps = json.encode(steps)
+    \\                \\    return { ok = false, error = err, runs = stage_runs, steps = steps }
     \\                \\  end
     \\                \\  prev_out = txt
     \\                \\end
-    \\                \\return { ok = true, summary = prev_out, runs = stage_runs }
+    \\                \\ctx.outputs.steps = json.encode(steps)
+    \\                \\return { ok = true, summary = prev_out, runs = stage_runs, steps = steps }
     \\            ,
     \\            .on_ok = "done",
     \\            .on_fail = "block",

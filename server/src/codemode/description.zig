@@ -280,7 +280,7 @@ fn cuts(cap: Capability) []const Cut {
 pub fn call_tokens(cap: Capability) []const []const u8 {
     return switch (cap) {
         .shell => &.{ "run{", "procs{" },
-        .write => &.{ "edit{", "write{" },
+        .write => &.{ "edit{", "write{", "mv{", "cp{", "mkdir{", "rm{" },
         .http => &.{ "http{", "\"http\"" },
         .git => &.{ "git.", "git{" },
         .subagent => &.{ "subagent.", "workflow." },

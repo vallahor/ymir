@@ -2827,3 +2827,87 @@ test "bash parse: shell hygiene rejects runtime shadow attempts with closed reas
         try testing.expectEqual(@as(?[]const u8, null), parsed.hard_lock);
     }
 }
+
+test "policy fs_write: allows directories and broken symlinks while locking .env and .git" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub_dir");
+    try tmp.dir.createDirPath(testing.io, ".git");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/config", .data = "[core]" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".env", .data = "SECRET=1" });
+    try tmp.dir.symLink(testing.io, "does_not_exist_target", "broken_link", .{});
+
+    const proj = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    var policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"allow\":\"file.write **\"}]}",
+    }, .{ .home = "/h", .project = proj, .workspace = proj });
+    defer policy.deinit();
+    policy.mode = .full;
+    const resolver: Resolver = .{ .io = testing.io };
+    // Existing directory: fs_write allowed (no IS_DIR_REFUSAL); single-file write denied.
+    const dir_args = try std.fmt.allocPrint(a, "{{\"path\":\"{s}/sub_dir\"}}", .{proj});
+    const ok_dir = try check_bound(
+        a,
+        &policy,
+        .{ .tool = "fs_write", .args = dir_args },
+        .main,
+        resolver,
+        .{},
+        false,
+    );
+    try testing.expectEqual(Decision.allow, ok_dir.decision);
+
+    // Broken symlink: fs_write allowed (no UNRESOLVED_LINK_LOCK).
+    const link_args = try std.fmt.allocPrint(a, "{{\"path\":\"{s}/broken_link\"}}", .{proj});
+    const ok_link = try check_bound(
+        a,
+        &policy,
+        .{ .tool = "fs_write", .args = link_args },
+        .main,
+        resolver,
+        .{},
+        false,
+    );
+    try testing.expectEqual(Decision.allow, ok_link.decision);
+
+    // .env and .git/config remain hard-locked even for fs_write!
+    const env_args = try std.fmt.allocPrint(a, "{{\"path\":\"{s}/.env\"}}", .{proj});
+    const deny_env = try check_bound(
+        a,
+        &policy,
+        .{ .tool = "fs_write", .args = env_args },
+        .main,
+        resolver,
+        .{},
+        false,
+    );
+    try testing.expectEqual(Decision.deny, deny_env.decision);
+
+    const git_args = try std.fmt.allocPrint(a, "{{\"path\":\"{s}/.git/config\"}}", .{proj});
+    const deny_git = try check_bound(
+        a,
+        &policy,
+        .{ .tool = "fs_write", .args = git_args },
+        .main,
+        resolver,
+        .{},
+        false,
+    );
+    try testing.expectEqual(Decision.deny, deny_git.decision);
+
+    // Read-only mode denies fs_write cleanly.
+    policy.mode = .read_only;
+    const deny_ro = try check(
+        a,
+        &policy,
+        .{ .tool = "fs_write", .args = dir_args },
+        .main,
+        resolver,
+        .{},
+    );
+    try testing.expectEqual(Decision.deny, deny_ro.decision);
+}

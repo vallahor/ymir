@@ -30,6 +30,7 @@ const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../subagent/red_green.zig");
 const git_ops = @import("../git/ops.zig");
 const subagent_query = @import("../subagent/query.zig");
+const fs_ops = @import("fs_ops.zig");
 const os_tag = @import("builtin").os.tag;
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -856,10 +857,14 @@ pub fn setup(
         try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "catalog", wf_cat);
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, "workflow", value.table_value(wf_tbl));
     }
-    // The file facts helpers: globals with the helpers' context, outside the Helper set.
+    // Native file facts and cross-platform filesystem helpers: globals with helpers context.
     const facts = [_]struct { []const u8, value.Builtin }{
         .{ "stat", lua_stat },
         .{ "disk_free", lua_disk_free },
+        .{ "mv", lua_mv },
+        .{ "cp", lua_cp },
+        .{ "mkdir", lua_mkdir },
+        .{ "rm", lua_rm },
     };
     for (facts) |entry| {
         const f = try lib.builtin(ev, entry[0], entry[1]);
@@ -7655,6 +7660,26 @@ fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const line = try ev.arena.print("{s}: {s}, {d} bytes", .{ raw, kind, info.size });
     try put_text(ev, out, "text", line);
     return lib.ret1(ev, text_result(ev, out));
+}
+
+fn lua_mv(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_ops.run_lua(ev, .mv, args, c.root, c.home_env, c.io);
+}
+
+fn lua_cp(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_ops.run_lua(ev, .cp, args, c.root, c.home_env, c.io);
+}
+
+fn lua_mkdir(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_ops.run_lua(ev, .mkdir, args, c.root, c.home_env, c.io);
+}
+
+fn lua_rm(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c = context_of(ev, f);
+    return fs_ops.run_lua(ev, .rm, args, c.root, c.home_env, c.io);
 }
 
 /// The path `stat` looks at for `raw` after the read check gave `checked` (which follows links):
