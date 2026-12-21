@@ -1370,7 +1370,7 @@ test "session panel keep: main stays at tail after subagent or session switch" {
     try T.expect(std.mem.find(u8, t.recorded(), "Main message 89") != null);
 }
 
-test "session panel keep: returning from another session reveals New since divider" {
+test "session panel keep: returning stays at the end and marks the new rows" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1417,7 +1417,7 @@ test "session panel keep: returning from another session reveals New since divid
     });
     _ = try t.settle(ctx, &app);
 
-    // Return to alpha: the New since divider must be scrolled into view, not buried above the tail.
+    // Return to alpha: the view stays at the end; the divider waits above the first new row.
     try app.switch_session("alpha", .existing);
     try app.timeline.load(alloc, .{
         .snapshot_seq = 2,
@@ -1425,7 +1425,11 @@ test "session panel keep: returning from another session reveals New since divid
         .items = try make_chat_items(alloc, 0, 65),
     });
     _ = try t.settle(ctx, &app);
-    try T.expect(app.view.unseen_at != null);
+    try T.expectEqual(6, app.view.unseen_at);
+    try T.expect(!app.view.away);
+    try T.expect(std.mem.find(u8, t.recorded(), "Main message 64") != null);
+    app.view.rail_go = 5;
+    _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "New since") != null);
 }
 
@@ -1890,7 +1894,6 @@ test "session panel keep: leaving marks rows seen and same-session switch keeps 
     // Click Scroll to end, then leave and come back: must stay at tail, never jump back to row 5.
     app.view.follow_requested = true;
     app.view.unseen_at = null;
-    app.view.unseen_reveal = false;
     _ = try t.settle(ctx, &app);
     try T.expect(app.view.scroll_anchor.follow_tail);
 
@@ -1929,4 +1932,57 @@ test "session panel keep: leaving marks rows seen and same-session switch keeps 
     try T.expect(!app.view.away);
     try T.expect(app.view.scroll_anchor.follow_tail);
     try T.expect(std.mem.find(u8, t.recorded(), "Main message 64") != null);
+}
+test "session panel keep: a reload without the kept rows shows the end, not the top" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "alpha", .status = .idle },
+        .{ .id = "beta", .status = .idle },
+    });
+    try app.set_current("alpha");
+    const Visit = struct { first: u32, unseen_at: ?usize, last: []const u8 };
+    const visits = [_]Visit{
+        .{ .first = 0, .unseen_at = null, .last = "Main message 59" },
+        // The window moved by 55 rows: the first unseen message is 60, at row 5.
+        .{ .first = 55, .unseen_at = 6, .last = "Main message 114" },
+        // The last seen message left the window.
+        .{ .first = 200, .unseen_at = null, .last = "Main message 259" },
+        // The kept row of a view in the middle left the window.
+        .{ .first = 400, .unseen_at = null, .last = "Main message 459" },
+    };
+    for (visits, 0..) |visit, index| {
+        const seq: i64 = @intCast(index + 1);
+        if (index > 0) try app.switch_session("alpha", .existing);
+        try app.timeline.load(alloc, .{
+            .snapshot_seq = seq,
+            .session = .{ .id = "alpha", .status = .idle, .last_seq = seq },
+            .items = try make_chat_items(alloc, visit.first, 60),
+        });
+        _ = try t.settle(ctx, &app);
+        try T.expectEqual(visit.unseen_at, app.view.unseen_at);
+        try T.expect(std.mem.find(u8, t.recorded(), visit.last) != null);
+        try T.expect(!app.view.away);
+        if (visit.first == 200) {
+            app.view.away = true;
+            app.view.last_first /= 2;
+            app.view.restore_top = true;
+            _ = try t.settle(ctx, &app);
+            try T.expect(app.view.away);
+        }
+        try app.switch_session("beta", .existing);
+        try app.timeline.load(alloc, .{
+            .snapshot_seq = 1,
+            .session = .{ .id = "beta", .status = .idle, .last_seq = 1 },
+            .items = try make_chat_items(alloc, 900, 1),
+        });
+        _ = try t.settle(ctx, &app);
+    }
 }

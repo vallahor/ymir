@@ -389,6 +389,8 @@ pub const Window = struct {
     end: u32,
     /// The sideways wheel over the list in this frame, in wheel units, positive to the right.
     sideways: f32 = 0,
+    /// Rows that the user asked to move in this frame before clamping, negative to the top.
+    moved_rows: i64 = 0,
     vbar: VerticalBar = .{},
 };
 
@@ -421,7 +423,8 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         bounds.last_first
     else
         count -| options.rows;
-    var moved: i64 = @min(scroll.offset, max_offset);
+    const start: i64 = @min(scroll.offset, max_offset);
+    var moved: i64 = start;
     const changed = options.reveal != scroll.revealed or options.rows != scroll.rows;
     if (options.force_reveal or changed) scroll.wheeled = false;
     scroll.revealed = options.reveal;
@@ -538,6 +541,7 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .first = scroll.offset,
         .end = @min(count, scroll.offset + options.rows),
         .sideways = sideways,
+        .moved_rows = moved - start,
         .vbar = if (has_vbar) vbar_state else .{},
     };
 }

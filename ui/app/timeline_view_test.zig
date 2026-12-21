@@ -2196,6 +2196,29 @@ test "timeline follow: pointer cursor at bottom and downward wheel keep followin
     try testing.expect(!try shows(&f, "Scroll to end"));
 }
 
+test "timeline follow: a small wheel step up leaves the end and a step down follows it again" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    const end_y = (try label_box(&try f.frame(), "Streamed paragraph 40.")).y;
+    const point = try Testing.center_of(f.ctx, "timeline");
+    try wheel_at(&f, point, -1);
+    const up_y = (try label_box(&try f.frame(), "Streamed paragraph 40.")).y;
+    try testing.expect(up_y > end_y);
+    try testing.expect(f.view.away);
+    // The next frames do not pull the view back to the end.
+    for (0..3) |_| {
+        const box = try label_box(&try f.frame(), "Streamed paragraph 40.");
+        try testing.expectEqual(up_y, box.y);
+    }
+    try wheel_at(&f, point, 1);
+    try testing.expectEqual(end_y, (try label_box(&try f.frame(), "Streamed paragraph 40.")).y);
+    try testing.expect(!f.view.away);
+}
+
 // reference: src/gui/app_center.odin:343-348 (a new composer height draws the frame again with the
 // timeline pinned to its end)
 test "timeline follow: the end stays at the bottom while the composer grows and shrinks" {
@@ -7690,7 +7713,7 @@ test "timeline scroll: mid-history anchor survives tail shift and evicts cleanly
     try testing.expectEqual(anchor_id, f.view.scroll_anchor.item_id);
     try testing.expectEqual(anchor_offset, f.view.scroll_anchor.line_offset);
 
-    // Negative case: if anchored item fell off the top of the `.auto` tail, clamp cleanly to row 0.
+    // The anchored item fell off the top of the `.auto` tail: show the end and follow it.
     saved.exchange(&f.view);
     f.view.reset();
     saved.exchange(&f.view);
@@ -7699,7 +7722,9 @@ test "timeline scroll: mid-history anchor survives tail shift and evicts cleanly
     try f.load(try make_msgs(arena, old_top_row + 5, 60));
     _ = try f.frame();
     _ = try f.frame();
-    try testing.expectEqual(@as(u32, 0), f.view.last_first);
+    try testing.expect(!f.view.away);
+    try testing.expect(f.view.scroll_anchor.follow_tail);
+    try testing.expect(f.view.last_first > 0);
 }
 
 test "timeline vbar: scrollbar clears messages, code blocks, and output across column widths" {

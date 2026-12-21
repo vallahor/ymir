@@ -575,6 +575,8 @@ pub const Choices = struct {
     shown: bool = false,
     has_vbar: bool = false,
     away: bool = false,
+    /// The user scrolled up from the end: the view stays put, also less than `FOLLOW_NEAR` away.
+    released: bool = false,
     last_first: u32 = 0,
     scroll_anchor: ScrollAnchor = .{},
     cursor: ?u32 = null,
@@ -909,6 +911,8 @@ pub const View = struct {
     run_len: u32 = 0,
     /// The user scrolled the list away from its end: a new last line does not pull the view.
     away: bool = false,
+    /// The user scrolled up from the end: the view stays put, also less than `FOLLOW_NEAR` away.
+    released: bool = false,
     /// The rows of the last frame: a new user message follows the end.
     rows_seen: u32 = 0,
     last_list: titan.Id = .none,
@@ -1000,7 +1004,8 @@ pub const View = struct {
     /// 1-based unseen divider row index (`timeline_layout.should_draw_unseen`).
     unseen_at: ?usize = null,
     unseen_since_s: i64 = 0,
-    unseen_reveal: bool = false,
+    /// The view was at the divider or above it since the divider was set.
+    unseen_reached: bool = false,
     loaded_seen_checked: bool = false,
     /// The minimap rail at the left of the column (`timeline_rail.zig`).
     rail: timeline_rail.Rail = .{},
@@ -1040,7 +1045,8 @@ pub const View = struct {
     pub const SessionSeen = struct {
         id: [96]u8 = undefined,
         id_len: u8 = 0,
-        rows: u32 = 0,
+        /// `row_open_key` of the last row seen: a reload can move the window, so an index is stale.
+        last_row: u64 = 0,
         at_s: i64 = 0,
         last_use: u64 = 0,
 
@@ -1458,13 +1464,13 @@ pub const View = struct {
     ) Allocator.Error!void {
         const ts = latest_timestamp_s(timeline, rows_now);
         if (view.find_session_seen(sid)) |entry| {
-            entry.rows = rows_now;
+            entry.last_row = last_row_key(timeline, rows_now);
             if (ts > 0) entry.at_s = ts;
             entry.last_use = view.next_cache_tick();
             return;
         }
         var item: SessionSeen = .{
-            .rows = rows_now,
+            .last_row = last_row_key(timeline, rows_now),
             .at_s = ts,
             .last_use = view.next_cache_tick(),
         };
@@ -1509,10 +1515,12 @@ pub const View = struct {
             if (rows_now == 0) return;
             view.loaded_seen_checked = true;
             if (view.find_session_seen(sid)) |prev| {
-                if (rows_now > prev.rows) {
-                    view.unseen_at = @as(usize, prev.rows) + 1;
+                if (view.first_row_after(timeline, prev.last_row)) |row| {
+                    view.unseen_at = @as(usize, row) + 1;
                     view.unseen_since_s = prev.at_s;
-                    view.unseen_reveal = true;
+                    view.unseen_reached = false;
+                    // The rows that came while away are not a prompt sent from this view.
+                    view.rows_seen = rows_now;
                     return;
                 }
             }
@@ -1582,6 +1590,7 @@ pub const View = struct {
         view.cursor_id = 0;
         view.cursor_pointed = false;
         view.last_first = 0;
+        view.released = false;
         view.scroll_anchor = .{};
         view.restore_top = false;
         view.restore_anchor = false;
@@ -1621,7 +1630,6 @@ pub const View = struct {
         view.open_image_len = 0;
         view.unseen_at = null;
         view.unseen_since_s = 0;
-        view.unseen_reveal = false;
         view.loaded_seen_checked = false;
         view.open_subagent_index = null;
         view.retry_row = null;
@@ -1800,6 +1808,34 @@ pub const View = struct {
         for (0..count) |i| {
             const row: u32 = @intCast(i);
             if (row_open_key(timeline.row(row)) == item_id) return row;
+        }
+        return null;
+    }
+
+    /// True when the view goes below the divider after it reached it: the new rows are read.
+    fn moved_past_unseen(view: *View, first: u32, divider: u32) bool {
+        if (first <= divider) {
+            view.unseen_reached = true;
+            return false;
+        }
+        return view.unseen_reached;
+    }
+
+    fn last_row_key(timeline: *const Timeline, count: u32) u64 {
+        var row = count;
+        while (row > 0) {
+            row -= 1;
+            const row_key = row_open_key(timeline.row(row));
+            if (row_key != 0) return row_key;
+        }
+        return 0;
+    }
+
+    /// The first row with an id after the row `item_id`; null when that row is not loaded.
+    fn first_row_after(view: *const View, timeline: *const Timeline, item_id: u64) ?u32 {
+        const seen = view.find_row_by_id(timeline, item_id) orelse return null;
+        for (seen + 1..timeline.row_count()) |row| {
+            if (row_open_key(timeline.row(@intCast(row))) != 0) return @intCast(row);
         }
         return null;
     }
@@ -2395,7 +2431,6 @@ pub const View = struct {
                 // As the Scroll to end pill: away from the end, the list moves only on a request.
                 view.cursor = null;
                 view.unseen_at = null;
-                view.unseen_reveal = false;
                 view.follow_requested = true;
             },
             .copy => view.copy_pending = view.cursor != null,
@@ -5942,14 +5977,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (options.session) |sid| {
         if (sid.len > 0) try view.track_session_unseen(gpa, timeline, sid, rows_now);
     }
-    if (!view.restore_top and !view.unseen_reveal and rows_now > view.rows_seen) {
+    if (!view.restore_top and rows_now > view.rows_seen) {
         // A sent prompt shows: the view goes to the end and follows it again.
         for (view.rows_seen..rows_now) |index| {
             const r = timeline.row(@intCast(index));
             if (r.kind != .user_message or r.automatic) continue;
             view.cursor = null;
             view.unseen_at = null;
-            view.unseen_reveal = false;
             if (options.session) |sid| {
                 if (sid.len > 0) try view.record_session_seen(gpa, timeline, sid, rows_now);
             }
@@ -5958,6 +5992,16 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     if (!view.restore_top or rows_now != 0) view.rows_seen = rows_now;
+    if (view.restore_top and view.restore_anchor and rows_now != 0 and
+        view.scroll_anchor.item_id != 0 and
+        view.find_row_by_id(timeline, view.scroll_anchor.item_id) == null)
+    {
+        // The reload left the kept row out: show the end, not the top of the loaded window.
+        view.cursor = null;
+        view.restore_top = false;
+        view.restore_anchor = false;
+        view.follow_requested = true;
+    }
     if (view.follow_requested) view.away = false;
     if (view.pulse) |p| {
         if (ctx.now_ms -| p.started_ms >= View.PULSE_MS) view.pulse = null;
@@ -6006,10 +6050,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             target_row = anc.row;
         } else if (view.rail_go) |r_row| {
             target_row = @min(r_row, rows_now - 1);
-        } else if (view.unseen_reveal and !view.restore_top and
-            view.unseen_at != null and view.unseen_at.? > 0)
-        {
-            target_row = @min(@as(u32, @intCast(view.unseen_at.? - 1)), rows_now - 1);
         } else if (find_row) |f_row| {
             target_row = @min(f_row, rows_now - 1);
         } else if (view.goto_pending) |g| {
@@ -6157,25 +6197,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         break :blk null;
     } else null;
-    const unseen_line: ?u32 = if (view.unseen_reveal) blk: {
-        if (!vbar_changed) view.unseen_reveal = false;
-        if (view.restore_top) break :blk null;
-        if (view.unseen_at) |unseen_idx| {
-            const u_row = unseen_idx - 1;
-            if (u_row < view.line_starts.items.len) {
-                view.away = true;
-                view.follow_requested = false;
-                break :blk @min(view.line_starts.items[u_row], count - 1);
-            }
-        }
-        break :blk null;
-    } else null;
     // A loading subagent can draw an empty frame before its snapshot arrives.
     const kept_top: ?u32 = if (view.restore_top and rows_now != 0)
         view.resolve_restore_top(timeline, count)
     else
         null;
-    const unseen_jump = kept_top orelse unseen_line orelse rail_jump;
+    const top_jump = kept_top orelse rail_jump;
     const resize_top: ?u32 = if (pre_resize) |anc| blk: {
         if (anc.row >= view.rows.items.len or anc.row + 1 >= view.line_starts.items.len) {
             break :blk null;
@@ -6188,7 +6215,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             0;
         break :blk @min(new_start + new_rel, count - 1);
     } else null;
-    const force = (finding and view.find.go) or goto_force or unseen_jump != null or
+    const force = (finding and view.find.go) or goto_force or top_jump != null or
         resize_top != null;
     const find_target: ?u32 = if (finding and view.find.go and !vbar_changed)
         view.find.reveal(view, ctx, timeline)
@@ -6203,6 +6230,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // Own the outer scrollbar id in ctx.ids so capture survives across multi-frame drags.
     const vbar_id = try ctx.make_id(@src(), scroll_key);
     var vbar_dragged = false;
+    var vbar_rows: i64 = 0;
     if (!cells and last_first > 0 and view.last_list != .none) {
         if (ctx.box_of(outer)) |area_box| {
             if (ctx.box_of(view.last_list)) |list_box| {
@@ -6231,11 +6259,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         drag_box,
                         &vbar,
                     )) {
+                        const drag_from: i64 = bookmark.state.offset;
                         bookmark.state.offset = @intCast(std.math.clamp(
                             @as(i64, @intFromFloat(@round(vbar.offset))),
                             0,
                             last_first,
                         ));
+                        vbar_rows = @as(i64, bookmark.state.offset) - drag_from;
                         bookmark.state.wheeled = true;
                         bookmark.state.remainder = 0;
                         try bookmark.restore(ctx, view.last_list);
@@ -6249,7 +6279,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const reveal = if (vbar_dragged)
         null
-    else if (unseen_jump) |u_line|
+    else if (top_jump) |u_line|
         u_line
     else if (rail_tail)
         count - 1
@@ -6314,7 +6344,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .initial_offset = fallback_offset,
             .measured = if (!measured_rows) null else .{
                 .last_first = last_first,
-                .reveal_first = if (unseen_jump) |u_line|
+                .reveal_first = if (top_jump) |u_line|
                     u_line
                 else if (rail_tail or view.follow_requested)
                     last_first
@@ -6331,8 +6361,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     };
     const pinned_to_tail = view.follow_requested or
         (!view.away and !finding and (view.cursor == null or view.cursor_pointed) and
-            !vbar_dragged and unseen_jump == null and find_top == null and
+            !vbar_dragged and top_jump == null and find_top == null and
             resize_top == null and window.first >= last_first);
+    // Only a move up releases the end; a move down near it, or reaching it, follows it again.
+    const user_rows = if (vbar_dragged) vbar_rows else window.moved_rows;
+    if (pinned_to_tail or window.first >= last_first or user_rows > 0) {
+        view.released = false;
+    } else if (user_rows < 0) view.released = true;
     // Lay out the newly visible rows (plus overscan) immediately while keeping `window.first` on
     // its row, then reclamp to the updated scroll end so shrinking rows leave no blank band.
     if (window.first < message_count) {
@@ -6592,7 +6627,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (view.unseen_at) |unseen_idx| {
         const u_row = unseen_idx - 1;
         if (!vbar_changed and u_row < view.line_starts.items.len and
-            window.first > view.line_starts.items[u_row])
+            view.moved_past_unseen(window.first, view.line_starts.items[u_row]))
         {
             view.unseen_at = null;
             if (options.session) |sid| {
@@ -6611,8 +6646,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (!vbar_changed and (view.cursor == null or view.cursor_pointed) and
         !(view.restore_top and rows_now == 0))
     {
-        view.away = !at_tail;
-        if (at_tail and !vbar_dragged and !finding) {
+        view.away = !at_tail or view.released;
+        if (!view.away and !vbar_dragged and !finding) {
             if (try titan.scroll.ScrollBookmark.save_if_present(ctx, window.id)) |saved| {
                 if (saved.state.wheeled) {
                     var bookmark = saved;
@@ -7286,7 +7321,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (try scroll_to_end(view, ctx, options.queued)) {
             view.cursor = null;
             view.unseen_at = null;
-            view.unseen_reveal = false;
             if (options.session) |sid| {
                 if (sid.len > 0) try view.record_session_seen(gpa, timeline, sid, rows_now);
             }
