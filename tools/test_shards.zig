@@ -279,6 +279,14 @@ fn stage_inputs(arena: Allocator, io: Io, project: []const u8) !void {
         "server/src/codemode/testdata/match_corpus.stock-5.4.8.expected",
         "server/src/codemode/testdata/registry_pilot.lua",
         "server/src/codemode/testdata/registry_pilot.expected",
+        "examples/workflows/simple.lua",
+        "examples/workflows/review_loop.lua",
+        "examples/workflows/parallel_lanes.lua",
+        ".ymir/workflows/code_review.lua",
+        ".ymir/workflows/fanout_impl.lua",
+        ".ymir/workflows/zig_lane.zon",
+        ".ymir/workflows/pr_review.zon",
+        ".ymir/workflows/ralph_loop.zon",
     }) |path| try Io.Dir.cwd().copyFile(path, dest, path, io, .{ .make_path = true });
     // Zig 0.18 Options.addOptionPath emits relative `.zig-cache/o/<hash>/...` paths for fixture
     // binaries. Link the checkout's read-only `.zig-cache/o` directory so tests running in the
