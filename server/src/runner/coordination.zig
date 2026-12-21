@@ -3384,6 +3384,14 @@ fn write_cell_value_json(w: *std.Io.Writer, cell: file_query.CellValue) Allocato
             }
         },
         .boolean => |b| w.writeAll(if (b) "true" else "false") catch return error.OutOfMemory,
+        .list => |items| {
+            w.writeByte('[') catch return error.OutOfMemory;
+            for (items, 0..) |item, i| {
+                if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+                try write_cell_value_json(w, item);
+            }
+            w.writeByte(']') catch return error.OutOfMemory;
+        },
     }
 }
 

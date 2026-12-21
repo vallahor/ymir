@@ -343,6 +343,54 @@ const ORM_CASES = [_]OrmCase{
         \\return p1:concat(p2):concat(p3):sort_by{"pri","-mtime"}:take(20):select{"path","pri","mtime"}
         ,
     },
+    .{
+        .name = "s0426_t1_ymui_full",
+        .script =
+        \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
+        \\local calls = symbols{kind="calls", glob="!*_test.zig"}:where{in_test=false}
+        \\local imports = symbols{kind="imports", glob="!*_test.zig"}
+        \\local def_info = defs:agg("name", {def_count="count", def_paths="collect_distinct(path)", def_enclosing="collect_distinct(enclosing)"})
+        \\local top_ymui_resolved = calls:where{resolved_callee={icontains="ymui"}}:agg("resolved_callee", {
+        \\  calls="count",
+        \\  files="count_distinct(path)",
+        \\  ext_calls="count_if(!path:starts_with('ui/ymui/'))",
+        \\  int_calls="count_if(path:starts_with('ui/ymui/'))",
+        \\  leaf="first(leaf)"
+        \\}, "-calls"):take(30):left_join(def_info, "leaf", "name")
+        \\local top_leaf_all = calls:semi_join(defs, "leaf", "name"):agg({"resolved_callee","leaf"}, {
+        \\  calls="count",
+        \\  files="count_distinct(path)",
+        \\  ext_calls="count_if(!path:starts_with('ui/ymui/'))",
+        \\  int_calls="count_if(path:starts_with('ui/ymui/'))"
+        \\}, "-calls"):take(30):left_join(def_info, "leaf", "name")
+        \\local ymui_imp = imports:where_any{{target={icontains="ymui"}}, {resolved_path={prefix="ui/ymui/"}}}:agg("target", {n="count", aliases="collect_distinct(alias)", resolved="collect_distinct(resolved_path)"}, "-n"):take(20)
+        \\return {
+        \\  defs_total = defs:count(),
+        \\  unique_def_names = def_info:count(),
+        \\  top_ymui_resolved = top_ymui_resolved,
+        \\  top_leaf_all = top_leaf_all,
+        \\  ymui_imports_n = #ymui_imp
+        \\}
+        ,
+    },
+    .{
+        .name = "s0426_t1_exact_collect",
+        .script =
+        \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
+        \\local calls = symbols{kind="calls", glob="!*_test.zig"}:where{in_test=false}
+        \\local imports = symbols{kind="imports", glob="!*_test.zig"}
+        \\local def_info = defs:agg("name", {def_count="count", def_paths="collect_distinct(path)", def_enclosing="collect_distinct(enclosing)"})
+        \\local top_leaf_all = calls:semi_join(defs, "leaf", "name"):agg("leaf", {
+        \\  calls="count",
+        \\  files="count_distinct(path)",
+        \\  ext_calls="count_if(!path:starts_with('ui/ymui/'))",
+        \\  int_calls="count_if(path:starts_with('ui/ymui/'))",
+        \\  spellings="collect_distinct(resolved_callee)"
+        \\}, "-calls"):take(10):left_join(def_info, "leaf", "name")
+        \\local ymui_imp = imports:where_any{{target={icontains="ymui"}}, {resolved_path={prefix="ui/ymui/"}}}:agg("target", {n="count", aliases="collect_distinct(alias)"}, "-n"):take(20)
+        \\return { top_n = #top_leaf_all, ymui_imp_n = #ymui_imp }
+        ,
+    },
 };
 
 const EmptyCatalog = struct {
@@ -462,12 +510,19 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
             warm_sum += elapsed_ms(io, tw);
         }
         const warm = if (reps > 0) warm_sum / @as(f64, @floatFromInt(reps)) else cold;
+        const partial = std.mem.find(u8, r0.text, "partial scan:") != null or
+            std.mem.find(u8, r0.text, "truncated input:") != null;
         try out.print("{s:<24} {d:>9.2} {d:>9.2} {d:>7} {d:>8} {s:>7}\n", .{
-            c.name, cold, warm, cold_calls, r0.text.len, if (failed) "FAIL" else "ok",
+            c.name,
+            cold,
+            warm,
+            cold_calls,
+            r0.text.len,
+            if (failed) "FAIL" else if (partial) "PARTIAL" else "ok",
         });
-        if (r0.failed) {
+        if (r0.failed or partial) {
             const clip = r0.text[0..@min(r0.text.len, 600)];
-            try out.print("  ERR: {s}\n", .{clip});
+            try out.print("  DIAG: {s}\n", .{clip});
         }
     }
 }

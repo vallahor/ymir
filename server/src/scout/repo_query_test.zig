@@ -3649,3 +3649,37 @@ test "repo_query: files dir column and numeric count_if comparisons" {
     }
     try std.testing.expect(found_root);
 }
+
+test "repo_query collect, collect_distinct, and where.any with agg" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "pkg/a.zig", "pub fn foo() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "pkg/b.zig", "pub fn bar() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "pkg/sub/c.zig", "pub fn baz() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "other/d.zig", "pub fn qux() void {}\n");
+
+    const r = try run_repo_query(
+        &fx.scout,
+        a,
+        \\{"from":"files","where":{"any":[{"dir":"pkg"},{"dir":"pkg/sub"}]},"group":"dir","agg":{"n":"count","names":"collect_distinct(name)","exts":"collect(ext)"},"order":"dir"}
+    ,
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, a, r.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("pkg", rows[0].object.get("dir").?.string);
+    try std.testing.expectEqual(@as(i64, 2), rows[0].object.get("n").?.integer);
+    const names0 = rows[0].object.get("names").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), names0.len);
+    const exts0 = rows[0].object.get("exts").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), exts0.len);
+    try std.testing.expectEqualStrings("zig", exts0[0].string);
+    try std.testing.expectEqualStrings("pkg/sub", rows[1].object.get("dir").?.string);
+}

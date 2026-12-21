@@ -2310,7 +2310,7 @@ fn join_matches(row: Row, source_path: []const u8, join: PathJoin) bool {
     while (it.next()) |entry| {
         const text = switch (entry.value_ptr.*) {
             .string => |s| s,
-            .null, .int, .float, .boolean => continue,
+            .null, .int, .float, .boolean, .list => continue,
         };
         switch (join.match) {
             .mentions => if (std.mem.find(u8, text, source_path) != null) return true,
@@ -2333,7 +2333,7 @@ fn join_path_of(row: Row, root: []const u8) ?[]const u8 {
         if (std.meta.stringToEnum(JoinPathColumn, entry.key_ptr.*) == null) continue;
         const text = switch (entry.value_ptr.*) {
             .string => |s| s,
-            .null, .int, .float, .boolean => continue,
+            .null, .int, .float, .boolean, .list => continue,
         };
         const path = relative_join_path(text, root);
         if (path.len > 0) return path;
@@ -3324,6 +3324,11 @@ fn write_toon_row(
                 },
                 .string => |s| {
                     const clipped = try clip_body_text(arena, s, body_bytes_max);
+                    model_text.cell(w, clipped) catch return error.OutOfMemory;
+                },
+                .list => {
+                    const txt = try cell.format_text(arena);
+                    const clipped = try clip_body_text(arena, txt, body_bytes_max);
                     model_text.cell(w, clipped) catch return error.OutOfMemory;
                 },
             }

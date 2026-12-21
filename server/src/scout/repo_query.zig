@@ -81,6 +81,8 @@ pub const AggOp = enum {
     min,
     max,
     first,
+    collect,
+    collect_distinct,
 
     pub const ALL_NAMES: []const []const u8 = enum_names(AggOp);
 };
@@ -171,6 +173,7 @@ pub const CellValue = union(enum) {
     int: i64,
     float: f64,
     boolean: bool,
+    list: []const CellValue,
 
     pub fn as_number(self: CellValue) ?f64 {
         return switch (self) {
@@ -194,6 +197,14 @@ pub const CellValue = union(enum) {
             else
                 "null",
             .boolean => |b| if (b) "true" else "false",
+            .list => |items| blk: {
+                var buf: std.ArrayList(u8) = .empty;
+                for (items, 0..) |item, i| {
+                    if (i > 0) try buf.appendSlice(arena, ", ");
+                    try buf.appendSlice(arena, try item.format_text(arena));
+                }
+                break :blk buf.items;
+            },
         };
     }
 };
@@ -3142,6 +3153,12 @@ const StreamDistinct = struct {
             },
             .boolean => |b| try buf.appendSlice(arena, if (b) "b1|" else "b0|"),
             .null => try buf.appendSlice(arena, "n|"),
+            .list => |items| {
+                const hdr = std.fmt.bufPrint(&num_buf, "l{d}:", .{items.len}) catch "l0:";
+                try buf.appendSlice(arena, hdr);
+                for (items) |it| try encode_cell_into(buf, arena, it);
+                try buf.append(arena, '|');
+            },
         }
     }
 
@@ -3221,6 +3238,10 @@ const StreamDistinct = struct {
                         }
                         @memcpy(stack_buf[pos .. pos + 2], "n|");
                         pos += 2;
+                    },
+                    .list => {
+                        fit = false;
+                        break;
                     },
                 }
             }
@@ -6417,6 +6438,7 @@ fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
         .null => false,
         .boolean => |b| b,
         .int, .float, .string => true,
+        .list => |items| items.len > 0,
     };
     return switch (pred) {
         .truthy => truthy,
@@ -6848,6 +6870,32 @@ fn compute_agg(
             }
             return .null;
         },
+        .collect => {
+            var items: std.ArrayList(CellValue) = .empty;
+            for (members) |m| {
+                const c = row_cell(m, spec.field);
+                if (c == .null) continue;
+                try items.append(arena, c);
+            }
+            return .{ .list = items.items };
+        },
+        .collect_distinct => {
+            var items: std.ArrayList(CellValue) = .empty;
+            var seen: std.hash_map.String(void) = .empty;
+            var key_buf: std.ArrayList(u8) = .empty;
+            for (members) |m| {
+                const c = row_cell(m, spec.field);
+                if (c == .null) continue;
+                key_buf.clearRetainingCapacity();
+                try StreamDistinct.encode_cell_into(&key_buf, arena, c);
+                const gop = try seen.getOrPut(arena, key_buf.items);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try arena.dupe(u8, key_buf.items);
+                    try items.append(arena, c);
+                }
+            }
+            return .{ .list = items.items };
+        },
     }
 }
 
@@ -6858,6 +6906,7 @@ fn cell_rank(c: CellValue) u8 {
         .int => 2,
         .float => |f| if (std.math.isFinite(f)) 2 else 0,
         .string => 3,
+        .list => 4,
     };
 }
 
@@ -6884,6 +6933,14 @@ pub fn compare_cells(a: CellValue, b: CellValue) std.math.Order {
             break :blk std.math.order(an, bn);
         },
         3 => std.mem.order(u8, a.string, b.string),
+        4 => blk: {
+            const n = @min(a.list.len, b.list.len);
+            for (0..n) |i| {
+                const ord = compare_cells(a.list[i], b.list[i]);
+                if (ord != .eq) break :blk ord;
+            }
+            break :blk std.math.order(a.list.len, b.list.len);
+        },
         else => unreachable,
     };
 }
@@ -7627,6 +7684,20 @@ fn load_handle_rows(
                 .integer => |i| .{ .int = i },
                 .float => |f| if (std.math.isFinite(f)) .{ .float = f } else .null,
                 .string => |s| .{ .string = s },
+                .array => |arr| blk: {
+                    const list = try arena.alloc(CellValue, arr.items.len);
+                    for (arr.items, 0..) |elem, i| {
+                        list[i] = switch (elem) {
+                            .null => .null,
+                            .bool => |b| .{ .boolean = b },
+                            .integer => |n| .{ .int = n },
+                            .float => |f| if (std.math.isFinite(f)) .{ .float = f } else .null,
+                            .string => |s| .{ .string = s },
+                            else => .null,
+                        };
+                    }
+                    break :blk .{ .list = list };
+                },
                 else => .null,
             };
             try r.put(arena, entry.key_ptr.*, cell);
@@ -7670,6 +7741,14 @@ fn write_cell_json(w: *std.Io.Writer, cell: CellValue) Allocator.Error!void {
         else
             w.writeAll("null") catch return error.OutOfMemory,
         .string => |s| w.print("{f}", .{std.json.fmt(s, .{})}) catch return error.OutOfMemory,
+        .list => |items| {
+            w.writeByte('[') catch return error.OutOfMemory;
+            for (items, 0..) |item, i| {
+                if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+                try write_cell_json(w, item);
+            }
+            w.writeByte(']') catch return error.OutOfMemory;
+        },
     }
 }
 
@@ -8120,6 +8199,16 @@ fn write_toon_cell(w: *std.Io.Writer, cell: CellValue, as_raw: bool) Allocator.E
             } else {
                 model_text.cell(w, s) catch return error.OutOfMemory;
             }
+        },
+        .list => |items| {
+            if (!as_raw) w.writeByte('"') catch return error.OutOfMemory;
+            w.writeByte('[') catch return error.OutOfMemory;
+            for (items, 0..) |item, i| {
+                if (i > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                try write_toon_cell(w, item, true);
+            }
+            w.writeByte(']') catch return error.OutOfMemory;
+            if (!as_raw) w.writeByte('"') catch return error.OutOfMemory;
         },
     }
 }

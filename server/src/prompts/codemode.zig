@@ -654,7 +654,7 @@ const RECIPE_QUERY =
     "- ORM query (shared lazy defs + dir agg): `local defs = symbols{kind=\"defs\", path=\"src/mod\", glob=\"!*_test.zig\"}:where{kind=\"fn\"}; " ++
     "return { dirs = files{path=\"src\"}:agg(\"dir\", {files=\"count\", lines=\"sum(lines)\"}, \"-lines\"):take(10), " ++
     "top = symbols{kind=\"calls\", path=\"src\"}:where{in_test=false}:semi_join(defs, \"leaf\", \"name\")" ++
-    ":agg(\"leaf\", {calls=\"count\", files=\"count_distinct(path)\", spellings=\"collect_distinct(resolved_callee)\"}, \"-calls\"):take(20)" ++
+    ":agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):take(20)" ++
     ":left_join(defs:agg(\"name\", {def_path=\"first(path)\"}), \"leaf\", \"name\") }`\n";
 /// The recipes of a role that edits.
 pub const DIRECT_PATTERNS_EDIT =

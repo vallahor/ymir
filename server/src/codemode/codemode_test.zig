@@ -16511,3 +16511,80 @@ test "codemode ORM e2e: shared lazy grep branching, icase literal, extend, where
     try expect_has(res.text, "comb_first_rank: 1");
     try expect_has(res.text, "comb_last_rank: 2");
 }
+
+test "codemode ORM: where_any and collect_distinct push down to repo_query" {
+    const Coord = struct {
+        saw_where_any_agg: bool = false,
+        saw_collect_distinct_agg: bool = false,
+        calls: usize = 0,
+
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (std.mem.find(u8, args_json, "\"any\":[") != null and
+                std.mem.find(u8, args_json, "\"agg\":{") != null)
+            {
+                self.saw_where_any_agg = true;
+                return .{
+                    .text = "ok",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"rows\":[{\"target\":\"ymui\",\"n\":5,\"aliases\":[\"ymui\"]}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":10}",
+                    ),
+                    .failed = false,
+                };
+            }
+            if (std.mem.find(u8, args_json, "collect_distinct(resolved_callee)") != null) {
+                self.saw_collect_distinct_agg = true;
+                return .{
+                    .text = "ok",
+                    .details_json = try a.dupe(
+                        u8,
+                        "{\"rows\":[{\"leaf\":\"div\",\"calls\":79,\"spellings\":[\"titan.elements.div\"]}],\"count\":1,\"total\":1,\"more\":false,\"files_scanned\":10}",
+                    ),
+                    .failed = false,
+                };
+            }
+            return .{
+                .text = "ok",
+                .details_json = try a.dupe(u8, "{\"rows\":[],\"count\":0,\"total\":0,\"more\":false,\"files_scanned\":10}"),
+                .failed = false,
+            };
+        }
+    };
+
+    var coord: Coord = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &coord, .call = Coord.call };
+    try r.go(
+        \\local imp = symbols{kind = "imports"}:where_any{
+        \\  {target = {icontains = "ymui"}},
+        \\  {resolved_path = {prefix = "ui/ymui/"}}
+        \\}:agg("target", {n = "count", aliases = "collect_distinct(alias)"}, "-n"):take(10)
+        \\local top = symbols{kind = "calls", path = "ui"}:where{in_test = false}
+        \\  :agg("leaf", {calls = "count", spellings = "collect_distinct(resolved_callee)"}, "-calls"):take(10)
+        \\return {
+        \\  imp_n = #imp,
+        \\  imp_alias = imp[1].aliases[1],
+        \\  top_leaf = top[1].leaf,
+        \\  top_sp = top[1].spellings[1],
+        \\}
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(coord.saw_where_any_agg);
+    try testing.expect(coord.saw_collect_distinct_agg);
+    try expect_has(r.result.text, "imp_n: 1");
+    try expect_has(r.result.text, "imp_alias: ymui");
+    try expect_has(r.result.text, "top_leaf: div");
+    try expect_has(r.result.text, "top_sp: titan.elements.div");
+}
