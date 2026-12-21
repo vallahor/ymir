@@ -1131,23 +1131,22 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(
         u8,
         both,
-        "More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
-            ":entries()->{{key,value}}/:enumerate(start?)->{{index,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.",
+        "More (:each/:partition/:compact/:reverse/:chunk/:zip/:stats/:entries/:enumerate/:pipe, keys/values/union)",
     ) != null);
     try testing.expect(std.mem.find(u8, both, ":reduce(init, fn(acc,x,i))->acc") != null);
     try testing.expect(std.mem.find(u8, both, "while char/token scanners") != null);
     try testing.expect(std.mem.find(u8, both, "acc[#acc+1]=x inside :reduce is fine") != null);
     try testing.expect(std.mem.find(u8, both, "always {}, never nil") != null);
     try testing.expect(std.mem.find(u8, both, "tbl/fn gets cap1..") != null);
-    try testing.expect(std.mem.find(u8, both, "Query patterns (0 loops;") != null);
-    try testing.expect(std.mem.find(u8, both, "collect_distinct(line)") != null);
+    try testing.expect(std.mem.find(u8, both, "Patterns (0 loops):") != null);
+    try testing.expect(std.mem.find(u8, both, "re.gsub/re.find_all") != null);
     try testing.expect(std.mem.find(u8, both, "icase=true case-insensitive") != null);
     try testing.expect(std.mem.find(u8, both, "push down before :agg/:count") != null);
     try testing.expect(std.mem.find(u8, both, "Lazy & reusable:") != null);
     try testing.expect(std.mem.find(u8, both, ":where_any{") != null);
     try testing.expect(std.mem.find(u8, both, ":extend{") != null);
     try testing.expect(std.mem.find(u8, both, "within=\"7d\"") != null);
-    try testing.expect(std.mem.find(u8, both, "left wins on collision") != null);
+    try testing.expect(std.mem.find(u8, both, "left wins") != null);
     try testing.expect(std.mem.find(u8, both, "batch same-file edits in edits={}") != null);
     try testing.expect(std.mem.find(u8, both, "shared scan & source cache") != null);
     try testing.expect(std.mem.find(u8, both, ":slice(first, last?)->str (lines, not list; :sub for chars)") != null);

@@ -595,56 +595,46 @@ pub const DIRECT_INTRO =
 
 /// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
-    "Collection (#ref:Collection -- declarative ORM over files/AST/grep/db/procs/lists; NEVER write for/ipairs/pairs loops over Collections, " ++
-    "loop-built out[#out+1]=... [acc[#acc+1]=x inside :reduce is fine], " ++
-    "or while char/token scanners):\n" ++
+    "Collection (#ref:Collection -- declarative ORM over files/AST/grep/db/procs/lists; " ++
+    "NEVER write for/ipairs/pairs over Collections/lists, loop-built out[#out+1]=... " ++
+    "[acc[#acc+1]=x inside :reduce is fine], or while char/token scanners -- " ++
+    "use Collection methods and re.gsub/re.find_all for string decoding/tokenizing):\n" ++
     "  files{}, symbols{}, grep{}, db{} return lazy immutable Collection " ++
     "{rows,count,total,totals,more,qid,text} " ++
-    "(grep also has paths; totals={rows,files,groups?} across all matches). " ++
-    "All methods also work on plain lists, read{}, and strings " ++
-    "(auto-unwrapping .rows/.items/.lines/.entries).\n" ++
+    "(grep also has paths; totals={rows,files,groups?}). " ++
+    "All methods also work on plain lists, read{}, and strings (auto-unwrapping .rows/.items/.lines/.entries).\n" ++
     "  Lazy & reusable: bind `local base = files{}|symbols{}|grep{}|db{}` and branch " ++
-    "`base:where{...}` / `base:agg(...)` / joins freely -- shared scan & source cache " ++
-    "push down ops and run each source once across all branches without truncating to 1 page " ++
-    "(static schema-checked; trust the `scan:` complete footer and never re-run a complete scan).\n" ++
-    "  #ref:where -- :where(pred)->list | :reject(pred)->list | :where_any{pred1, pred2, ...}->list (OR, null-safe): " ++
+    "`base:where{...}` / `base:agg(...)` / joins freely -- shared scan & source cache push down ops " ++
+    "and run each source once without truncating to 1 page " ++
+    "(static schema-checked; trust `scan:` complete footers and never re-run a complete scan).\n" ++
+    "  #ref:where -- :where(pred)->list | :reject(pred)->list | :where_any{p1,p2,...}->list (OR, null-safe): " ++
     "pred = {col=v | col={op=v}} | bare {op=v} (strings) | fn(x,i). " ++
     "Ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|" ++
     "suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match " ++
-    "(prefix/suffix/contains/icontains take str or list; one_of is Lua-safe for [\"in\"]={...}; within matches unix epoch cols like mtime).\n" ++
-    "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i); lazy chains on Collection keep {rows,...} -- use .rows[1] or :first(), never xs[1]):\n" ++
-    "    :select{\"a\",\"b\"}->list | :extend{col=val|fn(r,i), ...}->list|row (immutable shallow copy; or :extend(fn->patch)) | " ++
-    ":sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?)->list | " ++
-    ":take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
-    "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|" ++
-    "\"count_if(expr)\"|" ++
+    "(prefix/suffix/contains/icontains take str or list; one_of is Lua-safe for [\"in\"]={...}; within matches unix epoch cols).\n" ++
+    "  Query/shape (k = \"field\" | \"a.b\" | fn(x,i); lazy chains keep {rows,...} -- use .rows[1] or :first(), never xs[1]):\n" ++
+    "    :select{\"a\",\"b\"}->list | :extend{col=val|fn(r,i)}->list|row (immutable copy; or :extend(fn->patch)) | " ++
+    ":sort_by(k|{\"col\",\"-col2\"}?, \"asc\"|\"desc\"?)->list | :take(n|-n, start?)->list | :drop(n|-n)->list\n" ++
+    "    :agg(group?=\"col\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|" ++
     "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f)\"|\"collect_distinct(f)\"}, order?=\"-col\") " ++
-    "-> list (uniform across files/symbols/grep/db/lists; ungrouped nil -> 1-row list; fn group -> col `key` or `{alias=fn}` -> `alias`; " ++
-    "count_if supports f, !f, ==/!=/</<=/>/>=, :starts_with/:ends_with/:contains, and `and`/`or`; collect* skip nil)\n" ++
+    "-> list (nil -> 1-row; count_if: f, !f, ==/!=/</<=/>/>=, :starts_with/:ends_with/:contains, and/or; collect* skip nil)\n" ++
     "    :top(k?, n?=15)->list{{key,count}} desc | :map(k)->list (skips nil) | " ++
-    ":flat_map(k?)->list (splices, skips nil/{}/try-fail) | :uniq(k?)->list | :concat(ys)->list (UNION ALL)\n" ++
+    ":flat_map(k?)->list | :uniq(k?)->list | :concat(ys)->list (UNION ALL)\n" ++
     "    :group_by(k)->map | :index_by(k, val?)->map | :contains(v)->bool | " ++
-    ":slice(first, last?)->str (lines, not list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
+    ":slice(first, last?)->str (lines; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
     "  Sinks: :count(pred?)->num | :sum(k?)->num | :reduce(init, fn(acc,x,i))->acc | " ++
-    ":first(pred?)->row? | :last(pred?)->row? | :min_by(k)->row? | :max_by(k)->row? | " ++
+    ":slice(first, last?)->str (lines, not list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :or_else(fb|fn)\n" ++
     ":any(pred?)->bool | :every(pred)->bool | :none(pred?)->bool\n" ++
-    "  Joins O(N+M) (rk?=lk; join_by/left_join return flat merged rows, left wins on collision; " ++
-    "left_join keeps unmatched left rows; semi/anti omit lk,rk for scalar lists " ++
-    "& push down before :agg/:count; compose shared `local defs` + semi_join -> :agg -> :left_join in 1 call " ++
-    "so spellings & defining paths return together): " ++
+    "  Joins O(N+M) (rk?=lk; join_by/left_join merge flat, left wins; semi/anti omit lk,rk for scalar lists " ++
+    "& push down before :agg/:count; compose shared `local defs` + semi_join -> :agg -> :left_join in 1 call): " ++
     ":join_by(ys, lk, rk?)->list | :left_join(ys, lk, rk?)->list | " ++
     ":semi_join(ys, lk?, rk?)->list | :anti_join(ys, lk?, rk?)->list\n" ++
-    "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; use lazy " ++
-    ":where/:agg/:count instead) | :read(opts?) | :edit(opts) | " ++
-    ":rename(new, {dry?,max_files?,expect?})->edit (AST-safe on symbols refs) | " ++
-    "e:check() (checks changed_paths)\n" ++
-    "  More (:each(fn)->xs/:partition/:compact/:reverse/:chunk/:zip/:stats/" ++
-    ":entries()->{{key,value}}/:enumerate(start?)->{{index,value}}/:pipe, keys/values/union) & string methods: help{load=\"data\"}.\n" ++
-    "  Query patterns (0 loops; stateful :reduce/tokenizers & regex tricks: help{load=\"data\"} & help{load=\"regex\"}): " ++
-    "dossier UNION ALL via `local md = files{path=\"docs\", glob=\"*.md\"}; md:where{dir=\"docs/arch\"}:extend{rank=1}:concat(md:where{mtime={within=\"7d\"}}:extend{rank=2}):sort_by{\"rank\",\"-mtime\"}`; " ++
-    "virtual table via `local g = grep{path=..., pattern=[=r[^## (?<date>\\d{4}-\\d{2}-\\d{2})\\s+(?<title>.+)]=r], extract=true}; {recent=g:sort_by(\"-date\"):take(10), by_mo=g:agg({mo=function(r) return r.date:sub(1,7) end}, {n=\"count\"}, \"-mo\")}`; " ++
-    "term hits via `grep{path={a,b}, pattern=terms, regex=false, icase=true, extract=true}:extend{t=function(r) return r.match:lower() end}:agg(\"t\", {lines=\"collect_distinct(line)\"})`; " ++
-    "indexed lines via `read{path=f}:enumerate():where{index={ge=N}, value={icontains=s}}`; unpivot 1-row agg via `:first():entries()`.\n";
+    "  Pipes (0-hit safe no-op): :next() | :all(max_pages?=32) (raw pages only; prefer lazy :where/:agg/:count) | " ++
+    ":read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check()\n" ++
+    "  More (:each/:partition/:compact/:reverse/:chunk/:zip/:stats/:entries/:enumerate/:pipe, keys/values/union) & string/regex recipes: help{load=\"data\"} & help{load=\"regex\"}.\n" ++
+    "  Patterns (0 loops): UNION ALL `local md=files{path=\"docs\",glob=\"*.md\"}; md:where{dir=\"docs/a\"}:extend{r=1}:concat(md:where{mtime={within=\"7d\"}}:extend{r=2}):sort_by{\"r\",\"-mtime\"}`; " ++
+    "extract table `grep{path=...,pattern=[=r[^## (?<d>\\d{4}-\\d{2}-\\d{2}) (?<t>.+)]=r],extract=true}:agg({mo=function(r) return r.d:sub(1,7) end},{n=\"count\"},\"-mo\")`; " ++
+    "decode/unescape strings via `(re.gsub(s, [=r[\\\\(.)]=r], map_or_fn))` (never while char scanners); unpivot via `:first():entries()`.\n";
 const RECIPE_READS =
     "- Parallel discover: return { a = read{path=\"f\"}, " ++
     "defs = symbols{path=\"src\", name={\"fn_a\",\"TypeA\"}, body=true}, " ++

@@ -3683,3 +3683,34 @@ test "repo_query collect, collect_distinct, and where.any with agg" {
     try std.testing.expectEqualStrings("zig", exts0[0].string);
     try std.testing.expectEqualStrings("pkg/sub", rows[1].object.get("dir").?.string);
 }
+
+test "repo_query match and not_match regex operators in where" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "ui/app/a.zig",
+        \\const titan = @import("titan");
+        \\const std = @import("std");
+        \\pub fn f() void {
+        \\    titan.div();
+        \\    std.debug.print("", .{});
+        \\}
+    );
+
+    const r = try run_repo_query(
+        &fx.scout,
+        a,
+        \\{"from":"calls","path":"ui","where":{"in_test":false,"resolved_callee":{"match":"^(titan|ymui)\\."}},"group":"resolved_callee","agg":{"n":"count"}}
+    ,
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, a, r.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("titan.div", rows[0].object.get("resolved_callee").?.string);
+}

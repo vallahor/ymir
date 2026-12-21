@@ -311,14 +311,8 @@ pub fn find_unknown_column(
     dotted_is_relation: bool,
 ) ?ColumnFault {
     if (obj.get("where")) |where| if (where == .object) {
-        var it = where.object.iterator();
-        var seen: usize = 0;
-        while (it.next()) |entry| : (seen += 1) {
-            if (seen >= NAMES_MAX) break;
-            const key = entry.key_ptr.*;
-            if (contains(where_logic, key) or contains(valid, key)) continue;
-            if (dotted_is_relation and std.mem.findScalar(u8, key, '.') != null) continue;
-            return .{ .clause = .where, .name = key };
+        if (find_unknown_where_col(where.object, valid, where_logic, dotted_is_relation, 0)) |fault| {
+            return fault;
         }
     };
     for ([_]Clause{ .group, .order }) |clause| {
@@ -342,6 +336,44 @@ pub fn find_unknown_column(
                 return .{ .clause = clause, .name = name };
             }
         }
+    }
+    return null;
+}
+
+fn find_unknown_where_col(
+    where_obj: ObjectMap,
+    valid: []const []const u8,
+    where_logic: []const []const u8,
+    dotted_is_relation: bool,
+    depth: u8,
+) ?ColumnFault {
+    const depth_max: u8 = 8;
+    if (depth >= depth_max) return null;
+    var it = where_obj.iterator();
+    var seen: usize = 0;
+    while (it.next()) |entry| : (seen += 1) {
+        if (seen >= NAMES_MAX) break;
+        const key = entry.key_ptr.*;
+        if (contains(where_logic, key)) {
+            const val = entry.value_ptr.*;
+            if (std.mem.eql(u8, key, "any") and val == .array) {
+                for (val.array.items) |sub| {
+                    if (sub == .object) {
+                        if (find_unknown_where_col(sub.object, valid, where_logic, dotted_is_relation, depth + 1)) |fault| {
+                            return fault;
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, key, "not") and val == .object) {
+                if (find_unknown_where_col(val.object, valid, where_logic, dotted_is_relation, depth + 1)) |fault| {
+                    return fault;
+                }
+            }
+            continue;
+        }
+        if (contains(valid, key)) continue;
+        if (dotted_is_relation and std.mem.findScalar(u8, key, '.') != null) continue;
+        return .{ .clause = .where, .name = key };
     }
     return null;
 }

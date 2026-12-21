@@ -1694,6 +1694,8 @@ fn is_pushable_where_op(name: []const u8) bool {
         not_ends_with,
         like,
         not_like,
+        match,
+        not_match,
     };
     return std.meta.stringToEnum(PushOp, name) != null;
 }
@@ -1718,6 +1720,8 @@ fn negated_where_op(name: []const u8) ?[]const u8 {
         one_of,
         any_of,
         not_in,
+        match,
+        not_match,
     };
     const op = std.meta.stringToEnum(NegOp, name) orelse return null;
     return switch (op) {
@@ -1733,6 +1737,8 @@ fn negated_where_op(name: []const u8) ?[]const u8 {
         .not_like => "like",
         .in, .one_of, .any_of => "not_in",
         .not_in => "in",
+        .match => "not_match",
+        .not_match => "match",
     };
 }
 

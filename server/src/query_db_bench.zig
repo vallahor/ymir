@@ -13,6 +13,8 @@ const Store = @import("scout/store.zig");
 const tree_module = @import("scout/tree.zig");
 const TreeFinder = @import("syntax/tree_finder.zig");
 const sqlite = @import("store/sqlite.zig");
+const dep_graph = @import("scout/dep_graph.zig");
+const file_query = @import("scout/file_query.zig");
 const codemode = @import("codemode/codemode.zig");
 const codemode_helpers = @import("codemode/helpers.zig");
 const codemode_catalog = @import("codemode/catalog.zig");
@@ -391,6 +393,63 @@ const ORM_CASES = [_]OrmCase{
         \\return { top_n = #top_leaf_all, ymui_imp_n = #ymui_imp }
         ,
     },
+    .{
+        .name = "s089e_t3_match_push",
+        .script =
+        \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
+        \\local calls = symbols{kind="calls", path=".", glob="!*_test.zig"}:where{in_test=false}
+        \\local defs_by_name = defs:agg("name", {def_count="count", def_path="first(path)"})
+        \\local ns_calls = calls:where{resolved_callee={match=[=r[^(ymui\.|titan\.|levi\.|ui/ymui/)]=r]}}
+        \\  :agg({"resolved_callee","leaf"}, {calls="count", files="count_distinct(path)"}, "-calls")
+        \\  :take(30):left_join(defs_by_name, "leaf", "name")
+        \\local ctx_calls = calls:where{path={prefix="ui/"}, resolved_callee={match=[=r[^(ctx|cx|tree)\.|^ui/ymui/]=r]}}
+        \\  :semi_join(defs, "leaf", "name")
+        \\  :agg({"resolved_callee","leaf"}, {calls="count", files="count_distinct(path)"}, "-calls")
+        \\  :take(25):left_join(defs_by_name, "leaf", "name")
+        \\return { ns_n = #ns_calls, ctx_n = #ctx_calls }
+        ,
+    },
+    .{
+        .name = "s089e_t1_exact",
+        .script =
+        \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
+        \\local calls = symbols{kind="calls", path=".", glob="!*_test.zig"}:where{in_test=false}
+        \\local imps = symbols{kind="imports", path=".", glob="!*_test.zig"}
+        \\local ymui_imps = imps:where_any{
+        \\  {resolved_path={prefix="ui/ymui/"}},
+        \\  {target={icontains="ymui"}},
+        \\  {target={one_of={"levi","titan"}}},
+        \\}:agg({"target","alias","resolved_path"}, {n="count"}, "-n"):take(30)
+        \\local defs_by_name = defs:agg("name", {def_count="count", def_path="first(path)", enclosing="first(enclosing)", line="first(line)"})
+        \\local by_resolved = calls:semi_join(defs, "leaf", "name")
+        \\  :agg({"resolved_callee","leaf"}, {
+        \\    calls="count",
+        \\    files="count_distinct(path)",
+        \\    ext_calls="count_if(!path:starts_with('ui/ymui/'))",
+        \\    int_calls="count_if(path:starts_with('ui/ymui/'))",
+        \\  }, "-calls")
+        \\  :take(60)
+        \\  :left_join(defs_by_name, "leaf", "name")
+        \\local ymui_prefix = calls:where_any{
+        \\  {resolved_callee={prefix="ymui."}},
+        \\  {resolved_callee={prefix="levi."}},
+        \\  {resolved_callee={prefix="titan."}},
+        \\  {resolved_callee={contains="ymui."}},
+        \\}:agg({"resolved_callee","leaf"}, {
+        \\  calls="count",
+        \\  files="count_distinct(path)",
+        \\  ext_calls="count_if(!path:starts_with('ui/ymui/'))",
+        \\  int_calls="count_if(path:starts_with('ui/ymui/'))",
+        \\}, "-calls"):take(40)
+        \\  :left_join(defs_by_name, "leaf", "name")
+        \\return {
+        \\  def_count = defs:count(),
+        \\  ymui_imps_n = #ymui_imps,
+        \\  by_resolved_n = #by_resolved,
+        \\  ymui_prefix_n = #ymui_prefix,
+        \\}
+        ,
+    },
 };
 
 const EmptyCatalog = struct {
@@ -451,8 +510,30 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
     };
 
     const Coord = struct {
+        io: Io,
+        dir: Io.Dir,
         scout: *Scout,
         calls: usize = 0,
+        fn write_cell_json(w: *std.Io.Writer, cell: file_query.CellValue) Allocator.Error!void {
+            switch (cell) {
+                .null => w.writeAll("null") catch return error.OutOfMemory,
+                .string => |s| w.print("{f}", .{std.json.fmt(s, .{})}) catch return error.OutOfMemory,
+                .int => |i| w.print("{d}", .{i}) catch return error.OutOfMemory,
+                .float => |f| if (std.math.isFinite(f))
+                    w.print("{d}", .{f}) catch return error.OutOfMemory
+                else
+                    w.writeAll("null") catch return error.OutOfMemory,
+                .boolean => |b| w.writeAll(if (b) "true" else "false") catch return error.OutOfMemory,
+                .list => |items| {
+                    w.writeByte('[') catch return error.OutOfMemory;
+                    for (items, 0..) |it, i| {
+                        if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+                        try write_cell_json(w, it);
+                    }
+                    w.writeByte(']') catch return error.OutOfMemory;
+                },
+            }
+        }
         fn call(
             ctx: *anyopaque,
             arena: Allocator,
@@ -463,6 +544,36 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
         ) Allocator.Error!codemode_catalog.Result {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch null;
+            if (parsed) |pv| if (pv == .object) {
+                if (pv.object.get("from")) |fv| if (fv == .string and
+                    (std.mem.eql(u8, fv.string, "imports") or std.mem.eql(u8, fv.string, "callers")))
+                {
+                    const gres = try dep_graph.execute_json(self.io, arena, self.dir, pv, .{});
+                    if (gres.failed) return .{ .text = gres.text, .details_json = "", .failed = true };
+                    var out_json: std.Io.Writer.Allocating = .init(arena);
+                    const w = &out_json.writer;
+                    w.print("{{\"text\":{f},\"rows\":[", .{std.json.fmt(gres.text, .{})}) catch return error.OutOfMemory;
+                    for (gres.rows, 0..) |row, ri| {
+                        if (ri > 0) w.writeByte(',') catch return error.OutOfMemory;
+                        w.writeByte('{') catch return error.OutOfMemory;
+                        var it = row.iterator();
+                        var fi: usize = 0;
+                        while (it.next()) |en| : (fi += 1) {
+                            if (fi > 0) w.writeByte(',') catch return error.OutOfMemory;
+                            w.print("{f}:", .{std.json.fmt(en.key_ptr.*, .{})}) catch return error.OutOfMemory;
+                            try write_cell_json(w, en.value_ptr.*);
+                        }
+                        w.writeByte('}') catch return error.OutOfMemory;
+                    }
+                    w.print("],\"count\":{d},\"total\":{d},\"more\":{s}}}", .{
+                        gres.rows.len,
+                        gres.total,
+                        if (gres.truncated) "true" else "false",
+                    }) catch return error.OutOfMemory;
+                    return .{ .text = gres.text, .details_json = out_json.written(), .failed = false };
+                };
+            };
             const res = try repo_query.run_repo_query_with_options(self.scout, arena, args_json, true, .{
                 .stop = stop,
                 .deadline_ms = deadline_ms,
@@ -471,7 +582,7 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
         }
     };
 
-    var coord: Coord = .{ .scout = &scout };
+    var coord: Coord = .{ .io = io, .dir = dir, .scout = &scout };
     var stop: std.atomic.Value(bool) = .init(false);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();

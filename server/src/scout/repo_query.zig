@@ -23,6 +23,7 @@ const context_budget = @import("../codemode/context_budget.zig");
 const model_text = @import("../harness/model_text.zig");
 const query_next = @import("query_next.zig");
 const confine = @import("../search/confine.zig");
+const regex = @import("../regex/regex.zig");
 
 pub const RepoEntity = universal.RepoEntity;
 
@@ -66,6 +67,8 @@ pub const WhereOp = enum {
     not_suffix,
     not_ends_with,
     between,
+    match,
+    not_match,
     any,
     not,
 
@@ -2358,8 +2361,9 @@ fn execute_single(
     var filtered: std.ArrayList(Row) = .empty;
     if (!pre_aggregated and !where_filtered) {
         if (obj.get("where")) |where_val| {
+            var re_cache: RegexCache = .empty;
             for (raw_rows) |row| {
-                if (try eval_where(arena, row, where_val, &issues)) {
+                if (try eval_where(arena, row, where_val, &issues, &re_cache)) {
                     try filtered.append(arena, row);
                 }
             }
@@ -2513,8 +2517,9 @@ fn execute_single(
     // 3. Post-aggregation `having`
     if (obj.get("having")) |having_val| {
         var after_having: std.ArrayList(Row) = .empty;
+        var re_cache: RegexCache = .empty;
         for (working_rows) |row| {
-            if (try eval_where(arena, row, having_val, &issues)) {
+            if (try eval_where(arena, row, having_val, &issues, &re_cache)) {
                 try after_having.append(arena, row);
             }
         }
@@ -3472,6 +3477,8 @@ const CompiledWhere = struct {
         not_null,
         in_str_set,
         not_in_str_set,
+        match_re,
+        not_match_re,
     };
 
     const Clause = struct {
@@ -3481,6 +3488,7 @@ const CompiledWhere = struct {
         int: i64 = 0,
         boolean: bool = false,
         str_set: ?*const std.hash_map.String(void) = null,
+        matcher: ?*regex.Matcher = null,
     };
 
     clauses: [MAX_CLAUSES]Clause = undefined,
@@ -3568,6 +3576,19 @@ const CompiledWhere = struct {
                                     .str_set = set_ptr,
                                 };
                             },
+                            .match, .not_match => blk: {
+                                if (arg != .string) return null;
+                                const m = try arena.create(regex.Matcher);
+                                m.* = regex.Matcher.compile(arena, arg.string, .{ .hash_comments = false }) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    else => return null,
+                                };
+                                break :blk .{
+                                    .slot = slot,
+                                    .op = if (wop == .not_match) .not_match_re else .match_re,
+                                    .matcher = m,
+                                };
+                            },
                             else => return null,
                         };
                         out.clauses[out.len] = clause;
@@ -3606,6 +3627,8 @@ const CompiledWhere = struct {
                 .not_null => c != .null and (c != .string or c.string.len > 0),
                 .in_str_set => c == .string and cl.str_set.?.contains(c.string),
                 .not_in_str_set => c != .string or !cl.str_set.?.contains(c.string),
+                .match_re => c == .string and (cl.matcher.?.is_match(c.string) catch false),
+                .not_match_re => c != .string or !(cl.matcher.?.is_match(c.string) catch false),
             };
             if (!ok) return false;
         }
@@ -3623,6 +3646,7 @@ const RowGate = struct {
     /// Rows dropped; they still count toward the examined-row bound.
     dropped: usize = 0,
     stream_distinct: ?*StreamDistinct = null,
+    re_cache: RegexCache = .empty,
 
     inline fn can_stream_fast(self: *const RowGate) bool {
         const sd = self.stream_distinct orelse return false;
@@ -3691,7 +3715,7 @@ fn keep_row(
         if (!sd.aborted) {
             if (gate.where) |clause| {
                 var scratch_issues: std.ArrayList(Issue) = .empty;
-                const passes = try eval_where(arena, scratch.*, clause, &scratch_issues);
+                const passes = try eval_where(arena, scratch.*, clause, &scratch_issues, &gate.re_cache);
                 if (scratch_issues.items.len > 0 and sd.matched_rows == 0) {
                     sd.aborted = true;
                 } else if (!passes) {
@@ -3707,7 +3731,7 @@ fn keep_row(
     }
     if (gate.where) |clause| {
         var scratch_issues: std.ArrayList(Issue) = .empty;
-        const passes = try eval_where(arena, scratch.*, clause, &scratch_issues);
+        const passes = try eval_where(arena, scratch.*, clause, &scratch_issues, &gate.re_cache);
         if (scratch_issues.items.len > 0) gate.where_issues_seen = true;
         if (passes) {
             gate.hit_seen = true;
@@ -5240,11 +5264,48 @@ fn append_fallback_rows(
 // Declarative `where` / `having` evaluator
 // ---------------------------------------------------------------------------
 
+const RegexCache = std.StringHashMapUnmanaged(?*regex.Matcher);
+
+fn eval_regex_match(
+    arena: Allocator,
+    text: []const u8,
+    pat: []const u8,
+    re_cache: ?*RegexCache,
+) Allocator.Error!bool {
+    if (re_cache) |cache| {
+        const gop = try cache.getOrPut(arena, pat);
+        if (!gop.found_existing) {
+            const m = try arena.create(regex.Matcher);
+            if (regex.Matcher.compile(arena, pat, .{ .hash_comments = false })) |compiled| {
+                m.* = compiled;
+                gop.value_ptr.* = m;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => gop.value_ptr.* = null,
+            }
+        }
+        const m = gop.value_ptr.* orelse return false;
+        return m.is_match(text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        };
+    }
+    var m = regex.Matcher.compile(arena, pat, .{ .hash_comments = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return m.is_match(text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => false,
+    };
+}
+
 fn eval_where(
     arena: Allocator,
     row: Row,
     clause: JsonValue,
     issues: *std.ArrayList(Issue),
+    re_cache: ?*RegexCache,
 ) Allocator.Error!bool {
     if (clause != .object) return true;
     var it = clause.object.iterator();
@@ -5258,7 +5319,7 @@ fn eval_where(
                 if (val == .array) {
                     var matched = false;
                     for (val.array.items) |sub| {
-                        if (try eval_where(arena, row, sub, issues)) {
+                        if (try eval_where(arena, row, sub, issues, re_cache)) {
                             matched = true;
                             break;
                         }
@@ -5268,7 +5329,7 @@ fn eval_where(
                 continue;
             },
             .not => {
-                if (try eval_where(arena, row, val, issues)) return false;
+                if (try eval_where(arena, row, val, issues, re_cache)) return false;
                 continue;
             },
         };
@@ -5277,7 +5338,7 @@ fn eval_where(
             try normalize_ext_pred(arena, val)
         else
             val;
-        if (!try eval_field_pred(arena, cell, pred_val, issues)) return false;
+        if (!try eval_field_pred(arena, cell, pred_val, issues, re_cache)) return false;
     }
     return true;
 }
@@ -5362,7 +5423,7 @@ fn eval_where_partial(
         else
             val;
         var scratch_issues: std.ArrayList(Issue) = .empty;
-        const ok = try eval_field_pred(arena, cell, pred_val, &scratch_issues);
+        const ok = try eval_field_pred(arena, cell, pred_val, &scratch_issues, null);
         if (scratch_issues.items.len > 0) {
             has_unknown = true;
             continue;
@@ -5433,6 +5494,7 @@ fn eval_field_pred(
     cell: CellValue,
     pred: JsonValue,
     issues: *std.ArrayList(Issue),
+    re_cache: ?*RegexCache,
 ) Allocator.Error!bool {
     switch (pred) {
         .object => |ops| {
@@ -5445,12 +5507,12 @@ fn eval_field_pred(
                     try append_unique_issue(arena, issues, .unknown_operator, op_name, sugg);
                     return false;
                 };
-                if (!try eval_op(arena, cell, op, arg, issues)) return false;
+                if (!try eval_op(arena, cell, op, arg, issues, re_cache)) return false;
             }
             return true;
         },
         // Plain Lua array acts as implicit `in`
-        .array => return eval_op(arena, cell, .in, pred, issues),
+        .array => return eval_op(arena, cell, .in, pred, issues, re_cache),
         // Implicit equality
         else => return cell_equals_json(cell, pred),
     }
@@ -5462,6 +5524,7 @@ fn eval_op(
     op: WhereOp,
     arg: JsonValue,
     issues: *std.ArrayList(Issue),
+    re_cache: ?*RegexCache,
 ) Allocator.Error!bool {
     return switch (op) {
         .eq => cell_equals_json(cell, arg),
@@ -5543,14 +5606,24 @@ fn eval_op(
             const hi = compare_cell_json(cell, arg.array.items[1]) orelse break :blk false;
             break :blk (lo == .gt or lo == .eq) and (hi == .lt or hi == .eq);
         },
+        .match => blk: {
+            if (arg != .string) break :blk false;
+            const text = try cell.format_text(arena);
+            break :blk try eval_regex_match(arena, text, arg.string, re_cache);
+        },
+        .not_match => blk: {
+            if (arg != .string) break :blk true;
+            const text = try cell.format_text(arena);
+            break :blk !try eval_regex_match(arena, text, arg.string, re_cache);
+        },
         .any => blk: {
             if (arg != .array) break :blk false;
             for (arg.array.items) |sub| {
-                if (try eval_field_pred(arena, cell, sub, issues)) break :blk true;
+                if (try eval_field_pred(arena, cell, sub, issues, re_cache)) break :blk true;
             }
             break :blk false;
         },
-        .not => !try eval_field_pred(arena, cell, arg, issues),
+        .not => !try eval_field_pred(arena, cell, arg, issues, re_cache),
     };
 }
 
@@ -6290,7 +6363,7 @@ fn collect_pruned_files_sources(
 // Grouping & Aggregation (`group` + `agg`)
 // ---------------------------------------------------------------------------
 
-const CountIfPred = union(enum) {
+pub const CountIfPred = union(enum) {
     truthy,
     falsy,
     eq_str: []const u8,
@@ -6343,7 +6416,7 @@ fn is_bare_ident(s: []const u8) bool {
     return true;
 }
 
-fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
+pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
     const inner = std.mem.trim(u8, raw_inner, " \t");
     if (inner.len == 0) return null;
     if (is_valid_agg_field(inner)) return .{ .field = inner, .pred = .truthy };
@@ -6433,7 +6506,7 @@ fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred:
     }
 }
 
-fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
+pub fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
     const truthy = switch (c) {
         .null => false,
         .boolean => |b| b,
