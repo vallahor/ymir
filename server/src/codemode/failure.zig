@@ -215,7 +215,7 @@ const Walk = struct {
     /// The function each global is bound to (0: none), by NameId.
     global_fn: []u32,
     /// The function expressions bound to a name: they run only where a call names them.
-    bound: std.DynamicBitSetUnmanaged,
+    bound: std.bit_set.Dynamic,
     stack: std.ArrayList(Item) = .empty,
     walked: std.ArrayList(u32) = .empty,
     reads: std.ArrayList(u32) = .empty,

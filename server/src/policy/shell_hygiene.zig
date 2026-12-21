@@ -196,7 +196,7 @@ pub fn is_safe_command_path(value: []const u8) bool {
 
 fn is_safe_var_ref(
     segment: []const u8,
-    safe_vars: *const std.StringHashMapUnmanaged(void),
+    safe_vars: *const std.hash_map.String(void),
 ) bool {
     if (segment.len < 2 or segment[0] != '$') return false;
     const name = if (segment.len >= 4 and segment[1] == '{' and segment[segment.len - 1] == '}')
@@ -208,7 +208,7 @@ fn is_safe_var_ref(
 
 pub fn is_safe_command_path_with(
     value: []const u8,
-    safe_vars: ?*const std.StringHashMapUnmanaged(void),
+    safe_vars: ?*const std.hash_map.String(void),
 ) bool {
     if (value.len == 0) return false;
     var parts = std.mem.splitScalar(u8, value, ':');
@@ -233,7 +233,7 @@ pub fn classify_env_assignment(name: []const u8, value: []const u8) ?ShadowReaso
 pub fn classify_env_assignment_with(
     name: []const u8,
     value: []const u8,
-    safe_vars: ?*const std.StringHashMapUnmanaged(void),
+    safe_vars: ?*const std.hash_map.String(void),
 ) ?ShadowReason {
     if (is_exported_func_name(name)) return .exported_function;
     const known = env_var(name) orelse return null;
@@ -252,7 +252,7 @@ pub fn classify_assignment_word(word: []const u8) ?ShadowReason {
 
 pub fn classify_assignment_word_with(
     word: []const u8,
-    safe_vars: ?*const std.StringHashMapUnmanaged(void),
+    safe_vars: ?*const std.hash_map.String(void),
 ) ?ShadowReason {
     const eq = std.mem.findScalar(u8, word, '=') orelse return null;
     if (eq == 0) return null;

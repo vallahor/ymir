@@ -2376,7 +2376,7 @@ pub const ViewStamp = struct {
 };
 
 /// Expanded tool/thinking block set for a timeline view (expanded, src/gui/app_subagents.odin:449).
-pub const ExpandedSet = std.AutoHashMapUnmanaged(u32, bool);
+pub const ExpandedSet = std.hash_map.Auto(u32, bool);
 
 /// Return the expanded block map for the active view (subagent view vs main session).
 pub fn active_expanded(

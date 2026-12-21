@@ -11,6 +11,7 @@ const ast_query = @import("../syntax/ast_query.zig");
 const ts = @import("../syntax/ts.zig");
 const grammars = @import("../syntax/grammars.zig");
 const scout_query = @import("query.zig");
+const tree_module = @import("tree.zig");
 const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const Finder = @import("finder.zig");
@@ -412,7 +413,7 @@ pub fn run_repo_query_value(
 
     // 4. Single query
     var cache: ScanCache = .{};
-    var batch_rows: std.StringHashMapUnmanaged([]Row) = .empty;
+    var batch_rows: std.hash_map.String([]Row) = .empty;
     const outcome = try execute_single(scout, arena, request, &cache, &batch_rows, 0, opts);
     return render_outcome(scout, arena, outcome, structured);
 }
@@ -523,17 +524,57 @@ const ScanCache = struct {
         lang_filter: []const u8,
     };
 
+    const BatchKey = struct {
+        entity: u8,
+        path_hash: u64,
+
+        fn make(entity: RepoEntity, path: []const u8) BatchKey {
+            return .{
+                .entity = @backingInt(entity),
+                .path_hash = Store.AstCache.make_path_hash(path),
+            };
+        }
+    };
+
     const BatchScan = struct {
         scan: FileScan,
         complete: bool,
     };
 
     in_batch: bool = false,
+    /// When true, `entries` and `batch_scans` are immutable so batch workers can read lock-free.
+    frozen: bool = false,
+    /// When true, Phase 1 walked paths without loading file bytes and Phase 2 served ASTs via stamps.
+    zero_read_warm: bool = false,
     entries: [ENTRIES_MAX]Entry = undefined,
     entry_len: usize = 0,
     /// Unfiltered `FileScan` entries materialized in this batch's arena (zero mutex, zero clone).
-    batch_scans: std.AutoHashMapUnmanaged(Store.AstCache.Key, BatchScan) = .empty,
-
+    batch_scans: std.hash_map.Auto(BatchKey, BatchScan) = .empty,
+    fn has_covering(
+        self: *const ScanCache,
+        roots: []const []const u8,
+        need_content: bool,
+        allow_broader_roots: bool,
+        path_prefix: []const u8,
+        glob_pat: []const u8,
+        lang_filter: []const u8,
+    ) bool {
+        for (self.entries[0..self.entry_len]) |e| {
+            if (need_content and !e.loaded_content) continue;
+            const same_glob = std.mem.eql(u8, e.glob_pat, glob_pat);
+            const same_lang = std.mem.eql(u8, e.lang_filter, lang_filter);
+            if (e.glob_pat.len > 0 and !same_glob) continue;
+            if (e.lang_filter.len > 0 and !same_lang) continue;
+            const exact_roots = same_roots(e.roots, roots);
+            const prefix_covered = std.mem.eql(u8, e.path_prefix, path_prefix) or
+                (e.path_prefix.len == 0 and path_prefix.len > 0);
+            const broader_roots = allow_broader_roots and !exact_roots and !e.collected.partial and
+                !e.collected.non_source_partial and e.path_prefix.len == 0 and
+                roots_covered_by(e.roots, roots);
+            if ((exact_roots and prefix_covered) or broader_roots) return true;
+        }
+        return false;
+    }
     fn ensure(
         self: *ScanCache,
         scout: *Scout,
@@ -604,7 +645,7 @@ const ScanCache = struct {
                 path_prefix,
                 walk_pf,
             );
-            if (self.entry_len < ENTRIES_MAX) {
+            if (!self.frozen and self.entry_len < ENTRIES_MAX) {
                 self.entries[self.entry_len] = .{
                     .loaded_content = need_content,
                     .collected = collected,
@@ -629,7 +670,7 @@ const ScanCache = struct {
             path_prefix,
             path_filter,
         );
-        if (path_filter == null and self.entry_len < ENTRIES_MAX) {
+        if (!self.frozen and path_filter == null and self.entry_len < ENTRIES_MAX) {
             self.entries[self.entry_len] = .{
                 .loaded_content = need_content,
                 .collected = collected,
@@ -973,7 +1014,7 @@ fn run_continue(
         }
     }
     var cache: ScanCache = .{};
-    var batch_rows: std.StringHashMapUnmanaged([]Row) = .empty;
+    var batch_rows: std.hash_map.String([]Row) = .empty;
     const outcome = try execute_single(
         scout,
         arena,
@@ -1008,7 +1049,6 @@ fn run_batch(
             .failed = true,
         };
     }
-    const BATCH_QUERIES_MAX: usize = 16;
     if (items.len > BATCH_QUERIES_MAX) {
         return .{
             .text = try format_error_prompt(
@@ -1021,7 +1061,7 @@ fn run_batch(
     }
 
     var cache: ScanCache = .{ .in_batch = items.len >= 2 };
-    var batch_rows: std.StringHashMapUnmanaged([]Row) = .empty;
+    var batch_rows: std.hash_map.String([]Row) = .empty;
     const outcomes = try arena.alloc(QueryOutcome, items.len);
     const merged_objs = try arena.alloc(std.json.ObjectMap, items.len);
     const sub_ids = try arena.alloc([]const u8, items.len);
@@ -1094,22 +1134,59 @@ fn run_batch(
         }
     }
 
-    for (order) |idx| {
-        if (check_run_options(scout.io, opts)) |aborted| return aborted;
-        var outcome = try execute_single(
-            scout,
-            arena,
-            .{ .object = merged_objs[idx] },
-            &cache,
-            &batch_rows,
-            0,
-            opts,
-        );
-        outcome.id = sub_ids[idx];
-        try batch_rows.put(arena, sub_ids[idx], outcome.all_rows);
-        outcomes[idx] = outcome;
+    var all_repo_entities = !any_dep and items.len >= 2;
+    if (all_repo_entities) {
+        for (merged_objs) |mobj| {
+            const from_s = if (mobj.get("from")) |fv|
+                (if (fv == .string) fv.string else "")
+            else
+                "";
+            if (std.meta.stringToEnum(RepoEntity, from_s) == null) {
+                all_repo_entities = false;
+                break;
+            }
+        }
     }
 
+    const batch_workers = scan_worker_count(scout.finder, opts.scan_workers);
+    var prescan_arenas: [SCAN_THREADS_MAX]std.heap.ArenaAllocator =
+        @splat(.init(std.heap.smp_allocator));
+    defer for (&prescan_arenas) |*pa| pa.deinit();
+    var query_arenas: [BATCH_QUERIES_MAX]std.heap.ArenaAllocator =
+        @splat(.init(std.heap.smp_allocator));
+    defer for (&query_arenas) |*qa| qa.deinit();
+
+    if (all_repo_entities and batch_workers > 1) {
+        if (try run_batch_parallel(
+            scout,
+            arena,
+            &cache,
+            merged_objs,
+            sub_ids,
+            order,
+            outcomes,
+            &prescan_arenas,
+            &query_arenas,
+            batch_workers,
+            opts,
+        )) |aborted| return aborted;
+    } else {
+        for (order) |idx| {
+            if (check_run_options(scout.io, opts)) |aborted| return aborted;
+            var outcome = try execute_single(
+                scout,
+                arena,
+                .{ .object = merged_objs[idx] },
+                &cache,
+                &batch_rows,
+                0,
+                opts,
+            );
+            outcome.id = sub_ids[idx];
+            try batch_rows.put(arena, sub_ids[idx], outcome.all_rows);
+            outcomes[idx] = outcome;
+        }
+    }
     var text_out: std.Io.Writer.Allocating = .init(arena);
     const tw = &text_out.writer;
     var json_out: std.Io.Writer.Allocating = .init(arena);
@@ -1137,6 +1214,586 @@ fn run_batch(
     };
 }
 
+const BATCH_QUERIES_MAX: usize = 16;
+
+const PRESCAN_ENTITIES = [_]RepoEntity{ .symbols, .calls, .imports, .refs, .strings, .comments };
+
+fn prescan_entity_bit(entity: RepoEntity) ?u3 {
+    return switch (entity) {
+        .symbols => 0,
+        .calls => 1,
+        .imports => 2,
+        .refs => 3,
+        .strings => 4,
+        .comments => 5,
+        else => null,
+    };
+}
+
+fn prescan_mask_of(entity: RepoEntity) u8 {
+    const bit = prescan_entity_bit(entity) orelse return 0;
+    return @as(u8, 1) << bit;
+}
+
+/// Runs independent RepoEntity batch sub-queries in three phases:
+/// 1) shared file collection into `cache`,
+/// 2) unified single-parse multi-entity AST pre-scan across `Io.Group` workers (LPT order),
+/// 3) concurrent `execute_single` over all sub-queries against the frozen read-only `cache`.
+fn run_batch_parallel(
+    scout: *Scout,
+    arena: Allocator,
+    cache: *ScanCache,
+    merged_objs: []const std.json.ObjectMap,
+    sub_ids: []const []const u8,
+    order: []const usize,
+    outcomes: []QueryOutcome,
+    prescan_arenas: *[SCAN_THREADS_MAX]std.heap.ArenaAllocator,
+    query_arenas: *[BATCH_QUERIES_MAX]std.heap.ArenaAllocator,
+    batch_workers: u32,
+    opts: RunOptions,
+) Allocator.Error!?Result {
+    const searcher = resolve_searcher(scout, opts);
+
+    // Phase 1: collect shared file scopes (broadest first via `order`) for queries that will walk.
+    const SubSpec = struct {
+        entity: RepoEntity,
+        roots: []const []const u8,
+        glob_pat: []const u8,
+        lang_filter: []const u8,
+        path_prefix: []const u8,
+        where_val: ?JsonValue,
+        prefilter: LiteralPrefilter,
+        parses_max: usize,
+        has_literals: bool,
+        eligible_prescan: bool,
+    };
+    const specs = try arena.alloc(SubSpec, merged_objs.len);
+    var max_parses_budget: usize = 0;
+
+    for (order) |idx| {
+        if (check_run_options(scout.io, opts)) |aborted| return aborted;
+        const obj = merged_objs[idx];
+        const from_s = obj.get("from").?.string;
+        const entity = std.meta.stringToEnum(RepoEntity, from_s).?;
+        var scope_obj = try obj.clone(arena);
+        if (scope_obj.get("path") == null and scope_obj.get("paths") == null) {
+            try scope_obj.put(arena, "path", .{ .string = "." });
+        }
+        const parsed_roots = try scout_query.parse_roots_with_max(
+            arena,
+            .{ .object = scope_obj },
+            scout.access_tree().checkout,
+            scout_query.FILE_PATHS_MAX,
+        );
+        const roots: []const []const u8 = switch (parsed_roots) {
+            .request => |r| r.roots,
+            .failure => &.{},
+        };
+        const glob_pat = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+        const lang_filter = if (obj.get("lang")) |v| (if (v == .string) v.string else "") else "";
+        const where_val = obj.get("where");
+        const path_prefix: []const u8 = if (where_val) |wv| extract_where_path_prefix(wv) else "";
+
+        var literals: std.ArrayList([]const u8) = .empty;
+        var icase_literals: std.ArrayList([]const u8) = .empty;
+        var any_groups: std.ArrayList([]const []const u8) = .empty;
+        var icase_any_groups: std.ArrayList([]const []const u8) = .empty;
+        if (where_val) |wv| {
+            try extract_where_literals(
+                arena,
+                wv,
+                &literals,
+                &icase_literals,
+                &any_groups,
+                &icase_any_groups,
+            );
+        }
+        for ([_][]const u8{ "contains", "literal" }) |k| {
+            if (obj.get(k)) |v| {
+                if (v == .string and v.string.len >= 2) try literals.append(arena, v.string);
+            }
+        }
+        const prefilter: LiteralPrefilter = .{
+            .all = literals.items,
+            .icase_all = icase_literals.items,
+            .any_groups = any_groups.items,
+            .icase_any_groups = icase_any_groups.items,
+        };
+        const has_literals = literals.items.len > 0 or any_groups.items.len > 0;
+        const parses_max = effective_repo_parses_max(scout, obj);
+        const valid_glob = glob_brace_error(glob_pat) == null;
+        var admitted = roots.len > 0 and valid_glob;
+        if (admitted) {
+            const tree = scout.access_tree();
+            for (roots) |r| {
+                if ((try tree.denied(arena, r)).len > 0) {
+                    admitted = false;
+                    break;
+                }
+            }
+        }
+        const will_walk = admitted and entity != .files and (searcher == null or !has_literals);
+        const has_name_filter = switch (entity) {
+            .symbols, .refs => (try extract_exact_column_filter(arena, where_val, "name")).len > 0,
+            .calls => (try extract_exact_column_filter(arena, where_val, "callee")).len > 0 or
+                (try extract_prefix_column_filter(arena, where_val, "callee")).len > 0 or
+                (try extract_exact_column_filter(arena, where_val, "receiver")).len > 0 or
+                (try extract_prefix_column_filter(arena, where_val, "receiver")).len > 0 or
+                (try extract_exact_column_filter(arena, where_val, "leaf")).len > 0,
+            else => false,
+        };
+        const eligible = admitted and prescan_mask_of(entity) != 0 and !has_name_filter and
+            (searcher == null or !has_literals);
+        if (eligible and parses_max > max_parses_budget) max_parses_budget = parses_max;
+        specs[idx] = .{
+            .entity = entity,
+            .roots = roots,
+            .glob_pat = glob_pat,
+            .lang_filter = lang_filter,
+            .path_prefix = path_prefix,
+            .where_val = where_val,
+            .prefilter = prefilter,
+            .parses_max = parses_max,
+            .has_literals = has_literals,
+            .eligible_prescan = eligible and will_walk,
+        };
+    }
+
+    const disk_tree = scout.tree.as_disk();
+    const can_zero_read_warm = blk: {
+        if (disk_tree == null) break :blk false;
+        const st = scout.store orelse break :blk false;
+        if (!st.ast_cache.has_stamps(scout.io)) break :blk false;
+        var any_walk = false;
+        for (specs) |sp| {
+            const sp_walk = sp.entity != .files and (searcher == null or !sp.has_literals);
+            if (!sp_walk) continue;
+            any_walk = true;
+            if (!sp.eligible_prescan) break :blk false;
+        }
+        break :blk any_walk;
+    };
+
+    for (order) |idx| {
+        const sp = specs[idx];
+        const sp_walk = sp.entity != .files and (searcher == null or !sp.has_literals);
+        if (!sp_walk) continue;
+        if (!sp.eligible_prescan and can_zero_read_warm) continue;
+        const walk_filter_ctx: WalkPathFilterCtx = .{
+            .entity = sp.entity,
+            .glob_pat = sp.glob_pat,
+            .lang_filter = sp.lang_filter,
+            .where_val = sp.where_val,
+        };
+        const walk_filter: ?scout_query.PathFilter = if (walk_filter_ctx.active())
+            walk_filter_ctx.as_filter()
+        else
+            null;
+        _ = try cache.ensure(
+            scout,
+            arena,
+            sp.roots,
+            !can_zero_read_warm,
+            true,
+            sp.path_prefix,
+            sp.glob_pat,
+            sp.lang_filter,
+            walk_filter,
+        );
+    }
+
+    // Phase 2: unified single-parse multi-entity AST pre-scan across cached files.
+    const PrescanTask = struct {
+        src: scout_query.Source,
+        builtin: grammars.Builtin,
+        need_mask: u8,
+        results: [PRESCAN_ENTITIES.len]?ScanCache.BatchScan = @splat(null),
+    };
+    var task_map: std.hash_map.String(usize) = .empty;
+    var tasks: std.ArrayList(PrescanTask) = .empty;
+
+    for (cache.entries[0..cache.entry_len]) |entry| {
+        if (!entry.loaded_content and !can_zero_read_warm) continue;
+        for (entry.collected.sources) |src| {
+            if (src.kind != .file) continue;
+            if (src.data.len == 0 and !can_zero_read_warm) continue;
+            const lang_info = universal.language_for_path(src.path);
+            const builtin = lang_info.builtin orelse continue;
+            var mask: u8 = 0;
+            for (specs) |sp| {
+                if (!sp.eligible_prescan) continue;
+                const bit_mask = prescan_mask_of(sp.entity);
+                if ((mask & bit_mask) != 0) continue;
+                if (!source_in_roots(sp.roots, src.path)) continue;
+                if (sp.path_prefix.len > 0 and !std.mem.startsWith(u8, src.path, sp.path_prefix)) continue;
+                if (sp.glob_pat.len > 0 and !glob_match(sp.glob_pat, src.path)) continue;
+                if (sp.lang_filter.len > 0 and !lang_matches(lang_info, sp.lang_filter)) continue;
+                if (!path_passes_where(sp.where_val, src.path)) continue;
+                if (src.data.len > 0) {
+                    if (sp.prefilter.active() and !sp.prefilter.matches(src.data)) continue;
+                    if (sp.entity == .imports and !universal.has_possible_imports(builtin, src.data)) continue;
+                }
+                mask |= bit_mask;
+            }
+            if (mask == 0) continue;
+            if (task_map.get(src.path)) |ti| {
+                tasks.items[ti].need_mask |= mask;
+            } else if (tasks.items.len < max_parses_budget) {
+                try task_map.put(arena, src.path, tasks.items.len);
+                try tasks.append(arena, .{
+                    .src = src,
+                    .builtin = builtin,
+                    .need_mask = mask,
+                });
+            }
+        }
+    }
+    if (tasks.items.len > 0) {
+        // LPT (largest file first) keeps all cores saturated with zero tail barrier stalls.
+        const order_idx = try arena.alloc(u32, tasks.items.len);
+        for (order_idx, 0..) |*slot, i| slot.* = @intCast(i);
+        const LptCtx = struct {
+            items: []const PrescanTask,
+            fn less(ctx: @This(), a: u32, b: u32) bool {
+                return ctx.items[a].src.data.len > ctx.items[b].src.data.len;
+            }
+        };
+        std.mem.sort(u32, order_idx, LptCtx{ .items = tasks.items }, LptCtx.less);
+
+        const parse_stop: Stop = blk: {
+            const limit_ms = opts.deadline_ms orelse break :blk Stop.after_ms(
+                scout.io,
+                opts.stop,
+                PARSE_DEADLINE_AGG_MS,
+            );
+            const now_ms = std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
+            const rem = limit_ms -| now_ms;
+            if (rem <= 0) break :blk Stop.after_ms(scout.io, opts.stop, 1);
+            break :blk Stop.after_ms(
+                scout.io,
+                opts.stop,
+                @min(PARSE_DEADLINE_AGG_MS, @as(u64, @intCast(rem))),
+            );
+        };
+
+        const PrescanShared = struct {
+            scout: *Scout,
+            disk: ?*const tree_module.DiskTree,
+            file_bytes_max: u32,
+            stop: Stop,
+            tasks: []PrescanTask,
+            work_order: []const u32,
+            arenas: *[SCAN_THREADS_MAX]std.heap.ArenaAllocator,
+            next: std.atomic.Value(u32) = .init(0),
+            oom: std.atomic.Value(bool) = .init(false),
+
+            fn work(shared: *@This(), worker: u32) void {
+                const w_arena = shared.arenas[worker].allocator();
+                var parser: universal.ReusedParser = .{};
+                defer parser.deinit();
+                while (!shared.oom.load(.acquire)) {
+                    const at = shared.next.fetchAdd(1, .monotonic);
+                    if (at >= shared.work_order.len) return;
+                    shared.stop.check() catch return;
+                    const t = &shared.tasks[shared.work_order[at]];
+                    var missing_mask: u8 = t.need_mask;
+                    const path_hash = Store.AstCache.make_path_hash(t.src.path);
+                    // Zero-read warm fast path: stat without opening/reading file bytes.
+                    var stamp_opt = t.src.stamp;
+                    if (stamp_opt == null and t.src.data.len == 0) {
+                        if (shared.disk) |disk| {
+                            if (disk.stat_stamp(t.src.path)) |st| {
+                                if (st.size <= shared.file_bytes_max) stamp_opt = st;
+                            }
+                        }
+                    }
+                    if (stamp_opt) |st| {
+                        for (PRESCAN_ENTITIES, 0..) |ent, bit| {
+                            const bm = @as(u8, 1) << @intCast(bit);
+                            if ((missing_mask & bm) == 0) continue;
+                            const hit = ast_cache_lookup_by_stamp(
+                                shared.scout,
+                                w_arena,
+                                ent,
+                                Store.AstCache.make_stamp_key(ent, path_hash, st),
+                                .{},
+                            ) catch {
+                                shared.oom.store(true, .release);
+                                return;
+                            };
+                            if (hit) |cached| {
+                                t.results[bit] = cached;
+                                missing_mask &= ~bm;
+                            }
+                        }
+                        if (missing_mask == 0) continue;
+                    }
+                    // Lazy disk read on stamp miss during zero-read warm pass.
+                    if (t.src.data.len == 0) {
+                        const disk_const = shared.disk orelse continue;
+                        var disk_copy = disk_const.*;
+                        const read = disk_copy.tree().read(
+                            w_arena,
+                            t.src.path,
+                            shared.file_bytes_max,
+                        ) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        };
+                        if (read.missing or read.too_big or read.data.len == 0) continue;
+                        const probe = read.data[0..@min(read.data.len, 4096)];
+                        if (std.mem.findScalar(u8, probe, 0) != null) continue;
+                        t.src.data = read.data;
+                        t.src.stamp = read.stamp;
+                    }
+                    // Compute the content hash once per file, shared across remaining entities.
+                    const file_hash = Store.AstCache.make_file_hash(t.src.path, t.src.data);
+                    for (PRESCAN_ENTITIES, 0..) |ent, bit| {
+                        const bm = @as(u8, 1) << @intCast(bit);
+                        if ((missing_mask & bm) == 0) continue;
+                        const hit = ast_cache_lookup_by_key(
+                            shared.scout,
+                            w_arena,
+                            ent,
+                            file_hash.for_entity(ent),
+                            .{},
+                        ) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        };
+                        if (hit) |cached| {
+                            t.results[bit] = cached;
+                            missing_mask &= ~bm;
+                        }
+                    }
+                    if (missing_mask == 0) continue;
+                    // Parse the Tree-sitter AST once and extract every missing entity from it.
+                    const tree = parser.parse(t.builtin, t.src.data, shared.stop) orelse continue;
+                    defer ts.ts_tree_delete(tree);
+                    const ts_lang = grammars.builtin_grammar(t.builtin).language;
+                    const need_meta = (missing_mask & prescan_mask_of(.symbols)) != 0;
+                    const need_defs = (missing_mask & (prescan_mask_of(.calls) |
+                        prescan_mask_of(.refs) |
+                        prescan_mask_of(.strings) |
+                        prescan_mask_of(.comments))) != 0;
+                    const defs: []const Finder.Def = if (need_meta)
+                        (TreeFinder.defs_from_tree_with_metadata(
+                            shared.scout.finder,
+                            w_arena,
+                            t.src.path,
+                            t.src.data,
+                            tree,
+                            ts_lang,
+                        ) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        }) orelse &.{}
+                    else if (need_defs)
+                        (TreeFinder.defs_from_tree(
+                            shared.scout.finder,
+                            w_arena,
+                            t.src.path,
+                            t.src.data,
+                            tree,
+                            ts_lang,
+                        ) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        }) orelse &.{}
+                    else
+                        &.{};
+
+                    for (PRESCAN_ENTITIES, 0..) |ent, bit| {
+                        const bm = @as(u8, 1) << @intCast(bit);
+                        if ((missing_mask & bm) == 0) continue;
+                        var complete = true;
+                        const scanned: FileScan = switch (ent) {
+                            .symbols => .{
+                                .symbols = universal.extract_symbols(
+                                    w_arena,
+                                    t.src.path,
+                                    t.src.data,
+                                    defs,
+                                ) catch {
+                                    shared.oom.store(true, .release);
+                                    return;
+                                },
+                            },
+                            .calls => blk: {
+                                const res = universal.extract_calls_filtered_status(
+                                    w_arena,
+                                    t.src.path,
+                                    t.src.data,
+                                    tree,
+                                    defs,
+                                    .{},
+                                ) catch {
+                                    shared.oom.store(true, .release);
+                                    return;
+                                };
+                                complete = !res.truncated;
+                                break :blk .{ .calls = res.rows };
+                            },
+                            .imports => .{
+                                .imports = universal.extract_imports(
+                                    w_arena,
+                                    t.src.path,
+                                    t.src.data,
+                                    tree,
+                                    t.builtin,
+                                ) catch {
+                                    shared.oom.store(true, .release);
+                                    return;
+                                },
+                            },
+                            .refs => blk: {
+                                const res = universal.extract_refs_filtered_status(
+                                    w_arena,
+                                    t.src.path,
+                                    t.src.data,
+                                    tree,
+                                    defs,
+                                    .{},
+                                ) catch {
+                                    shared.oom.store(true, .release);
+                                    return;
+                                };
+                                complete = !res.truncated;
+                                break :blk .{ .refs = res.rows };
+                            },
+                            .strings => .{
+                                .strings = universal.extract_strings(
+                                    w_arena,
+                                    t.src.path,
+                                    t.src.data,
+                                    tree,
+                                    defs,
+                                ) catch {
+                                    shared.oom.store(true, .release);
+                                    return;
+                                },
+                            },
+                            .comments => .{
+                                .comments = universal.extract_comments(
+                                    w_arena,
+                                    t.src.path,
+                                    t.src.data,
+                                    tree,
+                                    defs,
+                                ) catch {
+                                    shared.oom.store(true, .release);
+                                    return;
+                                },
+                            },
+                            else => unreachable,
+                        };
+                        t.results[bit] = .{ .scan = scanned, .complete = complete };
+                        const stamp_key = if (t.src.stamp) |st|
+                            Store.AstCache.make_stamp_key(ent, file_hash.path_hash, st)
+                        else
+                            null;
+                        ast_cache_store_by_key(
+                            shared.scout,
+                            file_hash.for_entity(ent),
+                            stamp_key,
+                            .{},
+                            scanned,
+                            complete,
+                        ) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        };
+                    }
+                }
+            }
+        };
+
+        var shared: PrescanShared = .{
+            .scout = scout,
+            .disk = disk_tree,
+            .file_bytes_max = scout.effective_bounds().file_limit(false),
+            .stop = parse_stop,
+            .tasks = tasks.items,
+            .work_order = order_idx,
+            .arenas = prescan_arenas,
+        };
+        const wcount = @min(batch_workers, @as(u32, @intCast(tasks.items.len)));
+        var group: std.Io.Group = .init;
+        defer group.cancel(scout.io);
+        for (0..wcount) |w| {
+            group.async(scout.io, PrescanShared.work, .{ &shared, @as(u32, @intCast(w)) });
+        }
+        group.await(scout.io) catch {
+            scout.io.recancel();
+            if (check_run_options(scout.io, opts)) |aborted| return aborted;
+        };
+        if (shared.oom.load(.acquire)) return error.OutOfMemory;
+
+        // Register all pre-scanned slices directly into `cache.batch_scans` (O(1) key, zero copy!).
+        for (tasks.items) |t| {
+            for (PRESCAN_ENTITIES, 0..) |ent, bit| {
+                if (t.results[bit]) |bs| {
+                    try cache.batch_scans.put(arena, ScanCache.BatchKey.make(ent, t.src.path), bs);
+                }
+            }
+        }
+    }
+
+    // Freeze `cache` so Phase 3 workers read `entries` and `batch_scans` completely lock-free.
+    cache.zero_read_warm = can_zero_read_warm;
+    cache.frozen = true;
+    // Phase 3: execute all independent sub-queries concurrently in per-query arenas.
+    const QueryWork = struct {
+        scout: *Scout,
+        cache: *ScanCache,
+        merged_objs: []const std.json.ObjectMap,
+        sub_ids: []const []const u8,
+        outcomes: []QueryOutcome,
+        arenas: *[BATCH_QUERIES_MAX]std.heap.ArenaAllocator,
+        opts: RunOptions,
+        oom: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This(), idx: usize) void {
+            if (ctx.oom.load(.acquire)) return;
+            var empty_refs: std.hash_map.String([]Row) = .empty;
+            var outcome = execute_single(
+                ctx.scout,
+                ctx.arenas[idx].allocator(),
+                .{ .object = ctx.merged_objs[idx] },
+                ctx.cache,
+                &empty_refs,
+                0,
+                ctx.opts,
+            ) catch {
+                ctx.oom.store(true, .release);
+                return;
+            };
+            outcome.id = ctx.sub_ids[idx];
+            ctx.outcomes[idx] = outcome;
+        }
+    };
+
+    var qwork: QueryWork = .{
+        .scout = scout,
+        .cache = cache,
+        .merged_objs = merged_objs,
+        .sub_ids = sub_ids,
+        .outcomes = outcomes,
+        .arenas = query_arenas,
+        .opts = opts,
+    };
+    var qgroup: std.Io.Group = .init;
+    defer qgroup.cancel(scout.io);
+    for (0..merged_objs.len) |idx| {
+        qgroup.async(scout.io, QueryWork.run, .{ &qwork, idx });
+    }
+    qgroup.await(scout.io) catch {
+        scout.io.recancel();
+        if (check_run_options(scout.io, opts)) |aborted| return aborted;
+    };
+    if (qwork.oom.load(.acquire)) return error.OutOfMemory;
+    return null;
+}
 // ---------------------------------------------------------------------------
 // Single query execution
 // ---------------------------------------------------------------------------
@@ -1189,7 +1846,7 @@ fn execute_single(
     arena: Allocator,
     request_in: JsonValue,
     cache: *ScanCache,
-    batch_rows: *const std.StringHashMapUnmanaged([]Row),
+    batch_rows: *const std.hash_map.String([]Row),
     start_file_index: usize,
     opts: RunOptions,
 ) Allocator.Error!QueryOutcome {
@@ -1309,6 +1966,7 @@ fn execute_single(
     var roots: []const []const u8 = &.{};
     var partial: ?Partial = null;
     var pre_aggregated: bool = false;
+    var where_filtered: bool = false;
     var pre_agg_rows: usize = 0;
     var pre_agg_files: usize = 0;
     var next_file_index: ?usize = null;
@@ -1538,14 +2196,18 @@ fn execute_single(
             }
 
             // Native walk fallback: avoid reading file content eagerly for `from="files"`
-            // unless content literals (`contains`/`literal`) are present.
-            const need_content = entity != .files or literal_prefilter.active();
+            // unless content literals (`contains`/`literal`) are present, or when Phase 2 already
+            // populated `cache.batch_scans` via zero-read warm stamps.
+            const need_content = (entity != .files or literal_prefilter.active()) and
+                !(cache.frozen and cache.zero_read_warm and prescan_mask_of(entity) != 0);
             const max_depth: ?u32 = if (entity == .files)
                 if (obj.get("where")) |wv| extract_where_max_depth(wv) else null
             else
                 null;
             const prune_glob = entity == .files and has_prunable_glob(glob_pat);
-            const use_pruned = entity == .files and !need_content and
+            const cache_covers_files = entity == .files and
+                cache.has_covering(roots, need_content, true, path_prefix, glob_pat, lang_filter);
+            const use_pruned = entity == .files and !need_content and !cache_covers_files and
                 (max_depth != null or prune_glob);
             const walk_filter_ctx: WalkPathFilterCtx = .{
                 .entity = entity,
@@ -1572,7 +2234,7 @@ fn execute_single(
                     arena,
                     roots,
                     need_content,
-                    entity != .files,
+                    true,
                     path_prefix,
                     glob_pat,
                     lang_filter,
@@ -1629,6 +2291,7 @@ fn execute_single(
         coverage = scan_res.coverage;
         fallback_notes = scan_res.fallback_notes;
         pre_aggregated = scan_res.pre_aggregated;
+        where_filtered = scan_res.where_filtered;
         pre_agg_rows = scan_res.pre_agg_rows;
         pre_agg_files = scan_res.pre_agg_files;
         if (scan_res.fatal_error.len > 0) {
@@ -1682,7 +2345,7 @@ fn execute_single(
 
     // 1. Filter rows with `where`
     var filtered: std.ArrayList(Row) = .empty;
-    if (!pre_aggregated) {
+    if (!pre_aggregated and !where_filtered) {
         if (obj.get("where")) |where_val| {
             for (raw_rows) |row| {
                 if (try eval_where(arena, row, where_val, &issues)) {
@@ -2033,14 +2696,15 @@ const ScanResult = struct {
     fallback_notes: []const []const u8 = &.{},
     fatal_error: []const u8 = "",
     pre_aggregated: bool = false,
+    where_filtered: bool = false,
     pre_agg_rows: usize = 0,
     pre_agg_files: usize = 0,
 };
 
 /// Workers that parse files ahead of the scan loop at most.
-const SCAN_THREADS_MAX: u32 = 8;
+const SCAN_THREADS_MAX: u32 = 16;
 /// Files one prefetch window holds at most.
-const SCAN_WINDOW_FILES_MAX: u32 = 64;
+const SCAN_WINDOW_FILES_MAX: u32 = 512;
 /// Sources one window plan examines at most.
 const SCAN_PLAN_SOURCES_MAX: u32 = 4096;
 
@@ -2114,9 +2778,45 @@ fn ast_cache_lookup(
         .symbols, .calls, .imports, .refs, .strings, .comments => {},
         else => return null,
     }
+    if (src.stamp) |st| {
+        const sk = Store.AstCache.make_stamp_key(entity, Store.AstCache.make_path_hash(src.path), st);
+        if (try ast_cache_lookup_by_stamp(scout, arena, entity, sk, name_filter)) |hit| {
+            return hit;
+        }
+    }
     const key = Store.AstCache.make_key(entity, src.path, src.data);
+    return ast_cache_lookup_by_key(scout, arena, entity, key, name_filter);
+}
+
+fn ast_cache_lookup_by_stamp(
+    scout: *Scout,
+    arena: Allocator,
+    entity: RepoEntity,
+    stamp_key: Store.AstCache.StampKey,
+    name_filter: universal.NameFilter,
+) Allocator.Error!?ScanCache.BatchScan {
+    const store = scout.store orelse return null;
+    const hit = (try store.ast_cache.get_copy_by_stamp(scout.io, arena, stamp_key)) orelse return null;
+    return ast_cache_finish_hit(entity, hit, name_filter);
+}
+
+fn ast_cache_lookup_by_key(
+    scout: *Scout,
+    arena: Allocator,
+    entity: RepoEntity,
+    key: Store.AstCache.Key,
+    name_filter: universal.NameFilter,
+) Allocator.Error!?ScanCache.BatchScan {
     const store = scout.store orelse return null;
     const hit = (try store.ast_cache.get_copy(scout.io, arena, key)) orelse return null;
+    return ast_cache_finish_hit(entity, hit, name_filter);
+}
+
+fn ast_cache_finish_hit(
+    entity: RepoEntity,
+    hit: Store.AstCache.CachedEntry,
+    name_filter: universal.NameFilter,
+) ?ScanCache.BatchScan {
     // Filtered calls/refs scans use a larger node budget and cap only matching rows,
     // so only answer a filtered query from an unfiltered cache entry when it was complete.
     if (name_filter.active() and (entity == .calls or entity == .refs) and !hit.complete) {
@@ -2142,6 +2842,20 @@ fn ast_cache_store(
     complete: bool,
 ) Allocator.Error!void {
     if (name_filter.active()) return;
+    const fh = Store.AstCache.make_file_hash(src.path, src.data);
+    const sk = if (src.stamp) |st| Store.AstCache.make_stamp_key(entity, fh.path_hash, st) else null;
+    try ast_cache_store_by_key(scout, fh.for_entity(entity), sk, name_filter, result, complete);
+}
+
+fn ast_cache_store_by_key(
+    scout: *Scout,
+    key: Store.AstCache.Key,
+    stamp_key: ?Store.AstCache.StampKey,
+    name_filter: universal.NameFilter,
+    result: FileScan,
+    complete: bool,
+) Allocator.Error!void {
+    if (name_filter.active()) return;
     const entry: Store.AstCache.Entry = switch (result) {
         .symbols => |items| .{ .symbols = items },
         .calls => |items| .{ .calls = items },
@@ -2151,9 +2865,8 @@ fn ast_cache_store(
         .comments => |items| .{ .comments = items },
         else => return,
     };
-    const key = Store.AstCache.make_key(entity, src.path, src.data);
     const store = scout.store orelse return;
-    try store.ast_cache.put(scout.io, key, entry, complete);
+    try store.ast_cache.put_with_stamp(scout.io, key, stamp_key, entry, complete);
 }
 
 fn scan_file(
@@ -2252,17 +2965,29 @@ fn scan_file(
 /// `:agg("col", {n="count"})`) so large `refs`/`calls` scans hold O(unique keys) instead of
 /// materializing one hash-map Row per occurrence.
 const StreamDistinct = struct {
-    const Entry = struct {
-        key: []const u8,
-        val: CellValue,
+    const MAX_GROUP_COLS: usize = 4;
+    const MAX_AGG_SPECS: usize = 8;
+
+    const Bucket = struct {
+        key_cells: [MAX_GROUP_COLS]CellValue = @splat(.null),
+        counts: [MAX_AGG_SPECS]i64 = @splat(0),
+        last_file_idx: [MAX_AGG_SPECS]u32 = @splat(std.math.maxInt(u32)),
     };
 
-    group_col: []const u8,
-    count_alias: []const u8,
-    counts: std.StringHashMapUnmanaged(i64) = .empty,
-    entries: std.ArrayList(Entry) = .empty,
+    group_cols: [MAX_GROUP_COLS][]const u8 = @splat(""),
+    group_slots: [MAX_GROUP_COLS]?u8 = @splat(null),
+    group_len: u8 = 0,
+    specs: [MAX_AGG_SPECS]AggSpec = undefined,
+    agg_slots: [MAX_AGG_SPECS]?u8 = @splat(null),
+    spec_len: u8 = 0,
+    path_slot: ?u8 = null,
+    slots_ready: bool = false,
+    needs_callee_parts: bool = true,
+    buckets: std.hash_map.String(u32) = .empty,
+    entries: std.ArrayList(Bucket) = .empty,
     matched_rows: usize = 0,
     matched_files: usize = 0,
+    current_file_idx: u32 = 0,
     current_file_counted: bool = false,
     aborted: bool = false,
 
@@ -2273,90 +2998,387 @@ const StreamDistinct = struct {
         }
         if (obj.get("having") != null) return null;
         const gval = obj.get("group") orelse return null;
-        const group_col: []const u8 = switch (gval) {
-            .string => |s| if (s.len > 0 and std.mem.findScalar(u8, s, ',') == null)
-                s
-            else
-                return null,
-            .array => |arr| if (arr.items.len == 1 and
-                arr.items[0] == .string and
-                arr.items[0].string.len > 0 and
-                std.mem.findScalar(u8, arr.items[0].string, ',') == null)
-                arr.items[0].string
-            else
-                return null,
-            else => return null,
-        };
-        const count_alias: []const u8 = blk: {
-            const av = obj.get("agg") orelse break :blk "count";
-            switch (av) {
-                .string => |s| {
-                    if (std.mem.eql(u8, s, "count") or std.mem.eql(u8, s, "count(*)")) {
-                        break :blk "count";
-                    }
-                    return null;
-                },
-                .object => |m| {
-                    if (m.count() != 1) return null;
-                    var it = m.iterator();
-                    const kv = it.next() orelse return null;
-                    if (kv.value_ptr.* != .string) return null;
-                    const expr = kv.value_ptr.string;
-                    if (!std.mem.eql(u8, expr, "count") and !std.mem.eql(u8, expr, "count(*)")) {
+        var out: StreamDistinct = .{};
+        switch (gval) {
+            .string => |s| {
+                if (s.len == 0 or std.mem.findScalar(u8, s, ',') != null) return null;
+                out.group_cols[0] = s;
+                out.group_len = 1;
+            },
+            .array => |arr| {
+                if (arr.items.len == 0 or arr.items.len > MAX_GROUP_COLS) return null;
+                for (arr.items, 0..) |item, i| {
+                    if (item != .string or item.string.len == 0 or
+                        std.mem.findScalar(u8, item.string, ',') != null)
+                    {
                         return null;
                     }
-                    break :blk kv.key_ptr.*;
-                },
-                else => return null,
-            }
+                    out.group_cols[i] = item.string;
+                }
+                out.group_len = @intCast(arr.items.len);
+            },
+            else => return null,
+        }
+        const av = obj.get("agg") orelse {
+            out.specs[0] = .{ .alias = "count", .op = .count, .field = "*" };
+            out.spec_len = 1;
+            return out;
         };
-        return .{ .group_col = group_col, .count_alias = count_alias };
+        switch (av) {
+            .string => |s| {
+                const parsed = parse_agg_expr_str(s) orelse return null;
+                if (!stream_spec_supported(parsed.op, parsed.field)) return null;
+                const alias = if (parsed.op == .count and std.mem.eql(u8, parsed.field, "*"))
+                    "count"
+                else
+                    s;
+                out.specs[0] = .{
+                    .alias = alias,
+                    .op = parsed.op,
+                    .field = parsed.field,
+                    .count_if_pred = parsed.count_if_pred,
+                };
+                out.spec_len = 1;
+            },
+            .object => |m| {
+                if (m.count() == 0 or m.count() > MAX_AGG_SPECS) return null;
+                var it = m.iterator();
+                var si: u8 = 0;
+                while (it.next()) |kv| {
+                    if (kv.value_ptr.* != .string) return null;
+                    const parsed = parse_agg_expr_str(kv.value_ptr.string) orelse return null;
+                    if (!stream_spec_supported(parsed.op, parsed.field)) return null;
+                    out.specs[si] = .{
+                        .alias = kv.key_ptr.*,
+                        .op = parsed.op,
+                        .field = parsed.field,
+                        .count_if_pred = parsed.count_if_pred,
+                    };
+                    si += 1;
+                }
+                out.spec_len = si;
+            },
+            else => return null,
+        }
+        out.bind_slots(entity);
+        return out;
     }
 
-    fn record(self: *StreamDistinct, arena: Allocator, val: CellValue) Allocator.Error!void {
-        var num_buf: [96]u8 = undefined;
-        var tmp_key: []const u8 = undefined;
-        var owned_tmp = false;
+    fn bind_slots(self: *StreamDistinct, entity: RepoEntity) void {
+        self.slots_ready = false;
+        self.needs_callee_parts = false;
+        const pslot = entity_slot_index(entity, "path");
+        self.path_slot = pslot;
+        var all_ok = true;
+        for (0..self.group_len) |gi| {
+            const s = entity_slot_index(entity, self.group_cols[gi]);
+            self.group_slots[gi] = s;
+            if (s == null) {
+                all_ok = false;
+            } else if (entity == .calls and (s.? == 3 or s.? == 4)) {
+                self.needs_callee_parts = true;
+            }
+        }
+        for (0..self.spec_len) |si| {
+            const sp = self.specs[si];
+            switch (sp.op) {
+                .count => {
+                    if (sp.field.len == 0 or (sp.field.len == 1 and sp.field[0] == '*')) {
+                        self.agg_slots[si] = null;
+                    } else {
+                        const s = entity_slot_index(entity, sp.field);
+                        self.agg_slots[si] = s;
+                        if (s == null) {
+                            all_ok = false;
+                        } else if (entity == .calls and (s.? == 3 or s.? == 4)) {
+                            self.needs_callee_parts = true;
+                        }
+                    }
+                },
+                .count_distinct => {
+                    self.agg_slots[si] = pslot;
+                    if (pslot == null) all_ok = false;
+                },
+                .count_if => {
+                    const s = entity_slot_index(entity, sp.field);
+                    self.agg_slots[si] = s;
+                    if (s == null) {
+                        all_ok = false;
+                    } else if (entity == .calls and (s.? == 3 or s.? == 4)) {
+                        self.needs_callee_parts = true;
+                    }
+                },
+                else => {
+                    all_ok = false;
+                },
+            }
+        }
+        self.slots_ready = all_ok;
+    }
+    fn stream_spec_supported(op: AggOp, field: []const u8) bool {
+        return switch (op) {
+            .count, .count_if => true,
+            .count_distinct => std.mem.eql(u8, field, "path"),
+            else => false,
+        };
+    }
+
+    fn encode_cell_into(buf: *std.ArrayList(u8), arena: Allocator, val: CellValue) Allocator.Error!void {
+        var num_buf: [64]u8 = undefined;
         switch (val) {
             .string => |s| {
-                if (s.len + 1 <= num_buf.len) {
-                    num_buf[0] = 's';
-                    @memcpy(num_buf[1 .. 1 + s.len], s);
-                    tmp_key = num_buf[0 .. 1 + s.len];
-                } else {
-                    const buf = try arena.alloc(u8, s.len + 1);
-                    buf[0] = 's';
-                    @memcpy(buf[1..], s);
-                    tmp_key = buf;
-                    owned_tmp = true;
-                }
+                const hdr = std.fmt.bufPrint(&num_buf, "s{d}:", .{s.len}) catch unreachable;
+                try buf.appendSlice(arena, hdr);
+                try buf.appendSlice(arena, s);
+                try buf.append(arena, '|');
             },
             .int => |n| {
-                tmp_key = std.fmt.bufPrint(&num_buf, "i{d}", .{n}) catch "i0";
+                const s = std.fmt.bufPrint(&num_buf, "i{d}|", .{n}) catch "i0|";
+                try buf.appendSlice(arena, s);
             },
             .float => |f| {
-                tmp_key = std.fmt.bufPrint(&num_buf, "f{d}", .{f}) catch "f0";
+                const s = std.fmt.bufPrint(&num_buf, "f{d}|", .{f}) catch "f0|";
+                try buf.appendSlice(arena, s);
             },
-            .boolean => |b| {
-                tmp_key = if (b) "b1" else "b0";
-            },
-            .null => {
-                tmp_key = "n";
-            },
+            .boolean => |b| try buf.appendSlice(arena, if (b) "b1|" else "b0|"),
+            .null => try buf.appendSlice(arena, "n|"),
         }
-        const gop = try self.counts.getOrPut(arena, tmp_key);
-        if (!gop.found_existing) {
+    }
+
+    fn record(self: *StreamDistinct, arena: Allocator, row: Row, copy: bool) Allocator.Error!void {
+        var stack_buf: [256]u8 = undefined;
+        var tmp_key: []const u8 = undefined;
+        var owned_tmp = false;
+        var kcells: [MAX_GROUP_COLS]CellValue = @splat(.null);
+        for (0..self.group_len) |gi| {
+            kcells[gi] = row_cell(row, self.group_cols[gi]);
+        }
+
+        if (self.group_len == 1 and kcells[0] == .string) {
+            const s = kcells[0].string;
+            if (s.len + 1 <= stack_buf.len) {
+                stack_buf[0] = 's';
+                @memcpy(stack_buf[1 .. 1 + s.len], s);
+                tmp_key = stack_buf[0 .. 1 + s.len];
+            } else {
+                const buf = try arena.alloc(u8, s.len + 1);
+                buf[0] = 's';
+                @memcpy(buf[1..], s);
+                tmp_key = buf;
+                owned_tmp = true;
+            }
+        } else {
+            var pos: usize = 0;
+            var fit = true;
+            var num_buf: [64]u8 = undefined;
+            for (0..self.group_len) |gi| {
+                const val = kcells[gi];
+                switch (val) {
+                    .string => |s| {
+                        const hdr = std.fmt.bufPrint(&num_buf, "s{d}:", .{s.len}) catch unreachable;
+                        if (pos + hdr.len + s.len + 1 > stack_buf.len) {
+                            fit = false;
+                            break;
+                        }
+                        @memcpy(stack_buf[pos .. pos + hdr.len], hdr);
+                        pos += hdr.len;
+                        @memcpy(stack_buf[pos .. pos + s.len], s);
+                        pos += s.len;
+                        stack_buf[pos] = '|';
+                        pos += 1;
+                    },
+                    .int => |n| {
+                        const s = std.fmt.bufPrint(&num_buf, "i{d}|", .{n}) catch "i0|";
+                        if (pos + s.len > stack_buf.len) {
+                            fit = false;
+                            break;
+                        }
+                        @memcpy(stack_buf[pos .. pos + s.len], s);
+                        pos += s.len;
+                    },
+                    .float => |f| {
+                        const s = std.fmt.bufPrint(&num_buf, "f{d}|", .{f}) catch "f0|";
+                        if (pos + s.len > stack_buf.len) {
+                            fit = false;
+                            break;
+                        }
+                        @memcpy(stack_buf[pos .. pos + s.len], s);
+                        pos += s.len;
+                    },
+                    .boolean => |b| {
+                        const s = if (b) "b1|" else "b0|";
+                        if (pos + s.len > stack_buf.len) {
+                            fit = false;
+                            break;
+                        }
+                        @memcpy(stack_buf[pos .. pos + s.len], s);
+                        pos += s.len;
+                    },
+                    .null => {
+                        if (pos + 2 > stack_buf.len) {
+                            fit = false;
+                            break;
+                        }
+                        @memcpy(stack_buf[pos .. pos + 2], "n|");
+                        pos += 2;
+                    },
+                }
+            }
+            if (fit) {
+                tmp_key = stack_buf[0..pos];
+            } else {
+                var heap_key: std.ArrayList(u8) = .empty;
+                for (0..self.group_len) |gi| {
+                    try encode_cell_into(&heap_key, arena, kcells[gi]);
+                }
+                tmp_key = heap_key.items;
+                owned_tmp = true;
+            }
+        }
+
+        const gop = try self.buckets.getOrPut(arena, tmp_key);
+        const bucket_idx: u32 = if (!gop.found_existing) blk: {
             const key_owned = if (owned_tmp) tmp_key else try arena.dupe(u8, tmp_key);
             gop.key_ptr.* = key_owned;
-            gop.value_ptr.* = 1;
-            const cell_owned: CellValue = switch (val) {
-                .string => .{ .string = key_owned[1..] },
-                else => |other| other,
-            };
-            try self.entries.append(arena, .{ .key = key_owned, .val = cell_owned });
-        } else {
-            gop.value_ptr.* += 1;
+            const bidx: u32 = @intCast(self.entries.items.len);
+            gop.value_ptr.* = bidx;
+            var b: Bucket = .{};
+            if (self.group_len == 1 and kcells[0] == .string) {
+                b.key_cells[0] = .{ .string = key_owned[1..] };
+            } else {
+                for (0..self.group_len) |gi| {
+                    b.key_cells[gi] = switch (kcells[gi]) {
+                        .string => |s| .{ .string = if (copy) try arena.dupe(u8, s) else s },
+                        else => |other| other,
+                    };
+                }
+            }
+            try self.entries.append(arena, b);
+            break :blk bidx;
+        } else gop.value_ptr.*;
+
+        const b = &self.entries.items[bucket_idx];
+        for (0..self.spec_len) |si| {
+            const sp = self.specs[si];
+            switch (sp.op) {
+                .count => {
+                    if (sp.field.len == 0 or (sp.field.len == 1 and sp.field[0] == '*') or
+                        row_cell(row, sp.field) != .null)
+                    {
+                        b.counts[si] += 1;
+                    }
+                },
+                .count_distinct => {
+                    if (b.last_file_idx[si] != self.current_file_idx and
+                        row_cell(row, "path") != .null)
+                    {
+                        b.last_file_idx[si] = self.current_file_idx;
+                        b.counts[si] += 1;
+                    }
+                },
+                .count_if => {
+                    if (eval_count_if_cell(row_cell(row, sp.field), sp.count_if_pred)) {
+                        b.counts[si] += 1;
+                    }
+                },
+                else => unreachable,
+            }
         }
+
+        self.matched_rows += 1;
+        if (!self.current_file_counted) {
+            self.current_file_counted = true;
+            self.matched_files += 1;
+        }
+    }
+
+    /// Slot-indexed fast path: reads group/agg cells directly from `vals` (zero HashMap lookups).
+    fn record_vals(
+        self: *StreamDistinct,
+        arena: Allocator,
+        vals: []const CellValue,
+        copy: bool,
+    ) Allocator.Error!void {
+        var stack_buf: [256]u8 = undefined;
+        var tmp_key: []const u8 = undefined;
+        var owned_tmp = false;
+        var kcells: [MAX_GROUP_COLS]CellValue = @splat(.null);
+        for (0..self.group_len) |gi| {
+            kcells[gi] = vals[self.group_slots[gi].?];
+        }
+
+        if (self.group_len == 1 and kcells[0] == .string) {
+            const s = kcells[0].string;
+            if (s.len + 1 <= stack_buf.len) {
+                stack_buf[0] = 's';
+                @memcpy(stack_buf[1 .. 1 + s.len], s);
+                tmp_key = stack_buf[0 .. 1 + s.len];
+            } else {
+                const buf = try arena.alloc(u8, s.len + 1);
+                buf[0] = 's';
+                @memcpy(buf[1..], s);
+                tmp_key = buf;
+                owned_tmp = true;
+            }
+        } else {
+            var bfa_mem: [512]u8 = undefined;
+            var bfa: std.heap.BufferFirstAllocator = .init(&bfa_mem, arena);
+            var key_buf: std.ArrayList(u8) = .empty;
+            for (0..self.group_len) |gi| {
+                try encode_cell_into(&key_buf, bfa.allocator(), kcells[gi]);
+            }
+            tmp_key = key_buf.items;
+        }
+
+        const gop = try self.buckets.getOrPut(arena, tmp_key);
+        const bucket_idx: u32 = if (!gop.found_existing) blk: {
+            const key_owned = if (owned_tmp) tmp_key else try arena.dupe(u8, tmp_key);
+            gop.key_ptr.* = key_owned;
+            const bidx: u32 = @intCast(self.entries.items.len);
+            gop.value_ptr.* = bidx;
+            var b: Bucket = .{};
+            if (self.group_len == 1 and kcells[0] == .string) {
+                b.key_cells[0] = .{ .string = key_owned[1..] };
+            } else {
+                for (0..self.group_len) |gi| {
+                    b.key_cells[gi] = switch (kcells[gi]) {
+                        .string => |s| .{ .string = if (copy) try arena.dupe(u8, s) else s },
+                        else => |other| other,
+                    };
+                }
+            }
+            try self.entries.append(arena, b);
+            break :blk bidx;
+        } else gop.value_ptr.*;
+
+        const b = &self.entries.items[bucket_idx];
+        for (0..self.spec_len) |si| {
+            const sp = self.specs[si];
+            switch (sp.op) {
+                .count => {
+                    if (self.agg_slots[si]) |slot| {
+                        if (vals[slot] != .null) b.counts[si] += 1;
+                    } else {
+                        b.counts[si] += 1;
+                    }
+                },
+                .count_distinct => {
+                    if (b.last_file_idx[si] != self.current_file_idx and
+                        vals[self.path_slot.?] != .null)
+                    {
+                        b.last_file_idx[si] = self.current_file_idx;
+                        b.counts[si] += 1;
+                    }
+                },
+                .count_if => {
+                    if (eval_count_if_cell(vals[self.agg_slots[si].?], sp.count_if_pred)) {
+                        b.counts[si] += 1;
+                    }
+                },
+                else => unreachable,
+            }
+        }
+
         self.matched_rows += 1;
         if (!self.current_file_counted) {
             self.current_file_counted = true;
@@ -2366,24 +3388,250 @@ const StreamDistinct = struct {
 
     fn emit_rows(self: *const StreamDistinct, arena: Allocator, rows: *std.ArrayList(Row)) Allocator.Error!void {
         try rows.ensureUnusedCapacity(arena, self.entries.items.len);
-        for (self.entries.items) |entry| {
-            const n = self.counts.get(entry.key) orelse 0;
+        const cols_total: usize = @as(usize, self.group_len) + @as(usize, self.spec_len);
+        for (self.entries.items) |b| {
             var r: Row = .empty;
-            try r.ensureTotalCapacity(arena, 2);
-            r.putAssumeCapacity(self.group_col, entry.val);
-            r.putAssumeCapacity(self.count_alias, .{ .int = n });
+            try r.ensureTotalCapacity(arena, cols_total);
+            for (0..self.group_len) |gi| {
+                r.putAssumeCapacity(self.group_cols[gi], b.key_cells[gi]);
+            }
+            for (0..self.spec_len) |si| {
+                r.putAssumeCapacity(self.specs[si].alias, .{ .int = b.counts[si] });
+            }
             rows.appendAssumeCapacity(r);
         }
     }
 };
 
+fn entity_slot_names(entity: RepoEntity) ?[]const []const u8 {
+    return switch (entity) {
+        .symbols => &.{ "path", "line", "end_line", "lines", "name", "kind", "enclosing", "signature", "text" },
+        .calls => &.{ "path", "line", "callee", "receiver", "leaf", "resolved_callee", "in_test", "enclosing", "text" },
+        .imports => &.{ "path", "line", "target", "alias", "text" },
+        .refs => &.{ "path", "line", "name", "enclosing", "kind", "text" },
+        .strings => &.{ "path", "line", "value", "enclosing", "text" },
+        .comments => &.{ "path", "line", "text", "enclosing", "kind" },
+        else => null,
+    };
+}
+
+fn entity_slot_index(entity: RepoEntity, col: []const u8) ?u8 {
+    const names = entity_slot_names(entity) orelse return null;
+    for (names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, col)) return @intCast(i);
+    }
+    return null;
+}
+
+/// Pre-compiled slot-indexed `where` predicate for zero-HashMap row filtering on hot AST scans.
+/// Returns `null` on unsupported combinators/ops/unknown fields so `eval_where` handles diagnostics.
+const CompiledWhere = struct {
+    const MAX_CLAUSES: usize = 8;
+
+    const Op = enum(u8) {
+        eq_str,
+        ne_str,
+        eq_bool,
+        ne_bool,
+        eq_int,
+        ne_int,
+        gt_int,
+        lt_int,
+        ge_int,
+        le_int,
+        prefix,
+        not_prefix,
+        suffix,
+        not_suffix,
+        contains,
+        not_contains,
+        icontains,
+        not_icontains,
+        is_null,
+        not_null,
+    };
+
+    const Clause = struct {
+        slot: u8,
+        op: Op,
+        str: []const u8 = "",
+        int: i64 = 0,
+        boolean: bool = false,
+    };
+
+    clauses: [MAX_CLAUSES]Clause = undefined,
+    len: u8 = 0,
+    needs_callee_parts: bool = false,
+
+    fn compile(entity: RepoEntity, where_val: ?JsonValue) ?CompiledWhere {
+        var out: CompiledWhere = .{};
+        const wv = where_val orelse return out;
+        if (wv != .object) return null;
+        var it = wv.object.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const val = entry.value_ptr.*;
+            if (std.meta.stringToEnum(WhereLogic, key) != null) return null;
+            const slot = entity_slot_index(entity, key) orelse return null;
+            if (entity == .calls and (slot == 3 or slot == 4)) out.needs_callee_parts = true;
+            switch (val) {
+                .string => |s| {
+                    if (out.len >= MAX_CLAUSES) return null;
+                    out.clauses[out.len] = .{ .slot = slot, .op = .eq_str, .str = s };
+                    out.len += 1;
+                },
+                .bool => |b| {
+                    if (out.len >= MAX_CLAUSES) return null;
+                    out.clauses[out.len] = .{ .slot = slot, .op = .eq_bool, .boolean = b };
+                    out.len += 1;
+                },
+                .integer => |n| {
+                    if (out.len >= MAX_CLAUSES) return null;
+                    out.clauses[out.len] = .{ .slot = slot, .op = .eq_int, .int = n };
+                    out.len += 1;
+                },
+                .object => |ops| {
+                    var oit = ops.iterator();
+                    while (oit.next()) |oe| {
+                        if (out.len >= MAX_CLAUSES) return null;
+                        const wop = std.meta.stringToEnum(WhereOp, oe.key_ptr.*) orelse return null;
+                        const arg = oe.value_ptr.*;
+                        const clause: Clause = switch (wop) {
+                            .eq => switch (arg) {
+                                .string => |s| .{ .slot = slot, .op = .eq_str, .str = s },
+                                .bool => |b| .{ .slot = slot, .op = .eq_bool, .boolean = b },
+                                .integer => |n| .{ .slot = slot, .op = .eq_int, .int = n },
+                                else => return null,
+                            },
+                            .ne => switch (arg) {
+                                .string => |s| .{ .slot = slot, .op = .ne_str, .str = s },
+                                .bool => |b| .{ .slot = slot, .op = .ne_bool, .boolean = b },
+                                .integer => |n| .{ .slot = slot, .op = .ne_int, .int = n },
+                                else => return null,
+                            },
+                            .gt => if (arg == .integer) .{ .slot = slot, .op = .gt_int, .int = arg.integer } else return null,
+                            .lt => if (arg == .integer) .{ .slot = slot, .op = .lt_int, .int = arg.integer } else return null,
+                            .ge, .gte => if (arg == .integer) .{ .slot = slot, .op = .ge_int, .int = arg.integer } else return null,
+                            .le, .lte => if (arg == .integer) .{ .slot = slot, .op = .le_int, .int = arg.integer } else return null,
+                            .prefix, .starts_with => if (arg == .string) .{ .slot = slot, .op = .prefix, .str = arg.string } else return null,
+                            .not_prefix, .not_starts_with => if (arg == .string) .{ .slot = slot, .op = .not_prefix, .str = arg.string } else return null,
+                            .suffix, .ends_with => if (arg == .string) .{ .slot = slot, .op = .suffix, .str = arg.string } else return null,
+                            .not_suffix, .not_ends_with => if (arg == .string) .{ .slot = slot, .op = .not_suffix, .str = arg.string } else return null,
+                            .contains => if (arg == .string) .{ .slot = slot, .op = .contains, .str = arg.string } else return null,
+                            .not_contains => if (arg == .string) .{ .slot = slot, .op = .not_contains, .str = arg.string } else return null,
+                            .icontains => if (arg == .string) .{ .slot = slot, .op = .icontains, .str = arg.string } else return null,
+                            .not_icontains => if (arg == .string) .{ .slot = slot, .op = .not_icontains, .str = arg.string } else return null,
+                            .null => blk: {
+                                const want_null = if (arg == .bool) arg.bool else true;
+                                break :blk .{ .slot = slot, .op = if (want_null) .is_null else .not_null };
+                            },
+                            else => return null,
+                        };
+                        out.clauses[out.len] = clause;
+                        out.len += 1;
+                    }
+                },
+                else => return null,
+            }
+        }
+        return out;
+    }
+
+    inline fn matches(self: *const CompiledWhere, vals: []const CellValue) bool {
+        for (self.clauses[0..self.len]) |cl| {
+            const c = vals[cl.slot];
+            const ok = switch (cl.op) {
+                .eq_str => c == .string and std.mem.eql(u8, c.string, cl.str),
+                .ne_str => c != .string or !std.mem.eql(u8, c.string, cl.str),
+                .eq_bool => c == .boolean and c.boolean == cl.boolean,
+                .ne_bool => c != .boolean or c.boolean != cl.boolean,
+                .eq_int => c == .int and c.int == cl.int,
+                .ne_int => c != .int or c.int != cl.int,
+                .gt_int => c == .int and c.int > cl.int,
+                .lt_int => c == .int and c.int < cl.int,
+                .ge_int => c == .int and c.int >= cl.int,
+                .le_int => c == .int and c.int <= cl.int,
+                .prefix => c == .string and std.mem.startsWith(u8, c.string, cl.str),
+                .not_prefix => c != .string or !std.mem.startsWith(u8, c.string, cl.str),
+                .suffix => c == .string and std.mem.endsWith(u8, c.string, cl.str),
+                .not_suffix => c != .string or !std.mem.endsWith(u8, c.string, cl.str),
+                .contains => c == .string and ast_query.fast_find(c.string, cl.str) != null,
+                .not_contains => c != .string or ast_query.fast_find(c.string, cl.str) == null,
+                .icontains => c == .string and contains_ci(c.string, cl.str),
+                .not_icontains => c != .string or !contains_ci(c.string, cl.str),
+                .is_null => c == .null or (c == .string and c.string.len == 0),
+                .not_null => c != .null and (c != .string or c.string.len > 0),
+            };
+            if (!ok) return false;
+        }
+        return true;
+    }
+};
+
 const RowGate = struct {
     where: ?JsonValue,
+    compiled_where: ?CompiledWhere = null,
     hit_seen: bool = false,
+    /// When true (aggregate queries), non-matching rows are dropped before the first hit.
+    drop_immediately: bool = false,
+    where_issues_seen: bool = false,
     /// Rows dropped; they still count toward the examined-row bound.
     dropped: usize = 0,
     stream_distinct: ?*StreamDistinct = null,
+
+    inline fn can_stream_fast(self: *const RowGate) bool {
+        const sd = self.stream_distinct orelse return false;
+        if (sd.aborted or !sd.slots_ready) return false;
+        return self.compiled_where != null;
+    }
 };
+/// Slot-indexed fast wrapper around `keep_row` using `CompiledWhere` when available.
+fn keep_row_vals(
+    arena: Allocator,
+    rows: *std.ArrayList(Row),
+    scratch: *const Row,
+    vals: []const CellValue,
+    gate: *RowGate,
+    copy: bool,
+) Allocator.Error!void {
+    if (gate.compiled_where) |*cw| {
+        if (gate.stream_distinct) |sd| {
+            if (!sd.aborted) {
+                if (!cw.matches(vals)) {
+                    gate.dropped += 1;
+                    return;
+                }
+                if (sd.slots_ready) {
+                    try sd.record_vals(arena, vals, copy);
+                } else {
+                    try sd.record(arena, scratch.*, copy);
+                }
+                return;
+            }
+        }
+        const passes = cw.matches(vals);
+        if (passes) {
+            gate.hit_seen = true;
+        } else if (gate.hit_seen or gate.drop_immediately) {
+            gate.dropped += 1;
+            return;
+        }
+        var row: Row = .empty;
+        try row.ensureTotalCapacity(arena, scratch.count());
+        var it = scratch.iterator();
+        while (it.next()) |entry| {
+            const key = if (copy) try arena.dupe(u8, entry.key_ptr.*) else entry.key_ptr.*;
+            const value: CellValue = switch (entry.value_ptr.*) {
+                .string => |text| .{ .string = if (copy) try arena.dupe(u8, text) else text },
+                else => |other| other,
+            };
+            row.putAssumeCapacity(key, value);
+        }
+        try rows.append(arena, row);
+        return;
+    }
+    return keep_row(arena, rows, scratch, gate, copy);
+}
 
 /// Appends `scratch` to `rows` as a new row unless `gate` drops it. `copy`: the values
 /// live in a worker arena, so the row takes copies in `arena`.
@@ -2407,8 +3655,7 @@ fn keep_row(
                 }
             }
             if (!sd.aborted) {
-                const val = scratch.get(sd.group_col) orelse CellValue.null;
-                try sd.record(arena, val);
+                try sd.record(arena, scratch.*, copy);
                 return;
             }
         }
@@ -2416,9 +3663,10 @@ fn keep_row(
     if (gate.where) |clause| {
         var scratch_issues: std.ArrayList(Issue) = .empty;
         const passes = try eval_where(arena, scratch.*, clause, &scratch_issues);
+        if (scratch_issues.items.len > 0) gate.where_issues_seen = true;
         if (passes) {
             gate.hit_seen = true;
-        } else if (gate.hit_seen and scratch_issues.items.len == 0) {
+        } else if ((gate.hit_seen or gate.drop_immediately) and scratch_issues.items.len == 0) {
             gate.dropped += 1;
             return;
         }
@@ -2450,6 +3698,29 @@ fn append_scan_rows(
         .failed => unreachable,
         .symbols => |items| {
             if (items.len == 0) return;
+            if (gate.can_stream_fast()) {
+                const sd = gate.stream_distinct.?;
+                const cw = &gate.compiled_where.?;
+                for (items) |s| {
+                    const vals = [_]CellValue{
+                        .{ .string = s.path },
+                        .{ .int = s.line },
+                        .{ .int = s.end_line },
+                        .{ .int = @max(@as(i64, 1), s.end_line - s.line + 1) },
+                        .{ .string = s.name },
+                        .{ .string = @tagName(s.kind) },
+                        .{ .string = s.enclosing },
+                        .{ .string = s.signature },
+                        .{ .string = s.text },
+                    };
+                    if (!cw.matches(&vals)) {
+                        gate.dropped += 1;
+                        continue;
+                    }
+                    try sd.record_vals(arena, &vals, copy);
+                }
+                return;
+            }
             scratch.clearRetainingCapacity();
             try scratch.ensureTotalCapacity(arena, 9);
             scratch.putAssumeCapacity("path", .{ .string = "" });
@@ -2472,11 +3743,36 @@ fn append_scan_rows(
                 vals[6] = .{ .string = s.enclosing };
                 vals[7] = .{ .string = s.signature };
                 vals[8] = .{ .string = s.text };
-                try keep_row(arena, rows, scratch, gate, copy);
+                try keep_row_vals(arena, rows, scratch, vals, gate, copy);
             }
         },
         .calls => |items| {
             if (items.len == 0) return;
+            if (gate.can_stream_fast()) {
+                const sd = gate.stream_distinct.?;
+                const cw = &gate.compiled_where.?;
+                const need_parts = sd.needs_callee_parts or cw.needs_callee_parts;
+                for (items) |c| {
+                    const parts: universal.CalleeParts = if (need_parts) split_callee_parts(c.callee) else .{ .receiver = "", .leaf = "" };
+                    const vals = [_]CellValue{
+                        .{ .string = c.path },
+                        .{ .int = c.line },
+                        .{ .string = c.callee },
+                        .{ .string = parts.receiver },
+                        .{ .string = parts.leaf },
+                        .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee },
+                        .{ .boolean = c.in_test },
+                        .{ .string = c.enclosing },
+                        .{ .string = c.text },
+                    };
+                    if (!cw.matches(&vals)) {
+                        gate.dropped += 1;
+                        continue;
+                    }
+                    try sd.record_vals(arena, &vals, copy);
+                }
+                return;
+            }
             scratch.clearRetainingCapacity();
             try scratch.ensureTotalCapacity(arena, 9);
             scratch.putAssumeCapacity("path", .{ .string = "" });
@@ -2500,38 +3796,145 @@ fn append_scan_rows(
                 vals[6] = .{ .boolean = c.in_test };
                 vals[7] = .{ .string = c.enclosing };
                 vals[8] = .{ .string = c.text };
-                try keep_row(arena, rows, scratch, gate, copy);
+                try keep_row_vals(arena, rows, scratch, vals, gate, copy);
             }
         },
-        .strings => |items| for (items) |s| {
+        .strings => |items| {
+            if (items.len == 0) return;
+            if (gate.can_stream_fast()) {
+                const sd = gate.stream_distinct.?;
+                const cw = &gate.compiled_where.?;
+                for (items) |s| {
+                    const vals = [_]CellValue{
+                        .{ .string = s.path },
+                        .{ .int = s.line },
+                        .{ .string = s.value },
+                        .{ .string = s.enclosing },
+                        .{ .string = s.text },
+                    };
+                    if (!cw.matches(&vals)) {
+                        gate.dropped += 1;
+                        continue;
+                    }
+                    try sd.record_vals(arena, &vals, copy);
+                }
+                return;
+            }
             scratch.clearRetainingCapacity();
-            try scratch.put(arena, "path", .{ .string = s.path });
-            try scratch.put(arena, "line", .{ .int = s.line });
-            try scratch.put(arena, "value", .{ .string = s.value });
-            try scratch.put(arena, "enclosing", .{ .string = s.enclosing });
-            try scratch.put(arena, "text", .{ .string = s.text });
-            try keep_row(arena, rows, scratch, gate, copy);
+            try scratch.ensureTotalCapacity(arena, 5);
+            scratch.putAssumeCapacity("path", .{ .string = "" });
+            scratch.putAssumeCapacity("line", .{ .int = 0 });
+            scratch.putAssumeCapacity("value", .{ .string = "" });
+            scratch.putAssumeCapacity("enclosing", .{ .string = "" });
+            scratch.putAssumeCapacity("text", .{ .string = "" });
+            const vals = scratch.entries.items(.value);
+            for (items) |s| {
+                vals[0] = .{ .string = s.path };
+                vals[1] = .{ .int = s.line };
+                vals[2] = .{ .string = s.value };
+                vals[3] = .{ .string = s.enclosing };
+                vals[4] = .{ .string = s.text };
+                try keep_row_vals(arena, rows, scratch, vals, gate, copy);
+            }
         },
-        .comments => |items| for (items) |c| {
+        .comments => |items| {
+            if (items.len == 0) return;
+            if (gate.can_stream_fast()) {
+                const sd = gate.stream_distinct.?;
+                const cw = &gate.compiled_where.?;
+                for (items) |c| {
+                    const vals = [_]CellValue{
+                        .{ .string = c.path },
+                        .{ .int = c.line },
+                        .{ .string = c.text },
+                        .{ .string = c.enclosing },
+                        .{ .string = @tagName(c.kind) },
+                    };
+                    if (!cw.matches(&vals)) {
+                        gate.dropped += 1;
+                        continue;
+                    }
+                    try sd.record_vals(arena, &vals, copy);
+                }
+                return;
+            }
             scratch.clearRetainingCapacity();
-            try scratch.put(arena, "path", .{ .string = c.path });
-            try scratch.put(arena, "line", .{ .int = c.line });
-            try scratch.put(arena, "text", .{ .string = c.text });
-            try scratch.put(arena, "enclosing", .{ .string = c.enclosing });
-            try scratch.put(arena, "kind", .{ .string = @tagName(c.kind) });
-            try keep_row(arena, rows, scratch, gate, copy);
+            try scratch.ensureTotalCapacity(arena, 5);
+            scratch.putAssumeCapacity("path", .{ .string = "" });
+            scratch.putAssumeCapacity("line", .{ .int = 0 });
+            scratch.putAssumeCapacity("text", .{ .string = "" });
+            scratch.putAssumeCapacity("enclosing", .{ .string = "" });
+            scratch.putAssumeCapacity("kind", .{ .string = "" });
+            const vals = scratch.entries.items(.value);
+            for (items) |c| {
+                vals[0] = .{ .string = c.path };
+                vals[1] = .{ .int = c.line };
+                vals[2] = .{ .string = c.text };
+                vals[3] = .{ .string = c.enclosing };
+                vals[4] = .{ .string = @tagName(c.kind) };
+                try keep_row_vals(arena, rows, scratch, vals, gate, copy);
+            }
         },
-        .imports => |items| for (items) |imp| {
+        .imports => |items| {
+            if (items.len == 0) return;
+            if (gate.can_stream_fast()) {
+                const sd = gate.stream_distinct.?;
+                const cw = &gate.compiled_where.?;
+                for (items) |imp| {
+                    const vals = [_]CellValue{
+                        .{ .string = imp.path },
+                        .{ .int = imp.line },
+                        .{ .string = imp.target },
+                        .{ .string = imp.alias },
+                        .{ .string = imp.text },
+                    };
+                    if (!cw.matches(&vals)) {
+                        gate.dropped += 1;
+                        continue;
+                    }
+                    try sd.record_vals(arena, &vals, copy);
+                }
+                return;
+            }
             scratch.clearRetainingCapacity();
-            try scratch.put(arena, "path", .{ .string = imp.path });
-            try scratch.put(arena, "line", .{ .int = imp.line });
-            try scratch.put(arena, "target", .{ .string = imp.target });
-            try scratch.put(arena, "alias", .{ .string = imp.alias });
-            try scratch.put(arena, "text", .{ .string = imp.text });
-            try keep_row(arena, rows, scratch, gate, copy);
+            try scratch.ensureTotalCapacity(arena, 5);
+            scratch.putAssumeCapacity("path", .{ .string = "" });
+            scratch.putAssumeCapacity("line", .{ .int = 0 });
+            scratch.putAssumeCapacity("target", .{ .string = "" });
+            scratch.putAssumeCapacity("alias", .{ .string = "" });
+            scratch.putAssumeCapacity("text", .{ .string = "" });
+            const vals = scratch.entries.items(.value);
+            for (items) |imp| {
+                vals[0] = .{ .string = imp.path };
+                vals[1] = .{ .int = imp.line };
+                vals[2] = .{ .string = imp.target };
+                vals[3] = .{ .string = imp.alias };
+                vals[4] = .{ .string = imp.text };
+                try keep_row_vals(arena, rows, scratch, vals, gate, copy);
+            }
         },
         .refs => |items| {
             if (items.len == 0) return;
+            if (gate.can_stream_fast()) {
+                const sd = gate.stream_distinct.?;
+                const cw = &gate.compiled_where.?;
+                for (items) |rf| {
+                    const vals = [_]CellValue{
+                        .{ .string = rf.path },
+                        .{ .int = rf.line },
+                        .{ .string = rf.name },
+                        .{ .string = rf.enclosing },
+                        .{ .string = @tagName(rf.kind) },
+                        .{ .string = rf.text },
+                    };
+                    if (!cw.matches(&vals)) {
+                        gate.dropped += 1;
+                        continue;
+                    }
+                    try sd.record_vals(arena, &vals, copy);
+                }
+                return;
+            }
             scratch.clearRetainingCapacity();
             try scratch.ensureTotalCapacity(arena, 6);
             scratch.putAssumeCapacity("path", .{ .string = "" });
@@ -2548,7 +3951,7 @@ fn append_scan_rows(
                 vals[3] = .{ .string = rf.enclosing };
                 vals[4] = .{ .string = @tagName(rf.kind) };
                 vals[5] = .{ .string = rf.text };
-                try keep_row(arena, rows, scratch, gate, copy);
+                try keep_row_vals(arena, rows, scratch, vals, gate, copy);
             }
         },
         .pairs => |items| for (items) |p| {
@@ -2606,7 +4009,7 @@ const LiteralPrefilter = struct {
         for (self.any_groups) |group| {
             var hit = false;
             for (group) |lit| {
-                if (lit.len == 0 or std.mem.find(u8, data, lit) != null) {
+                if (lit.len == 0 or ast_query.fast_find(data, lit) != null) {
                     hit = true;
                     break;
                 }
@@ -2634,8 +4037,8 @@ const ScanPlanFilter = struct {
     lang_filter: []const u8,
     where_path: ?JsonValue = null,
     prefilter: LiteralPrefilter,
-    compiled_ast: *const std.AutoHashMapUnmanaged(grammars.Builtin, ast_query.CompiledQuery),
-    compile_failed: *const std.AutoHashMapUnmanaged(grammars.Builtin, void),
+    compiled_ast: *const std.hash_map.Auto(grammars.Builtin, ast_query.CompiledQuery),
+    compile_failed: *const std.hash_map.Auto(grammars.Builtin, void),
 };
 
 /// The task of `src` when the scan loop would parse it; null: a skip, or an `ast` grammar
@@ -2681,6 +4084,8 @@ fn scan_worker_count(source: Finder, wanted: ?u32) u32 {
 const ScanPrefetch = struct {
     worker_count: u32,
     tasks: [SCAN_WINDOW_FILES_MAX]ScanTask = undefined,
+    /// Indices into `tasks`/`slots`, sorted largest-file-first (LPT) so giant files start first.
+    work_order: [SCAN_WINDOW_FILES_MAX]u16 = undefined,
     slots: [SCAN_WINDOW_FILES_MAX]Slot = undefined,
     task_count: u32 = 0,
     /// Tasks the loop has passed; the window is drained at `task_count`.
@@ -2755,8 +4160,25 @@ const ScanPrefetch = struct {
             prefetch.task_count += 1;
         }
         if (prefetch.task_count < 2) prefetch.task_count = 0;
-        for (prefetch.slots[0..prefetch.task_count]) |*slot| {
-            slot.* = .{ .ready = false, .result = .failed };
+        for (0..prefetch.task_count) |i| {
+            prefetch.slots[i] = .{ .ready = false, .result = .failed };
+            prefetch.work_order[i] = @intCast(i);
+        }
+        if (prefetch.task_count >= 2) {
+            const LptCtx = struct {
+                tasks: []const ScanTask,
+                sources: []const scout_query.Source,
+                fn less(ctx: @This(), a: u16, b: u16) bool {
+                    return ctx.sources[ctx.tasks[a].index].data.len >
+                        ctx.sources[ctx.tasks[b].index].data.len;
+                }
+            };
+            std.mem.sort(
+                u16,
+                prefetch.work_order[0..prefetch.task_count],
+                LptCtx{ .tasks = prefetch.tasks[0..prefetch.task_count], .sources = sources },
+                LptCtx.less,
+            );
         }
     }
 
@@ -2771,6 +4193,7 @@ const ScanPrefetch = struct {
         prefetch.next.store(0, .monotonic);
         const count = @min(prefetch.worker_count, prefetch.task_count);
         var group: std.Io.Group = .init;
+        defer group.cancel(io);
         for (0..count) |worker| {
             group.async(io, work, .{ prefetch, context, sources, @as(u32, @intCast(worker)) });
         }
@@ -2791,13 +4214,14 @@ const ScanPrefetch = struct {
             if (at >= prefetch.task_count) return;
             // A stop leaves the rest not ready; the loop sees the stop first.
             context.stop.check() catch return;
-            const task = prefetch.tasks[at];
+            const slot_idx = prefetch.work_order[at];
+            const task = prefetch.tasks[slot_idx];
             const result = scan_file(context, arena, parser, sources[task.index], task) catch |err|
                 switch (err) {
                     // The loop scans this file itself and meets the error there.
                     error.OutOfMemory => continue,
                 };
-            prefetch.slots[at] = .{ .ready = true, .result = result };
+            prefetch.slots[slot_idx] = .{ .ready = true, .result = result };
         }
     }
 };
@@ -2889,12 +4313,12 @@ fn scan_entity(
     };
 
     // Cache compiled AST queries per built-in grammar during this scan.
-    var compiled_ast: std.AutoHashMapUnmanaged(grammars.Builtin, ast_query.CompiledQuery) = .empty;
+    var compiled_ast: std.hash_map.Auto(grammars.Builtin, ast_query.CompiledQuery) = .empty;
     defer {
         var it = compiled_ast.valueIterator();
         while (it.next()) |cq| cq.deinit();
     }
-    var compile_failed_langs: std.AutoHashMapUnmanaged(grammars.Builtin, void) = .empty;
+    var compile_failed_langs: std.hash_map.Auto(grammars.Builtin, void) = .empty;
     const parse_deadline_ms = effective_parse_deadline_ms(obj);
     const parse_stop: Stop = blk: {
         const limit_ms = opts.deadline_ms orelse break :blk Stop.after_ms(
@@ -2930,13 +4354,13 @@ fn scan_entity(
         },
         else => .{},
     };
-    var name_filter_set: std.StringHashMapUnmanaged(void) = .empty;
+    var name_filter_set: std.hash_map.String(void) = .empty;
     if (scan_name_filter.names.len >= 8) {
         try name_filter_set.ensureTotalCapacity(arena, @intCast(scan_name_filter.names.len));
         for (scan_name_filter.names) |nm| name_filter_set.putAssumeCapacity(nm, {});
         scan_name_filter.name_set = &name_filter_set;
     }
-    var leaf_filter_set: std.StringHashMapUnmanaged(void) = .empty;
+    var leaf_filter_set: std.hash_map.String(void) = .empty;
     if (scan_name_filter.leaves.len >= 8) {
         try leaf_filter_set.ensureTotalCapacity(arena, @intCast(scan_name_filter.leaves.len));
         for (scan_name_filter.leaves) |lf| leaf_filter_set.putAssumeCapacity(lf, {});
@@ -2953,8 +4377,11 @@ fn scan_entity(
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
     defer prefetch.deinit();
     var stream_distinct_opt = StreamDistinct.maybe_init(entity, obj);
+    const is_aggregate_query = obj.get("group") != null or obj.get("agg") != null;
     var gate: RowGate = .{
         .where = where_prefilter,
+        .compiled_where = CompiledWhere.compile(entity, where_prefilter),
+        .drop_immediately = is_aggregate_query,
         .stream_distinct = if (stream_distinct_opt != null) &stream_distinct_opt.? else null,
     };
     var scratch_row: Row = .empty;
@@ -2962,8 +4389,10 @@ fn scan_entity(
     for (sources, 0..) |src, idx| {
         if (idx < start_file_index) continue;
         if (src.kind != .file and !view.wide) continue;
-        if (gate.stream_distinct) |sd| sd.current_file_counted = false;
-
+        if (gate.stream_distinct) |sd| {
+            sd.current_file_counted = false;
+            sd.current_file_idx = @intCast(idx);
+        }
         parse_stop.check() catch |err| switch (err) {
             error.Canceled => return .{ .fatal_error = "query: interrupted" },
             error.Timeout => {
@@ -3012,7 +4441,7 @@ fn scan_entity(
 
         const stream_active = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
         const limit_hit = if (stream_active)
-            gate.stream_distinct.?.counts.count() >= STREAM_GROUPS_MAX or
+            gate.stream_distinct.?.buckets.count() >= STREAM_GROUPS_MAX or
                 gate.stream_distinct.?.matched_rows + gate.dropped >= SCAN_ROWS_STREAM_MAX
         else
             rows.items.len >= scan_rows_max or
@@ -3141,13 +4570,41 @@ fn scan_entity(
         }
 
         if (src.data.len == 0) {
+            if (cache.frozen and cache.zero_read_warm and prescan_mask_of(entity) != 0) {
+                const bkey = ScanCache.BatchKey.make(entity, src.path);
+                if (cache.batch_scans.get(bkey)) |hit| {
+                    if (!scan_name_filter.active() or
+                        (entity != .calls and entity != .refs) or
+                        hit.complete)
+                    {
+                        if (files_parsed >= parses_max) {
+                            return .{
+                                .rows = rows.items,
+                                .partial = .parses_max,
+                                .next_file_index = idx,
+                                .files_scanned = files_scanned,
+                                .files_parsed = files_parsed,
+                                .files_skipped_prefilter = files_skipped_prefilter,
+                                .fallback_files = fallback_files,
+                                .coverage = compute_coverage(syntax_files, fallback_files),
+                                .fallback_notes = fallback_notes.items,
+                            };
+                        }
+                        files_scanned += 1;
+                        files_parsed += 1;
+                        syntax_files += 1;
+                        const filtered = try filter_cached_scan(arena, hit.scan, scan_name_filter);
+                        try append_scan_rows(arena, &rows, &scratch_row, &gate, filtered, false);
+                        continue;
+                    }
+                }
+            }
             if (src.source_limit and entity != .files) {
                 try unread.append(arena, src.path);
             }
             files_scanned += 1;
             continue;
         }
-
         // Fast literal pre-filter before tree-sitter parsing!
         if (scan_prefilter.active() and !scan_prefilter.matches(src.data)) {
             files_scanned += 1;
@@ -3358,7 +4815,7 @@ fn scan_entity(
                 else => false,
             };
             const bkey = if (batch_cacheable)
-                Store.AstCache.make_key(entity, src.path, src.data)
+                ScanCache.BatchKey.make(entity, src.path)
             else
                 undefined;
             if (batch_cacheable) {
@@ -3375,7 +4832,7 @@ fn scan_entity(
                 }
             }
             if (try ast_cache_lookup(scout, arena, entity, src, scan_name_filter)) |cached| {
-                if (batch_cacheable) {
+                if (batch_cacheable and !cache.frozen) {
                     try cache.batch_scans.put(arena, bkey, cached);
                 }
                 break :scanned .{
@@ -3584,6 +5041,8 @@ fn scan_entity(
         .coverage = compute_coverage(syntax_files, fallback_files),
         .fallback_notes = fallback_notes.items,
         .pre_aggregated = pre_agg,
+        .where_filtered = !pre_agg and gate.where != null and gate.drop_immediately and
+            !gate.where_issues_seen,
         .pre_agg_rows = if (pre_agg) gate.stream_distinct.?.matched_rows else 0,
         .pre_agg_files = if (pre_agg) gate.stream_distinct.?.matched_files else 0,
     };
@@ -4405,7 +5864,7 @@ const StringMatchKind = enum { contains, icontains, prefix, suffix };
 
 fn match_string_one(text: []const u8, needle: []const u8, kind: StringMatchKind) bool {
     return switch (kind) {
-        .contains => std.mem.find(u8, text, needle) != null,
+        .contains => ast_query.fast_find(text, needle) != null,
         .icontains => contains_ci(text, needle),
         .prefix => std.mem.startsWith(u8, text, needle),
         .suffix => std.mem.endsWith(u8, text, needle),
@@ -4682,7 +6141,7 @@ fn collect_pruned_files_sources(
     var entries_out = false;
     var blocked = false;
     var sources: std.ArrayList(scout_query.Source) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
 
     const Pending = struct {
         path: []const u8,
@@ -4920,8 +6379,8 @@ fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
         .not_starts_with => |p| c != .string or !std.mem.startsWith(u8, c.string, p),
         .ends_with => |s| c == .string and std.mem.endsWith(u8, c.string, s),
         .not_ends_with => |s| c != .string or !std.mem.endsWith(u8, c.string, s),
-        .contains => |sub| c == .string and std.mem.find(u8, c.string, sub) != null,
-        .not_contains => |sub| c != .string or std.mem.find(u8, c.string, sub) == null,
+        .contains => |sub| c == .string and ast_query.fast_find(c.string, sub) != null,
+        .not_contains => |sub| c != .string or ast_query.fast_find(c.string, sub) == null,
     };
 }
 
@@ -5251,7 +6710,7 @@ fn compute_agg(
             return .{ .int = n };
         },
         .count_distinct => {
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var seen: std.hash_map.String(void) = .empty;
             for (members) |m| {
                 const c = row_cell(m, spec.field);
                 if (c == .null) continue;
@@ -5388,14 +6847,48 @@ fn parse_order_spec(raw: []const u8) OrderSpec {
 }
 
 fn apply_order(arena: Allocator, rows: []Row, order_val: JsonValue) Allocator.Error!void {
+    if (rows.len <= 1) return;
     const raw_specs = try parse_column_list(arena, order_val);
     if (raw_specs.len == 0) return;
-    var specs: std.ArrayList(OrderSpec) = .empty;
+    var specs_buf: [8]OrderSpec = undefined;
+    var specs_len: usize = 0;
+    var specs_extra: std.ArrayList(OrderSpec) = .empty;
     for (raw_specs) |s| {
         const sp = parse_order_spec(s);
         if (sp.field.len == 0) continue;
-        try specs.append(arena, sp);
+        if (specs_len < specs_buf.len and specs_extra.items.len == 0) {
+            specs_buf[specs_len] = sp;
+            specs_len += 1;
+        } else {
+            if (specs_extra.items.len == 0) try specs_extra.appendSlice(arena, specs_buf[0..specs_len]);
+            try specs_extra.append(arena, sp);
+        }
     }
+    const specs = if (specs_extra.items.len > 0) specs_extra.items else specs_buf[0..specs_len];
+    if (specs.len == 0) return;
+
+    // Fast path: single-column order pre-extracts sort keys once (O(N) row_cell lookups
+    // instead of O(N log N) hash lookups inside the comparator).
+    if (specs.len == 1) {
+        const sp = specs[0];
+        const Keyed = struct {
+            key: CellValue,
+            row: Row,
+            fn less(desc: bool, a: @This(), b: @This()) bool {
+                const ord = compare_cells(a.key, b.key);
+                if (ord == .eq) return false;
+                return if (desc) ord == .gt else ord == .lt;
+            }
+        };
+        var stack_mem: [4096]u8 = undefined;
+        var bfa: std.heap.BufferFirstAllocator = .init(&stack_mem, arena);
+        const keyed = try bfa.allocator().alloc(Keyed, rows.len);
+        for (rows, keyed) |r, *k| k.* = .{ .key = row_cell(r, sp.field), .row = r };
+        std.mem.sort(Keyed, keyed, sp.desc, Keyed.less);
+        for (keyed, rows) |k, *r| r.* = k.row;
+        return;
+    }
+
     const Ctx = struct {
         specs: []const OrderSpec,
         fn less(ctx: @This(), a: Row, b: Row) bool {
@@ -5408,7 +6901,7 @@ fn apply_order(arena: Allocator, rows: []Row, order_val: JsonValue) Allocator.Er
             return false;
         }
     };
-    std.mem.sort(Row, rows, Ctx{ .specs = specs.items }, Ctx.less);
+    std.mem.sort(Row, rows, Ctx{ .specs = specs }, Ctx.less);
 }
 
 fn project_row(
@@ -5418,19 +6911,40 @@ fn project_row(
     full_text: bool,
     limits: QueryLimits,
 ) Allocator.Error!Row {
-    var out: Row = .empty;
-    if (select_cols.len > 0) {
-        for (select_cols) |col| {
-            const val = row_cell(row, col);
-            try out.put(arena, col, maybe_slice(val, full_text, limits));
+    if (select_cols.len == 0) {
+        // Zero-copy fast path when no key needs stripping or string truncation.
+        const cap: ?usize = if (full_text) limits.body_bytes_max else limits.slice_bytes;
+        var needs_copy = false;
+        var scan_it = row.iterator();
+        while (scan_it.next()) |entry| {
+            if (std.mem.startsWith(u8, entry.key_ptr.*, "captures.")) {
+                needs_copy = true;
+                break;
+            }
+            if (cap) |c| {
+                if (entry.value_ptr.* == .string and entry.value_ptr.string.len > c) {
+                    needs_copy = true;
+                    break;
+                }
+            }
         }
-    } else {
+        if (!needs_copy) return row;
+
+        var out: Row = .empty;
+        try out.ensureTotalCapacity(arena, row.count());
         var it = row.iterator();
         while (it.next()) |entry| {
-            // Skip duplicate `captures.<name>` aliases from default display unless selected
             if (std.mem.startsWith(u8, entry.key_ptr.*, "captures.")) continue;
-            try out.put(arena, entry.key_ptr.*, maybe_slice(entry.value_ptr.*, full_text, limits));
+            out.putAssumeCapacity(entry.key_ptr.*, maybe_slice(entry.value_ptr.*, full_text, limits));
         }
+        return out;
+    }
+
+    var out: Row = .empty;
+    try out.ensureTotalCapacity(arena, select_cols.len);
+    for (select_cols) |col| {
+        const val = row_cell(row, col);
+        out.putAssumeCapacity(col, maybe_slice(val, full_text, limits));
     }
     return out;
 }
@@ -5841,7 +7355,7 @@ fn render_format(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator
 
 fn collect_record_files(arena: Allocator, rows: []const Row) Allocator.Error![]const Store.File {
     var out: std.ArrayList(Store.File) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (rows) |row| {
         if (out.items.len >= Store.ACCESS_PATHS_MAX) break;
         const cell = row.get("path") orelse continue;
@@ -5961,7 +7475,7 @@ fn write_all_paths_json(
     w: *std.Io.Writer,
     rows: []const Row,
 ) Allocator.Error!void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var count: usize = 0;
     w.writeAll(",\"all_paths\":[") catch return error.OutOfMemory;
     for (rows) |row| {
@@ -7175,7 +8689,7 @@ fn append_ignored_rows(
     rows: *std.ArrayList(Row),
 ) Allocator.Error!void {
     const tree = scout.access_tree();
-    var walked: std.StringHashMapUnmanaged(void) = .empty;
+    var walked: std.hash_map.String(void) = .empty;
     for (sources) |src| try walked.put(arena, src.path, {});
     for (sources) |src| {
         if (src.kind != .directory) continue;
@@ -7956,6 +9470,7 @@ fn try_fff_prefilter_sources(
             .root = roots[0],
             .alone = false,
             .data = read.data,
+            .stamp = read.stamp,
         });
     }
     return .{ .sources = sources.items };

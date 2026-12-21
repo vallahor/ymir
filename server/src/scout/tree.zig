@@ -21,8 +21,27 @@ pub const Listing = struct {
     cut: bool = false,
 };
 
+pub const FileStamp = struct {
+    size: u64,
+    mtime: i96,
+    ctime: i96,
+    inode: std.Io.File.INode,
+
+    pub fn from_stat(st: std.Io.File.Stat) ?FileStamp {
+        if (st.kind != .file) return null;
+        if (st.inode == 0 or st.ctime.nanoseconds == 0) return null;
+        return .{
+            .size = st.size,
+            .mtime = st.mtime.nanoseconds,
+            .ctime = st.ctime.nanoseconds,
+            .inode = st.inode,
+        };
+    }
+};
+
 pub const Read = struct {
     data: []const u8 = "",
+    stamp: ?FileStamp = null,
     /// The file is larger than the bytes asked for; data is empty.
     too_big: bool = false,
     /// The file could not be read; data is empty.
@@ -30,7 +49,6 @@ pub const Read = struct {
     /// The path did not open as a regular file. This is not a missing ignore file.
     refused: bool = false,
 };
-
 /// An empty reason admits a canonical path. A denial is not a grant to reveal the path.
 pub const ReadScope = struct {
     context: *anyopaque,
@@ -94,6 +112,12 @@ pub const Tree = struct {
         entries_max: u32,
     ) Allocator.Error!Listing {
         return tree.vtable.list(tree.context, arena, path, entries_max);
+    }
+
+    /// Returns the underlying `DiskTree` when this tree is disk-backed, else null.
+    pub fn as_disk(tree: Tree) ?*const DiskTree {
+        if (tree.vtable != &DiskTree.VTABLE) return null;
+        return @ptrCast(@alignCast(tree.context));
     }
 
     pub fn disk_copy(tree: Tree) ?DiskTree {
@@ -165,6 +189,13 @@ pub const DiskTree = struct {
         }
         return .{ .dir = disk.root, .path = path };
     }
+    /// Lightweight metadata stamp without opening/reading file bytes; null if unavailable.
+    pub fn stat_stamp(disk: *const DiskTree, path: []const u8) ?FileStamp {
+        const location = disk.locate(path) orelse return null;
+        if (location.path.len == 0 or std.mem.eql(u8, location.path, ".")) return null;
+        const st = location.dir.statFile(disk.io, location.path, .{}) catch return null;
+        return FileStamp.from_stat(st);
+    }
 
     fn kind(context: *anyopaque, path: []const u8) ?Kind {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
@@ -177,7 +208,6 @@ pub const DiskTree = struct {
             else => null,
         };
     }
-
     fn list(
         context: *anyopaque,
         arena: Allocator,
@@ -230,6 +260,24 @@ pub const DiskTree = struct {
             .refused = err != error.Missing,
         };
         defer file.close(disk.io);
+        if (file.stat(disk.io)) |st| {
+            if (st.size > bytes_max) return .{ .too_big = true };
+            const stamp = FileStamp.from_stat(st);
+            if (st.size == 0) return .{ .data = "", .stamp = stamp };
+            const exact_len: usize = @intCast(st.size);
+            const buf = try arena.alloc(u8, exact_len);
+            var reader = file.reader(disk.io, &.{});
+            const got = reader.interface.readSliceShort(buf) catch |e| switch (e) {
+                else => return .{ .missing = true, .refused = true },
+            };
+            // Check whether the file grew past `bytes_max` while being read.
+            if (got == exact_len and exact_len == bytes_max) {
+                var extra: [1]u8 = undefined;
+                const more = reader.interface.readSliceShort(&extra) catch 0;
+                if (more > 0) return .{ .too_big = true };
+            }
+            return .{ .data = buf[0..got], .stamp = stamp };
+        } else |_| {}
         var reader = file.reader(disk.io, &.{});
         const data = reader.interface.allocRemaining(
             arena,

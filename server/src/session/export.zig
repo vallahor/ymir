@@ -181,7 +181,7 @@ fn subagents_of(
     dirs: []const []const u8,
 ) ReadError![]const Subagent {
     var out: std.ArrayList(Subagent) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     try seen.put(arena, id, {});
     for (dirs) |dir| {
         const path = try std.fs.path.join(arena, &.{ dir, "project.db" });
@@ -223,7 +223,7 @@ fn push_children(
     parent: []const u8,
     parent_path: []const u8,
     depth: u32,
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     stack: *std.ArrayList(Subagent),
 ) ReadError!void {
     assert(depth < SUBAGENT_DEPTH_MAX);
@@ -399,7 +399,7 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
     }
     var messages: std.ArrayList(Message) = try .initCapacity(arena, e.messages.len);
     // A call's id: the index of its result in `messages`.
-    var results: std.StringHashMapUnmanaged(u32) = .empty;
+    var results: std.hash_map.String(u32) = .empty;
     for (e.messages) |text| {
         const message = (try decode(arena, text)) orelse continue;
         if (message.role == .tool_result and message.call_id.len > 0) {

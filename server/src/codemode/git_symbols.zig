@@ -117,7 +117,7 @@ const FileSide = enum { old, new };
 /// Pair the display patch with full-context blocks. The index record must agree so a second
 /// diff of a moving worktree cannot give a hunk the coordinates of a different file version.
 pub const HeadLookup = struct {
-    blocks: std.StringHashMapUnmanaged([]const u8) = .empty,
+    blocks: std.hash_map.String([]const u8) = .empty,
     block: []const u8 = "",
     index_matches: bool = false,
     sources: ?std.EnumArray(FileSide, []const u8) = null,

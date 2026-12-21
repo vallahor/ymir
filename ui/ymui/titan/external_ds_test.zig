@@ -88,7 +88,7 @@ const ActionCard = struct {
 
     pub fn show(
         cx: *Acme.Context,
-        src: std.builtin.SourceLocation,
+        src: std.lang.SourceLocation,
         options: Options,
     ) titan.parts.Error!Response {
         const id = try cx.core.make_id(src, options.key);

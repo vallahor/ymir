@@ -285,8 +285,8 @@ pub fn user_collapses(shown: []const u8) bool {
 
 /// Stepped fold state for long user messages ("Show more" / "Show less" / "Show full message").
 pub const UserFoldState = struct {
-    steps: std.AutoHashMapUnmanaged(usize, u8) = .empty,
-    opened: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    steps: std.hash_map.Auto(usize, u8) = .empty,
+    opened: std.hash_map.Auto(usize, void) = .empty,
 
     pub fn deinit(self: *UserFoldState, gpa: Allocator) void {
         self.steps.deinit(gpa);

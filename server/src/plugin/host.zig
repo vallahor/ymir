@@ -43,7 +43,7 @@ registry: Registry,
 /// while it is published: a reload makes a new one.
 active: []Package = &.{},
 /// Active plugins the user disabled since the last reload: their calls are refused.
-revoked: std.StaticBitSet(PLUGINS_MAX) = .empty,
+revoked: std.bit_set.Static(PLUGINS_MAX) = .empty,
 /// Calls, controls and reloads take turns: a plugin's evaluator runs one call at a time.
 mutex: Io.Mutex = .init,
 /// The native instances of the reloads so far, in load order; they end with the host.

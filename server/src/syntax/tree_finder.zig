@@ -1355,7 +1355,7 @@ fn kind_of(
 /// once per item. The key is the address of the type's name: tree-sitter returns the same
 /// static string for every node of a type.
 const KindMemo = struct {
-    map: std.AutoHashMapUnmanaged(usize, DefKind) = .empty,
+    map: std.hash_map.Auto(usize, DefKind) = .empty,
 
     fn of(memo: *KindMemo, arena: Allocator, node: ts.Node) Allocator.Error!DefKind {
         const name = ts.ts_node_type(node);
@@ -1588,7 +1588,7 @@ fn walk_named_refs(
 ) Allocator.Error!NamedRefs {
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(parsed.tree));
     defer ts.ts_tree_cursor_delete(&cursor);
-    var definition_rows: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var definition_rows: std.hash_map.Auto(u32, void) = .empty;
     for (defs) |item| {
         const spelling = data[item.name_start..item.name_end];
         if (std.mem.eql(u8, spelling, name)) try definition_rows.put(arena, item.first_row, {});

@@ -899,7 +899,7 @@ const Timing = struct {
 };
 
 /// The skip list: NAME -> entry.
-const Skips = std.StringHashMapUnmanaged(SkipEntry);
+const Skips = std.hash_map.String(SkipEntry);
 
 fn read_skips(ctx: *Ctx) BodyError!Skips {
     var skips: Skips = .empty;
@@ -1207,9 +1207,9 @@ const Wire = struct {
     }
 
     /// The settings of a settings/read reply by key.
-    fn settings(wire: *Wire, params: []const u8) Fatal!std.StringHashMapUnmanaged(json.Value) {
+    fn settings(wire: *Wire, params: []const u8) Fatal!std.hash_map.String(json.Value) {
         const ctx = wire.ctx;
-        var out: std.StringHashMapUnmanaged(json.Value) = .empty;
+        var out: std.hash_map.String(json.Value) = .empty;
         const result = try wire.call("settings/read", params);
         const listed = field(result, "settings") orelse return out;
         if (listed != .array) return out;

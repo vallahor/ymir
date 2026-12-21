@@ -706,7 +706,7 @@ fn draw_header_right(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
 
 fn draw_subtle_segmented(
     ctx: *titan.Context,
-    comptime src: std.builtin.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     selected: *u32,
     labels: []const []const u8,
     tag: []const u8,
@@ -1327,7 +1327,7 @@ fn token_parts(totals: wire.XUsageTokenTotals, theme: *const titan.command.Theme
 
 fn draw_share_bar(
     ctx: *titan.Context,
-    comptime src: std.builtin.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     title: []const u8,
     bar_tag: []const u8,
     parts: []const Part,
@@ -1696,7 +1696,7 @@ fn draw_daily(
 
 fn draw_summary_chart(
     ctx: *titan.Context,
-    comptime _: std.builtin.SourceLocation,
+    comptime _: std.lang.SourceLocation,
     summary: wire.XUsageSummaryResult,
     window: wire.UsageWindow,
     reference_ms: i64,
@@ -1930,7 +1930,7 @@ fn find(list: []const []const u8, needle: []const u8) ?usize {
 
 fn draw_chart(
     ctx: *titan.Context,
-    src: std.builtin.SourceLocation,
+    src: std.lang.SourceLocation,
     data: chart.Data,
     options: chart.Options,
 ) Error!void {

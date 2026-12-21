@@ -37,7 +37,7 @@ pub const Error = error{ StateFull, TypeMismatch };
 
 pub const Store = struct {
     slots: []Slot,
-    map: std.AutoHashMapUnmanaged(Key, u32),
+    map: std.hash_map.Auto(Key, u32),
     free: SlotIndex,
     used: u32,
     keep_frames: u32,
@@ -47,7 +47,7 @@ pub const Store = struct {
         assert(slots_max > 0);
         const slots = try gpa.alloc(Slot, slots_max);
         errdefer gpa.free(slots);
-        var map: std.AutoHashMapUnmanaged(Key, u32) = .empty;
+        var map: std.hash_map.Auto(Key, u32) = .empty;
         try map.ensureTotalCapacity(gpa, slots_max);
         for (slots, 0..) |*slot, index| {
             const next: u32 = @intCast(index + 1);

@@ -24,7 +24,7 @@ const UiaNavigateDirection = a11y_platform.UiaNavigateDirection;
 pub const HRESULT = i32;
 
 /// The COM calling convention; the C one lets the tests call the method tables on any host.
-pub const WINAPI: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
+pub const WINAPI: std.lang.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 
 pub const S_OK: HRESULT = 0;
 pub const E_NOINTERFACE: HRESULT = @bitCast(@as(u32, 0x80004002));

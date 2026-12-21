@@ -64,7 +64,7 @@ const Dump = struct { code: CodeId, proto: ast.ProtoId };
 /// long as the run.
 pub const State = struct {
     parser: Parser = undefined,
-    cache: std.StringHashMapUnmanaged(Entry) = .empty,
+    cache: std.hash_map.String(Entry) = .empty,
     dumps: std.ArrayList(Dump) = .empty,
     /// package.loaded and package.preload as setup_files made them: require uses these tables
     /// even when the script replaces the fields.

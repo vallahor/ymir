@@ -80,7 +80,7 @@ const TokenTotals = struct {
 gpa: Allocator,
 tool_name: []u8,
 next_id: i64 = 1,
-pending: std.AutoHashMapUnmanaged(i64, PendingCall) = .empty,
+pending: std.hash_map.Auto(i64, PendingCall) = .empty,
 initialized: bool = false,
 thread_id: []u8 = &.{},
 active_turn_id: []u8 = &.{},

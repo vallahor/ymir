@@ -12,7 +12,7 @@ const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
 const Window = elements.Window;
-const SourceLocation = std.builtin.SourceLocation;
+const SourceLocation = std.lang.SourceLocation;
 /// The look of `put`.
 pub const Look = struct {
     tag: []const u8 = "",

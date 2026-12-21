@@ -45,7 +45,7 @@ pub const Options = struct {
     slots: Slots = .{},
 };
 
-pub fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) titan.parts.Error!Response {
+pub fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) titan.parts.Error!Response {
     const variant = options.variant orelse switch (options.level) {
         .ok => Variant.standard,
         .warn, .failed => Variant.attention,

@@ -536,7 +536,7 @@ acp_native_steer: bool = false,
 /// True while the driver has an MCP tool call actively executing on its background thread.
 mcp_tool_in_flight: bool = false,
 /// Tool names already warned about in rule 3 (at most one warning per tool name per session).
-warned_tools: std.StringHashMapUnmanaged(void) = .empty,
+warned_tools: std.hash_map.String(void) = .empty,
 /// Tool names reported by the most recent `tools_seen` event (checked at `ready`).
 pending_tools_seen: std.ArrayList([]u8) = .empty,
 /// Active assistant message buffer.
@@ -544,10 +544,10 @@ message_open: bool = false,
 assistant_text: std.ArrayList(u8) = .empty,
 assistant_thinking: std.ArrayList(u8) = .empty,
 /// Open product tool calls (`call_id -> name`).
-open_tools: std.StringHashMapUnmanaged([]u8) = .empty,
+open_tools: std.hash_map.String([]u8) = .empty,
 active_codemode_id: []u8 = &.{},
 /// L2 MCP server results (`call_id -> McpResult`), preferred over product `tool_end` (rule 9).
-mcp_results: std.StringHashMapUnmanaged(McpResult) = .empty,
+mcp_results: std.hash_map.String(McpResult) = .empty,
 /// Ymir's own conversation record since the last fold (rule 10).
 record: std.ArrayList([]u8) = .empty,
 /// Cumulative stats and context meter (rule 8).

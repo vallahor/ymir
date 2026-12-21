@@ -339,7 +339,7 @@ pub const Store = struct {
     pending_states_len: u16 = 0,
 
     /// Replayed element hit boxes for the current frame, checked by `Context.box_of`.
-    boxes: std.AutoHashMapUnmanaged(Id, Rect) = .empty,
+    boxes: std.hash_map.Auto(Id, Rect) = .empty,
 
     // Environment tracking for O(1) bulk invalidation.
     last_density: f32 = 0,
@@ -401,7 +401,7 @@ pub const Store = struct {
         const text_pool = try gpa.alloc(u8, text_cap);
         errdefer gpa.free(text_pool);
 
-        var boxes: std.AutoHashMapUnmanaged(Id, Rect) = .empty;
+        var boxes: std.hash_map.Auto(Id, Rect) = .empty;
         try boxes.ensureTotalCapacity(gpa, boxes_cap);
         errdefer boxes.deinit(gpa);
 

@@ -173,9 +173,9 @@ auth_in_flight: bool = false,
 auth_methods: std.ArrayList([]u8) = .empty,
 saved_models: std.ArrayList(SavedModel) = .empty,
 saved_levels: std.ArrayList([]u8) = .empty,
-pending_calls: std.AutoHashMapUnmanaged(u64, PendingCall) = .empty,
-pending_asks: std.StringHashMapUnmanaged(PendingAsk) = .empty,
-open_tools: std.StringHashMapUnmanaged(OpenTool) = .empty,
+pending_calls: std.hash_map.Auto(u64, PendingCall) = .empty,
+pending_asks: std.hash_map.String(PendingAsk) = .empty,
+open_tools: std.hash_map.String(OpenTool) = .empty,
 
 pub fn init(
     gpa: Allocator,

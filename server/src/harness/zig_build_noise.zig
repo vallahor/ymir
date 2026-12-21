@@ -61,7 +61,7 @@ pub fn compact(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 
     var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(arena, @min(text.len, 8192));
-    var seen_bodies: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_bodies: std.hash_map.String(void) = .empty;
     var state: BlockState = .idle;
     var in_summary = false;
     var changed = false;

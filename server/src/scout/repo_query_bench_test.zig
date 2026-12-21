@@ -1129,3 +1129,82 @@ test "repo_query bench: TOON savings, ContextBudget, error recovery, fff vs walk
         }
     }
 }
+
+test "repo_query bench: 6-query ymui batch profile" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const maybe_repo = try RepoFixture.open(arena);
+    const repo = maybe_repo orelse return;
+    defer repo.deinit();
+    repo.scout.bounds.file_bytes_max = 1024 * 1024;
+    repo.scout.bounds.source_bytes_max = 64 * 1024 * 1024;
+
+    const q1 =
+        \\{"id":"q1","from":"imports","glob":"*.zig,!*_test.zig","where":{"target":{"contains":"ymui"}},"group":["target","alias"],"agg":{"n":"count","files":"count_distinct(path)"},"order":"-n","limit":30}
+    ;
+    const q2 =
+        \\{"id":"q2","from":"imports","glob":"*.zig,!*_test.zig","where":{"path":{"prefix":"ui/"}},"group":["target"],"agg":{"n":"count"},"order":"-n","limit":20}
+    ;
+    const q3 =
+        \\{"id":"q3","from":"calls","glob":"*.zig,!*_test.zig","where":{"in_test":false,"resolved_callee":{"prefix":"ymui."}},"group":"resolved_callee","agg":{"calls":"count","files":"count_distinct(path)","ext_calls":"count_if(!path:starts_with('ui/ymui/'))"},"order":"-calls","limit":35}
+    ;
+    const q4 =
+        \\{"id":"q4","from":"calls","glob":"*.zig,!*_test.zig","where":{"in_test":false,"resolved_callee":{"contains":"ymui"}},"group":"resolved_callee","agg":{"calls":"count","files":"count_distinct(path)"},"order":"-calls","limit":25}
+    ;
+    const q5 =
+        \\{"id":"q5","from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"resolved_callee":{"not_prefix":"std."}},"group":"resolved_callee","agg":{"calls":"count","files":"count_distinct(path)"},"order":"-calls","limit":35}
+    ;
+    const q6 =
+        \\{"id":"q6","from":"files","path":"ui/ymui","glob":"*.zig,!*_test.zig","select":["path","lines"],"order":"-lines","limit":15}
+    ;
+    const batch_req = "{\"queries\":[" ++ q1 ++ "," ++ q2 ++ "," ++ q3 ++ "," ++ q4 ++ "," ++ q5 ++ "," ++ q6 ++ "]}";
+
+    // Cold batch (empty AstCache)
+    const t_cold = std.Io.Timestamp.now(std.testing.io, .awake);
+    const r_cold = try run_repo_query(&repo.scout, arena, batch_req, true);
+    const cold_ms = elapsed_ms(t_cold);
+    if (r_cold.failed) std.debug.print("\nCOLD FAILED ({d:.1}ms):\n{s}\n", .{ cold_ms, r_cold.text });
+    try std.testing.expect(!r_cold.failed);
+
+    // Warm batch (AstCache populated)
+    const t_warm = std.Io.Timestamp.now(std.testing.io, .awake);
+    const r_warm = try run_repo_query(&repo.scout, arena, batch_req, true);
+    const warm_ms = elapsed_ms(t_warm);
+    try std.testing.expect(!r_warm.failed);
+
+    // Serial baseline (scan_workers = 1, fresh store)
+    var serial_store = Store.init(std.testing.allocator, "sq".*);
+    defer serial_store.deinit();
+    serial_store.root = repo.root_path;
+    var serial_scout = repo.scout;
+    serial_scout.store = &serial_store;
+    const t_serial = std.Io.Timestamp.now(std.testing.io, .awake);
+    const r_serial = try run_repo_query_with_options(
+        &serial_scout,
+        arena,
+        batch_req,
+        true,
+        .{ .scan_workers = 1 },
+    );
+    const serial_ms = elapsed_ms(t_serial);
+    try std.testing.expect(!r_serial.failed);
+
+    // Parallel batch must match serial reference counts across all 6 sub-queries.
+    for ([_][]const u8{ "q1", "q2", "q3", "q4", "q5", "q6" }) |qid| {
+        const c_par = try subquery_count(arena, r_cold.details_json, qid);
+        const c_warm = try subquery_count(arena, r_warm.details_json, qid);
+        const c_ser = try subquery_count(arena, r_serial.details_json, qid);
+        try std.testing.expectEqual(c_ser, c_par);
+        try std.testing.expectEqual(c_ser, c_warm);
+    }
+
+    std.debug.print(
+        "[repo_query bench] 6-query ymui batch     | cold={d:.1}ms warm={d:.1}ms serial={d:.1}ms\n",
+        .{ cold_ms, warm_ms, serial_ms },
+    );
+    try std.testing.expect(std.math.isFinite(cold_ms) and cold_ms >= 0.0);
+    try std.testing.expect(std.math.isFinite(warm_ms) and warm_ms >= 0.0);
+    try std.testing.expect(std.math.isFinite(serial_ms) and serial_ms >= 0.0);
+}

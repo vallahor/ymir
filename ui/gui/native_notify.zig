@@ -646,7 +646,7 @@ const MacosObjc = if (builtin.os.tag == .macos) struct {
 };
 
 const Win32 = struct {
-    const WINAPI: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
+    const WINAPI: std.lang.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 
     const Api = if (builtin.os.tag == .windows) struct {
         extern "shell32" fn Shell_NotifyIconW(

@@ -737,7 +737,7 @@ pub fn Dock(comptime Spec: type) type {
             close,
         };
 
-        pub fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response {
+        pub fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) Error!Response {
             assert(std.math.isFinite(options.width) and options.width >= 0);
             assert(std.math.isFinite(options.height) and options.height >= 0);
             assert(options.divider_px >= 0 and options.tab_bar_px >= 0);
@@ -1195,7 +1195,7 @@ pub fn Dock(comptime Spec: type) type {
         }
 
         /// The one source of every tab id, so `known_tab_id` finds the id again.
-        fn tab_source() std.builtin.SourceLocation {
+        fn tab_source() std.lang.SourceLocation {
             return @src();
         }
 

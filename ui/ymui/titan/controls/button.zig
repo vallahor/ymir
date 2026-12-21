@@ -46,7 +46,7 @@ pub fn Button(comptime Spec: type) type {
 
         pub fn show(
             cx: *Cx,
-            src: std.builtin.SourceLocation,
+            src: std.lang.SourceLocation,
             options: Options,
         ) parts.Error!Response {
             const variant = options.variant orelse cx.default_button_variant();

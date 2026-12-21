@@ -29,7 +29,7 @@ dirs: std.ArrayList([]const u8) = .empty,
 own_tmp: std.ArrayList([]const u8) = .empty,
 /// The path and the selectors (`read_range`) of each read since the last progress or fold:
 /// the text the model still has.
-reads: std.StringHashMapUnmanaged(void) = .empty,
+reads: std.hash_map.String(void) = .empty,
 /// The read keys of the last round when one of its scripts failed: a script sent again
 /// repeats them, and they are not rereads.
 retry_reads: std.ArrayList([]const u8) = .empty,

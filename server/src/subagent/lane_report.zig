@@ -313,7 +313,7 @@ const TextCollector = struct {
 
 pub fn scan_diff(arena: Allocator, diff: []const u8) Allocator.Error!DiffScan {
     var tests_list: std.ArrayList([]const u8) = .empty;
-    var seen_tests: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_tests: std.hash_map.String(void) = .empty;
     var tests_total: usize = 0;
 
     var texts: TextCollector = .{ .arena = arena };
@@ -394,7 +394,7 @@ pub fn scan_diff(arena: Allocator, diff: []const u8) Allocator.Error!DiffScan {
 fn record_test(
     arena: Allocator,
     list: *std.ArrayList([]const u8),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     total: *usize,
     name: []const u8,
 ) Allocator.Error!void {

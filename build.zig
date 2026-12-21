@@ -1176,7 +1176,7 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
 /// `zig build ui_test` runs their tests, and `zig build test` runs them too.
 const UiOptions = struct {
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.OptimizeMode,
     strip: ?bool,
     ui_mode: UiMode,
     test_step: *std.Build.Step,
@@ -2398,7 +2398,7 @@ fn add_macos_codesign(
 fn settings_store(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.OptimizeMode,
     state_db: *std.Build.Module,
     state_paths: *std.Build.Module,
     ymui: *std.Build.Module,
@@ -2421,7 +2421,7 @@ fn settings_store(
 fn link_app_stb_png(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.OptimizeMode,
 ) StbPng {
     const module = b.createModule(.{
         .root_source_file = b.path("ui/app/stb_png.zig"),
@@ -2440,7 +2440,7 @@ fn link_app_stb_png(
 fn io_threaded_module(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.OptimizeMode,
 ) *std.Build.Module {
     const patch = b.addExecutable(.{
         .name = "threaded-patch",
@@ -2698,7 +2698,7 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
 }
 
 /// Stages the minimal syntax rule engine sources under one module root for `tools/ast_lint.zig`.
-fn create_syntax_rules_module(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+fn create_syntax_rules_module(b: *std.Build, optimize: std.lang.OptimizeMode) *std.Build.Module {
     const wf = b.addWriteFiles();
     _ = wf.addCopyFile(b.path("server/src/syntax/root.zig"), "syntax/root.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/ast_rules.zig"), "syntax/ast_rules.zig");
@@ -2861,7 +2861,7 @@ fn link_stb_png(
     b: *std.Build,
     modules: []const *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.OptimizeMode,
 ) StbPng {
     const stb_png = b.createModule(.{
         .root_source_file = b.path("server/src/agent/stb_png.zig"),

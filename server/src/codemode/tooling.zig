@@ -140,8 +140,8 @@ const NON_CODE = std.StaticStringMap(void).initComptime(.{
 fn code_extensions(
     arena: Allocator,
     table: *const languages.Table,
-) Allocator.Error!std.StringHashMapUnmanaged(void) {
-    var extensions: std.StringHashMapUnmanaged(void) = .empty;
+) Allocator.Error!std.hash_map.String(void) {
+    var extensions: std.hash_map.String(void) = .empty;
     for (table.entries) |entry| {
         if (NON_CODE.has(entry.id) or entry.get("comment") == null) continue;
         const raw = entry.get("extensions") orelse continue;

@@ -202,7 +202,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
 /// changed (a catalog or MCP update) parses again, so a hit is never stale. The entries are at
 /// most one per catalog tool; a changed schema replaces its entry.
 pub const SchemaCache = struct {
-    entries: std.AutoHashMapUnmanaged(u32, Cached) = .empty,
+    entries: std.hash_map.Auto(u32, Cached) = .empty,
 
     const Cached = struct { schema_json: []const u8, fields: ?helpers.SchemaFields };
 

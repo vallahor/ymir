@@ -36,7 +36,7 @@ pub fn variant_for(level: Level) YmirDS.BadgeVariant {
 
 pub fn show(
     cx: *Cx,
-    src: std.builtin.SourceLocation,
+    src: std.lang.SourceLocation,
     options: Options,
 ) titan.parts.Error!Ymir.Badge.Response {
     return Ymir.Badge.show(cx, src, .{

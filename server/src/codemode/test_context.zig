@@ -133,7 +133,7 @@ pub fn add_commits(
     root: []const u8,
     failures: []test_report.Failure,
 ) Allocator.Error!void {
-    var commits: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var commits: std.hash_map.String([]const u8) = .empty;
     for (failures) |*failure| {
         if (failure.frames.len == 0) continue;
         const path = failure.frames[0].path;
@@ -366,7 +366,7 @@ pub fn cached_failures(
 ) Allocator.Error!void {
     var failures: std.ArrayList(test_report.Failure) = .empty;
     try failures.appendSlice(arena, report.failures);
-    var bad: std.StringHashMapUnmanaged(void) = .empty;
+    var bad: std.hash_map.String(void) = .empty;
     for (try check_items.parse(arena, check_text)) |item| {
         if (!std.mem.eql(u8, item.severity, "error")) continue;
         var path = item.path;
@@ -600,7 +600,7 @@ const Source = struct {
 
 /// The files of one report and the finder that parses them.
 const Sources = struct {
-    map: std.StringHashMapUnmanaged(Source) = .empty,
+    map: std.hash_map.String(Source) = .empty,
     finder: ?Finder = null,
 };
 

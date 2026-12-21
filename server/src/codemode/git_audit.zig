@@ -22,7 +22,7 @@ pub fn collect(arena: Allocator, hunks: []const Hunk, scope: Scope) Allocator.Er
     const table = try languages.merge(arena, &.{});
     var items: std.ArrayList(Item) = .empty;
     var total: u32 = 0;
-    var first_lines: std.StringHashMapUnmanaged(u32) = .empty;
+    var first_lines: std.hash_map.String(u32) = .empty;
     var scratch_state: std.heap.ArenaAllocator = .init(arena);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();

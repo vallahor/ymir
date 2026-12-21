@@ -1212,7 +1212,7 @@ fn collect_candidates_multi(
     req: GrepRequest,
 ) GrepError![]const CandidateFile {
     var out: std.ArrayList(CandidateFile) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (req.paths) |raw_path| {
         try check_limits(ctx);
         const batch = try collect_candidates_single(arena, ctx, root_dir, raw_path, req);
@@ -1243,7 +1243,7 @@ fn run_multi_pattern(
     var combined_content: std.ArrayList(ContentRow) = .empty;
     var combined_count: std.ArrayList(CountRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
-    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_paths: std.hash_map.String(void) = .empty;
     var out_text: std.ArrayList(u8) = .empty;
     var total_hits: u32 = 0;
     var any_truncated = false;
@@ -1765,7 +1765,7 @@ fn narrow_candidates(
     now_s: i64,
 ) GrepError![]const CandidateFile {
     assert(indexed.len <= FFF_PREFILTER_INDEX_MAX);
-    var text_files: std.StringHashMapUnmanaged(FffCopy) = .empty;
+    var text_files: std.hash_map.String(FffCopy) = .empty;
     try text_files.ensureTotalCapacity(arena, @intCast(indexed.len));
     for (indexed) |file| {
         if (!file.is_binary) text_files.putAssumeCapacity(
@@ -1773,7 +1773,7 @@ fn narrow_candidates(
             .{ .size = file.size, .modified_s = file.modified },
         );
     }
-    var matched: std.StringHashMapUnmanaged(void) = .empty;
+    var matched: std.hash_map.String(void) = .empty;
     try matched.ensureTotalCapacity(arena, @intCast(hits.len));
     for (hits) |hit| matched.putAssumeCapacity(hit.path, {});
     var kept: std.ArrayList(CandidateFile) = try .initCapacity(arena, candidates.len);
@@ -2444,7 +2444,7 @@ fn run_content_mode(
     }
     var rows: std.ArrayList(ContentRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
-    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_paths: std.hash_map.String(void) = .empty;
     var total_hits: u32 = 0;
     var truncated = false;
     var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
@@ -3912,7 +3912,7 @@ fn run_multiline_mode(
     const line_range = req.lines;
     var rows: std.ArrayList(ContentRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
-    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_paths: std.hash_map.String(void) = .empty;
     var total_hits: u32 = 0;
     var truncated = false;
     var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);

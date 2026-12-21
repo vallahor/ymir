@@ -37,7 +37,7 @@ const Entry = struct {
     abs: u32 = NO_ABS,
 };
 
-const Map = std.HashMapUnmanaged(u32, Entry, Context, std.hash_map.default_max_load_percentage);
+const Map = std.hash_map.Custom(u32, Entry, Context, std.hash_map.default_max_load_percentage);
 
 /// The paths (the keys of `entries`) and the absolute paths, each ended by a 0 byte.
 bytes: std.ArrayList(u8) = .empty,

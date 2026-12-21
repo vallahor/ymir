@@ -510,7 +510,7 @@ fn find_test_blocks(allocator: std.mem.Allocator, source: []const u8) ![]TestBlo
 
     if (blocks.items.len > 0 and top_consts.items.len > 0) {
         const n = top_consts.items.len;
-        var const_index: std.StringHashMapUnmanaged(usize) = .empty;
+        var const_index: std.hash_map.String(usize) = .empty;
         defer const_index.deinit(allocator);
         for (top_consts.items, 0..) |c, idx| {
             try const_index.put(allocator, c.name, idx);
@@ -855,7 +855,7 @@ fn add_grep_candidates(
     repo_dir: ?[]const u8,
     rev: []const u8,
     pattern: []const u8,
-    candidate_paths: *std.StringHashMapUnmanaged(void),
+    candidate_paths: *std.hash_map.String(void),
 ) !void {
     if (pattern.len == 0) return;
     const files = try git_grep_files(gpa, io, repo_dir, rev, pattern);
@@ -889,7 +889,7 @@ fn find_literal_in_tests(
     const part_raw = longest_slice(raw_parts);
     const part_esc = longest_slice(esc_parts);
 
-    var candidate_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var candidate_paths: std.hash_map.String(void) = .empty;
     try add_grep_candidates(arena, gpa, io, repo_dir, rev, search_raw, &candidate_paths);
     if (!std.mem.eql(u8, search_raw, search_esc)) {
         try add_grep_candidates(arena, gpa, io, repo_dir, rev, search_esc, &candidate_paths);
@@ -1047,7 +1047,7 @@ fn load_blocks_cached(
     repo_dir: ?[]const u8,
     rev: []const u8,
     path: []const u8,
-    cache: *std.StringHashMapUnmanaged([]const TestBlock),
+    cache: *std.hash_map.String([]const TestBlock),
 ) ![]const TestBlock {
     if (cache.get(path)) |cached| return cached;
     const src = try git_show_optional(gpa, io, repo_dir, rev, path);
@@ -1082,8 +1082,8 @@ pub fn detect_text_changes_range(
 ) !TextReport {
     const base_rev = try git_merge_base(arena, gpa, io, repo_dir, base, head);
 
-    var base_blocks_cache: std.StringHashMapUnmanaged([]const TestBlock) = .empty;
-    var head_blocks_cache: std.StringHashMapUnmanaged([]const TestBlock) = .empty;
+    var base_blocks_cache: std.hash_map.String([]const TestBlock) = .empty;
+    var head_blocks_cache: std.hash_map.String([]const TestBlock) = .empty;
 
     var candidates: std.ArrayList(RawCandidate) = .empty;
     var truncated = false;
@@ -1490,7 +1490,7 @@ fn lis_length(seq: []const usize) usize {
 
 pub fn line_holds_field_list(
     line: []const u8,
-    prop_index: *const std.StringHashMapUnmanaged(usize),
+    prop_index: *const std.hash_map.String(usize),
 ) bool {
     if (std.mem.find(u8, line, ", ") == null) return false;
     var seq: [RUN_SEQ_MAX]usize = undefined;
@@ -1529,7 +1529,7 @@ pub fn line_holds_field_list(
 fn block_holds_field_list(
     allocator: std.mem.Allocator,
     block_src: []const u8,
-    prop_index: *const std.StringHashMapUnmanaged(usize),
+    prop_index: *const std.hash_map.String(usize),
 ) !bool {
     if (std.mem.find(u8, block_src, ", ") == null) return false;
     const src_z = try dupe_z(allocator, block_src);
@@ -1560,8 +1560,8 @@ const ChangedLines = struct {
 fn collect_changed_lines(
     arena: std.mem.Allocator,
     diff: []const u8,
-) !std.StringHashMapUnmanaged(ChangedLines) {
-    var map: std.StringHashMapUnmanaged(ChangedLines) = .empty;
+) !std.hash_map.String(ChangedLines) {
+    var map: std.hash_map.String(ChangedLines) = .empty;
     var cur_path: ?[]const u8 = null;
     var old_path_hdr: ?[]const u8 = null;
     var old_line: u32 = 0;
@@ -1619,7 +1619,7 @@ fn collect_changed_schemas_in_rev(
     rev: []const u8,
     path: []const u8,
     changed: []const u32,
-    seen_const: *std.StringHashMapUnmanaged(void),
+    seen_const: *std.hash_map.String(void),
     out: *std.ArrayList(SchemaPropList),
 ) !void {
     if (changed.len == 0) return;
@@ -1645,7 +1645,7 @@ fn collect_changed_schemas_in_rev(
 
 fn append_extra_unique(
     arena: std.mem.Allocator,
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     out: *std.ArrayList(ExtraFilter),
     filter: []const u8,
     reason: []const u8,
@@ -1683,12 +1683,12 @@ pub fn detect_extra_filters_range(
     defer gpa.free(diff);
 
     var extras: std.ArrayList(ExtraFilter) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
 
     // 1. Changed schema JSON literals -> tests printing their field list.
     const changed_map = try collect_changed_lines(arena, diff);
     var prop_lists: std.ArrayList(SchemaPropList) = .empty;
-    var seen_schema: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_schema: std.hash_map.String(void) = .empty;
     var cm_it = changed_map.iterator();
     while (cm_it.next()) |entry| {
         const path = entry.key_ptr.*;
@@ -1717,7 +1717,7 @@ pub fn detect_extra_filters_range(
     }
 
     if (prop_lists.items.len > 0) {
-        const maps = try arena.alloc(std.StringHashMapUnmanaged(usize), prop_lists.items.len);
+        const maps = try arena.alloc(std.hash_map.String(usize), prop_lists.items.len);
         for (prop_lists.items, maps) |pl, *m| {
             m.* = .empty;
             for (pl.props, 0..) |prop, idx| {

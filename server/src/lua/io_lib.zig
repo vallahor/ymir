@@ -23,7 +23,7 @@ const FileId = cm_io.FileId;
 pub const State = struct {
     core: cm_io.Io = .{},
     /// A file table's id in core, and an id's table.
-    ids: std.AutoHashMapUnmanaged(TableId, FileId) = .empty,
+    ids: std.hash_map.Auto(TableId, FileId) = .empty,
     tables: std.ArrayList(TableId) = .empty,
     /// A file's methods: each file table has them as fields.
     methods: TableId = .none,

@@ -1920,7 +1920,7 @@ fn has_unverified_parts_db(db: Db, commitment_id: i64) Error!bool {
 }
 
 fn resolve_green_test_ref(
-    cache: *std.StringHashMapUnmanaged(?[]const u8),
+    cache: *std.hash_map.String(?[]const u8),
     arena: Allocator,
     io: std.Io,
     repo_root: []const u8,
@@ -2000,7 +2000,7 @@ fn verify_merged_against_green(
     }
 
     // Resolve git ancestry outside any SQLite write transaction.
-    var cache: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+    var cache: std.hash_map.String(?[]const u8) = .empty;
     var part_plans: std.ArrayList(VerifiedPartPlan) = .empty;
     for (part_candidates.items) |cand| {
         if (try resolve_green_test_ref(&cache, arena, io, repo_root, resolver, cand.commit)) |ref| {

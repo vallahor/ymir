@@ -147,13 +147,13 @@ const Prefix = struct {
 
 const Scan = struct {
     tests: u32 = 0,
-    prefixes: std.StringHashMapUnmanaged(u32) = .empty,
+    prefixes: std.hash_map.String(u32) = .empty,
 };
 
 pub const AreaTable = struct {
     scans: [AREAS.len]Scan,
     found: Contracts,
-    doc_cited: std.StringHashMapUnmanaged(void) = .empty,
+    doc_cited: std.hash_map.String(void) = .empty,
 };
 
 const Format = enum { text, json };
@@ -202,7 +202,7 @@ pub fn classify_paths(
     paths: []const []const u8,
 ) Allocator.Error!ReviewSummary {
     var reasons: std.ArrayList(ReviewReason) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (paths) |path| {
         const class = classify_path(path) orelse continue;
         const gop = try seen.getOrPut(arena, path);
@@ -275,7 +275,7 @@ fn make_json_area(arena: Allocator, area: Area, scan: Scan) !JsonArea {
 
 fn append_unique(
     arena: Allocator,
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     out: *std.ArrayList([]const u8),
     items: []const []const u8,
 ) !void {
@@ -294,9 +294,9 @@ fn build_json_plan(
     steps: []const []const u8,
 ) Allocator.Error!JsonPlan {
     var all_filters: std.ArrayList([]const u8) = .empty;
-    var seen_filters: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_filters: std.hash_map.String(void) = .empty;
     var all_contracts: std.ArrayList([]const u8) = .empty;
-    var seen_contracts: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_contracts: std.hash_map.String(void) = .empty;
     for (areas) |area| {
         try append_unique(arena, &seen_filters, &all_filters, area.filters);
         try append_unique(arena, &seen_contracts, &all_contracts, area.contracts);
@@ -420,7 +420,7 @@ fn normalize_rel_path(
 
 fn record_cited_path(
     arena: Allocator,
-    cited: *std.StringHashMapUnmanaged(void),
+    cited: *std.hash_map.String(void),
     base_dir: []const u8,
     raw: []const u8,
 ) Allocator.Error!void {
@@ -433,7 +433,7 @@ fn top_level_exists(
     arena: Allocator,
     io: Io,
     root_dir: Io.Dir,
-    cache: *std.StringHashMapUnmanaged(bool),
+    cache: *std.hash_map.String(bool),
     segment: []const u8,
 ) Allocator.Error!bool {
     const gop = try cache.getOrPut(arena, segment);
@@ -450,10 +450,10 @@ fn collect_doc_cited_from_text(
     arena: Allocator,
     io: Io,
     root_dir: Io.Dir,
-    top_cache: *std.StringHashMapUnmanaged(bool),
+    top_cache: *std.hash_map.String(bool),
     doc_path: []const u8,
     text: []const u8,
-    cited: *std.StringHashMapUnmanaged(void),
+    cited: *std.hash_map.String(void),
 ) Allocator.Error!void {
     const doc_dir = gate_common.dir_name(doc_path);
     var inside_fence = false;
@@ -529,9 +529,9 @@ fn scan_doc_cited_in(
     io: Io,
     gpa: Allocator,
     root_dir: Io.Dir,
-) !std.StringHashMapUnmanaged(void) {
-    var cited: std.StringHashMapUnmanaged(void) = .empty;
-    var top_cache: std.StringHashMapUnmanaged(bool) = .empty;
+) !std.hash_map.String(void) {
+    var cited: std.hash_map.String(void) = .empty;
+    var top_cache: std.hash_map.String(bool) = .empty;
     for (doc_check.DOCS) |d| {
         const source = root_dir.readFileAlloc(
             io,
@@ -559,7 +559,7 @@ fn scan_doc_cited_in(
 /// True when touching `path` requires running `zig build doc_check`.
 pub fn path_triggers_doc_check(
     path: []const u8,
-    doc_cited: *const std.StringHashMapUnmanaged(void),
+    doc_cited: *const std.hash_map.String(void),
 ) bool {
     if (path_in_folder(path, DOCS_FOLDER)) return true;
     if (std.mem.eql(u8, path, doc_check.AGENTS_MD_PATH)) return true;
@@ -575,7 +575,7 @@ pub fn path_triggers_doc_check(
 /// True when any changed path triggers `zig build doc_check`.
 pub fn needs_doc_check(
     paths: []const []const u8,
-    doc_cited: *const std.StringHashMapUnmanaged(void),
+    doc_cited: *const std.hash_map.String(void),
 ) bool {
     for (paths) |path| {
         if (path_triggers_doc_check(path, doc_cited)) return true;
@@ -587,7 +587,7 @@ pub fn needs_doc_check(
 pub fn steps_for_paths(
     arena: Allocator,
     paths: []const []const u8,
-    doc_cited: *const std.StringHashMapUnmanaged(void),
+    doc_cited: *const std.hash_map.String(void),
 ) Allocator.Error![]const []const u8 {
     var roots: impact.Roots = .empty;
     var leaf_steps: impact.LeafSteps = .empty;
@@ -1178,7 +1178,7 @@ test "verify table: field list matcher requires 3+ names in schema order" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var map: std.StringHashMapUnmanaged(usize) = .empty;
+    var map: std.hash_map.String(usize) = .empty;
     for ([_][]const u8{ "action", "agent", "discard", "task" }, 0..) |name, idx| {
         try map.put(arena, name, idx);
     }

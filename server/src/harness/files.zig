@@ -2967,7 +2967,7 @@ fn fff_covered(
     indexed: []const fff.IndexedFile,
 ) error{OutOfMemory}!bool {
     assert(indexed.len <= fff.RESULTS_MAX);
-    var walked: std.StringHashMapUnmanaged(void) = .empty;
+    var walked: std.hash_map.String(void) = .empty;
     try walked.ensureTotalCapacity(arena, @intCast(files.len));
     for (files) |file| walked.putAssumeCapacity(file, {});
     // The index holds each path once: a count equal to the walk's means the same set.
@@ -3043,7 +3043,7 @@ fn fff_covered_finder(
     indexed: []const fff.IndexedFile,
 ) error{OutOfMemory}!bool {
     assert(indexed.len <= fff.RESULTS_MAX);
-    var walked: std.StringHashMapUnmanaged(void) = .empty;
+    var walked: std.hash_map.String(void) = .empty;
     try walked.ensureTotalCapacity(arena, @intCast(files.len));
     for (files) |file| walked.putAssumeCapacity(file, {});
     var kept: usize = 0;
@@ -4729,7 +4729,7 @@ fn search_details(
 
 const Record = struct { line: u32, value: []const u8, matched: bool };
 const LineHits = std.ArrayList(Record);
-const PathHits = std.StringHashMapUnmanaged(LineHits);
+const PathHits = std.hash_map.String(LineHits);
 const GrepRoute = union(enum) {
     walk,
     fff: Searcher.Found,
@@ -4995,7 +4995,7 @@ pub fn grep(
             var keys = route.rg.keyIterator();
             while (keys.next()) |key| try selected.append(arena, key.*);
         } else {
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var seen: std.hash_map.String(void) = .empty;
             for (route.fff.paths) |path| {
                 // fff indexes hidden files: its hits get the walk's rules, as its listing.
                 if (!safe_search_path(path) or walk_leaves_out(path)) continue;

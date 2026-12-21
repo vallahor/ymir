@@ -499,7 +499,7 @@ fn is_inline_python_with_allocator(arena: Allocator, code: []const u8) Allocator
 
     // Collect constant string bindings of local variables so indirect shell invocations
     // (`local c = ...; run{cmd=c}`) are still caught without flagging prose locals.
-    var locals: std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8) = .empty;
+    var locals: std.hash_map.Auto(lua_ast.VarId, []const u8) = .empty;
     const node_count: u32 = @intCast(tree.nodes.len);
     for (0..node_count) |raw_id| {
         const node = tree.full(@intCast(raw_id));
@@ -572,7 +572,7 @@ fn shell_call_kind(tree: *const lua_ast.Ast, callee_id: lua_ast.NodeId) ?ShellCa
 fn check_bash_arg(
     arena: Allocator,
     tree: *const lua_ast.Ast,
-    locals: *const std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8),
+    locals: *const std.hash_map.Auto(lua_ast.VarId, []const u8),
     arg_id: lua_ast.NodeId,
 ) Allocator.Error!bool {
     if (try eval_const_string(arena, tree, locals, arg_id, 0)) |cmd| {
@@ -606,7 +606,7 @@ fn check_bash_arg(
 fn check_steps_arg(
     arena: Allocator,
     tree: *const lua_ast.Ast,
-    locals: *const std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8),
+    locals: *const std.hash_map.Auto(lua_ast.VarId, []const u8),
     arg_id: lua_ast.NodeId,
 ) Allocator.Error!bool {
     const outer = tree.full(arg_id);
@@ -643,7 +643,7 @@ fn check_steps_arg(
 fn eval_const_string(
     arena: Allocator,
     tree: *const lua_ast.Ast,
-    locals: *const std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8),
+    locals: *const std.hash_map.Auto(lua_ast.VarId, []const u8),
     id: lua_ast.NodeId,
     depth: u8,
 ) Allocator.Error!?[]const u8 {

@@ -223,7 +223,7 @@ pub fn unit_stamp(gpa: Allocator, index: Index, source: Source, unit: []const u8
 }
 
 /// Unit name to stamp, every text in the arena.
-pub const Units = std.StringHashMapUnmanaged([]const u8);
+pub const Units = std.hash_map.String([]const u8);
 
 /// Every unit of a source with its stamp.
 pub fn units(arena: Allocator, index: Index, source: Source) Error!Units {
@@ -475,7 +475,7 @@ pub fn query_words(arena: Allocator, text: []const u8) Allocator.Error![]const [
 /// `limit` words in all. In the arena.
 pub fn add_words(
     arena: Allocator,
-    set: *std.StringHashMapUnmanaged(void),
+    set: *std.hash_map.String(void),
     text: []const u8,
     limit: u32,
 ) Allocator.Error!void {
@@ -524,7 +524,7 @@ pub fn query(arena: Allocator, index: Index, q: Query) Error![]Hit {
     const reranks = r.coverage or r.phrase != 0 or prefers;
     const want = if (reranks) @max(q.limit, r.pool) else q.limit;
     var candidates: std.ArrayList(Candidate) = .empty;
-    var seen: std.AutoHashMapUnmanaged(i64, void) = .empty;
+    var seen: std.hash_map.Auto(i64, void) = .empty;
     const prefer_json: []const u8 = if (prefers) try std.json.Stringify.valueAlloc(
         arena,
         q.prefer,
@@ -575,7 +575,7 @@ fn fts_candidates(
     arena: Allocator,
     index: Index,
     candidates: *std.ArrayList(Candidate),
-    seen: *std.AutoHashMapUnmanaged(i64, void),
+    seen: *std.hash_map.Auto(i64, void),
     expression: []const u8,
     mask: i64,
     limit: u32,
@@ -638,7 +638,7 @@ fn rerank(
 ) Allocator.Error!void {
     var top: f64 = 0;
     for (candidates) |candidate| top = @max(top, candidate.score);
-    var position: std.StringHashMapUnmanaged(u32) = .empty;
+    var position: std.hash_map.String(u32) = .empty;
     for (prefer, 0..) |unit, i| {
         const entry = try position.getOrPut(arena, unit);
         if (!entry.found_existing) entry.value_ptr.* = @intCast(i);

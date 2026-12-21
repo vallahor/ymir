@@ -438,7 +438,7 @@ fn put_back(
 ) Error!Restored {
     if (!force and !std.mem.eql(u8, &last, &now)) {
         const moved = try store.diff(arena, last, now);
-        var outside: std.StringHashMapUnmanaged(void) = .empty;
+        var outside: std.hash_map.String(void) = .empty;
         for (moved) |change| try outside.put(arena, change.path, {});
         var conflicts: std.ArrayList([]const u8) = .empty;
         for (backs) |back| {
@@ -544,7 +544,7 @@ fn put_now(
         &.{ "ls-tree", "-r", "-z", "--name-only", "--full-tree", &now },
         null,
     );
-    var in_now: std.StringHashMapUnmanaged(void) = .empty;
+    var in_now: std.hash_map.String(void) = .empty;
     var names = std.mem.splitScalar(u8, listed, 0);
     while (names.next()) |name| {
         if (name.len > 0) try in_now.put(arena, name, {});

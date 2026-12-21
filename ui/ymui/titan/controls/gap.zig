@@ -7,7 +7,7 @@ const elements = @import("ymui").elements;
 const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
-const SourceLocation = std.builtin.SourceLocation;
+const SourceLocation = std.lang.SourceLocation;
 
 /// An empty place `width` wide in a row; none for a width of 0 or less.
 pub fn w(width: f32) Element {

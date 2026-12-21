@@ -26,7 +26,7 @@ const BOOL = i32;
 const GUID = std.os.windows.GUID;
 
 /// The COM calling convention; the C one lets the pure helpers be tested on any host.
-const WINAPI: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
+const WINAPI: std.lang.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = @bitCast(@as(u32, 0x80004002));

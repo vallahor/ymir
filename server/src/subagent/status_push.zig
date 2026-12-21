@@ -23,7 +23,7 @@ me: []const u8,
 /// Wall ms of the last read; null: none yet.
 pushed_at_ms: ?i64 = null,
 /// The signature of each live child at the last push; the keys are owned.
-pushed: std.StringHashMapUnmanaged(u64) = .empty,
+pushed: std.hash_map.String(u64) = .empty,
 
 pub const Error = db_module.Error || planner.Error;
 
@@ -168,7 +168,7 @@ fn open_call_of(calls: []const db_module.OpenCall, id: []const u8) i64 {
 fn step_of(
     arena: Allocator,
     planner_db: ?Db,
-    plans: *std.AutoHashMapUnmanaged(i64, ?planner.Plan),
+    plans: *std.hash_map.Auto(i64, ?planner.Plan),
     run: *const Run,
 ) Error!?planner.StepState {
     const db = planner_db orelse return null;
@@ -197,8 +197,8 @@ pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64
     const runs = try children(arena, db, push.me);
     if (runs.len == 0 and push.pushed.count() == 0) return "";
     const calls = try db_module.calls_open(db, arena, push.me);
-    var plans: std.AutoHashMapUnmanaged(i64, ?planner.Plan) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var plans: std.hash_map.Auto(i64, ?planner.Plan) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var out: std.ArrayList(u8) = .empty;
     var shown: u32 = 0;
     var more: u32 = 0;

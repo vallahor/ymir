@@ -368,7 +368,7 @@ fn parent_is(parent: []const u8, want: []const u8) bool {
 fn add_candidate_counts(
     arena: Allocator,
     candidates: *std.ArrayList(Candidate),
-    index: *std.StringHashMapUnmanaged(u32),
+    index: *std.hash_map.String(u32),
     shown: []const u8,
     counts: [NAMES_MAX]u32,
     sum: u32,
@@ -422,7 +422,7 @@ fn scan_with_backend(
     list: []const []const u8,
     bares: []const []const u8,
     candidates: *std.ArrayList(Candidate),
-    index: *std.StringHashMapUnmanaged(u32),
+    index: *std.hash_map.String(u32),
     hit_lines: *u32,
     out: []Found,
     stop: SearchStop,
@@ -560,7 +560,7 @@ fn lookup(
     const bares = unique_bares(list, &bare_buf);
     var buffer: ?[]u8 = null;
     var candidates: std.ArrayList(Candidate) = .empty;
-    var index: std.StringHashMapUnmanaged(u32) = .empty;
+    var index: std.hash_map.String(u32) = .empty;
     const scopes: []const []const u8 = if (scopes_given.len > 0) scopes_given else &.{dir};
     var hit_lines: u32 = 0;
     scan: for (scopes) |scope| {

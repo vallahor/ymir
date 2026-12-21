@@ -484,7 +484,7 @@ fn parse_toon_table(arena: Allocator, text: []const u8) Allocator.Error!?ToonTab
 
     var rows: std.ArrayList([]const u8) = .empty;
     try rows.ensureTotalCapacity(arena, row_count);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var rest = text[nl + 1 ..];
     while (true) {
         const next_nl = std.mem.findScalar(u8, rest, '\n');
@@ -529,7 +529,7 @@ fn cols_contain(cols: []const u8, delim: u8, name: []const u8) bool {
 /// every shared row in the exact same relative order.
 fn tables_compatible(arena: Allocator, a: ToonTable, b: ToonTable) Allocator.Error!bool {
     if (a.delim != b.delim or !std.mem.eql(u8, a.cols, b.cols)) return false;
-    var pos_b: std.StringHashMapUnmanaged(usize) = .empty;
+    var pos_b: std.hash_map.String(usize) = .empty;
     try pos_b.ensureTotalCapacity(arena, @intCast(b.rows.len));
     for (b.rows, 0..) |row, i| pos_b.putAssumeCapacity(row, i);
 
@@ -616,7 +616,7 @@ fn merge_ordered_rows(
     group: []const usize,
 ) Allocator.Error!?[]const MergedRow {
     assert(group.len >= 2 and group.len <= MERGE_GROUP_MAX);
-    var membership: std.StringHashMapUnmanaged(u4) = .empty;
+    var membership: std.hash_map.String(u4) = .empty;
     var total_rows: usize = 0;
     for (group, 0..) |idx, g| {
         const bit: u4 = @as(u4, 1) << @intCast(g);

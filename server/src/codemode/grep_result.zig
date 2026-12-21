@@ -229,7 +229,7 @@ pub fn parse(ev: *Eval, fields: TableId, text: []const u8) Failure!Parsed {
 }
 
 fn unique_paths(ev: *Eval, items: TableId) Failure!TableId {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     const paths = try table(ev, true);
     const count = value.raw_len(&ev.o, items);
     var index: i64 = 1;

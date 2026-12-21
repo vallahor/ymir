@@ -342,7 +342,7 @@ pub fn AppMenuBar(comptime Spec: type) type {
 
         pub fn show(
             cx: *Cx,
-            src: std.builtin.SourceLocation,
+            src: std.lang.SourceLocation,
             options: Options,
         ) Error!MenuBarResponse {
             if (options.menus.len > MENUS_MAX) return error.CapacityExceeded;

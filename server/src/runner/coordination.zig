@@ -3125,7 +3125,7 @@ fn route_handle(
 fn classify_batch_item(
     coordination: *Coordination,
     obj: std.json.ObjectMap,
-    batch_ids: *const std.StringHashMapUnmanaged(void),
+    batch_ids: *const std.hash_map.String(void),
     has_root_db: bool,
 ) ?QueryBackend {
     if (obj.get("db") != null) return .sql;
@@ -3167,7 +3167,7 @@ fn classify_batch(
     var saw_sql = has_root_db;
     var saw_repo = has_repo_dispatch_key(root);
     var saw_virtual = false;
-    var batch_ids: std.StringHashMapUnmanaged(void) = .empty;
+    var batch_ids: std.hash_map.String(void) = .empty;
 
     switch (qval) {
         .array => |arr| {
@@ -3439,7 +3439,7 @@ fn collect_input_path(
     cwd: []const u8,
     raw: []const u8,
     out: *std.ArrayList([]const u8),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     _: *bool,
 ) Allocator.Error!void {
     switch (try query_session.confine_checkout_path(arena, io, cwd, raw)) {
@@ -3460,7 +3460,7 @@ fn collect_input_path_field(
     val: std.json.Value,
     allow_array: bool,
     out: *std.ArrayList([]const u8),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     cloneable: *bool,
 ) Allocator.Error!void {
     switch (val) {
@@ -3492,7 +3492,7 @@ fn extract_virtual_handle_meta(
     rows: []const file_query.Row,
 ) Allocator.Error!VirtualHandleMeta {
     var out: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var cloneable = true;
 
     // For non-graph virtual tables, record requested/scanned input paths so Gate checks them
@@ -3636,7 +3636,7 @@ fn record_repo_handle_object(
     const qid = qid_val.string;
 
     var paths_out: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     if (obj.get("all_paths")) |all_val| {
         if (all_val == .array) {
             for (all_val.array.items) |item| {
@@ -15312,7 +15312,7 @@ fn local_peer_sessions(
     }
 
     var entries: std.ArrayList(LocalSessionEntry) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
 
     // 1. User sessions from project.db `session` table.
     {

@@ -1440,14 +1440,14 @@ pub fn score_db(
         return .{ .summary = summary, .runs = runs_slice };
     }
 
-    var all_run_ids: std.StringHashMapUnmanaged(void) = .empty;
+    var all_run_ids: std.hash_map.String(void) = .empty;
     for (tables.runs) |row| {
         if (row.id.len != 0) try all_run_ids.put(arena, row.id, {});
     }
 
     // Collect distinct canonical session ids across runs, summaries, and inline results.
     var sessions: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (tables.runs) |row| {
         const raw_sid = if (row.session.len != 0)
             row.session
@@ -1518,7 +1518,7 @@ fn score_loaded_rows_opt(
     session_filter: ?[]const u8,
 ) ScoreError!?RunScore {
     // 1. Filter runs belonging to the requested session tree (including transitive descendants).
-    var run_ids: std.StringHashMapUnmanaged(RunRole) = .empty;
+    var run_ids: std.hash_map.String(RunRole) = .empty;
     var matched_runs: std.ArrayList(RunRow) = .empty;
 
     if (session_filter) |sid| {

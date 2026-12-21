@@ -193,9 +193,9 @@ pub const AskCard = struct {
     notice_len: u32 = 0,
     number_bytes: [NUMBER_BYTES_MAX]u8 = undefined,
     /// Per quote of the refs: where it is in the session, looked up once per card.
-    quotes: std.StringHashMapUnmanaged(?ask_refs.Hit) = .empty,
+    quotes: std.hash_map.String(?ask_refs.Hit) = .empty,
     /// Per file ref (`path:line`): cached excerpt lines read once per card (`ask_ref_text`).
-    excerpts: std.StringHashMapUnmanaged(ExcerptEntry) = .empty,
+    excerpts: std.hash_map.String(ExcerptEntry) = .empty,
     /// The Related hits of question `related_for`; `related_open`: they show.
     related: []const ask_refs.Hit = &.{},
     related_for: ?u32 = null,

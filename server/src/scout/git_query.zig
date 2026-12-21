@@ -447,7 +447,7 @@ fn exec_diff(
     }
 
     var entries: std.ArrayList(DiffEntry) = .empty;
-    var by_path: std.StringHashMapUnmanaged(usize) = .empty;
+    var by_path: std.hash_map.String(usize) = .empty;
     var truncated = ns_res.truncated or num_res.truncated;
 
     // Parse `--name-status -z`: <status>\0<path>\0 or R<n>\0<old>\0<new>\0
@@ -760,7 +760,7 @@ fn exec_blame(
         author: []const u8 = "",
         date: i64 = 0,
     };
-    var meta_by_hash: std.StringHashMapUnmanaged(CommitMeta) = .empty;
+    var meta_by_hash: std.hash_map.String(CommitMeta) = .empty;
     var rows: std.ArrayList(Row) = .empty;
     var truncated = res.truncated;
 
@@ -970,13 +970,13 @@ fn exec_git_coupled(
         return git_failure(arena, io, env, repo_dir, "log", args.items, res.code);
     }
 
-    var file_commits: std.StringHashMapUnmanaged(i64) = .empty;
-    var pair_counts: std.StringHashMapUnmanaged(i64) = .empty;
+    var file_commits: std.hash_map.String(i64) = .empty;
+    var pair_counts: std.hash_map.String(i64) = .empty;
     var pair_keys: std.ArrayList(struct { a: []const u8, b: []const u8, key: []const u8 }) = .empty;
     var truncated = res.truncated;
 
     var commit_files: std.ArrayList([]const u8) = .empty;
-    var commit_seen: std.StringHashMapUnmanaged(void) = .empty;
+    var commit_seen: std.hash_map.String(void) = .empty;
 
     var records = std.mem.splitScalar(u8, res.output, 0x1e);
     while (records.next()) |rec| {
@@ -1121,8 +1121,8 @@ fn exec_git_churn(
     }
 
     var stats: std.ArrayList(ChurnStats) = .empty;
-    var by_path: std.StringHashMapUnmanaged(usize) = .empty;
-    var seen_in_commit: std.StringHashMapUnmanaged(void) = .empty;
+    var by_path: std.hash_map.String(usize) = .empty;
+    var seen_in_commit: std.hash_map.String(void) = .empty;
     var truncated = res.truncated;
 
     var records = std.mem.splitScalar(u8, res.output, 0x1e);

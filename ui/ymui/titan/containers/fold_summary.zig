@@ -12,7 +12,7 @@ const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
 const Window = elements.Window;
-const SourceLocation = std.builtin.SourceLocation;
+const SourceLocation = std.lang.SourceLocation;
 
 const Slot = struct {
     dot: command.ColorToken,

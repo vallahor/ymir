@@ -172,7 +172,7 @@ pub fn parse_numstat_z(
     omitted_max: usize,
 ) std.mem.Allocator.Error!void {
     if (data.len == 0 or out.items.len >= omitted_max) return;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     try seen.ensureTotalCapacity(arena, @intCast(kept.len));
     for (kept) |file| seen.putAssumeCapacity(file.path, {});
 

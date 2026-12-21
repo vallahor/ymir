@@ -138,11 +138,11 @@ pub const ReadError = Allocator.Error || error{ TooLarge, Unreadable };
 pub const DrawError = titan.context.Error || Allocator.Error;
 
 /// Cached textures keyed by owned source string.
-cache: std.StringHashMapUnmanaged(CacheEntry) = .empty,
+cache: std.hash_map.String(CacheEntry) = .empty,
 /// Scoped inline toggle overrides (`scope_key(scope, src)` -> true).
-open: std.StringHashMapUnmanaged(void) = .empty,
+open: std.hash_map.String(void) = .empty,
 /// Scopes laid out with an image whose dimensions were not yet known.
-wait: std.AutoHashMapUnmanaged(u64, void) = .empty,
+wait: std.hash_map.Auto(u64, void) = .empty,
 /// Bumped when `open` or `dims` changes so layouts re-measure.
 ver: u64 = 0,
 /// Open image tabs in the right panel, in open order.
@@ -166,9 +166,9 @@ panel_view_id: u64 = 0,
 refs: std.ArrayList(Ref) = .empty,
 refs_at: RefsAt = .{},
 /// Byte copies for `mem:` sources (owned keys and byte slices).
-mem: std.StringHashMapUnmanaged([]u8) = .empty,
+mem: std.hash_map.String([]u8) = .empty,
 /// Known dimensions keyed by owned source string.
-dims: std.StringHashMapUnmanaged(Dims) = .empty,
+dims: std.hash_map.String(Dims) = .empty,
 dims_gen: u64 = 0,
 /// Frame counter for cache aging.
 frame: u64 = 0,

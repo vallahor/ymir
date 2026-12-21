@@ -79,7 +79,7 @@ pub const Counts = struct {
 };
 pub const Store = struct {
     rows: []Row,
-    boxes: std.AutoHashMapUnmanaged(Id, Rect) = .empty,
+    boxes: std.hash_map.Auto(Id, Rect) = .empty,
     active_stack: [NEST_MAX]Slot = undefined,
     active_depth: u8 = 0,
     closing_stack: [NEST_MAX]Slot = undefined,

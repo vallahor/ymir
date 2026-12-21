@@ -380,7 +380,7 @@ fn draw_bar(
 
 fn draw_website_link(
     ctx: *Context,
-    src: std.builtin.SourceLocation,
+    src: std.lang.SourceLocation,
     title: []const u8,
     role: @FieldType(titan.element.LabelOptions, "role"),
 ) Error!bool {

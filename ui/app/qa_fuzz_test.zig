@@ -521,7 +521,7 @@ pub fn audit_frame(
         .height = frame_metrics.size.height,
     };
 
-    var seen: std.AutoHashMapUnmanaged(Id, void) = .empty;
+    var seen: std.hash_map.Auto(Id, void) = .empty;
     defer seen.deinit(gpa);
     var entries: std.ArrayList(ElementEntry) = .empty;
     defer entries.deinit(gpa);
@@ -674,7 +674,7 @@ pub fn collect_hover_targets(
 ) Allocator.Error!std.ArrayList(HoverTarget) {
     var out: std.ArrayList(HoverTarget) = .empty;
     errdefer out.deinit(gpa);
-    var seen: std.AutoHashMapUnmanaged(Id, void) = .empty;
+    var seen: std.hash_map.Auto(Id, void) = .empty;
     defer seen.deinit(gpa);
 
     const viewport: Rect = .{
@@ -762,8 +762,8 @@ fn visual_signature(ctx: *const Context, id: Id) VisualSnap {
 fn capture_layout_snapshot(
     gpa: Allocator,
     ctx: *const Context,
-) Allocator.Error!std.AutoHashMapUnmanaged(Id, ElementSnap) {
-    var map: std.AutoHashMapUnmanaged(Id, ElementSnap) = .empty;
+) Allocator.Error!std.hash_map.Auto(Id, ElementSnap) {
+    var map: std.hash_map.Auto(Id, ElementSnap) = .empty;
     errdefer map.deinit(gpa);
     for (ctx.data.items) |*data| {
         if (data.id == .none) continue;
@@ -906,7 +906,7 @@ pub fn audit_hover_sweep(
         }
     }
 
-    var sticky_seen: std.AutoHashMapUnmanaged(Id, void) = .empty;
+    var sticky_seen: std.hash_map.Auto(Id, void) = .empty;
     defer sticky_seen.deinit(gpa);
     for (ctx.data.items) |*data| {
         if (data.id == .none or !data.states.hover) continue;

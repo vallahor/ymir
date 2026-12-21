@@ -451,7 +451,7 @@ pub fn build_output(io: Io, path: []const u8) Error!bool {
     if (n < 28) return false;
     switch (std.mem.readInt(u32, h[0..4], .big)) {
         0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe => {
-            const endian: std.builtin.Endian = if (h[0] == 0xfe) .big else .little;
+            const endian: std.lang.Endian = if (h[0] == 0xfe) .big else .little;
             const kind = std.mem.readInt(u32, h[12..16], endian);
             const commands = std.mem.readInt(u32, h[16..20], endian);
             return kind >= 1 and kind <= 12 and commands >= 1 and commands <= 4096;

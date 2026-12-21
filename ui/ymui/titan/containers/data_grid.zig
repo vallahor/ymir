@@ -196,7 +196,7 @@ const HitStatus = struct {
 
     fn read(
         ui: *ymui.Context,
-        src: std.builtin.SourceLocation,
+        src: std.lang.SourceLocation,
         id: ymui.Id,
         tab: ?ymui.focus.TabKind,
         disabled: bool,
@@ -285,7 +285,7 @@ pub fn DataGrid(comptime Spec: type) type {
 
         pub fn show(
             cx: *Cx,
-            src: std.builtin.SourceLocation,
+            src: std.lang.SourceLocation,
             options: Options,
         ) Error!Response {
             if (options.columns.len > COLUMNS_MAX) return error.CapacityExceeded;

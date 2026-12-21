@@ -379,8 +379,8 @@ const Frame = struct {
 const Sources = struct {
     io: Io,
     finder: ?Finder,
-    lines: std.StringHashMapUnmanaged([]const []const u8) = .empty,
-    defs: std.StringHashMapUnmanaged([]const Finder.Def) = .empty,
+    lines: std.hash_map.String([]const []const u8) = .empty,
+    defs: std.hash_map.String([]const Finder.Def) = .empty,
 
     /// The lines of the file at `full` (the last line end gives an empty last line); empty:
     /// unreadable.

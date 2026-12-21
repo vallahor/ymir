@@ -671,7 +671,7 @@ fn detail(
     _ = try body_begin(ctx, @src(), .{ .scrolls = false });
     defer body_end(ctx);
     _ = try element.label(ctx, @src(), page.title, .{ .role = .h2 });
-    var visible: std.StaticBitSet(ITEMS_MAX) = .full;
+    var visible: std.bit_set.Static(ITEMS_MAX) = .full;
     if (matches) |list| {
         assert(list.len <= ITEMS_MAX);
         visible = .empty;
@@ -693,7 +693,7 @@ fn detail(
     }
 }
 
-fn group_visible(range: Range, visible: std.StaticBitSet(ITEMS_MAX)) bool {
+fn group_visible(range: Range, visible: std.bit_set.Static(ITEMS_MAX)) bool {
     assert(range.end <= ITEMS_MAX);
     for (range.first..range.end) |index| {
         if (visible.isSet(index)) return true;
@@ -706,7 +706,7 @@ fn draw_group(
     group: *const Group,
     number: u32,
     model: *const Model,
-    visible: std.StaticBitSet(ITEMS_MAX),
+    visible: std.bit_set.Static(ITEMS_MAX),
     content: *Content,
     options: Options,
     result: *Result,

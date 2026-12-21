@@ -8,7 +8,7 @@ const elements = @import("ymui").elements;
 const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
-const SourceLocation = std.builtin.SourceLocation;
+const SourceLocation = std.lang.SourceLocation;
 
 /// A line `thickness` high across its column.
 pub fn h(thickness: f32) Element {

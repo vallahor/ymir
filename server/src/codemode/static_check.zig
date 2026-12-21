@@ -123,7 +123,7 @@ pub fn check_from(
 const Positions = struct {
     source: []const u8,
     /// "LINE NEEDLE": the byte of the line where the next search of the needle starts.
-    from: std.StringHashMapUnmanaged(usize) = .empty,
+    from: std.hash_map.String(usize) = .empty,
 
     /// `[string "codemode"]:LINE:COLUMN: ` of the next call of `needle` at `line`.
     fn prefix(
@@ -551,7 +551,7 @@ fn helper_problem(
 ) Allocator.Error!?[]const u8 {
     if (helpers.ignores_unknown(helper)) return null;
     const valid = helpers.SPECS.get(helper).fields orelse return null;
-    var have: std.StringHashMapUnmanaged(void) = .empty;
+    var have: std.hash_map.String(void) = .empty;
     for (fields) |field| try have.put(arena, field.key, {});
     var meant: std.ArrayList([]const u8) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
@@ -636,7 +636,7 @@ fn tool_problems(
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     const schema = try helpers.schema_fields(arena, tool.schema_json) orelse return;
-    var have: std.StringHashMapUnmanaged(void) = .empty;
+    var have: std.hash_map.String(void) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
     const is_bare = call_prefix.len == 0;
     const bare_kind: ?BareTool = if (is_bare)

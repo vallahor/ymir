@@ -1124,7 +1124,7 @@ fn resolve_targets(
             }
         },
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var dedup: std.ArrayList([]const u8) = .empty;
     for (raw.items) |path| {
         if (path.len == 0) {

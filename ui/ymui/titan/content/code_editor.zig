@@ -189,7 +189,7 @@ pub fn CodeEditor(comptime Spec: type) type {
 
         pub fn show(
             cx: *Cx,
-            src: std.builtin.SourceLocation,
+            src: std.lang.SourceLocation,
             options: Options,
         ) Error!EditorResponse {
             const size = cx.control_size(options.size);

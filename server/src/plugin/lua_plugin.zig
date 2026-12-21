@@ -268,7 +268,7 @@ fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: LoadError) LoadE
 pub fn removed_call(arena: Allocator, tree: *const ast_module.Ast) Allocator.Error!?RemovedCall {
     const kinds = tree.nodes.items(.kind);
     const lines = tree.nodes.items(.line);
-    var named = try std.DynamicBitSetUnmanaged.initEmpty(arena, kinds.len);
+    var named = try std.bit_set.Dynamic.initEmpty(arena, kinds.len);
     var best_line: i32 = std.math.maxInt(i32);
     var best_call: []const u8 = "";
     var best: Removed = .io;

@@ -142,7 +142,7 @@ pub fn parse(
     }
     const openai = login or std.mem.eql(u8, provider, "openai");
     var out: std.ArrayList(Listed) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (listed) |model| {
         if (seen.contains(model.id)) continue;
         if (openai and !openai_chat(model.id)) continue;

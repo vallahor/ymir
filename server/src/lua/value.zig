@@ -89,7 +89,7 @@ pub const Str = struct {
 /// finds them (std.ArrayHashMap's shape): 4 bytes per slot, for every kind of key. The keys are
 /// handles, not slices: a slice into the byte store dangles when the store grows (design.md
 /// 3.9), so every call gives the store's current bytes and the table's keys as the context.
-pub const KeyIndex = std.HashMapUnmanaged(
+pub const KeyIndex = std.hash_map.Custom(
     u32,
     void,
     IndexContext,

@@ -247,7 +247,7 @@ pub fn execute(
                 filtered_files,
                 req.stop,
             );
-            var resolve_cache: std.StringHashMapUnmanaged([]const u8) = .empty;
+            var resolve_cache: std.hash_map.String([]const u8) = .empty;
             for (filtered_files, extracted) |file, imp_res| {
                 if (raw_rows.items.len >= disc_bounds.rows_max) {
                     scan_truncated = true;
@@ -875,7 +875,7 @@ fn resolve_import_target(
     importer_path: []const u8,
     target: []const u8,
     kind: universal.ImportKind,
-    cache: *std.StringHashMapUnmanaged([]const u8),
+    cache: *std.hash_map.String([]const u8),
 ) Allocator.Error![]const u8 {
     if (target.len == 0) return "";
     const base_dir = dir_name(importer_path);

@@ -1022,8 +1022,8 @@ const KeptReadError = struct {
     /// The index of the statement that failed.
     stmt: u32,
     after: After = .reads,
-    tainted: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    ran: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    tainted: std.hash_map.Auto(u32, void) = .empty,
+    ran: std.hash_map.Auto(u32, void) = .empty,
 
     /// What came after the kept error.
     const After = enum {
@@ -1057,7 +1057,7 @@ const STORE_BYTES_MAX: usize = 4 << 20;
 pub const SessionStore = struct {
     parsers: Parser.Pool = .{},
     mutex: std.Io.Mutex = .init,
-    values: std.StringHashMapUnmanaged([]const u8) = .empty,
+    values: std.hash_map.String([]const u8) = .empty,
     /// The loop brake of the session's codemode calls (loop_brake.zig).
     brake: loop_brake.Brake = .{},
     /// Session-scoped enforcement against repeated blind missing-path guesses.
@@ -3935,7 +3935,7 @@ fn pipe_extract_paths(ev: *Eval, tbl: TableId) LuaFailure!?TableId {
     const list_t: TableId = if (rows_v.kind == .table) rows_v.u.t else tbl;
     const len = value.raw_len(&ev.o, list_t);
     if (len <= 0) return null;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     const out = try value.new_table(&ev.o, ev.arena, 0, .array);
     var out_n: usize = 0;
     var i: i64 = 1;
@@ -8096,7 +8096,7 @@ fn attach_symbol_bodies(
     var root_dir = std.Io.Dir.cwd().openDir(io, runner.options.root, .{}) catch return;
     defer root_dir.close(io);
 
-    var file_lines_cache: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var file_lines_cache: std.hash_map.String([]const []const u8) = .empty;
     var seen_spans: std.ArrayList(SymbolBodySpan) = .empty;
     var bodies_out: std.Io.Writer.Allocating = .init(scratch);
     const bw = &bodies_out.writer;
@@ -8518,7 +8518,7 @@ fn attach_symbol_line_tags(
     var split_it = std.mem.splitScalar(u8, orig, '\n');
     while (split_it.next()) |raw_l| try orig_lines.append(scratch, raw_l);
 
-    var file_lines_cache: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var file_lines_cache: std.hash_map.String([]const []const u8) = .empty;
     var out: std.Io.Writer.Allocating = .init(scratch);
     const w = &out.writer;
 
@@ -8526,8 +8526,8 @@ fn attach_symbol_line_tags(
     var in_group = false;
     var flat_cols: ?FlatToonColumns = null;
     var tagged_any = false;
-    var group_matched: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    var group_emitted: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var group_matched: std.hash_map.Auto(u32, void) = .empty;
+    var group_emitted: std.hash_map.Auto(u32, void) = .empty;
     var mid_cols: usize = 1;
 
     for (orig_lines.items, 0..) |raw_line, idx| {
@@ -8577,7 +8577,7 @@ fn attach_symbol_line_tags(
                             mid_cols = if (commas >= 2) commas - 1 else 0;
                         }
                     }
-                    var planned_ctx: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                    var planned_ctx: std.hash_map.Auto(u32, void) = .empty;
                     var match_rows: usize = 0;
                     var look = idx + 1;
                     while (look < orig_lines.items.len) : (look += 1) {
@@ -8872,7 +8872,7 @@ fn cached_symbol_file_lines(
     io: std.Io,
     scratch: Allocator,
     root_dir: std.Io.Dir,
-    cache: *std.StringHashMapUnmanaged([]const []const u8),
+    cache: *std.hash_map.String([]const []const u8),
     rel_path: []const u8,
 ) Allocator.Error!?[]const []const u8 {
     if (cache.get(rel_path)) |existing| return existing;
@@ -12159,7 +12159,7 @@ fn try_dedup_delegated_read(
     return try build_delegated_read_table(ev, raw_path, combined, first, last, total, slice);
 }
 
-const ShownFileMap = std.StringHashMapUnmanaged(std.ArrayList(unified_read.LineRange));
+const ShownFileMap = std.hash_map.String(std.ArrayList(unified_read.LineRange));
 
 fn add_shown_range(
     scratch: Allocator,

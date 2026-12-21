@@ -66,7 +66,7 @@ const PipeListener = struct {
 };
 
 pub const StopError = error{SystemResources};
-const CallingConvention = std.builtin.CallingConvention;
+const CallingConvention = std.lang.CallingConvention;
 pub const console_call = if (is_windows) CallingConvention.winapi else CallingConvention.c;
 
 pub fn install_stop(

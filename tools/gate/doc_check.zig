@@ -284,7 +284,7 @@ const Checker = struct {
     warnings: u32 = 0,
     block_count: u32 = 0,
     /// The heading anchors of each linked doc, read once.
-    anchors_of: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(void)) = .empty,
+    anchors_of: std.hash_map.String(std.hash_map.String(void)) = .empty,
     plugin_blocks: std.enums.EnumArray(PluginLanguage, ?PluginBlock) = .initFill(null),
 
     fn fail(c: *Checker, doc: []const u8, line: u32, message: []const u8) !void {
@@ -312,7 +312,7 @@ const Checker = struct {
         };
     }
 
-    fn anchors(c: *Checker, path: []const u8) !*std.StringHashMapUnmanaged(void) {
+    fn anchors(c: *Checker, path: []const u8) !*std.hash_map.String(void) {
         const entry = try c.anchors_of.getOrPut(c.arena, path);
         if (entry.found_existing) return entry.value_ptr;
         entry.value_ptr.* = .empty;
@@ -550,7 +550,7 @@ const Checker = struct {
             },
         };
         const lines = try split(c.arena, text);
-        var have: std.StringHashMapUnmanaged(void) = .empty;
+        var have: std.hash_map.String(void) = .empty;
         var block: ?Block = null;
         var block_line: u32 = 0;
         var block_language: ?[]const u8 = null;

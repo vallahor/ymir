@@ -11,7 +11,7 @@ const elements = @import("ymui").elements;
 const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
-const SourceLocation = std.builtin.SourceLocation;
+const SourceLocation = std.lang.SourceLocation;
 
 /// The look of `put`. A tag makes the chevron a click target: `Context.find_tag` gives it.
 pub const Look = struct {

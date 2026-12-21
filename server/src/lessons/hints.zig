@@ -28,7 +28,7 @@ loaded: bool = false,
 cites: []const Cite = &.{},
 signatures: []const []const []const u8 = &.{},
 /// The lessons cited in this fold window.
-seen: std.AutoHashMapUnmanaged(i64, void) = .empty,
+seen: std.hash_map.Auto(i64, void) = .empty,
 
 /// Lessons one fold window cites at most: past it no line comes.
 pub const SEEN_MAX: u32 = 256;

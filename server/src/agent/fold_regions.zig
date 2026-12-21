@@ -61,8 +61,8 @@ pub fn regions_with(
     const uses = try files.uses(scratch, span, .regions);
     const paths = try scratch.alloc(files.Path, uses.len);
     for (uses, paths) |use, *path| path.* = try files.path(scratch, cwd, use.path);
-    var snapshots: std.StringHashMapUnmanaged(?Snapshot) = .empty;
-    var edited: std.StringHashMapUnmanaged(void) = .empty;
+    var snapshots: std.hash_map.String(?Snapshot) = .empty;
+    var edited: std.hash_map.String(void) = .empty;
     var retained: std.ArrayList(Region) = .empty;
     var left: usize = BLOCK_BYTES_MAX - HEAD.len - END.len - 2;
     var index = uses.len;

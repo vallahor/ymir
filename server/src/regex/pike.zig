@@ -2757,7 +2757,7 @@ fn first_code_point(code: []const u8, pc: usize) i32 {
 /// (the skip lands only on code point starts).
 fn skip_of(p: *const Program, op0: Opcode, unicode: bool) Skip {
     const code = p.code;
-    var set: std.StaticBitSet(256) = .empty;
+    var set: std.bit_set.Static(256) = .empty;
     switch (op0) {
         .wait_for_byte => {
             const b = code[1];
@@ -4500,7 +4500,7 @@ test "the literal search and the skip scan find every position" {
     // Goal: the vector scans miss no match at a block edge or in the tail. Method: one needle
     // or set byte at every position of subjects of every length up to four vectors.
     var hay: [4 * 64 + 8]u8 = undefined;
-    var skip_set: std.StaticBitSet(256) = .empty;
+    var skip_set: std.bit_set.Static(256) = .empty;
     skip_set.set('x');
     skip_set.setRangeValue(.{ .start = '0', .end = '9' + 1 }, true);
     const skip = Skip.init(skip_set, prefilter.SKIP_BYTES_MAX);

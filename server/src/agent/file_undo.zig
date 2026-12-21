@@ -31,7 +31,7 @@ checkpoint_tree: ?TreeId = null,
 /// Content hashes of files ymir itself wrote since the last checkpoint, keyed by store-root-
 /// relative path (`/` separators, owned by `gpa`). Cleared on each checkpoint; restored paths
 /// leave on rewind. Empty when no checkpoint is active.
-written: std.StringHashMapUnmanaged(ContentHash) = .empty,
+written: std.hash_map.String(ContentHash) = .empty,
 taken: u32 = 0,
 failures: u32 = 0,
 failure_logged: bool = false,

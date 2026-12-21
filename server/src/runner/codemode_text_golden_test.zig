@@ -1288,7 +1288,7 @@ test "codemode text golden: each case gives the recorded provider text and is_er
         try tree.put(memory, file.path, .{ .string = file.text });
     }
     try testing.expectEqual(GOLDEN_TREE.len, stored.tree.object.count());
-    var expected: std.StringHashMapUnmanaged(Case) = .empty;
+    var expected: std.hash_map.String(Case) = .empty;
     for (0..CASES) |_| {
         const line = lines.next() orelse return error.MissingGoldenCase;
         const case = try std.json.parseFromSliceLeaky(Case, memory, line, .{});

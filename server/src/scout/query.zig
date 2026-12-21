@@ -656,6 +656,7 @@ pub const Source = struct {
     root: []const u8,
     alone: bool,
     data: []const u8 = "",
+    stamp: ?tree_module.FileStamp = null,
     /// The data is the whole file.
     measured: bool = false,
     /// The file was over the file or source bound: its content is unknown.
@@ -1030,9 +1031,9 @@ fn is_explicit_target(queries: []const Query, path: []const u8) bool {
 /// Minimum needed files in a tier before parallel disk reads start.
 const LOAD_PARALLEL_MIN: usize = 8;
 /// Maximum concurrent pool_threads reading files in a tier.
-const LOAD_THREADS_MAX: usize = 8;
+const LOAD_THREADS_MAX: usize = 16;
 /// Maximum files prefetched in one bounded parallel batch.
-const LOAD_BATCH_MAX: usize = 64;
+const LOAD_BATCH_MAX: usize = 256;
 /// Retained scratch capacity per load slot between batches.
 const LOAD_SCRATCH_RETAIN_MAX: usize = 256 * 1024;
 
@@ -1076,6 +1077,7 @@ fn commit_read(
         try scan.arena.dupe(u8, read.data)
     else
         read.data;
+    source.stamp = read.stamp;
     source.measured = true;
     return .retain;
 }
@@ -1209,22 +1211,17 @@ fn load_tier_parallel(
             pool_threads[w].is_main = (w == 0);
         }
 
-        var threads: [LOAD_THREADS_MAX]?std.Thread = @splat(null);
+        var group: std.Io.Group = .init;
+        defer group.cancel(scan.io);
         for (1..thread_count) |w| {
-            threads[w] = std.Thread.spawn(.{}, LoadThread.run, .{&pool_threads[w]}) catch null;
+            group.async(scan.io, LoadThread.run, .{&pool_threads[w]});
         }
-        defer for (1..thread_count) |w| {
-            if (threads[w]) |thread| thread.join();
-        };
-
         LoadThread.run(&pool_threads[0]);
-        for (1..thread_count) |w| {
-            if (threads[w]) |thread| {
-                thread.join();
-                threads[w] = null;
-            }
-        }
-
+        group.await(scan.io) catch {
+            shared.stopped.store(true, .release);
+            scan.mark_partial();
+            scan.io.recancel();
+        };
         if (shared.oom.load(.acquire)) return error.OutOfMemory;
 
         for (batch, slots[0..batch.len]) |item_index, slot| {
@@ -1332,7 +1329,7 @@ fn collect(
     queries: []const Query,
 ) Allocator.Error![]Source {
     var sources: std.ArrayList(Source) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var tier_scratch: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
     defer tier_scratch.deinit();
     for (roots) |root| {
@@ -1978,7 +1975,7 @@ fn run_query(
                 };
                 try parse_sources_batch(scan, sources, parse_batch.items, scratch);
             }
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var seen: std.hash_map.String(void) = .empty;
             for (old.groups.items) |g| for (g.ranges.items) |span| {
                 const index = find_source(sources, span.path) orelse continue;
                 if (q.target.path.len > 0 and
@@ -2787,7 +2784,7 @@ pub const Result = struct {
 pub const Citations = struct {
     paths: std.ArrayList(Store.File) = .empty,
     files_cut: bool = false,
-    seen: std.StringHashMapUnmanaged(void) = .empty,
+    seen: std.hash_map.String(void) = .empty,
     tracked: u32 = 0,
     access_only: u32 = 0,
 

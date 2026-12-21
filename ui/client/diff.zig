@@ -442,7 +442,7 @@ const Recorded = struct {
     paths: std.array_hash_map.String(u32) = .empty,
     counts: std.ArrayList(Counts) = .empty,
     parts: std.ArrayList(Part) = .empty,
-    scripts: std.AutoHashMapUnmanaged(timeline.RowIndex, Range) = .empty,
+    scripts: std.hash_map.Auto(timeline.RowIndex, Range) = .empty,
     bytes_left: usize = PATCH_BYTES_MAX,
     /// A file, a part or a span was left out at a limit.
     truncated: bool = false,

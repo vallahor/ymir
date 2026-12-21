@@ -85,7 +85,7 @@ pub fn evaluate_ast_rules(
 
     var eval: ast_rules.Evaluator = .empty;
     defer eval.deinit();
-    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_paths: std.hash_map.String(void) = .empty;
     var violations: std.ArrayList(ast_rules.Violation) = .empty;
     var checked: u32 = 0;
 
@@ -272,7 +272,7 @@ const ItemKeyContext = struct {
 
 pub fn parse(arena: Allocator, text: []const u8) Allocator.Error![]const Item {
     var items: std.ArrayList(Item) = .empty;
-    var seen: std.HashMapUnmanaged(ItemKey, void, ItemKeyContext, 80) = .empty;
+    var seen: std.hash_map.Custom(ItemKey, void, ItemKeyContext, 80) = .empty;
     var source: []const u8 = "";
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {

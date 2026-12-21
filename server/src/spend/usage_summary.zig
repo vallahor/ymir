@@ -250,8 +250,8 @@ const BucketState = struct {
     provider: []const u8,
     totals: TokenTotals = .{},
     cost: CostTotals = .{},
-    sessions: std.StringHashMapUnmanaged(void) = .empty,
-    projects: std.StringHashMapUnmanaged(void) = .empty,
+    sessions: std.hash_map.String(void) = .empty,
+    projects: std.hash_map.String(void) = .empty,
 };
 
 /// Aggregates `usage_ledger` rows matching `query`, pricing each row through `pricer`.
@@ -329,13 +329,13 @@ pub fn summarize(
     const resolution: Resolution = if (query.window == .h24) .hour else .day;
     var totals: TokenTotals = .{};
     var cost: CostTotals = .{};
-    var all_sessions: std.StringHashMapUnmanaged(void) = .empty;
-    var all_projects: std.StringHashMapUnmanaged(void) = .empty;
-    var providers_set: std.StringHashMapUnmanaged(void) = .empty;
-    var unlisted_set: std.StringHashMapUnmanaged(void) = .empty;
-    var daily_map: std.StringHashMapUnmanaged(DailyPoint) = .empty;
-    var hourly_map: std.StringHashMapUnmanaged(HourlyPoint) = .empty;
-    var buckets: std.StringHashMapUnmanaged(BucketState) = .empty;
+    var all_sessions: std.hash_map.String(void) = .empty;
+    var all_projects: std.hash_map.String(void) = .empty;
+    var providers_set: std.hash_map.String(void) = .empty;
+    var unlisted_set: std.hash_map.String(void) = .empty;
+    var daily_map: std.hash_map.String(DailyPoint) = .empty;
+    var hourly_map: std.hash_map.String(HourlyPoint) = .empty;
+    var buckets: std.hash_map.String(BucketState) = .empty;
 
     while (try statement.step()) {
         const ts_ms = statement.column_int(0);
@@ -838,7 +838,7 @@ fn make_bucket_meta(
 
 fn put_unique(
     arena: Allocator,
-    set: *std.StringHashMapUnmanaged(void),
+    set: *std.hash_map.String(void),
     text: []const u8,
 ) Allocator.Error!void {
     if (set.contains(text)) return;
@@ -847,7 +847,7 @@ fn put_unique(
 
 fn sorted_keys(
     arena: Allocator,
-    set: *const std.StringHashMapUnmanaged(void),
+    set: *const std.hash_map.String(void),
 ) Allocator.Error![][]const u8 {
     const items = try arena.alloc([]const u8, set.count());
     var it = set.keyIterator();

@@ -180,7 +180,7 @@ fn check_paths(
     var units: std.ArrayList(Unit) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
     var writer: std.ArrayList(u8) = .empty;
-    var formatted: std.StringHashMapUnmanaged(void) = .empty;
+    var formatted: std.hash_map.String(void) = .empty;
     for (paths) |path| {
         const absolute = try std.fs.path.resolveAlloc(arena, &.{ cwd, path });
         const file = try check.real(arena, absolute);

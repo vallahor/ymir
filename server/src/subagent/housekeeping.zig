@@ -331,7 +331,7 @@ fn dirty_of(arena: Allocator, io: Io, tree: []const u8) Allocator.Error!Dirty {
 
 const Runs = struct {
     items: []const Run,
-    by_id: std.StringHashMapUnmanaged(u32) = .empty,
+    by_id: std.hash_map.String(u32) = .empty,
 
     fn index(arena: Allocator, items: []const Run) Allocator.Error!Runs {
         var runs: Runs = .{ .items = items };
@@ -373,19 +373,19 @@ const PATHS_MAX = 2 * subagent_db.ROWS_MAX + 3;
 /// delete changes it.
 const Snapshot = struct {
     /// The root sessions of the live runs; null: not built yet.
-    live_roots: ?std.StringHashMapUnmanaged(void) = null,
+    live_roots: ?std.hash_map.String(void) = null,
     /// The `ended_session` answer of each session: one bell query per session.
-    sessions: std.StringHashMapUnmanaged(bool) = .empty,
+    sessions: std.hash_map.String(bool) = .empty,
     /// The real path of each folder (`real_path`); null: it does not resolve.
-    paths: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+    paths: std.hash_map.String(?[]const u8) = .empty,
 
     fn roots(
         snapshot: *Snapshot,
         arena: Allocator,
         runs: Runs,
-    ) Allocator.Error!*const std.StringHashMapUnmanaged(void) {
+    ) Allocator.Error!*const std.hash_map.String(void) {
         if (snapshot.live_roots == null) {
-            var live: std.StringHashMapUnmanaged(void) = .empty;
+            var live: std.hash_map.String(void) = .empty;
             for (runs.items) |run| {
                 if (run.state.terminal()) continue;
                 try live.put(arena, runs.root(run.id) orelse continue, {});
@@ -493,7 +493,7 @@ fn orphan_rows(
     rows: *std.ArrayList(Row),
 ) Error!void {
     if (repo.root.len == 0) return;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (repo.checkouts[1..]) |checkout| {
         const id = if (std.mem.startsWith(u8, checkout.branch, "ymir/yw_"))
             checkout.branch["ymir/".len..]

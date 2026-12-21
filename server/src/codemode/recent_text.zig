@@ -57,7 +57,7 @@ pub const Field = enum {
 
 /// The kept calls by the hash of their text.
 pub const Recent = struct {
-    calls: std.AutoHashMapUnmanaged(u64, Call) = .empty,
+    calls: std.hash_map.Auto(u64, Call) = .empty,
 
     pub fn remember(recent: *Recent, arena: Allocator, text: []const u8, call: Call) Error!void {
         if (recent.calls.count() >= RECENT_MAX) recent.calls.clearRetainingCapacity();

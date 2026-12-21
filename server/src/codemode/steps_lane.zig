@@ -237,7 +237,7 @@ pub fn parse_plan_json(
         return .{ .err = "steps: plan JSON has no \"filters\" or \"contracts\"" };
     }
     var out: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     if (filters_val) |v| {
         if (try collect_plan_names(arena, "filters", v, &seen, &out)) |err_msg| {
             return .{ .err = err_msg };
@@ -289,7 +289,7 @@ fn collect_plan_names(
     arena: Allocator,
     field_name: []const u8,
     val: std.json.Value,
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     out: *std.ArrayList([]const u8),
 ) Allocator.Error!?[]const u8 {
     if (val != .array) {
@@ -338,7 +338,7 @@ pub fn changed_files(
     };
 
     var out: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
 
     if (try git_exec.git(arena, io, root, &.{
         "diff", "--name-only", "-z", "--diff-filter=ACMR", "--no-renames", "--no-ext-diff", fork,
@@ -431,7 +431,7 @@ fn collect_nul_paths(
     io: Io,
     root: []const u8,
     listing: []const u8,
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     out: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     var it = std.mem.splitScalar(u8, listing, 0);

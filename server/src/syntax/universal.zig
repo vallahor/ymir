@@ -232,7 +232,7 @@ const FILE_ALIASES_MAX: usize = 256;
 const ALIAS_HOPS_MAX: usize = 8;
 
 const FileAliasMap = struct {
-    entries: std.StringHashMapUnmanaged([]const u8) = .empty,
+    entries: std.hash_map.String([]const u8) = .empty,
 
     fn put_alias(self: *FileAliasMap, arena: Allocator, alias: []const u8, target: []const u8) Allocator.Error!void {
         if (alias.len == 0 or target.len == 0 or std.mem.eql(u8, alias, target)) return;
@@ -415,8 +415,8 @@ pub const NameFilter = struct {
     /// When true, `mod.foo` and `ns::foo` also match a plain wanted name `foo`.
     suffix_match: bool = false,
     /// Optional O(1) lookup sets populated by callers when `names`/`leaves` has >= 8 items.
-    name_set: ?*const std.StringHashMapUnmanaged(void) = null,
-    leaf_set: ?*const std.StringHashMapUnmanaged(void) = null,
+    name_set: ?*const std.hash_map.String(void) = null,
+    leaf_set: ?*const std.hash_map.String(void) = null,
 
     pub fn active(self: NameFilter) bool {
         return self.names.len > 0 or

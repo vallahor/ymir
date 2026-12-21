@@ -45,7 +45,7 @@ pub const Options = struct {
 
 pub fn show(
     cx: *Cx,
-    src: std.builtin.SourceLocation,
+    src: std.lang.SourceLocation,
     options: Options,
 ) titan.parts.Error!Response {
     const size = cx.control_size(options.size);

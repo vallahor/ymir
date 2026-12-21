@@ -102,7 +102,7 @@ pub const ShownScope = enum {
 /// Session-scoped history of shown file lines for re-read deduplication and line-range edit guards.
 pub const ReadHistory = struct {
     call_seq: u32 = 0,
-    files: std.StringHashMapUnmanaged(FileRecord) = .empty,
+    files: std.hash_map.String(FileRecord) = .empty,
 
     const DedupRange = struct {
         first: u32,

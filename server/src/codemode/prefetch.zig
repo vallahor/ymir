@@ -95,7 +95,7 @@ const Request = struct {
 };
 
 const Scan = struct {
-    locals: std.AutoHashMapUnmanaged(ast_module.NameId, ?Value) = .empty,
+    locals: std.hash_map.Auto(ast_module.NameId, ?Value) = .empty,
     shadowed: std.EnumSet(Helper) = .{},
     out: std.ArrayList(Site) = .empty,
     schemas: std.EnumArray(Tool, Schema) = .initFill(.unread),

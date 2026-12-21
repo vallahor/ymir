@@ -213,7 +213,7 @@ fn build_tree(
     }
 
     // 2. Index every UserData by id and resolve authoritative rects/parents from Context.
-    var id_to_data: std.AutoHashMapUnmanaged(Id, u32) = .empty;
+    var id_to_data: std.hash_map.Auto(Id, u32) = .empty;
     defer id_to_data.deinit(gpa);
     try id_to_data.ensureTotalCapacity(gpa, @intCast(data_len));
 
@@ -374,7 +374,7 @@ fn build_tree(
 
 fn resolve_semantic_parent(
     parent_ids: []const Id,
-    id_to_data: *const std.AutoHashMapUnmanaged(Id, u32),
+    id_to_data: *const std.hash_map.Auto(Id, u32),
     data_to_node: []const NodeIndex,
     start_data_idx: usize,
 ) NodeIndex {
@@ -462,7 +462,7 @@ fn parent_id_of(tree: *const Tree, node: Node) Id {
 pub fn diff(gpa: Allocator, prev: *const Tree, next: *const Tree) Allocator.Error!Diff {
     if (prev.is_empty() and next.is_empty()) return .empty;
 
-    var prev_by_id: std.AutoHashMapUnmanaged(Id, NodeIndex) = .empty;
+    var prev_by_id: std.hash_map.Auto(Id, NodeIndex) = .empty;
     defer prev_by_id.deinit(gpa);
     try prev_by_id.ensureTotalCapacity(gpa, @intCast(prev.nodes.len));
     for (prev.nodes, 0..) |node, i| {
@@ -470,7 +470,7 @@ pub fn diff(gpa: Allocator, prev: *const Tree, next: *const Tree) Allocator.Erro
         if (!gop.found_existing) gop.value_ptr.* = @fromBackingInt(@as(u32, @intCast(i)));
     }
 
-    var next_by_id: std.AutoHashMapUnmanaged(Id, NodeIndex) = .empty;
+    var next_by_id: std.hash_map.Auto(Id, NodeIndex) = .empty;
     defer next_by_id.deinit(gpa);
     try next_by_id.ensureTotalCapacity(gpa, @intCast(next.nodes.len));
     for (next.nodes, 0..) |node, i| {
@@ -603,7 +603,7 @@ fn compute_reordered_flags(
     gpa: Allocator,
     prev: *const Tree,
     next: *const Tree,
-    prev_by_id: *const std.AutoHashMapUnmanaged(Id, NodeIndex),
+    prev_by_id: *const std.hash_map.Auto(Id, NodeIndex),
 ) Allocator.Error![]bool {
     const flags = try gpa.alloc(bool, next.nodes.len);
     errdefer gpa.free(flags);
@@ -630,12 +630,12 @@ fn mark_reordered_siblings(
     next: *const Tree,
     old_list: []const NodeIndex,
     new_list: []const NodeIndex,
-    prev_by_id: *const std.AutoHashMapUnmanaged(Id, NodeIndex),
+    prev_by_id: *const std.hash_map.Auto(Id, NodeIndex),
     flags: []bool,
 ) Allocator.Error!void {
     if (old_list.len <= 1 or new_list.len <= 1) return;
 
-    var old_pos: std.AutoHashMapUnmanaged(Id, u32) = .empty;
+    var old_pos: std.hash_map.Auto(Id, u32) = .empty;
     defer old_pos.deinit(gpa);
     try old_pos.ensureTotalCapacity(gpa, @intCast(old_list.len));
     for (old_list, 0..) |idx, pos| {

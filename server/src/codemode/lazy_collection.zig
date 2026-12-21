@@ -376,7 +376,7 @@ pub const Store = struct {
     pub fn force_values(self: *Store, ev: *Eval, vals: []const Value) LuaFailure!void {
         if (ev.lazy_pending == 0) return;
         var ids: std.ArrayList(u32) = .empty;
-        var seen: std.AutoHashMapUnmanaged(TableId, void) = .empty;
+        var seen: std.hash_map.Auto(TableId, void) = .empty;
         for (vals) |v| {
             try collect_lazy_ids(ev, v, 0, &seen, &ids);
         }
@@ -1183,7 +1183,7 @@ fn collect_lazy_ids(
     ev: *const Eval,
     v: Value,
     depth: u32,
-    seen: *std.AutoHashMapUnmanaged(TableId, void),
+    seen: *std.hash_map.Auto(TableId, void),
     out: *std.ArrayList(u32),
 ) Allocator.Error!void {
     if (depth >= WALK_DEPTH_MAX or v.kind != .table) return;
@@ -1640,7 +1640,7 @@ fn wrap_rows_as_collection(
     try value.raw_set_str(&ev.o, ev.arena, out, "count", value.int_value(n));
     try value.raw_set_str(&ev.o, ev.arena, out, "total", value.int_value(n));
     try value.raw_set_str(&ev.o, ev.arena, out, "more", orig_more);
-    var seen_files: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_files: std.hash_map.String(void) = .empty;
     const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     var pi: i64 = 0;
     var ri: i64 = 1;

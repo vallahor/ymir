@@ -215,7 +215,7 @@ fn read_value(comptime T: type, arena: Allocator, v: Value) ReadError!T {
             const out = try arena.alloc(p.child, v.array.items.len);
             // Identity lists keep the first occurrence; open_sessions is newest first.
             if (@typeInfo(p.child) == .@"struct" and @hasDecl(p.child, "identity")) {
-                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                var seen: std.hash_map.String(void) = .empty;
                 defer seen.deinit(arena);
                 var len: usize = 0;
                 for (v.array.items) |item| {

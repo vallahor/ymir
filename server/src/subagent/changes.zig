@@ -545,8 +545,8 @@ fn collect_commits(
     );
     defer seen_stmt.finalize();
 
-    var seen_sha: std.StringHashMapUnmanaged(void) = .empty;
-    var seen_cwd: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_sha: std.hash_map.String(void) = .empty;
+    var seen_cwd: std.hash_map.String(void) = .empty;
     var bound: SourceBound = .{};
 
     if (scope != .run_subtree and place.caller.cwd.len > 0) {
@@ -687,7 +687,7 @@ fn append_commits(
     owner: []const u8,
     unseen_at: i64,
     is_peek: bool,
-    seen_sha: *std.StringHashMapUnmanaged(void),
+    seen_sha: *std.hash_map.String(void),
     seen_out: *std.ArrayList(Item),
     unseen_out: *std.ArrayList(Item),
 ) db_module.Error!bool {
@@ -1946,7 +1946,7 @@ test "subagents changes: n1 pages past 64 unseen commits without losing older on
         .now_ms = 10000,
     };
 
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var saw_oldest = false;
     var pages: usize = 0;
     while (pages < 5) : (pages += 1) {

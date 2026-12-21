@@ -645,8 +645,8 @@ pub fn contains(list: []const []const u8, item: []const u8) bool {
 pub fn backtick_words(
     arena: Allocator,
     text: []const u8,
-) Allocator.Error!std.StringHashMapUnmanaged(void) {
-    var words: std.StringHashMapUnmanaged(void) = .empty;
+) Allocator.Error!std.hash_map.String(void) {
+    var words: std.hash_map.String(void) = .empty;
     var rest = text;
     while (std.mem.findScalar(u8, rest, '`')) |a| {
         const b = std.mem.findScalar(u8, rest[a + 1 ..], '`') orelse break;

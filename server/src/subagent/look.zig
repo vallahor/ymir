@@ -125,7 +125,7 @@ pub fn call_name(
 /// older ones are read only until the newest call and the last edit are known.
 pub fn scan(arena: Allocator, rows: []const []const u8, since: i64) Allocator.Error!Scan {
     var result: Scan = .{};
-    var answered: std.StringHashMapUnmanaged(void) = .empty;
+    var answered: std.hash_map.String(void) = .empty;
     var newest_seen = false;
     var behind = false;
     var index = rows.len;

@@ -13,7 +13,7 @@ const IconButton = @import("../controls/icon_button.zig");
 const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
-const SourceLocation = std.builtin.SourceLocation;
+const SourceLocation = std.lang.SourceLocation;
 
 pub const Look = struct {
     /// The inner width of the card: a wrapped body needs a fixed one.

@@ -968,7 +968,7 @@ fn protect_file_entries(
     canonical: []const []const u8,
     verified: ?*Verified,
 ) BuildError!void {
-    var parents: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var parents: std.hash_map.String([]const u8) = .empty;
     var guarded: std.ArrayList([]const u8) = .empty;
     try guarded.appendSlice(arena, profile.protected_entries);
     var mounts: std.ArrayList(Rule) = .empty;
@@ -1224,7 +1224,7 @@ fn required_path(arena: std.mem.Allocator, io: std.Io, name: []const u8) Resolve
     };
 }
 
-const Verified = std.StringHashMapUnmanaged([]const u8);
+const Verified = std.hash_map.String([]const u8);
 
 fn cached_path(
     arena: std.mem.Allocator,

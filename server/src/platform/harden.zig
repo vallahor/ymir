@@ -94,7 +94,7 @@ pub fn strip_map(map: *std.process.Environ.Map) u32 {
 }
 
 /// Does this build deny a debugger attach? Only macOS release builds.
-pub fn deny_debugger(os: std.Target.Os.Tag, mode: std.builtin.OptimizeMode) bool {
+pub fn deny_debugger(os: std.Target.Os.Tag, mode: std.lang.OptimizeMode) bool {
     return os == .macos and mode != .debug;
 }
 

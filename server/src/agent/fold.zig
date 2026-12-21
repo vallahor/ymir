@@ -571,7 +571,7 @@ pub fn skill_view_once(
     for (messages) |message| {
         if (legacy_skill(message) != null or standalone_skill_load(message) != null) break;
     } else return messages;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     defer seen.deinit(arena);
     const out = try arena.dupe(Message, messages);
     var index = out.len;

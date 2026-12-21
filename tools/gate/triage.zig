@@ -331,9 +331,9 @@ pub fn triage_dir(
     else
         null;
 
-    var blame_cache: std.StringHashMapUnmanaged(?BlameInfo) = .empty;
-    var merge_cache: std.StringHashMapUnmanaged(MergeLookup) = .empty;
-    var file_merges_cache: std.StringHashMapUnmanaged([]const MergeEntry) = .empty;
+    var blame_cache: std.hash_map.String(?BlameInfo) = .empty;
+    var merge_cache: std.hash_map.String(MergeLookup) = .empty;
+    var file_merges_cache: std.hash_map.String([]const MergeEntry) = .empty;
     var blames_count: usize = 0;
     var blames_capped = false;
 
@@ -674,9 +674,9 @@ fn parse_step_log(
     var leaks_total: usize = 0;
     var locations: std.ArrayList(failure_lines.FileLine) = .empty;
     var locations_total: usize = 0;
-    var seen_locs: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_locs: std.hash_map.String(void) = .empty;
     var field_queries: std.ArrayList(FieldQuery) = .empty;
-    var seen_fields: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_fields: std.hash_map.String(void) = .empty;
 
     const block = try failure_lines.parse_block(arena, text);
     const lines = if (block.lines.len > 0)
@@ -806,7 +806,7 @@ fn append_span_words(
     change: TextChangeKind,
     block_count: *usize,
     out: *std.ArrayList(TextQuery),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
 ) Allocator.Error!void {
     var i: usize = 0;
     while (i < span.len and block_count.* < DIFF_WORDS_MAX and out.items.len < TEXT_QUERIES_MAX) {
@@ -833,7 +833,7 @@ fn extract_diff_words(
     found: []const u8,
     caret_col: ?usize,
     out: *std.ArrayList(TextQuery),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
 ) Allocator.Error!void {
     var prefix: usize = 0;
     const min_len = @min(expected.len, found.len);
@@ -887,7 +887,7 @@ fn parse_expect_diff_queries(
     };
 
     var out: std.ArrayList(TextQuery) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var state: State = .idle;
     var indent_len: usize = 0;
     var expected_line: []const u8 = "";
@@ -975,7 +975,7 @@ fn track_field_error(
     pending_field: *?[]const u8,
     pending_is_member: *bool,
     out: *std.ArrayList(FieldQuery),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
 ) Allocator.Error!void {
     if (extract_quoted_after(trimmed, "no field named '")) |field| {
         pending_field.* = field;
@@ -1059,7 +1059,7 @@ fn add_location(
     arena: Allocator,
     locations: *std.ArrayList(failure_lines.FileLine),
     locations_total: *usize,
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
     fl: failure_lines.FileLine,
     strip_prefixes: []const []const u8,
 ) Allocator.Error!void {
@@ -1085,7 +1085,7 @@ fn blame_location(
     rev: []const u8,
     path: []const u8,
     line: u32,
-    merge_cache: *std.StringHashMapUnmanaged(MergeLookup),
+    merge_cache: *std.hash_map.String(MergeLookup),
 ) Allocator.Error!?BlameInfo {
     const line_spec = try arena.print("{d},{d}", .{ line, line });
     const r = try common.run(arena, io, &.{
@@ -1229,7 +1229,7 @@ fn cached_file_merges(
     repo: []const u8,
     range_spec: []const u8,
     path: []const u8,
-    cache: *std.StringHashMapUnmanaged([]const MergeEntry),
+    cache: *std.hash_map.String([]const MergeEntry),
 ) Allocator.Error![]const MergeEntry {
     if (cache.get(path)) |hit| return hit;
     const merges = try lookup_file_merges(arena, io, repo, range_spec, path);
@@ -1308,7 +1308,7 @@ fn cached_merge_commit(
     repo: []const u8,
     commit: []const u8,
     rev: []const u8,
-    merge_cache: *std.StringHashMapUnmanaged(MergeLookup),
+    merge_cache: *std.hash_map.String(MergeLookup),
 ) Allocator.Error!MergeLookup {
     if (merge_cache.get(commit)) |hit| return hit;
     const looked = try lookup_merge_commit(arena, io, repo, commit, rev);
@@ -1323,7 +1323,7 @@ fn resolve_line_zero(
     range_spec: []const u8,
     rev: []const u8,
     path: []const u8,
-    merge_cache: *std.StringHashMapUnmanaged(MergeLookup),
+    merge_cache: *std.hash_map.String(MergeLookup),
 ) Allocator.Error!?BlameInfo {
     const obj = try arena.print("{s}:{s}", .{ rev, path });
     const exists_res = try common.run(arena, io, &.{
@@ -1511,7 +1511,7 @@ fn lookup_text_cause(
     rev: []const u8,
     query: TextQuery,
     step_name: []const u8,
-    merge_cache: *std.StringHashMapUnmanaged(MergeLookup),
+    merge_cache: *std.hash_map.String(MergeLookup),
 ) Allocator.Error!?TextCause {
     if (query.word.len < 3) return null;
     const limit_arg = try arena.print("{d}", .{TEXT_PICKAXE_COMMITS_MAX});
@@ -1592,7 +1592,7 @@ fn lookup_field_removal(
     rev: []const u8,
     query: FieldQuery,
     step_name: []const u8,
-    merge_cache: *std.StringHashMapUnmanaged(MergeLookup),
+    merge_cache: *std.hash_map.String(MergeLookup),
 ) Allocator.Error!?FieldCause {
     const pickaxe = try arena.print("{s}:", .{query.field});
     var parsed: ?PorcelainBlame = null;
@@ -1701,7 +1701,7 @@ fn lookup_merge_commit(
             return .{ .merge_commit = null, .merge_subject = null, .lane = LANE_MAIN_DIRECT };
         }
 
-        var first_parent_set: std.StringHashMapUnmanaged(void) = .empty;
+        var first_parent_set: std.hash_map.String(void) = .empty;
         var fp_it = std.mem.splitScalar(u8, fp.stdout, '\n');
         while (fp_it.next()) |raw| {
             const sha = std.mem.trim(u8, raw, "\r \t");
@@ -1814,15 +1814,15 @@ const GroupBuilder = struct {
     text_causes: std.ArrayList(TextCause) = .empty,
     causes: std.ArrayList(FieldCause) = .empty,
     recent_files: std.ArrayList(FileMergeHit) = .empty,
-    seen_recent: std.StringHashMapUnmanaged(void) = .empty,
+    seen_recent: std.hash_map.String(void) = .empty,
     locations: std.ArrayList(LaneLocation) = .empty,
-    seen_locations: std.StringHashMapUnmanaged(void) = .empty,
+    seen_locations: std.hash_map.String(void) = .empty,
 };
 
 fn get_or_add_group(
     arena: Allocator,
     groups: *std.ArrayList(GroupBuilder),
-    index_by_lane: *std.StringHashMapUnmanaged(usize),
+    index_by_lane: *std.hash_map.String(usize),
     lane: []const u8,
     merge_commit: ?[]const u8,
     merge_subject: ?[]const u8,
@@ -1897,7 +1897,7 @@ fn group_by_lane(
     steps: []const StepReport,
 ) Allocator.Error![]const LaneGroup {
     var groups: std.ArrayList(GroupBuilder) = .empty;
-    var index_by_lane: std.StringHashMapUnmanaged(usize) = .empty;
+    var index_by_lane: std.hash_map.String(usize) = .empty;
 
     for (steps) |step| {
         for (step.text_causes) |tc| {
@@ -3015,7 +3015,7 @@ test "triage: extract_diff_words handles insertion, removal, replacement, short 
     // Insertion
     {
         var out: std.ArrayList(TextQuery) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         try extract_diff_words(
             arena,
             "fields: action, agent, discard",
@@ -3032,7 +3032,7 @@ test "triage: extract_diff_words handles insertion, removal, replacement, short 
     // Removal
     {
         var out: std.ArrayList(TextQuery) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         try extract_diff_words(
             arena,
             "fields: action, legacy, discard",
@@ -3049,7 +3049,7 @@ test "triage: extract_diff_words handles insertion, removal, replacement, short 
     // Replacement with shared prefix/suffix inside word
     {
         var out: std.ArrayList(TextQuery) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         try extract_diff_words(
             arena,
             "mode: old_field ok",
@@ -3068,7 +3068,7 @@ test "triage: extract_diff_words handles insertion, removal, replacement, short 
     // Short (<3 byte) words skipped and DIFF_WORDS_MAX enforced
     {
         var out: std.ArrayList(TextQuery) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         try extract_diff_words(
             arena,
             "head tail",

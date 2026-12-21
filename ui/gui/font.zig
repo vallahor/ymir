@@ -876,7 +876,7 @@ pub const Atlas = struct {
     use_clock: u64 = 0,
     /// Dedicated RGBA32 color-emoji atlas, allocated lazily on first color glyph.
     color_pixels: ?[]u8 = null,
-    entries: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    entries: std.hash_map.Auto(Key, Entry) = .empty,
     /// The shelf packer for the RGBA32 color-emoji atlas.
     color_shelf_x: u16 = 0,
     color_shelf_y: u16 = 0,

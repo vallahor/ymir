@@ -66,7 +66,7 @@ pub const State = struct {
     shown: u32 = 0,
     diagnostics: usize = 0,
     clean: std.array_hash_map.String(u32) = .empty,
-    definitions: std.StringHashMapUnmanaged([]const Finder.Def) = .empty,
+    definitions: std.hash_map.String([]const Finder.Def) = .empty,
     missing: []const u8 = "",
     /// The top-level names near `missing`, as the hint shows them; "" when none.
     near: []const u8 = "",
@@ -105,7 +105,7 @@ pub const Unit = struct {
 
 pub fn unit(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: Unit) Allocator.Error!void {
     var diagnostics: std.MultiArrayList(Diagnostic) = .empty;
-    var seen: std.HashMapUnmanaged(DiagnosticKey, u32, DiagnosticKeyContext, 80) = .empty;
+    var seen: std.hash_map.Custom(DiagnosticKey, u32, DiagnosticKeyContext, 80) = .empty;
     var lines = std.mem.splitScalar(u8, job.text, '\n');
     var crashed = false;
     var errors: usize = 0;

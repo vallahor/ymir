@@ -3688,7 +3688,7 @@ fn extract_sql_handle_paths(
     details_json: []const u8,
 ) Allocator.Error!SqlHandleMeta {
     var out: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var cloneable = project_hint.len == 0 and cross_head.len == 0;
 
     if (db_name.len > 0) {

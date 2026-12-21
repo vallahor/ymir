@@ -1997,7 +1997,7 @@ fn write_callees(
         ) catch return error.OutOfMemory;
         return;
     };
-    var first_call: std.StringHashMapUnmanaged(u32) = .empty;
+    var first_call: std.hash_map.String(u32) = .empty;
     for (calls, 0..) |call, index| {
         if (call.line < entry.first or call.line > entry.last) continue;
         const at = try first_call.getOrPut(arena, call.name);

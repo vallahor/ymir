@@ -359,7 +359,7 @@ fn near_place(
     want: []const []const u8,
 ) Allocator.Error!?Place {
     assert(want.len > 0);
-    var exact: std.StringHashMapUnmanaged(void) = .empty;
+    var exact: std.hash_map.String(void) = .empty;
     try exact.ensureTotalCapacity(arena, @intCast(file.len));
     for (file) |f| exact.putAssumeCapacity(std.mem.trimEnd(u8, f, "\r"), {});
     for (want, 0..) |line, k| {

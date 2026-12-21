@@ -64,7 +64,7 @@ pub const Store = struct {
     /// Checks cited symbols; null: the line finder.
     finder: ?Finder = null,
     /// The lesson files of this tree, after `sync`.
-    seen: std.StringHashMapUnmanaged(void) = .empty,
+    seen: std.hash_map.String(void) = .empty,
     synced: bool = false,
 };
 
@@ -207,8 +207,8 @@ fn git(
 }
 
 const Dates = struct {
-    created: std.StringHashMapUnmanaged(i64) = .empty,
-    updated: std.StringHashMapUnmanaged(i64) = .empty,
+    created: std.hash_map.String(i64) = .empty,
+    updated: std.hash_map.String(i64) = .empty,
 };
 
 /// Each lesson file's first and last commit time (ms), from one git log of the folder; a file
@@ -269,7 +269,7 @@ fn cited_symbols(
         if (std.mem.endsWith(u8, p, ".md")) continue;
         const syntax = line_finder.syntax_of(p) orelse continue;
         const data = try read_file(arena, s.io, try full_path(arena, s.top, p)) orelse continue;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         for (try line_finder.defs(arena, syntax, data)) |d| {
             if (out.items.len >= lesson.SYMBOLS_MAX) break;
             if (!words.contains(d.name) or seen.contains(d.name)) continue;
@@ -434,7 +434,7 @@ pub fn sync(gpa: Allocator, arena: Allocator, s: *Store) Error!u32 {
     if (s.index) |index| units = try search.units(arena, index, .lessons);
     const files: []const File = if (s.dir.len > 0) try walk(arena, s) else &.{};
     const Head = struct { id: i64, stamp: []const u8, hash: []const u8, written: i64 };
-    var heads: std.StringHashMapUnmanaged(Head) = .empty;
+    var heads: std.hash_map.String(Head) = .empty;
     {
         var statement = try s.db.prepare(
             "SELECT id, md_path, md_stamp, md_hash, written FROM lesson LIMIT ?1",
@@ -526,7 +526,7 @@ pub fn refresh(
     budget_ms: i64,
 ) Error!void {
     const start = Io.Timestamp.now(s.io, .awake);
-    var defs: std.StringHashMapUnmanaged([]const Def) = .empty;
+    var defs: std.hash_map.String([]const Def) = .empty;
     for (ids) |id| {
         var paths: []const []const u8 = &.{};
         var symbols: []const []const u8 = &.{};
@@ -543,7 +543,7 @@ pub fn refresh(
             old = try arena.dupe(u8, statement.column_text(2));
         }
         var print: std.ArrayList(u8) = .empty;
-        var gone: std.StringHashMapUnmanaged(void) = .empty;
+        var gone: std.hash_map.String(void) = .empty;
         for (paths) |p| {
             const stat = std.Io.Dir.cwd().statFile(
                 s.io,
@@ -630,12 +630,12 @@ pub fn find(arena: Allocator, s: *const Store, filter: Filter, now_ms: i64) Erro
     const about = std.mem.trim(u8, filter.about, SPACE);
     if (about.len > 0) {
         const index = s.index orelse return &.{};
-        var by: std.StringHashMapUnmanaged(Lesson) = .empty;
+        var by: std.hash_map.String(Lesson) = .empty;
         for (try load(arena, s, .all)) |l| try by.put(arena, l.md_path, l);
         const words = try search.query_words(arena, about);
         // A short query: all its words.
         const need = if (words.len <= 2) words.len else (words.len + 1) / 2;
-        var done: std.StringHashMapUnmanaged(void) = .empty;
+        var done: std.hash_map.String(void) = .empty;
         const hits = try search.query(
             arena,
             index,
@@ -650,7 +650,7 @@ pub fn find(arena: Allocator, s: *const Store, filter: Filter, now_ms: i64) Erro
                 s.io,
                 try full_path(arena, s.top, hit.path),
             ) orelse continue;
-            var have: std.StringHashMapUnmanaged(void) = .empty;
+            var have: std.hash_map.String(void) = .empty;
             try search.add_words(arena, &have, raw, FILE_WORDS_MAX);
             if (coverage(have, words) >= need) try candidates.append(arena, l);
         }
@@ -678,7 +678,7 @@ pub fn find(arena: Allocator, s: *const Store, filter: Filter, now_ms: i64) Erro
 }
 
 /// The query words a file holds, a word or a word it starts.
-fn coverage(have: std.StringHashMapUnmanaged(void), words: []const []const u8) usize {
+fn coverage(have: std.hash_map.String(void), words: []const []const u8) usize {
     var covered: usize = 0;
     for (words) |word| {
         if (have.contains(word)) {

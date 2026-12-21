@@ -23,7 +23,7 @@ const Frame = struct {
 const Graph = struct {
     tokens: []const shell_tokens.Token,
     computed_command: bool = false,
-    functions: std.StringHashMapUnmanaged(void) = .empty,
+    functions: std.hash_map.String(void) = .empty,
     words: std.ArrayList(u32) = .empty,
     argv: std.ArrayList([]const u8) = .empty,
     context: bash.Context,

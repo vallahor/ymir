@@ -162,7 +162,7 @@ const Matches = struct {
             else => return false,
         };
         if (!result.term.eql(.success)) return false;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         var names = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.stdout, "\x00"), 0);
         while (names.next()) |file| {
             if (file.len == 0) continue;

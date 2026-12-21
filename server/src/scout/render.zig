@@ -395,7 +395,7 @@ const Rows = enum { none, identities, hits };
 
 fn rows_of(
     g: *const Group,
-    bodies: *const std.StringHashMapUnmanaged(Range),
+    bodies: *const std.hash_map.String(Range),
     arena: Allocator,
 ) Allocator.Error!Rows {
     if (g.symbols.items.len > 0) {
@@ -609,13 +609,13 @@ pub fn render(
         try label(w, packet.retention.unavailable);
         try w.writeByte('\n');
     }
-    var bodies: std.StringHashMapUnmanaged(Range) = .empty;
+    var bodies: std.hash_map.String(Range) = .empty;
     for (packet.queries.items) |q| for (q.groups.items) |g| for (g.symbols.items) |s| for (
         g.ranges.items,
     ) |r| {
         if (r.text.len > 0 and body_of(s, r)) try bodies.put(arena, try symbol_key(arena, s), r);
     };
-    var shown_bodies: std.StringHashMapUnmanaged(void) = .empty;
+    var shown_bodies: std.hash_map.String(void) = .empty;
     var any_partial_query = false;
     for (packet.queries.items) |q| any_partial_query = any_partial_query or q.partial;
     if (packet.partial and !any_partial_query) try w.writeAll(
@@ -666,8 +666,8 @@ fn render_query(
     request: JsonValue,
     checkout: []const u8,
     packet: *const Packet,
-    bodies: *const std.StringHashMapUnmanaged(Range),
-    shown_bodies: *std.StringHashMapUnmanaged(void),
+    bodies: *const std.hash_map.String(Range),
+    shown_bodies: *std.hash_map.String(void),
     targets: *Targets,
 ) (Writer.Error || Allocator.Error)!void {
     // Groups whose every symbol body was shown above are skipped.

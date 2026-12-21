@@ -262,7 +262,7 @@ const ReFunction = enum {
 /// What a script's own code makes: the globals it assigns and whether it makes globals at
 /// run time.
 pub const Defined = struct {
-    assigned: std.StringHashMapUnmanaged(void) = .empty,
+    assigned: std.hash_map.String(void) = .empty,
     runtime_names: bool = false,
 
     pub fn has(defined: *const Defined, name: []const u8) bool {

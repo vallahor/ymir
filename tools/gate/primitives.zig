@@ -135,8 +135,8 @@ pub fn validate(
         }
     }
 
-    var prim_ids: std.StringHashMapUnmanaged(void) = .empty;
-    var code_roots: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var prim_ids: std.hash_map.String(void) = .empty;
+    var code_roots: std.hash_map.String([]const u8) = .empty;
     for (map.primitives) |p| {
         if (p.id.len == 0) {
             try errors.append(arena, "primitive has empty id");
@@ -196,7 +196,7 @@ pub fn validate(
         }
     }
 
-    var inv_ids: std.StringHashMapUnmanaged(void) = .empty;
+    var inv_ids: std.hash_map.String(void) = .empty;
     for (map.invariants) |inv| {
         if (inv.id.len == 0) {
             try errors.append(arena, "invariant has empty id");
@@ -370,7 +370,7 @@ pub fn classify_paths(
 ) error{OutOfMemory}!Classification {
     var matched: std.ArrayList(*const Primitive) = .empty;
     var unmatched: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var needs_policy = false;
     var needs_ui = false;
 

@@ -9240,7 +9240,7 @@ pub const OPEN_MARK = "●";
 /// spaces has no height, so a blank place is a box, not a text.
 pub fn blank(
     ctx: *Context,
-    comptime src: std.builtin.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     sample: []const u8,
 ) Error!void {
     var tree = elements.open(ctx);

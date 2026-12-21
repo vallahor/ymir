@@ -578,7 +578,7 @@ fn jpeg_has_exif_transform(data: []const u8) bool {
 
 fn exif_orientation_rotated(tiff: []const u8) bool {
     if (tiff.len < 8) return false;
-    const endian: std.builtin.Endian = if (tiff[0] == 'I' and tiff[1] == 'I')
+    const endian: std.lang.Endian = if (tiff[0] == 'I' and tiff[1] == 'I')
         .little
     else if (tiff[0] == 'M' and tiff[1] == 'M')
         .big

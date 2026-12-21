@@ -66,7 +66,7 @@ const Parser = struct {
     first_exec_index: ?usize = null,
     first_simple_argv: []const []const u8 = &.{},
     /// Script-local shell variables assigned only validated safe PATH segments.
-    safe_path_vars: std.StringHashMapUnmanaged(void) = .empty,
+    safe_path_vars: std.hash_map.String(void) = .empty,
 
     fn lock(parser: *Parser, why: []const u8) void {
         if (parser.hard_lock == null) parser.hard_lock = why;

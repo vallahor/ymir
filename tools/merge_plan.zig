@@ -274,7 +274,7 @@ const MergeTreeResult = struct {
 
 fn parse_merge_tree_conflicts(arena: Allocator, stdout: []const u8) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var lines = std.mem.splitScalar(u8, stdout, '\n');
     // Line 1 is the merged tree OID.
     _ = lines.next();
@@ -363,7 +363,7 @@ fn union_filters(
     contracts: []const []const u8,
 ) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (filters) |item| {
         const gop = try seen.getOrPut(arena, item);
         if (!gop.found_existing) try out.append(arena, item);

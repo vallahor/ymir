@@ -1575,7 +1575,7 @@ fn execute_diagnostics(
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
     var merged: std.ArrayList(DiagItem) = .empty;
-    var seen: std.HashMapUnmanaged(DiagKey, void, DiagKeyContext, 80) = .empty;
+    var seen: std.hash_map.Custom(DiagKey, void, DiagKeyContext, 80) = .empty;
     var scan_truncated = false;
 
     for (ctx.diagnostics) |item| {

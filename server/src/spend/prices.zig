@@ -351,7 +351,7 @@ pub fn parse_secondary_catalog(
     if (root != .object or root.object.count() == 0)
         return .{ .failure = "the price list has no models" };
     var rows: std.ArrayList(PriceInput) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var entries = root.object.iterator();
     while (entries.next()) |entry| {
         if (entry.value_ptr.* != .object) continue;
@@ -763,7 +763,7 @@ pub fn replace_fetched(
     const rows = try scratch.alloc(Price, inputs.len);
     defer scratch.free(rows);
     for (inputs, rows) |input, *row| row.* = try decode_price(input);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     defer seen.deinit(scratch);
     try seen.ensureTotalCapacity(scratch, @intCast(rows.len));
     var key_bytes: std.ArrayList(u8) = .empty;
@@ -1261,7 +1261,7 @@ pub const CachedPricer = struct {
         };
     };
 
-    const EntryMap = std.HashMapUnmanaged(
+    const EntryMap = std.hash_map.Custom(
         CacheKey,
         ?[]const u8,
         CacheKey.Context,

@@ -590,7 +590,7 @@ pub fn tag_jobs(
     const jobs = try arena.alloc(?u32, processes.len);
     @memset(jobs, null);
     if (roots.len == 0) return jobs;
-    var by_pid: std.AutoHashMapUnmanaged(i32, u32) = .empty;
+    var by_pid: std.hash_map.Auto(i32, u32) = .empty;
     try by_pid.ensureTotalCapacity(arena, @intCast(processes.len));
     for (processes, 0..) |process, index| by_pid.putAssumeCapacity(process.pid, @intCast(index));
     for (processes, jobs) |process, *job| {

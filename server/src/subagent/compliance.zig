@@ -114,7 +114,7 @@ pub fn check(db: Db, gpa: Allocator, options: Options) Error!Report {
     const arena = arena_state.allocator();
 
     const runs = try load_all_runs(db, arena);
-    var by_id: std.StringHashMapUnmanaged(LoadedRun) = .empty;
+    var by_id: std.hash_map.String(LoadedRun) = .empty;
     for (runs) |item| try by_id.put(arena, item.run.id, item);
 
     var out: std.ArrayList(Violation) = .empty;
@@ -178,7 +178,7 @@ fn load_all_runs(db: Db, arena: Allocator) Error![]LoadedRun {
 fn session_matches(
     filter: []const u8,
     subject: []const u8,
-    by_id: *const std.StringHashMapUnmanaged(LoadedRun),
+    by_id: *const std.hash_map.String(LoadedRun),
 ) bool {
     if (filter.len == 0) return true;
     if (std.mem.eql(u8, subject, filter)) return true;
@@ -206,7 +206,7 @@ fn run_in_session(filter: []const u8, item: LoadedRun) bool {
 
 fn has_workflow_or_orchestrator_ancestor(
     run: Run,
-    by_id: *const std.StringHashMapUnmanaged(LoadedRun),
+    by_id: *const std.hash_map.String(LoadedRun),
 ) bool {
     if (run.workflow_id.len > 0) return true;
     var parent_id = run.parent;
@@ -228,7 +228,7 @@ fn has_workflow_or_orchestrator_ancestor(
 
 fn started_by_main(
     run: Run,
-    by_id: *const std.StringHashMapUnmanaged(LoadedRun),
+    by_id: *const std.hash_map.String(LoadedRun),
 ) bool {
     if (run.parent.len == 0) return true;
     if (std.mem.startsWith(u8, run.parent, SUP_PREFIX)) return true;
@@ -239,7 +239,7 @@ fn started_by_main(
     };
 }
 
-fn is_loose_subagent(run: Run, by_id: *const std.StringHashMapUnmanaged(LoadedRun)) bool {
+fn is_loose_subagent(run: Run, by_id: *const std.hash_map.String(LoadedRun)) bool {
     const is_sub = switch (run.role) {
         .subagent, .specialist => true,
         .main, .orchestrator, .reviewer, .consultant, .oracle, .workflow => false,
@@ -260,7 +260,7 @@ fn check_v1_loose_fanout(
     arena: Allocator,
     gpa: Allocator,
     runs: []const LoadedRun,
-    by_id: *const std.StringHashMapUnmanaged(LoadedRun),
+    by_id: *const std.hash_map.String(LoadedRun),
     session_filter: []const u8,
     out: *std.ArrayList(Violation),
     counts: *std.enums.EnumArray(ViolationKind, u32),
@@ -386,7 +386,7 @@ fn first_arrival_for_target(
 
 const CallerArrivalData = struct {
     arrivals: []i64,
-    child_ends: std.StringHashMapUnmanaged(i64),
+    child_ends: std.hash_map.String(i64),
 };
 
 fn arrivals_for_caller(
@@ -397,7 +397,7 @@ fn arrivals_for_caller(
 ) Error!CallerArrivalData {
     const names = try caller_names(arena, caller);
     var list: std.ArrayList(i64) = .empty;
-    var child_ends: std.StringHashMapUnmanaged(i64) = .empty;
+    var child_ends: std.hash_map.String(i64) = .empty;
 
     {
         var stmt = try db.prepare(
@@ -440,7 +440,7 @@ fn caller_has_live_child_at(
     bare: []const u8,
     prefixed: []const u8,
     runs: []const LoadedRun,
-    child_ends: *const std.StringHashMapUnmanaged(i64),
+    child_ends: *const std.hash_map.String(i64),
     at_ms: i64,
 ) bool {
     var has_any_child = false;
@@ -464,7 +464,7 @@ fn check_v2_status_polling(
     arena: Allocator,
     gpa: Allocator,
     runs: []const LoadedRun,
-    by_id: *const std.StringHashMapUnmanaged(LoadedRun),
+    by_id: *const std.hash_map.String(LoadedRun),
     session_filter: []const u8,
     out: *std.ArrayList(Violation),
     counts: *std.enums.EnumArray(ViolationKind, u32),
@@ -628,7 +628,7 @@ fn check_v3_retry_churn(
     db: Db,
     arena: Allocator,
     gpa: Allocator,
-    by_id: *const std.StringHashMapUnmanaged(LoadedRun),
+    by_id: *const std.hash_map.String(LoadedRun),
     session_filter: []const u8,
     out: *std.ArrayList(Violation),
     counts: *std.enums.EnumArray(ViolationKind, u32),

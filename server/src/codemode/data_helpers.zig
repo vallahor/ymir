@@ -2814,7 +2814,7 @@ const AggState = struct {
     min_s: ?Value = null,
     max_s: ?Value = null,
     first_v: ?Value = null,
-    distinct: std.StringHashMapUnmanaged(void) = .empty,
+    distinct: std.hash_map.String(void) = .empty,
 
     fn update(self: *AggState, ev: *Eval, col: AggCol, item: Value, idx: i64) Error!void {
         switch (col.op) {
@@ -3051,7 +3051,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         states: []AggState,
     };
     var buckets: std.ArrayList(AggBucket) = .empty;
-    var index: std.StringHashMapUnmanaged(usize) = .empty;
+    var index: std.hash_map.String(usize) = .empty;
     var composite_buf: std.Io.Writer.Allocating = .init(ev.arena);
     var cur_vals_buf: [GROUP_COLS_MAX]Value = undefined;
 
@@ -3588,7 +3588,7 @@ fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode
 
     const right = right_opt.?;
     const r_mt = meta.table_mt(ev, right.t) != .none;
-    var index: std.StringHashMapUnmanaged(std.ArrayList(Value)) = .empty;
+    var index: std.hash_map.String(std.ArrayList(Value)) = .empty;
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
 
     var ri: i64 = 1;

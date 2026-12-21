@@ -1111,7 +1111,7 @@ fn odin_package_failures(
     p: *const Package,
     leaks: []Leak,
 ) Allocator.Error!void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     for (p.summary.items) |x| {
         var f: Failure = .{ .name = x[0], .pkg = p.name, .message = x[1] };
         if (f.pkg.len == 0) {

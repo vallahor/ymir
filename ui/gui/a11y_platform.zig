@@ -489,7 +489,7 @@ const Darwin = if (builtin.os.tag == .macos) struct {
     }
 
     const ProxyStore = struct {
-        elements: std.AutoHashMapUnmanaged(Id, *anyopaque) = .empty,
+        elements: std.hash_map.Auto(Id, *anyopaque) = .empty,
 
         fn deinit(store: *ProxyStore, gpa: Allocator) void {
             var it = store.elements.valueIterator();

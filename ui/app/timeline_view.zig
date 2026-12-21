@@ -503,10 +503,10 @@ fn shift_map(
     comptime K: type,
     comptime V: type,
     gpa: Allocator,
-    map: *std.AutoHashMapUnmanaged(K, V),
+    map: *std.hash_map.Auto(K, V),
     added: u32,
 ) Allocator.Error!void {
-    var moved: std.AutoHashMapUnmanaged(K, V) = .empty;
+    var moved: std.hash_map.Auto(K, V) = .empty;
     try moved.ensureTotalCapacity(gpa, map.count());
     var entries = map.iterator();
     while (entries.next()) |entry| {
@@ -520,10 +520,10 @@ fn shift_map(
 fn shift_blocks(
     comptime V: type,
     gpa: Allocator,
-    map: *std.AutoHashMapUnmanaged(BlockKey, V),
+    map: *std.hash_map.Auto(BlockKey, V),
     added: u32,
 ) Allocator.Error!void {
-    var moved: std.AutoHashMapUnmanaged(BlockKey, V) = .empty;
+    var moved: std.hash_map.Auto(BlockKey, V) = .empty;
     try moved.ensureTotalCapacity(gpa, map.count());
     var entries = map.iterator();
     while (entries.next()) |entry| {
@@ -586,13 +586,13 @@ pub const Choices = struct {
     working_since_ms: ?u64 = null,
     working_turn_hash: u64 = 0,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    row_flags_by_id: std.AutoHashMapUnmanaged(u64, RowFlags) = .empty,
+    row_flags_by_id: std.hash_map.Auto(u64, RowFlags) = .empty,
     flags_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     last_row_ids: std.ArrayList(u64) = .empty,
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     groups_touched: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     turn_folds_open: turn_fold.OpenSet = .empty,
-    turn_fold_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    turn_fold_ids: std.hash_map.Auto(u64, void) = .empty,
     last_turn_ids: std.ArrayList(u64) = .empty,
     calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -604,12 +604,12 @@ pub const Choices = struct {
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     dismissed_notices: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     user_folds: timeline_layout.UserFoldState = .{},
-    notice_open: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
-    fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
-    mermaid_source: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
-    output_scrolls: std.AutoHashMapUnmanaged(u32, OutputScroll) = .empty,
-    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, CodeScrollEntry) = .empty,
+    notice_open: std.hash_map.Auto(u32, u32) = .empty,
+    card_folds: std.hash_map.Auto(u64, bool) = .empty,
+    fence_wrap: std.hash_map.Auto(BlockKey, bool) = .empty,
+    mermaid_source: std.hash_map.Auto(BlockKey, bool) = .empty,
+    output_scrolls: std.hash_map.Auto(u32, OutputScroll) = .empty,
+    code_scrolls: std.hash_map.Auto(BlockKey, CodeScrollEntry) = .empty,
     pub fn exchange(choices: *Choices, view: *View) void {
         inline for (@typeInfo(Choices).@"struct".field_names) |name| {
             const live = if (@hasField(View, name))
@@ -782,14 +782,14 @@ pub const View = struct {
     /// Finished turns whose turn fold the user opened (keyed by 1-based turn).
     turn_folds_open: turn_fold.OpenSet = .empty,
     /// Stable prompt `row_open_key` of finished turns whose fold the user opened.
-    turn_fold_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    turn_fold_ids: std.hash_map.Auto(u64, void) = .empty,
     /// 1-based turn -> prompt `row_open_key` from the previous build (index 0 is unused).
     last_turn_ids: std.ArrayList(u64) = .empty,
     /// Per-row finished-turn fold state (`turn_fold.compute_into`).
     folds: std.ArrayList(turn_fold.Fold) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Per-row expanded/fold/script-show flags keyed by stable item id (`row_open_key`).
-    row_flags_by_id: std.AutoHashMapUnmanaged(u64, RowFlags) = .empty,
+    row_flags_by_id: std.hash_map.Auto(u64, RowFlags) = .empty,
     /// Rows whose flags changed since the last `sync_row_flags`.
     flags_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// `row_open_key` of each row from the previous `build_with`, for resolving row flags.
@@ -806,7 +806,7 @@ pub const View = struct {
     input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The displays of open codemode scripts that the server sent, by row; at most
     /// `LUA_DISPLAYS_MAX`.
-    lua_displays: std.AutoHashMapUnmanaged(u32, LuaShown) = .empty,
+    lua_displays: std.hash_map.Auto(u32, LuaShown) = .empty,
     /// Closed tool rows whose whole patch or diff shows: a click on its hidden-line count.
     diff_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Bounded cache of ANSI-parsed, tab-expanded tool outputs (`app_tools.odin:45`).
@@ -932,11 +932,11 @@ pub const View = struct {
     /// The image chips over a user bubble with the gap below them, in pixels.
     image_chips_height: f32 = 0,
     /// Per-block wrap overrides (`markdown.code_wraps(override, wrap_lines)`).
-    fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
+    fence_wrap: std.hash_map.Auto(BlockKey, bool) = .empty,
     /// Per-block horizontal scroll state for unwrapped code blocks, at most `CODE_SCROLLS_MAX`.
-    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, CodeScrollEntry) = .empty,
+    code_scrolls: std.hash_map.Auto(BlockKey, CodeScrollEntry) = .empty,
     /// Per tool row: the vertical scroll of its tall output.
-    output_scrolls: std.AutoHashMapUnmanaged(u32, OutputScroll) = .empty,
+    output_scrolls: std.hash_map.Auto(u32, OutputScroll) = .empty,
     /// The output boxes of the last frame that scroll: a wheel over one moves its lines.
     output_boxes: [OUTPUT_BOXES_MAX]OutputBox = undefined,
     output_box_count: u8 = 0,
@@ -947,7 +947,7 @@ pub const View = struct {
     output_wheel_remainder: f32 = 0,
     output_thumb_grab: f32 = 0,
     vbar_grab: f32 = 0,
-    grids: std.AutoHashMapUnmanaged(BlockKey, Grid) = .empty,
+    grids: std.hash_map.Auto(BlockKey, Grid) = .empty,
     shift: u32 = 0,
     /// Continuous horizontal scroll offset in logical pixels for `.pixel` mode.
     shift_px: f32 = 0,
@@ -957,7 +957,7 @@ pub const View = struct {
     /// The x of the pointer in a held sideways bar thumb, from the thumb's left edge.
     hbar_grab: f32 = 0,
     /// The folds of the turn cards that the user changed, by `turn_card.key`.
-    card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    card_folds: std.hash_map.Auto(u64, bool) = .empty,
     open_diff_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     open_diff_len: u16 = 0,
     open_diff_turn: u32 = 0,
@@ -972,19 +972,19 @@ pub const View = struct {
     /// Stepped fold state for long user messages (`timeline_layout.UserFoldState`).
     user_folds: timeline_layout.UserFoldState = .{},
     /// The open parts of each automatic notice row (`RowLines.notice_open`).
-    notice_open: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    notice_open: std.hash_map.Auto(u32, u32) = .empty,
     user_fold_clicked: bool = false,
     /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Per-row dismissed state for error and extension warning notices.
     dismissed_notices: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Per-fence Mermaid display override: true shows raw source, false/absent shows diagram.
-    mermaid_source: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
+    mermaid_source: std.hash_map.Auto(BlockKey, bool) = .empty,
     /// Cached measured height for rendered inline Mermaid diagrams.
-    mermaid_heights: std.AutoHashMapUnmanaged(BlockKey, f32) = .empty,
+    mermaid_heights: std.hash_map.Auto(BlockKey, f32) = .empty,
     /// Self-contained timeline context menu (image chips and text selection).
     ctx_menu: ctx_menu.CtxMenu = .{},
-    user_images_heights: std.AutoHashMapUnmanaged(u32, f32) = .empty,
+    user_images_heights: std.hash_map.Auto(u32, f32) = .empty,
     /// The inputs of the last `user_images_heights` measure: a new one measures again.
     user_images_key: u64 = 0,
     /// Pending image path to open in panel when requested from image context menu.

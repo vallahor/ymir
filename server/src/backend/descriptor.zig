@@ -817,7 +817,7 @@ const FileStamp = struct {
 /// the `agy models` text also go to disk, so the next runner does not run them again.
 pub const DiscoveryCache = struct {
     gpa: Allocator,
-    entries: std.StringHashMapUnmanaged(DiscoveryResult) = .empty,
+    entries: std.hash_map.String(DiscoveryResult) = .empty,
     /// Number of version probes actually executed through `guard.run`.
     probes_run: u32 = 0,
     /// Timeout used for version probes (defaults to `VERSION_PROBE_TIMEOUT_NS`).

@@ -740,7 +740,7 @@ fn git_config_blocks_proof(
     );
     if (res.truncated) return true;
     if (!res.success and res.code != 1) return true;
-    var values: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+    var values: std.hash_map.String(?[]const u8) = .empty;
     if (res.success) {
         var lines = std.mem.splitScalar(u8, res.output, '\n');
         while (lines.next()) |raw_line| {

@@ -934,7 +934,7 @@ fn is_dir(io: Io, path: []const u8) bool {
 const Packages = struct {
     arena: Allocator,
     io: Io,
-    zons: std.StringHashMapUnmanaged(Found) = .empty,
+    zons: std.hash_map.String(Found) = .empty,
 
     const Found = union(enum) {
         dependencies: []const plan.ZonDependency,

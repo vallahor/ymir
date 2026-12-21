@@ -1286,7 +1286,7 @@ const MacosObjc = if (builtin.os.tag == .macos) struct {
 const Win32 = struct {
     pub const HMENU = *opaque {};
     pub const HWND = *anyopaque;
-    const WINAPI: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
+    const WINAPI: std.lang.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 
     const Api = if (builtin.os.tag == .windows) struct {
         extern "user32" fn CreateMenu() callconv(WINAPI) ?HMENU;

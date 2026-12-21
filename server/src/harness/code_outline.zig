@@ -160,7 +160,7 @@ fn items_answer(
     const items_max = 500;
     const output = try arena.alloc(Item, input.len);
     @memset(output, .{});
-    var sources: std.StringHashMapUnmanaged(Source) = .empty;
+    var sources: std.hash_map.String(Source) = .empty;
     for (input[0..@min(input.len, items_max)], output[0..@min(input.len, items_max)]) |row, *out| {
         const hit = Location.decode(row) orelse continue;
         const cached = try sources.getOrPut(arena, hit.path);
@@ -357,8 +357,8 @@ fn where_answer(
     context: *const files.Context,
     args: Args,
 ) Allocator.Error![]const u8 {
-    var sources: std.StringHashMapUnmanaged(Source) = .empty;
-    var index_by_key: std.StringHashMapUnmanaged(u32) = .empty;
+    var sources: std.hash_map.String(Source) = .empty;
+    var index_by_key: std.hash_map.String(u32) = .empty;
     var groups: std.MultiArrayList(Group) = .empty;
     var outside: std.ArrayList(Outside) = .empty;
     var hits: u32 = 0;
@@ -429,7 +429,7 @@ fn where_text(
     hits: u32,
     items: []const WhereItem,
     outside: []const Outside,
-    sources: std.StringHashMapUnmanaged(Source),
+    sources: std.hash_map.String(Source),
     limit: usize,
 ) std.Io.Writer.Error![]const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);

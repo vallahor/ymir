@@ -173,7 +173,7 @@ fn trim_trailing_sep(path: []const u8) []const u8 {
 /// O(1) normalized directory path -> project/worktree index map backed by a contiguous byte
 /// slab (`StringIndexContext`), avoiding per-key allocations and linear scans over projects.
 pub const ProjectPathIndex = struct {
-    const Map = std.HashMapUnmanaged(
+    const Map = std.hash_map.Custom(
         u32,
         u32,
         StringIndexContext,
@@ -296,13 +296,13 @@ fn default_folded(project: Project, launch_dir: []const u8) bool {
 }
 
 const Lookup = struct {
-    pinned: std.StringHashMapUnmanaged(void) = .empty,
-    hidden: std.StringHashMapUnmanaged(void) = .empty,
-    keep: std.StringHashMapUnmanaged(void) = .empty,
-    toggled: std.StringHashMapUnmanaged(void) = .empty,
-    shown: std.StringHashMapUnmanaged(u32) = .empty,
-    manual: std.StringHashMapUnmanaged(u32) = .empty,
-    sessions: std.StringHashMapUnmanaged(SettledRef) = .empty,
+    pinned: std.hash_map.String(void) = .empty,
+    hidden: std.hash_map.String(void) = .empty,
+    keep: std.hash_map.String(void) = .empty,
+    toggled: std.hash_map.String(void) = .empty,
+    shown: std.hash_map.String(u32) = .empty,
+    manual: std.hash_map.String(u32) = .empty,
+    sessions: std.hash_map.String(SettledRef) = .empty,
 
     fn init(
         arena: Allocator,
@@ -636,7 +636,7 @@ pub fn prune(gpa: Allocator, state: *State, projects: []const Project, keep: []c
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var session_set: std.StringHashMapUnmanaged(void) = .empty;
+    var session_set: std.hash_map.String(void) = .empty;
     var dir_index: ProjectPathIndex = .empty;
     var index_ok = true;
     for (projects, 0..) |project, pi| {
@@ -685,7 +685,7 @@ pub fn prune(gpa: Allocator, state: *State, projects: []const Project, keep: []c
 }
 
 fn gone_indexed(
-    session_set: *const std.StringHashMapUnmanaged(void),
+    session_set: *const std.hash_map.String(void),
     dir_index: *const ProjectPathIndex,
     keep: []const u8,
     path: []const u8,

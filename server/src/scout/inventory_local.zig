@@ -44,7 +44,7 @@ const Frame = struct {
 };
 pub const Sources = struct {
     base: []const u8 = "",
-    bytes: std.StringHashMapUnmanaged([]const u8) = .empty,
+    bytes: std.hash_map.String([]const u8) = .empty,
 };
 const Scan = struct {
     sources: *Sources,

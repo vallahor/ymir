@@ -421,9 +421,9 @@ pub const DiffView = struct {
     paths_buf: std.ArrayList(u8) = .empty,
     paths: []u8 = &.{},
     paths_len: u32 = 0,
-    viewed_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    viewed_hashes: std.hash_map.Auto(u64, void) = .empty,
     /// Per-(source, path) user expand/collapse overrides preserved across live diff refreshes.
-    open_choices: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    open_choices: std.hash_map.Auto(u64, bool) = .empty,
     loaded_source: ?SourceKey = null,
     default_open_latched: bool = false,
     default_open_locked: bool = false,

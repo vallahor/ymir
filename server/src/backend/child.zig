@@ -635,7 +635,7 @@ pub fn format_line_limit_error(
 
 /// Per-product live child counter enforcing `max_children`.
 pub const Limiter = struct {
-    counts: std.StringHashMapUnmanaged(u32) = .empty,
+    counts: std.hash_map.String(u32) = .empty,
 
     pub const AcquireError = error{
         OutOfMemory,

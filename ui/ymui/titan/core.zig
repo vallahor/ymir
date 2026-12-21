@@ -86,7 +86,7 @@ pub const CoreContext = struct {
 
     pub fn make_id(
         core: *const CoreContext,
-        src: std.builtin.SourceLocation,
+        src: std.lang.SourceLocation,
         key: ymui.id.Key,
     ) Error!ymui.Id {
         return core.ui.make_id(src, key);
@@ -135,7 +135,7 @@ pub const CoreContext = struct {
     /// The press status of element `id` from this frame's input.
     pub fn interact(
         core: *CoreContext,
-        src: std.builtin.SourceLocation,
+        src: std.lang.SourceLocation,
         id: ymui.Id,
         inert: bool,
     ) Error!press.PressStatus {
@@ -163,7 +163,7 @@ pub const CoreContext = struct {
     /// A box with no semantic role for one part of a component.
     pub fn open_part(
         core: *CoreContext,
-        src: std.builtin.SourceLocation,
+        src: std.lang.SourceLocation,
         key: ymui.id.Key,
         style: *const recipe.ResolvedStyle,
     ) Error!ymui.Id {
@@ -178,7 +178,7 @@ pub const CoreContext = struct {
 
     pub fn text(
         core: *CoreContext,
-        src: std.builtin.SourceLocation,
+        src: std.lang.SourceLocation,
         key: ymui.id.Key,
         content: []const u8,
         style: *const recipe.ResolvedStyle,

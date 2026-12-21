@@ -535,7 +535,7 @@ fn make_rows(t: *Trace, arena: Allocator, shown: *Text) Allocator.Error!void {
         verify: bool = false,
     };
     var accs: std.ArrayList(Acc) = .empty;
-    var of_stmt: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var of_stmt: std.hash_map.Auto(u32, u32) = .empty;
     var tree_lines: std.array_hash_map.Auto(u32, void) = .empty;
     for (t.ops.items) |op| {
         if (op.hidden) continue;
@@ -619,7 +619,7 @@ pub fn diff(scratch: Allocator, a: []const u8, b: []const u8) Allocator.Error!st
         x = x[0 .. x.len - 1];
         y = y[0 .. y.len - 1];
     }
-    var count: std.StringHashMapUnmanaged(u32) = .empty;
+    var count: std.hash_map.String(u32) = .empty;
     for (x) |line| {
         const slot = try count.getOrPut(scratch, line);
         slot.value_ptr.* = if (slot.found_existing) slot.value_ptr.* + 1 else 1;

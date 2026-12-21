@@ -42,11 +42,11 @@ pub const ByteSet = struct {
     neg_lo: [RANGES_MAX]u8 = @splat(0),
     neg_width: [RANGES_MAX]u8 = @splat(0),
     bytes: [BYTES_MAX]u8 = @splat(0),
-    set: std.StaticBitSet(256) = .empty,
+    set: std.bit_set.Static(256) = .empty,
 
     /// Builds a `ByteSet` from `set`. Returns `.on = false` when the set is empty or too dense
     /// (`> max_density` bytes, where skipping rarely helps).
-    pub fn init(set: std.StaticBitSet(256), max_density: usize) ByteSet {
+    pub fn init(set: std.bit_set.Static(256), max_density: usize) ByteSet {
         const n = set.count();
         if (n == 0 or n > max_density) return .{};
         var bs: ByteSet = .{ .on = true, .set = set };
@@ -157,7 +157,7 @@ pub const ByteSet = struct {
     }
 };
 
-fn fill_ranges(set: std.StaticBitSet(256), lo: *[RANGES_MAX]u8, width: *[RANGES_MAX]u8) ?u8 {
+fn fill_ranges(set: std.bit_set.Static(256), lo: *[RANGES_MAX]u8, width: *[RANGES_MAX]u8) ?u8 {
     var runs: usize = 0;
     var x: usize = 0;
     // bounded: x advances strictly toward 256
@@ -179,7 +179,7 @@ fn fill_ranges(set: std.StaticBitSet(256), lo: *[RANGES_MAX]u8, width: *[RANGES_
     return @intCast(runs);
 }
 
-fn fill_bytes(set: std.StaticBitSet(256), out: *[BYTES_MAX]u8) u8 {
+fn fill_bytes(set: std.bit_set.Static(256), out: *[BYTES_MAX]u8) u8 {
     var n: usize = 0;
     for (0..0x100) |x| {
         if (set.isSet(x)) {
@@ -225,7 +225,7 @@ pub const BigMulti = struct {
         const use_pair = min_len >= 2;
         var counts: [256]u16 = @splat(0);
         var pair_bits: [64]u64 = @splat(0);
-        var first_bits: std.StaticBitSet(256) = .empty;
+        var first_bits: std.bit_set.Static(256) = .empty;
         for (literals) |lit| {
             const b0 = lit[0];
             if (ignore_case) {
@@ -356,7 +356,7 @@ pub const MultiLiteral = struct {
             .count = @intCast(literals.len),
             .min_len = std.math.maxInt(usize),
         };
-        var first_bits: std.StaticBitSet(256) = .empty;
+        var first_bits: std.bit_set.Static(256) = .empty;
         for (literals, 0..) |lit, idx| {
             if (lit.len == 0) return .{};
             ml.needles[idx] = lit;
@@ -438,7 +438,7 @@ test "prefilter: ByteSet SIMD matches scalar across all modes" {
 
     // 1. single, 2. ranges (digits), 3. bytes (case-insensitive vowels: 10 isolated bytes),
     // 4. neg_ranges (complement of 4 disjoint ranges), 5. neg_bytes (negated vowels), 6. bitset
-    var sets: [6]std.StaticBitSet(256) = @splat(.empty);
+    var sets: [6]std.bit_set.Static(256) = @splat(.empty);
     sets[0].set('q');
     sets[1].setRangeValue(.{ .start = '0', .end = '9' + 1 }, true);
     for ("aeiouAEIOU") |c| sets[2].set(c);

@@ -298,10 +298,10 @@ pub const AcpTranslator = struct {
     last_failure_text: []u8 = &.{},
 
     // Per-turn item kind tracking so `item.delta` knows which update kind to emit.
-    items: std.StringHashMapUnmanaged(TrackedItem) = .empty,
+    items: std.hash_map.String(TrackedItem) = .empty,
 
     // Open outbound `session/request_permission` calls keyed by ACP numeric id.
-    pending_permissions: std.AutoHashMapUnmanaged(u64, PendingPermission) = .empty,
+    pending_permissions: std.hash_map.Auto(u64, PendingPermission) = .empty,
 
     // Cached config options for the current/latest session.
     current_model: []u8 = &.{},
@@ -2263,7 +2263,7 @@ const AcpServer = struct {
     stdin_eof: bool = false,
     queued_stdin: std.ArrayList([]u8) = .empty,
     translator: AcpTranslator,
-    sessions: std.StringHashMapUnmanaged(*RunnerSession) = .empty,
+    sessions: std.hash_map.String(*RunnerSession) = .empty,
 
     fn init(
         gpa: Allocator,

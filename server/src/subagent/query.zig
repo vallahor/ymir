@@ -3127,7 +3127,7 @@ fn query_temp_strategies(
 ) ReadError!Result {
     const arena = builder.arena;
     var arms: std.ArrayList(StrategyArmAccum) = .empty;
-    var by_key: std.StringHashMapUnmanaged(usize) = .empty;
+    var by_key: std.hash_map.String(usize) = .empty;
 
     var src_db = try open_checked(
         if (builder.cross_read) place.io else null,
@@ -3326,7 +3326,7 @@ pub fn populate_kv_ok(
         "CREATE TEMP TABLE IF NOT EXISTS ymir_kv_ok(key TEXT PRIMARY KEY); " ++
             "DELETE FROM temp.ymir_kv_ok",
     );
-    var scope_ids: std.StringHashMapUnmanaged(void) = .empty;
+    var scope_ids: std.hash_map.String(void) = .empty;
     {
         var st = try db.prepare(scope_query);
         defer st.finalize();
@@ -4438,7 +4438,7 @@ pub fn render_formatted(
             var map_json: Writer.Allocating = .init(arena);
             var map_text: Writer.Allocating = .init(arena);
             try map_json.writer.writeByte('{');
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var seen: std.hash_map.String(void) = .empty;
             var emitted_keys: usize = 0;
             for (collected.items) |entry| {
                 if (seen.contains(entry.key)) continue;
@@ -4457,7 +4457,7 @@ pub fn render_formatted(
         },
         .grouped => {
             var group_order: std.ArrayList([]const u8) = .empty;
-            var groups: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
+            var groups: std.hash_map.String(std.ArrayList([]const u8)) = .empty;
             for (collected.items) |entry| {
                 const gop = try groups.getOrPut(arena, entry.key);
                 if (!gop.found_existing) {

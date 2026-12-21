@@ -232,7 +232,7 @@ pub fn parse_zon(
 ) Allocator.Error!LoadOutcome {
     var compiled: std.ArrayList(CompiledRule) = .empty;
     var languages: std.EnumSet(grammars.Builtin) = .empty;
-    var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_ids: std.hash_map.String(void) = .empty;
     if (try parse_and_compile_file(
         arena,
         path,
@@ -305,7 +305,7 @@ pub fn load_from_dir(
 
     var compiled: std.ArrayList(CompiledRule) = .empty;
     var languages: std.EnumSet(grammars.Builtin) = .empty;
-    var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_ids: std.hash_map.String(void) = .empty;
 
     for (names.items) |name| {
         const rel_path = try std.fs.path.join(arena, &.{ RULES_DIR_REL, name });
@@ -441,7 +441,7 @@ fn parse_and_compile_file(
     source: []const u8,
     compiled: *std.ArrayList(CompiledRule),
     languages: *std.EnumSet(grammars.Builtin),
-    seen_ids: *std.StringHashMapUnmanaged(void),
+    seen_ids: *std.hash_map.String(void),
 ) Allocator.Error!?LoadIssue {
     if (source.len > RULE_FILE_BYTES_MAX) {
         return .{
@@ -535,7 +535,7 @@ fn validate_spec(
     arena: Allocator,
     path: []const u8,
     spec: RuleSpec,
-    seen_ids: *const std.StringHashMapUnmanaged(void),
+    seen_ids: *const std.hash_map.String(void),
 ) Allocator.Error!?LoadIssue {
     const id = std.mem.trim(u8, spec.id, &std.ascii.whitespace);
     if (id.len == 0 or id.len != spec.id.len or id.len > ID_BYTES_MAX) {

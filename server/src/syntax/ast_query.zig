@@ -173,7 +173,7 @@ pub fn suggest_node_kinds(
     const count = ts.ts_language_node_kind_count(language);
     if (count == 0 or max == 0) return &.{};
     var candidates: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     const capped: u32 = @min(count, std.math.maxInt(u16));
     for (0..capped) |i| {
         const id: u16 = @intCast(i);
@@ -414,11 +414,53 @@ pub fn extract_literals(
     return out;
 }
 
+/// SIMD substring search (`std.simd.suggestVectorLength(u8)` first+last byte filter) so short
+/// needles (len 2..4) avoid `std.mem.findPosLinear`'s scalar scan across multi-megabyte buffers.
+pub fn fast_find(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    if (needle.len == 1) return std.mem.findScalar(u8, haystack, needle[0]);
+    const lane_count: usize = comptime std.simd.suggestVectorLength(u8) orelse 16;
+    const Vec = @Vector(lane_count, u8);
+    const MaskInt = @Int(.unsigned, lane_count);
+    const first_v: Vec = @splat(needle[0]);
+    const last_idx = needle.len - 1;
+    const last_v: Vec = @splat(needle[last_idx]);
+    const limit = haystack.len - needle.len + 1;
+    var i: usize = 0;
+    while (i + lane_count <= limit) : (i += lane_count) {
+        const a: Vec = haystack[i..][0..lane_count].*;
+        const b: Vec = haystack[i + last_idx ..][0..lane_count].*;
+        const hits = (a == first_v) & (b == last_v);
+        var m: MaskInt = @bitCast(hits);
+        while (m != 0) {
+            const off: usize = @ctz(m);
+            const pos = i + off;
+            if (needle.len <= 2 or
+                std.mem.eql(u8, haystack[pos + 1 .. pos + last_idx], needle[1..last_idx]))
+            {
+                return pos;
+            }
+            m &= m - 1;
+        }
+    }
+    while (i < limit) : (i += 1) {
+        if (haystack[i] == needle[0] and haystack[i + last_idx] == needle[last_idx]) {
+            if (needle.len <= 2 or
+                std.mem.eql(u8, haystack[i + 1 .. i + last_idx], needle[1..last_idx]))
+            {
+                return i;
+            }
+        }
+    }
+    return null;
+}
+
 /// Fast byte-level pre-filter: returns true iff every required literal appears in `data`.
 pub fn file_passes_prefilter(data: []const u8, literals: []const []const u8) bool {
     for (literals) |lit| {
         if (lit.len == 0) continue;
-        if (std.mem.find(u8, data, lit) == null) return false;
+        if (fast_find(data, lit) == null) return false;
     }
     return true;
 }
@@ -705,4 +747,35 @@ test "ast_query: extract_literals and file_passes_prefilter skip non-matching fi
     try std.testing.expectEqualStrings("run_query", lits[0]);
     try std.testing.expect(file_passes_prefilter("pub fn main() { run_query(); }", lits));
     try std.testing.expect(!file_passes_prefilter("pub fn main() { other(); }", lits));
+}
+
+test "ast_query: SIMD fast_find matches std.mem.find across edge and seeded random inputs" {
+    const cases = [_]struct { h: []const u8, n: []const u8 }{
+        .{ .h = "", .n = "" },
+        .{ .h = "", .n = "a" },
+        .{ .h = "abc", .n = "" },
+        .{ .h = "abc", .n = "abcd" },
+        .{ .h = "0123456789abcdefymui", .n = "ymui" },
+        .{ .h = "ymui0123456789abcdef", .n = "ymui" },
+        .{ .h = "0123456789abcdeymu", .n = "ymui" },
+        .{ .h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", .n = "aab" },
+        .{ .h = "0123456789abcdef0123456789abcdefxy", .n = "xy" },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(std.mem.find(u8, c.h, c.n), fast_find(c.h, c.n));
+    }
+    var prng: std.Random.DefaultPrng = .init(0x5eed_cafe_1234_5678);
+    const rng = prng.random();
+    const alphabet = "abcdeymui_";
+    var hbuf: [128]u8 = undefined;
+    var nbuf: [12]u8 = undefined;
+    for (0..500) |_| {
+        const hlen = rng.intRangeAtMost(usize, 0, hbuf.len);
+        const nlen = rng.intRangeAtMost(usize, 0, nbuf.len);
+        for (hbuf[0..hlen]) |*b| b.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        for (nbuf[0..nlen]) |*b| b.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        const expected = std.mem.find(u8, hbuf[0..hlen], nbuf[0..nlen]);
+        const actual = fast_find(hbuf[0..hlen], nbuf[0..nlen]);
+        try std.testing.expectEqual(expected, actual);
+    }
 }

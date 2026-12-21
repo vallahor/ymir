@@ -704,7 +704,7 @@ auth_wait_deadline_ns: ?u64 = null,
 mcp_calls_in_flight: u32 = 0,
 /// A codemode call's result metadata (`run_codemode_cb`) by its product call id, until its
 /// tool end carries `details` in the item's `result` and records `ops` in `agent_message`.
-codemode_details: std.StringHashMapUnmanaged(CodemodeMeta) = .empty,
+codemode_details: std.hash_map.String(CodemodeMeta) = .empty,
 /// Current in-flight proxied model call buffered until its assistant row is written to session.db.
 pending_call: PendingCall = .{},
 prompt_seq: u64 = 0,
@@ -762,7 +762,7 @@ catalog_shown: ?model_catalog.Shown = null,
 /// The first `model/list` of the driver checks the list once (a new CLI version shows there).
 catalog_checked: bool = false,
 /// The ids that got the unlisted warning in this session (gpa-owned keys).
-catalog_warned: std.StringHashMapUnmanaged(void) = .empty,
+catalog_warned: std.hash_map.String(void) = .empty,
 /// The background refresh; `catalog_busy` is true while it runs.
 catalog_thread: ?std.Thread = null,
 catalog_busy: std.atomic.Value(bool) = .init(false),

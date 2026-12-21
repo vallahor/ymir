@@ -152,7 +152,7 @@ pub fn signatures(
     arena: Allocator,
     rows: []const lesson.Lesson,
 ) Allocator.Error![]const []const []const u8 {
-    var frequency: std.StringHashMapUnmanaged(u32) = .empty;
+    var frequency: std.hash_map.String(u32) = .empty;
     for (rows) |l| {
         const text = try std.mem.join(
             arena,
@@ -227,15 +227,15 @@ pub const MatchOptions = struct {
 fn error_words(
     arena: Allocator,
     text: []const u8,
-) Allocator.Error!std.StringHashMapUnmanaged(void) {
-    var have: std.StringHashMapUnmanaged(void) = .empty;
+) Allocator.Error!std.hash_map.String(void) {
+    var have: std.hash_map.String(void) = .empty;
     for (try search.query_words(arena, try error_text(arena, text))) |word|
         try have.put(arena, word, {});
     return have;
 }
 
 fn score_signature(
-    have: *const std.StringHashMapUnmanaged(void),
+    have: *const std.hash_map.String(void),
     signature: []const []const u8,
     index: usize,
 ) Match {

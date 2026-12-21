@@ -97,11 +97,11 @@ last_req_cache_read: u64 = 0,
 last_req_cache_write: u64 = 0,
 context_window: u64 = 0,
 /// `request_id` -> raw JSON `input` object saved from `can_use_tool` for `updatedInput`.
-pending_asks: std.StringHashMapUnmanaged([]u8) = .empty,
+pending_asks: std.hash_map.String([]u8) = .empty,
 /// `request_id` -> requested model id saved from outbound `set_model`.
-pending_set_model: std.StringHashMapUnmanaged([]u8) = .empty,
+pending_set_model: std.hash_map.String([]u8) = .empty,
 /// `tool_use_id` -> normalized tool name.
-open_tools: std.StringHashMapUnmanaged([]u8) = .empty,
+open_tools: std.hash_map.String([]u8) = .empty,
 
 pub fn init(gpa: Allocator, tool_name: []const u8) Allocator.Error!StreamJsonAdapter {
     const name = if (tool_name.len > 0) tool_name else DEFAULT_TOOL_NAME;
@@ -843,7 +843,7 @@ fn set_owned(gpa: Allocator, slot: *[]u8, value: []const u8) Allocator.Error!voi
 
 fn put_owned_map(
     gpa: Allocator,
-    map: *std.StringHashMapUnmanaged([]u8),
+    map: *std.hash_map.String([]u8),
     key: []const u8,
     value: []const u8,
 ) Allocator.Error!void {
@@ -858,7 +858,7 @@ fn put_owned_map(
     try map.put(gpa, k, v);
 }
 
-fn clear_string_map(gpa: Allocator, map: *std.StringHashMapUnmanaged([]u8)) void {
+fn clear_string_map(gpa: Allocator, map: *std.hash_map.String([]u8)) void {
     var it = map.iterator();
     while (it.next()) |kv| {
         gpa.free(kv.key_ptr.*);
@@ -867,7 +867,7 @@ fn clear_string_map(gpa: Allocator, map: *std.StringHashMapUnmanaged([]u8)) void
     map.clearRetainingCapacity();
 }
 
-fn free_string_map(gpa: Allocator, map: *std.StringHashMapUnmanaged([]u8)) void {
+fn free_string_map(gpa: Allocator, map: *std.hash_map.String([]u8)) void {
     clear_string_map(gpa, map);
     map.deinit(gpa);
 }

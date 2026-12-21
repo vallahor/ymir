@@ -41,7 +41,7 @@ pub fn write_quit(err_out: *std.Io.Writer, reason: QuitReason) std.Io.Writer.Err
 pub fn exit_code(
     err_out: *std.Io.Writer,
     result: anyerror!u8,
-    trace: ?*std.builtin.StackTrace,
+    trace: ?*std.lang.StackTrace,
 ) u8 {
     return result catch |err| {
         // A failed write leaves only the exit code; there is no other place to say why.
@@ -53,7 +53,7 @@ pub fn exit_code(
 fn write_error(
     err_out: *std.Io.Writer,
     err: anyerror,
-    trace: ?*std.builtin.StackTrace,
+    trace: ?*std.lang.StackTrace,
 ) std.Io.Writer.Error!void {
     try err_out.print("ymir: main returned error.{t}\n", .{err});
     if (trace) |item| {

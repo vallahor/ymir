@@ -74,7 +74,7 @@ const Catalog = struct {
     io: std.Io,
     skills: std.ArrayList(Entry) = .empty,
     visited: u32 = 0,
-    seen: std.StringHashMapUnmanaged(void) = .empty,
+    seen: std.hash_map.String(void) = .empty,
 
     /// False: a nearer skill has the name. Copies extracted metadata into `catalog.arena`
     /// so temporary frontmatter buffers are not retained in memory.

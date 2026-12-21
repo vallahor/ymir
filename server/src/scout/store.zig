@@ -8,9 +8,9 @@ const Store = @This();
 const std = @import("std");
 const LibraryRoot = @import("../harness/library_roots.zig").Root;
 const universal = @import("../syntax/universal.zig");
+const tree_module = @import("tree.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-
 gpa: Allocator,
 tag: [TAG_BYTES]u8,
 /// Resolved checkout root for records submitted by the session tool.
@@ -143,6 +143,12 @@ pub const AstCache = struct {
         data_hash: u64,
     };
 
+    pub const StampKey = struct {
+        entity: u8,
+        path_hash: u64,
+        stamp: tree_module.FileStamp,
+    };
+
     pub const Entry = union(enum) {
         symbols: []const universal.SymbolRow,
         calls: []const universal.CallRow,
@@ -158,9 +164,10 @@ pub const AstCache = struct {
     };
 
     gpa: Allocator,
-    mutex: std.Io.Mutex = .init,
+    rwlock: std.Io.RwLock = .init,
     arena: std.heap.ArenaAllocator,
-    map: std.AutoHashMapUnmanaged(Key, CachedEntry) = .empty,
+    map: std.hash_map.Auto(Key, CachedEntry) = .empty,
+    stamp_map: std.hash_map.Auto(StampKey, CachedEntry) = .empty,
     bytes_used: usize = 0,
 
     pub fn init(gpa: Allocator) AstCache {
@@ -169,17 +176,58 @@ pub const AstCache = struct {
 
     pub fn deinit(self: *AstCache) void {
         self.map.deinit(self.gpa);
+        self.stamp_map.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
 
+    pub const FileHash = struct {
+        path_hash: u64,
+        data_len: u32,
+        data_hash: u64,
+
+        pub fn for_entity(self: FileHash, entity: universal.RepoEntity) Key {
+            return .{
+                .entity = @backingInt(entity),
+                .path_hash = self.path_hash,
+                .data_len = self.data_len,
+                .data_hash = self.data_hash,
+            };
+        }
+    };
+
+    pub fn make_path_hash(path: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, path);
+    }
+
+    pub fn make_file_hash(path: []const u8, data: []const u8) FileHash {
+        return .{
+            .path_hash = make_path_hash(path),
+            .data_len = @intCast(@min(data.len, std.math.maxInt(u32))),
+            .data_hash = std.hash.XxHash3.hash(0x9e37_79b9_7f4a_7c15, data),
+        };
+    }
+
     pub fn make_key(entity: universal.RepoEntity, path: []const u8, data: []const u8) Key {
+        return make_file_hash(path, data).for_entity(entity);
+    }
+
+    pub fn make_stamp_key(
+        entity: universal.RepoEntity,
+        path_hash: u64,
+        stamp: tree_module.FileStamp,
+    ) StampKey {
         return .{
             .entity = @backingInt(entity),
-            .path_hash = std.hash.Wyhash.hash(0, path),
-            .data_len = @intCast(@min(data.len, std.math.maxInt(u32))),
-            .data_hash = std.hash.Wyhash.hash(0x9e37_79b9_7f4a_7c15, data),
+            .path_hash = path_hash,
+            .stamp = stamp,
         };
+    }
+
+    pub fn has_stamps(self: *AstCache, io: std.Io) bool {
+        self.rwlock.lockShared(io) catch return false;
+        defer self.rwlock.unlockShared(io);
+        return self.stamp_map.count() > 0;
     }
 
     pub fn get_copy(
@@ -189,13 +237,32 @@ pub const AstCache = struct {
         key: Key,
     ) Allocator.Error!?CachedEntry {
         // Skipping cache lookup on cancellation is intentional; caller handles stop.
-        self.mutex.lock(io) catch return null;
-        defer self.mutex.unlock(io);
+        self.rwlock.lockShared(io) catch return null;
+        defer self.rwlock.unlockShared(io);
         const hit = self.map.get(key) orelse return null;
         return .{
             .entry = try clone_entry(dst_arena, hit.entry, null),
             .complete = hit.complete,
         };
+    }
+
+    pub fn get_copy_by_stamp(
+        self: *AstCache,
+        io: std.Io,
+        dst_arena: Allocator,
+        stamp_key: StampKey,
+    ) Allocator.Error!?CachedEntry {
+        self.rwlock.lockShared(io) catch return null;
+        defer self.rwlock.unlockShared(io);
+        const hit = self.stamp_map.get(stamp_key) orelse return null;
+        return .{
+            .entry = try clone_entry(dst_arena, hit.entry, null),
+            .complete = hit.complete,
+        };
+    }
+
+    pub fn clone_entry_for_batch(dst: Allocator, entry: Entry) Allocator.Error!Entry {
+        return clone_entry(dst, entry, null);
     }
 
     pub fn put(
@@ -205,23 +272,53 @@ pub const AstCache = struct {
         entry: Entry,
         complete: bool,
     ) Allocator.Error!void {
+        return self.put_with_stamp(io, key, null, entry, complete);
+    }
+
+    pub fn put_with_stamp(
+        self: *AstCache,
+        io: std.Io,
+        key: Key,
+        stamp_key: ?StampKey,
+        entry: Entry,
+        complete: bool,
+    ) Allocator.Error!void {
         const needed = entry_bytes(entry);
         if (needed > BYTES_MAX / 4) return;
+        // Fast path: avoid taking an exclusive lock when another worker already cached this key.
+        {
+            self.rwlock.lockShared(io) catch return;
+            defer self.rwlock.unlockShared(io);
+            if (self.map.contains(key)) {
+                if (stamp_key == null or self.stamp_map.contains(stamp_key.?)) return;
+            }
+        }
         // Skipping cache insert on cancellation is intentional; caller handles stop.
-        self.mutex.lock(io) catch return;
-        defer self.mutex.unlock(io);
-        if (self.map.contains(key)) return;
+        self.rwlock.lock(io) catch return;
+        defer self.rwlock.unlock(io);
+        if (self.map.get(key)) |existing| {
+            if (stamp_key) |sk| {
+                if (!self.stamp_map.contains(sk)) {
+                    try self.stamp_map.put(self.gpa, sk, existing);
+                }
+            }
+            return;
+        }
         if (self.map.count() >= ENTRIES_MAX or self.bytes_used + needed > BYTES_MAX) {
             self.map.clearRetainingCapacity();
+            self.stamp_map.clearRetainingCapacity();
             _ = self.arena.reset(.retain_capacity);
             self.bytes_used = 0;
         }
         var added_bytes: usize = 0;
         const stored = try clone_entry(self.arena.allocator(), entry, &added_bytes);
-        try self.map.put(self.gpa, key, .{ .entry = stored, .complete = complete });
+        const cached: CachedEntry = .{ .entry = stored, .complete = complete };
+        try self.map.put(self.gpa, key, cached);
+        if (stamp_key) |sk| {
+            try self.stamp_map.put(self.gpa, sk, cached);
+        }
         self.bytes_used += added_bytes;
     }
-
     fn path_bytes(first_path: []const u8, path: []const u8) usize {
         return if (std.mem.eql(u8, path, first_path)) 0 else path.len;
     }

@@ -1639,7 +1639,7 @@ fn parse_toml_file(
     rows_max: usize,
 ) Allocator.Error!void {
     var section: []const u8 = "";
-    var array_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    var array_counts: std.hash_map.String(usize) = .empty;
     var line_num: i64 = 0;
     var pos: usize = 0;
 
@@ -1784,7 +1784,7 @@ fn parse_csv_file(
     }
 
     if (dynamic_cols.items.len == 0) {
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         try seen.put(arena, "path", {});
         try seen.put(arena, "line", {});
         try seen.put(arena, "raw", {});
@@ -2167,7 +2167,7 @@ pub fn run_pipeline(
     var active_cols: []const []const u8 = default_columns;
 
     const pre_group_rows = working.len;
-    var pre_group_files_seen: std.StringHashMapUnmanaged(void) = .empty;
+    var pre_group_files_seen: std.hash_map.String(void) = .empty;
     for (working) |row| {
         if (row.get("path")) |pv| if (pv == .string and pv.string.len > 0) {
             try pre_group_files_seen.put(arena, pv.string, {});
@@ -2907,7 +2907,7 @@ fn compute_agg(
             break :blk .{ .int = n };
         },
         .count_distinct => blk: {
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var seen: std.hash_map.String(void) = .empty;
             for (members) |m| {
                 const c = m.get(spec.field) orelse .null;
                 if (c == .null) continue;

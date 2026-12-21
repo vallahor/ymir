@@ -159,7 +159,7 @@ pub fn list_sessions(
     if (limit == 0) return &.{};
 
     var rows: std.ArrayList(SessionSummary) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
 
     var maybe_db = try open_project_db_if_present(arena, io, db_path);
     defer if (maybe_db) |*db| db.close();
@@ -215,7 +215,7 @@ fn read_indexed_sessions(
     options: ListOptions,
     limit: u32,
     rows: *std.ArrayList(SessionSummary),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
 ) ListError!void {
     var stmt = if (options.kind != null)
         try db.prepare(
@@ -284,7 +284,7 @@ fn discover_unindexed_sessions(
     root: []const u8,
     maybe_project_db: ?sqlite.Db,
     rows: *std.ArrayList(SessionSummary),
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.hash_map.String(void),
 ) error{OutOfMemory}!void {
     const sessions_dir_path = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "sessions" });
     var dir = std.Io.Dir.cwd().openDir(io, sessions_dir_path, .{ .iterate = true }) catch return;

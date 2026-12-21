@@ -454,8 +454,8 @@ pub const Context = struct {
     /// Indexed by the element's DataIndex. Only live during surface pairing.
     surfaces: []PendingSurface,
     surface_clips: []u32,
-    ids: std.AutoHashMapUnmanaged(Id, Declaration),
-    previous_ids: std.AutoHashMapUnmanaged(Id, Declaration),
+    ids: std.hash_map.Auto(Id, Declaration),
+    previous_ids: std.hash_map.Auto(Id, Declaration),
     /// Ids that came twice in the frame: a call in a loop without a key (G1).
     duplicate_ids: u32 = 0,
     /// The first duplicate outside the legacy list. The testing renderer rejects the frame.
@@ -597,10 +597,10 @@ pub const Context = struct {
         errdefer gpa.free(surfaces);
         const surface_clips = try gpa.alloc(u32, options.depth_max);
         errdefer gpa.free(surface_clips);
-        var ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
+        var ids: std.hash_map.Auto(Id, Declaration) = .empty;
         try ids.ensureTotalCapacity(gpa, options.elements_max);
         errdefer ids.deinit(gpa);
-        var previous_ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
+        var previous_ids: std.hash_map.Auto(Id, Declaration) = .empty;
         try previous_ids.ensureTotalCapacity(gpa, options.elements_max);
         errdefer previous_ids.deinit(gpa);
         var scope: std.ArrayList(Id) = try .initCapacity(gpa, options.depth_max);

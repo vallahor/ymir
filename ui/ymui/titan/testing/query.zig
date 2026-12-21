@@ -155,7 +155,7 @@ pub const FrameSnapshot = struct {
     ) CaptureError!FrameSnapshot {
         var nodes: std.ArrayList(Node) = .empty;
         var text: std.ArrayList(u8) = .empty;
-        var index_of: std.AutoHashMapUnmanaged(Id, NodeIndex) = .empty;
+        var index_of: std.hash_map.Auto(Id, NodeIndex) = .empty;
         const everything: Rect = .{ .x = -1e9, .y = -1e9, .width = 2e9, .height = 2e9 };
         var clips: [CLIP_DEPTH_MAX]Rect = undefined;
         var clip_depth: u32 = 0;

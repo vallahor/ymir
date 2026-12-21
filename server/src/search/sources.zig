@@ -142,7 +142,7 @@ pub const ProjectFilter = struct {
     io: std.Io,
     id: [project.ID_LEN]u8,
     /// Folder (owned) to its answer.
-    seen: std.StringHashMapUnmanaged(bool) = .empty,
+    seen: std.hash_map.String(bool) = .empty,
 
     pub fn init(gpa: Allocator, io: std.Io, id: [project.ID_LEN]u8) ProjectFilter {
         return .{ .gpa = gpa, .io = io, .id = id };

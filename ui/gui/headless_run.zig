@@ -804,7 +804,7 @@ const Runner = struct {
         };
         var paths: std.ArrayList([]const u8) = .empty;
         try paths.ensureTotalCapacity(arena, result.paths.len);
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.hash_map.String(void) = .empty;
         for (result.paths) |p| {
             try paths.append(arena, p);
             try seen.put(arena, p, {});

@@ -1091,7 +1091,7 @@ fn prepare_output(
 }
 
 pub const ToolOuts = struct {
-    entries: std.AutoHashMapUnmanaged(u32, ToolOut) = .empty,
+    entries: std.hash_map.Auto(u32, ToolOut) = .empty,
     clock: u64 = 0,
 
     pub fn find(self: *const ToolOuts, row: u32) ?*const ToolOut {
@@ -1192,7 +1192,7 @@ pub const LuaDisplayEntry = struct {
 };
 
 pub const LuaDisplayCache = struct {
-    entries: std.AutoHashMapUnmanaged(u64, LuaDisplayEntry) = .empty,
+    entries: std.hash_map.Auto(u64, LuaDisplayEntry) = .empty,
 
     pub fn clear(self: *LuaDisplayCache, gpa: std.mem.Allocator) void {
         var it = self.entries.valueIterator();

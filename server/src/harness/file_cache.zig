@@ -18,10 +18,9 @@ fn stamp_of(stat: Io.File.Stat) ?Stamp {
 const File = struct { path: []u8, data: []u8, stamp: Stamp };
 files: std.MultiArrayList(File) = .empty,
 /// Path to its row in `files`. Each key is the `path` bytes of its own row.
-index: std.StringHashMapUnmanaged(u32) = .empty,
-mutex: Io.Mutex = .init,
+index: std.hash_map.String(u32) = .empty,
+rwlock: Io.RwLock = .init,
 held: usize = 0,
-
 fn drop_all(cache: *Cache, gpa: Allocator) void {
     cache.index.deinit(gpa);
     cache.index = .empty;
@@ -55,15 +54,15 @@ fn row_of(cache: *const Cache, path: []const u8, stamp: Stamp) ?u32 {
 }
 
 fn holds(cache: *Cache, io: Io, path: []const u8, stamp: Stamp) bool {
-    cache.mutex.lockUncancelable(io);
-    defer cache.mutex.unlock(io);
+    cache.rwlock.lockSharedUncancelable(io);
+    defer cache.rwlock.unlockShared(io);
     return cache.row_of(path, stamp) != null;
 }
 
 /// Checks the row again: it may have changed since `holds`.
 fn copy_into(cache: *Cache, io: Io, path: []const u8, stamp: Stamp, out: []u8) bool {
-    cache.mutex.lockUncancelable(io);
-    defer cache.mutex.unlock(io);
+    cache.rwlock.lockSharedUncancelable(io);
+    defer cache.rwlock.unlockShared(io);
     const row = cache.row_of(path, stamp) orelse return false;
     const data = cache.files.items(.data)[row];
     assert(data.len == out.len);
@@ -76,11 +75,10 @@ pub fn clear(
     io: Io,
     gpa: Allocator,
 ) void {
-    cache.mutex.lockUncancelable(io);
-    defer cache.mutex.unlock(io);
+    cache.rwlock.lockUncancelable(io);
+    defer cache.rwlock.unlock(io);
     cache.drop_all(gpa);
 }
-
 /// A valid hit has the identity of the file the caller still holds open. A
 /// caller with a smaller limit must use its normal overflow/error path.
 pub fn get(
@@ -117,8 +115,8 @@ pub fn keep(
     errdefer gpa.free(owned);
     const key = try gpa.dupe(u8, path);
     errdefer gpa.free(key);
-    cache.mutex.lockUncancelable(io);
-    defer cache.mutex.unlock(io);
+    cache.rwlock.lockUncancelable(io);
+    defer cache.rwlock.unlock(io);
     if (cache.index.fetchRemove(path)) |old| cache.remove_row(gpa, old.value);
     if (cache.held + data.len > BYTES_MAX or cache.files.len >= FILES_MAX) cache.drop_all(gpa);
     try cache.files.ensureUnusedCapacity(gpa, 1);
@@ -139,7 +137,7 @@ pub const Lease = enum(u32) {
 
     const SLOTS_MAX = 32;
     const Slot = struct {
-        lock: Io.Mutex = .init,
+        lock: Io.RwLock = .init,
         cache: Cache = .{},
         generation: u32 = 0,
         active: bool = false,
@@ -165,6 +163,15 @@ pub const Lease = enum(u32) {
         slot.lock.lockUncancelable(io);
         if (slot.active and slot.generation == @backingInt(id) / SLOTS_MAX) return slot;
         slot.lock.unlock(io);
+        return null;
+    }
+
+    fn locked_shared(id: Lease, io: Io) ?*Slot {
+        if (id == .none) return null;
+        const slot = &slots[@backingInt(id) % SLOTS_MAX];
+        slot.lock.lockSharedUncancelable(io);
+        if (slot.active and slot.generation == @backingInt(id) / SLOTS_MAX) return slot;
+        slot.lock.unlockShared(io);
         return null;
     }
 
@@ -194,21 +201,20 @@ pub const Lease = enum(u32) {
         if (stat.size > max) return null;
         const stamp = stamp_of(stat) orelse return null;
         {
-            const slot = id.locked(io) orelse return null;
-            defer slot.lock.unlock(io);
+            const slot = id.locked_shared(io) orelse return null;
+            defer slot.lock.unlockShared(io);
             if (!slot.cache.holds(io, path, stamp)) return null;
         }
         const out = try arena.alloc(u8, @intCast(stamp.size));
         const copied = copied: {
-            const slot = id.locked(io) orelse break :copied false;
-            defer slot.lock.unlock(io);
+            const slot = id.locked_shared(io) orelse break :copied false;
+            defer slot.lock.unlockShared(io);
             break :copied slot.cache.copy_into(io, path, stamp, out);
         };
         if (copied) return out;
         arena.free(out);
         return null;
     }
-
     pub fn remember(
         id: Lease,
         io: Io,
