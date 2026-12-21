@@ -5,6 +5,7 @@
     .tags = .{ "zig", "lane", "code", "review" },
     .inputs = .{
         .{ .name = "task", .description = "Scoped Zig implementation brief and acceptance checks", .required = true },
+        .{ .name = "accept", .description = "Optional list of acceptance checks" },
     },
     .max_revisions = 2,
     .entry = "implement",

@@ -5604,6 +5604,10 @@ test "workflow zon: executes draft -> review -> rework -> approve loop through d
     const zon_src =
         \\.{
         \\    .name = "feature",
+        \\    .inputs = .{
+        \\        .{ .name = "task", .required = true },
+        \\        .{ .name = "accept" },
+        \\    },
         \\    .max_revisions = 2,
         \\    .entry = "draft",
         \\    .stages = .{
@@ -5640,7 +5644,11 @@ test "workflow zon: executes draft -> review -> rework -> approve loop through d
 
     var wf = try make_workflow("yw_00000000000009f4", "sup:s1", "zon-feature", code);
     try wf.set(gpa, "cwd", EXAMPLE_PROJECT);
-    try wf.set(gpa, "workflow_args", "{\"task\":\"add zon parser\"}");
+    try wf.set(
+        gpa,
+        "workflow_args",
+        "{\"task\":\"add zon parser\",\"accept\":[\"tests pass\",\"docs match\"]}",
+    );
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
     _ = try prepare_child_at(&s, "yw_00000000000009f4", EXAMPLE_WORKTREE);
@@ -5649,6 +5657,8 @@ test "workflow zon: executes draft -> review -> rework -> approve loop through d
     // 1. Draft round 1 completes -> spawns review targeting draft.
     const draft1_id = rig.runners.spawned.items[0];
     const draft1_idx = s.actor.find(draft1_id).?;
+    const checks = "add zon parser\n\nAcceptance checks:\n- tests pass\n- docs match";
+    try testing.expect(std.mem.find(u8, s.actor.get(draft1_idx).task, checks) != null);
     try s.send(.{ .report = .{ .run = draft1_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = draft1_idx, .end = .{ .done = "draft v1" } } });
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
@@ -5657,6 +5667,7 @@ test "workflow zon: executes draft -> review -> rework -> approve loop through d
     const rev1_id = rig.runners.spawned.items[1];
     const rev1_idx = s.actor.find(rev1_id).?;
     try testing.expectEqualStrings(draft1_id, s.actor.get(rev1_idx).of);
+    try testing.expect(std.mem.find(u8, s.actor.get(rev1_idx).task, checks) != null);
     _ = try branch_ledger.record_review(
         rig.t.db,
         draft1_id,

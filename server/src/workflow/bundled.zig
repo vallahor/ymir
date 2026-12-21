@@ -50,6 +50,7 @@ const SOLO_ZON =
     \\    .tags = .{ "code", "single", "fast" },
     \\    .inputs = .{
     \\        .{ .name = "task", .description = "Task brief to implement", .required = true },
+    \\        .{ .name = "accept", .description = "Optional list of acceptance checks" },
     \\    },
     \\    .max_revisions = 2,
     \\    .entry = "code",
@@ -82,6 +83,7 @@ const LANE_ZON =
     \\    .tags = .{ "code", "review", "lane", "default" },
     \\    .inputs = .{
     \\        .{ .name = "task", .description = "Brief and acceptance checks", .required = true },
+    \\        .{ .name = "accept", .description = "Optional list of acceptance checks" },
     \\    },
     \\    .max_revisions = 2,
     \\    .entry = "implement",

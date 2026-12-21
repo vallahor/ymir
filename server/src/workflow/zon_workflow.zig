@@ -32,6 +32,14 @@ pub const DEFAULT_LOOP_ITERATIONS: u32 = 10;
 pub const DECIDE_OPTIONS_MAX: u32 = 8;
 /// Maximum declared input parameters on a workflow.
 pub const INPUTS_MAX: u32 = 16;
+/// A declared `accept` input (a list or one string) goes to every stage as part of the task.
+const ACCEPT_LUA =
+    \\if type(args.accept) == "string" and args.accept ~= "" then args.accept = { args.accept } end
+    \\if type(args.accept) == "table" and #args.accept > 0 then
+    \\  _task = _task .. "\n\nAcceptance checks:\n- " .. table.concat(args.accept, "\n- ")
+    \\end
+    \\
+;
 /// Maximum discovery tags on a workflow.
 pub const TAGS_MAX: u32 = 16;
 /// Maximum length in bytes of a stage, branch, or input identifier.
@@ -1029,10 +1037,13 @@ fn compile_spec(
     }
 
     const entry_id = spec.entry orelse spec.stages[0].id;
+    try out.appendSlice(gpa, "local _task = (args and args.task) or \"\"\n");
+    for (spec.inputs) |inp| {
+        if (std.mem.eql(u8, inp.name, "accept")) try out.appendSlice(gpa, ACCEPT_LUA);
+    }
     try out.appendSlice(
         gpa,
-        "local _task = (args and args.task) or \"\"\n" ++
-            "local _q = args and args.query or nil\n" ++
+        "local _q = args and args.query or nil\n" ++
             "local _qs = (not _q) and ((args and args.query_skip) or \"zon workflow\") or nil\n" ++
             "local _wf_label = (args and (args.name or args.title or args.label)) or \"\"\n" ++
             "if _wf_label == \"\" and _task ~= \"\" then\n" ++
