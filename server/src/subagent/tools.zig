@@ -39,6 +39,7 @@ const peer = @import("../policy/peer.zig");
 const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
+const policy_check = @import("../policy/check.zig");
 const policy_layers = @import("../policy/layers.zig");
 const settings_layers = @import("../settings/layers.zig");
 const settings_table = @import("../settings/table.zig");
@@ -1734,6 +1735,12 @@ fn start_with_options(
             .{request},
         );
     }
+    const run_worktree = if (is_review) false else (args.worktree orelse (base != null));
+    // A runner's gate checked the spawn of a tool call; nothing did for a workflow's child.
+    if (coordinator.caller.role == .workflow) {
+        if (try coordinator.chain_spawn_refusal(arena, role, run_model, run_worktree)) |why|
+            return coordinator.refuse(arena, "subagent start: {s}", .{why});
+    }
     const run: Run = .{
         .id = id,
         .parent = coordinator.caller.id,
@@ -1747,7 +1754,7 @@ fn start_with_options(
         .thinking_from = if (explicit != null) .start_subagent else .subagents,
         .skills = inherited,
         .policy = chain,
-        .worktree = if (is_review) false else (args.worktree orelse (base != null)),
+        .worktree = run_worktree,
         .worktree_base = base orelse "",
         .group = args.group,
         .strategy = if (options) |extra| extra.strategy else .one_for_all,
@@ -2184,26 +2191,68 @@ const SummarizeTaskResult = union(enum) {
     why: []const u8,
 };
 
+/// The project's settings files, without the session's.
+fn project_settings_files(
+    coordinator: *const Coordinator,
+    arena: Allocator,
+) Allocator.Error!settings_files.Files {
+    const root = coordinator.root;
+    if (root.len == 0) return .{ .global = coordinator.global_settings };
+    return .{
+        .global = coordinator.global_settings,
+        .shared = try std.fs.path.join(arena, &.{ root, ".ymir", "settings.json" }),
+        .local = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "settings.json" }),
+    };
+}
+
+/// Whether `policy_enabled` is on for the caller's session. Settings that do not load count
+/// as on.
+fn policy_on(coordinator: *const Coordinator, arena: Allocator) Allocator.Error!bool {
+    const io = coordinator.io orelse return false;
+    var files = try coordinator.project_settings_files(arena);
+    if (coordinator.root.len > 0 and coordinator.caller.session.len > 0) {
+        files.session = paths.run_file(
+            arena,
+            .native,
+            coordinator.root,
+            .session_settings,
+            coordinator.caller.session,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    }
+    const loaded = settings_files.load(arena, io, std.Io.Dir.cwd(), files) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return true,
+        };
+    return try settings_layers.policy_enabled_of(arena, &loaded.stack) == .on;
+}
+
+/// Why the caller's chain stops the start of a child; null: it may start. For the starts that
+/// the host makes for a workflow, which no runner's policy gate sees.
+pub fn chain_spawn_refusal(
+    coordinator: *const Coordinator,
+    arena: Allocator,
+    role: run_module.Role,
+    model: []const u8,
+    worktree: bool,
+) Allocator.Error!?[]const u8 {
+    const chain = coordinator.caller.policy;
+    if (chain.len == 0) return null;
+    if (!try coordinator.policy_on(arena)) return null;
+    const policy = try policy_layers.Policy.load(arena, &.{ null, null, null, null, chain }, .{});
+    return policy_check.spawn_refusal(arena, &policy, role, model, worktree);
+}
+
 fn summarize_model(coordinator: *const Coordinator, arena: Allocator) Allocator.Error![]const u8 {
     const io = coordinator.io orelse return settings_table.SUMMARIZE_MODEL_DEFAULT;
-    const local_path = if (coordinator.root.len > 0)
-        try std.fs.path.join(arena, &.{ coordinator.root, ".ymir", "local", "settings.json" })
-    else
-        null;
-    const shared_path = if (coordinator.root.len > 0)
-        try std.fs.path.join(arena, &.{ coordinator.root, ".ymir", "settings.json" })
-    else
-        null;
-    const files: settings_files.Files = .{
-        .global = coordinator.global_settings,
-        .shared = shared_path,
-        .local = local_path,
-    };
     const loaded = settings_files.load(
         arena,
         io,
         std.Io.Dir.cwd(),
-        files,
+        try coordinator.project_settings_files(arena),
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return settings_table.SUMMARIZE_MODEL_DEFAULT,

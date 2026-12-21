@@ -3571,6 +3571,49 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             return parsed == .object and parsed.object.contains("request");
         }
 
+        /// The coordinator that starts this workflow's children.
+        fn coordinator_of(
+            self: *@This(),
+            arena: std.mem.Allocator,
+        ) std.mem.Allocator.Error!Coordinator {
+            const options = &self.scheduler.options;
+            return .{
+                .db = self.scheduler.db,
+                .planner_db = self.scheduler.db,
+                .root = options.project_root,
+                .global_settings = if (options.state_root.len > 0)
+                    try std.fs.path.join(arena, &.{ options.state_root, "settings.json" })
+                else
+                    null,
+                .io = options.io,
+                .control = .{
+                    .context = self,
+                    .request_fn = direct_request,
+                    .start_model_fn = workflow_model,
+                },
+                .clock = self.scheduler.clock,
+                .caller = .{
+                    .id = self.owner,
+                    .session = self.session,
+                    .cwd = self.cwd,
+                    .policy = self.policy,
+                    .skills = self.skills,
+                    .role = .workflow,
+                },
+                .seed = 0,
+            };
+        }
+
+        /// Why the chain stops the one agent that serves the stages of an inline workflow.
+        fn solo_refusal(
+            self: *@This(),
+            arena: std.mem.Allocator,
+            worktree: bool,
+        ) std.mem.Allocator.Error!?[]const u8 {
+            const coord = try self.coordinator_of(arena);
+            return coord.chain_spawn_refusal(arena, .subagent, self.model, worktree);
+        }
+
         fn start_child(
             raw: *anyopaque,
             arena: std.mem.Allocator,
@@ -3624,29 +3667,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     break :blk 0;
                 break :blk planner.pick_stage_step(&loaded, spec.stage_index, spec.kind);
             } else 0;
-            var coord: Coordinator = .{
-                .db = self.scheduler.db,
-                .planner_db = planner_handle orelse self.scheduler.db,
-                .backlog_project = if (ledger) |open| open.project else "",
-                .root = self.scheduler.options.project_root,
-                .io = self.scheduler.options.io,
-                .control = .{
-                    .context = self,
-                    .request_fn = direct_request,
-                    .start_model_fn = workflow_model,
-                },
-                .clock = self.scheduler.clock,
-                .caller = .{
-                    .id = self.owner,
-                    .session = self.session,
-                    .cwd = self.cwd,
-                    .policy = self.policy,
-                    .skills = self.skills,
-                    .role = .workflow,
-                    .plan = if (stage_step != 0) self.plan_id else 0,
-                },
-                .seed = 0,
-            };
+            var coord = try self.coordinator_of(arena);
+            if (planner_handle) |open| coord.planner_db = open;
+            if (ledger) |open| coord.backlog_project = open.project;
+            if (stage_step != 0) coord.caller.plan = self.plan_id;
             var effective_spec = spec;
             const from_id = std.mem.trim(u8, effective_spec.from, " \t\r\n");
             if (from_id.len > 0) {
@@ -4210,6 +4234,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 kind_name,
                 nested_task,
             );
+            const coord = try self.coordinator_of(arena);
+            if (try coord.chain_spawn_refusal(arena, .workflow, self.model, false)) |why| {
+                return .{ .refused = try arena.print("workflow.start: {s}", .{why}) };
+            }
             const wf_run: run_module.Run = .{
                 .role = .workflow,
                 .worktree = false,
@@ -4812,6 +4840,24 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     switch (outcome) {
         .stage => |st| {
             const wf = scheduler.actor.get(index);
+            if (exec_mode == .inline_background and scheduler.inline_solo_actor(owner) == null) {
+                const refusal = ctx.solo_refusal(meta_arena.allocator(), wf.worktree) catch |err| {
+                    scheduler.fail_inline_stage(index, owner, "inline stage policy failed", err);
+                    return;
+                };
+                if (refusal) |why| {
+                    scheduler.send(.{ .turn_ended = .{
+                        .run = index,
+                        .end = .{ .failed = .{ .cause = .other, .@"error" = why } },
+                    } }) catch |err| {
+                        std.log.warn(
+                            "subagents: workflow fail notice for {s} failed: {t}",
+                            .{ owner, err },
+                        );
+                    };
+                    return;
+                }
+            }
             wf.inline_stage_seq = st.step_seq;
             wf.inline_stage_verb = st.kind;
             wf.set(gpa, "inline_stage_key", st.step_key) catch |err| {

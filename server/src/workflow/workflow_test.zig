@@ -720,6 +720,94 @@ test "workflow policy: chain copies to children and start route checks apply" {
     try testing.expect(std.mem.find(u8, s.actor.get(bad_idx).@"error", "provider/id") != null);
 }
 
+/// Runs a workflow under a chain with `rule` in a project whose settings file `settings_path`
+/// turns the policy on (null: no file). Null: a child started; else the error of the workflow.
+fn chain_start_error(
+    arena: std.mem.Allocator,
+    settings_path: ?[]const u8,
+    rule: []const u8,
+    code: []const u8,
+    exec_mode: run_module.ExecMode,
+) !?[]const u8 {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (settings_path) |path| {
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(path).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "{\"policy_enabled\":\"on\"}" });
+    }
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    s.options.io = io;
+    s.options.project_root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var wf = try make_workflow("yw_0000000000000013", "sup:s1", "chain-wf", code);
+    try wf.set(testing.allocator, "policy", rule);
+    wf.exec_mode = exec_mode;
+    const index = try s.start(wf);
+    const run = s.actor.get(index);
+    if (rig.runners.spawned.items.len > 0) return null;
+    try testing.expectEqual(run_module.State.failed, run.state);
+    return try arena.dupe(u8, run.@"error");
+}
+
+test "workflow policy: a spawn rule of the chain stops a child that the host starts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const local = ".ymir/local/settings.json";
+    const session = ".ymir/local/sessions/s1/settings.json";
+    const deny_model =
+        \\{"rules":[{"deny":"spawn * model=*big*"}]}
+    ;
+    const big =
+        \\return subagent.start{task="slice A", model="p/big-1", worktree=false,
+        \\  query_skip="workflow test"}.run
+    ;
+    const small =
+        \\return subagent.start{task="slice A", model="p/small-1", worktree=false,
+        \\  query_skip="workflow test"}.run
+    ;
+    for ([_][]const u8{ local, session }) |path| {
+        const why = try chain_start_error(arena, path, deny_model, big, .subagents) orelse
+            return error.TestChildStarted;
+        try testing.expect(std.mem.find(u8, why, "deny spawn * model=*big*") != null);
+        const started = try chain_start_error(arena, path, deny_model, small, .subagents);
+        try testing.expectEqual(null, started);
+    }
+    // The policy is off by default: the chain is kept for the child but stops nothing.
+    const off = try chain_start_error(arena, null, deny_model, big, .subagents);
+    try testing.expectEqual(null, off);
+
+    const nested = try chain_start_error(
+        arena,
+        local,
+        \\{"rules":[{"ask":"spawn workflow *"}]}
+    ,
+        \\return workflow.start{name="inner", code="return subagent.start{task='x'}.run"}.run
+    ,
+        .subagents,
+    ) orelse return error.TestChildStarted;
+    try testing.expect(std.mem.find(u8, nested, "ask spawn workflow *") != null);
+
+    const inline_code =
+        \\return subagent.start{kind="code", task="x"}.out
+    ;
+    const deny_subagent =
+        \\{"rules":[{"deny":"spawn subagent *"}]}
+    ;
+    const solo = try chain_start_error(
+        arena,
+        local,
+        deny_subagent,
+        inline_code,
+        .inline_background,
+    ) orelse return error.TestChildStarted;
+    try testing.expect(std.mem.find(u8, solo, "deny spawn subagent *") != null);
+}
+
 test "workflow policy: empty workflow policy does not produce fail-closed child policy" {
     var rig = try Rig.init();
     defer rig.deinit();

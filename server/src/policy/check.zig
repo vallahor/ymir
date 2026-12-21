@@ -776,6 +776,28 @@ fn spawn_action(
     ) };
 }
 
+/// Why `policy` stops the start of a child that no tool call names, as the host starts a
+/// workflow's children itself; null: it may start. There is no user to ask, so an ask refuses.
+pub fn spawn_refusal(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    role: run_module.Role,
+    model: []const u8,
+    worktree: bool,
+) Error!?[]const u8 {
+    var found: std.ArrayList(Action) = .empty;
+    try append_spawn(arena, &found, role, model, worktree, role == .orchestrator);
+    for (found.items) |subject| {
+        const verdict = policy.decide(subject);
+        switch (verdict.decision) {
+            .allow => {},
+            .deny => return try deny_text(arena, verdict),
+            .ask => return try subagent_ask_text(arena, verdict, subject),
+        }
+    }
+    return null;
+}
+
 /// A path tool's path as the tools take it: the spaces around it trimmed, `~` the home, and
 /// `$HOME` or `$PWD` a folder of that name (only bash expands them).
 fn path_target(arena: std.mem.Allocator, policy: *const Policy, path: []const u8) Error![]const u8 {
