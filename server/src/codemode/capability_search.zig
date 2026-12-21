@@ -522,7 +522,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Move or rename files and directories via Zig stdlib under policy and sandbox.",
         .signature = "mv{\"src\", \"dst\"} | mv{args={...}, dir?, dry?, expect?}",
         .example = "local r = mv{\"src/old.zig\", \"src/new.zig\"}; text(r.text)",
-        .tags = &.{ "mv", "move", "rename", "file", "dir", "filesystem" },
+        .tags = &.{ "mv", "move", "rename", "file", "dir", "folder", "fs", "filesystem" },
         .args = &.{ "args", "dir", "dry", "expect" },
     },
     .{
@@ -531,7 +531,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Copy files or directory trees (-r/-a) via Zig stdlib under policy and sandbox.",
         .signature = "cp{\"-r\", \"src\", \"dst\"} | cp{args={...}, dir?, dry?, expect?}",
         .example = "local r = cp{\"-r\", \"src/a\", \"src/b\"}; text(r.text)",
-        .tags = &.{ "cp", "copy", "duplicate", "file", "dir", "recursive" },
+        .tags = &.{ "cp", "copy", "duplicate", "file", "dir", "folder", "fs", "recursive" },
         .args = &.{ "args", "dir", "dry", "expect" },
     },
     .{
@@ -540,7 +540,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Create directories (-p for parents) via Zig stdlib under policy and sandbox.",
         .signature = "mkdir{\"-p\", \"a/b\"} | mkdir{args={...}, dir?, dry?, expect?}",
         .example = "local r = mkdir{\"-p\", \"tmp/out\"}; text(r.text)",
-        .tags = &.{ "mkdir", "directory", "folder", "create", "parents" },
+        .tags = &.{ "mkdir", "directory", "folder", "create", "parents", "fs", "filesystem" },
         .args = &.{ "args", "dir", "dry", "expect" },
     },
     .{
@@ -549,7 +549,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Remove files or directories (-r/-f/-d) via Zig stdlib under policy and sandbox.",
         .signature = "rm{\"-rf\", \"path\"} | rm{args={...}, dir?, dry?, expect?}",
         .example = "local r = rm{\"-rf\", \"tmp/out\"}; text(r.text)",
-        .tags = &.{ "rm", "remove", "delete", "unlink", "rmdir", "file", "dir" },
+        .tags = &.{ "rm", "remove", "delete", "unlink", "rmdir", "cleanup", "fs", "file", "dir" },
         .args = &.{ "args", "dir", "dry", "expect" },
     },
     .{
@@ -617,13 +617,14 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "rules",
         .kind = .builtin,
-        .summary = "Ymir routing & guardrails: When reading/searching -> " ++
-            "use read{}/grep{}/files{}/symbols{}/db{} (not run{}); read before edit & keep minimal diff; " ++
+        .summary = "Ymir routing & guardrails: When reading/searching/moving files -> " ++
+            "use read{}/grep{}/files{}/symbols{}/db{}/mv{}/cp{}/mkdir{}/rm{} (not run{}); " ++
+            "read before edit & keep minimal diff; " ++
             "verify with check{} then tests{} before done{}; " ++
             "privacy/safety -> no secrets, real handles, or home paths.",
         .signature = "help(\"rules\")",
         .example = "text(help(\"rules\")) -- When X -> use Y: read->read{}, search->grep{}, " ++
-            "git->git{}, verify->check{}",
+            "file ops->mv{}/cp{}/mkdir{}/rm{}, git->git{}, verify->check{}",
         .tags = &.{
             "guardrails", "routing", "policy", "workflow",    "safety",
             "privacy",    "minimal", "verify", "conventions",

@@ -20,11 +20,26 @@ pub fn classify_name(name: []const u8) ?NameTarget {
     const trimmed = std.mem.trim(u8, name, " \t");
     if (trimmed.len == 0) return null;
     const root = if (std.mem.findScalar(u8, trimmed, '.')) |dot| trimmed[0..dot] else trimmed;
-    const Root = enum { http, run, procs, edit, write, git, subagent, workflow, mcp, help };
+    const Root = enum {
+        http,
+        run,
+        procs,
+        edit,
+        write,
+        mv,
+        cp,
+        mkdir,
+        rm,
+        git,
+        subagent,
+        workflow,
+        mcp,
+        help,
+    };
     return switch (std.meta.stringToEnum(Root, root) orelse return null) {
         .http => .{ .capability = .http },
         .run, .procs => .{ .capability = .shell },
-        .edit, .write => .{ .capability = .write },
+        .edit, .write, .mv, .cp, .mkdir, .rm => .{ .capability = .write },
         .git => .{ .capability = .git },
         .subagent, .workflow => .{ .capability = .subagent },
         .mcp => .{ .capability = .mcp },

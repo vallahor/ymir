@@ -5,11 +5,12 @@ const std = @import("std");
 const INTRO =
     "Understand the goal, use codemode's full query/compute power to finish in minimal turns, " ++
     "and make only minimal surgical changes.\n" ++
-    "MUST: use codemode built-ins (read{}, grep{}, files{}, symbols{}, db{}, edit{}, " ++
-    "git{}, http{}, stat{}, disk_free{}) and Lua 5.4 for data transforms, parsing, and timing " ++
-    "(run{}.ms) instead of shelling out. run{} is ONLY for builds, tests, and project scripts: " ++
-    "never wrap reads, searches, listings, git, or HTTP in it (no sh -c, cat, ls, find, grep, " ++
-    "rg, sed, curl, jq, sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\n" ++
+    "MUST: use codemode built-ins (read{}, grep{}, files{}, symbols{}, db{}, edit{}, write{}, " ++
+    "mv{}, cp{}, mkdir{}, rm{}, git{}, http{}, stat{}, disk_free{}) and Lua 5.4 for data " ++
+    "transforms, parsing, and timing (run{}.ms) instead of shelling out. run{} is ONLY for " ++
+    "builds, tests, and project scripts: never wrap reads, searches, listings, file ops, git, " ++
+    "or HTTP in it (no sh -c, cat, ls, find, grep, rg, sed, mv, cp, mkdir, rm, curl, jq, " ++
+    "sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\n" ++
     "Load cold topic/DB cards via help{load=\"...\"} or help{db=\"...\"} in the 1st call.\n\n" ++
     "Guardrails:\n" ++
     "- Discover unknown repo paths, DB schemas, tool flags, or workflow names before using " ++

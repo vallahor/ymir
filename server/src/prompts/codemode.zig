@@ -593,6 +593,8 @@ pub const DIRECT_PATTERNS_EDIT =
     RECIPE_QUERY ++
     "- Edit/insert (fresh lines/\"N#tag\" from read/symbols/grep; insert via line+before|after): " ++
     "edit{path=p, edits={{line=\"a#tag\", replace=[=e[...]=e]}, {lines={\"b#tag\",\"c#tag\"}, replace=[=e[...]=e]}, {line=\"d#tag\", after=[=e[...]=e]}}}\n" ++
+    "- Filesystem ops (cross-platform, no shell): " ++
+    "mkdir{\"-p\",\"a/b\"}; mv{\"old\",\"a/b/new\"}; cp{\"-r\",\"src\",\"dst\"}; rm{\"-rf\",\"tmp\"}\n" ++
     DIRECT_SHAPE;
 
 /// The recipes of a read-only role.
@@ -613,10 +615,11 @@ pub const DIRECT_CORE_EDIT =
     "- edit: positional OR bulk (never mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written}:\n" ++
     "  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, " ++
     "edits?, seen?, force?, dry?} (replace=\"\" deletes; \"\\n\" blank line; seen=true uses plain int lines).\n" ++
-    "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags) | " ++
+    "  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures; inline flags).\n" ++
     "- write{path, content} -> string receipt (not table); write{path, append=\"text\"}.\n" ++
-    "- mv{\"a\",\"b\"} | cp{\"-r\",\"a\",\"b\"} | mkdir{\"-p\",\"a/b\"} | rm{\"-rf\",\"a\"} " ++
-    "(argv or args={...}, dir?, dry?, expect?) -> {ok,op,paths,count,dry,text,error?} (stdlib under sandbox/policy).\n" ++
+    "- Filesystem ops (no shell; Zig stdlib under sandbox/policy; help{load=\"fs\"}): " ++
+    "mv{\"a\",\"b\"} | cp{\"-r\",\"a\",\"b\"} | mkdir{\"-p\",\"a/b\"} | rm{\"-rf\",\"a\"} " ++
+    "(argv or args={...}, dir?, dry?, expect?) -> {ok,op,paths,count,dry,text,error?}.\n" ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr} " ++
     "(argv list; opts: dir, expect=\"any\"; string ops on .stdout; reports: help{load=\"git\"}).\n" ++
     RUN_LINE ++
@@ -636,10 +639,11 @@ pub const DIRECT_CORE_RO =
 pub const DIRECT_JIT =
     "\n" ++
     "More: stat{path}, disk_free{path?}, db{from=\"procs\"} (details: signature(\"name\")).\n" ++
-    "On-demand help{} -> string: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | " ++
+    "On-demand help{} -> string: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | " ++
+    "help{load=\"fs\"} | help{load=\"http\"} | " ++
     "help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\"). " ++
     "Topics: db, db_session, db_project, db_planner, db_ymir, data, regex, expect, plan, waits, " ++
-    "git, lessons, workflow, http.";
+    "git, fs, lessons, workflow, http.";
 pub const DIRECT_DELEGATE_MAIN =
     "\n" ++
     "Delegation (via workflows; start returns .run immediately; child end = mail):\n" ++

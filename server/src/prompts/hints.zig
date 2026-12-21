@@ -127,7 +127,8 @@ pub const codemode = struct {
         .outcome_stop = "an unchecked call failed under expect=\"ok\" (default): inspect " ++
             "r.ok/r.exit/r.state/r.tail or pass expect=\"any\" when a non-zero exit is " ++
             "handled by the script.",
-        .no_io_os_require = "io, os and require do not exist: use read{}, write{} or run{}.",
+        .no_io_os_require = "io, os and require do not exist: use read{}, write{}, " ++
+            "mv{}, cp{}, mkdir{}, rm{} or run{}.",
         .read_structured_default = "read{} returns a structured table " ++
             "{path, first, last, total, lines, text} (or {items} for symbol/outline/region); " ++
             "use r.text or text(r) for text output, and r.lines (list of strings, not " ++
@@ -216,13 +217,17 @@ pub const codemode = struct {
     });
 
     /// Global function hint families for other-language names.
-    pub const OtherGlobalHint = enum { append, len, join, split };
+    pub const OtherGlobalHint = enum { append, len, join, split, move, copy, delete, mkdir_p };
 
     pub const OTHER_GLOBAL_HINT = std.enums.EnumArray(OtherGlobalHint, []const u8).init(.{
         .append = "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
         .len = "Lua has no len: #t gives the length of a list or a string.",
         .join = "Lua has no join: table.concat(list, sep).",
         .split = SPLIT_HINT,
+        .move = "Use mv{\"src\", \"dst\"} (or mv{args={...}, dir?, dry?}); help{load=\"fs\"}.",
+        .copy = "Use cp{\"-r\", \"src\", \"dst\"} (or cp{args={...}, dir?, dry?}); help{load=\"fs\"}.",
+        .delete = "Use rm{\"-rf\", \"path\"} (or rm{\"-d\", \"dir\"} for empty dirs); help{load=\"fs\"}.",
+        .mkdir_p = "Use mkdir{\"-p\", \"a/b\"} (or mkdir{args={...}, dir?, dry?}); help{load=\"fs\"}.",
     });
     pub const OPEN_BRACKET_FMT =
         "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++

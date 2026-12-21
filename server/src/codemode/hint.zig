@@ -664,7 +664,22 @@ const StringFunction = enum {
 };
 
 /// Global functions of other languages.
-const OtherGlobal = enum { append, push, len, join, split };
+const OtherGlobal = enum {
+    append,
+    push,
+    len,
+    join,
+    split,
+    move,
+    rename,
+    copy,
+    delete,
+    del,
+    unlink,
+    rmdir,
+    makedirs,
+    mkdirp,
+};
 
 /// A called global that is nil: a tool called without `tools.`, a function of another language,
 /// or the closest helpers and tools.
@@ -689,6 +704,10 @@ fn unknown_global_hint(
         .len => prompts.OTHER_GLOBAL_HINT.get(.len),
         .join => prompts.OTHER_GLOBAL_HINT.get(.join),
         .split => prompts.OTHER_GLOBAL_HINT.get(.split),
+        .move, .rename => prompts.OTHER_GLOBAL_HINT.get(.move),
+        .copy => prompts.OTHER_GLOBAL_HINT.get(.copy),
+        .delete, .del, .unlink, .rmdir => prompts.OTHER_GLOBAL_HINT.get(.delete),
+        .makedirs, .mkdirp => prompts.OTHER_GLOBAL_HINT.get(.mkdir_p),
     };
     var near: std.ArrayList(u8) = .empty;
     var count: u32 = 0;
@@ -1769,7 +1788,8 @@ test "codemode hint: the facts line of bash text read as a path" {
 }
 
 test "codemode hint: io, os and require" {
-    const want = "io, os and require do not exist: use read{}, write{} or run{}.";
+    const want = "io, os and require do not exist: use read{}, write{}, " ++
+        "mv{}, cp{}, mkdir{}, rm{} or run{}.";
     inline for (.{ "io", "os", "require" }) |name| {
         try expect_hint("", "attempt to index a nil value (global '" ++ name ++ "')", &.{}, want);
     }

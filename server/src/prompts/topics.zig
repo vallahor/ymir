@@ -21,6 +21,7 @@ pub const Topic = enum(u8) {
     subagent,
     plan,
     git,
+    fs,
     expect,
     lessons,
     data,
@@ -49,6 +50,7 @@ pub const Topic = enum(u8) {
             .data,
             .regex,
             .waits,
+            .fs,
             => null,
         };
     }
@@ -127,6 +129,20 @@ const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "plans", .plan },
     .{ "checklist", .plan },
     .{ "git", .git },
+    .{ "fs", .fs },
+    .{ "filesystem", .fs },
+    .{ "file_ops", .fs },
+    .{ "mv", .fs },
+    .{ "cp", .fs },
+    .{ "mkdir", .fs },
+    .{ "rm", .fs },
+    .{ "rmdir", .fs },
+    .{ "move", .fs },
+    .{ "copy", .fs },
+    .{ "delete", .fs },
+    .{ "rename", .fs },
+    .{ "stat", .fs },
+    .{ "disk_free", .fs },
     .{ "expect", .expect },
     .{ "errors", .expect },
     .{ "lessons", .lessons },
@@ -833,6 +849,38 @@ pub fn card(topic: Topic) Card {
             \\    end)
             \\    return { name = d.name, vals = vals }
             \\  end)
+            ,
+        },
+        .fs => .{
+            .topic = .fs,
+            .title = "Filesystem ops & metadata (mv{}, cp{}, mkdir{}, rm{}, stat{}, disk_free{})",
+            .summary = "Cross-platform Zig stdlib file/dir move, copy, mkdir, remove, stat, " ++
+                "and disk space under policy/sandbox (no shell).",
+            .body =
+            \\Signatures (git-style argv or args={...}; opts: dir?, dry?, expect?="ok"|"any"|"fail"):
+            \\  mv{"src", "dst"} | mv{args={"-f"|"-n"|"-v"|"-T", "src...", "dst"}, dir?, dry?, expect?}
+            \\  cp{"-r", "src", "dst"} | cp{args={"-r"|"-a"|"-n"|"-f"|"-P"|"-v"|"-T", "src...", "dst"}, ...}
+            \\  mkdir{"-p", "a/b"} | mkdir{args={"-p"|"-v", "dir..."}, dir?, dry?, expect?}
+            \\  rm{"-rf", "path"} | rm{args={"-r"|"-f"|"-d"|"-v", "path..."}, dir?, dry?, expect?}
+            \\  stat{path} -> {path, exists, kind?="file"|"dir"|"symlink"|"other", size?, mtime?, text}
+            \\  disk_free{path?} -> {path, free_bytes, total_bytes, text}
+            \\Return shape (mv/cp/mkdir/rm):
+            \\  {ok:bool, op:"mv"|"cp"|"mkdir"|"rm", paths:string[], count:int, dry:bool, text:string, error?:string}
+            \\Flags & behavior:
+            \\  - Combined short flags work (-rf, -rp, -nv); use "--" before paths starting with "-".
+            \\  - Cross-platform (Linux/macOS/Windows) via Zig stdlib; never spawns a shell.
+            \\  - Every source, destination, and recursive descendant is checked against sandbox and
+            \\    PolicyGate (.env*, .git/, @secrets, @ymir_state stay locked).
+            \\  - dry=true previews actions without touching disk; expect="any" returns {ok=false, error=...}
+            \\    instead of stopping the script.
+            \\  - Symlinks are removed without dereferencing; rm{"-d", "dir"} removes empty directories.
+            \\  - For tracked git renames staged immediately in the git index, git{"mv", a, b} also works.
+            \\Recipes:
+            \\  mkdir{"-p", "server/src/new_pkg"}
+            \\  mv{"server/src/old.zig", "server/src/new_pkg/new.zig"}
+            \\  cp{"-r", "fixtures/base", "fixtures/case2"}
+            \\  local preview = rm{args={"-rf", "tmp/out"}, dry=true}
+            \\  return { preview = preview.text, free = disk_free{}.free_bytes }
             ,
         },
     };

@@ -4,7 +4,7 @@ description: >-
   Style guide for codemode scripts: parallel batched reads, composable grep{}/files{}/symbols{}/db{} piped via qid,
   whole definitions by symbol name, chained data helpers (:filter/:map/:count_by/:pick) with zero
   manual loops, try(expr) for independent fallible ops, positional line/#tag edits with check{} in
-  the same call, return {k=v} sections, and no shell for reads, git, or waits.
+  the same call, native mv{}/cp{}/mkdir{}/rm{} for filesystem ops, return {k=v} sections, and no shell for reads, file ops, git, or waits.
 ---
 
 # Codemode style
@@ -449,7 +449,7 @@ return {
 ```
 
 ### CM19. Move, copy, create, or remove files/dirs and update AST imports
-- Any file or directory move/copy/mkdir/rm: use native cross-platform `mv{"a", "b"}`, `cp{"-r", "a", "b"}`, `mkdir{"-p", "a/b"}`, `rm{"-rf", "a"}` (git-style argv or `{args={...}, dir?, dry?, expect?}`, executed via Zig stdlib under Ymir's sandbox/policy). For tracked git renames that must stage in git index immediately, `git{"mv", old_path, new_path}` also works.
+- Any file or directory move/copy/mkdir/rm: use native cross-platform `mv{"a", "b"}`, `cp{"-r", "a", "b"}`, `mkdir{"-p", "a/b"}`, `rm{"-rf", "a"}` (git-style argv or `{args={...}, dir?, dry?, expect?}`, executed via Zig stdlib under Ymir's sandbox/policy; full card: `help{load="fs"}`). For tracked git renames that must stage in git index immediately, `git{"mv", old_path, new_path}` also works.
 
 ```lua
 mkdir{"-p", "server/src/new_dir"}
