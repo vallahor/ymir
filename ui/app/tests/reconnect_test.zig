@@ -613,7 +613,7 @@ fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
     try testing.expectEqualStrings(text, s.app.timeline.row(0).body);
 }
 
-test "reconnect receiver: a late prompt reply leaves the draft and does not send it twice" {
+test "reconnect receiver: a late prompt reply confirms the message and the queue works again" {
     const prev_log = quiet_warnings();
     defer testing.log_level = prev_log;
     var s: Screen = undefined;
@@ -633,32 +633,140 @@ test "reconnect receiver: a late prompt reply leaves the draft and does not send
     try testing.expectEqual(late + 1, s.client.next_id);
     try io.sleep(.fromMilliseconds(65), .awake);
     _ = try link.drain_async(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    try testing.expectEqualStrings("turn/start failed: Timeout", s.app.composer.notice());
-    s.reset();
-    try write_reply(s.peer.?, late, "{\"item\":\"prompt\",\"seq\":8,\"queued\":false}");
-    _ = try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    s.reset();
-    try s.frames(titles);
-    try s.expect_draft(draft_bytes);
-    try s.view.press_key(.enter, .{});
-    try s.frames(titles);
+    // The prompt stays in the timeline and waits: no reply is not a failure of the send.
+    try testing.expectEqualStrings(link.HOST_SILENT, s.app.composer.notice());
+    try testing.expect(s.app.has_pending_turn_start("root"));
+    const prompt = s.app.timeline.row_count() - 1;
+    try testing.expect(std.mem.startsWith(u8, s.app.timeline.row(prompt).body, DRAFT));
+    // A second prompt goes to the local queue, not to the host.
+    s.app.composer.set_text("next prompt");
+    s.app.ask(.{ .submit = .queue });
     try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    s.reset();
     try testing.expectEqual(late + 1, s.client.next_id);
-    // A late turn event must not turn another Enter into a duplicate local follow-up.
-    try send_event(s.peer.?,
-        \\{"session":"root","seq":8,"type":"turn.started",
-        \\ "data":{"id":"turn","status":"running"}}
-    );
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    try testing.expectEqual(1, q.count);
+    // The host answers after the deadline: the same request ends, once.
+    s.client.config.timeout_ms = 2000;
+    try write_reply(s.peer.?, late, "{\"item\":\"prompt\",\"seq\":8,\"queued\":false}");
     try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
-    try s.view.press_key(.enter, .{});
-    try s.frames(titles);
+    s.reset();
+    try testing.expectEqualStrings("", s.app.composer.notice());
+    try testing.expect(!s.app.has_pending_turn_start("root"));
+    try testing.expectEqualStrings("prompt", s.app.timeline.row(prompt).id);
+    try testing.expectEqual(.none, q.hold.kind);
+    // The queue works without a restart.
+    const next = s.client.next_id;
+    try s.reply(0, "{\"item\":\"second\",\"seq\":9,\"queued\":false}");
+    s.app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
     try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    try testing.expectEqual(0, s.app.local_queue().?.count);
-    try s.expect_draft(draft_bytes);
-    try s.view.click_tag(s.ctx, "queue_review");
-    try s.frames(titles);
-    try testing.expectEqual(.none, s.app.local_queue().?.hold.kind);
-    try s.expect_draft(draft_bytes);
+    try testing.expectEqual(next + 1, s.client.next_id);
+    try testing.expectEqual(0, q.count);
+    try testing.expectEqual(.none, q.hold.kind);
+}
+
+test "reconnect receiver: the user leaves the wait for a prompt and the text is not sent again" {
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
+    const arena = s.arena.allocator();
+    const draft_bytes = try s.draft();
+    defer gpa.free(draft_bytes);
+    s.client.config.timeout_ms = 50;
+    const late = s.client.next_id;
+    try s.view.press_key(.enter, .{});
+    _ = try s.view.settle(s.ctx, &s.app);
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expect(s.ctx.find_tag("prompt_leave_wait") == null);
+    const request = (s.app.local_queue() orelse return error.MissingQueue).hold.request;
+    try io.sleep(.fromMilliseconds(65), .awake);
+    _ = try link.drain_async(&s.app, &s.client, arena, PROJECT);
+    s.client.config.timeout_ms = 2000;
+    _ = try s.view.settle(s.ctx, &s.app);
+    // The host is silent for this prompt only: the user stops the wait.
+    try s.view.click_tag(s.ctx, "prompt_leave_wait");
+    _ = try s.view.settle(s.ctx, &s.app);
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expect(!s.app.has_pending_turn_start("root"));
+    try testing.expectEqualStrings(draft_bytes, s.app.composer.text());
+    // One request went: the read of the history. A send before its reply sends no prompt.
+    try testing.expectEqual(late + 2, s.client.next_id);
+    s.app.ask(.{ .submit = .steer });
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expectEqual(late + 2, s.client.next_id);
+    try testing.expectEqualStrings(draft_bytes, s.app.composer.text());
+    try testing.expectEqualStrings(link.HISTORY_CHECK, s.app.composer.notice());
+    // The history arrives: the user sees it and can send.
+    try write_reply(s.peer.?, late + 1, "{\"last_seq\":8,\"snapshot\":{\"snapshot_seq\":8," ++
+        "\"session\":{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":8},\"items\":[]}}");
+    try settle_open_in(&s.app, &s.client, arena, PROJECT);
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    try testing.expect(!q.needs_snapshot);
+    try testing.expectEqualStrings(draft_bytes, s.app.composer.text());
+    try testing.expect(!s.app.has_pending_turn_start("root"));
+    s.app.ask(.{ .submit = .steer });
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expect(s.app.has_pending_turn_start("root"));
+    // The host can still accept the first send: the same prompt keeps its request id.
+    try testing.expectEqualStrings(&request, &q.hold.request);
+    // The history shows the prompt: the same text is then a second prompt.
+    s.app.pending_turn_start.?.late = true;
+    _ = try s.view.settle(s.ctx, &s.app);
+    try s.view.click_tag(s.ctx, "prompt_leave_wait");
+    _ = try s.view.settle(s.ctx, &s.app);
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try write_reply(s.peer.?, s.client.next_id - 1, "{\"last_seq\":8,\"snapshot\":" ++
+        "{\"snapshot_seq\":8,\"session\":" ++
+        "{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":8},\"items\":[]}}");
+    try settle_open_in(&s.app, &s.client, arena, PROJECT);
+    try s.app.timeline.set_pending_user(arena, DRAFT ++ " [Image #1]", &.{});
+    try s.app.timeline.confirm_pending_user("accepted");
+    s.app.ask(.{ .submit = .steer });
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expect(s.app.has_pending_turn_start("root"));
+    try testing.expect(!std.mem.eql(u8, &request, &q.hold.request));
+}
+
+test "reconnect receiver: a small window keeps the control that leaves a late prompt" {
+    const View = titan.testing.Testing;
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
+    const arena = s.arena.allocator();
+    try s.app.timeline.set_pending_user(arena, "a late prompt", &.{});
+    s.app.composer.set_text("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12");
+    s.app.composer.set_notice(.failure, link.HOST_SILENT, .{});
+    s.app.pending_turn_start = .{
+        .session = .of("root"),
+        .mode = .queue,
+        .from_composer = true,
+        .late = true,
+    };
+    for ([_]View{
+        .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1)),
+        .init(gpa, .pixels(.{ .width = 1400, .height = 320 }, 1)),
+        .init(gpa, .pixels(.{ .width = 900, .height = 200 }, 1)),
+        .init(gpa, .cells(100, 30)),
+        .init(gpa, .cells(100, 10)),
+        .init(gpa, .cells(60, 6)),
+    }) |view| {
+        s.view.deinit();
+        s.view = view;
+        _ = try s.view.settle(s.ctx, &s.app);
+        const id = s.ctx.find_tag("prompt_leave_wait") orelse return error.NoControl;
+        const box = s.ctx.box_of(id) orelse return error.NoBox;
+        const size = s.view.frame_metrics.size;
+        try testing.expect(box.y >= 0 and box.y + box.height <= size.height);
+        s.app.intent = .none;
+        try s.view.click_tag(s.ctx, "prompt_leave_wait");
+        _ = try s.view.settle(s.ctx, &s.app);
+        try testing.expect(s.app.intent != .none);
+    }
+    s.app.intent = .none;
 }
 
 // no reference test: git grep -Ei 'test.*(host.loss|cold.connect)' a0301b53d -- src/gui

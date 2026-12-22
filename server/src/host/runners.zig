@@ -303,6 +303,7 @@ pub fn submit_launches(h: *Host) void {
                 .run = Launch.run,
                 .context = job,
                 .token = host.token(.runner_launch, slot, entry.gen, 0),
+                .class = .launch,
             }) catch {
                 finish_launch(h, slot);
                 continue;
@@ -850,7 +851,7 @@ fn write_tail(h: *Host, w: *std.Io.Writer, level: host.Level) std.Io.Writer.Erro
 
 /// Forwards a client request to the runner under a host id: its params as they came without a
 /// client's author and level, then the host's. A mutation with a client_request_id already
-/// answered gets that answer again.
+/// answered gets that answer again; one whose first request has no answer yet is a conflict.
 pub fn forward(
     h: *Host,
     ref: Ref,
@@ -870,6 +871,13 @@ pub fn forward(
             host.reply_raw(h, ref, id, .result, first);
             return;
         }
+        var calls = h.calls.valueIterator();
+        while (calls.next()) |call| if (std.mem.eql(u8, call.retry, retry)) {
+            h.gpa.free(retry);
+            const message = "the first request with this client_request_id has no answer yet";
+            host.reply_error(h, ref, id, .conflict, message);
+            return;
+        };
     }
     if (h.calls.count() >= host.CALLS_MAX) {
         h.gpa.free(retry);

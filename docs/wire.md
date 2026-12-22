@@ -98,7 +98,8 @@ ones too (a local drive client is the session's user). A method under the client
 `unsupported` with `data.capability` set to the method. A runner method that the fake agent does not serve
 (`command/*`, `context/compact` and the runner's `x-ymir/*` methods) also gets
 `unsupported`. A name that is not in the table gets `method_not_found`. Mutating methods take an optional
-`client_request_id` and reply with the `seq` of their event.
+`client_request_id` and reply with the `seq` of their event. A repeated id gets the first result again, or
+`conflict` while the first request has no answer.
 
 Every method that names a session takes `session`. A client may add `root` (an absolute folder) or `project` (a
 project id) so that the host finds the session's project; a new `root` is registered on first use and appears in

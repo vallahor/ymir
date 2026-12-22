@@ -81,6 +81,8 @@ slot_lookup_opens: u32 = 0,
 trees_arena: std.heap.ArenaAllocator,
 /// Wall time of the last planner.db check for tree limits (`PLAN_CHECK_MS`).
 plans_at_ms: i64 = 0,
+/// How long the connection waits for a held project.db lock, except in the writes of a tick.
+busy_ms: u31 = store.BUSY_TIMEOUT_MS,
 /// Active yielded inline stages keyed by workflow run id. Owned by `gpa`.
 inline_stages: std.ArrayList(ActiveInlineStage) = .empty,
 /// Solo actor bindings for `inline_background` workflows. Owned by `gpa`.
@@ -357,6 +359,9 @@ pub const CancelGuard = struct {
 /// A running run's row is written at most this often (ms) while its state stays running:
 /// its usage waits, a change of state does not.
 pub const SAVE_EVERY_MS: i64 = 2_000;
+/// How long (ms) the periodic row writes wait for the lock of project.db. The host loop runs
+/// them and serves each client, and the next tick writes the rows again.
+const TICK_BUSY_MS: u31 = 50;
 
 /// The most bytes the usage arena keeps between two usage events.
 const USAGE_ARENA_KEPT_BYTES_MAX = 1 << 20;
@@ -941,8 +946,12 @@ const SaveScope = enum { due, all };
 
 /// Writes again each run whose last row write or answer write failed, and each running run
 /// whose change waits for its save interval (`scope`). A write that fails again keeps the
-/// mark and the answer (and logs nothing more): the next tick tries again.
+/// mark and the answer (and logs nothing more): the next tick tries again. A tick stops at a
+/// held lock: each later row would wait for the same lock while no client gets a reply.
 fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) void {
+    // The last save of a closing host waits the full time for each row: no later tick comes.
+    if (scope == .due) scheduler.busy_wait_set(TICK_BUSY_MS);
+    defer if (scope == .due) scheduler.busy_wait_set(scheduler.busy_ms);
     const now_ms = scheduler.clock.wall_ms();
     for (0..scheduler.actor.entries.items.len) |i| {
         const entry = &scheduler.actor.entries.items[i];
@@ -951,8 +960,16 @@ fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) void {
             .all => true,
         };
         if (!entry.unsaved and entry.answer_unsaved == null and !waits) continue;
-        scheduler.persist(@intCast(i)) catch continue;
+        scheduler.persist(@intCast(i)) catch |err| switch (err) {
+            error.Busy => if (scope == .due) return,
+            else => {},
+        };
     }
+}
+
+fn busy_wait_set(scheduler: *Scheduler, timeout_ms: u31) void {
+    scheduler.db.busy_timeout(timeout_ms) catch |err|
+        std.log.warn("subagents: the busy timeout of project.db was not set: {t}", .{err});
 }
 
 /// Whether a row write of `entry` waits: the run was running at its last write and is
@@ -1392,8 +1409,10 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
     switch (effect) {
         .persist => |index| {
             const entry = &scheduler.actor.entries.items[index];
-            if (save_now != index and save_waits(entry, scheduler.clock.wall_ms())) {
-                // A tick writes it when the interval passes; a change of state writes it now.
+            const same_state = entry.saved == .running and entry.run.state == .running;
+            if (save_now != index and same_state and entry.answer_unsaved == null) {
+                // A tick writes it when the interval passes; a change of state writes it now. An
+                // event never waits here for a held lock: the host loop serves each client.
                 entry.dirty = true;
                 if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
                 return;

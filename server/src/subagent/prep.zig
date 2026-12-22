@@ -86,7 +86,9 @@ pub const Executor = struct {
 
     fn pool_submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
         const pool: *Pool = @ptrCast(@alignCast(context));
-        return pool.submit(job);
+        var background = job;
+        background.class = .background;
+        return pool.submit(background);
     }
 };
 

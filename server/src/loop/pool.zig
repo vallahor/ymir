@@ -24,12 +24,12 @@ joined: std.Io.Event = .unset,
 
 mutex: std.Io.Mutex = .init,
 stopping: bool = false,
-/// The tasks that run.
+/// The tasks that run, and how many of them run a background job.
 running: u32 = 0,
-/// Ring of queued jobs.
-jobs: []Job,
-jobs_head: u32 = 0,
+background_running: u32 = 0,
+/// Queued jobs of all classes, and one ring for each class.
 jobs_count: u32 = 0,
+queues: [CLASS_COUNT]Queue,
 /// Ring of finished tokens.
 done: []Token,
 done_head: u32 = 0,
@@ -38,6 +38,39 @@ in_flight: u32 = 0,
 
 pub const THREADS_MAX = 64;
 
+/// What can wait for what. A slow job must not hold the threads that a request needs.
+pub const Class = enum {
+    /// Starts a session runner: each request of that session waits for it. The host submits
+    /// one at a time, and one task more than `threads` serves it, so it does not wait here.
+    launch,
+    /// A client waits for the reply.
+    request,
+    /// Git, a copy or the delete of a tree: can take minutes. At most half of the threads.
+    background,
+};
+const CLASS_COUNT = @typeInfo(Class).@"enum".field_names.len;
+
+const Queue = struct {
+    jobs: []Job,
+    head: u32 = 0,
+    count: u32 = 0,
+
+    fn push(queue: *Queue, job: Job) void {
+        const capacity: u32 = @intCast(queue.jobs.len);
+        assert(queue.count < capacity);
+        queue.jobs[(queue.head + queue.count) % capacity] = job;
+        queue.count += 1;
+    }
+
+    fn pop(queue: *Queue) ?Job {
+        if (queue.count == 0) return null;
+        const job = queue.jobs[queue.head];
+        queue.head = (queue.head + 1) % @as(u32, @intCast(queue.jobs.len));
+        queue.count -= 1;
+        return job;
+    }
+};
+
 pub const Job = struct {
     /// Runs in a pool task, on another thread. `context` belongs to the submitter until `token`
     /// comes back
@@ -45,6 +78,7 @@ pub const Job = struct {
     run: *const fn (context: *anyopaque) void,
     context: *anyopaque,
     token: Token,
+    class: Class = .request,
 };
 
 pub const Options = struct {
@@ -65,18 +99,22 @@ pub fn init(
 ) error{ OutOfMemory, WrongThread, TooManySignals }!Pool {
     assert(options.threads > 0 and options.threads <= THREADS_MAX);
     assert(options.jobs_max > 0);
-    const jobs = try gpa.alloc(Job, options.jobs_max);
+    const jobs = try gpa.alloc(Job, @as(usize, options.jobs_max) * CLASS_COUNT);
     errdefer gpa.free(jobs);
     const done = try gpa.alloc(Token, options.jobs_max);
     errdefer gpa.free(done);
     const signal_id = try loop.signal_register(token);
+    var queues: [CLASS_COUNT]Queue = undefined;
+    for (&queues, 0..) |*queue, index| {
+        queue.* = .{ .jobs = jobs[index * options.jobs_max ..][0..options.jobs_max] };
+    }
     return .{
         .gpa = gpa,
         .io = io,
         .loop = loop,
         .signal_id = signal_id,
         .tasks_max = options.threads,
-        .jobs = jobs,
+        .queues = queues,
         .done = done,
     };
 }
@@ -126,29 +164,29 @@ pub fn stop(self: *Pool) void {
 pub fn deinit(self: *Pool) void {
     self.stop();
     self.loop.signal_unregister(self.signal_id) catch unreachable;
-    self.gpa.free(self.jobs);
+    self.gpa.free(self.queues[0].jobs.ptr[0 .. self.done.len * CLASS_COUNT]);
     self.gpa.free(self.done);
     self.* = undefined;
 }
 
-/// Runs on the loop thread. A new task takes the job while fewer than `tasks_max` run;
-/// else the job waits in the queue for a running task.
+/// Runs on the loop thread. A new task takes the job while its class has room (`has_room`);
+/// else the job waits in the queue of its class for a running task.
 pub fn submit(self: *Pool, job: Job) error{ QueueFull, Stopping }!void {
     {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) return error.Stopping;
-        if (self.in_flight >= self.jobs.len) return error.QueueFull;
+        if (self.in_flight >= self.done.len) return error.QueueFull;
         self.in_flight += 1;
-        if (self.running >= self.tasks_max) return self.enqueue(job);
-        self.running += 1;
+        if (!self.has_room(job.class)) return self.enqueue(job);
+        self.count_start(job.class);
     }
     // Outside the lock: the start can take a thread. `concurrent`, never `async`: the
     // loop thread must not run the job.
     self.group.concurrent(self.io, run_tasks, .{ self, job }) catch {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.running -= 1;
+        self.count_end(job.class);
         // A running task takes the queue before it ends; with none, the job cannot run.
         if (self.running > 0) return self.enqueue(job);
         self.in_flight -= 1;
@@ -158,10 +196,39 @@ pub fn submit(self: *Pool, job: Job) error{ QueueFull, Stopping }!void {
 
 /// Under the mutex; `in_flight` already counts the job, so the ring has room.
 fn enqueue(self: *Pool, job: Job) void {
-    const capacity: u32 = @intCast(self.jobs.len);
-    assert(self.jobs_count < capacity);
-    self.jobs[(self.jobs_head + self.jobs_count) % capacity] = job;
+    self.queues[@backingInt(job.class)].push(job);
     self.jobs_count += 1;
+}
+
+/// Under the mutex: true when one more job of `class` can start now.
+fn has_room(self: *const Pool, class: Class) bool {
+    return switch (class) {
+        .launch => self.running < self.tasks_max + 1,
+        .request => self.running < self.tasks_max,
+        .background => self.running < self.tasks_max and
+            self.background_running < @max(1, self.tasks_max / 2),
+    };
+}
+
+fn count_start(self: *Pool, class: Class) void {
+    self.running += 1;
+    if (class == .background) self.background_running += 1;
+}
+
+fn count_end(self: *Pool, class: Class) void {
+    self.running -= 1;
+    if (class == .background) self.background_running -= 1;
+}
+
+/// Under the mutex: the next queued job whose class has room, in the order of `Class`.
+fn next_job(self: *Pool) ?Job {
+    for (std.enums.values(Class)) |class| {
+        if (!self.has_room(class)) continue;
+        const job = self.queues[@backingInt(class)].pop() orelse continue;
+        self.jobs_count -= 1;
+        return job;
+    }
+    return null;
 }
 
 /// Moves finished tokens into `out` and returns them; call it after the pool's signal.
@@ -181,10 +248,11 @@ pub fn take_done(self: *Pool, out: []Token) []Token {
     return out[0..count];
 }
 
-/// One task: runs `first`, then the queued jobs, and ends when the queue is empty. The
+/// One task: runs `first`, then the queued jobs that have room, and ends when there is none.
+/// A background job that stays queued has a running task of its class, which takes it. The
 /// jobs in flight bound the passes.
 fn run_tasks(self: *Pool, first: Job) void {
-    const capacity: u32 = @intCast(self.jobs.len);
+    const capacity: u32 = @intCast(self.done.len);
     var job = first;
     // New submissions can extend this drain until the queue is next empty.
     while (true) {
@@ -195,17 +263,12 @@ fn run_tasks(self: *Pool, first: Job) void {
         assert(self.done_count < capacity);
         self.done[(self.done_head + self.done_count) % capacity] = job.token;
         self.done_count += 1;
-        const more = self.jobs_count > 0;
-        if (more) {
-            job = self.jobs[self.jobs_head];
-            self.jobs_head = (self.jobs_head + 1) % capacity;
-            self.jobs_count -= 1;
-        } else {
-            self.running -= 1;
-        }
+        self.count_end(job.class);
+        const next = self.next_job();
+        if (next) |queued| self.count_start(queued.class);
         self.mutex.unlock(self.io);
         self.loop.signal(self.signal_id);
-        if (!more) return;
+        job = next orelse return;
     }
 }
 
@@ -281,6 +344,40 @@ test "loop pool: a stop timeout keeps the context of a job that still runs" {
     gate.release.set(testing.io);
     try pool.stop_timeout(seconds(2));
     try testing.expectEqualSlices(Token, &.{9}, pool.take_done(&tokens));
+}
+
+test "loop pool: slow background jobs leave a thread for a request and a launch" {
+    var system: SystemClock = .init(testing.io);
+    var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
+    defer loop.deinit();
+    var pool = try Pool.init(testing.allocator, testing.io, &loop, 100, .{});
+    defer pool.deinit();
+    var slow: [4]Gate = @splat(.{});
+    for (&slow, 0..) |*gate, i| {
+        const token: Token = i;
+        try pool.submit(.{
+            .run = Gate.wait,
+            .context = gate,
+            .token = token,
+            .class = .background,
+        });
+    }
+    defer for (&slow) |*gate| gate.release.set(testing.io);
+    var requests: [2]Gate = @splat(.{});
+    defer for (&requests) |*gate| gate.release.set(testing.io);
+    for (&requests) |*gate| {
+        try pool.submit(.{ .run = Gate.wait, .context = gate, .token = 10 });
+        try gate.started.waitTimeout(testing.io, seconds(2));
+    }
+    var launch: Gate = .{};
+    defer launch.release.set(testing.io);
+    try pool.submit(.{ .run = Gate.wait, .context = &launch, .token = 20, .class = .launch });
+    try launch.started.waitTimeout(testing.io, seconds(2));
+    try testing.expect(!slow[2].started.isSet());
+    // A queued background job starts when one of its class ends.
+    slow[0].release.set(testing.io);
+    launch.release.set(testing.io);
+    try slow[2].started.waitTimeout(testing.io, seconds(2));
 }
 
 const Square = struct {

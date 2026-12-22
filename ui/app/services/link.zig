@@ -707,6 +707,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .open,
         .fork_session,
         .restart_session,
+        .leave_late_prompt,
         .create,
         .open_hub,
         .start_chat,
@@ -784,6 +785,7 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .held_continue, .continue_command => "Continue session",
         .retry_turn => "Retry message",
         .queue_action => "Update queue",
+        .leave_late_prompt => "Stop the wait",
         .interrupt => "Stop run",
         .stop_turn => "Stop turn",
         .respond => "Send response",
@@ -978,6 +980,7 @@ fn report_from(
 
     const policy = app.composer.notice_policy;
     if (class == .background and policy == .release) return;
+    if (class == .background and err == error.Timeout and host_silent_shown(app)) return;
 
     const subagent_prefix: []const u8 = if (origin == .subagent) "Subagent: " else "";
     switch (policy) {
@@ -1017,6 +1020,80 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     return open_session(app, client, arena, id, .existing, .connected);
 }
 
+/// `open`; when the host does not answer in time, the open goes on without a wait and the
+/// session gets its snapshot when the host answers.
+fn open_or_wait(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    open(app, client, arena, id) catch |err| switch (err) {
+        error.Timeout => {
+            show_host_silent(app);
+            // The blocking subscribe replaced these at the host.
+            cancel_subscribes(client, id);
+            try open_sidebar(app, client, arena, id);
+        },
+        else => |rest| return rest,
+    };
+}
+
+/// Drops the subscribes of `id` in flight: a newer one of the same session replaces them.
+fn cancel_subscribes(client: *Client, id: []const u8) void {
+    client.cancel_async_tag(.session_subscribe, id);
+    client.cancel_async_tag(.warm_delta_sync, id);
+}
+
+pub const HOST_SILENT = "No answer from the server yet. Waiting for its answer…";
+pub const HOST_GAVE_UP = "The server gave no answer. Open the session again to read it.";
+pub const HISTORY_CHECK = "Reading the session history. " ++
+    "Send the prompt again only if it is not there.";
+/// How many times a late reply that is not a prompt's gets one more `timeout_ms`.
+pub const LATE_EXTENSIONS_MAX: u8 = 4;
+
+fn show_host_silent(app: *App) void {
+    if (host_silent_shown(app)) return;
+    std.log.warn("link: the host does not answer; its late replies still count", .{});
+    app.composer.set_notice(.failure, HOST_SILENT, .{});
+    app.composer.notice_host_silent = true;
+}
+
+fn host_silent_shown(app: *const App) bool {
+    return app.composer.notice_host_silent;
+}
+
+/// The requests that keep their slot after the deadline. A prompt must not be lost or sent
+/// twice: it waits until the reply or `leave_late_prompt`. The others wait up to
+/// `LATE_EXTENSIONS_MAX`, and a subscribe only while its session is wanted.
+fn waits_for_late_reply(
+    app: *App,
+    kind: ymir_client.client.AsyncKind,
+    session: []const u8,
+    extensions: u8,
+) bool {
+    return switch (kind) {
+        .turn_start => true,
+        .queue_list => extensions < LATE_EXTENSIONS_MAX,
+        .session_subscribe, .warm_delta_sync => extensions < LATE_EXTENSIONS_MAX and
+            subscribe_wanted(app, session),
+        else => false,
+    };
+}
+
+fn subscribe_wanted(app: *App, id: []const u8) bool {
+    if (opening_wanted(app, id)) return true;
+    if (app.current()) |current| if (std.mem.eql(u8, current, id)) return true;
+    const keep = @import("../state/session_views.zig").RELEASE_KEEP;
+    return kept_subscribed(app, id, keep);
+}
+
+/// A send was refused because the session history was not read again: reads it now, so that
+/// the user is not left without a way to send.
+fn check_history(app: *App, client: *Client, arena: Allocator, err: Error) Error!void {
+    if (err != error.CheckDelivery) return err;
+    const q = app.local_queue() orelse return err;
+    if (!q.needs_snapshot) return err;
+    const id = try arena.dupe(u8, app.current() orelse return err);
+    try open_sidebar(app, client, arena, id);
+    app.composer.set_notice(.info, HISTORY_CHECK, .{});
+}
+
 /// Opens `id` from the sidebar. On a warm cache hit, restores the cached timeline immediately
 /// with zero blocking IPC and kicks off a silent background `session/subscribe` delta sync.
 /// On a cold miss, arms the 150 ms previous-frame hold and starts async `session/subscribe`.
@@ -1039,7 +1116,11 @@ pub fn open_sidebar(app: *App, client: *Client, arena: Allocator, id: []const u8
     }
 
     try prepare_open(app, client, arena, id);
-    _ = try client.begin_subscribe(.{ .session = id, .snapshot = snapshot_mode(client) });
+    // The host cancels a subscribe that a second one of the same session replaces: a repeated
+    // open waits for the request in flight.
+    if (!client.has_async_tag(.session_subscribe, id)) {
+        _ = try client.begin_subscribe(.{ .session = id, .snapshot = snapshot_mode(client) });
+    }
     app.opening = .of(id);
     const now_ms: u64 = app.toasts.live_ms orelse @intCast(@max(0, app.wall_ms));
     app.warm_sessions.begin_cold_switch(if (before.len > 0) before else null, id, now_ms);
@@ -1797,7 +1878,7 @@ fn perform_intent(
             if (pending == null) {
                 try open_sidebar(app, client, arena, id);
             } else {
-                try open(app, client, arena, id);
+                try open_or_wait(app, client, arena, id);
             }
             // A session of another group makes that group's folder the app's folder.
             try sidebar.use_project_folder(app, group);
@@ -1879,7 +1960,8 @@ fn perform_intent(
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
         .open_worktree => |index| try open_start_worktree(app, client, arena, index),
-        .submit => |mode| try submit(app, client, arena, project, mode),
+        .submit => |mode| submit(app, client, arena, project, mode) catch |err|
+            try check_history(app, client, arena, err),
         .send_prompt => try send_prompt(app, client, arena, project),
         .compact => if (app.current()) |id| try compact(client, arena, id),
         .btw => |which| _ = try btw_open(app, client, arena, which),
@@ -1903,7 +1985,17 @@ fn perform_intent(
                 }
             }
         },
-        .queue_action => |action| try queue_link.act(app, client, arena, action),
+        .queue_action => |action| queue_link.act(app, client, arena, action) catch |err|
+            try check_history(app, client, arena, err),
+        .leave_late_prompt => {
+            const session = try queue_link.leave_late_prompt(app, client, arena) orelse return;
+            // A subscribe from before the prompt cannot show it.
+            cancel_subscribes(client, session);
+            const current = app.current() orelse return;
+            if (!std.mem.eql(u8, current, session)) return;
+            try open_sidebar(app, client, arena, session);
+            app.composer.set_notice(.info, HISTORY_CHECK, .{});
+        },
         .interrupt => try interrupt(app, client, arena),
         .stop_turn => |index| try stop_turn_at(app, client, arena, index),
         .respond => |answer| try respond(app, client, arena, answer),
@@ -6430,6 +6522,10 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
         }
     }
     var changed = false;
+    // The notice stays while a request is late: a reply to another one does not end its wait.
+    // An open after a blocking read without an answer waits too, before it is late itself.
+    defer if (host_silent_shown(app) and app.opening == null and !client.has_late_async())
+        app.composer.clear_notice();
     var guard: usize = 0;
     while (guard < ymir_client.client.ASYNC_SLOTS_MAX) : (guard += 1) {
         const view = client.peek_async() orelse break;
@@ -6443,6 +6539,28 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
         @memcpy(aux_buf[0..aux_len], view.aux[0..aux_len]);
         const aux = aux_buf[0..aux_len];
 
+        if (view.timed_out) {
+            changed = true;
+            if (waits_for_late_reply(app, view.kind, tag, view.extensions)) {
+                client.extend_async(view.id);
+                if (view.kind == .turn_start) queue_link.mark_late(app, arena);
+                show_host_silent(app);
+                continue;
+            }
+            switch (view.kind) {
+                .session_subscribe, .warm_delta_sync => if (!subscribe_wanted(app, tag)) {
+                    // The host can still make this subscription: it must not keep it.
+                    client.cancel_async_id(view.id);
+                    _ = try client.unsubscribe(tag);
+                    continue;
+                } else if (view.kind == .warm_delta_sync) {
+                    client.cancel_async_id(view.id);
+                    app.composer.set_notice(.failure, HOST_GAVE_UP, .{});
+                    continue;
+                },
+                else => {},
+            }
+        }
         switch (view.kind) {
             .subagent_diff => {
                 if (try finish_subagent_diff_slot(app, client, arena, view)) changed = true;
@@ -7378,7 +7496,7 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
             // The host lost events for this client: a new snapshot of the open session.
             .resync => if (app.current()) |current| {
                 const id = try arena.dupe(u8, current);
-                open(app, client, arena, id) catch |err|
+                open_or_wait(app, client, arena, id) catch |err|
                     try report_with(app, client, .background, .main, .open_session, err);
                 changed = true;
             },
@@ -7566,6 +7684,7 @@ fn apply_subagents_list(
 /// Preserve the app projection while the transport is offline or stopping.
 pub fn freeze_deliveries(app: *App) void {
     queue_link.freeze_pending_turn_start(app);
+    if (host_silent_shown(app)) app.composer.clear_notice();
     app.open_details = null;
     app.open_palette_due = false;
     app.subagents_refresh_due = false;
@@ -7603,7 +7722,7 @@ pub fn restore_link(app: *App, client: *Client, arena: Allocator, project: Proje
     if (app.current()) |current| {
         if (app.local_queue()) |q| if (q.needs_snapshot) {
             const id = try arena.dupe(u8, current);
-            try open(app, client, arena, id);
+            try open_or_wait(app, client, arena, id);
         };
     } else try load_project_draft(app, client, arena, project);
 }

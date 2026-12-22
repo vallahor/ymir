@@ -156,6 +156,8 @@ pub const Intent = union(enum) {
     /// Resend the user prompt at this row index for a failed turn without modifying the draft.
     retry_turn: u32,
     queue_action: queue_file.Action,
+    /// Stop the wait for a late `turn/start` reply and give the prompt text back.
+    leave_late_prompt,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
     /// Interrupt a turn running in a specific session (current or background).
@@ -526,6 +528,8 @@ pub const PendingTurnStart = struct {
     mode: wire.TurnMode = .queue,
     from_composer: bool = true,
     local_key: queue_file.Key = .none,
+    /// The reply is past its first deadline: the user can stop the wait.
+    late: bool = false,
     wire_text: std.ArrayList(u8) = .empty,
     raw_text: std.ArrayList(u8) = .empty,
 
@@ -2637,6 +2641,18 @@ pub const App = struct {
         return metrics.control_height(.medium) + 2 * metrics.gap(.xs) + metrics.gap(.sm);
     }
 
+    /// The late prompt that the open session's center offers to leave.
+    fn late_prompt(app: *const App) ?*const PendingTurnStart {
+        const pts = if (app.pending_turn_start) |*pts| pts else return null;
+        if (!pts.late or app.current() == null or app.active_subagent_tab() != null) return null;
+        return pts;
+    }
+
+    /// The row that leaves a late prompt has its own height: a small window keeps it.
+    fn late_prompt_height(app: *const App, ctx: *const Context) f32 {
+        return if (app.late_prompt() == null) 0 else ctx.metrics.line;
+    }
+
     /// The strip right above the composer while the open session's agent is gone: a danger dot,
     /// "The agent exited" and Restart, which does what a click on the session in the sidebar
     /// does.
@@ -4602,7 +4618,8 @@ pub const App = struct {
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, cards_height - tab_height);
         // The host strip sits above the composer: the timeline gives up its height.
-        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx);
+        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx) +
+            app.late_prompt_height(ctx);
         const available = @max(0, pane_height - bottom - strips);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
@@ -6502,7 +6519,8 @@ pub const App = struct {
         const tab_height: f32 = if (pixels) strip else @floatFromInt(@intFromBool(cell_tab));
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, chat.height - tab_height);
-        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx);
+        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx) +
+            app.late_prompt_height(ctx);
         const available = @max(0, pane_height - bottom - strips);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
@@ -6663,7 +6681,8 @@ pub const App = struct {
             false;
         const room = center.timeline_lines -| center.flow_lines;
         const available = room / 2;
-        const recover_lines: u16 = @intFromBool(restore and available > 0);
+        const late = app.late_prompt();
+        const recover_lines: u16 = @intFromBool(restore and late == null and available > 0);
         const budget = available - recover_lines;
         const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
@@ -6860,7 +6879,8 @@ pub const App = struct {
             .pipeline = &app.images,
             .images_folded = app.client_settings.images_folded,
         };
-        const has_queue_block = steer_lines > 0 or (local != null and (queue_lines > 0 or recover_lines > 0));
+        const has_queue_block = steer_lines > 0 or recover_lines > 0 or
+            (local != null and queue_lines > 0);
         var queue_row: ?elements.Tree = null;
         var queue_column: ?elements.Tree = null;
         if (pixels and has_queue_block) {
@@ -6917,28 +6937,18 @@ pub const App = struct {
             }
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
-                    const same_draft = q.hold.kind == .draft_send and
-                        std.mem.eql(u8, q.hold.bytes.items, app.composer.text());
                     const hint = switch (q.hold.kind) {
                         .gap => "Queue history incomplete. Review last known text before sending",
                         .clear => "Clear unconfirmed. Unseen rows may be missing. " ++
                             "Review last known text",
                         .cancel => "Withdrawal unconfirmed. Check host history; recover saved text",
                         .send => "Delivery unconfirmed. Check host history; recover saved text",
-                        .draft_send => if (same_draft)
-                            "Delivery unconfirmed. Check host history; unlock draft"
-                        else
-                            "Delivery unconfirmed. Check host history; recover saved text",
                         .none => unreachable,
                     };
                     const key: titan.id.Key = .{ .text = session };
                     if (try queue_file.keyed_control(ctx, @src(), key, hint, "queue_review")) {
                         if (app.composer.editing == .none) {
-                            if (same_draft) {
-                                q.hold.bytes.clearRetainingCapacity();
-                            } else {
-                                app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
-                            }
+                            app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
                         ctx.refresh(@src());
@@ -6964,6 +6974,15 @@ pub const App = struct {
                     .key = q.keys[0],
                     .kind = .send,
                 } });
+        }
+        if (late) |pts| {
+            const hint = if (std.mem.eql(u8, pts.session.text(), session))
+                "No answer for the prompt yet. Stop the wait and put its text in the draft"
+            else
+                "No answer for a prompt of another session. Stop the wait and keep its text";
+            const key: titan.id.Key = .{ .text = session };
+            if (try queue_file.keyed_control(ctx, @src(), key, hint, "prompt_leave_wait"))
+                app.ask(.leave_late_prompt);
         }
         if (queue_column) |box| box.end(ctx);
         if (queue_row) |box| box.end(ctx);

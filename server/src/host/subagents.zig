@@ -587,6 +587,7 @@ fn begin_delete(
         .run = housekeeping.Job.collect,
         .context = &project.delete_job.?,
         .token = host.token(.subagent_delete, project.index, 0, 0),
+        .class = .background,
     }) catch |err| switch (err) {
         error.QueueFull, error.Stopping => {
             project.delete_job.?.memory.deinit();

@@ -711,6 +711,29 @@ fn forward_rewrite_and_retry(client: *LineIn, runner: *LineIn) !void {
         .{try forwarded_id(next)},
     ));
     _ = try client.expect("\"id\":9,");
+    // A prompt without an answer yet: under a new client_request_id the same text reaches the
+    // runner a second time, under the same one it does not, and the first result still counts.
+    const start = "\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\"," ++
+        "\"input\":{\"text\":\"go\"},\"client_request_id\":";
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":40," ++ start ++ "\"p1\"}}\n");
+    const stalled = try forwarded_id(try runner.expect("\"client_request_id\":\"p1\""));
+    var stalled_buffer: [32]u8 = undefined;
+    const stalled_id = try std.mem.print(&stalled_buffer, "{s}", .{stalled});
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":41," ++ start ++ "\"p2\"}}\n");
+    _ = try runner.expect("\"client_request_id\":\"p2\"");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":42," ++ start ++ "\"p1\"}}\n");
+    const refused = try client.expect("\"id\":42,");
+    try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
+    try runner.send(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"item\":\"i1\"}}}}\n",
+        .{stalled_id},
+    ));
+    _ = try client.expect("\"id\":40,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":43," ++ start ++ "\"p1\"}}\n");
+    try testing.expect(
+        std.mem.find(u8, try client.expect("\"id\":43,"), "\"item\":\"i1\"") != null,
+    );
 }
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)

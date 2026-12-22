@@ -39,7 +39,6 @@ pub fn enqueue(app: *App, session: []const u8) Error!void {
 
 pub fn enqueue_text(app: *App, session: []const u8, body: []const u8) Error!void {
     const q = try app.queues.get(app.gpa, session);
-    if (q.hold.kind == .draft_send) return error.CheckDelivery;
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
 }
@@ -66,6 +65,47 @@ pub fn save_local(app: *App) Error!void {
     app.composer.end_edit();
 }
 
+/// The hash of the id of the last prompt of the open session, and if that prompt begins with
+/// `text` (the host can add the content of a mention). Zero: not open, or no prompt.
+fn last_prompt(app: *const App, session: []const u8, text: []const u8) struct {
+    row: u64 = 0,
+    same_text: bool = false,
+} {
+    const open = app.current() orelse return .{};
+    if (!std.mem.eql(u8, open, session)) return .{};
+    var left = app.timeline.row_count();
+    while (left > 0) {
+        left -= 1;
+        const row = app.timeline.row(left);
+        if (row.kind != .user_message or row.automatic) continue;
+        return .{
+            .row = std.hash.Wyhash.hash(0, row.id),
+            .same_text = std.mem.startsWith(u8, row.body, text),
+        };
+    }
+    return .{};
+}
+
+/// Gives a prompt that the user sends again the request id of its first send, unless the
+/// history shows that first prompt: then the user wants a second one.
+fn keep_request(app: *const App, q: *queue.Queue, session: []const u8, input: wire.Input) void {
+    var hasher: std.hash.Wyhash = .init(0);
+    hasher.update(input.text);
+    for (input.images orelse &.{}) |image| {
+        hasher.update("\n");
+        hasher.update(image.base64);
+    }
+    const prompt = hasher.final();
+    const last = last_prompt(app, session, input.text);
+    if (q.sent) |sent| if (sent.prompt == prompt and
+        (last.row == sent.row or !last.same_text))
+    {
+        q.hold.request = sent.request;
+        return;
+    };
+    q.sent = .{ .request = q.hold.request, .prompt = prompt, .row = last.row };
+}
+
 fn begin_turn_start(
     app: *App,
     client: *Client,
@@ -80,6 +120,7 @@ fn begin_turn_start(
 ) Error!void {
     if (app.pending_turn_start != null) return error.Backlog;
     try q.hold.begin(client.io, app.gpa, body.len);
+    keep_request(app, q, session, input);
 
     var pts: app_file.PendingTurnStart = .{
         .session = .of(session),
@@ -178,10 +219,7 @@ pub fn finish_turn_start(
             return true;
         }
         if (q) |local_q| {
-            local_q.hold.kind = if (pts.from_composer and err == error.Timeout)
-                .draft_send
-            else
-                .send;
+            local_q.hold.kind = .send;
             local_q.hold.bytes.clearRetainingCapacity();
             local_q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch |oom| switch (oom) {
                 error.OutOfMemory => {},
@@ -192,15 +230,11 @@ pub fn finish_turn_start(
             if (pts.local_key != .none) {
                 if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
             }
-            const restore_draft = pts.from_composer and err == error.Timeout and
-                is_current and app.composer.text().len == 0;
-            if (restore_draft) {
-                app.composer.set_text(body);
-            }
         }
         return err;
     };
 
+    if (q) |local_q| local_q.sent = null;
     const body = pts.raw_text.items;
     if (pts.mode == .queue and started.queued) {
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
@@ -237,6 +271,9 @@ pub fn finish_turn_start(
             app.timeline.remove_pending_user();
         };
     }
+    // The row that `mark_late` made; the host's own item shows the steer.
+    if (is_current and pts.late and pts.mode == .steer and pts.local_key == .none)
+        app.timeline.remove_pending_user();
     if (pts.mode == .steer and started.queued) {
         if (q) |local_q| try record_steer(app, local_q, pts.wire_text.items, body);
     }
@@ -247,6 +284,43 @@ pub fn finish_turn_start(
     }
     if (pts.from_composer) app.btw.mark_asked(session, pts.wire_text.items);
     return true;
+}
+
+/// The reply of the `turn/start` in flight is past its deadline. The prompt text stays in the
+/// timeline, the session is not blocked, and the user can stop the wait.
+pub fn mark_late(app: *App, arena: Allocator) void {
+    const pts = &(app.pending_turn_start orelse return);
+    if (pts.late) return;
+    pts.late = true;
+    const current = app.current() orelse return;
+    if (!std.mem.eql(u8, current, pts.session.text())) return;
+    app.prompt_wait = false;
+    // A steer has no row before the host accepts it.
+    if (pts.mode != .steer or pts.local_key != .none) return;
+    app.timeline.set_pending_user(arena, pts.wire_text.items, &.{}) catch |err| {
+        std.log.debug("timeline: late steer has no row: {t}", .{err});
+    };
+}
+
+/// Stops the wait for a late `turn/start` on the user's order. The host can still accept the
+/// prompt: the text goes to the hold, and the session sends nothing before a new snapshot
+/// shows its history. Gives the session of the prompt, null when no late prompt waits.
+pub fn leave_late_prompt(app: *App, client: *Client, arena: Allocator) Error!?[]const u8 {
+    const pts = &(app.pending_turn_start orelse return null);
+    if (!pts.late) return null;
+    const session = try arena.dupe(u8, pts.session.text());
+    const q = try app.queues.get(app.gpa, session);
+    try q.hold.bytes.ensureTotalCapacity(app.gpa, pts.raw_text.items.len);
+    client.cancel_async_id(pts.request_id);
+    q.needs_snapshot = true;
+    q.due = false;
+    freeze_pending_turn_start(app);
+    const current = app.current() orelse return session;
+    if (std.mem.eql(u8, current, session) and app.composer.editing == .none) {
+        app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
+        if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
+    }
+    return session;
 }
 
 /// Converts an in-flight async `turn/start` into an uncertain delivery hold when the link drops.
