@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3520 entries.
+3521 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3014)
+## titan (3015)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -813,25 +813,25 @@ titan.containers.Tab.new | fn | ui/ymui/titan/containers/Tab.zig:116 | fn new(la
 titan.containers.Tab.action | fn | ui/ymui/titan/containers/Tab.zig:123 | fn action(ctx: *const Context, id: Id) Action | The action recorded for `id` in the current frame (`elements.open` / `Tree` callers).
 titan.containers.Tab.outline | fn | ui/ymui/titan/containers/Tab.zig:130 | fn outline(ctx: *const Context) bool | The theme draws the notebook outline: its `tab_outline` color has alpha.
 titan.containers.Tab.chrome | fn | ui/ymui/titan/containers/Tab.zig:135 | fn chrome(sizes: Sizes) f32 | The width of a tab with an icon and a × but no label: what a label leaves to the rest.
-titan.containers.card.Variant | enum | ui/ymui/titan/containers/card.zig:19 | const Variant = enum(u8) { outlined, elevated, filled, group }
-titan.containers.card.new | fn | ui/ymui/titan/containers/card.zig:44 | fn new() Card
-titan.containers.card.key | fn | ui/ymui/titan/containers/card.zig:48 | fn key(card: Card, value: Key) Card
-titan.containers.card.tag | fn | ui/ymui/titan/containers/card.zig:54 | fn tag(card: Card, value: []const u8) Card
-titan.containers.card.title | fn | ui/ymui/titan/containers/card.zig:61 | fn title(card: Card, value: []const u8) Card | A bold title above the body.
-titan.containers.card.variant | fn | ui/ymui/titan/containers/card.zig:67 | fn variant(card: Card, value: Variant) Card
-titan.containers.card.clickable | fn | ui/ymui/titan/containers/card.zig:75 | fn clickable(card: Card, value: bool) Card | The card is one focus stop that fires on click, Enter and Space. Put only passive
-titan.containers.card.disabled | fn | ui/ymui/titan/containers/card.zig:81 | fn disabled(card: Card, value: bool) Card
-titan.containers.card.tab_index | fn | ui/ymui/titan/containers/card.zig:87 | fn tab_index(card: Card, value: u16) Card
-titan.containers.card.accessible_label | fn | ui/ymui/titan/containers/card.zig:94 | fn accessible_label(card: Card, value: []const u8) Card | The name for assistive technology; the default is the title.
-titan.containers.card.padding | fn | ui/ymui/titan/containers/card.zig:101 | fn padding(card: Card, value: metrics.Space) Card | The inset on all four sides; the default is `md`.
-titan.containers.card.gap | fn | ui/ymui/titan/containers/card.zig:108 | fn gap(card: Card, value: metrics.Space) Card | The space between the title and the parts of the body; the default is `sm`.
-titan.containers.card.width | fn | ui/ymui/titan/containers/card.zig:114 | fn width(card: Card, value: element.Sizing) Card
-titan.containers.card.begin | fn | ui/ymui/titan/containers/card.zig:122 | fn begin(card: Card, ctx: *Context, src: Source) Error!bool | Opens the card column and draws the title. Returns true when a clickable card fires.
-titan.containers.card.end | fn | ui/ymui/titan/containers/card.zig:182 | fn end(ctx: *Context) void | Closes the card.
-titan.containers.card.body_begin | fn | ui/ymui/titan/containers/card.zig:187 | fn body_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a body column when the body needs its own tag, padding or alignment.
-titan.containers.card.body_end | fn | ui/ymui/titan/containers/card.zig:193 | fn body_end(ctx: *Context) void
-titan.containers.card.footer_begin | fn | ui/ymui/titan/containers/card.zig:198 | fn footer_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a footer row after the body. Its children may be labels or controls.
-titan.containers.card.footer_end | fn | ui/ymui/titan/containers/card.zig:204 | fn footer_end(ctx: *Context) void
+titan.containers.card.Variant | enum | ui/ymui/titan/containers/card.zig:19 | const Variant = enum(u8) { outlined, elevated, filled, inset, inset_framed, group }
+titan.containers.card.new | fn | ui/ymui/titan/containers/card.zig:48 | fn new() Card
+titan.containers.card.key | fn | ui/ymui/titan/containers/card.zig:52 | fn key(card: Card, value: Key) Card
+titan.containers.card.tag | fn | ui/ymui/titan/containers/card.zig:58 | fn tag(card: Card, value: []const u8) Card
+titan.containers.card.title | fn | ui/ymui/titan/containers/card.zig:65 | fn title(card: Card, value: []const u8) Card | A bold title above the body.
+titan.containers.card.variant | fn | ui/ymui/titan/containers/card.zig:71 | fn variant(card: Card, value: Variant) Card
+titan.containers.card.clickable | fn | ui/ymui/titan/containers/card.zig:79 | fn clickable(card: Card, value: bool) Card | The card is one focus stop that fires on click, Enter and Space. Put only passive
+titan.containers.card.disabled | fn | ui/ymui/titan/containers/card.zig:85 | fn disabled(card: Card, value: bool) Card
+titan.containers.card.tab_index | fn | ui/ymui/titan/containers/card.zig:91 | fn tab_index(card: Card, value: u16) Card
+titan.containers.card.accessible_label | fn | ui/ymui/titan/containers/card.zig:98 | fn accessible_label(card: Card, value: []const u8) Card | The name for assistive technology; the default is the title.
+titan.containers.card.padding | fn | ui/ymui/titan/containers/card.zig:105 | fn padding(card: Card, value: metrics.Space) Card | The inset on all four sides; the default is `md`.
+titan.containers.card.gap | fn | ui/ymui/titan/containers/card.zig:112 | fn gap(card: Card, value: metrics.Space) Card | The space between the title and the parts of the body; the default is `sm`.
+titan.containers.card.width | fn | ui/ymui/titan/containers/card.zig:118 | fn width(card: Card, value: element.Sizing) Card
+titan.containers.card.begin | fn | ui/ymui/titan/containers/card.zig:126 | fn begin(card: Card, ctx: *Context, src: Source) Error!bool | Opens the card column and draws the title. Returns true when a clickable card fires.
+titan.containers.card.end | fn | ui/ymui/titan/containers/card.zig:193 | fn end(ctx: *Context) void | Closes the card.
+titan.containers.card.body_begin | fn | ui/ymui/titan/containers/card.zig:198 | fn body_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a body column when the body needs its own tag, padding or alignment.
+titan.containers.card.body_end | fn | ui/ymui/titan/containers/card.zig:204 | fn body_end(ctx: *Context) void
+titan.containers.card.footer_begin | fn | ui/ymui/titan/containers/card.zig:209 | fn footer_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a footer row after the body. Its children may be labels or controls.
+titan.containers.card.footer_end | fn | ui/ymui/titan/containers/card.zig:215 | fn footer_end(ctx: *Context) void
 titan.containers.carousel.SLIDES_MAX | const | ui/ymui/titan/containers/carousel.zig:15 | const SLIDES_MAX = 64
 titan.containers.carousel.PER_VIEW_MAX | const | ui/ymui/titan/containers/carousel.zig:16 | const PER_VIEW_MAX = 8
 titan.containers.carousel.Options | struct | ui/ymui/titan/containers/carousel.zig:19 | const Options = struct { key, tag, disabled, tab_index, orientation, per_view, loop, dots, swipe, transition_ms, viewport_tag, size, width, height, accessibl...
@@ -949,11 +949,11 @@ titan.containers.grid_layout.grid_end | fn | ui/ymui/titan/containers/grid_layou
 titan.containers.grid_layout.tile_begin | fn | ui/ymui/titan/containers/grid_layout.zig:111 | fn tile_begin(grid: Grid, ctx: *Context, src: SourceLocation, layout: []Tile, index: u32, options: TileOptions) Error!bool | Open one positioned tile. Keep the layout in a stable order or pass explicit tile keys.
 titan.containers.grid_layout.tile_end | fn | ui/ymui/titan/containers/grid_layout.zig:163 | fn tile_end(ctx: *Context) void
 titan.containers.list_row.Lead | union | ui/ymui/titan/containers/list_row.zig:38 | const Lead = union(enum) { none, space, icon, status, file } | Every row of one list uses the same kind of lead, or `space` where a row has none, so that
-titan.containers.list_row.Options | struct | ui/ymui/titan/containers/list_row.zig:46 | const Options = struct { key, tag, lead, title, detail, detail_part, selected, disabled, size, tab_index, tab_stop }
-titan.containers.list_row.Row | struct | ui/ymui/titan/containers/list_row.zig:64 | const Row = struct { id, disabled, focusable, activated, hovered }
-titan.containers.list_row.begin | fn | ui/ymui/titan/containers/list_row.zig:76 | fn begin(ctx: *Context, src: std.lang.SourceLocation, options: Options) Error!Row | Opens the row and its trailing slot. Declare the trailing controls, then call `end`.
-titan.containers.list_row.end | fn | ui/ymui/titan/containers/list_row.zig:128 | fn end(ctx: *Context, row: Row) Error!bool | Closes the trailing slot and the row. True when the row fired; a press on a trailing control
-titan.containers.list_row.new | fn | ui/ymui/titan/containers/list_row.zig:161 | fn new() Element
+titan.containers.list_row.Options | struct | ui/ymui/titan/containers/list_row.zig:46 | const Options = struct { key, tag, lead, title, detail, detail_part, note, note_color, selected, disabled, size, tab_index, tab_stop }
+titan.containers.list_row.Row | struct | ui/ymui/titan/containers/list_row.zig:67 | const Row = struct { id, disabled, focusable, activated, hovered }
+titan.containers.list_row.begin | fn | ui/ymui/titan/containers/list_row.zig:79 | fn begin(ctx: *Context, src: std.lang.SourceLocation, options: Options) Error!Row | Opens the row and its trailing slot. Declare the trailing controls, then call `end`.
+titan.containers.list_row.end | fn | ui/ymui/titan/containers/list_row.zig:145 | fn end(ctx: *Context, row: Row) Error!bool | Closes the trailing slot and the row. True when the row fired; a press on a trailing control
+titan.containers.list_row.new | fn | ui/ymui/titan/containers/list_row.zig:178 | fn new() Element
 titan.containers.pagination.VISIBLE_MAX | const | ui/ymui/titan/containers/pagination.zig:13 | const VISIBLE_MAX = 9
 titan.containers.pagination.PaginationOptions | struct | ui/ymui/titan/containers/pagination.zig:17 | const PaginationOptions = struct { key, tag, disabled, tab_index, visible, compact, size }
 titan.containers.pagination.pagination | fn | ui/ymui/titan/containers/pagination.zig:30 | fn pagination(ctx: *Context, src: SourceLocation, page: *u32, count: u32, options: PaginationOptions) Error!bool | Use Left/Right or Home/End from one tab stop, or click a page or an arrow. An out-of-range
@@ -1356,10 +1356,10 @@ titan.content.progress.Track | enum | ui/ymui/titan/content/progress.zig:39 | co
 titan.content.progress.Track.height | fn | ui/ymui/titan/content/progress.zig:45 | fn height(track: Track, frame: *const metrics.Metrics) f32
 titan.content.progress.ProgressOptions | struct | ui/ymui/titan/content/progress.zig:53 | const ProgressOptions = struct { key, tag, width, track, tone, tick, accessible_label, disabled }
 titan.content.progress.progress_bar | fn | ui/ymui/titan/content/progress.zig:72 | fn progress_bar(ctx: *Context, src: SourceLocation, value: ?f32, options: ProgressOptions) Error!void | A track with the part done filled in the tone. `value` is the part done from 0 to 1 (a
-titan.content.progress.RingOptions | struct | ui/ymui/titan/content/progress.zig:137 | const RingOptions = struct { key, tag, size, tone, accessible_label }
-titan.content.progress.progress_ring_begin | fn | ui/ymui/titan/content/progress.zig:148 | fn progress_ring_begin(ctx: *Context, src: SourceLocation, value: f32, options: RingOptions) Canvas.Error!void | Open a progress ring and its centered content box. End with `progress_ring_end`.
-titan.content.progress.progress_ring_end | fn | ui/ymui/titan/content/progress.zig:190 | fn progress_ring_end(ctx: *Context) void
-titan.content.progress.clamp_part | fn | ui/ymui/titan/content/progress.zig:233 | fn clamp_part(value: f32) f32 | A part of the track from 0 to 1; NaN is 0.
+titan.content.progress.RingOptions | struct | ui/ymui/titan/content/progress.zig:141 | const RingOptions = struct { key, tag, size, tone, accessible_label }
+titan.content.progress.progress_ring_begin | fn | ui/ymui/titan/content/progress.zig:152 | fn progress_ring_begin(ctx: *Context, src: SourceLocation, value: f32, options: RingOptions) Canvas.Error!void | Open a progress ring and its centered content box. End with `progress_ring_end`.
+titan.content.progress.progress_ring_end | fn | ui/ymui/titan/content/progress.zig:194 | fn progress_ring_end(ctx: *Context) void
+titan.content.progress.clamp_part | fn | ui/ymui/titan/content/progress.zig:237 | fn clamp_part(value: f32) f32 | A part of the track from 0 to 1; NaN is 0.
 titan.content.Rope | module | ui/ymui/titan/content/root.zig:6 | const Rope = @import("rope.zig")
 titan.content.code_editor | module | ui/ymui/titan/content/root.zig:7 | const code_editor = @import("code_editor.zig")
 titan.content.CodeEditor | alias | ui/ymui/titan/content/root.zig:8 | const CodeEditor = code_editor.CodeEditor
@@ -1707,15 +1707,16 @@ titan.controls.gap.put_w | fn | ui/ymui/titan/controls/gap.zig:25 | fn put_w(ctx
 titan.controls.gap.put_h | fn | ui/ymui/titan/controls/gap.zig:32 | fn put_h(ctx: *Context, comptime src: SourceLocation, height: f32) Error!void | `h` in begin/end code, with the id that `src` gives a box there.
 titan.controls.icon_button.DEFAULT_SIDE | const | ui/ymui/titan/controls/icon_button.zig:34 | const DEFAULT_SIDE: f32 = 20 | Default logical pixel side of a square icon button at UI scale 1 (`metrics.line == 20`),
 titan.controls.icon_button.side_of | fn | ui/ymui/titan/controls/icon_button.zig:38 | fn side_of(frame_metrics: *const metrics.Metrics, size: metrics.ControlSize) f32 | The side of a control-shaped icon button for `size` in the frame's unit.
-titan.controls.icon_button.Shape | enum | ui/ymui/titan/controls/icon_button.zig:52 | const Shape = enum(u8) { control, fixed, row, action } | The box of the button.
-titan.controls.icon_button.Options | struct | ui/ymui/titan/controls/icon_button.zig:64 | const Options = struct { key, tag, accessible_name, accessible_label, shape, variant, size, side, semantic, align_x, radius, tooltip_text, tooltip_options, t...
-titan.controls.icon_button.new | fn | ui/ymui/titan/controls/icon_button.zig:109 | fn new(name: []const u8, icon: command.Icon) Element
-titan.controls.icon_button.fixed | fn | ui/ymui/titan/controls/icon_button.zig:120 | fn fixed(name: []const u8, icon: command.Icon, side: f32) Element | Square icon button with an exact side in the frame's unit (e.g. a compact toolbar control).
-titan.controls.icon_button.row | fn | ui/ymui/titan/controls/icon_button.zig:125 | fn row(name: []const u8, icon: command.Icon, side: f32) Element | The square action of a list row, `side` wide.
-titan.controls.icon_button.action | fn | ui/ymui/titan/controls/icon_button.zig:130 | fn action(name: []const u8, icon: command.Icon, side: f32) Element | The round action of a row under the pointer, `side` wide.
-titan.controls.icon_button.button | fn | ui/ymui/titan/controls/icon_button.zig:182 | fn button(ctx: *Context, src: SourceLocation, icon: command.Icon, options: Options) Error!bool | `draw` under the id that `src` and `options.key` give; true when it fired.
-titan.controls.icon_button.resolved_accessible_name | fn | ui/ymui/titan/controls/icon_button.zig:200 | fn resolved_accessible_name(icon: command.Icon, options: Options) []const u8 | Resolves the accessible name of an icon button across all shapes.
-titan.controls.icon_button.draw | fn | ui/ymui/titan/controls/icon_button.zig:208 | fn draw(ctx: *Context, id: Id, icon: command.Icon, options: Options) Error!element.Interaction | The button under `id`, and its input: Enter or Space fires it while it holds the focus.
+titan.controls.icon_button.Shape | enum | ui/ymui/titan/controls/icon_button.zig:52 | const Shape = enum(u8) { control, fixed, row, action, round } | The box of the button.
+titan.controls.icon_button.Options | struct | ui/ymui/titan/controls/icon_button.zig:66 | const Options = struct { key, tag, accessible_name, accessible_label, shape, variant, size, side, semantic, align_x, radius, tooltip_text, tooltip_options, t...
+titan.controls.icon_button.new | fn | ui/ymui/titan/controls/icon_button.zig:111 | fn new(name: []const u8, icon: command.Icon) Element
+titan.controls.icon_button.fixed | fn | ui/ymui/titan/controls/icon_button.zig:122 | fn fixed(name: []const u8, icon: command.Icon, side: f32) Element | Square icon button with an exact side in the frame's unit (e.g. a compact toolbar control).
+titan.controls.icon_button.row | fn | ui/ymui/titan/controls/icon_button.zig:127 | fn row(name: []const u8, icon: command.Icon, side: f32) Element | The square action of a list row, `side` wide.
+titan.controls.icon_button.action | fn | ui/ymui/titan/controls/icon_button.zig:132 | fn action(name: []const u8, icon: command.Icon, side: f32) Element | The round action of a row under the pointer, `side` wide.
+titan.controls.icon_button.round | fn | ui/ymui/titan/controls/icon_button.zig:137 | fn round(name: []const u8, icon: command.Icon, side: f32) Element | The round control of a toolbar, `side` wide: `action` with a tab stop. `primary` is the main
+titan.controls.icon_button.button | fn | ui/ymui/titan/controls/icon_button.zig:189 | fn button(ctx: *Context, src: SourceLocation, icon: command.Icon, options: Options) Error!bool | `draw` under the id that `src` and `options.key` give; true when it fired.
+titan.controls.icon_button.resolved_accessible_name | fn | ui/ymui/titan/controls/icon_button.zig:207 | fn resolved_accessible_name(icon: command.Icon, options: Options) []const u8 | Resolves the accessible name of an icon button across all shapes.
+titan.controls.icon_button.draw | fn | ui/ymui/titan/controls/icon_button.zig:234 | fn draw(ctx: *Context, id: Id, icon: command.Icon, options: Options) Error!element.Interaction | The button under `id`, and its input: Enter or Space fires it while it holds the focus.
 titan.controls.icon_tile.new | fn | ui/ymui/titan/controls/icon_tile.zig:26 | fn new(icon: command.Icon, side: f32) Element | A square `side` wide with `icon` in its middle.
 titan.controls.icon_tile.inked | fn | ui/ymui/titan/controls/icon_tile.zig:31 | fn inked(icon: command.Icon, side: f32, ink: ?command.Rgba) Element | `new` with an ink that replaces the color token (a blend that no token names).
 titan.controls.icon_tile.lane | fn | ui/ymui/titan/controls/icon_tile.zig:39 | fn lane(icon: command.Icon) Element | A lane as tall as its row with `icon` in its middle: in pixels 1.5 glyphs wide, so the
@@ -2352,11 +2353,11 @@ titan.overlays.dialog.AlertDialog.prevent_close | fn | ui/ymui/titan/overlays/di
 titan.overlays.dialog.AlertDialog.show | fn | ui/ymui/titan/overlays/dialog.zig:313 | fn show(alert: AlertDialog, ctx: *Context, src: SourceLocation, open: *bool) Error!?CloseCause | Draw the prompt and report its accept, cancel, or dismissal cause.
 titan.overlays.dialog.Edge | enum | ui/ymui/titan/overlays/dialog.zig:359 | const Edge = enum { left, right, top, bottom }
 titan.overlays.dialog.SheetSize | union | ui/ymui/titan/overlays/dialog.zig:360 | const SheetSize = union(enum) { percent, fixed }
-titan.overlays.dialog_header.Look | struct | ui/ymui/titan/overlays/dialog_header.zig:18 | const Look = struct { width, title_tag, close_tag }
-titan.overlays.dialog_header.new | fn | ui/ymui/titan/overlays/dialog_header.zig:29 | fn new(title: []const u8, look: Look) Element | The row with its title; the caller adds the close button (`close`).
-titan.overlays.dialog_header.close | fn | ui/ymui/titan/overlays/dialog_header.zig:37 | fn close(name: []const u8) Element | The close button of the row, as an element with its own listener.
-titan.overlays.dialog_header.body | fn | ui/ymui/titan/overlays/dialog_header.zig:43 | fn body(width: element.Sizing) Element | The column under the row: its parts sm apart, toolbar_pad below the title.
-titan.overlays.dialog_header.show | fn | ui/ymui/titan/overlays/dialog_header.zig:49 | fn show(ctx: *Context, comptime src: SourceLocation, title: []const u8, look: Look) Error!bool | The row in begin/end code, with the id that `src` gives a box there; true when the close
+titan.overlays.dialog_header.Look | struct | ui/ymui/titan/overlays/dialog_header.zig:18 | const Look = struct { width, title_tag, close_tag, close_label }
+titan.overlays.dialog_header.new | fn | ui/ymui/titan/overlays/dialog_header.zig:31 | fn new(title: []const u8, look: Look) Element | The row with its title; the caller adds the close button (`close`).
+titan.overlays.dialog_header.close | fn | ui/ymui/titan/overlays/dialog_header.zig:39 | fn close(name: []const u8) Element | The close button of the row, as an element with its own listener.
+titan.overlays.dialog_header.body | fn | ui/ymui/titan/overlays/dialog_header.zig:45 | fn body(width: element.Sizing) Element | The column under the row: its parts sm apart, toolbar_pad below the title.
+titan.overlays.dialog_header.show | fn | ui/ymui/titan/overlays/dialog_header.zig:51 | fn show(ctx: *Context, comptime src: SourceLocation, title: []const u8, look: Look) Error!bool | The row in begin/end code, with the id that `src` gives a box there; true when the close
 titan.overlays.edit_menu.ROWS_MAX | const | ui/ymui/titan/overlays/edit_menu.zig:15 | const ROWS_MAX = 16 | The most rows a menu shows.
 titan.overlays.edit_menu.Row | struct | ui/ymui/titan/overlays/edit_menu.zig:17 | const Row = struct { label, tag, enabled }
 titan.overlays.edit_menu.open_at | fn | ui/ymui/titan/overlays/edit_menu.zig:28 | fn open_at(menu: *EditMenu, at: metrics.Point) void
@@ -2456,24 +2457,24 @@ titan.overlays.popover.CloseCause | enum | ui/ymui/titan/overlays/popover.zig:23
 titan.overlays.popover.HoverDelays | struct | ui/ymui/titan/overlays/popover.zig:24 | const HoverDelays = struct { open_ms, close_ms }
 titan.overlays.popover.Result | struct | ui/ymui/titan/overlays/popover.zig:29 | const Result = struct { card, closed, opened, tree, state_id, anchor, hover, tab_index, stops_start, uses_dismiss_outside, close_on_escape, close_on_outside_...
 titan.overlays.popover.Result.end | fn | ui/ymui/titan/overlays/popover.zig:46 | fn end(result: Result, ctx: *Context) void | Closes the card element opened by `begin`, completes focus handling, and records any
-titan.overlays.popover.new | fn | ui/ymui/titan/overlays/popover.zig:106 | fn new() Popover
-titan.overlays.popover.key | fn | ui/ymui/titan/overlays/popover.zig:110 | fn key(popover: Popover, value: id_file.Key) Popover
-titan.overlays.popover.tag | fn | ui/ymui/titan/overlays/popover.zig:116 | fn tag(popover: Popover, value: []const u8) Popover
-titan.overlays.popover.disabled | fn | ui/ymui/titan/overlays/popover.zig:122 | fn disabled(popover: Popover, value: bool) Popover
-titan.overlays.popover.tab_index | fn | ui/ymui/titan/overlays/popover.zig:128 | fn tab_index(popover: Popover, value: u16) Popover
-titan.overlays.popover.side | fn | ui/ymui/titan/overlays/popover.zig:134 | fn side(popover: Popover, value: Side) Popover
-titan.overlays.popover.align_to | fn | ui/ymui/titan/overlays/popover.zig:140 | fn align_to(popover: Popover, value: Align) Popover
-titan.overlays.popover.width | fn | ui/ymui/titan/overlays/popover.zig:147 | fn width(popover: Popover, value: ?f32) Popover | In frame units. Null: 12 lines wide (28 cells).
-titan.overlays.popover.height | fn | ui/ymui/titan/overlays/popover.zig:154 | fn height(popover: Popover, value: ?f32) Popover | In frame units. Null: 5 lines tall.
-titan.overlays.popover.close_on_escape | fn | ui/ymui/titan/overlays/popover.zig:160 | fn close_on_escape(popover: Popover, value: bool) Popover
-titan.overlays.popover.close_on_outside_press | fn | ui/ymui/titan/overlays/popover.zig:166 | fn close_on_outside_press(popover: Popover, value: bool) Popover
-titan.overlays.popover.scrollable | fn | ui/ymui/titan/overlays/popover.zig:173 | fn scrollable(popover: Popover, value: bool) Popover | Enable vertical overflow scrolling with a scrollbar inside the popover body.
-titan.overlays.popover.hover_card | fn | ui/ymui/titan/overlays/popover.zig:180 | fn hover_card(popover: Popover, delays: HoverDelays) Popover | Open after the pointer rests on the anchor; close after it leaves the anchor and card.
-titan.overlays.popover.begin | fn | ui/ymui/titan/overlays/popover.zig:188 | fn begin(popover: Popover, ctx: *Context, src: SourceLocation, anchor: Id, open: *bool) Error!Result | `anchor` is the id of a box or control. If `result.card` is non-null, call `result.end(ctx)`.
-titan.overlays.popover.element | fn | ui/ymui/titan/overlays/popover.zig:214 | fn element(popover: Popover, name: []const u8, open: *bool, trigger_el: elements.Element) elements.Element | The popover as a view element named `name`, anchored to `trigger_el`. Its children are
-titan.overlays.popover.popup_layer | fn | ui/ymui/titan/overlays/popover.zig:664 | fn popup_layer(ctx: *const Context) layer.Layer | The next existing layer over a modal is the tooltip priority. Use it to keep an anchored
-titan.overlays.popover.position | fn | ui/ymui/titan/overlays/popover.zig:669 | fn position(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side) metrics.Point | Place a known-size card at a box. Flip when the other side fits, then clamp to the frame.
-titan.overlays.popover.position_aligned | fn | ui/ymui/titan/overlays/popover.zig:681 | fn position_aligned(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side, alignment: Align) metrics.Point | Place a known-size card at a box with cross-axis alignment (`start` or `end`).
+titan.overlays.popover.new | fn | ui/ymui/titan/overlays/popover.zig:108 | fn new() Popover
+titan.overlays.popover.key | fn | ui/ymui/titan/overlays/popover.zig:112 | fn key(popover: Popover, value: id_file.Key) Popover
+titan.overlays.popover.tag | fn | ui/ymui/titan/overlays/popover.zig:118 | fn tag(popover: Popover, value: []const u8) Popover
+titan.overlays.popover.disabled | fn | ui/ymui/titan/overlays/popover.zig:124 | fn disabled(popover: Popover, value: bool) Popover
+titan.overlays.popover.tab_index | fn | ui/ymui/titan/overlays/popover.zig:130 | fn tab_index(popover: Popover, value: u16) Popover
+titan.overlays.popover.side | fn | ui/ymui/titan/overlays/popover.zig:136 | fn side(popover: Popover, value: Side) Popover
+titan.overlays.popover.align_to | fn | ui/ymui/titan/overlays/popover.zig:142 | fn align_to(popover: Popover, value: Align) Popover
+titan.overlays.popover.width | fn | ui/ymui/titan/overlays/popover.zig:149 | fn width(popover: Popover, value: ?f32) Popover | In frame units. Null: 12 lines wide (28 cells).
+titan.overlays.popover.height | fn | ui/ymui/titan/overlays/popover.zig:156 | fn height(popover: Popover, value: ?f32) Popover | In frame units. Null: 5 lines tall.
+titan.overlays.popover.close_on_escape | fn | ui/ymui/titan/overlays/popover.zig:162 | fn close_on_escape(popover: Popover, value: bool) Popover
+titan.overlays.popover.close_on_outside_press | fn | ui/ymui/titan/overlays/popover.zig:168 | fn close_on_outside_press(popover: Popover, value: bool) Popover
+titan.overlays.popover.scrollable | fn | ui/ymui/titan/overlays/popover.zig:175 | fn scrollable(popover: Popover, value: bool) Popover | Enable vertical overflow scrolling with a scrollbar inside the popover body.
+titan.overlays.popover.hover_card | fn | ui/ymui/titan/overlays/popover.zig:182 | fn hover_card(popover: Popover, delays: HoverDelays) Popover | Open after the pointer rests on the anchor; close after it leaves the anchor and card.
+titan.overlays.popover.begin | fn | ui/ymui/titan/overlays/popover.zig:190 | fn begin(popover: Popover, ctx: *Context, src: SourceLocation, anchor: Id, open: *bool) Error!Result | `anchor` is the id of a box or control. If `result.card` is non-null, call `result.end(ctx)`.
+titan.overlays.popover.element | fn | ui/ymui/titan/overlays/popover.zig:216 | fn element(popover: Popover, name: []const u8, open: *bool, trigger_el: elements.Element) elements.Element | The popover as a view element named `name`, anchored to `trigger_el`. Its children are
+titan.overlays.popover.popup_layer | fn | ui/ymui/titan/overlays/popover.zig:675 | fn popup_layer(ctx: *const Context) layer.Layer | The next existing layer over a modal is the tooltip priority. Use it to keep an anchored
+titan.overlays.popover.position | fn | ui/ymui/titan/overlays/popover.zig:680 | fn position(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side) metrics.Point | Place a known-size card at a box. Flip when the other side fits, then clamp to the frame.
+titan.overlays.popover.position_aligned | fn | ui/ymui/titan/overlays/popover.zig:692 | fn position_aligned(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side, alignment: Align) metrics.Point | Place a known-size card at a box with cross-axis alignment (`start` or `end`).
 titan.overlays.popover_list.Error | alias | ui/ymui/titan/overlays/popover_list.zig:23 | const Error = List.Error
 titan.overlays.popover_list.ITEMS_MAX | const | ui/ymui/titan/overlays/popover_list.zig:24 | const ITEMS_MAX = 256
 titan.overlays.popover_list.Kind | enum | ui/ymui/titan/overlays/popover_list.zig:27 | const Kind = enum { choice, heading, rule }
@@ -2481,8 +2482,8 @@ titan.overlays.popover_list.Item | struct | ui/ymui/titan/overlays/popover_list.
 titan.overlays.popover_list.Width | enum | ui/ymui/titan/overlays/popover_list.zig:43 | const Width = enum { narrow, medium, wide } | The width of the card, within the frame.
 titan.overlays.popover_list.State | union | ui/ymui/titan/overlays/popover_list.zig:58 | const State = union(enum) { empty, loading, failed } | What the card shows when `items` is empty.
 titan.overlays.popover_list.Options | struct | ui/ymui/titan/overlays/popover_list.zig:64 | const Options = struct { key, tag, side, align_to, width, rows_max, state }
-titan.overlays.popover_list.Result | struct | ui/ymui/titan/overlays/popover_list.zig:75 | const Result = struct { picked, action, closed }
-titan.overlays.popover_list.show | fn | ui/ymui/titan/overlays/popover_list.zig:85 | fn show(ctx: *Context, src: SourceLocation, anchor: id_file.Id, open: *bool, items: []const Item, options: Options) Error!Result | Draws the list while `open`. Call it also when closed: it then gives the focus back to
+titan.overlays.popover_list.Result | struct | ui/ymui/titan/overlays/popover_list.zig:75 | const Result = struct { picked, action, closed, retry }
+titan.overlays.popover_list.show | fn | ui/ymui/titan/overlays/popover_list.zig:92 | fn show(ctx: *Context, src: SourceLocation, anchor: id_file.Id, open: *bool, items: []const Item, options: Options) Error!Result | Draws the list while `open`. Call it also when closed: it then gives the focus back to
 titan.overlays.hover_card | module | ui/ymui/titan/overlays/root.zig:6 | const hover_card = @import("hover_card.zig")
 titan.overlays.HoverCard | alias | ui/ymui/titan/overlays/root.zig:7 | const HoverCard = hover_card.HoverCard
 titan.overlays.HoverCardPhase | alias | ui/ymui/titan/overlays/root.zig:8 | const HoverCardPhase = hover_card.Phase
@@ -3292,7 +3293,7 @@ titan.testing.harness.TestHarness.focus_walk | fn | ui/ymui/titan/testing/harnes
 titan.testing.harness.TestHarness.expect_escape_returns | fn | ui/ymui/titan/testing/harness.zig:430 | fn expect_escape_returns(h: *Harness, app: *App, opener: query.Query, diag: *Diagnostics) (Error || query.ExpectError)!void | Enter on the focused `opener` opens its layer (elements appear); Escape closes
 titan.testing.harness.TestHarness.expect_typed | fn | ui/ymui/titan/testing/harness.zig:459 | fn expect_typed(h: *Harness, app: *App, field: query.Query, text: []const u8, diag: *Diagnostics) (Error || query.ExpectError)!void | Types `text` and expects it in the value of `field`, not in another element.
 titan.testing.kit_story.LONG | const | ui/ymui/titan/testing/kit_story.zig:17 | const LONG = "ui/ymui/titan/a_long_folder_name/another_long_folder_name/" ++ "a_file_with_a_long_name_that_no_page_can_show_in_full.zig"
-titan.testing.kit_story.run | fn | ui/ymui/titan/testing/kit_story.zig:40 | fn run(story: *KitStory, ctx: *Context) Error!void
+titan.testing.kit_story.run | fn | ui/ymui/titan/testing/kit_story.zig:41 | fn run(story: *KitStory, ctx: *Context) Error!void
 titan.testing.lint.Rule | enum | ui/ymui/titan/testing/lint.zig:17 | const Rule = enum(u8) { outside, cut_text, overlap, unnamed, small_target }
 titan.testing.lint.HIT_SIDE_MIN | alias | ui/ymui/titan/testing/lint.zig:31 | const HIT_SIDE_MIN: f32 = ymui.hit_area.SIDE_MIN | WCAG 2.2, success criterion 2.5.8 (Target Size, Minimum), in points.
 titan.testing.lint.SWEEP_SIZES | const | ui/ymui/titan/testing/lint.zig:38 | const SWEEP_SIZES = [_]Size{ .{ .width = 600, .height = 420 }, .{ .width = 1400, .height = 900 }, .{ .width = 2200, .height = 1300 } } | The window sizes of a sweep, in points: narrow, default and wide.
