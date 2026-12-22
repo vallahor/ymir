@@ -14,7 +14,10 @@
 //! `advance MS` adds to it. Real-host runs (`YMIR_HEADLESS_REAL=1`) use the real clock.
 
 const std = @import("std");
+const ymui = @import("ymui");
 const agent = @import("headless_agent.zig");
+
+const Role = ymui.a11y.Role;
 
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -352,9 +355,14 @@ pub const Target = union(enum) {
     exact: Span,
     /// `"<Name>"`: a drawn icon.
     icon: IconId,
+    /// `"@button:Save"`: a visible element by its role and accessible name; `"@button:"`: any.
+    role: RoleTarget,
     /// `x y` in points.
     point: Point,
 };
+
+/// An element as a person names it: its role and its whole accessible name.
+pub const RoleTarget = struct { role: Role, name: Span };
 
 /// Where a pointer command goes: a target, its `#n` among the matches (from 1) and `x=X`.
 pub const Locator = struct {
@@ -447,6 +455,11 @@ pub const CommandKind = enum(u8) {
     audit_frame,
     @"audit-hover-sweep",
     @"audit-matrix",
+    @"expect-layout",
+    @"expect-focus",
+    @"expect-value",
+    @"expect-tab-walk",
+    @"dump-roles",
     ime,
     @"ime-commit",
     @"ime-cancel",
@@ -569,6 +582,18 @@ pub const Command = union(enum) {
     audit_hover_sweep: u32,
     /// `audit-matrix [MAX_HOVER]`: sweep canonical viewports and densities with frame/hover audit.
     audit_matrix: u32,
+    /// `expect-layout [sizes]`: the layout lint of the frame, or of the frame at each size of
+    /// the sweep.
+    expect_layout: enum { frame, sizes },
+    /// `expect-focus "@role:Name"`: the element has the keyboard focus.
+    expect_focus: RoleTarget,
+    /// `expect-value "@role:Name" "text"`: the element's whole value.
+    expect_value: struct { target: RoleTarget, value: Span },
+    /// `expect-tab-walk [MIN]`: Tab visits at least MIN stops and comes back to the first, and
+    /// Shift+Tab visits them in the reverse order.
+    expect_tab_walk: u32,
+    /// `dump-roles [FILTER]`: each element with a role, its state, name, value and box.
+    dump_roles: Span,
     /// `ime "text" [CURSOR]`: the IME's preedit, its cursor in codepoints (default: the end).
     ime: struct { text: Span, cursor: ?u32 },
     /// `ime-commit "text"`: the preedit ends and the text is typed.
@@ -595,6 +620,8 @@ pub const Script = struct {
     /// The texts of a command that takes many (`drop`).
     spans: std.ArrayList(Span) = .empty,
     events: agent.EventList = .empty,
+    /// A command names elements by their role: the runner keeps the elements of each frame.
+    roles: bool = false,
 
     pub fn deinit(script: *Script, gpa: Allocator) void {
         script.entries.deinit(gpa);
@@ -988,9 +1015,21 @@ fn count_at(args: []const Token, index: usize) ?u16 {
     return std.fmt.parseInt(u16, text[1..], 10) catch null;
 }
 
-/// A text, an exact text or an icon.
+/// `@role:Name`; null: not that form. A word that is no role is an error.
+fn role_of(parser: *Parser, token: []const u8) Error!?RoleTarget {
+    if (token.len == 0 or token[0] != '@') return null;
+    const word, const name = std.mem.cutScalar(u8, token[1..], ':') orelse return null;
+    if (word.len == 0) return null;
+    for (word) |byte| if (byte != '_' and !std.ascii.isLower(byte)) return null;
+    const role = std.meta.stringToEnum(Role, word) orelse return error.BadArgument;
+    parser.script.roles = true;
+    return .{ .role = role, .name = try parser.script.add_text(parser.gpa, name) };
+}
+
+/// A text, an exact text, an icon or a role with a name.
 fn target_of(parser: *Parser, token: []const u8) Error!Target {
     if (try parse_icon(token)) |icon| return .{ .icon = icon };
+    if (try role_of(parser, token)) |role| return .{ .role = role };
     if (token.len > 0 and token[0] == '=') {
         return .{ .exact = try parser.script.add_text(parser.gpa, token[1..]) };
     }
@@ -1339,6 +1378,31 @@ fn decode(
         .@"audit-frame", .audit_frame => .audit_frame,
         .@"audit-hover-sweep" => .{ .audit_hover_sweep = try number_or(u32, args, 0, 96) },
         .@"audit-matrix" => .{ .audit_matrix = try number_or(u32, args, 0, 48) },
+        .@"expect-layout" => .{ .expect_layout = if (args.len == 0)
+            .frame
+        else if (args.len == 1 and std.mem.eql(u8, args[0].text, "sizes"))
+            .sizes
+        else
+            return error.BadArgument },
+        .@"expect-focus" => .{
+            .expect_focus = try role_of(parser, argument(args, 0)) orelse
+                return error.BadArgument,
+        },
+        .@"expect-value" => value: {
+            if (args.len != 2) return error.BadArgument;
+            break :value .{ .expect_value = .{
+                .target = try role_of(parser, args[0].text) orelse return error.BadArgument,
+                .value = try script.add_text(gpa, args[1].text),
+            } };
+        },
+        .@"expect-tab-walk" => walk: {
+            script.roles = true;
+            break :walk .{ .expect_tab_walk = try number_or(u32, args, 0, 1) };
+        },
+        .@"dump-roles" => roles: {
+            script.roles = true;
+            break :roles .{ .dump_roles = try script.add_text(gpa, argument(args, 0)) };
+        },
         .ime => .{ .ime = .{
             .text = try script.add_text(gpa, argument(args, 0)),
             .cursor = if (args.len > 1) try number_of(u32, args[1].text) else null,

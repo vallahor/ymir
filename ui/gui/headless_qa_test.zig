@@ -87,3 +87,38 @@ test "headless qa: audit_frame and audit_hover_sweep pass on clean default works
     );
     try T.expect(hover_rep.hover_targets_swept > 0);
 }
+
+test "headless qa: a role target, the layout lint and the focus commands decode" {
+    const src =
+        \\click "@button:Save as"
+        \\expect "@Src: a text"
+        \\expect-layout
+        \\expect-layout sizes
+        \\expect-focus "@text_field:"
+        \\expect-value "@text_field:Search" "two words"
+        \\expect-tab-walk 4
+        \\dump-roles
+    ;
+    var diag: headless.Diagnostics = .{};
+    var script = try headless.parse(T.allocator, T.io, src, "", &diag);
+    defer script.deinit(T.allocator);
+    try T.expect(script.roles);
+    const commands = script.entries.items(.command);
+    const target = commands[0].pointer.at.target.role;
+    try T.expectEqual(.button, target.role);
+    try T.expectEqualStrings("Save as", script.text(target.name));
+    try T.expectEqual(.frame, commands[2].expect_layout);
+    try T.expectEqual(.sizes, commands[3].expect_layout);
+    try T.expectEqual(.text_field, commands[4].expect_focus.role);
+    try T.expectEqualStrings("two words", script.text(commands[5].expect_value.value));
+    try T.expectEqual(4, commands[6].expect_tab_walk);
+
+    for ([_][]const u8{
+        "click \"@knob:Save\"",
+        "expect-focus Save",
+        "expect-layout wide",
+        "expect-value \"@button:Save\"",
+    }) |bad| {
+        try T.expectError(error.BadArgument, headless.parse(T.allocator, T.io, bad, "", &diag));
+    }
+}

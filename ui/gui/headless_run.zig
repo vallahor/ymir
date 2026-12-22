@@ -19,8 +19,11 @@ const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
 const qa_audit = @import("qa_audit");
+const titan = @import("titan");
 
 const headless = gui.headless;
+const layout_lint = titan.testing.lint;
+const query = titan.testing.query;
 const agent = gui.headless_agent;
 const Renderer = gui.window.Renderer;
 const App = ymir_app.App;
@@ -93,6 +96,8 @@ const VIRTUAL_CLOCK_START_MS: u64 = 1_000_000;
 /// frame that draws its result and a redo. A Debug frame over the Settings modal can take
 /// longer than SETTLE_MS, and the drawn frame must still show what the input changed.
 const SETTLE_FRAMES_MIN = 3;
+/// The Tab stops of one `expect-tab-walk`.
+const TAB_STOPS_MAX = 1024;
 /// The steps of a drag between its press and its release.
 const DRAG_STEPS = 8;
 /// The longest failure message.
@@ -578,6 +583,7 @@ test "headless run: Compress sends the silent prompt only for an open session" {
         .io = std.testing.io,
         .app = &app,
         .arena_state = .init(gpa),
+        .frame_arena = .init(gpa),
         .project_root = "",
         .state_dir = null,
         .out = undefined,
@@ -609,6 +615,13 @@ const Runner = struct {
     ctx: *ymui.Context,
     app: *App,
     arena_state: std.heap.ArenaAllocator,
+    /// `nodes` and `lint` live here until the next frame that writes them.
+    frame_arena: std.heap.ArenaAllocator,
+    /// The elements of the last frame, when `script.roles` is set.
+    nodes: query.FrameSnapshot = .empty,
+    /// The next frame fills `lint`.
+    linting: bool = false,
+    lint: ?layout_lint.Report = null,
     options: Options,
     state_dir: ?std.Io.Dir,
     /// The project folder's real path: a rich block export goes under it.
@@ -716,6 +729,7 @@ const Runner = struct {
         runner.sent.deinit(runner.gpa);
         runner.sent_bytes.deinit(runner.gpa);
         runner.titles.deinit(runner.gpa);
+        runner.frame_arena.deinit();
         runner.arena_state.deinit();
     }
 
@@ -1839,6 +1853,129 @@ const Runner = struct {
         return out.written();
     }
 
+    /// Keeps what the script's commands read from `frame`: its slices end with the next one.
+    fn read_frame(runner: *Runner, frame: *const ymui.Frame) !void {
+        runner.nodes = .empty;
+        runner.lint = null;
+        _ = runner.frame_arena.reset(.retain_capacity);
+        const arena = runner.frame_arena.allocator();
+        if (runner.script.roles) {
+            runner.nodes = query.FrameSnapshot.capture(arena, frame, runner.ctx) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return runner.fail(@errorName(err)),
+                };
+        }
+        if (runner.linting) runner.lint = try layout_lint.check(arena, frame, runner.ctx, .{
+            .measure = .of(runner.screen),
+        });
+    }
+
+    /// Prints each layout fault of the settled frame; the result is their number.
+    fn lint_frame(runner: *Runner) !u32 {
+        try runner.settle();
+        runner.linting = true;
+        defer runner.linting = false;
+        _ = try runner.step();
+        const report = runner.lint orelse return runner.fail("no frame");
+        if (report.controls == 0 or report.texts == 0) return runner.fail("an empty frame");
+        for (report.faults) |fault| {
+            try runner.out.print("fault {d:.0}x{d:.0} {f}\n", .{
+                runner.width,
+                runner.height,
+                fault,
+            });
+        }
+        const summary = "layout {d:.0}x{d:.0}: {d} controls, {d} texts, {d} faults, {d} allowed\n";
+        try runner.out.print(summary, .{
+            runner.width,
+            runner.height,
+            report.controls,
+            report.texts,
+            report.faults.len,
+            report.allowed,
+        });
+        return @intCast(report.faults.len);
+    }
+
+    fn expect_layout_sizes(runner: *Runner) !void {
+        const width = runner.width;
+        const height = runner.height;
+        var faults: u32 = 0;
+        for (layout_lint.SWEEP_SIZES) |size| {
+            try runner.resize(size.width, size.height, runner.density);
+            faults += try runner.lint_frame();
+        }
+        try runner.resize(width, height, runner.density);
+        if (faults > 0) return runner.fail("layout faults");
+    }
+
+    fn focused_name(runner: *const Runner) []const u8 {
+        const node = runner.nodes.find_first(.{ .focused = true }) orelse return "no element";
+        return if (node.name.len > 0) node.name else node.id_path;
+    }
+
+    fn press_tab(runner: *Runner, shift: bool) !ymui.Id {
+        const mods: ymui.event.Modifiers = .{ .shift = shift };
+        for ([_]ymui.sim.KeyTransition{ .press, .release }) |transition| {
+            try runner.emit(.{ .key = .{ .code = .tab, .mods = mods, .transition = transition } });
+        }
+        try runner.settle();
+        return runner.ctx.focus;
+    }
+
+    fn expect_tab_walk(runner: *Runner, stops_min: u32) !void {
+        var buffer: [TAB_STOPS_MAX]ymui.Id = undefined;
+        var stops: std.ArrayList(ymui.Id) = .initBuffer(&buffer);
+        while (true) {
+            const at = try runner.press_tab(false);
+            if (at == .none) return runner.fail("Tab leaves no focus");
+            if (std.mem.findScalar(ymui.Id, stops.items, at)) |index| {
+                if (index == 0) break;
+                return runner.fail(try runner.scratch().print("Tab goes back to stop {d}, {s}", .{
+                    index + 1,
+                    runner.focused_name(),
+                }));
+            }
+            if (stops.items.len == TAB_STOPS_MAX) return runner.fail("too many Tab stops");
+            stops.appendAssumeCapacity(at);
+            try runner.out.print("tab {d} {s}\n", .{ stops.items.len, runner.focused_name() });
+        }
+        var left = stops.items.len;
+        while (left > 0) {
+            left -= 1;
+            if (try runner.press_tab(true) == stops.items[left]) continue;
+            return runner.fail(try runner.scratch().print("Shift+Tab goes to {s}, not to stop {d}", .{
+                runner.focused_name(),
+                left + 1,
+            }));
+        }
+        if (stops.items.len < stops_min) return runner.fail(try runner.scratch().print(
+            "{d} Tab stops, want {d}",
+            .{ stops.items.len, stops_min },
+        ));
+    }
+
+    fn dump_roles(runner: *Runner, filter: []const u8) !void {
+        for (0..runner.nodes.nodes.len) |index| {
+            const node = runner.nodes.view(@fromBackingInt(@as(u32, @intCast(index))));
+            if (node.role == .none or !node.visible) continue;
+            if (filter.len > 0 and std.mem.find(u8, node.name, filter) == null and
+                std.mem.find(u8, @tagName(node.role), filter) == null) continue;
+            try runner.out.print("{d:.0} {d:.0} {d:.0} {d:.0} @{t}:{s}{s} value={f} tag={s}\n", .{
+                node.rect.x,
+                node.rect.y,
+                node.rect.width,
+                node.rect.height,
+                node.role,
+                node.name,
+                if (node.focused) " focused" else "",
+                std.json.fmt(node.value, .{}),
+                node.tag,
+            });
+        }
+    }
+
     fn audit_frame(runner: *Runner) !void {
         const report = try qa_audit.audit_frame(
             runner.gpa,
@@ -1973,6 +2110,7 @@ const Runner = struct {
             runner.screen.input.clear_frame();
             return grew or host_changed;
         };
+        if (runner.script.roles or runner.linting) try runner.read_frame(&frame);
         if (@import("skill_install.zig").perform(
             runner.app,
             runner.io,
@@ -3396,7 +3534,7 @@ const Runner = struct {
                 if (icon != .none and screen.texts.items(.icon)[index] == icon) return .equal;
                 return .none;
             },
-            .point => return .none,
+            .role, .point => return .none,
         }
     }
 
@@ -3421,6 +3559,7 @@ const Runner = struct {
 
     /// The drawn texts that match: an exact target or an icon counts equal ones only.
     fn count(runner: *const Runner, target: Target) u32 {
+        if (target == .role) return runner.nodes.count(runner.query_of(target.role));
         var total: u32 = 0;
         const order = runner.screen.order.items;
         for (order) |index| {
@@ -3461,17 +3600,45 @@ const Runner = struct {
         return null;
     }
 
+    fn query_of(runner: *const Runner, target: headless.RoleTarget) query.Query {
+        const name = runner.text(target.name);
+        return .{
+            .role = target.role,
+            .name = if (name.len > 0) name else null,
+            .visible = true,
+        };
+    }
+
+    /// The `nth` visible element (from 1) of a role target.
+    fn node_of(runner: *Runner, target: headless.RoleTarget, nth: u16) Failure!query.NodeView {
+        const wanted = runner.query_of(target);
+        var seen: u32 = 0;
+        for (0..runner.nodes.nodes.len) |index| {
+            const node = runner.nodes.view(@fromBackingInt(@as(u32, @intCast(index))));
+            if (!wanted.matches(node)) continue;
+            seen += 1;
+            if (seen == nth) return node;
+        }
+        return runner.fail_not_drawn(.{ .role = target }, nth);
+    }
+
     fn describe(runner: *const Runner, target: Target, w: *Writer) Writer.Error!void {
         switch (target) {
             .text => |span| try w.print("{f}", .{std.json.fmt(runner.text(span), .{})}),
             .exact => |span| try w.print("\"={s}\"", .{runner.text(span)}),
             .icon => |id| try w.print("\"{f}\"", .{id}),
+            .role => |role| try w.print("\"@{t}:{s}\"", .{ role.role, runner.text(role.name) }),
             .point => |point| try w.print("{d} {d}", .{ point.x, point.y }),
         }
     }
 
     fn box_of(runner: *Runner, target: Target, nth: u16) Failure!Rect {
+        if (target == .role) return (try runner.node_of(target.role, nth)).rect;
         if (runner.find(target, nth)) |index| return runner.screen.texts.items(.box)[index];
+        return runner.fail_not_drawn(target, nth);
+    }
+
+    fn fail_not_drawn(runner: *Runner, target: Target, nth: u16) Failure {
         var buffer: [MESSAGE_BYTES_MAX]u8 = undefined;
         var w: Writer = .fixed(&buffer);
         // A longer target keeps what fits.
@@ -3484,11 +3651,11 @@ const Runner = struct {
     }
 
     fn point_of(runner: *Runner, at: headless.Locator) Failure!Point {
-        const box = switch (at.target) {
+        const center = switch (at.target) {
             .point => |point| return .{ .x = point.x, .y = point.y },
-            else => try runner.box_of(at.target, at.nth),
+            .role => |role| (try runner.node_of(role, at.nth)).center(),
+            else => (try runner.box_of(at.target, at.nth)).center(),
         };
-        const center = box.center();
         return .{ .x = at.x orelse center.x, .y = center.y };
     }
 
@@ -3871,7 +4038,7 @@ const Runner = struct {
                 const ok = switch (target) {
                     .text => |span| std.mem.find(u8, clip, runner.text(span)) != null,
                     .exact => |span| std.mem.eql(u8, clip, runner.text(span)),
-                    .icon, .point => false,
+                    .icon, .role, .point => false,
                 };
                 if (!ok) return runner.fail(try runner.scratch().print(
                     "the clipboard is {f}",
@@ -4195,6 +4362,23 @@ const Runner = struct {
             .audit_frame => try runner.audit_frame(),
             .audit_hover_sweep => |max_targets| try runner.audit_hover_sweep(max_targets),
             .audit_matrix => |max_targets| try runner.audit_matrix(max_targets),
+            .expect_layout => |scope| switch (scope) {
+                .frame => if (try runner.lint_frame() > 0) return runner.fail("layout faults"),
+                .sizes => try runner.expect_layout_sizes(),
+            },
+            .expect_focus => |target| {
+                if (!(try runner.node_of(target, 1)).focused) return runner.fail(
+                    try runner.scratch().print("the focus is at {s}", .{runner.focused_name()}),
+                );
+            },
+            .expect_value => |item| {
+                const node = try runner.node_of(item.target, 1);
+                if (!std.mem.eql(u8, node.value, runner.text(item.value))) return runner.fail(
+                    try runner.scratch().print("the value is {f}", .{std.json.fmt(node.value, .{})}),
+                );
+            },
+            .expect_tab_walk => |stops_min| try runner.expect_tab_walk(stops_min),
+            .dump_roles => |filter| try runner.dump_roles(runner.text(filter)),
             .unsupported => |word| {
                 if (word == .@"host-wire" and runner.real == null) {
                     runner.simulated_host_wire = true;
@@ -4437,6 +4621,7 @@ pub fn run(
         .ctx = ctx,
         .app = &app,
         .arena_state = .init(gpa),
+        .frame_arena = .init(gpa),
         .options = options,
         .state_dir = storage_root_dir orelse persistence.directory(),
         .project_root = project_root,
@@ -4706,6 +4891,7 @@ test "headless run: scripted wait 2000 advances clock without real sleep" {
         .ctx = ctx,
         .app = &app,
         .arena_state = .init(gpa),
+        .frame_arena = .init(gpa),
         .options = .{ .script = "wait.txt", .folder = project_root, .environ_map = &environ },
         .state_dir = null,
         .project_root = project_root,
@@ -4772,6 +4958,7 @@ test "headless run: wait with a live terminal sleeps until closed" {
         .ctx = ctx,
         .app = &app,
         .arena_state = .init(gpa),
+        .frame_arena = .init(gpa),
         .options = .{ .script = "term.txt", .folder = project_root, .environ_map = &environ },
         .state_dir = null,
         .project_root = project_root,
@@ -4907,6 +5094,7 @@ test "headless run: btw forks side session, keeps mode, isolates queue" {
         .ctx = ctx,
         .app = &app,
         .arena_state = .init(gpa),
+        .frame_arena = .init(gpa),
         .options = .{ .script = "btw.txt", .folder = project_root, .environ_map = &environ },
         .state_dir = null,
         .project_root = project_root,
