@@ -16,18 +16,18 @@ key cmd+f
 expect "Find in conversation"
 expect-not "Find in changes"
 type "apple"
-expect "2/4"
+expect "2 of 4"
 shot build/headless-shots/timeline_find-timeline_find_1.png 420 80 560 300
 key enter
-expect "3/4"
+expect "3 of 4"
 key enter
-expect "4/4"
+expect "4 of 4"
 key enter
-expect "1/4"
+expect "1 of 4"
 expect "find apples"
 shot build/headless-shots/timeline_find-timeline_find_2.png 420 80 560 300
 key shift+enter
-expect "4/4"
+expect "4 of 4"
 type "zzz"
 expect "No results"
 key escape

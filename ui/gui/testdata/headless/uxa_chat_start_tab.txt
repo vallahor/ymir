@@ -1,4 +1,5 @@
-# The draft of the start page has the focus, and Tab still goes to the sidebar.
+# The draft of the start page has the focus. Tab goes to the prompt footer (CHAT-05), and Escape
+# goes back to the draft with its text.
 size 1400 900
 wait "Send a prompt to start"
 key cmd+n
@@ -11,3 +12,8 @@ settle
 key n
 settle
 expect-not "draft textn"
+key escape
+settle
+type "!"
+settle
+expect "draft text!"

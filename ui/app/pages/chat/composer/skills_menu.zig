@@ -13,6 +13,7 @@ const sidebar = @import("../../../layouts/sidebar/sidebar.zig");
 
 const Context = titan.Context;
 const elements = titan.elements;
+const ListRow = titan.components.ListRow;
 const div = elements.div;
 const Error = titan.context.Error || std.mem.Allocator.Error;
 const Palette = palette_file.Palette;
@@ -532,48 +533,31 @@ fn separator(ctx: *Context) Error!void {
     box.end(ctx);
 }
 
-/// "Available skills (N)" with the chevron of its submenu at the right end: a list row of
-/// the kit with a trailing icon. In cells the text carries the chevron.
+/// "Available skills (N)" with the chevron of its submenu at the right end. In cells the text
+/// carries the chevron.
 fn available_row(
     ctx: *Context,
     text: []const u8,
     options: titan.component.ListItemOptions,
 ) Error!bool {
     if (ctx.metrics.unit != .pixel) return titan.list_item(ctx, @src(), text, options);
-    const id = try ctx.make_id(@src(), options.key);
-    const hit = try titan.element.interact(ctx, @src(), id, .{ .disabled = options.disabled });
-    const states = hit.states(options.selected, options.disabled);
-    const resolved = try titan.element.resolve_hover(ctx, @src(), id, .list, states);
-    try titan.element.styled_open(ctx, id, resolved, .{
-        .height = .{ .fixed = scaled(ctx, options.height) },
-        .align_y = .center,
-        .overlay_border = true,
-        .padding_left = .md,
-        .padding_right = .md,
-        .gap = .md,
-        .width = .grow,
+    const row = try ListRow.begin(ctx, @src(), .{
         .tag = options.tag,
-        .semantic = .list_item,
-        .accessible_label = text,
+        .title = text,
+        .selected = options.selected,
+        .disabled = options.disabled,
     });
-    _ = try titan.label(ctx, @src(), text, .{ .color = resolved.text(), .wrap = .none });
     if (!options.disabled) {
-        try titan.spacer(ctx, @src(), .none);
         const chevron: titan.command.Icon = .chevron_right;
-        _ = try titan.label(ctx, @src(), chevron.glyph(), .{
-            .icon = chevron,
-            .color = resolved.text(),
-            .wrap = .none,
-        });
+        _ = try titan.label(ctx, @src(), chevron.glyph(), .{ .icon = chevron, .wrap = .none });
     }
-    titan.box_end(ctx);
-    return hit.fired();
+    return ListRow.end(ctx, row);
 }
 
 /// A row's label without its action is null: the row has no button.
-const RowAction = struct { label: ?[]const u8, tag: []const u8, width: f32 };
+const RowAction = struct { label: ?[]const u8, tag: []const u8 };
 /// A press on the row (`insert`) or on its button, and whether the pointer is on it.
-const RowHit = struct { row: titan.Id, insert: bool = false, button: bool = false, hovered: bool };
+const RowHit = struct { row: titan.Id, insert: bool, button: bool, hovered: bool };
 
 /// A row with a separate outlined action at its right edge.
 fn action_row(
@@ -582,60 +566,25 @@ fn action_row(
     options: titan.component.ListItemOptions,
     action: RowAction,
 ) Error!RowHit {
-    const id = try ctx.make_id(@src(), options.key);
-    // The first to ask takes the press: the button, inside the row, asks before it.
-    const button_id = try ctx.make_id(@src(), options.key);
-    const button = try titan.element.interact(ctx, @src(), button_id, .{});
-    const hit = try titan.element.interact(ctx, @src(), id, .{});
-    const states = hit.states(options.selected, false);
-    const resolved = try titan.element.resolve_hover(ctx, @src(), id, .list, states);
-    try titan.element.styled_open(ctx, id, resolved, .{
-        .height = .{ .fixed = scaled(ctx, options.height) },
-        .align_y = .center,
-        .overlay_border = true,
-        .padding_left = .md,
-        .padding_right = .md,
-        .gap = .md,
-        .width = .grow,
+    const row = try ListRow.begin(ctx, @src(), .{
+        .key = options.key,
         .tag = options.tag,
-        .semantic = .list_item,
-        .accessible_label = name,
+        .title = name,
+        .selected = options.selected,
     });
-    var buffer: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
-    const budget = if (action.label) |text|
-        action.width - ctx.text_size(.small, text).width - scaled(ctx, 40)
-    else
-        action.width - scaled(ctx, 16);
-    const label = sidebar.fit_text(ctx, .ui, name, @max(0, budget), &buffer);
-    _ = try titan.label(ctx, @src(), label, .{ .color = resolved.text(), .wrap = .none });
-    const text = action.label orelse {
-        titan.box_end(ctx);
-        return .{ .row = id, .insert = hit.fired(), .hovered = hit.hovered };
-    };
-    try titan.spacer(ctx, @src(), .none);
-    try titan.element.box_open(ctx, button_id, .{
+    const pressed = if (action.label) |text| try titan.Button.draw(ctx, @src(), text, .{
         .tag = action.tag,
-        .semantic = .button,
-        .accessible_label = text,
-        .height = .{ .fixed = scaled(ctx, 20) },
-        .padding_x = .md,
-        .align_y = .center,
-        .fill = if (button.hovered) .accent else .surface,
-        .border = .thin,
-        .border_color = if (button.hovered) .accent else .border_focus,
-        .radius = .inner,
-        .overlay_border = true,
-    });
-    _ = try titan.label(ctx, @src(), text, .{
+        .variant = .secondary,
+        .size = .compact,
         .role = .small,
-        .color = if (button.hovered) .strong else .muted,
-        .wrap = .none,
-    });
-    titan.box_end(ctx);
-    titan.box_end(ctx);
-    const hovered = hit.hovered or button.hovered;
-    if (button.fired()) return .{ .row = id, .button = true, .hovered = hovered };
-    return .{ .row = id, .insert = hit.fired(), .hovered = hovered };
+    }) else false;
+    const fired = try ListRow.end(ctx, row);
+    return .{
+        .row = row.id,
+        .insert = fired and !pressed,
+        .button = pressed,
+        .hovered = row.hovered,
+    };
 }
 
 /// `card`: the rows of the anchored popover, whose hovered (or lit, after a key) row gives
@@ -685,7 +634,6 @@ fn skill_rows(
             const row = try action_row(ctx, name, options, .{
                 .label = action,
                 .tag = if (on) "skill_remove" else "skill_inject",
-                .width = view.width,
             });
             if (row.insert) clicked = .{ .insert = @intCast(index) };
             if (row.button) clicked = if (on)

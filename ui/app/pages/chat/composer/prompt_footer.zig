@@ -42,7 +42,21 @@ pub const Submission = enum(u8) {
         };
     }
 };
-const Control = enum { attach, model, access, mic, send, stop };
+/// The controls from left to right: Tab visits them in this order.
+const Control = enum { attach, model, access, voice_cancel, mic, send, stop };
+pub const STOPS_MAX = std.meta.tags(Control).len;
+
+/// The controls of this frame that Tab can reach; a control that is off is not a stop.
+pub fn tab_stops(ctx: *const Context, buffer: *[STOPS_MAX]titan.Id) []titan.Id {
+    var count: usize = 0;
+    for (std.meta.tags(Control)) |which| {
+        const id = ctx.find_tag(@tagName(which)) orelse continue;
+        if (!ctx.tabs.holds(id)) continue;
+        buffer[count] = id;
+        count += 1;
+    }
+    return buffer[0..count];
+}
 
 pub fn diameter(metrics: *const titan.Metrics) f32 {
     return switch (metrics.unit) {
@@ -273,11 +287,9 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         .on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (footer.voice.state == .recording) {
         if (pixels) _ = row.child(gap(.access_mic, scale));
-        const cancel_btn = div().id("voice_cancel").tag("voice_cancel").semantic(.button)
-            .w(.{ .fixed = d }).h_full().items_center().justify_center()
+        const cancel_btn = control(.voice_cancel, d, "Cancel dictation · Esc").justify_center()
             .rounded(.pill).text_color(.muted).hover(HOVER)
             .accessible_label("Cancel dictation")
-            .tooltip_with("Cancel dictation · Esc", .{ .side = .above })
             .on_click(cx.listener_with(pick, @backingInt(Action.mic_cancel)))
             .child(elements.text("×").text_role(.small).whitespace_nowrap());
         _ = row.child(cancel_btn);
@@ -324,8 +336,13 @@ fn gap(which: Gap, scale: f32) Element {
 
 /// A control box: its id and tag are its name; it fills the height of the row.
 fn control(which: Control, width: f32, tip: []const u8) Element {
-    return div().id(@tagName(which)).tag(@tagName(which)).semantic(.button)
-        .w(.{ .fixed = width }).h_full().items_center().overflow_x_hidden()
+    const pixels = elements.active_window().context().metrics.unit == .pixel;
+    const box = div().id(@tagName(which)).tag(@tagName(which)).semantic(.button)
+        .w(.{ .fixed = width }).h_full().items_center().overflow_x_hidden();
+    // In cells Tab goes on to the next pane.
+    if (pixels) _ = box.focusable().overlay_border().border_color(.focus)
+        .focus(.{ .border_kind = .focus });
+    return box
         .tooltip_with(tip, .{ .side = .above });
 }
 

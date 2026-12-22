@@ -266,11 +266,14 @@ pub const Composer = struct {
     subagents: mention_file.SubagentRoster = .{},
     /// Cached sorted inline visual chips for the current draft, triggers and subagent roster.
     inline_chips: mention_file.InlineChipCache = .{},
-    /// Interactive file/symbol/subagent chips drawn in the last frame.
-    chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
+    /// The Tab stops of the last frame: the file/symbol/subagent chips, then the footer controls
+    /// with an empty text range.
+    chip_targets: [INTERACTIVE_CHIPS_MAX + footer.STOPS_MAX]ChipTarget = undefined,
     chip_target_count: u8 = 0,
     next_chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
     next_chip_target_count: u8 = 0,
+    /// The index in `chip_targets` of the first footer control.
+    footer_first: u8 = 0,
     /// The caret and selection anchor of the box after the last frame.
     caret: u32 = 0,
     anchor: u32 = 0,
@@ -2103,25 +2106,68 @@ pub const Composer = struct {
     }
 
     pub fn chip_focused(composer: *const Composer, ctx: *const Context) bool {
-        if (ctx.focus == .none) return false;
-        for (composer.chip_targets[0..composer.chip_target_count]) |target| {
-            if (ctx.focus == target.id) return true;
-        }
-        return false;
+        const index = composer.stop_index(ctx.focus) orelse return false;
+        // A click also focuses a footer control, but the keys stay with the prompt.
+        return index < composer.footer_first or ctx.tabs.visible;
     }
 
-    /// Next inline chip to focus on Tab from `current`; null after the last chip or with none.
+    fn stop_index(composer: *const Composer, focus: titan.Id) ?usize {
+        if (focus == .none) return null;
+        for (composer.chip_targets[0..composer.chip_target_count], 0..) |target, index| {
+            if (target.id == focus) return index;
+        }
+        return null;
+    }
+
+    /// The next inline chip or footer control on Tab from `current`; null after the last one.
     pub fn next_chip_focus(composer: *const Composer, current: titan.Id) ?titan.Id {
-        if (composer.chip_target_count == 0) return null;
-        for (composer.chip_targets[0..composer.chip_target_count], 0..) |target, i| {
-            if (current == target.id) {
-                return if (i + 1 < composer.chip_target_count)
-                    composer.chip_targets[i + 1].id
-                else
-                    null;
+        const next = if (composer.stop_index(current)) |index|
+            index + 1
+        else if (composer.attach_open)
+            // The open menu holds the focus in the place of its control, the first one.
+            composer.footer_first + 1
+        else
+            0;
+        return if (next < composer.chip_target_count) composer.chip_targets[next].id else null;
+    }
+
+    /// Shift+Tab goes to the stop before the focused one, then to the prompt; Escape goes to
+    /// the prompt.
+    fn leave_stop(composer: *const Composer, ctx: *Context) void {
+        for (ctx.frame_events()) |*event| {
+            if (!composer.chip_focused(ctx)) return;
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            const back = key.code == .tab and key.mods.eql(.{ .shift = true });
+            if (!back and !(key.code == .escape and key.mods.is_none())) continue;
+            ctx.handle(event, @src());
+            const index = composer.stop_index(ctx.focus).?;
+            if (back and index > 0) {
+                ctx.focus_from_keyboard(composer.chip_targets[index - 1].id, @src());
+            } else {
+                ctx.focus = .none;
+                ctx.refresh(@src());
             }
         }
-        return composer.chip_targets[0].id;
+    }
+
+    /// Tab closes the open attach menu and goes on to the control after it: that control.
+    fn leave_attach_menu(composer: *Composer, ctx: *Context) ?titan.Id {
+        // The app can read Tab first and move the focus.
+        if (composer.stop_index(ctx.focus)) |index| if (index != composer.footer_first) {
+            composer.attach_open = false;
+            return ctx.focus;
+        };
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.code != .tab or !key.mods.is_none()) continue;
+            const next = composer.next_chip_focus(ctx.focus) orelse return null;
+            ctx.handle(event, @src());
+            composer.attach_open = false;
+            return next;
+        }
+        return null;
     }
 
     /// Reads pointer clicks and keyboard Tab/Enter activations on inline reference chips before
@@ -2183,7 +2229,12 @@ pub const Composer = struct {
         if (!pixels and composer.notice_len > 0) {
             _ = try composer.draw_notice(ctx, options.width, false);
         }
-        const has_chips = pixels and composer.chip_target_count > 0;
+        if (options.focused and !composer.attach_open) composer.leave_stop(ctx);
+        const after_menu = if (options.focused and composer.attach_open)
+            composer.leave_attach_menu(ctx)
+        else
+            null;
+        const has_chips = pixels and composer.footer_first > 0;
         const activated_chip = if (has_chips) try composer.take_chip_activations(ctx) else null;
         const editing = options.focused and !composer.chip_focused(ctx);
         composer.next_chip_target_count = 0;
@@ -2309,6 +2360,17 @@ pub const Composer = struct {
                 .level_gen = composer.voice_level_gen,
             },
         );
+        // The menu that closed gave the focus back to its own control.
+        if (after_menu) |id| ctx.focus_from_keyboard(id, @src());
+        composer.footer_first = composer.chip_target_count;
+        if (pixels) {
+            var buffer_stops: [footer.STOPS_MAX]titan.Id = undefined;
+            for (footer.tab_stops(ctx, &buffer_stops)) |id| {
+                composer.chip_targets[composer.chip_target_count] =
+                    .{ .id = id, .start = 0, .end = 0, .kind = .file };
+                composer.chip_target_count += 1;
+            }
+        }
         if (action == .none) {
             action = switch (menu_result.action) {
                 .none => .none,
