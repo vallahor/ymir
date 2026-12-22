@@ -1,0 +1,37 @@
+# CHAT-05: Tab from an empty prompt must reach the model picker of the footer.
+size 1400 900
+wait "Send a prompt to start"
+settle
+key tab
+settle
+key enter
+settle
+key tab
+settle
+key enter
+settle
+key tab
+settle
+key enter
+settle
+key tab
+settle
+key enter
+settle
+key tab
+settle
+key enter
+settle
+key tab
+settle
+key enter
+settle
+key tab
+settle
+key enter
+settle
+key tab
+settle
+key enter
+settle
+expect "Filter models"

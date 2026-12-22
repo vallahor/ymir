@@ -1,0 +1,13 @@
+# CHAT-04: Escape closes the More menu and typing goes back to the prompt.
+size 1400 900
+wait "Send a prompt to start"
+settle
+type "before"
+settle
+click "<Ellipsis>"
+wait "Profiler"
+key escape
+wait-gone "Profiler"
+type " after"
+settle
+expect "before after"

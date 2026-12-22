@@ -1,0 +1,23 @@
+# Escape from find and from the model menu gives the keys back to the prompt.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+key cmd+f
+type "zzz"
+settle
+key escape
+settle
+type "one"
+settle
+expect "=one"
+click "Select model"
+wait "Filter models"
+key escape
+wait-gone "Filter models"
+type "two"
+settle
+expect "onetwo"
+audit-frame

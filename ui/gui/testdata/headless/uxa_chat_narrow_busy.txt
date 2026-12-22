@@ -1,0 +1,20 @@
+# A busy chat with a queue at the narrowest usable widths.
+size 1000 800
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+type "a queued prompt that is long enough to need more than one line of the narrow column"
+key enter
+wait "Send now"
+type "draft"
+settle
+audit-frame
+size 420 700
+settle
+audit-frame
+expect "Send now"
+dump "Enter queues"
+dump "Auto"
+dump "<Mic>"

@@ -1,0 +1,10 @@
+# CHAT-03: New session opens the start page; the user types at once.
+size 1400 900
+wait "Send a prompt to start"
+settle
+click "<Square_Pen>"
+wait "Start chat"
+settle
+type "hello from home"
+settle
+expect "hello from home"

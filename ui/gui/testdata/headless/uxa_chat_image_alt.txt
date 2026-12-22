@@ -1,0 +1,12 @@
+# CHAT-06: a markdown image must not leave a stray exclamation mark.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Before ![alt text](x.png)"}],"timestamp":1761700001000}}
+call end_turn
+settle
+expect "alt text"
+expect-not "!"

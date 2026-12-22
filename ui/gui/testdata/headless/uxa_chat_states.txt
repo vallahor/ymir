@@ -1,0 +1,19 @@
+# Frame and hover audit of a busy chat with a queue, tools and an ask.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+type "one"
+key enter
+wait "Send now"
+settle
+audit-frame
+audit-hover-sweep
+advance 1700
+agent {"type":"extension_ui_request","id":"q1","method":"select","options":[],"title":"ymir.ask_user {\"questions\":[{\"question\":\"Which database?\",\"header\":\"Database\",\"options\":[{\"label\":\"Postgres\"},{\"label\":\"SQLite\"}],\"multi\":false,\"allow_other\":true},{\"question\":\"Second?\",\"header\":\"Two\",\"options\":[{\"label\":\"Aa\"},{\"label\":\"Bb\"}],\"multi\":false,\"allow_other\":true}]}"}
+wait "Postgres"
+settle
+audit-frame
+audit-hover-sweep
