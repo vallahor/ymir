@@ -722,7 +722,12 @@ fn app_loop(
             handles[0] = handle;
             break :ready &handles;
         } else &.{};
-        const usage_delay = if (app.session_len > 0) app.status.usage.wait_ms(clock) else null;
+        // While the link is down nothing moves the times of the usage: an old one would end
+        // each wait at once.
+        const usage_delay = if (link == .up and app.session_len > 0)
+            app.status.usage.wait_ms(clock)
+        else
+            null;
         // A reply of `open` that does not come ends at its deadline.
         const reply_delay = switch (link) {
             .up => client.async_wait_ms(),

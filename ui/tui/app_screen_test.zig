@@ -3849,6 +3849,57 @@ test "tui reconnect: a host that stays away keeps the client; the quit line resu
     try testing.expectEqual(1, std.mem.count(u8, shown, line));
 }
 
+test "tui reconnect: a client whose host is away sleeps between its tries" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const before_ms = children_cpu_ms();
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .methods = ",\"x-ymir/usage\"" });
+    defer rig.deinit();
+    // The refused read is due again after 1 s, while the host is away.
+    const usage = try request(rig.peer, rig.arena_state.allocator(), .@"x-ymir/usage");
+    try respond_error(rig.peer, usage.id, "unavailable", "no usage");
+    try rig.event("item.completed", "{\"id\":\"m1\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"Usage was refused.\"}}");
+    try rig.wait_for("Usage was refused.");
+    try rig.host_away();
+    // The tries to this one take about 4 s.
+    try rig.wait_for("── Disconnected, try 6 ─");
+    try write_all(rig.pty.master, "\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    const used_ms = children_cpu_ms() - before_ms;
+    errdefer std.debug.print("processor time of the client: {d} ms\n", .{used_ms});
+    try testing.expect(used_ms < AWAY_CPU_MS_MAX);
+}
+/// The processor time of a client from its start to the sixth try. A loop with no sleep
+/// uses about 3 s.
+const AWAY_CPU_MS_MAX = 1000;
+
+/// The processor time of the child processes that ended.
+fn children_cpu_ms() i64 {
+    const usage = posix.getrusage(posix.rusage.CHILDREN);
+    const seconds: i64 = usage.utime.sec + usage.stime.sec;
+    const micros: i64 = usage.utime.usec + usage.stime.usec;
+    return seconds * std.time.ms_per_s + @divFloor(micros, std.time.us_per_ms);
+}
+
+test "tui reconnect: a prompt with no reply does not say that it did not run" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "more\r");
+    _ = try request(rig.peer, rig.arena_state.allocator(), .@"turn/start");
+    try rig.host_away();
+    try rig.wait_for("No reply from the host: this action may have run");
+    try expect_prompt(&rig, "more");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try write_all(rig.pty.master, "\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+}
+
 test "tui retry: the rule counts the attempts; the end is one sentence and a key" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3937,6 +3988,7 @@ test "tui request approval: a long command keeps the buttons and the keys, and s
         try rig.quit();
     }
 }
+
 /// Rows 18 to 21 after Ctrl+G: the editor appended to the prompt file.
 const EDITOR_GRID =
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++

@@ -113,6 +113,8 @@ const LONG_ANSWER_NOTICE = "Answer is too long";
 const HOST_CLOSING_NOTICE = "Host is shutting down";
 const LINK_BACK_NOTICE = "Reconnected to the host";
 const LINK_DOWN_NOTICE = "Not connected to the host: this action did not run";
+/// The link ended after the request could have reached the host.
+const NO_REPLY_NOTICE = "No reply from the host: this action may have run";
 
 const RESUME_PAGE_LIMIT: i64 = 50;
 const RESUME_INITIAL_PAGES_MAX: u32 = 8;
@@ -646,7 +648,8 @@ pub fn relinked(app: *App, client: *Client) Error!void {
 pub fn report(app: *App, client: *const Client, err: Error) void {
     app.set_notice(switch (err) {
         error.Remote => client.last_error.message(),
-        error.Closed, error.NotConnected => LINK_DOWN_NOTICE,
+        error.Closed => NO_REPLY_NOTICE,
+        error.NotConnected => LINK_DOWN_NOTICE,
         else => @errorName(err),
     });
 }
