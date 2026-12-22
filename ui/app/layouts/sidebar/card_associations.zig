@@ -35,12 +35,23 @@ pub const AssociationState = enum(u8) {
     done,
     failed,
 
-    pub fn color(state: AssociationState) ColorToken {
+    pub fn tone(state: AssociationState) titan.badges.Tone {
         return switch (state) {
             .open, .running => .success,
             .merged, .done => .accent,
-            .closed => .muted,
+            .closed => .neutral,
             .failed => .danger,
+        };
+    }
+
+    pub fn caption(state: AssociationState) []const u8 {
+        return switch (state) {
+            .open => "Open",
+            .closed => "Closed",
+            .merged => "Merged",
+            .running => "Running",
+            .done => "Done",
+            .failed => "Failed",
         };
     }
 };

@@ -9,7 +9,6 @@ const subagent_activity = @import("../../pages/chat/subagents/subagent_activity.
 const Sizes = @import("frame_layout.zig").Sizes;
 const elements = titan.elements;
 const div = elements.div;
-const ChoiceRow = titan.components.ChoiceRow;
 const Context = titan.Context;
 const Id = titan.Id;
 const Error = titan.context.Error;
@@ -244,7 +243,7 @@ pub const Menu = struct {
                 btw_active,
                 parent,
             ),
-            .project => menu.draw_project(ctx, sizes, project_entries, project_info),
+            .project => menu.draw_project(ctx, project_entries, project_info),
         };
     }
 
@@ -265,6 +264,7 @@ pub const Menu = struct {
         const width = @min(ctx.metrics.size.width, sizes.crumb_max);
         const padding = ctx.metrics.gap(.menu_hover_inset);
         const row_gap = ctx.metrics.gap(.menu_row_gap);
+        const row_height = ctx.metrics.control_height(.medium);
         const has_parent = parent != null;
         const total_items: u32 = @as(u32, subagents.count) + 1 + @as(u32, if (has_parent) 1 else 0);
         const empty_rows: u32 = if (subagents.count == 0)
@@ -273,7 +273,7 @@ pub const Menu = struct {
             0;
         const est_rows: u32 = @min(ROWS_VISIBLE_MAX, total_items + empty_rows);
         const est_gaps: f32 = @floatFromInt(est_rows -| 1);
-        const est_h = @as(f32, @floatFromInt(est_rows)) * sizes.chip +
+        const est_h = @as(f32, @floatFromInt(est_rows)) * row_height +
             est_gaps * row_gap + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
         menu.card = try titan.Overlay.new()
@@ -294,7 +294,7 @@ pub const Menu = struct {
         const count: u32 = @as(u32, subagents.count) + 1;
         menu.cursor = @min(menu.cursor, total_items - 1);
         const available = @max(0, placed.height - 2 * padding);
-        const fit = @max(1, @floor((available + row_gap) / (sizes.chip + row_gap)));
+        const fit = @max(1, @floor((available + row_gap) / (row_height + row_gap)));
         const visible: u32 = @intFromFloat(@min(ROWS_VISIBLE_MAX, fit));
         const subagent_cursor = @min(menu.cursor, count - 1);
         const first = subagent_cursor -| (visible - 1);
@@ -314,11 +314,6 @@ pub const Menu = struct {
                 app.subagent_display_title(row - 1, &name_buffer);
             const session_id = if (main) "" else subagents.session_id(row - 1);
             const key: titan.id.Key = if (main) .none else .{ .text = session_id };
-            const id = try ctx.make_id(@src(), key);
-            const hit = try titan.element.interact(ctx, @src(), id, .{
-                .tab = null,
-                .disabled = subagents.count == 0 and !btw_active,
-            });
             // Row tags use the same durable identity as the interaction, not the list offset.
             var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
             const tag = if (main) "crumb_main" else std.mem.print(
@@ -327,21 +322,22 @@ pub const Menu = struct {
                 .{session_id},
             ) catch unreachable; // Sized for the prefix and the longest accepted id.
             const note = if (main) main_note else @tagName(subagents.states[row - 1]);
-            {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                var line = ChoiceRow.new(.{
-                    .height = sizes.chip,
-                    .hot = hit.hovered,
-                    .keyed = row == menu.cursor,
-                }).with_id(id).tag(tag);
-                if (active != null and row == active.?) line = line.child(check_icon());
-                line = line.child(elements.text(name).whitespace_nowrap());
-                if (main) line = line.child(elements.text(session).whitespace_nowrap());
-                try tree.lower(ctx, line.child(elements.text(note).text_color(.muted)
-                    .whitespace_nowrap()));
-            }
-            if (hit.fired()) return menu.pick_subagent(ctx, row, subagents.count, parent);
+            const item = try titan.components.ListRow.begin(ctx, @src(), .{
+                .key = key,
+                .tag = tag,
+                .lead = if (active != null and row == active.?)
+                    .{ .icon = .{ .icon = .check } }
+                else
+                    .space,
+                .title = name,
+                .selected = row == menu.cursor,
+                .disabled = subagents.count == 0 and !btw_active,
+                .tab_stop = false,
+            });
+            if (main) _ = try titan.label(ctx, @src(), session, .{ .wrap = .none });
+            _ = try titan.label(ctx, @src(), note, .{ .color = .muted, .wrap = .none });
+            if (try titan.components.ListRow.end(ctx, item))
+                return menu.pick_subagent(ctx, row, subagents.count, parent);
         }
         if (subagents.count == 0) {
             if (subagents.loading) {
@@ -352,7 +348,6 @@ pub const Menu = struct {
                 defer loading.end(ctx);
                 try titan.components.Spinner.draw(ctx, @src(), .{
                     .tag = "crumb_loading_spinner",
-                    .size = .compact,
                 });
                 _ = try titan.label(ctx, @src(), "Loading subagents…", .{
                     .role = .small,
@@ -369,27 +364,23 @@ pub const Menu = struct {
         if (parent) |p| {
             try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
             const p_row = count;
-            const pid = try ctx.make_id(@src(), .none);
-            const phit = try titan.element.interact(ctx, @src(), pid, .{ .tab = null });
             var fbuf: [160]u8 = undefined;
             const label = std.mem.print(&fbuf, "forked from {s}", .{p.title}) catch "forked from";
-            {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                try tree.lower(ctx, ChoiceRow.new(.{
-                    .height = sizes.chip,
-                    .hot = phit.hovered,
-                    .keyed = p_row == menu.cursor,
-                }).with_id(pid).tag("crumb_parent").child(elements.text(label).text_color(.muted)
-                    .whitespace_nowrap()));
-            }
-            if (phit.hovered) {
-                try titan.Tooltip.new(pid)
+            const item = try titan.components.ListRow.begin(ctx, @src(), .{
+                .tag = "crumb_parent",
+                .lead = .space,
+                .title = label,
+                .selected = p_row == menu.cursor,
+                .tab_stop = false,
+            });
+            const fired = try titan.components.ListRow.end(ctx, item);
+            if (item.hovered) {
+                try titan.Tooltip.new(item.id)
                     .text("Open the session this one was forked from")
                     .side(.above)
                     .show(ctx);
             }
-            if (phit.fired()) return menu.pick_subagent(ctx, p_row, subagents.count, parent);
+            if (fired) return menu.pick_subagent(ctx, p_row, subagents.count, parent);
         }
         return null;
     }
@@ -397,7 +388,6 @@ pub const Menu = struct {
     fn draw_project(
         menu: *Menu,
         ctx: *Context,
-        sizes: Sizes,
         entries: []const ProjectEntry,
         project_info: ProjectInfo,
     ) Error!?Choice {
@@ -420,7 +410,7 @@ pub const Menu = struct {
             @as(usize, if (project_info.branch.len > 0) 1 else 0);
         const total_rows = entries.len + 1 + heads + header_rows;
         const est_gaps: f32 = @floatFromInt(total_rows -| 1);
-        const est_h = @as(f32, @floatFromInt(total_rows)) * sizes.chip +
+        const est_h = @as(f32, @floatFromInt(total_rows)) * ctx.metrics.control_height(.medium) +
             est_gaps * row_gap + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
         menu.card = try titan.Overlay.new()
@@ -448,49 +438,42 @@ pub const Menu = struct {
         for (entries, 0..) |entry, i| {
             const row: u32 = @intCast(i);
             if (i == 0 and open_n > 0) {
-                try draw_menu_head(ctx, sizes, "Open", "crumb_head_open");
+                try titan.components.SectionHeader.new("Open").tag("crumb_head_open")
+                    .compact(true).show(ctx, @src());
             } else if (i == open_n) {
-                try draw_menu_head(ctx, sizes, "Recent", "crumb_head_recent");
+                try titan.components.SectionHeader.new("Recent").tag("crumb_head_recent")
+                    .compact(true).show(ctx, @src());
             }
-            const id = try ctx.make_id(@src(), .{ .number = i });
-            const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
             var tag_buf: [32]u8 = undefined;
             const tag = std.mem.print(&tag_buf, "crumb_project_row_{d}", .{i}) catch
                 "crumb_project_row";
-            var tree = elements.open(ctx);
-            defer tree.close();
-            var line = ChoiceRow.new(.{
-                .height = sizes.chip,
-                .hot = hit.hovered,
-                .keyed = row == menu.cursor,
-            }).with_id(id).tag(tag);
-            if (entry.current) line = line.child(check_icon().text_color(.accent));
-            const title = if (entry.title.len > 0) entry.title else "(empty)";
-            line = line.child(elements.text(title)
-                .text_color(if (entry.current) .strong else .text).whitespace_nowrap())
-                .child(div().w(.grow).h(.grow));
-            if (entry.note.len > 0) {
-                line = line.child(elements.text(entry.note).text_role(.small)
-                    .text_color(.faint_text).whitespace_nowrap());
-            }
-            try tree.lower(ctx, line);
-            if (hit.fired()) return menu.pick_project(ctx, row, entries);
+            const item = try titan.components.ListRow.begin(ctx, @src(), .{
+                .key = .{ .number = i },
+                .tag = tag,
+                .lead = if (entry.current)
+                    .{ .icon = .{ .icon = .check, .color = .accent } }
+                else
+                    .space,
+                .title = if (entry.title.len > 0) entry.title else "(empty)",
+                .detail = entry.note,
+                .selected = row == menu.cursor,
+                .tab_stop = false,
+            });
+            if (try titan.components.ListRow.end(ctx, item))
+                return menu.pick_project(ctx, row, entries);
         }
 
         try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
         const new_row: u32 = @intCast(entries.len);
-        const nid = try ctx.make_id(@src(), .none);
-        const nhit = try titan.element.interact(ctx, @src(), nid, .{ .tab = null });
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, ChoiceRow.new(.{
-            .height = sizes.chip,
-            .hot = nhit.hovered,
-            .keyed = new_row == menu.cursor,
-        }).with_id(nid).tag("crumb_project_new")
-            .child(elements.text("+").text_color(.muted).whitespace_nowrap())
-            .child(elements.text("New session").whitespace_nowrap()));
-        if (nhit.fired()) return menu.pick_project(ctx, new_row, entries);
+        const new_item = try titan.components.ListRow.begin(ctx, @src(), .{
+            .tag = "crumb_project_new",
+            .lead = .{ .icon = .{ .icon = .plus } },
+            .title = "New session",
+            .selected = new_row == menu.cursor,
+            .tab_stop = false,
+        });
+        if (try titan.components.ListRow.end(ctx, new_item))
+            return menu.pick_project(ctx, new_row, entries);
         return null;
     }
 };
@@ -532,19 +515,6 @@ fn draw_project_header(
             .whitespace_nowrap()));
     }
     try tree.lower(ctx, col);
-}
-
-fn draw_menu_head(ctx: *Context, sizes: Sizes, label: []const u8, tag: []const u8) Error!void {
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, div().id(tag).tag(tag).w(.grow).h(.{ .fixed = sizes.chip }).px(.sm)
-        .items_center().child(elements.text(label).text_role(.small).text_color(.faint_text)
-        .whitespace_nowrap()));
-}
-
-fn check_icon() elements.Element {
-    const icon: titan.command.Icon = .check;
-    return elements.text(icon.glyph()).icon(icon);
 }
 
 fn inside(ctx: *Context, id: Id, point: titan.metrics.Point) bool {

@@ -1415,20 +1415,20 @@ fn draw_cost_popup(
         label: []const u8,
         amount: f64,
         share: f32,
-        color: titan.command.ColorToken,
+        tone: titan.badges.Tone,
     };
     const breakdown = [_]BreakdownRow{
         .{
             .label = "Main session",
             .amount = tree.main,
             .share = cost_share(tree.main, tree.total),
-            .color = .accent,
+            .tone = .accent,
         },
         .{
             .label = "Subagents",
             .amount = tree.subagents,
             .share = cost_share(tree.subagents, tree.total),
-            .color = .muted,
+            .tone = .neutral,
         },
     };
 
@@ -1501,55 +1501,31 @@ fn draw_cost_popup(
     }
     try kit.Gap.put_h(ctx, @src(), gap);
 
-    const bar_width = @max(0, width - 2 * pad);
     for (breakdown, 0..) |item, index| {
-        if (index > 0) try tree_ui.lower(ctx, kit.Gap.h(section_gap).key(index * 2));
-        try tree_ui.lower(ctx, div().key(index * 2 + 1).w(.grow).h(.{ .fixed = row_height })
+        if (index > 0) try tree_ui.lower(ctx, kit.Gap.h(section_gap).key(index * 3));
+        try tree_ui.lower(ctx, div().key(index * 3 + 1).w(.grow).h(.{ .fixed = row_height })
             .items_center()
             .child(elements.text(item.label).text_color(.muted).whitespace_nowrap())
             .child(div().w(.grow).h(.grow))
             .child(elements.text(amount_texts[index]).text_color(.text).whitespace_nowrap())
             .child(elements.text(share_texts[index]).text_color(.faint_text).whitespace_nowrap()));
-        try draw_cost_bar(ctx, index, item.share, item.color, .{
-            .width = bar_width,
-            .height = bar_height,
-        });
+        if (bar_height > 0) {
+            const slot = try tree_ui.begin(ctx, div().key(index * 3 + 2).w(.grow)
+                .h(.{ .fixed = bar_height }).items_center());
+            defer slot.end(ctx);
+            try titan.progress_bar(ctx, @src(), item.share, .{
+                .key = .{ .number = index },
+                .track = .medium,
+                .tone = item.tone,
+                .accessible_label = item.label,
+            });
+        }
     }
     if (unpriced_note) |note| {
         try kit.Gap.put_h(ctx, @src(), note_gap);
         _ = try titan.label(ctx, @src(), note, faint);
     }
     return card.id;
-}
-
-/// A 6 px rounded proportion bar for one cost breakdown row.
-fn draw_cost_bar(
-    ctx: *Context,
-    index: usize,
-    fraction: f32,
-    color: titan.command.ColorToken,
-    size: titan.metrics.Size,
-) Error!void {
-    if (size.width <= 0 or size.height <= 0) return;
-    const canvas = try titan.canvas_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .width = .{ .fixed = size.width },
-        .height = .{ .fixed = size.height },
-    });
-    defer titan.canvas_end(ctx);
-    const track_height = ctx.metrics.px(6, 0);
-    const radius = track_height / 2;
-    const track: titan.metrics.Rect = .{
-        .y = (size.height - track_height) / 2,
-        .width = size.width,
-        .height = track_height,
-    };
-    try canvas.draw_rect(track, .{ .fill = .border, .radius = radius });
-    if (fraction > 0) {
-        var used = track;
-        used.width = @min(track.width, @max(track.height, track.width * fraction));
-        try canvas.draw_rect(used, .{ .fill = color, .radius = radius });
-    }
 }
 
 /// The ring's diameter and the gap before its text, in logical px at a 20 px line.

@@ -647,7 +647,7 @@ pub fn draw_associations_popover(
         std.math.clamp(right_x, margin, @max(margin, frame.width - margin - width));
 
     const small = ctx.label_size(.{ .role = .small }, "H").height;
-    const row_h: f32 = if (pixels) @max(small + 6 * unit, 22 * unit) else 1;
+    const row_h = ctx.metrics.control_height(.default);
     const header_h = small + (if (pixels) 4 * unit else 0);
     const chrome = 2 * pad + header_h + (if (pixels) gap_run else 0);
     const avail_h = frame.height - 2 * margin - chrome;
@@ -727,38 +727,21 @@ const AssocPopover = struct {
         );
         if (pop.pixels and pop.gap_run > 0) try col.lower(ctx, div().h(.{ .fixed = pop.gap_run }));
 
-        const dot_w = ctx.text_size(.small, "● ").width;
-        const gap_w: f32 = if (pop.pixels) 6 * pop.unit else 1;
         var tag_buf: [32]u8 = undefined;
-        var title_fit_buf: [LINE_BYTES_MAX]u8 = undefined;
-
         for (0..pop.shown) |idx| {
             const item = pop.list.get(idx);
-            const row_id = try ctx.make_id(@src(), .{ .number = idx });
-            const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
-            if (hit.clicked) pop.clicked = idx;
             const row_tag = std.mem.print(&tag_buf, "assoc_item_{d}", .{idx}) catch "assoc_item";
-            const label_w = ctx.text_size(.small, item.label).width;
-            const title_room = @max(0, pop.inner - dot_w - label_w - 2 * gap_w);
-            const shown_title = if (item.title.len > 0 and title_room > 0)
-                fit_role(ctx, .small, item.title, title_room, &title_fit_buf)
-            else
-                "";
-            var row_el = div().with_id(row_id).tag(row_tag).semantic(.button)
-                .flex_row().w(.{ .fixed = pop.inner }).h(.{ .fixed = pop.row_h })
-                .items_center().overflow_x_hidden();
-            if (hit.hovered) row_el = row_el.bg(.hover).rounded(.round);
-            _ = row_el.child(elements.text("●").text_role(.small)
-                .text_color(item.state.color()).whitespace_nowrap())
-                .child(div().w(.{ .fixed = gap_w }))
-                .child(elements.fmt_text("{s}", .{item.label}).text_role(.small)
-                .text_color(.strong).whitespace_nowrap());
-            if (shown_title.len > 0) {
-                _ = row_el.child(div().w(.{ .fixed = gap_w }))
-                    .child(elements.fmt_text("{s}", .{shown_title}).text_role(.small)
-                    .text_color(.muted).whitespace_nowrap());
-            }
-            try col.lower(ctx, row_el);
+            const row = try titan.components.ListRow.begin(ctx, @src(), .{
+                .key = .{ .number = idx },
+                .tag = row_tag,
+                .lead = .{ .status = .{ .tone = item.state.tone(), .name = item.state.caption() } },
+                .title = item.label,
+                .detail = item.title,
+                .detail_part = 0.6,
+                .size = .default,
+                .tab_stop = false,
+            });
+            if (try titan.components.ListRow.end(ctx, row)) pop.clicked = idx;
         }
 
         if (pop.has_more) {

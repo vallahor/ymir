@@ -91,6 +91,17 @@ pub const ItemKind = enum(u8) {
         };
     }
 
+    pub fn icon(kind: ItemKind) titan.command.Icon {
+        return switch (kind) {
+            .session => .message_square,
+            .project => .folder,
+            .open_folder => .folder_plus,
+            .worktree => .git_branch,
+            .file => .file,
+            .command => .terminal,
+        };
+    }
+
     pub fn color(kind: ItemKind) ColorToken {
         return switch (kind) {
             .session => .accent,
@@ -672,65 +683,31 @@ pub const QuickSwitcher = struct {
             const win_end: usize = @min(items.len, win_start + shown_n);
             switcher.reveal = false;
 
-            // One badge column and one trailing edge for every row (D3).
-            const badge_pad = 2 * ctx.metrics.gap(.text_pad);
-            var badge_w: f32 = 0;
-            for (std.enums.values(ItemKind)) |kind| {
-                badge_w = @max(badge_w, ctx.text_size(.small, kind.badge()).width + badge_pad);
-            }
-            const gap = ctx.metrics.gap(.sm);
-            const text_room = width - 2 * list_pad - 2 * gap - badge_w - 4 * gap;
-
             for (win_start..win_end) |idx| {
                 const item = &items[idx];
-                const id = try ctx.make_id(@src(), .{ .number = idx });
-                const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
-                if (hit.hovered) switcher.cursor = @intCast(idx);
-                if (hit.clicked) picked_index = idx;
-                const selected = idx == switcher.cursor;
                 var row_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
                 const row_tag = std.mem.print(&row_tag_buf, "qs_row_{d}", .{idx}) catch "qs_row";
-                const status = item.status_text();
-                const room = @max(0, text_room - ctx.text_size(.small, status).width);
-                var label_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
-                var detail_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
-                const label = sidebar.fit_text(ctx, .ui, item.label, room, &label_buf);
-                const detail_room = room - ctx.text_size(.ui, label).width;
-                const detail = if (detail_room > badge_w)
-                    sidebar.fit_text(ctx, .small, item.detail(), detail_room, &detail_buf)
-                else
-                    "";
-                try rows.lower(ctx, div().with_id(id).hit(hit).tag(row_tag).semantic(.button)
-                    .w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm).items_center()
-                    .bg(if (selected) .selection else if (hit.hovered) .hover else .none)
-                    .rounded(.card)
-                    .child(div().w(.{ .fixed = badge_w }).justify_center().py(.xs)
-                        .bg(.raised).rounded(.card)
-                        .child(elements.text(item.kind.badge()).text_role(.small)
-                        .text_color(item.kind.color()).whitespace_nowrap()))
-                    .child(elements.text(label).text_role(.ui)
-                        .text_color(if (selected) .strong else .text).whitespace_nowrap())
-                    .child(if (detail.len > 0)
-                        elements.text(detail).text_role(.small).text_color(.muted)
-                            .whitespace_nowrap()
-                    else
-                        .none)
-                    .child(div().flex_1())
-                    .child(if (status.len > 0)
-                    elements.text(status).text_role(.small)
-                        .text_color(item.status_color).whitespace_nowrap()
-                else
-                    .none));
-                if (hit.hovered and (label.len < item.label.len or
-                    detail.len < item.detail().len))
-                {
-                    var tip_buf: [2 * DETAIL_BYTES_MAX + sidebar.TEXT_BYTES_MAX]u8 = undefined;
-                    const tip = std.mem.print(&tip_buf, "{s}\n{s}", .{
-                        item.label,
-                        item.detail(),
-                    }) catch item.label;
-                    try titan.Tooltip.new(id).text(tip).show(ctx);
+                const row = try kit.ListRow.begin(ctx, @src(), .{
+                    .key = .{ .number = idx },
+                    .tag = row_tag,
+                    .lead = .{ .icon = .{ .icon = item.kind.icon(), .color = item.kind.color() } },
+                    .title = if (item.label.len > 0) item.label else item.kind.badge(),
+                    .detail = item.detail(),
+                    .selected = idx == switcher.cursor,
+                    .tab_stop = false,
+                });
+                if (row.hovered and switcher.cursor != idx) {
+                    switcher.cursor = @intCast(idx);
+                    ctx.refresh(@src());
                 }
+                const status = item.status_text();
+                if (status.len > 0) _ = try titan.label(ctx, @src(), status, .{
+                    .role = .small,
+                    .color = item.status_color,
+                    .wrap = .none,
+                });
+                _ = try kit.Tag.draw(ctx, @src(), item.kind.badge(), .{ .removable = false });
+                if (try kit.ListRow.end(ctx, row)) picked_index = idx;
             }
         }
 
