@@ -1052,7 +1052,10 @@ test "codemode facts: stat of a file, a folder, a missing and a refused path; di
     ;
     const facts = try codemode.run(testing.allocator, arena, calls.catalog(), script, options);
     try testing.expect(!facts.failed);
-    try testing.expectEqualStrings("file 5 true true dir true false false true false false true", facts.text);
+    try testing.expectEqualStrings(
+        "file 5 true true dir true false false true false false true",
+        facts.text,
+    );
     const disk =
         \\local df = disk_free{}
         \\local sub = disk_free('src')

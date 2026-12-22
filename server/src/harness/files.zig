@@ -4955,8 +4955,9 @@ pub fn grep(
         .walk => .builtin,
     };
     const first = if (search.searcher) |searcher| searcher.order.load(.acquire) else .builtin;
-    const capable = !lookaround and (first != .fff or (kind == .directory and (glob == null or glob.?.len == 0) and
-        context_lines == 0 and !matcher.ignore_case and Searcher.fff_word(pattern, literal)));
+    const fff_takes = kind == .directory and (glob == null or glob.?.len == 0) and
+        context_lines == 0 and !matcher.ignore_case and Searcher.fff_word(pattern, literal);
+    const capable = !lookaround and (first != .fff or fff_takes);
     const wanted = if (capable) first.backends()[0] else used;
     const backend_details = try search_details(arena, used, wanted);
     if (route == .failure) return .{

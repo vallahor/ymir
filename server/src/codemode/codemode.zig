@@ -4591,7 +4591,8 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
                 }
             },
             .json_mode => {
-                const dec = json.decode(ev, try value.str_copy(&ev.o, ev.arena, content)) catch |err| {
+                const copy = try value.str_copy(&ev.o, ev.arena, content);
+                const dec = json.decode(ev, copy) catch |err| {
                     if (err != error.LuaError) return err;
                     try files.leave_out(path_s, "not valid JSON");
                     continue;
@@ -4623,7 +4624,8 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
                     lno += 1;
                     const line = std.mem.trim(u8, raw_line, " \t\r");
                     if (line.len == 0) continue;
-                    const dec = json.decode(ev, try value.str_copy(&ev.o, ev.arena, line)) catch |err| {
+                    const copy = try value.str_copy(&ev.o, ev.arena, line);
+                    const dec = json.decode(ev, copy) catch |err| {
                         if (err != error.LuaError) return err;
                         const why = try ev.arena.print("line {d} is not valid JSON", .{lno});
                         try files.leave_out(path_s, why);

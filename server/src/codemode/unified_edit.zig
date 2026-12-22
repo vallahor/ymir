@@ -1632,7 +1632,8 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     }
     var known: std.hash_map.String(void) = .empty;
     for (targets.items) |path| try known.put(arena, normalize_path_key(path), {});
-    // An image that the call names itself is refused; one that a folder or a glob finds is left out.
+    // An image that the call names itself is refused; one that a folder or a glob finds is
+    // left out.
     const named_count = if (plan.target == .paths) targets.items.len else 0;
     const table = try languages.merge(arena, &.{});
     var changed: std.ArrayList(ReplaceFile) = .empty;

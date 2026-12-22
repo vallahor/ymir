@@ -17997,7 +17997,9 @@ test "codemode agg: named, listed and mixed groups, and a spec in a variable" {
         \\local cols = {n="count", ok="sum(ok)"}
         \\local up = function(r) return r.arm:upper() end
         \\local spec = rows:agg({"m", up=up}, cols, "m")
-        \\text(spec:map(function(g) return g.m .. "/" .. g.up .. "=" .. g.n .. "," .. g.ok end):join("|"))
+        \\text(spec:map(function(g)
+        \\  return g.m .. "/" .. g.up .. "=" .. g.n .. "," .. g.ok
+        \\end):join("|"))
         \\local listed = rows:agg({"m", "arm"}, cols, "m")
         \\text(listed:map(function(g) return g.m .. "/" .. g.arm .. "=" .. g.n end):join("|"))
         \\local named = rows:agg({up=up, model="m"}, {n="count"}, "model")
@@ -18020,7 +18022,8 @@ test "codemode where: neq, not_eq and eq filter lists; another word is refused" 
     defer tree.deinit();
     try tree.expect_text("2 2 1",
         \\local xs = {{k="a"}, {k="b"}, {k="c"}}
-        \\text(xs:where{k={neq="a"}}:count(), xs:where{k={not_eq="a"}}:count(), xs:where{k={eq="a"}}:count())
+        \\text(xs:where{k={neq="a"}}:count(), xs:where{k={not_eq="a"}}:count(),
+        \\  xs:where{k={eq="a"}}:count())
     );
     const wrong = try tree.run("return ({{k=1}}):where{k={equals=1}}:count()");
     try testing.expect(wrong.is_error);

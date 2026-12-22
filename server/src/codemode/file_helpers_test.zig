@@ -70,7 +70,8 @@ const Fake = struct {
         _: u32,
     ) helpers.Failure!helpers.Found {
         const fake: *Fake = @ptrCast(@alignCast(context));
-        const suffix = if (std.mem.findScalarLast(u8, globs, '*')) |star| globs[star + 1 ..] else globs;
+        const star = std.mem.findScalarLast(u8, globs, '*');
+        const suffix = if (star) |at| globs[at + 1 ..] else globs;
         var paths: std.ArrayList([]const u8) = .empty;
         for (fake.paths) |p| {
             if (std.mem.endsWith(u8, p, suffix)) try paths.append(arena, p);

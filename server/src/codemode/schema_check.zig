@@ -709,7 +709,8 @@ const Checker = struct {
                 const gvals = self.tree.span_ids(gn.list);
                 for (gvals, gkeys) |vid, kid| {
                     const col = self.literal_str(vid);
-                    const name = (if (kid != 0) self.literal_str(kid) else col) orelse return .unknown;
+                    const alias = if (kid != 0) self.literal_str(kid) else col;
+                    const name = alias orelse return .unknown;
                     const cdef = if (col) |c|
                         if (do_report)
                             try self.check_col_exists(base, c, "agg", line)
@@ -717,7 +718,8 @@ const Checker = struct {
                             base.find_col(c)
                     else
                         null;
-                    try out.append(self.arena, .{ .name = name, .ty = if (cdef) |c| c.ty else .any });
+                    const ty = if (cdef) |c| c.ty else .any;
+                    try out.append(self.arena, .{ .name = name, .ty = ty });
                 }
             } else if (try self.literal_str_list(grp_id)) |gcols| {
                 for (gcols) |gc| {
