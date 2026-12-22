@@ -201,6 +201,9 @@ fn meter_tone(tone: ProviderUsage.Tone) titan.badges.Tone {
 }
 
 const POPUP_WIDTH = 280;
+const POPUP_WIDTH_CELLS = 36;
+/// The reference distance from the chip to the popover, and below its head. `Space` has no 6.
+const POPUP_CHIP_GAP = 6;
 
 /// The usage popover above its chip, its x kept in the status row: the head (the provider's
 /// usage and its age), then per window its name and what is used, a bar with a tick where an
@@ -211,22 +214,23 @@ fn draw_usage_popup(
     chip: titan.metrics.Rect,
     row: titan.metrics.Rect,
 ) Error!titan.Id {
-    const scale = ctx.metrics.line / 20;
-    const gap = 6 * scale;
-    const pad = 12 * scale;
-    const row_height = ctx.label_size(.{}, "").height + 2 * scale;
-    const small_height = ctx.label_size(.{ .role = .small }, "").height + 2 * scale;
-    const bar_height = 12 * scale;
+    const m = &ctx.metrics;
+    const gap = m.px(POPUP_CHIP_GAP, 0);
+    const pad = m.gap(.lg);
+    const hairline: f32 = @floatFromInt(m.border(.thin));
+    const row_height = ctx.label_size(.{}, "").height + m.gap(.xs);
+    const small_height = ctx.label_size(.{ .role = .small }, "").height + m.gap(.xs);
+    const bar_height = m.gap(.lg);
     const website = usage.website() != null;
     const rows: []const Row = if (usage.snapshot) |*snapshot| snapshot.rows() else &.{};
-    var width = POPUP_WIDTH * scale;
-    var height = 2 * pad + small_height + 6 * scale;
+    var width = m.px(POPUP_WIDTH, POPUP_WIDTH_CELLS);
+    var height = 2 * pad + small_height + gap;
     if (website) {
         const note_width = ctx.text_size(.small, ProviderUsage.WEBSITE_NOTE).width;
-        width = @max(width, note_width + 2 * pad + scale);
-        height = 2 * pad + 3 * small_height + 10 * scale;
+        width = @max(width, note_width + 2 * pad + hairline);
+        height = 2 * pad + 3 * small_height + gap + m.gap(.sm);
     } else for (rows, 0..) |*item, index| {
-        if (index > 0) height += 10 * scale;
+        if (index > 0) height += m.gap(.lg);
         height += switch (item.data) {
             .balance => row_height,
             .quota => row_height + bar_height + small_height,
@@ -236,8 +240,8 @@ fn draw_usage_popup(
     var note_buf: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
     const failed_note = if (website) null else usage.notice(&note_buf);
     if (failed_note) |note| {
-        width = @max(width, ctx.text_size(.small, note).width + 2 * pad + scale);
-        height += small_height + 4 * scale;
+        width = @max(width, ctx.text_size(.small, note).width + 2 * pad + hairline);
+        height += small_height + m.gap(.sm);
     }
     const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
     const id = try titan.Overlay.new()
@@ -275,12 +279,12 @@ fn draw_usage_popup(
             if (usage.age(&buffer)) |text| _ = try titan.label(ctx, @src(), text, FAINT);
         }
     }
-    try Gap.put_h(ctx, @src(), 6 * scale);
+    try Gap.put_h(ctx, @src(), gap);
     if (website) {
         var note = SMALL;
         note.color = .muted;
         _ = try titan.label(ctx, @src(), ProviderUsage.WEBSITE_NOTE, note);
-        try Gap.put_h(ctx, @src(), 4 * scale);
+        try Gap.put_h(ctx, @src(), m.gap(.sm));
         if (try draw_website_link(ctx, @src(), ProviderUsage.WEBSITE_LABEL, .bold)) {
             usage.open_website = true;
         }
@@ -288,7 +292,7 @@ fn draw_usage_popup(
     }
     const stale = if (usage.snapshot) |snapshot| snapshot.state != .fresh else true;
     for (rows, 0..) |*item, index| {
-        if (index > 0) try tree.lower(ctx, Gap.h(10 * scale).key(index * 2));
+        if (index > 0) try tree.lower(ctx, Gap.h(m.gap(.lg)).key(index * 2));
         var line: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
         var color: titan.command.ColorToken = .text;
         var compact: ?ProviderUsage.Meter = null;
@@ -309,7 +313,7 @@ fn draw_usage_popup(
         try draw_timing(usage, ctx, item, index, small_height);
     }
     if (failed_note) |text| {
-        try Gap.put_h(ctx, @src(), 4 * scale);
+        try Gap.put_h(ctx, @src(), m.gap(.sm));
         _ = try titan.label(ctx, @src(), text, FAINT);
     }
     return id;
