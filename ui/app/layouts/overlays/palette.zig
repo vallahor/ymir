@@ -1120,7 +1120,7 @@ pub const Palette = struct {
                 }
                 buffer[count] = .{
                     .label = "Usage",
-                    .shortcut = "⇧⌘U",
+                    .shortcut = "⌘⇧U",
                     .action = .usage,
                 };
                 count += 1;
@@ -2154,7 +2154,7 @@ pub const Palette = struct {
         const column = try tree.begin_free(ctx, div().flex_col().w(.grow).p(.menu_hover_inset));
         defer column.end(ctx);
         if (listing.count() == 0) {
-            try command_heading(ctx, @src(), "No match", row_height);
+            try command_heading(ctx, @src(), NO_MATCH_TEXT, row_height);
             return null;
         }
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(listing.count() - 1)));
@@ -2265,7 +2265,7 @@ pub const Palette = struct {
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
                 .models => palette.models_empty(),
-                .root, .settings, .access, .themes, .values, .edit, .command => "No match",
+                .root, .settings, .access, .themes, .values, .edit, .command => NO_MATCH_TEXT,
             };
             _ = try titan.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
@@ -2931,6 +2931,8 @@ fn providers_count(rows: []const Row) u8 {
 }
 
 pub const NO_MODEL_TEXT = "No model listed: type provider/id, such as anthropic/MODEL";
+/// What a list with no row for the typed text says.
+const NO_MATCH_TEXT = "No match: type fewer letters";
 
 /// `provider/id`: a provider, a slash and an id, with no space or control byte.
 fn model_shaped(bytes: []const u8) bool {
