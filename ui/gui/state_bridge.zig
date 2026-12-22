@@ -261,7 +261,7 @@ pub fn restore_with_images(
     app.panels.hidden.set(.left, state.layout.sidebar_hidden);
     app.panels.hidden.set(.right, state.layout.right_hidden);
     for (state.open_sessions) |id| {
-        if (app.views.items.len == screens.app.SESSIONS_MAX) break;
+        if (app.views.items.len == screens.app.VIEWS_MAX) break;
         if (!valid_id(id.bytes) or app.view_index(id.bytes) != null) continue;
         try app.views.append(app.gpa, .{ .session = .of(id.bytes), .visited = true });
     }
@@ -270,7 +270,7 @@ pub fn restore_with_images(
         const session = entry.key.session.bytes;
         if (!valid_id(session)) continue;
         const index = app.view_index(session) orelse index: {
-            if (app.views.items.len == screens.app.SESSIONS_MAX) continue;
+            if (app.views.items.len == screens.app.VIEWS_MAX) continue;
             try app.views.append(app.gpa, .{ .session = .of(session) });
             break :index app.views.items.len - 1;
         };

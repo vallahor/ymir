@@ -21,6 +21,7 @@ const settings_index = @import("../../pages/settings/settings_index.zig");
 const Catalog = settings_index.Catalog;
 const Page = settings_index.Page;
 const schema_file = @import("../../pages/settings/schema.zig");
+const SessionSearch = @import("../../state/SessionSearch.zig");
 const model_tools = @import("../../state/model_tools.zig");
 const markdown = titan.markdown;
 const providers_file = @import("../../pages/settings/settings_providers.zig");
@@ -97,6 +98,7 @@ pub const SEARCH_HINT = "Search sessions (title or project) and actions";
 const COMMAND_WIDTH = 560;
 const COMMAND_TOP = 72;
 const RECENT_MAX = 12;
+/// The best matches that a search shows, of all loaded sessions.
 const SESSION_SCAN_MAX = 200;
 
 /// The filter line of the themes when it is empty.
@@ -1999,7 +2001,7 @@ pub const Palette = struct {
             match_score(project, hit)
         else
             null;
-        for (0..@min(app.session_count(), SESSION_SCAN_MAX)) |index| {
+        for (0..app.session_count()) |index| {
             const session: u32 = @intCast(index);
             if (query.len == 0 and app.is_current(session)) continue;
             const title = app.session_title(session);
@@ -2009,15 +2011,29 @@ pub const Palette = struct {
             else
                 null;
             const missing = std.math.minInt(i32);
-            const score = @max(project_score orelse missing, title_score orelse missing);
+            const score = @max(
+                project_score orelse missing,
+                title_score orelse missing,
+                id_score(app.session_id(session), query) orelse missing,
+            );
             if (score == missing) continue;
-            sessions[found] = .{
+            var place = found;
+            if (found < sessions.len) {
+                found += 1;
+            } else {
+                // The list is full: a better match takes the place of the worst, latest row.
+                place = std.sort.argMax(Row, sessions, {}, score_greater).?;
+                if (score <= sessions[place].score) continue;
+                // The rows after it move up, so that equal scores keep the session order.
+                @memmove(sessions[place .. found - 1], sessions[place + 1 .. found]);
+                place = found - 1;
+            }
+            sessions[place] = .{
                 .label = label,
                 .detail = project,
                 .score = score,
                 .action = .{ .session = session },
             };
-            found += 1;
             if (query.len == 0 and found == RECENT_MAX) break;
         }
         if (query.len > 0) std.mem.sort(Row, sessions[0..found], {}, score_greater);
@@ -2128,7 +2144,9 @@ pub const Palette = struct {
         var sessions: [SESSION_SCAN_MAX]Row = undefined;
         var actions: [ROWS_MAX]Row = undefined;
         const listing = palette.command_rows(app, &sessions, &actions);
-        const picked = try palette.draw_command_rows(ctx, listing, header, row_height, scale);
+        const search = &app.session_search;
+        const picked =
+            try palette.draw_command_rows(ctx, listing, search, header, row_height, scale);
         const row = picked orelse if (input.submitted and listing.count() > 0)
             listing.at(palette.cursor)
         else
@@ -2152,6 +2170,7 @@ pub const Palette = struct {
         palette: *Palette,
         ctx: *Context,
         listing: CommandRows,
+        search: *const SessionSearch,
         header: f32,
         row_height: f32,
         scale: f32,
@@ -2161,7 +2180,8 @@ pub const Palette = struct {
         const column = try tree.begin_free(ctx, div().flex_col().w(.grow).p(.menu_hover_inset));
         defer column.end(ctx);
         if (listing.count() == 0) {
-            try command_heading(ctx, @src(), NO_MATCH_TEXT, row_height);
+            const empty = search.status_text() orelse NO_MATCH_TEXT;
+            try command_heading(ctx, @src(), empty, row_height);
             return null;
         }
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(listing.count() - 1)));
@@ -2187,10 +2207,18 @@ pub const Palette = struct {
         var picked: ?Row = null;
         for (window.first..window.end) |line_index| {
             if (line_index == 0 and listing.sessions.len > 0) {
-                const heading = if (palette.filter_len == 0) "Recent" else "Sessions";
+                const heading = if (palette.filter_len == 0)
+                    "Recent"
+                else
+                    search.heading("Sessions");
                 try command_heading(ctx, @src(), heading, row_height);
             } else if (line_index == section) {
-                try command_heading(ctx, @src(), ACTIONS_HEADING, row_height);
+                // Without session rows this is the first heading: it tells of the search.
+                const heading = if (listing.sessions.len == 0)
+                    search.heading(ACTIONS_HEADING)
+                else
+                    ACTIONS_HEADING;
+                try command_heading(ctx, @src(), heading, row_height);
             } else {
                 const index = line_index - 1 - @intFromBool(line_index > section and section > 0);
                 var line: CommandRow = .{
@@ -3037,6 +3065,16 @@ pub fn fuzzy_match(label: []const u8, needle: []const u8, runs: *[FILTER_BYTES_M
     return .{ .kind = .subsequence, .runs = runs[0..count] };
 }
 
+/// Shorter text matches too many ids by chance.
+const ID_NEEDLE_BYTES_MIN = 4;
+
+/// How well a part of a session id matches, as `match_score`; null: the id does not have it.
+pub fn id_score(id: []const u8, needle: []const u8) ?i32 {
+    if (needle.len < ID_NEEDLE_BYTES_MIN) return null;
+    const at = find_folded(id, needle, 0) orelse return null;
+    const run: [1]Span = .{.{ .start = @intCast(at), .len = @intCast(needle.len) }};
+    return match_score(id, .{ .kind = if (at == 0) .prefix else .substring, .runs = &run });
+}
 /// How well `found` matches `label`, the higher the better: the whole filter in one place beats
 /// its characters with gaps; in one place, the label's start beats a word start, which beats
 /// the inside of a word; with gaps, each run at a word start and each adjacent character gain,

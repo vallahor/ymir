@@ -26,6 +26,8 @@ const MODAL_MARGIN: f32 = 24;
 const HEADER_PAD: f32 = 22;
 const RESULTS_SHOWN_MAX: usize = 12;
 const SESSION_ALL_UNFILTERED_MAX: usize = 8;
+/// The best session matches in "All"; the rest of the list is for the other kinds.
+const SESSION_ALL_FILTERED_MAX: usize = ITEMS_MAX / 2;
 const FILE_ALL_UNFILTERED_MAX: usize = 6;
 const CMD_ALL_UNFILTERED_MAX: usize = 8;
 const DETAIL_BYTES_MAX: usize = 160;
@@ -250,6 +252,14 @@ pub const QuickSwitcher = struct {
         return true;
     }
 
+    /// The text that finds sessions in the open picker; "" in a category without them.
+    pub fn session_query(switcher: *const QuickSwitcher) []const u8 {
+        const parsed = switcher.effective_query();
+        return switch (parsed.category) {
+            .all, .sessions => parsed.needle,
+            .projects, .files, .commands => "",
+        };
+    }
     fn effective_query(switcher: *const QuickSwitcher) ParsedQuery {
         return parse_query(switcher.query(), switcher.category);
     }
@@ -277,11 +287,12 @@ pub const QuickSwitcher = struct {
         if (want_sessions) {
             const cap = if (parsed.category == .all and needle.len == 0)
                 SESSION_ALL_UNFILTERED_MAX
+            else if (parsed.category == .all)
+                SESSION_ALL_FILTERED_MAX
             else
                 ITEMS_MAX;
-            var added: usize = 0;
             for (0..app.session_count()) |idx_usize| {
-                if (count >= ITEMS_MAX or added >= cap) break;
+                if (needle.len == 0 and count == cap) break;
                 const idx: u32 = @intCast(idx_usize);
                 const entry = app.sessions.items[idx];
                 const title = app.session_title(idx);
@@ -293,13 +304,17 @@ pub const QuickSwitcher = struct {
                 const proj_name = if (proj.name.len > 0) proj.name.get() else app.project_name();
                 const branch = proj.branch.get();
 
-                const score = best_score_3(label, proj_name, branch, needle) orelse continue;
+                const score = @max(
+                    best_score_3(label, proj_name, branch, needle) orelse NO_SCORE,
+                    palette_file.id_score(app.session_id(idx), needle) orelse NO_SCORE,
+                );
+                if (score == NO_SCORE) continue;
                 var item: Item = .{
                     .kind = .session,
                     .target = .{ .session = idx },
                     .label = label,
                     .score = score + (if (app.is_current(idx)) @as(i32, 20) else 0),
-                    .order = order,
+                    .order = idx,
                 };
                 var detail_buf: [DETAIL_BYTES_MAX]u8 = undefined;
                 const detail_str = if (proj_name.len > 0 and branch.len > 0)
@@ -317,11 +332,16 @@ pub const QuickSwitcher = struct {
                 } else if (app.is_current(idx)) {
                     item.set_status("Active", .accent);
                 }
-                out[count] = item;
-                count += 1;
-                added += 1;
-                order += 1;
+                if (count < cap) {
+                    out[count] = item;
+                    count += 1;
+                    continue;
+                }
+                // The list is full: a better match takes the place of the worst one.
+                const worst = std.sort.argMax(Item, out[0..cap], {}, item_greater).?;
+                if (item_greater({}, item, out[worst])) out[worst] = item;
             }
+            order = app.session_count();
         }
         if (want_projects) {
             const proj_count = @max(@as(u8, 1), app.side.project_count);
@@ -672,6 +692,8 @@ pub const QuickSwitcher = struct {
                 kit.EmptyState.new("Open a session to search workspace files")
             else if (parsed.category == .files and files_count(app) == 0)
                 kit.EmptyState.new("Loading workspace files…")
+            else if (app.session_search.status_text()) |text|
+                kit.EmptyState.new(text)
             else
                 kit.EmptyState.new("No matches")
                     .description("Type fewer letters, or > to search the commands.");
@@ -714,7 +736,8 @@ pub const QuickSwitcher = struct {
         rows.end(ctx);
 
         // Footer hint row.
-        const hint = "↑↓ navigate · ↵ open · Tab category · > commands · Esc close";
+        const hint = app.session_search.status_text() orelse
+            "↑↓ navigate · ↵ open · Tab category · > commands · Esc close";
         try list_col.lower(ctx, div().w(.grow).px(.md).pt(.xs).flex_row().items_center()
             .child(elements.text(hint).text_role(.small).text_color(.faint).whitespace_nowrap()));
 
@@ -778,6 +801,8 @@ fn best_score_3(a: []const u8, b: []const u8, c: []const u8, needle: []const u8)
     return @max(s2 orelse missing, sc orelse missing);
 }
 
+/// Below every score of a match.
+const NO_SCORE = std.math.minInt(i32);
 fn item_greater(_: void, lhs: Item, rhs: Item) bool {
     if (lhs.score != rhs.score) return lhs.score > rhs.score;
     return lhs.order < rhs.order;

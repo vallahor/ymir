@@ -7,6 +7,8 @@ const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const app_file = @import("../app.zig");
 const link = @import("link.zig");
+const sidebar = @import("../layouts/sidebar/sidebar.zig");
+const state_file = @import("../state/state.zig");
 const queue_link = @import("../pages/chat/composer/queue_link.zig");
 const subagent_tabs = @import("../pages/chat/subagents/subagent_tabs.zig");
 const plugins_file = @import("../pages/settings/settings_plugins.zig");
@@ -5248,13 +5250,13 @@ test "link: async project/sessions pagination and project draft read discard sta
     try app.set_sessions(&.{
         .{ .id = "s_1", .title = "First", .status = .idle },
     });
-    app.side.set_next_cursor("cur_1");
-    app.side.next_group = 0;
+    app.side.projects[0].paging.set_cursor("cur_1");
 
-    // Trigger .more_sessions via intent: returns non-blockingly and deduplicates.
-    app.intent = .more_sessions;
-    try link.perform(&app, &client, arena, .{ .id = "p_1" });
-    try testing.expect(!try link.begin_more_sessions_async(&app, &client, .{ .id = "p_1" }));
+    // The page that the sidebar wants goes out once and does not block.
+    app.side.projects[0].paging.request = .wanted;
+    _ = try link.poll_sessions(&app, &client, .{ .id = "p_1" }, 0);
+    _ = try link.poll_sessions(&app, &client, .{ .id = "p_1" }, 0);
+    try testing.expectEqual(.loading, app.side.projects[0].paging.request);
     const more_id = find_async_id(&client, .more_sessions, "cur_1").?;
 
     // Start async project draft read while on start view (no open session).
@@ -5277,7 +5279,7 @@ test "link: async project/sessions pagination and project draft read discard sta
     try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .more_sessions);
     try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .project_draft_read);
     try testing.expectEqual(@as(u32, 2), app.session_count());
-    try testing.expectEqualStrings("cur_2", app.side.next_cursor().?);
+    try testing.expectEqualStrings("cur_2", app.side.projects[0].paging.cursor().?);
     try testing.expectEqualStrings("fake/draft", app.status.model());
 
     // A stale project draft reply arriving after opening a session is discarded.
@@ -5295,6 +5297,136 @@ test "link: async project/sessions pagination and project draft read discard sta
     try testing.expectEqualStrings("", app.status.model());
 }
 
+/// A client on a fake host for the session list requests, with the replies of the test.
+const ListRig = struct {
+    host: FakeHost,
+    client: Client,
+    peer: std.Io.net.Stream,
+    arena: std.heap.ArenaAllocator,
+    app: App,
+
+    const PROJECT: link.Project = .{ .id = "p_1" };
+
+    /// Fills `rig` in place: the client keeps its address.
+    fn open(rig: *ListRig) !void {
+        const io = testing.io;
+        rig.host = try .init(io);
+        errdefer rig.host.deinit(io);
+        rig.client = try .init(testing.allocator, io, .{
+            .name = "list-rig",
+            .timeout_ms = TIMEOUT_MS,
+        });
+        errdefer rig.client.deinit();
+        try rig.client.connect(rig.host.path());
+        rig.peer = try rig.host.server.accept(io);
+        rig.client.served = .empty;
+        rig.client.served.insert(.@"project/sessions");
+        rig.client.served.insert(.@"x-ymir/sessions/find");
+        rig.arena = .init(testing.allocator);
+        rig.app = .init(testing.allocator);
+    }
+
+    fn close(rig: *ListRig) void {
+        rig.app.deinit();
+        rig.arena.deinit();
+        rig.peer.close(testing.io);
+        rig.client.deinit();
+        rig.host.deinit(testing.io);
+    }
+
+    fn poll(rig: *ListRig, now_ms: u64) !void {
+        _ = try link.poll_sessions(&rig.app, &rig.client, PROJECT, now_ms);
+    }
+
+    fn reply(rig: *ListRig, id: i64, sessions: []const u8) !void {
+        var buffer: [512]u8 = undefined;
+        const line = try std.mem.print(
+            &buffer,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessions\":[{s}]}}}}\n",
+            .{ id, sessions },
+        );
+        var writer = rig.peer.writer(testing.io, &.{});
+        try writer.interface.writeAll(line);
+    }
+
+    fn settle(rig: *ListRig, kind: ymir_client.client.AsyncKind) !void {
+        try settle_async_kind(&rig.app, &rig.client, rig.arena.allocator(), PROJECT, kind);
+    }
+};
+
+test "link: a pin older than the first page is asked for by id; a deleted one gives no row" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: ListRig = undefined;
+    try rig.open();
+    defer rig.close();
+    const pins = &rig.app.ui_state.pinned_sessions;
+    for ([_][]const u8{ "s_new", "s_old", "s_gone" }) |id| {
+        try state_file.add_pin(testing.allocator, pins, id);
+    }
+    const page = [_]ymir_client.wire.SessionSummary{
+        .{ .id = "s_new", .status = .idle, .last_active = "2026-11-21T09:00:00.000Z" },
+    };
+    try rig.app.refresh_sessions(&page, 0, "1763715600000:s_new");
+    try rig.poll(0);
+    const id = find_async_id(&rig.client, .pinned_sessions, "").?;
+    try rig.reply(id, "{\"id\":\"s_old\",\"title\":\"Old\",\"status\":\"idle\"," ++
+        "\"last_active\":\"2024-01-01T09:00:00.000Z\"}");
+    try rig.settle(.pinned_sessions);
+    try testing.expectEqual(2, rig.app.session_count());
+    try testing.expect(sidebar.session_pinned(&rig.app, rig.app.find_session("s_old").?));
+    // The deleted one is not asked for again and again.
+    try rig.poll(0);
+    try testing.expect(!rig.client.has_async(.pinned_sessions));
+    // A later first page keeps the old pin.
+    try rig.app.refresh_sessions(&page, 0, "1763715600000:s_new");
+    try testing.expect(rig.app.find_session("s_old") != null);
+}
+
+test "link: a search finds a session that is not loaded; the reply to an older text is dropped" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: ListRig = undefined;
+    try rig.open();
+    defer rig.close();
+    const search = &rig.app.session_search;
+    _ = search.set_query("inv", 0);
+    try rig.poll(0);
+    try testing.expect(!rig.client.has_async(.find_sessions));
+    try rig.poll(search.due_ms);
+    const old = find_async_id(&rig.client, .find_sessions, "inv").?;
+    // The text changes while the first request is out.
+    _ = search.set_query("invoice", 1000);
+    try rig.reply(old, "{\"id\":\"s_inv\",\"title\":\"Inventory\",\"status\":\"idle\"}");
+    try rig.settle(.find_sessions);
+    try testing.expectEqual(0, rig.app.session_count());
+    try testing.expectEqual(.waiting, search.state);
+    try rig.poll(search.due_ms);
+    const id = find_async_id(&rig.client, .find_sessions, "invoice").?;
+    try rig.reply(id, "{\"id\":\"s_1\",\"title\":\"Invoice migration\",\"status\":\"idle\"}");
+    try rig.settle(.find_sessions);
+    try rig.poll(search.due_ms);
+    try testing.expectEqual(.done, search.state);
+    try testing.expectEqualStrings("Invoice migration", rig.app.session_title(0));
+}
+
+test "link: a host with no session search leaves the loaded rows and gives no error" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: ListRig = undefined;
+    try rig.open();
+    defer rig.close();
+    rig.client.served.remove(.@"x-ymir/sessions/find");
+    try state_file.add_pin(testing.allocator, &rig.app.ui_state.pinned_sessions, "s_old");
+    try rig.app.refresh_sessions(&.{.{ .id = "s_1", .status = .idle }}, 0, null);
+    _ = rig.app.session_search.set_query("old", 0);
+    try rig.poll(rig.app.session_search.due_ms);
+    try testing.expect(!rig.client.has_async(.find_sessions));
+    try testing.expect(!rig.client.has_async(.pinned_sessions));
+    try testing.expectEqual(.unsupported, rig.app.session_search.state);
+    try testing.expectEqual(1, rig.app.session_count());
+    try testing.expectEqual(0, rig.app.toasts.count);
+}
 test "link: async vcs/diff routes via async_slots and discards stale reply on session switch" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
