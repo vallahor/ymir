@@ -80,6 +80,10 @@ pub const Worktree = struct {
     }
 };
 
+/// What a Delete or Remove click takes from the disk: the old pasted texts, every finished
+/// worktree, or one worktree by its place in the list.
+const Removal = union(enum) { pastes, finished, worktree: u8 };
+
 pub const WorktreesState = enum(u8) { idle, requested, ready, busy };
 
 /// `measuring`: a worker walks the folders (the gui's StorageJob).
@@ -91,7 +95,8 @@ drop: bool = false,
 worktrees_state: WorktreesState = .idle,
 worktrees_buf: [WORKTREES_MAX]Worktree = undefined,
 worktrees_len: u8 = 0,
-confirm_finished: bool = false,
+/// The removal that waits for the user's answer.
+asked: ?Removal = null,
 cleanup_buf: [WORKTREES_MAX][RUN_ID_BYTES_MAX]u8 = undefined,
 cleanup_lens: [WORKTREES_MAX]u8 = @splat(0),
 cleanup_len: u8 = 0,
@@ -117,7 +122,9 @@ pub fn set_worktrees(page: *StoragePage, entries: []const Worktree) void {
     @memcpy(page.worktrees_buf[0..count], entries[0..count]);
     page.worktrees_len = @intCast(count);
     page.worktrees_state = .ready;
-    page.confirm_finished = false;
+    if (page.asked) |asked| if (asked != .pastes) {
+        page.asked = null;
+    };
 }
 
 pub fn worktrees(page: *const StoragePage) []const Worktree {
@@ -173,6 +180,70 @@ pub fn draw(page: *StoragePage, ctx: *titan.Context) titan.context.Error!void {
         ctx.refresh(@src());
     }
     try page.draw_worktrees(ctx);
+    try page.draw_question(ctx);
+}
+
+/// The question before a removal. Its accept queues the work; anything else keeps the files.
+fn draw_question(page: *StoragePage, ctx: *titan.Context) titan.context.Error!void {
+    var open = page.asked != null;
+    const asked = page.asked orelse .pastes;
+    var message_buf: [PATH_BYTES_MAX + 64]u8 = undefined;
+    const title, const action, const message = switch (asked) {
+        .pastes => .{
+            "Delete pasted texts?",
+            "Delete",
+            "The pasted texts older than a day are deleted. You cannot undo this.",
+        },
+        .finished => blk: {
+            const done = page.finished_total();
+            var size_buf: [32]u8 = undefined;
+            break :blk .{
+                "Remove the finished worktrees?",
+                "Remove",
+                std.mem.print(&message_buf, "{d} worktrees, {s}. Their branches stay.", .{
+                    done.count,
+                    size_text(&size_buf, done.bytes),
+                }) catch unreachable,
+            };
+        },
+        .worktree => |at| .{
+            "Remove this worktree?",
+            "Remove",
+            std.mem.print(&message_buf, "{s}\nIts branch stays.", .{
+                page.worktrees()[at].path(),
+            }) catch unreachable,
+        },
+    };
+    const choice = try titan.AlertDialog.new(message)
+        .dialog(titan.Dialog.new().title(title).tag("storage_confirm")
+            .close_on_outside_press(false))
+        .action(action, "storage_confirm_yes")
+        .cancel("Cancel", "storage_confirm_no")
+        .destructive(true)
+        .show(ctx, @src(), &open);
+    if (page.asked == null or open) return;
+    page.asked = null;
+    ctx.refresh(@src());
+    if (choice != .action) return;
+    switch (asked) {
+        .pastes => page.drop = true,
+        .finished => for (page.worktrees()) |entry| {
+            if (entry.finished()) page.queue_cleanup(entry.run_id());
+        },
+        .worktree => |at| page.queue_cleanup(page.worktrees()[at].run_id()),
+    }
+    if (page.cleanup_len > 0) page.worktrees_state = .busy;
+}
+
+fn finished_total(page: *const StoragePage) struct { count: u32, bytes: u64 } {
+    var count: u32 = 0;
+    var bytes: u64 = 0;
+    for (page.worktrees()) |entry| {
+        if (!entry.finished()) continue;
+        count += 1;
+        bytes += entry.size;
+    }
+    return .{ .count = count, .bytes = bytes };
 }
 
 /// The worktrees of the projects: size, state, Remove, and all the finished ones at once.
@@ -209,55 +280,18 @@ fn draw_worktrees(page: *StoragePage, ctx: *titan.Context) titan.context.Error!v
         return;
     }
     const busy = page.worktrees_state == .busy;
-    var done_n: u32 = 0;
-    var done_size: u64 = 0;
-    for (items) |entry| {
-        if (entry.finished()) {
-            done_n += 1;
-            done_size += entry.size;
-        }
-    }
-    if (done_n > 0) {
+    const done = page.finished_total();
+    if (done.count > 0) {
         var size_buf: [32]u8 = undefined;
-        const size_str = size_text(&size_buf, done_size);
-        if (page.confirm_finished) {
-            var confirm_buf: [128]u8 = undefined;
-            const confirm_title = std.mem.print(
-                &confirm_buf,
-                "Remove the finished worktrees ({d}, {s})? Their branches stay",
-                .{ done_n, size_str },
-            ) catch "Remove finished worktrees?";
-            _ = try SettingsRow.new(confirm_title).tag("storage_wt_confirm").begin(ctx, @src());
-            defer SettingsRow.end(ctx);
-            if (try titan.Button.wide(ctx, @src(), "Remove", .{
-                .tag = "wt_yes",
-                .disabled = busy,
-            }) and !busy) {
-                for (items) |entry| {
-                    if (entry.finished()) page.queue_cleanup(entry.run_id());
-                }
-                page.confirm_finished = false;
-                if (page.cleanup_len > 0) page.worktrees_state = .busy;
-                ctx.refresh(@src());
-            }
-            if (try titan.Button.wide(ctx, @src(), "Cancel", .{ .tag = "wt_no" })) {
-                page.confirm_finished = false;
-                ctx.refresh(@src());
-            }
-        } else {
-            var btn_buf: [64]u8 = undefined;
-            const label = std.mem.print(
-                &btn_buf,
-                "Remove {d} finished ({s})",
-                .{ done_n, size_str },
-            ) catch "Remove finished";
-            if (try titan.Button.wide(ctx, @src(), label, .{
-                .tag = "wt_all",
-                .disabled = busy,
-            }) and !busy) {
-                page.confirm_finished = true;
-                ctx.refresh(@src());
-            }
+        var btn_buf: [64]u8 = undefined;
+        const label = std.mem.print(
+            &btn_buf,
+            "Remove {d} finished ({s})",
+            .{ done.count, size_text(&size_buf, done.bytes) },
+        ) catch "Remove finished";
+        if (try titan.Button.wide(ctx, @src(), label, .{ .tag = "wt_all", .disabled = busy })) {
+            page.asked = .finished;
+            ctx.refresh(@src());
         }
     }
     for (items, 0..) |entry, i| {
@@ -288,8 +322,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *titan.Context) titan.context.Error!v
                 .key = key,
                 .tag = rm_tag,
             })) {
-                page.queue_cleanup(entry.run_id());
-                if (page.cleanup_len > 0) page.worktrees_state = .busy;
+                page.asked = .{ .worktree = @intCast(i) };
                 ctx.refresh(@src());
             }
         } else {
@@ -340,7 +373,7 @@ fn row(page: *StoragePage, ctx: *titan.Context, item: Item, size: ?Size) titan.c
     const exists = if (size) |found| found != .missing else false;
     if (item == .pastes and bytes > 0) {
         if (try titan.Button.wide(ctx, @src(), "Delete", .{ .tag = "storage_delete" })) {
-            page.drop = true;
+            page.asked = .pastes;
             ctx.refresh(@src());
         }
     }

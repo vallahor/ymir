@@ -6,7 +6,21 @@ click "=Storage"
 wait "Pasted texts"
 expect "=3 KB"
 expect "=1 KB"
+# Delete asks first: Cancel and Escape keep the files and the window.
 click "=Delete"
+wait "Delete pasted texts?"
+expect "=3 KB"
+click "=Cancel"
+wait-gone "Delete pasted texts?"
+expect "=3 KB"
+click "=Delete"
+wait "Delete pasted texts?"
+key escape
+wait-gone "Delete pasted texts?"
+expect "=3 KB"
+click "=Delete"
+wait "Delete pasted texts?"
+click "=Delete" #2
 wait-gone "=3 KB"
 click "=Show"
 quit

@@ -31,7 +31,6 @@ pub const MSG_BYTES_MAX: usize = 160;
 pub const PRIO_BYTES_MAX: usize = 16;
 
 const FIELD_WIDTH: f32 = 220;
-const FIELD_COUNT: usize = 10;
 
 const FAILOVER_NOTE =
     "Unconfigured escalation is off. Nets pick policies by name only and never store raw keys.";
@@ -169,16 +168,6 @@ pub const Pool = struct {
     message_bytes: [MSG_BYTES_MAX]u8 = @splat(0),
     message_len: u8 = 0,
     message_is_error: bool = false,
-
-    field_ids: [FIELD_COUNT]titan.Id = @splat(.none),
-
-    pub fn has_focused_field(pool: *const Pool, focus: titan.Id) bool {
-        if (!pool.expanded or focus == .none) return false;
-        for (pool.field_ids) |fid| {
-            if (fid == focus) return true;
-        }
-        return false;
-    }
 
     pub fn take_call(pool: *Pool) ?Call {
         const next = pool.wanted;
@@ -550,8 +539,6 @@ fn draw_add_slot_form(ctx: *titan.Context, pool: *Pool) Error!void {
     });
     _ = try pool_field(
         ctx,
-        pool,
-        0,
         "Slot ID",
         "Unique name such as anthropic:work-1",
         "pool_slot_id",
@@ -562,8 +549,6 @@ fn draw_add_slot_form(ctx: *titan.Context, pool: *Pool) Error!void {
     );
     _ = try pool_field(
         ctx,
-        pool,
-        1,
         "Provider",
         "Provider id (e.g. claude-subscription, anthropic, openai)",
         "pool_slot_provider",
@@ -575,8 +560,6 @@ fn draw_add_slot_form(ctx: *titan.Context, pool: *Pool) Error!void {
     try draw_slot_kind_selector(ctx, pool);
     _ = try pool_field(
         ctx,
-        pool,
-        2,
         "Batch",
         "Optional workload batch name (e.g. impl-medium)",
         "pool_slot_batch",
@@ -587,8 +570,6 @@ fn draw_add_slot_form(ctx: *titan.Context, pool: *Pool) Error!void {
     );
     _ = try pool_field(
         ctx,
-        pool,
-        3,
         "Priority",
         "Lower numbers are acquired first (default 0)",
         "pool_slot_priority",
@@ -599,8 +580,6 @@ fn draw_add_slot_form(ctx: *titan.Context, pool: *Pool) Error!void {
     );
     const secret_submitted = try pool_field(
         ctx,
-        pool,
-        4,
         "Secret",
         "API key, OAuth token, or CLI profile reference (hidden)",
         "pool_slot_secret",
@@ -712,8 +691,6 @@ fn draw_failover_rules(ctx: *titan.Context, pool: *Pool) Error!void {
     try draw_rule_scope_selector(ctx, pool);
     _ = try pool_field(
         ctx,
-        pool,
-        5,
         "Scope key",
         "Slot id, batch name, or model:effort key",
         "pool_rule_key",
@@ -724,8 +701,6 @@ fn draw_failover_rules(ctx: *titan.Context, pool: *Pool) Error!void {
     );
     _ = try pool_field(
         ctx,
-        pool,
-        6,
         "Rule priority",
         "Order within this scope (0 runs first)",
         "pool_rule_priority",
@@ -736,8 +711,6 @@ fn draw_failover_rules(ctx: *titan.Context, pool: *Pool) Error!void {
     );
     _ = try pool_field(
         ctx,
-        pool,
-        7,
         "Target provider",
         "Fallback provider id",
         "pool_rule_provider",
@@ -748,8 +721,6 @@ fn draw_failover_rules(ctx: *titan.Context, pool: *Pool) Error!void {
     );
     _ = try pool_field(
         ctx,
-        pool,
-        8,
         "Target model",
         "Fallback model id",
         "pool_rule_model",
@@ -761,8 +732,6 @@ fn draw_failover_rules(ctx: *titan.Context, pool: *Pool) Error!void {
     try draw_rule_effort_selector(ctx, pool);
     _ = try pool_field(
         ctx,
-        pool,
-        9,
         "Target batch",
         "Optional target batch name",
         "pool_rule_batch",
@@ -899,8 +868,6 @@ fn draw_safety_rails(ctx: *titan.Context, pool: *Pool) Error!void {
 
 fn pool_field(
     ctx: *titan.Context,
-    pool: *Pool,
-    slot: usize,
     title: []const u8,
     note: []const u8,
     tag: []const u8,
@@ -921,7 +888,6 @@ fn pool_field(
         .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
         .show(ctx, @src());
     len.* = buffer.len;
-    if (slot < pool.field_ids.len) pool.field_ids[slot] = typed.id;
     return typed.submitted;
 }
 
