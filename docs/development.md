@@ -190,6 +190,13 @@ full gate does not hold the merge (user decision 2026-12-03,
 
 ## Worktrees and the Zig cache
 
+- Never run `git worktree add` or make a checkout in `/tmp` by hand (user decision 2026-12-22).
+  Make a small change directly in the main checkout. For a larger or parallel change use
+  `workflow.start{name="lane", args={task="..."}}` (or `code=`), so that ymir owns the worktree.
+- Choose the place before the first edit and do not move the work later. Uncommitted work of
+  another session in `main` is not a reason for a worktree: leave those files alone, or ask the user.
+- After the merge, run `workflow.cleanup{ids={...}}` and delete your temporary folders and Zig
+  caches. Do not wait for the user to ask.
 - Each worktree maintains its own `.zig-cache/`, `zig-out/`, and `zig-pkg/` (ignored by git,
   hundreds of MB). ymir holds worktree cleanup while those directories remain: after merging the
   branch, copy any uncommitted work you want to keep, delete those directories in the background

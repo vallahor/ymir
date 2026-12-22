@@ -23,8 +23,7 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
   (`.agents/skills/titan/SKILL.md`) before writing UI code; load `engineering-checks` for lane
   coordination, integration, extraction, tests, and gates.
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
-- **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in
-  `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
+- **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
 - **Single Zig Lua evaluator & codemode contracts:** codemode, scripts, and plugins share one native Zig Lua 5.4 VM; no C Lua VM, `@embedFile` Lua preludes, `require`, or FFI. Never write `tostring()` in prompts, examples, scripts, or new/edited Lua test snippets (lesson 414). Preserve closed-world `->{...}` contracts (correctness > speed > tokens, no bloat cap, lesson 426), method-call-only `:` helpers (no list metatable), `try(expr)`, and sync `.agents/skills/codemode-style/SKILL.md` on contract changes; never use `gemini-4-carbon` in tests/audits (lesson 427).
 - **Closed sets are enums:** store and pass Zig enums inside the server and compare with `switch`,
   not `std.mem.eql`; convert strings only at edges (`std.meta.stringToEnum` / `StaticStringMap`),
@@ -37,9 +36,10 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
   an active host directly from an unverified commit. Build into `zig-out/bin/` (`zig build` or
   `zig build run -- gui|tui|server`) and verify real interactive GUI flows (e.g.
   `YMIR_HEADLESS_REAL=1 ./zig-out/bin/ymir-gui --headless ...`) before handing off UI/host changes.
+- **Worktrees:** never run `git worktree add` or make a checkout in `/tmp` by hand (user decision 2026-12-22). Small change: directly in `main`. Larger or parallel change: `workflow.start{name="lane", args={task="..."}}` (or `code=`), so that ymir owns the worktree. Choose before the first edit; clean up after the merge without a request ([docs/development.md](docs/development.md#worktrees-and-the-zig-cache)).
 ## Fast verification path
-- While iterating: `zig build check` (`check{}`) only; never run tests between edits. Server-only:
-  `zig build check -Dui=none`; client-only: `zig build check_clients`.
+- **Do not over-test** (user decision 2026-12-22): while you implement, run only `zig build check` (`check{}`), never tests between edits. When the implementation is complete, run the affected tests once, correct all failures together, then run only the failed tests again. Full suite: once, at the merge into `main`.
+- Server-only: `zig build check -Dui=none`; client-only: `zig build check_clients`.
 - Fast inner-loop tests: prefer `test_server_lua|foundation|providers|syntax` (~12–25 s) or
   `test_server_unit` (`-Dfixtures=false`) with runtime `-Dfilter=...` (~1 s switch); default `test`
   and `test_server` run 4 parallel shards (`-Dshards=N`). Keep leaf roots acyclic, never pass
