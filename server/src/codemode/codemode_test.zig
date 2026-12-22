@@ -17606,6 +17606,13 @@ test "codemode collections: a callback reads the derived columns; a missing path
                 \\{"rows":[],"count":0,"total":0,"more":false,"partial":true}
                 ,
             };
+            if (std.mem.find(u8, args_json, "calls") != null) return .{
+                .text = "summary: calls (1 rows)\n",
+                .details_json =
+                \\{"rows":[{"path":"src/b.zig","resolved_callee":"src.start","line":2,
+                \\"_resolved_path":"src/root.zig"}],"count":1,"total":1,"more":false}
+                ,
+            };
             return .{ .text = "summary: symbols (2 rows)\n", .details_json = ROWS };
         }
     };
@@ -17645,6 +17652,32 @@ test "codemode collections: a callback reads the derived columns; a missing path
     , o);
     errdefer std.debug.print("missing: {s}\n", .{r.result.text});
     try expect_has(r.result.text, "note: path not found: src/nope");
+    try r.go(
+        \\local c = symbols{path="src", kind="calls"}.rows[1]
+        \\local keys = 0
+        \\for _ in pairs(c) do keys = keys + 1 end
+        \\return c.resolved_path .. " " .. keys
+    , o);
+    errdefer std.debug.print("calls: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "src/root.zig 3");
+    // A script can call `__index` on a table that has no metatable.
+    try r.go(
+        \\local c = symbols{path="src", kind="calls"}.rows[1]
+        \\local get = getmetatable(c).__index
+        \\return "plain=" .. (get({resolved_callee="x"}, "resolved_path") or "nil")
+    , o);
+    errdefer std.debug.print("plain table: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "plain=nil");
+    // The text of an empty list says so: a nil key would disappear from the returned table.
+    try r.go(
+        \\local list = symbols{path="src"}:map(function(r) return {kind=r.kind} end)
+        \\local none = list:where{kind="x"}:agg("kind", {n="count"})
+        \\return {none=none.text, some=list:agg("kind", {n="count"}):limit(9).text, own=({}).text}
+    , o);
+    errdefer std.debug.print("list text: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "=== none ===\nNo rows.");
+    try expect_has(r.result.text, "function");
+    try testing.expect(std.mem.find(u8, r.result.text, "=== own ===") == null);
     // A group result has `.rows` for a lazy source (the fake gives its two rows) and for a list.
     try r.go(
         \\local xs = symbols{path="src"}

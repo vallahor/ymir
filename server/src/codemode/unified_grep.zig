@@ -4618,7 +4618,8 @@ fn run_multiline_mode(
                 file_arena,
                 bytes,
                 pattern,
-                if (ignore_case) "i" else "",
+                // `^` and `$` are the ends of a line, as in a grep line by line.
+                if (ignore_case) "im" else "m",
                 0,
                 @min(@as(usize, max_rows) + 1, regex.MATCHES_MAX),
                 &offsets,
@@ -7062,6 +7063,15 @@ test "unified_grep: match, captures, extract, multiline, kinds, and exclude" {
     try testing.expectEqual(@as(u32, 1), res3.rows.content[0].line);
     try testing.expectEqual(@as(u32, 3), res3.rows.content[0].end_line);
     try testing.expectEqualStrings("load", res3.rows.content[0].captures[0].?);
+
+    // 4. `^` is the start of a line, also when `\n` turns on the search over lines.
+    const r4 = try parse_request_json(
+        arena,
+        "{\"pattern\":\"^    gpa.*\\\\n^\\\\) !void\",\"glob\":\"a.zig\"}",
+    );
+    const res4 = try execute(arena, &ctx, r4);
+    try testing.expectEqual(1, res4.total);
+    try testing.expectEqual(2, res4.rows.content[0].line);
 }
 
 test "unified_grep: match_line_rich resets match arena safely across lines" {

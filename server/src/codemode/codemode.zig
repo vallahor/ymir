@@ -4225,6 +4225,7 @@ fn pipe_fetch_next(ev: *Eval, tbl: TableId) LuaFailure!Value {
     } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
     if (decoded.kind == .table) {
         try helpers.rows_without_null(ev, decoded.u.t);
+        try lazy_collection.add_derived_columns(ev, decoded.u.t);
         try set_str(ev, decoded.u.t, "text", res.text);
         return helpers.text_result(ev, decoded.u.t);
     }
@@ -8595,6 +8596,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         const is_tabular = helper == .db or helper == .files or helper == .symbols;
         if (details.kind == .table and is_tabular) {
             try helpers.rows_without_null(ev, details.u.t);
+            try lazy_collection.add_derived_columns(ev, details.u.t);
             try ensure_tabular_envelope(ev, details.u.t);
             if (!had_explicit_limit and value.truthy(value.raw_get_str(&ev.o, details.u.t, "more"))) {
                 try record_truncated_table(ev, runner, details.u.t, @tagName(helper));

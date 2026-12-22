@@ -16,6 +16,8 @@ const tree_module = @import("tree.zig");
 const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const Finder = @import("finder.zig");
+const ModuleRoots = @import("ModuleRoots.zig");
+const dep_graph = @import("dep_graph.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const Stop = @import("../search/stop.zig");
 const Searcher = @import("../search/backends.zig");
@@ -3462,7 +3464,10 @@ const StreamDistinct = struct {
 fn entity_slot_names(entity: RepoEntity) ?[]const []const u8 {
     return switch (entity) {
         .symbols => &.{ "path", "line", "end_line", "lines", "name", "kind", "enclosing", "signature", "text" },
-        .calls => &.{ "path", "line", "callee", "receiver", "leaf", "resolved_callee", "in_test", "enclosing", "text" },
+        .calls => &.{
+            "path",            "line",    "callee",    "receiver", "leaf",
+            "resolved_callee", "in_test", "enclosing", "text",     "resolved_path",
+        },
         .imports => &.{ "path", "line", "target", "alias", "text" },
         .refs => &.{ "path", "line", "name", "enclosing", "kind", "text" },
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
@@ -3784,6 +3789,33 @@ fn keep_row(
     try rows.append(arena, row);
 }
 
+/// The module names of `build.zig`, read when the first call through one needs them.
+const LazyModules = struct {
+    tree: tree_module.Tree,
+    roots: ?ModuleRoots = null,
+
+    /// The file of a `CallRow.resolved_path` in the file `importer`: a module name becomes its
+    /// root file, or "". A path that leaves the project is "".
+    fn file_of(
+        modules: *LazyModules,
+        arena: Allocator,
+        importer: []const u8,
+        import: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (import.len == 0) return import;
+        if (std.mem.endsWith(u8, import, ".zig") or
+            std.mem.findScalar(u8, import, '/') != null)
+        {
+            // A library file has an absolute path, and so do the files beside it.
+            if (std.fs.path.isAbsolute(importer)) return import;
+            if (import[0] != '/' and std.mem.find(u8, import, "..") == null) return import;
+            return try dep_graph.join_confined_rel(arena, "", import) orelse "";
+        }
+        if (modules.roots == null) modules.roots = try .load(arena, modules.tree);
+        return modules.roots.?.root_of(import);
+    }
+};
+
 /// Turns the items of one parsed file into rows, in item order.
 fn append_scan_rows(
     arena: Allocator,
@@ -3791,6 +3823,7 @@ fn append_scan_rows(
     scratch: *Row,
     gate: *RowGate,
     scanned: FileScan,
+    modules: *LazyModules,
     copy: bool,
 ) Allocator.Error!void {
     switch (scanned) {
@@ -3863,6 +3896,7 @@ fn append_scan_rows(
                         .{ .boolean = c.in_test },
                         .{ .string = c.enclosing },
                         .{ .string = c.text },
+                        .{ .string = try modules.file_of(arena, c.path, c.resolved_path) },
                     };
                     if (!cw.matches(&vals)) {
                         gate.dropped += 1;
@@ -3873,7 +3907,7 @@ fn append_scan_rows(
                 return;
             }
             scratch.clearRetainingCapacity();
-            try scratch.ensureTotalCapacity(arena, 9);
+            try scratch.ensureTotalCapacity(arena, 10);
             scratch.putAssumeCapacity("path", .{ .string = "" });
             scratch.putAssumeCapacity("line", .{ .int = 0 });
             scratch.putAssumeCapacity("callee", .{ .string = "" });
@@ -3883,6 +3917,7 @@ fn append_scan_rows(
             scratch.putAssumeCapacity("in_test", .{ .boolean = false });
             scratch.putAssumeCapacity("enclosing", .{ .string = "" });
             scratch.putAssumeCapacity("text", .{ .string = "" });
+            scratch.putAssumeCapacity(HIDDEN_PATH_KEY, .{ .string = "" });
             const vals = scratch.entries.items(.value);
             for (items) |c| {
                 const parts = split_callee_parts(c.callee);
@@ -3895,6 +3930,7 @@ fn append_scan_rows(
                 vals[6] = .{ .boolean = c.in_test };
                 vals[7] = .{ .string = c.enclosing };
                 vals[8] = .{ .string = c.text };
+                vals[9] = .{ .string = try modules.file_of(arena, c.path, c.resolved_path) };
                 try keep_row_vals(arena, rows, scratch, vals, gate, copy);
             }
         },
@@ -4484,6 +4520,7 @@ fn scan_entity(
         .stream_distinct = if (stream_distinct_opt != null) &stream_distinct_opt.? else null,
     };
     var scratch_row: Row = .empty;
+    var modules: LazyModules = .{ .tree = scout.access_tree() };
 
     for (sources, 0..) |src, idx| {
         if (idx < start_file_index) continue;
@@ -4693,7 +4730,15 @@ fn scan_entity(
                         files_parsed += 1;
                         syntax_files += 1;
                         const filtered = try filter_cached_scan(arena, hit.scan, scan_name_filter);
-                        try append_scan_rows(arena, &rows, &scratch_row, &gate, filtered, false);
+                        try append_scan_rows(
+                            arena,
+                            &rows,
+                            &scratch_row,
+                            &gate,
+                            filtered,
+                            &modules,
+                            false,
+                        );
                         continue;
                     }
                 }
@@ -4847,6 +4892,7 @@ fn scan_entity(
                     src.path,
                     src.data,
                     scan_name_filter,
+                    &modules,
                     &fb_rows,
                 );
                 for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
@@ -5017,6 +5063,7 @@ fn scan_entity(
                     src.path,
                     src.data,
                     scan_name_filter,
+                    &modules,
                     &fb_rows,
                 );
                 for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
@@ -5033,7 +5080,7 @@ fn scan_entity(
             continue;
         }
         syntax_files += 1;
-        try append_scan_rows(arena, &rows, &scratch_row, &gate, scanned, copy);
+        try append_scan_rows(arena, &rows, &scratch_row, &gate, scanned, &modules, copy);
     }
 
     // Query-level text/grep fallback: only when a named symbols query found zero matching defs
@@ -5215,6 +5262,7 @@ fn append_fallback_rows(
     path: []const u8,
     data: []const u8,
     name_filter: universal.NameFilter,
+    modules: *LazyModules,
     rows: *std.ArrayList(Row),
 ) Allocator.Error!void {
     switch (entity) {
@@ -5235,6 +5283,8 @@ fn append_fallback_rows(
             try r.put(arena, "in_test", .{ .boolean = c.in_test });
             try r.put(arena, "enclosing", .{ .string = c.enclosing });
             try r.put(arena, "text", .{ .string = c.text });
+            const import = try modules.file_of(arena, c.path, c.resolved_path);
+            try r.put(arena, HIDDEN_PATH_KEY, .{ .string = import });
             try rows.append(arena, r);
         },
         .strings => for (try universal.fallback_extract_strings(arena, path, data)) |s| {
@@ -7523,7 +7573,7 @@ fn render_format(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator
             try render_toon_table(w, arena, o);
         },
         .rows => {
-            try write_rows_json(w, o.page_rows);
+            try write_rows_json(w, o.page_rows, .printed);
             w.writeAll("\n") catch return error.OutOfMemory;
         },
         .values => {
@@ -7553,7 +7603,7 @@ fn render_format(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator
                     const vcell = row.get(o.map_value) orelse CellValue.null;
                     try write_cell_json(w, vcell);
                 } else {
-                    try write_row_json(w, row);
+                    try write_row_json(w, row, .printed);
                 }
             }
             w.writeAll("}\n") catch return error.OutOfMemory;
@@ -7583,7 +7633,7 @@ fn render_format(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator
                 w.print("{f}:", .{
                     std.json.fmt(entry.key_ptr.*, .{}),
                 }) catch return error.OutOfMemory;
-                try write_rows_json(w, entry.value_ptr.items);
+                try write_rows_json(w, entry.value_ptr.items, .printed);
             }
             w.writeAll("}\n") catch return error.OutOfMemory;
         },
@@ -7694,13 +7744,13 @@ fn encode_outcome_json(
         }) catch return error.OutOfMemory;
     }
     w.writeAll(",\"rows\":") catch return error.OutOfMemory;
-    try write_rows_json(w, o.page_rows);
+    try write_rows_json(w, o.page_rows, .details);
     if (o.all_rows.len > o.page_rows.len) {
         try write_all_paths_json(arena, w, o.all_rows);
     }
     if (o.fallback_rows.len > 0) {
         w.writeAll(",\"fallback_rows\":") catch return error.OutOfMemory;
-        try write_rows_json(w, o.fallback_rows);
+        try write_rows_json(w, o.fallback_rows, .details);
     }
     w.writeAll(",\"issues\":[") catch return error.OutOfMemory;
     for (o.issues, 0..) |iss, i| {
@@ -7760,7 +7810,7 @@ fn encode_store_payload(arena: Allocator, o: QueryOutcome) Allocator.Error![]con
     for (o.all_rows, 0..) |row, i| {
         if (out.written().len >= STORE_PAYLOAD_BYTES_MAX) break;
         if (i > 0) w.writeAll(",") catch return error.OutOfMemory;
-        try write_row_json(w, row);
+        try write_row_json(w, row, .details);
     }
     w.writeAll("]}") catch return error.OutOfMemory;
     return out.written();
@@ -7831,20 +7881,25 @@ fn load_handle_rows(
     return .{ .rows = out.items };
 }
 
-fn write_rows_json(w: *std.Io.Writer, rows: []const Row) Allocator.Error!void {
+/// Whether the JSON of a row is text for the model or details for the next step of a chain.
+const RowUse = enum { printed, details };
+
+fn write_rows_json(w: *std.Io.Writer, rows: []const Row, use: RowUse) Allocator.Error!void {
     w.writeAll("[") catch return error.OutOfMemory;
     for (rows, 0..) |row, i| {
         if (i > 0) w.writeAll(",") catch return error.OutOfMemory;
-        try write_row_json(w, row);
+        try write_row_json(w, row, use);
     }
     w.writeAll("]") catch return error.OutOfMemory;
 }
 
-fn write_row_json(w: *std.Io.Writer, row: Row) Allocator.Error!void {
+fn write_row_json(w: *std.Io.Writer, row: Row, use: RowUse) Allocator.Error!void {
     w.writeAll("{") catch return error.OutOfMemory;
     var it = row.iterator();
     var idx: usize = 0;
-    while (it.next()) |entry| : (idx += 1) {
+    while (it.next()) |entry| {
+        if (use == .printed and std.mem.eql(u8, entry.key_ptr.*, HIDDEN_PATH_KEY)) continue;
+        defer idx += 1;
         if (idx > 0) w.writeAll(",") catch return error.OutOfMemory;
         w.print("{f}:", .{std.json.fmt(entry.key_ptr.*, .{})}) catch return error.OutOfMemory;
         try write_cell_json(w, entry.value_ptr.*);
@@ -7979,13 +8034,9 @@ pub fn is_external_callee(resolved: []const u8) bool {
     return false;
 }
 
-pub fn extract_resolved_path(resolved: []const u8) []const u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, resolved, '/') orelse return "";
-    if (std.mem.findScalarPos(u8, resolved, slash, '.')) |dot| {
-        return resolved[0..dot];
-    }
-    return resolved;
-}
+/// The key that holds the `resolved_path` of a calls row. The details keep it for the next
+/// step of a chain; a default row does not print it.
+pub const HIDDEN_PATH_KEY = "_resolved_path";
 
 fn file_basename(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
@@ -8101,10 +8152,7 @@ fn row_cell(row: Row, key: []const u8) CellValue {
         return .{ .boolean = false };
     }
     if (std.mem.eql(u8, key, "resolved_path")) {
-        if (row.get("resolved_callee")) |rc| if (rc == .string) {
-            return .{ .string = extract_resolved_path(rc.string) };
-        };
-        return .{ .string = "" };
+        return row.get(HIDDEN_PATH_KEY) orelse .{ .string = "" };
     }
     if (std.mem.eql(u8, key, "pub")) {
         const text = string_cell(row, "signature") orelse string_cell(row, "text") orelse
@@ -8901,11 +8949,11 @@ fn parse_string_list(arena: Allocator, val: ?JsonValue) Allocator.Error![]const 
 }
 
 fn row_keys(arena: Allocator, row: Row) Allocator.Error![]const []const u8 {
-    const out = try arena.alloc([]const u8, row.count());
-    var it = row.iterator();
-    var i: usize = 0;
-    while (it.next()) |entry| : (i += 1) out[i] = entry.key_ptr.*;
-    return out;
+    var out: std.ArrayList([]const u8) = try .initCapacity(arena, row.count());
+    for (row.keys()) |key| {
+        if (!std.mem.eql(u8, key, HIDDEN_PATH_KEY)) out.appendAssumeCapacity(key);
+    }
+    return out.items;
 }
 
 const FileSize = struct { bytes: u64, lines: u64 };

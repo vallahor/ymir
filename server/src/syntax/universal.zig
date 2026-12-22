@@ -71,6 +71,9 @@ pub const CallRow = struct {
     enclosing: []const u8,
     text: []const u8,
     resolved_callee: []const u8 = "",
+    /// The import that the callee comes from: the path of its file, or the bare name of a
+    /// module (`ymui`), whose root file `build.zig` gives. "" for any other callee.
+    resolved_path: []const u8 = "",
     in_test: bool = false,
 };
 
@@ -237,38 +240,57 @@ pub fn is_test_path(path: []const u8) bool {
 const FILE_ALIASES_MAX: usize = 256;
 const ALIAS_HOPS_MAX: usize = 8;
 
-const FileAliasMap = struct {
-    entries: std.hash_map.String([]const u8) = .empty,
+/// What an alias stands for. `path` is set only for an import (see `CallRow.resolved_path`).
+const AliasTarget = struct { name: []const u8, path: []const u8 = "" };
 
-    fn put_alias(self: *FileAliasMap, arena: Allocator, alias: []const u8, target: []const u8) Allocator.Error!void {
-        if (alias.len == 0 or target.len == 0 or std.mem.eql(u8, alias, target)) return;
+const FileAliasMap = struct {
+    entries: std.hash_map.String(AliasTarget) = .empty,
+
+    fn put_alias(
+        self: *FileAliasMap,
+        arena: Allocator,
+        alias: []const u8,
+        target: AliasTarget,
+    ) Allocator.Error!void {
+        if (alias.len == 0 or target.name.len == 0) return;
+        if (target.path.len == 0 and std.mem.eql(u8, alias, target.name)) return;
         if (self.entries.getPtr(alias)) |existing| {
-            if (!std.mem.eql(u8, existing.*, target)) {
-                existing.* = "";
-            }
+            if (!std.mem.eql(u8, existing.name, target.name)) existing.* = .{ .name = "" };
+            if (!std.mem.eql(u8, existing.path, target.path)) existing.path = "";
             return;
         }
         if (self.entries.count() >= FILE_ALIASES_MAX) return;
         try self.entries.put(arena, alias, target);
     }
 
-    fn resolve(self: *const FileAliasMap, arena: Allocator, callee: []const u8) Allocator.Error![]const u8 {
-        if (self.entries.count() == 0 or callee.len == 0) return callee;
+    /// An import ends the hops: the names behind it belong to another file.
+    fn resolve(
+        self: *const FileAliasMap,
+        arena: Allocator,
+        callee: []const u8,
+    ) Allocator.Error!AliasTarget {
+        if (self.entries.count() == 0 or callee.len == 0) return .{ .name = callee };
         var current = callee;
         var hop: usize = 0;
         while (hop < ALIAS_HOPS_MAX) : (hop += 1) {
             if (self.entries.get(current)) |exact| {
-                if (exact.len == 0 or std.mem.eql(u8, exact, current)) break;
-                current = exact;
+                if (exact.name.len == 0 or std.mem.eql(u8, exact.name, current)) {
+                    return .{ .name = current, .path = exact.path };
+                }
+                if (exact.path.len > 0) return exact;
+                current = exact.name;
                 continue;
             }
             const sep_idx = find_first_member_sep(current) orelse break;
             const head = current[0..sep_idx];
             const mapped = self.entries.get(head) orelse break;
-            if (mapped.len == 0 or std.mem.eql(u8, mapped, head)) break;
-            current = try std.mem.concat(arena, u8, &.{ mapped, current[sep_idx..] });
+            if (mapped.name.len == 0 or std.mem.eql(u8, mapped.name, head)) {
+                return .{ .name = current, .path = mapped.path };
+            }
+            current = try std.mem.concat(arena, u8, &.{ mapped.name, current[sep_idx..] });
+            if (mapped.path.len > 0) return .{ .name = current, .path = mapped.path };
         }
-        return current;
+        return .{ .name = current };
     }
 };
 
@@ -369,6 +391,21 @@ fn resolve_import_module_name(arena: Allocator, file_path: []const u8, raw: []co
     if (segs.items.len == 0) return trimmed;
     return std.mem.join(arena, "/", segs.items);
 }
+
+/// The `CallRow.resolved_path` of `@import(raw)` in `file_path`.
+fn import_path(
+    arena: Allocator,
+    file_path: []const u8,
+    raw: []const u8,
+) Allocator.Error![]const u8 {
+    for ([_][]const u8{ "std", "builtin", "root" }) |name| {
+        if (std.mem.eql(u8, raw, name)) return "";
+    }
+    if (!std.mem.endsWith(u8, raw, ".zig")) return raw;
+    const dir = std.fs.path.dirnamePosix(file_path) orelse ".";
+    return std.fs.path.resolveAllocPosix(arena, &.{ dir, raw });
+}
+
 fn file_module_name(arena: Allocator, file_path: []const u8) Allocator.Error![]const u8 {
     var segs: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, file_path, '/');
@@ -420,14 +457,14 @@ fn extract_file_aliases(arena: Allocator, file_path: []const u8, source: []const
         const rhs = strip_trailing_comment_and_semi(after_id[1..]);
         if (rhs.len == 0) continue;
         if (extract_quoted_arg(rhs, "require")) |mod| {
-            try map.put_alias(arena, alias, mod);
+            const has_folder = std.mem.findScalar(u8, mod, '/') != null;
+            try map.put_alias(arena, alias, .{ .name = mod, .path = if (has_folder) mod else "" });
         } else if (extract_quoted_arg(rhs, "@import")) |mod| {
             const clean = try resolve_import_module_name(arena, file_path, mod);
-            if (clean.len > 0 and !std.mem.eql(u8, clean, alias)) {
-                try map.put_alias(arena, alias, clean);
-            }
+            const path = try import_path(arena, file_path, mod);
+            try map.put_alias(arena, alias, .{ .name = clean, .path = path });
         } else if (is_dotted_expr(rhs)) {
-            try map.put_alias(arena, alias, rhs);
+            try map.put_alias(arena, alias, .{ .name = rhs });
         }
     }
     return map;
@@ -846,7 +883,8 @@ pub fn extract_calls_filtered_status(
                 if (filter.matches(callee)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
                     const enc_info = enc.lookup_info(start_line);
-                    var resolved = try aliases.resolve(arena, callee);
+                    const target = try aliases.resolve(arena, callee);
+                    var resolved = target.name;
                     if (local_top_fns.count() > 0 and
                         std.mem.eql(u8, resolved, callee) and
                         find_first_member_sep(resolved) == null and
@@ -862,6 +900,7 @@ pub fn extract_calls_filtered_status(
                         .enclosing = enc_info.name,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                         .resolved_callee = resolved,
+                        .resolved_path = target.path,
                         .in_test = path_in_test or enc_info.in_test,
                     });
                 }
@@ -3275,13 +3314,15 @@ pub fn fallback_extract_calls_filtered(
                 }
                 const cand = std.mem.trimStart(u8, line[start..i], ".:");
                 if (cand.len >= 2 and !is_control_keyword(cand) and filter.matches(cand)) {
+                    const target = try aliases.resolve(arena, cand);
                     try rows.append(arena, .{
                         .path = path,
                         .line = line_num,
                         .callee = cand,
                         .enclosing = "",
                         .text = line,
-                        .resolved_callee = try aliases.resolve(arena, cand),
+                        .resolved_callee = target.name,
+                        .resolved_path = target.path,
                         .in_test = path_in_test,
                     });
                 }
@@ -3320,13 +3361,15 @@ pub fn fallback_extract_calls_filtered(
                         search_from = at + 1;
                     }
                     if (matched_line and rows.items.len < ROWS_PER_FILE_MAX) {
+                        const target = try aliases.resolve(arena, needle);
                         try rows.append(arena, .{
                             .path = path,
                             .line = f_line_num,
                             .callee = needle,
                             .enclosing = "",
                             .text = line,
-                            .resolved_callee = try aliases.resolve(arena, needle),
+                            .resolved_callee = target.name,
+                            .resolved_path = target.path,
                             .in_test = path_in_test,
                         });
                         break;
@@ -3871,6 +3914,45 @@ test "universal: zig_import_alias ignores call expressions around @import" {
     try testing.expectEqualStrings("titan", rows[0].alias);
     try testing.expectEqualStrings("markdown", rows[1].alias);
     try testing.expectEqualStrings("", rows[2].alias);
+}
+test "universal: extract_calls keeps the file of the import that a call goes through" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\const std = @import("std");
+        \\const ymui = @import("ymui");
+        \\const server = @import("../root.zig");
+        \\const finder = @import("finder.zig");
+        \\const lookup = finder.lookup;
+        \\fn local() void {}
+        \\fn run(self: *Self) void {
+        \\    server.start();
+        \\    finder.find();
+        \\    lookup();
+        \\    ymui.draw();
+        \\    std.mem.sort();
+        \\    local();
+        \\    self.stop();
+        \\}
+        \\
+    ;
+    const tree = parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{.{ .name = "local", .kind = .function, .first = 6, .last = 6 }};
+    const calls = try extract_calls(arena, "server/src/scout/tool.zig", src, tree, &defs);
+    const paths = [_][]const u8{
+        "server/src/root.zig",         "server/src/scout/finder.zig",
+        "server/src/scout/finder.zig", "ymui",
+        "",                            "",
+        "",
+    };
+    try testing.expectEqual(paths.len, calls.len);
+    for (paths, calls) |path, call| try testing.expectEqualStrings(path, call.resolved_path);
+    try testing.expectEqualStrings("server/src.start", calls[0].resolved_callee);
 }
 test "universal: extract_calls canonicalizes bare same-file top-level calls" {
     const testing = std.testing;
