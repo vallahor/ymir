@@ -37,6 +37,8 @@ pub const LIMIT_DEFAULT: u32 = 50;
 pub const LIMIT_MAX: u32 = 200;
 /// The longest cursor: 20 digits, the colon and an id.
 pub const CURSOR_BYTES_MAX: u32 = 20 + 1 + ID_BYTES_MAX;
+/// The longest text of a search.
+pub const QUERY_BYTES_MAX: u32 = 256;
 /// The longest session id a cursor holds and a list returns: the host's longest id.
 pub const ID_BYTES_MAX = ids.SESSION_ID_BYTES_MAX;
 
@@ -72,8 +74,7 @@ pub fn add(db: Db, row: New) Error!void {
     _ = try statement.step();
 }
 
-const SideLastError = paths.Error || std.Io.Dir.OpenError ||
-    std.Io.Dir.Iterator.Error || error{TooManySessions};
+const SideLastError = paths.Error || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error;
 
 /// Read the session files, not the list index: a fork can exist without an index row.
 pub fn side_last(
@@ -101,9 +102,7 @@ pub fn side_last(
     var iterator = folder.iterate();
     var best: ?[]const u8 = null;
     var newest: i64 = 0;
-    for (0..SESSION_FOLDERS_MAX + 1) |i| {
-        const entry = try iterator.next(io) orelse return best;
-        if (i == SESSION_FOLDERS_MAX) return error.TooManySessions;
+    while (try iterator.next(io)) |entry| {
         if (entry.kind != .directory or !ids.valid_session_id(entry.name)) continue;
         if (!std.mem.startsWith(u8, entry.name, side.prefix())) continue;
         const path = try session_module.db_path(gpa, root, entry.name);
@@ -118,7 +117,7 @@ pub fn side_last(
         @memcpy(buffer[0..entry.name.len], entry.name);
         best = buffer[0..entry.name.len];
     }
-    unreachable;
+    return best;
 }
 
 fn side_created(path: [:0]const u8, id: []const u8, parent: []const u8) store.OpenError!?i64 {
@@ -203,6 +202,17 @@ pub const Page = struct {
 
 /// The listed rows before `before` (all when null), newest first, at most `limit`.
 pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error!Page {
+    return find(db, arena, "", before, limit);
+}
+
+/// `list`, only the rows whose title or id has `query` in it, in any ASCII case.
+fn find(
+    db: Db,
+    arena: std.mem.Allocator,
+    query: []const u8,
+    before: ?Cursor,
+    limit: u32,
+) Error!Page {
     assert(limit >= 1);
     assert(limit <= LIMIT_MAX + 1);
     // A row that no cursor can name (a negative time, a longer id) is not listed.
@@ -211,6 +221,7 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
         \\ WHERE kind = 'user' AND substr(id, 1, 2) NOT IN ('b_', 'o_')
         \\ AND length(id) <= {d} AND last_active >= 0
         \\ AND (?1 IS NULL OR last_active < ?1 OR (last_active = ?1 AND id < ?2))
+        \\ AND (?4 = '%' OR title LIKE ?4 ESCAPE '\' OR id LIKE ?4 ESCAPE '\')
         \\ ORDER BY last_active DESC, id DESC LIMIT ?3
     , .{ID_BYTES_MAX}));
     defer statement.finalize();
@@ -221,6 +232,7 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
         try statement.bind_null(1);
         try statement.bind_text(2, "");
     }
+    try statement.bind_text(4, try like_pattern(arena, query));
     // One row past the page says whether another page follows.
     try statement.bind_int(3, limit + 1);
     var rows: std.ArrayList(Listed) = try .initCapacity(arena, limit);
@@ -244,25 +256,71 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
     return .{ .rows = rows.items, .more = more };
 }
 
-/// The most entries that one session folder scan reads.
-const SESSION_FOLDERS_MAX: u32 = 4096;
+/// `%query%` with the wildcards of `query` escaped; `%` for no query.
+fn like_pattern(arena: std.mem.Allocator, query: []const u8) error{OutOfMemory}![]const u8 {
+    if (query.len == 0) return "%";
+    var pattern: std.ArrayList(u8) = try .initCapacity(arena, 2 * query.len + 2);
+    pattern.appendAssumeCapacity('%');
+    for (query) |byte| {
+        if (byte == '%' or byte == '_' or byte == '\\') pattern.appendAssumeCapacity('\\');
+        pattern.appendAssumeCapacity(byte);
+    }
+    pattern.appendAssumeCapacity('%');
+    return pattern.items;
+}
+
+/// The user session `id` of the index.
+fn row_of(db: Db, arena: std.mem.Allocator, id: []const u8) Error!?Listed {
+    var statement = try db.prepare(
+        \\SELECT title, parent, created, last_active, last_seq FROM session
+        \\ WHERE id = ?1 AND kind = 'user' AND last_active >= 0
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    return .{
+        .id = try arena.dupe(u8, id),
+        .title = try arena.dupe(u8, statement.column_text(0)),
+        .parent = try arena.dupe(u8, statement.column_text(1)),
+        .created = @max(0, statement.column_int(2)),
+        .last_active = statement.column_int(3),
+        .last_seq = @max(0, statement.column_int(4)),
+    };
+}
+
+fn is_side(id: []const u8) bool {
+    return std.mem.startsWith(u8, id, "b_") or std.mem.startsWith(u8, id, "o_");
+}
+
+fn has_id(rows: []const Listed, id: []const u8) bool {
+    for (rows) |row| if (std.mem.eql(u8, row.id, id)) return true;
+    return false;
+}
+
 const USER_TEXT_CHARS_MAX = 1024;
 const TITLE_BYTES_MAX = 80;
 const TitleError = Error || store.OpenError || paths.Error;
-const ListError = TitleError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error ||
-    error{TooManySessions};
+const ListError = TitleError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error;
 
 /// Older sessions have no index row. Read their head and title, and backfill into `project.db`
-/// when open read-write so subsequent `session/list` calls avoid reopening `session.db`.
+/// when open read-write so subsequent calls avoid reopening `session.db`. The walk has no limit:
+/// every session must be reachable. `query` empty: all sessions.
 pub fn discover(
-    h: *Host,
+    io: std.Io,
     arena: std.mem.Allocator,
     root: []const u8,
     db: ?Db,
+    query: []const u8,
     before: ?Cursor,
     limit: u32,
 ) ListError!Page {
-    const page = if (db) |index| try list(index, arena, before, limit + 1) else Page{
+    // The scan is first: a session that it adds to the index is then in the page.
+    var extra: std.ArrayList(Listed) = .empty;
+    try scan_unindexed(io, arena, &extra, root, db);
+    if (query.len > 0) {
+        if (db) |index| try read_titles(arena, &extra, root, index);
+    }
+    const page = if (db) |index| try find(index, arena, query, before, limit + 1) else Page{
         .rows = &.{},
         .more = false,
     };
@@ -272,54 +330,55 @@ pub fn discover(
         if (row.title.len == 0) {
             if (try read_head(arena, root, row.id)) |head| {
                 row.title = head.title;
-                if (head.title.len > 0) {
-                    if (db) |index| {
-                        set_title(index, row.id, head.title) catch |err| switch (err) {
-                            error.ReadOnly => {},
-                            else => std.log.warn(
-                                "host: the title of {s} was not persisted: {t}",
-                                .{ row.id, err },
-                            ),
-                        };
-                    }
-                }
+                if (db) |index| _ = keep_title(index, head);
             }
         }
         rows.appendAssumeCapacity(row);
     }
-    try scan_unindexed(h, arena, &rows, root, db, before);
+    for (extra.items) |row| {
+        if (before) |cursor| {
+            const at: Listed = .{
+                .id = cursor.id,
+                .title = "",
+                .parent = "",
+                .last_active = cursor.last_active,
+            };
+            if (!newer({}, at, row)) continue;
+        }
+        if (std.ascii.findIgnoreCase(row.title, query) == null and
+            std.ascii.findIgnoreCase(row.id, query) == null) continue;
+        if (has_id(page.rows, row.id)) continue;
+        try rows.append(arena, row);
+    }
     std.mem.sort(Listed, rows.items, {}, newer);
     return .{ .rows = rows.items[0..@min(limit, rows.items.len)], .more = rows.items.len > limit };
 }
 
+/// Adds the sessions on disk that have no row to the index; to `extra` when that fails.
 fn scan_unindexed(
-    h: *Host,
+    io: std.Io,
     arena: std.mem.Allocator,
-    rows: *std.ArrayList(Listed),
+    extra: *std.ArrayList(Listed),
     root: []const u8,
     db: ?Db,
-    before: ?Cursor,
 ) ListError!void {
     const state = try paths.project_file(arena, .native, root, .state);
     const folder_path = try paths.join(arena, .native, &.{ state, "sessions" });
-    var folder = std.Io.Dir.cwd().openDir(h.io, folder_path, .{ .iterate = true }) catch |err|
+    var folder = std.Io.Dir.cwd().openDir(io, folder_path, .{ .iterate = true }) catch |err|
         switch (err) {
             error.FileNotFound => return,
             else => |other| return other,
         };
-    defer folder.close(h.io);
+    defer folder.close(io);
     var indexed = if (db) |index|
         try index.prepare("SELECT 1 FROM session WHERE id = ?1")
     else
         null;
     defer if (indexed) |*check| check.finalize();
     var iterator = folder.iterate();
-    for (0..SESSION_FOLDERS_MAX + 1) |position| {
-        const entry = try iterator.next(h.io) orelse return;
-        if (position == SESSION_FOLDERS_MAX) return error.TooManySessions;
+    while (try iterator.next(io)) |entry| {
         if (entry.kind != .directory or !ids.valid_session_id(entry.name)) continue;
-        if (std.mem.startsWith(u8, entry.name, "b_") or
-            std.mem.startsWith(u8, entry.name, "o_")) continue;
+        if (is_side(entry.name)) continue;
         if (indexed) |*check| {
             try check.bind_text(1, entry.name);
             const found = try check.step();
@@ -327,32 +386,71 @@ fn scan_unindexed(
             if (found) continue;
         }
         const row = (try read_head(arena, root, entry.name)) orelse continue;
-        if (db) |index| backfill(index, row);
-        if (before) |cursor| {
-            if (row.last_active > cursor.last_active) continue;
-            if (row.last_active == cursor.last_active) {
-                if (!std.mem.lessThan(u8, row.id, cursor.id)) continue;
-            }
+        if (db) |index| {
+            if (backfill(index, row)) continue;
         }
-        try rows.append(arena, row);
+        try extra.append(arena, row);
     }
-    unreachable;
 }
 
-fn backfill(db: Db, row: Listed) void {
-    var statement = db.prepare(
+/// A search needs the title of each session. A row that has events and no title takes the
+/// title of its session.db; `extra` gets the row when the index does not take it.
+fn read_titles(
+    arena: std.mem.Allocator,
+    extra: *std.ArrayList(Listed),
+    root: []const u8,
+    db: Db,
+) ListError!void {
+    var untitled: std.ArrayList([]const u8) = .empty;
+    {
+        var statement = try db.prepare(
+            \\SELECT id FROM session WHERE kind = 'user' AND title = '' AND last_seq > 0
+        );
+        defer statement.finalize();
+        while (try statement.step())
+            try untitled.append(arena, try arena.dupe(u8, statement.column_text(0)));
+    }
+    for (untitled.items) |id| {
+        if (!ids.valid_session_id(id) or is_side(id)) continue;
+        const head = (try read_head(arena, root, id)) orelse continue;
+        if (head.title.len > 0 and !keep_title(db, head)) try extra.append(arena, head);
+    }
+}
+
+fn keep_title(db: Db, head: Listed) bool {
+    if (head.title.len == 0) return false;
+    set_title(db, head.id, head.title) catch |err| {
+        if (err != error.ReadOnly)
+            std.log.warn("host: the title of {s} was not persisted: {t}", .{ head.id, err });
+        return false;
+    };
+    return true;
+}
+
+/// False when the index did not take the row.
+fn backfill(db: Db, row: Listed) bool {
+    write_row(db, row) catch |err| {
+        if (err != error.ReadOnly)
+            std.log.warn("host: the session row of {s} was not added: {t}", .{ row.id, err });
+        return false;
+    };
+    return true;
+}
+
+fn write_row(db: Db, row: Listed) Error!void {
+    var statement = try db.prepare(
         \\INSERT OR IGNORE INTO session
         \\ (id, kind, title, parent, backend, created, last_seq, last_active)
         \\ VALUES (?1, 'user', ?2, ?3, 'ymir', ?4, ?5, ?6)
-    ) catch return;
+    );
     defer statement.finalize();
-    statement.bind_text(1, row.id) catch return;
-    statement.bind_text(2, row.title) catch return;
-    statement.bind_text(3, row.parent) catch return;
-    statement.bind_int(4, row.created) catch return;
-    statement.bind_int(5, row.last_seq) catch return;
-    statement.bind_int(6, row.last_active) catch return;
-    _ = statement.step() catch return;
+    try statement.bind_text(1, row.id);
+    try statement.bind_text(2, row.title);
+    try statement.bind_text(3, row.parent);
+    try statement.bind_int(4, row.created);
+    try statement.bind_int(5, row.last_seq);
+    try statement.bind_int(6, row.last_active);
+    _ = try statement.step();
 }
 
 fn newer(_: void, left: Listed, right: Listed) bool {
@@ -432,6 +530,7 @@ const Ref = host.Ref;
 const Member = host.Member;
 const members_module = host.members_module;
 const runners = @import("runners.zig");
+const vcs_ops = @import("vcs_ops.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const session_module = @import("../session/session.zig");
@@ -551,97 +650,112 @@ pub fn status_of(h: *Host, session: []const u8) protocol.SessionStatus {
     return if (h.runners[slot].turn_open) .running else .idle;
 }
 
-/// project/sessions {project, limit?, before?}: a page of the project's sessions, newest
-/// activity first. `known`: the project the client named with `root`.
-pub fn serve(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: ?u32) void {
+/// project/sessions and x-ymir/sessions/find: a page of the project's sessions, newest
+/// activity first, read by a pool job. `known`: the project the client named with `root`.
+pub fn serve(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    params: []const Member,
+    raw: []const u8,
+    known: ?u32,
+    kind: enum { list, find },
+) void {
     const want = host.string_member(h, params, "project") orelse "";
     const index = known orelse host.project_of_id(h, want) orelse {
         host.reply_error(h, ref, id, .not_found, "no such project");
         return;
     };
-    var limit = LIMIT_DEFAULT;
-    if (members_module.find(params, "limit")) |member| {
-        if (member.kind != .null) {
-            const wanted = host.int_member(params, "limit") orelse 0;
-            if (wanted < 1) {
-                host.reply_error(h, ref, id, .invalid_params, "limit: an integer of at least 1");
-                return;
-            }
-            limit = @intCast(@min(wanted, LIMIT_MAX));
-        }
-    }
-    var before: ?Cursor = null;
-    if (members_module.find(params, "before")) |member| {
-        if (member.kind != .null) {
-            const text = host.string_member(h, params, "before") orelse "";
-            before = Cursor.parse(text);
-            const valid = if (before) |cursor| host.valid_session_id(cursor.id) else false;
-            if (!valid) {
-                host.reply_error(h, ref, id, .invalid_params, "before: the next cursor of a page");
-                return;
-            }
-        }
-    }
-    const arena = h.arena.allocator();
-    const json = page_json(h, arena, index, before, limit) catch |err| {
-        std.log.warn("host: the session index was not read: {t}", .{err});
-        host.reply_error(h, ref, id, .internal, "the session index was not read");
-        return;
-    };
-    host.reply_raw(h, ref, id, .result, json);
+    vcs_ops.submit(h, ref, id, switch (kind) {
+        .list => .session_list,
+        .find => .session_find,
+    }, index, "", raw);
 }
 
-fn page_json(
-    h: *Host,
-    arena: std.mem.Allocator,
-    index: u32,
-    before: ?Cursor,
-    limit: u32,
-) (ListError || codec.EncodeError)![]const u8 {
-    const root = h.projects.items[index].root;
-    var opened_db: ?Db = null;
-    defer if (opened_db) |*db| db.close();
-    const db = project_db(h, index) orelse blk: {
-        const db_path = paths.project_file(arena, .native, root, .project_db) catch break :blk null;
-        const path_z = arena.dupeSentinel(u8, db_path, 0) catch break :blk null;
-        var refusal: store.Refusal = .{};
-        opened_db = store.open(.project, path_z, .read_only, &refusal) catch null;
-        break :blk opened_db;
+/// What a list job read; `reply` adds the state of the live runners on the loop thread.
+pub const Found = struct {
+    rows: []const Listed,
+    files: []const File,
+    next: ?[]const u8 = null,
+    /// Rows with no session.db and no runner are left out: their session was deleted.
+    on_disk: bool = false,
+};
+
+const File = struct {
+    size_bytes: ?u64 = null,
+    /// The lock file names a holder. Only then the loop thread probes the lock: a probe takes
+    /// it for a moment, and must not run beside the launch of the session's own runner.
+    holder: bool = false,
+};
+
+pub const Outcome = union(enum) {
+    found: Found,
+    /// The parameters are not valid; the text names the parameter.
+    invalid: []const u8,
+};
+
+pub const Read = struct {
+    root: []const u8,
+    /// The JSON parameters of the request.
+    params: []const u8,
+    /// x-ymir/sessions/find; else project/sessions, which has no `query` and no `ids`.
+    find: bool,
+    /// The host has project.db open, so the job can add rows to the index.
+    writable: bool,
+};
+
+pub const ReadError = ListError || codec.DecodeError;
+
+/// The folder walk and the reads of one request, for a pool thread with its own connection.
+pub fn read(arena: std.mem.Allocator, io: std.Io, job: Read) ReadError!Outcome {
+    const params = codec.decode(
+        protocol.XSessionsFindParams,
+        arena,
+        job.params,
+        null,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = "limit, before, query or ids: a wrong type" },
     };
-    const page = try discover(h, arena, root, db, before, limit);
-    const summaries = try arena.alloc(protocol.SessionSummary, page.rows.len);
-    for (page.rows, summaries) |row, *summary| {
-        const time = try arena.create([24]u8);
-        const has_runner = runners.runner_of(h, row.id) != null;
-        var held = has_runner;
-        var held_outside = false;
-        var lock_state: protocol.SessionLockState = if (has_runner) .held else .free;
-        var size_bytes: ?u64 = null;
-        if (session_module.db_path(arena, root, row.id)) |db_file| {
-            if (std.Io.Dir.cwd().statFile(h.io, db_file, .{})) |stat| {
-                size_bytes = stat.size;
-            } else |_| {}
-            if (!has_runner) {
-                const is_busy = session_module.lock.probe_busy(arena, h.io, db_file) catch false;
-                if (is_busy) {
-                    held = true;
-                    held_outside = true;
-                    lock_state = .held_outside;
-                }
-            }
+    const wanted = params.limit orelse LIMIT_DEFAULT;
+    if (wanted < 1) return .{ .invalid = "limit: an integer of at least 1" };
+    const limit: u32 = @intCast(@min(wanted, LIMIT_MAX));
+    var before: ?Cursor = null;
+    if (params.before) |text| {
+        before = Cursor.parse(text);
+        const valid = if (before) |cursor| host.valid_session_id(cursor.id) else false;
+        if (!valid) return .{ .invalid = "before: the next cursor of a page" };
+    }
+    const query = if (job.find) std.mem.trim(u8, params.query orelse "", " \t\r\n") else "";
+    const by_id: []const []const u8 = if (job.find) params.ids else &.{};
+    if (query.len > QUERY_BYTES_MAX) return .{ .invalid = "query: too long" };
+    if (by_id.len > LIMIT_MAX) return .{ .invalid = "ids: at most 200" };
+    if (by_id.len > 0 and query.len > 0) return .{ .invalid = "ids: not with query" };
+
+    var opened: ?Db = null;
+    defer if (opened) |*db| db.close();
+    const db_path = try paths.project_file(arena, .native, job.root, .project_db);
+    const path_z = try arena.dupeSentinel(u8, db_path, 0);
+    var refusal: store.Refusal = .{};
+    const mode: store.Mode = if (job.writable) .read_write else .read_only;
+    opened = store.open(.project, path_z, mode, &refusal) catch |err| switch (err) {
+        error.NoMemory => return error.OutOfMemory,
+        // No index, or one that does not open: the session folders are the list.
+        else => |other| if (job.writable) return other else null,
+    };
+    const page: Page = if (by_id.len > 0)
+        .{ .rows = try rows_of(arena, job.root, opened, by_id), .more = false }
+    else
+        try discover(io, arena, job.root, opened, query, before, limit);
+
+    const files = try arena.alloc(File, page.rows.len);
+    for (page.rows, files) |row, *file| {
+        file.* = .{};
+        const db_file = try session_module.db_path(arena, job.root, row.id);
+        if (std.Io.Dir.cwd().statFile(io, db_file, .{})) |stat| {
+            file.size_bytes = stat.size;
         } else |_| {}
-        summary.* = .{
-            .id = row.id,
-            .title = row.title,
-            .parent = if (row.parent.len > 0) .{ .session = row.parent, .item = "" } else null,
-            .last_active = session_module.rfc3339_ms(time, row.last_active),
-            .status = status_of(h, row.id),
-            .held = held,
-            .held_outside = held_outside,
-            .lock = if (lock_state == .free) null else lock_state,
-            .size_bytes = size_bytes,
-            .events = row.last_seq,
-        };
+        file.holder = session_module.lock.holder(arena, io, db_file) != 0;
     }
     var next: ?[]const u8 = null;
     if (page.more) {
@@ -649,7 +763,83 @@ fn page_json(
         const buffer = try arena.create([CURSOR_BYTES_MAX]u8);
         next = (Cursor{ .last_active = last.last_active, .id = last.id }).format(buffer);
     }
-    return page_json_of(arena, .{ .sessions = summaries, .next = next });
+    return .{ .found = .{
+        .rows = page.rows,
+        .files = files,
+        .next = next,
+        .on_disk = job.find,
+    } };
+}
+
+/// The user sessions with these ids, newest first; an id with no session gives no row.
+fn rows_of(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    db: ?Db,
+    wanted: []const []const u8,
+) ListError![]const Listed {
+    assert(wanted.len <= LIMIT_MAX);
+    var rows: std.ArrayList(Listed) = try .initCapacity(arena, wanted.len);
+    for (wanted) |id| {
+        if (!ids.valid_session_id(id) or is_side(id) or has_id(rows.items, id)) continue;
+        var row = (if (db) |index| try row_of(index, arena, id) else null) orelse
+            (try read_head(arena, root, id)) orelse continue;
+        if (row.title.len == 0) {
+            if (try read_head(arena, root, id)) |head| row.title = head.title;
+        }
+        rows.appendAssumeCapacity(row);
+    }
+    std.mem.sort(Listed, rows.items, {}, newer);
+    return rows.items;
+}
+
+/// Replies with the page of a list job. On the loop thread: at most LIMIT_MAX rows, and a lock
+/// probe only for a row whose lock file names a holder.
+pub fn reply(
+    h: *Host,
+    arena: std.mem.Allocator,
+    ref: Ref,
+    id: []const u8,
+    root: []const u8,
+    found: *const Found,
+) void {
+    assert(found.rows.len <= LIMIT_MAX);
+    const json = page_json(h, arena, root, found) catch |err| {
+        std.log.warn("host: the session page was not written: {t}", .{err});
+        return host.reply_error(h, ref, id, .internal, "the session index was not read");
+    };
+    host.reply_raw(h, ref, id, .result, json);
+}
+
+fn page_json(
+    h: *Host,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    found: *const Found,
+) (paths.Error || Error || codec.EncodeError)![]const u8 {
+    var summaries: std.ArrayList(protocol.SessionSummary) =
+        try .initCapacity(arena, found.rows.len);
+    for (found.rows, found.files) |row, file| {
+        const has_runner = runners.runner_of(h, row.id) != null;
+        if (found.on_disk and file.size_bytes == null and !has_runner) continue;
+        const db_file = try session_module.db_path(arena, root, row.id);
+        const held_outside = !has_runner and file.holder and
+            (session_module.lock.probe_busy(arena, h.io, db_file) catch false);
+        const time = try arena.create([24]u8);
+        summaries.appendAssumeCapacity(.{
+            .id = row.id,
+            .title = row.title,
+            .parent = if (row.parent.len > 0) .{ .session = row.parent, .item = "" } else null,
+            .last_active = session_module.rfc3339_ms(time, row.last_active),
+            .status = status_of(h, row.id),
+            .held = has_runner or held_outside,
+            .held_outside = held_outside,
+            .lock = if (has_runner) .held else if (held_outside) .held_outside else null,
+            .size_bytes = file.size_bytes,
+            .events = row.last_seq,
+        });
+    }
+    return page_json_of(arena, .{ .sessions = summaries.items, .next = found.next });
 }
 
 fn page_json_of(

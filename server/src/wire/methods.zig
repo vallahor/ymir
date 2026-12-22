@@ -168,6 +168,8 @@ pub const table = [_]Method{
     entry("x-ymir/session/reload", .drive, .client, experimental, .host),
     // The timeline of the session and its runs: the Profiler.
     entry("x-ymir/session/profile", .view, .client, experimental, .runner),
+    // Any session of a project by id, or by a text of its title or id.
+    entry("x-ymir/sessions/find", .view, .client, experimental, .host),
     entry("x-ymir/sessions/open", .drive, .client, experimental, .host),
     entry("x-ymir/host/summary", .view, .client, experimental, .host),
     entry("x-ymir/host/shutdown", .admin, .client, experimental, .host),
@@ -251,7 +253,7 @@ comptime {
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
     // 108: 104 plus x-ymir/worktree/{list,branches,remove,merge}.
-    try testing.expectEqual(@as(usize, 111), table.len);
+    try testing.expectEqual(@as(usize, 112), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -268,7 +270,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
     // 82: 78 plus x-ymir/worktree/{list,branches,remove,merge}, served by the host.
     try testing.expectEqual(Served.runner, get(find("vcs/status").?).served);
-    try testing.expectEqual(@as(usize, 85), advertised.len);
+    try testing.expectEqual(@as(usize, 86), advertised.len);
     const usage_summary_method = get(find("x-ymir/usage.summary").?);
     try testing.expectEqual(Level.view, usage_summary_method.level);
     try testing.expect(usage_summary_method.flags.experimental);
@@ -302,6 +304,7 @@ test "methods: table lookups and the advertised list" {
         "x-ymir/worktree/list",
         "x-ymir/worktree/branches",
         "x-ymir/git/panel",
+        "x-ymir/sessions/find",
     }) |name| {
         const view_gui = get(find(name).?);
         try testing.expectEqual(Level.view, view_gui.level);

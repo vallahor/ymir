@@ -8053,3 +8053,81 @@ test "host: vcs/status, vcs/diff, fs/exists, grammars/status serve idle without 
 
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 }
+
+test "host: x-ymir/sessions/find gives an old session by id and by text, over 4096 folders" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var grant: GrantHost = undefined;
+    try grant.start(arena);
+    defer grant.stop();
+    const sessions = try arena.print("{s}/.ymir/local/sessions", .{grant.root});
+    for (0..4100) |i| {
+        const dir = try arena.print("{s}/s_{x:0>16}", .{ sessions, i });
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const store = @import("../store/store.zig");
+    var refusal: store.Refusal = .{};
+    const file = try arena.printSentinel("{s}/s_{x:0>16}/session.db", .{ sessions, 7 }, 0);
+    var db = try store.open(.session, file, .read_write, &refusal);
+    defer db.close();
+    try db.exec(
+        \\INSERT INTO meta (k, id, parent, created) VALUES (0, 's_0000000000000007', '', 100);
+        \\INSERT INTO event (seq, type, at, data) VALUES (1, 'turn.completed', 200, '{}');
+        \\INSERT INTO item (id, seq, kind, data) VALUES
+        \\ ('i1', 1, 'user_message', '{"data":{"text":"The Old plan, 100% done"}}');
+    );
+    var client: LineIn = .{ .fd = try unix_socket.connect(grant.socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    const method = "x-ymir/sessions/find";
+    const cases = [_]struct { method: []const u8, params: []const u8, rows: usize }{
+        .{ .method = "project/sessions", .params = "", .rows = 1 },
+        // The folder of s_0000000000000008 has no session: a deleted pin.
+        .{
+            .method = method,
+            .params = ",\"ids\":[\"s_0000000000000008\",\"s_0000000000000007\",\"s_gone\"]",
+            .rows = 1,
+        },
+        .{ .method = method, .params = ",\"query\":\"old PLAN\"", .rows = 1 },
+        .{ .method = method, .params = ",\"query\":\"00000007\"", .rows = 1 },
+        .{ .method = method, .params = ",\"query\":\"0% d\"", .rows = 1 },
+        .{ .method = method, .params = ",\"query\":\"old_plan\"", .rows = 0 },
+        .{ .method = method, .params = ",\"ids\":[\"s_gone\"]", .rows = 0 },
+    };
+    // Before the host opens project.db, then with its index.
+    for (0..2) |round| {
+        for (cases, 0..) |case, i| {
+            const params = try arena.print(
+                "{{\"project\":\"{s}\"{s}}}",
+                .{ grant.project, case.params },
+            );
+            const id: u32 = @intCast(10 + round * 20 + i);
+            const raw = try result_of(try send_request(&client, &line, id, case.method, params));
+            const found = try codec.decode(protocol.ProjectSessionsResult, arena, raw, null);
+            var rows: usize = 0;
+            for (found.sessions) |row| {
+                if (!std.mem.eql(u8, row.id, "s_0000000000000007")) continue;
+                try testing.expectEqualStrings("The Old plan, 100% done", row.title);
+                rows += 1;
+            }
+            try testing.expectEqual(case.rows, rows);
+            if (round == 0) try testing.expectEqual(case.rows, found.sessions.len);
+        }
+        const create = try arena.print("{{\"project\":\"{s}\"}}", .{grant.project});
+        const id: u32 = @intCast(100 + round);
+        _ = try send_request(&client, &line, id, "session/create", create);
+    }
+    const both = try arena.print(
+        "{{\"project\":\"{s}\",\"ids\":[\"s_a\"],\"query\":\"a\"}}",
+        .{grant.project},
+    );
+    const refused = try send_request(&client, &line, 200, method, both);
+    try testing.expect(std.mem.find(u8, refused, "\"invalid_params\"") != null);
+}
