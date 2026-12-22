@@ -3767,7 +3767,7 @@ test "tui start: 80x24 the first frame shows before the host answers the session
     try rig.quit();
 }
 
-const RECONNECT_LOST_LINE = "Host link lost; reconnecting (try 1 of 5)";
+const RECONNECT_LOST_LINE = "── Disconnected, try 1 ─";
 const RECONNECT_BACK_LINE = "Reconnected to the host";
 /// Rows 0 to 21 after the link is back and the replay sent the next event.
 const RECONNECT_GRID =
@@ -3776,10 +3776,10 @@ const RECONNECT_GRID =
     "  " ++ RECONNECT_BACK_LINE ++ "\n" ++
     START_BLANK_ROWS[2..] ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    " > Ask anything… (/ for commands)\n" ++
+    " > half a prompt\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     " " ++ U1_HINT_LINE ++ "\n";
-test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows a notice" {
+test "tui reconnect: 80x24 a lost link links again, replays after its seq, keeps the prompt" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var rig: RequestRig = undefined;
@@ -3788,6 +3788,8 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     const io = testing.io;
     const arena = rig.arena_state.allocator();
 
+    try write_all(rig.pty.master, "half a prompt");
+    try expect_prompt(&rig, "half a prompt");
     // The link ends; `deinit` still closes the old socket when the new one does not come.
     try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
     try readable(rig.h.listener.socket.handle);
@@ -3812,6 +3814,8 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     );
     try rig.wait_for("Built after the reconnect.");
     try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
     try rig.quit();
 }
 
