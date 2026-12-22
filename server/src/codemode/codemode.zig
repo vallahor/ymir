@@ -773,6 +773,8 @@ const Miss = struct {
     /// The default expect: a read of an outcome field handles it.
     implicit: bool = true,
     handled: bool = false,
+    /// A failed check{} or tests{} under the default expect: it is told, but stops no statement.
+    told_only: bool = false,
     /// The structured result whose outcome fields count as read.
     watch: TableId = .none,
 };
@@ -4395,9 +4397,125 @@ fn attach_file_meta(ev: *Eval, row_t: TableId, path: []const u8, dir: []const u8
     }
 }
 
+const LISTED_FILE_BYTES_MAX: usize = 8 << 20;
+const LISTED_TOTAL_BYTES_MAX: usize = 64 << 20;
+
+/// The files of a list, read one at a time into one reused memory. A file or a row that is left
+/// out is counted, and `finish` says so: a result that is less than its list never looks whole.
+const ListedFiles = struct {
+    link: Link,
+    helper: []const u8,
+    io: std.Io,
+    root: std.Io.Dir,
+    list: TableId,
+    count: i64,
+    scratch: std.heap.ArenaAllocator,
+    file_max: usize = LISTED_FILE_BYTES_MAX,
+    index: i64 = 0,
+    total: usize = 0,
+    left_out: u32 = 0,
+    first: []const u8 = "",
+
+    const Listed = struct { row: Value, path: []const u8, content: []const u8 };
+
+    fn open(ev: *Eval, helper: []const u8, source: TableId) LuaFailure!ListedFiles {
+        const runner = runner_of(ev);
+        const io = runner.options.io orelse
+            return eval.throw_at_caller(ev, try ev.arena.print("{s}: io unavailable", .{helper}));
+        const root_path = if (runner.options.root.len > 0) runner.options.root else ".";
+        const list = try data_helpers.unwrap_result(ev, source);
+        return .{
+            .link = .{ .ev = ev, .runner = runner },
+            .helper = helper,
+            .io = io,
+            .root = std.Io.Dir.cwd().openDir(io, root_path, .{}) catch return eval.throw_at_caller(
+                ev,
+                try ev.arena.print("{s}: failed to open workspace root", .{helper}),
+            ),
+            .list = list,
+            .count = value.raw_len(&ev.o, list),
+            .scratch = .init(ev.arena),
+        };
+    }
+
+    fn close(files: *ListedFiles) void {
+        files.root.close(files.io);
+        files.scratch.deinit();
+        files.* = undefined;
+    }
+
+    /// The next text file. Its content is valid until the next call.
+    fn next(files: *ListedFiles) LuaFailure!?Listed {
+        const ev = files.link.ev;
+        while (files.index < files.count) {
+            try eval.tick(ev, 0);
+            files.index += 1;
+            const row = value.raw_get(&ev.o, files.list, value.int_value(files.index));
+            const path_v = if (row.kind == .table)
+                value.raw_get_str(&ev.o, row.u.t, "path")
+            else
+                row;
+            if (path_v.kind != .string) continue;
+            const path = value.as_str(&ev.o, path_v);
+            _ = files.scratch.reset(.retain_capacity);
+            const content = (try files.read(path)) orelse continue;
+            files.total += content.len;
+            if (looks_binary_bytes(content)) continue;
+            return .{ .row = row, .path = path, .content = content };
+        }
+        return null;
+    }
+
+    fn read(files: *ListedFiles, path: []const u8) LuaFailure!?[]const u8 {
+        const scratch = files.scratch.allocator();
+        if (files.total >= LISTED_TOTAL_BYTES_MAX) {
+            try files.leave_out(path, "the files before it have 64 MiB, the most of one call");
+            return null;
+        }
+        // A path outside the root goes through read{} and its rules.
+        if (!is_safe_rel_path(path)) {
+            const found = try Link.read(@ptrCast(&files.link), scratch, path);
+            if (found.binary or found.image) return null;
+            if (found.err.len > 0) {
+                try files.leave_out(path, std.mem.sliceTo(found.err, '\n'));
+                return null;
+            }
+            return found.content;
+        }
+        const left = LISTED_TOTAL_BYTES_MAX - files.total;
+        const limit = @min(files.file_max, left);
+        return files.root.readFileAlloc(files.io, path, scratch, .limited(limit)) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.StreamTooLong => try files.leave_out(path, "the file is too large"),
+                else => try files.leave_out(path, @errorName(err)),
+            }
+            return null;
+        };
+    }
+
+    fn leave_out(files: *ListedFiles, path: []const u8, why: []const u8) Allocator.Error!void {
+        files.left_out += 1;
+        if (files.left_out > 1) return;
+        files.first = try files.link.runner.arena.print("{s}: {s}", .{ path, why });
+    }
+
+    fn finish(files: *ListedFiles, rows: i64) Allocator.Error!void {
+        const runner = files.link.runner;
+        if (files.left_out > 0) try add_data_note(runner, try runner.arena.print(
+            "note: {s} left out {d} of the input (first: {s})",
+            .{ files.helper, files.left_out, files.first },
+        ));
+        if (rows > data_helpers.ITEMS_MAX) try add_data_note(runner, try runner.arena.print(
+            "note: {s} kept the first {d} of {d} rows",
+            .{ files.helper, data_helpers.ITEMS_MAX, rows },
+        ));
+    }
+};
+
 /// files{...}:parse_files(fn(content, file_row) -> rows|row|nil | {json=true|jsonl=true}):
 /// Dirsql-style `--on-file` virtual table builder. Reads workspace files directly with bounded
-/// memory (2 MiB/file, 16 MiB total, skipping binary), auto-attaching `path`/`dir`/`name`.
+/// memory (`ListedFiles`, skipping binary), auto-attaching `path`/`dir`/`name`.
 fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     try eval.check_stop(ev, 0);
     const self_v = lib.arg(args, 0);
@@ -4408,7 +4526,7 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
 
     const Mode = enum { callback, json_mode, jsonl_mode };
     var mode: Mode = .callback;
-    var max_file_bytes: usize = 2 * 1024 * 1024;
+    var max_file_bytes = LISTED_FILE_BYTES_MAX;
     if (spec_v.kind == .function) {
         mode = .callback;
     } else if (spec_v.kind == .table) {
@@ -4420,43 +4538,22 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
             return eval.throw_at_caller(ev, "parse_files(fn | {json=true|jsonl=true}): expected function or {json=true|jsonl=true}");
         }
         const mb = value.raw_get_str(&ev.o, spec_v.u.t, "max_bytes");
-        if (mb.kind == .int and mb.u.i > 0 and mb.u.i <= 8 * 1024 * 1024) {
+        if (mb.kind == .int and mb.u.i > 0 and mb.u.i <= LISTED_FILE_BYTES_MAX) {
             max_file_bytes = @intCast(mb.u.i);
         }
     } else {
         return eval.throw_at_caller(ev, "parse_files(fn | {json=true|jsonl=true}): expected function or options table");
     }
 
-    const runner = runner_of(ev);
-    const io = runner.options.io orelse return eval.throw_at_caller(ev, "parse_files: io unavailable");
-    const root_path = if (runner.options.root.len > 0) runner.options.root else ".";
-    var root_dir = std.Io.Dir.cwd().openDir(io, root_path, .{}) catch {
-        return eval.throw_at_caller(ev, "parse_files: failed to open workspace root");
-    };
-    defer root_dir.close(io);
-    const list_t = try data_helpers.unwrap_result(ev, self_v.u.t);
-    const n = value.raw_len(&ev.o, list_t);
-    const TOTAL_BUDGET: usize = 16 * 1024 * 1024;
-    var total_read: usize = 0;
+    var files = try ListedFiles.open(ev, "parse_files", self_v.u.t);
+    defer files.close();
+    files.file_max = max_file_bytes;
     var out_n: i64 = 0;
 
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) {
-        try eval.tick(ev, 0);
-        const item = value.raw_get(&ev.o, list_t, value.int_value(i));
-        const path_s: []const u8 = if (item.kind == .string)
-            value.as_str(&ev.o, item)
-        else if (item.kind == .table) blk: {
-            const pv = value.raw_get_str(&ev.o, item.u.t, "path");
-            if (pv.kind != .string) continue;
-            break :blk value.as_str(&ev.o, pv);
-        } else continue;
-        if (!is_safe_rel_path(path_s)) continue;
-        if (total_read >= TOTAL_BUDGET) break;
-        const limit_now = @min(max_file_bytes, TOTAL_BUDGET - total_read);
-        const content = root_dir.readFileAlloc(io, path_s, ev.arena, .limited(limit_now)) catch continue;
-        total_read += content.len;
-        if (looks_binary_bytes(content)) continue;
+    while (try files.next()) |file| {
+        const item = file.row;
+        const path_s = file.path;
+        const content = file.content;
         const pm = path_dir_name(path_s);
 
         switch (mode) {
@@ -4494,7 +4591,12 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
                 }
             },
             .json_mode => {
-                const dec = json.decode(ev, try value.str_copy(&ev.o, ev.arena, content)) catch continue;
+                const copy = try value.str_copy(&ev.o, ev.arena, content);
+                const dec = json.decode(ev, copy) catch |err| {
+                    if (err != error.LuaError) return err;
+                    try files.leave_out(path_s, "not valid JSON");
+                    continue;
+                };
                 if (dec.kind == .table) {
                     const rlen = value.raw_len(&ev.o, dec.u.t);
                     if (rlen > 0) {
@@ -4522,7 +4624,13 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
                     lno += 1;
                     const line = std.mem.trim(u8, raw_line, " \t\r");
                     if (line.len == 0) continue;
-                    const dec = json.decode(ev, try value.str_copy(&ev.o, ev.arena, line)) catch continue;
+                    const copy = try value.str_copy(&ev.o, ev.arena, line);
+                    const dec = json.decode(ev, copy) catch |err| {
+                        if (err != error.LuaError) return err;
+                        const why = try ev.arena.print("line {d} is not valid JSON", .{lno});
+                        try files.leave_out(path_s, why);
+                        continue;
+                    };
                     if (dec.kind == .table) {
                         try attach_file_meta(ev, dec.u.t, path_s, pm.dir, pm.name);
                         if (value.raw_get_str(&ev.o, dec.u.t, "line").kind == .nil) {
@@ -4536,6 +4644,7 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
             },
         }
     }
+    try files.finish(out_n);
     return lib.ret1(ev, value.table_value(out_t));
 }
 
@@ -4562,39 +4671,16 @@ fn lua_pipe_sections(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]con
     };
     defer matcher.deinit();
 
-    const runner = runner_of(ev);
-    const io = runner.options.io orelse return eval.throw_at_caller(ev, "sections: io unavailable");
-    const root_path = if (runner.options.root.len > 0) runner.options.root else ".";
-    var root_dir = std.Io.Dir.cwd().openDir(io, root_path, .{}) catch {
-        return eval.throw_at_caller(ev, "sections: failed to open workspace root");
-    };
-    defer root_dir.close(io);
-    const list_t = try data_helpers.unwrap_result(ev, self_v.u.t);
-    const n = value.raw_len(&ev.o, list_t);
-    const TOTAL_BUDGET: usize = 16 * 1024 * 1024;
-    var total_read: usize = 0;
+    var files = try ListedFiles.open(ev, "sections", self_v.u.t);
+    defer files.close();
     var out_n: i64 = 0;
 
     const SecStart = struct { line: i64, off: usize, header: []const u8 };
     var starts: std.ArrayList(SecStart) = .empty;
 
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) {
-        try eval.tick(ev, 0);
-        const item = value.raw_get(&ev.o, list_t, value.int_value(i));
-        const path_s: []const u8 = if (item.kind == .string)
-            value.as_str(&ev.o, item)
-        else if (item.kind == .table) blk: {
-            const pv = value.raw_get_str(&ev.o, item.u.t, "path");
-            if (pv.kind != .string) continue;
-            break :blk value.as_str(&ev.o, pv);
-        } else continue;
-        if (!is_safe_rel_path(path_s)) continue;
-        if (total_read >= TOTAL_BUDGET) break;
-        const limit_now = @min(@as(usize, 2 * 1024 * 1024), TOTAL_BUDGET - total_read);
-        const content = root_dir.readFileAlloc(io, path_s, ev.arena, .limited(limit_now)) catch continue;
-        total_read += content.len;
-        if (looks_binary_bytes(content)) continue;
+    while (try files.next()) |file| {
+        const path_s = file.path;
+        const content = file.content;
         const pm = path_dir_name(path_s);
 
         starts.clearRetainingCapacity();
@@ -4652,6 +4738,7 @@ fn lua_pipe_sections(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]con
             try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), value.table_value(row_t));
         }
     }
+    try files.finish(out_n);
     return lib.ret1(ev, value.table_value(out_t));
 }
 
@@ -5557,7 +5644,7 @@ fn entry_miss(
     form: CallForm,
     out: []const Value,
 ) LuaFailure!void {
-    if (runner.miss.set) return;
+    if (runner.miss.set and !runner.miss.told_only) return;
     const first = lib.arg(out, 0);
     const is_value = first.kind == .bool and helper == .check;
     const t = if (first.kind == .table) first.u.t else .none;
@@ -5581,6 +5668,7 @@ fn entry_miss(
         else
             "",
         .implicit = !form.explicit,
+        .told_only = !form.explicit and (helper == .check or helper == .tests),
         .watch = t,
     };
     if (!is_value) ev.watch = t;
@@ -7332,6 +7420,7 @@ const Link = struct {
             return .{
                 .err = result.text,
                 .folder = std.mem.find(u8, result.text, "is a folder, not a file") != null,
+                .image = is_image_refusal(result.details_json),
             };
         }
         const Details = struct { content: []const u8 };
@@ -7347,6 +7436,11 @@ const Link = struct {
             },
         };
         return .{ .content = details.content };
+    }
+
+    /// The details of a read that failed because the file is an image name its type.
+    fn is_image_refusal(details_json: []const u8) bool {
+        return std.mem.startsWith(u8, details_json, "{\"image\":");
     }
 
     fn claim(context: *anyopaque, arena: Allocator, paths: []const []const u8) LuaFailure![]const u8 {
@@ -10005,12 +10099,16 @@ fn read_expect(ev: *Eval, name: []const u8, e: Value, form: *CallForm) LuaFailur
     form.explicit = true;
 }
 
+/// The folder a `run{}` names: `dir`, else `cwd`.
+fn run_folder(ev: *Eval, t: TableId) Value {
+    const dir = value.raw_get_str(&ev.o, t, "dir");
+    return if (dir.kind != .nil) dir else value.raw_get_str(&ev.o, t, "cwd");
+}
+
 /// Validates `cwd`/`dir` and `env` on `run{}` and returns the composed
 /// `cd 'DIR' && K='V' ... COMMAND` string.
 fn compose_run_command(ev: *Eval, command: []const u8, t: TableId) LuaFailure![]const u8 {
-    const dir_raw = value.raw_get_str(&ev.o, t, "dir");
-    const cwd_raw = value.raw_get_str(&ev.o, t, "cwd");
-    const dir_v = if (dir_raw.kind != .nil) dir_raw else cwd_raw;
+    const dir_v = run_folder(ev, t);
     const env_v = value.raw_get_str(&ev.o, t, "env");
     var dir_opt: ?[]const u8 = null;
     if (dir_v.kind != .nil) {
@@ -10637,7 +10735,7 @@ fn give_result(
         (try expect_success(ev, &.{v}))[0];
     const missed =
         (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
-    if (missed and runner.helper_depth == 0 and !runner.miss.set) {
+    if (missed and runner.helper_depth == 0 and (!runner.miss.set or runner.miss.told_only)) {
         runner.miss = .{
             .set = true,
             .line = @intCast(ev.stmt_line),
@@ -11110,6 +11208,10 @@ fn statement_gate(runner: *Runner, k: u32) Allocator.Error!void {
     if (k <= miss.stmt or k >= stmts.len) return;
     const st = stmts[k];
     if (st.effect != .write) return;
+    if (miss.told_only) {
+        miss.handled = miss_handled(runner, k);
+        return;
+    }
     if (miss.implicit and miss_handled(runner, k)) {
         miss.* = .{};
         return;
@@ -17655,7 +17757,16 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             // shell fallback (not `.outside_root`), then the catalog shell tool (gate inside).
             // A native plan that cannot run natively (cwd, env, background) keeps its shell run.
             .shell_fallback => |fallback| {
-                if (try run_dispatch.check_shell_redirect(ev.arena, fallback)) |hit| {
+                var redirect_ctx = guard_ctx;
+                redirect_ctx.root = runner.options.root;
+                const folder = if (tbl_opt) |tbl| run_folder(ev, tbl) else NIL;
+                if (folder.kind == .string) {
+                    redirect_ctx.cwd = try std.fs.path.resolveAlloc(
+                        ev.arena,
+                        &.{ runner.options.root, value.as_str(&ev.o, folder) },
+                    );
+                }
+                if (try run_dispatch.check_shell_redirect(ev.arena, fallback, redirect_ctx)) |hit| {
                     return eval.throw(
                         ev,
                         try run_dispatch.format_pre_run_refusal(ev.arena, .{ .redirect = hit }),

@@ -92,6 +92,29 @@ pub fn check(pattern: []const u8, literal: bool, ignore_case: bool) ?Refusal {
     return check_regex(pattern);
 }
 
+/// Whether a group of the pattern is (?=, (?!, (?<= or (?<!. An escape or a class holds no group.
+pub fn has_lookaround(pattern: []const u8) bool {
+    var i: usize = 0;
+    var class_start: ?usize = null;
+    while (i < pattern.len) : (i += 1) {
+        const c = pattern[i];
+        if (c == '\\') {
+            i += 1;
+        } else if (class_start) |start| {
+            if (c == ']' and i > start) class_start = null;
+        } else if (c == '[') {
+            if (i + 1 < pattern.len and pattern[i + 1] == '^') i += 1;
+            class_start = i + 1;
+        } else if (c == '(') {
+            const group = pattern[i + 1 ..];
+            for ([_][]const u8{ "?=", "?!", "?<=", "?<!" }) |kind| {
+                if (std.mem.startsWith(u8, group, kind)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn refuse(kind: Kind, start: usize, end: usize) Refusal {
     assert(start <= end);
     return .{ .kind = kind, .start = @intCast(start), .end = @intCast(end) };
@@ -491,6 +514,15 @@ test "grep syntax: valid patterns and plain substrings pass" {
     // A plain substring and a literal search without ignore case are not read as regexes.
     try testing.expectEqual(@as(?Refusal, null), check("a\\pL", true, false));
     try testing.expectEqual(@as(?Refusal, null), check("abc", false, false));
+}
+
+test "grep syntax: a lookaround group is seen outside escapes and classes" {
+    for ([_][]const u8{ "a(?=b)", "(?!b)", "(?<=[(])b", "(x(?<!y))", "[]](?=b)" }) |pattern| {
+        try testing.expect(has_lookaround(pattern));
+    }
+    for ([_][]const u8{ "\\(?=b", "[(?=b)]", "(?<name>a)", "(?:a)", "(", "a\\" }) |pattern| {
+        try testing.expect(!has_lookaround(pattern));
+    }
 }
 
 test "grep syntax: past the table's slots the pattern is refused, never cut" {

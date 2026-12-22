@@ -2114,6 +2114,24 @@ fn is_pushable_column(col: []const u8, relations: bool) bool {
     return col.len > 0 and (relations or std.mem.findScalar(u8, col, '.') == null);
 }
 
+/// A column's condition as the queries know it: `neq` and `not_eq` as `ne`, a lone
+/// `{eq = v}` as the plain value. Null when it has no such form: the filter runs in memory.
+fn query_condition(ev: *Eval, condition: Value) LuaFailure!?Value {
+    if (condition.kind != .table) return condition;
+    const ops = condition.u.t;
+    const eq = value.raw_get_str(&ev.o, ops, "eq");
+    const neq = value.raw_get_str(&ev.o, ops, "neq");
+    const not_eq = value.raw_get_str(&ev.o, ops, "not_eq");
+    if (eq.kind == .nil and neq.kind == .nil and not_eq.kind == .nil) return condition;
+    const first = value.table_next(&ev.o, ops, NIL) orelse return null;
+    const rest = value.table_next(&ev.o, ops, first.k) orelse return null;
+    if (rest.k.kind != .nil) return null;
+    if (eq.kind != .nil) return if (eq.kind == .table) null else eq;
+    const out = try value.new_table(&ev.o, ev.arena, 1, .object);
+    try value.raw_set_str(&ev.o, ev.arena, out, "ne", first.v);
+    return value.table_value(out);
+}
+
 fn normalize_where_clause(
     ev: *Eval,
     pred_v: Value,
@@ -2127,9 +2145,10 @@ fn normalize_where_clause(
     // Validate all clauses first before constructing the normalized clause map.
     var k = NIL;
     for (0..64) |_| {
-        const e = value.table_next(&ev.o, pred_t, k) orelse return null;
+        var e = value.table_next(&ev.o, pred_t, k) orelse return null;
         if (e.k.kind == .nil) break;
         k = e.k;
+        e.v = try query_condition(ev, e.v) orelse return null;
         if (e.k.kind != .string) return null;
         const col = value.as_str(&ev.o, e.k);
         if (!is_pushable_column(col, relations)) return null;
@@ -2187,9 +2206,10 @@ fn normalize_where_clause(
     const norm_t = try value.new_table(&ev.o, ev.arena, @intCast(clause_count), .object);
     k = NIL;
     for (0..64) |_| {
-        const e = value.table_next(&ev.o, pred_t, k) orelse break;
+        var e = value.table_next(&ev.o, pred_t, k) orelse break;
         if (e.k.kind == .nil) break;
         k = e.k;
+        e.v = try query_condition(ev, e.v) orelse return null;
         if (negate) {
             if (e.v.kind == .table) {
                 const oe = value.table_next(&ev.o, e.v.u.t, NIL) orelse return null;
@@ -2825,6 +2845,9 @@ fn try_push_agg(ev: *Eval, fields: TableId, args: []const Value, is_sql: bool) L
             const gs = value.as_str(&ev.o, gv);
             if (gs.len == 0 or std.mem.findScalar(u8, gs, '.') != null) return false;
         }
+        // A named group beside the listed ones ({pkg = fn, "callee"}) is computed in memory.
+        const last = value.table_next(&ev.o, group_v.u.t, value.int_value(gn)) orelse return false;
+        if (last.k.kind != .nil) return false;
     } else if (group_v.kind != .nil) {
         return false;
     }

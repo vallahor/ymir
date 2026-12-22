@@ -1048,11 +1048,14 @@ test "codemode facts: stat of a file, a folder, a missing and a refused path; di
         \\local m = stat{path='src/gone.txt'}
         \\local ok, e = pcall(stat, {path='secret/x'})
         \\text(f.kind, f.size, f.is_file, f.mtime_ns > 0, d.kind, d.is_dir,
-        \\  m.exists, m.is_file, ok, string.find(e, 'deny read', 1, true) ~= nil)
+        \\  m.exists, m.is_file, f.found, m.found, ok, string.find(e, 'deny read', 1, true) ~= nil)
     ;
     const facts = try codemode.run(testing.allocator, arena, calls.catalog(), script, options);
     try testing.expect(!facts.failed);
-    try testing.expectEqualStrings("file 5 true true dir true false false false true", facts.text);
+    try testing.expectEqualStrings(
+        "file 5 true true dir true false false true false false true",
+        facts.text,
+    );
     const disk =
         \\local df = disk_free{}
         \\local sub = disk_free('src')

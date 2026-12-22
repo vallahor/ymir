@@ -319,6 +319,9 @@ pub const Eval = struct {
     /// Errors of the codemode prelude wrappers name their prelude site; off (a script file):
     /// they name the caller's site, as plain Lua does.
     prelude_sites: bool = true,
+    /// The memory of one pattern call (`take_scratch`): the run's arena frees nothing, and a
+    /// script calls a pattern for each line of a source tree.
+    scratch: std.heap.ArenaAllocator.State = .init,
     /// print's line, reused.
     line_buf: std.ArrayList(u8) = .empty,
     /// Bytes and outputs out() sent.
@@ -348,6 +351,18 @@ pub const Eval = struct {
     pub fn init(ev: *Eval, arena: Allocator, h: host.Host) Error!void {
         ev.* = .{ .arena = arena, .o = try value.Objects.init(arena), .host = h };
         try ev.codes.append(arena, undefined);
+    }
+
+    /// Work memory for one call that runs no Lua code; `give_scratch` ends its use.
+    pub fn take_scratch(ev: *Eval) std.heap.ArenaAllocator {
+        return ev.scratch.promote(ev.arena);
+    }
+
+    /// Keeps the memory for the next call; nothing in it stays valid.
+    pub fn give_scratch(ev: *Eval, scratch: *std.heap.ArenaAllocator) void {
+        _ = scratch.reset(.retain_capacity);
+        ev.scratch = scratch.state;
+        scratch.* = undefined;
     }
 
     /// The running function's chunk. The pointer lives until a chunk is added (load): read

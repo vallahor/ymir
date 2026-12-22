@@ -1039,10 +1039,19 @@ pub fn read(
         probe_stat,
         if (raw or structured) .known else .zero_is_unknown,
     )) catch |err| switch (err) {
-        error.StreamTooLong, error.FileTooBig => return if (raw)
-            raw_too_big(arena, context, full, shown_path)
-        else
-            file_error(arena, shown_path, err),
+        error.StreamTooLong, error.FileTooBig => {
+            // A large font or archive is told as binary, as a small one is.
+            var head: [READ_BINARY_PROBE]u8 = undefined;
+            const count = file.readPositionalAll(context.io, &head, 0) catch |failure|
+                switch (failure) {
+                    error.Unseekable => 0, // Its start cannot be read again: the size decides.
+                    else => |rest| return open_error(arena, context, "read", full, rest),
+                };
+            if (std.mem.findScalar(u8, head[0..count], 0) != null)
+                return fail(arena, "{s} is a binary file", .{shown_path});
+            if (raw) return raw_too_big(arena, context, full, shown_path);
+            return file_error(arena, shown_path, err);
+        },
         error.IsDir => return folder_read(arena, shown_path),
         else => return open_error(arena, context, "read", full, err),
     };
@@ -4926,7 +4935,9 @@ pub fn grep(
     }
     // The pattern is checked after the path, as the search reads it there.
     const literal = args.boolean("literal");
-    const route = grep_route(arena, context, search, full, .{
+    // rg has no lookaround; pike reads it, with its own syntax and errors.
+    const lookaround = !literal and grep_syntax.has_lookaround(pattern);
+    const route: GrepRoute = if (lookaround) .walk else grep_route(arena, context, search, full, .{
         .one = kind != .directory,
         .pattern = pattern,
         .glob = glob orelse "",
@@ -4944,8 +4955,9 @@ pub fn grep(
         .walk => .builtin,
     };
     const first = if (search.searcher) |searcher| searcher.order.load(.acquire) else .builtin;
-    const capable = first != .fff or (kind == .directory and (glob == null or glob.?.len == 0) and
-        context_lines == 0 and !matcher.ignore_case and Searcher.fff_word(pattern, literal));
+    const fff_takes = kind == .directory and (glob == null or glob.?.len == 0) and
+        context_lines == 0 and !matcher.ignore_case and Searcher.fff_word(pattern, literal);
+    const capable = !lookaround and (first != .fff or fff_takes);
     const wanted = if (capable) first.backends()[0] else used;
     const backend_details = try search_details(arena, used, wanted);
     if (route == .failure) return .{
@@ -4953,7 +4965,7 @@ pub fn grep(
         .failed = true,
         .details_json = backend_details,
     };
-    const refusal = if (route == .rg) null else grep_syntax.check(
+    const refusal = if (route == .rg or lookaround) null else grep_syntax.check(
         pattern,
         literal,
         matcher.ignore_case,

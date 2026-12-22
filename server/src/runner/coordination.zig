@@ -20325,6 +20325,10 @@ fn expect_query_both(fixture: *QueryFixture, cases: []const QueryReferenceCase) 
 
 const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
     .{
+        .code = "text(db{from=\"runs\"}:where{plan={eq=7}}.text)",
+        .want = "yw_a,p7-sup,done,7,1,5",
+    },
+    .{
         .code = "local r=db{from=\"runs\"}:where{state=\"done\", plan=7}" ++
             ":order_by(\"-created\"):limit(2):select{\"id\",\"state\",\"cost\",\"plan.title\"}; " ++
             "text(fmt(\"%d %s %s %s %s\", r.count, r.rows[1].id, r.rows[1].state, " ++
@@ -20405,8 +20409,8 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
         .bad = true,
     },
     .{
-        .code = "text(db{from=\"runs\"}:where{plan={eq=7}}.text)",
-        .want = "filter: unknown operator \"eq\"",
+        .code = "text(db{from=\"runs\"}:where{plan={equals=7}}.text)",
+        .want = "filter: unknown operator \"equals\"",
         .bad = true,
     },
     .{

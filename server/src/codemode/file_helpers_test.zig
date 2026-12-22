@@ -53,6 +53,7 @@ const Fake = struct {
 
     fn read(context: *anyopaque, _: Allocator, path: []const u8) helpers.Failure!helpers.Read {
         const fake: *Fake = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, path, ".")) return .{ .folder = true };
         for (fake.paths, fake.texts) |p, t| {
             if (!std.mem.eql(u8, p, path)) continue;
             if (std.mem.findScalar(u8, t, 0) != null) return .{ .binary = true };
@@ -69,7 +70,8 @@ const Fake = struct {
         _: u32,
     ) helpers.Failure!helpers.Found {
         const fake: *Fake = @ptrCast(@alignCast(context));
-        const suffix = globs[(std.mem.findScalarLast(u8, globs, '*') orelse 0) + 1 ..];
+        const star = std.mem.findScalarLast(u8, globs, '*');
+        const suffix = if (star) |at| globs[at + 1 ..] else globs;
         var paths: std.ArrayList([]const u8) = .empty;
         for (fake.paths) |p| {
             if (std.mem.endsWith(u8, p, suffix)) try paths.append(arena, p);
@@ -382,8 +384,8 @@ test "unified_edit: negative cases and atomic rollback write no files" {
             .needle = "unknown mode \"bogus\"",
         },
         .{
-            .json = "{\"find\":\"old\",\"with\":\"new\"}",
-            .needle = "missing target",
+            .json = "{\"find\":\"old\",\"with\":\"new\",\"expect\":2}",
+            .needle = "expected 2 replacements, found 3",
         },
         .{
             .json = "{\"steps\":[{\"find\":\"old\",\"with\":\"new\"}]}",

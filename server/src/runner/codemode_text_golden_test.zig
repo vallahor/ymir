@@ -492,6 +492,57 @@ test "codemode check: format on check keeps the lines from the last commit" {
         "A compile check is not the tests.\ntrue");
 }
 
+test "codemode check: a file over the formatter's input limit is not formatted, still checked" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const files_json =
+        "{\".ymir/checks.json\":\"{checks:[{id:'fixture',include:['*.fixture']," ++
+        "run:['true'],format:['sed','s/^ *//'],format_on:true,format_stdin:true}]}\"," ++
+        "\"a.fixture\":\"first\\n\"}";
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena, files_json, .{});
+    const got = try run_case(arena, fixture.object,
+        \\write{path="a.fixture",content=("  long line\n"):rep(2000)}
+        \\local c = check{"a.fixture"}
+        \\text(c.ok); text(c.report)
+        \\text(#read{path="a.fixture", whole=true}.content)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try testing.expect(std.mem.startsWith(u8, got.text, "true\nformat a.fixture: not checked " ++
+        "(the file has 24000 bytes, over the 16384 bytes a formatter takes)\n" ++
+        "fixture .: no problems ("));
+    try testing.expect(std.mem.find(u8, got.text, "\n24000") != null);
+}
+
+test "codemode check: a failed check gives ok=false, the script goes on" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{".ymir/checks.json":"{checks:[{id:'fixture',include:['*.fixture'],run:['false']}]}",
+        \\ "a.fixture":"first\n"}
+    , .{});
+    const script =
+        \\local c = check{"a.fixture"EXPECT}
+        \\write{path="after.txt", content="x\n"}
+        \\text(c.ok, stat{path="after.txt"}.found)
+    ;
+    const plain = try std.mem.replaceOwned(u8, arena, script, "EXPECT", "");
+    const got = try run_case(arena, fixture.object, plain, "/usr/bin:/bin:/usr/sbin:/sbin");
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try testing.expect(std.mem.startsWith(u8, got.text, "false true"));
+    // expect="ok" in the call keeps the stop.
+    const strict = try std.mem.replaceOwned(u8, arena, script, "EXPECT", ", expect=\"ok\"");
+    const stopped = try run_case(arena, fixture.object, strict, "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(stopped.is_error);
+}
+
 test "codemode check: eight units overlap and the report follows input order" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

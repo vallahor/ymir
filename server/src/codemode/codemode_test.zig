@@ -17987,3 +17987,162 @@ test "codemode collections: a callback reads the derived columns; a missing path
     errdefer std.debug.print("list rows: {s}\n", .{r.result.text});
     try expect_has(r.result.text, "2 2 nil");
 }
+
+test "codemode agg: named, listed and mixed groups, and a spec in a variable" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.expect_text("a/X=2,1|b/Y=1,1\na/x=2|b/y=1\na/X=2|b/Y=1\nfalse true",
+        \\local rows = {{m="a", arm="x", ok=1}, {m="a", arm="x", ok=0}, {m="b", arm="y", ok=1}}
+        \\local cols = {n="count", ok="sum(ok)"}
+        \\local up = function(r) return r.arm:upper() end
+        \\local spec = rows:agg({"m", up=up}, cols, "m")
+        \\text(spec:map(function(g)
+        \\  return g.m .. "/" .. g.up .. "=" .. g.n .. "," .. g.ok
+        \\end):join("|"))
+        \\local listed = rows:agg({"m", "arm"}, cols, "m")
+        \\text(listed:map(function(g) return g.m .. "/" .. g.arm .. "=" .. g.n end):join("|"))
+        \\local named = rows:agg({up=up, model="m"}, {n="count"}, "model")
+        \\text(named:map(function(g) return g.model .. "/" .. g.up .. "=" .. g.n end):join("|"))
+        \\local ok, err = pcall(function() return rows:agg({"m", m=up}, cols) end)
+        \\text(ok, err:find("two group columns are named", 1, true) ~= nil)
+    );
+    // A group column that the rows do not have is still refused before the run.
+    const wrong = try tree.run(
+        \\local cols = {n="count"}
+        \\return files{}:agg({"pathh", "ext"}, cols)
+    );
+    try testing.expect(wrong.is_error);
+    try expect_has(wrong.text, "pathh");
+}
+
+test "codemode where: neq, not_eq and eq filter lists; another word is refused" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.expect_text("2 2 1",
+        \\local xs = {{k="a"}, {k="b"}, {k="c"}}
+        \\text(xs:where{k={neq="a"}}:count(), xs:where{k={not_eq="a"}}:count(),
+        \\  xs:where{k={eq="a"}}:count())
+    );
+    const wrong = try tree.run("return ({{k=1}}):where{k={equals=1}}:count()");
+    try testing.expect(wrong.is_error);
+    try expect_has(wrong.text, "equals");
+}
+
+test "codemode edit: find without a path takes the files of grep and passes an image" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dalpha";
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "deep/pic.png", .data = png });
+    // A font over the bytes of one read: NUL bytes, 9 MiB.
+    const font = try tree.memory.allocator().alloc(u8, 9 << 20);
+    @memset(font, 0);
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "deep/big.ttf", .data = font });
+    const edited = try tree.run(
+        \\local hits = grep{pattern="alpha", icase=false}:count()
+        \\local e = edit{find="alpha", with="omega"}
+        \\text(hits, grep{pattern="alpha", icase=false}:count(), e.files_changed)
+    );
+    errdefer std.debug.print("{s}\n", .{edited.text});
+    try testing.expect(!edited.is_error);
+    // The trace of the writes follows.
+    try testing.expect(std.mem.startsWith(u8, edited.text, "3 0 3\n"));
+    const kept = try tree.tmp.dir.readFileAlloc(
+        testing.io,
+        "deep/pic.png",
+        tree.memory.allocator(),
+        .limited(64),
+    );
+    try testing.expectEqualStrings(png, kept);
+    // An image that the call names is refused.
+    try testing.expect((try tree.run(
+        \\return edit{path="deep/pic.png", find="alpha", with="omega"}
+    )).is_error);
+}
+
+test "codemode grep: lookaround keeps its context lines" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const got = try tree.run(
+        \\return grep{pattern=[=r[Alpha(?= y)]=r], path="a.txt", context=1}
+    );
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "alpha x");
+    try expect_has(got.text, "Alpha y");
+}
+
+test "codemode where: a query gets neq and not_eq as ne, and eq as the plain value" {
+    const Args = struct {
+        text: [4096]u8 = undefined,
+        len: usize = 0,
+
+        fn call(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const args: *@This() = @ptrCast(@alignCast(context));
+            args.len = @min(args_json.len, args.text.len);
+            @memcpy(args.text[0..args.len], args_json[0..args.len]);
+            return .{
+                .text = "summary: rows\n",
+                .details_json = "{\"rows\":[],\"count\":0,\"total\":0,\"more\":false}",
+            };
+        }
+    };
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var args: Args = .{};
+    tree.session.codemode.coordination = .{ .context = &args, .call = Args.call };
+    for ([_][2][]const u8{
+        .{ "neq", "\"ext\":{\"ne\":\"zig\"}" },
+        .{ "not_eq", "\"ext\":{\"ne\":\"zig\"}" },
+        .{ "eq", "\"ext\":\"zig\"" },
+    }) |case| {
+        args.len = 0;
+        const result = try tree.run(try tree.memory.allocator().print(
+            "return files{{}}:where{{ext={{{s}=\"zig\"}}}}:select{{\"path\"}}",
+            .{case[0]},
+        ));
+        errdefer std.debug.print("{s}\n{s}\n", .{ result.text, args.text[0..args.len] });
+        try testing.expect(!result.is_error);
+        try expect_has(args.text[0..args.len], case[1]);
+    }
+}
+
+test "codemode parse_files: 24 MiB of files are read, and a file outside the root" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const arena = tree.memory.allocator();
+    const io = testing.io;
+    // Over the bytes that one call kept before: the files are read one at a time.
+    const line = "const alpha = beta(gamma);\n";
+    const lines = 19_400;
+    const body = try arena.alloc(u8, line.len * lines);
+    for (0..lines) |i| @memcpy(body[i * line.len ..][0..line.len], line);
+    try tree.tmp.dir.createDirPath(io, "big");
+    for (0..48) |i| try tree.tmp.dir.writeFile(io, .{
+        .sub_path = try arena.print("big/{d}.txt", .{i}),
+        .data = body,
+    });
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    try other.dir.writeFile(io, .{ .sub_path = "r.jsonl", .data = "{\"a\":1}\n{\"a\":2}\n" });
+    const outside = try other.dir.realPathFileAlloc(io, "r.jsonl", arena);
+    try tree.expect_text("48 931200\n2", try arena.print(
+        \\local big = {{}}
+        \\for i = 0, 47 do big[i + 1] = {{path="big/" .. i .. ".txt"}} end
+        \\local n = big:parse_files(function(c) return {{n=#c:re_find_all("beta")}} end)
+        \\text(n:count(), n:sum("n"))
+        \\text(({{{{path="{s}"}}}}):parse_files({{jsonl=true}}):count())
+    , .{outside}));
+}

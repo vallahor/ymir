@@ -613,6 +613,11 @@ fn parse_kinds(arena: Allocator, v: ?JsonValue) Allocator.Error!union(enum) {
     return .{ .ok = keep };
 }
 
+fn has_target(o: std.json.ObjectMap) bool {
+    return get(o, "path") != null or get(o, "glob") != null or get(o, "paths") != null or
+        get(o, "qid") != null;
+}
+
 fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!union(enum) {
     ok: TargetSpec,
     err: []const u8,
@@ -1005,10 +1010,14 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
 
     switch (mode) {
         .replace => {
-            const target = switch (try parse_target_spec(arena, o)) {
-                .ok => |t| t,
-                .err => |msg| return .{ .err = msg },
-            };
+            // Without a target: the files that grep{} without a path searches.
+            const target: TargetSpec = if (has_target(o))
+                switch (try parse_target_spec(arena, o)) {
+                    .ok => |t| t,
+                    .err => |msg| return .{ .err = msg },
+                }
+            else
+                .{ .paths = &.{"."} };
             const find = string_of(get(o, "find")) orelse "";
             const with = string_of(get(o, "with"));
             if (find.len == 0 or with == null) {
@@ -1623,6 +1632,9 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     }
     var known: std.hash_map.String(void) = .empty;
     for (targets.items) |path| try known.put(arena, normalize_path_key(path), {});
+    // An image that the call names itself is refused; one that a folder or a glob finds is
+    // left out.
+    const named_count = if (plan.target == .paths) targets.items.len else 0;
     const table = try languages.merge(arena, &.{});
     var changed: std.ArrayList(ReplaceFile) = .empty;
     var contents: std.ArrayList([]const u8) = .empty;
@@ -1635,7 +1647,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     while (index < targets.items.len) : (index += 1) {
         const path = targets.items[index];
         const read = try files.read(arena, path);
-        if (read.binary) continue;
+        if (read.binary or (read.image and index >= named_count)) continue;
         if (read.folder) {
             switch (try folder_targets(arena, files, path)) {
                 .ok => |paths| for (paths) |file| {
@@ -1659,17 +1671,6 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
                     ),
                 },
             };
-        }
-        if (read.content.len > file_helpers.READ_WHOLE_MAX) {
-            return .{ .result = .{
-                .ok = false,
-                .mode = .replace,
-                .text = try arena.print(
-                    "Error: edit{{}}: {s}. No file was written.\n" ++
-                        "Next step: exclude large files from the target scope.",
-                    .{try file_helpers.over_whole(arena, path, read.content.len)},
-                ),
-            } };
         }
         if (first_disk_path.len == 0) {
             first_disk_path = path;
@@ -1707,6 +1708,17 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
             } };
         }
         if (res.count == 0) continue;
+        if (read.content.len > file_helpers.READ_WHOLE_MAX) {
+            return .{ .result = .{
+                .ok = false,
+                .mode = .replace,
+                .text = try arena.print(
+                    "Error: edit{{}}: {s}. No file was written.\n" ++
+                        "Next step: exclude large files from the target scope.",
+                    .{try file_helpers.over_whole(arena, path, read.content.len)},
+                ),
+            } };
+        }
         const shown = file_helpers.preview_of(read.content, res.first);
         try changed.append(arena, .{
             .path = path,
@@ -1934,7 +1946,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
     var first_missing_disk: []const u8 = "";
     for (targets) |path| {
         const read = try files.read(arena, path);
-        if (read.binary) continue;
+        if (read.binary or (read.image and plan.target != .paths)) continue;
         if (read.err.len > 0) {
             return .{
                 .read_error = true,
