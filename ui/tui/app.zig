@@ -112,6 +112,8 @@ const REQUEST_CALL_ROWS_MAX = 64;
 const LONG_ANSWER_NOTICE = "Answer is too long";
 const HOST_CLOSING_NOTICE = "Host is shutting down";
 const LINK_BACK_NOTICE = "Reconnected to the host";
+/// `NO_REPLY_NOTICE` after the link is back.
+const LINK_BACK_NO_REPLY_NOTICE = LINK_BACK_NOTICE ++ ": the action with no reply may have run";
 const LINK_DOWN_NOTICE = "Not connected to the host: this action did not run";
 /// The link ended after the request could have reached the host.
 const NO_REPLY_NOTICE = "No reply from the host: this action may have run";
@@ -297,6 +299,10 @@ turn_started_ms: ?i64 = null,
 retry: ?client_file.timeline.Retry = null,
 /// The next try to reach a lost host; 0 while the link is up.
 link_try: u32 = 0,
+/// An action got no reply before the link ended: the notice of the new link says so.
+reply_lost: bool = false,
+/// The snapshot of the session has not come yet; a new link asks for it again.
+snapshot_due: bool = false,
 editor: Editor = .{},
 draft: Editor = .{},
 /// The kills of the prompt and the dialog editors; it outlives a prompt.
@@ -638,14 +644,22 @@ fn set_notice(app: *App, value: []const u8) void {
 }
 
 /// The link to the host is back and its subscriptions replay. A session whose snapshot did not
-/// come loads again: its reply went with the old link.
+/// come loads again: its reply went with the old link. When this link ends too, the next read
+/// of the host sees it.
 pub fn relinked(app: *App, client: *Client) Error!void {
+    if (app.session_len > 0 and app.loading_session()) {
+        app.open(client, app.session()) catch |err| switch (err) {
+            error.Closed, error.NotConnected => return,
+            else => |rest| return rest,
+        };
+    }
     app.link_try = 0;
-    app.set_notice(LINK_BACK_NOTICE);
-    if (app.loading_session()) try app.open(client, app.session());
+    app.set_notice(if (app.reply_lost) LINK_BACK_NO_REPLY_NOTICE else LINK_BACK_NOTICE);
+    app.reply_lost = false;
 }
 
 pub fn report(app: *App, client: *const Client, err: Error) void {
+    if (err == error.Closed) app.reply_lost = true;
     app.set_notice(switch (err) {
         error.Remote => client.last_error.message(),
         error.Closed => NO_REPLY_NOTICE,
@@ -797,6 +811,8 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.session_len = 0;
     }
     app.cancel_loading(client);
+    // The open session still needs its snapshot when this call fails.
+    app.snapshot_due = same;
     const subscribe = try client.begin_subscribe(.{
         .session = id,
         .root = app.project.root,
@@ -806,6 +822,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
     // `id` may be `app.session()` itself.
     @memmove(app.session_bytes[0..id.len], id);
     app.session_len = @intCast(id.len);
+    app.snapshot_due = true;
     if (!same) {
         app.timeline.clear();
         app.clear_requests();
@@ -862,7 +879,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
 
 /// The snapshot of the session has not come yet.
 pub fn loading_session(app: *const App) bool {
-    return app.loading.get(.subscribe) != null;
+    return app.snapshot_due;
 }
 
 fn cancel_loading(app: *App, client: *Client) void {
@@ -974,9 +991,10 @@ fn running_command(app: *const App) ?[]const u8 {
     };
 }
 
-/// The session the launch opened loaded, or failed to: a failure ends the program.
+/// A session loaded, or failed to: a failure of the one the launch opened ends the program.
 fn start_ended(app: *App, state: StartState) void {
     std.debug.assert(state != .opening);
+    app.snapshot_due = false;
     if (app.start_state == .opening) app.start_state = state;
 }
 
@@ -1081,7 +1099,12 @@ pub fn track_turn(app: *App, now_ms: i64) void {
 }
 
 pub fn update_usage(app: *App, client: *Client, clock: ProviderUsage.Clock) Error!bool {
-    return app.status.usage.update(client, if (app.session_len > 0) app.session() else null, clock);
+    const id = if (app.session_len > 0) app.session() else null;
+    return app.status.usage.update(client, id, clock) catch |err| switch (err) {
+        // The next read of the host sees the lost link; the usage stays due.
+        error.Closed, error.NotConnected => false,
+        else => |rest| return rest,
+    };
 }
 
 /// Returns true when the screen needs a redraw. Limit each batch so keys are not starved.
@@ -4185,4 +4208,30 @@ test "tui app: footer cost formatting matches session stats consistently" {
         .turns = 2,
     });
     try testing.expectEqualStrings("$0.25 (sub)", app.format_cost(&buf));
+}
+
+test "tui app: a link that ends in the usage read or the session load is no error" {
+    const testing = std.testing;
+    var client: Client = try .init(testing.allocator, testing.io, .{});
+    defer client.deinit();
+    var app = App.init(testing.allocator, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    app.session_bytes[0] = 's';
+    app.session_len = 1;
+    app.status.usage.enabled = true;
+    app.status.usage.due = true;
+    const clock: ProviderUsage.Clock = .{ .elapsed_ms = 1000, .unix_ms = 1000 };
+    client.served.insert(client_file.provider_usage.METHOD);
+    try testing.expectError(error.NotConnected, client.begin_provider_usage("s"));
+    try testing.expect(!try app.update_usage(&client, clock));
+    // The new link reads the usage at once.
+    try testing.expectEqual(0, app.status.usage.wait_ms(clock));
+
+    app.snapshot_due = true;
+    app.link_try = 4;
+    try app.relinked(&client);
+    // The next read of the host sees the lost link; the session still waits for its snapshot.
+    try testing.expect(app.loading_session());
+    try testing.expectEqual(4, app.link_try);
+    try testing.expectEqualStrings("", app.notice());
 }

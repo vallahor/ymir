@@ -2835,6 +2835,16 @@ const RequestRig = struct {
         try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
     }
 
+    /// The link ends and the host is there: the client links again at once.
+    fn link_again(rig: *RequestRig) !void {
+        try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
+        try readable(rig.h.listener.socket.handle);
+        const peer = try rig.h.listener.accept(testing.io);
+        rig.peer.close(testing.io);
+        rig.peer = peer;
+        try rig.initialize();
+    }
+
     /// Reads the `request/respond` call for `id`, checks its answer and replies.
     fn expect_respond(rig: *RequestRig, id: []const u8, answer: Answer) !void {
         const arena = rig.arena_state.allocator();
@@ -3898,6 +3908,57 @@ test "tui reconnect: a prompt with no reply does not say that it did not run" {
     try expect_prompt(&rig, "");
     try write_all(rig.pty.master, "\x04");
     try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+}
+
+test "tui reconnect: a quick return still says that the action may have run" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    try write_all(rig.pty.master, "more\r");
+    _ = try request(rig.peer, arena, .@"turn/start");
+    try rig.link_again();
+    try exchange(rig.peer, arena, .@"session/subscribe", "{\"last_seq\":1}");
+    try rig.wait_for("Reconnected to the host: the action with no reply may have run");
+    // The next return has no such action.
+    try rig.link_again();
+    try exchange(rig.peer, arena, .@"session/subscribe", "{\"last_seq\":1}");
+    try rig.wait_gone("may have run");
+    try rig.wait_for(RECONNECT_BACK_LINE);
+    try expect_prompt(&rig, "more");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+test "tui reconnect: a session that was loading loads on the new link" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    try rig.wait_for(START_LOADING_LINE);
+    try write_all(rig.pty.master, "half a prompt");
+    try expect_prompt(&rig, "half a prompt");
+    try rig.link_again();
+    const subscribe = try request(rig.peer, arena, .@"session/subscribe");
+    try testing.expectEqualStrings("full", subscribe.params.object.get("snapshot").?.string);
+    try rig.wait_for(RECONNECT_BACK_LINE);
+    try rig.wait_for(START_LOADING_LINE);
+    try respond(rig.peer, subscribe.id, try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"));
+    const read = try empty_read_json(arena, REQUEST_SESSION, "Asks");
+    try exchange(rig.peer, arena, .@"session/read", read);
+    try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+    try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+    try rig.wait_for("Asks");
+    try rig.wait_gone(START_LOADING_LINE);
+    try expect_prompt(&rig, "half a prompt");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try rig.quit();
 }
 
 test "tui retry: the rule counts the attempts; the end is one sentence and a key" {
