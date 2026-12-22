@@ -506,6 +506,13 @@ pub const in_place = struct {
     pub const item_kind_seq: Object = .{ .name = "item_kind_seq", .sql =
         \\CREATE INDEX item_kind_seq ON item (kind, seq)
     };
+    /// session.db: only the user messages that load a skill. The prefix test of a message reads
+    /// its whole text from the file, so the skill baseline must not test each message. The
+    /// WHERE terms are the same text as in the query, or SQLite does not use the index.
+    pub const item_skill_message: Object = .{ .name = "item_skill_message", .sql =
+        \\CREATE INDEX item_skill_message ON item (seq) WHERE kind = 'user_message'
+        \\ AND instr(substr(data, 1, 2048), '<skill name=') > 0
+    };
     /// session.db: the events of one type in seq order: the snapshot's turn and queue reads.
     pub const event_type_seq: Object = .{ .name = "event_type_seq", .sql =
         \\CREATE INDEX event_type_seq ON event (type, seq)
