@@ -612,8 +612,9 @@ pub const DIRECT_INTRO =
 /// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
     "\nCollection (#ref:Collection -- lazy immutable ORM over files/symbols/grep/db/read/lists; " ++
-    "NEVER for/ipairs/pairs/while char/token scanners (acc[#acc+1]=x inside :reduce OK) -- " ++
-    "compose ORM+FP+re):\n" ++
+    "NO for/ipairs/pairs/while char/token scanners or list loops, also for effects and literal " ++
+    "lists: ({3,4}):map(function(n) return f(n) end), nested -> :flat_map, keys -> " ++
+    "t:entries():map(fn(e) e.key,e.value); acc[#acc+1]=x inside :reduce OK):\n" ++
     "  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; " ++
     "lazy chains use .rows[1]/:first(), NEVER xs[1]; ->list results index normally). " ++
     "Bind & branch `local base = files{}|symbols{}|grep{}|db{}`: cached 1x pushdown scan (trust " ++

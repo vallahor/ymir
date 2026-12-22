@@ -109,7 +109,7 @@ test "read defs: outline=true lists a file's definitions, a nested one at the sa
         \\symbols[4]{lines,kind,name}:
         \\  1-1,variable,std
         \\  3-5,function,run
-        \\  7-11,variable,S
+        \\  7-11,struct,S
         \\  8-10,method,go
         \\
     , result.text);
@@ -160,7 +160,7 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         \\"src/a.zig"[4]{lines,kind,name}:
         \\  1-1,variable,std
         \\  3-5,function,run
-        \\  7-11,variable,S
+        \\  7-11,struct,S
         \\  8-10,method,go
         \\"src/b.zig"[1]:
         \\  1-3,function,caller
@@ -319,8 +319,7 @@ test "read defs: body=true with kinds takes every definition of those kinds with
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    // An Odin struct is a struct; a Zig `const S = struct` is a variable, as its declaration
-    // node says, so a kind union takes only the Odin one.
+    // A kind names what the declaration defines, whichever node its grammar declares it with.
     try fixture.put("src/d.odin", "package d\n\nS :: struct {\n    x: int,\n}\n");
     const args = "{\"path\":\"src\",\"kinds\":[\"struct\"],\"body\":true,\"json\":true}";
     const result = try fixture.call(files.read, args, false);
@@ -328,18 +327,19 @@ test "read defs: body=true with kinds takes every definition of those kinds with
     const arena = fixture.arena_state.allocator();
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.text, .{});
     const items = parsed.object.get("items").?.array.items;
-    try testing.expectEqual(1, items.len);
-    try testing.expectEqualStrings("S", items[0].object.get("name").?.string);
-    const body = items[0].object.get("text").?.string;
+    try testing.expectEqual(2, items.len);
+    for (items) |item| try testing.expectEqualStrings("S", item.object.get("name").?.string);
+    try testing.expectEqualStrings("src/a.zig", items[0].object.get("path").?.string);
+    const body = items[1].object.get("text").?.string;
     try testing.expect(std.mem.startsWith(u8, body, "S :: struct {"));
     try testing.expect(std.mem.find(u8, body, "x: int,") != null);
     const zig = try fixture.call(
         files.read,
-        "{\"path\":\"src/a.zig\",\"kinds\":[\"struct\"],\"body\":true}",
+        "{\"path\":\"src/a.zig\",\"kinds\":[\"union\"],\"body\":true}",
         false,
     );
     try testing.expectEqualStrings(
-        "src/a.zig: no definition of kind struct (4 definitions; outline=true lists them)",
+        "src/a.zig: no definition of kind union (4 definitions; outline=true lists them)",
         zig.text,
     );
     // A kind union fails whole when a file in the path is binary.

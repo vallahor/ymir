@@ -175,6 +175,8 @@ pub const Config = struct {
     /// The outcome pieces on (codemode Options.outcome).
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     bash_preferred: ?bool = null,
+    /// See `codemode.Options.loop_notes`.
+    loop_notes: bool = false,
     /// The session's kept run (codemode Options.kept): the run thread only tests it for null;
     /// `finish` keeps the run there on the agent's thread.
     kept: ?*resume_module.Slot = null,
@@ -642,6 +644,7 @@ fn run_main(stream: *Stream) void {
         .explore = stream.config.explore,
         .outcome = stream.config.outcome,
         .bash_preferred = stream.config.bash_preferred,
+        .loop_notes = stream.config.loop_notes,
         .kept = stream.config.kept,
         .budget_inputs = stream.config.budget_inputs,
     };

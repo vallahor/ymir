@@ -1888,20 +1888,7 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         }
     }
 }
-const DefKindAlias = enum {
-    @"fn",
-    func,
-    @"const",
-    @"var",
-
-    fn expanded(self: DefKindAlias) []const []const u8 {
-        return switch (self) {
-            .@"fn", .func => &.{ "function", "method" },
-            .@"const" => &.{ "constant", "variable" },
-            .@"var" => &.{"variable"},
-        };
-    }
-};
+const DefKindAlias = @import("../scout/def_kind.zig").DefKindAlias;
 
 /// Expands shorthand `where={kind=...}` aliases (`"fn"|"func"` -> `{"function", "method"}`,
 /// `"const"` -> `{"constant", "variable"}`, `"var"` -> `{"variable"}`) on `symbols{kind="defs"}`,

@@ -28,6 +28,7 @@ const string_pattern = @import("../lua/string_pattern.zig");
 const os_date = @import("../lua/support/os_date.zig");
 const regex = @import("../regex/regex.zig");
 const pipe = @import("data_helpers_pipe.zig");
+const def_kind = @import("../scout/def_kind.zig");
 const Eval = eval.Eval;
 const Value = value.Value;
 const FuncId = value.FuncId;
@@ -1499,6 +1500,17 @@ pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) E
     return true;
 }
 
+/// The text of `got` when `key` is the `kind` column, which also accepts the short kind names.
+fn short_kind(ev: *const Eval, key: ?Key, got: Value) ?[]const u8 {
+    const whole = (key orelse return null).whole;
+    if (whole.kind != .string or got.kind != .string) return null;
+    if (!std.mem.eql(u8, value.as_str(&ev.o, whole), "kind")) return null;
+    return value.as_str(&ev.o, got);
+}
+
+fn is_kind_value(ev: *const Eval, got: []const u8, want: Value) bool {
+    return want.kind == .string and def_kind.is_kind_of(got, value.as_str(&ev.o, want));
+}
 pub fn matches_compiled(
     ev: *Eval,
     predicate: *CompiledPredicate,
@@ -1536,8 +1548,17 @@ pub fn matches_compiled(
                 else
                     try eval.index_value(ev, item, clause.key_val, null);
                 switch (clause.check) {
-                    .ops => |ops| if (!try eval_compiled_ops(ev, got, ops)) return false,
-                    .equal => |want| if (!value.raw_equal(&ev.o, got, want)) return false,
+                    .ops => |ops| if (!try eval_compiled_ops(ev, got, ops)) {
+                        const kind = short_kind(ev, clause.key, got) orelse return false;
+                        if (ops.len != 1 or ops[0] != .in) return false;
+                        for (ops[0].in) |want| {
+                            if (is_kind_value(ev, kind, want)) break;
+                        } else return false;
+                    },
+                    .equal => |want| if (!value.raw_equal(&ev.o, got, want)) {
+                        const kind = short_kind(ev, clause.key, got) orelse return false;
+                        if (!is_kind_value(ev, kind, want)) return false;
+                    },
                     .any_preds, .not_pred => unreachable,
                 }
             }
@@ -1791,6 +1812,10 @@ fn lib_select(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
+/// A copy of a row keeps the derived columns that the metatable of the row computes.
+fn keep_metatable(ev: *Eval, copy: TableId, row: TableId) void {
+    ev.o.tables.items(.mt)[@backingInt(copy)] = ev.o.tables.items(.mt)[@backingInt(row)];
+}
 pub fn lib_rename_pub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return lib_rename(ev, args, f);
 }
@@ -1814,6 +1839,7 @@ fn lib_rename(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             continue;
         }
         const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+        keep_metatable(ev, copy, item.u.t);
         var k = NIL;
         for (0..KEYS_MAX + 1) |_| {
             const e = value.table_next(&ev.o, item.u.t, k) orelse break;
@@ -3343,7 +3369,12 @@ fn eval_count_if_compiled(ev: *Eval, item: Value, expr: CompiledCountIf) Error!b
         var all_ok = true;
         for (clause.atoms[0..clause.len]) |atom| {
             const v = try field(ev, item, atom.key);
-            if (!eval_count_if_pred(ev, v, atom.pred)) {
+            const hit = if (short_kind(ev, atom.key, v)) |got| switch (atom.pred) {
+                .eq_str => |want| def_kind.is_kind_of(got, want),
+                .ne_str => |want| !def_kind.is_kind_of(got, want),
+                else => eval_count_if_pred(ev, v, atom.pred),
+            } else eval_count_if_pred(ev, v, atom.pred);
+            if (!hit) {
                 all_ok = false;
                 break;
             }
@@ -3921,6 +3952,7 @@ fn lib_where_any(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
 fn extend_one_row(ev: *Eval, item: Value, spec_v: Value, idx: i64) Error!Value {
     const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     if (item.kind == .table) {
+        keep_metatable(ev, copy, item.u.t);
         var k = NIL;
         for (0..KEYS_MAX + 1) |_| {
             const e = value.table_next(&ev.o, item.u.t, k) orelse break;
@@ -4848,6 +4880,7 @@ fn exec_window(
                 continue;
             }
             const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+            keep_metatable(ev, copy, wi.item.u.t);
             var ck = NIL;
             for (0..KEYS_MAX + 1) |_| {
                 const e = value.table_next(&ev.o, wi.item.u.t, ck) orelse break;
@@ -4991,6 +5024,7 @@ fn lib_extract(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             continue;
         }
         const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+        keep_metatable(ev, copy, item.u.t);
         var ck = NIL;
         for (0..KEYS_MAX + 1) |_| {
             const e = value.table_next(&ev.o, item.u.t, ck) orelse break;

@@ -430,6 +430,9 @@ pub const Options = struct {
     /// Capabilities disabled by active access policy / OS sandbox network posture.
     /// Empty (the default) leaves all globals, help topics, and caches unchanged.
     disabled_caps: CapabilitySet = CapabilitySet.empty,
+    /// True: the reader of the result is a model, so a list loop of the script comes back with its
+    /// `:map` form. A program that reads the text gets the text only.
+    loop_notes: bool = false,
 };
 
 pub const McpNamespaceState = mcp_root.NamespaceState;
@@ -907,6 +910,8 @@ const Runner = struct {
     statements: []const failure_module.Stmt = &.{},
     /// The first statement held at a late pre-run refusal, not the line of the error head.
     refused_statement: ?u32 = null,
+    /// The first statement of this run after a resume; the ones before it ran in an earlier run.
+    first_statement: u32 = 0,
     /// The source bytes of each top-level statement, for the executed structure; empty: not
     /// known.
     top_spans: []const ast_module.TopSpan = &.{},
@@ -936,6 +941,8 @@ const Runner = struct {
     truncated_notes: std.ArrayList([]const u8) = .empty,
     /// Compact complete-scan summaries for pushed-down lazy queries (`:agg`, `:count`, `:anti_join`).
     scan_notes: std.ArrayList([]const u8) = .empty,
+    /// The rewrite of a list loop of this script (`failure.loop_note`); empty: none.
+    loop_note: []const u8 = "",
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
@@ -2113,6 +2120,7 @@ fn run_parsed(
         .trace = trace_of(options),
         .clock = .start(run_opts),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
+        .loop_note = try failure_module.loop_note(arena, &parser.ast),
         .top_spans = parser.ast.top_spans.items,
     };
     defer runner.deinit_local_handles();
@@ -2245,7 +2253,9 @@ fn resume_run(
         .trace = trace_of(options),
         .clock = .start(options),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
+        .loop_note = try failure_module.loop_note(arena, &parser.ast),
         .top_spans = parser.ast.top_spans.items,
+        .first_statement = @intCast(ready.from),
     };
     defer runner.deinit_local_handles();
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
@@ -2786,6 +2796,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     const parsed = try parser.parse(source, .{ .top_empty = true });
     runner.top_spans = parser.ast.top_spans.items;
     // The statements of the last batch served the outcome gate; the report takes the whole parse.
+    runner.loop_note = try failure_module.loop_note(arena, &parser.ast);
     runner.statements = &.{};
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
@@ -3887,6 +3898,22 @@ fn lazy_note_partial(
             }
         }
         return;
+    }
+    if (is_partial) {
+        if (try missing_scope_path(ev, runner, fields)) |missing| {
+            const note = try runner.arena.print(
+                "note: path not found: {s} -- this {s}{{}} did not search it, so its rows are " ++
+                    "not an answer; list the folder with files{{}}",
+                .{ missing, @tagName(helper) },
+            );
+            for (runner.scan_notes.items) |existing| {
+                if (std.mem.eql(u8, existing, note)) return;
+            }
+            if (runner.scan_notes.items.len < TRUNCATED_NOTES_MAX) {
+                try runner.scan_notes.append(runner.arena, note);
+            }
+            return;
+        }
     }
     const msg = if (is_partial) blk: {
         const reason_v = value.raw_get_str(&ev.o, tbl, "partial_reason");
@@ -6168,10 +6195,13 @@ fn call_options(
 /// "options must be {structured=boolean}", with the key `field` that is no option.
 fn options_error(ev: *Eval, name: []const u8, field: []const u8) LuaFailure {
     if (field.len == 0) return eval.throw(ev, "options must be {structured=boolean}");
-    const message = ev.arena.print(
-        "options must be {{structured=boolean}}; {s} is not a field of {s}",
-        .{ field, name },
-    ) catch |e| return e;
+    const message = if (std.mem.eql(u8, name, "edit"))
+        ev.arena.print("edit: " ++ catalog_module.EDIT_ONE_TABLE, .{field}) catch |e| return e
+    else
+        ev.arena.print(
+            "options must be {{structured=boolean}}; {s} is not a field of {s}",
+            .{ field, name },
+        ) catch |e| return e;
     return eval.throw(ev, message);
 }
 
@@ -6973,6 +7003,16 @@ fn outcome_ctx(
     arena: Allocator,
     places: []const u8,
 ) Allocator.Error![]const u8 {
+    return outcome_ctx_in(runner, arena, runner.options.root, places);
+}
+
+/// `outcome_ctx` for places that a command names from the folder `root`.
+fn outcome_ctx_in(
+    runner: *const Runner,
+    arena: Allocator,
+    root: []const u8,
+    places: []const u8,
+) Allocator.Error![]const u8 {
     if (!runner.options.outcome.contains(.ctx) or runner.options.root.len == 0) return "";
     const io = runner.options.checks.io orelse return "";
     const Adapter = struct {
@@ -6997,7 +7037,7 @@ fn outcome_ctx(
         .context = @constCast(runner),
         .check = Adapter.check,
     } else null;
-    const block = try checks_context.of_text(arena, io, runner.options.root, gate, places);
+    const block = try checks_context.of_text(arena, io, root, gate, places);
     if (block.len == 0) return "";
     return std.mem.concat(arena, u8, &.{ "\n\n", block });
 }
@@ -7015,7 +7055,16 @@ fn outcome_bash(runner: *const Runner, arena: Allocator, result: *Result) Alloca
         };
         if ((details.exit orelse 0) <= 0) return;
     }
-    const note = try outcome_ctx(runner, arena, result.text);
+    const Folder = struct { cwd: []const u8 = "" };
+    const folder = std.json.parseFromSliceLeaky(Folder, arena, result.details_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Folder{},
+    };
+    // The command names its places from the folder it ran in, which can be another checkout.
+    const root = if (folder.cwd.len > 0) folder.cwd else runner.options.root;
+    const note = try outcome_ctx_in(runner, arena, root, result.text);
     if (note.len == 0) return;
     result.text = try std.mem.concat(arena, u8, &.{ result.text, note });
 }
@@ -11409,6 +11458,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     }
     var not_run: std.ArrayList(failure_module.Stmt) = .empty;
     for (stmts[at + 1 ..], at + 1..) |st, index| {
+        if (index < runner.first_statement) continue;
         if (st.effect == .none) continue;
         if (runner.kept_read_error) |*kept| {
             if (kept.ran.contains(@intCast(index))) continue;
@@ -11447,7 +11497,7 @@ fn stop_position(
     return arena.print(
         "stopped at call {d} ({s}): {d} calls ran, {d} of them {s}; the text above is kept. " ++
             "Continue in a new run with the rest: a loop with one {s} per item did {d} items, " ++
-            "so skip them (for i, x in ipairs(list) do if i > {d} then ... end end)",
+            "so skip them: list:offset({d}):map(function(x) ... end)",
         .{ calls.len + 1, call, calls.len, same, name, name, same, same },
     );
 }
@@ -11461,8 +11511,9 @@ fn trace_not_run(runner: *const Runner) Allocator.Error![]const Trace.NotRun {
         if (index < ran.len) ran[index] = true;
     }
     var rows: std.ArrayList(Trace.NotRun) = .empty;
-    for (statements, ran) |statement, entered| {
+    for (statements, ran, 0..) |statement, entered, index| {
         if (entered or statement.effect != .write) continue;
+        if (index < runner.first_statement) continue;
         try rows.append(runner.arena, .{ .line = statement.line, .code = statement.head });
     }
     return rows.items;
@@ -11707,6 +11758,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
             try footer.print(arena, "\n... and {d} more soft-nil method calls", .{extra});
         }
         try part(&w, arena, "", footer.items);
+    }
+    if (runner.options.loop_notes and runner.loop_note.len > 0) {
+        try part(&w, arena, "", runner.loop_note);
     }
     if (runner.scan_notes.items.len > 0) {
         var footer: std.ArrayList(u8) = .empty;
@@ -12911,6 +12965,28 @@ fn record_shown_from_text(
     try flush_shown_map(runner, scratch, &map, scope);
 }
 
+/// The first `path` of a scan's fields that does not exist, or null.
+fn missing_scope_path(ev: *Eval, runner: *Runner, fields: TableId) Allocator.Error!?[]const u8 {
+    const io = runner.options.io orelse return null;
+    const path_v = value.raw_get_str(&ev.o, fields, "path");
+    const count: i64 = if (path_v.kind == .table) value.raw_len(&ev.o, path_v.u.t) else 1;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const item = if (path_v.kind == .table)
+            value.raw_get(&ev.o, path_v.u.t, value.int_value(i))
+        else
+            path_v;
+        if (item.kind != .string) continue;
+        const text = value.as_str(&ev.o, item);
+        if (text.len == 0 or text[0] == '~') continue;
+        const full = try std.fs.path.resolve(runner.arena, &.{ runner.options.root, text });
+        std.Io.Dir.cwd().access(io, full, .{}) catch |err| switch (err) {
+            error.FileNotFound => return try runner.arena.dupe(u8, text),
+            else => {},
+        };
+    }
+    return null;
+}
 fn record_shown_from_structured_table(
     ev: *Eval,
     runner: *Runner,
@@ -13869,6 +13945,17 @@ fn execute_unified_read(
                     );
                 },
             };
+        if (res.mode == .batch) {
+            for (res.entries) |*entry| switch (entry.payload) {
+                .text, .lines => try record_unified_read_entries(
+                    runner,
+                    scratch_arena.allocator(),
+                    entry.path,
+                    entry[0..1],
+                ),
+                .json_value, .jsonl_values, .outline => {},
+            };
+        }
         if (req.path) |raw_path| {
             if (res.mode == .whole or
                 (res.mode == .tail and req.match == null) or
@@ -15179,6 +15266,19 @@ fn prepare_single_file_edit(
         const has_lines = lua_has_key(ev, it, "lines");
         const has_line = lua_has_key(ev, it, "line");
         const has_last = lua_has_key(ev, it, "last");
+        if (lua_has_key(ev, it, "find")) {
+            return eval.throw_at_caller(
+                ev,
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "edit: an item of edits={{}} is a line edit and has no find=. By line: " ++
+                        "edit{{path=\"{s}\", edits={{{{lines={{\"a#tag\",\"b#tag\"}}, " ++
+                        "replace=...}}}}}}. By text: edit{{path=\"{s}\", " ++
+                        "steps={{{{find=..., with=...}}}}}}",
+                    .{ raw_path, raw_path },
+                ),
+            );
+        }
         if (!has_lines and !has_line and !has_last) {
             return eval.throw_at_caller(
                 ev,

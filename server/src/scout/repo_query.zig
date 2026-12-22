@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const assert = std.debug.assert;
+const def_kind = @import("def_kind.zig");
 const universal = @import("../syntax/universal.zig");
 const ast_query = @import("../syntax/ast_query.zig");
 const ts = @import("../syntax/ts.zig");
@@ -3322,7 +3323,8 @@ const StreamDistinct = struct {
                     }
                 },
                 .count_if => {
-                    if (eval_count_if_cell(row_cell(row, sp.field), sp.count_if_pred)) {
+                    const cell = row_cell(row, sp.field);
+                    if (eval_count_if_field(sp.field, cell, sp.count_if_pred)) {
                         b.counts[si] += 1;
                     }
                 },
@@ -3416,7 +3418,8 @@ const StreamDistinct = struct {
                     }
                 },
                 .count_if => {
-                    if (eval_count_if_cell(vals[self.agg_slots[si].?], sp.count_if_pred)) {
+                    const cell = vals[self.agg_slots[si].?];
+                    if (eval_count_if_field(sp.field, cell, sp.count_if_pred)) {
                         b.counts[si] += 1;
                     }
                 },
@@ -6526,6 +6529,15 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
     }
 }
 
+/// `eval_count_if_cell` of the column `field`; `kind` accepts the short kind names.
+fn eval_count_if_field(field: []const u8, c: CellValue, pred: CountIfPred) bool {
+    if (c == .string and std.mem.eql(u8, field, "kind")) switch (pred) {
+        .eq_str => |want| return def_kind.is_kind_of(c.string, want),
+        .ne_str => |want| return !def_kind.is_kind_of(c.string, want),
+        else => {},
+    };
+    return eval_count_if_cell(c, pred);
+}
 pub fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
     const truthy = switch (c) {
         .null => false,
@@ -7918,7 +7930,7 @@ fn default_columns(entity: RepoEntity) []const []const u8 {
     };
 }
 
-const split_callee_parts = universal.split_callee_parts;
+pub const split_callee_parts = universal.split_callee_parts;
 
 pub fn is_test_path(path: []const u8) bool {
     const base = file_basename(path);
@@ -7966,7 +7978,7 @@ pub fn is_external_callee(resolved: []const u8) bool {
     return false;
 }
 
-fn extract_resolved_path(resolved: []const u8) []const u8 {
+pub fn extract_resolved_path(resolved: []const u8) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, resolved, '/') orelse return "";
     if (std.mem.findScalarPos(u8, resolved, slash, '.')) |dot| {
         return resolved[0..dot];
@@ -7984,6 +7996,19 @@ pub fn file_dir(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     if (trimmed.len == 0) return "";
     return std.fs.path.dirname(trimmed) orelse "";
+}
+
+/// Whether a modifier of a declaration text makes it public: `pub(crate) fn`, `static public int`.
+/// The modifiers end at the first word that opens a list, a body or a value.
+pub fn is_public_text(text: []const u8) bool {
+    const Modifier = enum { @"pub", public, @"export" };
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        const end = std.mem.findAny(u8, word, "({[=:<") orelse word.len;
+        if (std.meta.stringToEnum(Modifier, word[0..end]) != null) return true;
+        if (end < word.len and word[0] != '@') return false;
+    }
+    return false;
 }
 
 fn row_cell(row: Row, key: []const u8) CellValue {
@@ -8010,18 +8035,10 @@ fn row_cell(row: Row, key: []const u8) CellValue {
     }
     if (std.mem.eql(u8, key, "pub")) {
         if (row.get("signature")) |sv| if (sv == .string) {
-            const tr = std.mem.trimStart(u8, sv.string, " \t");
-            const is_p = std.mem.startsWith(u8, tr, "pub ") or
-                std.mem.startsWith(u8, tr, "export ") or
-                std.mem.startsWith(u8, tr, "public ");
-            return .{ .boolean = is_p };
+            return .{ .boolean = is_public_text(sv.string) };
         };
         if (row.get("text")) |tv| if (tv == .string) {
-            const tr = std.mem.trimStart(u8, tv.string, " \t");
-            const is_p = std.mem.startsWith(u8, tr, "pub ") or
-                std.mem.startsWith(u8, tr, "export ") or
-                std.mem.startsWith(u8, tr, "public ");
-            return .{ .boolean = is_p };
+            return .{ .boolean = is_public_text(tv.string) };
         };
         return .{ .boolean = false };
     }

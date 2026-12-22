@@ -88,6 +88,8 @@ pub const ReplacePlan = struct {
     expect: ?u32 = null,
     max_files: ?u32 = null,
     dry: bool = false,
+    /// The target is one file that the call names, not a list, a glob or a query.
+    one_path: bool = false,
 };
 
 pub const StepsPlan = struct {
@@ -1041,6 +1043,10 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .expect = expect,
                 .max_files = max_files,
                 .dry = dry,
+                .one_path = if (get(o, "path")) |p|
+                    p == .string and std.mem.findAny(u8, p.string, "*?{[") == null
+                else
+                    false,
             } } };
         },
         .steps => {
@@ -1769,6 +1775,18 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         );
         try w.append(arena, '\n');
         try w.appendSlice(arena, std.mem.trimEnd(u8, miss_ctx, "\n"));
+        const done = plan.repl.len > 0 and
+            std.mem.find(u8, first_disk_content, plan.repl) != null;
+        if (plan.one_path and !done) return .{ .result = .{
+            .ok = false,
+            .mode = .replace,
+            .text = try arena.print(
+                "Error: edit{{}}: find= has no match in the file. No file was written.\n{s}\n" ++
+                    "Next step: edit by position with the N#tag lines of a read{{}}, or pass " ++
+                    "expect=0 if no match is a valid result.",
+                .{w.items},
+            ),
+        } };
     }
     const changed_paths = try arena.alloc([]const u8, changed.items.len);
     for (changed.items, changed_paths) |f, *out_path| out_path.* = f.path;
@@ -2465,15 +2483,27 @@ test "unified_edit: replace and steps surface edit_match near-match diagnostics 
     try testing.expect(std.mem.find(u8, rep_res.text, "const total = a + b;") != null);
     try testing.expect(std.mem.find(u8, rep_res.text, "10") != null);
 
-    // Single-file replace miss without expect still attaches edit_match diagnostics.
+    // A miss in one named file is a failure also without expect.
     const rep_miss_json =
         "{\"path\":\"src/calc.zig\",\"find\":\"        const total = a + b;\"," ++
         "\"with\":\"    const sum = a + b;\"}";
     const rep_miss_args = try std.json.parseFromSliceLeaky(JsonValue, arena, rep_miss_json, .{});
     const rep_miss = try edit_structured(arena, f, rep_miss_args);
-    try testing.expect(rep_miss.ok);
+    try testing.expect(!rep_miss.ok);
     try testing.expectEqual(@as(u32, 0), rep_miss.edits_applied);
     try testing.expect(std.mem.find(u8, rep_miss.text, "old not found in src/calc.zig") != null);
+    // The new text is in the file already: the edit was made before, so a repeat is no failure.
+    const again_json =
+        "{\"path\":\"src/calc.zig\",\"find\":\"const sum = a + b;\"," ++
+        "\"with\":\"const total = a + b;\"}";
+    const again_args = try std.json.parseFromSliceLeaky(JsonValue, arena, again_json, .{});
+    const again = try edit_structured(arena, f, again_args);
+    try testing.expect(again.ok);
+    // A list of paths is a search: no hit is a valid answer.
+    const list_json =
+        "{\"paths\":[\"src/calc.zig\"],\"find\":\"no_such_text\",\"with\":\"other\"}";
+    const list_args = try std.json.parseFromSliceLeaky(JsonValue, arena, list_json, .{});
+    try testing.expect((try edit_structured(arena, f, list_args)).ok);
 
     // Expect failure on single-file steps surfaces edit_match near-match diagnostics.
     const step_json =

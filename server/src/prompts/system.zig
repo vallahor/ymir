@@ -96,7 +96,7 @@ pub const NOTE_PREFIX =
     "file they cover. " ++
     "Keep replying in the user's language recorded in the summary or recent turns. " ++
     "Pre-fold line numbers and #tags are stale: re-read the target range with read{} or " ++
-    "grep{} before calling edit{}. " ++
+    "grep{} before calling edit{}. Only the N#tag lines of a [current text] block are current. " ++
     "Continue the current task.\n\n";
 
 /// User prompt instructing the summarizer how to structure a compaction handoff note.

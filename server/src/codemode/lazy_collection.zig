@@ -27,6 +27,7 @@ const helpers = @import("helpers.zig");
 const data_helpers = @import("data_helpers.zig");
 const unified_grep = @import("unified_grep.zig");
 const model_text = @import("../harness/model_text.zig");
+const repo_query = @import("../scout/repo_query.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -1224,6 +1225,7 @@ pub const Store = struct {
         if (decoded.kind == .table) {
             try helpers.rows_without_null(ev, decoded.u.t);
             try ensure_tabular_fields(ev, decoded.u.t);
+            try add_derived_columns(ev, decoded.u.t);
             if (target.adapt == .raw_source or target.source.symbols_body or target.source.symbols_context > 0) {
                 try cbs.enrich(
                     ev,
@@ -2739,6 +2741,73 @@ fn ensure_tabular_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
     if (value.raw_get_str(&ev.o, tbl, "more").kind == .nil) {
         try value.raw_set_str(&ev.o, ev.arena, tbl, "more", value.bool_value(false));
     }
+}
+/// Columns that a filter computes and that a default row does not print.
+const DerivedColumn = enum {
+    in_test,
+    dir,
+    name,
+    @"pub",
+    leaf,
+    receiver,
+    is_external,
+    resolved_path,
+};
+
+/// Lets a callback read the derived columns of the rows in `tbl`: `r.pub` has the value that
+/// `:where{pub=...}` compares. The rows print as before, because no key is added to them.
+fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
+    const rows = value.raw_get_str(&ev.o, tbl, "rows");
+    if (rows.kind != .table) return;
+    const count = value.raw_len(&ev.o, rows.u.t);
+    if (count == 0) return;
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const index = try lib.builtin(ev, "__index", derived_index);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const row = value.raw_get(&ev.o, rows.u.t, value.int_value(i));
+        if (row.kind != .table) continue;
+        if (value.raw_get_str(&ev.o, row.u.t, "path").kind != .string) continue;
+        ev.o.tables.items(.mt)[@backingInt(row.u.t)] = mt;
+    }
+}
+
+fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const row = lib.arg(args, 0);
+    const key = lib.arg(args, 1);
+    if (row.kind != .table or key.kind != .string) return lib.ret1(ev, NIL);
+    const column = std.meta.stringToEnum(DerivedColumn, value.as_str(&ev.o, key)) orelse
+        return lib.ret1(ev, NIL);
+    // Only a files{} row has `ext`; the name of another row is not the name of its file.
+    if (column == .name and value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil)
+        return lib.ret1(ev, NIL);
+    const source = value.raw_get_str(&ev.o, row.u.t, switch (column) {
+        .in_test, .dir, .name => "path",
+        .@"pub" => "signature",
+        .leaf, .receiver => "callee",
+        .is_external, .resolved_path => "resolved_callee",
+    });
+    if (source.kind != .string) return lib.ret1(ev, NIL);
+    const text = value.as_str(&ev.o, source);
+    return lib.ret1(ev, switch (column) {
+        .in_test => value.bool_value(repo_query.is_test_path(text)),
+        .@"pub" => value.bool_value(repo_query.is_public_text(text)),
+        .is_external => value.bool_value(repo_query.is_external_callee(text)),
+        .resolved_path => try value.str_copy(
+            &ev.o,
+            ev.arena,
+            repo_query.extract_resolved_path(text),
+        ),
+        .dir => try value.str_copy(&ev.o, ev.arena, repo_query.file_dir(text)),
+        .name => try value.str_copy(&ev.o, ev.arena, std.fs.path.basename(text)),
+        .leaf => try value.str_copy(&ev.o, ev.arena, repo_query.split_callee_parts(text).leaf),
+        .receiver => try value.str_copy(
+            &ev.o,
+            ev.arena,
+            repo_query.split_callee_parts(text).receiver,
+        ),
+    });
 }
 
 fn rows_of(ev: *const Eval, decoded: Value) ?TableId {

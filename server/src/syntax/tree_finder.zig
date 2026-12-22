@@ -505,6 +505,60 @@ fn defs_from_tree_impl(
     return try nest(arena, items, data);
 }
 
+test "syntax finder: a declaration has the kind of the type or function that it holds" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const source_finder = finder_state.finder();
+    const Want = struct { []const u8, DefKind };
+    const cases = [_]struct { path: []const u8, data: []const u8, want: []const Want }{
+        .{
+            .path = "a.js",
+            .data = "const f = () => 1;\nconst g = function () {};\nconst C = class {};\n" ++
+                "const o = { a: 1 };\nconst n = f(2);\nfunction h() {}\n",
+            .want = &.{
+                .{ "f", .function }, .{ "g", .function }, .{ "C", .class },
+                .{ "o", .variable }, .{ "n", .variable }, .{ "h", .function },
+            },
+        },
+        .{
+            .path = "a.ts",
+            .data = "const f: () => number = () => 1;\nconst n: number = 2;\nenum E { A }\n",
+            .want = &.{ .{ "f", .function }, .{ "n", .variable }, .{ "E", .@"enum" } },
+        },
+        .{
+            .path = "a.rs",
+            .data = "struct P { x: i32 }\nconst Q: P = P { x: 1 };\nconst N: i32 = 3;\n",
+            .want = &.{ .{ "P", .@"struct" }, .{ "Q", .constant }, .{ "N", .constant } },
+        },
+        .{
+            .path = "a.zig",
+            .data = "const S = struct {};\nconst E = enum { a };\nconst U = union { a: u8 };\n" ++
+                "const s = S{};\nconst n = 1;\nconst i = @import(\"x\");\n",
+            .want = &.{
+                .{ "S", .@"struct" }, .{ "E", .@"enum" },  .{ "U", .@"union" },
+                .{ "s", .variable },  .{ "n", .variable }, .{ "i", .variable },
+            },
+        },
+    };
+    for (cases) |case| {
+        const defs = (try source_finder.defs(arena, case.path, case.data)) orelse
+            return error.NoDefs;
+        for (case.want) |want| {
+            const got = for (defs) |def| {
+                if (std.mem.eql(u8, def.name, want[0])) break def;
+            } else {
+                std.debug.print("{s}: no definition {s}\n", .{ case.path, want[0] });
+                return error.NoDefinition;
+            };
+            errdefer std.debug.print("{s}: {s} is {t}\n", .{ case.path, got.name, got.kind });
+            try testing.expectEqual(want[1], got.kind);
+        }
+    }
+}
 test "syntax finder: definitions from a given tree match a fresh parse" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -945,6 +999,9 @@ const Item = struct {
     /// The first row of the comments right above the item; `first_row` when none.
     doc_row: u32,
     kind: DefKind,
+    /// The kind of the value that a constant or a variable holds; else `kind`. The nesting reads
+    /// `kind`, so it does not change which items the outline keeps.
+    held: DefKind,
     signature: []const u8 = "",
     label: []const u8 = "",
 
@@ -1097,6 +1154,7 @@ fn item_of(
         .last_row = last_row,
         .doc_row = doc_row(node),
         .kind = kind,
+        .held = try held_kind(arena, kinds, own, kind),
         .signature = if (source) |data| try item_signature(arena, data, declaration, name_end) else "",
         .label = if (source) |data| try item_label(arena, data, pieces.items) else "",
     };
@@ -1351,6 +1409,41 @@ fn kind_of(
     return kind;
 }
 
+/// The kind of what a constant or a variable holds, for every grammar: a type or a function
+/// that the value node defines (`const Point = struct {...}`, `const f = () => {}`), else `kind`.
+/// The value is the field that names it, else the last child. A value that only uses a type (a
+/// call, a literal, an initializer) defines nothing.
+fn held_kind(
+    arena: Allocator,
+    kinds: *KindMemo,
+    declaration: ts.Node,
+    kind: DefKind,
+) Allocator.Error!DefKind {
+    if (kind != .constant and kind != .variable) return kind;
+    if (std.mem.find(u8, ts.kind(declaration), "field") != null) return kind;
+    const held = for ([_][]const u8{ "value", "right" }) |field| {
+        const child = ts.ts_node_child_by_field_name(declaration, field.ptr, @intCast(field.len));
+        if (!ts.ts_node_is_null(child)) break child;
+    } else last: {
+        const count = ts.ts_node_named_child_count(declaration);
+        if (count < 2) return kind;
+        break :last ts.ts_node_named_child(declaration, count - 1);
+    };
+    const node_type = ts.kind(held);
+    for ([_][]const u8{ "call", "literal", "initializer", "type", "signature", "builtin_" }) |use| {
+        if (std.mem.find(u8, node_type, use) != null) return kind;
+    }
+    const held_is = try kinds.of(arena, held);
+    return switch (held_is) {
+        .function => held_is,
+        .@"struct", .@"enum", .@"union", .class, .interface => if (std.mem.eql(
+            u8,
+            node_type,
+            "object",
+        ) or std.mem.find(u8, node_type, "expression") != null) kind else held_is,
+        else => kind,
+    };
+}
 /// The kind of each node type met in one outline, so a type's name is classified once, not
 /// once per item. The key is the address of the type's name: tree-sitter returns the same
 /// static string for every node of a type.
@@ -1411,7 +1504,7 @@ fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error
             .name = name,
             .depth = depth,
             .parent = if (parent) |p| p.name else "",
-            .kind = kind,
+            .kind = if (item.held != item.kind) item.held else kind,
             .first = item.first_row + 1,
             .last = item.last_row + 1,
             .doc = item.first_row - @min(item.doc_row, item.first_row),

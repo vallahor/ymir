@@ -1887,8 +1887,8 @@ test "codemode: the call limit stops the run, names it, where it stopped and the
                 "calls, with 0 KiB of results not taken; split the work into more " ++
                 "runs)\nstopped at call 3 (read c): 2 calls ran, 2 of them read; the text above " ++
                 "is kept. Continue in a new run with the rest: a loop with one read per item " ++
-                "did 2 items, so skip them (for i, x in ipairs(list) do if i > 2 then ... end " ++
-                "end)\nhint: a script has a tool call limit: ",
+                "did 2 items, so skip them: list:offset(2):map(function(x) ... end)\n" ++
+                "hint: a script has a tool call limit: ",
         ),
     );
     try testing.expect(
@@ -4409,7 +4409,7 @@ test "codemode resume: the report of a kept run names the statements not run by 
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
     try expect_has(
         r.result.text,
-        "run r1 is gone (its resume ran to the end); send the whole script again",
+        "run r1 is gone (its resume ran to the end); edits that ran stay applied: send only the statements that did not run",
     );
 }
 
@@ -4458,7 +4458,7 @@ test "codemode resume: a script that only reads keeps the run; one with effects 
     try expect_has(
         r.result.text,
         "run r1 is gone (a later codemode call with effects dropped it); " ++
-            "send the whole script again",
+            "edits that ran stay applied: send only the statements that did not run",
     );
     // A tool named at run time: the write call drops it.
     try go_kept(&r, &slot, STOP_SCRIPT);
@@ -4682,8 +4682,8 @@ test "codemode resume: the refusals run nothing and name why" {
     defer slot.deinit();
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[x()]]}");
     try testing.expectEqualStrings(
-        "[script error]\nrun r1 is gone (no run is kept); send the whole script " ++
-            "again",
+        "[script error]\nrun r1 is gone (no run is kept); edits that ran stay applied: send " ++
+            "only the statements that did not run",
         r.result.text,
     );
     try go_kept(&r, &slot, KEPT_SCRIPT);
@@ -4713,8 +4713,8 @@ test "codemode resume: the refusals run nothing and name why" {
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
     try expect_has(
         r.result.text,
-        "run r1 is gone (a later codemode call with effects dropped it); send the whole " ++
-            "script again",
+        "run r1 is gone (a later codemode call with effects dropped it); edits that ran stay " ++
+            "applied: send only the statements that did not run",
     );
 }
 
@@ -17393,4 +17393,106 @@ test "codemode edit: tag mismatch red-team regressions refuse without silent wri
     try expect_has(r3.text, "tag mismatch");
     const after3 = try tree.tmp.dir.readFileAlloc(io, "rt_ws_dup.zig", arena, .limited(4096));
     try testing.expectEqualStrings(ws_dup_disk, after3);
+}
+test "codemode edit: a list read records its lines; edits={} with find= names both forms" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const four = "one\ntwo\nthree\nfour\n";
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "l1.txt", .data = four });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "l2.txt", .data = four });
+
+    // Line 3 is line 3 of the read: the edit of line 1 moved it to line 4.
+    const moved = try tree.run(
+        \\local r = read{path={"l1.txt", "l2.txt"}}
+        \\edit{path="l1.txt", line=1, replace="ONE\nONE2"}
+        \\edit{path="l1.txt", line=3, replace="THREE"}
+        \\return read{path="l1.txt"}.content
+    );
+    errdefer std.debug.print("moved: {s}\n", .{moved.text});
+    try testing.expect(!moved.is_error);
+    try expect_has(moved.text, "ONE\nONE2\ntwo\nTHREE\nfour");
+    try testing.expect(std.mem.find(u8, moved.text, "not previously read") == null);
+
+    const item = try tree.run(
+        \\edit{path="l2.txt", edits={{find="two", with="2"}}}
+    );
+    errdefer std.debug.print("item: {s}\n", .{item.text});
+    try testing.expect(item.is_error);
+    try expect_has(item.text, "steps={{find=..., with=...}}");
+
+    const second = try tree.run(
+        \\edit("l2.txt", {line=1, replace="x"})
+    );
+    errdefer std.debug.print("second: {s}\n", .{second.text});
+    try testing.expect(second.is_error);
+    try expect_has(second.text, "takes one table; line= is in a second argument");
+
+    const kept = try tree.tmp.dir.readFileAlloc(io, "l2.txt", testing.allocator, .limited(64));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings(four, kept);
+}
+
+test "codemode collections: a callback reads the derived columns; a missing path is a note" {
+    const Coord = struct {
+        const ROWS =
+            \\{"rows":[{"path":"src/a_test.zig","ext":"zig","kind":"function","signature":"pub fn a() void"},
+            \\{"path":"src/b.zig","ext":"zig","kind":"function","signature":"fn b() void"}],
+            \\"count":2,"total":2,"more":false}
+        ;
+        fn call(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            // A scan of a path that does not exist reads nothing and is partial.
+            if (std.mem.find(u8, args_json, "src/nope") != null) return .{
+                .text = "summary: files (0 rows)\n",
+                .details_json =
+                \\{"rows":[],"count":0,"total":0,"more":false,"partial":true}
+                ,
+            };
+            return .{ .text = "summary: symbols (2 rows)\n", .details_json = ROWS };
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var context: u8 = 0;
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.io = testing.io;
+    o.root = root;
+    o.coordination = .{ .context = &context, .call = Coord.call };
+    try r.go(
+        \\local xs = symbols{path="src"}
+        \\local pub = function(r) return r.pub end
+        \\local n = xs:where(pub):count()
+        \\local e = xs:extend{x=1}:where(pub):count()
+        \\local d = xs:map(function(r) return r.dir .. "|" .. r.name end):join(",")
+        \\local keys = 0
+        \\for _ in pairs(xs.rows[1]) do keys = keys + 1 end
+        \\local fns = xs:where{kind="fn"}:count() + xs:where{kind={one_of={"fn", "test"}}}:count()
+        \\local ci = xs:agg(nil, {n="count_if(kind=='fn')"})[1].n
+        \\return n .. " " .. e .. " " .. d .. " " .. keys .. " " .. fns .. " " .. ci
+    , o);
+    errdefer std.debug.print("rows: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    // The derived columns are not keys of the row.
+    try expect_has(r.result.text, "1 1 src|a_test.zig,src|b.zig 4 4 2");
+    try testing.expect(std.mem.find(u8, r.result.text, "path not found") == null);
+
+    try r.go(
+        \\return files{path="src/nope"}:where(function(r) return r.ext == "c" end):count()
+    , o);
+    errdefer std.debug.print("missing: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "note: path not found: src/nope");
 }

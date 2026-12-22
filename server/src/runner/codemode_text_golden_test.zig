@@ -532,7 +532,8 @@ test "codemode check: eight units overlap and the report follows input order" {
         try tree.put(arena, file, .{ .string = "" });
         try code.print(arena, "\"{s}\",", .{file});
     }
-    try code.appendSlice(arena, "}}; text(c.ok); for _, item in ipairs(c.items) do text(item.message) end");
+    try code.appendSlice(arena, "}}; text(c.ok); " ++
+        "c.items:map(function(item) text(item.message) end)");
     const got = try run_case(arena, tree, code.items, "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
     const end = std.mem.find(u8, got.text, "\n[outcome]") orelse

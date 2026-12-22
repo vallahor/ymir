@@ -7996,8 +7996,7 @@ test "reference contract: two folds keep one codemode digest" {
 const REGIONS_SOURCE = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\n" ++
     "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n" ++
     "\nkeep :: proc() {}\n";
-const REGIONS_HEAD = "[current text] the code you were editing, as the files are now at this " ++
-    "fold (newer than your earlier reads; copy old from here, not from memory):";
+const REGIONS_HEAD = @import("fold_regions.zig").HEAD;
 const REGIONS_END = "[end of current text]";
 const FOLD_PADDING = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 const FOLD_PAD = FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING ++
@@ -8214,7 +8213,7 @@ test "fold regions reference: a second note replaces the previous regions" {
     try testing.expect(first == .changed);
     try testing.expectEqual(1, native.folds);
     try expect_fold_suffix(first.changed.summary, REGIONS_HEAD ++
-        "\n== src/a.odin lines 12-12:\nkeep :: proc() {}\n" ++ REGIONS_END);
+        "\n== src/a.odin lines 12-12:\n12#f9\tkeep :: proc() {}\n" ++ REGIONS_END);
 
     try dir.writeFile(io, .{ .sub_path = source, .data = "package a\n\nkeep :: proc() {\n" ++
         "\tx := 1\n}\n" });
@@ -8231,7 +8230,8 @@ test "fold regions reference: a second note replaces the previous regions" {
     try testing.expect(std.mem.find(u8, note, "model summary: no block") != null);
     try testing.expect(std.mem.find(u8, note, "bogus") == null);
     try expect_fold_suffix(note, REGIONS_HEAD ++
-        "\n== src/a.odin lines 3-5:\nkeep :: proc() {\n\tx := 1\n}\n" ++ REGIONS_END);
+        "\n== src/a.odin lines 3-5:\n3#e3\tkeep :: proc() {\n4#56\t\tx := 1\n5#14\t}\n" ++
+        REGIONS_END);
     try receiver.finish();
     const captures = receiver.server.bodies.items;
     try testing.expectEqual(replies.len, captures.len);

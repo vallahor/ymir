@@ -221,19 +221,111 @@ const REPLAY_TASKS = [_]ReplayTask{
     },
 };
 
+/// Files of the edit suite, read from one commit so that a run compares with an older one.
+const EDIT_COMMIT = "fee015356a0e727347e1455ab388c73d8430dec6";
+const EDIT_FILES = [_][]const u8{ "paths.zig", "project.zig", "lifeline.zig", "shell_words.zig" };
+
+const EditCheck = struct { file: []const u8, has: []const u8 = "", lacks: []const u8 = "" };
+
+/// An edit task: which edit form does the model choose, and does the change land?
+const EditTask = struct { id: []const u8, prompt: []const u8, checks: []const EditCheck };
+
+const EDIT_TASKS = [_]EditTask{
+    .{
+        .id = "edit-imports",
+        .prompt =
+        \\In src/paths.zig, src/project.zig and src/lifeline.zig, the import of `builtin` must come
+        \\from the new module `platform_info.zig` (it is made later): bind that import to
+        \\`platform_info`, then an empty line, then `const builtin = platform_info.builtin;`.
+        \\Change nothing else. `zig ast-check FILE` checks a file.
+        ,
+        .checks = &.{
+            .{ .file = "paths.zig", .has = "const builtin = platform_info.builtin;" },
+            .{ .file = "project.zig", .has = "const builtin = platform_info.builtin;" },
+            .{ .file = "lifeline.zig", .has = "const builtin = platform_info.builtin;" },
+            .{ .file = "paths.zig", .lacks = "const builtin = @import" },
+        },
+    },
+    .{
+        .id = "edit-spots",
+        .prompt =
+        \\In src/paths.zig: (1) `is_inside` returns false at once when `folder` is empty; (2)
+        \\`find_program` returns null at once when `path_env` is empty and `program` has no
+        \\separator; (3) raise PATH_DIRS_MAX to 512; (4) give `is_file` a one-line doc comment.
+        \\Change nothing else. `zig ast-check FILE` checks a file.
+        ,
+        .checks = &.{
+            .{ .file = "paths.zig", .has = "const PATH_DIRS_MAX: u32 = 512;" },
+            .{ .file = "paths.zig", .has = "path_env.len == 0" },
+            .{ .file = "paths.zig", .has = "folder.len == 0" },
+        },
+    },
+    .{
+        .id = "edit-pasted",
+        .prompt =
+        \\These functions are in src/paths.zig now:
+        \\
+        \\fn same_native_path(a: []const u8, b: []const u8) bool {
+        \\    return equal(.native, without_data_volume(a), without_data_volume(b));
+        \\}
+        \\
+        \\fn is_file(io: std.Io, path: []const u8) bool {
+        \\    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+        \\    return stat.kind == .file;
+        \\}
+        \\
+        \\Make `same_native_path` return true at once when `a` and `b` are byte-equal, and make
+        \\`is_file` return false at once for an empty path. Change nothing else.
+        ,
+        .checks = &.{
+            .{ .file = "paths.zig", .has = "std.mem.eql(u8, a, b)" },
+            .{ .file = "paths.zig", .has = "path.len == 0" },
+        },
+    },
+    .{
+        .id = "edit-extract",
+        .prompt =
+        \\In src/project.zig, `require_work_tree_or_folder` parses two Git answers with
+        \\`std.meta.stringToEnum`. Move the parse into a private function `parse_answer`, with the
+        \\enum `Answer` at file level, and call it for both answers. Keep the behavior.
+        \\`zig ast-check FILE` checks a file.
+        ,
+        .checks = &.{.{ .file = "project.zig", .has = "fn parse_answer(" }},
+    },
+    .{
+        .id = "edit-steps",
+        .prompt =
+        \\Do these steps in order, each in its own script call, all in src/shell_words.zig and
+        \\src/paths.zig: (1) in shell_words.zig, put a two-line comment above `OPERATORS` that says
+        \\what the table is and that longer operators come first; (2) there, add
+        \\`pub const OPERATORS_MAX = OPERATORS.len;` after the table; (3) there, rename the private
+        \\function `operator_at` to `find_operator` with its calls; (4) in paths.zig, rename
+        \\`share_trimmed_len` to `trimmed_share_len` with its calls; (5) in paths.zig, add the
+        \\assert `assert(folder.len <= PATH_BYTES_MAX);` as the first line of `is_inside`; (6) in
+        \\shell_words.zig, make the comment of step 1 one line.
+        ,
+        .checks = &.{
+            .{ .file = "shell_words.zig", .has = "pub const OPERATORS_MAX = OPERATORS.len;" },
+            .{ .file = "shell_words.zig", .has = "find_operator(", .lacks = "operator_at(" },
+            .{ .file = "paths.zig", .has = "trimmed_share_len(", .lacks = " share_trimmed_len(" },
+            .{ .file = "paths.zig", .has = "assert(folder.len <= PATH_BYTES_MAX);" },
+        },
+    },
+};
+
 const USAGE =
     \\usage: zig build codemode_eval -- [OPTIONS]
     \\  --list                     List all stored suites and tasks
     \\  --prompt-stats             Print exact byte & token estimates of built codemode prompts
     \\  --dump-prompt PATH         Write main (+check+tests) codemode description to PATH
-    \\  --suite NAME               Run suite: probe | ymir | natural | replay | all
+    \\  --suite NAME               Run suite: probe | ymir | natural | replay | edit | all
     \\  --task ID                  Run a single task ID
     \\  --dir PATH                 Override target directory for selected tasks (default: .)
     \\  --model SPEC               Model spec (default: claude-subscription/claude-sonnet-5-5)
-    \\  --thinking LEVEL           Thinking effort: low|medium|high (default: low)
+    \\  --thinking LEVEL           Thinking effort: low|medium|high|xhigh (default: low)
     \\  --bin PATH                 Path to ymir-server binary (default: ./zig-out/bin/ymir-server)
     \\  --out DIR                  Output dir for logs (default: .ymir/local/runs/codemode-eval)
-    \\  --repeats N                Repeat each replay task N times (1..10, default: 1)
+    \\  --repeats N                Repeat each replay or edit task N times (1..10, default: 1)
     \\  --verify-graders           Verify replay grader tests fail on base commits (no LLM calls)
     \\
 ;
@@ -578,6 +670,150 @@ fn run_replay_suite(
     return .{ .ran = ran, .passed = passed };
 }
 
+const EditCounts = struct {
+    scripts: u32 = 0,
+    failed: u32 = 0,
+    /// Edits by position, and edits of one file by a text that the script repeats.
+    by_line: u32 = 0,
+    by_text: u32 = 0,
+    /// Bytes of the repeated text.
+    text_bytes: u64 = 0,
+};
+
+/// Counts the tool calls of a `--output-format stream-json` run.
+fn count_edit_calls(arena: std.mem.Allocator, raw: []const u8) EditCounts {
+    var counts: EditCounts = .{};
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "\"item.completed\"") == null) continue;
+        const event = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch continue;
+        const item = object_field(event, "data") orelse continue;
+        const call = object_field(item, "data") orelse continue;
+        const tool = text_field(call, "tool") orelse continue;
+        if (std.mem.eql(u8, tool, "codemode")) {
+            counts.scripts += 1;
+            if (std.mem.eql(u8, text_field(item, "status") orelse "", "failed")) counts.failed += 1;
+            if (object_field(call, "args")) |a| count_find_texts(&counts, text_field(a, "code") orelse "");
+        }
+        if (!std.mem.eql(u8, tool, "edit")) continue;
+        const call_args = object_field(call, "args") orelse continue;
+        if (call_args.object.contains("lines") or call_args.object.contains("line") or
+            call_args.object.contains("edits")) counts.by_line += 1;
+    }
+    return counts;
+}
+
+/// Most bytes of a `find` that names a token (a rename) and does not repeat a line.
+const FIND_TOKEN_BYTES_MAX = 40;
+
+/// Counts the `find=` values of a script that repeat a line of the file.
+fn count_find_texts(counts: *EditCounts, code: []const u8) void {
+    var rest = code;
+    while (std.mem.find(u8, rest, "find")) |at| {
+        rest = std.mem.trimStart(u8, rest[at + "find".len ..], " ");
+        if (rest.len == 0 or rest[0] != '=') continue;
+        rest = std.mem.trimStart(u8, rest[1..], " ");
+        if (rest.len < 2) return;
+        const text = switch (rest[0]) {
+            '"', '\'' => rest[1 .. std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return],
+            '[' => raw: {
+                const open = std.mem.findScalarPos(u8, rest, 1, '[') orelse return;
+                var closer_buf: [16]u8 = undefined;
+                const closer = std.fmt.bufPrint(&closer_buf, "]{s}]", .{rest[1..open]}) catch return;
+                break :raw rest[open + 1 .. std.mem.findPos(u8, rest, open, closer) orelse return];
+            },
+            else => continue,
+        };
+        rest = rest[text.len..];
+        if (text.len <= FIND_TOKEN_BYTES_MAX and
+            std.mem.findScalar(u8, text, '\n') == null) continue;
+        counts.by_text += 1;
+        counts.text_bytes += text.len;
+    }
+}
+
+fn object_field(value: std.json.Value, name: []const u8) ?std.json.Value {
+    if (value != .object) return null;
+    const field = value.object.get(name) orelse return null;
+    return if (field == .object) field else null;
+}
+
+fn text_field(value: std.json.Value, name: []const u8) ?[]const u8 {
+    if (value != .object) return null;
+    const field = value.object.get(name) orelse return null;
+    return if (field == .string) field.string else null;
+}
+
+fn run_edit_task(
+    arena: std.mem.Allocator,
+    io: Io,
+    out: *Io.Writer,
+    task: EditTask,
+    model: []const u8,
+    thinking: []const u8,
+    bin_path: []const u8,
+    out_dir: []const u8,
+    rep: u32,
+) !bool {
+    const dir = try std.fmt.allocPrint(arena, "{s}/fixtures/{s}-r{d}", .{ out_dir, task.id, rep });
+    Io.Dir.cwd().deleteTree(io, dir) catch |err| return err;
+    try Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(arena, "{s}/src", .{dir}));
+    for (EDIT_FILES) |name| {
+        const shown = try std.process.run(arena, io, .{ .argv = &.{
+            "git",                                                                                "show",
+            try std.fmt.allocPrint(arena, "{s}:server/src/platform/{s}", .{ EDIT_COMMIT, name }),
+        }, .stdout_limit = .limited(1 << 20) });
+        if (!exited_zero(shown.term)) return error.FixtureMissing;
+        const path = try std.fmt.allocPrint(arena, "{s}/src/{s}", .{ dir, name });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = shown.stdout });
+    }
+    // Its own repository, so that the project files around it do not reach the prompt.
+    const init_result = try std.process.run(arena, io, .{ .argv = &.{ "git", "init", "-q", dir } });
+    if (!exited_zero(init_result.term)) return error.FixtureMissing;
+
+    const t0 = Io.Timestamp.now(io, .awake);
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{
+            bin_path,  "-p",           task.prompt,       "--dir",       dir,
+            "--model", model,          "--mode",          "full",        "--thinking",
+            thinking,  "--no-session", "--output-format", "stream-json",
+        },
+        .stdout_limit = .limited(32 << 20),
+        .stderr_limit = .limited(512 << 10),
+    });
+    const wall_ms = t0.untilNow(io, .awake).toMilliseconds();
+    const log_path = try std.fmt.allocPrint(arena, "{s}/{s}-r{d}.jsonl", .{ out_dir, task.id, rep });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = log_path,
+        .data = if (res.stdout.len > 0) res.stdout else res.stderr,
+    });
+
+    var why: []const u8 = if (exited_zero(res.term)) "" else "run failed";
+    for (task.checks) |check| {
+        const path = try std.fmt.allocPrint(arena, "{s}/src/{s}", .{ dir, check.file });
+        const text = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+        if (std.mem.find(u8, text, check.has) == null) why = check.has;
+        if (check.lacks.len > 0 and std.mem.find(u8, text, check.lacks) != null) why = check.lacks;
+    }
+    for (EDIT_FILES) |name| {
+        const path = try std.fmt.allocPrint(arena, "{s}/src/{s}", .{ dir, name });
+        const checked = try std.process.run(arena, io, .{ .argv = &.{ "zig", "ast-check", path } });
+        if (!exited_zero(checked.term)) why = "ast-check";
+    }
+    const c = count_edit_calls(arena, res.stdout);
+    try out.print(
+        "EDIT {s} r{d} {s} {s} wall={d}ms scripts={d} failed={d} by_line={d} by_text={d} " ++
+            "text_bytes={d} {s}\n",
+        .{
+            task.id,   rep,          thinking, if (why.len == 0) "PASS" else "FAIL",
+            wall_ms,   c.scripts,    c.failed, c.by_line,
+            c.by_text, c.text_bytes, why,
+        },
+    );
+    try out.flush();
+    return why.len == 0;
+}
+
 fn is_replay_selected(suite_arg: ?[]const u8, task_arg: ?[]const u8) bool {
     if (task_arg) |tid| {
         for (REPLAY_TASKS) |rt| if (std.mem.eql(u8, rt.id, tid)) return true;
@@ -718,6 +954,29 @@ pub fn main(init: std.process.Init) !u8 {
         if (suite_arg != null and std.mem.eql(u8, suite_arg.?, "replay")) {
             try out.print("Summary: {d}/{d} passed, {d} skipped\n", .{ passed, ran, skipped });
             return if (passed == ran) 0 else 1;
+        }
+    }
+
+    for (EDIT_TASKS) |t| {
+        const wanted = if (task_arg) |tid|
+            std.mem.eql(u8, t.id, tid)
+        else
+            std.mem.eql(u8, suite_arg.?, "edit");
+        if (!wanted) continue;
+        for (1..repeats + 1) |rep| {
+            ran += 1;
+            const ok = try run_edit_task(
+                arena,
+                io,
+                out,
+                t,
+                model,
+                thinking,
+                bin_path,
+                out_dir,
+                @intCast(rep),
+            );
+            if (ok) passed += 1;
         }
     }
 
