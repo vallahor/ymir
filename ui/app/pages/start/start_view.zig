@@ -151,6 +151,8 @@ pub const WorktreePrompt = struct {
     start_phase: StartPhase = .idle,
     focus_next: bool = false,
     focus_draft: bool = false,
+    /// The prompt box had the focus in the last frame.
+    draft_focused: bool = false,
     base_picker_open: bool = false,
     list_state: LoadState = .idle,
     branches_state: LoadState = .idle,
@@ -621,8 +623,11 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             ctx.focus = draft_input.id;
             if (prompt.focus_draft) ctx.refresh(@src());
         }
-        // The keys go to the pane in `app.focus`: the draft is the prompt box of this page.
-        if (ctx.focus == draft_input.id) app.focus = .composer;
+        // The keys go to the pane in `app.focus`: the draft is the prompt box of this page. Only
+        // a new focus moves it, so that Tab and a press on another pane can leave the draft.
+        const draft_focused = ctx.focus == draft_input.id;
+        if (draft_focused and !prompt.draft_focused) app.focus = .composer;
+        prompt.draft_focused = draft_focused;
         prompt.draft_len = draft_buf.len;
         if (draft_input.submitted and prompt.draft().len > 0 and !start_busy) {
             if (!prompt.no_project and prompt.open and prompt.branch().len > 0) {

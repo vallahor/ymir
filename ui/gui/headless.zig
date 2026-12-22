@@ -1187,11 +1187,16 @@ fn decode(
                 .color = try rgb_of(args[2].text),
             } };
         },
-        .@"expect-color" => .{ .expect_color = .{
-            .target = try target_of(parser, argument(args, 0)),
-            .color = try rgb_of(argument(args, 1)),
-            .nth = try number_or(u16, args, 2, 1),
-        } },
+        .@"expect-color" => color: {
+            const target = try target_of(parser, argument(args, 0));
+            // An element has no one text color.
+            if (target == .role) return error.BadArgument;
+            break :color .{ .expect_color = .{
+                .target = target,
+                .color = try rgb_of(argument(args, 1)),
+                .nth = try number_or(u16, args, 2, 1),
+            } };
+        },
         .shot => shot: {
             if (args.len == 0) return error.BadArgument;
             var area: ?Rect = null;

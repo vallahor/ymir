@@ -24,3 +24,20 @@ click "=Delete" #2
 wait-gone "=3 KB"
 click "=Show"
 quit
+# The question keeps the keys: "/" does not reach the settings search behind it.
+click "=Delete"
+wait "Delete pasted texts?"
+key "/"
+type "model"
+settle
+expect "Delete pasted texts?"
+key escape
+wait-gone "Delete pasted texts?"
+# A question does not outlive the visit.
+click "=Delete"
+wait "Delete pasted texts?"
+key cmd+,
+settle
+key cmd+,
+settle
+expect-not "Delete pasted texts?"

@@ -693,7 +693,7 @@ pub const Window = struct {
         }
         const color_popup_open = window.schema_page == .appearance and
             themes.editor.open and themes.editor.open_role != null;
-        const popup_open = color_popup_open or ctx.menu_open();
+        const popup_open = color_popup_open or ctx.menu_open() or try titan.Dialog.is_covered(ctx);
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Levi compresses, to the exact pixel.
             var search_tree = elements.open(ctx);

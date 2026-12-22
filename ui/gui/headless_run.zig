@@ -2380,6 +2380,11 @@ const Runner = struct {
                 if (app.turn_running()) return .{};
                 return runner.log_prompt(body, false);
             },
+            .start_chat => {
+                const body = app.start_worktree.draft();
+                if (std.mem.trim(u8, body, " \t\r\n").len == 0) return .{};
+                return runner.log_prompt(body, false);
+            },
             .interrupt => {
                 if (app.current() == null) return .{};
                 const command: CommandType = if (app.command_running()) .abort_bash else .abort;
@@ -2451,7 +2456,6 @@ const Runner = struct {
             .create,
             .open_hub,
             .fork_session,
-            .start_chat,
             .start_worktree,
             .open_worktree,
             .held_continue,
@@ -2874,7 +2878,13 @@ const Runner = struct {
                 try runner.open_session(session, .existing);
             },
             .open_hub => {},
-            .create, .start_chat => try runner.new_session(),
+            .create => try runner.new_session(),
+            .start_chat => {
+                const body = try arena.dupe(u8, app.start_worktree.draft());
+                try runner.new_session();
+                app.start_worktree.clear_draft();
+                if (asked.command != null) if (app.current()) |cur| app.btw.mark_asked(cur, body);
+            },
             .submit => |mode| {
                 if (app.composer.editing != .none) {
                     const editing = app.composer.editing;

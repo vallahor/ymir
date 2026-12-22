@@ -273,6 +273,12 @@ pub const Toasts = struct {
         index: u32,
         now_ms: u64,
     ) void {
+        // One tree is kept for a layout undo: an older layout toast cannot take back its command.
+        if (undo_kind == .restore_layout) for (toasts.items(), 0..) |old, at| {
+            if (old.undo_kind != .restore_layout) continue;
+            toasts.remove(@intCast(at));
+            break;
+        };
         if (toasts.count == TOAST_MAX) toasts.remove(0);
         const shown = clip_utf8(text, TEXT_BYTES_MAX);
         var toast: Toast = .{
@@ -553,10 +559,11 @@ fn error_card(ctx: *Context, card: *const Card, height: *f32, button: []const u8
     const measure = ctx.measure.?;
     const label = measure.label(.{ .role = .ui }, button);
     const controls = metrics.text_width(label.width) + metrics.line;
-    const sides = 2 * (metrics.gap(.lg) + metrics.gap(.lg));
+    // Two card paddings (`ToastCard`), and the gaps before the button and the close.
+    const sides = 2 * (metrics.gap(.xl) + metrics.gap(.lg));
     const padding = 2 * metrics.gap(.md);
     const count_float: f32 = @floatFromInt(card.count);
-    const room = @max(0, metrics.size.height - card.lift_y - 2 * metrics.gap(.xl) -
+    const room = @max(0, metrics.size.height - card.lift_y - 2 * metrics.gap(.xxl) -
         (count_float - 1) * metrics.gap(.md));
     const rows = @floor((room / count_float - padding) / label.height);
     const limit: u8 = @intFromFloat(std.math.clamp(rows, 1, ERROR_LINES_MAX));
@@ -570,7 +577,7 @@ fn error_card(ctx: *Context, card: *const Card, height: *f32, button: []const u8
 /// Computes the bottom-edge Y for the toast stack so it clears the composer when the composer
 /// extends beneath the bottom-right corner (src/gui/app_toasts.odin:175).
 pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
-    const margin = ctx.metrics.gap(.xl);
+    const margin = ctx.metrics.gap(.xxl);
     const gap = ctx.metrics.gap(.md);
     const min_y = 8 * ctx.metrics.line;
     const base = ctx.metrics.size.height - margin;
@@ -591,14 +598,14 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     if (toasts.count == 0) return .none;
     const pixel = ctx.metrics.unit == .pixel;
     const toast_w = if (pixel) ToastCard.width(ctx) else 40;
-    const default_base = ctx.metrics.size.height - ctx.metrics.gap(.xl);
+    const default_base = ctx.metrics.size.height - ctx.metrics.gap(if (pixel) .xxl else .xl);
     const base_y = if (pixel) stack_base_y(ctx, toast_w) else default_base;
     const lift_y = if (pixel and base_y < default_base) default_base - base_y else 0;
     // The stack's padding is its space from the frame's edges.
     const stack = try ToastHost.new()
         .tag("toasts")
         .placement(.bottom_right)
-        .padding(if (pixel) .xl else .sm)
+        .padding(if (pixel) .xxl else .sm)
         .begin(ctx, @src());
     const held = stack.held;
     var index = toasts.count;

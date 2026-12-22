@@ -374,7 +374,8 @@ pub fn TestHarness(comptime App: type) type {
             return h.settle(app);
         }
 
-        /// Draws one frame and checks its layout. The report lives in `arena`.
+        /// Draws one frame and checks its layout. `allow` adds to `lint.ALLOW_DEFAULT`. The
+        /// report lives in `arena`.
         pub fn lint_frame(
             h: *Harness,
             app: *App,
@@ -382,7 +383,8 @@ pub fn TestHarness(comptime App: type) type {
             allow: []const lint.Allow,
         ) Error!lint.Report {
             const f = try h.frame(app);
-            return lint.check(arena, &f, h.ctx, .{ .allow = allow, .measure = .of(&h.sim) });
+            const all = try std.mem.concat(arena, lint.Allow, &.{ &lint.ALLOW_DEFAULT, allow });
+            return lint.check(arena, &f, h.ctx, .{ .allow = all, .measure = .of(&h.sim) });
         }
 
         /// The same scene at each size of `lint.SWEEP_SIZES`, with the lint on each; the size

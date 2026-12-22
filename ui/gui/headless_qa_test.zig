@@ -118,6 +118,7 @@ test "headless qa: a role target, the layout lint and the focus commands decode"
         "expect-focus Save",
         "expect-layout wide",
         "expect-value \"@button:Save\"",
+        "expect-color \"@button:Save\" #ffffff",
     }) |bad| {
         try T.expectError(error.BadArgument, headless.parse(T.allocator, T.io, bad, "", &diag));
     }

@@ -601,7 +601,7 @@ pub fn draw_inline_role(
                 if (base_role == .ui and span.bold) options.role = .bold;
                 if (color == .text or base_role != .ui) options.color = .accent;
                 options.mods = .{ .underline = true };
-                const image = start > 0 and bytes[start - 1] == '!';
+                const image = span.start >= 2 and bytes[span.start - 2] == '!';
                 const whole = span.start >= from and span_end <= to;
                 if (whole and ctx.metrics.unit == .pixel) if (parts.file_link(span)) |target| {
                     options.role = .ui;

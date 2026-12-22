@@ -603,6 +603,8 @@ pub const App = struct {
     dock_undo: dock_file.Tree = .default,
     /// The areas of the tree's nodes in the last frame: the drop targets of a dragged tab.
     dock_placed: frame_layout.Placed = .{},
+    /// A side had the room of the chat card in the last frame (a narrow window).
+    chat_covered: bool = false,
     /// The split ratio at the start of a dock divider drag.
     dock_grab_ratio: f32 = 0.5,
     /// The handle that drags each panel (a tab, or the sidebar's top edge), by its id.
@@ -4585,6 +4587,7 @@ pub const App = struct {
             ctx.refresh(@src());
         }
         app.dock_placed = placed;
+        app.settle_covered_chat(ctx);
         const chat = placed.item_rect(&app.dock, .chat, diff_view.Sizes.of(frame_metrics).strip);
         const cards_height = chat.height;
         const pixels = frame_metrics.unit == .pixel;
@@ -4845,7 +4848,11 @@ pub const App = struct {
                 ctx.focus = .none;
                 app.toggle_skills(ctx);
             },
-            .closed => app.skills.close(),
+            .closed => {
+                app.skills.close();
+                // As the model and Auto menus: the closed menu gives the keys to the prompt.
+                if (app.status.more.focused(ctx)) ctx.focus = .none;
+            },
             .subscription => app.open_subscription_settings(ctx),
             .profiler => app.open_profiler(ctx),
             .none => {},
@@ -7291,7 +7298,26 @@ pub const App = struct {
         if (open) return;
         app.overlay_pane = null;
         if (app.focus != before or before == .diff_view) return;
+        // Copy and Quote read a selection of the timeline while the timeline has the keys. A side
+        // that covers the chat keeps them.
+        if (before == .timeline and app.view.selection.anchor != null) return;
+        if (app.chat_covered) return;
         app.focus = .composer;
+        ctx.refresh(@src());
+    }
+
+    /// The keys go to what the user sees. A side that takes the room of the chat card also takes
+    /// its keys; an action that then gives the keys to the chat shows the chat again.
+    fn settle_covered_chat(app: *App, ctx: *Context) void {
+        const was_covered = app.chat_covered;
+        app.chat_covered = app.dock_placed.cards.center <= 0 and !app.panel_maxed;
+        if (!app.chat_covered) return;
+        if (app.focus != .composer and app.focus != .timeline) return;
+        if (was_covered) {
+            app.panels.toggle(if (app.panels.drawn(.right)) .right else .left);
+        } else {
+            app.focus = if (app.panels.drawn(.right)) .diff_view else .sidebar;
+        }
         ctx.refresh(@src());
     }
 

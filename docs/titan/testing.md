@@ -78,12 +78,12 @@ tag, name, rect and source line. In a test call `h.lint_frame(&app, arena, &.{})
 |---|---|
 | `outside` | a control or a text is out of its clip or the window, and no scroll brings it back |
 | `cut_text` | a text is cut at its side with no ellipsis |
-| `overlap` | the hit boxes of two sibling controls overlap |
+| `overlap` | the hit boxes of two sibling controls overlap; a control inside one that was declared before it is an action of that row |
 | `unnamed` | a control has no accessible name |
 | `small_target` | a hit box has a side below 24 logical px (WCAG 2.5.8) |
 
 - An accepted fault is an `Allow` entry with its rule, role, label and reason. `ALLOW_DEFAULT`
-  accepts only links, which are in a line of text.
+  accepts only links, which are in a line of text; the list of a call adds to it.
 - A scroll counts only when the context knows it (`record_scroll`). Use the scroll components of
   the kit, not your own wheel code.
 - Below an open modal the page is inert, so the lint does not check it. The text of a canvas names
@@ -100,7 +100,8 @@ tag, name, rect and source line. In a test call `h.lint_frame(&app, arena, &.{})
 ## Headless scripts
 
 A target `"@role:Name"` finds an element by its role and accessible name; `"@button:"` takes any
-name. It works in each command that takes a target.
+name. It works in each command that takes a target, but not in `expect-color`: an element has no
+one text color.
 
 | Command | What it does |
 |---|---|

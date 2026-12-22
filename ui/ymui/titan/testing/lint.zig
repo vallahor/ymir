@@ -323,7 +323,9 @@ const Lint = struct {
                     .role = data.role,
                     .style = data.type_style,
                 };
-                rect.width = @max(rect.width, measure.label(kind, line.raw).width);
+                // A wrapped line keeps the space at its break, which draws no ink.
+                const inked = std.mem.trimEnd(u8, line.raw, " \n");
+                rect.width = @max(rect.width, measure.label(kind, inked).width);
             }
             const clip = lint.clip_of(line.start, rect);
             const rule: Rule = if (clip.height > rect.height * LINE_CUT_MAX)

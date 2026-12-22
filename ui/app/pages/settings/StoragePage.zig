@@ -97,6 +97,8 @@ worktrees_buf: [WORKTREES_MAX]Worktree = undefined,
 worktrees_len: u8 = 0,
 /// The removal that waits for the user's answer.
 asked: ?Removal = null,
+/// The last frame that drew the page: a question does not outlive a visit.
+drawn_frame: u64 = 0,
 cleanup_buf: [WORKTREES_MAX][RUN_ID_BYTES_MAX]u8 = undefined,
 cleanup_lens: [WORKTREES_MAX]u8 = @splat(0),
 cleanup_len: u8 = 0,
@@ -153,6 +155,8 @@ fn queue_cleanup(page: *StoragePage, run_id: []const u8) void {
 /// reference: src/gui/app_storage.odin:105 (page_storage); EN strings of
 /// src/i18n/i18n.odin:2382-2390.
 pub fn draw(page: *StoragePage, ctx: *titan.Context) titan.context.Error!void {
+    if (page.drawn_frame +| 1 < ctx.frame_index) page.asked = null;
+    page.drawn_frame = ctx.frame_index;
     if (page.state == .idle) page.state = .requested;
     if (page.worktrees_state == .idle) page.worktrees_state = .requested;
     _ = try titan.label(
@@ -200,9 +204,13 @@ fn draw_question(page: *StoragePage, ctx: *titan.Context) titan.context.Error!vo
             break :blk .{
                 "Remove the finished worktrees?",
                 "Remove",
-                std.mem.print(&message_buf, "{d} worktrees, {s}. Their branches stay.", .{
+                std.mem.print(&message_buf, "{d} worktree{s}, {s}. {s} branch{s} stay{s}.", .{
                     done.count,
+                    if (done.count == 1) "" else "s",
                     size_text(&size_buf, done.bytes),
+                    if (done.count == 1) "Its" else "Their",
+                    if (done.count == 1) "" else "es",
+                    if (done.count == 1) "s" else "",
                 }) catch unreachable,
             };
         },
