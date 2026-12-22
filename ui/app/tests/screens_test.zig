@@ -3634,7 +3634,8 @@ test "app toasts: the card keeps text and the dismiss target inside both pixel s
         // The record compares with the colors of this theme; the default is Targino.
         app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
         app.toasts.observe_disk(15 << 30);
-        const note = "Only 15.0 GB left on the disk";
+        // The room beside the button is 168 px: 21 glyphs of the test font.
+        const note = "Only 15.0 GB left on…";
         try expect_toast_record(.{ .app = &app }, density, "toast_x", "center_card", note, 24);
         try testing.expectEqual(0, app.toasts.count);
         var gallery: titan.gallery.Gallery = .{};
