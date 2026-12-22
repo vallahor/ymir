@@ -44,7 +44,7 @@ click "line 20 of main"
 key cmd+f
 wait "Find in file"
 type "line 5"
-wait "1/11"
+wait "1 of 11"
 key esc
 wait-gone "Find in file"
 quit
