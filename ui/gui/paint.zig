@@ -111,6 +111,15 @@ fn input_baseline(y: f32, height: f32, density: f32, sized: font.Sized) i32 {
     return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
 }
 
+/// The nearest device row that puts the middle of the capitals on the middle of the drawn box.
+fn middle_baseline(slot: Rect, density: f32, sized: font.Sized) i32 {
+    if (sized.cap <= 0) return label_baseline(slot, density, sized);
+    const box = pixel_rect(slot, density);
+    const top: f32 = @floatFromInt(box.y);
+    const height: f32 = @floatFromInt(box.height);
+    return @intFromFloat(@round(top + (height + sized.cap) / 2));
+}
+
 /// Text uses its capital band, not the full line height or atlas padding. Return offsets
 /// from the supplied slot so layout can use the same snapped baseline as the paint pass.
 pub fn cap_ink(
@@ -1316,17 +1325,23 @@ pub fn Painter(comptime Backend: type) type {
                 .role = role,
                 .style = if (data) |item| item.type_style else .normal,
             }, p.scale.ui, p.scale.density);
-            const baseline = if (payload.ink_slot) |ink|
-                input_baseline(command.box.y + ink.offset_y, ink.height, p.scale.density, sized)
-            else
-                label_baseline(command.box, p.scale.density, sized);
+            const centered = if (payload.ink_slot) |ink| ink.center == .middle else false;
+            const baseline = if (payload.ink_slot) |ink| baseline: {
+                const y = command.box.y + ink.offset_y;
+                const slot: Rect = .{ .y = y, .height = ink.height };
+                break :baseline if (centered)
+                    middle_baseline(slot, p.scale.density, sized)
+                else
+                    input_baseline(y, ink.height, p.scale.density, sized);
+            } else label_baseline(command.box, p.scale.density, sized);
             // Glyphs past the clip's right edge do not show: the run stops there.
             const clip_right: i32 = if (p.depth > 0)
                 p.clips[p.depth - 1].x + p.clips[p.depth - 1].width
             else
                 std.math.maxInt(i32);
             const x = command.box.x * p.scale.density;
-            const left = std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX);
+            var left = std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX);
+            if (centered) left += p.ink_shift(sized, bytes, left, command.box);
             if (p.resources.placed_runs) |cache| {
                 if (cache.get_or_shape(fonts, sized, bytes)) |lookup| {
                     try p.paint_placed_slice(
@@ -1359,6 +1374,28 @@ pub fn Painter(comptime Backend: type) type {
             assert(glyphs.len <= GLYPH_BATCH_MAX);
             if (@hasDecl(Backend, "glyphs")) return (try p.sink()).glyphs(glyphs, color);
             for (glyphs) |item| try (try p.sink()).image(item.area, item.target, color);
+        }
+
+        /// The whole pixels that bring the ink of `bytes`, drawn from `left`, to the middle of
+        /// `box`: whole, so that the glyphs keep their subpixel phases.
+        fn ink_shift(p: *P, sized: font.Sized, bytes: []const u8, left: f32, box: Rect) f32 {
+            const fonts = p.resources.fonts;
+            const atlas = p.resources.atlas;
+            var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = bytes };
+            var first: f32 = std.math.inf(f32);
+            var last: f32 = -std.math.inf(f32);
+            while (run.next()) |placed| {
+                const pen = font.GlyphPen.at(left + placed.x);
+                const glyph_image = atlas.glyph_at(fonts, placed.glyph, sized.pixels, pen);
+                const entry = glyph_image.entry;
+                const start, const end = atlas.ink_span(entry.area) orelse continue;
+                const x: f32 = @floatFromInt(glyph_image.x + entry.offset_x);
+                first = @min(first, x + start);
+                last = @max(last, x + end);
+            }
+            if (first > last) return 0;
+            const middle = (box.x + box.width / 2) * p.scale.density;
+            return @round(middle - (first + last) / 2);
         }
 
         fn paint_placed_slice(
