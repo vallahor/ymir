@@ -20398,7 +20398,7 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     },
     .{
         .code = "text(db{from=\"runs\"}:where{plan={eq=7}}.text)",
-        .want = "Error: query: unknown operator 'eq' on 'plan'",
+        .want = "filter: unknown operator \"eq\"",
         .bad = true,
     },
     .{
@@ -21005,7 +21005,7 @@ const QUERY_REFERENCE_MAIN = [_]QueryReferenceCase{
     },
     .{
         .code = "local r=db{from=\"kv\"}; text(r.text)",
-        .want = "scope: your session tree\nkey\tvalue\nbus\tx",
+        .want = "scope: your session tree)\nshown: all\n[1]{key,value}:\n  bus,x",
     },
 };
 
@@ -22794,14 +22794,15 @@ test "ORCH-S1(d): subagent action=start accepts kind and effort like start" {
     });
     defer coordination.deinit();
 
-    // subagent schema effort enum must include "adaptive" to match EFFORT_ERROR.
+    // The schema offers no effort that the decoder below refuses.
     var subagent_schema: []const u8 = "";
     for (Coordinator.TOOLS) |tool| {
         if (std.meta.stringToEnum(Coordinator.Name, tool.name) == .subagent) {
             subagent_schema = tool.schema_json;
         }
     }
-    try testing.expect(std.mem.find(u8, subagent_schema, "\"adaptive\"") != null);
+    try testing.expect(subagent_schema.len > 0);
+    try testing.expect(std.mem.find(u8, subagent_schema, "\"adaptive\"") == null);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -28987,7 +28988,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     try testing.expectEqual(@as(?Guide.Kind, .route_loose), guide.last_route_kind);
     native_route.on_route_guide(guide.last_route_kind.?);
 
-    // 2. workflow_resolved across all 3 tiers (project_lua, user_lua, native).
+    // 2. workflow_resolved across all 3 tiers (project_lua, user_lua, bundled).
     const wf_proj = try coord.workflow_call(
         arena,
         "{\"action\":\"start\",\"name\":\"proj_wf\"}",
@@ -29004,7 +29005,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     );
     try testing.expect(!wf_nat.failed);
 
-    // 3. coord_refusal across done, deliver, workflow.start, subagent.status, agent.orchestrator.
+    // 3. coord_refusal across done, deliver, workflow.start and workflow.status.
     const ref_done = try Coordination.helper_call(
         &coord,
         arena,
@@ -29032,15 +29033,6 @@ test "runner coordination: telemetry events write and query via query{from=event
         &stop,
     );
     try testing.expect(ref_status.failed);
-    // Include "plan" so agent_call exercises obj.swapRemove("plan") before refusal logging.
-    const ref_orch = try Coordination.helper_call(
-        &coord,
-        arena,
-        .agent,
-        "{\"action\":\"orchestrator\",\"plan\":1}",
-        &stop,
-    );
-    try testing.expect(ref_orch.failed);
 
     // 4. autofill_applied via deliver{} inferring verb from an open inline stage.
     try testing.expect((try coord.open_inline_stage(arena, .investigate)) == null);
@@ -29072,7 +29064,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     try testing.expect(!q_wf.failed);
     try testing.expect(std.mem.find(u8, q_wf.details_json, "project_lua") != null);
     try testing.expect(std.mem.find(u8, q_wf.details_json, "user_lua") != null);
-    try testing.expect(std.mem.find(u8, q_wf.details_json, "native") != null);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "bundled") != null);
 
     const q_ref = try Coordination.helper_call(
         &coord,
@@ -29090,10 +29082,7 @@ test "runner coordination: telemetry events write and query via query{from=event
         std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"workflow.start\\\"") != null,
     );
     try testing.expect(
-        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"subagent.status\\\"") != null,
-    );
-    try testing.expect(
-        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"agent.orchestrator\\\"") != null,
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"workflow.status\\\"") != null,
     );
 
     const q_auto = try Coordination.helper_call(

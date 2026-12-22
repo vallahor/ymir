@@ -751,43 +751,17 @@ pub const ReadHistory = struct {
                 }
             }
             if (covered) {
-                var cur_first: u32 = first;
-                var cur_last: u32 = last;
-                var touched = false;
-                for (rec.edit_hunks.items) |h| {
-                    if (h.old_count == 0) {
-                        if (h.old_start <= cur_first) {
-                            cur_first += h.new_count;
-                            cur_last += h.new_count;
-                        } else if (h.old_start <= cur_last) {
-                            touched = true;
-                            break;
-                        }
-                    } else {
-                        const h_end = h.old_start + h.old_count - 1;
-                        if (h_end < cur_first) {
-                            const delta: i64 = @as(i64, h.new_count) - @as(i64, h.old_count);
-                            cur_first = @intCast(@as(i64, cur_first) + delta);
-                            cur_last = @intCast(@as(i64, cur_last) + delta);
-                        } else if (h.old_start <= cur_last) {
-                            touched = true;
-                            break;
-                        }
+                if (map_through_hunks(rec.edit_hunks.items, first, last)) |cur| {
+                    if (cur.last <= prefix or
+                        range_hashes_match(rec.edit_line_hashes.items, bytes, cur.first, cur.last))
+                    {
+                        if (cur.first == first and cur.last == last) return .{ .exact = cur };
+                        return .{ .mapped = .{
+                            .orig = .{ .first = first, .last = last },
+                            .mapped = cur,
+                        } };
                     }
-                }
-                if (touched) {
-                    if (matched) return .touched;
-                } else if (cur_last <= prefix or
-                    range_hashes_match(rec.edit_line_hashes.items, bytes, cur_first, cur_last))
-                {
-                    if (cur_first == first and cur_last == last) {
-                        return .{ .exact = .{ .first = cur_first, .last = cur_last } };
-                    }
-                    return .{ .mapped = .{
-                        .orig = .{ .first = first, .last = last },
-                        .mapped = .{ .first = cur_first, .last = cur_last },
-                    } };
-                }
+                } else if (matched) return .touched;
             } else if (matched) {
                 return .not_shown;
             }
@@ -837,6 +811,55 @@ pub const ReadHistory = struct {
         }
         return .changed;
     }
+    /// Where `edit_hunks` moved `first..last`; null when a hunk changed a line of the range.
+    fn map_through_hunks(hunks: []const LineHunk, first: u32, last: u32) ?LineRange {
+        var cur: LineRange = .{ .first = first, .last = last };
+        for (hunks) |h| {
+            const old_end = h.old_start + h.old_count;
+            const above = if (h.old_count == 0) h.old_start <= cur.first else old_end <= cur.first;
+            if (above) {
+                const delta: i64 = @as(i64, h.new_count) - @as(i64, h.old_count);
+                cur.first = @intCast(@as(i64, cur.first) + delta);
+                cur.last = @intCast(@as(i64, cur.last) + delta);
+            } else if (h.old_start <= cur.last) return null;
+        }
+        return cur;
+    }
+
+    /// Recovery for tags of the view before the session's own edits: only for lines that no edit
+    /// changed, and only when their one match on disk is where the edits moved them.
+    fn check_moved_recovery(
+        rec: *const FileRecord,
+        disk_lines: []const []const u8,
+        disk_bytes: []const u8,
+        first: u32,
+        last: u32,
+        first_tag: ?[2]u8,
+        last_tag: ?[2]u8,
+    ) TagRecovery {
+        if (!range_in_list(rec.view_shown.items, first, last)) return .unverified;
+        const moved = map_through_hunks(rec.edit_hunks.items, first, last) orelse
+            return .unverified;
+        const recovery = check_snapshot_recovery(
+            rec.stale_shown.items,
+            rec.stale_line_hashes.items,
+            rec.stale_trimmed_hashes.items,
+            rec.stale_line_tags.items,
+            disk_lines,
+            disk_bytes,
+            first,
+            last,
+            first_tag,
+            last_tag,
+        );
+        return switch (recovery) {
+            .relocated => |found| if (found.first == moved.first and found.last == moved.last)
+                recovery
+            else
+                .unverified,
+            .whitespace_only, .diverged, .unverified => .unverified,
+        };
+    }
     /// Compares an edit's requested range and tag(s) against the recorded `ReadHistory` context
     /// snapshot for `canonical_path` vs current disk lines. NEVER returns `.whitespace_only` or
     /// `.relocated` unless `[first, last]` was shown for THIS file and all provided tag(s) match
@@ -878,11 +901,21 @@ pub const ReadHistory = struct {
             rec.edit_line_tags.items.len > 0 and
             range_in_list(rec.written_ranges.items, first, last))
         {
-            return check_snapshot_recovery(
+            const recovery = check_snapshot_recovery(
                 rec.written_ranges.items,
                 rec.edit_line_hashes.items,
                 rec.edit_trimmed_hashes.items,
                 rec.edit_line_tags.items,
+                disk_lines,
+                disk_bytes,
+                first,
+                last,
+                first_tag,
+                last_tag,
+            );
+            if (recovery != .unverified) return recovery;
+            return check_moved_recovery(
+                rec,
                 disk_lines,
                 disk_bytes,
                 first,

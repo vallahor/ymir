@@ -1731,7 +1731,7 @@ test "read defs: a kinds body read over the read cap lists the rest with their r
     for (line_args) |args| {
         const lines = try fixture.call(files.read, args, false);
         try testing.expect(
-            std.mem.find(u8, lines.text, "{line\ttext:raw}:\n  1\tpackage big\n") != null,
+            std.mem.find(u8, lines.text, "{line\ttext:raw}:\n  1#a1\tpackage big\n") != null,
         );
     }
 }
@@ -1807,7 +1807,7 @@ test "read defs: bounded_read defaults, errors, direct cancel ignored, batch can
     var stop: std.atomic.Value(bool) = .init(true);
     fixture.context.stop = &stop;
     const whole = "path: a\nlines: 1-2 of 2\ntext[2\t]{line\ttext:raw}:\n" ++
-        "  1#50\tfirst\n  2#05\tsecond\n";
+        "  1#50\tfirst\n  2#5a\tsecond\n";
     const Case = struct { args: []const u8, failed: bool, text: []const u8 };
     const cases = [_]Case{
         .{ .args = "{\"path\":\"a\"}", .failed = false, .text = whole },

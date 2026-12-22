@@ -1,5 +1,9 @@
 # First model requests
 
+The request files hold the prompt and the tools of the current host: when one of them changes on
+purpose, record the bodies that the `bench request` tests receive again, in the form below. The
+text below tells how the first recording was made.
+
 The reference at `a0301b53d` sent these Responses request bodies to a loopback provider.
 The host used a clean environment, a private home and state, and a Git project with a
 tracked Lua file. There was one instruction file in the project and one in its parent

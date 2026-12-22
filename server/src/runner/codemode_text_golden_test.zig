@@ -69,13 +69,13 @@ const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
     .{ .name = "grep_literal_hint", .code = "text(grep{pattern=\"a|b\", regex=false, " ++
         "path=\"src\"})" },
     .{ .name = "grep_plain", .code = "text(grep{pattern=\"parse_args\", path=\"src\"," ++
-        " expand=\"none\"})" },
+        " regex=false})" },
     .{ .name = "grep_context", .code = "text(grep{pattern=\"count\", path=\"src/a.go\"," ++
         " context=1})" },
     .{ .name = "grep_definition", .code = "text(grep{pattern=\"parse_args\", path=\"src\"," ++
-        " expand=\"definition\"})" },
+        " body=true})" },
     .{ .name = "find", .code = "text(grep{glob=\"*.go\", path=\".\"})" },
-    .{ .name = "find_limit", .code = "text(grep{path=\".\", limit=2})" },
+    .{ .name = "find_limit", .code = "text(grep{path=\".\"}:limit(2))" },
     .{ .name = "ls", .code = "text(grep{path=\".\"})" },
     .{ .name = "bash", .code = "text(run{cmd=\"echo hi; printf 'a\\tb\\n'\"})" },
     .{ .name = "bash_exit", .code = "text(run({cmd=\"echo out; echo err >&2;" ++
@@ -883,8 +883,8 @@ test "codemode description examples: each published chain runs on the real tools
         .{
             .code =
             \\local ok,e=pcall(function() return ("plain text").items end)
-            \\assert(not ok and e:find("symbol/outline/region read: .items",1,true),e)
-            \\assert(e:find("run: .exit, .text, .tail, .spill",1,true),e)
+            \\assert(not ok and e:find("read: .lines/.content/.items",1,true),e)
+            \\assert(e:find("run: .ok/.exit/.text/.tail",1,true),e)
             \\assert(not e:find(".out",1,true),e)
             \\local r=run({cmd="printf actual"},{structured=true})
             \\assert(r.exit==0 and type(r.text)=="string" and r.out==nil); return "ok"

@@ -3816,12 +3816,12 @@ test "project notes: db schema takes notes from its own tree" {
     io.vtable = &vtable;
     CheckedNotes.checked = false;
     const own = try db(place, io, arena, args, &stop, null, notes);
-    try testing.expectEqualStrings("gadget: value\nnote: fixture", own.text);
+    try testing.expectEqualStrings(SCHEMA_HEAD ++ "gadget: value\nnote: fixture", own.text);
     try testing.expect(CheckedNotes.checked);
     try tmp.dir.rename(file, tmp.dir, "moved.json", testing.io);
     try tmp.dir.symLink(testing.io, "../../moved.json", file, .{});
     const moved = try db(place, testing.io, arena, args, &stop, null, notes);
-    try testing.expectEqualStrings("gadget: value", moved.text);
+    try testing.expectEqualStrings(SCHEMA_HEAD ++ "gadget: value", moved.text);
 }
 
 // no reference test: copied state in external files in src/agent_core/db_query_test.odin
@@ -5666,12 +5666,12 @@ test "db read: strict default db names and table lists stay in sync with prompts
             try testing.expect(std.mem.find(u8, db_card, table_name) != null);
         }
     }
-    // The cores + JIT footer point to help{db=...} and help{load="db"} for DB tables and SQL.
+    // The cores + JIT footer point to help{db=...} and help{load=topic} for DB tables and SQL.
     for ([_][]const u8{
         direct_core ++ prompts_codemode.DIRECT_JIT,
         direct_ro ++ prompts_codemode.DIRECT_JIT,
     }) |core| {
-        try testing.expect(std.mem.find(u8, core, "help{load=\"db\"}") != null);
+        try testing.expect(std.mem.find(u8, core, "help{load=topic}") != null);
         try testing.expect(std.mem.find(u8, core, "help{db=\"session\"") != null);
     }
     var tmp = testing.tmpDir(.{});

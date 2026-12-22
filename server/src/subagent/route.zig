@@ -453,7 +453,8 @@ test "route: refusal texts" {
         .{
             RemovedCall.review,
             "review{} is removed. A reviewer ends with " ++
-                "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
+                "done{status=\"pass\", verdict=\"approve\"|\"changes\", summary=\"...\", " ++
+                "blockers={{path=\"...\", line=1, why=\"...\"}}}.",
         },
         .{ RemovedCall.report, "report{} is removed. Use done{...}." },
         .{

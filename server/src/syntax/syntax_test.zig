@@ -791,7 +791,7 @@ test "syntax read: C, Python and JSON symbols come from built-in grammars; nothi
         },
         .{
             "{\"path\":\"a.c\",\"symbol\":\"x\"}",
-            "Point.x · a.c:2-2 · 1 line\n     2\t  int x;\n",
+            "Point.x · a.c:2-2 · 1 line\n     2#e5\t  int x;\n",
         },
         .{
             "{\"path\":\"p.py\",\"outline\":true}",
@@ -805,8 +805,8 @@ test "syntax read: C, Python and JSON symbols come from built-in grammars; nothi
         },
         .{
             "{\"path\":\"p.py\",\"symbol\":\"area\"}",
-            "Shape.area · p.py:2-3 · 2 lines\n     2\t    def area(self):\n" ++
-                "     3\t        return 0\n",
+            "Shape.area · p.py:2-3 · 2 lines\n     2#d9\t    def area(self):\n" ++
+                "     3#72\t        return 0\n",
         },
         .{
             "{\"path\":\"d.json\",\"outline\":true}",
@@ -834,7 +834,7 @@ test "syntax read: C, Python and JSON symbols come from built-in grammars; nothi
         },
         .{
             "{\"path\":\"d.json\",\"symbol\":\"version\"}",
-            "version · d.json:3-3 · 1 line\n     3\t  \"version\": 2\n",
+            "version · d.json:3-3 · 1 line\n     3#16\t  \"version\": 2\n",
         },
     };
     for (cases) |case| {

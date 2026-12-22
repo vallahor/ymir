@@ -619,7 +619,8 @@ test "ledger native refusals: direct and computed Lua calls agree" {
             .expected = "Blocked by a hard lock: sudo",
         },
         .{
-            .command = "python3 -c 'open(\"marker\",\"w\")'",
+            // The shell redirect answers a command that is only inline code.
+            .command = "printf ran; python3 -c 'open(\"marker\",\"w\")'",
             .mode = .full,
             .layer = .inline_code,
             .expected = EXPECTED_INLINE_PYTHON_REFUSAL,
@@ -826,7 +827,7 @@ test "ledger catalog dispatch: edit, one confirmation and cancel" {
             .id = "ask",
             .name = "codemode",
             .args_json = "{\"language\":\"lua\",\"code\":" ++
-                "\"assert(not pcall(subagent.code,{})); " ++
+                "\"assert(not pcall(subagent,{kind='code'})); " ++
                 "write{path='approved.txt',content='once'}\"}",
         }}),
         .{ .script = .{ .text = "done" } },
@@ -3958,6 +3959,8 @@ test "agent core: a model that refuses prompt_cache_key gets the next request wi
     h.descriptor.base_url = h.server.url(&h.url_buffer);
     h.descriptor.auth = .bearer;
     h.descriptor.flags.keepwarm = false;
+    // An upgrade request would take a scripted reply.
+    h.descriptor.flags.responses_websocket = false;
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const agent = h.native.agent();
@@ -10900,7 +10903,7 @@ test "agent core: streamed codemode call_stats reports script_ms from settle_str
     try testing.expectEqual(@as(f64, 0), second.get("script_ms").?.float);
 }
 
-test "agent core: budget policy scopes whole and streamed codemode runs, tier scopes none" {
+test "agent core: budget policy scopes codemode runs; tier scopes only a known window" {
     const context_budget = @import("../codemode/context_budget.zig");
     const Policy = context_budget.BudgetPolicy;
     for ([_]@import("../codemode/stream.zig").Mode{ .on, .off }) |mode| {
@@ -10931,7 +10934,8 @@ test "agent core: budget policy scopes whole and streamed codemode runs, tier sc
             try pull(&h.native, &out, null);
             try h.finish();
             try testing.expectEqual(1, proof.count);
-            try testing.expectEqual(policy == .dynamic_headroom, proof.budget_seen.?);
+            const scoped = policy == .dynamic_headroom or h.native.config.window > 0;
+            try testing.expectEqual(scoped, proof.budget_seen.?);
             // No scope leaks to the thread that drove the turn.
             try testing.expect(context_budget.active() == null);
         }

@@ -743,9 +743,9 @@ test "typo_of: a swap, one edit, and no near field" {
     try std.testing.expectEqualStrings("", typo_of("tsxx", &valid, &.{}, true));
 }
 
-test "tool_fields: READ_FIELDS_TEXT omits phantom full and typo_of maps full to whole" {
+test "tool_fields: READ_FIELDS_TEXT omits full and whole and typo_of maps full to whole" {
     try std.testing.expect(std.mem.find(u8, READ_FIELDS_TEXT, "full") == null);
-    try std.testing.expect(std.mem.find(u8, READ_FIELDS_TEXT, "whole") != null);
+    try std.testing.expect(std.mem.find(u8, READ_FIELDS_TEXT, "whole") == null);
     const unified = [_][]const u8{ "path", "paths", "whole", "lines" };
     try std.testing.expectEqualStrings("whole", typo_of("full", &unified, &.{}, true));
     // When full is valid (legacy catalog read), typo_of does not rewrite it.

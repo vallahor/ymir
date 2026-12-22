@@ -1399,7 +1399,7 @@ test "codemode hint: an unknown global names the closest bare globals" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "there is no lenn; the closest: text, load, me. help(\"lenn\") or signature(name) " ++
+        "there is no lenn; the closest: ln, text, load. help(\"lenn\") or signature(name) " ++
             "shows a call's fields.",
         try hint(
             arena,
@@ -3151,7 +3151,7 @@ test "codemode hint: wait{mail=true} nil or string index gives dedicated non-tab
     try testing.expect(std.mem.find(
         u8,
         h_nil,
-        "local m, why = wait{mail=true}; text(m or why)",
+        "wait{mail=true} returns {woke, text, why?}; ",
     ) != null);
 
     // 2. Nil return with streamed empty code still matches via provenance.
@@ -3164,7 +3164,7 @@ test "codemode hint: wait{mail=true} nil or string index gives dedicated non-tab
     try testing.expect(std.mem.find(
         u8,
         h_stream,
-        "local m, why = wait{mail=true}; text(m or why)",
+        "wait{mail=true} returns {woke, text, why?}; ",
     ) != null);
 
     // 3. String return (mail arrived) indexed as a table.
@@ -3176,7 +3176,7 @@ test "codemode hint: wait{mail=true} nil or string index gives dedicated non-tab
     try testing.expect(std.mem.find(
         u8,
         h_str,
-        "local m, why = wait{mail=true}; text(m or why)",
+        "wait{mail=true} returns {woke, text, why?}; ",
     ) != null);
 
     // 4. subagent.wait{ids=...} returns a table and must not trigger the mail wait hint.

@@ -1,8 +1,8 @@
 //! An evaluator kept for many runs of one chunk. The libraries, the embedder's setup and the
 //! chunk's code are made once, in a template. Each run starts from a copy of the template in
-//! the run arena, so a run sees nothing an earlier run changed: globals, library tables,
-//! upvalue cells and the random state all come back as the template has them. The copy costs
-//! a few memory copies; the library setup and the code of the chunk are not made again.
+//! the run arena, so a run sees nothing an earlier run changed: globals, library tables and
+//! upvalue cells come back as the template has them, and the random state gets a new seed. The
+//! copy costs a few memory copies; the library setup and the code of the chunk are not made again.
 
 const Kept = @This();
 

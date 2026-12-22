@@ -162,6 +162,8 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  tostring=true, type=true, utf8=true, warn=true, xpcall=true, params=true,
         \\  -- dynamic MCP server namespace and legacy direct-alias internals
         \\  mcp=true, bash=true, find=true, git_state=true,
+        \\  -- test builds only (subagent/start_verbs.zig)
+        \\  start_verbs=true,
         \\}
         \\local positional = {
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,

@@ -6915,7 +6915,8 @@ test "reference: tooling mid session" {
     const folded = try prepare(native, arena);
     try testing.expectEqual(.rewrite, native.pin_why);
     try testing.expect(std.mem.find(u8, folded.system, "Tree-sitter covers .hs:") != null);
-    try testing.expect(std.mem.find(u8, folded.codemode, ts_line) != null);
+    // The tool description holds no tooling line: only the system text changes.
+    try testing.expectEqualStrings(first.codemode, folded.codemode);
     _ = try prepare(native, arena);
     try testing.expectEqual(1, notices(native));
 
@@ -7063,7 +7064,7 @@ test "reference: codemode output native recovery and outbound projection" {
                 if (shown == 0) try testing.expect(std.mem.startsWith(
                     u8,
                     line,
-                    try arena.print("  {d}\t", .{offset}),
+                    try arena.print("  {d}#", .{offset}),
                 ));
                 try recovered.appendSlice(arena, line[tab + 1 ..]);
                 try recovered.append(arena, '\n');

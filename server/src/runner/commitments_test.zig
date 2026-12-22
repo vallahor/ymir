@@ -963,7 +963,7 @@ test "commitments S2: lane merge, open-part guard, requests view and queries wor
         \\request{id=r_part.id, state='in_lane', run='yw_code'}
         \\local r_rej = request{text='Rejected by user'}
         \\request{id=r_rej.id, state='rejected', decision='user rejected in msg_user1'}
-        \\backlog{add='Internal task', kind='task'}
+        \\local internal = backlog{add='Internal task', kind='task'}
         \\
         \\local c_part = commitment{
         \\  add='Code and bench commitment', kind='feature',

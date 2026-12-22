@@ -1328,7 +1328,7 @@ test "codemode discovery: contract dedup, alias dedup, synthesized MCP example, 
         "return signature('re.find')",
         opts,
     );
-    try testing.expect(std.mem.find(u8, r1.text, "\nExample: local m = re.find(") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "\nExample: local m = re.match(") != null);
     const r2 = try codemode.run(
         testing.allocator,
         arena,

@@ -1828,7 +1828,8 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
         "Error: query: unknown operator \"contain\" on \"msg\" in where on logs; valid " ++
             "operators: eq, ne, in, one_of, any_of, not_in, contains, not_contains, icontains, " ++
             "not_icontains, starts_with, prefix, not_starts_with, not_prefix, ends_with, " ++
-            "suffix, not_ends_with, not_suffix, like, not_like, gt, ge, gte, lt, le, lte\n" ++
+            "suffix, not_ends_with, not_suffix, like, not_like, gt, ge, gte, lt, le, lte, null, " ++
+            "between, match, not_match\n" ++
             "Next step: db{from=\"logs\", path=\"logs/build.log\", " ++
             "where={msg={contains=\"error:\"}}, limit=5}",
         op.text,
@@ -1838,7 +1839,7 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     const agg = try fx.coord.query(
         arena,
         "{\"from\":\"json\",\"path\":\"config/settings.json\"," ++
-            "\"agg\":{\"n\":{\"avg\":\"depth\"}},\"limit\":3}",
+            "\"agg\":{\"n\":{\"bogus\":\"depth\"}},\"limit\":3}",
     );
     try testing.expect(agg.failed);
     try testing.expect(std.mem.endsWith(

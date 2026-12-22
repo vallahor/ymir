@@ -7892,10 +7892,11 @@ test "host: vcs/status, vcs/diff, fs/exists, grammars/status serve idle without 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var temp = testing.tmpDir(.{});
-    defer temp.cleanup();
-    const base = try temp.dir.realPathFileAlloc(io, ".", arena);
-    const listen_dir = try paths.join(arena, .native, &.{ base, "listen" });
+    // The socket path has a length limit, so the root is a short folder and not testing.tmpDir.
+    const base = try @import("safe_root").create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("vcs test: remove {s}: {t}", .{ base, err });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
     const root_dir = try paths.join(arena, .native, &.{ base, "repo" });
     try std.Io.Dir.cwd().createDirPath(io, listen_dir);
     try std.Io.Dir.cwd().createDirPath(io, root_dir);

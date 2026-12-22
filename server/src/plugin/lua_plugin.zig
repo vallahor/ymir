@@ -810,18 +810,20 @@ test "lua plugin: an upvalue changed in one call starts again in the next" {
     try testing.expectEqualStrings("1", try second_call(arena.allocator(), source));
 }
 
-test "lua plugin: the random state starts the same at each call" {
+test "lua plugin: a random seed set in one call does not reach the next" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: LuaPlugin = undefined;
-    const source = "return function() return tostring(math.random(1, 1000000)) end";
+    const source = "return function() local n = math.random(0); math.randomseed(1); " ++
+        "return tostring(n) end";
     try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null, null);
     defer plugin.deinit();
-    const first = try plugin.invoke(arena.allocator(), "register", "{}");
-    try testing.expectEqualStrings(
-        first.text,
-        (try plugin.invoke(arena.allocator(), "register", "{}")).text,
-    );
+    // A kept seed would give the second and the third call the same number.
+    _ = try plugin.invoke(arena.allocator(), "register", "{}");
+    const second = try plugin.invoke(arena.allocator(), "register", "{}");
+    const third = try plugin.invoke(arena.allocator(), "register", "{}");
+    try testing.expect(!second.is_error and !third.is_error);
+    try testing.expect(!std.mem.eql(u8, second.text, third.text));
 }
 
 test "lua plugin: a string metatable changed in one call is whole in the next" {

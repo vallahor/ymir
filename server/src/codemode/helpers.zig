@@ -1848,7 +1848,7 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
     {
         return eval.throw_at_caller(
             ev,
-            "symbols{kind=\"callers\"} requires name=, names=, or match=; " ++
+            "symbols{kind=\"callers\"} requires name= or match=; " ++
                 "use kind=\"calls\" to list or aggregate all calls",
         );
     }

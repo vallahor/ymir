@@ -956,12 +956,11 @@ test "codemode reference: structured grep adds the enclosing definition" {
     try project.start();
     defer project.session.deinit();
     const result = try project.run("cm-grep-outline", "local r=grep(" ++
-        "{pattern='return',path='main.c',literal=true,expand='definition'}," ++
+        "{pattern='return',path='main.c',regex=false,body=true}," ++
         "{structured=true}); local it=r.items[1]; " ++
-        "return table.concat({it.symbol,it.last,it.def.name,it.def.first,it.def.last," ++
-        "r.paths[1]},'\\n')", true);
+        "return table.concat({it.name,it.first,it.last,it.path},'\\n')", true);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("target\n3\ntarget\n1\n3\nmain.c", result.text);
+    try testing.expectEqualStrings("target\n1\n3\nmain.c", result.text);
 }
 
 fn reference_explore_files(project: *ReferenceProject) !void {
@@ -1308,7 +1307,7 @@ test "codemode reference: native tool fields" {
         "\t\tlocal ok_read, refused = pcall(read, args)\n" ++
         "\t\tassert(not ok_read)\n" ++
         "\t\tassert(string.find(tostring(refused), 'read: unknown field bogus; fields: p" ++
-        "ath, lines, whole', 1, true), tostring(refused))\n" ++
+        "ath, lines, paths', 1, true), tostring(refused))\n" ++
         "\t\tlocal plain = read{path='a.txt'}\n" ++
         "\t\tassert(not string.find(plain, 'ignored unknown field', 1, true), p" ++
         "lain)\n" ++

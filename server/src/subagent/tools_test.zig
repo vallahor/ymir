@@ -518,10 +518,11 @@ test "subagents tools: a msg with a request id sends once and returns the first 
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    _ = try rig.go(
+    const started = try rig.go(
         "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
             "query_skip='no files'}",
     );
+    try testing.expect(!started.failed);
     const id = try arena.dupe(u8, rig.scheduler.actor.get(0).id);
     const args: Coordinator.MsgArgs = .{
         .to = id,
@@ -1106,6 +1107,7 @@ test "subagents tools: consult timeout cancels the running child; an answer at t
     const args = "{\"action\":\"oracle\",\"question\":\"which?\"}";
 
     const timed_out = try rig.agent_start(.oracle, args);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
     const child = rig.scheduler.actor.get(0);
     try testing.expect(timed_out.failed);
     try testing.expectEqualStrings(try arena.print(
@@ -1516,7 +1518,7 @@ test "subagents tools: plan keeps the acceptance gate" {
     });
     const shown = try rig.go("return plan{action=\"show\"}");
     try testing.expect(std.mem.find(u8, shown.text, "P1 \"Ship\" (open, 0/2 done)\n" ++
-        "  [>] 1 build · 0/1 criteria passed\n  [ ] 2 docs · needs 1") != null);
+        "  [>] 1 build · yw_absent · 0/1 criteria passed\n  [ ] 2 docs · needs 1") != null);
     const early = try rig.go("return plan({action=\"step\", step=2, " ++
         "state=\"active\", expect=\"fail\"})");
     try testing.expect(
@@ -1926,10 +1928,11 @@ test "subagents tools: msg to an ended child resumes it; to a running one it is 
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go(
+    const started = try rig.go(
         "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
             "query_skip='no files'}",
     );
+    try testing.expect(!started.failed);
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
     const script = try rig.arena.allocator().print(
         "return msg{{action=\"send\", to=\"{s}\", text=\"one more line\"}}",
@@ -2003,10 +2006,11 @@ test "subagents tools: msg to a failed child resumes it" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go(
+    const started = try rig.go(
         "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
             "query_skip='no files'}",
     );
+    try testing.expect(!started.failed);
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .failed = .{
         .cause = .provider,
@@ -2030,10 +2034,11 @@ test "subagents tools: msg to a paused child resumes it" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go(
+    const started = try rig.go(
         "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
             "query_skip='no files'}",
     );
+    try testing.expect(!started.failed);
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
     try rig.scheduler.send(.{ .pause = .{ .run = 0, .reason = "paused" } });
     try testing.expectEqual(run_module.State.sleeping, rig.scheduler.actor.get(0).state);
@@ -2960,23 +2965,26 @@ test "subagents tools: start defaults to a managed tree only in a checkout with 
     if (try git(arena, io, root, &.{ "init", "-q", "-b", "seed" }) == null) {
         return error.TestUnexpectedResult;
     }
-    _ = try rig.go(
+    const unborn = try rig.go(
         "return subagent.code{task='a',accept={'ok'},name='unborn',query_skip='no files'}",
     );
+    try testing.expect(!unborn.failed);
     try testing.expect(!rig.scheduler.actor.get(0).worktree);
     const commit = try git(arena, io, root, &.{
         "-c",     "user.name=test", "-c",            "user.email=t@t",
         "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
     });
     try testing.expect(commit != null);
-    _ = try rig.go(
+    const default_tree = try rig.go(
         "return subagent.code{task='a',accept={'ok'},name='default tree',query_skip='no files'}",
     );
+    try testing.expect(!default_tree.failed);
     try testing.expect(rig.scheduler.actor.get(1).worktree);
-    _ = try rig.go(
+    const shared_tree = try rig.go(
         "return subagent.code{task='a',accept={'ok'},name='shared tree',worktree=false," ++
             "query_skip='no files'}",
     );
+    try testing.expect(!shared_tree.failed);
     try testing.expect(!rig.scheduler.actor.get(2).worktree);
 }
 
@@ -4725,7 +4733,7 @@ test "orchestrator subagent.code refused orchestrator_needs_workflow" {
     const scripted = try rig.go(
         "return subagent.code({task='x', accept={'ok'}, query_skip='no files'}, {expect='fail'})",
     );
-    try testing.expect(std.mem.find(u8, scripted.text, "workflow.start") != null);
+    try testing.expect(std.mem.find(u8, scripted.text, want) != null);
     const native = try rig.coordinator.call(
         rig.arena.allocator(),
         .subagent,
