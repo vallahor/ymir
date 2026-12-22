@@ -256,31 +256,13 @@ fn draw_button(
             ctx.close();
             return hit.fired();
         },
-        .inline_text => {
-            const btn_id = try ctx.make_id(src, BUTTON_KEY);
-            const hit = try element.interact(ctx, src, btn_id, .{
-                .tab = if (options.tab) .stop else null,
-                .disabled = options.disabled,
-                .tab_index = options.tab_index,
-            });
-            try element.box_open(ctx, btn_id, .{
-                .tag = options.tag,
-                .semantic = .button,
-                .accessible_label = label,
-                .height = .grow,
-                .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                .align_y = .center,
-            });
-            _ = try element.label(ctx, src, label, .{
-                .role = .small,
-                .color = if (options.disabled)
-                    .faint
-                else if (hit.hovered) .text else .faint_text,
-                .wrap = .none,
-            });
-            ctx.close();
-            return hit.fired();
-        },
+        .inline_text => return Button.draw_inline(ctx, src, label, .{
+            .key = BUTTON_KEY,
+            .tag = options.tag,
+            .disabled = options.disabled,
+            .tab = options.tab,
+            .tab_index = options.tab_index,
+        }),
         .plain_icon => {
             assert(options.side > 0);
             const btn_id = try ctx.make_id(src, BUTTON_KEY);

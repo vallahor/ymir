@@ -13,6 +13,7 @@ const command = @import("command.zig");
 const context = @import("context.zig");
 const event_file = @import("event.zig");
 const focus = @import("focus.zig");
+const hit_area = @import("hit_area.zig");
 const id_file = @import("id.zig");
 const layer_file = @import("layer.zig");
 const metrics = @import("metrics.zig");
@@ -809,19 +810,20 @@ pub const Store = struct {
         // If any frame event targets this box or keyboard focus lives inside, bypass/miss so
         // interaction handlers inside `body` run identically to an uncached frame.
         if (focused_inside != .none and ctx.events.items.len > 0) return null;
+        const near = hit_area.near(ctx.metrics.unit, e.recorded_box);
         for (ctx.events.items) |ev| {
             switch (ev.data) {
-                .mouse => |m| if (point_in_rect(m.position, e.recorded_box)) return null,
-                .wheel => |w| if (point_in_rect(w.position, e.recorded_box)) return null,
-                .pinch => |p| if (point_in_rect(p.position, e.recorded_box)) return null,
+                .mouse => |m| if (point_in_rect(m.position, near)) return null,
+                .wheel => |w| if (point_in_rect(w.position, near)) return null,
+                .pinch => |p| if (point_in_rect(p.position, near)) return null,
                 .drop => return null,
-                .motion => |m| if (e.has_probes and point_in_rect(m.position, e.recorded_box))
+                .motion => |m| if (e.has_probes and point_in_rect(m.position, near))
                     return null,
                 else => {},
             }
         }
 
-        const ptr_in = e.has_probes and point_in_rect(ctx.pointer_position, e.recorded_box);
+        const ptr_in = e.has_probes and point_in_rect(ctx.pointer_position, near);
         if (ptr_in and e.has_probes) {
             return .{
                 .focused_inside = focused_inside,
@@ -1154,7 +1156,7 @@ pub const Store = struct {
 
         // If pointer moved under a newly scrolled box, invalidate & redo cleanly.
         const scrolled_under_pointer = e.has_probes and (dx != 0 or dy != 0) and
-            point_in_rect(ctx.pointer_position, shifted_bounds);
+            point_in_rect(ctx.pointer_position, hit_area.near(ctx.metrics.unit, shifted_bounds));
 
         if (!geom_ok or !phase_ok or !snap_ok or !clip_ok or scrolled_under_pointer) {
             rep.mismatched = true;
@@ -1526,6 +1528,7 @@ fn shift_probe(probe: context.Probe, dx: f32, dy: f32) context.Probe {
             .box = moved(t.box, dx, dy),
             .clip = t.clip,
             .layer = t.layer,
+            .grow = t.grow,
         } },
         .box => |b| .{ .box = moved(b, dx, dy) },
         .track => |b| .{ .track = moved(b, dx, dy) },

@@ -474,24 +474,42 @@ pub const DragState = struct {
 /// Inline session rename state (rename_start, rename_end, side_rename_field).
 pub const RenameState = struct {
     target: ?subagents.RunId = null,
-    buf: [app_file.TITLE_BYTES_MAX]u8 = undefined,
-    len: u16 = 0,
-    focus: bool = false,
-    select_all: bool = false,
+    bytes: [app_file.TITLE_BYTES_MAX]u8 = undefined,
+    name: kit.TextField.TextBuffer = .{ .bytes = &.{} },
+    original: [app_file.TITLE_BYTES_MAX]u8 = undefined,
+    original_len: u32 = 0,
+    /// The field is in this frame: it holds the typed keys, not the composer.
+    drawn: bool = false,
 
     pub fn active_for(self: *const RenameState, session_id: []const u8) bool {
         const t = self.target orelse return false;
         return std.mem.eql(u8, t.get(), session_id);
     }
 
+    /// The text of the field; its bytes are those of this state, wherever it now is.
+    pub fn buffer(self: *RenameState) *kit.TextField.TextBuffer {
+        self.name.bytes = &self.bytes;
+        return &self.name;
+    }
+
     pub fn text(self: *const RenameState) []const u8 {
-        return self.buf[0..self.len];
+        return self.bytes[0..self.name.len];
     }
 
     pub fn set_text(self: *RenameState, value: []const u8) void {
-        const clipped = sidebar_card.clip_grapheme_safe(value, self.buf.len);
-        @memcpy(self.buf[0..clipped.len], clipped);
-        self.len = @intCast(clipped.len);
+        const clipped = sidebar_card.clip_grapheme_safe(value, self.bytes.len);
+        self.buffer().set(clipped) catch unreachable;
+        @memcpy(self.original[0..clipped.len], clipped);
+        self.original_len = @intCast(clipped.len);
+    }
+
+    /// The user changed the text that the field opened with.
+    pub fn edited(self: *const RenameState) bool {
+        return !std.mem.eql(u8, self.text(), self.original[0..self.original_len]);
+    }
+    pub fn take_drawn(self: *RenameState) bool {
+        defer self.drawn = false;
+        return self.drawn;
     }
 };
 
@@ -1198,17 +1216,13 @@ pub fn rename_start(app: *App, ctx: ?*Context, index: u32) void {
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const current_title = row_title(app, index, &title_buf);
     app.side.rename.set_text(current_title);
-    app.side.rename.focus = true;
-    app.side.rename.select_all = true;
     if (ctx) |c| c.refresh(@src());
 }
 
 /// Leave inline rename and clear its buffer (rename_end, src/gui/app_sidebar.odin:293-297).
 pub fn rename_end(app: *App, ctx: ?*Context) void {
     app.side.rename.target = null;
-    app.side.rename.len = 0;
-    app.side.rename.focus = false;
-    app.side.rename.select_all = false;
+    app.side.rename.set_text("");
     if (ctx) |c| c.refresh(@src());
 }
 
@@ -2387,7 +2401,6 @@ fn draw_waiting_section(
     }
     const pixels = ctx.metrics.unit == .pixel;
     const pill_h: f32 = if (pixels) sizes.folder else 1;
-    const item_h: f32 = if (pixels) sizes.row else 1;
     const gap_h: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.xs)) else 0;
     const pill_id = try ctx.make_id(@src(), .none);
     const pill_hit = try titan.element.interact(ctx, @src(), pill_id, .{ .tab = null });
@@ -2397,39 +2410,31 @@ fn draw_waiting_section(
     }
     var head_buf: [48]u8 = undefined;
     const head_text = list.format_header(&head_buf);
-    const chev = kit.Chevron.icon_of(app.side.waiting_expanded);
+    const chevron = kit.Chevron.icon_of(app.side.waiting_expanded);
 
+    const section = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .flex_col().w(.{ .fixed = width }));
+    defer section.end(ctx);
     var tree = elements.open(ctx);
     defer tree.close();
-    var pill = div().with_id(pill_id).tag("waiting_on_you").semantic(.button)
-        .flex_row().w(.{ .fixed = width }).h(.{ .fixed = pill_h })
-        .items_center().gap(.xs).px(if (pixels) .sm else .none)
-        .bg(if (pill_hit.hovered) .hover else .raised)
-        .rounded(if (pixels) .round else .none);
-    if (pixels) pill = pill.border_1().border_color(.warning);
-    _ = pill.child(elements.text("●").text_role(.small).text_color(.warning).whitespace_nowrap())
-        .child(elements.fmt_text("{s}", .{head_text}).text_role(.small).text_color(.strong)
-            .whitespace_nowrap())
-        .child(div().w(.grow).h(.grow))
-        .child(elements.text(chev.glyph()).text_role(.small).text_color(.muted)
-        .whitespace_nowrap());
-    try tree.lower(ctx, pill);
+    try tree.lower(ctx, kit.SideRow.header(pill_id, pill_hit, .{
+        .height = pill_h,
+        .hot = pill_hit.hovered,
+    }).tag("waiting_on_you")
+        .child(kit.SideRow.icon(.triangle_alert, sizes.icon_tile, .warning))
+        .child(kit.SideRow.label(head_text, .small, .strong))
+        .child(kit.SideRow.icon(chevron, sizes.icon_tile, .faint)));
     var consumed = pill_h;
 
     if (app.side.waiting_expanded) {
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
+        const rows = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_col().w(.grow).pt(.menu_row_gap).gap(.menu_row_gap));
+        defer rows.end(ctx);
         const shown_max: usize = @min(list.slice().len, 6);
         var tag_buf: [32]u8 = undefined;
         var text_buf: [TEXT_BYTES_MAX]u8 = undefined;
-        var fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
-        const pad_w: f32 = if (pixels) 24 else 4;
-        const inner_w = @max(1, width - pad_w);
         for (list.slice()[0..shown_max], 0..) |item, idx| {
-            const row_id = try ctx.make_id(@src(), .{ .number = idx });
-            const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
-            if (hit.clicked) {
-                jump_to_waiting_item(app, item);
-                ctx.refresh(@src());
-            }
             const row_tag = std.mem.print(&tag_buf, "waiting_item_{d}", .{idx}) catch
                 "waiting_item";
             const summary = if (item.title().len > 0 and item.detail().len > 0)
@@ -2445,18 +2450,18 @@ fn draw_waiting_section(
                 }) catch item.kind.label()
             else
                 item.kind.label();
-            const shown = fit_text(ctx, .small, summary, inner_w, &fit_buf);
-            var row_el = div().with_id(row_id).tag(row_tag).semantic(.button)
-                .flex_row().w(.{ .fixed = width }).h(.{ .fixed = item_h })
-                .items_center().gap(.xs).px(if (pixels) .sm else .none)
-                .overflow_x_hidden();
-            if (hit.hovered) row_el = row_el.bg(.hover).rounded(.round);
-            _ = row_el.child(elements.text("●").text_role(.small)
-                .text_color(item.kind.color()).whitespace_nowrap())
-                .child(elements.fmt_text("{s}", .{shown}).text_role(.small)
-                .text_color(.text).whitespace_nowrap());
-            try tree.lower(ctx, row_el);
-            consumed += item_h;
+            const row = try kit.ListRow.begin(ctx, @src(), .{
+                .key = .{ .number = idx },
+                .tag = row_tag,
+                .lead = .{ .icon = .{ .icon = item.kind.icon(), .color = item.kind.color() } },
+                .title = summary,
+                .tab_stop = false,
+            });
+            if (try kit.ListRow.end(ctx, row)) {
+                jump_to_waiting_item(app, item);
+                ctx.refresh(@src());
+            }
+            consumed += row_gap + ctx.metrics.control_height(.medium);
         }
     }
     if (gap_h > 0) {
@@ -2577,12 +2582,8 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     try draw_search(app, ctx, sizes, frame.width - 2 * pad);
     const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
     try kit.Gap.put_h(ctx, @src(), search_gap);
-    const controls_height = try draw_view_controls(
-        app,
-        ctx,
-        sizes,
-        frame.width - 2 * pad - border,
-    );
+    const controls_height =
+        try draw_view_controls(app, ctx, frame.width - 2 * pad - border);
     const waiting_height = try draw_waiting_section(
         app,
         ctx,
@@ -2819,7 +2820,7 @@ fn draw_oracle_card(app: *App, ctx: *Context, row: Rect, owner: u32) Error!void 
 fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     const pixels = ctx.metrics.unit == .pixel;
     const button_count = 3;
-    const row_gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const row_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const field_pad: f32 = @floatFromInt(ctx.metrics.space(.md));
     // A project card's side padding, and a project header's room before its folder.
     const inset: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm)) else 0;
@@ -2835,7 +2836,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .tag("side_search_row").flex_row().w(row_width).h(.{ .fixed = sizes.search })
         .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none)
-        .gap(.xs).items_center());
+        .gap(.sm).items_center());
     const key = view_key.hash(.{ .search = .{
         .width = width,
         .active_only = app.side.active_only or app.side.filter != .all,
@@ -2915,17 +2916,11 @@ fn session_needs_you(app: *const App, index: u32, current: ?u32, status: RowStat
 
 /// Compact 1-click Sort-By and Status Filter chip strip below the search row.
 /// Returns vertical height consumed (0 when hidden at default state).
-fn draw_view_controls(
-    app: *App,
-    ctx: *Context,
-    sizes: Sizes,
-    width: f32,
-) Error!f32 {
-    _ = sizes;
+fn draw_view_controls(app: *App, ctx: *Context, width: f32) Error!f32 {
     if (!view_controls_visible(&app.side)) return 0;
     const pixels = ctx.metrics.unit == .pixel;
-    const row_h: f32 = if (pixels) 22 else 1;
-    const gap_h: f32 = if (pixels) 4 else 0;
+    const row_h = ctx.metrics.control_height(.default);
+    const gap_h: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm)) else 0;
     const row_w: titan.element.Sizing = if (pixels) .{ .fixed = width } else .grow;
     var tree = elements.open(ctx);
     defer tree.close();
@@ -2933,11 +2928,17 @@ fn draw_view_controls(
     // Row 1: Status Filter chips (All / Run / Wait / Unread).
     var filter_row = try tree.begin(ctx, div().at(@src()).tag("side_filter_row")
         .flex_row().w(row_w).h(.{ .fixed = row_h }).items_center()
-        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.xs));
+        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.sm));
     inline for (comptime std.enums.values(SidebarFilter)) |choice| {
-        const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(choice) });
-        const hit = try titan.element.interact(ctx, @src(), chip_id, .{ .tab = null });
-        if (hit.fired()) {
+        const active = app.side.filter == choice and !(choice == .all and app.side.active_only);
+        if (try kit.Button.draw(ctx, @src(), filter_chip_label(choice), .{
+            .key = .{ .number = @backingInt(choice) },
+            .tag = filter_chip_tag(choice),
+            .size = .compact,
+            .role = .small,
+            .on = active,
+            .tab = false,
+        })) {
             const next_filter: SidebarFilter = if (choice != .all and app.side.filter == choice)
                 .all
             else
@@ -2951,23 +2952,6 @@ fn draw_view_controls(
             app.side.first_px = 0;
             ctx.refresh(@src());
         }
-        const active = app.side.filter == choice and !(choice == .all and app.side.active_only);
-        const bg: ColorToken = if (active)
-            .selection
-        else if (hit.hovered)
-            .hover
-        else if (pixels)
-            .raised
-        else
-            .none;
-        var chip = div().with_id(chip_id).tag(filter_chip_tag(choice)).semantic(.button)
-            .items_center().px(if (pixels) .text_pad else .none)
-            .py(if (pixels) .xs else .none).bg(bg)
-            .rounded(if (pixels) .round else .none);
-        if (pixels) chip = chip.border_1().border_color(if (active) .accent else .border);
-        _ = chip.child(elements.text(filter_chip_label(choice)).text_role(.small)
-            .text_color(if (active) .strong else .muted).whitespace_nowrap());
-        try filter_row.lower(ctx, chip);
     }
     filter_row.end(ctx);
 
@@ -2976,39 +2960,30 @@ fn draw_view_controls(
     // Row 2: Sort-By chips (Updated / Attention / Manual) + compact dismiss trigger.
     var sort_row = try tree.begin(ctx, div().at(@src()).tag("side_sort_row")
         .flex_row().w(row_w).h(.{ .fixed = row_h }).items_center()
-        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.xs));
+        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.sm));
     inline for ([_]SidebarSort{ .updated, .attention, .manual }) |choice| {
-        const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(choice) });
-        const hit = try titan.element.interact(ctx, @src(), chip_id, .{ .tab = null });
-        if (hit.fired()) {
+        if (try kit.Button.draw(ctx, @src(), state_file.sidebar_sort_label(choice), .{
+            .key = .{ .number = @backingInt(choice) },
+            .tag = sort_chip_tag(choice),
+            .size = .compact,
+            .role = .small,
+            .on = app.side.sort == choice,
+            .tab = false,
+        })) {
             app.side.sort = choice;
             app.ui_state.settings.side_sort = choice;
             app.side.first = 0;
             app.side.first_px = 0;
             ctx.refresh(@src());
         }
-        const active = app.side.sort == choice;
-        const bg: ColorToken = if (active)
-            .selection
-        else if (hit.hovered)
-            .hover
-        else if (pixels)
-            .raised
-        else
-            .none;
-        var chip = div().with_id(chip_id).tag(sort_chip_tag(choice)).semantic(.button)
-            .items_center().px(if (pixels) .text_pad else .none)
-            .py(if (pixels) .xs else .none).bg(bg)
-            .rounded(if (pixels) .round else .none);
-        if (pixels) chip = chip.border_1().border_color(if (active) .accent else .border);
-        _ = chip.child(elements.text(state_file.sidebar_sort_label(choice)).text_role(.small)
-            .text_color(if (active) .strong else .muted).whitespace_nowrap());
-        try sort_row.lower(ctx, chip);
     }
     try sort_row.lower(ctx, div().at(@src()).w(.grow));
-    const close_id = try ctx.make_id(@src(), .none);
-    const close_hit = try titan.element.interact(ctx, @src(), close_id, .{ .tab = null });
-    if (close_hit.fired()) {
+    if (try kit.IconButton.button(ctx, @src(), .close, .{
+        .tag = "side_view_controls_close",
+        .size = .compact,
+        .tooltip_text = "Reset sort and filter",
+        .tab = false,
+    })) {
         app.side.view_controls_open = false;
         if (app.side.active_only) {
             app.side.active_only = false;
@@ -3026,13 +3001,6 @@ fn draw_view_controls(
         app.side.first_px = 0;
         ctx.refresh(@src());
     }
-    var close_chip = div().with_id(close_id).tag("side_view_controls_close").semantic(.button)
-        .items_center().px(if (pixels) .sm else .none).py(if (pixels) .xs else .none)
-        .bg(if (close_hit.hovered) .hover else .none)
-        .rounded(if (pixels) .round else .none);
-    _ = close_chip.child(elements.text("×").text_role(.small).text_color(.muted)
-        .whitespace_nowrap());
-    try sort_row.lower(ctx, close_chip);
     sort_row.end(ctx);
 
     if (gap_h > 0) try kit.Gap.put_h(ctx, @src(), gap_h);
@@ -3737,69 +3705,48 @@ fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: boo
     row.end(ctx);
 }
 
-/// Inline rename field for a session row: Enter commits, Escape cancels
+/// The chip of a row's linked issues and pull requests. The row reads `hit` before its own press
+/// and gives no Tab stop, which `Tag` cannot take from a caller.
+fn assoc_chip_box(
+    ctx: *const Context,
+    hit: titan.element.Interaction,
+    tag: []const u8,
+    text: []const u8,
+) Element {
+    const pixels = ctx.metrics.unit == .pixel;
+    const chip = div().with_id(hit.id).tag(tag).semantic(.button).items_center()
+        .px(if (pixels) .md else .none).py(if (pixels) .xs else .none)
+        .bg(if (hit.hovered) .hover else .raised).rounded(if (pixels) .round else .none)
+        .child(elements.fmt_text("{s}", .{text}).text_role(.small).text_color(.accent)
+        .whitespace_nowrap());
+    return if (pixels) chip.border_1().border_color(.border) else chip;
+}
+
+/// Inline rename field for a session row: Enter or a press elsewhere commits, Escape cancels
 /// (side_rename_field, src/gui/app_sidebar.odin:797-824).
-fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!void {
-    const id = try ctx.make_id(@src(), .{ .text = session_id });
+fn side_rename_field(
+    app: *App,
+    ctx: *Context,
+    session_id: []const u8,
+) Error!void {
     const rename = &app.side.rename;
-    if (rename.focus) {
-        ctx.focus = id;
-        rename.focus = false;
-    }
-    for (ctx.frame_events()) |*event| {
-        if (event.data != .key) continue;
-        const key = event.data.key;
-        if (key.action != .press and key.action != .repeat) continue;
-        switch (key.code) {
-            .escape => {
-                ctx.handle(event, @src());
-                rename_end(app, ctx);
-                return;
-            },
-            .enter => {
-                ctx.handle(event, @src());
+    switch (try kit.RenameField.show(ctx, @src(), rename.buffer(), .{
+        .key = .{ .text = session_id },
+        .tag = "side_rename_field",
+        .label = "Session name",
+        .role = .medium,
+    })) {
+        .editing => rename.drawn = true,
+        .commit => {
+            // A press elsewhere with no change must not fix an automatic title, also when that
+            // title changed while the field was open.
+            if (rename.edited()) {
                 _ = session_rename(app, ctx, session_id, rename.text());
-                rename_end(app, ctx);
-                return;
-            },
-            .backspace => {
-                ctx.handle(event, @src());
-                if (rename.select_all) {
-                    rename.len = 0;
-                    rename.select_all = false;
-                    ctx.refresh(@src());
-                } else if (rename.len > 0) {
-                    var n: usize = rename.len - 1;
-                    while (n > 0 and rename.buf[n] & 0xC0 == 0x80) n -= 1;
-                    rename.len = @intCast(n);
-                    ctx.refresh(@src());
-                }
-            },
-            else => if (key.codepoint >= 0x20 and !key.mods.super and !key.mods.ctrl) {
-                var enc: [4]u8 = undefined;
-                if (std.unicode.utf8Encode(key.codepoint, &enc)) |enc_len| {
-                    if (rename.select_all) {
-                        rename.len = 0;
-                        rename.select_all = false;
-                    }
-                    if (rename.len + enc_len <= rename.buf.len) {
-                        @memcpy(rename.buf[rename.len..][0..enc_len], enc[0..enc_len]);
-                        rename.len += @intCast(enc_len);
-                        ctx.handle(event, @src());
-                        ctx.refresh(@src());
-                    }
-                } else |_| {}
-            },
-        }
+            }
+            rename_end(app, ctx);
+        },
+        .cancel => rename_end(app, ctx),
     }
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, div().with_id(id).tag("side_rename_field").flex_row().w(.grow)
-        .bg(.surface).border(.thin).border_color(.border_focus).overlay_border()
-        .border_sides(.{ .left = false, .right = false, .top = false }).items_center()
-        .overflow_x_hidden()
-        .child(elements.text(rename.text()).text_role(.medium).text_color(.strong)
-        .whitespace_nowrap()));
 }
 
 /// A session row: its status icon, its title cut with "…", optional waiting/failed reason line,
@@ -4161,30 +4108,16 @@ fn draw_session_body(
         var branch_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const branch_tag = std.mem.print(&branch_tag_buf, "session_branch_{d}", .{index}) catch
             "session_branch";
-        var branch_el = div().tag(branch_tag).items_center()
-            .px(if (ctx.metrics.unit == .pixel) .md else .none)
-            .py(if (ctx.metrics.unit == .pixel) .xs else .none)
-            .bg(if (ctx.metrics.unit == .pixel) .raised else .none)
-            .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
-        if (ctx.metrics.unit == .pixel) branch_el = branch_el.border_1().border_color(.border);
-        _ = branch_el.child(elements.fmt_text("{s}", .{branch_badge}).text_role(.small)
-            .text_color(.muted).whitespace_nowrap());
-        try inner.lower(ctx, branch_el);
+        _ = try kit.Tag.draw(ctx, @src(), branch_badge, .{
+            .tag = branch_tag,
+            .removable = false,
+        });
     }
     if (show_assoc) {
         var assoc_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const assoc_tag = std.mem.print(&assoc_tag_buf, "session_assoc_{d}", .{index}) catch
             "session_assoc";
-        var chip_el = div().with_id(assoc_chip_id).tag(assoc_tag).semantic(.button)
-            .items_center()
-            .px(if (ctx.metrics.unit == .pixel) .md else .none)
-            .py(if (ctx.metrics.unit == .pixel) .xs else .none)
-            .bg(if (assoc_chip_hit.hovered) .hover else .raised)
-            .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
-        if (ctx.metrics.unit == .pixel) chip_el = chip_el.border_1().border_color(.border);
-        _ = chip_el.child(elements.fmt_text("{s}", .{assoc_chip}).text_role(.small)
-            .text_color(.accent).whitespace_nowrap());
-        try inner.lower(ctx, chip_el);
+        try inner.lower(ctx, assoc_chip_box(ctx, assoc_chip_hit, assoc_tag, assoc_chip));
     }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
@@ -4262,17 +4195,22 @@ fn draw_session_body(
 
 /// Fixed-width ellipsis hover actions button for Oracle rows
 /// (side_target_button, src/gui/app_sidebar.odin:882-887).
-fn side_target_button(ctx: *Context, show: bool, size: f32) Error!titan.element.Interaction {
+fn side_target_button(ctx: *Context, show: bool, side: f32) Error!titan.element.Interaction {
     const id = try ctx.make_id(@src(), .none);
     const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
-    var tree = elements.open(ctx);
-    defer tree.close();
-    const more = titan.components.Icon.new(.more).icon_size(.small).text_color(.muted);
-    try tree.lower(ctx, div().with_id(id).tag("target_actions").semantic(.button)
-        .w(.{ .fixed = size }).h(.{ .fixed = size }).justify_center().items_center()
-        .child(if (show) more else .none));
-    if (hit.hovered) try titan.Tooltip.new(id).text("Actions").side(.above).show(ctx);
-    return hit;
+    // A press takes the hover from the row; the button stays until its release.
+    if (!show and !hit.hovered and !hit.pressed) {
+        try kit.Gap.put_w(ctx, @src(), side);
+        return hit;
+    }
+    return kit.IconButton.draw(ctx, id, .more, .{
+        .shape = .action,
+        .side = side,
+        .icon_size = .small,
+        .tag = "target_actions",
+        .tooltip_text = "Actions",
+        .interaction = hit,
+    });
 }
 
 /// Open the target menu on right-click (or button click for Oracle) without activating its row
@@ -4927,17 +4865,8 @@ fn draw_child(
         var ctag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const ctag = std.mem.print(&ctag_buf, "child_assoc_{d}_{d}", .{ child.owner, i }) catch
             "child_assoc";
-        var chip_el = div().with_id(child_chip_id).tag(ctag).semantic(.button)
-            .items_center()
-            .px(if (ctx.metrics.unit == .pixel) .md else .none)
-            .py(if (ctx.metrics.unit == .pixel) .xs else .none)
-            .bg(if (child_chip_hit.hovered) .hover else .raised)
-            .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
-        if (ctx.metrics.unit == .pixel) chip_el = chip_el.border_1().border_color(.border);
-        _ = chip_el.child(elements.fmt_text("{s}", .{child_chip}).text_role(.small)
-            .text_color(.accent).whitespace_nowrap());
         try line.lower(ctx, kit.Gap.w(chip_gap));
-        try line.lower(ctx, chip_el);
+        try line.lower(ctx, assoc_chip_box(ctx, child_chip_hit, ctag, child_chip));
     }
     if (took.len > 0) try line.lower(ctx, kit.SideRow.meta(took, .faint));
     line.end(ctx);

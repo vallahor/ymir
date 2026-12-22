@@ -24,6 +24,7 @@ const subtree_cache = @import("subtree_cache.zig");
 const levi = @import("levi");
 const Canvas = @import("canvas.zig");
 const elements = @import("elements.zig");
+const hit_area = @import("hit_area.zig");
 const levi_frame_mod = @import("levi_frame.zig");
 const LeviFrame = levi_frame_mod.LeviFrame;
 
@@ -320,9 +321,16 @@ pub const Match = enum(u8) {
 pub const Target = struct {
     id: Id,
     box: Rect,
-    /// The visible part of the box after clipping, or null if there is no clip.
+    /// The clip of the box, or null if there is no clip.
     clip: ?Rect = null,
     layer: Layer = .page,
+    /// How far the hit area passes the box: a small control with free space beside it.
+    grow: hit_area.Grow = .none,
+
+    /// The part of the window where the pointer hits the target, with no layer above it.
+    pub fn reach(target: Target) Rect {
+        return target.grow.reach(target.box, target.clip orelse target.box);
+    }
 };
 
 /// A place where a frame read the pointer. A pointer move after the frame needs a new frame
@@ -385,6 +393,11 @@ pub const Declaration = struct {
     clip_parent: Id = .none,
     clip_x: bool = false,
     clip_y: bool = false,
+    /// The element takes the pointer. A replayed element keeps these marks.
+    pointer: bool = false,
+    /// Its hit area grows to `hit_area.SIDE_MIN` where the space beside it is free.
+    grows: bool = false,
+    grow: hit_area.Grow = .none,
 };
 
 const PendingSurface = struct { rectangle: u32, clip: u32 };
@@ -491,6 +504,8 @@ pub const Context = struct {
     anim_signal_count: u32 = 0,
     /// Clipped interactive hover bounds exported at `end` for OS mouse-motion filtering.
     hover_rects_buf: std.ArrayList(Rect),
+    /// The controls of the frame that grow or limit a neighbor.
+    areas: std.ArrayList(hit_area.Area),
     /// Continuous-tracking bounds exported at `end` (sliders, charts, hover cursors).
     track_rects_buf: std.ArrayList(Rect),
     /// True when the next frame requires every mouse motion (drag, capture, open menu, overflow).
@@ -559,7 +574,7 @@ pub const Context = struct {
     window: elements.Window,
 
     pub const SETTINGS_ROWS_MAX: u8 = 16;
-    pub const SCROLL_CLAIMS_MAX: usize = 64;
+    pub const SCROLL_CLAIMS_MAX: usize = 192;
 
     pub const ScrollEntry = struct {
         id: Id,
@@ -635,6 +650,8 @@ pub const Context = struct {
         const hover_cap = options.elements_max + options.layers_max + 1;
         var hover_rects_buf: std.ArrayList(Rect) = try .initCapacity(gpa, hover_cap);
         errdefer hover_rects_buf.deinit(gpa);
+        var areas: std.ArrayList(hit_area.Area) = try .initCapacity(gpa, hit_area.AREAS_MAX);
+        errdefer areas.deinit(gpa);
         var track_rects_buf: std.ArrayList(Rect) = try .initCapacity(gpa, options.elements_max);
         errdefer track_rects_buf.deinit(gpa);
 
@@ -671,6 +688,7 @@ pub const Context = struct {
             .previous_occluders = previous_occluders,
             .probes = probes,
             .hover_rects_buf = hover_rects_buf,
+            .areas = areas,
             .track_rects_buf = track_rects_buf,
             .reduce_motion = options.reduce_motion,
             .window = window,
@@ -686,6 +704,7 @@ pub const Context = struct {
         ctx.subtrees.deinit(gpa);
         ctx.track_rects_buf.deinit(gpa);
         ctx.hover_rects_buf.deinit(gpa);
+        ctx.areas.deinit(gpa);
         ctx.probes.deinit(gpa);
         ctx.occluders.deinit(gpa);
         ctx.previous_occluders.deinit(gpa);
@@ -818,6 +837,8 @@ pub const Context = struct {
             };
             decl.clip_x = declaration.clip.horizontal;
             decl.clip_y = declaration.clip.vertical;
+            decl.grows = data.semantic.grows();
+            decl.pointer = decl.pointer or decl.grows;
         }
         ctx.scope.appendAssumeCapacity(id);
     }
@@ -1159,10 +1180,8 @@ pub const Context = struct {
         target: Target,
         wheel: bool,
     ) Match {
-        if (!target.box.contains(position)) return .outside;
-        if (target.clip) |clip| {
-            if (!clip.contains(position)) return .clipped;
-        }
+        if (!target.reach().contains(position))
+            return if (target.box.contains(position)) .clipped else .outside;
         for (occluders) |occluder| {
             if (@backingInt(occluder.layer) <= @backingInt(target.layer)) continue;
             if (wheel and occluder.mode == .except_scroll) continue;
@@ -1404,17 +1423,38 @@ pub const Context = struct {
             return .{ .id = id, .box = box, .layer = ctx.layer };
         };
         const box = ctx.box_of(id) orelse return null;
-        var target: Target = .{ .id = id, .box = box, .layer = ctx.layer };
-        var parent = decl.clip_parent;
+        return .{
+            .id = id,
+            .box = box,
+            .clip = ctx.clip_in(ids, decl.clip_parent, box),
+            .layer = ctx.layer,
+            .grow = decl.grow,
+        };
+    }
+
+    /// The area where the pointer hits a control of the last layout, before its clips.
+    pub fn hit_area_of(ctx: *const Context, id: Id) ?Rect {
+        const box = ctx.box_of(id) orelse return null;
+        const decl = ctx.ids.getPtr(id) orelse return box;
+        return decl.grow.apply(box);
+    }
+
+    /// The part of `box` inside `first` and each layout ancestor of it that clips; null when
+    /// none clips.
+    fn clip_in(
+        ctx: *const Context,
+        ids: *const std.hash_map.Auto(Id, Declaration),
+        first: Id,
+        box: Rect,
+    ) ?Rect {
+        var result: ?Rect = null;
+        var parent = first;
         for (0..ctx.options.depth_max) |_| {
             if (parent == .none) break;
             const ancestor = ids.getPtr(parent) orelse break;
             if (ancestor.clip_x or ancestor.clip_y) {
-                const clip = ctx.box_of(parent) orelse {
-                    target.clip = .{};
-                    return target;
-                };
-                var visible = target.clip orelse box;
+                const clip = ctx.box_of(parent) orelse return .{};
+                var visible = result orelse box;
                 if (ancestor.clip_x) {
                     const right = @min(visible.x + visible.width, clip.x + clip.width);
                     visible.x = @max(visible.x, clip.x);
@@ -1425,13 +1465,48 @@ pub const Context = struct {
                     visible.y = @max(visible.y, clip.y);
                     visible.height = @max(0, bottom - visible.y);
                 }
-                target.clip = visible;
+                result = visible;
             }
             parent = ancestor.clip_parent;
         }
         assert(parent == .none or !ids.contains(parent));
-        return target;
+        return result;
     }
+
+    /// Gives each small control of the layout that just ended its hit area.
+    fn settle_areas(ctx: *Context) void {
+        assert(!ctx.in_frame);
+        ctx.areas.clearRetainingCapacity();
+        if (ctx.metrics.unit == .cell) return;
+        var full = false;
+        var declared = ctx.ids.iterator();
+        while (declared.next()) |entry| {
+            entry.value_ptr.grow = .none;
+            if (!entry.value_ptr.pointer) continue;
+            const box = ctx.box_of(entry.key_ptr.*) orelse continue;
+            // Every area counts for its neighbors: with some of them missing, none grows.
+            if (ctx.areas.items.len == ctx.areas.capacity) {
+                full = true;
+                continue;
+            }
+            ctx.areas.appendAssumeCapacity(.{
+                .id = entry.key_ptr.*,
+                .layer = entry.value_ptr.layer,
+                .box = box,
+                .grows = entry.value_ptr.grows,
+            });
+        }
+        if (full) return;
+        for (ctx.areas.items) |area| {
+            var free = hit_area.most(area);
+            if (std.meta.eql(free, .none)) continue;
+            for (ctx.areas.items) |other| hit_area.limit(&free, area, other);
+            // A clip does not limit the growth: a control that touches the edge of its list
+            // reaches past it, and `Target.reach` stops the side that the clip cuts.
+            ctx.ids.getPtr(area.id).?.grow = hit_area.needed(area.box, free);
+        }
+    }
+
     /// A frame that took a press or a key gave its answers to the caller, and a second build has
     /// no input and would clear them: the next frame corrects the hover. Any other frame is built
     /// again now.
@@ -1898,7 +1973,7 @@ fn settle_probes(ctx: *Context) void {
         };
         if (probed.id == .none) continue;
         const now = ctx.target_of(probed.id) orelse continue;
-        if (std.meta.eql(now.box, probed.box)) continue;
+        if (std.meta.eql(now.box, probed.box) and std.meta.eql(now.grow, probed.grow)) continue;
         ctx.motion_scope = .all;
         return;
     }
@@ -1913,10 +1988,7 @@ fn export_motion_filter(ctx: *Context) void {
     if (!all) {
         for (ctx.probes.items) |item| switch (item) {
             .target => |target| {
-                const box = if (target.clip) |clip|
-                    rect_intersect(target.box, clip)
-                else
-                    target.box;
+                const box = target.reach();
                 if (box.width > 0 and box.height > 0) {
                     if (ctx.hover_rects_buf.items.len == ctx.hover_rects_buf.capacity) {
                         all = true;
@@ -1969,16 +2041,6 @@ fn export_motion_filter(ctx: *Context) void {
     ctx.motion_all_flag = all;
 }
 
-fn rect_intersect(a: Rect, b: Rect) Rect {
-    const x = @max(a.x, b.x);
-    const y = @max(a.y, b.y);
-    return .{
-        .x = x,
-        .y = y,
-        .width = @max(0, @min(a.x + a.width, b.x + b.width) - x),
-        .height = @max(0, @min(a.y + a.height, b.y + b.height) - y),
-    };
-}
 pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
     return end_observed(ctx, {});
 }
@@ -2021,6 +2083,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     var hints: command.ScrollHints = .{};
     try ctx.levi_frame.emit_commands(ctx, &hints);
     try view.finish_frame(ctx);
+    ctx.settle_areas();
     ctx.subtrees.finish_frame(ctx);
     settle_hover(ctx);
     settle_probes(ctx);

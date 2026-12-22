@@ -12,7 +12,6 @@ const assert = std.debug.assert;
 
 pub const Error = titan.context.Error;
 
-pub const THINKING_SELECT_W: f32 = 240;
 pub const THINKING_VIEW_MS: u64 = 1000;
 pub const LEVELS_MAX: u32 = 8;
 pub const LEVEL_BYTES_MAX: u32 = 32;
@@ -265,7 +264,7 @@ pub fn thinking_select(
     var selected: u32 = list.active orelse std.math.maxInt(u32);
     const result = try titan.components.Select.new(&selected, list.labels[0..list.count])
         .tag(tag)
-        .width(controls.capped_px(ctx, THINKING_SELECT_W, 20))
+        .width(controls.control_width(ctx, .long))
         .tab_navigates(true)
         .show(ctx, @src());
     if (!result.changed or selected >= list.count) return null;

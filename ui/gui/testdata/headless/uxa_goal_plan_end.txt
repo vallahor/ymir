@@ -1,0 +1,15 @@
+# Goal: read a plan to its end in a small window with the wheel.
+size 760 260
+wait "Supervise the stats" 5000
+click "<Plus>"
+wait 300
+click "=Plan"
+wait "P2 · Current plan B"
+settle
+expect-not "P1 · Subagent plan A"
+wheel 380 200 -80
+settle
+audit-frame
+expect "P1 · Subagent plan A"
+key escape
+quit

@@ -131,10 +131,9 @@ pub fn draw(
 
     var tree = elements.open(ctx);
     defer tree.close();
-    var card = try tree.begin(ctx, div().at(@src()).flex_col().tag("continuation_card")
-        .w(.{ .fixed = width }).p(.sm).gap(.tab_gap).bg(.input).border_1().border_color(.border)
-        .rounded(.card));
-    defer card.end(ctx);
+    _ = try titan.components.Card.new().tag("continuation_card").width(.{ .fixed = width })
+        .padding(.sm).gap(.tab_gap).begin(ctx, @src());
+    defer titan.components.Card.end(ctx);
 
     const title_color: titan.command.ColorToken = if (c.waiting) .warning else .text;
     if (split) {
@@ -157,7 +156,7 @@ pub fn draw(
             .child(div().w(.grow).h(.grow));
         if (time_text.len > 0) _ = row.child(elements.text(time_text).tag("continuation_time")
             .text_role(.small).text_color(.muted).whitespace_nowrap());
-        try card.lower(ctx, row);
+        try tree.lower(ctx, row);
     }
 
     const full_prompt = c.prompt();
@@ -184,7 +183,7 @@ pub fn draw(
     var chosen: ?Operation = null;
     var index: usize = 0;
     while (index < ops.len) {
-        const row = try card.begin(ctx, div().key(index).w(.grow).gap(.tab_gap).items_center());
+        const row = try tree.begin(ctx, div().key(index).w(.grow).gap(.tab_gap).items_center());
         defer row.end(ctx);
         var row_x: f32 = 0;
         while (index < ops.len) : (index += 1) {

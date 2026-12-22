@@ -804,26 +804,6 @@ pub fn card_outline(ctx: *const Context) CardOutline {
     return .{ .enabled = true, .width = width, .color = .pane_border };
 }
 
-/// Bounds of a filled circle centered at `(cx, cy)` with diameter `diameter`.
-pub fn dot_rect(cx: f32, cy: f32, diameter: f32) titan.metrics.Rect {
-    const d = @max(diameter, 1);
-    return .{ .x = cx - d / 2, .y = cy - d / 2, .width = d, .height = d };
-}
-
-/// Draws a filled circular marker with diameter `diameter`.
-pub fn dot(
-    ctx: *Context,
-    comptime src: std.lang.SourceLocation,
-    diameter: f32,
-    color: ColorToken,
-) Error!void {
-    const d = @max(diameter, 1);
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, div().at(src).tag("dot").w(.{ .fixed = d }).h(.{ .fixed = d }).bg(color)
-        .rounded(.pill));
-}
-
 /// Redraw reason buckets counted for the F1 debug overlay (`YMIR_FRAMES`).
 pub const RedrawReason = enum(u8) {
     input,
@@ -1080,13 +1060,9 @@ test "frame layout: frames_text, tiles_text, dot and draw_debug" {
     var harness = struct {
         stats: *const DebugStats,
         pub fn run(self: *@This(), c: *Context) Error!void {
-            const dr = dot_rect(10, 10, 8);
-            std.debug.assert(dr.x == 6 and dr.y == 6 and dr.width == 8 and dr.height == 8);
-            try dot(c, @src(), 8, .accent);
             try draw_debug(c, self.stats);
         }
     }{ .stats = &stats };
     _ = try t.settle(ctx, &harness);
-    try std.testing.expect(ctx.find_tag("dot") != null);
     try std.testing.expect(ctx.find_tag("debug_overlay") != null);
 }

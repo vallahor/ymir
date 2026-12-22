@@ -9741,3 +9741,49 @@ test "markdown: a file link is a chip; a drag that starts on it selects text" {
     const end = f.view.selection.end orelse return error.NoEnd;
     try testing.expect(end.byte > anchor.byte);
 }
+
+test "timeline sideways: a click on the cursor row does not take the offset of a wheeled row" {
+    const one: [200]u8 = @splat('1');
+    const two: [200]u8 = @splat('2');
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const item = "{{\"id\":\"{s}\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+        "\"data\":{{\"tool\":\"bash\",\"args\":{{\"command\":\"{s}\"}},\"output\":\"{s}\"}}}}";
+    const json = try arena.allocator().print(
+        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[" ++ item ++ "," ++ item ++ "]}}",
+        .{ "t1", "first", &one, "t2", "second", &two },
+    );
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{
+        .ignore_unknown_fields = true,
+    });
+    try timeline.load(arena.allocator(), snapshot);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    view.set_open(0, true);
+    view.set_open(1, true);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(60, 24));
+    defer t.deinit();
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 24 };
+    try frame(&t, ctx, probe);
+    view.cursor = 1;
+    view.wheel_row = 0;
+    view.shift = 8;
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(8, view.shift);
+    const drawn = try titan.renderer.run_frame(ctx, &t, probe);
+    const target = try text_prefix_box(&drawn, "2222");
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = target.x + 2, .y = target.y },
+    } });
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(1, view.cursor);
+    try testing.expectEqual(null, view.wheel_row);
+    try testing.expectEqual(0, view.shift);
+}

@@ -1037,12 +1037,12 @@ fn expect_empty_panel_ink(
         .text => |ink| {
             if (!track.contains(command.box.center())) continue;
             try testing.expectEqualStrings("Send a prompt to start", frame.bytes(ink.text));
-            try testing.expectEqual(theme.rgba(.muted), ink.color);
+            try testing.expectEqual(theme.rgba(.strong), ink.color);
             const indent = (track.width - command.box.width) / 2;
             try testing.expect(indent > 0);
             try testing.expectApproxEqAbs(track.x + indent, command.box.x, 0.5);
-            const text_inset = (frame.metrics.line - command.box.height) / 2;
-            try testing.expectEqual(track.y + 40 + text_inset, command.box.y);
+            const top = track.y + 40 + frame.metrics.gap(.md);
+            try testing.expectEqual(top, command.box.y);
             hints += 1;
         },
         .rectangle => |fill| {
@@ -2509,20 +2509,20 @@ test "app Diff find: Cmd+F in the pane finds in every file; Enter steps and the 
     try expect_recorded(&t, "\"Find in changes\"", true);
     try t.write_text("C");
     _ = try t.settle(ctx, &app);
-    try expect_recorded(&t, "\"1/12\"", true);
+    try expect_recorded(&t, "\"1 of 12\"", true);
     try expect_recorded(&t, "color=text_selection", true);
     try testing.expect(ctx.find_tag("file_0") != null);
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
-    try expect_recorded(&t, "\"2/12\"", true);
+    try expect_recorded(&t, "\"2 of 12\"", true);
     try testing.expect(ctx.find_tag("file_1") != null);
     try testing.expect(ctx.find_tag("file_0") == null);
     try t.press_key(.up, .{});
     _ = try t.settle(ctx, &app);
-    try expect_recorded(&t, "\"1/12\"", true);
+    try expect_recorded(&t, "\"1 of 12\"", true);
     try t.press_key(.enter, .{ .shift = true });
     _ = try t.settle(ctx, &app);
-    try expect_recorded(&t, "\"12/12\"", true);
+    try expect_recorded(&t, "\"12 of 12\"", true);
     try testing.expect(ctx.find_tag("file_11") != null);
     try t.write_text("z");
     _ = try t.settle(ctx, &app);
@@ -3567,7 +3567,8 @@ fn expect_toast_record(
     }
     try testing.expect(found_message and found_icon and found_fill and found_border);
     // The inset is not a button. The top of the button, outside the painted ×, is.
-    try t.click(.{ .x = close.x - 2, .y = close.y + 2 });
+    const hit_area = ctx.hit_area_of(ctx.find_tag(close_tag).?).?;
+    try t.click(.{ .x = hit_area.x - 1, .y = close.y + 2 });
     _ = try t.settle(ctx, screen);
     try testing.expect(ctx.find_tag(close_tag) != null);
     try t.click(.{ .x = close.x + 1, .y = close.y + 2 });
@@ -4123,4 +4124,64 @@ test "app timeline: live queued count propagates to scroll-to-end pill and toolt
         "Jump to bottom (2 queued)",
         try toolbar_tip(&t, ctx, &app, "scroll_to_end"),
     );
+}
+
+/// Fails when a text or an icon in `card` draws past its right edge. The clip of the list around
+/// the card does not count: it is at the card edge only while the card fills the list.
+fn expect_ink_inside(result: titan.Frame, card: titan.metrics.Rect) !void {
+    var clips: [16]f32 = undefined;
+    var depth: usize = 0;
+    var seen: u32 = 0;
+    for (result.commands) |cmd| {
+        switch (cmd.kind) {
+            .scissor_start => |axes| {
+                const outer = if (depth > 0) clips[depth - 1] else std.math.inf(f32);
+                try testing.expect(depth < clips.len);
+                const right = cmd.box.x + cmd.box.width;
+                const inside = axes.horizontal and cmd.box.y >= card.y;
+                clips[depth] = if (inside) @min(outer, right) else outer;
+                depth += 1;
+            },
+            .scissor_end => depth -= 1,
+            .text => {
+                if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+                const edge = if (depth > 0) clips[depth - 1] else std.math.inf(f32);
+                const ink = @min(cmd.box.x + cmd.box.width, edge);
+                try testing.expect(ink <= card.x + card.width + 0.01);
+                seen += 1;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(seen > 0);
+}
+
+test "app timeline: a 300-character output line with wrap off draws no ink past the card edge" {
+    const long: [300]u8 = @splat('x');
+    const json = "{\"snapshot_seq\":1,\"session\":{\"id\":\"s_beta\",\"status\":\"idle\"," ++
+        "\"last_seq\":1},\"items\":[{\"id\":\"i_1\",\"kind\":\"tool_call\"," ++
+        "\"status\":\"completed\",\"data\":{\"tool\":\"bash\"," ++
+        "\"args\":{\"command\":\"make\"},\"output\":\"" ++ long ++ "\"}}]}";
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, .{
+        .ignore_unknown_fields = true,
+    });
+    try app.timeline.load(arena, snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 800, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    app.view.toggle_group(0);
+    app.view.set_open(0, true);
+    _ = try t.settle(ctx, &app);
+    const result = try titan.renderer.run_frame(ctx, &t, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "xxxxxxxx") != null);
+    const id = ctx.find_tag("tool_output") orelse return error.MissingCard;
+    try expect_ink_inside(result, ctx.box_of(id) orelse return error.MissingCard);
 }

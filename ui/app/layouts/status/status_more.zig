@@ -501,32 +501,19 @@ fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!bool {
     if (width > room) return false;
     const id = try ctx.make_id(@src(), .none);
     const hit = try titan.element.interact(ctx, @src(), id, .{});
-    try draw_status_button(ctx, id, hit, "status_held_continue", label, width);
+    const fired = try titan.Button.draw(ctx, @src(), label, .{
+        .tag = "status_held_continue",
+        .size = .compact,
+        .role = .small,
+        .interaction = hit,
+    });
     if (hit.hovered) {
         var tip_buf: [HELD_TIP_BYTES_MAX]u8 = undefined;
         const tip = std.mem.print(&tip_buf, HELD_TIP, .{held.items}) catch held.items;
         try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     }
     try draw_gap(ctx, gap);
-    return hit.fired();
-}
-/// The bordered small button of the status row (Continue).
-fn draw_status_button(
-    ctx: *Context,
-    id: titan.Id,
-    hit: titan.element.Interaction,
-    tag: []const u8,
-    label: []const u8,
-    width: f32,
-) Error!void {
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button)
-        .accessible_label(label).w(.{ .fixed = width }).h(.{ .fixed = ctx.metrics.line })
-        .justify_center().items_center().bg(if (hit.hovered) .hover else .input).border(.thin)
-        .border_color(if (hit.hovered) .border_focus else .border).overlay_border()
-        .rounded(.inner).child(elements.text(label).text_role(.small)
-        .text_color(if (hit.hovered) .strong else .text).whitespace_nowrap()));
+    return fired;
 }
 
 fn draw_gap(ctx: *Context, gap: f32) Error!void {
@@ -598,6 +585,8 @@ pub fn draw_bar(
     menu.skill_card = .none;
     var choice: ?Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
+        const slot = try elements.open(ctx).begin_and_close(ctx, div().key(i)
+            .w(.{ .fixed = widths[i] }).h(.grow).items_center());
         const id = try ctx.make_id(@src(), .{ .number = i });
         const usable = tab == .plugins or tab == .usage or tab == .payload or
             tab == .profiler or (tab == .skills and availability == .ready);
@@ -654,15 +643,19 @@ pub fn draw_bar(
             .payload => menu.payload_open,
             .profiler => false,
         };
-        const hot = hit.hovered or hit.ring;
-        const chip_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
-            .selected(selected).disabled(!usable).tag("status_more_" ++ @tagName(tab))
-            .semantic(.button).accessible_label(labels[i]).w(.{ .fixed = widths[i] })
-            .h(.{ .fixed = 24 * scale }).justify_center().items_center()
-            .bg(if (selected) .selection else if (hot) .hover else .none).rounded(.pill)
-            .child(elements.text(labels[i]).text_role(.small)
-            .text_color(if (!usable) .faint else if (hot or selected) .strong else .muted)
-            .whitespace_nowrap()));
+        _ = try titan.Button.draw(ctx, @src(), labels[i], .{
+            .key = .{ .number = i },
+            .tag = "status_more_" ++ @tagName(tab),
+            .variant = .subtle,
+            .size = .compact,
+            .inset = .pill,
+            .role = .small,
+            .on = selected,
+            .disabled = !usable,
+            .full_width = true,
+            .interaction = hit,
+        });
+        slot.end(ctx);
         if (!usable) try titan.Tooltip.new(id)
             .text(switch (tab) {
                 .skills => if (availability == .loading)
@@ -685,7 +678,6 @@ pub fn draw_bar(
                 menu.skill_card = picker.detail_card;
             } else ctx.refresh(@src());
         }
-        chip_box.end(ctx);
     }
     const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
     if (menu.plugins_open) {
@@ -732,15 +724,25 @@ fn draw_plugins(
         })
         .begin(ctx, @src());
     defer titan.Overlay.end(ctx);
-    const id = try ctx.make_id(@src(), .none);
-    const hit = try titan.element.interact(ctx, @src(), id, .{});
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, div().with_id(id).hit(hit).tag("plugin_subscription").semantic(.button)
-        .accessible_label(name).w(.grow).h(.{ .fixed = height }).px(.sm).items_center()
-        .overflow_x_hidden().bg(if (hit.hovered or hit.ring) .hover else .none).rounded(.inner)
-        .child(elements.text(name).whitespace_nowrap()));
-    return hit.fired();
+    const item = try titan.components.ListRow.begin(ctx, @src(), .{
+        .tag = "plugin_subscription",
+        .title = name,
+    });
+    return titan.components.ListRow.end(ctx, item);
+}
+
+/// The card of the Usage and Payload popovers.
+fn begin_card(
+    ctx: *Context,
+    comptime src: std.lang.SourceLocation,
+    tag: []const u8,
+    origin: titan.metrics.Point,
+    width: f32,
+) Error!elements.Tree {
+    return elements.open(ctx).begin_and_close(ctx, div().at(src)
+        .anchored().left(origin.x).top(origin.y).layer(.menu).popup_shadow().semantic(.group)
+        .tag(tag).flex_col().w(.{ .fixed = width }).p(.md).gap(.sm)
+        .bg(.surface).border(.thin).border_color(.border_focus).rounded(.card));
 }
 
 /// Anchored Usage popover above the More bar with Session/Project scope toggle, KPIs, top
@@ -763,10 +765,7 @@ fn draw_usage(
     };
     const x = std.math.clamp(center_x - width / 2, row.x, @max(row.x, row.x + row.width - width));
     const y = @max(0, bar_top - ctx.metrics.gap(.sm) - est_height);
-    const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .anchored().left(x).top(y).layer(.menu).popup_shadow().semantic(.group)
-        .tag("status_usage").flex_col().w(.{ .fixed = width }).p(.md).gap(.sm)
-        .bg(.surface).border(.thin).border_color(.border_focus).rounded(.card));
+    const card = try begin_card(ctx, @src(), "status_usage", .{ .x = x, .y = y }, width);
     defer card.end(ctx);
     menu.list = card.id;
 
@@ -974,10 +973,7 @@ fn draw_payload(
         ctx.metrics.line * 4.5;
     const x = std.math.clamp(center_x - width / 2, row.x, @max(row.x, row.x + row.width - width));
     const y = @max(0, bar_top - ctx.metrics.gap(.sm) - est_height);
-    const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .anchored().left(x).top(y).layer(.menu).popup_shadow().semantic(.group)
-        .tag("status_payload").flex_col().w(.{ .fixed = width }).p(.md).gap(.sm)
-        .bg(.surface).border(.thin).border_color(.border_focus).rounded(.card));
+    const card = try begin_card(ctx, @src(), "status_payload", .{ .x = x, .y = y }, width);
     defer card.end(ctx);
     menu.list = card.id;
 

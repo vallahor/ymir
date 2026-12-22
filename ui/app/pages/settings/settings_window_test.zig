@@ -2170,6 +2170,8 @@ test "settings subagents: profiles, rename, delete, scopes, route picker, route 
     try s.scroll_to("subagent_profile_rename");
     try s.click("subagent_profile_rename");
     try testing.expect(s.has("subagent_profile_name"));
+    // The field selects the name when it opens; End keeps it and moves the caret behind it.
+    try s.press(.end);
     try s.renderer.write_text(" Custom");
     try s.press(.enter);
     try testing.expect(!s.app.subagent_profiles.renaming);
@@ -2178,6 +2180,34 @@ test "settings subagents: profiles, rename, delete, scopes, route picker, route 
         s.app.subagent_profiles.config.profiles.items[4].name,
         " Custom",
     ));
+    // A press on Rename while the field is open saves the name and closes the field.
+    try s.scroll_to("subagent_profile_rename");
+    try s.click("subagent_profile_rename");
+    try s.press(.end);
+    try s.renderer.write_text("s");
+    try s.settle();
+    for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
+        try s.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = action,
+            .position = center: {
+                const box = try s.rect("subagent_profile_rename");
+                break :center .{ .x = box.x + box.width / 2, .y = box.y + box.height / 2 };
+            },
+        } });
+        try s.settle();
+    }
+    try testing.expect(!s.app.subagent_profiles.renaming);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        s.app.subagent_profiles.config.profiles.items[4].name,
+        " Customs",
+    ));
+    // The next click opens it again.
+    try s.click("subagent_profile_rename");
+    try testing.expect(s.app.subagent_profiles.renaming);
+    try s.press(.escape);
+    try testing.expect(!s.app.subagent_profiles.renaming);
     // Two-click delete confirmation
     try s.scroll_to("subagent_profile_delete");
     try s.click("subagent_profile_delete");
@@ -2507,6 +2537,15 @@ test "settings access: deny_caps toggles, policy_grants revoke, and policy_log v
     try testing.expect(s.has("policy_grant_2_0"));
     try testing.expect(s.has("access_policy_log_section"));
     try testing.expect(s.has("access_policy_log_refresh"));
+    // A failed read offers Retry, and its press asks for the log again.
+    _ = s.app.take_intent();
+    s.app.sandbox_view.take_policy_log_error("The host did not answer");
+    try s.settle();
+    try s.scroll_to("access_policy_log_error");
+    try testing.expect(s.has("access_policy_log_retry"));
+    try s.click("access_policy_log_retry");
+    const retried = s.app.take_intent();
+    try testing.expect(retried.write_setting.sandbox == .refresh_policy_log);
 }
 test "settings access: policy simple rules preserve raw rules and net_allow respects scopes" {
     const SandboxView = @import("SandboxView.zig");

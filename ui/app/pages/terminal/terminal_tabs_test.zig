@@ -204,7 +204,7 @@ test "terminal: Cmd+F opens search, steps matches without PTY input, and Esc clo
     try testing.expectEqualStrings("error", screen.tab().find.query_text());
     try testing.expectEqual(@as(u32, 3), screen.tab().find.count);
     try testing.expectEqual(@as(u32, 0), screen.tab().find.current);
-    try testing.expect(std.mem.find(u8, screen.t.recorded(), "1/3") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "1 of 3") != null);
 
     // Enter advances to next match; Shift+Enter steps back.
     try screen.t.press_key(.enter, .{});

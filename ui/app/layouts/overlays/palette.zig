@@ -1767,12 +1767,8 @@ pub const Palette = struct {
             const dot_box = try row_box.begin(ctx, div().w(.{ .fixed = 26 * scale }).h(.grow)
                 .justify_center().items_center());
             if (marked) {
-                try frame_layout.dot(
-                    ctx,
-                    @src(),
-                    7 * scale,
-                    if (mode == .full) .warning else .accent,
-                );
+                const tone: titan.badges.Tone = if (mode == .full) .warning else .accent;
+                try titan.components.StatusDot.show(ctx, @src(), tone, "Current", .{});
             }
             dot_box.end(ctx);
             const name = elements.text(label).text_role(.medium)

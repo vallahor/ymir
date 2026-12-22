@@ -270,13 +270,15 @@ fn draw_tabs(
     if (goto_target) |item| {
         const src_id = try ctx.make_id(@src(), .none);
         const src_hit = try titan.element.interact(ctx, @src(), src_id, .{ .tab = null });
-        if (src_hit.clicked) {
+        if (try titan.Button.draw(ctx, @src(), caption, .{
+            .variant = .link,
+            .size = .compact,
+            .role = .small,
+            .interaction = src_hit,
+        })) {
             pipeline.goto_item(item);
             ctx.refresh(@src());
         }
-        try bar.lower(ctx, div().with_id(src_id).semantic(.button).px(.xs).rounded(.inner)
-            .bg(if (src_hit.hovered) .hover else .none)
-            .child(text_of(caption).text_role(.small).text_color(.accent).whitespace_nowrap()));
         try titan.Tooltip.new(src_id).text("Go to its message").side(.above).show(ctx);
     } else {
         try bar.lower(ctx, text_of(caption).text_role(.small).text_color(.muted)

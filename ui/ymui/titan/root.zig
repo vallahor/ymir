@@ -282,6 +282,7 @@ test {
     _ = @import("testing/wp10b_test.zig");
     _ = @import("testing/wp10c_test.zig");
     _ = @import("testing/wp10d_test.zig");
+    _ = @import("testing/kit_story_test.zig");
     _ = @import("testing/story.zig");
     _ = @import("external_ds_test.zig");
 }

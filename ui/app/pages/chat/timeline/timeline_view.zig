@@ -138,6 +138,8 @@ const assert = std.debug.assert;
 pub const LINES_MAX: u32 = 1 << 20;
 /// The bytes of one drawn line; a longer line shows its start.
 pub const LINE_BYTES_MAX: u32 = 1024;
+/// The drawn lines of one frame that tell how far their sideways scroll goes.
+const WIDE_LINES_MAX: u32 = 128;
 /// The block lines a closed tool row shows (an edit's diff); Enter shows the rest.
 pub const BLOCK_LINES_COLLAPSED: u32 = 8;
 /// The patch lines a closed tool row shows; Enter shows the rest.
@@ -956,6 +958,8 @@ pub const View = struct {
     /// Continuous horizontal scroll offset in logical pixels for `.pixel` mode.
     shift_px: f32 = 0,
     shift_column_px: f32 = 0,
+    /// The row that the pointer gave the sideways wheel to; null: the cursor's row.
+    wheel_row: ?u32 = null,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
     /// The x of the pointer in a held sideways bar thumb, from the thumb's left edge.
@@ -1651,6 +1655,7 @@ pub const View = struct {
         view.web_len = 0;
         view.source_len = 0;
         view.shift = 0;
+        view.wheel_row = null;
         view.shift_px = 0;
         view.shift_remainder = 0;
         view.goto_pending = null;
@@ -1694,6 +1699,7 @@ pub const View = struct {
         for (sets) |set| shift_set(set, added);
         view.turn_folds_open = .empty;
         if (view.cursor) |row| view.cursor = row + added;
+        if (view.wheel_row) |row| view.wheel_row = row + added;
         if (view.retry_row) |row| view.retry_row = row + added;
         if (view.fork_request) |*req| req.row += added;
         if (view.unseen_at) |at| view.unseen_at = at + added;
@@ -2397,6 +2403,7 @@ pub const View = struct {
         if (count == 0) {
             view.cursor = null;
             view.shift = 0;
+            view.wheel_row = null;
             view.shift_px = 0;
             view.shift_remainder = 0;
             return;
@@ -2482,6 +2489,7 @@ pub const View = struct {
             view.shift = 0;
             view.shift_px = 0;
             view.shift_remainder = 0;
+            view.wheel_row = null;
             view.cursor_pointed = false;
         }
     }
@@ -2519,17 +2527,36 @@ pub const View = struct {
 
     /// Puts the cursor on `row` (a press); another row starts at the left again.
     fn point(view: *View, row: u32) void {
-        if (view.cursor != row) {
+        if (view.shift_row() != row) {
             view.shift = 0;
             view.shift_px = 0;
             view.shift_remainder = 0;
         }
         view.cursor = row;
+        view.wheel_row = null;
     }
-    /// A line that moves sideways with `shift`: a code, output, diff or script line of the
-    /// cursor's row.
+    /// The row that `shift` moves: the one under the last sideways wheel, or the cursor's.
+    fn shift_row(view: *const View) ?u32 {
+        return view.wheel_row orelse view.cursor;
+    }
+
+    /// Gives the sideways wheel to `row`; another row starts at the left again.
+    fn wheel_to(view: *View, row: u32) void {
+        if (view.shift_row() != row) {
+            view.shift = 0;
+            view.shift_px = 0;
+            view.shift_remainder = 0;
+        }
+        view.wheel_row = row;
+    }
+
+    /// A line of `shift_row` that moves sideways with `shift`.
     fn shifted(view: *const View, line: Line) bool {
-        if (view.cursor != line.row) return false;
+        return view.shift_row() == line.row and shiftable(line);
+    }
+
+    /// A code, output, diff or script line: it does not wrap.
+    fn shiftable(line: Line) bool {
         return switch (line.kind) {
             .code,
             .diff_add,
@@ -5750,24 +5777,16 @@ fn vertical_gap(
     try tree.lower(ctx, div().with_id(id).h(.{ .fixed = height }));
 }
 
-fn empty_hint(ctx: *Context, open: bool, height: f32, text: ?[]const u8) Error!void {
-    const cells = ctx.metrics.unit == .cell;
-    if (text) |shown| if (shown.len == 0) return;
-    var tree = elements.open(ctx);
-    defer tree.close();
-    if (!cells) {
-        const gap = @min(2 * ctx.metrics.line, @max(0, height - ctx.metrics.line));
+fn empty_hint(ctx: *Context, options: DrawOptions, height: f32, hint: []const u8) Error!void {
+    const project = if (options.first_run) options.first_run_project else "";
+    if (ctx.metrics.unit == .pixel) {
+        const gap = @min(2 * ctx.metrics.line, @max(0, height - 4 * ctx.metrics.line));
+        var tree = elements.open(ctx);
+        defer tree.close();
         try tree.lower(ctx, div().h(.{ .fixed = gap }));
     }
-    const hint = text orelse if (cells and !open)
-        "Open a session, or press n for a new one"
-    else
-        "Send a prompt to start";
-    try tree.lower(ctx, div().w(.grow).h(.{ .fixed = ctx.metrics.line })
-        .gap(if (cells) .sm else .none).items_center()
-        .child(div().w(.grow).h(.grow))
-        .child(muted_text(hint))
-        .child(div().w(.grow).h(.grow)));
+    const state = kit.EmptyState.new(if (project.len > 0) project else hint).icon(.none);
+    _ = try state.description(if (project.len > 0) hint else "").show(ctx, @src());
 }
 
 /// The timeline with no line to draw: an empty box with the hint.
@@ -5782,29 +5801,19 @@ fn draw_empty(
     view.fold_target_count = 0;
     view.fold_targets_overflow = false;
     const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
-        .w(.grow).h(.{ .fixed = height }).flex_col());
+        .w(.grow).h(.{ .fixed = height }).flex_col().overflow_hidden());
     // A session whose rows draw no line (an open request: its card shows it) has started.
-    const hint = if (timeline.row_count() > 0) "" else options.empty;
-    if (options.first_run and ctx.metrics.unit == .pixel and timeline.row_count() == 0) {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        const gap = @min(2 * ctx.metrics.line, @max(0, height - 4 * ctx.metrics.line));
-        if (gap > 0) try tree.lower(ctx, div().h(.{ .fixed = gap }));
-        if (options.first_run_project.len > 0) {
-            try tree.lower(ctx, div().w(.grow).h(.{ .fixed = ctx.metrics.line }).items_center()
-                .child(div().w(.grow).h(.grow))
-                .child(elements.text(options.first_run_project).text_role(.bold)
-                    .text_color(.strong).whitespace_nowrap())
-                .child(div().w(.grow).h(.grow)));
-        }
-        try tree.lower(ctx, div().w(.grow).h(.{ .fixed = ctx.metrics.line }).items_center()
-            .child(div().w(.grow).h(.grow))
-            .child(muted_text(hint orelse "Send a prompt to start"))
-            .child(div().w(.grow).h(.grow)));
-        try tree.lower(ctx, div().h(.{ .fixed = ctx.metrics.line * 0.6 }));
+    const pixels = ctx.metrics.unit == .pixel;
+    const hint = if (timeline.row_count() > 0)
+        ""
+    else
+        options.empty orelse if (!pixels and !options.open)
+            "Open a session, or press n for a new one"
+        else
+            "Send a prompt to start";
+    if (hint.len > 0) try empty_hint(ctx, options, height, hint);
+    if (options.first_run and pixels and timeline.row_count() == 0) {
         if (try timeline_layout.draw_first_run(ctx)) view.setup_provider_clicked = true;
-    } else {
-        try empty_hint(ctx, options.open, height, hint);
     }
     empty_tree.end(ctx);
 }
@@ -5912,8 +5921,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             try Find.close(view, ctx);
         } else {
             view.find.unfold(view, timeline);
-            if (row_budget == 1) return;
-            row_budget -= 1;
+            const bar_rows = Find.bar_rows(ctx);
+            if (row_budget <= bar_rows) return;
+            row_budget -= bar_rows;
         }
     }
     // A supplied height keeps the fractional line at the end. The find bar takes its row.
@@ -6613,7 +6623,16 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         // their layout, not to the list's hit box, viewport clip or sticky button.
         // Allow a device pixel of overdraw below the outer clip for fractional origins.
         var content_tree = elements.open(ctx);
-        const content = div().at(@src()).flex_col().w(.{ .percent = 1 })
+        const content_id = try ctx.make_id(@src(), .none);
+        // This box cuts the first row before the list does; a scroll of the list shows it.
+        // The list keeps the wheel.
+        ctx.record_scroll(.{
+            .id = content_id,
+            .wheel_id = .none,
+            .can_up = drawn > 0,
+            .can_down = window.first < last_first or top_px < last_px,
+        });
+        const content = div().with_id(content_id).flex_col().w(.{ .percent = 1 })
             .h(if (view.drawn_origin == 0) .fit else .{ .fixed = height + 1 / density })
             .child_offset(0, view.drawn_origin);
         shifted_rows = try content_tree.begin_free(ctx, if (view.drawn_origin != 0)
@@ -6740,6 +6759,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .cell => @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width,
         .pixel => titan.scroll.snap_pixel(view.shift_px, ctx.metrics.density),
     };
+    const mono_column = ctx.text_size(.mono, " ").width;
+    var wide_lines: u32 = 0;
+    var wheel_row: ?u32 = null;
     view.fold_target_count = 0;
     const selecting_or_mouse = view.selection.anchor != null or ctx.pointer_down or blk: {
         for (ctx.events.items) |ev| {
@@ -7279,6 +7301,26 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
             } else false;
+            if (!cells and View.shiftable(line)) {
+                const lead = lead_width(ctx, line, row);
+                const part_text = clip(view_part_of(view, line, row));
+                const bytes: f32 = @floatFromInt(part_text.len);
+                if (lead + bytes * mono_column > width and wide_lines < WIDE_LINES_MAX) {
+                    // The sideways wheel shows the rest of this line, to its own end.
+                    const text_width = ctx.text_size(block_role(line.kind), part_text).width;
+                    const shift_px = if (view.shifted(line)) view.shift_px else 0;
+                    ctx.record_scroll(.{
+                        .id = row_id,
+                        .wheel_id = .none,
+                        .can_left = shift_px > 0,
+                        .can_right = lead + text_width - width > shift_px,
+                    });
+                    wide_lines += 1;
+                }
+                if (sideways != 0) if (ctx.target_of(row_id)) |target| {
+                    if (ctx.hovered(target)) wheel_row = line.row;
+                };
+            }
             try draw_line(
                 view,
                 gpa,
@@ -7400,7 +7442,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             ctx.refresh(@src());
         }
     }
-    if (sideways != 0) view.wheel_sideways(ctx, sideways);
+    if (sideways != 0) {
+        if (wheel_row) |row| view.wheel_to(row);
+        view.wheel_sideways(ctx, sideways);
+    }
     // A drag held past an edge scrolls on with no new motion, until the list ends.
     const edge = view.selection.edge;
     if ((edge < 0 and window.first > 0) or (edge > 0 and window.end < count)) {
@@ -8126,6 +8171,7 @@ fn draw_fence(
             sideways.* = 0;
         }
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, kept);
+        record_sideways(ctx, card, kept.*);
         scroll = kept.*;
     }
 
@@ -8329,10 +8375,9 @@ fn draw_output_box(
         const prev = view.line_at(first - 1);
         break :blk prev.row != row.index or (prev.kind != .output and prev.kind != .no_output);
     };
-    const card = try ctx.make_id(@src(), .{ .number = row.index });
-    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
-        .tag("tool_output").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
-        .w(.{ .fixed = width }).overflow_x_hidden());
+    _ = try kit.Card.new().key(.{ .number = row.index }).tag("tool_output").variant(.inset)
+        .padding(.none).gap(.none).width(.{ .fixed = width }).clip_x(true).begin(ctx, @src());
+    const card = ctx.scope.getLast();
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
     const card_target = ctx.target_of(card);
@@ -8367,6 +8412,7 @@ fn draw_output_box(
             sideways.* = 0;
         }
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, scroll);
+        record_sideways(ctx, card, scroll.*);
     }
     const offset: f32 = if (sideways_scroll) |scroll| scroll.offset else 0;
     // Clip tall output text inside the right padding so unwrapped lines stay clear of output_vbar.
@@ -8492,7 +8538,7 @@ fn draw_output_box(
             }
         }
     }
-    card_tree.end(ctx);
+    kit.Card.end(ctx);
     return i - 1;
 }
 
@@ -8563,6 +8609,16 @@ fn overlay(scroll: markdown.CodeScroll) kit.OverlayBar {
         .view_width = scroll.view_width,
         .content_width = scroll.content_width,
     };
+}
+
+/// Tells how far the text of `card` scrolls sideways; the card itself routes the wheel.
+fn record_sideways(ctx: *Context, card: titan.Id, scroll: markdown.CodeScroll) void {
+    ctx.record_scroll(.{
+        .id = card,
+        .wheel_id = .none,
+        .can_left = scroll.offset > 0,
+        .can_right = scroll.offset < scroll.max_offset(),
+    });
 }
 
 /// A drag of the sideways bar's thumb `id` moves `scroll`; a press on it starts no selection.
@@ -9844,26 +9900,16 @@ fn message_footer(
         .gap = .md,
         .tab = false,
     });
-    {
-        const fork_hit = try titan.element.interact(ctx, @src(), fork_id, .{ .tab = null });
-        const fork_color: ColorToken = if (fork_hit.hovered) .strong else .muted;
-        try footer.lower(ctx, div().with_id(fork_id).hit(fork_hit).tag("fork_here")
-            .semantic(.button).accessible_label("Fork here")
-            .w(.{ .fixed = height }).h(.{ .fixed = height })
-            .justify_center().items_center().rounded(.chip)
-            .bg(if (fork_hit.hovered) .hover else .none)
-            .child(kit.Icon.new(.git_branch).icon_size(.medium).text_color(fork_color)));
-        try titan.Tooltip.new(fork_id).text("Fork here").side(.above).show(ctx);
-        if (fork_hit.fired()) {
-            view.fork_request = .from_row(row);
-            ctx.refresh(@src());
-        }
+    const fork = try titan.IconButton.draw(ctx, fork_id, .git_branch, .{
+        .shape = .action,
+        .side = height,
+        .tag = "fork_here",
+        .tooltip_text = "Fork here",
+    });
+    if (fork.fired()) {
+        view.fork_request = .from_row(row);
+        ctx.refresh(@src());
     }
-}
-fn icon_button_face(id: titan.Id, side: f32, icon: titan.command.Icon) Element {
-    return div().with_id(id).semantic(.button).w(.{ .fixed = side }).h(.{ .fixed = side })
-        .justify_center().items_center()
-        .child(kit.Icon.new(icon).icon_size(.medium).text_color(.muted));
 }
 
 /// The message's local time "HH:MM" with a full-timestamp tooltip "YYYY-MM-DD HH:MM:SS".
@@ -10918,31 +10964,51 @@ fn draw_line(
                         ctx.refresh(@src());
                     }
                 } else if (subject.len > 0) {
-                    // A file chip keeps its size: a spacer takes the room after it.
-                    const grow = marks_right and !file;
+                    // A subject before the right marks cuts with "…" to its room. A file chip
+                    // keeps its size in that room.
+                    const grow = marks_right;
                     const subject_id = try ctx.make_id(@src(), .none);
                     const subject_role: titan.metrics.TextRole = if (file or verb == .ls or
                         verb == .ask_user or ymir_sum.subject.len > 0) .ui else .mono;
-                    // A subject before the right marks cuts with "…" to its room.
                     var fit_text: [LINE_BYTES_MAX]u8 = undefined;
                     const pad: f32 = if (ctx.metrics.unit == .pixel)
                         @floatFromInt(ctx.metrics.space(.sm))
                     else
                         0;
+                    const icon_room: f32 = if (file)
+                        titan.command.Icon.side(.file, &ctx.metrics) +
+                            ctx.metrics.gap(.file_icon_gap)
+                    else
+                        0;
                     const shown = if (grow)
-                        fit_room(ctx, subject_id, 2 * pad, subject_role, clip(subject), &fit_text)
+                        fit_room(
+                            ctx,
+                            subject_id,
+                            2 * pad + icon_room,
+                            subject_role,
+                            clip(subject),
+                            &fit_text,
+                        )
                     else
                         clip(subject);
-                    var subject_row = div().with_id(subject_id).w(if (grow) .grow else .fit)
+                    var subject_row = div().w(if (grow and !file) .grow else .fit)
                         .items_center().px(pad_x).gap(if (file) .file_icon_gap else .none)
                         .bg(if (file and ctx.metrics.unit == .cell) .raised else .none)
                         .rounded(.round)
                         .child(if (file) file_icon_of(subject) else .none)
                         .child(elements.text(shown).text_role(subject_role).whitespace_nowrap());
+                    if (grow and file) {
+                        subject_row = div().w(.grow).items_center().child(subject_row);
+                    }
+                    subject_row = subject_row.with_id(subject_id);
                     if (grow) subject_row = subject_row.overflow_x_hidden();
                     try tree.lower(ctx, subject_row);
+                    if (shown.len != clip(subject).len) {
+                        try titan.Tooltip.new(subject_id).text(clip(subject)).side(.above)
+                            .show(ctx);
+                    }
                 }
-                if (marks_right and (subject.len == 0 or file)) {
+                if (marks_right and subject.len == 0) {
                     try tree.lower(ctx, div().w(.grow).h(.grow));
                 }
                 if (exit_shown) {
@@ -11172,14 +11238,20 @@ fn draw_line(
         .output_bar => {
             try tree.lower(ctx, div().w(.grow).h(.grow));
             const wrap = view.out_wraps(line.row, draw_options.wrap_lines);
-            if (try text_button(ctx, @src(), if (wrap) "No wrap" else "Wrap", "output_wrap")) {
+            if (try titan.Button.draw_inline(ctx, @src(), if (wrap) "No wrap" else "Wrap", .{
+                .tag = "output_wrap",
+                .tab = false,
+            })) {
                 view.toggle_output_wrap(line.row, draw_options.wrap_lines);
                 ctx.refresh(@src());
             }
             if (line.len > 0) {
                 const full = view.tool_out_full(line.row);
                 const caption = if (full) "Show less" else "Show all";
-                if (try text_button(ctx, @src(), caption, "output_all")) {
+                if (try titan.Button.draw_inline(ctx, @src(), caption, .{
+                    .tag = "output_all",
+                    .tab = false,
+                })) {
                     view.toggle_script(line.row, .output_full);
                     ctx.refresh(@src());
                 }
@@ -11212,7 +11284,10 @@ fn draw_line(
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             const shown = view.input_executed.isSet(line.row);
             const caption = if (shown) "Show the script" else "Show as executed";
-            if (try text_button(ctx, @src(), caption, "tool_executed")) {
+            if (try titan.Button.draw_inline(ctx, @src(), caption, .{
+                .tag = "tool_executed",
+                .tab = false,
+            })) {
                 view.toggle_script(line.row, .input_executed);
                 ctx.refresh(@src());
             }
@@ -11423,27 +11498,6 @@ pub fn clock(buffer: *[CLOCK_BYTES_MAX]u8, seconds: u64) []const u8 {
     return std.mem.print(buffer, "{d}:{d:0>2}", .{ seconds / 60, second }) catch unreachable;
 }
 
-/// A small text that acts as a button: faint, in the text color under the pointer.
-/// reference: src/gui/app_tools.odin:890-902 (`btn` of `tool_out_bar`)
-fn text_button(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    caption: []const u8,
-    tag: []const u8,
-) Error!bool {
-    const id = try ctx.make_id(src, .none);
-    const hit = try titan.element.interact(ctx, src, id, .{ .tab = null });
-    const pad_x: f32 = if (ctx.metrics.unit == .pixel) 4 * rich_scale(ctx) else 0;
-    var tree = elements.open(ctx);
-    defer tree.close();
-    const color: ColorToken = if (hit.hovered) .text else .faint_text;
-    try tree.lower(ctx, div().with_id(id).tag(tag).semantic(.button).h(.grow).items_center()
-        .child(kit.Gap.w(pad_x))
-        .child(small_text(elements.text(caption), color))
-        .child(kit.Gap.w(pad_x)));
-    return hit.fired();
-}
-
 /// The dot of a script's call. reference: src/gui/app_layout.odin:1155-1162 (`tool_dot`)
 fn dot_color(state: timeline_file.State) ColorToken {
     return switch (state) {
@@ -11571,12 +11625,10 @@ fn draw_card(
     const scale = rich_scale(ctx);
     const pad = if (pixels) 12 * scale else 1;
     const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
-    const card_id = try ctx.make_id(@src(), .{ .number = first });
-    view.selection.add_skip(card_id);
-    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card_id)
-        .tag("turn_card").flex_col().w(.{ .percent = 1 }).bg(ctx.options.theme.title_fill)
-        .border(if (pixels) .thin else .none).border_color(.border).rounded(.card)
-        .overflow_x_hidden());
+    _ = try kit.Card.new().key(.{ .number = first }).tag("turn_card").variant(.inset_framed)
+        .padding(.none).gap(.none).clip_x(true).begin(ctx, @src());
+    defer kit.Card.end(ctx);
+    view.selection.add_skip(ctx.scope.getLast());
     var i = first;
     while (i <= last) : (i += 1) {
         const line = view.line_at(i);
@@ -11642,8 +11694,7 @@ fn draw_card(
                 .child(div().w(.grow).h(.grow))
                 .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
                 .child(kit.Gap.w(if (pixels)
-                @max(0, ctx.metrics.gap(.sm) + kit.Chevron.icon_of(false).side(&ctx.metrics) -
-                    @as(f32, @floatFromInt(ctx.metrics.border(.thin))))
+                ctx.metrics.gap(.sm) + kit.Chevron.icon_of(false).side(&ctx.metrics)
             else
                 1)));
         }
@@ -11657,7 +11708,6 @@ fn draw_card(
         }
         if (b.body > height) try vertical_gap(ctx, @src(), i, b.body - height);
     }
-    card_tree.end(ctx);
     return last;
 }
 

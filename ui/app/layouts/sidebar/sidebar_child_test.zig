@@ -129,6 +129,38 @@ const Screen = struct {
     }
 };
 
+test "sidebar rename: a press elsewhere saves only a name that the user changed" {
+    for ([_]bool{ false, true }) |typed| {
+        var s = try Screen.init();
+        defer s.deinit();
+        try s.app.set_sessions(&.{.{ .id = "aab", .status = .idle }});
+        try s.app.set_current("aab");
+        try s.frame();
+        try s.open_menu("session_0");
+        try s.click("session_rename");
+        try T.expect(s.shown("side_rename_field"));
+        // The automatic title arrives while the field shows the first one.
+        try s.app.set_sessions(&.{.{ .id = "aab", .title = "Fix the parser", .status = .idle }});
+        try s.frame();
+        if (typed) try s.t.write_text("My name");
+        try s.frame();
+        for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
+            try s.t.push(.{ .mouse = .{
+                .button = .left,
+                .action = action,
+                .position = .{ .x = 900, .y = 300 },
+            } });
+            try s.frame();
+        }
+        try T.expect(!s.shown("side_rename_field"));
+        const name = s.app.ui_state.session_names.get("aab");
+        if (typed) {
+            try T.expectEqualStrings("My name", name orelse return error.NameNotSaved);
+        } else {
+            try T.expectEqual(null, name);
+        }
+    }
+}
 test "sidebar session row: selection fill follows the open session" {
     var s = try Screen.init();
     defer s.deinit();

@@ -539,7 +539,6 @@ pub fn draw(ctx: *Context, opts: DrawOptions) DrawError!Action {
     if (script.len > 0) {
         try draw_script_preview(
             ctx,
-            &card,
             script,
             script_long,
             script_expanded,
@@ -574,28 +573,20 @@ fn draw_phase_section(
     defer section.end(ctx);
 
     if (title.len > 0) {
-        var hdr = try section.begin(
-            ctx,
-            div().at(@src()).w(.grow).items_center().gap(.sm).px(.xs),
-        );
-        defer hdr.end(ctx);
-
-        try hdr.lower(
-            ctx,
-            kit.Label.small(title).key(1).text_color(.muted).whitespace_nowrap(),
-        );
-        var cnt_buf: [32]u8 = undefined;
-        const cnt_text = std.mem.print(&cnt_buf, "{d}/{d}", .{ settled, total }) catch "";
-        if (cnt_text.len > 0) {
-            try hdr.lower(
-                ctx,
-                kit.Label.small(cnt_text).key(2).text_color(.faint).whitespace_nowrap(),
-            );
-        }
+        const header = kit.SectionHeader.new(title).compact(true);
+        try header.begin(ctx, @src());
+        var count_buf: [32]u8 = undefined;
+        const count = std.mem.print(&count_buf, "{d}/{d}", .{ settled, total }) catch "";
+        _ = try titan.label(ctx, @src(), count, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+        try header.end(ctx);
     }
 
     for (members) |member_idx| {
-        if (try draw_member_row(ctx, &section, tabs, member_idx, wall_ms)) {
+        if (try draw_member_row(ctx, tabs, member_idx, wall_ms)) {
             if (action == .none) action = .{ .open_member = member_idx };
         }
     }
@@ -604,7 +595,6 @@ fn draw_phase_section(
 
 fn draw_member_row(
     ctx: *Context,
-    parent: *elements.Tree,
     tabs: *const Tabs,
     member_idx: u32,
     wall_ms: i64,
@@ -612,9 +602,6 @@ fn draw_member_row(
     const meta = &tabs.meta[member_idx];
     const state = tabs.states[member_idx];
     const snap = tabs.snapshot(member_idx);
-
-    const row_id = try ctx.make_id(@src(), .{ .number = tabs.view_keys[member_idx] });
-    const hit = try titan.element.interact(ctx, @src(), row_id, .{ .click = true });
 
     var tag_buf: [32]u8 = undefined;
     const row_tag = std.mem.print(&tag_buf, "workflow_member_{d}", .{member_idx}) catch "";
@@ -639,56 +626,23 @@ fn draw_member_row(
     const status_tone = member_status_tone(state);
     const failed = state == .failed or state == .died;
 
-    const row_elem = div().with_id(row_id).tag(row_tag).flex_col().w(.grow)
-        .px(.sm).py(.xs).rounded(.card).gap(.xs);
-    var row = try parent.begin(
-        ctx,
-        if (hit.hovered) row_elem.bg(.hover) else row_elem.bg(.surface),
-    );
-    defer row.end(ctx);
-
-    // Top line: role icon + status badge + member title + model + elapsed duration.
-    {
-        var top = try row.begin(
-            ctx,
-            div().at(@src()).w(.grow).items_center().gap(.sm),
-        );
-        defer top.end(ctx);
-
-        try top.lower(ctx, kit.Icon.new(role_icon).key(1).text_color(icon_color));
-        try top.lower(ctx, kit.Badge.new(state.caption(), status_tone).key(2));
-        try top.lower(
-            ctx,
-            div().key(3).w(.grow).min_w(0).overflow_x_hidden().child(
-                kit.Label.ui(display_title).key(1).whitespace_nowrap(),
-            ),
-        );
-        if (model_text.len > 0) {
-            try top.lower(
-                ctx,
-                kit.Label.small(model_text).key(4).text_color(.muted).whitespace_nowrap(),
-            );
-        }
-        if (elapsed.len > 0) {
-            try top.lower(
-                ctx,
-                kit.Label.small(elapsed).key(5).text_color(.faint).whitespace_nowrap(),
-            );
-        }
+    const row = try kit.ListRow.begin(ctx, @src(), .{
+        .key = .{ .number = tabs.view_keys[member_idx] },
+        .tag = row_tag,
+        .lead = .{ .icon = .{ .icon = role_icon, .color = icon_color } },
+        .title = display_title,
+        .detail = model_text,
+        .note = detail,
+        .note_color = if (failed) .danger else .muted,
+    });
+    var trailing = elements.open(ctx);
+    try trailing.lower(ctx, kit.Badge.new(state.caption(), status_tone).key(1));
+    if (elapsed.len > 0) {
+        try trailing.lower(ctx, kit.Label.small(elapsed).key(2).text_color(.faint)
+            .whitespace_nowrap());
     }
-
-    // Bottom 1-line detail / error.
-    if (detail.len > 0) {
-        const detail_color: ColorToken = if (failed) .danger else .muted;
-        try row.lower(
-            ctx,
-            div().at(@src()).w(.grow).min_w(0).overflow_x_hidden().child(
-                kit.Label.small(detail).key(1).text_color(detail_color).whitespace_nowrap(),
-            ),
-        );
-    }
-
-    return hit.clicked;
+    trailing.close();
+    return kit.ListRow.end(ctx, row);
 }
 
 fn member_display_title(
@@ -714,7 +668,6 @@ fn member_display_title(
 
 fn draw_script_preview(
     ctx: *Context,
-    parent: *elements.Tree,
     script: []const u8,
     script_long: bool,
     expanded: bool,
@@ -723,13 +676,11 @@ fn draw_script_preview(
 ) DrawError!void {
     const shown = if (script_long and !expanded) folded_script_preview(script) else script;
 
-    var box = try parent.begin(
-        ctx,
-        div().at(@src()).tag("workflow_script_preview").flex_col().w(.grow)
-            .min_w(0).overflow_x_hidden()
-            .bg(.surface).border_1().rounded(.card).p(.sm).gap(.xs),
-    );
-    defer box.end(ctx);
+    _ = try kit.Card.new().tag("workflow_script_preview").padding(.sm).gap(.xs)
+        .clip_x(true).begin(ctx, @src());
+    defer kit.Card.end(ctx);
+    var box = elements.open(ctx);
+    defer box.close();
 
     if (script_long) {
         const toggle_label: []const u8 = if (expanded) "Show less" else "Show full script";

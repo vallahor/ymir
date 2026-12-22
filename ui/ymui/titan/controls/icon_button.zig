@@ -59,6 +59,8 @@ pub const Shape = enum(u8) {
     /// `side` wide and high, round: a muted icon at rest, a strong icon on the hover fill. No
     /// tab stop; the tooltip shows above.
     action,
+    /// `action` with a tab stop and the fills of the primary and danger variants.
+    round,
 };
 
 pub const Options = struct {
@@ -129,6 +131,11 @@ pub fn row(name: []const u8, icon: command.Icon, side: f32) Element {
 /// The round action of a row under the pointer, `side` wide.
 pub fn action(name: []const u8, icon: command.Icon, side: f32) Element {
     return fixed_slot(name, icon, .{ .size = side, .shape = .action });
+}
+/// The round control of a toolbar, `side` wide: `action` with a tab stop. `primary` is the main
+/// action on the text color; `danger` while selected is a live state in a danger frame.
+pub fn round(name: []const u8, icon: command.Icon, side: f32) Element {
+    return fixed_slot(name, icon, .{ .size = side, .shape = .round });
 }
 
 fn fixed_slot(name: []const u8, icon: command.Icon, slot: FixedSlot) Element {
@@ -203,6 +210,25 @@ pub fn resolved_accessible_name(icon: command.Icon, options: Options) []const u8
     if (options.tooltip_text.len > 0) return options.tooltip_text;
     return @tagName(icon);
 }
+/// The variant of a round button over its quiet look; the focus ring stays.
+fn round_look(resolved: *element.Resolved, options: Options, inert: bool, pixel: bool) void {
+    assert(options.shape == .round);
+    switch (options.variant) {
+        .primary => {
+            resolved.look.fill = if (!inert) .text else if (pixel) .off else .border;
+            resolved.look.text = .surface;
+        },
+        .danger => {
+            if (!resolved.states.hover) resolved.look.text = .danger;
+            if (!options.on or !pixel) return;
+            if (!resolved.states.hover) resolved.look.fill = .raised;
+            if (resolved.states.focus) return;
+            resolved.border = .thin;
+            resolved.look.border = .danger;
+        },
+        .icon, .secondary, .subtle, .link => {},
+    }
+}
 
 /// The button under `id`, and its input: Enter or Space fires it while it holds the focus.
 pub fn draw(
@@ -253,14 +279,18 @@ pub fn draw(
             box.overlay_border = true;
             box.align_x = options.align_x;
         },
-        .action => {
+        .action, .round => {
             const states = hit.states(false, inert);
             resolved = element.resolve(ctx, .icon, .none, states);
-            resolved.radius = .round;
+            resolved.radius = if (options.shape == .round) .pill else .round;
             resolved.look.fill = if (hit.hovered) .hover else .none;
             resolved.look.fill_opacity = 255;
             resolved.fill_override = null;
             resolved.look.text = if (hit.hovered) .strong else .muted;
+            if (options.shape == .round) {
+                box.overlay_border = true;
+                round_look(&resolved, options, inert, pixel);
+            }
             box.width = .{ .fixed = options.side };
             box.height = .{ .fixed = options.side };
         },
@@ -306,7 +336,9 @@ pub fn draw(
             null;
         const icon_size: command.IconSize = options.icon_size orelse if (control)
             progress.icon_size_of(options.size)
-        else if (row_shape or draw_icon == .close) .small else .medium;
+        else if (row_shape or draw_icon == .close)
+            .small
+        else if (options.shape == .round) .normal else .medium;
         _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
             .semantic = .none,
             .color = resolved.text(),

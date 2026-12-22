@@ -59,9 +59,11 @@ text 70,15 4x1 role=small color=faint_text "Wrap"
 text 75,15 4x1 role=small color=faint_text "Copy"
 text 1,16 1x1 role=ui color=danger "✎" icon=square_pen
 text 3,16 14x1 role=ui color=tool "Failed to edit"
+scissor_start 18,16 59x1
 rectangle 18,16 6x1 color=raised radius=round
 text 18,16 1x1 role=ui color=muted "▯" icon=file
 text 19,16 5x1 role=ui color=text "b.zig"
+scissor_end 0,0 0x0
 text 78,16 1x1 role=ui color=danger "×" icon=close
 text 1,17 1x1 role=ui color=muted "±" icon=file_diff
 text 3,17 5x1 role=bold color=text "c.zig"
@@ -72,19 +74,13 @@ rectangle 1,19 78x4 color=background radius=pill tag=prompt_card
 scissor_start 2,20 76x1
 scissor_end 0,0 0x0
 scissor_start 2,21 76x1
-scissor_start 2,21 1x1
 text 2,21 1x1 role=ui color=muted "&" icon=paperclip
-scissor_end 0,0 0x0
 scissor_start 64,21 10x1
 text 65,21 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 75,21 1x1
 text 75,21 1x1 role=ui color=muted "♪" icon=mic
-scissor_end 0,0 0x0
-scissor_start 77,21 1x1
 rectangle 77,21 1x1 color=border radius=pill tag=send
 text 77,21 1x1 role=ui color=surface "↑" icon=arrow_up
-scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 1,19 78x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0

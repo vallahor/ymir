@@ -3,7 +3,9 @@ rectangle 0,0 720x560 color=background radius=none tag=gallery
 text 24,34 70x20 role=h2 color=text "Gallery"
 text 643,37 14x14 role=ui color=muted "≡" icon=menu
 text 677,37 14x14 role=ui color=muted "×" icon=close
+scissor_start 24,88 672x16
 text 24,88 64x16 role=bold color=strong "Controls"
+scissor_end 0,0 0x0
 border 24,108 672x1 color=border kind=thin radius=none width=0,0,1,0
 rectangle 24,122 56x28 color=input radius=round tag=save
 text 36,128 32x16 role=ui color=strong "Save"

@@ -1,0 +1,35 @@
+# Goal: open a session with the keyboard; the draft of the first session does not change.
+size 1000 800
+wait "Send a prompt to start"
+key cmd+p
+wait "Commands"
+type "alpha one"
+settle
+key enter
+wait-gone "Commands"
+wait-session aaa
+type "my draft"
+settle
+expect "=my draft"
+key cmd+p
+wait "Commands"
+type "beta"
+settle
+key enter
+wait-gone "Commands"
+wait-session bbb
+expect-not "=my draft"
+type "for beta"
+settle
+expect "=for beta"
+key cmd+p
+wait "Commands"
+type "alpha one"
+settle
+key enter
+wait-gone "Commands"
+wait-session aaa
+settle
+expect "=my draft"
+expect-not "=for beta"
+quit
