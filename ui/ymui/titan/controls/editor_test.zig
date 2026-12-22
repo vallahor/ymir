@@ -209,7 +209,7 @@ test "ymui wave8 editor: Find reveals a match inside a collapsed range" {
         if (std.mem.eql(u8, frame.bytes(item.kind.text.text), "é")) break item;
     } else return error.NoMatchStyle;
     const style = frame.user_data(&match) orelse return error.NoMatchStyle;
-    try testing.expectEqual(command.ColorToken.accent, style.color);
+    try testing.expectEqual(command.ColorToken.accent_text, style.color);
     try testing.expect(style.mods.underline);
     try testing.expectError(error.TextNotFound, find_text(frame, "  [folded]"));
     try testing.expectEqualStrings(FOLDED_SAMPLE, screen.source.text());

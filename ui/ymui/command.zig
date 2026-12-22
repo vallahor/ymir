@@ -85,6 +85,13 @@ pub const ColorToken = enum(u8) {
     danger_text,
     /// Tool row ink in the timeline (tool verb, plan summary, thinking label).
     tool,
+    /// Accent text: links, file names and names. `accent` is a fill, too dark for text in some
+    /// themes (docs/lessons/decisions/targino-readable-ink-option-a.md).
+    accent_text,
+    /// The label and the icon on an accent fill.
+    accent_ink,
+    /// The accent fill of a pressed control.
+    accent_active,
 };
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its

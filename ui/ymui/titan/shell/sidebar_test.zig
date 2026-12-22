@@ -103,7 +103,8 @@ test "ymui sidebar: groups, footer, badge and icon rail record in both units" {
         try expect_equal(m.size.width, right.x + right.width);
         try expect(right.width < left.width);
         try expect(!recorded(&t, "\"Tasks\""));
-        try expect(recorded(&t, "\"•\""));
+        // The accent fill is 2.95:1 on the selected row of Targino.
+        try expect(recorded(&t, "color=accent_text \"•\""));
     }
 }
 

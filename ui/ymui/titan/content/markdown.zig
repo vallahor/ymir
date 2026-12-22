@@ -478,7 +478,7 @@ pub fn draw_list_item(
     } else {
         var tree = elements.open(ctx);
         defer tree.close();
-        try tree.lower(ctx, elements.text(bullet).text_color(.accent).whitespace_nowrap());
+        try tree.lower(ctx, elements.text(bullet).text_color(.accent_text).whitespace_nowrap());
     }
     try draw_inline(
         ctx,
@@ -599,7 +599,7 @@ pub fn draw_inline_role(
             },
             .link => {
                 if (base_role == .ui and span.bold) options.role = .bold;
-                if (color == .text or base_role != .ui) options.color = .accent;
+                if (color == .text or base_role != .ui) options.color = .accent_text;
                 options.mods = .{ .underline = true };
                 const image = span.start >= 2 and bytes[span.start - 2] == '!';
                 const whole = span.start >= from and span_end <= to;

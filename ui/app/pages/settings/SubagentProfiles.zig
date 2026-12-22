@@ -968,7 +968,7 @@ fn paint_map(
         });
         try canvas.text(.{ .x = 10 * m.scale, .y = ry + m.ch / 2 }, role_name(role), .{
             .role = .small,
-            .color = col,
+            .color = if (col == .accent) .accent_text else col,
             .baseline = .middle,
         });
         const txt_color: ColorToken = if (on.fell)

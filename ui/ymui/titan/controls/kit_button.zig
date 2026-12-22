@@ -63,6 +63,8 @@ pub const Options = struct {
     /// False: Tab does not stop on it.
     tab: bool = true,
     tab_index: u16 = 0,
+    /// Underline the text at rest too: a link beside text whose color is near its own.
+    underline: bool = false,
     /// Optional hit from a caller that manages focus. Its ID must be registered in this scope
     /// by `ctx.make_id`; the button does not read events or use `key` in this case.
     interaction: ?element.Interaction = null,
@@ -202,7 +204,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         });
     }
     var mods = resolved.focus_mark(&ctx.metrics);
-    if (variant == .link and hit.hovered) mods.underline = true;
+    if (options.underline or (variant == .link and hit.hovered)) mods.underline = true;
     _ = try element.label(ctx, src, text, .{
         .role = options.role,
         .color = resolved.text(),

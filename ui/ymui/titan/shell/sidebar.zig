@@ -198,7 +198,7 @@ pub fn sidebar_item(
         try tooltip.Tooltip.new(id).text(label).side(if (pixels) .below else .beside).show(ctx);
         if (options.badge.len > 0) _ = try element.label(ctx, @src(), "•", .{
             .role = .small,
-            .color = if (disabled) look.text() else badges.tone_color(options.badge_tone),
+            .color = if (disabled) look.text() else badges.tone_ink(options.badge_tone),
             .accessible_label = options.badge,
             .wrap = .none,
         });

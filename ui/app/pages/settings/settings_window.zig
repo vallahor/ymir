@@ -2373,7 +2373,7 @@ fn disclosure(ctx: *Context, palette: *const Palette, at: u32) Error!void {
     defer tree.close();
     try tree.lower(ctx, div().flex_col().tag("settings_hit_detail").w(.grow).bg(.raised).px(.sm)
         .child(elements.text(palette.catalog.title(&palette.schema, item)))
-        .child(elements.text(palette.catalog.page_of(item).title()).text_color(.accent)));
+        .child(elements.text(palette.catalog.page_of(item).title()).text_color(.accent_text)));
 }
 
 /// Returns the folder name of `cwd` for the project model row title.

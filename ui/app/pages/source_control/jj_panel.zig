@@ -543,7 +543,7 @@ pub const State = struct {
             defer row.end(ctx);
 
             _ = try titan.label(ctx, @src(), ch.id, .{
-                .color = .accent,
+                .color = .accent_text,
                 .role = .small,
             });
             if (ch.bookmarks.len > 0) {

@@ -51,7 +51,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const id = try ctx.make_id(src, options.key);
     var look = badge_file.chip_look(ctx, options.disabled);
     if (options.tone != .neutral and !options.disabled) {
-        look.look.text = badge_file.tone_color(options.tone);
+        look.look.text = badge_file.tone_ink(options.tone);
         look.look.border = badge_file.tone_color(options.tone);
     }
     look.radius = .pill;

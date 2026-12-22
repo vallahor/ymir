@@ -23,7 +23,7 @@ rectangle 55,5 11x1 color=raised radius=round
 text 55,5 11x1 role=mono color=text "inline code"
 text 66,5 12x1 role=ui color=text " ends at the"
 text 1,6 43x1 role=ui color=text "edge of the pane and the last word is lost."
-text 1,7 2x1 role=ui color=accent "• "
+text 1,7 2x1 role=ui color=accent_text "• "
 text 3,7 76x1 role=ui color=text "A list item that is long enough to wrap keeps its later lines under its text"
 text 1,8 70x1 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
 rectangle 1,9 78x1 color=raised radius=none

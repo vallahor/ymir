@@ -495,7 +495,7 @@ fn draw_projects_column(
             .tag = tag,
             .lead = .{ .icon = .{
                 .icon = .oct_folder,
-                .color = if (is_active) .accent else .muted,
+                .color = if (is_active) .accent_text else .muted,
             } },
             .title = raw_name,
             .detail = meta,
@@ -520,7 +520,7 @@ fn draw_projects_column(
             .tag = "home_no_project",
             .lead = .{ .icon = .{
                 .icon = .archive,
-                .color = if (no_proj) .accent else .muted,
+                .color = if (no_proj) .accent_text else .muted,
             } },
             .title = "No project",
             .detail = np_meta,
@@ -779,9 +779,9 @@ fn draw_start_phase_banner(
     var bar = try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).gap(.sm).items_center());
     defer bar.end(ctx);
     try bar.lower(ctx, elements.text(prompt.start_phase.label()).text_role(.small)
-        .text_color(.accent).whitespace_nowrap());
+        .text_color(.accent_text).whitespace_nowrap());
     try bar.lower(ctx, div().flex_1());
-    try bar.lower(ctx, elements.text("Esc").text_role(.small).text_color(.faint)
+    try bar.lower(ctx, elements.text("Esc").text_role(.small).text_color(.faint_text)
         .whitespace_nowrap());
     if (try titan.Button.draw(ctx, @src(), "Cancel", .{
         .tag = "home_start_cancel",

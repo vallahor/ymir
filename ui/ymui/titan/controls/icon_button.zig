@@ -303,7 +303,7 @@ pub fn draw(
                 resolved.look.fill = if (hit.hovered) .hover else .none;
                 resolved.look.text = if (options.on)
                     .success
-                else if (hit.hovered) .text else .faint;
+                else if (hit.hovered) .text else if (inert) .faint else .faint_text;
             }
             box.width = .{ .fixed = options.side };
             // A cell button is one line high, its icon at the start on a whole cell.

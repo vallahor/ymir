@@ -535,8 +535,8 @@ fn draw_control(
     else if (hit.hovered)
         .strong
     else switch (kind) {
-        .close => .faint,
-        .action => .accent,
+        .close => .faint_text,
+        .action => .accent_text,
     };
     const btn = div()
         .with_id(id)
