@@ -1060,6 +1060,7 @@ const ChatCacheKey = struct {
     loading_session: bool = false,
     notice_hash: u64 = 0,
     notice_len: usize = 0,
+    request_hash: u64 = 0,
 };
 
 /// Whole-chat laid-out snapshot retained across frames when the timeline and layout inputs are
@@ -1593,7 +1594,12 @@ fn draw_row(
             app.thinking_shown,
         ),
         .notice, .compaction, .request => {
-            if (row.kind == .request and row.state != .running) return;
+            if (row.kind == .request) {
+                if (row.state != .running) return;
+                // The card above the editor shows this request.
+                const head = app.open_request();
+                if (head != null and std.mem.eql(u8, head.?.id, row.id)) return;
+            }
             try draw_notice_card(lines, row, body);
         },
         else => return,
@@ -2151,6 +2157,14 @@ fn clip_middle(lines: *const Lines, text: []const u8, max_cols: u16, buf: *[512]
     return w.buffered();
 }
 
+/// The subject of a call while its approval card is open: that card names the real one.
+const ASKED_SUBJECT = "waits for your answer";
+
+fn is_asked(app: *const App, row_id: []const u8) bool {
+    const head = app.open_request() orelse return false;
+    return std.mem.eql(u8, head.call, row_id);
+}
+
 fn draw_tool_card(
     lines: *Lines,
     app: *const App,
@@ -2210,7 +2224,7 @@ fn draw_tool_card(
     try lines.put(verb_label, verb_style, false);
 
     const subj_end = std.mem.findAny(u8, row.subject, "\r\n") orelse row.subject.len;
-    const subject = row.subject[0..subj_end];
+    const subject = if (is_asked(app, row.id)) ASKED_SUBJECT else row.subject[0..subj_end];
     if (subject.len > 0 and lines.column + 1 < lines.width) {
         const budget = lines.width -| lines.column -| 1 -| meta_w;
         if (budget > 0) {
@@ -2460,7 +2474,7 @@ fn draw_codemode_card(
         const c_verb = if (child.tool_verb.len > 0) child.tool_verb else child.title;
         try lines.put(c_verb, .{ .fg = lines.palette.tool, .bg = bg }, false);
         const c_end = std.mem.findAny(u8, child.subject, "\r\n") orelse child.subject.len;
-        const c_subj = child.subject[0..c_end];
+        const c_subj = if (is_asked(app, child.id)) ASKED_SUBJECT else child.subject[0..c_end];
         if (c_subj.len > 0 and lines.column + 1 < lines.width) {
             const c_budget = lines.width -| lines.column -| 1 -| c_meta_w;
             if (c_budget > 0) {
@@ -2814,6 +2828,20 @@ fn draw_agent_block(
     }
 }
 
+const ACCESS_TAG = "[ymir access]";
+const ACCESS_OPEN = "\n<access_control>";
+
+/// The host puts its access rules in a block for the model. The user gets the words before the
+/// block and the command that shows the rules. Null when `body` has no such block.
+fn hide_access_block(body: []const u8, buffer: *[256]u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, body, ACCESS_TAG)) return null;
+    const open = std.mem.find(u8, body, ACCESS_OPEN) orelse return null;
+    const words = std.mem.trim(u8, body[ACCESS_TAG.len..open], " \r\n");
+    const text = if (words.len > 0) words else "Access controls are on.";
+    return std.mem.print(buffer, "{s} {s} /access shows them.", .{ ACCESS_TAG, text }) catch
+        ACCESS_TAG;
+}
+
 fn draw_notice_card(lines: *Lines, row: timeline.RowView, body: []const u8) !void {
     const bg = lines.palette.surface;
     const level: wire.NoticeLevel = switch (row.detail) {
@@ -2836,6 +2864,7 @@ fn draw_notice_card(lines: *Lines, row: timeline.RowView, body: []const u8) !voi
     const body_style: Style = .{ .fg = body_color, .bg = bg };
 
     var title_buf: [96]u8 = undefined;
+    var access_buf: [256]u8 = undefined;
     var display_body = body;
     const heading: []const u8 = blk: {
         if (row.kind == .request) break :blk "Waiting for input";
@@ -2866,6 +2895,7 @@ fn draw_notice_card(lines: *Lines, row: timeline.RowView, body: []const u8) !voi
             }
             break :blk "Interrupted";
         }
+        if (hide_access_block(body, &access_buf)) |shown| display_body = shown;
         if (row.title.len > 0) break :blk row.title;
         break :blk switch (level) {
             .warning => "Warning",
@@ -2999,6 +3029,9 @@ const REQUEST_TEXT_ROWS_MAX = 6;
 /// The options of a select card shown at one time.
 const REQUEST_OPTION_ROWS_MAX = 8;
 
+/// The rows of the reason of a question.
+const REQUEST_WHY_ROWS_MAX = 3;
+
 fn approval_label(decision: wire.ApprovalDecision) []const u8 {
     return switch (decision) {
         .once => "[y] Allow once",
@@ -3026,17 +3059,50 @@ fn put_card_run(lines: *Lines, bytes: []const u8, style: Style) !void {
     try lines.put_run_with_wrap(.{ .bytes = bytes, .plain = style }, 2, "", style, bg);
 }
 
+/// The first lines that a waiting call writes, in the rows that the choices leave free.
+fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u16) !void {
+    if (head.content.len == 0) return;
+    const bg = lines.palette.surface;
+    const code_style: Style = .{ .fg = lines.palette.text, .bg = bg };
+    const used: u32 = @intCast(lines.lines.items.len);
+    const choices: u32 = switch (head.form()) {
+        // Two rows of buttons on a narrow screen.
+        .approval => 2,
+        .select => @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX),
+        .questions, .confirm, .input, .editor => return,
+    };
+    // The row that counts the other lines, and the hint.
+    const free = rows_max -| used -| choices -| 2;
+    const shown = @min(head.content.len, free);
+    for (head.content[0..shown]) |line| {
+        try lines.put_spaces(2, .{ .bg = bg });
+        try put_ellipsized(lines, line, code_style);
+        try lines.fill_row(bg);
+    }
+    const more = head.content.len - shown + head.content_more;
+    if (more == 0) return;
+    var buffer: [48]u8 = undefined;
+    const text = std.mem.print(&buffer, "… {d} more line{s}", .{
+        more, if (more == 1) "" else "s",
+    }) catch unreachable;
+    try lines.put_spaces(2, .{ .bg = bg });
+    try lines.put(text, .{ .fg = lines.palette.muted, .bg = bg }, false);
+    try lines.fill_row(bg);
+}
+
 /// The card of the oldest open request, above the editor. Returns the cursor of an input.
 fn layout_request(
     lines: *Lines,
     app: *const App,
     head: *const App.OpenRequest,
     hits: ?*hit.HitMap,
+    rows_max: u16,
 ) !?Position {
+    const form = head.form();
+    if (form == .questions) return layout_question(lines, app, head, hits, rows_max);
     const bg = lines.palette.surface;
     const text_style: Style = .{ .fg = lines.palette.text, .bg = bg };
     const dim_style: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
-    const form = head.form();
     const kind_label: []const u8 = switch (head.kind) {
         .tool => "Approve tool",
         .command => "Approve command",
@@ -3058,8 +3124,11 @@ fn layout_request(
         const title_style: Style = .{ .fg = lines.palette.strong, .bg = bg, .mods = bold };
         try put_request_text(lines, head.title, title_style);
     }
-    if (head.reason.len > 0) try put_request_text(lines, head.reason, text_style);
+    if (head.reason.len > 0 and !std.mem.eql(u8, head.reason, head.message)) {
+        try put_request_text(lines, head.reason, text_style);
+    }
     if (head.message.len > 0) try put_request_text(lines, head.message, text_style);
+    try put_request_content(lines, head, rows_max);
     var cursor: ?Position = null;
     const chosen_style: Style = .{
         .fg = lines.palette.strong,
@@ -3074,7 +3143,6 @@ fn layout_request(
     switch (form) {
         .approval => {
             const lead: u16 = if (lines.width > 4) 2 else 0;
-            if (lead > 0) try lines.put_spaces(lead, .{ .bg = bg });
             var decisions = head.decisions.iterator();
             var index: u32 = 0;
             var on_row: u32 = 0;
@@ -3082,17 +3150,19 @@ fn layout_request(
                 const chip = approval_label(decision);
                 const chip_w = lines.measure(chip);
                 const gap: u16 = if (on_row > 0) 2 else 0;
-                if (on_row > 0 and lines.column + gap + chip_w > lines.width) {
+                if (on_row > 0 and lines.column + gap + lead + chip_w > lines.width) {
                     try lines.fill_row(bg);
-                    if (lead > 0) try lines.put_spaces(lead, .{ .bg = bg });
                     on_row = 0;
                 } else if (gap > 0) {
                     try lines.put("  ", .{ .bg = bg }, false);
                 }
+                const chosen = index == app.request_choice;
+                // The mark keeps its two cells in every chip, so that a move shifts no text.
+                if (lead > 0) try lines.put(if (chosen) "▸ " else "  ", label_style, false);
                 const chip_row: u16 = @intCast(lines.lines.items.len);
                 const chip_x0 = lines.column;
                 const hovered = app.is_hovered(.{ .approval_chip = decision });
-                const style = if (index == app.request_choice)
+                const style = if (chosen)
                     chosen_style
                 else if (hovered)
                     hover_chip_style
@@ -3129,7 +3199,7 @@ fn layout_request(
                 else
                     text_style;
                 const row_bg = if (chosen or hovered) lines.palette.selection else bg;
-                try lines.put(if (chosen) "> " else "  ", style, false);
+                try lines.put(if (chosen) "▸ " else "  ", style, false);
                 try lines.put(head.options[index], style, false);
                 try lines.fill_row(row_bg);
                 if (hits) |hm| {
@@ -3183,46 +3253,14 @@ fn layout_request(
                 }
             }
         },
-        .input, .editor => {
-            const editor = &app.request_editor;
-            const input_y0: u16 = @intCast(lines.lines.items.len);
-            const accent: Style = .{ .fg = lines.palette.accent, .bg = bg, .mods = bold };
-            var offset: usize = 0;
-            var parts = std.mem.splitScalar(u8, editor.text(), '\n');
-            for (0..editor.len + 1) |index| {
-                const part = parts.next() orelse break;
-                try lines.put(if (index == 0) "> " else "  ", accent, false);
-                if (offset <= editor.cursor and editor.cursor <= offset + part.len) {
-                    const cut = editor.cursor - offset;
-                    try put_card_run(lines, part[0..cut], text_style);
-                    var at_cursor = lines.position();
-                    if (at_cursor.x >= lines.width) {
-                        at_cursor = .{ .x = @min(2, lines.width -| 1), .y = at_cursor.y + 1 };
-                    }
-                    cursor = at_cursor;
-                    try put_card_run(lines, part[cut..], text_style);
-                } else {
-                    try put_card_run(lines, part, text_style);
-                }
-                try lines.fill_row(bg);
-                offset += part.len + 1;
-            }
-            const input_y1: u16 = @intCast(lines.lines.items.len);
-            if (hits) |hm| {
-                if (input_y1 > input_y0) {
-                    hm.add(.{
-                        .x = 0,
-                        .y = input_y0,
-                        .w = lines.width,
-                        .h = input_y1 - input_y0,
-                    }, .request_input_area);
-                }
-            }
-        },
+        .input, .editor => cursor = try put_request_editor(lines, &app.request_editor, "> ", hits),
+        .questions => unreachable,
     }
     const hint: []const u8 = switch (form) {
         .approval => "Enter: choose  Left/Right: move  Esc: cancel",
         .select => "Up/Down: move  Enter: choose  Esc: cancel",
+        // The card of a question draws its own hint and returns before this.
+        .questions => unreachable,
         .confirm => "Enter: choose  Left/Right: move  Esc: cancel",
         .input => "Enter: send  Esc: cancel",
         .editor => "Alt+Enter: send  Enter: new line  Esc: cancel",
@@ -3231,6 +3269,254 @@ fn layout_request(
     try lines.put(hint, dim_style, false);
     try lines.fill_row(bg);
     return cursor;
+}
+
+/// The text field of a card, after `lead`. Returns the position of its cursor.
+fn put_request_editor(
+    lines: *Lines,
+    editor: *const App.Editor,
+    lead: []const u8,
+    hits: ?*hit.HitMap,
+) !?Position {
+    const bg = lines.palette.surface;
+    const text_style: Style = .{ .fg = lines.palette.text, .bg = bg };
+    const accent: Style = .{ .fg = lines.palette.accent, .bg = bg, .mods = .{ .bold = true } };
+    const input_y0: u16 = @intCast(lines.lines.items.len);
+    var cursor: ?Position = null;
+    var offset: usize = 0;
+    var parts = std.mem.splitScalar(u8, editor.text(), '\n');
+    for (0..editor.len + 1) |index| {
+        const part = parts.next() orelse break;
+        try lines.put(if (index == 0) lead else "  ", accent, false);
+        if (offset <= editor.cursor and editor.cursor <= offset + part.len) {
+            const cut = editor.cursor - offset;
+            try put_card_run(lines, part[0..cut], text_style);
+            var at_cursor = lines.position();
+            if (at_cursor.x >= lines.width) {
+                at_cursor = .{ .x = @min(2, lines.width -| 1), .y = at_cursor.y + 1 };
+            }
+            cursor = at_cursor;
+            try put_card_run(lines, part[cut..], text_style);
+        } else {
+            try put_card_run(lines, part, text_style);
+        }
+        try lines.fill_row(bg);
+        offset += part.len + 1;
+    }
+    const input_y1: u16 = @intCast(lines.lines.items.len);
+    if (hits) |hm| {
+        if (input_y1 > input_y0) {
+            hm.add(.{
+                .x = 0,
+                .y = input_y0,
+                .w = lines.width,
+                .h = input_y1 - input_y0,
+            }, .request_input_area);
+        }
+    }
+    return cursor;
+}
+
+/// One row of text that ends with `…` when the row is too narrow for it.
+fn put_ellipsized(lines: *Lines, text: []const u8, style: Style) !void {
+    if (lines.column >= lines.width) return;
+    if (lines.measure(text) <= lines.width - lines.column) return lines.put(text, style, false);
+    try put_clipped(lines, text, style, lines.width - 1);
+    try lines.put("…", style, false);
+}
+
+/// The rows that `put_card_run` fills with a text, counted to one past the limit, and the bytes
+/// of the text that leave a cell for `…` in the last row of the limit.
+const CardFit = struct { rows: u32, cut: usize };
+
+/// Wraps `text` as `put_card_run` does after its two spaces, without drawing it.
+fn card_fit(lines: *const Lines, text: []const u8, rows_max: u32) CardFit {
+    const indent: u32 = 2;
+    assert(rows_max > 0);
+    // The question parser makes spaces of tabs, and the segmenter does not count a tab.
+    assert(std.mem.findScalar(u8, text, '\t') == null);
+    const wrap_width: u32 = lines.width -| lines.right_pad;
+    var fit: CardFit = .{ .rows = 1, .cut = 0 };
+    var column = indent;
+    var segmenter: cells.Segmenter = .{ .text = text, .method = lines.method };
+    for (0..text.len) |_| {
+        const grapheme = segmenter.next() orelse break;
+        if (grapheme.width > wrap_width -| indent) continue;
+        if (column + grapheme.width > wrap_width) {
+            fit.rows += 1;
+            if (fit.rows > rows_max) break;
+            column = indent;
+        }
+        column += grapheme.width;
+        if (fit.rows < rows_max or column < wrap_width) fit.cut = segmenter.position;
+    }
+    return fit;
+}
+
+/// Wrapped card text in at most `rows_max` rows; a cut text ends with `…`.
+fn put_card_rows(lines: *Lines, text: []const u8, style: Style, rows_max: u32) !void {
+    const bg = lines.palette.surface;
+    var left = rows_max;
+    var parts = std.mem.splitScalar(u8, std.mem.trim(u8, text, " \r\n"), '\n');
+    while (left > 0) {
+        const part = parts.next() orelse return;
+        const fit = card_fit(lines, part, left);
+        const fits = fit.rows < left or (fit.rows == left and parts.peek() == null);
+        try lines.put_spaces(2, .{ .bg = bg });
+        if (fits) {
+            try put_card_run(lines, part, style);
+        } else {
+            try put_card_run(lines, part[0..fit.cut], style);
+            try lines.put("…", style, false);
+        }
+        try lines.fill_row(bg);
+        left -|= fit.rows;
+    }
+}
+
+/// The question of an `ask_user` card that shows now: its text, one row for each answer, the
+/// keys. The rows of the answers always fit in `rows_max`; a long text gives way to them.
+fn layout_question(
+    lines: *Lines,
+    app: *const App,
+    head: *const App.OpenRequest,
+    hits: ?*hit.HitMap,
+    rows_max: u16,
+) !?Position {
+    const bg = lines.palette.surface;
+    const bold: cells.Mods = .{ .bold = true };
+    const strong_style: Style = .{ .fg = lines.palette.strong, .bg = bg, .mods = bold };
+    const muted_style: Style = .{ .fg = lines.palette.muted, .bg = bg };
+    const q = head.questions[app.request_question];
+    const draft = &head.drafts[app.request_question];
+    const place = head.question_place(app.request_question);
+
+    var label_buffer: [64]u8 = undefined;
+    var label: std.Io.Writer = .fixed(&label_buffer);
+    label.writeAll("Question") catch unreachable;
+    if (place.count > 1) label.print(" {d} of {d}", .{ place.number, place.count }) catch
+        unreachable;
+    if (app.request_count > 1) label.print(" · request 1 of {d}", .{app.request_count}) catch
+        unreachable;
+    const label_style: Style = .{ .fg = lines.palette.warning, .bg = bg, .mods = bold };
+    const rule_style: Style = .{ .fg = lines.palette.border_focus, .bg = bg };
+    try lines.put_rule(label.buffered(), label_style, rule_style, bg);
+
+    const count = App.ask_row_count(q);
+    // The rule, one row of text and the hint stay beside the answers.
+    const shown: u32 = @min(count, REQUEST_OPTION_ROWS_MAX, @max(1, rows_max -| 3));
+    var text_rows: u32 = @max(1, rows_max -| shown -| 2);
+    var plain_buffer: [client_file.ask.TEXT_BYTES_MAX]u8 = undefined;
+    if (q.header.len > 0 and text_rows > 1) {
+        try lines.put_spaces(2, .{ .bg = bg });
+        try put_ellipsized(lines, q.header, muted_style);
+        try lines.fill_row(bg);
+        text_rows -= 1;
+    }
+    const before: u32 = @intCast(lines.lines.items.len);
+    const question = client_file.ask.plain_slice(q.question, &plain_buffer);
+    try put_card_rows(lines, question, strong_style, text_rows);
+    text_rows -|= @as(u32, @intCast(lines.lines.items.len)) - before;
+    if (q.why.len > 0) {
+        const why = client_file.ask.plain_slice(q.why, &plain_buffer);
+        try put_card_rows(lines, why, muted_style, @min(text_rows, REQUEST_WHY_ROWS_MAX));
+    }
+
+    var cursor: ?Position = null;
+    const first = app.request_choice -| (shown - 1);
+    for (first..@min(count, first + shown)) |index| {
+        const row_index: u32 = @intCast(index);
+        const row_y: u16 = @intCast(lines.lines.items.len);
+        const chosen = row_index == app.request_choice;
+        const row = App.ask_row(q, draft, row_index);
+        if (row == .other and chosen) {
+            cursor = try put_request_editor(lines, &app.request_editor, "▸ Other: ", hits);
+            continue;
+        }
+        const filled = chosen or app.is_hovered(.{ .select_option = row_index });
+        const row_bg = if (filled) lines.palette.selection else bg;
+        const style: Style = .{
+            .fg = if (filled) lines.palette.strong else lines.palette.text,
+            .bg = row_bg,
+            .mods = .{ .bold = chosen, .selection = chosen },
+        };
+        const note_style: Style = .{ .fg = lines.palette.muted, .bg = row_bg };
+        try lines.put(if (chosen) "▸ " else "  ", style, false);
+        switch (row) {
+            .option => |option_index| {
+                const option = q.options[option_index];
+                const picked = client_file.ask.is_picked(draft, option_index);
+                if (q.kind == .rank) {
+                    var rank_buffer: [16]u8 = undefined;
+                    const rank = std.mem.print(&rank_buffer, "{d}. ", .{row_index + 1}) catch
+                        unreachable;
+                    try lines.put(rank, style, false);
+                } else if (q.multi) {
+                    try lines.put(if (picked) "[x] " else "[ ] ", style, false);
+                } else {
+                    try lines.put(if (picked) "(x) " else "( ) ", style, false);
+                }
+                try put_ellipsized(lines, option.label, style);
+                if (option.recommended) try put_ellipsized(lines, " (recommended)", note_style);
+                if (option.description.len > 0) {
+                    try put_ellipsized(lines, "  ", note_style);
+                    try put_ellipsized(lines, option.description, note_style);
+                }
+            },
+            .number => {
+                var number_buffer: [128]u8 = undefined;
+                var number: std.Io.Writer = .fixed(&number_buffer);
+                client_file.ask.number_text(&number, q, draft.number) catch |err| switch (err) {
+                    // A unit that is too long is cut at the buffer.
+                    error.WriteFailed => {},
+                };
+                try put_ellipsized(lines, number.buffered(), style);
+            },
+            .other => {
+                const typed = client_file.ask.custom(q, draft);
+                try lines.put("Other: ", style, false);
+                if (typed.len > 0) {
+                    try put_ellipsized(lines, line_one(typed), style);
+                } else try put_ellipsized(lines, "type an answer", note_style);
+            },
+            .decide => {
+                try lines.put(if (draft.delegated) "(x) " else "( ) ", style, false);
+                try put_ellipsized(lines, "You decide", style);
+            },
+        }
+        try lines.fill_row(row_bg);
+        if (hits) |hm| hm.add(.{ .x = 0, .y = row_y, .w = lines.width, .h = 1 }, .{
+            .select_option = row_index,
+        });
+    }
+
+    const dim_style: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
+    const keys: []const u8 = switch (App.ask_row(q, draft, app.request_choice)) {
+        .option => if (q.kind == .rank)
+            "Up/Down: move  Left/Right: reorder  Enter: done"
+        else if (q.multi)
+            "Up/Down: move  Space: check  Enter: done"
+        else
+            "Up/Down: move  Enter: choose",
+        .number => "Left/Right: change  Enter: done",
+        .other => "Type an answer  Enter: done",
+        .decide => "Up/Down: move  Enter: choose",
+    };
+    try lines.put_spaces(2, .{ .bg = bg });
+    try lines.put(keys, dim_style, false);
+    if (place.count > 1) try lines.put("  Tab: next", dim_style, false);
+    try lines.put("  Esc: cancel", dim_style, false);
+    if (count > shown) {
+        var place_buffer: [48]u8 = undefined;
+        const rows = std.mem.print(&place_buffer, "  {d}/{d}", .{ app.request_choice + 1, count });
+        try lines.put(rows catch unreachable, dim_style, false);
+    }
+    try lines.fill_row(bg);
+    return cursor;
+}
+
+fn line_one(text: []const u8) []const u8 {
+    return text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
 }
 
 /// The clock of a running turn, on the awake clock: the rule shows its activity.
@@ -5442,7 +5728,13 @@ pub fn draw(
     var card_cursor: ?Position = null;
     if (card) |head| {
         if (area_above_prompt > 0) {
-            card_cursor = try layout_request(&cmd_lines, app, head, &popup_hits);
+            card_cursor = try layout_request(
+                &cmd_lines,
+                app,
+                head,
+                &popup_hits,
+                area_above_prompt,
+            );
             popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
         }
     } else if (app.command_popup.open and area_above_prompt > 0 and !overlay_open) {
@@ -5565,6 +5857,7 @@ pub fn draw(
             .loading_session = app.loading_session(),
             .notice_hash = std.hash.Wyhash.hash(0, notice_text),
             .notice_len = notice_text.len,
+            .request_hash = if (app.open_request()) |head| std.hash.Wyhash.hash(0, head.id) else 0,
         };
         if (screen.chat_cache.matches(chat_key, now_s, wanted, spool_from)) {
             screen.chat_cache.hits += 1;
@@ -6444,7 +6737,7 @@ test "tui screen: approval chips wrap cleanly at 50 cols without clipping Deny o
     defer head.arena.deinit();
 
     var lines = Lines.init(arena, 50, .grapheme_cluster, .truecolor, theme.palette(.targino));
-    _ = try layout_request(&lines, &app, &head, null);
+    _ = try layout_request(&lines, &app, &head, null, 24);
     const all = try test_strip_ansi(arena, lines.output.writer.buffered());
     try testing.expect(std.mem.find(u8, all, "[y] Allow once") != null);
     try testing.expect(std.mem.find(u8, all, "[n] Deny") != null);
