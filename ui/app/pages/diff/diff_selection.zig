@@ -11,6 +11,12 @@ pub const Position = struct {
     fn before(a: Position, b: Position) bool {
         return a.row < b.row or (a.row == b.row and a.byte < b.byte);
     }
+
+    /// Whether the byte is in `line` or at its end, and not inside a UTF-8 character.
+    fn is_on(position: Position, line: []const u8) bool {
+        if (position.byte >= line.len) return position.byte == line.len;
+        return line[position.byte] & 0xC0 != 0x80;
+    }
 };
 
 /// Which side of the Diff view owns a selection.
@@ -41,14 +47,38 @@ pub const Selection = struct {
         return !s.lines and s.anchor.row == s.end.row and s.anchor.byte == s.end.byte;
     }
 
+    /// A reload can change the text under a selection. False when an end is not in its file or
+    /// on its side, or when its byte is not a position in the new line.
+    pub fn fits(s: Selection, store: *const patch.Store) bool {
+        if (s.file >= store.section_count) return false;
+        const section = store.section(s.file);
+        for ([_]Position{ s.anchor, s.end }) |position| {
+            if (position.row < section.first) return false;
+            if (position.row - section.first >= section.count) return false;
+            if (!s.side.includes(store.row(position.row).kind)) return false;
+            if (!s.lines and !position.is_on(store.original(position.row))) return false;
+        }
+        return true;
+    }
+
+    /// `fits` for a plain source file (`lines` holds row byte starts).
+    pub fn fits_lines(s: Selection, source: []const u8, lines: []const u32) bool {
+        for ([_]Position{ s.anchor, s.end }) |position| {
+            if (position.row + 1 >= lines.len) return false;
+            if (!s.lines and !position.is_on(line_slice(source, lines, position.row))) return false;
+        }
+        return true;
+    }
+
+    /// The selected bytes of a row of `len` bytes, never past its end.
     pub fn range(s: Selection, row: u32, len: u32) ?[2]u32 {
         const reverse = s.end.before(s.anchor);
         const lo = if (reverse) s.end else s.anchor;
         const hi = if (reverse) s.anchor else s.end;
         if (row < lo.row or row > hi.row) return null;
         return .{
-            if (!s.lines and row == lo.row) lo.byte else 0,
-            if (!s.lines and row == hi.row) hi.byte else len,
+            if (!s.lines and row == lo.row) @min(lo.byte, len) else 0,
+            if (!s.lines and row == hi.row) @min(hi.byte, len) else len,
         };
     }
 
