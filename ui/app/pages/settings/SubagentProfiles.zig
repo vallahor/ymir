@@ -485,7 +485,7 @@ fn wk_field(
     options: *const PageOptions,
     palette: ?*const palette_file.Palette,
 ) Error!void {
-    const width = controls.px(ctx, 200, 20);
+    const width = ctx.metrics.control_width(.long);
     _ = try SettingsRow.new(label)
         .key(.{ .number = @backingInt(menu_kind) })
         .description(desc)
