@@ -7,6 +7,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const layout_types = @import("layout_types.zig");
 const cmd = @import("command.zig");
+const hit_area = @import("hit_area.zig");
 const metrics = @import("metrics.zig");
 const focus = @import("focus.zig");
 const Id = @import("id.zig").Id;
@@ -180,7 +181,8 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) conte
     assert(row.mode == .absent);
     const slot: Slot = @fromBackingInt(@as(u8, @intCast(index)));
     // Build the subtree when the pointer, relevant events, focus, or capture touch it.
-    const interactive = row.box.contains(ctx.pointer_position) or events_touch(ctx, row.box) or
+    const near = hit_area.near(ctx.metrics.unit, row.box);
+    const interactive = near.contains(ctx.pointer_position) or events_touch(ctx, near) or
         owns_input(row, ctx.focus, ctx.capture);
     const clean = !store.bypass and row.valid and row.id == id and row.key == input_hash and
         !row.live and
@@ -354,7 +356,7 @@ pub fn draw_marker_slot(ctx: *Context, slot_index: u8) context.Error!bool {
         ctx.redo_frame(@src());
         return true;
     }
-    if (!std.meta.eql(box, row.box) or box.contains(ctx.pointer_position)) {
+    if (!std.meta.eql(box, row.box) or hit_area.near(ctx.metrics.unit, box).contains(ctx.pointer_position)) {
         row.live = true;
         ctx.refresh(@src());
     }
@@ -493,7 +495,7 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
             if (!recorded) continue;
             row.snapshot = actual;
         } else if (!capture(&row.snapshot, ctx, row, box)) continue;
-        row.live = row.live or box.contains(ctx.pointer_position);
+        row.live = row.live or hit_area.near(ctx.metrics.unit, box).contains(ctx.pointer_position);
         row.valid = true;
         row.box = box;
         const raw = ctx.unrounded_size_of(row.id) orelse metrics.Size{

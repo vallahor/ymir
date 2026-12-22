@@ -442,6 +442,9 @@ pub const InteractOptions = struct {
     disabled: bool = false,
     /// Take the left presses and releases as clicks; false for an element that reads them itself.
     click: bool = true,
+    /// Take the focus from a press. False for a box whose controls come after this call: its
+    /// owner calls `interact` again after them.
+    focus: bool = true,
 };
 
 /// What an element answers in this frame: its events are taken before it draws, so the frame
@@ -483,6 +486,7 @@ pub const Interaction = struct {
 pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOptions) Error!Interaction {
     var result: Interaction = .{ .id = id };
     if (options.disabled) return result;
+    if (ctx.ids.getPtr(id)) |decl| decl.pointer = true;
     if (options.tab) |kind| {
         const hit = try ctx.tab_stop(id, kind, options.tab_index);
         result.focused = hit.focused;
@@ -494,7 +498,7 @@ pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOpt
         return result;
     };
     result.target = target;
-    if (ctx.take_focus(target)) {
+    if (options.focus and ctx.take_focus(target)) {
         result.focused = true;
         result.ring = false;
     }
@@ -671,10 +675,7 @@ fn click_modifiers(
             .press => ctx.capture_set(target.id),
             .release => {
                 ctx.capture_release(target.id);
-                if (!target.box.contains(mouse.position)) continue;
-                if (target.clip) |clip| {
-                    if (!clip.contains(mouse.position)) continue;
-                }
+                if (!target.reach().contains(mouse.position)) continue;
                 result = mouse.mods;
             },
         }
