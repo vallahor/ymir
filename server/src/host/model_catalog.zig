@@ -202,6 +202,7 @@ pub fn complete(h: *host.Host) void {
             .run = run_refresh,
             .context = &h.catalog_refresh_job.?,
             .token = host.token(.model_catalog, REFRESH_SLOT, 0, 0),
+            .class = .background,
         }) catch {
             h.catalog_refresh_job = null;
         };

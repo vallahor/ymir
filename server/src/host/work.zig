@@ -874,6 +874,7 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         .run = fork_run,
         .context = job,
         .token = host.token(.fork_job, job_slot, 0, 0),
+        .class = .background,
     }) catch {
         h.gpa.free(job.buffer);
         job.* = .{};
