@@ -58,6 +58,9 @@ pub const JELLYBEANS: themes.Preset = .{
         .line_number_active = hex("#97bedc"),
         .line_active_bg = hex("#2a2f34"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#be9a52"), // attribute gold
     }),
     .code = themes.code_colors(.{

@@ -58,6 +58,9 @@ pub const ALDUIN: themes.Preset = .{
         .line_number_active = hex("#458588"),
         .line_active_bg = hex("#262626"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#be9a52"), // attribute gold
     }),
     .code = themes.code_colors(.{

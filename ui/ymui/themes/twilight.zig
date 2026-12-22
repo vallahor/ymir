@@ -58,6 +58,9 @@ pub const TWILIGHT: themes.Preset = .{
         .line_number_active = hex("#cda869"),
         .line_active_bg = hex("#33302a"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#afb97a"), // success sage
     }),
     .code = themes.code_colors(.{

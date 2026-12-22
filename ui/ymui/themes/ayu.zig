@@ -83,6 +83,9 @@ fn colors(palette: *const Palette) themes.Colors {
         .line_number_active = palette.accent,
         .line_active_bg = mix(palette.surface, palette.active_border, 13),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = palette.tool,
     });
 }

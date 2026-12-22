@@ -49,6 +49,9 @@ pub fn classic() Theme {
             .line_number_active = rgb(108, 160, 224),
             .line_active_bg = rgb(31, 38, 38),
             .danger_text = titan.themes.danger_text(rgb(146, 154, 146), rgb(214, 118, 112)),
+            .accent_text = rgb(108, 160, 224),
+            .accent_ink = rgb(223, 230, 223),
+            .accent_active = rgb(71, 104, 143),
             .tool = rgb(92, 190, 200),
         }),
         .code = titan.themes.code_colors(.{

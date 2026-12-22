@@ -107,7 +107,7 @@ pub fn targino_source() Ymir.ThemeSource {
     dark.set(.ink, literal(0xa98d92)); // zed text
     dark.set(.ink_muted, literal(0x8d817e)); // user 12-22, as `themes.zig` .muted
     dark.set(.ink_faint, literal(0x5d595d)); // zed text.disabled
-    dark.set(.accent_fg, literal(0x995464)); // zed text.accent
+    dark.set(.accent_fg, literal(0xc07585)); // accent text (user 12-22)
     dark.set(.subtle_bg_hover, literal(0x20151f)); // zed element.hover
     dark.set(.danger_fg, literal(0xd98592));
     dark.set(.success_fg, literal(0x82af5f));
