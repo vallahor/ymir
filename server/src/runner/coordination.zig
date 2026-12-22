@@ -14372,10 +14372,14 @@ fn workflow_call_inner(
                     }
                 }
             }
+            const wf_name = if (obj.get("name")) |value| switch (value) {
+                .string => |text| text,
+                else => "",
+            } else "";
             const wf_args = switch (try coordination.workflow_args(
                 arena,
                 obj,
-                if (obj.get("name")) |name_val| (if (name_val == .string) name_val.string else "") else "",
+                wf_name,
                 zon_source,
             )) {
                 .ok => |args| args,

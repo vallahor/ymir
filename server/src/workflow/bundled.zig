@@ -429,7 +429,7 @@ const JUDGE_ZON =
 const ADVERSARIAL_ZON =
     \\.{
     \\    .name = "adversarial",
-    \\    .description = "Red-Team / Blue-Team: build (or take existing work), attack, patch, check, judge",
+    \\    .description = "Red-Team / Blue-Team: build or take existing work, attack, patch, judge",
     \\    .when = "Security-sensitive, concurrent, parser, or high-risk changes needing hardening",
     \\    .inputs = .{
     \\        .{ .name = "task", .description = "Scope to implement and red-team",
@@ -447,9 +447,9 @@ const ADVERSARIAL_ZON =
     \\                \\local work = args.existing
     \\                \\if not work then return end
     \\                \\if work:find("^yw_%x+$") then ctx.runs.build = work end
-    \\                \\return ctx.task .. "\n\nExisting work: " .. work ..
-    \\                \\  ". Attack and fix this work; do not build it again. If your worktree does " ..
-    \\                \\  "not contain it, merge it there first."
+    \\                \\ctx.task = ctx.task .. "\n\nExisting work: " .. work ..
+    \\                \\  ". Attack and fix this work; do not build it again. " ..
+    \\                \\  "If your worktree does not contain it, merge it there first."
     \\            ,
     \\            .script = "return true",
     \\            .next = "args.existing and 'red_team' or 'build'",

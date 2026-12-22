@@ -262,7 +262,11 @@ test "prompt_chips: builds directive for single, multi-workflow composition, and
         "",
         "/workflow:adversarial /workflow:review_panel harden parser",
     );
-    try testing.expect(std.mem.find(u8, multi, "call: workflow.start{name=\"adversarial\"") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        multi,
+        "call: workflow.start{name=\"adversarial\"",
+    ) != null);
     try testing.expect(std.mem.find(u8, multi, "name=\"pipeline\"") != null);
     try testing.expect(std.mem.find(u8, multi, "\"adversarial\", \"review_panel\"") != null);
 

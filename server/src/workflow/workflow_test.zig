@@ -6617,6 +6617,40 @@ test "workflow stress: crash and reload from SQLite at every step preserves exac
     );
 }
 
+test "workflow adversarial: existing work is attacked first, with no build stage" {
+    const gpa = testing.allocator;
+    const source = bundled.lookup("adversarial") orelse return error.TestUnexpectedResult;
+    var compiled = try zon_workflow.parse_and_compile(gpa, source.source, source.name);
+    defer compiled.deinit(gpa);
+    const code = switch (compiled) {
+        .ok => |text| text,
+        .invalid => return error.TestUnexpectedResult,
+    };
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(16);
+    defer s.deinit();
+    var wf = try make_workflow("yw_adversary_par1", "session:s1", source.name, code);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"harden\",\"existing\":\"abc123\"}");
+    const root = try s.start(wf);
+    const attacker = s.actor.entries.items.len - 1;
+    try testing.expectEqual(run_module.TaskKind.review, s.actor.get(@intCast(attacker)).kind);
+    const task = s.actor.get(@intCast(attacker)).task;
+    try testing.expect(std.mem.find(u8, task, "harden") != null);
+    try testing.expect(std.mem.find(u8, task, "Existing work: abc123") != null);
+
+    try s.send(.{ .report = .{ .run = @intCast(attacker), .status = .issues } });
+    try s.send(.{ .turn_ended = .{ .run = @intCast(attacker), .end = .{
+        .done = "{\"summary\":\"broken\",\"verdict\":\"changes\"}",
+    } } });
+    rig.fake_clock.wall += 50;
+    try s.send(.tick);
+    const fixer = s.actor.entries.items.len - 1;
+    try testing.expect(fixer != attacker);
+    try testing.expectEqual(run_module.TaskKind.fix, s.actor.get(@intCast(fixer)).kind);
+    try testing.expect(s.actor.get(root).state.live());
+}
+
 test "workflow stress: all 15 bundled .zon workflows execute end-to-end without losing payloads" {
     const gpa = testing.allocator;
     try testing.expect(bundled.ENTRIES.len >= 15);
@@ -6676,7 +6710,7 @@ test "workflow stress: all 15 bundled .zon workflows execute end-to-end without 
 
         var wf = try make_workflow(wf_id, "session:s1", entry.name, lua_code);
         try wf.set(gpa, "cwd", cwd_path);
-        // The caller's model and effort reach each agent, also in nested, parallel and loop stages.
+        // The caller's model and effort reach each agent in every stage kind.
         const chosen_json = try std.mem.concat(gpa, u8, &.{
             args_json[0 .. args_json.len - 1],
             ",\"model\":\"caller/model\",\"effort\":\"low\"}",

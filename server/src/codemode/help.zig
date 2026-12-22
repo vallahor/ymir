@@ -1454,15 +1454,17 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "workflow", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "action", "code",   "name",   "args", "inline", "idempotency_key", "source_revision",
-                "model",  "effort", "models",
+                "action", "code",            "name",            "args",
+                "inline", "idempotency_key", "source_revision", "model",
+                "effort", "models",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "action", "path",   "name",   "args", "inline", "idempotency_key", "source_revision",
-                "model",  "effort", "models",
+                "action", "path",            "name",            "args",
+                "inline", "idempotency_key", "source_revision", "model",
+                "effort", "models",
             },
             .required = &.{"path"},
         },

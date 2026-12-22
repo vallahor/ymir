@@ -1843,7 +1843,11 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
     for ([_]Refused{
         .{ .args = "{\"task\":\"x\",\"sync\":1}", .why = "undeclared argument \"sync\" (declared" },
         .{ .args = "{}", .why = "missing required input \"task\"" },
-        .{ .args = "{\"task\":\"x\",\"effort\":\"most\"}", .why = "effort must", .contract = false },
+        .{
+            .args = "{\"task\":\"x\",\"effort\":\"most\"}",
+            .why = "effort must",
+            .contract = false,
+        },
     }) |case| {
         const call = try arena.print(
             "{{\"action\":\"start\",\"name\":\"solo\",\"args\":{s}}}",

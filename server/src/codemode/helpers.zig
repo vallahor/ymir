@@ -1013,8 +1013,10 @@ fn lua_workflow_action(
         try lib.check_table(ev, args, 0, fn_name);
     const allowed: []const []const u8 = switch (action) {
         .run, .start => &.{
-            "code",            "path",            "name", "args", "model", "effort", "models", "inline",
-            "idempotency_key", "source_revision",
+            "code",            "path",   "name",
+            "args",            "model",  "effort",
+            "models",          "inline", "idempotency_key",
+            "source_revision",
         },
         .@"resume" => &.{ "ref", "run", "id" },
         .patch => &.{ "run", "ref", "id", "code" },
