@@ -1192,6 +1192,55 @@ test "subagents scheduler: usage inside the save interval writes the run row onc
     try testing.expectEqual(@as(i64, 1), try row_writes(rig.t.db));
 }
 
+test "subagents scheduler: a tick under a held project.db lock waits once, not once per run" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    var s = rig.scheduler();
+    defer s.deinit();
+    const runs = [_]u32{
+        try s.start(try new_run("yw_a", "sup:s1", false)),
+        try s.start(try new_run("yw_b", "sup:s1", false)),
+        try s.start(try new_run("yw_c", "sup:s1", false)),
+        try s.start(try new_run("yw_d", "sup:s1", false)),
+    };
+    for (runs) |run| {
+        try s.send(.{ .usage = .{ .run = run, .call = .{ .input = 3, .calls = 1 } } });
+    }
+    rig.fake_clock.wall += SAVE_EVERY_MS;
+    // Another process holds the write lock, as a lane that writes the same project does.
+    var path_buf: [256]u8 = undefined;
+    const db_path = try std.mem.printSentinel(
+        &path_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&rig.t.tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var other = try store.open(.project, db_path, .read_write, &refusal);
+    defer other.close();
+    try other.exec("BEGIN IMMEDIATE");
+    const started: std.Io.Timestamp = .now(testing.io, .awake);
+    try s.send(.tick);
+    // A run whose write failed gets more usage: the event does not wait for the lock again.
+    for (runs) |run| {
+        try s.send(.{ .usage = .{ .run = run, .call = .{ .input = 3, .calls = 1 } } });
+    }
+    const blocked_ms = started.untilNow(testing.io, .awake).toMilliseconds();
+    try other.exec("ROLLBACK");
+    if (blocked_ms >= store.BUSY_TIMEOUT_MS) {
+        std.debug.print("the host loop was blocked for {d} ms\n", .{blocked_ms});
+        return error.HostLoopBlocked;
+    }
+    // Nothing is lost: the next ticks write each row.
+    rig.fake_clock.wall += SAVE_EVERY_MS;
+    try s.send(.tick);
+    for ([_][]const u8{ "yw_a", "yw_b", "yw_c", "yw_d" }) |id| {
+        try testing.expectEqual(@as(i64, 6), try row_input(rig.t.db, id));
+    }
+}
+
 /// A ring callback that reads the row of the run as its end notice wakes the parent.
 const RowAtNotice = struct {
     db: Db,
