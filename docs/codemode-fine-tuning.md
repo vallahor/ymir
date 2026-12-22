@@ -710,8 +710,7 @@ done
 # 4. Diff lint (0 fail, 0 review)
 zig build diff_lint -Dbase=<base_commit>
 
-# 5. ReleaseFast build + ORM stress benchmark
-zig build -Dui=none -Doptimize=ReleaseFast
+# 5. ORM stress benchmark (ReleaseFast: it measures host speed)
 zig build bench_query_db -Doptimize=ReleaseFast -- 2 --orm-only
 
 # 6. Live codemode_eval suites
@@ -725,7 +724,7 @@ zig build codemode_eval -- --suite natural \
 
 Finally, run the **self-contained Ymir Zig replay benchmark** (`--suite replay`, no private repo
 required). Each task checks out a real historical Ymir commit in a disposable `git worktree`,
-gives the candidate `ReleaseFast` binary an issue description in `--mode full`, overlays only the
+gives the candidate Debug binary an issue description in `--mode full`, overlays only the
 canonical regression test file(s) from the fix commit, and grades via `zig build test_server_unit`:
 
 | Task ID | Base -> Fix | Subsystem & Codemode Leverage |
@@ -739,7 +738,7 @@ canonical regression test file(s) from the fix commit, and grades via `zig build
 # 7. Verify all 4 replay graders reproduce the bug on base commits (0 LLM tokens)
 zig build codemode_eval -- --suite replay --verify-graders --out /tmp/cm_replay_verify
 
-# 8. Build isolated ReleaseFast arm (never overwrite a running binary) and run 3-repeat replay
+# 8. Build an isolated Debug arm (never overwrite a running binary) and run 3-repeat replay
 zig build bench_arm -- /tmp/ymir-eval-arm
 zig build codemode_eval -- --suite replay --repeats 3 \
   --bin /tmp/ymir-eval-arm/bin/ymir-server \

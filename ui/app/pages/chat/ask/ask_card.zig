@@ -43,6 +43,8 @@ const NOTICE_BYTES_MAX = 256;
 const PREVIEW_LINES_MAX = 64;
 const WRAP_SCRATCH_BYTES = 8192;
 
+/// The option rows, with Other, that show with no scroll where the column has the room.
+const ROWS_SHOWN = 4;
 /// Body and question scroll caps in logical pixels (`app_ask.odin:27-28`).
 const QUESTION_POINTS_MAX: f32 = 128;
 const BODY_POINTS_MAX: f32 = 384;
@@ -206,6 +208,9 @@ pub const AskCard = struct {
     /// Scroll position and wheel remainder for the scrollable card body.
     body_scroll: f32 = 0,
     body_scroll_rem: f32 = 0,
+    /// The estimated height and the height cap of the body in the last frame: a change
+    /// builds the frame again.
+    body_seen: [2]f32 = @splat(0),
     /// Row index to bring into view on the next draw (option row or Other row).
     reveal_row: ?u32 = null,
     /// Last seen Other field caret and length so typing scrolls the caret into view.
@@ -562,6 +567,7 @@ pub const AskCard = struct {
         card.field_caret_seen = 0;
         card.field_len_seen = 0;
         card.field_scroll_again = false;
+        card.body_seen = .{ 0, 0 };
         card.sync_shown();
     }
 
@@ -724,7 +730,7 @@ pub const AskCard = struct {
     ) Error!?Outcome {
         assert(card.active());
         card.sync_shown();
-        const q = card.questions[card.cur];
+        var q = card.questions[card.cur];
         const cells = ctx.metrics.unit == .cell;
         const scale: f32 = if (cells) 1 else ctx.metrics.line / 20;
         const char_width = ctx.text_size(.ui, "x").width;
@@ -753,10 +759,13 @@ pub const AskCard = struct {
             card_box.end(ctx);
             return null;
         }
+        // A click on a dot of the header moves to its question.
+        q = card.questions[card.cur];
+        const shown = card.cur;
         const head_rule = titan.components.Rule.hairline(ctx);
         if (head_rule > 0) try titan.components.Rule.put_h(ctx, @src(), head_rule);
-        const body_cap = body_height_cap(ctx, scale, cells);
-        const q_cap = question_height_cap(ctx, body_cap, scale, cells);
+        const share_cap = body_height_cap(ctx, scale, cells);
+        const q_cap = question_height_cap(ctx, share_cap, scale, cells);
         const q_full = estimate_text_height(ctx, .ui, q.question, width);
         const q_h = @min(q_full, q_cap);
         const pv = ask.preview_opt(q, &card.drafts[card.cur], card.hi);
@@ -784,7 +793,28 @@ pub const AskCard = struct {
         const layout = card.measure_body(ctx, q, width, q_h, pv_md, scale, cells);
         const body_col_id = try ctx.make_id(@src(), .{ .number = card.cur });
         const actual_h = if (ctx.box_of(body_col_id)) |box| box.height else 0;
-        const content_h = @max(layout.content_h, actual_h);
+        // A short list draws all its rows, so its last box is its height, not an estimate.
+        const short = !cells and pv_md.len == 0 and layout.row_count <= ROWS_SHOWN;
+        const content_h = if (short and actual_h > 0)
+            actual_h
+        else
+            @max(layout.content_h, actual_h);
+        const rows_h = layout.rows_height(content_h, pv_md.len > 0);
+        const wrap_id = try ctx.make_id(@src(), .{ .number = card.cur });
+        const body_cap = if (cells) share_cap else rows_height_cap(
+            ctx,
+            card_id,
+            wrap_id,
+            share_cap,
+            @min(rows_h, BODY_POINTS_MAX * scale),
+        );
+        const body_seen: [2]f32 = .{ layout.content_h, body_cap };
+        if (!std.mem.eql(f32, &card.body_seen, &body_seen)) {
+            card.body_seen = body_seen;
+            // The boxes that give the height come from the last build: this build has the old
+            // ones, so it must not reach the screen.
+            ctx.redo_frame(@src());
+        }
         const scrolls = content_h > body_cap;
         const view_h = if (scrolls) body_cap else content_h;
         const max_scroll = @max(0, content_h - view_h);
@@ -815,7 +845,7 @@ pub const AskCard = struct {
         // Keep one wrapper tree across scroll transitions so the Other field keeps its id
         // and focus as typed text grows past `body_cap`.
         var wrap_tree = elements.open(ctx);
-        const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_body_wrap")
+        const wrap = try wrap_tree.begin_free(ctx, div().with_id(wrap_id).tag("ask_body_wrap")
             .flex_col().w(.{ .fixed = width }).h(if (scrolls) .{ .fixed = view_h } else .fit));
         const body_id = try ctx.make_id(@src(), .{ .number = card.cur });
         const body_clip = try open_scroll_clip(
@@ -840,7 +870,10 @@ pub const AskCard = struct {
             sources,
             &layout,
             if (scrolls) card.body_scroll else 0,
-            if (scrolls) card.body_scroll + body_cap else content_h + 1,
+            if (scrolls and !short)
+                card.body_scroll + body_cap
+            else
+                @max(layout.content_h, content_h) + 1,
         );
         close_scroll_clip(ctx, body_clip);
         if (scrolls) {
@@ -892,6 +925,8 @@ pub const AskCard = struct {
         }
         wrap.end(ctx);
         if (try card.draw_footer(ctx, q, width)) |footer| outcome = footer;
+        // This frame has the body of the question that an answer or a button left.
+        if (card.cur != shown) ctx.refresh(@src());
         card_box.end(ctx);
         return outcome;
     }
@@ -986,6 +1021,14 @@ pub const AskCard = struct {
         row_heights: [ask.OPTIONS_MAX + 1]f32 = @splat(0),
         row_count: u32 = 0,
         other_top: f32 = 0,
+
+        /// The height that shows the first `ROWS_SHOWN` rows; 0 with no rows.
+        fn rows_height(layout: *const BodyLayout, content_h: f32, has_preview: bool) f32 {
+            const rows = @min(layout.row_count, ROWS_SHOWN);
+            if (rows == 0) return 0;
+            if (rows == layout.row_count and !has_preview) return content_h;
+            return layout.row_tops[rows - 1] + layout.row_heights[rows - 1];
+        }
     };
 
     fn measure_body(
@@ -2031,6 +2074,31 @@ fn wheel_scroll_box(
     return moved;
 }
 
+/// The body cap in pixels: the share of the column, or more where the first rows need it and
+/// the card still ends under the top of the timeline.
+fn rows_height_cap(
+    ctx: *const Context,
+    card_id: titan.Id,
+    body_id: titan.Id,
+    share_cap: f32,
+    wanted: f32,
+) f32 {
+    assert(ctx.metrics.unit == .pixel);
+    if (wanted <= share_cap) return share_cap;
+    const composer = tag_box(ctx, "composer_area") orelse return share_cap;
+    const timeline = tag_box(ctx, "timeline") orelse return share_cap;
+    const card = ctx.box_of(card_id) orelse return share_cap;
+    const body = ctx.box_of(body_id) orelse return share_cap;
+    // The header, the footer and the frame around them keep their height at each body height.
+    const frame: f32 = @floatFromInt(ctx.metrics.space(.md) * 2 + ctx.metrics.border(.thin) * 2);
+    const room = composer.y - timeline.y - frame - (card.height - body.height);
+    return @max(share_cap, @min(wanted, @floor(room)));
+}
+
+fn tag_box(ctx: *const Context, tag: []const u8) ?titan.Rect {
+    return ctx.box_of(ctx.find_tag(tag) orelse return null);
+}
+
 fn question_height_cap(ctx: *const Context, body_cap: f32, scale: f32, cells: bool) f32 {
     if (cells) return @max(3, @floor(body_cap * 0.4));
     return @min(QUESTION_POINTS_MAX * scale, @max(body_cap * 0.4, 2 * ctx.metrics.line));
@@ -2398,12 +2466,50 @@ fn why_text(arena: Allocator, q: ask.Question) Allocator.Error![]const u8 {
         picks.writer.writeAll(option.label) catch return error.OutOfMemory;
     }
     const recommended = picks.written();
-    if (recommended.len == 0 or q.recommend_why.len == 0) return q.why;
-    const line = try arena.print("**{s}: {s}** — {s}", .{
+    if (recommended.len == 0 or q.recommend_why.len == 0) return without_bold(arena, q.why);
+    // A label stays as its option row shows it.
+    const line = try arena.print("{s}: {s} — {s}", .{
         TEXT_RECOMMENDED,
         recommended,
-        q.recommend_why,
+        try without_bold(arena, q.recommend_why),
     });
     if (q.why.len == 0) return line;
-    return arena.print("{s}\n\n{s}", .{ q.why, line });
+    return arena.print("{s}\n\n{s}", .{ try without_bold(arena, q.why), line });
+}
+
+/// `text` without the `**` around its bold words, because the note draws as plain text. All else
+/// stays: code spans, the `**` of a glob or a power, and `__`, which a Python name has.
+fn without_bold(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    var start: usize = 0;
+    while (next_bold(text, start, .open)) |open| {
+        const close = next_bold(text, open + 2, .close) orelse break;
+        out.appendSliceAssumeCapacity(text[start..open]);
+        out.appendSliceAssumeCapacity(text[open + 2 .. close]);
+        start = close + 2;
+    }
+    out.appendSliceAssumeCapacity(text[start..]);
+    return out.items;
+}
+
+/// The next `**` from `start`, outside the code spans, that can open or close bold words.
+fn next_bold(text: []const u8, start: usize, side: enum { open, close }) ?usize {
+    var at = start;
+    while (at < text.len) : (at += 1) {
+        if (text[at] == '`') {
+            at = std.mem.findScalarPos(u8, text, at + 1, '`') orelse at;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, text[at..], "**")) continue;
+        const before = if (at > 0) text[at - 1] else ' ';
+        const after = if (at + 2 < text.len) text[at + 2] else ' ';
+        const outer, const inner = switch (side) {
+            .open => .{ before, after },
+            .close => .{ after, before },
+        };
+        const in_word = std.ascii.isAlphanumeric(outer) or outer == '/' or outer == '*';
+        const at_word = !std.ascii.isWhitespace(inner) and inner != '/' and inner != '*';
+        if (at_word and !in_word) return at;
+    }
+    return null;
 }

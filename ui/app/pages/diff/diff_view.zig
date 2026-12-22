@@ -751,13 +751,12 @@ pub const DiffView = struct {
                 if (sel_path_len > 0) {
                     if (view.find_path(sel_path_buf[0..sel_path_len])) |sf| {
                         const sec = view.rows.section(sf);
-                        const in_bounds = sel_anchor_off < sec.count and sel_end_off < sec.count;
-                        if (view.files[sf].open and in_bounds) {
-                            var restored = saved_sel;
-                            restored.file = sf;
-                            restored.anchor.row = sec.first + sel_anchor_off;
-                            restored.end.row = sec.first + sel_end_off;
-                            restored.dragging = false;
+                        var restored = saved_sel;
+                        restored.file = sf;
+                        restored.anchor.row = sec.first + sel_anchor_off;
+                        restored.end.row = sec.first + sel_end_off;
+                        restored.dragging = false;
+                        if (view.files[sf].open and restored.fits(&view.rows)) {
                             view.body.selection = restored;
                             view.body.comment_open = prev_comment_open;
                             view.body.comment_now = prev_comment_now;
@@ -1099,6 +1098,9 @@ pub const DiffView = struct {
         };
         view.body.first = keep.first;
         view.body.selection = keep.selection;
+        if (keep.selection) |s| {
+            if (!s.fits(&view.rows)) view.body.selection = null;
+        }
     }
 
     /// Restores DiffView browsing state from `keep` (`src/gui/app_panel_keep.odin:141-165`).
@@ -5345,6 +5347,53 @@ test "diff view: live reload preserves open files, scroll, picked file, and vali
     other.put_keep(&keep);
     try testing.expect(!other.files[0].open);
     try testing.expect(other.files[1].open);
+}
+
+test "diff view: a reload drops a selection that its new text does not hold" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const full = "@@ -1,2 +1,3 @@\n alpha\n+const value = 17;\n gamma\n";
+    const blank = "@@ -1,2 +1,3 @@\n alpha\n+\n gamma\n";
+    const wide = "@@ -1,2 +1,3 @@\n alpha\n+const value = \u{e9}\u{e9}\u{e9};\n gamma\n";
+    const gap = "@@ -1 +1 @@\n alpha\n@@ -40 +40 @@\n omega\n";
+    const Case = struct { patch: []const u8, lines: bool, kept: bool };
+    const cases = [_]Case{
+        .{ .patch = full, .lines = false, .kept = true },
+        .{ .patch = blank, .lines = false, .kept = false },
+        .{ .patch = wide, .lines = false, .kept = false },
+        .{ .patch = blank, .lines = true, .kept = true },
+        .{ .patch = gap, .lines = true, .kept = false },
+    };
+    for (cases) |case| {
+        var view: DiffView = .{ .gpa = gpa };
+        defer view.deinit();
+        try view.load_ordered(&.{.{ .path = "a.zig", .patch = full, .add = 1 }}, "feat", "main");
+        try testing.expectEqualStrings("const value = 17;", view.rows.original(1));
+        view.body.selection = .{
+            .file = 0,
+            .anchor = .{ .row = 1, .byte = 0 },
+            .end = .{ .row = 1, .byte = 17 },
+            .lines = case.lines,
+            .dragging = false,
+        };
+        var keep: PanelKeep = .{};
+        view.save_keep(&keep, 0, 0);
+
+        const next = [_]FileInput{.{ .path = "a.zig", .patch = case.patch, .add = 1 }};
+        try view.load_ordered(&next, "feat", "main");
+        try testing.expectEqual(case.kept, view.body.selection != null);
+
+        var other: DiffView = .{ .gpa = gpa };
+        defer other.deinit();
+        try other.load_ordered(&next, "feat", "main");
+        other.put_keep(&keep);
+        try testing.expectEqual(case.kept, other.body.selection != null);
+
+        // The source has no file now: the kept rows do not exist.
+        try other.load_ordered(&.{}, "feat", "main");
+        other.put_keep(&keep);
+        try testing.expect(other.body.selection == null);
+    }
 }
 
 test "diff view: latched default_open does not collapse files when live edits cross 400 lines" {

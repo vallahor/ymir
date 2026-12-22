@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+pub const ask = @import("ask.zig");
 pub const diff = @import("diff.zig");
 pub const time = @import("time.zig");
 pub const provider_usage = @import("provider_usage.zig");

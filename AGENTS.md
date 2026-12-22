@@ -39,7 +39,7 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 - **Worktrees:** never run `git worktree add` or make a checkout in `/tmp` by hand (user decision 2026-12-22). Small change: directly in `main`. Larger or parallel change: `workflow.start{name="lane", args={task="..."}}` (or `code=`), so that ymir owns the worktree. Choose before the first edit; clean up after the merge without a request ([docs/development.md](docs/development.md#worktrees-and-the-zig-cache)).
 ## Fast verification path
 - **Do not over-test** (user decision 2026-12-22): while you implement, run only `zig build check` (`check{}`), never tests between edits. When the implementation is complete, run the affected tests once, correct all failures together, then run only the failed tests again. Full suite: once, at the merge into `main`.
-- Server-only: `zig build check -Dui=none`; client-only: `zig build check_clients`.
+- Server-only: `zig build check -Dui=none`; client-only: `zig build check_clients`. **Build mode** (user decision 2026-12-22): Debug for builds and tests; `-Doptimize=ReleaseFast` only to measure real performance (a bench, a frame or open time).
 - Fast inner-loop tests: prefer `test_server_lua|foundation|providers|syntax` (~12–25 s) or
   `test_server_unit` (`-Dfixtures=false`) with runtime `-Dfilter=...` (~1 s switch); default `test`
   and `test_server` run 4 parallel shards (`-Dshards=N`). Keep leaf roots acyclic, never pass

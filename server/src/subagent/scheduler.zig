@@ -38,6 +38,7 @@ const prices = @import("../spend/prices.zig");
 const strategy_module = @import("strategy.zig");
 const workflow_journal = @import("../workflow/journal.zig");
 const project_workflows = @import("../workflow/project_workflows.zig");
+const workflow_contract = @import("../workflow/contract.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const workflow_cleanup = @import("../workflow/cleanup.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
@@ -4137,6 +4138,39 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             return self.scheduler.resolve_workflow_revision(arena, self.cwd);
         }
 
+        const NestedArgs = union(enum) { ok: []const u8, refused: []const u8 };
+
+        /// The args of a nested `.zon` workflow after the checks of its contract.
+        fn nested_args(
+            arena: std.mem.Allocator,
+            spec: workflow_runtime.WorkflowChildSpec,
+            zon_source: ?[]const u8,
+        ) error{OutOfMemory}!NestedArgs {
+            const source = zon_source orelse return .{ .ok = spec.args_json };
+            const contract = (try workflow_contract.Contract.parse(
+                arena,
+                if (spec.name.len > 0) spec.name else std.fs.path.stem(spec.path),
+                source,
+            )) orelse return .{ .ok = spec.args_json };
+            const args: ?std.json.Value = if (spec.args_json.len == 0) null else parsed: {
+                break :parsed std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    arena,
+                    spec.args_json,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .refused = "workflow.start: args is not valid JSON" },
+                };
+            };
+            return switch (try contract.admit(arena, .nested, args, .{}, &.{})) {
+                .ok => |value| .{ .ok = try std.json.Stringify.valueAlloc(arena, value, .{}) },
+                .refused => |why| .{
+                    .refused = try arena.print("workflow.start: {s}", .{why}),
+                },
+            };
+        }
+
         fn start_workflow(
             raw: *anyopaque,
             arena: std.mem.Allocator,
@@ -4145,6 +4179,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             var wf_code = spec.code;
             var wf_path = spec.path;
+            var zon_source: ?[]const u8 = null;
             if (wf_code.len == 0 and spec.name.len > 0) {
                 const io = self.scheduler.options.io orelse
                     std.Io.Threaded.global_single_threaded.io();
@@ -4159,6 +4194,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     .project_lua, .user_lua, .bundled => |loaded| {
                         wf_code = loaded.code;
                         wf_path = loaded.path;
+                        zon_source = loaded.zon_source;
                     },
                     .not_found => {
                         const msg = try std.fmt.allocPrint(
@@ -4199,6 +4235,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     .ok => |loaded| {
                         wf_code = loaded.code;
                         wf_path = loaded.path;
+                        zon_source = loaded.zon_source;
                     },
                     .not_found => {
                         const msg = try std.fmt.allocPrint(
@@ -4214,6 +4251,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (wf_code.len == 0) {
                 return .{ .refused = "workflow.start: nested workflow resolved empty code" };
             }
+            const wf_args = switch (try nested_args(arena, spec, zon_source)) {
+                .ok => |json| json,
+                .refused => |why| return .{ .refused = why },
+            };
             const subagent_name = @import("subagent_name.zig");
             var nested_label: []const u8 = "";
             var nested_task: []const u8 = "";
@@ -4271,7 +4312,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 .workflow_code = wf_code,
                 .workflow_path = wf_path,
                 .workflow_name = spec.name,
-                .workflow_args = spec.args_json,
+                .workflow_args = wf_args,
                 .workflow_depth = spec.depth,
             };
             const reply = direct_request(self, arena, .{

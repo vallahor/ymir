@@ -27,8 +27,11 @@ pub const Entry = struct {
     mode: protocol.TurnMode,
     /// Optional `said` row id in planner.db captured when the user submitted this prompt.
     said_id: ?i64 = null,
+    /// Text for the model before a steer; made on the first try and kept while the entry waits.
+    steer_prefix: ?[]u8 = null,
 
     pub fn deinit(entry: *Entry, gpa: std.mem.Allocator) void {
+        if (entry.steer_prefix) |prefix| gpa.free(prefix);
         entry.prompt.deinit(gpa);
         gpa.free(entry.bytes);
         entry.* = undefined;
