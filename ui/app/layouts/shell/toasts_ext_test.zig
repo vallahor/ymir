@@ -218,3 +218,80 @@ test "toasts: Recent errors renders empty state and newest-first copyable rows" 
     const frame = try titan.renderer.run_frame(ctx, &t, &app);
     try testing.expectEqualStrings("Second error", frame.bytes(frame.extras.clipboard.?));
 }
+
+fn tag_rect(ctx: *const Context, tag: []const u8) !titan.metrics.Rect {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    return ctx.box_of(id) orelse error.TagNotFound;
+}
+
+test "toasts: a stack above the composer leaves the controls under it to the pointer" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s1", .title = "Main", .status = .idle }});
+    try app.set_current("s1");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 900, .height = 600 }, 1));
+    defer t.deinit();
+    app.toasts.observe_disk(15 << 30);
+    try testing.expectEqual(1, app.toasts.count);
+    _ = try t.settle(ctx, &app);
+    const stack = try tag_rect(ctx, "toasts");
+    const card = try tag_rect(ctx, "toast");
+    const composer = try tag_rect(ctx, "composer_area");
+    try testing.expectEqual(composer.y - 8, card.y + card.height);
+    try testing.expectEqual(900 - 24, card.x + card.width);
+
+    try t.click_tag(ctx, "access");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.access, app.palette.level);
+    try testing.expect(stack.y + stack.height <= composer.y);
+}
+
+test "toasts: a long text ends in an ellipsis before the close, with the whole text to read" {
+    const gpa = testing.allocator;
+    const long = "The disk of the cache is almost full and the host stops the oldest builds " ++
+        "of each worktree until enough space is free again";
+    const Kind = toasts_file.Kind;
+    const metrics = [_]titan.Metrics{
+        .pixels(.{ .width = 900, .height = 600 }, 1),
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+        .pixels(.{ .width = 1400, .height = 900 }, 2),
+    };
+    for (metrics) |frame| for ([_]Kind{ .info, .success, .undo, .disk, .failure }) |kind| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: titan.testing.Testing = .init(gpa, frame);
+        defer t.deinit();
+        app.toasts.push(kind, long, std.math.maxInt(u64));
+        _ = try t.settle(ctx, &app);
+        const scale = frame.line / 20;
+        const close = try tag_rect(ctx, "toast_x");
+        try testing.expect(close.x + close.width <= frame.size.width);
+        var found = false;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            const bytes = ctx.event_text(cmd.kind.text.text);
+            if (!std.mem.startsWith(u8, bytes, "The disk")) continue;
+            found = true;
+            const room = close.x - (cmd.box.x + cmd.box.width);
+            if (kind != .failure) try testing.expect(std.mem.endsWith(u8, bytes, "…"));
+            try testing.expect(room >= 16 * scale);
+        }
+        try testing.expect(found);
+        // The pointer on the card reads the whole text.
+        const card = try tag_rect(ctx, "toast");
+        try testing.expectEqual(frame.size.width - 24 * scale, card.x + card.width);
+        try testing.expectEqual(frame.size.height - 24 * scale, card.y + card.height);
+        const point: titan.metrics.Point = .{ .x = card.x + 20 * scale, .y = card.center().y };
+        try t.push(.{ .motion = .{ .position = point } });
+        _ = try t.settle(ctx, &app);
+        t.clock_ms += 5000;
+        _ = try t.settle(ctx, &app);
+        try testing.expect(std.mem.find(u8, t.recorded(), "free again") != null);
+    };
+}
