@@ -3065,7 +3065,8 @@ fn search_build(
     var tree = elements.open(ctx);
     defer tree.close();
     var field = div().with_id(id).tag("side_search").semantic(.button).flex_row().w(.grow)
-        .h(.{ .fixed = sizes.search }).gap(.md).bg(fill).rounded(.round).items_center()
+        .h(.{ .fixed = sizes.search }).gap(if (pixels) .row_gap else .md)
+        .bg(fill).rounded(.round).items_center()
         .child(kit.IconTile.new(.oct_search, sizes.icon_tile).text_color(color));
     if (pixels) field = field.pl(.row_gap).pr(.md);
     if (caption.len > 0) {
@@ -3793,8 +3794,9 @@ fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!voi
     }
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, div().with_id(id).tag("side_rename_field").flex_row().w(.grow).px(.xs)
-        .bg(.surface).border_1().border_color(.border_focus).rounded(.round).items_center()
+    try tree.lower(ctx, div().with_id(id).tag("side_rename_field").flex_row().w(.grow)
+        .bg(.surface).border(.thin).border_color(.border_focus).overlay_border()
+        .border_sides(.{ .left = false, .right = false, .top = false }).items_center()
         .overflow_x_hidden()
         .child(elements.text(rename.text()).text_role(.medium).text_color(.strong)
         .whitespace_nowrap()));
@@ -4191,9 +4193,15 @@ fn draw_session_body(
             .items_center().child(elements.text(fold_text).text_role(.small).text_color(.muted)));
     }
     if (project_text.len > 0) try inner.lower(ctx, kit.SideRow.meta(project_text, .faint));
+    // The pin's icon is in the column of the project chevron; its button is wider than that icon.
+    const pin_overhang = if (show_detail and ctx.metrics.unit == .pixel)
+        (sizes.action_button - sizes.icon_tile) / 2
+    else
+        0;
     if (show_detail) {
         const detail_box = if (ctx.metrics.unit == .pixel)
-            div().at(@src()).w(.{ .fixed = detail_width }).h(.{ .fixed = sizes.action_button })
+            div().at(@src()).w(.{ .fixed = detail_width + pin_overhang })
+                .h(.{ .fixed = sizes.action_button })
                 .justify_end().items_center()
         else
             div().at(@src()).w(.{ .fixed = detail_width }).justify_end().items_center();
@@ -4202,11 +4210,12 @@ fn draw_session_body(
         // A press gives the pin button the capture, and then the row is not hovered: the
         // button stays while it is hovered or held, or its release finds no button.
         const pin_shown = hit.hovered or pin_hit.hovered or pin_hit.pressed;
+        const show_pin = pin_shown and ctx.metrics.unit == .pixel and !ungrouped and !cmd_jump;
         if (cmd_jump) {
             var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
             const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
             try detail.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
-        } else if (pin_shown and ctx.metrics.unit == .pixel and !ungrouped) {
+        } else if (show_pin) {
             const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
             _ = try kit.IconButton.draw(ctx, pin_id, .oct_pin, .{
@@ -4223,10 +4232,11 @@ fn draw_session_body(
             const age = age_short(app.side.now_s - active_s, &age_buffer);
             try detail.lower(ctx, kit.SideRow.meta(age, .faint));
         }
+        if (!show_pin and pin_overhang > 0) try detail.lower(ctx, kit.Gap.w(pin_overhang));
         detail.end(ctx);
     }
     inner.end(ctx);
-    try row.lower(ctx, kit.Gap.w(sizes.row_right));
+    try row.lower(ctx, kit.Gap.w(sizes.row_right - pin_overhang));
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
         const why = if (status == .idle)

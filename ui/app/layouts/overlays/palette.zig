@@ -149,6 +149,8 @@ pub const Chosen = union(enum) {
     /// The model setting at this index of the schema list (`model`, `fallback`) takes the
     /// model at entry `model`, at `scope`.
     model_of: struct { entry: u8, model: u32, scope: wire.WriteScope },
+    /// The thinking setting at this index of the schema list takes `level`, at `scope`.
+    thinking_of: struct { entry: u8, level: Thinking, scope: wire.WriteScope },
     /// Change one member of the global context object.
     context: schema_file.ContextEdit,
     model_tools: model_tools.Edit,
@@ -690,6 +692,7 @@ pub const Palette = struct {
                 .setting => |setting| @fromBackingInt(setting.value),
                 .context, .model_tools, .sandbox => null,
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
+                .thinking_of => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page, .usage => null,
             .toggle_changes, .compact, .copy_session_path, .manage_skills => null,
@@ -1120,7 +1123,7 @@ pub const Palette = struct {
                 }
                 buffer[count] = .{
                     .label = "Usage",
-                    .shortcut = "⇧⌘U",
+                    .shortcut = "⌘⇧U",
                     .action = .usage,
                 };
                 count += 1;
@@ -1582,6 +1585,14 @@ pub const Palette = struct {
                 if (reset.entry >= schema.len) return null;
                 const entry = &schema.entries[reset.entry];
                 return .{ .key = entry.key(), .value = .null, .scope = reset.scope };
+            },
+            .thinking_of => |pick| {
+                if (pick.entry >= schema.len) return null;
+                return .{
+                    .key = schema.entries[pick.entry].key(),
+                    .value = .{ .string = @tagName(pick.level) },
+                    .scope = pick.scope,
+                };
             },
             .context, .model_tools, .sandbox => return null,
             .model_of => |pick| {
@@ -2154,7 +2165,7 @@ pub const Palette = struct {
         const column = try tree.begin_free(ctx, div().flex_col().w(.grow).p(.menu_hover_inset));
         defer column.end(ctx);
         if (listing.count() == 0) {
-            try command_heading(ctx, @src(), "No match", row_height);
+            try command_heading(ctx, @src(), NO_MATCH_TEXT, row_height);
             return null;
         }
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(listing.count() - 1)));
@@ -2265,7 +2276,7 @@ pub const Palette = struct {
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
                 .models => palette.models_empty(),
-                .root, .settings, .access, .themes, .values, .edit, .command => "No match",
+                .root, .settings, .access, .themes, .values, .edit, .command => NO_MATCH_TEXT,
             };
             _ = try titan.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
@@ -2931,6 +2942,8 @@ fn providers_count(rows: []const Row) u8 {
 }
 
 pub const NO_MODEL_TEXT = "No model listed: type provider/id, such as anthropic/MODEL";
+/// What a list with no row for the typed text says.
+const NO_MATCH_TEXT = "No match: type fewer letters";
 
 /// `provider/id`: a provider, a slash and an id, with no space or control byte.
 fn model_shaped(bytes: []const u8) bool {

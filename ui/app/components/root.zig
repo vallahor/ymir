@@ -13,9 +13,7 @@ pub const YmirDS = ymir_ds.YmirDS;
 pub const Ymir = ymir_ds.Ymir;
 pub const targino_source = ymir_ds.targino_source;
 pub const compile_targino = ymir_ds.compile_targino;
-pub const StatusBadge = @import("status_badge.zig");
 pub const StatusCard = @import("status_card.zig");
-pub const ActionRow = @import("action_row.zig");
 test {
     std.testing.refAllDecls(@This());
 }

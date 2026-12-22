@@ -1,0 +1,13 @@
+# The draft of the start page has the focus, and Tab still goes to the sidebar.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+n
+settle
+type "draft text"
+settle
+expect "draft text"
+key tab
+settle
+key n
+settle
+expect-not "draft textn"

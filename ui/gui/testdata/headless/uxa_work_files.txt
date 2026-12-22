@@ -13,7 +13,8 @@ shot build/headless-shots/uxa_work_files_markdown.png
 click "=Files"
 wait "=logo.png"
 click "=logo.png"
-wait "Binary file"
+wait 800
+expect-not "Binary file"
 shot build/headless-shots/uxa_work_files_binary.png
 click "=Files"
 wait "=src"

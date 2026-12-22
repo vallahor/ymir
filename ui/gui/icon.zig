@@ -7,6 +7,8 @@ pub fn codepoint(icon: Icon) u21 {
         .close => 0xe1b2,
         .menu => 0xe106,
         .plus => 0xe13d,
+        // Not in the bundled subset: tools/icon_glyphs.zig adds it at this private codepoint.
+        .minus => 0xe90b,
         .check => 0xe06c,
         .search => 0xe151,
         .chevron_left => 0xe06e,

@@ -185,6 +185,7 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
             errdefer pill.end(ctx);
             const clicked = close and try IconButton.button(ctx, @src(), .close, .{
                 .tag = options.close_tag,
+                .accessible_label = "Close tab",
                 .shape = .fixed,
                 .side = sizes.close,
                 .tab = false,

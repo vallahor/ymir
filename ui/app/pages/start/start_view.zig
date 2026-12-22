@@ -151,6 +151,8 @@ pub const WorktreePrompt = struct {
     start_phase: StartPhase = .idle,
     focus_next: bool = false,
     focus_draft: bool = false,
+    /// The prompt box had the focus in the last frame.
+    draft_focused: bool = false,
     base_picker_open: bool = false,
     list_state: LoadState = .idle,
     branches_state: LoadState = .idle,
@@ -607,16 +609,25 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             .tag("home_draft_composer")
             .label("Prompt to start a new session")
             .placeholder(placeholder)
+            .placeholder_focused(true)
             .enter(.submit)
             .embedded(true)
             .fill(.none)
             .height(.{ .fixed = ctx.metrics.control_height(.large) })
             .disabled(start_busy)
             .show(ctx, @src());
+        // The id changes when the page changes between its wide and narrow form, which occurs on
+        // the first frames: the request stays until a frame starts with the focus in the draft.
         if (prompt.focus_draft) {
+            prompt.focus_draft = ctx.focus != draft_input.id;
             ctx.focus = draft_input.id;
-            prompt.focus_draft = false;
+            if (prompt.focus_draft) ctx.refresh(@src());
         }
+        // The keys go to the pane in `app.focus`: the draft is the prompt box of this page. Only
+        // a new focus moves it, so that Tab and a press on another pane can leave the draft.
+        const draft_focused = ctx.focus == draft_input.id;
+        if (draft_focused and !prompt.draft_focused) app.focus = .composer;
+        prompt.draft_focused = draft_focused;
         prompt.draft_len = draft_buf.len;
         if (draft_input.submitted and prompt.draft().len > 0 and !start_busy) {
             if (!prompt.no_project and prompt.open and prompt.branch().len > 0) {

@@ -173,7 +173,7 @@ test "toasts: stack_base_y lifts above overlapping composer and stays at margin 
     app.panels.hidden.set(.right, true);
     _ = try t.settle(ctx, &app);
     const lifted = toasts_file.stack_base_y(ctx, 380);
-    const default_base = ctx.metrics.size.height - 16 * (ctx.metrics.line / 20);
+    const default_base = ctx.metrics.size.height - ctx.metrics.gap(.xxl);
     try testing.expect(lifted < default_base);
 
     // Right pane open -> composer stops before right edge -> toast stays at bottom-right margin.

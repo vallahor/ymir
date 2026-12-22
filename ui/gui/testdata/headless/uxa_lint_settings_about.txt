@@ -1,0 +1,6 @@
+# Layout lint of Settings > About.
+include lib/lint_settings.txt
+call open_settings
+wheel "=GitHub" -15
+call lint_page "About"
+quit

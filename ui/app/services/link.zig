@@ -4313,7 +4313,8 @@ fn write_project_draft(
             break :blk true;
         },
         .model, .typed, .thinking => false,
-        .toggle, .number, .text, .reset, .model_of, .context, .model_tools, .sandbox => return,
+        .toggle, .number, .text, .reset, .model_of, .thinking_of => return,
+        .context, .model_tools, .sandbox => return,
     };
     const write = app.palette.write_of(chosen) orelse return;
     var params: wire.SettingsWriteParams = .{
@@ -5626,7 +5627,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         if (app.toasts.live_ms) |now| {
             if (event.item) |item| {
                 if (app.timeline.find(item)) |at| {
-                    app.toasts.observe_item(&app.timeline.row(at), now);
+                    app.toasts.observe_item(&app.timeline.row(at), app.chat_in_view(), now);
                 }
             }
         }

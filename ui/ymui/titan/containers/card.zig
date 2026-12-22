@@ -7,6 +7,7 @@ const std = @import("std");
 const context = @import("ymui").context;
 const element = @import("ymui").element;
 const id_file = @import("ymui").id;
+const metrics = @import("ymui").metrics;
 
 const Card = @This();
 const assert = std.debug.assert;
@@ -18,6 +19,8 @@ const Source = std.lang.SourceLocation;
 pub const Variant = enum(u8) {
     outlined,
     elevated,
+    /// A raised fill with no frame and no shadow, for a block inside a page or a list.
+    filled,
     /// A passive frame with a thin border and the group radius.
     group,
 };
@@ -34,6 +37,8 @@ const Options = struct {
     accessible_label: ?[]const u8 = null,
     width: element.Sizing = .grow,
     clickable: bool = false,
+    padding: metrics.Space = .md,
+    gap: metrics.Space = .sm,
 };
 
 pub fn new() Card {
@@ -92,6 +97,20 @@ pub fn accessible_label(card: Card, value: []const u8) Card {
     return next;
 }
 
+/// The inset on all four sides; the default is `md`.
+pub fn padding(card: Card, value: metrics.Space) Card {
+    var next = card;
+    next.options.padding = value;
+    return next;
+}
+
+/// The space between the title and the parts of the body; the default is `sm`.
+pub fn gap(card: Card, value: metrics.Space) Card {
+    var next = card;
+    next.options.gap = value;
+    return next;
+}
+
 pub fn width(card: Card, value: element.Sizing) Card {
     var next = card;
     next.options.width = value;
@@ -113,8 +132,8 @@ pub fn begin(card: Card, ctx: *Context, src: Source) Error!bool {
             .direction = .column,
             .border = .thin,
             .radius = .group,
-            .padding = .md,
-            .gap = .sm,
+            .padding = options.padding,
+            .gap = options.gap,
             .overlay_border = true,
         });
         if (options.title.len > 0) {
@@ -130,7 +149,7 @@ pub fn begin(card: Card, ctx: *Context, src: Source) Error!bool {
     const pixel = ctx.metrics.unit == .pixel;
     const states = hit.states(false, options.disabled);
     var look = element.resolve(ctx, .card, .md, states);
-    if (options.variant == .elevated) {
+    if (options.variant == .elevated or options.variant == .filled) {
         look.look.fill = .raised;
         if (pixel) look.border = .none;
     }
@@ -145,8 +164,8 @@ pub fn begin(card: Card, ctx: *Context, src: Source) Error!bool {
         .accessible_label = options.accessible_label orelse options.title,
         .direction = .column,
         .width = options.width,
-        .padding = .md,
-        .gap = .sm,
+        .padding = options.padding,
+        .gap = options.gap,
         .overlay_border = true,
         .popup_shadow = pixel and options.variant == .elevated,
     });

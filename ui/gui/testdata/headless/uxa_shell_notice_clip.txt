@@ -1,7 +1,11 @@
 # SHELL-04: a long error notice must stay in its pane.
 size 1400 900
 wait "Send a prompt to start"
+# A toast is only for an error that the open chat does not show: Settings covers the chat.
+key cmd+,
+settle
 agent {"type":"response","command":"set_model","success":false,"error":"a very long failure text that goes on: the provider answered 502 from https://api.example.com/v1/messages/with/a/very/long/path/that/does/not/break and then the connection was closed by the peer before the headers arrived, so the request was tried 4 times and stopped"}
+key escape
 wait "a very long failure"
 settle
 expect "<X>" #3

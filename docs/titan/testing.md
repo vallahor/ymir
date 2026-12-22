@@ -68,6 +68,51 @@ aspects: draw commands, hit zones, tab stops and the accessibility tree. Use it 
 a cache, a partial redraw or a second backend gives the same frame as the plain path.
 `ConformanceTable` runs a table of cases and reports the first failure.
 
+## Layout lint
+
+`lint` (`ui/ymui/titan/testing/lint.zig`) reads one drawn frame and reports each fault with its
+tag, name, rect and source line. In a test call `h.lint_frame(&app, arena, &.{})`, or
+`h.lint_sizes` for the narrow, default and wide sizes (`lint.SWEEP_SIZES`).
+
+| Rule | The fault |
+|---|---|
+| `outside` | a control or a text is out of its clip or the window, and no scroll brings it back |
+| `cut_text` | a text is cut at its side with no ellipsis |
+| `overlap` | the hit boxes of two sibling controls overlap; a control inside one that was declared before it is an action of that row |
+| `unnamed` | a control has no accessible name |
+| `small_target` | a hit box has a side below 24 logical px (WCAG 2.5.8) |
+
+- An accepted fault is an `Allow` entry with its rule, role, label and reason. `ALLOW_DEFAULT`
+  accepts only links, which are in a line of text; the list of a call adds to it.
+- A scroll counts only when the context knows it (`record_scroll`). Use the scroll components of
+  the kit, not your own wheel code.
+- Below an open modal the page is inert, so the lint does not check it. The text of a canvas names
+  no element, so the lint does not check it.
+
+## Focus
+
+- `h.focus_walk(&app, .forward, &stops)` presses Tab until the first stop comes again and gives
+  the stops in order; `.backward` presses Shift+Tab.
+- `h.expect_escape_returns(&app, opener, &diag)` opens the layer of the focused opener, presses
+  Escape and expects the focus on the opener.
+- `h.expect_typed(&app, field, text, &diag)` types into the focus and expects the text in `field`.
+
+## Headless scripts
+
+A target `"@role:Name"` finds an element by its role and accessible name; `"@button:"` takes any
+name. It works in each command that takes a target, but not in `expect-color`: an element has no
+one text color.
+
+| Command | What it does |
+|---|---|
+| `expect-layout [sizes]` | runs the layout lint on the frame, or at each size of the sweep |
+| `expect-focus "@role:Name"` | the element has the keyboard focus |
+| `expect-value "@role:Name" "text"` | the element holds the text |
+| `expect-tab-walk [MIN]` | Tab and Shift+Tab walk one loop of at least `MIN` stops |
+| `dump-roles [FILTER]` | prints the role, name and rect of each element |
+
+The `uxa_lint_*` scripts check each main page. `docs/design/gui-audit/lint.md` lists their faults.
+
 ## Stories
 
 `story.matrix` builds every variant times every interaction state of a control;

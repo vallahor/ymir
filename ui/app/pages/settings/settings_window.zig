@@ -202,6 +202,16 @@ const Sizes = struct {
         };
     }
 
+    /// The height of a nav row: `nav_row`, or less when that shows every one of `count` rows
+    /// at once. A row lower than a control does not help: the list then scrolls.
+    fn nav_fit(s: Sizes, reserve: f32, count: u16, m: *const titan.Metrics) f32 {
+        std.debug.assert(count > 0);
+        if (m.unit != .pixel) return s.nav_row;
+        const extent = @max(0, s.panel.height - s.header - s.search - reserve);
+        const fit = @floor(extent / @as(f32, @floatFromInt(count))) - s.nav_gap;
+        return if (fit < m.control_height(.default)) s.nav_row else @min(fit, s.nav_row);
+    }
+
     fn rows(s: Sizes, reserve: f32, height: f32) u16 {
         const extent = @max(0, s.panel.height - s.header - s.search - reserve);
         return @intFromFloat(@min(65535, @max(1, @floor(extent / height))));
@@ -246,6 +256,8 @@ pub const Window = struct {
     cursor: u32 = 0,
     /// The search field's edit menu: Cut, Copy, Paste, Select All.
     field_menu: FieldMenu = .{ .prompt = false },
+    /// The text input that has the focus, from the end of the last frame. `/` is text there.
+    typing: titan.Id = .none,
     search_undo: titan.TextField.Undo = .{},
     fff: settings_fff.State = .{},
     plugins: settings_plugins.Plugins = .{},
@@ -331,10 +343,25 @@ pub const Window = struct {
         }
     }
 
-    fn ensure_project_thinking_root(window: *Window, project_root: []const u8, now_ms: u64) void {
+    /// Takes the project's own thinking level from the settings of the session. A session value
+    /// covers it: then the last known one stays.
+    fn sync_project_thinking(
+        window: *Window,
+        palette: *const Palette,
+        main_session: bool,
+        project_root: []const u8,
+        now_ms: u64,
+    ) void {
         const root = if (project_root.len > 0) project_root else "project";
-        if (!std.mem.eql(u8, window.thinking_project.root(), root)) {
-            window.thinking_project.read(root, "", now_ms);
+        const view = &window.thinking_project;
+        if (!std.mem.eql(u8, view.root(), root)) view.read(root, "", now_ms);
+        if (!main_session) return;
+        const row = palette.schema.find("thinking") orelse return;
+        const entry = &palette.schema.entries[row];
+        switch (entry.layer orelse return) {
+            .project, .project_shared => view.write(entry.value()),
+            .global, .default => view.write(null),
+            .session => {},
         }
     }
 
@@ -522,6 +549,7 @@ pub const Window = struct {
         const pixel_settings = ctx.metrics.unit == .pixel;
         const local: LocalDiffs = if (pixel_settings) switch (window.schema_page orelse .general) {
             .general => .{
+                .start_at = client_settings.start_at != .cwd,
                 .notify = client_settings.notify != .flash,
                 .ask = client_settings.ask != .on,
             },
@@ -542,6 +570,7 @@ pub const Window = struct {
             },
             .chat => .{
                 .images_folded = client_settings.images_folded,
+                .images_full_resolution = client_settings.images_full_resolution,
                 .wrap_lines = client_settings.wrap_lines,
                 .tabs_wheel_reverse = client_settings.tabs_wheel_reverse,
                 .subagent_bar_bottom = client_settings.subagent_bar_bottom,
@@ -556,6 +585,7 @@ pub const Window = struct {
             .projects => .{
                 .projects_last = client_settings.projects_last,
             },
+            .models => .{ .reopen_default = client_settings.reopen_default },
             .status_bar => .{ .status_row = status_format.value().len > 0 },
             .subagents => blk: {
                 const def = SubagentProfiles.PageOptions.DEFAULT;
@@ -601,6 +631,7 @@ pub const Window = struct {
             window.restoring = if (main_session) 0 else null;
             if (pixel_settings) switch (window.schema_page orelse .general) {
                 .general => {
+                    client_settings.start_at = .cwd;
                     client_settings.notify = .flash;
                     client_settings.ask = .on;
                     ctx.refresh(@src());
@@ -622,6 +653,7 @@ pub const Window = struct {
                 },
                 .chat => {
                     client_settings.images_folded = false;
+                    client_settings.images_full_resolution = false;
                     client_settings.wrap_lines = false;
                     client_settings.tabs_wheel_reverse = false;
                     client_settings.subagent_bar_bottom = false;
@@ -637,6 +669,10 @@ pub const Window = struct {
                 },
                 .projects => {
                     client_settings.projects_last = false;
+                    ctx.refresh(@src());
+                },
+                .models => {
+                    client_settings.reopen_default = false;
                     ctx.refresh(@src());
                 },
                 .status_bar => status_format.* = .{},
@@ -670,25 +706,15 @@ pub const Window = struct {
             ctx.refresh(@src());
             return keyed;
         }
-        const page_field: titan.Id = switch (window.schema_page orelse .general) {
-            .subagents => profiles.field,
-            .skills => install_skills.field,
-            .plugins => window.plugins.field,
-            else => .none,
-        };
         const color_popup_open = window.schema_page == .appearance and
             themes.editor.open and themes.editor.open_role != null;
-        const popup_open = color_popup_open or ctx.menu_open();
-        const page_input_focused = (page_field != .none and ctx.focus == page_field) or
-            popup_open or
-            (window.schema_page == .chat and client_settings.has_focused_trigger(ctx.focus)) or
-            (window.schema_page == .providers and palette.providers.has_focused_field(ctx.focus));
+        const popup_open = color_popup_open or ctx.menu_open() or try titan.Dialog.is_covered(ctx);
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Levi compresses, to the exact pixel.
             var search_tree = elements.open(ctx);
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .h(.{ .fixed = sizes.search }).px(.sm).py(.xs).bg(.surface));
-            try window.search_field(ctx, palette, page_input_focused, popup_open);
+            try window.search_field(ctx, palette, popup_open);
             search_row.end(ctx);
         }
         var body_tree = elements.open(ctx);
@@ -708,7 +734,7 @@ pub const Window = struct {
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .px(if (pixel) .none else .sm).pt(if (pixel) .none else .sm)
                 .pb(if (pixel) .toolbar_pad else .sm));
-            try window.search_field(ctx, palette, page_input_focused, popup_open);
+            try window.search_field(ctx, palette, popup_open);
             search_row.end(ctx);
         }
         if (searching and !sizes.narrow) {
@@ -727,6 +753,7 @@ pub const Window = struct {
             if (try window.results(ctx, palette, sizes, width)) |at| {
                 try disclosure(ctx, palette, at);
             }
+            window.page_keys(ctx, palette, profiles, popup_open);
             return null;
         }
         const restored = window.restore_next(palette);
@@ -761,6 +788,7 @@ pub const Window = struct {
             toasts,
             main_session,
         );
+        window.page_keys(ctx, palette, profiles, popup_open);
         if (!window.shown or window.schema_page != .github) pulls.draft.clear();
         return restored orelse chosen;
     }
@@ -857,13 +885,44 @@ pub const Window = struct {
         return null;
     }
 
-    /// The query field: a text input with its edit menu. Escape, the arrows and Enter act on
-    /// the results; `/` gives it the focus.
+    /// The keys that no element of the frame took. Call it after the content, so that a
+    /// focused field, an open list and a dialog get each key first. Escape then ends the
+    /// innermost step: the restore question, the page's edit, the focus of a field, the window.
+    fn page_keys(
+        window: *Window,
+        ctx: *Context,
+        palette: *Palette,
+        profiles: *SubagentProfiles,
+        popup_open: bool,
+    ) void {
+        window.typing = if (field_focused(ctx)) ctx.focus else .none;
+        if (popup_open) return;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or !window.shown or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
+            if (key.code != .escape) continue;
+            if (window.confirm) {
+                window.confirm = false;
+            } else if (switch (window.schema_page orelse .general) {
+                .subagents => !profiles.escape(),
+                .providers => !palette.providers.escape(),
+                else => true,
+            }) {
+                if (field_focused(ctx)) ctx.focus = .none else window.close(ctx, palette);
+            }
+            ctx.handle(event, @src());
+            ctx.refresh(@src());
+        }
+    }
+
+    /// The query field: a text input with its edit menu. `/` gives it the focus, unless the
+    /// user types in another field. While it has the focus, Escape, the arrows and Enter act on
+    /// the results; `page_keys` has the Escape of the page.
     fn search_field(
         window: *Window,
         ctx: *Context,
         palette: *Palette,
-        page_input_focused: bool,
         popup_open: bool,
     ) Error!void {
         // The input's id from the last frame: its keys come before the input sees them.
@@ -878,33 +937,26 @@ pub const Window = struct {
                         continue;
                     }
                     if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
-                    const focused = id != .none and ctx.focus == id;
-                    switch (key.code) {
-                        // An open list or color picker takes its own Escape.
-                        .escape => if (popup_open) {
+                    if (id == .none) continue;
+                    if (ctx.focus != id) {
+                        const typing = window.typing != .none and ctx.focus == window.typing;
+                        if (key.code != .codepoint or key.codepoint != '/') continue;
+                        if (typing or popup_open) continue;
+                        ctx.focus_from_keyboard(id, @src());
+                    } else switch (key.code) {
+                        // An open list and the restore question come before the query.
+                        .escape => if (popup_open or window.confirm) {
                             continue;
-                        } else if (window.confirm) {
-                            window.confirm = false;
-                        } else if (focused and window.len > 0) {
+                        } else if (window.len > 0) {
                             window.search_undo.clear();
                             window.len = 0;
                             window.cursor = 0;
-                        } else if (focused) {
+                        } else {
                             ctx.focus = .none;
-                        } else if (window.schema_page == .providers and
-                            palette.providers.escape())
-                        {
-                            // A provider's form goes back to the list first.
-                            ctx.refresh(@src());
-                        } else window.close(ctx, palette),
-                        .codepoint => {
-                            if (focused or page_input_focused) continue;
-                            if (key.codepoint != '/' or id == .none) continue;
-                            ctx.focus_from_keyboard(id, @src());
                         },
-                        .up, .down, .enter => if (focused) {
-                            if (window.len > 0) window.result_key(ctx, palette, key.code);
-                        } else continue,
+                        .up, .down, .enter => if (window.len > 0) {
+                            window.result_key(ctx, palette, key.code);
+                        },
                         else => continue,
                     }
                 },
@@ -983,9 +1035,10 @@ pub const Window = struct {
         const reserve = if (m.unit == .pixel)
             m.gap(.sm) + m.gap(.md) + if (sizes.narrow) 0 else sizes.row + m.gap(.toolbar_pad)
         else if (sizes.narrow) 0 else sizes.row + 2 * m.gap(.sm);
+        const row_height = sizes.nav_fit(reserve, @intCast(lines.items.len), m);
         const list = try SettingsPage.list_begin(ctx, @src(), @intCast(lines.items.len), .{
-            .rows = sizes.rows(reserve, sizes.nav_row + sizes.nav_gap),
-            .row_height = sizes.nav_row,
+            .rows = sizes.rows(reserve, row_height + sizes.nav_gap),
+            .row_height = row_height,
             .reveal = selected,
         });
         defer SettingsPage.list_end(ctx);
@@ -1000,7 +1053,7 @@ pub const Window = struct {
                         .key = @backingInt(group),
                         .tag = tag,
                         .text = group.heading(),
-                        .height = sizes.nav_row,
+                        .height = row_height,
                     });
                 },
                 .page => |page| {
@@ -1012,7 +1065,7 @@ pub const Window = struct {
                         .icon = if (page) |p| p.icon() else index.ABOUT_ICON,
                         .selected = window.schema_page == page,
                         .narrow = sizes.narrow,
-                        .height = sizes.nav_row,
+                        .height = row_height,
                     })) window.open_nav(ctx, page);
                 },
             }
@@ -1227,24 +1280,41 @@ pub const Window = struct {
             return null;
         }
         if (page == .projects and pixel) {
-            window.ensure_project_thinking_root(subagent_opts.project_root, ctx.now_ms);
+            window.sync_project_thinking(
+                palette,
+                main_session,
+                subagent_opts.project_root,
+                ctx.now_ms,
+            );
             const project_name = if (subagent_opts.project_root.len > 0)
                 std.fs.path.basename(subagent_opts.project_root)
             else
                 "project";
-            switch (try thinking_levels.draw_project_row(
-                ctx,
-                &window.thinking_project,
-                project_name,
-                window.general_thinking_of(palette, main_session),
-            )) {
-                .none => {},
-                .reset, .set => ctx.refresh(@src()),
+            var action: ?Action = null;
+            // The write goes through the main session: with none, the row can keep no value.
+            const thinking_row = if (main_session) palette.schema.find("thinking") else null;
+            if (thinking_row) |entry| {
+                switch (try thinking_levels.draw_project_row(
+                    ctx,
+                    &window.thinking_project,
+                    project_name,
+                    window.general_thinking_of(palette, main_session),
+                )) {
+                    .none => {},
+                    .reset => action = .{ .chosen = .{
+                        .reset = .{ .entry = entry, .scope = .project },
+                    } },
+                    .set => |name| if (std.meta.stringToEnum(status_file.Thinking, name)) |level| {
+                        action = .{ .chosen = .{
+                            .thinking_of = .{ .entry = entry, .level = level, .scope = .project },
+                        } };
+                    },
+                }
             }
-            const action = if (main_session and page_has_schema_rows(palette, page))
-                try window.schema_rows(ctx, palette, status, page)
-            else
-                null;
+            if (main_session and page_has_schema_rows(palette, page)) {
+                const picked = try window.schema_rows(ctx, palette, status, page);
+                if (action == null) action = picked;
+            }
             try SettingsPages.draw_projects(ctx, gpa, client_settings, hidden_projects);
             return action;
         }
@@ -1286,7 +1356,12 @@ pub const Window = struct {
             return action;
         }
         if (page == .subagents and pixel) {
-            window.ensure_project_thinking_root(subagent_opts.project_root, ctx.now_ms);
+            window.sync_project_thinking(
+                palette,
+                main_session,
+                subagent_opts.project_root,
+                ctx.now_ms,
+            );
             subagent_opts.general_thinking = window.general_thinking_of(palette, main_session);
             subagent_opts.project_thinking = &window.thinking_project;
             const action = if (main_session)
@@ -1766,7 +1841,9 @@ pub const Window = struct {
             },
             .models => return window.model_select(ctx, palette, row, .{}),
             .number, .text => {
-                if (!try value_field(ctx, key, entry.value() orelse "unset")) return null;
+                const name = palette.catalog.title(&palette.schema, .{ .row = row });
+                const value = entry.value() orelse "unset";
+                if (!try value_field(ctx, key, name, value)) return null;
                 ctx.focus = .none;
                 ctx.refresh(@src());
                 return palette.edit_field(row, status);
@@ -2030,6 +2107,7 @@ fn reset_scope(entry: *const Entry) wire.WriteScope {
 /// The page's client settings that differ from their defaults, in the order that the
 /// confirmation names them.
 const LocalDiffs = struct {
+    start_at: bool = false,
     notify: bool = false,
     ask: bool = false,
     chat_width: bool = false,
@@ -2046,6 +2124,7 @@ const LocalDiffs = struct {
     ui_font: bool = false,
     code_font: bool = false,
     images_folded: bool = false,
+    images_full_resolution: bool = false,
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
     subagent_bar_bottom: bool = false,
@@ -2067,10 +2146,12 @@ const LocalDiffs = struct {
     grammars_auto: bool = false,
     vsync_off: bool = false,
     update_check: bool = false,
+    reopen_default: bool = false,
 
     /// The row titles of src/gui/app_settings_nav.odin:368 (settings_diffs), EN strings of
     /// src/i18n/i18n.odin. Shadows has no reference row: its own title.
     const LABELS = [_][]const u8{
+        "Start at",
         "When the agent needs you or is done",
         "Questions",
         "Layout",
@@ -2087,6 +2168,7 @@ const LocalDiffs = struct {
         "Interface font size",
         "Code font size",
         "Collapse images by default",
+        "Keep full-resolution images",
         "Wrap long lines",
         "Reverse wheel on tab bar",
         "Subagent bar at bottom",
@@ -2108,6 +2190,7 @@ const LocalDiffs = struct {
         "Install grammars automatically",
         "Sync to display (vsync)",
         "Check for updates",
+        REOPEN_TITLE,
     };
 
     fn any(diffs: LocalDiffs) bool {
@@ -2116,25 +2199,46 @@ const LocalDiffs = struct {
 
     fn list(diffs: LocalDiffs) [LABELS.len]bool {
         return .{
-            diffs.notify,              diffs.ask,
-            diffs.chat_width,          diffs.rail_hidden,
-            diffs.ui_scale,            diffs.contrast,
-            diffs.theme_ui,            diffs.theme_code,
-            diffs.shadows,             diffs.motion,
-            diffs.spacing,             diffs.font_ui,
-            diffs.font_code,           diffs.ui_font,
-            diffs.code_font,           diffs.images_folded,
-            diffs.wrap_lines,          diffs.tabs_wheel_reverse,
-            diffs.subagent_bar_bottom, diffs.send,
-            diffs.word_edit_mode,      diffs.triggers,
-            diffs.full_access_quiet,   diffs.full_access_highlight_s,
-            diffs.projects_last,       diffs.status_row,
-            diffs.subagents_max,       diffs.subagents_max_session,
-            diffs.subagents_extra,     diffs.subagent_quota,
-            diffs.subagents_cleanup,   diffs.quit_subagents,
-            diffs.prewalk,             diffs.no_tree_sitter,
-            diffs.grammars_auto,       diffs.vsync_off,
+            diffs.start_at,
+            diffs.notify,
+            diffs.ask,
+            diffs.chat_width,
+            diffs.rail_hidden,
+            diffs.ui_scale,
+            diffs.contrast,
+            diffs.theme_ui,
+            diffs.theme_code,
+            diffs.shadows,
+            diffs.motion,
+            diffs.spacing,
+            diffs.font_ui,
+            diffs.font_code,
+            diffs.ui_font,
+            diffs.code_font,
+            diffs.images_folded,
+            diffs.images_full_resolution,
+            diffs.wrap_lines,
+            diffs.tabs_wheel_reverse,
+            diffs.subagent_bar_bottom,
+            diffs.send,
+            diffs.word_edit_mode,
+            diffs.triggers,
+            diffs.full_access_quiet,
+            diffs.full_access_highlight_s,
+            diffs.projects_last,
+            diffs.status_row,
+            diffs.subagents_max,
+            diffs.subagents_max_session,
+            diffs.subagents_extra,
+            diffs.subagent_quota,
+            diffs.subagents_cleanup,
+            diffs.quit_subagents,
+            diffs.prewalk,
+            diffs.no_tree_sitter,
+            diffs.grammars_auto,
+            diffs.vsync_off,
             diffs.update_check,
+            diffs.reopen_default,
         };
     }
 };
@@ -2221,15 +2325,29 @@ fn model_label(out: []u8, name: []const u8, display: []const u8) []const u8 {
     return std.mem.print(out, "{s} · {s}", .{ display, provider }) catch clip(display, out.len);
 }
 
-/// A field that shows a typed value; a click, Enter or Space opens its editor.
-fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
+/// The element that has the focus is a text input of this frame.
+fn field_focused(ctx: *const Context) bool {
+    if (ctx.focus == .none) return false;
+    for (ctx.data.items) |*item| {
+        if (item.id == ctx.focus) return item.semantic == .text_field;
+    }
+    return false;
+}
+
+/// A button that shows a typed value; a click, Enter or Space opens its editor.
+fn value_field(
+    ctx: *Context,
+    tag: []const u8,
+    name: []const u8,
+    value: []const u8,
+) Error!bool {
     const id = try ctx.make_id(@src(), .none);
     const hit = try titan.element.interact(ctx, @src(), id, .{});
     const pixel = ctx.metrics.unit == .pixel;
     try titan.element.box_open(ctx, id, .{
         .tag = tag,
-        .semantic = .text_field,
-        .accessible_label = value,
+        .semantic = .button,
+        .accessible_label = name,
         .width = .{ .fixed = controls.capped_px(ctx, FIELD_WIDTH, 16) },
         .height = .{ .fixed = if (pixel) 28 * ctx.metrics.line / 20 else 1 },
         .align_y = .center,

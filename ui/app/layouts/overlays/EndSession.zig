@@ -143,7 +143,8 @@ pub fn take(end: *EndSession) ?Taken {
     return taken;
 }
 
-pub fn draw(end: *EndSession, ctx: *Context) titan.context.Error!void {
+/// `name` is the session's title.
+pub fn draw(end: *EndSession, ctx: *Context, name: []const u8) titan.context.Error!void {
     const metrics = &ctx.metrics;
     const pixel = metrics.unit == .pixel;
     // The card keeps 24 logical pixels from each side of a narrow window.
@@ -176,8 +177,7 @@ pub fn draw(end: *EndSession, ctx: *Context) titan.context.Error!void {
         const why = std.mem.print(&why_buffer, "It is busy: {s}.", .{
             end.why_bytes[0..end.why_len],
         }) catch unreachable; // The buffer holds the longest reason.
-        // The name line: the session's base name, which is its id for a host session.
-        _ = try titan.label(ctx, @src(), end.session_bytes[0..end.session_len], .{
+        _ = try titan.label(ctx, @src(), name, .{
             .role = .medium,
             .color = .strong,
         });

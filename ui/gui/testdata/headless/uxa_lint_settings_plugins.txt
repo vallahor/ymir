@@ -1,0 +1,5 @@
+# Layout lint of Settings > Plugins.
+include lib/lint_settings.txt
+call open_settings
+call lint_page "Plugins"
+quit

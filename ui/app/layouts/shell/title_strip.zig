@@ -12,7 +12,8 @@ const view_key = @import("../../state/view_key.zig");
 const frame_layout = @import("frame_layout.zig");
 
 const crumb_menu = @import("crumb_menu.zig");
-const Tabs = @import("../../pages/chat/subagents/subagent_tabs.zig").Tabs;
+const App = @import("../../app.zig").App;
+const subagent_activity = @import("../../pages/chat/subagents/subagent_activity.zig");
 const Context = titan.Context;
 const Sizes = frame_layout.Sizes;
 const Panels = frame_layout.Panels;
@@ -68,7 +69,7 @@ pub fn draw(
     sizes: Sizes,
     crumbs: Crumbs,
     panels: *const Panels,
-    subagents: *const Tabs,
+    app: *const App,
     menu: *crumb_menu.Menu,
     drag: *Drag,
 ) Error!Action {
@@ -77,11 +78,13 @@ pub fn draw(
     const title = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("title").w(.grow)
         .h(.{ .fixed = sizes.title }).items_center()
         .bg(if (ctx.metrics.unit == .pixel) .title_bar else .none));
+    const subagents = &app.subagents;
     const active = subagents.active;
+    var name_buffer: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
     const show_owner_crumb = subagents.count != 0 or crumbs.btw_active;
     const owner_active = active != null or crumbs.btw_active;
     const subagent_label = if (active) |tab|
-        subagents.session_id(subagents.index_at(tab))
+        app.subagent_tab_display_title(tab, &name_buffer)
     else if (crumbs.btw_active)
         "/btw"
     else
@@ -184,7 +187,7 @@ pub fn draw(
         menu.subagent = subagent_id;
         if (crumbs.session_open) {
             try kit.Gap.put_w(ctx, @src(), sizes.gap);
-            const menu_btn = try icon_box_id(
+            const menu_btn = try icon_box(
                 ctx,
                 @src(),
                 .more,
@@ -202,12 +205,32 @@ pub fn draw(
             .h(.{ .fixed = sizes.chip }).p(.xs).gap(.xs).items_center().bg(.surface)
             .rounded(if (ctx.metrics.unit == .pixel) .group else .round));
         const left_shown = panels.shown(.left);
-        if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, left_shown, "toggle_side")) {
+        const left_tip = if (left_shown) "Hide left panel" else "Show left panel";
+        const left_hit = try icon_box(
+            ctx,
+            @src(),
+            .panel_left,
+            sizes.toggle,
+            left_shown,
+            "toggle_side",
+            left_tip,
+        );
+        if (left_hit.fired) {
             action = .{ .toggle = .left };
         }
         if (!panels.absent.get(.right)) {
             const right_shown = panels.shown(.right);
-            if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
+            const right_tip = if (right_shown) "Hide right panel" else "Show right panel";
+            const right_hit = try icon_box(
+                ctx,
+                @src(),
+                .panel_right,
+                sizes.toggle,
+                right_shown,
+                "toggle_diff",
+                right_tip,
+            );
+            if (right_hit.fired) {
                 action = .{ .toggle = .right };
             }
         }
@@ -235,7 +258,7 @@ pub fn draw(
         } else if (try menu.draw(
             ctx,
             sizes,
-            subagents,
+            app,
             crumbs.session,
             crumbs.main_note,
             crumbs.btw_active,
@@ -341,7 +364,8 @@ fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes, tag: []const u8) 
 
 const IconHit = struct { id: titan.Id, fired: bool };
 
-fn icon_box_id(
+/// A square button `size` wide with an icon in its middle, lit while `on`; `tip` names it.
+fn icon_box(
     ctx: *Context,
     src: SourceLocation,
     icon: Icon,
@@ -359,20 +383,8 @@ fn icon_box_id(
         .radius = if (ctx.metrics.unit == .pixel and icon != .more) .inner else null,
         .icon_size = .normal,
         .tooltip_text = tip,
-        .tab = false,
+        .tab_index = 1,
         .on = on,
     });
     return .{ .id = id, .fired = hit.fired() };
-}
-
-/// A square button `size` wide with an icon in its middle, lit while `on`. True on a click.
-fn icon_box(
-    ctx: *Context,
-    src: SourceLocation,
-    icon: Icon,
-    size: f32,
-    on: bool,
-    tag: []const u8,
-) Error!bool {
-    return (try icon_box_id(ctx, src, icon, size, on, tag, "")).fired;
 }

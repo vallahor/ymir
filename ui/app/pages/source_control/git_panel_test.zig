@@ -498,3 +498,22 @@ test "git_panel: Worktrees tab lists entries, badges, open, merge, and dirty for
     try h.click("git_wt_refresh");
     try testing.expectEqual(git_panel.Action.refresh_worktrees, h.panel.take_action().?);
 }
+// no reference test: docs/design/gui-audit/kit.md KIT-01 and KIT-02
+test "git_panel: the branch chip opens Branches, and a cut commit list says so in plain text" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.panel.set_branch("main", false, 0, 0, true);
+    h.panel.set_tab(.commits);
+    try h.panel.set_commits(&.{
+        .{ .hash = "abc123456789", .short = "abc1234", .subject = "add f1 file" },
+        .{ .hash = "def123456789", .short = "def1234", .subject = "add f2 file" },
+    }, true);
+    try h.draw();
+    try testing.expect(h.shows("Only the newest 2 commits are listed"));
+    try testing.expect(!h.shows("Show more"));
+
+    try h.click("git_branch_chip");
+    try testing.expectEqual(.branches, h.panel.tab);
+}

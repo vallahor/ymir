@@ -9,6 +9,7 @@ const std = @import("std");
 pub const layout_types = @import("layout_types.zig");
 pub const levi_frame = @import("levi_frame.zig");
 pub const metrics = @import("metrics.zig");
+pub const hit_area = @import("hit_area.zig");
 pub const event = @import("event.zig");
 pub const command = @import("command.zig");
 pub const file_icon = @import("file_icon.zig");

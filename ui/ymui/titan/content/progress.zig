@@ -35,11 +35,29 @@ pub fn icon_size_of(size: metrics.ControlSize) command.IconSize {
     };
 }
 
+/// The height of a track.
+pub const Track = enum(u8) {
+    /// Beside or under text: 4 logical pixels.
+    thin,
+    /// The main reading of its row, or a track with a tick: 6 logical pixels.
+    medium,
+
+    pub fn height(track: Track, frame: *const metrics.Metrics) f32 {
+        return switch (track) {
+            .thin => frame.gap(.sm),
+            .medium => frame.px(6, 1),
+        };
+    }
+};
+
 pub const ProgressOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     width: element.Sizing = .grow,
+    track: Track = .thin,
     tone: Tone = .accent,
+    /// A mark at a part of the track from 0 to 1 (a limit, the time that passed).
+    tick: ?f32 = null,
     /// Empty: the percent done, or "Loading" while indeterminate.
     accessible_label: []const u8 = "",
     /// A faint fill.
@@ -71,7 +89,7 @@ pub fn progress_bar(
         .semantic = .progress,
         .accessible_label = accessible_label,
         .width = options.width,
-        .height = .{ .fixed = ctx.metrics.gap(.sm) },
+        .height = .{ .fixed = options.track.height(&ctx.metrics) },
         .fill = .border,
         .radius = .pill,
     });
@@ -83,7 +101,37 @@ pub fn progress_bar(
         if (offset > 0) try segment(ctx, src, .{ .text = "lead" }, offset, .none);
         try segment(ctx, src, .{ .text = "band" }, band_part, fill);
     }
+    if (options.tick) |at| try tick_mark(ctx, clamp_part(at), options.track);
     ctx.close();
+}
+
+/// A mark that floats over the track, so it does not move the fill. A space before it takes
+/// `at` of the track without the mark, so it stays inside the track at every width.
+fn tick_mark(ctx: *Context, at: f32, track: Track) Error!void {
+    const mark = ctx.metrics.px(2, 1);
+    const height: element.Sizing = .{ .fixed = track.height(&ctx.metrics) };
+    var declaration = element.box_declaration(ctx, .{
+        .width = .{ .percent = 1 },
+        .height = height,
+    });
+    declaration.layout.padding.right = @intFromFloat(@ceil(mark));
+    declaration.floating = .{
+        .attach_to = .parent,
+        .clip_to = .attached_parent,
+        .pointer_capture_mode = .passthrough,
+        .z_index = ctx.layer.z(),
+    };
+    const id = try ctx.make_id(@src(), .none);
+    try ctx.open(id, declaration, .{});
+    defer ctx.close();
+    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .percent = at }, .height = height });
+    element.box_end(ctx);
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = mark },
+        .height = height,
+        .fill = .strong,
+    });
+    element.box_end(ctx);
 }
 
 pub const RingOptions = struct {

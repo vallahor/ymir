@@ -1,0 +1,29 @@
+# A side that covers the chat takes its keys: no text goes to a prompt that is not drawn.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+n
+settle
+wait "Send a prompt to start"
+size 600 700
+settle
+key cmd+d
+settle
+type "a1"
+settle
+key cmd+d
+settle
+expect-not "a1"
+type "b2"
+settle
+expect "b2"
+# A new session shows the chat again.
+size 480 700
+settle
+click "<Panel_Left>"
+settle
+expect "Search"
+key cmd+n
+settle
+type "c3"
+settle
+expect "c3"

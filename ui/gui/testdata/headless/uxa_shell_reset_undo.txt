@@ -1,0 +1,10 @@
+# SHELL-21: a layout reset can be taken back.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+k
+wait "Actions"
+type "reset layout"
+key enter
+wait "Undo"
+click "Undo"
+wait-gone "Undo"

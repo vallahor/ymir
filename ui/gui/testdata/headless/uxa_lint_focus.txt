@@ -1,0 +1,14 @@
+# The Settings dialog: the search takes the focus and the text, Tab and Shift+Tab walk the stops in
+# one loop, and the close button answers to its role and name.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "@text_field:Search settings"
+expect-focus "@text_field:Search settings"
+type "font"
+expect-value "@text_field:Search settings" "font"
+expect-tab-walk 5
+click "@button:Close (Esc)"
+wait-gone "@button:Close (Esc)"
+quit

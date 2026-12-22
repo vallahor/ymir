@@ -95,6 +95,14 @@ pub fn restore_with_images(
     app.contrast = state.settings.contrast;
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
+    app.client_settings.mic_engine = switch (state.settings.mic_engine) {
+        .sherpa => .sherpa,
+        .apple_speech => .apple_speech,
+    };
+    app.client_settings.start_at = switch (state.settings.start_at) {
+        .launch => .cwd,
+        .git_root => .git_root,
+    };
     app.client_settings.mic_model = std.meta.stringToEnum(
         screens.SettingsPages.Model,
         state.settings.mic_model.bytes,
@@ -125,6 +133,7 @@ pub fn restore_with_images(
     app.client_settings.settings_h = state.layout.settings_h;
     app.client_settings.ui_scale = state.settings.ui_scale;
     app.client_settings.images_folded = state.settings.images_folded;
+    app.client_settings.images_full_resolution = state.settings.images_full_resolution;
     app.client_settings.wrap_lines = state.settings.wrap_lines;
     app.client_settings.tabs_wheel_reverse = state.settings.tabs_wheel_reverse;
     app.client_settings.subagent_bar_bottom = state.settings.subagent_bar_bottom;
@@ -318,6 +327,14 @@ pub fn capture(
     next.settings.shadows = app.shadows;
     next.settings.contrast = app.contrast;
     if (app.reduce_motion_changed) next.settings.reduce_motion = app.reduce_motion;
+    next.settings.mic_engine = switch (app.client_settings.mic_engine) {
+        .sherpa => .sherpa,
+        .apple_speech => .apple_speech,
+    };
+    next.settings.start_at = switch (app.client_settings.start_at) {
+        .cwd => .launch,
+        .git_root => .git_root,
+    };
     next.settings.mic_model.bytes = @tagName(app.client_settings.mic_model);
     next.settings.mic_language.bytes = switch (app.client_settings.mic_language) {
         .auto => "",
@@ -345,6 +362,7 @@ pub fn capture(
     next.layout.settings_h = app.client_settings.settings_h;
     next.settings.ui_scale = app.client_settings.ui_scale;
     next.settings.images_folded = app.client_settings.images_folded;
+    next.settings.images_full_resolution = app.client_settings.images_full_resolution;
     next.settings.wrap_lines = app.client_settings.wrap_lines;
     next.settings.tabs_wheel_reverse = app.client_settings.tabs_wheel_reverse;
     next.settings.subagent_bar_bottom = app.client_settings.subagent_bar_bottom;
@@ -996,6 +1014,9 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
         app.client_settings.ui_scale = 115;
         app.contrast = 120;
         app.client_settings.images_folded = true;
+        app.client_settings.images_full_resolution = true;
+        app.client_settings.mic_engine = .apple_speech;
+        app.client_settings.start_at = .git_root;
         app.client_settings.wrap_lines = true;
         app.client_settings.tabs_wheel_reverse = true;
         app.client_settings.subagent_bar_bottom = true;
@@ -1050,6 +1071,9 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expectEqual(@as(i32, 115), app.client_settings.ui_scale);
     try std.testing.expectEqual(@as(i32, 120), app.contrast);
     try std.testing.expect(app.client_settings.images_folded);
+    try std.testing.expect(app.client_settings.images_full_resolution);
+    try std.testing.expectEqual(.apple_speech, app.client_settings.mic_engine);
+    try std.testing.expectEqual(.git_root, app.client_settings.start_at);
     try std.testing.expect(app.client_settings.wrap_lines);
     try std.testing.expect(app.client_settings.tabs_wheel_reverse);
     try std.testing.expect(app.client_settings.subagent_bar_bottom);

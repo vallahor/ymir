@@ -88,7 +88,6 @@ deleting: bool = false,
 focus_name: bool = false,
 name_bytes: [NAME_BYTES_MAX]u8 = undefined,
 name_len: u32 = 0,
-field: Id = .none,
 two_lines: bool = false,
 
 pub fn init(gpa: Allocator) SubagentProfiles {
@@ -98,6 +97,14 @@ pub fn init(gpa: Allocator) SubagentProfiles {
 pub fn deinit(profiles: *SubagentProfiles) void {
     profiles.config.deinit();
     profiles.* = undefined;
+}
+
+/// Escape: end the rename or the armed Delete. False when neither is open.
+pub fn escape(profiles: *SubagentProfiles) bool {
+    const was_open = profiles.renaming or profiles.deleting;
+    profiles.renaming = false;
+    profiles.deleting = false;
+    return was_open;
 }
 
 /// Choose the settings table and map color for a role.
@@ -252,7 +259,6 @@ pub fn draw(
     std.debug.assert(config.profiles.items.len <= model.PROFILES_MAX);
     const max_idx: u8 = @intCast(config.profiles.items.len - 1);
     if (@backingInt(profiles.selected) > max_idx) profiles.selected = @fromBackingInt(max_idx);
-    profiles.field = .none;
 
     try profiles.draw_limits_section(ctx, options);
     try profiles.draw_profiles_section(ctx, options, palette, status);
@@ -326,19 +332,6 @@ fn pills(profiles: *SubagentProfiles, ctx: *Context, narrow: bool) Error!void {
 fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const config = &profiles.config;
     const selected = @backingInt(profiles.selected);
-    if (profiles.deleting) {
-        for (ctx.frame_events()) |*event| {
-            if (event.handled) continue;
-            switch (event.data) {
-                .key => |key| if (key.code == .escape) {
-                    profiles.deleting = false;
-                    ctx.handle(event, @src());
-                    ctx.refresh(@src());
-                },
-                else => {},
-            }
-        }
-    }
     var tree = elements.open(ctx);
     const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs).pb(.sm).items_center());
     defer row.end(ctx);
@@ -403,18 +396,6 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
 fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const config = &profiles.config;
     const selected = @backingInt(profiles.selected);
-    for (ctx.frame_events()) |*event| {
-        if (event.handled) continue;
-        switch (event.data) {
-            .key => |key| if (key.code == .escape) {
-                profiles.renaming = false;
-                ctx.handle(event, @src());
-                ctx.refresh(@src());
-                return;
-            },
-            else => {},
-        }
-    }
     _ = try SettingsRow.new("Name").control_width(controls.px(ctx, 240, 24)).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: titan.TextField.TextBuffer = .{
@@ -429,7 +410,6 @@ fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         .height(.{ .fixed = controls.px(ctx, 28, 1) })
         .show(ctx, @src());
     profiles.name_len = buffer.len;
-    profiles.field = input.id;
     if (profiles.focus_name) {
         ctx.focus = input.id;
         profiles.focus_name = false;

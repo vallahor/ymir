@@ -217,8 +217,6 @@ pub const Providers = struct {
     custom_remove_len: u8 = 0,
     /// Index of provider currently refreshing its model catalog.
     models_refreshing: ?u8 = null,
-    /// Focused text input ids in the active form (prevents `/` search steal).
-    field_ids: [4]titan.Id = @splat(.none),
     /// Pending terminal command requested via "Run in Terminal" (`take_run_cmd`).
     run_cmd_bytes: [64]u8 = undefined,
     run_cmd_len: u8 = 0,
@@ -229,7 +227,6 @@ pub const Providers = struct {
     account_label_len: u32 = 0,
     account_token_bytes: [settings_pool.SECRET_BYTES_MAX + 1]u8 = @splat(0),
     account_token_len: u32 = 0,
-    account_field_ids: [2]titan.Id = @splat(.none),
 
     /// Opens the setup view even before the host has sent its list.
     pub fn open_native_subscription(providers: *Providers) void {
@@ -241,20 +238,6 @@ pub const Providers = struct {
     pub fn open_custom(providers: *Providers) void {
         providers.view = .custom;
         providers.clear_editor();
-    }
-
-    pub fn has_focused_field(providers: *const Providers, focus: titan.Id) bool {
-        if (focus == .none) return false;
-        if (providers.view == .list) return providers.pool.has_focused_field(focus);
-        if (providers.view == .native_subscription) {
-            for (providers.account_field_ids) |fid| {
-                if (fid == focus) return true;
-            }
-        }
-        for (providers.field_ids) |fid| {
-            if (fid == focus) return true;
-        }
-        return false;
     }
 
     fn clear_key(providers: *Providers) void {
@@ -289,8 +272,6 @@ pub const Providers = struct {
         providers.clear_account_fields();
         providers.outcome = .none;
         providers.message_len = 0;
-        providers.field_ids = @splat(.none);
-        providers.account_field_ids = @splat(.none);
     }
 
     /// The call the page asked for, once.
@@ -950,8 +931,6 @@ fn row_clicked(ctx: *titan.Context, id: titan.Id) bool {
 /// One labeled provider text field with optional masking (reference: src/gui/app_providers.odin:729).
 fn prov_field(
     ctx: *titan.Context,
-    providers: *Providers,
-    slot: usize,
     title: []const u8,
     note: []const u8,
     tag: []const u8,
@@ -971,7 +950,6 @@ fn prov_field(
         .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
         .show(ctx, @src());
     len.* = buffer.len;
-    if (slot < providers.field_ids.len) providers.field_ids[slot] = typed.id;
     return typed.submitted;
 }
 
@@ -1096,7 +1074,6 @@ fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!voi
         .show(ctx, @src());
     SettingsRow.end(ctx);
     providers.account_label_len = label_buf.len;
-    providers.account_field_ids[0] = label_field.id;
 
     var tok_buf: TextBuffer = .{
         .bytes = &providers.account_token_bytes,
@@ -1117,7 +1094,6 @@ fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!voi
         .show(ctx, @src());
     SettingsRow.end(ctx);
     providers.account_token_len = tok_buf.len;
-    providers.account_field_ids[1] = tok_field.id;
 
     const label_slice = std.mem.trim(
         u8,
@@ -1160,8 +1136,6 @@ fn custom_form(ctx: *titan.Context, providers: *Providers) Error!void {
     _ = try titan.label(ctx, @src(), CUSTOM_NOTE, .{ .role = .small, .color = .muted });
     const s0 = try prov_field(
         ctx,
-        providers,
-        0,
         "Name",
         "",
         "provider_custom_name",
@@ -1172,8 +1146,6 @@ fn custom_form(ctx: *titan.Context, providers: *Providers) Error!void {
     );
     const s1 = try prov_field(
         ctx,
-        providers,
-        1,
         "Base URL",
         CUSTOM_URL_NOTE,
         "provider_custom_url",
@@ -1184,8 +1156,6 @@ fn custom_form(ctx: *titan.Context, providers: *Providers) Error!void {
     );
     const s2 = try prov_field(
         ctx,
-        providers,
-        2,
         "API key",
         CUSTOM_KEY_NOTE,
         "provider_key",
@@ -1196,8 +1166,6 @@ fn custom_form(ctx: *titan.Context, providers: *Providers) Error!void {
     );
     const s3 = try prov_field(
         ctx,
-        providers,
-        3,
         "Models",
         CUSTOM_MODELS_NOTE,
         "provider_custom_models",
@@ -1290,8 +1258,6 @@ fn key_form(ctx: *titan.Context, providers: *Providers, index: u8, native: bool)
         const note = std.mem.print(&note_buffer, KEY_NOTE, .{env}) catch unreachable;
         break :typed try prov_field(
             ctx,
-            providers,
-            0,
             "API key",
             note,
             "provider_key",

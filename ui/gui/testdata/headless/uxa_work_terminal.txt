@@ -28,8 +28,6 @@ wait 200
 click "=Terminal"
 wait "=Terminal 3"
 click "<Plus>"
-wait 200
-click "=Terminal"
-wait "Close a terminal before opening another"
+wait "=Terminal (3 of 3 open)"
 shot build/headless-shots/uxa_work_terminal_limit.png
 quit

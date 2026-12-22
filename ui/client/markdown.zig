@@ -1049,9 +1049,13 @@ pub const Inline = struct {
                         }
                     }
                 },
-                '[' => if (parts.find(.bracket, start + 1)) |close| {
+                // The mark of an image belongs to its link, and does not show as text.
+                '!', '[' => image_or_link: {
+                    const open = start + @intFromBool(text[start] == '!');
+                    if (open >= limit or text[open] != '[') break :image_or_link;
+                    const close = parts.find(.bracket, open + 1) orelse break :image_or_link;
                     const has_url = close + 1 < limit and text[close + 1] == '(';
-                    if (has_url and close > start + 1) {
+                    if (has_url and close > open + 1) {
                         if (parts.find(.paren, close + 2)) |end| {
                             if (end < limit) {
                                 const bold = parts.emphasis == .bold;
@@ -1063,8 +1067,8 @@ pub const Inline = struct {
                                 }
                                 return .{
                                     .kind = .link,
-                                    .start = start + 1,
-                                    .len = close - start - 1,
+                                    .start = open + 1,
+                                    .len = close - open - 1,
                                     .url_start = close + 2,
                                     .url_len = end - close - 2,
                                     .bold = bold,
@@ -1079,7 +1083,7 @@ pub const Inline = struct {
             // Fast-path: consume the entire plain-text run up to the next inline delimiter or
             // active emphasis end in one vectorized scan instead of emitting byte-by-byte.
             const next_mark: u32 = if (start + 1 < limit) blk: {
-                const pos = std.mem.findAnyPos(u8, text[0..limit], start + 1, "`*_~[");
+                const pos = std.mem.findAnyPos(u8, text[0..limit], start + 1, "`*_~[!");
                 break :blk if (pos) |p| @intCast(p) else limit;
             } else limit;
             const end = @max(start + 1, next_mark);

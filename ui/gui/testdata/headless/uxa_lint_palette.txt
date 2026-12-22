@@ -1,0 +1,7 @@
+# Layout lint of the command palette.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+k
+wait "Actions"
+expect-layout sizes
+quit

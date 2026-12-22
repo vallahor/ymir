@@ -1,0 +1,5 @@
+# Layout lint of Settings > Status bar.
+include lib/lint_settings.txt
+call open_settings
+call lint_page "Status bar"
+quit
