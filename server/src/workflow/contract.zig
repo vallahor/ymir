@@ -131,8 +131,8 @@ pub const Contract = struct {
             try w.writeAll("- task (optional): the text for its stages\n");
         } else if (spec.inputs.len == 0) try w.writeAll("- none\n");
         // One rule for each workflow: a caller that has to ask searches for it.
-        try w.writeAll("model and effort (optional): next to args, model=\"opus 5.6\" (short name " ++
-            "or full id), effort=\"low|medium|high|xhigh\"");
+        try w.writeAll("model and effort (optional): next to args, model=\"opus 5.6\" " ++
+            "(short name or full id), effort=\"low|medium|high|xhigh\"");
         const stages = try contract.model_stages(arena);
         if (stages.len > 1) {
             try w.writeAll("; for one stage models={<stage>=\"...\"}: ");
