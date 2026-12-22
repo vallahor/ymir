@@ -2918,7 +2918,7 @@ const REQUEST_APPROVAL_GRID =
     "── Approve command ─" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     "  Run zig build\n" ++
     "  The agent runs a build\n" ++
-    "  [y] Allow once  [n] Deny  [Esc] Cancel\n" ++
+    "▸ [y] Allow once    [n] Deny    [Esc] Cancel\n" ++
     "  Enter: choose  Left/Right: move  Esc: cancel\n" ++
     "\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
@@ -2970,17 +2970,17 @@ test "tui request dialog select: arrows and Enter choose, Esc cancels" {
         "\"kind\":\"select\",\"title\":\"Pick a color\"," ++
         "\"options\":[\"red\",\"green\",\"blue\"],\"default\":\"green\"";
     try rig.ask("request/dialog", "d1", fields);
-    try rig.wait_for("> green");
+    try rig.wait_for("▸ green");
     try write_all(rig.pty.master, "\x1b[B");
-    try rig.wait_for("> blue");
+    try rig.wait_for("▸ blue");
     try write_all(rig.pty.master, "\r");
     try rig.expect_respond("d1", .{ .text = "blue" });
     try rig.wait_gone("Pick a color");
 
     try rig.ask("request/dialog", "d2", fields);
-    try rig.wait_for("> green");
+    try rig.wait_for("▸ green");
     try write_all(rig.pty.master, "\x1b[A");
-    try rig.wait_for("> red");
+    try rig.wait_for("▸ red");
     try write_all(rig.pty.master, "\x1b");
     try rig.expect_respond("d2", .cancelled);
     try rig.wait_gone("Pick a color");
