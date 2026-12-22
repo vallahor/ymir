@@ -22,7 +22,6 @@ pub const Jump = union(enum) {
                 .session => |row| row.index,
                 else => continue,
             };
-            std.debug.assert(rank < app_file.SESSIONS_MAX);
             if (first == null) first = index;
             switch (jump) {
                 .previous => if (current == index) {

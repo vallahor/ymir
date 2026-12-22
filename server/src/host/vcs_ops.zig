@@ -4,8 +4,8 @@
 //!   - `vcs/diff` (including `stats_only` and `subagent` worktree diffs)
 //!   - `x-ymir/fs/exists`
 //!   - `x-ymir/grammars/status`
-//! and, for every session, the Git panel: `x-ymir/git/panel` and `x-ymir/git/action` (the only
-//! one that writes).
+//! and, for every session, the Git panel: `x-ymir/git/panel` and `x-ymir/git/action`. The session
+//! list (`project/sessions`, `x-ymir/sessions/find`) runs here too; it adds missing index rows.
 //!
 //! Running these on `h.pool` avoids cold-spawning a runner process (and never stalls the host
 //! event loop) so opening a session shows Git status, diffs, file links, and grammar status in
@@ -19,6 +19,7 @@ const vcs_rpc = @import("../git/vcs_rpc.zig");
 const panel_rpc = @import("../git/panel_rpc.zig");
 const store = @import("../store/store.zig");
 const session_module = @import("../session/session.zig");
+const session_index = @import("session_index.zig");
 const files = @import("../settings/files.zig");
 const layers = @import("../settings/layers.zig");
 const confine = @import("../search/confine.zig");
@@ -31,7 +32,7 @@ const GrammarStore = @import("../syntax/installer.zig");
 const Stop = @import("../search/stop.zig");
 
 /// Maximum concurrent off-loop read-only host jobs across all clients.
-pub const OPS_JOBS: u32 = 8;
+pub const OPS_JOBS: u32 = 16;
 
 const FS_EXISTS_PATHS_MAX = 256;
 const WORK_DIR_KEY = "x-ymir/work_dir";
@@ -43,10 +44,13 @@ pub const OpKind = enum(u8) {
     grammars_status,
     git_panel,
     git_action,
+    session_list,
+    session_find,
 };
 
 const Reply = union(enum) {
     result: []const u8,
+    sessions: session_index.Found,
     err: struct {
         kind: host.ErrorKind,
         message: []const u8,
@@ -70,6 +74,8 @@ pub const Job = struct {
     state_root: []const u8 = "",
     settings_file: []const u8 = "",
     raw_params: []const u8 = "",
+    /// The host has the project's project.db open.
+    project_open: bool = false,
     highlighter: ?*highlight.Highlighter = null,
     reply: ?Reply = null,
 };
@@ -135,6 +141,7 @@ pub fn submit(
         .state_root = state_copy,
         .settings_file = settings_copy,
         .raw_params = raw_copy,
+        .project_open = session_index.project_db(h, project_index) != null,
         .highlighter = h.highlighter,
         .reply = null,
     };
@@ -145,7 +152,7 @@ pub fn submit(
         // A slow git must not hold the threads of the other requests.
         .class = switch (kind) {
             .vcs_status, .vcs_diff, .git_panel, .git_action => .background,
-            .fs_exists, .grammars_status => .request,
+            .fs_exists, .grammars_status, .session_list, .session_find => .request,
         },
     }) catch {
         release_slot(job);
@@ -166,7 +173,15 @@ pub fn complete(h: *host.Host, slot: u32, gen: u32) void {
     if (!job.in_use or job.gen != gen) return;
     defer release_slot(job);
     if (h.client(job.client) == null) return;
-    if (job.reply) |reply| switch (reply) {
+    if (job.reply) |*reply| switch (reply.*) {
+        .sessions => |*found| session_index.reply(
+            h,
+            job.arena.allocator(),
+            job.client,
+            job.id,
+            job.root,
+            found,
+        ),
         .result => |json| host.reply_raw(h, job.client, job.id, .result, json),
         .err => |err| host.reply_error_extra(
             h,
@@ -212,6 +227,24 @@ fn execute(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
         .grammars_status => execute_grammars_status(job),
         .git_panel => execute_git_panel(job),
         .git_action => execute_git_action(job),
+        .session_list, .session_find => execute_sessions(job),
+    };
+}
+
+fn execute_sessions(job: *Job) error{OutOfMemory}!Reply {
+    const outcome = session_index.read(job.arena.allocator(), job.io, .{
+        .root = job.root,
+        .params = job.raw_params,
+        .find = job.kind == .session_find,
+        .writable = job.project_open,
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        std.log.warn("host: the session index was not read: {t}", .{err});
+        return .{ .err = .{ .kind = .internal, .message = "the session index was not read" } };
+    };
+    return switch (outcome) {
+        .found => |found| .{ .sessions = found },
+        .invalid => |message| .{ .err = .{ .kind = .invalid_params, .message = message } },
     };
 }
 

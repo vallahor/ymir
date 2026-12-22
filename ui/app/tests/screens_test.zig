@@ -249,13 +249,86 @@ test "app sidebar: a click on a row opens its session" {
     try testing.expectEqual(0, app.selected);
 }
 
-test "app sidebar: the list refuses more sessions than its limit and a long id" {
+/// `count` sessions, newest first, one minute apart; the first one is `from` minutes old.
+fn list_page(arena: std.mem.Allocator, from: u32, count: u32) ![]wire.SessionSummary {
+    const page = try arena.alloc(wire.SessionSummary, count);
+    for (page, from..) |*row, age| {
+        const minute = 60 * 24 * 20 - age;
+        row.* = .{
+            .id = try arena.print("s_{d}", .{age}),
+            .status = .idle,
+            .last_active = try arena.print("2026-11-{d:0>2}T{d:0>2}:{d:0>2}:00.000Z", .{
+                1 + minute / (60 * 24), (minute / 60) % 24, minute % 60,
+            }),
+        };
+    }
+    return page;
+}
+
+/// The host's cursor after `page`.
+fn page_cursor(arena: std.mem.Allocator, page: []const wire.SessionSummary) ![]const u8 {
+    const last = page[page.len - 1];
+    return arena.print("{d}:{s}", .{ sidebar.epoch_seconds(last.last_active).? * 1000, last.id });
+}
+
+test "app sidebar: pages load past 4096 sessions; a live update keeps them and the selection" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var app: App = .init(gpa);
     defer app.deinit();
-    const many = try gpa.alloc(wire.SessionSummary, app_file.SESSIONS_MAX + 1);
-    defer gpa.free(many);
-    @memset(many, .{ .id = "s_1", .status = .idle });
-    try testing.expectError(error.TooManySessions, app.set_sessions(many));
+    const paging = &app.side.projects[0].paging;
+    const first = try list_page(arena, 1, 200);
+    try app.refresh_sessions(first, 0, try page_cursor(arena, first));
+    for (1..25) |index| {
+        const page = try list_page(arena, @intCast(index * 200 + 1), 200);
+        try app.append_sessions(page, 0);
+        paging.set_cursor(try page_cursor(arena, page));
+    }
+    try testing.expectEqual(5000, app.session_count());
+    const cursor = try arena.dupe(u8, paging.cursor().?);
+    app.selected = app.find_session("s_3000").?;
+
+    // s_4000 becomes the newest one, and s_50 is deleted.
+    const moved = try list_page(arena, 0, 200);
+    moved[0].id = "s_4000";
+    std.mem.swap(wire.SessionSummary, &moved[50], &moved[199]);
+    const newest = moved[0..199];
+    std.mem.sort(wire.SessionSummary, newest[1..], {}, struct {
+        fn newer(_: void, a: wire.SessionSummary, b: wire.SessionSummary) bool {
+            return std.mem.order(u8, a.last_active, b.last_active) == .gt;
+        }
+    }.newer);
+    try app.refresh_sessions(newest, 0, try page_cursor(arena, newest));
+    try testing.expectEqual(4999, app.session_count());
+    try testing.expectEqual(null, app.find_session("s_50"));
+    try testing.expectEqual(0, app.find_session("s_4000").?);
+    try testing.expectEqualStrings("s_3000", app.session_id(app.selected));
+    // The next page goes on after the last loaded one.
+    try testing.expectEqualStrings(cursor, paging.cursor().?);
+    // A page that has loaded rows again adds none of them twice.
+    try app.append_sessions(try list_page(arena, 4901, 200), 0);
+    try testing.expectEqual(5099, app.session_count());
+}
+
+test "app sidebar: a newest page that does not meet the loaded rows pages through the gap" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const loaded = try list_page(arena, 1000, 200);
+    try app.refresh_sessions(loaded, 0, try page_cursor(arena, loaded));
+    const newest = try list_page(arena, 1, 200);
+    const next = try page_cursor(arena, newest);
+    try app.refresh_sessions(newest, 0, next);
+    try testing.expectEqual(400, app.session_count());
+    try testing.expectEqualStrings(next, app.side.projects[0].paging.cursor().?);
+}
+
+test "app sidebar: the list refuses a long id" {
+    var app: App = .init(gpa);
+    defer app.deinit();
     const long_id = "s_" ++ @as([app_file.SESSION_ID_BYTES_MAX]u8, @splat('x'));
     try testing.expectError(error.SessionIdTooLong, app.set_sessions(&.{.{ .id = long_id, .status = .idle }}));
     try testing.expectError(error.SessionIdTooLong, app.set_current(long_id));
@@ -725,8 +798,6 @@ test "sidebar: a fixture with an unknown session or project is refused" {
         error.UnknownProject,
         sidebar.load_fixture(&app, .{ .rows = &.{.{ .id = "s_pin", .project = 1 }} }),
     );
-    const many: [app_file.SESSIONS_MAX + 1]sidebar.RowFixture = @splat(.{ .id = "s_pin" });
-    try testing.expectError(error.TooManyRows, sidebar.load_fixture(&app, .{ .rows = &many }));
     try testing.expectError(error.BadTime, sidebar.load_fixture(&app, .{ .now = "yesterday" }));
 }
 

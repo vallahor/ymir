@@ -31,6 +31,7 @@ const mention_file = @import("pages/chat/composer/mention.zig");
 const slash_menu_file = @import("pages/chat/composer/slash_menu.zig");
 const skills_menu_file = @import("pages/chat/composer/skills_menu.zig");
 const grammar_card_file = @import("layouts/overlays/grammar_card.zig");
+const SessionSearch = @import("state/SessionSearch.zig");
 const state_file = @import("state/state.zig");
 const shortcuts = @import("state/shortcuts.zig");
 const status_file = @import("layouts/status/status.zig");
@@ -72,7 +73,8 @@ const Timeline = ymir_client.timeline.Timeline;
 const assert = std.debug.assert;
 
 /// The sessions the sidebar keeps: one page of `project/sessions`.
-pub const SESSIONS_MAX: u32 = 1024;
+/// The open views the app keeps; the oldest goes first.
+pub const VIEWS_MAX: u32 = 1024;
 pub const SESSION_ID_BYTES_MAX: u32 = ymir_client.client.SESSION_ID_BYTES_MAX;
 /// A longer title shows its start.
 pub const TITLE_BYTES_MAX: u32 = 256;
@@ -90,7 +92,6 @@ pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 pub const Error = @import("pages/usage/usage_view.zig").Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{
-    TooManySessions,
     SessionIdTooLong,
     DuplicateSessionId,
 };
@@ -123,7 +124,6 @@ pub const Intent = union(enum) {
     /// Re-subscribe and restart the current session when it is not in the sidebar list.
     restart_session,
     /// Fetch the next server page of the open project.
-    more_sessions,
     /// Read the items before the first row of the open session or subagent tab (`session/items`).
     older_items: OlderTarget,
     /// Read the selected subagent's identity without switching the root subscription.
@@ -565,6 +565,7 @@ pub const App = struct {
     usage_page: @import("pages/usage/UsagePage.zig") = .{},
     start_worktree: start_view.WorktreePrompt = .{},
     quick_switcher: quick_switcher_file.QuickSwitcher = .{},
+    session_search: SessionSearch = .{},
     tz_offset_s: ?i64 = null,
     local_time: bool = false,
     masked_hash: u64 = 0,
@@ -2033,8 +2034,8 @@ pub const App = struct {
         try app.set_group_sessions(summaries, .replace, 0);
     }
 
-    /// Replaces the sessions of project group `project` with one page; the other groups of the
-    /// sidebar keep theirs (src/gui/app_project_list.odin:17-31 lists every opened project).
+    /// Replaces the sessions of project group `project`; the other groups of the sidebar keep
+    /// theirs (src/gui/app_project_list.odin:17-31 lists every opened project).
     pub fn set_project_sessions(
         app: *App,
         summaries: []const wire.SessionSummary,
@@ -2043,21 +2044,62 @@ pub const App = struct {
         try app.set_group_sessions(summaries, .group, project);
     }
 
+    /// Takes the newest page of project group `project` and keeps its loaded rows that are
+    /// older than the page. A loaded row in the time span of the page that the page does not
+    /// have was deleted. The cursor of the older pages stays while the page meets the loaded
+    /// rows; else it starts again after this page, so that no row is lost in the gap.
+    pub fn refresh_sessions(
+        app: *App,
+        summaries: []const wire.SessionSummary,
+        project: u8,
+        next: ?[]const u8,
+    ) SessionsError!void {
+        const meets = app.meets_loaded(summaries, project);
+        const older = next != null and summaries.len > 0;
+        try app.set_group_sessions(summaries, if (older) .refresh else .group, project);
+        const paging = &app.side.projects[project].paging;
+        if (next == null or !meets) paging.set_cursor(next);
+        paging.listed = true;
+    }
+
+    /// Whether a row of the page is an unchanged row of the loaded pages. Activity only moves a
+    /// row to the front, so every row older than that one is loaded or after the cursor.
+    fn meets_loaded(app: *const App, summaries: []const wire.SessionSummary, project: u8) bool {
+        const paging = &app.side.projects[project].paging;
+        if (!paging.listed) return false;
+        const floor_s = paging.cursor_seconds();
+        for (summaries) |summary| {
+            const index = app.find_session(summary.id) orelse continue;
+            const entry = app.sessions.items[index];
+            if (entry.project != project or entry.active_s <= floor_s) continue;
+            const active_s = sidebar.epoch_seconds(summary.last_active) orelse 0;
+            if (entry.active_s == active_s) return true;
+        }
+        return false;
+    }
+
     fn set_group_sessions(
         app: *App,
         summaries: []const wire.SessionSummary,
         mode: SessionWrite,
         project: u8,
     ) SessionsError!void {
+        // A newer page of a listed group moves rows; the cursor stays on its session.
+        var selected: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined;
+        const has_selected = app.selected < app.session_count();
+        const selected_id = if (has_selected) app.session_id(app.selected) else "";
+        const keeps = mode == .refresh and app.side.projects[project].paging.listed and
+            selected_id.len <= selected.len;
+        const selected_len = if (keeps) selected_id.len else 0;
+        @memcpy(selected[0..selected_len], selected_id[0..selected_len]);
         try app.store_sessions(summaries, mode, project);
-        app.side.next_len = 0;
-        const count = app.session_count();
-        app.selected = if (app.current()) |id| app.find_session(id) orelse 0 else 0;
-        if (app.selected >= count) app.selected = if (count == 0) 0 else count - 1;
+        const open = if (app.current()) |id| app.find_session(id) else null;
+        const kept = if (keeps) app.find_session(selected[0..selected_len]) else null;
+        app.selected = kept orelse open orelse 0;
     }
 
-    /// Append older summaries of project group `project` without changing existing rows,
-    /// selection, or open views.
+    /// Adds summaries of project group `project` after the loaded rows; the selection and the
+    /// open views stay. A row that is loaded already takes the new status and time.
     pub fn append_sessions(
         app: *App,
         summaries: []const wire.SessionSummary,
@@ -2066,8 +2108,9 @@ pub const App = struct {
         try app.store_sessions(summaries, .append, project);
     }
 
-    /// `replace`: every row goes; `group`: only the rows of one project group go.
-    const SessionWrite = enum { replace, group, append };
+    /// `replace`: every row goes; `group`: only the rows of one project group go; `refresh`: as
+    /// `group`, but its rows older than the page stay.
+    const SessionWrite = enum { replace, group, refresh, append };
 
     fn store_sessions(
         app: *App,
@@ -2075,7 +2118,6 @@ pub const App = struct {
         mode: SessionWrite,
         project: u8,
     ) SessionsError!void {
-        if (summaries.len > SESSIONS_MAX) return error.TooManySessions;
         var bytes: usize = 0;
         var count: u32 = 0;
         for (summaries, 0..) |summary, index| {
@@ -2089,21 +2131,24 @@ pub const App = struct {
             const parent_len = if (summary.parent) |p| p.session.len else 0;
             bytes += summary.id.len + TITLE_BYTES_MAX + parent_len;
         }
-        // The rows of the other groups that a group write keeps, and their bytes.
+        // The rows that a group write keeps, and their bytes.
+        const older_s: ?i64 = if (mode != .refresh)
+            null
+        else
+            sidebar.epoch_seconds(summaries[summaries.len - 1].last_active);
         var kept: u32 = 0;
         var kept_bytes: usize = 0;
-        if (mode == .group) for (app.sessions.items) |entry| {
-            if (entry.project == project) continue;
+        if (mode == .group or mode == .refresh) for (app.sessions.items) |entry| {
+            if (!app.keeps_row(entry, summaries, project, older_s)) continue;
             kept += 1;
             kept_bytes += entry.id.len + TITLE_BYTES_MAX + entry.parent.len;
         };
         const existing = switch (mode) {
             .replace => 0,
-            .group => kept,
+            .group, .refresh => kept,
             .append => app.session_count(),
         };
         const stored = if (mode == .append) app.store.items.len else 0;
-        if (existing + count > SESSIONS_MAX) return error.TooManySessions;
         // Kept rows move to a new store, so the bytes of the dropped rows do not pile up.
         var store: std.ArrayList(u8) = .empty;
         defer store.deinit(app.gpa);
@@ -2113,14 +2158,21 @@ pub const App = struct {
         errdefer comptime unreachable;
         if (mode != .append) {
             if (kept > 0) {
-                app.keep_other_groups(&store, project);
+                app.keep_rows(&store, summaries, project, older_s);
             } else {
                 app.sessions.clearRetainingCapacity();
                 app.store.clearRetainingCapacity();
             }
         }
         for (summaries) |summary| {
-            if (mode == .append and app.find_session(summary.id) != null) continue;
+            const active_s = sidebar.epoch_seconds(summary.last_active) orelse 0;
+            if (mode == .append) if (app.find_session(summary.id)) |index| {
+                const entry = &app.sessions.items[index];
+                if (active_s < entry.active_s) continue;
+                entry.active_s = active_s;
+                entry.status = summary.status;
+                continue;
+            };
             const id = app.put(summary.id);
             const title = app.put_title(summary.title);
             const parent = if (summary.parent) |p| app.put(p.session) else Span{};
@@ -2129,18 +2181,47 @@ pub const App = struct {
                 .title = title,
                 .parent = parent,
                 .status = summary.status,
-                .active_s = sidebar.epoch_seconds(summary.last_active) orelse 0,
+                .active_s = active_s,
                 .project = project,
             });
         }
+        // The kept rows are older than the page, or of another group.
+        if (mode == .refresh) std.mem.sort(SessionEntry, app.sessions.items, {}, entry_newer);
+    }
+    fn entry_newer(_: void, a: SessionEntry, b: SessionEntry) bool {
+        return a.active_s > b.active_s;
     }
 
-    /// Keeps the rows of every group but `project`, with their bytes in `store`, which then
-    /// takes the place of the app's store. `store` has room for them.
-    fn keep_other_groups(app: *App, store: *std.ArrayList(u8), project: u8) void {
+    /// Whether a group write keeps `entry`: a row of another group, or one that is not newer
+    /// than `older_s`. A row of the page replaces its old one in every group.
+    fn keeps_row(
+        app: *const App,
+        entry: SessionEntry,
+        summaries: []const wire.SessionSummary,
+        project: u8,
+        older_s: ?i64,
+    ) bool {
+        if (entry.project == project) {
+            const limit_s = older_s orelse return false;
+            if (entry.active_s == 0 or entry.active_s > limit_s) return false;
+        }
+        const id = app.text(entry.id);
+        for (summaries) |summary| if (std.mem.eql(u8, summary.id, id)) return false;
+        return true;
+    }
+
+    /// Keeps the rows that `keeps_row` names, with their bytes in `store`, which then takes the
+    /// place of the app's store. `store` has room for them.
+    fn keep_rows(
+        app: *App,
+        store: *std.ArrayList(u8),
+        summaries: []const wire.SessionSummary,
+        project: u8,
+        older_s: ?i64,
+    ) void {
         var kept: usize = 0;
         for (app.sessions.items) |entry| {
-            if (entry.project == project) continue;
+            if (!app.keeps_row(entry, summaries, project, older_s)) continue;
             var moved = entry;
             moved.id = move_span(store, app.store.items, entry.id, entry.id.len);
             moved.title = move_span(store, app.store.items, entry.title, TITLE_BYTES_MAX);
@@ -2163,7 +2244,6 @@ pub const App = struct {
     /// sessions. A session already in the list stays where it is.
     pub fn add_session(app: *App, id: []const u8) SessionsError!void {
         if (app.find_session(id) != null) return;
-        if (app.session_count() == SESSIONS_MAX) return error.TooManySessions;
         if (id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         try app.sessions.ensureUnusedCapacity(app.gpa, 1);
         try app.store.ensureUnusedCapacity(app.gpa, id.len + TITLE_BYTES_MAX);
@@ -2723,7 +2803,7 @@ pub const App = struct {
     }
 
     fn trim_views(app: *App) void {
-        if (app.views.items.len < SESSIONS_MAX) return;
+        if (app.views.items.len < VIEWS_MAX) return;
         var oldest = app.views.pop().?;
         oldest.deinit(app.gpa);
     }
@@ -4729,6 +4809,7 @@ pub const App = struct {
             ctx.refresh(@src());
         }
         try app.draw_quick_switcher(ctx);
+        app.update_session_search(ctx);
         const toast_action = try toasts_file.draw(&app.toasts, ctx);
         app.apply_toast_action(ctx, toast_action);
         const end_id = app.end_session.session_bytes[0..app.end_session.session_len];
@@ -8017,6 +8098,22 @@ pub const App = struct {
             app.ask(.list_paths);
         }
         ctx.refresh(@src());
+    }
+
+    /// The text of the open session picker goes to the host after a short pause.
+    fn update_session_search(app: *App, ctx: *Context) void {
+        const palette = &app.palette;
+        const query = if (app.quick_switcher.shown)
+            app.quick_switcher.session_query()
+        else if (palette.shown and palette.level == .command)
+            palette.filter()
+        else
+            "";
+        const search = &app.session_search;
+        if (search.set_query(query, ctx.now_ms)) ctx.refresh(@src());
+        // Without a link the text waits: the frame clock must not spin on a past time.
+        if (search.state == .waiting)
+            ctx.wake_at(@max(search.due_ms, ctx.now_ms + SessionSearch.DELAY_MS), @src());
     }
 
     fn draw_quick_switcher(app: *App, ctx: *Context) Error!void {

@@ -46,6 +46,10 @@ pub const AsyncKind = enum(u8) {
     host_summary,
     project_sessions,
     more_sessions,
+    /// `x-ymir/sessions/find` with the pinned ids that no page has.
+    pinned_sessions,
+    /// `x-ymir/sessions/find` with the text of a session search.
+    find_sessions,
     session_items,
     vcs_diff,
     project_draft_read,

@@ -1412,7 +1412,11 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         };
     }
     if (index == .@"session/create") return create_session(h, ref, id, params, known);
-    if (index == .@"project/sessions") return session_index.serve(h, ref, id, params, known);
+    if (index == .@"project/sessions" or index == .@"x-ymir/sessions/find") {
+        const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+        const find = index == .@"x-ymir/sessions/find";
+        return session_index.serve(h, ref, id, params, raw, known, if (find) .find else .list);
+    }
     if (index == .@"plan/read") return plans.serve(h, ref, id, params, known);
     if (index) |host_index| switch (host_index) {
         .@"x-ymir/session/trash",

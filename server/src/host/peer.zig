@@ -37,10 +37,11 @@ fn discover_project_sessions(
 ) session_index.Page {
     if (session_index.project_db(h, index)) |live_db| {
         return session_index.discover(
-            h,
+            h.io,
             arena,
             root,
             live_db,
+            "",
             null,
             session_index.LIMIT_MAX,
         ) catch .{ .rows = &.{}, .more = false };
@@ -55,10 +56,11 @@ fn discover_project_sessions(
         return .{ .rows = &.{}, .more = false };
     };
     return session_index.discover(
-        h,
+        h.io,
         arena,
         root,
         opened,
+        "",
         null,
         session_index.LIMIT_MAX,
     ) catch .{ .rows = &.{}, .more = false };
