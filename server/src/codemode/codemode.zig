@@ -855,6 +855,8 @@ const Runner = struct {
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
+    /// The edit{} call in progress takes its paths from query rows (r:edit, r:rename).
+    edit_searched: bool = false,
     /// The tests{} and headless{} calls in progress: the bash call that runs their runner gets
     /// no hint lines, as a helper's command with its log in the spill folder gets none.
     runner_depth: u32 = 0,
@@ -4742,6 +4744,14 @@ fn lua_pipe_sections(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]con
     return lib.ret1(ev, value.table_value(out_t));
 }
 
+/// edit{} on the paths of query rows: a file with no match is no failure there.
+fn edit_rows(ev: *Eval, edit_fn: Value, call_tbl: TableId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    runner.edit_searched = true;
+    defer runner.edit_searched = false;
+    return eval.call_value(ev, edit_fn, &.{value.table_value(call_tbl)});
+}
+
 /// r:edit(opts): runs bulk edit{qid=r.qid, ...} scoped only to files matched by r (safe no-op on 0 hits).
 fn lua_pipe_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     try eval.force_all_lazy(ev);
@@ -4771,7 +4781,7 @@ fn lua_pipe_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     } else {
         return lib.ret1(ev, try pipe_empty_edit(ev, self_v.u.t, "edit"));
     }
-    return eval.call_value(ev, edit_fn, &.{value.table_value(call_tbl)});
+    return edit_rows(ev, edit_fn, call_tbl);
 }
 
 fn escape_regex_ident(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
@@ -4873,7 +4883,7 @@ fn lua_pipe_rename(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const
     const kinds_tbl = try value.new_table(&ev.o, ev.arena, 1, .array);
     try set_idx_str(ev, kinds_tbl, 1, "code");
     try set_val(ev, call_tbl, "kinds", value.table_value(kinds_tbl));
-    return eval.call_value(ev, edit_fn, &.{value.table_value(call_tbl)});
+    return edit_rows(ev, edit_fn, call_tbl);
 }
 
 /// e:check(): runs check{paths=e.changed_paths} on an edit/rename result (safe no-op if 0 files written).
@@ -7377,7 +7387,11 @@ const Link = struct {
     };
 
     fn unified_files(link: *Link) file_helpers.Files {
-        return .{ .context = link, .vtable = &UNIFIED_VTABLE };
+        return .{
+            .context = link,
+            .vtable = &UNIFIED_VTABLE,
+            .searched = link.runner.edit_searched,
+        };
     }
 
     fn resolve_qid(
@@ -15380,7 +15394,7 @@ fn prepare_single_file_edit(
                 ev,
                 try std.fmt.allocPrint(
                     ev.arena,
-                    "edit: an item of edits={{}} is a line edit and has no find=. By line: " ++
+                    "edit: edits={{}} takes line items or find items, not both. By line: " ++
                         "edit{{path=\"{s}\", edits={{{{lines={{\"a#tag\",\"b#tag\"}}, " ++
                         "replace=...}}}}}}. By text: edit{{path=\"{s}\", " ++
                         "steps={{{{find=..., with=...}}}}}}",
@@ -16270,11 +16284,45 @@ fn append_edit_notes(
     return out.written();
 }
 
-fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+/// edit{edits={{find=, with=}, ...}} as the same call with steps=; null when the list is not
+/// all find items, or when the call has another bulk operation.
+fn find_items_as_steps(ev: *Eval, tbl: TableId) LuaFailure!?Value {
+    const edits_v = value.raw_get_str(&ev.o, tbl, "edits");
+    if (edits_v.kind != .table) return null;
+    for ([_][]const u8{ "steps", "find", "with" }) |k| {
+        if (value.raw_get_str(&ev.o, tbl, k).kind != .nil) return null;
+    }
+    const n = value.raw_len(&ev.o, edits_v.u.t);
+    if (n == 0) return null;
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        const item = value.raw_get(&ev.o, edits_v.u.t, value.int_value(i));
+        if (item.kind != .table or !lua_has_key(ev, item.u.t, "find")) return null;
+    }
+    const call = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var k = NIL;
+    while (value.table_next(&ev.o, tbl, k)) |entry| {
+        if (entry.k.kind == .nil) break;
+        k = entry.k;
+        const is_edits = k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, k), "edits");
+        if (!is_edits) try value.raw_set(&ev.o, ev.arena, call, k, entry.v);
+    }
+    try set_val(ev, call, "steps", edits_v);
+    return value.table_value(call);
+}
+
+fn lua_unified_edit(ev: *Eval, given_args: []const Value, _: FuncId) LuaFailure![]const Value {
     try eval.force_all_lazy(ev);
-    try eval.check_tainted_args(ev, args);
-    const fields = lib.arg(args, 0);
+    try eval.check_tainted_args(ev, given_args);
+    var fields = lib.arg(given_args, 0);
     if (fields.kind != .table) return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE);
+    var args = given_args;
+    if (try find_items_as_steps(ev, fields.u.t)) |call| {
+        fields = call;
+        const with_steps = try ev.arena.dupe(Value, given_args);
+        with_steps[0] = call;
+        args = with_steps;
+    }
     const runner = runner_of(ev);
     if (!value.truthy(value.raw_get_str(&ev.o, fields.u.t, "dry"))) {
         try refuse_after_read_error(ev, runner);

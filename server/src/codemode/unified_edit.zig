@@ -93,8 +93,6 @@ pub const ReplacePlan = struct {
     expect: ?u32 = null,
     max_files: ?u32 = null,
     dry: bool = false,
-    /// The target is one file that the call names, not a list, a glob or a query.
-    one_path: bool = false,
 };
 
 pub const StepsPlan = struct {
@@ -1061,11 +1059,6 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .expect = expect,
                 .max_files = max_files,
                 .dry = dry,
-                .one_path = if (get(o, "path")) |p|
-                    p == .string and get(o, "glob") == null and
-                        std.mem.findAny(u8, p.string, "*?{[") == null
-                else
-                    false,
             } } };
         },
         .steps => {
@@ -1624,6 +1617,35 @@ fn format_miss_context(
     return std.mem.concat(arena, u8, &.{ msg, "\n" });
 }
 
+/// Why a file that the call names cannot be edited; null for a file that a query found.
+fn refused_named(
+    arena: Allocator,
+    files: Files,
+    path: []const u8,
+    read: file_helpers.Read,
+) Allocator.Error!?[]const u8 {
+    if (files.searched) return null;
+    if (read.binary) return try arena.print(
+        "Error: edit{{}}: \"{s}\" is a binary file. No file was written.\n" ++
+            "Next step: remove it from the target.",
+        .{path},
+    );
+    if (read.content.len > file_helpers.EDIT_BYTES_MAX) return try arena.print(
+        "Error: edit{{}}: \"{s}\" is {d} bytes, over the {d} MiB of an edit. No file was " ++
+            "written.\nNext step: remove it from the target.",
+        .{ path, read.content.len, file_helpers.EDIT_BYTES_MAX >> 20 },
+    );
+    return null;
+}
+
+/// The names for one error line: the first SHOWN, then the count of the others.
+fn file_names(arena: Allocator, paths: []const []const u8) Allocator.Error![]const u8 {
+    const shown = paths[0..@min(paths.len, file_helpers.SHOWN)];
+    const names = try std.mem.join(arena, ", ", shown);
+    if (shown.len == paths.len) return names;
+    return arena.print("{s} and {d} more", .{ names, paths.len - shown.len });
+}
+
 fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecResult {
     var targets: std.ArrayList([]const u8) = .empty;
     switch (try resolve_targets(arena, files, plan.target)) {
@@ -1633,8 +1655,9 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     var known: std.hash_map.String(void) = .empty;
     for (targets.items) |path| try known.put(arena, normalize_path_key(path), {});
     // An image that the call names itself is refused; one that a folder or a glob finds is
-    // left out.
+    // left out. A file that the call names must have a match; a folder's files need none.
     const named_count = if (plan.target == .paths) targets.items.len else 0;
+    var unmatched: std.ArrayList([]const u8) = .empty;
     const table = try languages.merge(arena, &.{});
     var changed: std.ArrayList(ReplaceFile) = .empty;
     var contents: std.ArrayList([]const u8) = .empty;
@@ -1647,6 +1670,11 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     while (index < targets.items.len) : (index += 1) {
         const path = targets.items[index];
         const read = try files.read(arena, path);
+        if (index < named_count) {
+            if (try refused_named(arena, files, path, read)) |why| {
+                return .{ .result = .{ .ok = false, .mode = .replace, .text = why } };
+            }
+        }
         if (read.binary or (read.image and index >= named_count)) continue;
         if (read.folder) {
             switch (try folder_targets(arena, files, path)) {
@@ -1707,8 +1735,16 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
                 ),
             } };
         }
-        if (res.count == 0) continue;
-        if (read.content.len > file_helpers.READ_WHOLE_MAX) {
+        if (res.count == 0) {
+            // The new text is there already: the edit was made before, so a repeat is no failure.
+            const done = !plan.is_regex and plan.repl.len > 0 and
+                std.mem.find(u8, read.content, plan.repl) != null;
+            if (index < named_count and !files.searched and !done) {
+                try unmatched.append(arena, path);
+            }
+            continue;
+        }
+        if (index >= named_count and read.content.len > file_helpers.READ_WHOLE_MAX) {
             return .{ .result = .{
                 .ok = false,
                 .mode = .replace,
@@ -1801,16 +1837,16 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         );
         try w.append(arena, '\n');
         try w.appendSlice(arena, std.mem.trimEnd(u8, miss_ctx, "\n"));
-        const done = plan.repl.len > 0 and
-            std.mem.find(u8, first_disk_content, plan.repl) != null;
-        if (plan.one_path and !done) return .{ .result = .{
+    }
+    if (plan.expect == null and unmatched.items.len > 0) {
+        return .{ .result = .{
             .ok = false,
             .mode = .replace,
             .text = try arena.print(
-                "Error: edit{{}}: find= has no match in the file. No file was written.\n{s}\n" ++
+                "Error: edit{{}}: find= has no match in {s}. No file was written.\n{s}\n" ++
                     "Next step: edit by position with the N#tag lines of a read{{}}, or pass " ++
                     "expect=0 if no match is a valid result.",
-                .{w.items},
+                .{ try file_names(arena, unmatched.items), w.items },
             ),
         } };
     }
@@ -1930,6 +1966,10 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
     const counts = try arena.alloc(u32, plan.steps.len);
     @memset(counts, 0);
     const per = try arena.alloc(u32, plan.steps.len);
+    // A step is met by a change, or by its insert text that is in a file already.
+    const met = try arena.alloc(bool, plan.steps.len);
+    @memset(met, false);
+    var unmatched: std.ArrayList([]const u8) = .empty;
 
     var changed: std.ArrayList(StepFile) = .empty;
     var contents: std.ArrayList([]const u8) = .empty;
@@ -1946,6 +1986,11 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
     var first_missing_disk: []const u8 = "";
     for (targets) |path| {
         const read = try files.read(arena, path);
+        if (plan.target == .paths) {
+            if (try refused_named(arena, files, path, read)) |why| {
+                return .{ .result = .{ .ok = false, .mode = .steps, .text = why } };
+            }
+        }
         if (read.binary or (read.image and plan.target != .paths)) continue;
         if (read.err.len > 0) {
             return .{
@@ -1961,7 +2006,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
                 },
             };
         }
-        if (read.content.len > file_helpers.READ_WHOLE_MAX) {
+        if (plan.target != .paths and read.content.len > file_helpers.READ_WHOLE_MAX) {
             try big.append(arena, path);
             continue;
         }
@@ -2125,10 +2170,21 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
                 first_missing_disk = original;
             }
             try missing.append(arena, path);
+            try unmatched.append(arena, path);
             continue;
         }
         if (had) try present.append(arena, path);
         for (per, counts) |n, *count| count.* += n;
+        var touched = false;
+        for (plan.steps, per, met) |step, n, *step_met| {
+            const there = for (inserts.items) |item| {
+                if (std.mem.eql(u8, item.text, step.insert)) break item.there or item.placed;
+            } else false;
+            if (n == 0 and !there) continue;
+            step_met.* = true;
+            touched = true;
+        }
+        if (!touched) try unmatched.append(arena, path);
         if (crlf) s = try std.mem.replaceOwned(u8, arena, s, "\n", "\r\n");
         if (std.mem.eql(u8, s, original) and replaced == 0) continue;
 
@@ -2290,6 +2346,34 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             try w.append(arena, '\n');
             try w.appendSlice(arena, std.mem.trimEnd(u8, miss_ctx, "\n"));
         }
+    }
+    const none_expected = plan.expect != null and plan.expect.? == 0;
+    if (!none_expected) {
+        if (std.mem.findScalar(bool, met, false)) |i| {
+            return .{ .result = .{
+                .ok = false,
+                .mode = .steps,
+                .text = try arena.print(
+                    "Error: edit{{}}: step {d} has 0 matches. No step was written.\n{s}\n" ++
+                        "Next step: correct or remove step {d}, or pass expect=0 if no match " ++
+                        "is a valid result.",
+                    .{ i + 1, w.items, i + 1 },
+                ),
+            } };
+        }
+    }
+    if (plan.expect == null and plan.target == .paths and !files.searched and
+        unmatched.items.len > 0)
+    {
+        return .{ .result = .{
+            .ok = false,
+            .mode = .steps,
+            .text = try arena.print(
+                "Error: edit{{}}: no step has a match in {s}. No step was written.\n{s}\n" ++
+                    "Next step: correct the steps or remove the file from the target.",
+                .{ try file_names(arena, unmatched.items), w.items },
+            ),
+        } };
     }
 
     var write_names: std.ArrayList([]const u8) = .empty;
@@ -2550,11 +2634,22 @@ test "unified_edit: replace and steps surface edit_match near-match diagnostics 
     const again_args = try std.json.parseFromSliceLeaky(JsonValue, arena, again_json, .{});
     const again = try edit_structured(arena, f, again_args);
     try testing.expect(again.ok);
-    // A list of paths is a search: no hit is a valid answer.
+    // Each file of a list must have a match too; the rows of a query need none.
     const list_json =
         "{\"paths\":[\"src/calc.zig\"],\"find\":\"no_such_text\",\"with\":\"other\"}";
     const list_args = try std.json.parseFromSliceLeaky(JsonValue, arena, list_json, .{});
-    try testing.expect((try edit_structured(arena, f, list_args)).ok);
+    try testing.expect(!(try edit_structured(arena, f, list_args)).ok);
+    var rows = f;
+    rows.searched = true;
+    try testing.expect((try edit_structured(arena, rows, list_args)).ok);
+    // One step with no match stops all steps.
+    const dead_json =
+        "{\"path\":\"src/calc.zig\",\"steps\":[{\"find\":\"total\",\"with\":\"sum\"}," ++
+        "{\"find\":\"no_such_text\",\"with\":\"other\"}]}";
+    const dead_args = try std.json.parseFromSliceLeaky(JsonValue, arena, dead_json, .{});
+    const dead = try edit_structured(arena, f, dead_args);
+    try testing.expect(!dead.ok);
+    try testing.expect(std.mem.find(u8, dead.text, "step 2 has 0 matches") != null);
     // A glob is a search too, also when a folder scopes it and one file is in scope.
     const scoped_json =
         "{\"path\":\"src\",\"glob\":\"calc.zig\",\"find\":\"no_such_text\",\"with\":\"other\"}";
