@@ -84,7 +84,5 @@ uxa_lint_files: 2026-12-22 product-defect: LINT-01/02 (docs/design/gui-audit/lin
 uxa_lint_files_markdown: 2026-12-22 product-defect: LINT-01/02 (docs/design/gui-audit/lint.md): layout faults (line 8)
 uxa_lint_git: 2026-12-22 product-defect: LINT-01/02/03 (docs/design/gui-audit/lint.md): layout faults (line 6)
 uxa_lint_plan: 2026-12-22 product-defect: LINT-01/02/03/11 (docs/design/gui-audit/lint.md): layout faults (line 8)
-uxa_lint_sidebar: 2026-12-22 product-defect: LINT-01/02 (docs/design/gui-audit/lint.md): layout faults (line 4)
-uxa_lint_sidebar_menu: 2026-12-22 product-defect: LINT-01/02/03 (docs/design/gui-audit/lint.md): layout faults (line 6)
 uxa_lint_start: 2026-12-22 product-defect: LINT-01 (docs/design/gui-audit/lint.md): layout faults (line 6)
 uxa_lint_usage: 2026-12-22 product-defect: LINT-01/02/03 (docs/design/gui-audit/lint.md): layout faults (line 8)

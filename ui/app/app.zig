@@ -2653,7 +2653,7 @@ pub const App = struct {
             .border(.thin).overlay_border().rounded(.inner).p(.xs).gap(.sm).items_center());
         defer strip.end(ctx);
         const dot_box = try strip.begin(ctx, div().at(@src()).flex_col().pl(.sm));
-        try frame_layout.dot(ctx, @src(), 7 * ctx.metrics.line / 20, .danger);
+        try kit.StatusDot.show(ctx, @src(), .danger, "Exited", .{});
         dot_box.end(ctx);
         const text_slot = try strip.lower_id(ctx, div().at(@src()).flex_col().w(.grow)
             .overflow_x_hidden()
