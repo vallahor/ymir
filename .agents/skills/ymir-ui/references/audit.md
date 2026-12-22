@@ -19,7 +19,10 @@ lanes. It does not change product code.
 5. Data pass. For each list and page: loading, empty, error, full, the longest value, the
    shortest value.
 6. Keyboard pass. Tab through the screen: order, visible ring, Esc, Enter, no trap.
-7. Write each finding (format below). Rank by user impact. Group the fixes into lanes of one
+7. Scale and time pass. Find each limit of the screen (`_MAX`, a page size, a fixed array) and run
+   the screen with more items than the limit. Run it with a slow host and with a cold start.
+   A fixture smaller than the limit proves nothing: name the limit and the count in the report.
+8. Write each finding (format below). Rank by user impact. Group the fixes into lanes of one
    topic, 25 to 60 turns, with an exit check that is a test on rendered rects.
 
 ## Scans
@@ -45,6 +48,8 @@ Layout
 - [ ] No row opens in the control slot of another row (D4). Child rows indent by one token.
 - [ ] Squint test on the s1 capture at 25 %: the first, the second and the third thing are the
       ones the task needs.
+- [ ] A glyph in a badge or a button, also one that shows only on hover, has its center within half
+      a physical pixel (M4), at zoom 1 and 1.25 and at density 1 and 2.
 - [ ] One density in one list: 28 px rows for menus and lists, 36 px minimum for settings rows.
 
 Text
@@ -73,6 +78,15 @@ Data
 - [ ] Empty names the next action. An error names what failed and what to do.
 - [ ] No made-up 0 for an absent value.
 - [ ] Loading keeps the frame; nothing jumps when the data arrives.
+
+Scale and time
+- [ ] Each list, search and picker: tested with more items than its limit. Every item can be
+      reached by scroll and by search. A page size is never a cap for the user.
+- [ ] What the user marked (pinned, selected, open, a draft) stays when newer items arrive, when
+      it is older than the first page, and after a restart.
+- [ ] Each open, switch, search and send: time from the action to the first content, cold and
+      warm, with a small and a large item. Over 100 ms has feedback; over 1 s is a finding.
+- [ ] A late reply, no reply and a lost connection: a clear state, a way out, no lost input.
 
 Actions
 - [ ] List every action of the screen. Each one is named by its outcome (D10).
