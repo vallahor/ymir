@@ -693,6 +693,10 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&b.addTest(.{ .root_module = module }).step);
         check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
+    // `codemode_eval` imports this suite, so it has tests and no program.
+    const eval_oss_tests = b.addTest(.{ .root_module = tool_module(b, "codemode_eval_oss") });
+    test_step.dependOn(&b.addRunArtifact(eval_oss_tests).step);
+    check.dependOn(&eval_oss_tests.step);
     const package_gui_run = b.addRunArtifact(tool_exe(b, "package_gui"));
     package_gui_run.addPassthruArgs();
     package_gui_run.setCwd(b.path("."));
