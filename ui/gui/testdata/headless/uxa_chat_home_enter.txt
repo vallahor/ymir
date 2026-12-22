@@ -1,0 +1,13 @@
+# CHAT-09: the placeholder of the start page says Enter starts the chat.
+size 1400 900
+wait "Send a prompt to start"
+settle
+click "<Square_Pen>"
+wait "Start chat"
+settle
+click "Ask anything"
+type "hello from home"
+settle
+expect "hello from home"
+key enter
+wait-gone "Start chat"

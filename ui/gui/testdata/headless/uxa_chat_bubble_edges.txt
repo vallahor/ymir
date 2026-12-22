@@ -1,0 +1,13 @@
+# CHAT-08: a queued prompt and a sent prompt share one right edge. "=go" is, in draw order by the
+# left edge of the text: the tab title, the sent bubble, the sidebar row, the queued bubble.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+type "go"
+key enter
+wait "Send now"
+settle
+expect-x "=go" 2 "=go" 4

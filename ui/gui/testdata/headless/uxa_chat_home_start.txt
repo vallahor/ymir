@@ -1,0 +1,15 @@
+# The start page takes text after a click and Start chat opens the chat.
+size 1400 900
+wait "Send a prompt to start"
+settle
+click "<Square_Pen>"
+wait "Start chat"
+settle
+click "Ask anything"
+type "hello from home"
+settle
+expect "hello from home"
+click "=Start chat"
+wait-gone "Start chat"
+wait "Send a prompt to start"
+audit-frame

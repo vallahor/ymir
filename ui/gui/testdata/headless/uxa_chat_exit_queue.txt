@@ -1,0 +1,10 @@
+# CHAT-10: when the agent exits, a queued prompt goes back to the prompt box.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "go"
+type "later prompt"
+key enter
+wait "Send now"
+agent-exit
+wait "The agent exited"
+wait "later prompt"

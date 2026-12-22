@@ -1,0 +1,13 @@
+# CHAT-07: one failed turn must show its error one time.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Working on it."}],"stopReason":"error","errorMessage":"529 overloaded_error","timestamp":1761700001000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+settle
+expect "529 overloaded_error"
+expect-not "529 overloaded_error" #2
