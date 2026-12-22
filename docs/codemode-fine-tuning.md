@@ -531,6 +531,59 @@ Once prompt/ergonomics fine-tuning stabilizes with diminishing returns, branch i
 
 ---
 
+## Script errors: read the failures before you change the text (plan P1205)
+
+User decisions (2026-12-22):
+- Speed is the time of the model: `provider_ms` without retry waits. The wall time also contains our
+  execution, so report that part alone and correct it in code.
+- Script errors must go near 0. A capable model that fails again and again on the same call is a
+  sign of a defect on our side. Look there first.
+
+Evidence: 68 failed scripts from the first 170 or so runs of the phase 2 comparison (two models, old
+and new text). By reading, about 58 came from our runtime, or from a text that promised what the
+runtime refused. About 10 were errors of the model.
+
+| Failure | Count | Side |
+|---|---|---|
+| `not enough memory` when a script parses the files of a real source tree | 13 | runtime |
+| `edit{find=, with=}` refused without `path`, which the text shows as optional | 12 | text and runtime differ |
+| `check{}` fails because a file is over the formatter limit | 10 | runtime |
+| A folder `edit` stops at an image | 6 | runtime |
+| A failed `check{}` stops the script, but the text says "no throw" | 5 | text and runtime differ |
+| Others: `stat` has no `found`, regex limits, mixed `agg` groups, look-around with `context=` | 12 | runtime |
+| Syntax, an operator that does not exist, a wrong `expect=` | 10 | model |
+
+Rules for the next runs:
+1. **Read each failure of the complete tasks before a new round of wording.** Group them by message.
+   The same message in many tasks is one defect, not many mistakes.
+2. **Compare the failed call with the text.** If the text permits the call, the model is right:
+   correct the runtime. Do not add a warning that teaches the model to avoid our defect.
+3. **Accept a natural form that has one meaning.** Keep the refusal when the call is ambiguous: a
+   silent wrong result is worse than an error.
+4. **Test each promise of the text.** Each optional argument, "no throw" and result field needs a
+   test that makes that call.
+5. **Keep the failed scripts and run them again after the correction.** The work is complete when
+   the remaining failures are errors of the script itself.
+6. **Use large real repositories.** Images, minified lines, files over 256 KiB and thousands of
+   files cause failures that a small fixture does not show.
+7. **Count script errors in each comparison,** with correct answers, model time, output tokens and
+   turns. A tool that is not installed in the test repository is not a script error.
+
+Rules for the measurement:
+- Write the decision rule before the first result. If it changes later, record when and why, and
+  report the old rule too.
+- Interleave the two arms and compare complete pairs only. Do not mix totals of different cells.
+- Report each model alone. In the partial result (82 pairs) the new text gave Gemini 13 % less
+  model time and gave Opus no change; one total hides that.
+- One run for each task is not proof of a small difference. Say so beside the number.
+- Report the result also without the tasks that are near the examples of the prompt.
+- Read each refused answer without its arm name: the grader can refuse a correct form.
+- A background run can end with the session. Make it continue from the finished cells, and append
+  to its log.
+- Do not build during a run that measures wall time.
+
+---
+
 ## Payload de-bloat & thinking-latency fine-tuning playbook (Plan P1179)
 
 When the codemode tool description grows too large or models spend excessive thinking tokens
