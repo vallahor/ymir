@@ -164,6 +164,12 @@ pub const Writer = struct {
                 .{ index.name, err },
             );
         }
+        // This index reads each item once (7 s for a 2.6 GB file), so only a short file gets it:
+        // a runner start does not wait for it. It then stays with the file as it grows.
+        ensure_skill_index(db, &refusal) catch |err| std.log.warn(
+            "session: the index of the skill messages was not made: {t}",
+            .{err},
+        );
         // Older servers kept every update of a run. Rows left make the file large, not wrong.
         drop_superseded(db) catch |err| std.log.warn(
             "session: the superseded subagent rows were not dropped: {t}",
@@ -956,9 +962,14 @@ fn write_subagents(
 
 /// The skill state before `before`: per skill name its last mark (on, off or dropped), by
 /// name. Null when the baseline is over its limits: an incomplete baseline would replace
-/// real state. Empty text when there is no mark.
+/// real state. Empty text when there is no mark, or when the marks are not known: the history
+/// does not wait for a read of every user message of a long session.
 fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
-    var statement = try db.prepare(SKILL_BASELINE_SQL);
+    var statement = try db.prepare(switch (try skill_messages(db, before)) {
+        .indexed => skill_baseline_sql(" INDEXED BY item_skill_message"),
+        .few => skill_baseline_sql(""),
+        .unknown => return "",
+    });
     defer statement.finalize();
     try statement.bind_int(1, before);
     try statement.bind_int(2, before);
@@ -986,10 +997,47 @@ fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
     return out.written();
 }
 
+/// The most items of a file that gets the `item_skill_message` index when a writer opens it.
+const SKILL_INDEX_ITEMS_MAX = 1000;
+
+fn ensure_skill_index(db: Db, refusal: *store.Refusal) !void {
+    var items = try db.prepare("SELECT count(*) FROM (SELECT 1 FROM item LIMIT ?)");
+    defer items.finalize();
+    try items.bind_int(1, SKILL_INDEX_ITEMS_MAX + 1);
+    if (!try items.step() or items.column_int(0) > SKILL_INDEX_ITEMS_MAX) return;
+    items.reset();
+    try store.ensure(db, store.schema.in_place.item_skill_message, refusal);
+}
+
+/// The most user messages that the skill baseline reads in a file with no
+/// `item_skill_message` index (it was long before the index existed).
+const SKILL_SCAN_ROWS_MAX = 256;
+
+/// How the skill baseline finds the user messages that load a skill.
+const SkillMessages = enum { indexed, few, unknown };
+
+fn skill_messages(db: Db, before: i64) !SkillMessages {
+    var index = try db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'item_skill_message'");
+    defer index.finalize();
+    if (try index.step()) return .indexed;
+    var messages = try db.prepare("SELECT count(*) FROM (SELECT 1 FROM item " ++
+        "WHERE kind = 'user_message' AND seq < ? LIMIT ?)");
+    defer messages.finalize();
+    try messages.bind_int(1, before);
+    try messages.bind_int(2, SKILL_SCAN_ROWS_MAX + 1);
+    if (!try messages.step()) return .unknown;
+    return if (messages.column_int(0) <= SKILL_SCAN_ROWS_MAX) .few else .unknown;
+}
+
 /// The skill marks before `?1` (= `?2`), the last per name, at most `?3` rows. Each item read
-/// is one of two kinds at a seq below the cut: with `item_kind_seq` the read takes only those
-/// rows, not every item of the session.
-const SKILL_BASELINE_SQL =
+/// is one of two kinds at a seq below the cut: `item_kind_seq` gives the custom items and
+/// `item_skill_message` the skill messages, so the read opens no other text of the session.
+/// SQLite prefers `item_kind_seq` for both kinds, so `messages_by` names the index.
+fn skill_baseline_sql(comptime messages_by: []const u8) [:0]const u8 {
+    return SKILL_BASELINE_HEAD ++ messages_by ++ "\n" ++ SKILL_BASELINE_TAIL;
+}
+
+const SKILL_BASELINE_HEAD =
     \\WITH custom AS (
     \\ SELECT seq, json_extract(data, '$.data.details.name') AS name,
     \\  json_extract(data, '$.data.custom_type') AS type,
@@ -1001,7 +1049,10 @@ const SKILL_BASELINE_SQL =
     \\ UNION ALL
     \\ SELECT seq, substr(body, 1, instr(body, '"') - 1), 'ymir-skill'
     \\ FROM (SELECT seq, substr(json_extract(data, '$.data.text'), 14) AS body
-    \\  FROM item WHERE seq < ? AND kind = 'user_message'
+    \\  FROM item
+;
+const SKILL_BASELINE_TAIL =
+    \\  WHERE seq < ? AND kind = 'user_message'
     \\   AND instr(substr(data, 1, 2048), '<skill name=') > 0 AND json_valid(data)
     \\   AND substr(json_extract(data, '$.data.text'), 1, 13) = '<skill name="')
     \\ WHERE instr(body, '"') > 1
@@ -1040,18 +1091,23 @@ fn turn_event(text: []const u8) ?protocol.EventType {
 /// The skill mark types of `skill_baseline`: on, off, dropped.
 const SkillMark = enum { @"ymir-skill", @"ymir-skill-off", @"ymir-skill-drop" };
 
-test "session: the skill baseline reads its two item kinds through item_kind_seq" {
+test "session: the skill baseline reads only the marks through its two indexes" {
     var db = try Db.open(":memory:", .read_write_create);
     defer db.close();
     for (store.schema.of(.session).objects) |object| try db.exec(object.sql);
     try db.exec(store.schema.in_place.item_kind_seq.sql);
-    var statement = try db.prepare("EXPLAIN QUERY PLAN " ++ SKILL_BASELINE_SQL);
+    try db.exec(store.schema.in_place.item_skill_message.sql);
+    const sql = comptime skill_baseline_sql(" INDEXED BY item_skill_message");
+    var statement = try db.prepare("EXPLAIN QUERY PLAN " ++ sql);
     defer statement.finalize();
-    var searches: u32 = 0;
+    var kinds: u32 = 0;
+    var messages: u32 = 0;
     while (try statement.step()) {
         const detail = statement.column_text(3);
         try std.testing.expect(std.mem.find(u8, detail, "SCAN item") == null);
-        if (std.mem.find(u8, detail, "item_kind_seq") != null) searches += 1;
+        if (std.mem.find(u8, detail, "item_kind_seq") != null) kinds += 1;
+        if (std.mem.find(u8, detail, "item_skill_message") != null) messages += 1;
     }
-    try std.testing.expectEqual(2, searches);
+    try std.testing.expectEqual(1, kinds);
+    try std.testing.expectEqual(1, messages);
 }

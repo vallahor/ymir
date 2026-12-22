@@ -1185,6 +1185,65 @@ test "session: a writer makes the snapshot indexes on an old file; a cut keeps s
     try testing.expect(std.mem.endsWith(u8, result.snapshot, "\"history_cursor\":\"7\"}"));
 }
 
+test "session: a long file with no skill index gives its history and no skill baseline" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try append_kind(&writer, "m_0", .user_message,
+        \\{"text":"<skill name=\"alpha\">body</skill>"}
+    );
+    for (0..256 + 200) |index| {
+        var id_buffer: [16]u8 = undefined;
+        const id = try std.mem.print(&id_buffer, "m_{d}", .{index + 1});
+        try append_kind(&writer, id, .user_message, "{\"text\":\"no skill here\"}");
+    }
+    for ([_]bool{ true, false }) |indexed| {
+        if (!indexed) try writer.db.exec("DROP INDEX item_skill_message");
+        var result = try session.read_subscribe(
+            testing.allocator,
+            .{ .db_path = path, .session = "s_1", .project_id = "p_1" },
+        );
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(session.Failure.none, result.failure);
+        const skills = std.mem.find(u8, result.snapshot, "\"x-ymir/skills\":[{\"name\":\"alpha\"");
+        try testing.expectEqual(indexed, skills != null);
+        try testing.expect(std.mem.find(u8, result.snapshot, "\"id\":\"m_456\"") != null);
+        try testing.expect(std.mem.find(u8, result.snapshot, "\"history_cursor\":") != null);
+    }
+}
+
+test "session: a writer makes the skill index in a short file and not in a long one" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    for ([_]bool{ true, false }) |short| {
+        {
+            var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+            defer writer.close();
+            if (short) {
+                try append_kind(&writer, "m_0", .user_message, "{\"text\":\"a\"}");
+            } else {
+                try writer.db.exec("WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 " ++
+                    "FROM k WHERE i < 1000) INSERT INTO item (id, seq, kind, data) " ++
+                    "SELECT 'c_' || i, seq, kind, data FROM k, item WHERE id = 'm_0'");
+            }
+            try writer.db.exec("DROP INDEX item_skill_message");
+        }
+        var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+        defer writer.close();
+        var index = try writer.db.prepare(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'item_skill_message'",
+        );
+        defer index.finalize();
+        try testing.expect(try index.step());
+        try testing.expectEqual(@intFromBool(short), index.column_int(0));
+    }
+}
+
 /// The seq and `data` of each `subagent.updated` or `worker.updated` row, oldest first.
 fn subagent_rows(gpa: std.mem.Allocator, db: session.Db) ![]const []const u8 {
     var statement = try db.prepare("SELECT seq, json_extract(data, '$.data.state') FROM event " ++
