@@ -87,7 +87,8 @@ pub fn draw(state: *PullRequests, ctx: *Ctx, width: f32) Error!Action {
 }
 
 fn loading(ctx: *Ctx) Error!Action {
-    try components.LoadingRow.show(ctx, @src(), "Loading pull requests…", .{ .tag = "pr_loading" });
+    const text = "Loading pull requests…";
+    try components.LoadingRow.show(ctx, @src(), text, .{ .tag = "pr_loading" });
     return .none;
 }
 

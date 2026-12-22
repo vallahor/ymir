@@ -498,7 +498,8 @@ pub const ProfilerView = struct {
         // A low window shortens the table first, down to its head and three rows.
         const above = ctx.metrics.px(FRAME_HEIGHT, FRAME_LINES) + sizes.strip + sizes.ruler +
             2 * sizes.lane + sizes.plot;
-        const high = @max(4 * sizes.row, @min(sizes.bottom, size.height * 0.28, size.height - above));
+        const share = @min(sizes.bottom, size.height * 0.28, size.height - above);
+        const high = @max(4 * sizes.row, share);
         const bottom = try elements.open(ctx).begin_and_close(ctx, if (narrow)
             div().at(@src()).flex_col().w(.grow).gap(.sm)
         else
@@ -622,8 +623,11 @@ pub const ProfilerView = struct {
         const all = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("profiler_kpis").w(.grow).gap(.sm));
         defer all.end(ctx);
-        const names = [_][]const u8{ "Cost", "Tokens", "Cache hit", "Max context", "Folds", "Turns" };
-        const in_row: usize = if (width < ctx.metrics.px(TILES_WIDTH, TILES_CELLS)) 3 else names.len;
+        const names = [_][]const u8{
+            "Cost", "Tokens", "Cache hit", "Max context", "Folds", "Turns",
+        };
+        const narrow = width < ctx.metrics.px(TILES_WIDTH, TILES_CELLS);
+        const in_row: usize = if (narrow) 3 else names.len;
         const t = view.model.total;
         var runs: u32 = 0;
         for (view.model.totals) |lane| {
@@ -1496,7 +1500,8 @@ pub const ProfilerView = struct {
     /// The clicked zone, and what the times are.
     fn draw_info(view: *ProfilerView, ctx: *Context, width: element.Sizing) Error!void {
         const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_zone_detail").w(width).h(if (width == .grow) .fit else .grow).p(.md).gap(.xs)
+            .tag("profiler_zone_detail").w(width)
+            .h(if (width == .grow) .fit else .grow).p(.md).gap(.xs)
             .bg(.input).border_1().border_color(.border).rounded(.card).overflow_y_scroll());
         defer box.end(ctx);
         _ = try titan.label(ctx, @src(), "Zone", .{ .role = .small, .color = .muted });
