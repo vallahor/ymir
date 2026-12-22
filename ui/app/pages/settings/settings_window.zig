@@ -8,6 +8,8 @@ const shortcuts = @import("../../state/shortcuts.zig");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
 const SettingsPage = titan.components.SettingsPage;
+const Card = titan.components.Card;
+const EmptyState = titan.components.EmptyState;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 const Spacing = @import("../../layouts/shell/spacing.zig");
@@ -48,10 +50,6 @@ pub const StatusFormat = @import("status_format_setting.zig");
 
 /// A closed set with this many values or fewer shows as a segmented control, else as a select.
 const SEGMENTED_MAX = 4;
-/// The width of a text or number field (the reference's value field).
-const FIELD_WIDTH: f32 = 240;
-/// The width of a model select.
-const MODEL_WIDTH: f32 = 240;
 /// The models a model select lists; more do not show.
 const MODELS_MAX = 256;
 const MODEL_LABEL_BYTES_MAX = 96;
@@ -843,13 +841,15 @@ pub const Window = struct {
             // A list longer than the buffer shows its start.
             error.WriteFailed => {},
         };
-        var tree = elements.open(ctx);
-        var column = try tree.begin(ctx, div().at(@src()).flex_col().w(.grow).px(.lg).pb(.sm));
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .w(.grow).px(.lg).pb(.sm));
         defer column.end(ctx);
-        const row = try column.begin(ctx, div().tag("settings_confirm").w(.grow).pl(.md)
-            .pr(.sm).py(.sm).gap(.md).items_center().bg(.selection).rounded(.card)
-            .child(div().flex_col().w(.grow).child(elements.text(writer.buffered()))));
-        tree.close();
+        _ = try Card.new().tag("settings_confirm").variant(.filled)
+            .accessible_label("Restore defaults").begin(ctx, @src());
+        defer Card.end(ctx);
+        _ = try titan.label(ctx, @src(), writer.buffered(), .{});
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .gap(.sm).items_center().justify_end());
         defer row.end(ctx);
         // src/i18n/i18n.odin:790 (cancel_btn), :2414 (set_restore_ok)
         if (try titan.Button.wide(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
@@ -1091,7 +1091,10 @@ pub const Window = struct {
         const catalog = &palette.catalog;
         const hits = catalog.search(&palette.schema, window.bytes[0..window.len], &buffer);
         if (hits.len == 0) {
-            _ = try titan.label(ctx, @src(), "No settings found", .{ .tag = "settings_no_hits" });
+            _ = try EmptyState.new("No settings found")
+                .variant(.compact)
+                .tag("settings_no_hits")
+                .show(ctx, @src());
             return null;
         }
         const row_height = sizes.row + ctx.metrics.line;
@@ -1714,10 +1717,10 @@ pub const Window = struct {
                 else => null,
             };
             if (heading) |text| try SectionHeader.new(text).show(ctx, @src());
-            _ = try titan.label(ctx, @src(), EMPTY_PAGE, .{
-                .tag = "settings_empty",
-                .color = .muted,
-            });
+            _ = try EmptyState.new(EMPTY_PAGE)
+                .variant(.compact)
+                .tag("settings_empty")
+                .show(ctx, @src());
         }
         return chosen;
     }
@@ -1829,7 +1832,7 @@ pub const Window = struct {
                 var at: u32 = current;
                 const result = try titan.components.Select.new(&at, &names)
                     .tag(key)
-                    .width(controls.capped_px(ctx, FIELD_WIDTH, 20))
+                    .width(controls.control_width(ctx, .long))
                     .value_label(caption)
                     .tab_navigates(true)
                     .show(ctx, @src());
@@ -2053,7 +2056,7 @@ pub const Window = struct {
         var at: u32 = current orelse std.math.maxInt(u32);
         const result = try titan.components.Select.new(&at, labels[0..count])
             .tag(if (options.tag.len > 0) options.tag else entry.key())
-            .width(controls.capped_px(ctx, MODEL_WIDTH, 20))
+            .width(controls.control_width(ctx, .long))
             .tab_navigates(true)
             .show(ctx, @src());
         if (!result.changed or at >= count) return null;
@@ -2348,8 +2351,8 @@ fn value_field(
         .tag = tag,
         .semantic = .button,
         .accessible_label = name,
-        .width = .{ .fixed = controls.capped_px(ctx, FIELD_WIDTH, 16) },
-        .height = .{ .fixed = if (pixel) 28 * ctx.metrics.line / 20 else 1 },
+        .width = .{ .fixed = controls.control_width(ctx, .long) },
+        .height = .{ .fixed = ctx.metrics.control_height(.medium) },
         .align_y = .center,
         .padding_x = .sm,
         .fill = if (pixel) ctx.options.theme.title_fill else .input,

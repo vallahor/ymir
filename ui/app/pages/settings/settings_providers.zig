@@ -9,7 +9,10 @@ const palette_file = @import("../../layouts/overlays/palette.zig");
 const state_file = @import("../../state/state.zig");
 const Status = @import("../../layouts/status/status.zig").Status;
 const controls = @import("settings_controls.zig");
+const EmptyState = titan.components.EmptyState;
+const LoadingRow = titan.components.LoadingRow;
 const PageColumn = titan.components.PageColumn;
+const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 pub const settings_pool = @import("settings_pool.zig");
 
@@ -65,7 +68,6 @@ const VERIFIED_SAVED = "Checked and saved";
 /// The open page asks for the list again this often.
 pub const PROV_CHECK_MS: u64 = 60_000;
 /// The key field's width: the settings value field's 240 by 1.4.
-const KEY_FIELD_WIDTH = 336;
 const NOTE_BYTES_MAX = 512;
 /// The longest sign-in page URL that the page opens.
 pub const URL_BYTES_MAX = 2048;
@@ -792,7 +794,7 @@ fn page_providers(ctx: *titan.Context, providers: *Providers) Error!void {
         .provider => |index| return provider_form(ctx, providers, index),
         .custom => return custom_form(ctx, providers),
         .list => if (!providers.loaded) {
-            _ = try titan.label(ctx, @src(), "Loading…", .{ .color = .muted, .wrap = .none });
+            try LoadingRow.show(ctx, @src(), "Loading providers…", .{});
             return;
         },
     }
@@ -809,13 +811,9 @@ fn page_providers(ctx: *titan.Context, providers: *Providers) Error!void {
     const show_custom_tile = providers.count > 0 or providers.custom_count > 0;
     const custom_connected = providers.custom_state() != .none;
     for ([_]bool{ true, false }) |connected| {
-        const section: titan.element.LabelOptions = .{
-            .key = .{ .number = @intFromBool(connected) },
-            .role = .small,
-            .color = .accent,
-        };
         const heading = if (connected) "Connected" else "Add a provider";
-        _ = try titan.label(ctx, @src(), heading, section);
+        try SectionHeader.new(heading).key(.{ .number = @intFromBool(connected) })
+            .show(ctx, @src());
         var shown: u32 = 0;
         for (providers.providers[0..providers.count], 0..) |*provider, index| {
             const provider_index: u8 = @intCast(index);
@@ -946,7 +944,7 @@ fn prov_field(
         .tag(tag)
         .placeholder(hint)
         .presentation(if (mask) .password else .plain)
-        .width(.{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 34) })
+        .width(.{ .fixed = ctx.metrics.control_width(.field) })
         .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
         .show(ctx, @src());
     len.* = buffer.len;
@@ -967,7 +965,7 @@ fn back_button(ctx: *titan.Context, providers: *Providers) Error!bool {
 
 fn native_form(ctx: *titan.Context, providers: *Providers) Error!void {
     if (try back_button(ctx, providers)) return;
-    _ = try titan.label(ctx, @src(), native_subscription.name, .{ .role = .bold, .wrap = .none });
+    try SectionHeader.new(native_subscription.name).show(ctx, @src());
     if (providers.claude.logged_in) {
         var login_buf: [CLAUDE_STR_BYTES_MAX * 2 + 32]u8 = undefined;
         const login_text = std.mem.print(
@@ -1048,12 +1046,11 @@ fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!voi
         }
     }
     if (shown == 0) {
-        _ = try titan.label(
-            ctx,
-            @src(),
-            "No extra accounts added yet. Add accounts here to rotate on 5-hour limits.",
-            .{ .tag = "native_accounts_empty", .color = .muted },
-        );
+        _ = try EmptyState.new("No extra accounts added yet")
+            .description("Add accounts here to rotate on 5-hour limits.")
+            .variant(.compact)
+            .tag("native_accounts_empty")
+            .show(ctx, @src());
     }
 
     var label_buf: TextBuffer = .{
@@ -1068,7 +1065,7 @@ fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!voi
         .value(&label_buf)
         .tag("native_account_label")
         .placeholder("claude2")
-        .width(.{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 30) })
+        .width(.{ .fixed = ctx.metrics.control_width(.field) })
         .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
         .disabled(pool.asked)
         .show(ctx, @src());
@@ -1088,7 +1085,7 @@ fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!voi
         .tag("native_account_token")
         .placeholder("Paste setup token")
         .presentation(.password)
-        .width(.{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 30) })
+        .width(.{ .fixed = ctx.metrics.control_width(.field) })
         .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
         .disabled(pool.asked)
         .show(ctx, @src());
@@ -1132,7 +1129,7 @@ fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!voi
 /// Custom OpenAI-compatible providers form (reference: src/gui/app_providers.odin:836-863).
 fn custom_form(ctx: *titan.Context, providers: *Providers) Error!void {
     if (try back_button(ctx, providers)) return;
-    _ = try titan.label(ctx, @src(), CUSTOM_TITLE, .{ .role = .bold, .wrap = .none });
+    try SectionHeader.new(CUSTOM_TITLE).show(ctx, @src());
     _ = try titan.label(ctx, @src(), CUSTOM_NOTE, .{ .role = .small, .color = .muted });
     const s0 = try prov_field(
         ctx,
@@ -1213,7 +1210,7 @@ fn custom_form(ctx: *titan.Context, providers: *Providers) Error!void {
 fn provider_form(ctx: *titan.Context, providers: *Providers, index: u8) Error!void {
     if (try back_button(ctx, providers)) return;
     const provider = &providers.providers[index];
-    _ = try titan.label(ctx, @src(), provider.name(), .{ .role = .bold, .wrap = .none });
+    try SectionHeader.new(provider.name()).show(ctx, @src());
     const auth = providers.provider_state(index);
     if (api_catalog_managed(provider.id()) and auth != .none) {
         const refreshing = providers.models_refreshing == index;

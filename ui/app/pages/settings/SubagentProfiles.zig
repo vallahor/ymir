@@ -4,6 +4,7 @@ const SubagentProfiles = @This();
 const std = @import("std");
 const titan = @import("titan");
 const controls = @import("settings_controls.zig");
+const RenameField = titan.components.RenameField;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 const model = @import("../../state/subagents.zig");
@@ -85,7 +86,6 @@ filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
 filter_len: u32 = 0,
 renaming: bool = false,
 deleting: bool = false,
-focus_name: bool = false,
 name_bytes: [NAME_BYTES_MAX]u8 = undefined,
 name_len: u32 = 0,
 two_lines: bool = false,
@@ -358,7 +358,6 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
             const copy_len = @min(current.len, NAME_BYTES_MAX);
             @memcpy(profiles.name_bytes[0..copy_len], current[0..copy_len]);
             profiles.name_len = @intCast(copy_len);
-            profiles.focus_name = true;
         }
         ctx.refresh(@src());
     }
@@ -396,31 +395,30 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
 fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const config = &profiles.config;
     const selected = @backingInt(profiles.selected);
-    _ = try SettingsRow.new("Name").control_width(controls.px(ctx, 240, 24)).begin(ctx, @src());
+    const width = ctx.metrics.control_width(.long);
+    _ = try SettingsRow.new("Name").control_width(width).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: titan.TextField.TextBuffer = .{
         .bytes = &profiles.name_bytes,
         .len = profiles.name_len,
     };
-    const input = try titan.TextField.new(.none).value(&buffer)
-        .tag("subagent_profile_name")
-        .label("Name")
-        .enter(.submit)
-        .width(.{ .fixed = controls.px(ctx, 240, 24) })
-        .height(.{ .fixed = controls.px(ctx, 28, 1) })
-        .show(ctx, @src());
+    const slot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .w(.{ .fixed = width }));
+    const response = try RenameField.show(ctx, @src(), &buffer, .{
+        .tag = "subagent_profile_name",
+        .label = "Name",
+    });
+    slot.end(ctx);
     profiles.name_len = buffer.len;
-    if (profiles.focus_name) {
-        ctx.focus = input.id;
-        profiles.focus_name = false;
-    }
-    if (input.submitted) {
-        if (try model.profile_rename(config, selected, buffer.text())) {
+    switch (response) {
+        .editing => return,
+        .commit => if (try model.profile_rename(config, selected, buffer.text())) {
             profiles.changed = true;
-        }
-        profiles.renaming = false;
-        ctx.refresh(@src());
+        },
+        .cancel => {},
     }
+    profiles.renaming = false;
+    ctx.refresh(@src());
 }
 
 fn scope_rows(
@@ -1066,7 +1064,7 @@ fn limit_row(
         .key(.{ .text = tag })
         .description(note)
         .dirty(value.* != def)
-        .control_width(controls.px(ctx, 120, 14))
+        .control_width(ctx.metrics.control_width(.short))
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (row.reset) {
@@ -1105,7 +1103,7 @@ fn limit_row(
     if ((try titan.components.Select.new(&selected, labels[0..count])
         .key(.{ .text = tag })
         .tag(tag)
-        .width(controls.px(ctx, 120, 14))
+        .width(ctx.metrics.control_width(.short))
         .value_label(shown)
         .tab_navigates(true)
         .show(ctx, @src())).changed and selected < count)
@@ -1124,7 +1122,7 @@ fn quota_row(
         .description("A new subagent start asks you first when its model's plan has used " ++
             "this much of its weekly quota. Off: never asks.")
         .dirty(value.* != def)
-        .control_width(controls.px(ctx, 120, 14))
+        .control_width(ctx.metrics.control_width(.short))
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (row.reset) {
@@ -1162,7 +1160,7 @@ fn quota_row(
     var selected: u32 = current orelse std.math.maxInt(u32);
     if ((try titan.components.Select.new(&selected, labels[0..count])
         .tag("wk_quota")
-        .width(controls.px(ctx, 120, 14))
+        .width(ctx.metrics.control_width(.short))
         .value_label(quota_label(&shown_buf, value.*))
         .tab_navigates(true)
         .show(ctx, @src())).changed and selected < count)
@@ -1182,7 +1180,7 @@ fn cleanup_row(
             "this long after each one ends (others may still work) The one on screen stays " ++
             "until you leave it.")
         .dirty(value.* != def)
-        .control_width(controls.px(ctx, 180, 18))
+        .control_width(ctx.metrics.control_width(.medium))
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (row.reset) {
@@ -1203,7 +1201,7 @@ fn cleanup_row(
     var selected: u32 = current orelse std.math.maxInt(u32);
     if ((try titan.components.Select.new(&selected, &labels)
         .tag("wk_cleanup")
-        .width(controls.px(ctx, 180, 18))
+        .width(ctx.metrics.control_width(.medium))
         .value_label(cleanup_label(&shown_buf, value.*))
         .tab_navigates(true)
         .show(ctx, @src())).changed and selected < labels.len)
@@ -1222,7 +1220,7 @@ fn quit_row(
         .description("What quitting Ymir does with the subagents of its sessions that still " ++
             "run: ask, stop and save them (Resume later), or keep them running in the background")
         .dirty(value.* != def)
-        .control_width(controls.px(ctx, 180, 18))
+        .control_width(ctx.metrics.control_width(.medium))
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (row.reset) {
@@ -1237,7 +1235,7 @@ fn quit_row(
     };
     if ((try titan.components.Select.new(&current, &items)
         .tag("wk_quit")
-        .width(controls.px(ctx, 180, 18))
+        .width(ctx.metrics.control_width(.medium))
         .tab_navigates(true)
         .show(ctx, @src())).changed)
     {
