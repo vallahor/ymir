@@ -1014,7 +1014,7 @@ fn resolve_import_uncached(
             if (is_regular_file(io, root_dir, cand)) return cand;
             return "";
         },
-        .import, .export_from, .require => {
+        .import, .export_from, .require, .dynamic => {
             // Relative JS/TS/Lua/Python imports
             if (std.mem.startsWith(u8, target, "./") or std.mem.startsWith(u8, target, "../")) {
                 const base_cand = try join_confined_rel(arena, base_dir, target) orelse return "";
