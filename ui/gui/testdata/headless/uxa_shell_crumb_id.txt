@@ -1,0 +1,6 @@
+# SHELL-13: the breadcrumb must name a subagent as its tab does, not by its id.
+size 1000 900
+wait "Task number 1 for the strip" 8000
+click "Task number 3 for the strip"
+settle
+expect-not "del_3"

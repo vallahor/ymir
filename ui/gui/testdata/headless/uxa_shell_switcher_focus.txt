@@ -1,0 +1,9 @@
+# SHELL-01: Cmd+P opens the quick switcher; the typed text must filter it, not enter the composer.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+p
+wait "Commands"
+expect "Jump to session"
+type "alpha"
+settle
+expect-not "Jump to session"

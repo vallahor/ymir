@@ -1,0 +1,13 @@
+# A subagent opens in a center tab; its menu and Cmd+W work.
+size 1000 900
+wait "Task number 1 for the strip" 8000
+click "Task number 3 for the strip"
+settle
+expect "Back to main"
+rclick 420 48
+wait "Close other tabs"
+key esc
+wait-gone "Close other tabs"
+key cmd+w
+settle
+expect-not "Back to main"

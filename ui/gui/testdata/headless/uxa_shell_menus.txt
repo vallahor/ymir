@@ -1,0 +1,29 @@
+# Each shell popup opens on a click and closes on Escape; the model menu gives the focus back.
+size 1400 900
+wait "Send a prompt to start"
+click "Select model"
+wait "Filter models"
+key esc
+wait-gone "Filter models"
+type "b2"
+settle
+expect "b2"
+click "Auto ▾"
+wait "Full access"
+key esc
+wait-gone "Full access"
+click "<Plus>"
+wait "Pull requests"
+key esc
+wait-gone "Pull requests"
+rclick "alpha one"
+wait "Move to Trash"
+key esc
+wait-gone "Move to Trash"
+key cmd+k
+wait "Actions"
+type "save layout"
+key enter
+wait "Layout name"
+key esc
+wait-gone "Layout name"

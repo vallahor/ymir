@@ -1,0 +1,9 @@
+# SHELL-02: the sidebar button must show the sidebar in a narrow window.
+size 1400 900
+wait "Send a prompt to start"
+size 600 700
+settle
+expect-not "Search"
+click "<Panel_Left>"
+settle
+expect "Search"

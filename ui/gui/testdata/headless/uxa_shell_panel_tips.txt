@@ -1,0 +1,6 @@
+# SHELL-12: the panel buttons of the title strip must have a tooltip.
+size 1400 900
+wait "Send a prompt to start"
+move 1361 17
+wait 900
+expect "panel"
