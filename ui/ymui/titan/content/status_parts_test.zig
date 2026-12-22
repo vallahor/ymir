@@ -75,3 +75,26 @@ test "titan cut_label: cut_end keeps whole codepoints inside the room" {
     try expect(probe.whole);
     try std.testing.expectEqualStrings("ééé…", probe.short);
 }
+
+test "titan status_dot: a dot without its text names the state in a tooltip" {
+    const Dot = struct {
+        pub fn run(_: *@This(), ctx: *context.Context) context.Error!void {
+            try status_dot.show(ctx, @src(), .danger, "Stopped", .{ .tag = "dot" });
+        }
+    };
+    for (modes) |frame_metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, frame_metrics);
+        defer view.deinit();
+        var dot: Dot = .{};
+        _ = try view.settle(ctx, &dot);
+        try expect(std.mem.find(u8, view.recorded(), "Stopped") == null);
+        const box = ctx.box_of(ctx.find_tag("dot").?).?;
+        try view.push(.{ .motion = .{ .position = box.center() } });
+        _ = try view.settle(ctx, &dot);
+        view.clock_ms += 2_000;
+        _ = try view.settle(ctx, &dot);
+        try expect(std.mem.find(u8, view.recorded(), "Stopped") != null);
+    }
+}

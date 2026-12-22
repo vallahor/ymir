@@ -3,6 +3,7 @@
 const std = @import("std");
 const Button = @import("../controls/kit_button.zig");
 const IconButton = @import("../controls/icon_button.zig");
+const cut_label = @import("../content/cut_label.zig");
 const component = @import("ymui").component;
 const context = @import("ymui").context;
 const element = @import("ymui").element;
@@ -20,10 +21,21 @@ const assert = std.debug.assert;
 
 pub const COMMANDS_MAX = radio.items_max;
 
+pub const Kind = enum {
+    command,
+    /// A passive label in small muted text. It takes the free space, so the commands after it
+    /// move to the right edge, and it is cut first in a narrow bar. No label: only the space.
+    text,
+};
+
 pub const Command = struct {
-    icon: Icon,
+    kind: Kind = .command,
+    /// A command needs an icon, a label or both.
+    icon: Icon = .none,
     /// Displayed after the icon. Empty: draw only the icon and use the hint as its name.
     label: []const u8 = "",
+    /// The look of a command with a label.
+    variant: Button.Variant = .subtle,
     tooltip_text: []const u8 = "",
     tag: []const u8 = "",
     on: bool = false,
@@ -74,8 +86,8 @@ pub fn toolbar_begin(ctx: *Context, src: SourceLocation, options: ToolbarOptions
     var pressed: ?u32 = null;
     var activated: ?u32 = null;
     for (commands, 0..) |command, index| {
-        assert(command.icon != .none);
-        off[index] = options.disabled or command.disabled;
+        assert(command.kind == .text or command.icon != .none or command.label.len > 0);
+        off[index] = options.disabled or command.disabled or command.kind == .text;
         const item = try ctx.make_id(@src(), .{ .number = index });
         const hit = try element.interact(ctx, src, item, .{ .tab = null, .disabled = off[index] });
         hits[index] = hit;
@@ -104,6 +116,15 @@ pub fn toolbar_begin(ctx: *Context, src: SourceLocation, options: ToolbarOptions
                 .key = .{ .number = index },
                 .orientation = .vertical,
             });
+        }
+        if (command.kind == .text) {
+            try cut_label.show(ctx, @src(), command.label, .{
+                .key = .{ .number = index },
+                .tag = command.tag,
+                .role = .small,
+                .color = .muted,
+            });
+            continue;
         }
         var face = hit;
         face.ring = ring == @as(u32, @intCast(index));
@@ -154,7 +175,7 @@ fn draw_command(
     if (command.label.len > 0) {
         _ = try Button.draw(ctx, src, command.label, .{
             .tag = command.tag,
-            .variant = .subtle,
+            .variant = command.variant,
             .size = size,
             .icon = command.icon,
             .on = command.on,

@@ -6,6 +6,8 @@
 const std = @import("std");
 const IconButton = @import("../controls/icon_button.zig");
 const badge_file = @import("badges.zig");
+const cut_label = @import("cut_label.zig");
+const command = @import("ymui").command;
 const components = @import("../components.zig");
 const context = @import("ymui").context;
 const element = @import("ymui").element;
@@ -28,6 +30,10 @@ const Window = elements.Window;
 /// The icon size shared by every chip (12 logical px at scale 1).
 pub const ICON_SIZE = badge_file.CHIP_ICON_SIZE;
 
+/// The widest text of a chip with `cut`: logical pixels, and cells.
+const TEXT_WIDTH_MAX = 240;
+const TEXT_CELLS_MAX = 32;
+
 pub const Style = enum(u8) { chip, subtle };
 
 pub const Options = struct {
@@ -44,8 +50,16 @@ pub const Options = struct {
     removable: bool = true,
     remove_tag: []const u8 = "",
     remove_label: []const u8 = "Remove tag",
+    /// The full text of a cut chip shows in a tooltip when this is empty.
     tooltip_text: []const u8 = "",
     tooltip_options: tooltip_file.Options = .{},
+    /// A glyph before the text.
+    icon: command.Icon = .none,
+    /// The icon of a file type before the text, in place of `icon`.
+    file_icon: ?command.FileIcon = null,
+    /// Cut a text that is wider than `TEXT_WIDTH_MAX`, so that a path or a branch does not fill
+    /// the row.
+    cut: bool = false,
 };
 
 pub const ElementOptions = struct {
@@ -172,14 +186,30 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .gap = .sm,
     });
     defer ctx.close();
-    if (options.tooltip_text.len > 0) {
+    const role = options.role orelse .small;
+    var buffer: [cut_label.LINE_BYTES_MAX]u8 = undefined;
+    const shown: cut_label.Cut = if (options.cut)
+        cut_label.cut_end(ctx, role, text, ctx.metrics.px(TEXT_WIDTH_MAX, TEXT_CELLS_MAX), &buffer)
+    else
+        .{ .text = text, .cut = false };
+    const tip = if (options.tooltip_text.len == 0 and shown.cut) text else options.tooltip_text;
+    if (tip.len > 0) {
         try tooltip_file.Tooltip.new(id)
-            .text(options.tooltip_text)
+            .text(tip)
             .with(options.tooltip_options)
             .show(ctx);
     }
-    _ = try element.label(ctx, src, text, .{
-        .role = options.role orelse .small,
+    if (options.file_icon != null or options.icon != .none) {
+        _ = try element.label(ctx, @src(), options.icon.glyph(), .{
+            .icon = options.icon,
+            .file_icon = options.file_icon,
+            .icon_size = ICON_SIZE,
+            .color = look.text(),
+            .wrap = .none,
+        });
+    }
+    _ = try element.label(ctx, src, shown.text, .{
+        .role = role,
         .color = look.text(),
         .wrap = .none,
     });

@@ -1,6 +1,6 @@
 //! The find bar of a view: the query field, the place among the matches, previous, next and
-//! close. Enter goes to the next match, Shift+Enter to the previous one, Escape closes. The view
-//! owns the search: it reads `changed` and `action`.
+//! close. Enter goes to the next match, Shift+Enter to the previous one, Escape closes from each
+//! part. The view owns the search: it reads `changed` and `action`.
 //! `const find = try FindBar.show(ctx, @src(), &query, .{ .matches = .{ .at = 2, .total = 9 } });`
 
 const std = @import("std");
@@ -46,7 +46,8 @@ pub const Options = struct {
 pub const Action = enum(u8) { none, previous, next, close };
 
 pub const Response = struct {
-    /// The query changed in this frame. It can come with an action.
+    /// The query changed in this frame. It can come with an action: search first, then act on
+    /// the new matches.
     changed: bool,
     action: Action,
     input: TextField.Result,
@@ -75,10 +76,17 @@ pub fn show(
     });
     defer ctx.close();
     const input_src = @src();
-    const input_id = id_file.make(bar, input_src, .none);
+    const previous_src = @src();
+    const next_src = @src();
+    const close_src = @src();
     const empty = if (options.matches) |matches| matches.total == 0 else query.len == 0;
-    var action: Action = if (ctx.focus == input_id) take_key(ctx, src) else .none;
-    if (empty and (action == .previous or action == .next)) action = .none;
+    var action: Action = .none;
+    if (ctx.focus == id_file.make(bar, input_src, .none)) {
+        action = take_key(ctx, src, .field);
+    } else for ([_]SourceLocation{ previous_src, next_src, close_src }) |button_src| {
+        if (ctx.focus == id_file.make(bar, button_src, .none))
+            action = take_key(ctx, src, .button);
+    }
     var field = TextField.new(.none).value(query);
     field.look.tag = options.input_tag;
     field.look.accessible_label = options.label;
@@ -86,15 +94,18 @@ pub fn show(
     field.look.focus = options.focus;
     field.look.tab_index = options.tab_index;
     const input = try field.show(ctx, input_src);
+    // The matches are those of the old query: after a change in this frame, only the view knows.
+    const none = if (input.changed) query.len == 0 else empty;
+    if (none and (action == .previous or action == .next)) action = .none;
     if (options.matches) |matches| {
         if (query.len > 0) try count(ctx, matches, options.count_tag);
     }
     const stop = options.tab_index;
-    if (try button(ctx, @src(), .chevron_up, "Previous match", options.previous_tag, empty, stop))
+    if (try button(ctx, previous_src, .chevron_up, "Previous match", options.previous_tag, empty, stop))
         action = .previous;
-    if (try button(ctx, @src(), .chevron_down, "Next match", options.next_tag, empty, stop))
+    if (try button(ctx, next_src, .chevron_down, "Next match", options.next_tag, empty, stop))
         action = .next;
-    if (try button(ctx, @src(), .close, "Close find", options.close_tag, false, stop))
+    if (try button(ctx, close_src, .close, "Close find", options.close_tag, false, stop))
         action = .close;
     return .{ .changed = input.changed, .action = action, .input = input };
 }
@@ -134,8 +145,11 @@ fn count(ctx: *Context, matches: Matches, tag: []const u8) Error!void {
     });
 }
 
-/// The bar's own keys, before the field reads them. An IME that composes keeps its keys.
-fn take_key(ctx: *Context, src: SourceLocation) Action {
+const Holder = enum { field, button };
+
+/// The bar's own keys, before the part with the focus reads them. A button keeps its Enter. An
+/// IME that composes keeps its keys.
+fn take_key(ctx: *Context, src: SourceLocation, holder: Holder) Action {
     if (ctx.composing_at_begin or ctx.composition()[0].len != 0) return .none;
     const events = ctx.frame_events();
     assert(events.len <= ctx.options.events_max);
@@ -146,7 +160,11 @@ fn take_key(ctx: *Context, src: SourceLocation) Action {
             !key.mods.super;
         const action: Action = switch (key.code) {
             .escape => if (key.mods.is_none()) .close else continue,
-            .enter => if (key.mods.is_none()) .next else if (shift_only) .previous else continue,
+            .enter => if (holder == .button)
+                continue
+            else if (key.mods.is_none())
+                .next
+            else if (shift_only) .previous else continue,
             else => continue,
         };
         ctx.handle(event, src);

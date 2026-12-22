@@ -45,6 +45,7 @@ pub const NumberInput = @import("controls/number_input.zig");
 pub const OverlayBar = @import("overlays/overlay_bar.zig");
 pub const Picker = @import("controls/picker.zig");
 pub const Popover = @import("overlays/popover.zig");
+pub const PopoverList = @import("overlays/popover_list.zig");
 pub const Select = @import("controls/select.zig");
 pub const ToastCard = @import("overlays/toast_card.zig");
 const Id = id_file.Id;
