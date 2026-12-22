@@ -1,0 +1,20 @@
+# Plan page: a plan with steps, in a short window and in a narrow window.
+size 1400 900
+density 1
+wait "Supervise the stats" 5000
+click "<Plus>"
+wait 300
+click "=Plan"
+wait "P2 · Current plan B"
+shot build/headless-shots/uxa_work_plan.png
+audit-frame
+audit-hover-sweep
+size 1400 480
+wait 400
+expect "P1 · Subagent plan A · open"
+shot build/headless-shots/uxa_work_plan_short.png
+size 760 600
+wait 400
+shot build/headless-shots/uxa_work_plan_narrow.png
+audit-frame
+quit

@@ -1,0 +1,11 @@
+# WORK-11: the plan page must show the step counts once.
+size 1400 900
+density 1
+wait "Supervise the stats" 5000
+click "<Plus>"
+wait 300
+click "=Plan"
+wait "P2 · Current plan B"
+shot build/headless-shots/uxa_work_plan_twice.png
+expect-not "Skipped 0" #2
+quit

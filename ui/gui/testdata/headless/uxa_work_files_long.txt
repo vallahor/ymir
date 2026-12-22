@@ -1,0 +1,19 @@
+# WORK-07: the filter results must scroll.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key ctrl+`
+wait "ymir$" 10000
+type "for i in $(seq 10 60); do echo hi > src/rather_long_file_name_number_$i.txt; done"
+key enter
+wait 1500
+key cmd+shift+e
+wait "=README.md"
+click "Filter files"
+type "rather"
+wait "=rather_long_file_name_number_10.txt"
+wheel 1100 500 -60
+wait 400
+shot build/headless-shots/uxa_work_files_long.png
+expect "=rather_long_file_name_number_60.txt"
+quit

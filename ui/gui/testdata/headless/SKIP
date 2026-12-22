@@ -76,5 +76,17 @@ subagent_role_metadata: 2026-12-03 product-defect: subagents fixture runs; fails
 subagent_shared_diff_source: 2026-12-03 product-defect: subagents fixture runs; fails at line 4: not drawn: "Shared fixture Main" #1; the sidebar row draws "Shared fixture M…" at 1700 px: the row has the "▾ 2" fold of the host's background roster before the session opens, where the reference lists subagents only under an open session (side_subagents, src/gui/app_sidebar.odin:380; nw needs find_open, :740); needs a user decision on background rosters (HF3)
 subagent_stats: 2026-12-03 product-defect: the sidebar hover card shows "claude-sonnet-4-6:high · reported $0.42 · 12k in / 1.1k out" with no ctx, and the status row draws "{model}" as raw text: does not draw "claude-sonnet-4-6 · reported $0.42 · ctx 8%" (line 22)
 subagents_cleanup: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed subagent" (line 25)
+uxa_work_diff_long_path: 2026-12-22 product-defect: WORK-01: a long path pushes the header buttons out of the pane
+uxa_work_diff_tooltip: 2026-12-22 product-defect: WORK-13: the Open button of a diff file header has no tooltip
+uxa_work_files_arrow: 2026-12-22 product-defect: WORK-09: Down does not move the selection of the Files filter
+uxa_work_files_esc: 2026-12-22 product-defect: WORK-12: Escape does not clear the Files filter
+uxa_work_files_image: 2026-12-22 product-defect: WORK-10: Files has no image preview
+uxa_work_files_long: 2026-12-22 product-defect: WORK-07: the Files filter results do not scroll
+uxa_work_files_md_find: 2026-12-22 product-defect: WORK-03: Cmd+F in a markdown preview opens the find of the chat
+uxa_work_plan_twice: 2026-12-22 product-defect: WORK-11: the Plan page shows its counts two times
+uxa_work_tab_label: 2026-12-22 product-defect: WORK-08: the Git tab gets the name Diff when Plan opens
+uxa_work_term_find_click: 2026-12-22 product-defect: WORK-04: a click with the find bar open selects one row too low
+uxa_work_term_history: 2026-12-22 product-defect: WORK-06: terminal find does not search earlier output
+uxa_work_term_scroll: 2026-12-22 product-defect: WORK-05: the wheel does not scroll the terminal
 wrap_lines: 2026-12-03 product-defect: a selection drag held at the right edge of a tool output does not scroll the box: the clipboard ends at the visible edge (line 57)
 ymir_subagent_model: 2026-12-03 product-defect: the subagent's Change model… menu lists the models but has no "provider/id" footer with Apply: does not draw "openai/gpt-5" (line 16)

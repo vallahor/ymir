@@ -1,0 +1,16 @@
+# WORK-06: terminal find must search earlier output.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key ctrl+`
+wait "ymir$" 10000
+type "seq 1 200"
+key enter
+wait "=200" 10000
+key cmd+f
+wait 200
+type "150"
+wait 300
+shot build/headless-shots/uxa_work_term_history.png
+expect-not "No results"
+quit

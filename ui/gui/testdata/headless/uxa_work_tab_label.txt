@@ -1,0 +1,18 @@
+# WORK-08: the Git tab must keep its name when the Plan tab opens.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key cmd+shift+e
+wait "=README.md"
+click "<Plus>"
+wait 200
+click "=Git"
+wait 600
+expect "=Git"
+click "<Plus>"
+wait 200
+click "=Plan"
+wait "=No plan yet"
+shot build/headless-shots/uxa_work_tab_label.png
+expect "=Git"
+quit

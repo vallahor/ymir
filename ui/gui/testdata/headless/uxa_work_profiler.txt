@@ -1,0 +1,21 @@
+# Profiler: three runs, each table, a narrow window and Escape.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+profile-reply uxa_work_profiler.json
+wait "=Profiler"
+shot build/headless-shots/uxa_work_profiler.png
+audit-frame
+click "=Runs"
+wait 300
+shot build/headless-shots/uxa_work_profiler_runs.png
+click "=Audit"
+wait 300
+shot build/headless-shots/uxa_work_profiler_audit.png
+size 900 640
+wait 400
+shot build/headless-shots/uxa_work_profiler_narrow.png
+audit-frame
+key esc
+wait-gone "=Profiler"
+quit

@@ -121,7 +121,9 @@ const USES = [_]Uses{
     .{ .builder = .themes_diff, .scripts = &.{"themes_diff"} },
     .{ .builder = .themes_matrix, .scripts = &.{"themes_matrix"} },
     .{ .builder = .files_tree, .scripts = &.{
-        "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns",
+        "files_chip",           "files_inset",            "files_tree",         "files_view",
+        "uxa_work_files",       "uxa_work_files_arrow",   "uxa_work_files_esc", "uxa_work_files_long",
+        "uxa_work_files_image", "uxa_work_files_md_find", "uxa_work_tab_label", "wave1_files_btns",
     } },
     .{ .builder = .ymir_subagents, .scripts = &.{"ymir_subagents"} },
     .{ .builder = .subagent_link, .scripts = &.{
@@ -155,7 +157,7 @@ const USES = [_]Uses{
     } },
     .{ .builder = .subagent_plan_suite, .scripts = &.{
         "subagent_plan_task_page", "subagent_own_plan_button", "subagent_detail",
-        "subagent_missing_cards",
+        "subagent_missing_cards",  "uxa_work_plan",            "uxa_work_plan_twice",
     } },
     .{ .builder = .subagent_workflow_activity, .scripts = &.{"subagent_workflow_activity"} },
     .{ .builder = .workflow_opening_block, .scripts = &.{"workflow_opening_block"} },
