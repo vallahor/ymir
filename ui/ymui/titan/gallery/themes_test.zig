@@ -109,7 +109,7 @@ test "themes: each enabled style state of Targino has readable ink on its compos
         .{ .invalid = true },
     };
     for (std.enums.values(style.StyleId)) |id| {
-            if (style.paints_knob(id)) continue;
+        if (style.paints_knob(id)) continue;
         for (states) |state| {
             const look = theme.style_of(id).resolve(state);
             if (look.text == .none) continue;
