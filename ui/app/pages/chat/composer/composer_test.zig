@@ -1648,7 +1648,7 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipI
                 if (data.file_icon == .image) icon_box = box;
                 const label = ctx.text.items[ink.text.start..][0..ink.text.len];
                 if (!std.mem.eql(u8, label, if (sent) "Image 1" else "pasted-1.png")) continue;
-                const token: titan.command.ColorToken = if (sent) .strong else .accent;
+                const token: titan.command.ColorToken = if (sent) .strong else .accent_text;
                 try testing.expectEqual(theme.rgba(token), ink.color);
                 label_box = box;
                 try writer.print("label {d},{d} {d}x{d} {t} {s}\n", .{
@@ -3319,7 +3319,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
-        if (data.icon == .none or data.color != .accent) continue;
+        if (data.icon == .none or data.color != .accent_text) continue;
         if (data.file_icon == .image) image_side = cmd.box.width;
         if (data.file_icon == .zig) saw_file = true;
         if (data.file_icon == .rust) saw_diff = true;
@@ -3342,7 +3342,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
-        if (data.icon == .none or data.color != .accent) continue;
+        if (data.icon == .none or data.color != .accent_text) continue;
         try testing.expectEqual(image_side.?, cmd.box.width);
         try testing.expectEqual(image_side.?, cmd.box.height);
     }

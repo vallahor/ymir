@@ -451,7 +451,7 @@ pub const Menu = struct {
                 .key = .{ .number = i },
                 .tag = tag,
                 .lead = if (entry.current)
-                    .{ .icon = .{ .icon = .check, .color = .accent } }
+                    .{ .icon = .{ .icon = .check, .color = .accent_text } }
                 else
                     .space,
                 .title = if (entry.title.len > 0) entry.title else "(empty)",

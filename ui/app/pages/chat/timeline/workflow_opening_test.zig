@@ -194,7 +194,7 @@ test "workflow opening: header title, settled counter, status badge, phases and 
     try T.expect(try drawn_in(ctx, "workflow_opening_count", "2/4"));
     try T.expect(try drawn_in(ctx, "workflow_opening_status", "Running"));
     try T.expectEqual(
-        @as(?Rgba, ctx.options.theme.rgba(.accent)),
+        @as(?Rgba, ctx.options.theme.rgba(.accent_text)),
         try drawn_color_in(ctx, "workflow_opening_status", "Running"),
     );
 
