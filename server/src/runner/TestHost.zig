@@ -31,6 +31,9 @@ pub fn ring(context: *anyopaque, who: []const u8) void {
 }
 
 pub fn serve(host: *TestHost) void {
+    // The real host always gives its io. The single-threaded fallback has no allocator, so its
+    // git calls fail and a workflow start in a folder with no commit gets no reply.
+    if (host.scheduler.options.io == null) host.scheduler.options.io = testing.io;
     var round: u32 = 0;
     while (round < 20_000 and !host.stop.load(.acquire)) : (round += 1) {
         if (requests.serve(&host.scheduler)) |_| {} else |err| std.log.debug(
